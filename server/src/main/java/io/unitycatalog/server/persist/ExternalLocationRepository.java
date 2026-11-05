@@ -22,6 +22,7 @@ import java.sql.Connection;
 import java.util.ArrayList;
 import java.util.Date;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 import java.util.UUID;
 import java.util.regex.Pattern;
@@ -489,9 +490,9 @@ public class ExternalLocationRepository {
     return TransactionManager.executeWithTransaction(
         sessionFactory,
         session -> {
-          ExternalLocationDAO existingLocation = getExternalLocationDAO(session, name);
+          ExternalLocationDAO existingLocation = getExternalLocationDAOForUpdate(session, name);
           if (existingLocation == null) {
-            throw new BaseException(ErrorCode.NOT_FOUND, "External location not found: " + name);
+            throw externalLocationNotFound(name);
           }
           if (force) {
             warnIfInUse(
@@ -503,12 +504,20 @@ public class ExternalLocationRepository {
             ExternalLocationUtils.validateExternalLocationNotInUse(
                 session, storedUrlToCheckOrRefuse(existingLocation.getUrl(), name));
           }
-          session.remove(existingLocation);
+          RepositoryUtils.deleteByKey(
+              session,
+              existingLocation,
+              Map.of("name", name),
+              () -> externalLocationNotFound(name));
           LOGGER.info("Deleted external location: {}", name);
           return existingLocation;
         },
         "Failed to delete external location",
         /* readOnly= */ false);
+  }
+
+  private static BaseException externalLocationNotFound(String name) {
+    return new BaseException(ErrorCode.NOT_FOUND, "External location not found: " + name);
   }
 
   /**
