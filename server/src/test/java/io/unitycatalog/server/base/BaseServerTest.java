@@ -280,4 +280,9 @@ public abstract class BaseServerTest {
       executor.shutdownNow();
     }
   }
+
+  /** How many {@code entity} rows have {@code parentId} as their {@code parentAttribute}. */
+  protected long countChildren(Class<?> entity, String parentAttribute, UUID parentId) {
+    return testDatabase.countChildren(entity, parentAttribute, parentId);
+  }
 }
