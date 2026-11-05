@@ -116,7 +116,29 @@ public class RepositoryUtils {
       Map<String, Object> key,
       String description,
       Supplier<BaseException> notFound) {
-    T locked = lockByKeyOrNull(session, type, id, key, description);
+    T locked = lockByKeyOrNull(session, type, id, key, description, LockMode.PESSIMISTIC_WRITE);
+    if (locked == null) {
+      throw notFound.get();
+    }
+    return locked;
+  }
+
+  /**
+   * As {@link #lockByKey}, but a shared lock: it waits for a concurrent exclusive lock on the row
+   * (a delete or update of it) and holds off a later one until the transaction ends, while shared
+   * locks of other transactions do not wait for each other on PostgreSQL and MySQL (H2 has no
+   * shared row lock and takes an exclusive one). A create takes it on its parent row, so that a
+   * delete of the parent and the create are serialized and a create after the delete finds no
+   * parent.
+   */
+  public static <T extends UuidEntity> T lockSharedByKey(
+      Session session,
+      Class<T> type,
+      UUID id,
+      Map<String, Object> key,
+      String description,
+      Supplier<BaseException> notFound) {
+    T locked = lockByKeyOrNull(session, type, id, key, description, LockMode.PESSIMISTIC_READ);
     if (locked == null) {
       throw notFound.get();
     }
@@ -150,7 +172,13 @@ public class RepositoryUtils {
     if (id == null) {
       return null;
     }
-    return lockByKeyOrNull(session, entityClass, id, Map.of("name", name), "'" + name + "'");
+    return lockByKeyOrNull(
+        session,
+        entityClass,
+        id,
+        Map.of("name", name),
+        "'" + name + "'",
+        LockMode.PESSIMISTIC_WRITE);
   }
 
   /**
@@ -164,12 +192,18 @@ public class RepositoryUtils {
    */
   public static <T extends IdentifiableDAO> T getForUpdate(
       Session session, Class<T> entityClass, UUID id) {
-    return lockByKeyOrNull(session, entityClass, id, Map.of(), id.toString());
+    return lockByKeyOrNull(
+        session, entityClass, id, Map.of(), id.toString(), LockMode.PESSIMISTIC_WRITE);
   }
 
-  /** As {@link #lockByKey}, but null if no row matches. */
+  /** As {@link #lockByKey}, but null if no row matches, and with a given lock mode. */
   private static <T extends UuidEntity> T lockByKeyOrNull(
-      Session session, Class<T> type, UUID id, Map<String, Object> key, String description) {
+      Session session,
+      Class<T> type,
+      UUID id,
+      Map<String, Object> key,
+      String description,
+      LockMode lockMode) {
     return unavailableOnLockFailure(
         description,
         () -> {
@@ -177,10 +211,10 @@ public class RepositoryUtils {
               session.createSelectionQuery(
                   "from " + type.getSimpleName() + " where " + predicate(key), type);
           bindKey(query, id, key);
-          T locked = query.setHibernateLockMode(LockMode.PESSIMISTIC_WRITE).getSingleResultOrNull();
+          T locked = query.setHibernateLockMode(lockMode).getSingleResultOrNull();
           if (locked != null) {
             // The locking query returns an entity already in the session as it was first read.
-            session.refresh(locked, LockMode.PESSIMISTIC_WRITE);
+            session.refresh(locked, lockMode);
           }
           return locked;
         });

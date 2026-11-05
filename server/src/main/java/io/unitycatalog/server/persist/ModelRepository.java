@@ -262,6 +262,9 @@ public class ModelRepository {
           ExternalLocationUtils.getManagedLocationForModel(parentStorageLocation, modelId);
       SchemaInfoDAO schemaInfoDAO = catalogAndSchemaDao.schemaInfoDAO();
       try {
+        repositories
+            .getSchemaRepository()
+            .lockSchemaForChildCreate(session, schemaInfoDAO.getId(), catalogName, schemaName);
         // Check if registered model already exists
         RegisteredModelInfoDAO existingRegisteredModel =
             getRegisteredModelDao(session, schemaInfoDAO.getId(), registeredModelInfo.getName());

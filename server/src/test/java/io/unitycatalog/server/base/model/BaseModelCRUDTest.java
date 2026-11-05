@@ -41,6 +41,7 @@ import io.unitycatalog.server.persist.ModelRepository;
 import io.unitycatalog.server.persist.Repositories;
 import io.unitycatalog.server.persist.dao.ModelVersionInfoDAO;
 import io.unitycatalog.server.persist.dao.RegisteredModelInfoDAO;
+import io.unitycatalog.server.persist.dao.SchemaInfoDAO;
 import io.unitycatalog.server.utils.ServerProperties;
 import io.unitycatalog.server.utils.ServerProperties.Property;
 import io.unitycatalog.server.utils.TestUtils;
@@ -592,6 +593,33 @@ public abstract class BaseModelCRUDTest extends BaseCRUDTest {
                             .version(version.getVersion()))),
         ErrorCode.INVALID_ARGUMENT,
         "not in a pending registration state");
+  }
+
+  /** A model create that waits for a delete of its schema finds no schema and leaves no orphan. */
+  @Test
+  public void createRacingASchemaDeleteFindsNoSchema() throws Exception {
+    catalogOperations.createCatalog(new CreateCatalog().name(CATALOG_NAME).comment(COMMENT));
+    UUID id =
+        UUID.fromString(
+            schemaOperations
+                .createSchema(new CreateSchema().name(SCHEMA_NAME).catalogName(CATALOG_NAME))
+                .getSchemaId());
+
+    TestUtils.assertApiException(
+        () ->
+            runBlockedByHeldWrite(
+                held -> deleteRow(held, SchemaInfoDAO.class, id),
+                () ->
+                    modelOperations.createRegisteredModel(
+                        new CreateRegisteredModel()
+                            .name("orphan")
+                            .catalogName(CATALOG_NAME)
+                            .schemaName(SCHEMA_NAME)
+                            .comment(COMMENT))),
+        ErrorCode.SCHEMA_NOT_FOUND,
+        "Schema not found");
+
+    assertThat(countChildren(RegisteredModelInfoDAO.class, "schemaId", id)).isZero();
   }
 
   private RegisteredModelInfo createModel(String name) throws ApiException {
