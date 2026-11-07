@@ -89,6 +89,24 @@ or recipient as Unity Catalog checks it. OpenSharing still goes by the owner it 
 share or recipient was created or last transferred. A user whom only the policy makes an owner can
 read it, and is refused with a 403 when changing or deleting it, or granting the share.
 
+## Recipients
+
+Recipients don't use Unity Catalog tokens. Creating a recipient, or rotating its token, returns an
+`activationUrl` on `server.opensharing.public-url`. The recipient opens it once, at
+`/api/1.0/opensharing/activations/{code}`, and gets a profile file with the endpoint and a bearer
+token. Then it reads the shares granted to it over the Delta Sharing protocol, served under:
+
+```text
+/api/1.0/opensharing
+```
+
+These routes sit outside Unity Catalog's authentication and authorization, on the same port:
+OpenSharing authenticates recipients by their own tokens, and Unity Catalog's tokens are not
+accepted there.
+
+A shared table is read with the access of the user who owns its share. When that user loses
+`SELECT` on the table, or is deleted or disabled, recipients no longer see the table.
+
 ## Storage credentials
 
 Recipients can't read shared tables yet. When they can, OpenSharing reads them through Unity

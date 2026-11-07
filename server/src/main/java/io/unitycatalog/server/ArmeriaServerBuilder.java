@@ -52,6 +52,7 @@ import io.unitycatalog.server.utils.ServerProperties;
 import java.lang.reflect.ParameterizedType;
 import java.util.List;
 import java.util.Objects;
+import java.util.function.Consumer;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -216,6 +217,17 @@ public class ArmeriaServerBuilder {
    */
   ArmeriaServerBuilder annotate(String relativePath, OpenSharingProviderService service) {
     register(ServiceProtocol.OPENSHARING, relativePath, service);
+    return this;
+  }
+
+  /**
+   * Registers routes that authenticate their own callers, such as embedded OpenSharing's
+   * recipient-facing API, on the API port. They must lie outside the base and control paths, where
+   * the security decorators would reject their callers' credentials, and bring their own body
+   * converters and error rendering.
+   */
+  ArmeriaServerBuilder selfAuthenticated(Consumer<VirtualHostBuilder> registration) {
+    registration.accept(apiVirtualHost);
     return this;
   }
 
