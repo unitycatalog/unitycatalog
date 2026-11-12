@@ -20,7 +20,7 @@ Get permissions
 
 |Name | Type | Description  | Notes |
 |------------- | ------------- | ------------- | -------------|
-| **securable\_type** | [**SecurableType**](../Models/.md)| Type of securable. | [default to null] [enum: metastore, catalog, schema, table, function, volume, registered_model, external_location, credential] |
+| **securable\_type** | [**SecurableType**](../Models/.md)| Type of securable. | [default to null] [enum: metastore, catalog, schema, table, function, volume, registered_model, external_location, credential, share, recipient] |
 | **full\_name** | **String**| Full name of securable. | [default to null] |
 | **principal** | **String**| If provided, only the permissions for the specified principal, a user&#39;s email, are returned. Grants to groups are not supported yet. A principal that names no user, or an empty one, returns NOT_FOUND, and a caller who can only see their own grants gets PERMISSION_DENIED for another principal.  | [optional] [default to null] |
 
@@ -49,7 +49,7 @@ Update a permission
 
 |Name | Type | Description  | Notes |
 |------------- | ------------- | ------------- | -------------|
-| **securable\_type** | [**SecurableType**](../Models/.md)| Type of securable. | [default to null] [enum: metastore, catalog, schema, table, function, volume, registered_model, external_location, credential] |
+| **securable\_type** | [**SecurableType**](../Models/.md)| Type of securable. | [default to null] [enum: metastore, catalog, schema, table, function, volume, registered_model, external_location, credential, share, recipient] |
 | **full\_name** | **String**| Full name of securable. | [default to null] |
 | **UpdatePermissions** | [**UpdatePermissions**](../Models/UpdatePermissions.md)|  | [optional] |
 
