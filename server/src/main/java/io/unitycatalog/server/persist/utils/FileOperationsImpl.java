@@ -255,9 +255,6 @@ public class FileOperationsImpl implements FileOperations {
    */
   private String getRegion(NormalizedURL storageBase) {
     String configured = configuredS3Regions.get(storageBase);
-    // getAuthority(), not getHost(): a valid bucket name is not always a valid host name.
-    return configured != null
-        ? configured
-        : s3BucketRegions.getAwsRegion(storageBase.toUri().getAuthority());
+    return configured != null ? configured : s3BucketRegions.getAwsRegion(storageBase.getS3Bucket());
   }
 }
