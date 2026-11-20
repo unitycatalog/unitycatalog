@@ -110,7 +110,7 @@ public class StorageCredentialVendorImpl implements StorageCredentialVendor {
             s3Endpoint.map(
                 endpoint ->
                     s3BucketRegions.getS3CompatibleRegion(
-                        endpoint, path.toUri().getAuthority(), s3PathStyleAccess.orElseThrow())),
+                        endpoint, path.getS3Bucket(), s3PathStyleAccess.orElseThrow())),
             s3PathStyleAccess);
     if (isEndpointOnlyForClient(credentialDAO, use)) {
       // The key pair is not vended to clients, so its secret is not loaded: only the location's
