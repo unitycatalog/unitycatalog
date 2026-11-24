@@ -1792,6 +1792,8 @@ components:
         - 'NULL'
         - USER_DEFINED_TYPE
         - TABLE_TYPE
+        - GEOMETRY
+        - GEOGRAPHY
     ColumnInfo:
       type: object
       properties:
