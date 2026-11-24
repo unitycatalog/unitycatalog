@@ -43,7 +43,7 @@ record SchemaSnapshot(List<String> entries) {
     return lowerName.startsWith("uc_") && !lowerName.equals("uc_schema_history");
   }
 
-  /** H2 and MySQL list CHECK constraints in the standard information schema. */
+  /** H2 lists CHECK constraints in the standard information schema. */
   private static final String STANDARD_CHECKS =
       """
       select tc.table_name, cc.check_clause
@@ -51,6 +51,16 @@ record SchemaSnapshot(List<String> entries) {
       join information_schema.check_constraints cc
         on cc.constraint_schema = tc.constraint_schema and cc.constraint_name = tc.constraint_name
       where tc.constraint_type = 'CHECK' and tc.table_schema = %s
+      """;
+
+  /** MySQL also exposes ENFORCED (YES or NO) on CHECK constraints. */
+  private static final String MYSQL_CHECKS =
+      """
+      select tc.table_name, cc.check_clause, tc.enforced
+      from information_schema.table_constraints tc
+      join information_schema.check_constraints cc
+        on cc.constraint_schema = tc.constraint_schema and cc.constraint_name = tc.constraint_name
+      where tc.constraint_type = 'CHECK' and tc.table_schema = database()
       """;
 
   private static final String POSTGRES_CHECKS =
@@ -164,7 +174,7 @@ record SchemaSnapshot(List<String> entries) {
     String query =
         switch (kind) {
           case H2 -> STANDARD_CHECKS.formatted("current_schema");
-          case MYSQL -> STANDARD_CHECKS.formatted("database()");
+          case MYSQL -> MYSQL_CHECKS;
           case POSTGRESQL -> POSTGRES_CHECKS;
         };
     List<String> checks = new ArrayList<>();
@@ -175,7 +185,12 @@ record SchemaSnapshot(List<String> entries) {
         if (isSchemaTable(table)) {
           // PostgreSQL's definition starts with "CHECK"; the others give the bare clause.
           String clause = rs.getString(2).replaceAll("\\s+", " ").trim();
-          checks.add("check %s %s".formatted(table, clause.replaceFirst("^(?i)check ", "")));
+          String enforced =
+              kind == DatabaseKind.MYSQL && "NO".equalsIgnoreCase(rs.getString(3))
+                  ? " not enforced"
+                  : "";
+          checks.add(
+              "check %s %s%s".formatted(table, clause.replaceFirst("^(?i)check ", ""), enforced));
         }
       }
     }

@@ -231,16 +231,28 @@ Messages that the server prints when it refuses to start, and that `--check-sche
 : An object that is not Unity Catalog's holds a name that the step needs, in a namespace that the
   database shares between tables: on H2 the index names and the constraint names of a schema, and
   the names of its tables, views and synonyms; on PostgreSQL the names of a schema's tables
-  (also partitioned ones), views, sequences and indexes, and its types (for a table's name); on MySQL the foreign key names of a database, and the names of its tables
+  (also partitioned ones), views, sequences and indexes, and its types (for a table's name); on MySQL
+  the foreign key and `CHECK` constraint names of a database, and the names of its tables
   and views.
   A view, a sequence or an index on another application's table never counts as Unity Catalog's,
   even when its name starts with `uc_`. The step did not run. Rename that object, or give Unity
   Catalog a schema of its own, then run the command again.
 
+`Schema step <n> creates the constraint <name> on table <table>, which already has a constraint of that name`
+: A `uc_*` table already has a constraint with the name that step `<n>` creates (for example, after
+  a manual repair reused that name). The step did not run. Rename the existing constraint, or
+  restore the backup, then run the command again.
+
 `Schema step <n> drops the constraint <name>, but the database has no constraint of that name`
 : The step drops a constraint by name, and the name is gone, for instance because it was renamed
   although the constraint's definition is unchanged. The step did not run. Restore the name, or
   restore the backup, then run the command again.
+
+`Expected exactly one CHECK constraint matching <clause> on <table>, found <names>`
+: A step that drops a replaced range `CHECK` constraint found either none or more than one matching
+  constraint on `<table>`. The step did not run. If none was found, restore the missing `CHECK`
+  constraint; if several were found, drop the duplicate(s) so only one remains (or restore the
+  backup), then run `--upgrade-schema` again.
 
 `The database schema differs from the schema of version <m>:`
 : Followed by the differences, as above. The schema history records this release's last version,
