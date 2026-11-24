@@ -1,6 +1,8 @@
 package io.unitycatalog.server.service.iceberg;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.assertj.core.api.Assertions.tuple;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
@@ -8,6 +10,8 @@ import io.unitycatalog.server.model.ColumnInfo;
 import io.unitycatalog.server.model.ColumnTypeName;
 import java.util.List;
 import org.apache.iceberg.Schema;
+import org.apache.iceberg.exceptions.BadRequestException;
+import org.apache.iceberg.types.EdgeAlgorithm;
 import org.apache.iceberg.types.Types;
 import org.junit.jupiter.api.Test;
 
@@ -94,6 +98,97 @@ public class IcebergSchemaConverterTest {
     ColumnInfo key = IcebergSchemaConverter.toColumnInfos(schema).get(0);
     assertThat(key.getTypeName()).isEqualTo(ColumnTypeName.STRING);
     assertThat(key.getTypeText()).isEqualTo("string");
+  }
+
+  @Test
+  public void convertsGeoTypesKeepingCrsAndAlgorithm() throws Exception {
+    Schema schema =
+        new Schema(
+            Types.NestedField.optional(1, "geom", Types.GeometryType.crs84()),
+            Types.NestedField.optional(2, "geom_4326", Types.GeometryType.of("EPSG:4326")),
+            Types.NestedField.optional(3, "geog", Types.GeographyType.crs84()),
+            Types.NestedField.optional(
+                4, "geog_karney", Types.GeographyType.of("EPSG:4326", EdgeAlgorithm.KARNEY)));
+
+    List<ColumnInfo> columns = IcebergSchemaConverter.toColumnInfos(schema);
+
+    assertThat(columns)
+        .extracting(ColumnInfo::getTypeName, ColumnInfo::getTypeText)
+        .containsExactly(
+            tuple(ColumnTypeName.GEOMETRY, "geometry(OGC:CRS84)"),
+            tuple(ColumnTypeName.GEOMETRY, "geometry(EPSG:4326)"),
+            tuple(ColumnTypeName.GEOGRAPHY, "geography(OGC:CRS84, spherical)"),
+            tuple(ColumnTypeName.GEOGRAPHY, "geography(EPSG:4326, karney)"));
+    for (ColumnInfo column : columns) {
+      JsonNode field = MAPPER.readTree(column.getTypeJson());
+      assertThat(field.get("type").asText()).isEqualTo(column.getTypeText());
+    }
+  }
+
+  @Test
+  public void rejectsGeoCrsDeltaCannotParse() {
+    List<String> unsupportedCrs =
+        List.of(
+            "{\"type\":\"ProjectedCRS\"}",
+            "projjson:crs_def",
+            "PROJJSON:crs_def",
+            "projjson:my.crs",
+            "projjson:crs-def");
+    for (String crs : unsupportedCrs) {
+      Schema geomSchema =
+          new Schema(Types.NestedField.optional(1, "g", Types.GeometryType.of(crs)));
+      assertThatThrownBy(() -> IcebergSchemaConverter.toColumnInfos(geomSchema))
+          .as("geometry CRS: %s", crs)
+          .isInstanceOf(BadRequestException.class)
+          .hasMessageContaining("the CRS must be <authority>:<code>");
+
+      Schema geogSchema =
+          new Schema(
+              Types.NestedField.optional(
+                  1, "g", Types.GeographyType.of(crs, EdgeAlgorithm.SPHERICAL)));
+      assertThatThrownBy(() -> IcebergSchemaConverter.toColumnInfos(geogSchema))
+          .as("geography CRS: %s", crs)
+          .isInstanceOf(BadRequestException.class)
+          .hasMessageContaining("the CRS must be <authority>:<code>");
+    }
+  }
+
+  @Test
+  public void convertsGeoTypesNestedInStructListAndMap() throws Exception {
+    Schema schema =
+        new Schema(
+            Types.NestedField.required(
+                1,
+                "s",
+                Types.StructType.of(
+                    Types.NestedField.optional(2, "geom", Types.GeometryType.crs84()),
+                    Types.NestedField.optional(
+                        3, "geog", Types.GeographyType.of("EPSG:4326", EdgeAlgorithm.KARNEY)))),
+            Types.NestedField.required(
+                4, "arr", Types.ListType.ofOptional(5, Types.GeometryType.of("EPSG:4326"))),
+            Types.NestedField.required(
+                6,
+                "mp",
+                Types.MapType.ofRequired(
+                    7, 8, Types.StringType.get(), Types.GeographyType.crs84())));
+
+    List<ColumnInfo> columns = IcebergSchemaConverter.toColumnInfos(schema);
+
+    assertThat(columns)
+        .extracting(ColumnInfo::getName, ColumnInfo::getTypeName, ColumnInfo::getTypeText)
+        .containsExactly(
+            tuple(
+                "s",
+                ColumnTypeName.STRUCT,
+                "struct<geom:geometry(OGC:CRS84),geog:geography(EPSG:4326, karney)>"),
+            tuple("arr", ColumnTypeName.ARRAY, "array<geometry(EPSG:4326)>"),
+            tuple("mp", ColumnTypeName.MAP, "map<string,geography(OGC:CRS84, spherical)>"));
+    assertThat(
+            MAPPER.readTree(columns.get(1).getTypeJson()).path("type").path("elementType").asText())
+        .isEqualTo("geometry(EPSG:4326)");
+    assertThat(
+            MAPPER.readTree(columns.get(2).getTypeJson()).path("type").path("valueType").asText())
+        .isEqualTo("geography(OGC:CRS84, spherical)");
   }
 
   @Test

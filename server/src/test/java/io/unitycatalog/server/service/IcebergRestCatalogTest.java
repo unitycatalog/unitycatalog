@@ -2010,6 +2010,95 @@ public class IcebergRestCatalogTest extends BaseServerTest {
     assertThat(error.message()).doesNotContain(icebergTableLocation.toString());
   }
 
+  @Test
+  public void testGeoTypeTableLifecycleAndRejection() throws ApiException, IOException {
+    catalogOperations.createCatalog(
+        new CreateCatalog().name(TestUtils.CATALOG_NAME).comment(TestUtils.COMMENT));
+    icebergClient.createNamespace(
+        TestUtils.CATALOG_NAME,
+        CreateNamespaceRequest.builder()
+            .withNamespace(Namespace.of(TestUtils.SCHEMA_NAME))
+            .build());
+    String location =
+        Files.createTempDirectory(testDirectoryRoot, "iceberg-geo-table").toUri().toString();
+    Schema initialSchema =
+        new Schema(
+            Types.NestedField.optional(1, "geom", Types.GeometryType.crs84()),
+            Types.NestedField.optional(
+                2,
+                "geog",
+                Types.GeographyType.of(
+                    "EPSG:4326", org.apache.iceberg.types.EdgeAlgorithm.KARNEY)));
+
+    CreateTableRequest createRequest =
+        CreateTableRequest.builder()
+            .withName(TestUtils.TABLE_NAME)
+            .withSchema(initialSchema)
+            .withLocation(location)
+            .setProperty("format-version", "3")
+            .build();
+    LoadTableResponse created =
+        icebergClient.createTable(TestUtils.CATALOG_NAME, TestUtils.SCHEMA_NAME, createRequest);
+    String tableUuid = created.tableMetadata().uuid();
+
+    TableInfo tableInfo = tableOperations.getTable(TestUtils.TABLE_FULL_NAME);
+    assertThat(tableInfo.getColumns())
+        .extracting(ColumnInfo::getName, ColumnInfo::getTypeName, ColumnInfo::getTypeText)
+        .containsExactly(
+            org.assertj.core.api.Assertions.tuple(
+                "geom", ColumnTypeName.GEOMETRY, "geometry(OGC:CRS84)"),
+            org.assertj.core.api.Assertions.tuple(
+                "geog", ColumnTypeName.GEOGRAPHY, "geography(EPSG:4326, karney)"));
+    assertThat(tableInfo.getColumns().get(0).getTypeJson())
+        .contains("\"type\":\"geometry(OGC:CRS84)\"");
+    assertThat(tableInfo.getColumns().get(1).getTypeJson())
+        .contains("\"type\":\"geography(EPSG:4326, karney)\"");
+
+    Schema updatedSchema =
+        new Schema(
+            Types.NestedField.optional(1, "geom", Types.GeometryType.crs84()),
+            Types.NestedField.optional(
+                2,
+                "geog",
+                Types.GeographyType.of("EPSG:4326", org.apache.iceberg.types.EdgeAlgorithm.KARNEY)),
+            Types.NestedField.optional(3, "geom2", Types.GeometryType.of("EPSG:4326")));
+    UpdateTableRequest updateRequest =
+        new UpdateTableRequest(
+            List.of(new UpdateRequirement.AssertTableUUID(tableUuid)),
+            List.of(
+                new MetadataUpdate.AddSchema(updatedSchema),
+                new MetadataUpdate.SetCurrentSchema(-1)));
+    icebergClient.updateTable(
+        TestUtils.CATALOG_NAME, TestUtils.SCHEMA_NAME, TestUtils.TABLE_NAME, updateRequest);
+
+    TableInfo updatedInfo = tableOperations.getTable(TestUtils.TABLE_FULL_NAME);
+    assertThat(updatedInfo.getColumns())
+        .extracting(ColumnInfo::getName, ColumnInfo::getTypeName, ColumnInfo::getTypeText)
+        .containsExactly(
+            org.assertj.core.api.Assertions.tuple(
+                "geom", ColumnTypeName.GEOMETRY, "geometry(OGC:CRS84)"),
+            org.assertj.core.api.Assertions.tuple(
+                "geog", ColumnTypeName.GEOGRAPHY, "geography(EPSG:4326, karney)"),
+            org.assertj.core.api.Assertions.tuple(
+                "geom2", ColumnTypeName.GEOMETRY, "geometry(EPSG:4326)"));
+
+    String rejectedLocation =
+        Files.createTempDirectory(testDirectoryRoot, "iceberg-geo-bad").toUri().toString();
+    Schema unsupportedSchema =
+        new Schema(Types.NestedField.optional(1, "g", Types.GeometryType.of("projjson:crs_def")));
+    CreateTableRequest badRequest =
+        CreateTableRequest.builder()
+            .withName("bad_geo_table")
+            .withSchema(unsupportedSchema)
+            .withLocation(rejectedLocation)
+            .setProperty("format-version", "3")
+            .build();
+    assertErrorType(
+        () -> icebergClient.createTable(TestUtils.CATALOG_NAME, TestUtils.SCHEMA_NAME, badRequest),
+        400,
+        BadRequestException.class);
+  }
+
   /** Asserts the listing refuses the given {@code pageSize} as a bad request naming the value. */
   private void assertRejectedPageSize(String pageSize, String expectedMessage) {
     AggregatedHttpResponse resp =
