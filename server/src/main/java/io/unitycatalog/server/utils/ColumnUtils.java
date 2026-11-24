@@ -4,6 +4,7 @@ import com.fasterxml.jackson.annotation.JsonProperty;
 import com.fasterxml.jackson.annotation.JsonSetter;
 import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import io.delta.kernel.types.GeographyType;
 import io.unitycatalog.server.delta.model.DeltaArrayType;
 import io.unitycatalog.server.delta.model.DeltaDataType;
 import io.unitycatalog.server.delta.model.DeltaDecimalType;
@@ -26,7 +27,10 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
+import java.util.TreeSet;
 import java.util.function.Function;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 import java.util.stream.Collectors;
 
 public class ColumnUtils {
@@ -51,6 +55,14 @@ public class ColumnUtils {
     return typeNameVsTypeText.getOrDefault(
         typeName.getValue(), typeName.getValue().toLowerCase(Locale.ROOT));
   }
+
+  // Geo type strings as Delta Kernel parses them: geometry[(<crs>)] and
+  // geography[(<crs>[, <algorithm>]) | (<algorithm>)]. A CRS is <authority>:<code>.
+  private static final Pattern GEOMETRY_TYPE =
+      Pattern.compile("geometry(?:\\(\\s*(\\w+:-?\\w+)\\s*\\))?");
+  private static final Pattern GEOGRAPHY_TYPE =
+      Pattern.compile("geography(?:\\(\\s*(?:(\\w+:-?\\w+)(?:\\s*,\\s*(\\w+))?|(\\w+))\\s*\\))?");
+  private static final Set<String> GEOGRAPHY_ALGORITHMS = GeographyType.VALID_ALGORITHMS;
 
   static String getTypeJson(
       ColumnTypeName typeName, String columnName, boolean isNullable, String precisionAndScale) {
@@ -387,10 +399,12 @@ public class ColumnUtils {
   }
 
   /**
-   * Render a {@link DeltaDataType} as a Spark-style catalog string -- the same format produced by
-   * {@code org.apache.spark.sql.types.DataType#catalogString}. Primitives go through the shared
-   * {@link #typeNameVsTypeText} override map (so {@code long}→{@code bigint}, {@code
-   * integer}→{@code int}, etc.); decimals include precision/scale; array/map/struct recurse.
+   * Render a {@link DeltaDataType} as a catalog string -- matching {@code
+   * org.apache.spark.sql.types.DataType#catalogString} for standard types, and canonical Delta form
+   * for geo types (e.g. {@code geometry(OGC:CRS84)}, {@code geography(OGC:CRS84, spherical)}).
+   * Primitives go through the shared {@link #typeNameVsTypeText} override map (so {@code
+   * long}→{@code bigint}, {@code integer}→{@code int}, etc.); decimals include precision/scale;
+   * array/map/struct recurse.
    *
    * @throws BaseException with {@code INVALID_ARGUMENT} if {@code type} (or any nested element /
    *     key / value / field type) is an unsupported Delta primitive -- this method delegates the
@@ -420,7 +434,9 @@ public class ColumnUtils {
       }
       return sb.append(">").toString();
     }
-    return getTypeText(resolveColumnTypeName(type));
+    ColumnTypeName typeName = resolveColumnTypeName(type);
+    boolean isGeo = typeName == ColumnTypeName.GEOMETRY || typeName == ColumnTypeName.GEOGRAPHY;
+    return isGeo ? canonicalGeoTypeText(type.getType()) : getTypeText(typeName);
   }
 
   private static String extractComment(DeltaStructField field) {
@@ -455,6 +471,9 @@ public class ColumnUtils {
     //     Delta clients never send "char(n)" or {"type":"udt",...}.
     //   - TABLE_TYPE: UC-internal (foreign tables); doesn't flow over the Delta wire.
     String primitive = type.getType();
+    // Geo type strings carry CRS/algorithm parameters, so match them before the literal switch.
+    ColumnTypeName geoType = resolveGeoTypeName(primitive);
+    if (geoType != null) return geoType;
     return switch (primitive) {
       case "boolean" -> ColumnTypeName.BOOLEAN;
       case "byte" -> ColumnTypeName.BYTE;
@@ -473,6 +492,54 @@ public class ColumnUtils {
           throw new BaseException(
               ErrorCode.INVALID_ARGUMENT, "Unsupported Delta primitive type: " + primitive);
     };
+  }
+
+  /**
+   * Returns {@code GEOMETRY} or {@code GEOGRAPHY} if {@code primitive} is a geo type string, null
+   * if it is not one.
+   *
+   * @throws BaseException with {@code INVALID_ARGUMENT} for a geography algorithm Delta does not
+   *     define.
+   */
+  private static ColumnTypeName resolveGeoTypeName(String primitive) {
+    if (GEOMETRY_TYPE.matcher(primitive).matches()) return ColumnTypeName.GEOMETRY;
+    Matcher geography = GEOGRAPHY_TYPE.matcher(primitive);
+    if (!geography.matches()) return null;
+    String algorithm = geography.group(2) != null ? geography.group(2) : geography.group(3);
+    if (algorithm != null && !GEOGRAPHY_ALGORITHMS.contains(algorithm.toLowerCase(Locale.ROOT))) {
+      throw new BaseException(
+          ErrorCode.INVALID_ARGUMENT,
+          "Unsupported geography algorithm: "
+              + algorithm
+              + ". Expected one of "
+              + new TreeSet<>(GEOGRAPHY_ALGORITHMS));
+    }
+    return ColumnTypeName.GEOGRAPHY;
+  }
+
+  private static String canonicalGeoTypeText(String primitive) {
+    Matcher geometry = GEOMETRY_TYPE.matcher(primitive);
+    if (geometry.matches()) {
+      String crs = geometry.group(1);
+      return crs == null ? "geometry" : "geometry(" + crs + ")";
+    }
+    Matcher geography = GEOGRAPHY_TYPE.matcher(primitive);
+    if (geography.matches()) {
+      String crs = geography.group(1);
+      String algorithm = geography.group(2) != null ? geography.group(2) : geography.group(3);
+      String lowerAlg = algorithm == null ? null : algorithm.toLowerCase(Locale.ROOT);
+      if (crs != null && lowerAlg != null) {
+        return "geography(" + crs + ", " + lowerAlg + ")";
+      }
+      if (crs != null) {
+        return "geography(" + crs + ")";
+      }
+      if (lowerAlg != null) {
+        return "geography(" + lowerAlg + ")";
+      }
+      return "geography";
+    }
+    throw new IllegalArgumentException("Not a valid geo type string: " + primitive);
   }
 
   /**
