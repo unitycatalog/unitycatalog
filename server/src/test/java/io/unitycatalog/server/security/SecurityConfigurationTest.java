@@ -6,6 +6,7 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import com.auth0.jwt.JWT;
 import com.auth0.jwt.algorithms.Algorithm;
 import io.unitycatalog.server.utils.ServerProperties;
+import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.attribute.PosixFilePermissions;
@@ -82,7 +83,8 @@ class SecurityConfigurationTest {
     "garbage bytes, Cannot read the RSA private key",
     "EC key, expected an unencrypted RSA private key",
     "512-bit key, is 512 bits",
-    "512-bit key in PEM, is 512 bits"
+    "512-bit key in PEM, is 512 bits",
+    "directory, is not a regular file"
   })
   void rejectsAnUnusablePrivateKey(String problem, String message) throws Exception {
     byte[] der = newKeyPair().getPrivate().getEncoded();
@@ -114,12 +116,27 @@ class SecurityConfigurationTest {
         Files.writeString(
             privateKey, pem("PRIVATE" + " KEY", small.generateKeyPair().getPrivate().getEncoded()));
       }
+      case "directory" -> Files.createDirectory(privateKey);
       default -> Files.write(privateKey, new byte[] {1, 2, 3});
     }
 
     assertThatThrownBy(() -> SecurityConfiguration.load(settings(privateKey), configurationFolder))
         .hasMessageContaining(message)
         .hasMessageContaining(privateKey.toString());
+    try (var files = Files.list(configurationFolder)) {
+      assertThat(files).isEmpty();
+    }
+  }
+
+  @Test
+  void reportsTheFilesystemErrorWhenTheParentIsNotADirectory() throws Exception {
+    Path parent = keyDirectory.resolve("not-a-directory");
+    Files.writeString(parent, "regular file");
+    Path privateKey = parent.resolve("signing.key");
+
+    assertThatThrownBy(() -> SecurityConfiguration.load(settings(privateKey), configurationFolder))
+        .isInstanceOf(IOException.class)
+        .hasMessageContaining("not-a-directory");
     try (var files = Files.list(configurationFolder)) {
       assertThat(files).isEmpty();
     }
