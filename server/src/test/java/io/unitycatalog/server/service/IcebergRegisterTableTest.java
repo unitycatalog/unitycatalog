@@ -6,6 +6,8 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.junit.jupiter.api.Assumptions.assumeTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.doReturn;
+import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.spy;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
@@ -39,6 +41,7 @@ import io.unitycatalog.server.persist.StorageCleanupTaskRepository;
 import io.unitycatalog.server.persist.dao.CatalogInfoDAO;
 import io.unitycatalog.server.persist.dao.ExternalLocationDAO;
 import io.unitycatalog.server.persist.dao.SchemaInfoDAO;
+import io.unitycatalog.server.persist.dao.StagingTableDAO;
 import io.unitycatalog.server.persist.dao.StorageCleanupTaskDAO;
 import io.unitycatalog.server.persist.dao.TableInfoDAO;
 import io.unitycatalog.server.persist.dao.VolumeInfoDAO;
@@ -831,6 +834,68 @@ public class IcebergRegisterTableTest extends BaseServerTest {
       assertThat(Files.readAllBytes(original)).isEqualTo(contents);
       assertThat(registered.resolve("data")).doesNotExist();
       assertThat(outputOpens.get()).as("metadata output files opened").isZero();
+    }
+  }
+
+  @ParameterizedTest
+  @ValueSource(booleans = {false, true})
+  public void externalCreatesRejectInvalidCloudLocationsBeforeWriting(boolean stage)
+      throws Exception {
+    AtomicInteger outputOpens = new AtomicInteger();
+    FileIO storage = mock(FileIO.class);
+    doAnswer(
+            invocation -> {
+              outputOpens.incrementAndGet();
+              throw new IllegalStateException("Invalid cloud location reached metadata output");
+            })
+        .when(storage)
+        .newOutputFile(any(String.class));
+    doReturn(storage).when(fileOperations).getFileIO(any(), any());
+    AtomicInteger credentialRequests = new AtomicInteger();
+    doAnswer(
+            invocation -> {
+              credentialRequests.incrementAndGet();
+              return Map.of();
+            })
+        .when(fileOperations)
+        .getFileIOConfig(any(), any(), any());
+    String bucketRoot = "must include a non-empty path prefix";
+    // Direct creates validate the derived metadata URL before the allocation guard.
+    String suffix =
+        stage
+            ? "must not contain a query or a fragment"
+            : "must be a subpath of the persisted table";
+    String percent = "must not contain percent escapes";
+    for (var invalid :
+        Map.of(
+                "s3://bucket", bucketRoot,
+                "gs://bucket", bucketRoot,
+                "abfs://c@a.dfs.core.windows.net", bucketRoot,
+                "abfss://c@a.dfs.core.windows.net", bucketRoot,
+                "s3://bucket/orders?query=1", suffix,
+                "gs://bucket/orders#fragment", suffix,
+                "abfs://c@a.dfs.core.windows.net/orders%20data", percent,
+                "abfss://c@a.dfs.core.windows.net/orders%20data", percent)
+            .entrySet()) {
+      var builder =
+          CreateTableRequest.builder()
+              .withName("invalid_cloud")
+              .withSchema(SCHEMA)
+              .withLocation(invalid.getKey());
+      if (stage) {
+        builder.stageCreate();
+      }
+      assertIcebergApiException(
+          () -> client.createTable(CATALOG, NAMESPACE, builder.build()), 400, invalid.getValue());
+      assertThat(outputOpens.get()).as("metadata output files opened").isZero();
+      assertThat(credentialRequests.get()).as("credential requests").isZero();
+      try (Session session = hibernateConfigurator.getSessionFactory().openSession()) {
+        assertThat(session.createSelectionQuery("FROM TableInfoDAO", TableInfoDAO.class).list())
+            .isEmpty();
+        assertThat(
+                session.createSelectionQuery("FROM StagingTableDAO", StagingTableDAO.class).list())
+            .isEmpty();
+      }
     }
   }
 

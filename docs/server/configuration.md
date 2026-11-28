@@ -101,6 +101,16 @@ The server config file is at the location `etc/conf/server.properties` (relative
     keys: keep existing roots unchanged. See the [registration and upgrade guidance](../usage/api/iceberg.md#register-an-existing-table)
     before upgrading a server with unsupported stored roots.
 
+!!! warning "Check deprecated storage roots before upgrading"
+    The server validates `storage-root.tables` and `storage-root.models` at startup. If either value
+    contains a cloud query or fragment, or an Azure percent escape, the server refuses to start with
+    `INVALID_ARGUMENT`. This also applies to values accepted by an earlier release and to environment
+    overrides. Before upgrading, replace the affected setting with a supported storage root. Do not
+    decode or remove a suffix to guess the intended location: that can name different cloud objects.
+    Changing the setting does not move files or update stored table, model, catalog, or schema locations.
+    If existing data needs to move, use its engine's supported copy/export workflow and verify reads
+    before retiring the old location. S3/GCS literal percent roots remain supported.
+
 ### Secrets
 
 Any setting can also come from an environment variable named `UC_`, then the key in upper case, with `_` for each

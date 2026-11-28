@@ -147,7 +147,13 @@ roots, and the deprecated `storage-root.*` properties are written. Azure registr
 escapes in all embedded paths too.
 
 Before upgrading, check existing cloud storage roots for query/fragment suffixes and Azure roots for
-percent escapes. These roots cannot be used for new allocation or path credentials. If affected data
+percent escapes. If either deprecated `storage-root.tables` or `storage-root.models` has one of these
+values, the server refuses to start with `INVALID_ARGUMENT`; change the setting to a supported root
+before upgrading, including any environment override. See [server configuration](../../server/configuration.md#configuration).
+For roots stored on catalog/schema or external-location rows, these restrictions apply when the
+location is used for new allocation or path credentials. Changing a deprecated default root does not
+move files or rewrite stored resource locations. Do not decode a percent escape or remove a suffix
+to guess a replacement, because that can name different cloud objects. If affected data
 must move, use its engine's supported copy/export workflow to a namespace with a supported storage
 root, and verify reads before retiring the old namespace. UC cannot change a catalog or schema's
 managed location in place. Updating a covering external location does not move files or rewrite the

@@ -127,12 +127,13 @@ public class SdkIcebergRestCatalogAccessControlTest extends SdkAccessControlBase
             .name("orders")
             .metadataLocation(file.toString())
             .build();
-    assertDenied(() -> reader.registerTable(CAT, SCHEMA, request));
     grantPermissions(REGULAR_1, SecurableType.CATALOG, CAT, Privileges.USE_CATALOG);
-    assertDenied(() -> reader.registerTable(CAT, SCHEMA, request));
-    grantPermissions(REGULAR_1, SecurableType.SCHEMA, CAT + "." + SCHEMA, Privileges.CREATE_TABLE);
-    assertDenied(() -> reader.registerTable(CAT, SCHEMA, request));
-    grantPermissions(REGULAR_1, SecurableType.SCHEMA, CAT + "." + SCHEMA, Privileges.USE_SCHEMA);
+    grantPermissions(
+        REGULAR_1,
+        SecurableType.SCHEMA,
+        CAT + "." + SCHEMA,
+        Privileges.CREATE_TABLE,
+        Privileges.USE_SCHEMA);
     assertDenied(() -> reader.registerTable(CAT, SCHEMA, request));
     // A configured raw storage root does not grant access to files outside its assigned location.
     grantPermissions(REGULAR_1, SecurableType.CATALOG, CAT, Privileges.CREATE_SCHEMA);
@@ -155,11 +156,33 @@ public class SdkIcebergRestCatalogAccessControlTest extends SdkAccessControlBase
         Privileges.CREATE_MANAGED_STORAGE,
         Privileges.READ_FILES,
         Privileges.WRITE_FILES);
-    for (Privilege missing :
-        List.of(Privilege.CREATE_MANAGED_STORAGE, Privilege.READ_FILES, Privilege.WRITE_FILES)) {
+    Path managedFile =
+        registrationMetadata(testDirectoryRoot.resolve("__unitystorage/managed_registration"));
+    var managedRequest =
+        ImmutableRegisterTableRequest.builder()
+            .name("managed_registration")
+            .metadataLocation(managedFile.toString())
+            .build();
+    for (var required :
+        Map.of(
+                Privilege.USE_CATALOG, SecurableType.CATALOG,
+                Privilege.USE_SCHEMA, SecurableType.SCHEMA,
+                Privilege.CREATE_TABLE, SecurableType.SCHEMA,
+                Privilege.CREATE_MANAGED_STORAGE, SecurableType.EXTERNAL_LOCATION,
+                Privilege.READ_FILES, SecurableType.EXTERNAL_LOCATION,
+                Privilege.WRITE_FILES, SecurableType.EXTERNAL_LOCATION)
+            .entrySet()) {
+      Privilege missing = required.getKey();
+      SecurableType type = required.getValue();
+      String fullName =
+          switch (type) {
+            case CATALOG -> CAT;
+            case SCHEMA -> CAT + "." + SCHEMA;
+            default -> "registration_storage";
+          };
       grantsApi.update(
-          SecurableType.EXTERNAL_LOCATION,
-          "registration_storage",
+          type,
+          fullName,
           new UpdatePermissions()
               .changes(
                   List.of(
@@ -168,10 +191,13 @@ public class SdkIcebergRestCatalogAccessControlTest extends SdkAccessControlBase
                           .add(List.of())
                           .remove(List.of(missing)))));
       assertDenied(() -> reader.registerTable(CAT, SCHEMA, request));
+      if (type != SecurableType.EXTERNAL_LOCATION) {
+        assertDenied(() -> reader.registerTable(CAT, SCHEMA, managedRequest));
+      }
       grantPermissions(
           REGULAR_1,
-          SecurableType.EXTERNAL_LOCATION,
-          "registration_storage",
+          type,
+          fullName,
           Privileges.fromPrivilege(
               io.unitycatalog.server.model.Privilege.fromValue(missing.getValue())));
     }
@@ -196,15 +222,7 @@ public class SdkIcebergRestCatalogAccessControlTest extends SdkAccessControlBase
                 .build());
 
     // CREATE_TABLE grants access to the destination's managed root without external-file grants.
-    Path managedFile =
-        registrationMetadata(testDirectoryRoot.resolve("__unitystorage/managed_registration"));
-    reader.registerTable(
-        CAT,
-        SCHEMA,
-        ImmutableRegisterTableRequest.builder()
-            .name("managed_registration")
-            .metadataLocation(managedFile.toString())
-            .build());
+    reader.registerTable(CAT, SCHEMA, managedRequest);
   }
 
   @Test
