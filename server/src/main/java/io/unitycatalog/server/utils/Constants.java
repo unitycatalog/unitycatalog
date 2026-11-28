@@ -13,4 +13,7 @@ public class Constants {
       MANAGED_STORAGE_PREFIX + "/" + MANAGED_STORAGE_CATALOG_SEGMENT;
   public static final String MANAGED_STORAGE_SCHEMA_PREFIX =
       MANAGED_STORAGE_PREFIX + "/" + MANAGED_STORAGE_SCHEMA_SEGMENT;
+
+  /** The width of the storage location columns, in characters. */
+  public static final int MAX_STORAGE_LOCATION_LENGTH = 2048;
 }

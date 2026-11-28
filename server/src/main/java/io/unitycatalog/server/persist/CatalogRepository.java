@@ -223,7 +223,10 @@ public class CatalogRepository {
               session);
         },
         "Failed to update catalog",
-        /* readOnly= */ false);
+        /* readOnly= */ false,
+        updateCatalog.getOwner() == null
+            ? Optional.empty()
+            : Optional.of(Connection.TRANSACTION_READ_COMMITTED));
   }
 
   public List<DeletedResource> deleteCatalog(String name, boolean force) {

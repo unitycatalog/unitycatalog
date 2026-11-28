@@ -248,6 +248,32 @@ public class IcebergRegisterTableTest extends BaseServerTest {
         "retired registered directory");
   }
 
+  @Test
+  public void unregisterPreservesAdoptedFilesAndAllowsRegistrationAgain() throws Exception {
+    Path file = writeMetadata(externalRoot.resolve("adopted"));
+    byte[] contents = Files.readAllBytes(file);
+    var registered = client.registerTable(CATALOG, NAMESPACE, request("adopted", file.toString()));
+    UUID id =
+        UUID.fromString(
+            tables.getTable(CATALOG + "." + NAMESPACE + ".adopted", null, null, null).getTableId());
+
+    var unregistered = client.unregisterTable(CATALOG, NAMESPACE, "adopted");
+
+    assertThat(unregistered.tableMetadata().uuid()).isEqualTo(registered.tableMetadata().uuid());
+    assertThat(NormalizedURL.from(unregistered.metadataLocation()))
+        .isEqualTo(NormalizedURL.from(registered.metadataLocation()));
+    assertThat(Files.readAllBytes(file)).isEqualTo(contents);
+    try (Session session = hibernateConfigurator.getSessionFactory().openSession()) {
+      assertThat(session.get(TableInfoDAO.class, id)).isNull();
+    }
+    assertThat(StorageCleanupTestSupport.findTask(hibernateConfigurator.getSessionFactory(), id))
+        .isNull();
+    client.registerTable(CATALOG, NAMESPACE, request("adopted", file.toString()));
+    assertThat(
+            tables.getTable(CATALOG + "." + NAMESPACE + ".adopted", null, null, null).getTableId())
+        .isNotEqualTo(id.toString());
+  }
+
   @ParameterizedTest
   @ValueSource(ints = {1, 2})
   public void icebergClientCanRegisterAndCommit(int formatVersion) throws Exception {

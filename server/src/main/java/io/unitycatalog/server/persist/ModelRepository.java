@@ -385,6 +385,9 @@ public class ModelRepository {
 
     Transaction tx;
     try (Session session = sessionFactory.openSession()) {
+      if (updateRegisteredModel.getOwner() != null) {
+        TransactionManager.setIsolationLevel(session, Connection.TRANSACTION_READ_COMMITTED);
+      }
       String[] parts = RepositoryUtils.parseRegisteredModelFullName(fullName);
       String catalogName = parts[0];
       String schemaName = parts[1];
