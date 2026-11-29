@@ -40,6 +40,9 @@ public class IcebergRestExceptionHandler extends BaseExceptionHandler {
    * what the REST spec answers there. Those are the routes that bind a {@code table} path
    * parameter: load, exists, drop, commit, credentials and metrics.
    *
+   * <p>On routes binding a {@code view} parameter (load, exists and drop), a missing catalog,
+   * schema or view is reported as {@code NoSuchViewException}.
+   *
    * <p>Iceberg's client retries an identifier as a metadata table ({@code db.orders.snapshots} as
    * the {@code snapshots} table of {@code db.orders}) only when {@code loadTable} raises {@code
    * NoSuchTableException}. It is decided here rather than in each handler because, with

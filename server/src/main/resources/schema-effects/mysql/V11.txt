@@ -1,1 +1,2 @@
-+ column uc_tables.iceberg_view_metadata_location type=text size=65535 nullable=YES default=null
+- column uc_catalogs.storage_root type=varchar size=255 nullable=YES default=null
++ column uc_catalogs.storage_root type=varchar size=2048 nullable=YES default=null

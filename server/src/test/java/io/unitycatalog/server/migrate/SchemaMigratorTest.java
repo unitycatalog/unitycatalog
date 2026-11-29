@@ -146,7 +146,6 @@ public class SchemaMigratorTest {
         var table = session.get(TableInfoDAO.class, id);
         assertThat(table.getSchemaId()).isEqualTo(schema);
         assertThat(table.getName()).isEqualTo("existing");
-        assertThat(table.getIcebergViewMetadataLocation()).isNull();
       }
     }
   }

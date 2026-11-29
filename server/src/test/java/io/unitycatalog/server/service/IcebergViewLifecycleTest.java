@@ -34,10 +34,6 @@ import io.unitycatalog.server.utils.IcebergRestClient;
 import io.unitycatalog.server.utils.ServerProperties;
 import io.unitycatalog.server.utils.ServerProperties.Property;
 import io.unitycatalog.server.utils.TestUtils;
-import java.net.URI;
-import java.nio.file.Files;
-import java.nio.file.Path;
-import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
@@ -45,12 +41,10 @@ import org.apache.iceberg.CatalogProperties;
 import org.apache.iceberg.catalog.Namespace;
 import org.apache.iceberg.catalog.TableIdentifier;
 import org.apache.iceberg.exceptions.NoSuchViewException;
-import org.apache.iceberg.exceptions.ServiceFailureException;
 import org.apache.iceberg.rest.Endpoint;
 import org.apache.iceberg.rest.RESTCatalog;
 import org.apache.iceberg.rest.auth.OAuth2Properties;
 import org.apache.iceberg.types.Types;
-import org.apache.iceberg.view.ViewMetadataParser;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -66,10 +60,6 @@ public class IcebergViewLifecycleTest extends BaseServerTest {
   protected void setUpProperties() {
     super.setUpProperties();
     serverProperties.setProperty(Property.ICEBERG_VIEW_ENABLED.getKey(), "true");
-    serverProperties.setProperty(Property.ICEBERG_TABLE_ENABLED.getKey(), "false");
-    serverProperties.setProperty(
-        Property.ICEBERG_VIEW_METADATA_ROOT.getKey(),
-        testDirectoryRoot.resolve("view_metadata").toString());
   }
 
   @BeforeEach
@@ -85,6 +75,57 @@ public class IcebergViewLifecycleTest extends BaseServerTest {
     } catch (ApiException e) {
       throw new RuntimeException(e);
     }
+  }
+
+  @Test
+  public void invalidHistoryPropertiesDoNotPublishAView() throws Exception {
+    for (String value : List.of("0", "-1", "invalid", "2147483648")) {
+      var invalid =
+          org.apache.iceberg.rest.requests.ImmutableCreateViewRequest.builder()
+              .from(request("invalid_history", "spark", "select 1 as id"))
+              .putProperties("version.history.num-entries", value)
+              .build();
+      assertIcebergApiException(() -> client.createView(CAT, NS, invalid), 400);
+      assertThat(client.viewExists(CAT, NS, "invalid_history")).isFalse();
+      assertApiException(
+          () -> nativeApi.getTable(CAT + "." + NS + ".invalid_history", true, false, false),
+          ErrorCode.TABLE_NOT_FOUND,
+          "invalid_history");
+    }
+  }
+
+  @Test
+  public void oversizedPropertyKeyIsInvalidArgument() throws Exception {
+    var invalid =
+        org.apache.iceberg.rest.requests.ImmutableCreateViewRequest.builder()
+            .from(request("longkey", "spark", "select 1 as id"))
+            .putProperties("a".repeat(256), "value")
+            .build();
+    assertIcebergApiException(() -> client.createView(CAT, NS, invalid), 400);
+    assertThat(client.viewExists(CAT, NS, "longkey")).isFalse();
+    assertApiException(
+        () -> nativeApi.getTable(CAT + "." + NS + ".longkey", true, false, false),
+        ErrorCode.TABLE_NOT_FOUND,
+        "longkey");
+  }
+
+  @Test
+  public void oversizedSchemaIsInvalidArgument() throws Exception {
+    var fields =
+        java.util.stream.IntStream.rangeClosed(0, Short.MAX_VALUE + 1)
+            .mapToObj(i -> Types.NestedField.optional(i + 1, "c" + i, Types.LongType.get()))
+            .toList();
+    var invalid =
+        org.apache.iceberg.rest.requests.ImmutableCreateViewRequest.builder()
+            .from(request("wide", "spark", "select 1 as id"))
+            .schema(new org.apache.iceberg.Schema(fields))
+            .build();
+    assertIcebergApiException(() -> client.createView(CAT, NS, invalid), 400);
+    assertThat(client.viewExists(CAT, NS, "wide")).isFalse();
+    assertApiException(
+        () -> nativeApi.getTable(CAT + "." + NS + ".wide", true, false, false),
+        ErrorCode.TABLE_NOT_FOUND,
+        "wide");
   }
 
   @Test
@@ -111,46 +152,52 @@ public class IcebergViewLifecycleTest extends BaseServerTest {
               .buildView(id)
               .withSchema(
                   new org.apache.iceberg.Schema(
-                      Types.NestedField.optional(1, "id", Types.LongType.get())))
+                      Types.NestedField.optional(1, "id", Types.LongType.get()),
+                      Types.NestedField.optional(2, "second", Types.LongType.get())))
               .withDefaultNamespace(Namespace.of(NS))
               .withDefaultCatalog(CAT)
               .withProperty("comment", "View created through Iceberg REST")
-              .withQuery("spark", "select cast(1 as bigint) as id")
+              .withQuery("spark", "select cast(1 as bigint) as id, cast(2 as bigint) as second")
               .create();
       var nativeView = nativeApi.getTable(CAT + "." + NS + ".v", true, false, false);
       assertThat(nativeView.getTableType()).isEqualTo(TableType.VIEW);
       assertThat(nativeView.getTableId()).isEqualTo(created.uuid().toString());
-      assertThat(nativeView.getViewDefinition()).isEqualTo("select cast(1 as bigint) as id");
+      assertThat(nativeView.getViewDefinition())
+          .isEqualTo("select cast(1 as bigint) as id, cast(2 as bigint) as second");
       assertThat(nativeView.getComment()).isEqualTo("View created through Iceberg REST");
       assertThat(nativeView.getProperties())
           .containsEntry("view.catalogAndNamespace.numParts", "2");
-      assertThat(nativeView.getColumns()).extracting(ColumnInfo::getName).containsExactly("id");
+      assertThat(nativeView.getColumns())
+          .extracting(ColumnInfo::getName)
+          .containsExactly("id", "second");
       var loaded = client.loadView(CAT, NS, "v");
-      String bytes = Files.readString(Path.of(URI.create(loaded.metadataLocation())));
+      assertThat(loaded.metadataLocation()).startsWith("uc://views/" + created.uuid() + "/");
+      assertThat(loaded.metadata().history()).hasSize(1);
+      assertThat(nativeView.getProperties())
+          .containsEntry("view.query.out.col.0", "id")
+          .containsEntry("view.query.out.col.1", "second");
+      assertThat(catalog.tableExists(id)).isFalse();
+      assertThat(catalog.listTables(Namespace.of(NS))).doesNotContain(id);
+      assertThatThrownBy(() -> catalog.loadTable(id))
+          .isInstanceOf(org.apache.iceberg.exceptions.NoSuchTableException.class);
       assertThat(catalog.viewExists(id)).isTrue();
       assertThat(catalog.loadView(id).uuid()).isEqualTo(created.uuid());
       assertThat(client.loadView(CAT, NS, "v").metadataLocation())
           .isEqualTo(loaded.metadataLocation());
-      assertThat(Files.readString(Path.of(URI.create(loaded.metadataLocation())))).isEqualTo(bytes);
       assertIcebergApiException(
           () -> client.createView(CAT, NS, request("v", "spark", "select 1 as id")), 409);
-      Path file = Path.of(URI.create(loaded.metadataLocation()));
-      try (var paths = Files.walk(testDirectoryRoot.resolve("view_metadata"))) {
-        assertThat(paths.skip(1)).containsExactly(file.getParent(), file);
-      }
       catalog.dropView(id);
       assertThat(catalog.viewExists(id)).isFalse();
       assertIcebergApiException(
           () -> client.loadView(CAT, NS, "v"), 404, NoSuchViewException.class, "v");
-      assertThatThrownBy(() -> nativeApi.getTable(CAT + "." + NS + ".v", true, false, false))
-          .isInstanceOf(ApiException.class);
+      assertApiException(
+          () -> nativeApi.getTable(CAT + "." + NS + ".v", true, false, false),
+          ErrorCode.TABLE_NOT_FOUND,
+          "v");
       var recreated = client.createView(CAT, NS, request("v", "spark", "select 1 as id"));
       assertThat(recreated.metadata().uuid()).isNotEqualTo(created.uuid().toString());
-      Path recreatedFile = Path.of(URI.create(recreated.metadataLocation()));
-      String recreatedJson = Files.readString(recreatedFile);
       nativeApi.deleteTable(CAT + "." + NS + ".v");
       assertThat(catalog.viewExists(id)).isFalse();
-      assertThat(Files.readString(recreatedFile)).isEqualTo(recreatedJson);
     }
   }
 
@@ -172,20 +219,29 @@ public class IcebergViewLifecycleTest extends BaseServerTest {
             .columns(
                 IcebergSchemaConverter.toColumnInfos(
                     request("v", "spark", "select 1 as id").schema()));
-    UUID viewId = UUID.randomUUID();
+    create.tableType(io.unitycatalog.server.model.TableType.EXTERNAL);
+    assertThat(
+            assertThrows(
+                    BaseException.class,
+                    () -> tables.createViewForIceberg(create, UUID.randomUUID()))
+                .getErrorCode())
+        .isEqualTo(ErrorCode.INVALID_ARGUMENT);
+    create.tableType(io.unitycatalog.server.model.TableType.VIEW);
     var context = ServiceRequestContext.of(HttpRequest.of(HttpMethod.POST, "/"));
     try (var ignored = context.push()) {
       var error =
           assertThrows(
-              BaseException.class,
-              () ->
-                  tables.createViewForIceberg(
-                      create, UUID.randomUUID(), viewId, "file:/view.json"));
+              BaseException.class, () -> tables.createViewForIceberg(create, UUID.randomUUID()));
       assertThat(error.getErrorCode()).isEqualTo(ErrorCode.SCHEMA_NOT_FOUND);
       assertThat(error).hasMessage("Schema not found: " + CAT + "." + NS);
     }
     try (var session = testDatabase.sessionFactory().openSession()) {
-      assertThat(session.get(TableInfoDAO.class, viewId)).isNull();
+      assertThat(
+              session
+                  .createSelectionQuery("from TableInfoDAO where name = :name", TableInfoDAO.class)
+                  .setParameter("name", "v")
+                  .getResultList())
+          .isEmpty();
     }
   }
 
@@ -198,39 +254,27 @@ public class IcebergViewLifecycleTest extends BaseServerTest {
   }
 
   @Test
-  public void viewMetadataIsWrittenBeforeWaitingForTheSchemaLock() throws Exception {
+  public void viewCreateWaitsForTheSchemaLockWithoutPublishingAPartialView() throws Exception {
     var api = TestUtils.createApiClient(serverConfig);
     UUID schemaId =
         UUID.fromString(new SchemasApi(api).getSchema(CAT + "." + NS, false).getSchemaId());
-    var request = request("v", "spark", "select 42 as id");
-    Path root = testDirectoryRoot.resolve("view_metadata");
-    var prepared = new ArrayList<Path>();
     var created =
         testDatabase.runBlockedByHeldWrite(
             session -> RepositoryUtils.getForUpdate(session, SchemaInfoDAO.class, schemaId),
-            () -> client.createView(CAT, NS, request),
+            () -> client.createView(CAT, NS, request("v", "spark", "select 42 as id")),
             () -> {
-              assertThat(root)
-                  .as("metadata root while the view create waits for the schema lock")
-                  .isDirectory();
-              try (var paths = Files.walk(root)) {
-                prepared.addAll(paths.filter(Files::isRegularFile).toList());
-              }
-              assertThat(prepared).hasSize(1);
-              var file = prepared.get(0);
-              var metadata =
-                  ViewMetadataParser.fromJson(file.toUri().toString(), Files.readString(file));
-              assertThat(metadata.currentVersion().representations())
-                  .isEqualTo(request.viewVersion().representations());
+              assertApiException(
+                  () -> nativeApi.getTable(CAT + "." + NS + ".v", true, false, false),
+                  ErrorCode.TABLE_NOT_FOUND,
+                  "v");
               return null;
             });
-    assertThat(prepared).containsExactly(Path.of(URI.create(created.metadataLocation())));
     assertThat(nativeApi.getTable(CAT + "." + NS + ".v", true, false, false).getTableId())
         .isEqualTo(created.metadata().uuid());
   }
 
   @ParameterizedTest
-  @ValueSource(strings = {"irc-create", "native-create", "rename"})
+  @ValueSource(strings = {"irc-create", "native-create"})
   public void nameClaimsWaitForConcurrentWrites(String operation) throws Exception {
     var api = TestUtils.createApiClient(serverConfig);
     UUID schemaId =
@@ -238,14 +282,7 @@ public class IcebergViewLifecycleTest extends BaseServerTest {
     var request = request("reserved", "spark", "select 1 as id");
     var moving =
         client.createView(CAT, NS, request("moving", "spark", "select 1 as id")).metadata();
-    var contender =
-        client.createView(CAT, NS, request("contender", "spark", "select 2 as id")).metadata();
     var nativeView = nativeApi.getTable(CAT + "." + NS + ".moving", true, false, false);
-    var repositories =
-        new Repositories(
-            testDatabase.sessionFactory(),
-            new ServerProperties(serverProperties),
-            cloudCredentialVendor);
     testDatabase.runBlockedByHeldWrite(
         session -> {
           // The row is already renamed, but other connections cannot see the new name until commit.
@@ -271,26 +308,11 @@ public class IcebergViewLifecycleTest extends BaseServerTest {
                                 .viewDefinition("select 1 as id")),
                     ErrorCode.TABLE_ALREADY_EXISTS,
                     "reserved");
-            case "rename" -> {
-              try (var ignored =
-                  ServiceRequestContext.of(HttpRequest.of(HttpMethod.POST, "/")).push()) {
-                assertThatThrownBy(
-                        () ->
-                            repositories
-                                .getTableRepository()
-                                .renameTable(CAT, NS, "contender", "reserved"))
-                    .isInstanceOfSatisfying(
-                        BaseException.class,
-                        e ->
-                            assertThat(e.getErrorCode()).isEqualTo(ErrorCode.TABLE_ALREADY_EXISTS));
-              }
-            }
             default -> throw new IllegalArgumentException(operation);
           }
           return null;
         });
     assertThat(client.loadView(CAT, NS, "reserved").metadata().uuid()).isEqualTo(moving.uuid());
-    assertThat(client.loadView(CAT, NS, "contender").metadata().uuid()).isEqualTo(contender.uuid());
   }
 
   @Test
@@ -318,41 +340,95 @@ public class IcebergViewLifecycleTest extends BaseServerTest {
       for (var original : List.of(first, second)) {
         var row = session.get(TableInfoDAO.class, UUID.fromString(original.metadata().uuid()));
         assertThat(row.getName()).isEqualTo("duplicate");
-        assertThat(row.getIcebergViewMetadataLocation()).isEqualTo(original.metadataLocation());
+        assertThat(row.getViewDefinition()).isNotBlank();
       }
     }
   }
 
   @Test
-  public void corruptStoredViewMetadataReturnsAServerError() throws Exception {
+  public void metadataLocationChangesWithTheCanonicalDefinition() throws Exception {
     var created = client.createView(CAT, NS, request("v", "spark", "select 1 as id"));
-    Path file = Path.of(URI.create(created.metadataLocation()));
-    for (String corrupt : List.of("{", "{}")) {
-      Files.writeString(file, corrupt);
-      assertIcebergApiException(
-          () -> client.loadView(CAT, NS, "v"),
-          500,
-          ServiceFailureException.class,
-          "Could not read view metadata");
-    }
-    Files.delete(file);
-    assertIcebergApiException(
-        () -> client.loadView(CAT, NS, "v"),
-        500,
-        ServiceFailureException.class,
-        "Invalid persisted view metadata location");
+    assertThat(client.loadView(CAT, NS, "v").metadataLocation())
+        .isEqualTo(created.metadataLocation());
+    testDatabase
+        .sessionFactory()
+        .inTransaction(
+            session ->
+                TestDatabase.setColumn(
+                    session,
+                    TableInfoDAO.class,
+                    UUID.fromString(created.metadata().uuid()),
+                    "viewDefinition",
+                    "select 2 as id"));
+    var updated = client.loadView(CAT, NS, "v");
+    assertThat(updated.metadataLocation()).isNotEqualTo(created.metadataLocation());
+    assertThat(updated.metadata().uuid()).isEqualTo(created.metadata().uuid());
+    assertThat(updated.metadata().currentVersion().representations())
+        .extracting(value -> ((org.apache.iceberg.view.SQLViewRepresentation) value).sql())
+        .containsExactly("select 2 as id");
+    assertThat(client.loadView(CAT, NS, "v").metadataLocation())
+        .isEqualTo(updated.metadataLocation());
   }
 
   @Test
-  public void failedMetadataWriteDoesNotPublishAView() throws Exception {
-    Path root = testDirectoryRoot.resolve("view_metadata");
-    Files.writeString(root, "not a directory");
-    assertIcebergApiException(
-        () -> client.createView(CAT, NS, request("failed", "spark", "select 1 as id")), 500);
-    Files.delete(root);
-    assertThat(client.viewExists(CAT, NS, "failed")).isFalse();
-    assertThatThrownBy(() -> nativeApi.getTable(CAT + "." + NS + ".failed", true, false, false))
-        .isInstanceOf(ApiException.class);
+  public void httpRenameWaitsForTheViewNameClaim() throws Exception {
+    var api = TestUtils.createApiClient(serverConfig);
+    UUID schemaId =
+        UUID.fromString(new SchemasApi(api).getSchema(CAT + "." + NS, false).getSchemaId());
+    var moving = client.createView(CAT, NS, request("moving", "spark", "select 1 as id"));
+    client.createTable(
+        CAT,
+        NS,
+        org.apache.iceberg.rest.requests.CreateTableRequest.builder()
+            .withName("contender")
+            .withSchema(request("unused", "spark", "select 1 as id").schema())
+            .withLocation(testDirectoryRoot.resolve("contender").toUri().toString())
+            .build());
+    testDatabase.runBlockedByHeldWrite(
+        session -> {
+          RepositoryUtils.getForUpdate(session, SchemaInfoDAO.class, schemaId);
+          TestDatabase.setColumn(
+              session,
+              TableInfoDAO.class,
+              UUID.fromString(moving.metadata().uuid()),
+              "name",
+              "reserved");
+        },
+        () -> {
+          assertIcebergApiException(
+              () -> client.renameTable(CAT, NS, "contender", NS, "reserved"), 409);
+          return null;
+        });
+    assertThat(client.loadView(CAT, NS, "reserved").metadata().uuid())
+        .isEqualTo(moving.metadata().uuid());
+    assertThat(client.tableExists(CAT, NS, "contender")).isTrue();
+  }
+
+  @Test
+  public void tableCreatePreservesQuotedNestedFieldNames() throws Exception {
+    var schema =
+        new org.apache.iceberg.Schema(
+            Types.NestedField.optional(
+                1,
+                "s",
+                Types.StructType.of(Types.NestedField.optional(2, "a.b", Types.LongType.get()))));
+    client.createTable(
+        CAT,
+        NS,
+        org.apache.iceberg.rest.requests.CreateTableRequest.builder()
+            .withName("quoted")
+            .withSchema(schema)
+            .withLocation(testDirectoryRoot.resolve("quoted").toUri().toString())
+            .build());
+    assertThat(
+            nativeApi
+                .getTable(CAT + "." + NS + ".quoted", true, false, false)
+                .getColumns()
+                .get(0)
+                .getTypeText())
+        .isEqualTo("struct<`a.b`:bigint>");
+    assertThat(client.loadTable(CAT, NS, "quoted").tableMetadata().schema().sameSchema(schema))
+        .isTrue();
   }
 
   @Test

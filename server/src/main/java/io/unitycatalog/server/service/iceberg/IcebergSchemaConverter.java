@@ -4,22 +4,37 @@ import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ArrayNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
+import io.unitycatalog.server.delta.model.DeltaArrayType;
+import io.unitycatalog.server.delta.model.DeltaDataType;
+import io.unitycatalog.server.delta.model.DeltaDecimalType;
+import io.unitycatalog.server.delta.model.DeltaMapType;
+import io.unitycatalog.server.delta.model.DeltaStructField;
+import io.unitycatalog.server.delta.model.DeltaStructType;
 import io.unitycatalog.server.model.ColumnInfo;
 import io.unitycatalog.server.model.ColumnTypeName;
+import io.unitycatalog.server.persist.dao.IdentifiableDAO;
+import io.unitycatalog.server.utils.ColumnUtils;
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
+import java.util.Comparator;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.regex.Pattern;
 import java.util.stream.Collectors;
 import org.apache.iceberg.Schema;
 import org.apache.iceberg.exceptions.BadRequestException;
+import org.apache.iceberg.exceptions.ValidationException;
 import org.apache.iceberg.types.Type;
+import org.apache.iceberg.types.TypeUtil;
 import org.apache.iceberg.types.Types;
 
 /**
- * Converts an Iceberg schema into Unity Catalog {@link ColumnInfo}s so tables created through the
- * Iceberg REST catalog are browsable through the UC API and UI. The Iceberg metadata file remains
- * the source of truth for Iceberg clients; this conversion only feeds UC's own column listing.
+ * Converts between Iceberg schemas and Unity Catalog {@link ColumnInfo}s. Iceberg table metadata
+ * remains authoritative for table clients; its conversion feeds UC's column listing. Native view
+ * snapshots derive their schemas from the canonical UC columns.
  *
  * <p>{@code type_json} is rendered in the Spark StructField JSON shape that UC stores for all other
  * formats (see {@code ColumnUtils.validateTypeJson}).
@@ -29,13 +44,33 @@ public final class IcebergSchemaConverter {
   private static final ObjectMapper MAPPER = new ObjectMapper();
   private static final Pattern UNQUOTED_IDENTIFIER = Pattern.compile("[A-Za-z_][A-Za-z0-9_]*");
 
+  // UC's Spark connector can preserve a collation only in type_text. Skip quoted field names.
+  private static final Pattern STRING_COLLATION =
+      Pattern.compile(
+          "`(?:``|[^`])*`|\\bstring\\s+collate\\s+([\\w.]+)(?=\\s*[,>]|\\s*$)",
+          Pattern.CASE_INSENSITIVE);
+
   private IcebergSchemaConverter() {}
 
   public static List<ColumnInfo> toColumnInfos(Schema schema) {
     List<ColumnInfo> columns = new ArrayList<>();
     List<Types.NestedField> fields = schema.columns();
+    if (fields.size() > Short.MAX_VALUE + 1) {
+      throw new BadRequestException("UC schemas support at most %s columns", Short.MAX_VALUE + 1);
+    }
     for (int i = 0; i < fields.size(); i++) {
       Types.NestedField field = fields.get(i);
+      if (field.name().codePointCount(0, field.name().length()) > IdentifiableDAO.MAX_NAME_LENGTH
+          || field.name().indexOf('\0') >= 0) {
+        throw new BadRequestException(
+            "Column names must contain at most %s characters and no NUL characters",
+            IdentifiableDAO.MAX_NAME_LENGTH);
+      }
+      if (field.doc() != null
+          && (field.doc().indexOf('\0') >= 0
+              || field.doc().getBytes(StandardCharsets.UTF_8).length > 65535)) {
+        throw new BadRequestException("Column comments must fit in 65535 UTF-8 bytes without NUL");
+      }
       ColumnInfo column =
           new ColumnInfo()
               .name(field.name())
@@ -49,9 +84,152 @@ public final class IcebergSchemaConverter {
         Types.DecimalType decimal = (Types.DecimalType) field.type();
         column.typePrecision(decimal.precision()).typeScale(decimal.scale());
       }
+      if (column.getTypeText().indexOf('\0') >= 0
+          || column.getTypeText().getBytes(StandardCharsets.UTF_8).length > 16777215
+          || column.getTypeJson().getBytes(StandardCharsets.UTF_8).length > 16777215) {
+        throw new BadRequestException(
+            "Column type metadata must fit in 16777215 UTF-8 bytes without NUL characters");
+      }
       columns.add(column);
     }
     return columns;
+  }
+
+  /** Convert a view schema only when its types survive storage in UC's Spark representation. */
+  public static List<ColumnInfo> toViewColumnInfos(Schema schema) {
+    List<ColumnInfo> columns = toColumnInfos(schema);
+    if (!TypeUtil.assignIncreasingFreshIds(schema)
+        .sameSchema(TypeUtil.assignIncreasingFreshIds(toIcebergSchema(columns)))) {
+      throw new BadRequestException("View schema cannot be represented by native UC column types");
+    }
+    return columns;
+  }
+
+  /** Native views have no stored Iceberg field IDs; assign stable IDs in column order. */
+  static Schema toIcebergSchema(List<ColumnInfo> columns) {
+    AtomicInteger ids = new AtomicInteger();
+    List<Types.NestedField> fields = new ArrayList<>();
+    var ordered = columns.stream().sorted(Comparator.comparing(ColumnInfo::getPosition)).toList();
+    var names = new HashSet<String>();
+    for (int position = 0; position < ordered.size(); position++) {
+      ColumnInfo column = ordered.get(position);
+      if (column.getPosition() != position || !names.add(column.getName())) {
+        throw new BadRequestException(
+            "Native view column order or name is invalid: %s", column.getName());
+      }
+      try {
+        DeltaStructField field = ColumnUtils.toStructField(column);
+        validateNativeField(field);
+        if (column.getTypeText() != null
+            && STRING_COLLATION
+                .matcher(column.getTypeText())
+                .results()
+                .anyMatch(m -> m.group(1) != null && !"UTF8_BINARY".equalsIgnoreCase(m.group(1)))) {
+          throw new BadRequestException(
+              "Unsupported native view string collation in column: %s", column.getName());
+        }
+        int id = ids.incrementAndGet();
+        fields.add(
+            Types.NestedField.of(
+                id,
+                !Boolean.FALSE.equals(field.getNullable()),
+                field.getName(),
+                toIcebergType(field.getType(), ids),
+                column.getComment()));
+      } catch (IllegalStateException | IllegalArgumentException | ValidationException e) {
+        throw new BadRequestException(
+            e, "Native view column cannot be represented in Iceberg: %s", column.getName());
+      }
+    }
+    try {
+      return new Schema(fields);
+    } catch (ValidationException | IllegalArgumentException e) {
+      throw new BadRequestException(
+          e, "Native view schema cannot be represented in Iceberg: %s", e.getMessage());
+    }
+  }
+
+  private static void validateNativeField(DeltaStructField field) {
+    if (field == null || field.getName() == null) {
+      throw new BadRequestException("Native view fields require a name");
+    }
+    if (field.getMetadata() != null && field.getMetadata().containsKey("__COLLATIONS")) {
+      Object collations = field.getMetadata().get("__COLLATIONS");
+      if (!(collations instanceof Map<?, ?> paths)
+          || !paths.values().stream().allMatch("spark.UTF8_BINARY"::equals)) {
+        throw new BadRequestException(
+            "Unsupported native view string collation in field: %s", field.getName());
+      }
+    }
+  }
+
+  private static Type toIcebergType(DeltaDataType type, AtomicInteger ids) {
+    if (type instanceof DeltaDecimalType decimal) {
+      Integer precision = decimal.getPrecision();
+      Integer scale = decimal.getScale();
+      if (precision == null
+          || scale == null
+          || precision < 1
+          || precision > 38
+          || scale < 0
+          || scale > precision) {
+        throw new BadRequestException(
+            "Native view decimal has invalid precision or scale: %s, %s", precision, scale);
+      }
+      return Types.DecimalType.of(precision, scale);
+    }
+    if (type instanceof DeltaStructType struct) {
+      if (struct.getFields() == null) {
+        throw new BadRequestException("Native view structs require a list of fields");
+      }
+      List<Types.NestedField> fields = new ArrayList<>();
+      for (DeltaStructField field : struct.getFields()) {
+        validateNativeField(field);
+        int id = ids.incrementAndGet();
+        Object comment = field.getMetadata() == null ? null : field.getMetadata().get("comment");
+        fields.add(
+            Types.NestedField.of(
+                id,
+                !Boolean.FALSE.equals(field.getNullable()),
+                field.getName(),
+                toIcebergType(field.getType(), ids),
+                comment instanceof String text ? text : null));
+      }
+      return Types.StructType.of(fields);
+    }
+    if (type instanceof DeltaArrayType array) {
+      int id = ids.incrementAndGet();
+      Type element = toIcebergType(array.getElementType(), ids);
+      return Boolean.FALSE.equals(array.getContainsNull())
+          ? Types.ListType.ofRequired(id, element)
+          : Types.ListType.ofOptional(id, element);
+    }
+    if (type instanceof DeltaMapType map) {
+      int keyId = ids.incrementAndGet();
+      int valueId = ids.incrementAndGet();
+      Type key = toIcebergType(map.getKeyType(), ids);
+      Type value = toIcebergType(map.getValueType(), ids);
+      return Boolean.FALSE.equals(map.getValueContainsNull())
+          ? Types.MapType.ofRequired(keyId, valueId, key, value)
+          : Types.MapType.ofOptional(keyId, valueId, key, value);
+    }
+    if (type == null) {
+      throw new BadRequestException("Missing native view column type");
+    }
+    return switch (type.getType()) {
+      case "boolean" -> Types.BooleanType.get();
+      case "integer", "int" -> Types.IntegerType.get();
+      case "long" -> Types.LongType.get();
+      case "float" -> Types.FloatType.get();
+      case "double" -> Types.DoubleType.get();
+      case "date" -> Types.DateType.get();
+      case "timestamp" -> Types.TimestampType.withZone();
+      case "timestamp_ntz" -> Types.TimestampType.withoutZone();
+      case "string" -> Types.StringType.get();
+      case "binary" -> Types.BinaryType.get();
+      case "variant" -> Types.VariantType.get();
+      default -> throw new BadRequestException("Unsupported native view type: %s", type.getType());
+    };
   }
 
   private static ObjectNode structFieldJson(Types.NestedField field) {

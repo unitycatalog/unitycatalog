@@ -53,6 +53,7 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.UUID;
+import java.util.function.BiConsumer;
 import java.util.function.BiFunction;
 import java.util.function.Consumer;
 import java.util.stream.Collectors;
@@ -625,32 +626,58 @@ public class TableRepository {
 
   public IcebergTableState getIcebergTableState(
       String catalogName, String schemaName, String tableName) {
-    return getIcebergTableState(catalogName, schemaName, tableName, false);
+    return getIcebergTableState(catalogName, schemaName, tableName, dao -> {});
   }
 
   public IcebergTableState getNativeIcebergTableState(
       String catalogName, String schemaName, String tableName) {
-    return getIcebergTableState(catalogName, schemaName, tableName, true);
+    return getIcebergTableState(
+        catalogName,
+        schemaName,
+        tableName,
+        dao -> {
+          if (!DataSourceFormat.ICEBERG.getValue().equals(dao.getDataSourceFormat())) {
+            throw new BaseException(
+                ErrorCode.INVALID_ARGUMENT,
+                "Table is not a native Iceberg table and cannot be committed to via the Iceberg"
+                    + " REST catalog: "
+                    + catalogName
+                    + "."
+                    + schemaName
+                    + "."
+                    + tableName);
+          }
+        });
+  }
+
+  /**
+   * Returns the managed Iceberg table state to read before attempting unregister.
+   *
+   * @return state with ICEBERG format and a non-null metadata location
+   * @throws BaseException with INVALID_ARGUMENT for other table types, or TABLE_NOT_FOUND if the
+   *     table or its metadata location is absent
+   */
+  public IcebergTableState getManagedIcebergTableState(
+      String catalogName, String schemaName, String tableName) {
+    return getIcebergTableState(
+        catalogName,
+        schemaName,
+        tableName,
+        dao -> requireManagedIcebergTable(dao, catalogName, schemaName, tableName));
   }
 
   private IcebergTableState getIcebergTableState(
-      String catalogName, String schemaName, String tableName, boolean requireNativeIceberg) {
+      String catalogName, String schemaName, String tableName, Consumer<TableInfoDAO> check) {
     String fullName = catalogName + "." + schemaName + "." + tableName;
     return TransactionManager.executeWithTransaction(
         sessionFactory,
         session -> {
           TableInfoDAO dao = findTableOrThrow(session, catalogName, schemaName, tableName);
+          check.accept(dao);
           DataSourceFormat dataSourceFormat =
               dao.getDataSourceFormat() == null
                   ? null
                   : DataSourceFormat.fromValue(dao.getDataSourceFormat());
-          if (requireNativeIceberg && dataSourceFormat != DataSourceFormat.ICEBERG) {
-            throw new BaseException(
-                ErrorCode.INVALID_ARGUMENT,
-                "Table is not a native Iceberg table and cannot be committed to via the Iceberg"
-                    + " REST catalog: "
-                    + fullName);
-          }
           return new IcebergTableState(
               dao.getId(), dataSourceFormat, dao.getIcebergMetadataLocation(), dao.getUrl());
         },
@@ -755,11 +782,7 @@ public class TableRepository {
   public TableInfo createTable(CreateTable createTable) {
     requireNonIcebergFormat(createTable, "createTable");
     return createTableImpl(
-        createTable,
-        Optional.empty(),
-        Optional.empty(),
-        Optional.empty(),
-        (session, dao, tableInfo) -> tableInfo);
+        createTable, Optional.empty(), Optional.empty(), (session, dao, tableInfo) -> tableInfo);
   }
 
   public TableInfo createTableForIceberg(CreateTable createTable, NormalizedURL metadataLocation) {
@@ -770,15 +793,11 @@ public class TableRepository {
         createTable,
         Optional.empty(),
         Optional.of(metadataLocation),
-        Optional.empty(),
         (session, dao, tableInfo) -> tableInfo);
   }
 
-  private record NewIcebergView(UUID schemaId, UUID viewId, String metadataLocation) {}
-
-  /** Register the view and its previously written metadata pointer in the same transaction. */
-  public TableInfo createViewForIceberg(
-      CreateTable request, UUID expectedSchemaId, UUID viewId, String metadataLocation) {
+  /** Create a view in the schema whose identity was authorized by the handler. */
+  public TableInfo createViewForIceberg(CreateTable request, UUID expectedSchemaId) {
     if (request.getTableType() != TableType.VIEW) {
       throw new BaseException(ErrorCode.INVALID_ARGUMENT, "Expected an ordinary view");
     }
@@ -786,28 +805,37 @@ public class TableRepository {
         request,
         Optional.empty(),
         Optional.empty(),
-        Optional.of(new NewIcebergView(expectedSchemaId, viewId, metadataLocation)),
-        (session, dao, tableInfo) -> tableInfo);
+        (session, dao, info) -> {
+          if (!dao.getSchemaId().equals(expectedSchemaId)) {
+            throw new BaseException(
+                ErrorCode.SCHEMA_NOT_FOUND,
+                "Schema not found: " + request.getCatalogName() + "." + request.getSchemaName());
+          }
+          return info;
+        });
   }
 
-  public record IcebergViewState(UUID viewId, String metadataLocation) {}
-
-  /** Read the identity and metadata pointer of a view created through IRC. */
-  public IcebergViewState getIcebergViewState(String catalog, String schema, String name) {
+  /** Read the canonical IRC view definition in one database snapshot. */
+  public TableInfo getIcebergView(String catalog, String schema, String name) {
     return TransactionManager.executeWithTransaction(
         sessionFactory,
         session -> {
           TableInfoDAO dao = findTableOrThrow(session, catalog, schema, name);
-          requireIcebergView(dao, name);
-          return new IcebergViewState(dao.getId(), dao.getIcebergViewMetadataLocation());
+          Map<String, String> properties =
+              PropertyDAO.toMap(
+                  PropertyRepository.findProperties(session, dao.getId(), Constants.TABLE));
+          requireIcebergView(dao, name, properties);
+          return dao.toTableInfo(true, catalog, schema).properties(properties);
         },
         "Failed to load view " + name,
-        /* readOnly= */ true);
+        /* readOnly= */ true,
+        Optional.of(TRANSACTION_REPEATABLE_READ));
   }
 
-  private static void requireIcebergView(TableInfoDAO dao, String name) {
+  private static void requireIcebergView(
+      TableInfoDAO dao, String name, Map<String, String> properties) {
     if (!TableType.VIEW.getValue().equals(dao.getType())
-        || dao.getIcebergViewMetadataLocation() == null) {
+        || !"true".equals(properties.get(Constants.ICEBERG_VIEW_PROPERTY))) {
       throw new BaseException(ErrorCode.TABLE_NOT_FOUND, "View does not exist: " + name);
     }
   }
@@ -819,12 +847,17 @@ public class TableRepository {
         catalog,
         schema,
         name,
-        dao -> {
+        (session, dao) -> {
           if (!dao.getId().equals(expectedViewId)) {
             throw new BaseException(ErrorCode.PERMISSION_DENIED, "Access denied.");
           }
-          requireIcebergView(dao, name);
-        });
+          requireIcebergView(
+              dao,
+              name,
+              PropertyDAO.toMap(
+                  PropertyRepository.findProperties(session, dao.getId(), Constants.TABLE)));
+        },
+        /* shouldCleanUpStorageAndCommits= */ true);
   }
 
   /**
@@ -844,7 +877,6 @@ public class TableRepository {
     return createTableImpl(
         createTable,
         uniformFields,
-        Optional.empty(),
         Optional.empty(),
         (session, dao, tableInfo) ->
             buildLoadTableResponse(
@@ -878,11 +910,8 @@ public class TableRepository {
       CreateTable createTable,
       Optional<DeltaUniformUtils.UniformIcebergFields> uniformFields,
       Optional<NormalizedURL> nativeIcebergMetadataLocation,
-      Optional<NewIcebergView> icebergView,
       CreateResultMapper<T> mapper) {
-    T result =
-        persistTable(
-            createTable, uniformFields, nativeIcebergMetadataLocation, icebergView, mapper);
+    T result = persistTable(createTable, uniformFields, nativeIcebergMetadataLocation, mapper);
     tableMetrics.recordTableCreated();
     return result;
   }
@@ -891,7 +920,6 @@ public class TableRepository {
       CreateTable createTable,
       Optional<DeltaUniformUtils.UniformIcebergFields> uniformFields,
       Optional<NormalizedURL> nativeIcebergMetadataLocation,
-      Optional<NewIcebergView> icebergView,
       CreateResultMapper<T> mapper) {
     ValidationUtils.validateSqlObjectName(createTable.getName());
     String callerId = IdentityUtils.findPrincipalEmailAddress();
@@ -913,10 +941,6 @@ public class TableRepository {
         schemaName,
         "Error creating table: " + fullName,
         (session, schemaId) -> {
-          if (icebergView.isPresent() && !schemaId.equals(icebergView.get().schemaId())) {
-            throw new BaseException(
-                ErrorCode.SCHEMA_NOT_FOUND, "Schema not found: " + catalogName + "." + schemaName);
-          }
           // Check if table already exists
           TableInfoDAO existingTable =
               findBySchemaIdAndName(session, schemaId, createTable.getName());
@@ -925,7 +949,7 @@ public class TableRepository {
                 ErrorCode.TABLE_ALREADY_EXISTS, "Table already exists: " + fullName);
           }
           TableType tableType = Objects.requireNonNull(createTable.getTableType());
-          // A managed table keeps its staging ID. An IRC view keeps the ID in its metadata file.
+          // A managed table keeps its staging ID. Other tables and views receive a new UUID.
           UUID tableUUID;
           NormalizedURL storageLocation;
           if (tableType == TableType.EXTERNAL) {
@@ -968,7 +992,7 @@ public class TableRepository {
           } else if (tableType == TableType.VIEW) {
             storageLocation = null;
             validateView(session, createTable);
-            tableUUID = icebergView.map(NewIcebergView::viewId).orElseGet(UUID::randomUUID);
+            tableUUID = UUID.randomUUID();
           } else if (tableType == TableType.STREAMING_TABLE) {
             throw new BaseException(
                 ErrorCode.INVALID_ARGUMENT, "STREAMING TABLE creation is not supported yet.");
@@ -1016,8 +1040,6 @@ public class TableRepository {
           DeltaUniformUtils.applyToDao(tableInfoDAO, uniformFields);
           nativeIcebergMetadataLocation.ifPresent(
               location -> tableInfoDAO.setIcebergMetadataLocation(location.toString()));
-          icebergView.ifPresent(
-              view -> tableInfoDAO.setIcebergViewMetadataLocation(view.metadataLocation()));
           session.persist(tableInfoDAO);
           if (tableType != TableType.MANAGED) {
             // Managed tables retain the owner grant saved when their staging table was created.
@@ -1352,7 +1374,8 @@ public class TableRepository {
               result, TableInfo::setProperties, result.getTableId(), Constants.TABLE, session);
         },
         "Failed to update table owner",
-        /* readOnly= */ false);
+        /* readOnly= */ false,
+        Optional.of(TRANSACTION_READ_COMMITTED));
   }
 
   /**
@@ -1369,7 +1392,8 @@ public class TableRepository {
    * lazy fields.
    */
   public TableInfoDAO deleteTable(String catalog, String schema, String table) {
-    return deleteTable(catalog, schema, table, dao -> {});
+    return deleteTable(
+        catalog, schema, table, (session, dao) -> {}, /* shouldCleanUpStorageAndCommits= */ true);
   }
 
   /**
@@ -1378,28 +1402,105 @@ public class TableRepository {
    */
   public TableInfoDAO deleteTableForDelta(String catalog, String schema, String table) {
     return deleteTable(
-        catalog, schema, table, dao -> requireDeltaTable(dao, catalog, schema, table));
+        catalog,
+        schema,
+        table,
+        (session, dao) -> requireDeltaTable(dao, catalog, schema, table),
+        /* shouldCleanUpStorageAndCommits= */ true);
+  }
+
+  /**
+   * Removes a managed Iceberg table's registration without scheduling storage cleanup. Checks the
+   * previously read table identity and metadata pointer under the commit lock, so the caller's
+   * metadata is still final when the registration is removed.
+   *
+   * @param catalog the catalog name
+   * @param schema the schema name
+   * @param table the table name
+   * @param expectedTableId the table UUID used to read the metadata
+   * @param expectedMetadataLocation the stored metadata pointer used for that read
+   * @return the deleted table's detached DAO; do not access its lazy fields
+   * @throws BaseException with INVALID_ARGUMENT for other table types, or TABLE_NOT_FOUND if absent
+   * @throws BaseException with UNAVAILABLE if the table changed; retry after reading its metadata
+   */
+  public TableInfoDAO unregisterManagedIcebergTable(
+      String catalog,
+      String schema,
+      String table,
+      UUID expectedTableId,
+      String expectedMetadataLocation) {
+    return deleteTable(
+        catalog,
+        schema,
+        table,
+        (session, dao) -> {
+          requireManagedIcebergTable(dao, catalog, schema, table);
+          if (!dao.getId().equals(expectedTableId)
+              || !dao.getIcebergMetadataLocation().equals(expectedMetadataLocation)) {
+            throw new BaseException(
+                ErrorCode.UNAVAILABLE,
+                "Table changed while reading metadata: "
+                    + catalog
+                    + "."
+                    + schema
+                    + "."
+                    + table
+                    + "; retry unregister.");
+          }
+        },
+        /* shouldCleanUpStorageAndCommits= */ false);
+  }
+
+  private static void requireManagedIcebergTable(
+      TableInfoDAO dao, String catalog, String schema, String table) {
+    if (!TableType.MANAGED.getValue().equals(dao.getType())
+        || !DataSourceFormat.ICEBERG.getValue().equals(dao.getDataSourceFormat())) {
+      throw new BaseException(
+          ErrorCode.INVALID_ARGUMENT,
+          "Only managed Iceberg tables can be unregistered: "
+              + catalog
+              + "."
+              + schema
+              + "."
+              + table);
+    }
+    if (dao.getIcebergMetadataLocation() == null) {
+      throw tableNotFound(table);
+    }
   }
 
   private TableInfoDAO deleteTable(
-      String catalog, String schema, String table, Consumer<TableInfoDAO> check) {
+      String catalog,
+      String schema,
+      String table,
+      BiConsumer<Session, TableInfoDAO> check,
+      boolean shouldCleanUpStorageAndCommits) {
     return TransactionManager.executeWithTransaction(
         sessionFactory,
         session -> {
           UUID schemaId =
               repositories.getSchemaRepository().getSchemaIdOrThrow(session, catalog, schema);
-          return deleteTable(session, schemaId, table, check);
+          return deleteTable(session, schemaId, table, check, shouldCleanUpStorageAndCommits);
         },
         "Failed to delete table",
         /* readOnly= */ false);
   }
 
   TableInfoDAO deleteTable(Session session, UUID schemaId, String tableName) {
-    return deleteTable(session, schemaId, tableName, dao -> {});
+    return deleteTable(
+        session,
+        schemaId,
+        tableName,
+        (connection, dao) -> {},
+        /* shouldCleanUpStorageAndCommits= */ true);
   }
 
   private TableInfoDAO deleteTable(
-      Session session, UUID schemaId, String tableName, Consumer<TableInfoDAO> check) {
+      Session session,
+      UUID schemaId,
+      String tableName,
+      BiConsumer<Session, TableInfoDAO> check,
+      boolean shouldCleanUpStorageAndCommits) {
     TableInfoDAO found = findBySchemaIdAndName(session, schemaId, tableName);
     if (found == null) {
       throw tableNotFound(tableName);
@@ -1415,8 +1516,9 @@ public class TableRepository {
             key,
             "table " + tableName,
             () -> tableNotFound(tableName));
-    check.accept(tableInfoDAO);
-    if (TableType.MANAGED.getValue().equals(tableInfoDAO.getType())) {
+    check.accept(session, tableInfoDAO);
+    if (shouldCleanUpStorageAndCommits
+        && TableType.MANAGED.getValue().equals(tableInfoDAO.getType())) {
       repositories
           .getStorageCleanupTaskRepository()
           .create(

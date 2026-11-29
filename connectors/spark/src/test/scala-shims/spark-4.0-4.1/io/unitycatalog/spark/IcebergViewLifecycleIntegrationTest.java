@@ -25,20 +25,17 @@ public class IcebergViewLifecycleIntegrationTest extends BaseSparkIntegrationTes
   protected void setUpProperties() {
     super.setUpProperties();
     serverProperties.setProperty(Property.ICEBERG_VIEW_ENABLED.getKey(), "true");
-    serverProperties.setProperty(
-        Property.ICEBERG_VIEW_METADATA_ROOT.getKey(),
-        testDirectoryRoot.resolve("view_metadata").toString());
   }
 
   @Test
   public void ucReaderResolvesAliasedOutputOfAnIcebergCreatedView() {
     session = createSparkSessionWithCatalogs(CATALOG_NAME);
     String view = CATALOG_NAME + "." + SCHEMA_NAME + ".aliased_view";
-    sql("CREATE VIEW %s (public_id) AS SELECT 41 AS source_id", view);
+    sql("CREATE VIEW %s (public_id, public_two) AS SELECT 41 AS source_id, 42 AS source_two", view);
     try {
-      assertThat(nativeSession().sql("SELECT public_id FROM " + view).collectAsList())
-          .extracting(row -> row.getInt(0))
-          .containsExactly(41);
+      assertThat(nativeSession().sql("SELECT public_two, public_id FROM " + view).collectAsList())
+          .extracting(row -> java.util.List.of(row.getInt(0), row.getInt(1)))
+          .containsExactly(java.util.List.of(42, 41));
     } finally {
       sql("DROP VIEW IF EXISTS %s", view);
     }
@@ -48,11 +45,12 @@ public class IcebergViewLifecycleIntegrationTest extends BaseSparkIntegrationTes
   public void ucReaderResolvesQuotedNestedFieldNames() {
     session = createSparkSessionWithCatalogs(CATALOG_NAME);
     String view = CATALOG_NAME + "." + SCHEMA_NAME + ".nested_names";
-    sql("CREATE VIEW %s AS SELECT named_struct('a.b', 1, 'c`d', 2) AS s", view);
+    sql("CREATE VIEW %s AS SELECT named_struct('a.b', 1, 'c`d', 2, '', 3) AS s", view);
     try {
-      var row = nativeSession().sql("SELECT s.`a.b`, s.`c``d` FROM " + view).first();
+      var row = nativeSession().sql("SELECT s.`a.b`, s.`c``d`, s.`` FROM " + view).first();
       assertThat(row.getInt(0)).isEqualTo(1);
       assertThat(row.getInt(1)).isEqualTo(2);
+      assertThat(row.getInt(2)).isEqualTo(3);
     } finally {
       sql("DROP VIEW IF EXISTS %s", view);
     }

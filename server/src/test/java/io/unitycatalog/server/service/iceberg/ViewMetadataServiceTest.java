@@ -2,36 +2,39 @@ package io.unitycatalog.server.service.iceberg;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
-import static org.mockito.Mockito.mock;
 
-import io.unitycatalog.server.exception.BaseException;
-import io.unitycatalog.server.persist.utils.FileOperationsImpl;
+import io.unitycatalog.server.model.TableInfo;
 import io.unitycatalog.server.utils.IcebergViewTestUtils;
-import java.net.URI;
-import java.nio.file.Files;
-import java.nio.file.Path;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
 import org.apache.iceberg.Schema;
 import org.apache.iceberg.catalog.Namespace;
 import org.apache.iceberg.exceptions.BadRequestException;
+import org.apache.iceberg.rest.requests.CreateViewRequest;
 import org.apache.iceberg.rest.requests.ImmutableCreateViewRequest;
+import org.apache.iceberg.types.Types;
 import org.apache.iceberg.view.ImmutableSQLViewRepresentation;
 import org.apache.iceberg.view.ImmutableViewVersion;
 import org.apache.iceberg.view.ViewRepresentation;
 import org.junit.jupiter.api.Test;
-import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 class ViewMetadataServiceTest {
-  @TempDir Path root;
-  private final FileOperationsImpl files = new FileOperationsImpl(mock(), mock());
+  private static TableInfo view(CreateViewRequest request) {
+    return new TableInfo()
+        .tableId(UUID.randomUUID().toString())
+        .createdAt(100L)
+        .updatedAt(100L)
+        .viewDefinition(ViewMetadataService.sparkSql(request.viewVersion()))
+        .columns(IcebergSchemaConverter.toColumnInfos(request.schema()))
+        .properties(ViewMetadataService.nativeProperties(request));
+  }
 
   @Test
-  void rejectsUnsupportedCreateStateBeforeWritingMetadata() throws Exception {
+  void rejectsUnsupportedCreateState() {
     var request = IcebergViewTestUtils.request("v", "spark", "select 1 as id");
-    var store = new ViewMetadataService(root.toString(), files);
-    UUID id = UUID.randomUUID();
     var spark = request.viewVersion().representations().get(0);
     var trino = ImmutableSQLViewRepresentation.builder().dialect("trino").sql("select 1").build();
     for (List<ViewRepresentation> representations :
@@ -42,23 +45,20 @@ class ViewMetadataServiceTest {
             List.of(spark, trino),
             List.of(ImmutableSQLViewRepresentation.builder().dialect("spark").sql(" ").build()),
             List.of((ViewRepresentation) () -> "custom"))) {
-      var invalid =
-          ImmutableCreateViewRequest.builder()
-              .from(request)
-              .viewVersion(
-                  ImmutableViewVersion.builder()
-                      .from(request.viewVersion())
-                      .representations(representations)
-                      .build())
+      var version =
+          ImmutableViewVersion.builder()
+              .from(request.viewVersion())
+              .representations(representations)
               .build();
-      assertThatThrownBy(() -> store.create(id, invalid)).isInstanceOf(BadRequestException.class);
+      assertThatThrownBy(() -> ViewMetadataService.sparkSql(version))
+          .isInstanceOf(BadRequestException.class);
     }
     for (var invalid :
         List.of(
             ImmutableCreateViewRequest.builder().from(request).location("file:/untrusted").build(),
             ImmutableCreateViewRequest.builder()
                 .from(request)
-                .properties(Map.of("view.sqlConfig.x", "true"))
+                .properties(Map.of("view.iceberg", "true"))
                 .build(),
             ImmutableCreateViewRequest.builder().from(request).schema(new Schema()).build(),
             ImmutableCreateViewRequest.builder()
@@ -69,142 +69,142 @@ class ViewMetadataServiceTest {
                         .defaultNamespace(Namespace.of("a", "b"))
                         .build())
                 .build())) {
-      assertThatThrownBy(() -> store.create(id, invalid)).isInstanceOf(BadRequestException.class);
+      assertThatThrownBy(() -> ViewMetadataService.nativeProperties(invalid))
+          .isInstanceOf(BadRequestException.class);
     }
-    try (var entries = Files.list(root)) {
-      assertThat(entries).isEmpty();
-    }
-    assertThatThrownBy(() -> new ViewMetadataService(null, files))
-        .isInstanceOf(BaseException.class);
   }
 
-  @Test
-  void reloadPreservesTheSparkVersionAndSchemaFromTheCreateRequest() {
-    Path directory = root.resolve("views with spaces");
-    var store = new ViewMetadataService(directory.toString(), files);
-    UUID id = UUID.randomUUID();
-    String sql = "SELECT 1 AS id /* keep the engine SQL */";
-    var original = IcebergViewTestUtils.request("v", "spark", sql);
+  @ParameterizedTest
+  @ValueSource(ints = {0, 1, 19})
+  void catalogAssignsTheInitialVersionAndHistory(int requestedVersion) {
+    var request = IcebergViewTestUtils.request("v", "spark", "select 1 as id");
     var version =
         ImmutableViewVersion.builder()
-            .from(original.viewVersion())
-            .putSummary("engine-version", "4.1")
+            .from(request.viewVersion())
+            .versionId(requestedVersion)
             .build();
-    var request =
-        ImmutableCreateViewRequest.builder()
-            .from(original)
-            .viewVersion(version)
-            .properties(Map.of("owner-tag", "science"))
-            .build();
-    var created = store.create(id, request);
-    String file = created.metadataFileLocation();
-    assertThat(Path.of(URI.create(file)).getParent()).isEqualTo(directory.resolve(id.toString()));
-    var reopened =
-        new ViewMetadataService(
-            directory.toUri().toString().replace("views%20with", "%76iews%20with"), files);
-    for (String pointer : List.of(file, file.replace("file:///", "file:/"))) {
-      var loaded = reopened.read(id.toString(), pointer);
-      assertThat(loaded.metadataFileLocation()).isEqualTo(pointer);
-      assertThat(loaded.uuid()).isEqualTo(id.toString());
-      assertThat(loaded.schema().sameSchema(request.schema())).isTrue();
-      assertThat(loaded.currentVersion().summary()).isEqualTo(version.summary());
-      assertThat(loaded.currentVersion().timestampMillis()).isEqualTo(version.timestampMillis());
-      assertThat(loaded.currentVersion().defaultCatalog()).isEqualTo(version.defaultCatalog());
-      assertThat(loaded.currentVersion().defaultNamespace()).isEqualTo(version.defaultNamespace());
-      assertThat(ViewMetadataService.sparkSql(loaded.currentVersion())).isEqualTo(sql);
-      assertThat(loaded.properties()).isEqualTo(request.properties());
-      assertThat(loaded.history()).isEqualTo(created.history());
-    }
-    for (String pointer :
-        List.of(
-            file + "?ignored",
-            file.replace(id + "/", id + "/../" + id + "/"),
-            file.replace(".metadata.json", "%2f.metadata.json"),
-            "s3://bucket/wrong.metadata.json")) {
-      assertThatThrownBy(() -> reopened.read(id.toString(), pointer))
-          .isInstanceOf(BaseException.class)
-          .hasMessage("Invalid persisted view metadata location");
+    var metadata =
+        ViewMetadataService.from(
+            view(ImmutableCreateViewRequest.builder().from(request).viewVersion(version).build()));
+    assertThat(metadata.currentVersion().versionId()).isEqualTo(1);
+    assertThat(metadata.currentVersion().timestampMillis()).isEqualTo(100L);
+    assertThat(metadata.history()).hasSize(1);
+    assertThat(metadata.history().get(0).versionId()).isEqualTo(1);
+  }
+
+  @Test
+  void metadataLocationIsStableAndTracksDefinitionAndPropertyChanges() {
+    var stored = view(IcebergViewTestUtils.request("v", "spark", "select 1 as id"));
+    var first = ViewMetadataService.from(stored);
+    assertThat(ViewMetadataService.from(stored).metadataFileLocation())
+        .isEqualTo(first.metadataFileLocation());
+    stored.viewDefinition("select 2 as id");
+    var changed = ViewMetadataService.from(stored);
+    assertThat(changed.metadataFileLocation()).isNotEqualTo(first.metadataFileLocation());
+    assertThat(ViewMetadataService.sparkSql(changed.currentVersion())).isEqualTo("select 2 as id");
+    stored.putPropertiesItem("tag", "value");
+    var tagged = ViewMetadataService.from(stored);
+    assertThat(tagged.metadataFileLocation()).isNotEqualTo(changed.metadataFileLocation());
+    stored.updatedAt(101L);
+    assertThat(ViewMetadataService.from(stored).currentVersion().timestampMillis()).isEqualTo(100L);
+    assertThat(ViewMetadataService.from(stored).history().get(0).timestampMillis()).isEqualTo(100L);
+    assertThat(ViewMetadataService.from(stored).metadataFileLocation())
+        .isNotEqualTo(tagged.metadataFileLocation());
+  }
+
+  @Test
+  void preservesOptionalCatalogAndNamespaceWithVerbatimSql() {
+    var request = IcebergViewTestUtils.request("v", "spark", "SELECT x FROM source /* verbatim */");
+    for (String catalog : new String[] {null, "saved_catalog"}) {
+      for (Namespace namespace : List.of(Namespace.empty(), Namespace.of("source_ns"))) {
+        var version =
+            ImmutableViewVersion.builder()
+                .from(request.viewVersion())
+                .defaultCatalog(catalog)
+                .defaultNamespace(namespace)
+                .build();
+        var stored =
+            view(ImmutableCreateViewRequest.builder().from(request).viewVersion(version).build());
+        assertThat(stored.getProperties().containsKey("view.catalogAndNamespace.part.0"))
+            .isEqualTo(catalog != null);
+        var metadata = ViewMetadataService.from(stored);
+        assertThat(metadata.currentVersion().defaultCatalog()).isEqualTo(catalog);
+        assertThat(metadata.currentVersion().defaultNamespace()).isEqualTo(namespace);
+        assertThat(ViewMetadataService.sparkSql(metadata.currentVersion()))
+            .isEqualTo("SELECT x FROM source /* verbatim */");
+        assertThat(metadata.properties())
+            .doesNotContainKeys("view.iceberg", "view.query.out.numCols");
+      }
     }
   }
 
   @Test
-  void defaultsToDeclaredColumnNamesAndRejectsAmbiguousQueryNames() {
-    var request = IcebergViewTestUtils.request("v", "spark", "select 1 as id");
-    assertThat(ViewMetadataService.nativeProperties(request, "cat"))
-        .containsEntry("view.query.out.col.0", "id");
-    for (String queryNames : List.of("", "first,second")) {
+  void queryOutputNamesKeepTheirSuppliedOrder() {
+    var request =
+        ImmutableCreateViewRequest.builder()
+            .from(IcebergViewTestUtils.request("v", "spark", "select 1 as a, 2 as b"))
+            .schema(
+                new Schema(
+                    Types.NestedField.optional(1, "first", Types.LongType.get()),
+                    Types.NestedField.optional(2, "second", Types.LongType.get())))
+            .properties(Map.of("spark.query-column-names", "a,b"))
+            .build();
+    assertThat(ViewMetadataService.nativeProperties(request))
+        .containsEntry("view.query.out.col.0", "a")
+        .containsEntry("view.query.out.col.1", "b");
+    for (String names : List.of("", "a", "a,b,c", "a,")) {
       var invalid =
           ImmutableCreateViewRequest.builder()
               .from(request)
-              .properties(Map.of("spark.query-column-names", queryNames))
+              .properties(Map.of("spark.query-column-names", names))
               .build();
-      assertThatThrownBy(() -> ViewMetadataService.nativeProperties(invalid, "cat"))
+      assertThatThrownBy(() -> ViewMetadataService.nativeProperties(invalid))
           .isInstanceOf(BadRequestException.class)
           .hasMessageContaining("spark.query-column-names");
     }
   }
 
   @Test
-  void rejectsLinkedViewDirectoryForCreateReadAndDiscard() throws Exception {
-    var store = new ViewMetadataService(root.toString(), files);
-    UUID id = UUID.randomUUID();
+  void propertyBoundsMatchNativeStorage() {
     var request = IcebergViewTestUtils.request("v", "spark", "select 1 as id");
-    var metadata = store.create(id, request);
-    Path file = Path.of(URI.create(metadata.metadataFileLocation()));
-    Path original = Files.move(file.getParent(), root.resolve("original"));
-    Files.createSymbolicLink(file.getParent(), original);
-
-    assertThatThrownBy(() -> store.create(id, request))
-        .isInstanceOf(BaseException.class)
-        .hasMessage("Could not persist view metadata");
-    assertThatThrownBy(() -> store.read(id.toString(), metadata.metadataFileLocation()))
-        .isInstanceOf(BaseException.class)
-        .hasMessage("Invalid persisted view metadata location");
-    store.discardUnpublished(metadata);
-    assertThat(file.getParent()).isSymbolicLink();
-    try (var files = Files.list(original)) {
-      assertThat(files).containsExactly(original.resolve(file.getFileName()));
+    for (var properties :
+        List.of(
+            Map.of("a".repeat(256), "x"),
+            Map.of("a\0b", "x"),
+            Map.of("key", "a\0b"),
+            Map.of("comment", "x".repeat(65536)))) {
+      var invalid =
+          ImmutableCreateViewRequest.builder().from(request).properties(properties).build();
+      assertThatThrownBy(() -> ViewMetadataService.nativeProperties(invalid))
+          .isInstanceOf(BadRequestException.class);
     }
-  }
-
-  @Test
-  void readsRequireARegularMetadataFile() throws Exception {
-    var store = new ViewMetadataService(root.toString(), files);
-    UUID id = UUID.randomUUID();
-    Path directory = Files.createDirectory(root.resolve(id.toString()));
-    Path target = Files.createTempFile(directory, "regular", ".json");
-    Path link =
-        Files.createSymbolicLink(directory.resolve(UUID.randomUUID() + ".metadata.json"), target);
-    Path folder = Files.createDirectory(directory.resolve(UUID.randomUUID() + ".metadata.json"));
-    for (Path path : List.of(link, folder)) {
-      assertThatThrownBy(() -> store.read(id.toString(), path.toUri().toString()))
-          .isInstanceOf(BaseException.class)
-          .hasMessage("Invalid persisted view metadata location");
-    }
-  }
-
-  @Test
-  void loadRejectsMetadataOutsideTheViewOrWithADifferentIdentity() throws Exception {
-    var store = new ViewMetadataService(root.toString(), files);
-    UUID id = UUID.randomUUID();
-    String uuid = id.toString();
-    var metadata = store.create(id, IcebergViewTestUtils.request("v", "spark", "select 1 as id"));
-    assertThat(store.read(uuid, metadata.metadataFileLocation()).uuid()).isEqualTo(uuid);
-    assertThatThrownBy(
-            () -> store.read(UUID.randomUUID().toString(), metadata.metadataFileLocation()))
-        .isInstanceOf(BaseException.class)
-        .hasMessageContaining("location");
-    Path file = Path.of(URI.create(metadata.metadataFileLocation()));
-    String json = Files.readString(file);
-    Files.writeString(file, json.replace(metadata.location(), metadata.location() + "/"));
-    assertThat(store.read(uuid, metadata.metadataFileLocation()).uuid()).isEqualTo(uuid);
-    Files.writeString(file, json.replace(metadata.location(), root.toUri().toString()));
-    assertThatThrownBy(() -> store.read(uuid, metadata.metadataFileLocation()))
-        .isInstanceOf(BaseException.class)
-        .hasMessage("Persisted view metadata location mismatch");
-    Files.writeString(file, json.replace(uuid, UUID.randomUUID().toString()));
-    assertThatThrownBy(() -> store.read(uuid, metadata.metadataFileLocation()))
-        .isInstanceOf(BaseException.class)
-        .hasMessageContaining("identity mismatch");
+    String oversizedText = "x".repeat(16777216);
+    var largeProperty =
+        ImmutableCreateViewRequest.builder()
+            .from(request)
+            .properties(Map.of("key", oversizedText))
+            .build();
+    assertThatThrownBy(() -> ViewMetadataService.nativeProperties(largeProperty))
+        .isInstanceOf(BadRequestException.class)
+        .hasMessageContaining("View property value");
+    var largeSql =
+        ImmutableViewVersion.builder()
+            .from(request.viewVersion())
+            .representations(
+                List.of(
+                    ImmutableSQLViewRepresentation.builder()
+                        .dialect("spark")
+                        .sql(oversizedText)
+                        .build()))
+            .build();
+    assertThatThrownBy(() -> ViewMetadataService.sparkSql(largeSql))
+        .isInstanceOf(BadRequestException.class)
+        .hasMessageContaining("View SQL");
+    var valid =
+        ImmutableCreateViewRequest.builder()
+            .from(request)
+            .properties(Map.of("x".repeat(255), "value", "comment", "x".repeat(65535)))
+            .build();
+    assertThat(ViewMetadataService.nativeProperties(valid)).containsKey("x".repeat(255));
   }
 }
