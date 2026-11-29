@@ -219,10 +219,11 @@ jobs:
               grep -qF "server.db.postgresqlConfig.extraParams.${key} would override the database the chart connects to" <<<"$err"
             done
           done
-          # PgJDBC reads only the upper case PG names, so pgdbname is an ordinary parameter.
+          # PgJDBC reads only the exact upper case PG names, so PgHost and pgdbname are ordinary parameters.
           url="$(helm template uc helm -f helm/ci/postgresql-values.yaml \
+            --set-string server.db.postgresqlConfig.extraParams.PgHost=x \
             --set-string server.db.postgresqlConfig.extraParams.pgdbname=x | sed -n 's/^ *hibernate\.connection\.url=//p')"
-          [ "$url" = 'jdbc:postgresql://postgresql:5432/ucdb?pgdbname=x' ]
+          [ "$url" = 'jdbc:postgresql://postgresql:5432/ucdb?PgHost=x&pgdbname=x' ]
           out="$(helm template uc helm -f helm/ci/postgresql-values.yaml \
             --set-string server.db.postgresqlConfig.extraParams.sslmode=require \
             --set-string server.db.postgresqlConfig.extraParams.sslrootcert=/certs/ca.crt)"
