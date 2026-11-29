@@ -69,11 +69,11 @@ public class PermissionServiceGrantValidationTest {
   private final UUID aliceId = UUID.randomUUID();
   private final UUID bobId = UUID.randomUUID();
   private final UUID carolId = UUID.randomUUID();
+  private final Repositories repositories = mock();
   private PermissionService service;
 
   @BeforeEach
   public void setUp() {
-    Repositories repositories = mock();
     UserRepository users = mock();
     MetastoreRepository metastores = mock();
     CatalogRepository catalogs = mock();
@@ -110,7 +110,13 @@ public class PermissionServiceGrantValidationTest {
         .thenThrow(new BaseException(ErrorCode.NOT_FOUND, "User not found: " + UNKNOWN));
     when(users.getUser(aliceId.toString())).thenReturn(new User().email(ALICE));
     when(users.getUser(bobId.toString())).thenReturn(new User().email(BOB));
-    service = new PermissionService(authorizer, repositories, mock(ServerProperties.class));
+    service = service(true);
+  }
+
+  private PermissionService service(boolean strictPrivilegeChecks) {
+    ServerProperties properties = mock();
+    when(properties.isStrictPrivilegeChecksEnabled()).thenReturn(strictPrivilegeChecks);
+    return new PermissionService(authorizer, repositories, properties);
   }
 
   /** Reads {@code json}, written with single quotes, as the server reads a PATCH body. */
@@ -175,12 +181,18 @@ public class PermissionServiceGrantValidationTest {
                     + ", {'principal': 'typo@example.com', 'add': ['READ METADATA']}]}",
                 ErrorCode.NOT_FOUND,
                 "User not found: typo@example.com"));
-    return bodies.stream().map(body -> Arguments.of(body.toArray()));
+    return bodies.stream()
+        .flatMap(
+            body ->
+                Stream.of(true, false)
+                    .map(strict -> Arguments.of(body.get(0), body.get(1), body.get(2), strict)));
   }
 
   @ParameterizedTest
   @MethodSource("rejectedBodies")
-  public void rejectedUpdateWritesNoGrant(String json, ErrorCode errorCode, String message) {
+  public void rejectedUpdateWritesNoGrant(
+      String json, ErrorCode errorCode, String message, boolean strictPrivilegeChecks) {
+    service = service(strictPrivilegeChecks);
     Throwable thrown = catchThrowable(() -> update(SecurableType.CATALOG, json));
 
     verify(authorizer, never()).grantAuthorization(any(), any(), any());
