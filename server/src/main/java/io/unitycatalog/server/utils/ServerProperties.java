@@ -329,6 +329,8 @@ public class ServerProperties {
     AUDIENCES("server.audiences"),
     COOKIE_TIMEOUT("server.cookie-timeout", "P5D", DURATION_VALIDATOR),
     ACCESS_TOKEN_TIMEOUT("server.access-token-timeout", "PT24H", DURATION_VALIDATOR),
+    // The operator's token signing private key; see SecurityConfiguration.
+    TOKEN_SIGNING_PRIVATE_KEY_FILE("server.token-signing-private-key-file"),
     READINESS_PROBE_INTERVAL(
         "server.readiness.probe-interval", "PT5S", POSITIVE_DURATION_VALIDATOR),
     READINESS_DB_TIMEOUT("server.readiness.db-timeout", "PT2S", POSITIVE_DURATION_VALIDATOR),
@@ -337,7 +339,6 @@ public class ServerProperties {
     SHUTDOWN_TIMEOUT("server.shutdown-timeout", "PT5S", POSITIVE_DURATION_VALIDATOR),
     MANAGED_TABLE_ENABLED("server.managed-table.enabled", "true", BOOLEAN_VALIDATOR),
     ICEBERG_VIEW_ENABLED("server.iceberg-view.enabled", "false", BOOLEAN_VALIDATOR),
-    ICEBERG_VIEW_METADATA_ROOT("server.iceberg-view.metadata-root"),
     // Enables native Iceberg tables; when disabled, existing ones stay readable.
     ICEBERG_TABLE_ENABLED("server.iceberg-table.enabled", "true", BOOLEAN_VALIDATOR),
     // Local roots where external Iceberg tables may be created without an external location.

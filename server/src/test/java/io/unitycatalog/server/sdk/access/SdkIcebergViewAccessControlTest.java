@@ -29,9 +29,6 @@ public class SdkIcebergViewAccessControlTest extends SdkAccessControlBaseCRUDTes
   protected void setUpProperties() {
     super.setUpProperties();
     serverProperties.setProperty(Property.ICEBERG_VIEW_ENABLED.getKey(), "true");
-    serverProperties.setProperty(
-        Property.ICEBERG_VIEW_METADATA_ROOT.getKey(),
-        testDirectoryRoot.resolve("view_metadata").toString());
   }
 
   @Test

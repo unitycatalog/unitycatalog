@@ -148,11 +148,11 @@ public class IcebergRestCatalogService extends AuthorizedService implements Regi
           Endpoint.V1_CREATE_TABLE,
           Endpoint.V1_UPDATE_TABLE,
           Endpoint.V1_DELETE_TABLE,
+          Endpoint.create("POST", "/v1/{prefix}/namespaces/{namespace}/tables/{table}/unregister"),
           Endpoint.V1_RENAME_TABLE);
 
   private final TableConfigService tableConfigService;
   private final MetadataService metadataService;
-  private final Optional<ViewMetadataService> viewStore;
   private final CatalogRepository catalogRepository;
   private final SchemaRepository schemaRepository;
   private final StagingTableRepository stagingTableRepository;
@@ -173,13 +173,6 @@ public class IcebergRestCatalogService extends AuthorizedService implements Regi
     super(authorizer, repositories, serverProperties);
     this.tableConfigService = tableConfigService;
     this.metadataService = metadataService;
-    this.viewStore =
-        serverProperties.isIcebergViewEnabled()
-            ? Optional.of(
-                new ViewMetadataService(
-                    serverProperties.get(ServerProperties.Property.ICEBERG_VIEW_METADATA_ROOT),
-                    repositories.getFileOperations()))
-            : Optional.empty();
     this.catalogRepository = repositories.getCatalogRepository();
     this.schemaRepository = repositories.getSchemaRepository();
     this.stagingTableRepository = repositories.getStagingTableRepository();
@@ -207,7 +200,7 @@ public class IcebergRestCatalogService extends AuthorizedService implements Regi
     if (serverProperties.isIcebergTableEnabled()) {
       endpoints.addAll(WRITE_ENDPOINTS);
     }
-    if (viewStore.isPresent()) {
+    if (serverProperties.isIcebergViewEnabled()) {
       endpoints.addAll(
           List.of(Endpoint.V1_VIEW_EXISTS, Endpoint.V1_CREATE_VIEW, Endpoint.V1_DELETE_VIEW));
     }
@@ -774,6 +767,34 @@ public class IcebergRestCatalogService extends AuthorizedService implements Regi
         failure.toString());
   }
 
+  /**
+   * Removes a managed Iceberg table's registration and returns its final metadata, preserving
+   * files.
+   */
+  @Post("/v1/catalogs/{catalog}/namespaces/{namespace}/tables/{table}/unregister")
+  @ProducesJson
+  @AuthorizeExpression(AuthorizeExpressions.DELETE_TABLE)
+  @AuthorizeResourceKey(METASTORE)
+  public LoadTableResponse unregisterTable(
+      @Param("catalog") @AuthorizeResourceKey(CATALOG) String catalog,
+      @Param("namespace") @AuthorizeResourceKey(SCHEMA) String namespace,
+      @Param("table") @AuthorizeResourceKey(TABLE) String table) {
+    serverProperties.checkIcebergTableEnabled();
+    TableRepository.IcebergTableState state =
+        tableRepository.getManagedIcebergTableState(catalog, namespace, table);
+    // Cloud FileIO resolves credentials through the database, before the delete holds a connection.
+    TableMetadata metadata =
+        metadataService.readTableMetadata(
+            NormalizedURL.from(state.metadataLocation()),
+            NormalizedURL.from(state.storageLocation()));
+    TableInfoDAO dao =
+        tableRepository.unregisterManagedIcebergTable(
+            catalog, namespace, table, state.tableId(), state.metadataLocation());
+    removeHierarchicalAuthorizations(dao.getId().toString(), dao.getSchemaId().toString());
+    // The unregister response uses the metadata fields of a load response, without credentials.
+    return LoadTableResponse.builder().withTableMetadata(metadata).build();
+  }
+
   @Delete("/v1/catalogs/{catalog}/namespaces/{namespace}/tables/{table}")
   @AuthorizeExpression(AuthorizeExpressions.DELETE_TABLE)
   @AuthorizeResourceKey(METASTORE)
@@ -941,27 +962,22 @@ public class IcebergRestCatalogService extends AuthorizedService implements Regi
       @Param("namespace") @AuthorizeResourceKey(SCHEMA) String namespace,
       @Param("view") @AuthorizeResourceKey(TABLE) String view) {
     // Clients that fall back from a table lookup to a view lookup expect a 404 here.
-    ViewMetadataService store =
-        viewStore.orElseThrow(
-            () -> new NoSuchViewException("View does not exist: %s", namespace + "." + view));
-    TableRepository.IcebergViewState state = authorizedViewState(catalog, namespace, view);
-    return viewResponse(
-        state.metadataLocation() == null
-            ? store.readNative(state.view())
-            : store.read(state.view().getTableId(), state.metadataLocation()));
+    if (!serverProperties.isIcebergViewEnabled()) {
+      throw new NoSuchViewException("View does not exist: %s", namespace + "." + view);
+    }
+    return viewResponse(ViewMetadataService.from(authorizedView(catalog, namespace, view)));
   }
 
-  private TableRepository.IcebergViewState authorizedViewState(
-      String catalog, String namespace, String view) {
-    TableRepository.IcebergViewState state =
-        tableRepository.getIcebergViewState(catalog, namespace, view);
-    applyGetResponseFilter(TABLE, state.view(), null);
-    return state;
+  private TableInfo authorizedView(String catalog, String namespace, String view) {
+    TableInfo info = tableRepository.getIcebergView(catalog, namespace, view);
+    applyGetResponseFilter(TABLE, info, null);
+    return info;
   }
 
-  private ViewMetadataService viewMetadataService() {
-    return viewStore.orElseThrow(
-        () -> new BaseException(ErrorCode.UNIMPLEMENTED, "Iceberg views are disabled"));
+  private void checkViewEnabled() {
+    if (!serverProperties.isIcebergViewEnabled()) {
+      throw new BaseException(ErrorCode.UNIMPLEMENTED, "Iceberg views are disabled");
+    }
   }
 
   private static LoadViewResponse viewResponse(ViewMetadata metadata) {
@@ -980,10 +996,10 @@ public class IcebergRestCatalogService extends AuthorizedService implements Regi
       @Param("catalog") @AuthorizeResourceKey(CATALOG) String catalog,
       @Param("namespace") @AuthorizeResourceKey(SCHEMA) String namespace,
       CreateViewRequest request) {
-    ViewMetadataService store = viewMetadataService();
+    checkViewEnabled();
     request.validate();
     String sql = ViewMetadataService.sparkSql(request.viewVersion());
-    // Reject before the transaction, including schemas that the native API cannot represent.
+    // Validate the native schema and properties before starting the create transaction.
     CreateTable create =
         new CreateTable()
             .catalogName(catalog)
@@ -991,29 +1007,14 @@ public class IcebergRestCatalogService extends AuthorizedService implements Regi
             .name(request.name())
             .tableType(TableType.VIEW)
             .viewDefinition(sql)
-            .columns(IcebergSchemaConverter.toColumnInfos(request.schema()))
+            .columns(IcebergSchemaConverter.toViewColumnInfos(request.schema()))
             .comment(request.properties().get("comment"))
-            .properties(ViewMetadataService.nativeProperties(request, catalog));
+            .properties(ViewMetadataService.nativeProperties(request));
     UUID schemaId = schemaRepository.getSchemaIdOrThrow(catalog, namespace);
     applyGetResponseFilter(SCHEMA, new SchemaInfo().schemaId(schemaId.toString()), null);
-    UUID viewId = UUID.randomUUID();
-    ViewMetadata metadata = store.create(viewId, request);
-    TableInfo view;
-    try {
-      view =
-          tableRepository.createViewForIceberg(
-              create, schemaId, viewId, metadata.metadataFileLocation());
-    } catch (BaseException e) {
-      // If the commit outcome is unknown, the database may already reference this file.
-      switch (e.getErrorCode()) {
-        case TABLE_ALREADY_EXISTS, CATALOG_NOT_FOUND, SCHEMA_NOT_FOUND, INVALID_ARGUMENT ->
-            store.discardUnpublished(metadata);
-        default -> {}
-      }
-      throw e;
-    }
+    TableInfo view = tableRepository.createViewForIceberg(create, schemaId);
     initializeHierarchicalAuthorization(view.getTableId(), schemaId.toString());
-    return viewResponse(metadata);
+    return viewResponse(ViewMetadataService.from(view));
   }
 
   @Head("/v1/catalogs/{catalog}/namespaces/{namespace}/views/{view}")
@@ -1024,8 +1025,8 @@ public class IcebergRestCatalogService extends AuthorizedService implements Regi
       @Param("catalog") @AuthorizeResourceKey(CATALOG) String catalog,
       @Param("namespace") @AuthorizeResourceKey(SCHEMA) String namespace,
       @Param("view") @AuthorizeResourceKey(TABLE) String view) {
-    viewMetadataService();
-    authorizedViewState(catalog, namespace, view);
+    checkViewEnabled();
+    authorizedView(catalog, namespace, view);
     return HttpResponse.of(HttpStatus.NO_CONTENT);
   }
 
@@ -1037,9 +1038,8 @@ public class IcebergRestCatalogService extends AuthorizedService implements Regi
       @Param("catalog") @AuthorizeResourceKey(CATALOG) String catalog,
       @Param("namespace") @AuthorizeResourceKey(SCHEMA) String namespace,
       @Param("view") @AuthorizeResourceKey(TABLE) String view) {
-    viewMetadataService();
-    UUID viewId =
-        UUID.fromString(authorizedViewState(catalog, namespace, view).view().getTableId());
+    checkViewEnabled();
+    UUID viewId = UUID.fromString(authorizedView(catalog, namespace, view).getTableId());
     TableInfoDAO deleted = tableRepository.deleteViewForIceberg(catalog, namespace, view, viewId);
     removeHierarchicalAuthorizations(deleted.getId().toString(), deleted.getSchemaId().toString());
     return HttpResponse.of(HttpStatus.NO_CONTENT);

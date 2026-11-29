@@ -81,7 +81,8 @@ private[spark] object UCViewProperties {
 
   /** Returns the persisted creation-time catalog and namespace when present. */
   def extractCreationContext(
-      properties: util.Map[String, String]): Option[(String, Array[String])] = {
+      properties: util.Map[String, String],
+      fallbackCatalog: String): Option[(String, Array[String])] = {
     Option(properties.get(CatalogTable.VIEW_CATALOG_AND_NAMESPACE)).flatMap { numParts =>
       val count = numParts.toInt
       if (count == 0) {
@@ -89,9 +90,11 @@ private[spark] object UCViewProperties {
       } else {
         val parts = (0 until count).map { index =>
           val key = s"${CatalogTable.VIEW_CATALOG_AND_NAMESPACE_PART_PREFIX}$index"
-          Option(properties.get(key)).getOrElse(
-            throw new IllegalStateException(
-              s"Corrupted view metadata: expected $count catalog/namespace parts but $key is missing"))
+          Option(properties.get(key)).getOrElse {
+            if (index == 0) fallbackCatalog
+            else throw new IllegalStateException(
+              s"Corrupted view metadata: expected $count catalog/namespace parts but $key is missing")
+          }
         }.toSeq
         Some((parts.head, parts.tail.toArray))
       }

@@ -12,7 +12,9 @@ import io.unitycatalog.server.delta.model.DeltaStructField;
 import io.unitycatalog.server.delta.model.DeltaStructType;
 import io.unitycatalog.server.model.ColumnInfo;
 import io.unitycatalog.server.model.ColumnTypeName;
+import io.unitycatalog.server.persist.dao.IdentifiableDAO;
 import io.unitycatalog.server.utils.ColumnUtils;
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.HashSet;
@@ -26,6 +28,7 @@ import org.apache.iceberg.Schema;
 import org.apache.iceberg.exceptions.BadRequestException;
 import org.apache.iceberg.exceptions.ValidationException;
 import org.apache.iceberg.types.Type;
+import org.apache.iceberg.types.TypeUtil;
 import org.apache.iceberg.types.Types;
 
 /**
@@ -52,8 +55,22 @@ public final class IcebergSchemaConverter {
   public static List<ColumnInfo> toColumnInfos(Schema schema) {
     List<ColumnInfo> columns = new ArrayList<>();
     List<Types.NestedField> fields = schema.columns();
+    if (fields.size() > Short.MAX_VALUE + 1) {
+      throw new BadRequestException("UC schemas support at most %s columns", Short.MAX_VALUE + 1);
+    }
     for (int i = 0; i < fields.size(); i++) {
       Types.NestedField field = fields.get(i);
+      if (field.name().codePointCount(0, field.name().length()) > IdentifiableDAO.MAX_NAME_LENGTH
+          || field.name().indexOf('\0') >= 0) {
+        throw new BadRequestException(
+            "Column names must contain at most %s characters and no NUL characters",
+            IdentifiableDAO.MAX_NAME_LENGTH);
+      }
+      if (field.doc() != null
+          && (field.doc().indexOf('\0') >= 0
+              || field.doc().getBytes(StandardCharsets.UTF_8).length > 65535)) {
+        throw new BadRequestException("Column comments must fit in 65535 UTF-8 bytes without NUL");
+      }
       ColumnInfo column =
           new ColumnInfo()
               .name(field.name())
@@ -67,7 +84,23 @@ public final class IcebergSchemaConverter {
         Types.DecimalType decimal = (Types.DecimalType) field.type();
         column.typePrecision(decimal.precision()).typeScale(decimal.scale());
       }
+      if (column.getTypeText().indexOf('\0') >= 0
+          || column.getTypeText().getBytes(StandardCharsets.UTF_8).length > 16777215
+          || column.getTypeJson().getBytes(StandardCharsets.UTF_8).length > 16777215) {
+        throw new BadRequestException(
+            "Column type metadata must fit in 16777215 UTF-8 bytes without NUL characters");
+      }
       columns.add(column);
+    }
+    return columns;
+  }
+
+  /** Convert a view schema only when its types survive storage in UC's Spark representation. */
+  public static List<ColumnInfo> toViewColumnInfos(Schema schema) {
+    List<ColumnInfo> columns = toColumnInfos(schema);
+    if (!TypeUtil.assignIncreasingFreshIds(schema)
+        .sameSchema(TypeUtil.assignIncreasingFreshIds(toIcebergSchema(columns)))) {
+      throw new BadRequestException("View schema cannot be represented by native UC column types");
     }
     return columns;
   }
@@ -117,7 +150,7 @@ public final class IcebergSchemaConverter {
   }
 
   private static void validateNativeField(DeltaStructField field) {
-    if (field == null || field.getName() == null || field.getName().isBlank()) {
+    if (field == null || field.getName() == null) {
       throw new BadRequestException("Native view fields require a name");
     }
     if (field.getMetadata() != null && field.getMetadata().containsKey("__COLLATIONS")) {

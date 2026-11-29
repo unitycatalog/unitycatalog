@@ -55,8 +55,10 @@ trait UCProxyViewSupport { self: UCProxy =>
     // the view's location; prefer the persisted `view.catalogAndNamespace.*` in `base`, falling
     // back to the view's location only when absent (`self.name()` is a same-namespace fallback).
     val viewNamespaceProps =
-      if (base.contains(CatalogTable.VIEW_CATALOG_AND_NAMESPACE)) Map.empty[String, String]
-      else CatalogTable.catalogAndNamespaceToProps(self.name(), Seq(t.getSchemaName))
+      UCViewProperties.extractCreationContext(base.asJava, self.name())
+        .map { case (catalog, namespace) =>
+          CatalogTable.catalogAndNamespaceToProps(catalog, namespace.toSeq)
+        }.getOrElse(CatalogTable.catalogAndNamespaceToProps(self.name(), Seq(t.getSchemaName)))
     val viewTable = CatalogTable(
       identifier = identifier,
       tableType = CatalogTableType.VIEW,

@@ -20,11 +20,13 @@ import lombok.experimental.SuperBuilder;
 @SuperBuilder
 @EqualsAndHashCode
 public class IdentifiableDAO implements UuidEntity {
+  public static final int MAX_NAME_LENGTH = 255;
+
   @Id
   @Column(name = "id")
   private UUID id;
 
-  @Column(name = "name", nullable = false)
+  @Column(name = "name", nullable = false, length = MAX_NAME_LENGTH)
   private String name;
 
   public static <T extends IdentifiableDAO> Optional<String> getParentIdColumnName(

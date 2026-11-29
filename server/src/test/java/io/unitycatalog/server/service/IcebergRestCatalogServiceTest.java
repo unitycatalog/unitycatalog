@@ -36,14 +36,12 @@ import io.unitycatalog.server.persist.SchemaRepository;
 import io.unitycatalog.server.persist.StagingTableRepository;
 import io.unitycatalog.server.persist.TableRepository;
 import io.unitycatalog.server.persist.UserRepository;
+import io.unitycatalog.server.persist.dao.TableInfoDAO;
 import io.unitycatalog.server.persist.model.Privileges;
-import io.unitycatalog.server.persist.utils.FileOperationsImpl;
 import io.unitycatalog.server.service.iceberg.MetadataService;
 import io.unitycatalog.server.service.iceberg.TableConfigService;
-import io.unitycatalog.server.service.iceberg.ViewMetadataService;
 import io.unitycatalog.server.utils.NormalizedURL;
 import io.unitycatalog.server.utils.ServerProperties;
-import java.nio.file.Path;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
@@ -66,10 +64,8 @@ import org.apache.iceberg.types.Types;
 import org.hibernate.SessionFactory;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
-import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
-import org.junit.jupiter.params.provider.EnumSource;
 import org.junit.jupiter.params.provider.MethodSource;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.ArgumentCaptor;
@@ -93,8 +89,6 @@ public class IcebergRestCatalogServiceTest {
 
   @BeforeEach
   public void setUp() {
-    var fileOperations = new FileOperationsImpl(mock(), serverProperties);
-    when(repositories.getFileOperations()).thenReturn(fileOperations);
     when(repositories.getUserRepository()).thenReturn(userRepository);
     when(repositories.getKeyMapper()).thenReturn(keyMapper);
     when(repositories.getCatalogRepository()).thenReturn(mock(CatalogRepository.class));
@@ -110,17 +104,13 @@ public class IcebergRestCatalogServiceTest {
         authorizer, tableConfigService, metadataService, repositories, serverProperties);
   }
 
-  @ParameterizedTest
-  @ValueSource(booleans = {false, true})
-  public void viewReadsRejectASnapshotWithADifferentId(boolean ucCreated, @TempDir Path root) {
-    var views = authorizedViewService(root);
+  @Test
+  public void viewReadsRejectASnapshotWithADifferentId() {
+    var views = authorizedViewService();
     UUID authorizedId = UUID.randomUUID();
     UUID snapshotId = UUID.randomUUID();
-    String pointer = ucCreated ? null : root.resolve("view.json").toUri().toString();
-    when(tableRepository.getIcebergViewState("cat", "ns", "v"))
-        .thenReturn(
-            new TableRepository.IcebergViewState(
-                new TableInfo().tableId(snapshotId.toString()), pointer));
+    when(tableRepository.getIcebergView("cat", "ns", "v"))
+        .thenReturn(new TableInfo().tableId(snapshotId.toString()));
     var context = ServiceRequestContext.of(HttpRequest.of(HttpMethod.GET, "/"));
     context.setAttr(
         UnityAccessDecorator.RESULT_FILTER_ATTR,
@@ -144,17 +134,15 @@ public class IcebergRestCatalogServiceTest {
     }
   }
 
-  private IcebergRestCatalogService authorizedViewService(Path root) {
+  private IcebergRestCatalogService authorizedViewService() {
     when(serverProperties.isIcebergViewEnabled()).thenReturn(true);
     when(serverProperties.isAuthorizationEnabled()).thenReturn(true);
-    when(serverProperties.get(ServerProperties.Property.ICEBERG_VIEW_METADATA_ROOT))
-        .thenReturn(root.toString());
     return newService();
   }
 
   @Test
-  public void createRequiresTheAuthorizedSchemaBeforeWritingMetadata(@TempDir Path root) {
-    var views = authorizedViewService(root);
+  public void createRequiresTheAuthorizedSchemaBeforePersistence() {
+    var views = authorizedViewService();
     UUID authorizedId = UUID.randomUUID();
     when(repositories.getSchemaRepository().getSchemaIdOrThrow("cat", "ns"))
         .thenReturn(UUID.randomUUID());
@@ -177,17 +165,14 @@ public class IcebergRestCatalogServiceTest {
       assertThat(error.getErrorCode()).isEqualTo(ErrorCode.PERMISSION_DENIED);
     }
     verifyNoInteractions(tableRepository);
-    assertThat(root).isEmptyDirectory();
   }
 
   @Test
-  public void rejectedDropPassesTheAuthorizedIdAndKeepsGrants(@TempDir Path root) {
-    var views = authorizedViewService(root);
+  public void rejectedDropPassesTheAuthorizedIdAndKeepsGrants() {
+    var views = authorizedViewService();
     UUID viewId = UUID.randomUUID();
     TableInfo view = new TableInfo().tableId(viewId.toString());
-    String pointer = root.resolve("view.json").toUri().toString();
-    when(tableRepository.getIcebergViewState("cat", "ns", "v"))
-        .thenReturn(new TableRepository.IcebergViewState(view, pointer));
+    when(tableRepository.getIcebergView("cat", "ns", "v")).thenReturn(view);
     var filter = mock(ResultFilter.class);
     when(filter.filterResult(SecurableType.TABLE, view, null)).thenReturn(view);
     var context = ServiceRequestContext.of(HttpRequest.of(HttpMethod.DELETE, "/"));
@@ -201,43 +186,71 @@ public class IcebergRestCatalogServiceTest {
     verifyNoInteractions(authorizer);
   }
 
-  @ParameterizedTest
-  @EnumSource(
-      value = ErrorCode.class,
-      names = {
-        "TABLE_ALREADY_EXISTS",
-        "CATALOG_NOT_FOUND",
-        "SCHEMA_NOT_FOUND",
-        "INVALID_ARGUMENT",
-        "COMMIT_STATE_UNKNOWN"
-      })
-  public void viewMetadataCleanupDependsOnTheRegistrationOutcome(
-      ErrorCode code, @TempDir Path root) {
-    when(serverProperties.isIcebergViewEnabled()).thenReturn(true);
-    when(serverProperties.get(ServerProperties.Property.ICEBERG_VIEW_METADATA_ROOT))
-        .thenReturn(root.toString());
-    var views = newService();
+  @Test
+  public void unregisterClearsTablePermissionsAndHierarchyWithoutVendingCredentials() {
+    UUID id = UUID.randomUUID();
     UUID schemaId = UUID.randomUUID();
-    when(repositories.getSchemaRepository().getSchemaIdOrThrow("cat", "ns")).thenReturn(schemaId);
-    var failure = new BaseException(code, "Registration failed");
-    when(tableRepository.createViewForIceberg(any(), eq(schemaId), any(), any()))
-        .thenThrow(failure);
+    String metadataLocation = TABLE_LOCATION + "/metadata/00000.json";
+    TableInfoDAO table =
+        TableInfoDAO.builder()
+            .id(id)
+            .schemaId(schemaId)
+            .url(TABLE_LOCATION)
+            .icebergMetadataLocation(metadataLocation)
+            .build();
+    TableMetadata metadata =
+        TableMetadata.buildFrom(
+                TableMetadata.newTableMetadata(
+                    SCHEMA, PartitionSpec.unpartitioned(), TABLE_LOCATION, Map.of()))
+            .discardChanges()
+            .withMetadataLocation(metadataLocation)
+            .build();
+    when(tableRepository.getManagedIcebergTableState("cat", "ns", "tbl"))
+        .thenReturn(
+            new TableRepository.IcebergTableState(
+                id, DataSourceFormat.ICEBERG, metadataLocation, TABLE_LOCATION));
+    when(tableRepository.unregisterManagedIcebergTable("cat", "ns", "tbl", id, metadataLocation))
+        .thenReturn(table);
+    when(metadataService.readTableMetadata(
+            NormalizedURL.from(metadataLocation), NormalizedURL.from(TABLE_LOCATION)))
+        .thenReturn(metadata);
 
-    assertThatThrownBy(() -> views.createView("cat", "ns", request("v", "spark", "select 1 as id")))
-        .isSameAs(failure);
+    assertThat(service.unregisterTable("cat", "ns", "tbl").metadataLocation())
+        .isEqualTo(metadataLocation);
 
-    var viewId = ArgumentCaptor.forClass(UUID.class);
-    var pointer = ArgumentCaptor.forClass(String.class);
-    verify(tableRepository)
-        .createViewForIceberg(any(), eq(schemaId), viewId.capture(), pointer.capture());
-    if (code == ErrorCode.COMMIT_STATE_UNKNOWN) {
-      String expectedId = viewId.getValue().toString();
-      var metadata =
-          new ViewMetadataService(root.toString(), repositories.getFileOperations())
-              .read(expectedId, pointer.getValue());
-      assertThat(metadata.uuid()).isEqualTo(expectedId);
+    verify(authorizer).clearAuthorizationsForResource(id);
+    verify(authorizer).removeHierarchyChild(schemaId, id);
+    verifyNoInteractions(tableConfigService);
+  }
+
+  @ParameterizedTest
+  @ValueSource(booleans = {true, false})
+  public void unregisterPreservesPermissionsOnFailure(boolean metadataReadFails) {
+    UUID id = UUID.randomUUID();
+    String metadataLocation = TABLE_LOCATION + "/metadata/00000.json";
+    when(tableRepository.getManagedIcebergTableState("cat", "ns", "tbl"))
+        .thenReturn(
+            new TableRepository.IcebergTableState(
+                id, DataSourceFormat.ICEBERG, metadataLocation, TABLE_LOCATION));
+    RuntimeException failure =
+        metadataReadFails
+            ? new IllegalStateException("Could not read metadata")
+            : new BaseException(ErrorCode.UNAVAILABLE, "Table changed while reading metadata");
+    if (metadataReadFails) {
+      when(metadataService.readTableMetadata(any(), any())).thenThrow(failure);
     } else {
-      assertThat(root).isEmptyDirectory();
+      when(tableRepository.unregisterManagedIcebergTable("cat", "ns", "tbl", id, metadataLocation))
+          .thenThrow(failure);
+    }
+
+    assertThatThrownBy(() -> service.unregisterTable("cat", "ns", "tbl")).isSameAs(failure);
+
+    verify(authorizer, never()).clearAuthorizationsForResource(any());
+    verify(authorizer, never()).removeHierarchyChild(any(), any());
+    verifyNoInteractions(tableConfigService);
+    if (metadataReadFails) {
+      verify(tableRepository, never())
+          .unregisterManagedIcebergTable(any(), any(), any(), any(), any());
     }
   }
 

@@ -8,6 +8,7 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import io.unitycatalog.server.model.ColumnInfo;
 import io.unitycatalog.server.model.ColumnTypeName;
 import java.util.List;
+import java.util.Map;
 import java.util.stream.Stream;
 import org.apache.iceberg.Schema;
 import org.apache.iceberg.exceptions.BadRequestException;
@@ -23,6 +24,86 @@ import org.junit.jupiter.params.provider.ValueSource;
 public class IcebergSchemaConverterTest {
 
   private static final ObjectMapper MAPPER = new ObjectMapper();
+
+  @Test
+  void validatesNativeStorageBoundsBeforeConversion() {
+    var fields =
+        java.util.stream.IntStream.rangeClosed(0, Short.MAX_VALUE + 1)
+            .mapToObj(i -> Types.NestedField.optional(i + 1, "c" + i, Types.LongType.get()))
+            .toList();
+    var allowed =
+        IcebergSchemaConverter.toColumnInfos(new Schema(fields.subList(0, Short.MAX_VALUE + 1)));
+    assertThat(allowed.get(Short.MAX_VALUE).getPosition()).isEqualTo((int) Short.MAX_VALUE);
+    assertThatThrownBy(() -> IcebergSchemaConverter.toColumnInfos(new Schema(fields)))
+        .isInstanceOf(BadRequestException.class)
+        .hasMessageContaining("32768");
+    for (String name : List.of("a".repeat(256), "a\0b")) {
+      var invalid = new Schema(Types.NestedField.optional(1, name, Types.LongType.get()));
+      assertThatThrownBy(() -> IcebergSchemaConverter.toColumnInfos(invalid))
+          .isInstanceOf(BadRequestException.class)
+          .hasMessageContaining("Column names");
+    }
+    String unicodeName = Character.toString(0x1F600).repeat(255);
+    var allowedName = new Schema(Types.NestedField.optional(1, unicodeName, Types.LongType.get()));
+    assertThat(IcebergSchemaConverter.toColumnInfos(allowedName).get(0).getName())
+        .isEqualTo(unicodeName);
+    for (String comment : List.of("a".repeat(65536), "a\0b")) {
+      var invalid = new Schema(Types.NestedField.optional(1, "id", Types.LongType.get(), comment));
+      assertThatThrownBy(() -> IcebergSchemaConverter.toColumnInfos(invalid))
+          .isInstanceOf(BadRequestException.class)
+          .hasMessageContaining("Column comments");
+    }
+    var nestedNul =
+        new Schema(
+            Types.NestedField.optional(
+                1,
+                "s",
+                Types.StructType.of(Types.NestedField.optional(2, "a\0b", Types.LongType.get()))));
+    assertThatThrownBy(() -> IcebergSchemaConverter.toColumnInfos(nestedNul))
+        .isInstanceOf(BadRequestException.class)
+        .hasMessageContaining("Column type metadata");
+    String oversizedText = "x".repeat(16777216);
+    for (String name : List.of(oversizedText, oversizedText.substring(64))) {
+      var oversized =
+          new Schema(
+              Types.NestedField.optional(
+                  1,
+                  "s",
+                  Types.StructType.of(Types.NestedField.optional(2, name, Types.LongType.get()))));
+      assertThatThrownBy(() -> IcebergSchemaConverter.toColumnInfos(oversized))
+          .isInstanceOf(BadRequestException.class)
+          .hasMessageContaining("Column type metadata");
+    }
+  }
+
+  @Test
+  void rejectsViewTypesThatWouldChangeDuringNativeStorage() {
+    for (var type : List.of(Types.UUIDType.get(), Types.FixedType.ofLength(16))) {
+      var schema = new Schema(Types.NestedField.optional(1, "id", type));
+      assertThatThrownBy(() -> IcebergSchemaConverter.toViewColumnInfos(schema))
+          .isInstanceOf(BadRequestException.class)
+          .hasMessageContaining("native UC column types");
+    }
+  }
+
+  @Test
+  void quotesIdentifierBoundariesInSparkDdl() {
+    var cases =
+        Map.of(
+            "_x1", "_x1", "Name", "Name", "1a", "`1a`", "a-b", "`a-b`", "a b", "`a b`", "", "``");
+    cases.forEach(
+        (name, quoted) -> {
+          var schema =
+              new Schema(
+                  Types.NestedField.optional(
+                      1,
+                      "s",
+                      Types.StructType.of(
+                          Types.NestedField.optional(2, name, Types.LongType.get()))));
+          assertThat(IcebergSchemaConverter.toViewColumnInfos(schema).get(0).getTypeText())
+              .isEqualTo("struct<" + quoted + ":bigint>");
+        });
+  }
 
   private static Stream<Arguments> nativePrimitives() {
     return Stream.of(

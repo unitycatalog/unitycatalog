@@ -79,12 +79,14 @@ final class NativeViewMetadata {
             .addRepresentations(
                 ImmutableSQLViewRepresentation.builder().dialect("spark").sql(query).build())
             .build();
-    return ViewMetadata.builder()
-        .assignUUID(info.getTableId())
-        .setLocation(location)
-        .setCurrentVersion(version, schema)
-        .setProperties(properties)
-        .build();
+    return ViewMetadataService.withMetadataLocation(
+        ViewMetadata.builder()
+            .assignUUID(info.getTableId())
+            .setLocation(location)
+            .setCurrentVersion(version, schema)
+            .setProperties(properties)
+            .build(),
+        info.getUpdatedAt());
   }
 
   // Spark's native UC reader binds by query-output name. Iceberg binds by position, so first

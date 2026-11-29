@@ -1,37 +1,25 @@
 # Spark SQL views through the Iceberg REST catalog
 
 The experimental view API supports create, load, exists, and drop for ordinary Spark SQL views
-created through IRC. Load and exists also support ordinary UC views created through the native
-`/tables` API. Each name addresses the same canonical UC `VIEW` object.
+created through IRC. Each view is a native UC `VIEW` object and can also be read or deleted through
+the native `/tables` API. Supported UC-created views are readable through IRC as described below.
 
 ## Configuration
 
-View support defaults to disabled. Set both properties in `etc/conf/server.properties`:
+View support defaults to disabled. Enable it in `etc/conf/server.properties`:
 
 ```properties
 server.iceberg-view.enabled=true
-server.iceberg-view.metadata-root=s3://private-view-metadata
 ```
 
 Upgrade all servers that write to the same catalog database, then enable views on all of them.
 With views enabled, table and view creates and renames lock the parent schema before checking
 a name. Existing duplicate names still require manual resolution.
 
-Use the same durable metadata root on every server and keep its location stable. For S3,
-dedicate a bucket to view metadata. Register the bucket as an admin-only external location
-with a [server storage credential](../../server/aws.md) that can read, write, and delete
-objects under `<root>/__unitystorage/views/`. Keep client IAM roles and keys, user-accessible
-external locations, and table or volume storage out of that bucket. The server returns
-metadata inline to Iceberg clients.
-
-For a local filesystem, set the root to an absolute path or an absolute `file:` URI without a
-host. Restrict the directory to the server and mount it at the same path on every replica. The
-filesystem must support atomic renames to publish snapshots of UC-created views.
-
-Back up the metadata root with the catalog database. UC stores the view identity, native
-definition, and grants in the database. For an Iceberg-created view, the row also points to
-the file returned on an Iceberg load. It preserves the submitted SQL, resolution context,
-version timestamp, and summary.
+UC stores each view's identity, SQL, columns, properties, and grants in the catalog database.
+Iceberg responses include the metadata inline. Their `metadata-location` is an opaque `uc://`
+identifier derived from the canonical definition and its stored revision. Back up the
+catalog database to preserve the views.
 
 ## API
 
@@ -49,6 +37,10 @@ Use standard Iceberg REST models with exactly one SQL representation and dialect
 The engine supplies valid SQL and its output schema; UC does not execute or analyze SQL. Views
 require at least one output column. The server assigns metadata locations and reserves `view.*`
 properties for native Spark context. Resolution namespaces have at most one level.
+An absent default catalog resolves against the reader's catalog registration name. An explicitly
+supplied catalog takes precedence. The server assigns the initial version ID, timestamp, summary,
+and schema IDs when projecting the stored definition. IRC-created views retain their SQL verbatim.
+An omitted `properties` map is treated as empty, matching the Iceberg client's serializer.
 When a view declares column names different from its SELECT outputs, Spark sends the query
 names in `spark.query-column-names` so the UC connector can resolve the view. Clients that omit
 this property must use the SELECT output names in the view schema. Use explicit SELECT aliases
@@ -56,9 +48,8 @@ for query output names that contain commas.
 
 Create checks authority on the parent schema. Load and exists use native metadata visibility;
 drop uses the native deletion policy. A view grants no credentials or access to its base tables.
-Create writes the metadata file before locking the schema, then inserts the UC view and its
-metadata location in one database transaction. A failed create can leave an unreferenced file.
-Drop retains metadata files.
+Create persists the view and its native columns and properties in one database transaction.
+Drop removes the catalog object and its grants.
 
 ## Reading native UC views
 
@@ -87,16 +78,10 @@ For views with the default `COMPENSATION` schema mode, the projected SQL convert
 an error even when the reader disables ANSI mode. Other output types use Iceberg's safe
 upcasts. Other saved schema modes and non-default string collations return HTTP 400.
 
-Reads leave the native view's SQL, columns, properties, owner, grants, timestamps, and stored
-metadata pointer unchanged. The server materializes a reusable immutable metadata file named by
-its contents. On load, UC rebuilds a missing or damaged snapshot from the current UC
-definition at the same location. It reuses a matching file without rewriting it. Snapshots
-represent the current definition and do not expose native version history.
-
-Operators can reclaim old native snapshots after clients have finished using their returned
-locations. Limit cleanup to files named `native-<64 hex digits>.metadata.json` in view UUID
-directories. These files can also be removed after a native view is deleted. Retain the
-UUID-named metadata files for Iceberg-created views. Their catalog rows reference them directly.
+Reads leave the stored UC definition and grants unchanged. The metadata is projected inline
+from one database snapshot. Its `metadata-location` changes with the definition and remains stable
+across repeated reads. Snapshots represent the current definition and do not expose native
+version history.
 
 Native types without an exact Iceberg representation, including `byte`, `short`, and `char`,
 return HTTP 400. Metric views are excluded. An authorized Iceberg DROP of a UC-created view
