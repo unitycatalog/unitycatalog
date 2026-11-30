@@ -289,10 +289,10 @@ the setting keeps signing with the key it generated in `etc/conf`, which is depr
 [Configuration](configuration.md#configuration)).
 
 When the server uses the deprecated `etc/conf` key folder, it derives the public key from
-`private_key.der` when that key contains the required RSA CRT fields. It updates
-`public_key.der` only when that file is missing, on a best-effort basis for compatibility with earlier
-versions; an existing file is left untouched. Older RSA private keys without CRT fields still require
-a matching `public_key.der`; the server verifies the pair when it starts.
+`private_key.der` when that key contains the required RSA CRT fields. It creates `public_key.der`
+only when that file is missing, on a best-effort basis for compatibility with earlier versions;
+existing files are left untouched. Older RSA private keys without CRT fields still require a matching
+`public_key.der`; the server verifies the pair when it starts.
 
 Other changes to the server's own tokens:
 
@@ -305,9 +305,16 @@ Other changes to the server's own tokens:
   started on this version, create `etc/conf/key_id.txt` with any value, for example `uc`. Before rolling back, check
   that `etc/conf/public_key.der` exists and contains the public key for `etc/conf/private_key.der`; this release only
   creates the public file when it is missing and leaves existing files untouched. Restore the matching public key
-  before starting the earlier version if the file is absent or does not match. An earlier version also ignores the
-  key file setting, so before rolling back a server that uses it, write its key to `etc/conf` in the formats an
-  earlier version reads:
+  before starting the earlier version if the file is absent or does not match. An earlier version reads
+  `private_key.der` as PKCS #8 DER and `public_key.der` as X.509 SubjectPublicKeyInfo DER. If
+  `private_key.der` is already in that format, recreate its matching public key before rollback with:
+
+  ```sh
+  openssl rsa -in etc/conf/private_key.der -inform DER -pubout -outform DER -out etc/conf/public_key.der
+  ```
+
+  An earlier version also ignores the key file setting, so before rolling back a server that uses it, write its
+  key to `etc/conf` in the formats an earlier version reads:
   `openssl pkcs8 -topk8 -nocrypt -in private_key.pem -outform DER -out etc/conf/private_key.der` and
   `openssl rsa -in private_key.pem -pubout -outform DER -out etc/conf/public_key.der`.
 - A newly generated `etc/conf/private_key.der` is readable by its owner only, on file systems with POSIX permissions.

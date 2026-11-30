@@ -72,6 +72,19 @@ class SecurityConfigurationTest {
     }
   }
 
+  @Test
+  void loadsConfiguredCrtKeyWithoutSigningProbe() throws Exception {
+    KeyPair keyPair = newKeyPair(512);
+    Path privateKey = keyDirectory.resolve("short-signing.key");
+    Files.write(privateKey, keyPair.getPrivate().getEncoded());
+
+    SecurityConfiguration configuration =
+        SecurityConfiguration.load(settings(privateKey), configurationFolder);
+
+    assertThat(configuration.rsaPrivateKey()).isEqualTo(keyPair.getPrivate());
+    assertThat(configuration.rsaPublicKey()).isEqualTo(keyPair.getPublic());
+  }
+
   // Each row hits a different way a key file is unusable; the error names the file and nothing is
   // written to the configuration folder.
   @ParameterizedTest
@@ -172,8 +185,14 @@ class SecurityConfigurationTest {
     assertThat(Files.readAllBytes(privateKeyFile)).isEqualTo(privateKey);
     assertThat(Files.readAllBytes(publicKeyFile)).isEqualTo(keyPair.getPublic().getEncoded());
     if (configurationFolder.getFileSystem().supportedFileAttributeViews().contains("posix")) {
-      assertThat(PosixFilePermissions.toString(Files.getPosixFilePermissions(publicKeyFile)))
-          .isEqualTo("rw-r--r--");
+      Path permissionReference =
+          Files.createTempFile(
+              configurationFolder,
+              "public-key-mode-reference",
+              ".tmp",
+              PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rw-r--r--")));
+      assertThat(Files.getPosixFilePermissions(publicKeyFile))
+          .isEqualTo(Files.getPosixFilePermissions(permissionReference));
     }
     assertThat(configuration.rsaPublicKey()).isEqualTo(keyPair.getPublic());
   }

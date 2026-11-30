@@ -758,6 +758,8 @@ public class UnityCatalogServer implements AutoCloseable {
      * writes {@code public_key.der} only if that file is missing. An existing non-CRT private key
      * requires its matching public key file. Defaults to {@code etc/conf}.
      *
+     * <p>Tests pass their own folder so concurrent servers do not share these files.
+     *
      * <p>Only these files move: {@code server.properties}, {@code hibernate.properties} and the
      * log4j configuration are still read from {@code etc/conf}.
      *

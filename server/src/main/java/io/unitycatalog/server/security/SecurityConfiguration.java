@@ -34,12 +34,13 @@ import org.slf4j.LoggerFactory;
 /**
  * The RSA key pair the server signs and checks its own tokens with.
  *
- * <p>The private key is read from the file set in {@code server.token-signing-private-key-file}: an
- * unencrypted PEM key (PKCS #8 or PKCS #1), or a PKCS #8 DER key with CRT fields. The public key is
- * derived from it once, when the configuration is loaded. Leaving the setting unset is deprecated:
- * the server then uses {@code private_key.der} in the UC configuration folder, deriving the public
- * key from it when possible and creating {@code public_key.der} only if it is missing. For older
- * private keys without CRT fields, it reads and verifies the matching {@code public_key.der}.
+ * <p>If {@code server.token-signing-private-key-file} is set, it must name an unencrypted PEM
+ * private key (PKCS #8 or PKCS #1) or a PKCS #8 DER private key. The key must contain CRT fields.
+ * The public key is derived from it once, when the configuration is loaded. Leaving the setting
+ * unset is deprecated: the server then uses {@code private_key.der} in the UC configuration folder,
+ * deriving the public key from it when possible and creating {@code public_key.der} only if it is
+ * missing. For older private keys without CRT fields, it reads and verifies the matching {@code
+ * public_key.der}.
  */
 public class SecurityConfiguration {
 
@@ -47,6 +48,8 @@ public class SecurityConfiguration {
 
   // Any RSA signature proves the pair matches; this is independent of the token algorithm.
   private static final String KEY_PAIR_CHECK_SIGNATURE_ALGORITHM = "SHA512withRSA";
+  private static final byte[] KEY_PAIR_CHECK_PROBE =
+      "unitycatalog-key-pair-check".getBytes(StandardCharsets.US_ASCII);
 
   // DER AlgorithmIdentifier for rsaEncryption (OID 1.2.840.113549.1.1.1) with NULL parameters.
   private static final byte[] RSA_ALGORITHM_IDENTIFIER = {
@@ -140,7 +143,6 @@ public class SecurityConfiguration {
   private static SecurityConfiguration fromPrivateKeyFile(Path privateKeyFile) {
     requireFile(privateKeyFile);
     RSAPrivateKey privateKey = readPrivateKey(privateKeyFile);
-    signProbe(privateKey, privateKeyFile);
     return new SecurityConfiguration(privateKey, publicKeyOf(privateKey, privateKeyFile));
   }
 
@@ -239,7 +241,7 @@ public class SecurityConfiguration {
     try {
       Signature verifier = Signature.getInstance(KEY_PAIR_CHECK_SIGNATURE_ALGORITHM);
       verifier.initVerify(publicKey);
-      verifier.update("unitycatalog-key-pair-check".getBytes(StandardCharsets.US_ASCII));
+      verifier.update(KEY_PAIR_CHECK_PROBE);
       if (!verifier.verify(signedProbe)) {
         throw new IllegalStateException(mismatchMessage);
       }
@@ -250,22 +252,23 @@ public class SecurityConfiguration {
 
   @SneakyThrows
   private static byte[] signProbe(RSAPrivateKey privateKey, Path privateKeyFile) {
-    byte[] probe = "unitycatalog-key-pair-check".getBytes(StandardCharsets.US_ASCII);
     Signature signer = Signature.getInstance(KEY_PAIR_CHECK_SIGNATURE_ALGORITHM);
     try {
       signer.initSign(privateKey);
-      signer.update(probe);
+      signer.update(KEY_PAIR_CHECK_PROBE);
       return signer.sign();
     } catch (InvalidKeyException | SignatureException e) {
       throw new IllegalStateException(
           "The private key in "
               + privateKeyFile.toAbsolutePath()
-              + " cannot sign with SHA512withRSA (RS512)",
+              + " cannot sign with "
+              + KEY_PAIR_CHECK_SIGNATURE_ALGORITHM
+              + " (RS512)",
           e);
     }
   }
 
-  // Installs the generated private key without replacing a key another starter already installed.
+  // Stages the generated key before installation; concurrent first starts are handled best-effort.
   private static void writeOwnerOnly(Path file, byte[] content) throws IOException {
     Path temporaryFile = null;
     try {
