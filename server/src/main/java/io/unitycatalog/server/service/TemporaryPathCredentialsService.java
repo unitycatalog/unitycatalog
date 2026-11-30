@@ -22,9 +22,13 @@ import java.util.Set;
 
 public class TemporaryPathCredentialsService implements UnityCatalogRestService {
   private final StorageCredentialVendor storageCredentialVendor;
+  private final ExternalLocationUtils externalLocationUtils;
 
-  public TemporaryPathCredentialsService(StorageCredentialVendor storageCredentialVendor) {
+  public TemporaryPathCredentialsService(
+      StorageCredentialVendor storageCredentialVendor,
+      ExternalLocationUtils externalLocationUtils) {
     this.storageCredentialVendor = storageCredentialVendor;
+    this.externalLocationUtils = externalLocationUtils;
   }
 
   private Set<CredentialContext.Privilege> pathOperationToPrivileges(PathOperation pathOperation) {
@@ -108,6 +112,7 @@ public class TemporaryPathCredentialsService implements UnityCatalogRestService 
           GenerateTemporaryPathCredential generateTemporaryPathCredential) {
     NormalizedURL location = NormalizedURL.from(generateTemporaryPathCredential.getUrl());
     ExternalLocationUtils.validateCloudStoragePath(location);
+    externalLocationUtils.validatePathAccess(location);
     return HttpResponse.ofJson(
         storageCredentialVendor.vendCredential(
             location,

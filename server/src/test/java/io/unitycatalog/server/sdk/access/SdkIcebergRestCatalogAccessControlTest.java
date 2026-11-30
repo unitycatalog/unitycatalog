@@ -316,7 +316,7 @@ public class SdkIcebergRestCatalogAccessControlTest extends SdkAccessControlBase
   }
 
   @ParameterizedTest
-  @ValueSource(strings = {"metadata", "manifests", "overlap"})
+  @ValueSource(strings = {"metadata", "manifests", "overlap", "url"})
   public void registrationRechecksStorageWithoutSideEffects(String change) throws Exception {
     createCommonTestUsers();
     String importerId = createTestUser(CREATOR_ONLY).getId();
@@ -341,7 +341,7 @@ public class SdkIcebergRestCatalogAccessControlTest extends SdkAccessControlBase
     Path file;
     var source =
         IcebergTestUtils.createTable(
-            root.resolve("orders"),
+            change.equals("url") ? root.resolve("narrow/orders") : root.resolve("orders"),
             new Schema(Types.NestedField.required(1, "id", Types.LongType.get())));
     try (var ignored = source.io()) {
       source
@@ -381,6 +381,15 @@ public class SdkIcebergRestCatalogAccessControlTest extends SdkAccessControlBase
                           .name("conflicting_volume")
                           .volumeType(VolumeType.EXTERNAL)
                           .storageLocation(root.resolve("orders").toString()));
+                } else if (change.equals("url")) {
+                  assertThat(
+                          locations
+                              .updateExternalLocation(
+                                  "registration_storage",
+                                  new UpdateExternalLocation()
+                                      .url(root.resolve("narrow").toUri().toString()))
+                              .getId())
+                      .isEqualTo(originalId);
                 } else {
                   locations.deleteExternalLocation("registration_storage", false);
                   assertThat(

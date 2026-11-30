@@ -252,7 +252,7 @@ public class ExternalLocationUtilsTest {
         .isInstanceOfSatisfying(
             BaseException.class,
             failure -> {
-              assertThat(failure.getErrorCode()).isEqualTo(ErrorCode.INVALID_ARGUMENT);
+              assertThat(failure.getErrorCode()).isEqualTo(ErrorCode.INTERNAL);
               assertThat(failure)
                   .hasMessageContaining("Cannot resolve local storage path")
                   .hasCauseInstanceOf(IOException.class);
@@ -401,9 +401,9 @@ public class ExternalLocationUtilsTest {
   public void storageLockFailureIsRetryable(RuntimeException lockFailure) {
     Session lockedSession = mock();
     SelectionQuery<MetastoreDAO> query = mock(SelectionQuery.class, RETURNS_SELF);
-    when(lockedSession.createSelectionQuery("FROM MetastoreDAO", MetastoreDAO.class))
+    when(lockedSession.createSelectionQuery("FROM MetastoreDAO ORDER BY id", MetastoreDAO.class))
         .thenReturn(query);
-    when(query.getSingleResult()).thenThrow(lockFailure);
+    when(query.getSingleResultOrNull()).thenThrow(lockFailure);
     assertThatThrownBy(() -> ExternalLocationUtils.lockStorageAllocation(lockedSession))
         .isInstanceOfSatisfying(
             BaseException.class,
@@ -415,6 +415,23 @@ public class ExternalLocationUtilsTest {
                   .hasMessage(
                       "Concurrent modification in progress on managed storage; retry the request.");
             });
+  }
+
+  @Test
+  public void storageLockUsesOneDeterministicRowAndRequiresInitialization() {
+    session.beginTransaction();
+    assertThatThrownBy(() -> ExternalLocationUtils.lockStorageAllocation(session))
+        .isInstanceOfSatisfying(
+            BaseException.class,
+            e -> {
+              assertThat(e.getErrorCode()).isEqualTo(ErrorCode.FAILED_PRECONDITION);
+              assertThat(e).hasMessageContaining("metastore must be initialized");
+            });
+    session.persist(MetastoreDAO.builder().id(UUID.randomUUID()).build());
+    session.persist(MetastoreDAO.builder().id(UUID.randomUUID()).build());
+    session.flush();
+    ExternalLocationUtils.lockStorageAllocation(session);
+    session.getTransaction().rollback();
   }
 
   @Test
@@ -452,6 +469,47 @@ public class ExternalLocationUtilsTest {
     assertThat(externalLocationUtils.getMapResourceIdsForPath(releasedPath))
         .containsOnlyKeys(SecurableType.EXTERNAL_LOCATION)
         .containsEntry(SecurableType.EXTERNAL_LOCATION, externalLocation.getId());
+  }
+
+  @ParameterizedTest
+  @ValueSource(strings = {"TABLE", "VOLUME", "MODEL_VERSION"})
+  public void pendingCleanupAllowsDisjointRawStorageRoot(String resourceType) {
+    NormalizedURL root = NormalizedURL.from("s3://bucket/warehouse");
+    session.beginTransaction();
+    new StorageCleanupTaskRepository(sessionFactory)
+        .create(
+            session,
+            ManagedResourceType.valueOf(resourceType),
+            UUID.randomUUID(),
+            "pending",
+            root + "/retired");
+    session.getTransaction().commit();
+    assertThat(externalLocationUtils.getMapResourceIdsForPath(root, true)).isEmpty();
+    ExternalLocationUtils.validateNotOverlapWithRegisteredTables(
+        session, NormalizedURL.from(root + "/__unitystorage/catalogs/" + UUID.randomUUID()));
+    assertPendingCleanupDenied(() -> externalLocationUtils.validatePathAccess(root));
+  }
+
+  @ParameterizedTest
+  @ValueSource(strings = {"abfs", "abfss"})
+  public void storedAzurePercentPathsRemainUnavailableForPathAccess(String scheme) {
+    String url = scheme + "://container@account.dfs.core.windows.net/legacy%20root";
+    session.beginTransaction();
+    session.persist(
+        ExternalLocationDAO.builder()
+            .id(UUID.randomUUID())
+            .name("legacy")
+            .url(url)
+            .credentialId(UUID.randomUUID())
+            .build());
+    session.getTransaction().commit();
+    assertThatThrownBy(
+            () ->
+                externalLocationUtils.getMapResourceIdsForPath(NormalizedURL.from(url + "/table")))
+        .isInstanceOfSatisfying(
+            BaseException.class,
+            e -> assertThat(e.getErrorCode()).isEqualTo(ErrorCode.INVALID_ARGUMENT))
+        .hasMessageContaining("must not contain percent escapes");
   }
 
   @ParameterizedTest

@@ -20,6 +20,14 @@ import io.unitycatalog.client.api.RegisteredModelsApi;
 import io.unitycatalog.client.api.SchemasApi;
 import io.unitycatalog.client.api.TablesApi;
 import io.unitycatalog.client.api.VolumesApi;
+import io.unitycatalog.client.delta.api.DeltaTablesApi;
+import io.unitycatalog.client.delta.model.DeltaCreateTableRequest;
+import io.unitycatalog.client.delta.model.DeltaPrimitiveType;
+import io.unitycatalog.client.delta.model.DeltaProtocol;
+import io.unitycatalog.client.delta.model.DeltaStructField;
+import io.unitycatalog.client.delta.model.DeltaStructFieldMetadata;
+import io.unitycatalog.client.delta.model.DeltaStructType;
+import io.unitycatalog.client.delta.model.DeltaTableType;
 import io.unitycatalog.client.model.AwsIamRoleRequest;
 import io.unitycatalog.client.model.CreateCatalog;
 import io.unitycatalog.client.model.CreateCredentialRequest;
@@ -425,13 +433,116 @@ public class IcebergRegisterTableTest extends BaseServerTest {
         "overlaps");
     volumes.deleteVolume(CATALOG + "." + NAMESPACE + ".volume");
     client.registerTable(CATALOG, NAMESPACE, request("table", file.toString()));
-    assertThatThrownBy(() -> volumes.createVolume(volume))
-        .isInstanceOfSatisfying(
-            ApiException.class,
-            e -> {
-              assertThat(e.getCode()).isEqualTo(400);
-              assertThat(e.getResponseBody()).contains("INVALID_ARGUMENT", "overlaps");
-            });
+    UUID id =
+        UUID.fromString(
+            tables.getTable(CATALOG + "." + NAMESPACE + ".table", null, null, null).getTableId());
+    for (boolean retired : List.of(false, true)) {
+      if (retired) {
+        client.dropTable(CATALOG, NAMESPACE, "table");
+        awaitStorageCleanup(id, directory);
+      }
+      assertThatThrownBy(() -> volumes.createVolume(volume))
+          .isInstanceOfSatisfying(
+              ApiException.class,
+              e -> {
+                assertThat(e.getCode()).isEqualTo(400);
+                assertThat(e.getResponseBody()).contains("INVALID_ARGUMENT", "overlaps");
+              });
+    }
+  }
+
+  @ParameterizedTest
+  @ValueSource(booleans = {false, true})
+  public void nativeExternalTableCreatesRejectRegisteredStorage(boolean retired) throws Exception {
+    Path directory = externalRoot.resolve("registered");
+    Path original = writeMetadata(directory);
+    client.registerTable(CATALOG, NAMESPACE, request("registered", original.toString()));
+    if (retired) {
+      UUID id =
+          UUID.fromString(
+              tables
+                  .getTable(CATALOG + "." + NAMESPACE + ".registered", null, null, null)
+                  .getTableId());
+      client.dropTable(CATALOG, NAMESPACE, "registered");
+      awaitStorageCleanup(id, directory);
+      original = writeMetadata(directory);
+    }
+    byte[] contents = Files.readAllBytes(original);
+    var delta = new DeltaTablesApi(TestUtils.createApiClient(serverConfig));
+    for (String location : List.of(directory.toString(), directory.resolve("child").toString())) {
+      for (boolean deltaApi : List.of(false, true)) {
+        assertThatThrownBy(
+                () -> {
+                  if (deltaApi) {
+                    delta.createTable(
+                        CATALOG,
+                        NAMESPACE,
+                        new DeltaCreateTableRequest()
+                            .name("overlap")
+                            .location(location)
+                            .tableType(DeltaTableType.EXTERNAL)
+                            .columns(
+                                new DeltaStructType()
+                                    .type("struct")
+                                    .fields(
+                                        List.of(
+                                            new DeltaStructField()
+                                                .name("id")
+                                                .type(new DeltaPrimitiveType().type("long"))
+                                                .metadata(new DeltaStructFieldMetadata())
+                                                .nullable(false))))
+                            .protocol(new DeltaProtocol().minReaderVersion(1).minWriterVersion(2))
+                            .lastCommitTimestampMs(0L));
+                  } else {
+                    tables.createTable(
+                        new CreateTable()
+                            .catalogName(CATALOG)
+                            .schemaName(NAMESPACE)
+                            .name("overlap")
+                            .tableType(TableType.EXTERNAL)
+                            .dataSourceFormat(DataSourceFormat.DELTA)
+                            .storageLocation(location));
+                  }
+                })
+            .isInstanceOfSatisfying(
+                ApiException.class,
+                e -> {
+                  assertThat(e.getCode()).isEqualTo(400);
+                  assertThat(e.getResponseBody()).contains("overlap");
+                });
+      }
+    }
+    try (Session session = hibernateConfigurator.getSessionFactory().openSession()) {
+      assertThat(
+              session
+                  .createSelectionQuery(
+                      "FROM TableInfoDAO WHERE name='overlap'", TableInfoDAO.class)
+                  .list())
+          .isEmpty();
+    }
+    assertThat(Files.readAllBytes(original)).isEqualTo(contents);
+  }
+
+  @Test
+  public void registrationCredentialFailureLeavesNoTable() throws Exception {
+    Path file = writeMetadata(externalRoot.resolve("orders"));
+    byte[] contents = Files.readAllBytes(file);
+    doAnswer(
+            invocation -> {
+              throw new io.unitycatalog.server.exception.BaseException(
+                  io.unitycatalog.server.exception.ErrorCode.UNAVAILABLE, "vend failed");
+            })
+        .when(fileOperations)
+        .getFileIOConfig(any(), any(), any());
+    assertIcebergApiException(
+        () -> client.registerTable(CATALOG, NAMESPACE, request("orders", file.toString())),
+        503,
+        "vend failed");
+    try (Session session = hibernateConfigurator.getSessionFactory().openSession()) {
+      assertThat(session.createSelectionQuery("FROM TableInfoDAO", TableInfoDAO.class).list())
+          .isEmpty();
+    }
+    assertThat(Files.readAllBytes(file)).isEqualTo(contents);
   }
 
   @ParameterizedTest

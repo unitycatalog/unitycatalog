@@ -123,14 +123,17 @@ public final class NormalizedURL {
   /**
    * Returns whether this URL identifies an entire cloud storage bucket or container.
    *
-   * <p>The decoded path is checked so equivalent root forms such as a trailing slash, normalized
-   * dot segments, and encoded slashes are treated consistently.
+   * <p>S3 and GCS object keys retain literal percent sequences. Azure paths use decoded segments.
    */
   public boolean isCloudStorageRoot() {
     URI uri = toUri();
     return switch (UriScheme.fromURI(uri)) {
       case S3, GS, ABFS, ABFSS -> {
-        String path = uri.getPath();
+        String path =
+            switch (UriScheme.fromURI(uri)) {
+              case S3, GS -> uri.getRawPath();
+              default -> uri.getPath();
+            };
         yield path == null || path.chars().allMatch(character -> character == '/');
       }
       default -> false;

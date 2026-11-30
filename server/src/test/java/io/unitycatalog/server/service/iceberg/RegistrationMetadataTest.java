@@ -18,12 +18,16 @@ import io.unitycatalog.server.service.credential.CredentialContext;
 import io.unitycatalog.server.utils.IcebergTestUtils;
 import io.unitycatalog.server.utils.LocalMappingFileIO;
 import io.unitycatalog.server.utils.NormalizedURL;
+import java.io.EOFException;
+import java.io.FileNotFoundException;
+import java.io.IOException;
 import java.net.SocketTimeoutException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.zip.GZIPOutputStream;
 import org.apache.iceberg.BaseTable;
 import org.apache.iceberg.DataFiles;
 import org.apache.iceberg.FileMetadata;
@@ -438,10 +442,12 @@ class RegistrationMetadataTest {
   }
 
   @ParameterizedTest
-  @ValueSource(strings = {"json", "manifest-list", "manifest", "unknown-spec"})
+  @ValueSource(strings = {"json", "gzip", "manifest-list", "manifest", "unknown-spec"})
   void rejectsMalformedRegistrationFiles(String kind) throws Exception {
-    if (kind.equals("json")) {
-      Path metadata = directory.resolve("table/metadata/broken.metadata.json");
+    if (kind.equals("json") || kind.equals("gzip")) {
+      Path metadata =
+          directory.resolve(
+              "table/metadata/broken.metadata.json" + (kind.equals("gzip") ? ".gz" : ""));
       Files.writeString(metadata, "{invalid json");
       assertThatThrownBy(
               () ->
@@ -490,6 +496,48 @@ class RegistrationMetadataTest {
       Files.writeString(Path.of(NormalizedURL.from(file).toUri()), "invalid avro content");
     }
     assertRejected(json, message);
+  }
+
+  @Test
+  void readsCompressedRegistrationMetadata() throws Exception {
+    Path metadata = directory.resolve("table/metadata/valid.metadata.json.gz");
+    try (var output = new GZIPOutputStream(Files.newOutputStream(metadata))) {
+      output.write(
+          TableMetadataParser.toJson(table.operations().current())
+              .getBytes(java.nio.charset.StandardCharsets.UTF_8));
+    }
+    assertThat(
+            service
+                .readRegistrationMetadata(
+                    NormalizedURL.from(metadata.toUri()), NormalizedURL.from(directory.toUri()))
+                .uuid())
+        .isEqualTo(table.operations().current().uuid());
+  }
+
+  @ParameterizedTest
+  @ValueSource(booleans = {false, true})
+  void classifiesMalformedReadCauses(boolean manifestRead) throws Exception {
+    appendRecord();
+    for (IOException failure :
+        List.of(new EOFException("truncated"), new FileNotFoundException("missing"))) {
+      FileOperations operations = mock();
+      FileIO unreadable = mock(FileIO.class, CALLS_REAL_METHODS);
+      when(unreadable.newInputFile(any(String.class))).thenThrow(new RuntimeIOException(failure));
+      if (manifestRead) {
+        when(operations.getFileIO(any())).thenReturn(new SimpleLocalFileIO(directory), unreadable);
+      } else {
+        when(operations.getFileIO(any())).thenReturn(unreadable);
+      }
+      assertThatThrownBy(
+              () ->
+                  new MetadataService(operations)
+                      .readRegistrationMetadata(
+                          NormalizedURL.from(table.operations().current().metadataFileLocation()),
+                          NormalizedURL.from(directory.toUri())))
+          .isInstanceOfSatisfying(
+              BaseException.class,
+              e -> assertThat(e.getErrorCode()).isEqualTo(ErrorCode.INVALID_ARGUMENT));
+    }
   }
 
   @ParameterizedTest

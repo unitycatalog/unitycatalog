@@ -155,6 +155,36 @@ public class ServerPropertiesTest {
   }
 
   @Test
+  public void testUnsupportedStorageRootFromFileOrEnvFailsStartup() {
+    for (Property property : List.of(Property.TABLE_STORAGE_ROOT, Property.MODEL_STORAGE_ROOT)) {
+      for (String root :
+          List.of(
+              "s3://bucket/data?query=1",
+              "gs://bucket/data#fragment",
+              "abfss://container@account.dfs.core.windows.net/data%20lake")) {
+        Properties values = new Properties();
+        values.setProperty(property.getKey(), root);
+        assertThatThrownBy(() -> new ServerProperties(values, Map.of()))
+            .isInstanceOfSatisfying(
+                BaseException.class,
+                e ->
+                    assertThat(e.getErrorCode())
+                        .isEqualTo(io.unitycatalog.server.exception.ErrorCode.INVALID_ARGUMENT));
+        assertThatThrownBy(
+                () ->
+                    new ServerProperties(
+                        new Properties(),
+                        Map.of(ServerProperties.envName(property.getKey()), root)))
+            .isInstanceOfSatisfying(
+                BaseException.class,
+                e ->
+                    assertThat(e.getErrorCode())
+                        .isEqualTo(io.unitycatalog.server.exception.ErrorCode.INVALID_ARGUMENT));
+      }
+    }
+  }
+
+  @Test
   public void testStoragePathValidator() {
     // Valid paths - local absolute and relative
     testValidProperty(Property.MODEL_STORAGE_ROOT, "/tmp/my-storage_123");

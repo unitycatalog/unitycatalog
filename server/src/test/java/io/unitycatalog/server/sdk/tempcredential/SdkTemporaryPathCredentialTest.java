@@ -13,10 +13,14 @@ import io.unitycatalog.server.base.ServerConfig;
 import io.unitycatalog.server.base.catalog.CatalogOperations;
 import io.unitycatalog.server.base.schema.SchemaOperations;
 import io.unitycatalog.server.exception.ErrorCode;
+import io.unitycatalog.server.persist.ManagedResourceType;
+import io.unitycatalog.server.persist.StorageCleanupTaskRepository;
 import io.unitycatalog.server.sdk.catalog.SdkCatalogOperations;
 import io.unitycatalog.server.sdk.schema.SdkSchemaOperations;
 import io.unitycatalog.server.utils.TestUtils;
+import java.util.Date;
 import java.util.List;
+import java.util.UUID;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.function.Executable;
@@ -112,6 +116,51 @@ public class SdkTemporaryPathCredentialTest extends BaseCRUDTestWithMockCredenti
                 new GenerateTemporaryPathCredential().url(url).operation(PathOperation.PATH_READ)),
         ErrorCode.INVALID_ARGUMENT,
         "Azure storage path ('" + url + "') must not contain percent escapes.");
+  }
+
+  @ParameterizedTest
+  @ValueSource(booleans = {false, true})
+  public void testPathCredentialsRejectCleanupWithoutAuthorization(boolean completed)
+      throws ApiException {
+    String root = getTestCloudPath("s3", true);
+    String retired = root + "/retired";
+    var factory = hibernateConfigurator.getSessionFactory();
+    factory.inTransaction(
+        session -> {
+          var task =
+              new StorageCleanupTaskRepository(factory)
+                  .create(
+                      session,
+                      ManagedResourceType.REGISTERED_TABLE,
+                      UUID.randomUUID(),
+                      "retired",
+                      retired);
+          if (completed) {
+            task.setCompletedAt(new Date());
+          }
+        });
+    for (String url : List.of(root, retired, retired + "/child")) {
+      for (PathOperation operation :
+          List.of(
+              PathOperation.PATH_READ,
+              PathOperation.PATH_READ_WRITE,
+              PathOperation.PATH_CREATE_TABLE)) {
+        TestUtils.assertApiException(
+            () ->
+                temporaryCredentialsApi.generateTemporaryPathCredentials(
+                    new GenerateTemporaryPathCredential().url(url).operation(operation)),
+            ErrorCode.PERMISSION_DENIED,
+            "Input path overlaps pending storage cleanup or a retired registered directory.");
+      }
+    }
+    String sibling = root + "/sibling";
+    assertTemporaryCredentials(
+        temporaryCredentialsApi.generateTemporaryPathCredentials(
+            new GenerateTemporaryPathCredential()
+                .url(sibling)
+                .operation(PathOperation.PATH_READ_WRITE)),
+        "s3",
+        sibling);
   }
 
   @Test

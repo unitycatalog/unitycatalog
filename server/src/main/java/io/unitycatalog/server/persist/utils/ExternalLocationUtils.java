@@ -142,7 +142,9 @@ public class ExternalLocationUtils {
    * For a input URL, find out the actual owner securables of the URL.
    *
    * <ul>
-   *   <li>If the URL overlaps a pending cleanup task, deny access.
+   *   <li>If the URL overlaps pending cleanup or a retired registered directory, deny path access.
+   *       A namespace raw storage root may contain these paths; its allocation is checked
+   *       separately.
    *   <li>If the URL is a parent path of one or more securable, we can not figure out the actual
    *       owner but have to deny the access
    *   <li>If the URL is under or the same path of any data securable, we'll figure out the UUID of
@@ -158,6 +160,20 @@ public class ExternalLocationUtils {
    */
   public Map<SecurableType, UUID> getMapResourceIdsForPath(NormalizedURL url) {
     return getMapResourceIdsForPath(url, /* isStorageRoot= */ false);
+  }
+
+  /**
+   * Rejects cleanup reservations before path credentials are vended, in either authorization mode.
+   */
+  public void validatePathAccess(NormalizedURL url) {
+    TransactionManager.executeWithTransaction(
+        sessionFactory,
+        session -> {
+          validateNoCleanupReservation(session, url, /* includeSubdir= */ true);
+          return null;
+        },
+        "Failed to check storage cleanup reservations",
+        /* readOnly= */ true);
   }
 
   /** A namespace storage root allocates a separate directory; it does not grant path access. */
@@ -178,12 +194,8 @@ public class ExternalLocationUtils {
   private Map<SecurableType, UUID> getMapResourceIdsForPath(
       Session session, NormalizedURL url, boolean isStorageRoot) {
     validateCloudStoragePath(url);
-    // 1. Cleanup tasks and completed registration cleanups reserve their paths.
-    if (hasCleanupReservationOverlap(session, url, !isStorageRoot)) {
-      throw new BaseException(
-          ErrorCode.PERMISSION_DENIED,
-          "Input path overlaps pending storage cleanup or a retired registered directory.");
-    }
+    // 1. A raw storage root grants allocation, not broad path credentials.
+    validateNoCleanupReservation(session, url, !isStorageRoot);
 
     // 2. Fail if it's parent of any of the data securable or external location
     if (!getAllEntityDAOsWithURLOverlap(
@@ -800,6 +812,18 @@ public class ExternalLocationUtils {
     return hasOverlap(session, url, STORAGE_CLEANUP_TASK_DAO_INFO, includeSubdir);
   }
 
+  private static void validateNoCleanupReservation(
+      Session session, NormalizedURL url, boolean includeSubdir) {
+    if (hasCleanupReservationOverlap(session, url, includeSubdir)
+        || (includeSubdir
+            && hasLocalStorageAlias(
+                session, url, List.of(REGISTERED_TABLE_RESERVATION_DAO_INFO)))) {
+      throw new BaseException(
+          ErrorCode.PERMISSION_DENIED,
+          "Input path overlaps pending storage cleanup or a retired registered directory.");
+    }
+  }
+
   private static boolean hasRegisteredTableReservationOverlap(Session session, NormalizedURL url) {
     return hasOverlap(session, url, REGISTERED_TABLE_RESERVATION_DAO_INFO, true)
         || hasLocalStorageAlias(session, url, List.of(REGISTERED_TABLE_RESERVATION_DAO_INFO));
@@ -1026,13 +1050,20 @@ public class ExternalLocationUtils {
    * read local filesystem identity while this lock is held.
    */
   public static void lockStorageAllocation(Session session) {
-    RepositoryUtils.unavailableOnLockFailure(
-        "managed storage",
-        () ->
-            session
-                .createSelectionQuery("FROM MetastoreDAO", MetastoreDAO.class)
-                .setHibernateLockMode(LockMode.PESSIMISTIC_WRITE)
-                .getSingleResult());
+    MetastoreDAO metastore =
+        RepositoryUtils.unavailableOnLockFailure(
+            "managed storage",
+            () ->
+                session
+                    .createSelectionQuery("FROM MetastoreDAO ORDER BY id", MetastoreDAO.class)
+                    .setMaxResults(1)
+                    .setHibernateLockMode(LockMode.PESSIMISTIC_WRITE)
+                    .getSingleResultOrNull());
+    if (metastore == null) {
+      throw new BaseException(
+          ErrorCode.FAILED_PRECONDITION,
+          "The metastore must be initialized before storage can be allocated.");
+    }
   }
 
   /** Prevents later creates from claiming an adopted directory, including after a drop. */

@@ -11,6 +11,8 @@ import java.nio.file.NoSuchFileException;
 import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.util.Locale;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 /**
  * Decides whether the server may create files at a caller-chosen local location for an external
@@ -28,6 +30,7 @@ import java.util.Locale;
  * external location or configured for the bucket.
  */
 public final class LocalStorageLocationValidator {
+  private static final Logger LOGGER = LoggerFactory.getLogger(LocalStorageLocationValidator.class);
 
   private LocalStorageLocationValidator() {}
 
@@ -117,14 +120,15 @@ public final class LocalStorageLocationValidator {
       } catch (NoSuchFileException e) {
         existing = existing.getParent();
       } catch (IOException e) {
+        LOGGER.warn("Cannot resolve local storage identity for {}", path, e);
         throw new BaseException(
-            ErrorCode.INVALID_ARGUMENT,
+            ErrorCode.INTERNAL,
             "Cannot resolve local storage paths; verify the server's filesystem access.",
             e);
       }
     }
     throw new BaseException(
-        ErrorCode.INVALID_ARGUMENT,
+        ErrorCode.INTERNAL,
         "Cannot resolve local storage paths; verify the server's filesystem access.");
   }
 

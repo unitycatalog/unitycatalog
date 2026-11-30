@@ -175,7 +175,8 @@ public class NormalizedURLTest {
         "s3://bucket///",
         "s3://bucket/.",
         "s3://bucket/a/..",
-        "s3://bucket/%2F",
+        "abfs://container@account.dfs.core.windows.net/%2F",
+        "abfss://container@account.dfs.core.windows.net/%2F",
         "s3://bucket?query",
         "s3://bucket#fragment",
         "gs://bucket/",
@@ -191,6 +192,10 @@ public class NormalizedURLTest {
       strings = {
         "s3://bucket/path",
         "gs://bucket/path",
+        "s3://bucket/%2F",
+        "s3://bucket/%2f%2F",
+        "gs://bucket/%2F",
+        "gs://bucket/%2f%2F",
         "abfs://container@account.dfs.core.windows.net/path",
         "abfss://container@account.dfs.core.windows.net/path",
         "file:///"

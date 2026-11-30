@@ -22,6 +22,7 @@ import java.util.UUID;
 import java.util.function.Consumer;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
+import java.util.zip.ZipException;
 import org.apache.avro.AvroRuntimeException;
 import org.apache.avro.InvalidAvroMagicException;
 import org.apache.hadoop.fs.Path;
@@ -70,7 +71,8 @@ public class MetadataService {
 
   /**
    * Reads existing metadata within an authorized storage boundary. The table directory must be a
-   * child of that boundary and contain all referenced files; registration never rewrites them.
+   * child of that boundary and contain retained manifests and their live files. Registration never
+   * rewrites them.
    */
   public TableMetadata readRegistrationMetadata(
       NormalizedURL metadataLocation, NormalizedURL storageRoot) {
@@ -184,6 +186,7 @@ public class MetadataService {
     for (int depth = 0; cause != null && depth < 64; depth++, cause = cause.getCause()) {
       if (cause instanceof JsonProcessingException
           || cause instanceof EOFException
+          || cause instanceof ZipException
           || cause instanceof InvalidAvroMagicException
           || cause instanceof FileNotFoundException) {
         return new BaseException(ErrorCode.INVALID_ARGUMENT, message, failure);

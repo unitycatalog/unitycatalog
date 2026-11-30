@@ -108,10 +108,10 @@ table, volume, model, or cleanup task remains at the path.
 Registration also rejects a table directory that contains the default managed table or model
 allocation directory, even when a covering external location grants access to it.
 
-All files referenced by retained snapshots must also be inside the table directory, including
-manifest lists, manifests, data files, and delete files. Previous metadata files and statistics files
-must also be strict descendants of the table directory. Configured data directories may equal the
-table directory or be below it. Configured metadata directories must be below it. Registration reads
+All retained manifest lists and manifests must be inside the table directory, as must the live data
+and delete files they reference. Previous metadata files and statistics files must also be strict
+descendants of the table directory. Configured data directories may equal the table directory or be
+below it. Configured metadata directories must be below it. Registration reads
 the retained snapshots' manifests to check these paths and rejects layouts that need access outside
 the table directory.
 Bucket-root and container-root external locations are supported; the metadata read uses a child
@@ -129,13 +129,15 @@ Registration rejects directory overlaps with tables, volumes, models, uncommitte
 pending storage cleanup, and retired registered directories. It also rejects shared storage roots
 and directories that contain them. The discovered table root is checked before manifest traversal
 and is checked again in the write transaction.
-Table, volume, model, catalog, and schema storage allocation checks registered directories and
-pending cleanup under a shared database lock, including when authorization is disabled. This is a
-server-wide allocation lock on the singleton metastore row: storage allocations serialize across
-namespaces and server instances that share the database, even when registration is disabled. This
+Table, volume, model, catalog, and schema storage allocation checks active registered tables and their
+pending or completed cleanup reservations under a shared database lock, including when authorization
+is disabled. This is a server-wide allocation lock on the metastore row: storage allocations serialize
+across namespaces and server instances that share the database, even when registration is disabled. This
 keeps a later registration from racing an allocation; it can reduce allocation throughput.
 Overlap checks treat `abfs` and `abfss` URLs for the same account, container, and path as one location,
 including URLs stored before registration was supported.
+This also applies to external-location create/update, path authorization, credential lookup, and
+external table and volume overlap checks.
 Registration accepts these Azure scheme aliases in embedded file paths and directory properties too.
 S3 and GCS paths retain literal percent sequences in table roots, metadata directories, file names,
 and partition keys. Credential policies use the same literal object keys as Iceberg: `sales%20data`
@@ -174,9 +176,11 @@ After cleanup completes, UC permanently reserves the registered directory. Do no
 another table, volume, model, or managed namespace: a storage delete from an expired cleanup attempt
 may still be in flight. Completed reservations are not retried by the cleanup worker.
 They do not keep the covering external location in use after cleanup completes. A new catalog or
-schema can use a parent raw storage root if its generated storage directory is disjoint. Path
+schema can use a parent raw storage root if its generated storage directory is disjoint. This also
+applies when cleanup below the raw root is still pending; the root itself grants no path access. Path
 credentials remain blocked for the retired directory and its ancestors and descendants, because
 credentials for an ancestor could allow writes into the retired directory.
+These cleanup reservation checks also apply when authorization is disabled.
 
 External Iceberg creates check directory overlaps under the allocation lock before storage writes
 or staged credential vending. External staged writes have no durable reservation. Stop these writers,
@@ -185,6 +189,10 @@ files and permits later registration after other writers stop.
 
 Malformed metadata or manifests return HTTP 400. Wrapped transport I/O failures return HTTP 503 so
 clients can retry. Legacy format-v1 metadata with embedded manifest paths remains supported.
+Registration obtains the response credentials before it saves the table. A credential-vending error
+therefore leaves no registered row. If a response is lost after the save, check whether the table
+exists before retrying; an occupied name returns HTTP 409. Unregister preserves the adopted files.
+An unreadable local filesystem identity fails closed with HTTP 500; the server log identifies the path.
 
 A taken table name returns HTTP 409. `overwrite=true` returns HTTP 400; use normal Iceberg commits to
 update a registered table. Both `server.iceberg-table.enabled` and `server.managed-table.enabled` must

@@ -4,13 +4,16 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatCode;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
+import io.unitycatalog.client.api.TablesApi;
 import io.unitycatalog.client.model.CreateCatalog;
+import io.unitycatalog.client.model.CreateExternalLocation;
 import io.unitycatalog.server.audit.AuditRecord;
 import io.unitycatalog.server.audit.CapturingAuditSink;
 import io.unitycatalog.server.base.BaseCRUDTestWithMockCredentials;
 import io.unitycatalog.server.base.ServerConfig;
 import io.unitycatalog.server.base.catalog.CatalogOperations;
 import io.unitycatalog.server.base.schema.SchemaOperations;
+import io.unitycatalog.server.persist.dao.TableInfoDAO;
 import io.unitycatalog.server.persist.utils.FileOperations;
 import io.unitycatalog.server.sdk.catalog.SdkCatalogOperations;
 import io.unitycatalog.server.sdk.schema.SdkSchemaOperations;
@@ -23,10 +26,15 @@ import io.unitycatalog.server.utils.ServerProperties.Property;
 import io.unitycatalog.server.utils.TestUtils;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.HashMap;
+import java.util.Map;
 import java.util.UUID;
 import java.util.stream.Stream;
 import lombok.SneakyThrows;
+import org.apache.iceberg.PartitionSpec;
 import org.apache.iceberg.Schema;
+import org.apache.iceberg.TableMetadata;
+import org.apache.iceberg.TableMetadataParser;
 import org.apache.iceberg.aws.s3.S3FileIOProperties;
 import org.apache.iceberg.azure.AzureProperties;
 import org.apache.iceberg.gcp.GCPProperties;
@@ -34,6 +42,7 @@ import org.apache.iceberg.io.FileIO;
 import org.apache.iceberg.io.SupportsPrefixOperations;
 import org.apache.iceberg.rest.credentials.Credential;
 import org.apache.iceberg.rest.requests.CreateTableRequest;
+import org.apache.iceberg.rest.requests.ImmutableRegisterTableRequest;
 import org.apache.iceberg.rest.responses.LoadCredentialsResponse;
 import org.apache.iceberg.rest.responses.LoadTableResponse;
 import org.apache.iceberg.types.Types;
@@ -42,6 +51,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.MethodSource;
+import org.junit.jupiter.params.provider.ValueSource;
 
 /**
  * Credential-vending integration for the Iceberg REST catalog, driven through the hand-rolled
@@ -59,6 +69,8 @@ public class IcebergRestCatalogCredentialVendingTest extends BaseCRUDTestWithMoc
   // Maps a registered cloud prefix to a local dir; kept so a test can register its catalog root and
   // resolve cloud locations back to local paths.
   private LocalMappingFileOperations mappingFileOperations;
+  private final Map<String, String> expectedCredentials =
+      new HashMap<>(EXPECTED_VENDED_S3_CREDENTIALS);
 
   @Override
   protected CatalogOperations createCatalogOperations(ServerConfig serverConfig) {
@@ -82,8 +94,7 @@ public class IcebergRestCatalogCredentialVendingTest extends BaseCRUDTestWithMoc
     // Map a registered cloud prefix to local files so the cloud file-IO path can run without a real
     // backend, validating UC vended the expected credentials before any access. The root is
     // registered after the server starts, so keep the instance.
-    mappingFileOperations =
-        new LocalMappingFileOperations(fileOperations, EXPECTED_VENDED_S3_CREDENTIALS);
+    mappingFileOperations = new LocalMappingFileOperations(fileOperations, expectedCredentials);
     return mappingFileOperations;
   }
 
@@ -126,6 +137,62 @@ public class IcebergRestCatalogCredentialVendingTest extends BaseCRUDTestWithMoc
             "abfs",
             AzureProperties.ADLS_SAS_TOKEN_PREFIX + CONFIGURED_BUCKET + ".dfs.core.windows.net",
             "test-sas-token"));
+  }
+
+  @ParameterizedTest
+  @ValueSource(strings = {"s3", "gs"})
+  public void registersLiteralPercentRootWithResponseCredentials(String scheme) throws Exception {
+    String credentialKey =
+        scheme.equals("s3") ? S3FileIOProperties.ACCESS_KEY_ID : GCPProperties.GCS_OAUTH2_TOKEN;
+    String credentialValue =
+        scheme.equals("s3") ? EchoAwsStsClient.RETURN_ACCESS_KEY : GCS_OAUTH_TOKEN;
+    if (scheme.equals("s3")) {
+      expectedCredentials.put(S3FileIOProperties.ACCESS_KEY_ID, EchoAwsStsClient.RETURN_ACCESS_KEY);
+      expectedCredentials.put(
+          S3FileIOProperties.SECRET_ACCESS_KEY, EchoAwsStsClient.RETURN_SECRET_KEY);
+      expectedCredentials.remove(S3FileIOProperties.SESSION_TOKEN);
+    }
+    String root = scheme + "://" + CONFIGURED_BUCKET + "/%2F";
+    externalLocationsApi.createExternalLocation(
+        new CreateExternalLocation()
+            .name("registration_storage")
+            .url(scheme + "://" + CONFIGURED_BUCKET)
+            .credentialName(AWS_CREDENTIAL_NAME));
+    Path local = testDirectoryRoot.resolve("literal");
+    mappingFileOperations.mapLocation(NormalizedURL.from(root), local);
+    Path metadata = local.resolve("metadata/v1.metadata.json");
+    Files.createDirectories(metadata.getParent());
+    TableMetadata original =
+        TableMetadata.newTableMetadata(
+            new Schema(Types.NestedField.required(1, "id", Types.LongType.get())),
+            PartitionSpec.unpartitioned(),
+            root,
+            Map.of());
+    Files.writeString(metadata, TableMetadataParser.toJson(original));
+    byte[] bytes = Files.readAllBytes(metadata);
+    var registered =
+        icebergClient.registerTable(
+            TestUtils.CATALOG_NAME,
+            TestUtils.SCHEMA_NAME,
+            ImmutableRegisterTableRequest.builder()
+                .name("literal")
+                .metadataLocation(root + "/metadata/v1.metadata.json")
+                .build());
+    assertThat(registered.config()).containsEntry(credentialKey, credentialValue);
+    assertThat(registered.tableMetadata().location()).isEqualTo(root);
+    assertThat(registered.tableMetadata().uuid()).isEqualTo(original.uuid());
+    var table =
+        new TablesApi(TestUtils.createApiClient(serverConfig))
+            .getTable(
+                TestUtils.CATALOG_NAME + "." + TestUtils.SCHEMA_NAME + ".literal",
+                null,
+                null,
+                null);
+    try (var session = hibernateConfigurator.getSessionFactory().openSession()) {
+      assertThat(session.get(TableInfoDAO.class, UUID.fromString(table.getTableId())).getUrl())
+          .isEqualTo(root);
+    }
+    assertThat(Files.readAllBytes(metadata)).isEqualTo(bytes);
   }
 
   /**

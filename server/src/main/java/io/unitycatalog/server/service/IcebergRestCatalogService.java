@@ -645,6 +645,11 @@ public class IcebergRestCatalogService extends AuthorizedService implements Regi
                         tableRepository.getIcebergRegistrationStorage(
                             catalog, namespace, location)),
                     "The registration storage boundary changed; retry the request."));
+    Map<String, String> config =
+        tableConfigService.getTableConfig(
+            NormalizedURL.from(metadata.location()),
+            READ_WRITE,
+            credentialsEndpoint(catalog, namespace, request.name()));
     TableInfo tableInfo =
         tableRepository.registerTableForIceberg(
             new CreateTable()
@@ -660,14 +665,7 @@ public class IcebergRestCatalogService extends AuthorizedService implements Regi
             storage);
     initializeHierarchicalAuthorization(
         tableInfo.getTableId(), schemaRepository.getSchemaIdOrThrow(catalog, namespace).toString());
-    return LoadTableResponse.builder()
-        .withTableMetadata(metadata)
-        .addAllConfig(
-            tableConfigService.getTableConfig(
-                NormalizedURL.from(tableInfo.getStorageLocation()),
-                READ_WRITE,
-                credentialsEndpoint(catalog, namespace, request.name())))
-        .build();
+    return LoadTableResponse.builder().withTableMetadata(metadata).addAllConfig(config).build();
   }
 
   /**
