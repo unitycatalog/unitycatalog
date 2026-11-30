@@ -1,15 +1,25 @@
 package io.unitycatalog.spark;
 
+import static io.unitycatalog.server.utils.IcebergViewTestUtils.nativeRequest;
+import static io.unitycatalog.server.utils.IcebergViewTestUtils.request;
 import static io.unitycatalog.server.utils.TestUtils.CATALOG_NAME;
 import static io.unitycatalog.server.utils.TestUtils.SCHEMA_NAME;
 import static io.unitycatalog.server.utils.TestUtils.assertIcebergApiException;
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
+import io.unitycatalog.client.api.SchemasApi;
+import io.unitycatalog.client.api.TablesApi;
+import io.unitycatalog.client.model.CreateSchema;
 import io.unitycatalog.client.model.TableInfo;
 import io.unitycatalog.server.utils.IcebergRestClient;
 import io.unitycatalog.server.utils.ServerProperties.Property;
 import java.util.List;
+import java.util.Map;
 import lombok.SneakyThrows;
+import org.apache.iceberg.catalog.Namespace;
+import org.apache.iceberg.rest.requests.ImmutableCreateViewRequest;
+import org.apache.iceberg.view.ImmutableViewVersion;
 import org.junit.jupiter.api.Test;
 
 /**
@@ -116,5 +126,59 @@ public class UCViewDDLIntegrationTest extends AbstractViewReadIntegrationTest {
   @SneakyThrows
   private TableInfo getServerTable(String fullName) {
     return tableOperations.getTable(fullName);
+  }
+
+  @Test
+  public void ucReaderResolvesIrcNamespaceWithoutAnIncompleteSparkContext() throws Exception {
+    session = createSparkSessionWithCatalogs(CATALOG_NAME);
+    var api = io.unitycatalog.server.utils.TestUtils.createApiClient(serverConfig);
+    var schemas = new SchemasApi(api);
+    var tables = new TablesApi(api);
+    schemas.createSchema(new CreateSchema().catalogName(CATALOG_NAME).name("relative_source"));
+    tables.createTable(
+        nativeRequest(
+            CATALOG_NAME, "relative_source", "source_view", "select cast(41 as bigint) as id"));
+    var template = request("relative_view", "spark", "select id from source_view");
+    var version =
+        ImmutableViewVersion.builder()
+            .from(template.viewVersion())
+            .defaultCatalog(null)
+            .defaultNamespace(Namespace.of("relative_source"))
+            .build();
+    new IcebergRestClient(serverConfig)
+        .createView(
+            CATALOG_NAME,
+            SCHEMA_NAME,
+            ImmutableCreateViewRequest.builder().from(template).viewVersion(version).build());
+    String view = CATALOG_NAME + "." + SCHEMA_NAME + ".relative_view";
+    String corrupt = CATALOG_NAME + "." + SCHEMA_NAME + ".corrupt_context";
+    boolean corruptCreated = false;
+    try {
+      assertThat(getServerTable(view).getProperties())
+          .doesNotContainKey("view.catalogAndNamespace.numParts")
+          .containsEntry("view.iceberg.defaultNamespace", "relative_source");
+      assertThat(sql("SELECT id FROM %s", view))
+          .extracting(row -> row.getLong(0))
+          .containsExactly(41L);
+      tables.createTable(
+          nativeRequest(
+                  CATALOG_NAME, SCHEMA_NAME, "corrupt_context", "select cast(1 as bigint) as id")
+              .properties(
+                  Map.of(
+                      "view.catalogAndNamespace.numParts",
+                      "2",
+                      "view.catalogAndNamespace.part.0",
+                      CATALOG_NAME)));
+      corruptCreated = true;
+      assertThatThrownBy(() -> sql("SELECT * FROM %s", corrupt))
+          .hasStackTraceContaining("view.catalogAndNamespace.part.1");
+    } finally {
+      tables.deleteTable(view);
+      if (corruptCreated) {
+        tables.deleteTable(corrupt);
+      }
+      tables.deleteTable(CATALOG_NAME + ".relative_source.source_view");
+      schemas.deleteSchema(CATALOG_NAME + ".relative_source", true);
+    }
   }
 }

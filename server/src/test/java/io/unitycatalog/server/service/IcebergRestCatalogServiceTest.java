@@ -44,6 +44,7 @@ import io.unitycatalog.server.utils.NormalizedURL;
 import io.unitycatalog.server.utils.ServerProperties;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.UUID;
 import java.util.stream.Stream;
 import org.apache.iceberg.MetadataUpdate;
@@ -110,7 +111,8 @@ public class IcebergRestCatalogServiceTest {
     UUID authorizedId = UUID.randomUUID();
     UUID snapshotId = UUID.randomUUID();
     when(tableRepository.getIcebergView("cat", "ns", "v"))
-        .thenReturn(new TableInfo().tableId(snapshotId.toString()));
+        .thenReturn(
+            new TableRepository.ViewState(new TableInfo().tableId(snapshotId.toString()), true));
     var context = ServiceRequestContext.of(HttpRequest.of(HttpMethod.GET, "/"));
     context.setAttr(
         UnityAccessDecorator.RESULT_FILTER_ATTR,
@@ -172,7 +174,8 @@ public class IcebergRestCatalogServiceTest {
     var views = authorizedViewService();
     UUID viewId = UUID.randomUUID();
     TableInfo view = new TableInfo().tableId(viewId.toString());
-    when(tableRepository.getIcebergView("cat", "ns", "v")).thenReturn(view);
+    when(tableRepository.getIcebergView("cat", "ns", "v"))
+        .thenReturn(new TableRepository.ViewState(view, true));
     var filter = mock(ResultFilter.class);
     when(filter.filterResult(SecurableType.TABLE, view, null)).thenReturn(view);
     var context = ServiceRequestContext.of(HttpRequest.of(HttpMethod.DELETE, "/"));
@@ -645,5 +648,24 @@ public class IcebergRestCatalogServiceTest {
     verify(metadataService)
         .writeTableMetadata(any(), written.capture(), eq(NormalizedURL.from(TABLE_LOCATION)));
     return written.getValue();
+  }
+
+  @ParameterizedTest
+  @org.junit.jupiter.params.provider.CsvSource({
+    "false,false",
+    "false,true",
+    "true,false",
+    "true,true"
+  })
+  public void tableAndViewCapabilitiesAreIndependent(boolean tables, boolean views) {
+    when(serverProperties.isIcebergTableEnabled()).thenReturn(tables);
+    when(serverProperties.isIcebergViewEnabled()).thenReturn(views);
+    var endpoints = newService().config(Optional.of("cat")).endpoints();
+    for (var endpoint :
+        List.of(Endpoint.V1_CREATE_VIEW, Endpoint.V1_VIEW_EXISTS, Endpoint.V1_DELETE_VIEW)) {
+      assertThat(endpoints.contains(endpoint)).as(endpoint.toString()).isEqualTo(views);
+    }
+    assertThat(endpoints.contains(Endpoint.V1_CREATE_TABLE)).isEqualTo(tables);
+    assertThat(endpoints).doesNotContain(Endpoint.V1_LIST_VIEWS, Endpoint.V1_UPDATE_VIEW);
   }
 }

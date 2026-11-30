@@ -1,6 +1,7 @@
 package io.unitycatalog.server.service.iceberg;
 
 import io.unitycatalog.server.model.TableInfo;
+import io.unitycatalog.server.utils.Constants;
 import java.util.HashSet;
 import java.util.Map;
 import java.util.Set;
@@ -13,6 +14,7 @@ import org.apache.iceberg.exceptions.BadRequestException;
 import org.apache.iceberg.view.ImmutableSQLViewRepresentation;
 import org.apache.iceberg.view.ImmutableViewVersion;
 import org.apache.iceberg.view.ViewMetadata;
+import org.apache.iceberg.view.ViewProperties;
 
 /** Projects the current native Spark view definition as an Iceberg snapshot. */
 final class NativeViewMetadata {
@@ -32,6 +34,10 @@ final class NativeViewMetadata {
       throw new BadRequestException("Native views require SQL and at least one output column");
     }
     Map<String, String> properties = new TreeMap<>(info.getProperties());
+    // These native user properties must not select an origin or configure projected history.
+    properties.remove(Constants.ICEBERG_VIEW_PROPERTY);
+    properties.remove(Constants.ICEBERG_VIEW_DEFAULT_NAMESPACE);
+    properties.remove(ViewProperties.VERSION_HISTORY_SIZE);
     Set<String> supported = new HashSet<>();
     // With no saved catalog, Iceberg resolves names in the catalog that loaded the view.
     String catalog = null;
@@ -111,7 +117,8 @@ final class NativeViewMetadata {
         throw new BadRequestException("Ambiguous native view query output: %s", name);
       }
       // Spark can interpret punctuation inside backticks as a regex column selector.
-      if (name.isEmpty() || !name.chars().allMatch(c -> Character.isLetterOrDigit(c) || c == '_')) {
+      if (name.isEmpty()
+          || !name.codePoints().allMatch(c -> Character.isLetterOrDigit(c) || c == '_')) {
         throw new BadRequestException(
             "Native view query output names must contain only letters, digits, or underscores: %s",
             name);

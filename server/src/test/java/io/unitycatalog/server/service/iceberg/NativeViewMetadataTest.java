@@ -66,6 +66,19 @@ class NativeViewMetadataTest {
   }
 
   @Test
+  void userPropertiesCannotSelectTheIrcCreationContext() {
+    var properties =
+        Map.of("view.iceberg", "true", "view.iceberg.defaultNamespace", "other_schema");
+    var info = view(properties);
+    var metadata = NativeViewMetadata.from(info, "file:/views/");
+    assertThat(metadata.currentVersion().defaultCatalog()).isNull();
+    assertThat(metadata.currentVersion().defaultNamespace()).isEqualTo(Namespace.of("schema"));
+    assertThat(metadata.properties())
+        .doesNotContainKeys("view.iceberg", "view.iceberg.defaultNamespace");
+    assertThat(info.getProperties()).isEqualTo(properties);
+  }
+
+  @Test
   void fallsBackToDeclaredNamesAndKeepsQueryComments() {
     var info = view(Map.of());
     info.setViewDefinition("SELECT /* note */ 1 AS `select` -- comment\n; ");
@@ -184,5 +197,65 @@ class NativeViewMetadataTest {
     assertThatThrownBy(() -> NativeViewMetadata.from(info, "file:/views/"))
         .isInstanceOf(BadRequestException.class)
         .hasMessageContaining("output column");
+  }
+
+  @Test
+  void nativeHistoryPropertiesDoNotConfigureTheIcebergProjection() {
+    for (String value : List.of("0", "-1", "invalid", "2147483648")) {
+      var info = view(Map.of("version.history.num-entries", value));
+      var metadata = NativeViewMetadata.from(info, "uc://views/test");
+      assertThat(metadata.uuid()).isEqualTo(info.getTableId());
+      assertThat(metadata.properties()).doesNotContainKey("version.history.num-entries");
+      assertThat(info.getProperties()).containsEntry("version.history.num-entries", value);
+    }
+  }
+
+  @Test
+  void supplementaryUnicodeLettersAreValidOutputNames() {
+    String name = Character.toString(0x10400);
+    var info = view(Map.of("view.query.out.numCols", "1", "view.query.out.col.0", name));
+    assertThat(
+            ViewMetadataService.sparkSql(
+                NativeViewMetadata.from(info, "uc://views/test").currentVersion()))
+        .contains("`" + name + "`");
+  }
+
+  @Test
+  void countErrorsAreNotHiddenByMissingPartsAndSettingsErrorsRemainActionable() {
+    for (var properties :
+        List.of(
+            Map.of(
+                "view.catalogAndNamespace.numParts",
+                "3",
+                "view.catalogAndNamespace.part.0",
+                "c",
+                "view.catalogAndNamespace.part.1",
+                "s",
+                "view.catalogAndNamespace.part.2",
+                "t"),
+            Map.of(
+                "view.catalogAndNamespace.numParts",
+                "0",
+                "view.catalogAndNamespace.part.0",
+                "c"))) {
+      assertThatThrownBy(() -> NativeViewMetadata.from(view(properties), "uc://views/test"))
+          .isInstanceOf(BadRequestException.class)
+          .hasMessageContaining("catalog and one namespace");
+    }
+    assertThatThrownBy(
+            () ->
+                NativeViewMetadata.from(
+                    view(Map.of("view.query.out.numCols", "0", "view.query.out.col.0", "id")),
+                    "uc://views/test"))
+        .isInstanceOf(BadRequestException.class)
+        .hasMessageContaining("output count");
+    assertThatThrownBy(
+            () ->
+                NativeViewMetadata.from(
+                    view(Map.of("view.sqlConfig.spark.sql.caseSensitive", "true")),
+                    "uc://views/test"))
+        .isInstanceOf(BadRequestException.class)
+        .hasMessageContaining("spark.sql.caseSensitive")
+        .hasMessageContaining("Unity Catalog");
   }
 }

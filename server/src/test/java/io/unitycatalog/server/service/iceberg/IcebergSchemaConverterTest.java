@@ -32,24 +32,25 @@ public class IcebergSchemaConverterTest {
             .mapToObj(i -> Types.NestedField.optional(i + 1, "c" + i, Types.LongType.get()))
             .toList();
     var allowed =
-        IcebergSchemaConverter.toColumnInfos(new Schema(fields.subList(0, Short.MAX_VALUE + 1)));
+        IcebergSchemaConverter.toViewColumnInfos(
+            new Schema(fields.subList(0, Short.MAX_VALUE + 1)));
     assertThat(allowed.get(Short.MAX_VALUE).getPosition()).isEqualTo((int) Short.MAX_VALUE);
-    assertThatThrownBy(() -> IcebergSchemaConverter.toColumnInfos(new Schema(fields)))
+    assertThatThrownBy(() -> IcebergSchemaConverter.toViewColumnInfos(new Schema(fields)))
         .isInstanceOf(BadRequestException.class)
         .hasMessageContaining("32768");
-    for (String name : List.of("a".repeat(256), "a\0b")) {
+    for (String name : List.of("a".repeat(256), Character.toString(0x1F600).repeat(128), "a\0b")) {
       var invalid = new Schema(Types.NestedField.optional(1, name, Types.LongType.get()));
-      assertThatThrownBy(() -> IcebergSchemaConverter.toColumnInfos(invalid))
+      assertThatThrownBy(() -> IcebergSchemaConverter.toViewColumnInfos(invalid))
           .isInstanceOf(BadRequestException.class)
           .hasMessageContaining("Column names");
     }
-    String unicodeName = Character.toString(0x1F600).repeat(255);
+    String unicodeName = Character.toString(0x1F600).repeat(127) + "a";
     var allowedName = new Schema(Types.NestedField.optional(1, unicodeName, Types.LongType.get()));
-    assertThat(IcebergSchemaConverter.toColumnInfos(allowedName).get(0).getName())
+    assertThat(IcebergSchemaConverter.toViewColumnInfos(allowedName).get(0).getName())
         .isEqualTo(unicodeName);
     for (String comment : List.of("a".repeat(65536), "a\0b")) {
       var invalid = new Schema(Types.NestedField.optional(1, "id", Types.LongType.get(), comment));
-      assertThatThrownBy(() -> IcebergSchemaConverter.toColumnInfos(invalid))
+      assertThatThrownBy(() -> IcebergSchemaConverter.toViewColumnInfos(invalid))
           .isInstanceOf(BadRequestException.class)
           .hasMessageContaining("Column comments");
     }
@@ -59,7 +60,7 @@ public class IcebergSchemaConverterTest {
                 1,
                 "s",
                 Types.StructType.of(Types.NestedField.optional(2, "a\0b", Types.LongType.get()))));
-    assertThatThrownBy(() -> IcebergSchemaConverter.toColumnInfos(nestedNul))
+    assertThatThrownBy(() -> IcebergSchemaConverter.toViewColumnInfos(nestedNul))
         .isInstanceOf(BadRequestException.class)
         .hasMessageContaining("Column type metadata");
     String oversizedText = "x".repeat(16777216);
@@ -70,7 +71,7 @@ public class IcebergSchemaConverterTest {
                   1,
                   "s",
                   Types.StructType.of(Types.NestedField.optional(2, name, Types.LongType.get()))));
-      assertThatThrownBy(() -> IcebergSchemaConverter.toColumnInfos(oversized))
+      assertThatThrownBy(() -> IcebergSchemaConverter.toViewColumnInfos(oversized))
           .isInstanceOf(BadRequestException.class)
           .hasMessageContaining("Column type metadata");
     }
@@ -441,5 +442,78 @@ public class IcebergSchemaConverterTest {
     assertThat(scoresJson.get("keyType").asText()).isEqualTo("string");
     assertThat(scoresJson.get("valueType").asText()).isEqualTo("double");
     assertThat(scoresJson.get("valueContainsNull").asBoolean()).isFalse();
+  }
+
+  @Test
+  void rejectsCharVarcharMetadataAtEveryDepth() {
+    String field =
+        "{\"name\":\"v\",\"type\":\"string\",\"nullable\":false,"
+            + "\"metadata\":{\"__CHAR_VARCHAR_TYPE_STRING\":\"char(10)\"}}";
+    String nested =
+        "{\"name\":\"v\",\"nullable\":false,\"metadata\":{},\"type\":{"
+            + "\"type\":\"array\",\"containsNull\":true,"
+            + "\"elementType\":{\"type\":\"struct\",\"fields\":["
+            + field
+            + "]}}}";
+    for (String json : List.of(field, nested)) {
+      assertThatThrownBy(() -> IcebergSchemaConverter.toIcebergSchema(List.of(nativeColumn(json))))
+          .isInstanceOf(BadRequestException.class)
+          .hasMessageContaining("CHAR/VARCHAR");
+    }
+  }
+
+  @Test
+  void tableConversionKeepsExistingMultibyteComments() {
+    String comment = "界".repeat(30000);
+    var schema = new Schema(Types.NestedField.optional(1, "id", Types.LongType.get(), comment));
+    assertThat(IcebergSchemaConverter.toColumnInfos(schema).get(0).getComment()).isEqualTo(comment);
+    assertThatThrownBy(() -> IcebergSchemaConverter.toViewColumnInfos(schema))
+        .isInstanceOf(BadRequestException.class)
+        .hasMessageContaining("comments");
+  }
+
+  @Test
+  void redundantNativeTypesMustAgreeWhileEquivalentDdlAliasesAreAccepted() {
+    var column =
+        nativeColumn("{\"name\":\"v\",\"type\":\"integer\",\"nullable\":false,\"metadata\":{}}");
+    column.typeText("BIGINT");
+    assertThatThrownBy(() -> IcebergSchemaConverter.toIcebergSchema(List.of(column)))
+        .isInstanceOf(BadRequestException.class)
+        .hasMessageContaining("type representations disagree");
+    for (String text : List.of("INT", "integer", " int ")) {
+      column.typeText(text);
+      assertThat(IcebergSchemaConverter.toIcebergSchema(List.of(column)).findType("v"))
+          .isEqualTo(Types.IntegerType.get());
+    }
+    column.typeText("int").typeName(ColumnTypeName.LONG);
+    assertThatThrownBy(() -> IcebergSchemaConverter.toIcebergSchema(List.of(column)))
+        .isInstanceOf(BadRequestException.class)
+        .hasMessageContaining("type representations disagree");
+    var decimal =
+        nativeColumn(
+            "{\"name\":\"v\",\"type\":\"decimal(8,2)\",\"nullable\":false,\"metadata\":{}}");
+    for (var precisionScale : List.of(List.of(9, 2), List.of(8, 3))) {
+      decimal.typePrecision(precisionScale.get(0)).typeScale(precisionScale.get(1));
+      assertThatThrownBy(() -> IcebergSchemaConverter.toIcebergSchema(List.of(decimal)))
+          .isInstanceOf(BadRequestException.class)
+          .hasMessageContaining("precision or scale");
+    }
+    column.typeText("int collate UTF8_BINARY").typeName(ColumnTypeName.INT);
+    assertThatThrownBy(() -> IcebergSchemaConverter.toIcebergSchema(List.of(column)))
+        .isInstanceOf(BadRequestException.class)
+        .hasMessageContaining("type representations disagree");
+    var nested =
+        nativeColumn(
+            """
+            {"name":"v","type":{"type":"struct","fields":[{"name":"Long","type":"integer"}]},
+             "nullable":false,"metadata":{}}
+            """);
+    nested.typeText("STRUCT<`Long`: INTEGER>");
+    assertThat(IcebergSchemaConverter.toIcebergSchema(List.of(nested)).findType("v.Long"))
+        .isEqualTo(Types.IntegerType.get());
+    nested.typeText("struct<long: int>");
+    assertThatThrownBy(() -> IcebergSchemaConverter.toIcebergSchema(List.of(nested)))
+        .isInstanceOf(BadRequestException.class)
+        .hasMessageContaining("type representations disagree");
   }
 }

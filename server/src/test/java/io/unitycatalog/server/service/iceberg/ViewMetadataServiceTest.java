@@ -85,7 +85,8 @@ class ViewMetadataServiceTest {
             .build();
     var metadata =
         ViewMetadataService.from(
-            view(ImmutableCreateViewRequest.builder().from(request).viewVersion(version).build()));
+            view(ImmutableCreateViewRequest.builder().from(request).viewVersion(version).build()),
+            true);
     assertThat(metadata.currentVersion().versionId()).isEqualTo(1);
     assertThat(metadata.currentVersion().timestampMillis()).isEqualTo(100L);
     assertThat(metadata.history()).hasSize(1);
@@ -95,20 +96,22 @@ class ViewMetadataServiceTest {
   @Test
   void metadataLocationIsStableAndTracksDefinitionAndPropertyChanges() {
     var stored = view(IcebergViewTestUtils.request("v", "spark", "select 1 as id"));
-    var first = ViewMetadataService.from(stored);
-    assertThat(ViewMetadataService.from(stored).metadataFileLocation())
+    var first = ViewMetadataService.from(stored, true);
+    assertThat(ViewMetadataService.from(stored, true).metadataFileLocation())
         .isEqualTo(first.metadataFileLocation());
     stored.viewDefinition("select 2 as id");
-    var changed = ViewMetadataService.from(stored);
+    var changed = ViewMetadataService.from(stored, true);
     assertThat(changed.metadataFileLocation()).isNotEqualTo(first.metadataFileLocation());
     assertThat(ViewMetadataService.sparkSql(changed.currentVersion())).isEqualTo("select 2 as id");
     stored.putPropertiesItem("tag", "value");
-    var tagged = ViewMetadataService.from(stored);
+    var tagged = ViewMetadataService.from(stored, true);
     assertThat(tagged.metadataFileLocation()).isNotEqualTo(changed.metadataFileLocation());
     stored.updatedAt(101L);
-    assertThat(ViewMetadataService.from(stored).currentVersion().timestampMillis()).isEqualTo(100L);
-    assertThat(ViewMetadataService.from(stored).history().get(0).timestampMillis()).isEqualTo(100L);
-    assertThat(ViewMetadataService.from(stored).metadataFileLocation())
+    assertThat(ViewMetadataService.from(stored, true).currentVersion().timestampMillis())
+        .isEqualTo(100L);
+    assertThat(ViewMetadataService.from(stored, true).history().get(0).timestampMillis())
+        .isEqualTo(100L);
+    assertThat(ViewMetadataService.from(stored, true).metadataFileLocation())
         .isNotEqualTo(tagged.metadataFileLocation());
   }
 
@@ -127,7 +130,9 @@ class ViewMetadataServiceTest {
             view(ImmutableCreateViewRequest.builder().from(request).viewVersion(version).build());
         assertThat(stored.getProperties().containsKey("view.catalogAndNamespace.part.0"))
             .isEqualTo(catalog != null);
-        var metadata = ViewMetadataService.from(stored);
+        assertThat(stored.getProperties().containsKey("view.catalogAndNamespace.numParts"))
+            .isEqualTo(catalog != null);
+        var metadata = ViewMetadataService.from(stored, true);
         assertThat(metadata.currentVersion().defaultCatalog()).isEqualTo(catalog);
         assertThat(metadata.currentVersion().defaultNamespace()).isEqualTo(namespace);
         assertThat(ViewMetadataService.sparkSql(metadata.currentVersion()))
@@ -212,19 +217,30 @@ class ViewMetadataServiceTest {
   void nativeReadersDeriveOneStableInlineSnapshot() {
     var request = IcebergViewTestUtils.request("v", "spark", "select cast(1 as bigint) as id");
     var stored = view(request).properties(Map.of()).schemaName("source_ns");
-    var first = ViewMetadataService.from(stored);
+    var first = ViewMetadataService.from(stored, false);
     assertThat(
             java.util.stream.IntStream.range(0, 16)
                 .parallel()
-                .mapToObj(i -> ViewMetadataService.from(stored).metadataFileLocation())
+                .mapToObj(i -> ViewMetadataService.from(stored, false).metadataFileLocation())
                 .toList())
         .containsOnly(first.metadataFileLocation());
     assertThat(stored.getProperties()).isEmpty();
     assertThat(stored.getViewDefinition()).isEqualTo("select cast(1 as bigint) as id");
     stored.viewDefinition("select cast(2 as bigint) as id");
-    assertThat(ViewMetadataService.from(stored).metadataFileLocation())
+    assertThat(ViewMetadataService.from(stored, false).metadataFileLocation())
         .isNotEqualTo(first.metadataFileLocation());
-    assertThat(ViewMetadataService.from(stored).currentVersion().defaultNamespace())
+    assertThat(ViewMetadataService.from(stored, false).currentVersion().defaultNamespace())
         .isEqualTo(Namespace.of("source_ns"));
+  }
+
+  @Test
+  void acceptsTheMinimumPositiveHistorySize() {
+    var request =
+        ImmutableCreateViewRequest.builder()
+            .from(IcebergViewTestUtils.request("v", "spark", "select 1 as id"))
+            .properties(Map.of("version.history.num-entries", "1"))
+            .build();
+    assertThat(ViewMetadataService.nativeProperties(request))
+        .containsEntry("version.history.num-entries", "1");
   }
 }

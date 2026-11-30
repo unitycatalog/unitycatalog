@@ -950,6 +950,35 @@ public class UCViewProxySuite {
         .isEqualTo("COMPENSATION");
   }
 
+  @Test
+  public void relativeIrcContextUsesTheReaderRegistrationAndRequiresEverySparkPart()
+      throws Exception {
+    var row =
+        stubPlainView()
+            .catalogName("backend_catalog")
+            .properties(Map.of("view.iceberg.defaultNamespace", "source_schema"));
+    var loaded = proxyViews.loadView(Identifier.of(NAMESPACE, "v1"));
+    assertThat(loaded.currentCatalog()).isEqualTo(CATALOG_NAME);
+    assertThat(loaded.currentNamespace()).containsExactly("source_schema");
+    assertThat(loaded.properties()).doesNotContainKey("view.iceberg.defaultNamespace");
+    for (var properties :
+        List.of(
+            Map.of(
+                "view.catalogAndNamespace.numParts",
+                "2",
+                "view.catalogAndNamespace.part.1",
+                "source_schema"),
+            Map.of(
+                "view.catalogAndNamespace.numParts",
+                "2",
+                "view.catalogAndNamespace.part.0",
+                "saved_catalog"))) {
+      row.properties(properties);
+      assertThatThrownBy(() -> proxyViews.loadView(Identifier.of(NAMESPACE, "v1")))
+          .hasMessageContaining("Corrupted view metadata");
+    }
+  }
+
   private static final String PLAIN_VIEW_QUERY = "SELECT 1 AS c";
 
   /** A plain-view builder matching {@link #stubPlainView()} (single int column {@code c}). */

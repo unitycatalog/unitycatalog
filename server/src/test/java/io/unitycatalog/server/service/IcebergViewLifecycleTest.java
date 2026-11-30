@@ -183,6 +183,10 @@ public class IcebergViewLifecycleTest extends BaseServerTest {
           .isInstanceOf(org.apache.iceberg.exceptions.NoSuchTableException.class);
       assertThat(catalog.viewExists(id)).isTrue();
       assertThat(catalog.loadView(id).uuid()).isEqualTo(created.uuid());
+      assertThat(catalog.loadView(id).schema().columns())
+          .extracting(Types.NestedField::name)
+          .containsExactly("id", "second");
+      assertThat(catalog.dropView(TableIdentifier.of("missing_namespace", "v"))).isFalse();
       assertThat(client.loadView(CAT, NS, "v").metadataLocation())
           .isEqualTo(loaded.metadataLocation());
       assertIcebergApiException(
@@ -523,5 +527,196 @@ public class IcebergViewLifecycleTest extends BaseServerTest {
       assertThat(nativeApi.getTable(CAT + "." + NS + "." + name, true, false, false))
           .isEqualTo(before);
     }
+  }
+
+  @Test
+  public void nativeOriginCannotBeSelectedThroughUserProperties() throws Exception {
+    var before =
+        nativeApi.createTable(
+            nativeRequest(CAT, NS, "origin", "select cast(1 as bigint) as id")
+                .properties(
+                    Map.of(
+                        "view.iceberg",
+                        "true",
+                        "view.sqlConfig.spark.sql.session.timeZone",
+                        "UTC")));
+    assertIcebergApiException(() -> client.loadView(CAT, NS, "origin"), 400, "session.timeZone");
+    assertIcebergApiException(() -> client.dropView(CAT, NS, "origin"), 400, "UC Tables API");
+    assertThat(nativeApi.getTable(CAT + "." + NS + ".origin", true, false, false))
+        .isEqualTo(before);
+  }
+
+  @Test
+  public void nativeUserContextCannotRedirectTheUcOrIrcReader() throws Exception {
+    nativeApi.createTable(
+        nativeRequest(CAT, NS, "user_context", "select cast(1 as bigint) as id")
+            .properties(Map.of("view.iceberg.defaultNamespace", "other_schema")));
+    assertThat(
+            nativeApi
+                .getTable(CAT + "." + NS + ".user_context", true, false, false)
+                .getProperties())
+        .doesNotContainKey("view.iceberg.defaultNamespace");
+    var version = client.loadView(CAT, NS, "user_context").metadata().currentVersion();
+    assertThat(version.defaultCatalog()).isNull();
+    assertThat(version.defaultNamespace()).isEqualTo(Namespace.of(NS));
+  }
+
+  @Test
+  public void unicodeViewStorageBoundsReturnRequestErrors() throws Exception {
+    String tooLong = Character.toString(0x1f600).repeat(128);
+    var invalid =
+        org.apache.iceberg.rest.requests.ImmutableCreateViewRequest.builder()
+            .from(request("unicode_bound", "spark", "select 1 as id"))
+            .properties(Map.of(tooLong, "value"))
+            .build();
+    assertIcebergApiException(() -> client.createView(CAT, NS, invalid), 400);
+    assertApiException(
+        () -> nativeApi.getTable(CAT + "." + NS + ".unicode_bound", true, false, false),
+        ErrorCode.TABLE_NOT_FOUND,
+        "unicode_bound");
+  }
+
+  @Test
+  public void inconsistentNativeTypesAreRejectedWithoutChangingTheView() throws Exception {
+    var request = nativeRequest(CAT, NS, "inconsistent", "select cast(2147483648 as bigint) as id");
+    request
+        .getColumns()
+        .get(0)
+        .typeJson("{\"name\":\"id\",\"type\":\"integer\",\"nullable\":true,\"metadata\":{}}");
+    var before = nativeApi.createTable(request);
+    assertIcebergApiException(() -> client.loadView(CAT, NS, "inconsistent"), 400, "type");
+    assertThat(nativeApi.getTable(CAT + "." + NS + ".inconsistent", true, false, false))
+        .isEqualTo(before);
+  }
+
+  @Test
+  public void viewSnapshotSurvivesAConcurrentDrop() throws Exception {
+    var created = client.createView(CAT, NS, request("snapshot", "spark", "select 1 as id"));
+    UUID id = UUID.fromString(created.metadata().uuid());
+    var before = nativeApi.getTable(CAT + "." + NS + ".snapshot", true, false, false);
+    var tables =
+        new Repositories(
+                testDatabase.sessionFactory(),
+                new ServerProperties(serverProperties),
+                cloudCredentialVendor)
+            .getTableRepository();
+    var executor = java.util.concurrent.Executors.newSingleThreadExecutor();
+    var dropped = new java.util.concurrent.atomic.AtomicReference<java.util.concurrent.Future<?>>();
+    try (var properties =
+        org.mockito.Mockito.mockStatic(
+            io.unitycatalog.server.persist.PropertyRepository.class,
+            org.mockito.Mockito.CALLS_REAL_METHODS)) {
+      properties
+          .when(
+              () ->
+                  io.unitycatalog.server.persist.PropertyRepository.findProperties(
+                      org.mockito.ArgumentMatchers.any(org.hibernate.Session.class),
+                      org.mockito.ArgumentMatchers.eq(id),
+                      org.mockito.ArgumentMatchers.eq("table")))
+          .thenAnswer(
+              invocation -> {
+                var writer =
+                    executor.submit(
+                        () -> {
+                          nativeApi.deleteTable(CAT + "." + NS + ".snapshot");
+                          return null;
+                        });
+                dropped.set(writer);
+                long deadline =
+                    System.nanoTime() + java.util.concurrent.TimeUnit.SECONDS.toNanos(15);
+                while (!writer.isDone()
+                    && !testDatabase.hasLockWaiter()
+                    && System.nanoTime() < deadline) {
+                  Thread.sleep(50);
+                }
+                assertThat(writer.isDone() || testDatabase.hasLockWaiter()).isTrue();
+                return invocation.callRealMethod();
+              });
+      var snapshot = tables.getIcebergView(CAT, NS, "snapshot");
+      assertThat(snapshot.view().getProperties()).isEqualTo(before.getProperties());
+      assertThat(snapshot.view().getColumns()).hasSize(1);
+      assertThat(snapshot.isIcebergCreated()).isTrue();
+      dropped.get().get(30, java.util.concurrent.TimeUnit.SECONDS);
+    } finally {
+      executor.shutdownNow();
+    }
+    assertApiException(
+        () -> nativeApi.getTable(CAT + "." + NS + ".snapshot", true, false, false),
+        ErrorCode.TABLE_NOT_FOUND,
+        "snapshot");
+  }
+
+  @Test
+  public void serverOriginIsNotCopiedAndBothDropPathsCleanItUp() throws Exception {
+    var created = client.createView(CAT, NS, request("original", "spark", "select 1 as id"));
+    var source = nativeApi.getTable(CAT + "." + NS + ".original", true, false, false);
+    nativeApi.createTable(
+        nativeRequest(CAT, NS, "copied", source.getViewDefinition())
+            .columns(source.getColumns())
+            .properties(source.getProperties()));
+    assertIcebergApiException(() -> client.dropView(CAT, NS, "copied"), 400, "UC Tables API");
+    var copy = nativeApi.getTable(CAT + "." + NS + ".copied", true, false, false);
+    try (var session = testDatabase.sessionFactory().openSession()) {
+      assertThat(
+              io.unitycatalog.server.persist.PropertyRepository.findProperties(
+                  session, UUID.fromString(copy.getTableId()), "iceberg_view"))
+          .isEmpty();
+    }
+    nativeApi.deleteTable(CAT + "." + NS + ".original");
+    try (var session = testDatabase.sessionFactory().openSession()) {
+      assertThat(
+              io.unitycatalog.server.persist.PropertyRepository.findProperties(
+                  session, UUID.fromString(created.metadata().uuid()), "iceberg_view"))
+          .isEmpty();
+    }
+    var replacement = client.createView(CAT, NS, request("original", "spark", "select 2 as id"));
+    client.dropView(CAT, NS, "original");
+    try (var session = testDatabase.sessionFactory().openSession()) {
+      assertThat(
+              io.unitycatalog.server.persist.PropertyRepository.findProperties(
+                  session, UUID.fromString(replacement.metadata().uuid()), "iceberg_view"))
+          .isEmpty();
+    }
+  }
+
+  @Test
+  public void acceptedUnicodeBoundsPersistAndCaseConflictsAreRequestErrors() throws Exception {
+    String name = Character.toString(0x1f600).repeat(127) + "a";
+    var schema =
+        new org.apache.iceberg.Schema(Types.NestedField.optional(1, name, Types.LongType.get()));
+    var valid =
+        org.apache.iceberg.rest.requests.ImmutableCreateViewRequest.builder()
+            .from(request("unicode_valid", "spark", "select cast(1 as bigint) as `" + name + "`"))
+            .schema(schema)
+            .properties(Map.of(name, "value"))
+            .build();
+    client.createView(CAT, NS, valid);
+    var saved = nativeApi.getTable(CAT + "." + NS + ".unicode_valid", true, false, false);
+    assertThat(saved.getProperties()).containsEntry(name, "value");
+    assertThat(saved.getColumns()).extracting(ColumnInfo::getName).containsExactly(name);
+    var invalid =
+        org.apache.iceberg.rest.requests.ImmutableCreateViewRequest.builder()
+            .from(request("case_keys", "spark", "select 1 as id"))
+            .properties(Map.of("Key", "1", "key", "2"))
+            .build();
+    assertIcebergApiException(
+        () -> client.createView(CAT, NS, invalid), 400, "distinct ignoring case");
+  }
+
+  @Test
+  public void metricViewsAreExcludedBeforeAnySqlProjection() throws Exception {
+    var created = nativeApi.createTable(nativeRequest(CAT, NS, "metric", "select 1 as id"));
+    testDatabase
+        .sessionFactory()
+        .inTransaction(
+            session ->
+                session
+                    .get(TableInfoDAO.class, UUID.fromString(created.getTableId()))
+                    .setType(io.unitycatalog.server.model.TableType.METRIC_VIEW.getValue()));
+    assertThat(client.viewExists(CAT, NS, "metric")).isFalse();
+    assertIcebergApiException(() -> client.loadView(CAT, NS, "metric"), 404);
+    assertIcebergApiException(() -> client.dropView(CAT, NS, "metric"), 404);
+    assertThat(nativeApi.getTable(CAT + "." + NS + ".metric", true, false, false).getTableType())
+        .isEqualTo(TableType.METRIC_VIEW);
   }
 }

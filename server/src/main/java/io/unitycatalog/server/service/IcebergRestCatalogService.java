@@ -965,13 +965,14 @@ public class IcebergRestCatalogService extends AuthorizedService implements Regi
     if (!serverProperties.isIcebergViewEnabled()) {
       throw new NoSuchViewException("View does not exist: %s", namespace + "." + view);
     }
-    return viewResponse(ViewMetadataService.from(authorizedView(catalog, namespace, view)));
+    var state = authorizedView(catalog, namespace, view);
+    return viewResponse(ViewMetadataService.from(state.view(), state.isIcebergCreated()));
   }
 
-  private TableInfo authorizedView(String catalog, String namespace, String view) {
-    TableInfo info = tableRepository.getIcebergView(catalog, namespace, view);
-    applyGetResponseFilter(TABLE, info, null);
-    return info;
+  private TableRepository.ViewState authorizedView(String catalog, String namespace, String view) {
+    var state = tableRepository.getIcebergView(catalog, namespace, view);
+    applyGetResponseFilter(TABLE, state.view(), null);
+    return state;
   }
 
   private void checkViewEnabled() {
@@ -1014,7 +1015,7 @@ public class IcebergRestCatalogService extends AuthorizedService implements Regi
     applyGetResponseFilter(SCHEMA, new SchemaInfo().schemaId(schemaId.toString()), null);
     TableInfo view = tableRepository.createViewForIceberg(create, schemaId);
     initializeHierarchicalAuthorization(view.getTableId(), schemaId.toString());
-    return viewResponse(ViewMetadataService.from(view));
+    return viewResponse(ViewMetadataService.from(view, true));
   }
 
   @Head("/v1/catalogs/{catalog}/namespaces/{namespace}/views/{view}")
@@ -1039,7 +1040,7 @@ public class IcebergRestCatalogService extends AuthorizedService implements Regi
       @Param("namespace") @AuthorizeResourceKey(SCHEMA) String namespace,
       @Param("view") @AuthorizeResourceKey(TABLE) String view) {
     checkViewEnabled();
-    UUID viewId = UUID.fromString(authorizedView(catalog, namespace, view).getTableId());
+    UUID viewId = UUID.fromString(authorizedView(catalog, namespace, view).view().getTableId());
     TableInfoDAO deleted = tableRepository.deleteViewForIceberg(catalog, namespace, view, viewId);
     removeHierarchicalAuthorizations(deleted.getId().toString(), deleted.getSchemaId().toString());
     return HttpResponse.of(HttpStatus.NO_CONTENT);

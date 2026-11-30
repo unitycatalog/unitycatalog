@@ -67,4 +67,26 @@ public class UCTablePropertiesTest {
     assertThat(UCTableProperties.shouldPersistProperty("view.sqlConfig.spark.sql.ansi.enabled"))
         .isTrue();
   }
+
+  @Test
+  public void viewContextRequiresCompleteSparkPartsAndKeepsRelativeNamespacesSeparate() {
+    var properties = new java.util.HashMap<String, String>();
+    properties.put("view.catalogAndNamespace.numParts", "2");
+    properties.put("view.catalogAndNamespace.part.1", "s");
+    org.assertj.core.api.Assertions.assertThatThrownBy(
+            () -> UCViewProperties.extractCreationContext(properties, "reader"))
+        .isInstanceOf(IllegalStateException.class)
+        .hasMessageContaining("part.0");
+    properties.clear();
+    properties.put("view.iceberg.defaultNamespace", "source");
+    var context = UCViewProperties.extractCreationContext(properties, "reader").get();
+    assertThat(context._1()).isEqualTo("reader");
+    assertThat(context._2()).containsExactly("source");
+    properties.put("view.catalogAndNamespace.numParts", "2");
+    properties.put("view.catalogAndNamespace.part.0", "saved");
+    org.assertj.core.api.Assertions.assertThatThrownBy(
+            () -> UCViewProperties.extractCreationContext(properties, "reader"))
+        .isInstanceOf(IllegalStateException.class)
+        .hasMessageContaining("part.1");
+  }
 }

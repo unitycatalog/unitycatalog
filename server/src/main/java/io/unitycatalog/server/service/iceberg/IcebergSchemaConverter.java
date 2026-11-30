@@ -42,6 +42,7 @@ import org.apache.iceberg.types.Types;
 public final class IcebergSchemaConverter {
 
   private static final ObjectMapper MAPPER = new ObjectMapper();
+  private static final Pattern DDL_TOKEN = Pattern.compile("`(?:``|[^`])*`|[\\p{L}\\p{N}_]+|\\S");
   private static final Pattern UNQUOTED_IDENTIFIER = Pattern.compile("[A-Za-z_][A-Za-z0-9_]*");
 
   // UC's Spark connector can preserve a collation only in type_text. Skip quoted field names.
@@ -55,22 +56,8 @@ public final class IcebergSchemaConverter {
   public static List<ColumnInfo> toColumnInfos(Schema schema) {
     List<ColumnInfo> columns = new ArrayList<>();
     List<Types.NestedField> fields = schema.columns();
-    if (fields.size() > Short.MAX_VALUE + 1) {
-      throw new BadRequestException("UC schemas support at most %s columns", Short.MAX_VALUE + 1);
-    }
     for (int i = 0; i < fields.size(); i++) {
       Types.NestedField field = fields.get(i);
-      if (field.name().codePointCount(0, field.name().length()) > IdentifiableDAO.MAX_NAME_LENGTH
-          || field.name().indexOf('\0') >= 0) {
-        throw new BadRequestException(
-            "Column names must contain at most %s characters and no NUL characters",
-            IdentifiableDAO.MAX_NAME_LENGTH);
-      }
-      if (field.doc() != null
-          && (field.doc().indexOf('\0') >= 0
-              || field.doc().getBytes(StandardCharsets.UTF_8).length > 65535)) {
-        throw new BadRequestException("Column comments must fit in 65535 UTF-8 bytes without NUL");
-      }
       ColumnInfo column =
           new ColumnInfo()
               .name(field.name())
@@ -84,12 +71,6 @@ public final class IcebergSchemaConverter {
         Types.DecimalType decimal = (Types.DecimalType) field.type();
         column.typePrecision(decimal.precision()).typeScale(decimal.scale());
       }
-      if (column.getTypeText().indexOf('\0') >= 0
-          || column.getTypeText().getBytes(StandardCharsets.UTF_8).length > 16777215
-          || column.getTypeJson().getBytes(StandardCharsets.UTF_8).length > 16777215) {
-        throw new BadRequestException(
-            "Column type metadata must fit in 16777215 UTF-8 bytes without NUL characters");
-      }
       columns.add(column);
     }
     return columns;
@@ -97,12 +78,35 @@ public final class IcebergSchemaConverter {
 
   /** Convert a view schema only when its types survive storage in UC's Spark representation. */
   public static List<ColumnInfo> toViewColumnInfos(Schema schema) {
+    if (schema.columns().size() > Short.MAX_VALUE + 1) {
+      throw new BadRequestException(
+          "UC view schemas support at most %s columns", Short.MAX_VALUE + 1);
+    }
     List<ColumnInfo> columns = toColumnInfos(schema);
+    for (ColumnInfo column : columns) {
+      // H2 VARCHAR counts UTF-16 units. This bound is portable to all supported databases.
+      if (column.getName().length() > IdentifiableDAO.MAX_NAME_LENGTH
+          || column.getName().indexOf('\0') >= 0) {
+        throw new BadRequestException(
+            "Column names must fit in %s UTF-16 units without NUL",
+            IdentifiableDAO.MAX_NAME_LENGTH);
+      }
+      validateViewText("Column comments", column.getComment(), 65535);
+      validateViewText("Column type metadata", column.getTypeText(), 16777215);
+      validateViewText("Column type metadata", column.getTypeJson(), 16777215);
+    }
     if (!TypeUtil.assignIncreasingFreshIds(schema)
         .sameSchema(TypeUtil.assignIncreasingFreshIds(toIcebergSchema(columns)))) {
       throw new BadRequestException("View schema cannot be represented by native UC column types");
     }
     return columns;
+  }
+
+  private static void validateViewText(String field, String text, int maxBytes) {
+    if (text != null
+        && (text.indexOf('\0') >= 0 || text.getBytes(StandardCharsets.UTF_8).length > maxBytes)) {
+      throw new BadRequestException("%s must fit in %s UTF-8 bytes without NUL", field, maxBytes);
+    }
   }
 
   /** Native views have no stored Iceberg field IDs; assign stable IDs in column order. */
@@ -129,12 +133,14 @@ public final class IcebergSchemaConverter {
               "Unsupported native view string collation in column: %s", column.getName());
         }
         int id = ids.incrementAndGet();
+        Type type = toIcebergType(field.getType(), ids);
+        validateTypeRepresentations(column, type);
         fields.add(
             Types.NestedField.of(
                 id,
                 !Boolean.FALSE.equals(field.getNullable()),
                 field.getName(),
-                toIcebergType(field.getType(), ids),
+                type,
                 column.getComment()));
       } catch (IllegalStateException | IllegalArgumentException | ValidationException e) {
         throw new BadRequestException(
@@ -149,9 +155,64 @@ public final class IcebergSchemaConverter {
     }
   }
 
+  private static void validateTypeRepresentations(ColumnInfo column, Type type) {
+    if ((column.getTypeText() != null
+            && !ddlTokens(column.getTypeText()).equals(ddlTokens(typeText(type))))
+        || (column.getTypeName() != null && column.getTypeName() != typeName(type))) {
+      throw new BadRequestException(
+          "Native view type representations disagree in column: %s", column.getName());
+    }
+    if (type instanceof Types.DecimalType decimal
+        && ((column.getTypePrecision() != null && column.getTypePrecision() != decimal.precision())
+            || (column.getTypeScale() != null && column.getTypeScale() != decimal.scale()))) {
+      throw new BadRequestException(
+          "Native view decimal precision or scale disagrees in column: %s", column.getName());
+    }
+  }
+
+  // Compare catalog strings without changing quoted field names or parsing SQL in the server.
+  private static List<String> ddlTokens(String ddl) {
+    var tokens = DDL_TOKEN.matcher(ddl).results().map(m -> m.group()).toList();
+    List<String> result = new ArrayList<>();
+    for (int i = 0; i < tokens.size(); i++) {
+      String token = tokens.get(i);
+      if (i + 1 < tokens.size() && ":".equals(tokens.get(i + 1))) {
+        result.add(
+            token.startsWith("`")
+                ? token.substring(1, token.length() - 1).replace("``", "`")
+                : token);
+        continue;
+      }
+      String lower = token.toLowerCase(Locale.ROOT);
+      if (i > 0
+          && "string".equalsIgnoreCase(tokens.get(i - 1))
+          && "collate".equals(lower)
+          && i + 1 < tokens.size()
+          && "utf8_binary".equalsIgnoreCase(tokens.get(i + 1))) {
+        i++;
+        continue;
+      }
+      result.add(
+          switch (lower) {
+            case "integer" -> "int";
+            case "long" -> "bigint";
+            case "bool" -> "boolean";
+            case "real" -> "float";
+            case "timestamp_ltz" -> "timestamp";
+            default -> lower;
+          });
+    }
+    return result;
+  }
+
   private static void validateNativeField(DeltaStructField field) {
     if (field == null || field.getName() == null) {
       throw new BadRequestException("Native view fields require a name");
+    }
+    if (field.getMetadata() != null
+        && field.getMetadata().containsKey("__CHAR_VARCHAR_TYPE_STRING")) {
+      throw new BadRequestException(
+          "Unsupported native view CHAR/VARCHAR metadata in field: %s", field.getName());
     }
     if (field.getMetadata() != null && field.getMetadata().containsKey("__COLLATIONS")) {
       Object collations = field.getMetadata().get("__COLLATIONS");
