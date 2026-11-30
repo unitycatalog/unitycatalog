@@ -208,8 +208,8 @@ public class SecurityConfiguration {
     }
   }
 
-  // The server signs its tokens with RS512, which a very small RSA key cannot do. Fail here, naming
-  // the file, rather than when the first token is signed.
+  // The server signs its tokens with RS512, which a very small RSA key cannot do. Fail here with an
+  // error that names the key file.
   @SneakyThrows
   private static void requireCanSignRs512(RSAPrivateKey key, Path file) {
     Signature signature = Signature.getInstance("SHA512withRSA");
@@ -218,13 +218,15 @@ public class SecurityConfiguration {
       signature.sign();
     } catch (InvalidKeyException | SignatureException e) {
       throw new IllegalStateException(
-          "The RSA private key in "
+          "Cannot sign tokens with RS512 using the RSA private key in "
               + file.toAbsolutePath()
-              + " is "
+              + ", which is "
               + key.getModulus().bitLength()
-              + " bits, too short to sign tokens with RS512; set "
+              + " bits: "
+              + e.getMessage()
+              + "; set "
               + Property.TOKEN_SIGNING_PRIVATE_KEY_FILE.getKey()
-              + " to a larger RSA key (2048 bits recommended), for example one created with"
+              + " to a working RSA key (2048 bits recommended), for example one created with"
               + " `openssl genrsa -out private_key.pem 2048`",
           e);
     }
