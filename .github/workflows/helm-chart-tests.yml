@@ -58,7 +58,27 @@ jobs:
         with:
           version: v3.20.0
 
+      # The action retries its download of chart-testing only on the errors curl counts as transient
+      # (timeouts and a few HTTP codes, such as 503). GitHub's release download can also fail with
+      # other codes, such as 618, so a failed setup runs once more, after removing chart-testing
+      # from the tool cache.
       - name: Set up chart-testing
+        id: chart-testing
+        continue-on-error: true
+        uses: helm/chart-testing-action@720270857a28afd41e2426521a7801db09e9b510 # v2.9.0
+        with:
+          uv_version: 0.13.1
+
+      - name: Clear the chart-testing cache and wait
+        if: steps.chart-testing.outcome == 'failure'
+        # The failed attempt can leave ct in the cache without its Python tools, and the action
+        # then skips installing them.
+        run: |
+          rm -rf "${RUNNER_TOOL_CACHE}/ct"
+          sleep 30
+
+      - name: Set up chart-testing again
+        if: steps.chart-testing.outcome == 'failure'
         uses: helm/chart-testing-action@720270857a28afd41e2426521a7801db09e9b510 # v2.9.0
         with:
           uv_version: 0.13.1
