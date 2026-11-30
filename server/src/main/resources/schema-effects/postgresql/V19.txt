@@ -1,0 +1,2 @@
+- column uc_functions.routine_definition type=oid size=10 nullable=YES default=null
++ column uc_functions.routine_definition type=text size=2147483647 nullable=YES default=null

@@ -1,0 +1,1 @@
+-- MySQL stores uc_columns.type_text as mediumtext, which this step leaves as it is.

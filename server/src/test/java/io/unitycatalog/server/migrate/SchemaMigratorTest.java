@@ -10,7 +10,10 @@ import com.zaxxer.hikari.HikariConfig;
 import com.zaxxer.hikari.HikariDataSource;
 import io.unitycatalog.server.migrate.SchemaMigrator.DatabaseKind;
 import io.unitycatalog.server.migrate.SchemaMigrator.SchemaState;
+import io.unitycatalog.server.persist.dao.ColumnInfoDAO;
 import io.unitycatalog.server.persist.dao.CredentialDAO;
+import io.unitycatalog.server.persist.dao.FunctionInfoDAO;
+import io.unitycatalog.server.persist.dao.TableInfoDAO;
 import io.unitycatalog.server.persist.utils.HibernateConfigurator;
 import io.unitycatalog.server.testdatabase.TempDatabase;
 import io.unitycatalog.server.testdatabase.TestDatabase;
@@ -177,21 +180,72 @@ public class SchemaMigratorTest {
     assertThat(storedCredential("missing")).isEqualTo("999999999");
   }
 
+  @Test
+  void upgradeKeepsStoredDefinitionsAndTypeTexts() throws SQLException {
+    // Steps 17 to 19 store a view's definition, a column's type text and a function's definition
+    // as text instead of large objects on PostgreSQL; the text stored before them reads back.
+    assumeTrue(
+        DatabaseKind.of(db.dataSource()) == DatabaseKind.POSTGRESQL,
+        "only PostgreSQL stores them as large objects");
+    UpgradeTestUtils.migrateTo(db, "16");
+    // Two-, three- and four-byte characters in UTF-8.
+    String viewDefinition = "SELECT 'réle-日-𝄞' AS c";
+    String typeText = "struct<`réle-日-𝄞`:string>";
+    String routineDefinition = "RETURN 'réle-日-𝄞'";
+    UUID tableId = UUID.randomUUID();
+    UUID functionId = UUID.randomUUID();
+    insertWithLargeObject(
+        "INSERT INTO uc_tables (id, name, view_definition) VALUES (?, 'v', ?)",
+        tableId,
+        viewDefinition);
+    insertWithLargeObject(
+        "INSERT INTO uc_columns (id, table_id, name, nullable, ordinal_position, type_name,"
+            + " type_json, type_text) VALUES (gen_random_uuid(), ?, 'c', true, 0, 'STRING', '{}',"
+            + " ?)",
+        tableId,
+        typeText);
+    insertWithLargeObject(
+        "INSERT INTO uc_functions (id, name, routine_definition) VALUES (?, 'f', ?)",
+        functionId,
+        routineDefinition);
+
+    new SchemaMigrator(db.dataSource()).upgradeSchema();
+
+    // Through the entities' mapping, as the server reads them.
+    try (Session session = db.sessionFactory().openSession()) {
+      TableInfoDAO table = session.get(TableInfoDAO.class, tableId);
+      assertThat(table.getViewDefinition()).isEqualTo(viewDefinition);
+      assertThat(table.getColumns()).singleElement().returns(typeText, ColumnInfoDAO::getTypeText);
+      assertThat(session.get(FunctionInfoDAO.class, functionId).getRoutineDefinition())
+          .isEqualTo(routineDefinition);
+    }
+  }
+
   /**
    * Stores a credential on PostgreSQL as the release before step 4 did, through pgjdbc's large
    * object path for a {@code @Lob String}, rather than encoding the text in SQL.
    */
   private void insertLargeObjectCredential(String name, String credential) throws SQLException {
+    insertWithLargeObject(
+        "INSERT INTO uc_credentials (id, name, purpose, created_at, credential, credential_type)"
+            + " VALUES ('"
+            + UUID.randomUUID()
+            + "', ?, 0, CURRENT_TIMESTAMP, ?, 'AWS_IAM_ROLE')",
+        name,
+        credential);
+  }
+
+  /**
+   * Runs {@code insert} on PostgreSQL with {@code key} as its first parameter and {@code text} as
+   * its second, a large object written as pgjdbc writes a {@code @Lob String}.
+   */
+  private void insertWithLargeObject(String insert, Object key, String text) throws SQLException {
     try (Connection connection = db.dataSource().getConnection()) {
       // A large object is written within a transaction.
       connection.setAutoCommit(false);
-      try (PreparedStatement statement =
-          connection.prepareStatement(
-              "INSERT INTO uc_credentials (id, name, purpose, created_at, credential,"
-                  + " credential_type) VALUES (?, ?, 0, CURRENT_TIMESTAMP, ?, 'AWS_IAM_ROLE')")) {
-        statement.setObject(1, UUID.randomUUID());
-        statement.setString(2, name);
-        statement.setClob(3, new SerialClob(credential.toCharArray()));
+      try (PreparedStatement statement = connection.prepareStatement(insert)) {
+        statement.setObject(1, key);
+        statement.setClob(2, new SerialClob(text.toCharArray()));
         statement.executeUpdate();
       }
       connection.commit();

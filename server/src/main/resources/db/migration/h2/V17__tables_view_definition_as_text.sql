@@ -1,0 +1,1 @@
+-- H2 stores uc_tables.view_definition as clob, which this step leaves as it is.

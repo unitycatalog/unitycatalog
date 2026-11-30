@@ -188,6 +188,19 @@ run it only when the database holds nothing but Unity Catalog, and check first w
 `vacuumlo -n -v ucdb`. On PostgreSQL a release from before schema step V4 cannot read the converted
 column, so going back to it needs the backup.
 
+### View definitions, column type texts and function definitions as text
+
+On PostgreSQL, schema steps V17 to V19 store `uc_tables.view_definition`, `uc_columns.type_text`
+and `uc_functions.routine_definition` as text instead of large objects, the way step V4 stores
+credentials. A server then reads them with the rows instead of fetching each large object, which
+made listing tables with many columns slow. The steps change nothing on H2 and MySQL.
+
+Each step rewrites its whole table and holds an `ACCESS EXCLUSIVE` lock on it until the step
+commits, so on a large catalog `uc_columns` takes the longest. The steps read the large objects as
+step V4 does, so they need the same user, and fail and recover the same way (see
+[Credentials as text](#credentials-as-text)). Run `vacuumlo` once after step V19, for the large
+objects of all four columns.
+
 ## Backing up the database
 
 Take the backup with all servers stopped, so that it holds no half-written change. The examples use
@@ -208,8 +221,8 @@ To go back, stop the new release's servers and restore the backup you took befor
 Do not start the baseline release on the upgraded database as it is: its Hibernate setting
 `hibernate.hbm2ddl.auto=update` changes column types back (it narrows the column that step 2
 widened) while the schema history still records the steps. On PostgreSQL it also cannot read the
-credentials that schema step V4 stored as text (see [Credentials as text](#credentials-as-text)),
-so restore the backup.
+columns that schema steps V4 and V17 to V19 stored as text (see
+[Credentials as text](#credentials-as-text)), so restore the backup.
 
 ## Messages
 
