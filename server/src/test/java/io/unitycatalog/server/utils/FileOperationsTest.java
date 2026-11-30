@@ -23,7 +23,9 @@ import io.unitycatalog.server.exception.BaseException;
 import io.unitycatalog.server.exception.ErrorCode;
 import io.unitycatalog.server.model.AwsCredentials;
 import io.unitycatalog.server.model.AzureUserDelegationSAS;
+import io.unitycatalog.server.model.ExternalLocationSettings;
 import io.unitycatalog.server.model.GcpOauthToken;
+import io.unitycatalog.server.model.S3CompatibleSettings;
 import io.unitycatalog.server.model.TemporaryCredentials;
 import io.unitycatalog.server.persist.utils.ExternalLocationUtils;
 import io.unitycatalog.server.persist.utils.FileOperations;
@@ -64,6 +66,8 @@ import org.apache.iceberg.io.ResolvingFileIO;
 import org.apache.iceberg.io.SupportsPrefixOperations;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.ArgumentCaptor;
 import org.mockito.MockedConstruction;
 import software.amazon.awssdk.awscore.exception.AwsErrorDetails;
@@ -754,8 +758,9 @@ public class FileOperationsTest {
     verify(supplier, never()).get();
   }
 
-  @Test
-  public void testGetFileIOConfigS3CompatibleEndpointSkipsDiscovery() {
+  @ParameterizedTest
+  @ValueSource(booleans = {true, false})
+  public void testGetFileIOConfigS3CompatibleEndpointSkipsDiscovery(boolean isPathStyleAccess) {
     // The bucket is not on AWS, so asking AWS for its region would be wrong.
     StorageCredentialVendor vendor = mock(StorageCredentialVendor.class);
     when(vendor.vendCredential(any(), any(), any()))
@@ -765,9 +770,8 @@ public class FileOperationsTest {
                     new AwsCredentials()
                         .accessKeyId("key-id-1")
                         .secretAccessKey("key-value-1")
-                        .sessionToken("session-1")
-                        .s3Endpoint("http://storage.example.com:9000")
-                        .s3Region("eu-test-1")));
+                        .sessionToken("session-1"))
+                .externalLocationSettings(compatSettings(isPathStyleAccess)));
     @SuppressWarnings("unchecked")
     Supplier<S3ClientBuilder> supplier = mock(Supplier.class);
     FileOperations fileOps =
@@ -776,10 +780,10 @@ public class FileOperationsTest {
     Map<String, String> config =
         fileOps.getFileIOConfig(NormalizedURL.from("s3://compat-bucket/table"));
 
-    // The region is vended along with the endpoint.
+    // The region and addressing style are vended along with the endpoint.
     assertThat(config)
         .containsEntry(S3FileIOProperties.ENDPOINT, "http://storage.example.com:9000")
-        .containsEntry(S3FileIOProperties.PATH_STYLE_ACCESS, "true")
+        .containsEntry(S3FileIOProperties.PATH_STYLE_ACCESS, String.valueOf(isPathStyleAccess))
         .containsEntry(AwsClientProperties.CLIENT_REGION, "eu-test-1");
     verify(supplier, never()).get();
   }
@@ -794,10 +798,8 @@ public class FileOperationsTest {
         .thenReturn(
             new TemporaryCredentials()
                 .awsTempCredentials(
-                    new AwsCredentials()
-                        .accessKeyId("key-id-1")
-                        .secretAccessKey("key-value-1")
-                        .s3Endpoint("http://storage.example.com:9000"))
+                    new AwsCredentials().accessKeyId("key-id-1").secretAccessKey("key-value-1"))
+                .externalLocationSettings(compatSettings(/* isPathStyleAccess= */ true))
                 .expirationTime(System.currentTimeMillis() + 3_600_000L));
     FileOperations fileOps =
         new FileOperationsImpl(
@@ -817,6 +819,16 @@ public class FileOperationsTest {
             AwsClientProperties.REFRESH_CREDENTIALS_ENDPOINT);
   }
 
+  /** The settings of an external location on S3-compatible storage, as a vend carries them. */
+  private static ExternalLocationSettings compatSettings(boolean isPathStyleAccess) {
+    return new ExternalLocationSettings()
+        .s3Compatible(
+            new S3CompatibleSettings()
+                .endpoint("http://storage.example.com:9000")
+                .region("eu-test-1")
+                .pathStyleAccess(isPathStyleAccess));
+  }
+
   @Test
   public void testGetFileIOConfigS3EndpointOnlyCarriesNoKeys() {
     // A credential that does not vend keys returns only the endpoint; the client uses its own keys.
@@ -824,8 +836,7 @@ public class FileOperationsTest {
     when(vendor.vendCredential(any(), any(), any()))
         .thenReturn(
             new TemporaryCredentials()
-                .awsTempCredentials(
-                    new AwsCredentials().s3Endpoint("http://storage.example.com:9000")));
+                .externalLocationSettings(compatSettings(/* isPathStyleAccess= */ true)));
     FileOperations fileOps =
         new FileOperationsImpl(
             vendor, new ServerProperties(new Properties()), mock(Supplier.class));

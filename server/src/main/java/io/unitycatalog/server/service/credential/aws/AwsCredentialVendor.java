@@ -6,8 +6,7 @@ import io.unitycatalog.server.exception.BaseException;
 import io.unitycatalog.server.exception.ErrorCode;
 import io.unitycatalog.server.model.AwsIamRoleRequest;
 import io.unitycatalog.server.model.AwsIamRoleResponse;
-import io.unitycatalog.server.model.S3AssumeRole;
-import io.unitycatalog.server.model.S3CompatibleResponse;
+import io.unitycatalog.server.model.S3CompatibleAccessKeyResponse;
 import io.unitycatalog.server.persist.dao.CredentialDAO;
 import io.unitycatalog.server.persist.secret.CredentialSecretStore;
 import io.unitycatalog.server.service.credential.CredentialContext;
@@ -64,10 +63,10 @@ import software.amazon.awssdk.services.sts.model.Credentials;
  *             uses the master role and storage role defined in this config and doesn't have support
  *             for externalId.
  *       </ul>
- *   <li><b>S3-Compatible Credentials:</b> An {@code s3_compatible} storage credential of an
- *       external location on S3-compatible storage. With {@code assume_role}, its own keys assume
- *       the role at its {@code sts_endpoint}, or its {@code s3_endpoint} when none is set, as
- *       above. Without it, its key pair, with the lifetime of an STS session; {@link
+ *   <li><b>S3-Compatible Credentials:</b> An {@code s3_compatible_access_key} storage credential of
+ *       an external location on S3-compatible storage. With {@code role_arn}, its own keys assume
+ *       the role at its {@code sts_endpoint}, or the location's {@code endpoint} when none is set,
+ *       as above. Without it, its key pair, with the lifetime of an STS session; {@link
  *       ServerProperties.Property#S3_COMPATIBLE_STATIC_KEY_VENDING} decides, at the storage vendor,
  *       what clients receive of it.
  * </ol>
@@ -111,7 +110,8 @@ public class AwsCredentialVendor implements AutoCloseable {
     return generator;
   }
 
-  // STS clients for s3_compatible credentials with assume_role, one per STS endpoint and signing
+  // STS clients for s3_compatible_access_key credentials with role_arn, one per STS endpoint and
+  // signing
   // region. They hold no keys: each AssumeRole is signed with the key pair of the credential
   // version the request read, so a credential update needs no new client. Endpoints and regions
   // come from the credential API, so the cache is bounded; a client it evicts closes once the
@@ -169,8 +169,6 @@ public class AwsCredentialVendor implements AutoCloseable {
 
   private final CredentialSecretStore secretStore;
 
-  private final ServerProperties serverProperties;
-
   public AwsCredentialVendor(ServerProperties serverProperties) {
     this(serverProperties, StsClient::builder);
   }
@@ -188,7 +186,6 @@ public class AwsCredentialVendor implements AutoCloseable {
     // awsS3MasterRoleConfig.awsRoleArn is null. The ARN to assume comes from credential securable.
     this.awsS3MasterRoleConfig = serverProperties.getS3MasterRoleConfiguration();
     this.secretStore = CredentialSecretStore.from(serverProperties);
-    this.serverProperties = serverProperties;
   }
 
   private AwsCredentialGenerator createPerBucketCredentialGenerator(S3StorageConfig config) {
@@ -211,29 +208,31 @@ public class AwsCredentialVendor implements AutoCloseable {
   }
 
   /**
-   * Vends for an {@code s3_compatible} credential: scoped short-lived credentials from its STS with
-   * {@code assume_role}, and otherwise its key pair, with the lifetime of an STS session.
+   * Vends for an {@code s3_compatible_access_key} credential: scoped short-lived credentials from
+   * its STS with {@code role_arn}, and otherwise its key pair, with the lifetime of an STS session.
    *
    * @return the credentials
    */
   private Credentials vendS3Compatible(CredentialDAO credentialDAO, CredentialContext context) {
-    // Credentials stored while the feature was enabled stay in the database after it is turned off;
-    // they are not vended then.
-    serverProperties.checkS3CompatibleStorageEnabled();
-    S3CompatibleResponse s3Compatible = credentialDAO.getS3CompatibleResponse();
-    S3AssumeRole assumeRole = s3Compatible.getAssumeRole();
-    if (assumeRole != null) {
-      // STS is commonly served at the storage's S3 endpoint, the default when none is set.
+    S3CompatibleAccessKeyResponse s3Compatible = credentialDAO.getS3CompatibleAccessKeyResponse();
+    if (s3Compatible.getRoleArn() != null) {
+      // STS is commonly served at the storage's S3 endpoint: the endpoint of the path's external
+      // location, the default when none is set. STS usually runs on that storage, so AssumeRole is
+      // signed with the region of the bucket holding the path.
       String stsEndpoint =
-          assumeRole.getStsEndpoint() != null
-              ? assumeRole.getStsEndpoint()
-              : s3Compatible.getS3Endpoint();
-      StsClientKey key = new StsClientKey(stsEndpoint, stsRegion(s3Compatible, context));
+          s3Compatible.getStsEndpoint() != null
+              ? s3Compatible.getStsEndpoint()
+              : context.getS3Endpoint().orElseThrow();
+      StsClientKey key =
+          new StsClientKey(
+              stsEndpoint,
+              context.getS3Region().orElse(S3BucketRegions.DEFAULT_S3_COMPATIBLE_REGION));
       AwsCredentialsProvider signer =
           StaticCredentialsProvider.create(
               AwsBasicCredentials.create(
                   s3Compatible.getAccessKeyId(), secretAccessKey(credentialDAO)));
-      return assumeS3CompatibleRole(key, context, assumeRole.getRoleArn(), signer);
+      // The role's ARN, sent unchanged.
+      return assumeS3CompatibleRole(key, context, s3Compatible.getRoleArn(), signer);
     }
     // The key pair itself does not expire. The lifetime tells clients that renew, such as the UC
     // Hadoop connector, when to fetch it again, so an update of the key pair reaches them; the
@@ -284,7 +283,7 @@ public class AwsCredentialVendor implements AutoCloseable {
   }
 
   private Credentials.Builder keyPair(
-      CredentialDAO credentialDAO, S3CompatibleResponse s3Compatible) {
+      CredentialDAO credentialDAO, S3CompatibleAccessKeyResponse s3Compatible) {
     return Credentials.builder()
         .accessKeyId(s3Compatible.getAccessKeyId())
         .secretAccessKey(secretAccessKey(credentialDAO));
@@ -301,20 +300,6 @@ public class AwsCredentialVendor implements AutoCloseable {
       throw new BaseException(
           ErrorCode.INTERNAL, "Failed to vend temporary storage credentials.", e);
     }
-  }
-
-  /**
-   * The region to sign AssumeRole with: the credential's {@code sts_region}, otherwise the region
-   * of the storage holding the path, since STS usually runs on that storage.
-   *
-   * @return the signing region
-   */
-  private static String stsRegion(S3CompatibleResponse s3Compatible, CredentialContext context) {
-    String stsRegion = s3Compatible.getAssumeRole().getStsRegion();
-    if (stsRegion != null && !stsRegion.isEmpty()) {
-      return stsRegion;
-    }
-    return context.getS3Region().orElse(S3BucketRegions.DEFAULT_S3_COMPATIBLE_REGION);
   }
 
   private AwsCredentialGenerator.StsAwsCredentialGenerator createStsCredentialGenerator(

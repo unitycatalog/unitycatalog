@@ -40,7 +40,7 @@ public class S3BucketRegions {
   // that a region configured later is picked up without a restart.
   static final Duration NO_REGION_RECHECK_DELAY = Duration.ofMinutes(5);
 
-  /** The form of a region name, as {@code assume_role.sts_region} takes it. */
+  /** The form of a region name: letters, digits, '.', '_' and '-'. */
   private static final String REGION_PATTERN = "[A-Za-z0-9._-]+";
 
   /** The region S3-compatible storage commonly expects when it is not configured with one. */
@@ -59,7 +59,7 @@ public class S3BucketRegions {
   private final Map<StorageBucket, CompletableFuture<String>> lookups = new ConcurrentHashMap<>();
   private final LongSupplier currentTimeMillis;
 
-  private record StorageBucket(String s3Endpoint, String bucket) {}
+  private record StorageBucket(String s3Endpoint, String bucket, boolean isPathStyleAccess) {}
 
   /** A region the storage reported, and when, in epoch milliseconds, to ask it again. */
   private record Reported(String region, long recheckAtMs) {}
@@ -142,10 +142,11 @@ public class S3BucketRegions {
    *
    * @param s3Endpoint the storage's S3 endpoint
    * @param bucket the bucket name
+   * @param isPathStyleAccess whether requests to {@code s3Endpoint} are path-style
    * @return the reported region, otherwise {@link #DEFAULT_S3_COMPATIBLE_REGION}
    */
-  public String getS3CompatibleRegion(String s3Endpoint, String bucket) {
-    StorageBucket storageBucket = new StorageBucket(s3Endpoint, bucket);
+  public String getS3CompatibleRegion(String s3Endpoint, String bucket, boolean isPathStyleAccess) {
+    StorageBucket storageBucket = new StorageBucket(s3Endpoint, bucket, isPathStyleAccess);
     Optional<String> known = knownRegion(storageBucket);
     if (known.isPresent()) {
       return known.get();
@@ -211,14 +212,14 @@ public class S3BucketRegions {
             .credentialsProvider(AnonymousCredentialsProvider.create())
             .region(Region.US_EAST_1)
             .endpointOverride(URI.create(s3Endpoint))
-            .forcePathStyle(true)
+            .forcePathStyle(storageBucket.isPathStyleAccess())
             .overrideConfiguration(c -> c.apiCallTimeout(DISCOVERY_TIMEOUT))
             .build()) {
       Optional<String> region = headBucketRegion(s3Client, bucket);
       if (region.isEmpty() || region.get().isBlank()) {
         return withoutRegion(storageBucket, "no region header");
       }
-      // The header signs requests and reaches clients, so it takes the form sts_region does.
+      // The header signs requests and reaches clients, so it must be a plain region name.
       if (!region.get().matches(REGION_PATTERN)) {
         return withoutRegion(storageBucket, "a malformed region header");
       }
