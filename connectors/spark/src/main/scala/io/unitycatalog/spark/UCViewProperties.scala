@@ -83,20 +83,25 @@ private[spark] object UCViewProperties {
   def extractCreationContext(
       properties: util.Map[String, String],
       fallbackCatalog: String): Option[(String, Array[String])] = {
-    Option(properties.get(CatalogTable.VIEW_CATALOG_AND_NAMESPACE)).flatMap { numParts =>
-      val count = numParts.toInt
-      if (count == 0) {
-        None
-      } else {
-        val parts = (0 until count).map { index =>
-          val key = s"${CatalogTable.VIEW_CATALOG_AND_NAMESPACE_PART_PREFIX}$index"
-          Option(properties.get(key)).getOrElse {
-            if (index == 0) fallbackCatalog
-            else throw new IllegalStateException(
-              s"Corrupted view metadata: expected $count catalog/namespace parts but $key is missing")
+    // Spark's numbered context is complete whenever present, including on legacy native rows.
+    if (properties.containsKey(CatalogTable.VIEW_CATALOG_AND_NAMESPACE)) {
+      Option(properties.get(CatalogTable.VIEW_CATALOG_AND_NAMESPACE)).flatMap { numParts =>
+        val count = numParts.toInt
+        if (count == 0) {
+          None
+        } else {
+          val parts = (0 until count).map { index =>
+            val key = s"${CatalogTable.VIEW_CATALOG_AND_NAMESPACE_PART_PREFIX}$index"
+            Option(properties.get(key)).getOrElse(
+              throw new IllegalStateException(
+                s"Corrupted view metadata: expected $count catalog/namespace parts but $key is missing"))
           }
-        }.toSeq
-        Some((parts.head, parts.tail.toArray))
+          Some((parts.head, parts.tail.toArray))
+        }
+      }
+    } else {
+      Option(properties.get("view.iceberg.defaultNamespace")).map { namespace =>
+        (fallbackCatalog, if (namespace.isEmpty) Array.empty[String] else Array(namespace))
       }
     }
   }
@@ -111,6 +116,7 @@ private[spark] object UCViewProperties {
     properties.remove(CatalogTable.VIEW_QUERY_OUTPUT_NUM_COLUMNS)
     properties.keySet().removeIf(_.startsWith(CatalogTable.VIEW_QUERY_OUTPUT_COLUMN_NAME_PREFIX))
     properties.remove(CatalogTable.VIEW_CATALOG_AND_NAMESPACE)
+    properties.remove("view.iceberg.defaultNamespace")
     properties.keySet().removeIf(_.startsWith(CatalogTable.VIEW_CATALOG_AND_NAMESPACE_PART_PREFIX))
   }
 }

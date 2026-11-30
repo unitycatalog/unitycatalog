@@ -1,6 +1,7 @@
 package io.unitycatalog.server.utils;
 
 public class Constants {
+  public static final String ICEBERG_VIEW_DEFAULT_NAMESPACE = "view.iceberg.defaultNamespace";
   public static final String ICEBERG_VIEW_PROPERTY = "view.iceberg";
   public static final String CATALOG = "catalog";
   public static final String SCHEMA = "schema";

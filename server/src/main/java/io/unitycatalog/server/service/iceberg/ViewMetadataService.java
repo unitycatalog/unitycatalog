@@ -6,7 +6,9 @@ import io.unitycatalog.server.persist.dao.PropertyDAO;
 import io.unitycatalog.server.utils.Constants;
 import java.nio.charset.StandardCharsets;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.TreeMap;
 import org.apache.iceberg.catalog.Namespace;
@@ -24,6 +26,8 @@ import org.apache.iceberg.view.ViewVersion;
 
 /** Projects Spark view metadata from the canonical UC row and its columns and properties. */
 public final class ViewMetadataService {
+  private static final String DEFAULT_NAMESPACE = Constants.ICEBERG_VIEW_DEFAULT_NAMESPACE;
+
   private static final String CONTEXT_COUNT = "view.catalogAndNamespace.numParts";
   private static final String CONTEXT_PART = "view.catalogAndNamespace.part.";
 
@@ -56,15 +60,18 @@ public final class ViewMetadataService {
       throw new BadRequestException("View locations are assigned by the catalog");
     }
     Map<String, String> properties = new HashMap<>(request.properties());
-    properties.put(Constants.ICEBERG_VIEW_PROPERTY, "true");
     ViewVersion version = request.viewVersion();
-    properties.put(CONTEXT_COUNT, Integer.toString(1 + version.defaultNamespace().length()));
-    // An absent catalog resolves in the reader's catalog, which may have a different name.
-    if (version.defaultCatalog() != null) {
+    // Keep Spark's numbered context complete; an absent catalog uses a separate encoding.
+    if (version.defaultCatalog() == null) {
+      properties.put(
+          DEFAULT_NAMESPACE,
+          version.defaultNamespace().isEmpty() ? "" : version.defaultNamespace().level(0));
+    } else {
+      properties.put(CONTEXT_COUNT, Integer.toString(1 + version.defaultNamespace().length()));
       properties.put(CONTEXT_PART + "0", version.defaultCatalog());
-    }
-    for (int i = 0; i < version.defaultNamespace().length(); i++) {
-      properties.put(CONTEXT_PART + (i + 1), version.defaultNamespace().level(i));
+      for (int i = 0; i < version.defaultNamespace().length(); i++) {
+        properties.put(CONTEXT_PART + (i + 1), version.defaultNamespace().level(i));
+      }
     }
     // Spark sends SELECT output names separately from the (possibly aliased) view schema.
     String queryNames = request.properties().get("spark.query-column-names");
@@ -82,13 +89,17 @@ public final class ViewMetadataService {
     for (int i = 0; i < names.size(); i++) {
       properties.put("view.query.out.col." + i, names.get(i));
     }
+    var keys = new HashSet<String>();
     properties.forEach(
         (key, value) -> {
-          if (key.codePointCount(0, key.length()) > PropertyDAO.MAX_KEY_LENGTH
-              || key.indexOf('\0') >= 0) {
+          if (key.length() > PropertyDAO.MAX_KEY_LENGTH || key.indexOf('\0') >= 0) {
             throw new BadRequestException(
-                "View property keys must contain at most %s characters and no NUL characters",
+                "View property keys must fit in %s UTF-16 units without NUL",
                 PropertyDAO.MAX_KEY_LENGTH);
+          }
+          if (!keys.add(key.toLowerCase(Locale.ROOT))) {
+            throw new BadRequestException(
+                "View property keys must be distinct ignoring case: %s", key);
           }
           validateText("View property value", value, 16777215);
         });
@@ -120,10 +131,14 @@ public final class ViewMetadataService {
   public static ViewMetadata from(TableInfo view) {
     Map<String, String> properties = new TreeMap<>(view.getProperties());
     String catalog = properties.get(CONTEXT_PART + "0");
+    String savedNamespace =
+        catalog == null
+            ? properties.get(DEFAULT_NAMESPACE)
+            : "2".equals(properties.get(CONTEXT_COUNT)) ? properties.get(CONTEXT_PART + "1") : "";
     Namespace namespace =
-        "2".equals(properties.get(CONTEXT_COUNT))
-            ? Namespace.of(properties.get(CONTEXT_PART + "1"))
-            : Namespace.empty();
+        savedNamespace == null || savedNamespace.isEmpty()
+            ? Namespace.empty()
+            : Namespace.of(savedNamespace);
     properties.keySet().removeIf(key -> key.startsWith("view."));
     if (view.getComment() != null) {
       properties.put("comment", view.getComment());

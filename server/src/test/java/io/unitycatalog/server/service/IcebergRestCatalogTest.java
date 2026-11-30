@@ -97,6 +97,7 @@ import org.apache.iceberg.metrics.ImmutableCommitReport;
 import org.apache.iceberg.metrics.ImmutableScanReport;
 import org.apache.iceberg.metrics.ScanMetrics;
 import org.apache.iceberg.metrics.ScanMetricsResult;
+import org.apache.iceberg.rest.Endpoint;
 import org.apache.iceberg.rest.RESTCatalog;
 import org.apache.iceberg.rest.auth.OAuth2Properties;
 import org.apache.iceberg.rest.requests.CreateNamespaceRequest;
@@ -2323,5 +2324,42 @@ public class IcebergRestCatalogTest extends BaseServerTest {
     String metadata =
         Files.readString(source).replace("file:/tmp/uniform_iceberg_table", tableLocation);
     return Files.writeString(metadataFile, metadata);
+  }
+
+  @Test
+  public void existingMultibyteColumnCommentsSurvivePropertyOnlyCommits() throws Exception {
+    org.junit.jupiter.api.Assumptions.assumeTrue(
+        io.unitycatalog.server.testdatabase.SupportedDatabase.selected()
+            != io.unitycatalog.server.testdatabase.SupportedDatabase.MYSQL_8,
+        "This comment exceeds MySQL TEXT but fits H2 and PostgreSQL VARCHAR");
+    catalogOperations.createCatalog(new CreateCatalog().name(TestUtils.CATALOG_NAME));
+    schemaOperations.createSchema(
+        new CreateSchema().catalogName(TestUtils.CATALOG_NAME).name(TestUtils.SCHEMA_NAME));
+    assertThat(icebergClient.config(TestUtils.CATALOG_NAME).endpoints())
+        .doesNotContain(Endpoint.V1_CREATE_VIEW);
+    String comment = "界".repeat(30000);
+    var schema = new Schema(Types.NestedField.optional(1, "id", Types.LongType.get(), comment));
+    icebergClient.createTable(
+        TestUtils.CATALOG_NAME,
+        TestUtils.SCHEMA_NAME,
+        CreateTableRequest.builder()
+            .withName("multibyte")
+            .withSchema(schema)
+            .withLocation(testDirectoryRoot.resolve("multibyte").toUri().toString())
+            .build());
+    icebergClient.updateTable(
+        TestUtils.CATALOG_NAME,
+        TestUtils.SCHEMA_NAME,
+        "multibyte",
+        new UpdateTableRequest(
+            List.of(), List.of(new MetadataUpdate.SetProperties(Map.of("note", "ok")))));
+    assertThat(
+            icebergClient
+                .loadTable(TestUtils.CATALOG_NAME, TestUtils.SCHEMA_NAME, "multibyte")
+                .tableMetadata()
+                .schema()
+                .findField("id")
+                .doc())
+        .isEqualTo(comment);
   }
 }

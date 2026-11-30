@@ -127,6 +127,8 @@ class ViewMetadataServiceTest {
             view(ImmutableCreateViewRequest.builder().from(request).viewVersion(version).build());
         assertThat(stored.getProperties().containsKey("view.catalogAndNamespace.part.0"))
             .isEqualTo(catalog != null);
+        assertThat(stored.getProperties().containsKey("view.catalogAndNamespace.numParts"))
+            .isEqualTo(catalog != null);
         var metadata = ViewMetadataService.from(stored);
         assertThat(metadata.currentVersion().defaultCatalog()).isEqualTo(catalog);
         assertThat(metadata.currentVersion().defaultNamespace()).isEqualTo(namespace);
@@ -206,5 +208,16 @@ class ViewMetadataServiceTest {
             .properties(Map.of("x".repeat(255), "value", "comment", "x".repeat(65535)))
             .build();
     assertThat(ViewMetadataService.nativeProperties(valid)).containsKey("x".repeat(255));
+  }
+
+  @Test
+  void acceptsTheMinimumPositiveHistorySize() {
+    var request =
+        ImmutableCreateViewRequest.builder()
+            .from(IcebergViewTestUtils.request("v", "spark", "select 1 as id"))
+            .properties(Map.of("version.history.num-entries", "1"))
+            .build();
+    assertThat(ViewMetadataService.nativeProperties(request))
+        .containsEntry("version.history.num-entries", "1");
   }
 }

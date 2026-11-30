@@ -2,6 +2,7 @@ package io.unitycatalog.server.persist;
 
 import static java.sql.Connection.TRANSACTION_READ_COMMITTED;
 import static java.sql.Connection.TRANSACTION_REPEATABLE_READ;
+import static java.sql.Connection.TRANSACTION_SERIALIZABLE;
 
 import io.unitycatalog.server.delta.model.DeltaCommit;
 import io.unitycatalog.server.delta.model.DeltaLoadTableResponse;
@@ -262,6 +263,11 @@ public class TableRepository {
               tableInfo.getTableId(),
               Constants.TABLE,
               session);
+          if (tableInfo.getTableType() == TableType.VIEW
+              && tableInfo.getProperties().containsKey(Constants.ICEBERG_VIEW_DEFAULT_NAMESPACE)
+              && !isIcebergView(session, tableInfoDAO.getId())) {
+            tableInfo.getProperties().remove(Constants.ICEBERG_VIEW_DEFAULT_NAMESPACE);
+          }
           RepositoryUtils.attachDependencies(
               tableInfo, tableInfoDAO, session, repositories.getDependencyRepository());
           return tableInfo;
@@ -796,6 +802,14 @@ public class TableRepository {
         (session, dao, tableInfo) -> tableInfo);
   }
 
+  // Native property APIs always use the TABLE scope; this scope is server-owned.
+  private static final String ICEBERG_VIEW = "iceberg_view";
+
+  private static boolean isIcebergView(Session session, UUID id) {
+    return PropertyRepository.findProperties(session, id, ICEBERG_VIEW).stream()
+        .anyMatch(p -> "origin".equals(p.getKey()) && "irc".equals(p.getValue()));
+  }
+
   /** Create a view in the schema whose identity was authorized by the handler. */
   public TableInfo createViewForIceberg(CreateTable request, UUID expectedSchemaId) {
     if (request.getTableType() != TableType.VIEW) {
@@ -811,31 +825,38 @@ public class TableRepository {
                 ErrorCode.SCHEMA_NOT_FOUND,
                 "Schema not found: " + request.getCatalogName() + "." + request.getSchemaName());
           }
+          PropertyDAO.from(Map.of("origin", "irc"), dao.getId(), ICEBERG_VIEW)
+              .forEach(session::persist);
           return info;
         });
   }
 
-  /** Read the canonical IRC view definition in one database snapshot. */
+  /** Read the canonical ordinary view definition in one database snapshot. */
   public TableInfo getIcebergView(String catalog, String schema, String name) {
     return TransactionManager.executeWithTransaction(
         sessionFactory,
         session -> {
           TableInfoDAO dao = findTableOrThrow(session, catalog, schema, name);
+          if (!TableType.VIEW.getValue().equals(dao.getType())) {
+            throw new BaseException(ErrorCode.TABLE_NOT_FOUND, "View does not exist: " + name);
+          }
           Map<String, String> properties =
               PropertyDAO.toMap(
                   PropertyRepository.findProperties(session, dao.getId(), Constants.TABLE));
-          requireIcebergView(dao, name, properties);
+          requireIcebergView(session, dao, name);
           return dao.toTableInfo(true, catalog, schema).properties(properties);
         },
         "Failed to load view " + name,
         /* readOnly= */ true,
-        Optional.of(TRANSACTION_REPEATABLE_READ));
+        // H2 REPEATABLE_READ does not snapshot property rows before their first query.
+        Optional.of(TRANSACTION_SERIALIZABLE));
   }
 
-  private static void requireIcebergView(
-      TableInfoDAO dao, String name, Map<String, String> properties) {
-    if (!TableType.VIEW.getValue().equals(dao.getType())
-        || !"true".equals(properties.get(Constants.ICEBERG_VIEW_PROPERTY))) {
+  private static void requireIcebergView(Session session, TableInfoDAO dao, String name) {
+    if (!TableType.VIEW.getValue().equals(dao.getType())) {
+      throw new BaseException(ErrorCode.TABLE_NOT_FOUND, "View does not exist: " + name);
+    }
+    if (!isIcebergView(session, dao.getId())) {
       throw new BaseException(ErrorCode.TABLE_NOT_FOUND, "View does not exist: " + name);
     }
   }
@@ -851,11 +872,7 @@ public class TableRepository {
           if (!dao.getId().equals(expectedViewId)) {
             throw new BaseException(ErrorCode.PERMISSION_DENIED, "Access denied.");
           }
-          requireIcebergView(
-              dao,
-              name,
-              PropertyDAO.toMap(
-                  PropertyRepository.findProperties(session, dao.getId(), Constants.TABLE)));
+          requireIcebergView(session, dao, name);
         },
         /* shouldCleanUpStorageAndCommits= */ true);
   }
@@ -1538,6 +1555,10 @@ public class TableRepository {
     }
     PropertyRepository.findProperties(session, tableInfoDAO.getId(), Constants.TABLE)
         .forEach(session::remove);
+    if (TableType.VIEW.getValue().equals(tableInfoDAO.getType())) {
+      PropertyRepository.findProperties(session, tableInfoDAO.getId(), ICEBERG_VIEW)
+          .forEach(session::remove);
+    }
     // Delete the columns with one statement, not through the session's cascade. A commit can
     // replace the column rows while this drop waits for the lock; a DELETE reads the latest rows,
     // while the cascade first loads the columns with a plain read, which on MySQL REPEATABLE READ
