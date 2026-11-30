@@ -10,6 +10,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
 import java.nio.file.attribute.PosixFilePermissions;
+import java.security.InvalidKeyException;
 import java.security.KeyFactory;
 import java.security.KeyPair;
 import java.security.KeyPairGenerator;
@@ -217,15 +218,6 @@ public class SecurityConfiguration {
   @SneakyThrows
   private static void verifyKeyPair(
       RSAPrivateKey privateKey, RSAPublicKey publicKey, Path privateKeyFile, Path publicKeyFile) {
-    byte[] probe = "unitycatalog-key-pair-check".getBytes(StandardCharsets.US_ASCII);
-    Signature signer = Signature.getInstance(KEY_PAIR_CHECK_SIGNATURE_ALGORITHM);
-    signer.initSign(privateKey);
-    signer.update(probe);
-    byte[] signedProbe = signer.sign();
-
-    Signature verifier = Signature.getInstance(KEY_PAIR_CHECK_SIGNATURE_ALGORITHM);
-    verifier.initVerify(publicKey);
-    verifier.update(probe);
     String mismatchMessage =
         "The RSA keys in "
             + privateKeyFile.toAbsolutePath()
@@ -233,10 +225,19 @@ public class SecurityConfiguration {
             + publicKeyFile.toAbsolutePath()
             + " do not match";
     try {
+      byte[] probe = "unitycatalog-key-pair-check".getBytes(StandardCharsets.US_ASCII);
+      Signature signer = Signature.getInstance(KEY_PAIR_CHECK_SIGNATURE_ALGORITHM);
+      signer.initSign(privateKey);
+      signer.update(probe);
+      byte[] signedProbe = signer.sign();
+
+      Signature verifier = Signature.getInstance(KEY_PAIR_CHECK_SIGNATURE_ALGORITHM);
+      verifier.initVerify(publicKey);
+      verifier.update(probe);
       if (!verifier.verify(signedProbe)) {
         throw new IllegalStateException(mismatchMessage);
       }
-    } catch (SignatureException e) {
+    } catch (InvalidKeyException | SignatureException e) {
       throw new IllegalStateException(mismatchMessage, e);
     }
   }

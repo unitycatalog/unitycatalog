@@ -12,6 +12,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardOpenOption;
 import java.nio.file.attribute.PosixFilePermissions;
+import java.security.InvalidKeyException;
 import java.security.KeyFactory;
 import java.security.KeyPair;
 import java.security.KeyPairGenerator;
@@ -271,6 +272,24 @@ class SecurityConfigurationTest {
     assertThatThrownBy(() -> new SecurityConfiguration(configurationFolder))
         .hasMessageContaining("do not match")
         .hasCauseInstanceOf(SignatureException.class);
+  }
+
+  @Test
+  void rejectsNonCrtKeyWithShortMismatchedPublicKey() throws Exception {
+    KeyPair signingKeyPair = newKeyPair();
+    KeyPair shortKeyPair = newKeyPair(512);
+    PrivateKey nonCrtKey = nonCrtPrivateKey(signingKeyPair);
+    Path privateKeyFile = configurationFolder.resolve("private_key.der");
+    Path publicKeyFile = configurationFolder.resolve("public_key.der");
+    Files.write(privateKeyFile, nonCrtKey.getEncoded());
+    Files.write(publicKeyFile, shortKeyPair.getPublic().getEncoded());
+
+    assertThatThrownBy(() -> new SecurityConfiguration(configurationFolder))
+        .isInstanceOf(IllegalStateException.class)
+        .hasMessageContaining(privateKeyFile.toAbsolutePath().toString())
+        .hasMessageContaining(publicKeyFile.toAbsolutePath().toString())
+        .hasMessageContaining("do not match")
+        .hasCauseInstanceOf(InvalidKeyException.class);
   }
 
   @ParameterizedTest
