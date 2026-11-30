@@ -196,11 +196,11 @@ credentials. A server then reads them with the rows instead of fetching each lar
 made listing tables with many columns slow. The steps change nothing on H2 and MySQL.
 
 Each step rewrites its whole table and holds an `ACCESS EXCLUSIVE` lock on it until the step
-commits, so on a large catalog `uc_columns` takes the longest. The steps read the large objects as
-step V4 does, so `--upgrade-schema` must connect as a user that can read every large object these
-three columns reference, and the steps fail and recover the same way (see
-[Credentials as text](#credentials-as-text)). Run `vacuumlo` once after step V19, for the large
-objects of all four columns.
+commits. The steps read the large objects as step V4 does, so `--upgrade-schema` must connect as a
+user that can read every large object these three columns reference, and the steps fail and recover
+the same way (see [Credentials as text](#credentials-as-text)). Their large objects also stay in
+the database afterwards. Remove them with `vacuumlo` only when the database holds nothing but Unity
+Catalog, and check first with `vacuumlo -n -v ucdb`, as for step V4.
 
 ## Backing up the database
 
