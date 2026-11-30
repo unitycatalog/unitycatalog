@@ -6,9 +6,10 @@ import io.unitycatalog.server.utils.ServerProperties.Property;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.FileAlreadyExistsException;
 import java.nio.file.Files;
+import java.nio.file.LinkOption;
 import java.nio.file.Path;
-import java.nio.file.StandardCopyOption;
 import java.nio.file.attribute.PosixFilePermissions;
 import java.security.InvalidKeyException;
 import java.security.KeyFactory;
@@ -23,7 +24,6 @@ import java.security.spec.InvalidKeySpecException;
 import java.security.spec.PKCS8EncodedKeySpec;
 import java.security.spec.RSAPublicKeySpec;
 import java.security.spec.X509EncodedKeySpec;
-import java.util.Arrays;
 import java.util.Base64;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
@@ -35,18 +35,17 @@ import org.slf4j.LoggerFactory;
  * The RSA key pair the server signs and checks its own tokens with.
  *
  * <p>The private key is read from the file set in {@code server.token-signing-private-key-file}: an
- * unencrypted PEM key (PKCS #8 or PKCS #1), or a PKCS #8 DER key. The public key is derived from it
- * once, when the configuration is loaded. Leaving the setting unset is deprecated: the server then
- * uses {@code private_key.der} in the UC configuration folder, deriving the public key from it when
- * possible. For older private keys without CRT fields, it reads and verifies {@code
- * public_key.der}. The public key file is updated best-effort for compatibility with earlier
- * versions.
+ * unencrypted PEM key (PKCS #8 or PKCS #1), or a PKCS #8 DER key with CRT fields. The public key is
+ * derived from it once, when the configuration is loaded. Leaving the setting unset is deprecated:
+ * the server then uses {@code private_key.der} in the UC configuration folder, deriving the public
+ * key from it when possible and creating {@code public_key.der} only if it is missing. For older
+ * private keys without CRT fields, it reads and verifies the matching {@code public_key.der}.
  */
 public class SecurityConfiguration {
 
   private static final Logger log = LoggerFactory.getLogger(SecurityConfiguration.class);
 
-  // Keep the key-pair probe aligned with Algorithm.RSA512 used for token signing.
+  // Any RSA signature proves the pair matches; this is independent of the token algorithm.
   private static final String KEY_PAIR_CHECK_SIGNATURE_ALGORITHM = "SHA512withRSA";
 
   // DER AlgorithmIdentifier for rsaEncryption (OID 1.2.840.113549.1.1.1) with NULL parameters.
@@ -74,16 +73,20 @@ public class SecurityConfiguration {
   private final RSAPrivateKey privateKey;
   private final RSAPublicKey publicKey;
 
-  /** Uses the key in the configuration folder, generating it if missing. */
+  /**
+   * Uses the private key in the configuration folder, generating it if missing. A non-CRT private
+   * key requires its matching {@code public_key.der}.
+   */
   @SneakyThrows
   public SecurityConfiguration(Path configurationFolder) {
     Path privateKeyFile = configurationFolder.resolve("private_key.der");
     Path publicKeyFile = configurationFolder.resolve("public_key.der");
     initializeIfMissing(privateKeyFile);
     privateKey = readPrivateKey(privateKeyFile);
+    byte[] signedProbe = signProbe(privateKey, privateKeyFile);
     if (canDerivePublicKey(privateKey)) {
       publicKey = publicKeyOf(privateKey, privateKeyFile);
-      writePublicKeyIfNeeded(publicKeyFile, publicKey);
+      writePublicKeyIfMissing(publicKeyFile, publicKey);
     } else {
       if (Files.notExists(publicKeyFile)) {
         throw new IllegalStateException(
@@ -93,7 +96,7 @@ public class SecurityConfiguration {
                 + publicKeyFile.toAbsolutePath());
       }
       publicKey = readPublicKey(publicKeyFile);
-      verifyKeyPair(privateKey, publicKey, privateKeyFile, publicKeyFile);
+      verifyKeyPair(signedProbe, publicKey, privateKeyFile, publicKeyFile);
     }
   }
 
@@ -103,8 +106,9 @@ public class SecurityConfiguration {
   }
 
   /**
-   * Uses the private key file in the settings, or else the key in the configuration folder,
-   * generating it if it is missing. A key file that is set must exist.
+   * Uses the private key file in the settings, or else the private key in the configuration folder,
+   * generating the folder key if it is missing. A configured key file must exist and contain CRT
+   * fields; a non-CRT folder key requires its matching {@code public_key.der}.
    */
   public static SecurityConfiguration load(
       ServerProperties serverProperties, Path configurationFolder) {
@@ -136,6 +140,7 @@ public class SecurityConfiguration {
   private static SecurityConfiguration fromPrivateKeyFile(Path privateKeyFile) {
     requireFile(privateKeyFile);
     RSAPrivateKey privateKey = readPrivateKey(privateKeyFile);
+    signProbe(privateKey, privateKeyFile);
     return new SecurityConfiguration(privateKey, publicKeyOf(privateKey, privateKeyFile));
   }
 
@@ -167,37 +172,31 @@ public class SecurityConfiguration {
 
   @SneakyThrows
   private static void initializeIfMissing(Path privateKeyFile) {
+    Path parentDirectory = privateKeyFile.toAbsolutePath().getParent();
+    if (parentDirectory != null) {
+      Files.createDirectories(parentDirectory);
+    }
     if (Files.notExists(privateKeyFile)) {
       log.info("Initializing security configuration.");
       KeyPairGenerator keyPairGenerator = KeyPairGenerator.getInstance("RSA");
       keyPairGenerator.initialize(2048);
       KeyPair keyPair = keyPairGenerator.generateKeyPair();
-
-      // Create parent directory first if it does not exist
-      Path parentDirectory = privateKeyFile.getParent();
-      if (parentDirectory != null && !Files.exists(parentDirectory)) {
-        Files.createDirectories(parentDirectory);
-      }
       writeOwnerOnly(privateKeyFile, keyPair.getPrivate().getEncoded());
     }
   }
 
-  private static void writePublicKeyIfNeeded(Path file, RSAPublicKey publicKey) {
-    byte[] encoded = publicKey.getEncoded();
+  private static void writePublicKeyIfMissing(Path file, RSAPublicKey publicKey) {
     Path temporaryFile = null;
     try {
-      if (Files.notExists(file) || !Arrays.equals(Files.readAllBytes(file), encoded)) {
-        temporaryFile =
-            Files.createTempFile(
-                file.toAbsolutePath().getParent(), file.getFileName().toString(), ".tmp");
-        Files.write(temporaryFile, encoded);
-        Files.move(
-            temporaryFile,
-            file,
-            StandardCopyOption.REPLACE_EXISTING,
-            StandardCopyOption.ATOMIC_MOVE);
-        temporaryFile = null;
+      if (Files.exists(file, LinkOption.NOFOLLOW_LINKS)) {
+        return;
       }
+      temporaryFile = createPublicKeyTempFile(file);
+      Files.write(temporaryFile, publicKey.getEncoded());
+      Files.move(temporaryFile, file);
+      temporaryFile = null;
+    } catch (FileAlreadyExistsException e) {
+      // Another server instance published the compatibility key first.
     } catch (IOException e) {
       log.warn(
           "Could not write compatibility public key file {}. The server will continue using the"
@@ -215,9 +214,22 @@ public class SecurityConfiguration {
     }
   }
 
+  private static Path createPublicKeyTempFile(Path file) throws IOException {
+    Path parentDirectory = file.toAbsolutePath().getParent();
+    String prefix = file.getFileName().toString();
+    if (file.getFileSystem().supportedFileAttributeViews().contains("posix")) {
+      return Files.createTempFile(
+          parentDirectory,
+          prefix,
+          ".tmp",
+          PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rw-r--r--")));
+    }
+    return Files.createTempFile(parentDirectory, prefix, ".tmp");
+  }
+
   @SneakyThrows
   private static void verifyKeyPair(
-      RSAPrivateKey privateKey, RSAPublicKey publicKey, Path privateKeyFile, Path publicKeyFile) {
+      byte[] signedProbe, RSAPublicKey publicKey, Path privateKeyFile, Path publicKeyFile) {
     String mismatchMessage =
         "The RSA keys in "
             + privateKeyFile.toAbsolutePath()
@@ -225,15 +237,9 @@ public class SecurityConfiguration {
             + publicKeyFile.toAbsolutePath()
             + " do not match";
     try {
-      byte[] probe = "unitycatalog-key-pair-check".getBytes(StandardCharsets.US_ASCII);
-      Signature signer = Signature.getInstance(KEY_PAIR_CHECK_SIGNATURE_ALGORITHM);
-      signer.initSign(privateKey);
-      signer.update(probe);
-      byte[] signedProbe = signer.sign();
-
       Signature verifier = Signature.getInstance(KEY_PAIR_CHECK_SIGNATURE_ALGORITHM);
       verifier.initVerify(publicKey);
-      verifier.update(probe);
+      verifier.update("unitycatalog-key-pair-check".getBytes(StandardCharsets.US_ASCII));
       if (!verifier.verify(signedProbe)) {
         throw new IllegalStateException(mismatchMessage);
       }
@@ -242,14 +248,48 @@ public class SecurityConfiguration {
     }
   }
 
-  // Creates the file readable and writable by its owner only, where the file system supports it.
-  private static void writeOwnerOnly(Path file, byte[] content) throws IOException {
-    Files.deleteIfExists(file);
-    if (file.getFileSystem().supportedFileAttributeViews().contains("posix")) {
-      Files.createFile(
-          file, PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rw-------")));
+  @SneakyThrows
+  private static byte[] signProbe(RSAPrivateKey privateKey, Path privateKeyFile) {
+    byte[] probe = "unitycatalog-key-pair-check".getBytes(StandardCharsets.US_ASCII);
+    Signature signer = Signature.getInstance(KEY_PAIR_CHECK_SIGNATURE_ALGORITHM);
+    try {
+      signer.initSign(privateKey);
+      signer.update(probe);
+      return signer.sign();
+    } catch (InvalidKeyException | SignatureException e) {
+      throw new IllegalStateException(
+          "The private key in "
+              + privateKeyFile.toAbsolutePath()
+              + " cannot sign with SHA512withRSA (RS512)",
+          e);
     }
-    Files.write(file, content);
+  }
+
+  // Installs the generated private key without replacing a key another starter already installed.
+  private static void writeOwnerOnly(Path file, byte[] content) throws IOException {
+    Path temporaryFile = null;
+    try {
+      Path parentDirectory = file.toAbsolutePath().getParent();
+      if (file.getFileSystem().supportedFileAttributeViews().contains("posix")) {
+        temporaryFile =
+            Files.createTempFile(
+                parentDirectory,
+                file.getFileName().toString(),
+                ".tmp",
+                PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rw-------")));
+      } else {
+        temporaryFile =
+            Files.createTempFile(parentDirectory, file.getFileName().toString(), ".tmp");
+      }
+      Files.write(temporaryFile, content);
+      Files.move(temporaryFile, file);
+    } catch (FileAlreadyExistsException e) {
+      // Another server instance installed the private key first.
+    } finally {
+      if (temporaryFile != null) {
+        Files.deleteIfExists(temporaryFile);
+      }
+    }
   }
 
   public Algorithm algorithmRSA() {

@@ -10,7 +10,6 @@ import io.unitycatalog.server.utils.ServerProperties;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
-import java.nio.file.StandardOpenOption;
 import java.nio.file.attribute.PosixFilePermissions;
 import java.security.InvalidKeyException;
 import java.security.KeyFactory;
@@ -23,6 +22,11 @@ import java.security.spec.RSAPrivateKeySpec;
 import java.util.Arrays;
 import java.util.Base64;
 import java.util.Properties;
+import java.util.concurrent.CyclicBarrier;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -76,7 +80,8 @@ class SecurityConfigurationTest {
     "encrypted PKCS #1, is encrypted",
     "certificate only, No PRIVATE KEY PEM block",
     "garbage bytes, Cannot read the RSA private key",
-    "EC key, expected an unencrypted RSA private key"
+    "EC key, expected an unencrypted RSA private key",
+    "non-CRT key, has no public exponent"
   })
   void rejectsAnUnusablePrivateKey(String problem, String message) throws Exception {
     byte[] der = newKeyPair().getPrivate().getEncoded();
@@ -96,6 +101,7 @@ class SecurityConfigurationTest {
         Files.writeString(
             privateKey, pem("PRIVATE" + " KEY", ec.generateKeyPair().getPrivate().getEncoded()));
       }
+      case "non-CRT key" -> Files.write(privateKey, nonCrtPrivateKey(newKeyPair()).getEncoded());
       default -> Files.write(privateKey, new byte[] {1, 2, 3});
     }
 
@@ -125,21 +131,23 @@ class SecurityConfigurationTest {
   }
 
   @Test
-  void derivesPublicKeyFromPrivateKeyInConfigurationFolder() throws Exception {
+  void derivesPublicKeyWithoutReplacingExistingCompatibilityFile() throws Exception {
     KeyPair signingKeyPair = newKeyPair();
     KeyPair mismatchedKeyPair = newKeyPair();
+    Path publicKeyFile = configurationFolder.resolve("public_key.der");
     Files.write(
         configurationFolder.resolve("private_key.der"), signingKeyPair.getPrivate().getEncoded());
-    Files.write(
-        configurationFolder.resolve("public_key.der"), mismatchedKeyPair.getPublic().getEncoded());
+    byte[] existingPublicKey = mismatchedKeyPair.getPublic().getEncoded();
+    Files.write(publicKeyFile, existingPublicKey);
 
     SecurityConfiguration configuration = new SecurityConfiguration(configurationFolder);
 
     assertThat(configuration.rsaPublicKey()).isEqualTo(signingKeyPair.getPublic());
+    assertThat(Files.readAllBytes(publicKeyFile)).isEqualTo(existingPublicKey);
   }
 
   @Test
-  void ignoresMalformedPublicKeyWhenPrivateKeyHasCrtFields() throws Exception {
+  void leavesMalformedPublicKeyWhenPrivateKeyHasCrtFields() throws Exception {
     KeyPair keyPair = newKeyPair();
     Files.write(configurationFolder.resolve("private_key.der"), keyPair.getPrivate().getEncoded());
     Path publicKeyFile = configurationFolder.resolve("public_key.der");
@@ -148,7 +156,7 @@ class SecurityConfigurationTest {
     SecurityConfiguration configuration = new SecurityConfiguration(configurationFolder);
 
     assertThat(configuration.rsaPublicKey()).isEqualTo(keyPair.getPublic());
-    assertThat(Files.readAllBytes(publicKeyFile)).isEqualTo(keyPair.getPublic().getEncoded());
+    assertThat(Files.readAllBytes(publicKeyFile)).containsExactly(1, 2, 3);
   }
 
   @Test
@@ -163,11 +171,15 @@ class SecurityConfigurationTest {
 
     assertThat(Files.readAllBytes(privateKeyFile)).isEqualTo(privateKey);
     assertThat(Files.readAllBytes(publicKeyFile)).isEqualTo(keyPair.getPublic().getEncoded());
+    if (configurationFolder.getFileSystem().supportedFileAttributeViews().contains("posix")) {
+      assertThat(PosixFilePermissions.toString(Files.getPosixFilePermissions(publicKeyFile)))
+          .isEqualTo("rw-r--r--");
+    }
     assertThat(configuration.rsaPublicKey()).isEqualTo(keyPair.getPublic());
   }
 
   @Test
-  void recreatesStalePublicKeyWhenPrivateKeyIsMissing() throws Exception {
+  void leavesExistingPublicKeyWhenPrivateKeyIsMissing() throws Exception {
     KeyPair staleKeyPair = newKeyPair();
     Path publicKeyFile = configurationFolder.resolve("public_key.der");
     Files.write(publicKeyFile, staleKeyPair.getPublic().getEncoded());
@@ -175,8 +187,7 @@ class SecurityConfigurationTest {
     SecurityConfiguration configuration = new SecurityConfiguration(configurationFolder);
 
     assertThat(configuration.rsaPublicKey()).isNotEqualTo(staleKeyPair.getPublic());
-    assertThat(Files.readAllBytes(publicKeyFile))
-        .isEqualTo(configuration.rsaPublicKey().getEncoded());
+    assertThat(Files.readAllBytes(publicKeyFile)).isEqualTo(staleKeyPair.getPublic().getEncoded());
   }
 
   @Test
@@ -193,12 +204,11 @@ class SecurityConfigurationTest {
   }
 
   @Test
-  void keepsMatchingPemPublicKeyWhenCompatibilityWriteFails() throws Exception {
+  void startsWhenCompatibilityPublicKeyCannotBeCreated() throws Exception {
     KeyPair keyPair = newKeyPair();
-    Files.write(configurationFolder.resolve("private_key.der"), keyPair.getPrivate().getEncoded());
+    Path privateKeyFile = configurationFolder.resolve("private_key.der");
     Path publicKeyFile = configurationFolder.resolve("public_key.der");
-    byte[] pemPublicKey = pem("PUBLIC KEY", keyPair.getPublic().getEncoded()).getBytes();
-    Files.write(publicKeyFile, pemPublicKey);
+    Files.write(privateKeyFile, keyPair.getPrivate().getEncoded());
 
     try (MockedStatic<Files> files = mockStatic(Files.class, Mockito.CALLS_REAL_METHODS)) {
       files
@@ -210,26 +220,51 @@ class SecurityConfigurationTest {
                               file.getParent().equals(configurationFolder)
                                   && file.getFileName().toString().startsWith("public_key.der")),
                       any(byte[].class)))
-          .thenAnswer(
-              invocation -> {
-                Path temporaryFile = invocation.getArgument(0);
-                Files.newOutputStream(
-                        temporaryFile,
-                        StandardOpenOption.WRITE,
-                        StandardOpenOption.TRUNCATE_EXISTING)
-                    .close();
-                throw new IOException("No space left on device");
-              });
+          .thenThrow(new IOException("No space left on device"));
 
       SecurityConfiguration configuration = new SecurityConfiguration(configurationFolder);
 
       assertThat(configuration.rsaPublicKey()).isEqualTo(keyPair.getPublic());
     }
-
-    assertThat(Files.readAllBytes(publicKeyFile)).isEqualTo(pemPublicKey);
+    assertThat(publicKeyFile).doesNotExist();
     try (var files = Files.list(configurationFolder)) {
-      assertThat(files)
-          .containsExactlyInAnyOrder(configurationFolder.resolve("private_key.der"), publicKeyFile);
+      assertThat(files).containsExactly(privateKeyFile);
+    }
+  }
+
+  @Test
+  void concurrentFirstStartsInstallAMatchingKeyPair() throws Exception {
+    Path privateKeyFile = configurationFolder.resolve("private_key.der");
+    Path publicKeyFile = configurationFolder.resolve("public_key.der");
+    CyclicBarrier start = new CyclicBarrier(2);
+    ExecutorService executor = Executors.newFixedThreadPool(2);
+    try {
+      Future<SecurityConfiguration> first =
+          executor.submit(
+              () -> {
+                start.await(10, TimeUnit.SECONDS);
+                return new SecurityConfiguration(configurationFolder);
+              });
+      Future<SecurityConfiguration> second =
+          executor.submit(
+              () -> {
+                start.await(10, TimeUnit.SECONDS);
+                return new SecurityConfiguration(configurationFolder);
+              });
+
+      SecurityConfiguration firstConfiguration = first.get(30, TimeUnit.SECONDS);
+      SecurityConfiguration secondConfiguration = second.get(30, TimeUnit.SECONDS);
+      assertThat(firstConfiguration.rsaPublicKey()).isEqualTo(secondConfiguration.rsaPublicKey());
+      assertThat(firstConfiguration.rsaPrivateKey()).isEqualTo(secondConfiguration.rsaPrivateKey());
+      assertThat(Files.readAllBytes(publicKeyFile))
+          .isEqualTo(firstConfiguration.rsaPublicKey().getEncoded());
+      assertThat(Files.readAllBytes(privateKeyFile))
+          .isEqualTo(firstConfiguration.rsaPrivateKey().getEncoded());
+    } finally {
+      executor.shutdownNow();
+    }
+    try (var files = Files.list(configurationFolder)) {
+      assertThat(files).containsExactlyInAnyOrder(privateKeyFile, publicKeyFile);
     }
   }
 
@@ -289,6 +324,23 @@ class SecurityConfigurationTest {
         .hasMessageContaining(privateKeyFile.toAbsolutePath().toString())
         .hasMessageContaining(publicKeyFile.toAbsolutePath().toString())
         .hasMessageContaining("do not match")
+        .hasCauseInstanceOf(InvalidKeyException.class);
+  }
+
+  @Test
+  void reportsMatchingNonCrtKeyThatIsTooShortToSign() throws Exception {
+    KeyPair shortKeyPair = newKeyPair(512);
+    PrivateKey nonCrtKey = nonCrtPrivateKey(shortKeyPair);
+    Path privateKeyFile = configurationFolder.resolve("private_key.der");
+    Path publicKeyFile = configurationFolder.resolve("public_key.der");
+    Files.write(privateKeyFile, nonCrtKey.getEncoded());
+    Files.write(publicKeyFile, shortKeyPair.getPublic().getEncoded());
+
+    assertThatThrownBy(() -> new SecurityConfiguration(configurationFolder))
+        .isInstanceOf(IllegalStateException.class)
+        .hasMessageContaining(privateKeyFile.toAbsolutePath().toString())
+        .hasMessageContaining("cannot sign with SHA512withRSA")
+        .satisfies(error -> assertThat(error.getMessage()).doesNotContain("do not match"))
         .hasCauseInstanceOf(InvalidKeyException.class);
   }
 

@@ -283,14 +283,16 @@ where you run `bin/uc auth login`; the server does not read it. The file still w
 
 Set `server.token-signing-private-key-file` to your own private key. To keep the tokens issued before the upgrade
 working, point it at the key the server already has, `etc/conf/private_key.der`, or a copy of it; a new key makes
-those tokens fail with 401. A server without the setting keeps signing with the key it generated in `etc/conf`, which
-is deprecated (see [Configuration](configuration.md#configuration)).
+those tokens fail with 401. This setting requires a private key with CRT fields. If the existing key lacks CRT
+fields, leave the setting unset and keep its matching `public_key.der` in the configuration folder. A server without
+the setting keeps signing with the key it generated in `etc/conf`, which is deprecated (see
+[Configuration](configuration.md#configuration)).
 
 When the server uses the deprecated `etc/conf` key folder, it derives the public key from
 `private_key.der` when that key contains the required RSA CRT fields. It updates
-`public_key.der` on a best-effort basis for compatibility with earlier versions. Older RSA private
-keys without CRT fields still require a matching `public_key.der`; the server verifies the pair
-when it starts.
+`public_key.der` only when that file is missing, on a best-effort basis for compatibility with earlier
+versions; an existing file is left untouched. Older RSA private keys without CRT fields still require
+a matching `public_key.der`; the server verifies the pair when it starts.
 
 Other changes to the server's own tokens:
 
@@ -300,9 +302,12 @@ Other changes to the server's own tokens:
   also accepted; the server and the Helm chart have always signed with RS512.
 - The server no longer writes `etc/conf/key_id.txt` or `etc/conf/certs.json`, and leaves existing ones in place. An
   earlier version generates a new key when `key_id.txt` is missing, so before rolling back a server that was first
-  started on this version, create `etc/conf/key_id.txt` with any value, for example `uc`. An earlier version also
-  ignores the key file setting, so before rolling back a server that uses it, write its key to `etc/conf` in the
-  formats an earlier version reads:
+  started on this version, create `etc/conf/key_id.txt` with any value, for example `uc`. Before rolling back, check
+  that `etc/conf/public_key.der` exists and contains the public key for `etc/conf/private_key.der`; this release only
+  creates the public file when it is missing and leaves existing files untouched. Restore the matching public key
+  before starting the earlier version if the file is absent or does not match. An earlier version also ignores the
+  key file setting, so before rolling back a server that uses it, write its key to `etc/conf` in the formats an
+  earlier version reads:
   `openssl pkcs8 -topk8 -nocrypt -in private_key.pem -outform DER -out etc/conf/private_key.der` and
   `openssl rsa -in private_key.pem -pubout -outform DER -out etc/conf/public_key.der`.
 - A newly generated `etc/conf/private_key.der` is readable by its owner only, on file systems with POSIX permissions.
