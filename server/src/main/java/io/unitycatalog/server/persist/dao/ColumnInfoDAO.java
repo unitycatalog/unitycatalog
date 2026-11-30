@@ -41,6 +41,7 @@ public class ColumnInfoDAO extends IdentifiableDAO {
   @Column(name = "ordinal_position", nullable = false)
   private short ordinalPosition;
 
+  // Text, not a large object, so PostgreSQL returns it with the row.
   @Column(name = "type_text", nullable = false, length = 16777215)
   private String typeText;
 

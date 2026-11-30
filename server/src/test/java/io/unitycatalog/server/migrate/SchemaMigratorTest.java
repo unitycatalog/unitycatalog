@@ -208,6 +208,13 @@ public class SchemaMigratorTest {
         "INSERT INTO uc_functions (id, name, routine_definition) VALUES (?, 'f', ?)",
         functionId,
         routineDefinition);
+    // A table that is not a view, and a function, without a definition: NULL stays NULL.
+    UUID plainTableId = UUID.randomUUID();
+    UUID plainFunctionId = UUID.randomUUID();
+    UpgradeTestUtils.execute(
+        db, "INSERT INTO uc_tables (id, name) VALUES ('" + plainTableId + "', 't')");
+    UpgradeTestUtils.execute(
+        db, "INSERT INTO uc_functions (id, name) VALUES ('" + plainFunctionId + "', 'g')");
 
     new SchemaMigrator(db.dataSource()).upgradeSchema();
 
@@ -218,6 +225,9 @@ public class SchemaMigratorTest {
       assertThat(table.getColumns()).singleElement().returns(typeText, ColumnInfoDAO::getTypeText);
       assertThat(session.get(FunctionInfoDAO.class, functionId).getRoutineDefinition())
           .isEqualTo(routineDefinition);
+      assertThat(session.get(TableInfoDAO.class, plainTableId).getViewDefinition()).isNull();
+      assertThat(session.get(FunctionInfoDAO.class, plainFunctionId).getRoutineDefinition())
+          .isNull();
     }
   }
 
@@ -228,9 +238,7 @@ public class SchemaMigratorTest {
   private void insertLargeObjectCredential(String name, String credential) throws SQLException {
     insertWithLargeObject(
         "INSERT INTO uc_credentials (id, name, purpose, created_at, credential, credential_type)"
-            + " VALUES ('"
-            + UUID.randomUUID()
-            + "', ?, 0, CURRENT_TIMESTAMP, ?, 'AWS_IAM_ROLE')",
+            + " VALUES (gen_random_uuid(), ?, 0, CURRENT_TIMESTAMP, ?, 'AWS_IAM_ROLE')",
         name,
         credential);
   }

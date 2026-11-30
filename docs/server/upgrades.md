@@ -197,7 +197,8 @@ made listing tables with many columns slow. The steps change nothing on H2 and M
 
 Each step rewrites its whole table and holds an `ACCESS EXCLUSIVE` lock on it until the step
 commits, so on a large catalog `uc_columns` takes the longest. The steps read the large objects as
-step V4 does, so they need the same user, and fail and recover the same way (see
+step V4 does, so `--upgrade-schema` must connect as a user that can read every large object these
+three columns reference, and the steps fail and recover the same way (see
 [Credentials as text](#credentials-as-text)). Run `vacuumlo` once after step V19, for the large
 objects of all four columns.
 
@@ -222,7 +223,9 @@ Do not start the baseline release on the upgraded database as it is: its Hiberna
 `hibernate.hbm2ddl.auto=update` changes column types back (it narrows the column that step 2
 widened) while the schema history still records the steps. On PostgreSQL it also cannot read the
 columns that schema steps V4 and V17 to V19 stored as text (see
-[Credentials as text](#credentials-as-text)), so restore the backup.
+[Credentials as text](#credentials-as-text) and
+[View definitions, column type texts and function definitions as text](#view-definitions-column-type-texts-and-function-definitions-as-text)),
+so restore the backup.
 
 ## Messages
 
