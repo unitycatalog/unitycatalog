@@ -222,7 +222,9 @@ public class SecurityConfiguration {
               + file.toAbsolutePath()
               + " is "
               + key.getModulus().bitLength()
-              + " bits, too short to sign tokens with RS512; create a 2048-bit key with"
+              + " bits, too short to sign tokens with RS512; set "
+              + Property.TOKEN_SIGNING_PRIVATE_KEY_FILE.getKey()
+              + " to a larger RSA key (2048 bits recommended), for example one created with"
               + " `openssl genrsa -out private_key.pem 2048`",
           e);
     }

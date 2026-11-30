@@ -3,6 +3,8 @@ package io.unitycatalog.server.security;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
+import com.auth0.jwt.JWT;
+import com.auth0.jwt.algorithms.Algorithm;
 import io.unitycatalog.server.utils.ServerProperties;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -53,6 +55,21 @@ class SecurityConfigurationTest {
     try (var files = Files.list(configurationFolder)) {
       assertThat(files).isEmpty();
     }
+  }
+
+  // Keys under 2048 bits that can still sign with RS512 must keep loading.
+  @Test
+  void signsWithA1024BitPrivateKey() throws Exception {
+    KeyPairGenerator generator = KeyPairGenerator.getInstance("RSA");
+    generator.initialize(1024);
+    Path privateKey = keyDirectory.resolve("signing.key");
+    Files.write(privateKey, generator.generateKeyPair().getPrivate().getEncoded());
+
+    Algorithm algorithm =
+        SecurityConfiguration.load(settings(privateKey), configurationFolder).algorithmRSA();
+
+    String token = JWT.create().sign(algorithm);
+    assertThat(JWT.require(algorithm).build().verify(token).getAlgorithm()).isEqualTo("RS512");
   }
 
   // Each row hits a different way a key file is unusable; the error names the file and nothing is
