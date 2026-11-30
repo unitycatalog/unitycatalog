@@ -8,7 +8,7 @@
 | **name** | **String** | The name of the volume | [default to null] |
 | **volume\_type** | [**VolumeType**](VolumeType.md) |  | [default to null] |
 | **comment** | **String** | The comment attached to the volume | [optional] [default to null] |
-| **storage\_location** | **String** | The storage location of the volume | [optional] [default to null] |
+| **storage\_location** | **String** | Storage location for an external volume. Cloud URLs must not contain a query or fragment. Azure abfs/abfss URLs must not contain percent escapes. Unsupported paths fail with INVALID_ARGUMENT.  | [optional] [default to null] |
 
 [[Back to Model list]](../README.md#documentation-for-models) [[Back to API list]](../README.md#documentation-for-api-endpoints) [[Back to README]](../README.md)
 

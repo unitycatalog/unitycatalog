@@ -20,6 +20,7 @@ import io.unitycatalog.server.exception.BaseException;
 import io.unitycatalog.server.exception.ErrorCode;
 import io.unitycatalog.server.model.DataSourceFormat;
 import io.unitycatalog.server.model.SecurableType;
+import io.unitycatalog.server.model.TableInfo;
 import io.unitycatalog.server.persist.CatalogRepository;
 import io.unitycatalog.server.persist.Repositories;
 import io.unitycatalog.server.persist.SchemaRepository;
@@ -37,6 +38,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.UUID;
+import java.util.function.Supplier;
 import java.util.stream.Stream;
 import org.apache.iceberg.MetadataUpdate;
 import org.apache.iceberg.PartitionSpec;
@@ -77,6 +79,7 @@ public class IcebergRestCatalogServiceTest {
   private final UserRepository userRepository = mock();
   private final ServerProperties serverProperties = mock();
   private final TableRepository tableRepository = mock();
+  private final SchemaRepository schemaRepository = mock();
   private final TableConfigService tableConfigService = mock();
   private final MetadataService metadataService = mock();
   private IcebergRestCatalogService service;
@@ -86,7 +89,7 @@ public class IcebergRestCatalogServiceTest {
     when(repositories.getUserRepository()).thenReturn(userRepository);
     when(repositories.getKeyMapper()).thenReturn(keyMapper);
     when(repositories.getCatalogRepository()).thenReturn(mock(CatalogRepository.class));
-    when(repositories.getSchemaRepository()).thenReturn(mock(SchemaRepository.class));
+    when(repositories.getSchemaRepository()).thenReturn(schemaRepository);
     when(repositories.getStagingTableRepository()).thenReturn(mock(StagingTableRepository.class));
     when(repositories.getTableRepository()).thenReturn(tableRepository);
     when(repositories.getSessionFactory()).thenReturn(mock(SessionFactory.class));
@@ -98,12 +101,21 @@ public class IcebergRestCatalogServiceTest {
   @Test
   public void registrationChecksStoragePrivilegesBeforeReadingMetadata() {
     when(serverProperties.isAuthorizationEnabled()).thenReturn(true);
+    when(userRepository.findPrincipalId()).thenReturn(UUID.randomUUID());
+    when(authorizer.authorizeAny(any(), eq(SecurableType.CATALOG), any(), any(Privileges[].class)))
+        .thenReturn(true);
+    when(authorizer.authorize(any(), eq(SecurableType.SCHEMA), any(), eq(Privileges.OWNER)))
+        .thenReturn(true);
     when(tableRepository.getTable("cat.ns.t"))
         .thenThrow(new BaseException(ErrorCode.TABLE_NOT_FOUND, "Table not found"));
     when(tableRepository.getIcebergRegistrationStorage(any(), any(), any()))
         .thenReturn(
             new RegistrationStorage(
-                NormalizedURL.from(TABLE_LOCATION), Optional.of(UUID.randomUUID())));
+                NormalizedURL.from(TABLE_LOCATION),
+                UUID.randomUUID(),
+                UUID.randomUUID(),
+                Optional.of(UUID.randomUUID()),
+                Optional.empty()));
     assertThatThrownBy(
             () ->
                 service.registerTable(
@@ -117,6 +129,52 @@ public class IcebergRestCatalogServiceTest {
         .hasMessageContaining("Access denied");
     verifyNoInteractions(metadataService, tableConfigService);
     verify(tableRepository, never()).registerTableForIceberg(any(), any(), any());
+  }
+
+  @Test
+  public void registrationLoadsPersistedAuthorizationWithoutLookingUpNamespaceAfterCommit() {
+    UUID tableId = UUID.randomUUID();
+    UUID schemaId = UUID.randomUUID();
+    when(tableRepository.getTable("cat.ns.t"))
+        .thenThrow(new BaseException(ErrorCode.TABLE_NOT_FOUND, "Table not found"));
+    when(tableRepository.getIcebergRegistrationStorage(any(), any(), any()))
+        .thenReturn(
+            new RegistrationStorage(
+                NormalizedURL.from(TABLE_LOCATION),
+                UUID.randomUUID(),
+                schemaId,
+                Optional.empty(),
+                Optional.empty()));
+    TableMetadata metadata =
+        TableMetadata.newTableMetadata(
+            SCHEMA, PartitionSpec.unpartitioned(), TABLE_LOCATION, Map.of());
+    when(metadataService.readRegistrationMetadata(any(), any(), any(), any())).thenReturn(metadata);
+    when(tableRepository.withRegistrationStorageLock(any(), any()))
+        .thenAnswer(invocation -> ((Supplier<?>) invocation.getArgument(1)).get());
+    when(tableConfigService.getTableConfig(any(), any(), any())).thenReturn(Map.of());
+    when(tableRepository.registerTableForIceberg(any(), any(), any()))
+        .thenAnswer(
+            invocation -> {
+              when(schemaRepository.getSchemaIdOrThrow("cat", "ns"))
+                  .thenThrow(new BaseException(ErrorCode.SCHEMA_NOT_FOUND, "Schema was renamed"));
+              return new TableInfo().tableId(tableId.toString());
+            });
+
+    assertThat(
+            service
+                .registerTable(
+                    "cat",
+                    "ns",
+                    ImmutableRegisterTableRequest.builder()
+                        .name("t")
+                        .metadataLocation(TABLE_LOCATION + "/metadata/v1.metadata.json")
+                        .build())
+                .tableMetadata()
+                .uuid())
+        .isEqualTo(metadata.uuid());
+    verify(schemaRepository).getSchemaIdOrThrow("cat", "ns");
+    verify(authorizer).loadOwner(tableId);
+    verify(authorizer, never()).addHierarchyChild(any(), any());
   }
 
   @Test
@@ -163,7 +221,11 @@ public class IcebergRestCatalogServiceTest {
             BaseException.class,
             failure -> {
               assertThat(failure.getErrorCode()).isEqualTo(ErrorCode.INVALID_ARGUMENT);
-              assertThat(failure).hasMessageContaining("canonical cloud object path");
+              assertThat(failure)
+                  .hasMessageContaining(
+                      suffix.contains("?") || suffix.contains("#")
+                          ? "must not contain a query or a fragment"
+                          : "canonical cloud object path");
             });
     verifyNoInteractions(metadataService, tableConfigService);
     verify(tableRepository, never()).getIcebergRegistrationStorage(any(), any(), any());

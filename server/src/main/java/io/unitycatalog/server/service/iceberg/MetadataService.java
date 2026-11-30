@@ -7,6 +7,7 @@ import io.unitycatalog.server.persist.utils.ExternalLocationUtils;
 import io.unitycatalog.server.persist.utils.FileOperations;
 import io.unitycatalog.server.persist.utils.LocalStorageLocationValidator;
 import io.unitycatalog.server.service.credential.CredentialContext;
+import io.unitycatalog.server.utils.CooperativeDeadline;
 import io.unitycatalog.server.utils.NormalizedURL;
 import io.unitycatalog.server.utils.UriScheme;
 import io.unitycatalog.server.utils.ValidationUtils;
@@ -15,17 +16,18 @@ import java.io.FileNotFoundException;
 import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.nio.file.Paths;
+import java.util.Comparator;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
 import java.util.UUID;
 import java.util.function.Consumer;
+import java.util.function.Function;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import java.util.zip.ZipException;
 import org.apache.avro.AvroRuntimeException;
 import org.apache.avro.InvalidAvroMagicException;
-import org.apache.hadoop.fs.Path;
 import org.apache.iceberg.ManifestFile;
 import org.apache.iceberg.ManifestFiles;
 import org.apache.iceberg.ManifestReader;
@@ -84,43 +86,86 @@ public class MetadataService {
       NormalizedURL metadataLocation,
       NormalizedURL storageRoot,
       Consumer<NormalizedURL> validateTableLocation) {
+    return readRegistrationMetadata(
+        metadataLocation, storageRoot, validateTableLocation, fileOperations::getFileIO);
+  }
+
+  /**
+   * Reads metadata and manifests through one FileIO so a credential update cannot switch the
+   * backing store between reads. The factory binds that FileIO to the checked credential.
+   */
+  public TableMetadata readRegistrationMetadata(
+      NormalizedURL metadataLocation,
+      NormalizedURL storageRoot,
+      Consumer<NormalizedURL> validateTableLocation,
+      Function<NormalizedURL, FileIO> openFileIO) {
     validateMetadataLocation(metadataLocation, storageRoot);
-    boolean isLocal = UriScheme.fromURI(storageRoot.toUri()) == UriScheme.FILE;
-    // Keep local ancestor checks rooted at the authorized boundary. Cloud credentials need only
-    // the metadata directory, which also permits an external location at a bucket root.
-    NormalizedURL readLocation =
-        isLocal
-            ? storageRoot
-            : NormalizedURL.from(new Path(metadataLocation.toString()).getParent().toString());
-    ExternalLocationUtils.validateCloudStoragePath(readLocation);
-    TableMetadata metadata;
-    try (FileIO fileIO = fileOperations.getFileIO(readLocation)) {
-      metadata = TableMetadataParser.read(fileIO, metadataLocation.toString());
+    metadataLocation.validateNewCloudStoragePath();
+    NormalizedURL readLocation = storageRoot;
+    if (UriScheme.fromURI(storageRoot.toUri()) != UriScheme.FILE) {
+      // The first directory below the boundary covers every possible table root for this file,
+      // without requesting credentials for an entire bucket or container.
+      readLocation =
+          ExternalLocationUtils.getParentPathsList(metadataLocation).stream()
+              .filter(parent -> ExternalLocationUtils.isStrictSubpath(parent, storageRoot))
+              .min(Comparator.comparingInt(parent -> parent.toUri().getRawPath().length()))
+              .orElseThrow(
+                  () ->
+                      new BaseException(
+                          ErrorCode.INVALID_ARGUMENT,
+                          "Registration metadata must be inside a table directory."));
+    }
+    readLocation.validateNewCloudStoragePath();
+    CooperativeDeadline.checkRequestCancelled();
+    try (FileIO fileIO = openFileIO.apply(readLocation)) {
+      TableMetadata metadata = readRegistrationMetadataFile(metadataLocation, fileIO);
+      validateRegistrationUuid(metadata, metadataLocation);
+      NormalizedURL tableLocation =
+          registrationLocation(metadata.location(), /* isDirectory= */ true);
+      tableLocation.validateNewCloudStoragePath();
+      validateMetadataLocation(tableLocation, storageRoot);
+      validateMetadataLocation(metadataLocation, tableLocation);
+      validateTableMetadataLocation(metadata, tableLocation);
+      validateTableLocation.accept(tableLocation);
+      TableMetadata validated = validateRegistrationFiles(metadata, tableLocation, fileIO);
+      CooperativeDeadline.checkRequestCancelled();
+      return validated;
+    }
+  }
+
+  private static TableMetadata readRegistrationMetadataFile(
+      NormalizedURL metadataLocation, FileIO fileIO) {
+    CooperativeDeadline.checkRequestCancelled();
+    try {
+      return TableMetadataParser.read(fileIO, metadataLocation.toString());
     } catch (NotFoundException
         | UncheckedIOException
         | IllegalArgumentException
         | ValidationException e) {
       throw registrationReadFailure("Cannot read Iceberg metadata from " + metadataLocation, e);
     }
+  }
+
+  private static void validateRegistrationUuid(
+      TableMetadata metadata, NormalizedURL metadataLocation) {
     // REST clients require a table UUID to build commit requirements, including for format v1.
     ValidationUtils.checkArgument(
         metadata.uuid() != null,
         "Iceberg metadata at '%s' must contain table-uuid before registration.",
         metadataLocation);
-    NormalizedURL tableLocation =
-        registrationLocation(metadata.location(), /* isDirectory= */ true);
-    ExternalLocationUtils.validateCloudStoragePath(tableLocation);
-    validateMetadataLocation(tableLocation, storageRoot);
-    validateMetadataLocation(metadataLocation, tableLocation);
-    validateTableMetadataLocation(metadata, tableLocation);
-    validateTableLocation.accept(tableLocation);
-    return validateRegistrationFiles(
-        metadata, tableLocation, isLocal ? storageRoot : tableLocation);
+    try {
+      ValidationUtils.checkArgument(
+          UUID.fromString(metadata.uuid()).toString().equalsIgnoreCase(metadata.uuid()),
+          "Iceberg table-uuid must use the standard UUID representation.");
+    } catch (IllegalArgumentException e) {
+      throw new BaseException(
+          ErrorCode.INVALID_ARGUMENT, "Iceberg table-uuid must be a valid UUID.", e);
+    }
   }
 
   /** Checks every retained snapshot, including historical data and delete manifests. */
   private TableMetadata validateRegistrationFiles(
-      TableMetadata metadata, NormalizedURL tableLocation, NormalizedURL readLocation) {
+      TableMetadata metadata, NormalizedURL tableLocation, FileIO fileIO) {
     for (String property :
         List.of(
             TableProperties.WRITE_METADATA_LOCATION,
@@ -151,13 +196,15 @@ public class MetadataService {
       return metadata;
     }
     Set<String> checkedManifests = new HashSet<>();
-    try (FileIO fileIO = fileOperations.getFileIO(readLocation)) {
+    try {
       for (Snapshot snapshot : metadata.snapshots()) {
+        CooperativeDeadline.checkRequestCancelled();
         if (snapshot.manifestListLocation() != null) {
           validateRegistrationLocation(
               snapshot.manifestListLocation(), tableLocation, /* isDirectory= */ false);
         }
         for (ManifestFile manifest : snapshot.allManifests(fileIO)) {
+          CooperativeDeadline.checkRequestCancelled();
           validateRegistrationLocation(manifest.path(), tableLocation, /* isDirectory= */ false);
           if (checkedManifests.add(manifest.path())) {
             validateRegistrationManifest(metadata, tableLocation, fileIO, manifest);
@@ -214,9 +261,11 @@ public class MetadataService {
       reader
           .select(List.of("file_path"))
           .forEach(
-              file ->
-                  validateRegistrationLocation(
-                      file.location(), tableLocation, /* isDirectory= */ false));
+              file -> {
+                CooperativeDeadline.checkRequestCancelled();
+                validateRegistrationLocation(
+                    file.location(), tableLocation, /* isDirectory= */ false);
+              });
     }
   }
 
@@ -246,12 +295,9 @@ public class MetadataService {
     LocalStorageLocationValidator.validateCanonicalLocalLocation(location);
     UriScheme scheme = UriScheme.fromURI(location.toUri());
     if (scheme != UriScheme.FILE) {
-      // ADLS cleanup decodes URI paths; S3 and GCS keep percent sequences in object keys.
+      location.validateNewCloudStoragePath();
       ValidationUtils.checkArgument(
-          (path.equals(location.toString()) || (isDirectory && path.equals(location + "/")))
-              && location.toUri().getRawQuery() == null
-              && location.toUri().getRawFragment() == null
-              && ((scheme != UriScheme.ABFS && scheme != UriScheme.ABFSS) || !path.contains("%")),
+          path.equals(location.toString()) || (isDirectory && path.equals(location + "/")),
           "Iceberg registration location ('%s') must use its canonical cloud object path.",
           path);
     }

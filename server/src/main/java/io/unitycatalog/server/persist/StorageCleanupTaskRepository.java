@@ -91,7 +91,11 @@ public class StorageCleanupTaskRepository implements CleanupTaskRepository {
           return updated == 1
               ? Optional.of(
                   new Claim(
-                      task.getResourceType(), task.getId(), task.getStorageLocation(), leaseToken))
+                      task.getResourceType(),
+                      task.getId(),
+                      task.getStorageLocation(),
+                      leaseToken,
+                      task.getStorageRoot()))
               : Optional.empty();
         },
         "Failed to claim storage cleanup task",

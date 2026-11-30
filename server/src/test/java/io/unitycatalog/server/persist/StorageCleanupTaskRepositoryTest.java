@@ -305,6 +305,23 @@ public class StorageCleanupTaskRepositoryTest {
         /* readOnly= */ false);
   }
 
+  @Test
+  void completedReservationsDoNotBlockReadyTasks() {
+    StorageCleanupTaskDAO completed =
+        create("s3://bucket/retired", add(databaseNow(), Duration.ofHours(-5)));
+    sessionFactory.inTransaction(
+        session -> {
+          StorageCleanupTaskDAO task = session.get(StorageCleanupTaskDAO.class, completed.getId());
+          task.setResourceType(ManagedResourceType.REGISTERED_TABLE);
+          task.setCompletedAt(databaseNow());
+        });
+    StorageCleanupTaskDAO ready =
+        create("s3://bucket/ready", add(databaseNow(), INITIAL_DELAY.negated().minusMinutes(1)));
+
+    assertThat(repository.claim(LEASE_DURATION, INITIAL_DELAY).orElseThrow().resourceId())
+        .isEqualTo(ready.getId());
+  }
+
   private StorageCleanupTaskDAO create(String location, Date deletedAt) {
     return TransactionManager.executeWithTransaction(
         sessionFactory,

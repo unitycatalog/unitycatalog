@@ -24,7 +24,6 @@ import io.unitycatalog.server.persist.dao.VolumeInfoDAO;
 import io.unitycatalog.server.utils.Constants;
 import io.unitycatalog.server.utils.NormalizedURL;
 import io.unitycatalog.server.utils.UriScheme;
-import io.unitycatalog.server.utils.ValidationUtils;
 import java.nio.file.Paths;
 import java.util.ArrayList;
 import java.util.Comparator;
@@ -65,6 +64,45 @@ public class ExternalLocationUtils {
 
   public ExternalLocationUtils(SessionFactory sessionFactory) {
     this.sessionFactory = sessionFactory;
+  }
+
+  /** Refuses legacy Azure aliases whose credentials or grants cannot be selected safely. */
+  public void validateStoredAzureLocations() {
+    TransactionManager.executeWithTransaction(
+        sessionFactory,
+        session -> {
+          List<ExternalLocationDAO> locations =
+              session
+                  .createSelectionQuery(
+                      "FROM ExternalLocationDAO WHERE url LIKE 'abfs:%' OR url LIKE 'abfss:%'",
+                      ExternalLocationDAO.class)
+                  .getResultList();
+          locations.sort(
+              Comparator.comparing(
+                  location ->
+                      NormalizedURL.from(location.getUrl())
+                              .toString()
+                              .replaceFirst("^abfss:", "abfs:")
+                          + "/"));
+          for (int i = 1; i < locations.size(); i++) {
+            ExternalLocationDAO first = locations.get(i - 1);
+            ExternalLocationDAO second = locations.get(i);
+            NormalizedURL firstUrl = NormalizedURL.from(first.getUrl());
+            NormalizedURL secondUrl = NormalizedURL.from(second.getUrl());
+            if (stillCovers(firstUrl, secondUrl) || stillCovers(secondUrl, firstUrl)) {
+              throw new BaseException(
+                  ErrorCode.FAILED_PRECONDITION,
+                  String.format(
+                      "Azure external locations '%s' and '%s' overlap. Before upgrading, use"
+                          + " the earlier server to reconcile their credentials and grants and"
+                          + " retain one covering location.",
+                      first.getName(), second.getName()));
+            }
+          }
+          return null;
+        },
+        "Failed to validate stored Azure external locations",
+        /* readOnly= */ true);
   }
 
   /**
@@ -193,7 +231,7 @@ public class ExternalLocationUtils {
 
   private Map<SecurableType, UUID> getMapResourceIdsForPath(
       Session session, NormalizedURL url, boolean isStorageRoot) {
-    validateCloudStoragePath(url);
+    url.validateCloudStoragePath();
     // 1. A raw storage root grants allocation, not broad path credentials.
     validateNoCleanupReservation(session, url, !isStorageRoot);
 
@@ -357,7 +395,13 @@ public class ExternalLocationUtils {
         /* readOnly= */ true);
   }
 
-  private Optional<CredentialDAO> getExternalLocationCredentialDaoForPath(
+  private static Optional<CredentialDAO> getExternalLocationCredentialDaoForPath(
+      Session session, NormalizedURL url) {
+    return getExternalLocationForPath(session, url)
+        .map(location -> getLocationCredential(session, location, url));
+  }
+
+  private static Optional<ExternalLocationDAO> getExternalLocationForPath(
       Session session, NormalizedURL url) {
     // Get the external location
     // Find out the external location that covers the input URL. Either the external location is
@@ -385,18 +429,21 @@ public class ExternalLocationUtils {
           ErrorCode.INTERNAL, "More than one external location with URL '" + url + "' exist.");
     }
 
-    // Get the credential that is assigned to the external location
-    UUID credentialId = externalLocationDAOs.get(0).getCredentialId();
-    CredentialDAO credentialDAO = session.get(CredentialDAO.class, credentialId);
+    return Optional.of(externalLocationDAOs.get(0));
+  }
+
+  private static CredentialDAO getLocationCredential(
+      Session session, ExternalLocationDAO location, NormalizedURL requestedPath) {
+    CredentialDAO credentialDAO = session.get(CredentialDAO.class, location.getCredentialId());
     if (credentialDAO == null) {
       throw new BaseException(
           ErrorCode.INTERNAL,
           String.format(
               "The storage credential for '%s' no longer exists. Update the external location "
                   + "that covers this path with a new credential.",
-              url));
+              requestedPath));
     }
-    return Optional.of(credentialDAO);
+    return credentialDAO;
   }
 
   /**
@@ -571,7 +618,7 @@ public class ExternalLocationUtils {
    * @return List of parent paths from immediate parent to root, empty list if URL has no parent
    */
   @VisibleForTesting
-  static List<NormalizedURL> getParentPathsList(NormalizedURL url) {
+  public static List<NormalizedURL> getParentPathsList(NormalizedURL url) {
     List<NormalizedURL> parentPaths = new ArrayList<>();
 
     // Use Hadoop's Path class which handles URLs natively
@@ -843,8 +890,41 @@ public class ExternalLocationUtils {
         .isEmpty();
   }
 
-  /** A configured storage boundary for adopting an Iceberg table in place. */
-  public record RegistrationStorage(NormalizedURL location, Optional<UUID> externalLocationId) {}
+  /** The credential payload used to resolve a storage endpoint during registration. */
+  public record RegistrationCredential(
+      UUID locationId, NormalizedURL location, UUID credentialId, String fingerprint) {}
+
+  /** A configured storage boundary and destination identities for adopting an Iceberg table. */
+  public record RegistrationStorage(
+      NormalizedURL location,
+      UUID catalogId,
+      UUID schemaId,
+      Optional<UUID> externalLocationId,
+      Optional<RegistrationCredential> credential) {}
+
+  private static RegistrationStorage registrationStorage(
+      Session session,
+      RepositoryUtils.CatalogAndSchemaDao parents,
+      NormalizedURL location,
+      Optional<UUID> externalLocationId) {
+    Optional<RegistrationCredential> credential =
+        (UriScheme.fromURI(location.toUri()) == UriScheme.FILE
+                ? Optional.<ExternalLocationDAO>empty()
+                : getExternalLocationForPath(session, location))
+            .map(
+                externalLocation -> {
+                  CredentialDAO dao = getLocationCredential(session, externalLocation, location);
+                  return new RegistrationCredential(
+                      externalLocation.getId(), NormalizedURL.from(externalLocation.getUrl()),
+                      dao.getId(), dao.getCredentialFingerprint());
+                });
+    return new RegistrationStorage(
+        location,
+        parents.catalogInfoDAO().getId(),
+        parents.schemaInfoDAO().getId(),
+        externalLocationId,
+        credential);
+  }
 
   /**
    * Resolves a path before reading registration metadata. Managed directories belonging to another
@@ -923,7 +1003,7 @@ public class ExternalLocationUtils {
             ErrorCode.INVALID_ARGUMENT,
             "The table path must not use a shared managed storage directory.");
       }
-      return new RegistrationStorage(managedRoot.get(), Optional.empty());
+      return registrationStorage(session, parents, managedRoot.get(), Optional.empty());
     }
     validateNotSameOrUnderManagedStoragePrefix(path);
     List<ExternalLocationDAO> locations =
@@ -942,8 +1022,8 @@ public class ExternalLocationUtils {
               + " root.");
     }
     ExternalLocationDAO location = locations.get(0);
-    return new RegistrationStorage(
-        NormalizedURL.from(location.getUrl()), Optional.of(location.getId()));
+    return registrationStorage(
+        session, parents, NormalizedURL.from(location.getUrl()), Optional.of(location.getId()));
   }
 
   /** Local filesystem aliases can overlap even when both URLs have canonical spelling. */
@@ -1069,7 +1149,7 @@ public class ExternalLocationUtils {
   /** Prevents later creates from claiming an adopted directory, including after a drop. */
   public static void validateNotOverlapWithRegisteredTables(Session session, NormalizedURL path) {
     LocalStorageLocationValidator.validateCanonicalLocalLocation(path);
-    validateCloudStoragePath(path);
+    path.validateNewCloudStoragePath();
     List<TableInfoDAO> overlaps =
         ExternalLocationUtils.<TableInfoDAO>generateEntitiesDAOsWithURLOverlapQuery(
                 session,
@@ -1119,29 +1199,6 @@ public class ExternalLocationUtils {
    */
   public static boolean isStrictSubpath(NormalizedURL path, NormalizedURL root) {
     return stillCovers(root, path) && !stillCovers(path, root);
-  }
-
-  /**
-   * Rejects cloud URI suffixes and Azure escapes that change the checked storage path.
-   *
-   * @param path the storage allocation or credential root
-   * @throws BaseException with INVALID_ARGUMENT if a cloud path has a query or fragment, or an
-   *     Azure path has percent escapes
-   */
-  public static void validateCloudStoragePath(NormalizedURL path) {
-    UriScheme scheme = UriScheme.fromURI(path.toUri());
-    if (scheme != UriScheme.FILE) {
-      ValidationUtils.checkArgument(
-          path.toUri().getRawQuery() == null && path.toUri().getRawFragment() == null,
-          "Cloud storage path ('%s') must not contain a query or a fragment.",
-          path);
-    }
-    if (scheme == UriScheme.ABFS || scheme == UriScheme.ABFSS) {
-      ValidationUtils.checkArgument(
-          !path.toString().contains("%"),
-          "Azure storage path ('%s') must not contain percent escapes.",
-          path);
-    }
   }
 
   /**

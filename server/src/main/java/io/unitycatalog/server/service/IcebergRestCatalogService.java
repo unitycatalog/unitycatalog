@@ -29,7 +29,6 @@ import io.unitycatalog.server.auth.annotation.AuthorizeExpression;
 import io.unitycatalog.server.auth.annotation.AuthorizeKey;
 import io.unitycatalog.server.auth.annotation.AuthorizeResourceKey;
 import io.unitycatalog.server.auth.annotation.ResponseAuthorizeFilter;
-import io.unitycatalog.server.auth.decorator.UnityAccessEvaluator;
 import io.unitycatalog.server.exception.BaseException;
 import io.unitycatalog.server.exception.ErrorCode;
 import io.unitycatalog.server.exception.IcebergRestExceptionHandler;
@@ -56,6 +55,7 @@ import io.unitycatalog.server.persist.model.DeletedResource;
 import io.unitycatalog.server.persist.model.Privileges;
 import io.unitycatalog.server.persist.utils.ExternalLocationUtils;
 import io.unitycatalog.server.persist.utils.ExternalLocationUtils.RegistrationStorage;
+import io.unitycatalog.server.persist.utils.FileOperations;
 import io.unitycatalog.server.persist.utils.LocalStorageLocationValidator;
 import io.unitycatalog.server.persist.utils.PagedListingHelper;
 import io.unitycatalog.server.service.credential.CredentialContext;
@@ -68,12 +68,14 @@ import io.unitycatalog.server.service.iceberg.IcebergStagedCreateExtractor;
 import io.unitycatalog.server.service.iceberg.MetadataService;
 import io.unitycatalog.server.service.iceberg.TableConfigService;
 import io.unitycatalog.server.utils.Constants;
+import io.unitycatalog.server.utils.CooperativeDeadline;
 import io.unitycatalog.server.utils.NormalizedURL;
 import io.unitycatalog.server.utils.ServerProperties;
 import io.unitycatalog.server.utils.ValidationUtils;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.HashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
@@ -160,14 +162,13 @@ public class IcebergRestCatalogService extends AuthorizedService implements Regi
   private final StagingTableRepository stagingTableRepository;
   private final TableRepository tableRepository;
   private final ExternalLocationUtils externalLocationUtils;
-  private final UnityAccessEvaluator registrationAccessEvaluator;
+  private final FileOperations fileOperations;
 
   @Override
   public ExceptionHandlerFunction exceptionHandler() {
     return IcebergRestExceptionHandler.INSTANCE;
   }
 
-  @lombok.SneakyThrows
   public IcebergRestCatalogService(
       UnityCatalogAuthorizer authorizer,
       TableConfigService tableConfigService,
@@ -182,8 +183,7 @@ public class IcebergRestCatalogService extends AuthorizedService implements Regi
     this.stagingTableRepository = repositories.getStagingTableRepository();
     this.tableRepository = repositories.getTableRepository();
     this.externalLocationUtils = repositories.getExternalLocationUtils();
-    this.registrationAccessEvaluator =
-        new UnityAccessEvaluator(authorizer, serverProperties.isStrictPrivilegeChecksEnabled());
+    this.fileOperations = repositories.getFileOperations();
   }
 
   // Config APIs
@@ -626,14 +626,13 @@ public class IcebergRestCatalogService extends AuthorizedService implements Regi
     RegistrationStorage storage =
         tableRepository.getIcebergRegistrationStorage(catalog, namespace, metadataLocation);
     // The file determines the table directory, so authorize its configured boundary before I/O.
-    if (serverProperties.isAuthorizationEnabled()
-        && storage.externalLocationId().isPresent()
-        && !registrationAccessEvaluator.evaluate(
-            userRepository.findPrincipalId(),
-            AuthorizeExpressions.REGISTER_ICEBERG_STORAGE,
-            Map.of(EXTERNAL_LOCATION, storage.externalLocationId().get()),
-            Map.of())) {
-      throw new BaseException(ErrorCode.PERMISSION_DENIED, "Access denied.");
+    Map<SecurableType, UUID> resourceIds = new HashMap<>();
+    resourceIds.put(CATALOG, storage.catalogId());
+    resourceIds.put(SCHEMA, storage.schemaId());
+    storage.externalLocationId().ifPresent(id -> resourceIds.put(EXTERNAL_LOCATION, id));
+    authorizeOrThrow(AuthorizeExpressions.CREATE_STAGING_TABLE, resourceIds);
+    if (storage.externalLocationId().isPresent()) {
+      authorizeOrThrow(AuthorizeExpressions.REGISTER_ICEBERG_STORAGE, resourceIds);
     }
     TableMetadata metadata =
         metadataService.readRegistrationMetadata(
@@ -644,12 +643,19 @@ public class IcebergRestCatalogService extends AuthorizedService implements Regi
                     storage.equals(
                         tableRepository.getIcebergRegistrationStorage(
                             catalog, namespace, location)),
-                    "The registration storage boundary changed; retry the request."));
+                    "The registration storage boundary changed; retry the request."),
+            root ->
+                tableRepository.withRegistrationStorageLock(
+                    storage, () -> fileOperations.getFileIO(root)));
     Map<String, String> config =
-        tableConfigService.getTableConfig(
-            NormalizedURL.from(metadata.location()),
-            READ_WRITE,
-            credentialsEndpoint(catalog, namespace, request.name()));
+        tableRepository.withRegistrationStorageLock(
+            storage,
+            () ->
+                tableConfigService.getTableConfig(
+                    NormalizedURL.from(metadata.location()),
+                    READ_WRITE,
+                    credentialsEndpoint(catalog, namespace, request.name())));
+    CooperativeDeadline.checkRequestCancelled();
     TableInfo tableInfo =
         tableRepository.registerTableForIceberg(
             new CreateTable()
@@ -663,8 +669,7 @@ public class IcebergRestCatalogService extends AuthorizedService implements Regi
                 .properties(metadata.properties()),
             metadataLocation,
             storage);
-    initializeHierarchicalAuthorization(
-        tableInfo.getTableId(), schemaRepository.getSchemaIdOrThrow(catalog, namespace).toString());
+    initializeBasicAuthorization(tableInfo.getTableId());
     return LoadTableResponse.builder().withTableMetadata(metadata).addAllConfig(config).build();
   }
 

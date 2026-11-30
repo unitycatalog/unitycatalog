@@ -32,6 +32,8 @@ import io.unitycatalog.client.model.UpdatePermissions;
 import io.unitycatalog.client.model.VolumeType;
 import io.unitycatalog.server.persist.ManagedResourceType;
 import io.unitycatalog.server.persist.StorageCleanupTaskRepository;
+import io.unitycatalog.server.persist.dao.TableInfoDAO;
+import io.unitycatalog.server.persist.dao.UserDAO;
 import io.unitycatalog.server.persist.model.Privileges;
 import io.unitycatalog.server.persist.utils.FileOperations;
 import io.unitycatalog.server.utils.IcebergRestClient;
@@ -203,6 +205,7 @@ public class SdkIcebergRestCatalogAccessControlTest extends SdkAccessControlBase
     }
     assertThat(reader.registerTable(CAT, SCHEMA, request).config())
         .containsAllEntriesOf(READ_WRITE_CREDENTIAL_CONFIG);
+    assertStoredRegistrationAuthorization();
     assertThat(reader.loadTable(CAT, SCHEMA, "orders").config())
         .containsAllEntriesOf(READ_WRITE_CREDENTIAL_CONFIG);
     reader.dropTable(CAT, SCHEMA, "orders");
@@ -223,6 +226,49 @@ public class SdkIcebergRestCatalogAccessControlTest extends SdkAccessControlBase
 
     // CREATE_TABLE grants access to the destination's managed root without external-file grants.
     reader.registerTable(CAT, SCHEMA, managedRequest);
+  }
+
+  private void assertStoredRegistrationAuthorization() {
+    try (Session session = hibernateConfigurator.getSessionFactory().openSession()) {
+      TableInfoDAO table =
+          session
+              .createSelectionQuery("FROM TableInfoDAO WHERE name = 'orders'", TableInfoDAO.class)
+              .getSingleResult();
+      UserDAO owner =
+          session
+              .createSelectionQuery("FROM UserDAO WHERE email = :email", UserDAO.class)
+              .setParameter("email", REGULAR_1)
+              .getSingleResult();
+      assertThat(
+              session
+                  .createNativeQuery(
+                      "SELECT count(*) FROM casbin_rule WHERE ptype = 'p' AND v0 = :owner AND v1 ="
+                          + " :table AND v2 = :privilege",
+                      Long.class)
+                  .setParameter("owner", owner.getId().toString())
+                  .setParameter("table", table.getId().toString())
+                  .setParameter("privilege", Privileges.OWNER.getValue())
+                  .getSingleResult())
+          .isOne();
+      assertThat(
+              session
+                  .createNativeQuery(
+                      "SELECT count(*) FROM casbin_rule WHERE ptype = 'g2' AND v0 = :schema AND v1"
+                          + " = :table",
+                      Long.class)
+                  .setParameter("schema", table.getSchemaId().toString())
+                  .setParameter("table", table.getId().toString())
+                  .getSingleResult())
+          .isOne();
+      assertThat(
+              session
+                  .createNativeQuery(
+                      "SELECT count(*) FROM casbin_rule WHERE ptype = 'g2' AND v1 = :table",
+                      Long.class)
+                  .setParameter("table", table.getId().toString())
+                  .getSingleResult())
+          .isOne();
+    }
   }
 
   @Test
@@ -368,45 +414,48 @@ public class SdkIcebergRestCatalogAccessControlTest extends SdkAccessControlBase
     var volumes =
         new VolumesApi(TestUtils.createApiClient(createTestUserServerConfig(PRINCIPAL_1)));
     AtomicInteger reads = new AtomicInteger();
-    int changeAtRead = change.equals("metadata") ? 1 : 2;
-    doAnswer(
-            invocation -> {
-              if (reads.incrementAndGet() == changeAtRead) {
-                // The later cases mutate after the service's discovered-root check.
-                if (change.equals("overlap")) {
-                  volumes.createVolume(
-                      new CreateVolumeRequestContent()
-                          .catalogName(CAT)
-                          .schemaName(SCHEMA)
-                          .name("conflicting_volume")
-                          .volumeType(VolumeType.EXTERNAL)
-                          .storageLocation(root.resolve("orders").toString()));
-                } else if (change.equals("url")) {
-                  assertThat(
-                          locations
-                              .updateExternalLocation(
-                                  "registration_storage",
-                                  new UpdateExternalLocation()
-                                      .url(root.resolve("narrow").toUri().toString()))
-                              .getId())
-                      .isEqualTo(originalId);
-                } else {
-                  locations.deleteExternalLocation("registration_storage", false);
-                  assertThat(
-                          locations
-                              .createExternalLocation(
-                                  new CreateExternalLocation()
-                                      .name("registration_storage")
-                                      .credentialName("registration_credential")
-                                      .url(root.toUri().toString()))
-                              .getId())
-                      .isNotEqualTo(originalId);
-                }
-              }
-              return invocation.callRealMethod();
-            })
-        .when(registrationFileOperations)
-        .getFileIO(any(), any());
+    int changeAtRead = 1;
+    org.mockito.stubbing.Answer<Object> changeStorage =
+        invocation -> {
+          if (reads.incrementAndGet() == changeAtRead) {
+            // The later cases mutate after the service's discovered-root check.
+            if (change.equals("overlap")) {
+              volumes.createVolume(
+                  new CreateVolumeRequestContent()
+                      .catalogName(CAT)
+                      .schemaName(SCHEMA)
+                      .name("conflicting_volume")
+                      .volumeType(VolumeType.EXTERNAL)
+                      .storageLocation(root.resolve("orders").toString()));
+            } else if (change.equals("url")) {
+              assertThat(
+                      locations
+                          .updateExternalLocation(
+                              "registration_storage",
+                              new UpdateExternalLocation()
+                                  .url(root.resolve("narrow").toUri().toString()))
+                          .getId())
+                  .isEqualTo(originalId);
+            } else {
+              locations.deleteExternalLocation("registration_storage", false);
+              assertThat(
+                      locations
+                          .createExternalLocation(
+                              new CreateExternalLocation()
+                                  .name("registration_storage")
+                                  .credentialName("registration_credential")
+                                  .url(root.toUri().toString()))
+                          .getId())
+                  .isNotEqualTo(originalId);
+            }
+          }
+          return invocation.callRealMethod();
+        };
+    if (change.equals("metadata")) {
+      doAnswer(changeStorage).when(registrationFileOperations).getFileIO(any(), any());
+    } else {
+      doAnswer(changeStorage).when(registrationFileOperations).getFileIOConfig(any(), any(), any());
+    }
 
     assertIcebergApiException(
         () ->

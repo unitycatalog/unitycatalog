@@ -95,6 +95,51 @@ public final class NormalizedURL {
   }
 
   /**
+   * Validates a cloud path used for lookup or credentials. Stored Azure paths may retain canonical
+   * escapes, but an escape must not change path segments or give one path a second spelling.
+   *
+   * @throws BaseException with INVALID_ARGUMENT for a query, fragment, or ambiguous Azure escape
+   */
+  public void validateCloudStoragePath() {
+    URI uri = toUri();
+    UriScheme scheme = UriScheme.fromURI(uri);
+    if (scheme != UriScheme.FILE) {
+      ValidationUtils.checkArgument(
+          uri.getRawQuery() == null && uri.getRawFragment() == null,
+          "Cloud storage path ('%s') must not contain a query or a fragment.",
+          this);
+    }
+    if (scheme == UriScheme.ABFS || scheme == UriScheme.ABFSS) {
+      try {
+        String canonical = new URI(null, null, uri.getPath(), null).toASCIIString();
+        ValidationUtils.checkArgument(
+            canonical.equals(uri.getRawPath()),
+            "Azure storage path ('%s') must use canonical path escapes.",
+            this);
+      } catch (URISyntaxException e) {
+        throw new BaseException(ErrorCode.INVALID_ARGUMENT, "Invalid Azure storage path.", e);
+      }
+    }
+  }
+
+  /**
+   * Validates a new allocation or registration root. Azure escapes remain unsupported for new
+   * storage because credential and cleanup operations decode them.
+   *
+   * @throws BaseException with INVALID_ARGUMENT for an unsupported cloud path
+   */
+  public void validateNewCloudStoragePath() {
+    UriScheme scheme = UriScheme.fromURI(toUri());
+    if (scheme == UriScheme.ABFS || scheme == UriScheme.ABFSS) {
+      ValidationUtils.checkArgument(
+          !toString().contains("%"),
+          "Azure storage path ('%s') must not contain percent escapes.",
+          this);
+    }
+    validateCloudStoragePath();
+  }
+
+  /**
    * Returns whether {@code url} is an {@code s3://} path with a bucket name, without user info or a
    * port. A URL that does not parse, as one an earlier release stored may not, is not, so the
    * parser's error, which names the URL, never reaches a caller.

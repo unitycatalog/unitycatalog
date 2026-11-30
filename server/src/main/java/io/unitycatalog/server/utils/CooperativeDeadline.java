@@ -1,5 +1,6 @@
 package io.unitycatalog.server.utils;
 
+import com.linecorp.armeria.server.ServiceRequestContext;
 import java.time.Clock;
 import java.time.Instant;
 import java.util.Objects;
@@ -36,6 +37,15 @@ public final class CooperativeDeadline {
     }
     if (!clock.instant().isBefore(deadline)) {
       throw new CancellationException("Operation deadline reached");
+    }
+  }
+
+  /** Checks interruption and cancellation of the current HTTP request at an operation boundary. */
+  public static void checkRequestCancelled() {
+    NO_DEADLINE.checkCancelled();
+    ServiceRequestContext context = ServiceRequestContext.currentOrNull();
+    if (context != null && context.isCancelled()) {
+      throw new CancellationException("Request canceled");
     }
   }
 }

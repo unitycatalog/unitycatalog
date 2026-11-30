@@ -42,6 +42,10 @@ public class StorageCleanupTaskDAO extends IdentifiableDAO {
   @Column(name = "storage_location", length = 4096, nullable = false)
   private String storageLocation;
 
+  /** The trusted boundary for an adopted directory; absent for ID-allocated resources. */
+  @Column(name = "storage_root", length = 4096)
+  private String storageRoot;
+
   @Column(name = "deleted_at", nullable = false)
   private Date deletedAt;
 

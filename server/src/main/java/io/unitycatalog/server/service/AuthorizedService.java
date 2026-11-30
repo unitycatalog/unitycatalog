@@ -69,6 +69,15 @@ public abstract class AuthorizedService {
             Map.of());
   }
 
+  /** Checks resources discovered by the handler after the request decorator has run. */
+  protected void authorizeOrThrow(String expression, Map<SecurableType, UUID> resourceIds) {
+    if (serverProperties.isAuthorizationEnabled()
+        && !accessEvaluator.evaluate(
+            userRepository.findPrincipalId(), expression, resourceIds, Map.of())) {
+      throw new BaseException(ErrorCode.PERMISSION_DENIED, "Access denied.");
+    }
+  }
+
   /** Reloads after a commit attempt, including an uncertain commit or failed session cleanup. */
   protected <T> T updateWithOwnerReload(String newOwner, Function<Runnable, T> update) {
     if (newOwner == null) {

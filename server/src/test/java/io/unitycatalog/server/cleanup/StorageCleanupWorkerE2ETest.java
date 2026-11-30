@@ -41,6 +41,7 @@ import org.junit.jupiter.api.extension.ExtendWith;
 import org.junit.jupiter.api.extension.RegisterExtension;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
 import software.amazon.awssdk.core.sync.RequestBody;
 import software.amazon.awssdk.services.s3.S3Client;
@@ -168,6 +169,52 @@ class StorageCleanupWorkerE2ETest {
     assertThat(s3BackedWorker().runOnce()).isTrue();
     assertThat(remainingKeys()).containsExactly("root/tables/other/keep");
     assertThat(findTask(tableId)).isNull();
+  }
+
+  @ParameterizedTest
+  @CsvSource({"false,true", "true,true", "false,false"})
+  void registeredLocalCleanupUsesOriginalStorageBoundary(
+      boolean replaceAncestor, boolean hasBoundary) throws Exception {
+    UUID tableId = UUID.randomUUID();
+    Path root = Files.createDirectory(tempDir.resolve("external"));
+    Path directory = Files.createDirectories(root.resolve("adopted/table"));
+    Files.writeString(directory.resolve("data.txt"), "original");
+    sessionFactory.inTransaction(
+        session ->
+            session.persist(
+                TableInfoDAO.builder()
+                    .id(tableId)
+                    .schemaId(schemaId)
+                    .name("registered")
+                    .type(TableType.MANAGED.getValue())
+                    .dataSourceFormat(DataSourceFormat.ICEBERG.getValue())
+                    .url(NormalizedURL.from(directory.toUri()).toString())
+                    .registrationStorageRoot(
+                        hasBoundary ? NormalizedURL.from(root.toUri()).toString() : null)
+                    .createdAt(new Date())
+                    .build()));
+    Path outside = Files.createDirectories(tempDir.resolve("outside/table"));
+    Path marker = Files.writeString(outside.resolve("keep.txt"), "keep");
+    if (replaceAncestor) {
+      Files.move(root.resolve("adopted"), root.resolve("original"));
+      Files.createSymbolicLink(root.resolve("adopted"), outside.getParent());
+    }
+
+    repositories.getTableRepository().deleteTable(CATALOG, SCHEMA, "registered");
+    assertThat(findTask(tableId).getStorageRoot())
+        .isEqualTo(hasBoundary ? NormalizedURL.from(root.toUri()).toString() : null);
+    assertThat(localWorker().runOnce()).isTrue();
+    assertThat(Files.readString(marker)).isEqualTo("keep");
+    StorageCleanupTaskDAO task = findTask(tableId);
+    if (replaceAncestor || !hasBoundary) {
+      assertThat(task.getCompletedAt()).isNull();
+      assertThat(task.getFailureCount()).isOne();
+      Path original = replaceAncestor ? root.resolve("original/table") : directory;
+      assertThat(Files.readString(original.resolve("data.txt"))).isEqualTo("original");
+    } else {
+      assertThat(task.getCompletedAt()).isNotNull();
+      assertThat(Files.exists(directory)).isFalse();
+    }
   }
 
   @Test

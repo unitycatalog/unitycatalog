@@ -24,7 +24,9 @@ import io.unitycatalog.server.model.TableType;
 import io.unitycatalog.server.model.UpdateTable;
 import io.unitycatalog.server.observability.TableMetrics;
 import io.unitycatalog.server.observability.UnityCatalogMetrics;
+import io.unitycatalog.server.persist.dao.CatalogInfoDAO;
 import io.unitycatalog.server.persist.dao.ColumnInfoDAO;
+import io.unitycatalog.server.persist.dao.CredentialDAO;
 import io.unitycatalog.server.persist.dao.DeltaCommitDAO;
 import io.unitycatalog.server.persist.dao.DependencyDAO;
 import io.unitycatalog.server.persist.dao.ExternalLocationDAO;
@@ -43,6 +45,7 @@ import io.unitycatalog.server.service.delta.DeltaUpdateTableMapper;
 import io.unitycatalog.server.service.delta.UcManagedDeltaContract;
 import io.unitycatalog.server.utils.ColumnUtils;
 import io.unitycatalog.server.utils.Constants;
+import io.unitycatalog.server.utils.CooperativeDeadline;
 import io.unitycatalog.server.utils.IdentityUtils;
 import io.unitycatalog.server.utils.NormalizedURL;
 import io.unitycatalog.server.utils.ServerProperties;
@@ -57,6 +60,7 @@ import java.util.Objects;
 import java.util.Optional;
 import java.util.UUID;
 import java.util.function.Consumer;
+import java.util.function.Supplier;
 import java.util.stream.Collectors;
 import org.apache.commons.lang3.tuple.Pair;
 import org.hibernate.Session;
@@ -820,6 +824,63 @@ public class TableRepository {
   }
 
   /**
+   * Pins a registration credential while an operation builds its FileIO or response credentials.
+   * Storage reads use that FileIO after the locks are released; the insert checks the binding
+   * again.
+   */
+  public <T> T withRegistrationStorageLock(RegistrationStorage storage, Supplier<T> operation) {
+    return TransactionManager.executeWithTransaction(
+        sessionFactory,
+        session -> {
+          lockRegistrationCredential(session, storage);
+          CooperativeDeadline.checkRequestCancelled();
+          return operation.get();
+        },
+        "Failed to bind registration storage",
+        /* readOnly= */ false,
+        Optional.of(TRANSACTION_READ_COMMITTED));
+  }
+
+  private static void lockRegistrationCredential(Session session, RegistrationStorage storage) {
+    storage
+        .credential()
+        .ifPresent(
+            expected -> {
+              ExternalLocationDAO location =
+                  RepositoryUtils.getForUpdate(
+                      session, ExternalLocationDAO.class, expected.locationId());
+              ValidationUtils.checkArgument(
+                  location != null
+                      && expected.location().equals(NormalizedURL.from(location.getUrl()))
+                      && expected.credentialId().equals(location.getCredentialId()),
+                  "The registration storage credential changed; retry the request.");
+              CredentialDAO credential =
+                  RepositoryUtils.getForUpdate(
+                      session, CredentialDAO.class, expected.credentialId());
+              ValidationUtils.checkArgument(
+                  credential != null
+                      && expected.fingerprint().equals(credential.getCredentialFingerprint()),
+                  "The registration storage credential changed; retry the request.");
+            });
+  }
+
+  private static UUID lockRegistrationNamespace(
+      Session session, String catalogName, String schemaName, RegistrationStorage storage) {
+    CatalogInfoDAO catalog =
+        RepositoryUtils.getForUpdate(session, CatalogInfoDAO.class, storage.catalogId());
+    SchemaInfoDAO schema =
+        RepositoryUtils.getForUpdate(session, SchemaInfoDAO.class, storage.schemaId());
+    ValidationUtils.checkArgument(
+        catalog != null
+            && schema != null
+            && catalogName.equals(catalog.getName())
+            && schemaName.equals(schema.getName())
+            && storage.catalogId().equals(schema.getCatalogId()),
+        "The registration namespace changed; retry the request.");
+    return schema.getId();
+  }
+
+  /**
    * Adopts existing Iceberg storage as a managed table. The transaction rechecks the authorized
    * boundary and path overlaps while holding the lock shared with table creation.
    */
@@ -923,12 +984,18 @@ public class TableRepository {
           if (createTable.getStorageLocation() != null) {
             ExternalLocationUtils.lockStorageAllocation(session);
           }
+          if (registrationStorage.isPresent()) {
+            CooperativeDeadline.checkRequestCancelled();
+          }
           String catalogName = createTable.getCatalogName();
           String schemaName = createTable.getSchemaName();
           UUID schemaId =
-              repositories
-                  .getSchemaRepository()
-                  .getSchemaIdOrThrow(session, catalogName, schemaName);
+              registrationStorage.isPresent()
+                  ? lockRegistrationNamespace(
+                      session, catalogName, schemaName, registrationStorage.get())
+                  : repositories
+                      .getSchemaRepository()
+                      .getSchemaIdOrThrow(session, catalogName, schemaName);
 
           // Check if table already exists
           TableInfoDAO existingTable =
@@ -963,6 +1030,7 @@ public class TableRepository {
                   "Managed table creation is only supported for Delta and Iceberg formats.");
             }
             if (registrationStorage.isPresent()) {
+              lockRegistrationCredential(session, registrationStorage.get());
               registrationStorage
                   .get()
                   .externalLocationId()
@@ -1046,6 +1114,11 @@ public class TableRepository {
           DeltaUniformUtils.applyToDao(tableInfoDAO, uniformFields);
           nativeIcebergMetadataLocation.ifPresent(
               location -> tableInfoDAO.setIcebergMetadataLocation(location.toString()));
+          registrationStorage.ifPresent(
+              storage -> tableInfoDAO.setRegistrationStorageRoot(storage.location().toString()));
+          if (registrationStorage.isPresent()) {
+            CooperativeDeadline.checkRequestCancelled();
+          }
           session.persist(tableInfoDAO);
           if (tableType != TableType.MANAGED || registrationStorage.isPresent()) {
             // Only staged managed creates already have a persisted owner grant.
@@ -1502,7 +1575,8 @@ public class TableRepository {
               ManagedResourceType.forTable(tableInfoDAO),
               tableInfoDAO.getId(),
               tableInfoDAO.getName(),
-              tableInfoDAO.getUrl());
+              tableInfoDAO.getUrl())
+          .setStorageRoot(tableInfoDAO.getRegistrationStorageRoot());
       repositories
           .getDeltaCommitRepository()
           .permanentlyDeleteTableCommits(session, tableInfoDAO.getId());

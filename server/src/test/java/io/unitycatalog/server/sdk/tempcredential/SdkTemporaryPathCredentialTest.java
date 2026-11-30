@@ -107,15 +107,25 @@ public class SdkTemporaryPathCredentialTest extends BaseCRUDTestWithMockCredenti
     }
   }
 
+  @ParameterizedTest
+  @ValueSource(strings = {"abfs", "abfss"})
+  public void testPathCredentialsPreserveCanonicalAzureEscapes(String scheme) throws ApiException {
+    String url = getTestCloudPath(scheme, true).replace("abfs:", scheme + ":") + "/a%20b";
+    assertTemporaryCredentials(
+        temporaryCredentialsApi.generateTemporaryPathCredentials(
+            new GenerateTemporaryPathCredential().url(url).operation(PathOperation.PATH_READ)),
+        scheme,
+        url);
+  }
+
   @Test
-  public void testPathCredentialsRejectAzurePercentEscapes() {
-    String url = getTestCloudPath("abfs", true) + "/a%20b";
+  public void testPathCredentialsRejectMissingUrl() {
     TestUtils.assertApiException(
         () ->
             temporaryCredentialsApi.generateTemporaryPathCredentials(
-                new GenerateTemporaryPathCredential().url(url).operation(PathOperation.PATH_READ)),
+                new GenerateTemporaryPathCredential().operation(PathOperation.PATH_READ)),
         ErrorCode.INVALID_ARGUMENT,
-        "Azure storage path ('" + url + "') must not contain percent escapes.");
+        "Storage location is null.");
   }
 
   @ParameterizedTest

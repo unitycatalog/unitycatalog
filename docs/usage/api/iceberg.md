@@ -21,7 +21,7 @@ and the requests would fail.
 The read endpoints are always available. You can use them to read native Iceberg tables and
 [UniForm](../tables/uniform.md) tables.
 
-The write endpoints (creating, updating, renaming and dropping namespaces and tables, and unregistering tables)
+The write endpoints (creating, updating, renaming and dropping namespaces and tables, and registering and unregistering tables)
 are on by default. To turn them off, set this in `etc/conf/server.properties` and restart the server:
 
 ```properties
@@ -91,7 +91,7 @@ Send the table name and the path of its current Iceberg metadata file:
 Use `POST /v1/catalogs/{catalog}/namespaces/{namespace}/register`. Local absolute paths and
 `file://` URLs are also accepted when they are inside configured storage.
 
-The metadata file must contain `table-uuid`, including for format-v1 tables. A file without it
+The metadata file must contain a valid `table-uuid` in standard UUID form, including for format-v1 tables. A file without it
 returns HTTP 400 before the table is registered. Registration does not add a UUID or rewrite the file.
 
 The metadata file must be inside the table directory declared by the metadata. That directory must
@@ -134,6 +134,9 @@ pending or completed cleanup reservations under a shared database lock, includin
 is disabled. This is a server-wide allocation lock on the metastore row: storage allocations serialize
 across namespaces and server instances that share the database, even when registration is disabled. This
 keeps a later registration from racing an allocation; it can reduce allocation throughput.
+On local storage, a slow filesystem identity check holds this lock and can delay allocations on
+other server instances. An unreadable stored local path can block unrelated local allocations until
+the operator restores access; UC cannot exclude filesystem aliases by their URL prefix alone.
 Overlap checks treat `abfs` and `abfss` URLs for the same account, container, and path as one location,
 including URLs stored before registration was supported.
 This also applies to external-location create/update, path authorization, credential lookup, and
@@ -144,17 +147,23 @@ and partition keys. Credential policies use the same literal object keys as Iceb
 names a key containing `%20`, not a space. Existing S3/GCS namespace roots with percent sequences
 continue to support child allocation and do not need a migration.
 Cloud storage allocation and path-credential requests reject queries and fragments, including when
-registration or authorization is disabled. Azure paths also reject percent escapes because Azure
-credential and cleanup paths decode them. These rules apply when external-location URLs, namespace
-roots, and the deprecated `storage-root.*` properties are written. Azure registration rejects percent
-escapes in all embedded paths too.
+registration or authorization is disabled. New Azure storage paths reject percent escapes because
+Azure credential and cleanup paths decode them. These rules apply when external-location URLs,
+namespace roots, external table and volume locations, managed model and staging locations, and the
+deprecated `storage-root.*` properties are written. Azure registration rejects percent escapes in
+all embedded paths too. Lookups and path credentials for stored Azure paths accept canonical escapes
+such as `%20`, while escapes that change path segments or introduce a second spelling remain invalid.
 
 Before upgrading, check existing cloud storage roots for query/fragment suffixes and Azure roots for
 percent escapes. If either deprecated `storage-root.tables` or `storage-root.models` has one of these
 values, the server refuses to start with `INVALID_ARGUMENT`; change the setting to a supported root
 before upgrading, including any environment override. See [server configuration](../../server/configuration.md#configuration).
-For roots stored on catalog/schema or external-location rows, these restrictions apply when the
-location is used for new allocation or path credentials. Changing a deprecated default root does not
+For roots stored on catalog/schema or external-location rows, the Azure percent restriction applies
+to new allocation and registration. Canonical escaped roots remain available for lookup and path
+credentials. Before upgrading, reconcile external locations that overlap through the `abfs`/`abfss`
+scheme alias; startup refuses ambiguous pairs and names both locations. Keep one covering location
+with the intended credential and grants, using the earlier server while affected clients are stopped.
+Changing a deprecated default root does not
 move files or rewrite stored resource locations. Do not decode a percent escape or remove a suffix
 to guess a replacement, because that can name different cloud objects. If affected data
 must move, use its engine's supported copy/export workflow to a namespace with a supported storage
@@ -172,6 +181,16 @@ Registration keeps the metadata file, table UUID, snapshots, schema, and propert
 separate catalog table ID. The table becomes `MANAGED`: dropping it schedules deletion of its original
 directory after the normal storage cleanup delay. Stop other catalogs and writers from using this
 directory before registering it. Registration does not copy files or coordinate with another catalog.
+Registration retains the destination IDs and credential binding while it validates the table. A
+namespace rename, location change, or credential change before the insert requires a new attempt.
+Its metadata and manifest reads use one FileIO bound to the checked credential. Cancellation is
+checked between storage operations and before persistence; it does not abort an in-flight cloud call.
+The table, owner grant, and schema hierarchy link are saved in one database transaction.
+For local cleanup, UC saves the original storage boundary. It uses secure directory handles below
+that boundary where the filesystem supports them; other filesystems check ancestors before each
+deletion. Keep the boundary and its parents trusted. A detected link change or a missing saved boundary
+leaves cleanup pending. Without secure directory streams, path checks are not atomic with filesystem
+access, as for local reads and writes. UC does not infer a missing original boundary from the current filesystem.
 After cleanup completes, UC permanently reserves the registered directory. Do not reuse it for
 another table, volume, model, or managed namespace: a storage delete from an expired cleanup attempt
 may still be in flight. Completed reservations are not retried by the cleanup worker.
@@ -190,7 +209,8 @@ files and permits later registration after other writers stop.
 Malformed metadata or manifests return HTTP 400. Wrapped transport I/O failures return HTTP 503 so
 clients can retry. Legacy format-v1 metadata with embedded manifest paths remains supported.
 Registration obtains the response credentials before it saves the table. A credential-vending error
-therefore leaves no registered row. If a response is lost after the save, check whether the table
+therefore leaves no registered row. An authorization refresh or response can still fail after the save;
+check whether the table
 exists before retrying; an occupied name returns HTTP 409. Unregister preserves the adopted files.
 An unreadable local filesystem identity fails closed with HTTP 500; the server log identifies the path.
 

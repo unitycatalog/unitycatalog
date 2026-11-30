@@ -73,6 +73,10 @@ public class TableInfoDAO extends IdentifiableDAO {
   @Column(name = "url", length = MAX_STORAGE_LOCATION_LENGTH)
   private String url;
 
+  /** Trusted storage boundary retained for cleanup of an adopted directory. */
+  @Column(name = "registration_storage_root", length = MAX_STORAGE_LOCATION_LENGTH)
+  private String registrationStorageRoot;
+
   @Column(name = "column_count")
   private Integer columnCount;
 

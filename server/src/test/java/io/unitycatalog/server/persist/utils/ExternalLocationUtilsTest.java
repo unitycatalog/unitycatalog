@@ -9,10 +9,13 @@ import static org.mockito.Mockito.when;
 
 import io.unitycatalog.server.exception.BaseException;
 import io.unitycatalog.server.exception.ErrorCode;
+import io.unitycatalog.server.model.AwsIamRoleRequest;
+import io.unitycatalog.server.model.CredentialPurpose;
 import io.unitycatalog.server.model.SecurableType;
 import io.unitycatalog.server.persist.ManagedResourceType;
 import io.unitycatalog.server.persist.StorageCleanupTaskRepository;
 import io.unitycatalog.server.persist.dao.CatalogInfoDAO;
+import io.unitycatalog.server.persist.dao.CredentialDAO;
 import io.unitycatalog.server.persist.dao.ExternalLocationDAO;
 import io.unitycatalog.server.persist.dao.MetastoreDAO;
 import io.unitycatalog.server.persist.dao.SchemaInfoDAO;
@@ -79,6 +82,20 @@ public class ExternalLocationUtilsTest {
    * @param urls List of URLs to test
    * @param expectedResult Expected parent paths list
    */
+  private UUID createCredential() {
+    UUID id = UUID.randomUUID();
+    CredentialDAO credential =
+        CredentialDAO.builder()
+            .id(id)
+            .name("storage_" + id)
+            .purpose(CredentialPurpose.STORAGE)
+            .createdAt(new Date())
+            .build();
+    credential.setAwsIamRole(new AwsIamRoleRequest().roleArn("arn:aws:iam::123456789012:role/r"));
+    session.persist(credential);
+    return id;
+  }
+
   private void validateGetParentPathsList(List<String> urls, List<String> expectedResult) {
     for (String url : urls) {
       List<String> parentPathsList =
@@ -222,8 +239,16 @@ public class ExternalLocationUtilsTest {
                 "orders",
                 table.getUrl());
     aliases.forEach(this::assertInvalidRegistrationOverlap);
+    aliases.forEach(
+        alias ->
+            assertPendingCleanupDenied(
+                () -> externalLocationUtils.getMapResourceIdsForPath(session, alias)));
     task.setCompletedAt(new Date());
     aliases.forEach(this::assertInvalidRegistrationOverlap);
+    aliases.forEach(
+        alias ->
+            assertPendingCleanupDenied(
+                () -> externalLocationUtils.getMapResourceIdsForPath(session, alias)));
     Files.delete(directory);
     aliases.forEach(this::assertInvalidRegistrationOverlap);
   }
@@ -268,7 +293,7 @@ public class ExternalLocationUtilsTest {
             .id(UUID.randomUUID())
             .name("warehouse")
             .url("s3://bucket")
-            .credentialId(UUID.randomUUID())
+            .credentialId(createCredential())
             .build());
     var parents =
         new RepositoryUtils.CatalogAndSchemaDao(
@@ -442,7 +467,7 @@ public class ExternalLocationUtilsTest {
             .id(UUID.randomUUID())
             .name("external")
             .url("s3://bucket/external")
-            .credentialId(UUID.randomUUID())
+            .credentialId(createCredential())
             .build();
     session.persist(externalLocation);
     StorageCleanupTaskDAO task = createCleanupTask("s3://bucket/external/deleted");
@@ -492,7 +517,7 @@ public class ExternalLocationUtilsTest {
 
   @ParameterizedTest
   @ValueSource(strings = {"abfs", "abfss"})
-  public void storedAzurePercentPathsRemainUnavailableForPathAccess(String scheme) {
+  public void storedAzurePercentPathsResolveForPathAccess(String scheme) {
     String url = scheme + "://container@account.dfs.core.windows.net/legacy%20root";
     session.beginTransaction();
     session.persist(
@@ -500,16 +525,63 @@ public class ExternalLocationUtilsTest {
             .id(UUID.randomUUID())
             .name("legacy")
             .url(url)
-            .credentialId(UUID.randomUUID())
+            .credentialId(createCredential())
             .build());
     session.getTransaction().commit();
-    assertThatThrownBy(
-            () ->
-                externalLocationUtils.getMapResourceIdsForPath(NormalizedURL.from(url + "/table")))
+    assertThat(externalLocationUtils.getMapResourceIdsForPath(NormalizedURL.from(url + "/table")))
+        .containsOnlyKeys(SecurableType.EXTERNAL_LOCATION);
+  }
+
+  @ParameterizedTest
+  @ValueSource(strings = {"", "/nested"})
+  public void storedAzureAliasPairsRequireReconciliationBeforeStartup(String nested) {
+    UUID credentialId = UUID.randomUUID();
+    UUID duplicateId = UUID.randomUUID();
+    String suffix = "://container@account.dfs.core.windows.net/root";
+    session.beginTransaction();
+    CredentialDAO credential =
+        CredentialDAO.builder()
+            .id(credentialId)
+            .name("credential")
+            .purpose(CredentialPurpose.STORAGE)
+            .createdAt(new Date())
+            .build();
+    credential.setAwsIamRole(new AwsIamRoleRequest().roleArn("arn:aws:iam::123456789012:role/r"));
+    session.persist(credential);
+    session.persist(
+        ExternalLocationDAO.builder()
+            .id(UUID.randomUUID())
+            .name("azure_plain")
+            .url("abfs" + suffix)
+            .credentialId(credentialId)
+            .build());
+    session.persist(
+        ExternalLocationDAO.builder()
+            .id(duplicateId)
+            .name("azure_tls")
+            .url("abfss" + suffix + nested)
+            .credentialId(credentialId)
+            .build());
+    session.getTransaction().commit();
+
+    assertThatThrownBy(externalLocationUtils::validateStoredAzureLocations)
         .isInstanceOfSatisfying(
             BaseException.class,
-            e -> assertThat(e.getErrorCode()).isEqualTo(ErrorCode.INVALID_ARGUMENT))
-        .hasMessageContaining("must not contain percent escapes");
+            failure -> assertThat(failure.getErrorCode()).isEqualTo(ErrorCode.FAILED_PRECONDITION))
+        .hasMessageContaining("azure_plain", "azure_tls", "reconcile");
+    session.beginTransaction();
+    session.remove(session.get(ExternalLocationDAO.class, duplicateId));
+    session.getTransaction().commit();
+    externalLocationUtils.validateStoredAzureLocations();
+    for (String scheme : List.of("abfs", "abfss")) {
+      assertThat(
+              externalLocationUtils
+                  .getExternalLocationCredentialDaoForPath(
+                      NormalizedURL.from(scheme + suffix + "/table"))
+                  .orElseThrow()
+                  .getId())
+          .isEqualTo(credentialId);
+    }
   }
 
   @ParameterizedTest
@@ -568,7 +640,7 @@ public class ExternalLocationUtilsTest {
             .id(UUID.randomUUID())
             .name("warehouse")
             .url("s3://bucket/warehouse")
-            .credentialId(UUID.randomUUID())
+            .credentialId(createCredential())
             .build();
     session.persist(external);
     StorageCleanupTaskDAO task =
@@ -653,7 +725,7 @@ public class ExternalLocationUtilsTest {
               .id(UUID.randomUUID())
               .name("location")
               .url(url)
-              .credentialId(UUID.randomUUID())
+              .credentialId(createCredential())
               .build());
     }
     assertThat(
@@ -679,7 +751,7 @@ public class ExternalLocationUtilsTest {
               .id(UUID.randomUUID())
               .name("external_" + url.length())
               .url(url)
-              .credentialId(UUID.randomUUID())
+              .credentialId(createCredential())
               .build());
     }
     session.getTransaction().commit();

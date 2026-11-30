@@ -1669,7 +1669,9 @@ components:
           description: The comment attached to the volume
         storage_location:
           type: string
-          description: The storage location of the volume
+          description: |
+            Storage location for an external volume. Cloud URLs must not contain a query or fragment.
+            Azure abfs/abfss URLs must not contain percent escapes. Unsupported paths fail with INVALID_ARGUMENT.
       required:
         - catalog_name
         - schema_name
@@ -1918,7 +1920,9 @@ components:
           items:
             $ref: '#/components/schemas/ColumnInfo'
         storage_location:
-          description: Storage root URL for external table
+          description: |
+            Storage root URL for external table. Cloud URLs must not contain a query or fragment.
+            Azure abfs/abfss URLs must not contain percent escapes. Unsupported paths fail with INVALID_ARGUMENT.
           type: string
         comment:
           description: User-provided free-form text description.
@@ -2056,7 +2060,8 @@ components:
           description: |
             Storage root URL for managed storage location of schema. If not set, managed securables
             under this schema will try to use the storage_location of the parent catalog instead.
-            Example: s3://bucket/ucroot
+            Example: s3://bucket/ucroot. Cloud URLs must not contain a query or fragment.
+            Azure abfs/abfss URLs must not contain percent escapes. Unsupported paths fail with INVALID_ARGUMENT.
           type: string
       required:
         - name
@@ -2146,7 +2151,9 @@ components:
           $ref: '#/components/schemas/SecurablePropertiesMap'
         storage_root:
           description: |
-            Storage root URL for managed storage location of catalog. Example: s3://bucket/ucroot
+            Storage root URL for managed storage location of catalog. Example: s3://bucket/ucroot.
+            Cloud URLs must not contain a query or fragment. Azure abfs/abfss URLs must not contain
+            percent escapes. Unsupported paths fail with INVALID_ARGUMENT.
           type: string
       required:
         - name
@@ -2833,7 +2840,12 @@ components:
       type: object
       properties:
         url:
-          description: The URL of the storage path for which temporary credentials need to be generated.
+          description: |
+            URL of the storage path for which temporary credentials are generated. Cloud URLs must
+            not contain a query or fragment. Stored Azure abfs/abfss paths may use canonical percent
+            escapes, such as %20, but escapes that change path segments or give one path another
+            spelling are rejected. Unsupported paths fail with INVALID_ARGUMENT, including when
+            authorization is disabled.
           type: string
         operation:
           $ref: '#/components/schemas/PathOperation'
@@ -3261,7 +3273,9 @@ components:
           description: Name of the external location.
           type: string
         url:
-          description: Path URL of the external location.
+          description: |
+            Path URL of the external location. Cloud URLs must not contain a query or fragment.
+            Azure abfs/abfss URLs must not contain percent escapes. Unsupported paths fail with INVALID_ARGUMENT.
           type: string
         credential_name:
           description: Name of the storage credential used with this location.
@@ -3273,7 +3287,9 @@ components:
       type: object
       properties:
         url:
-          description: Path URL of the external location.
+          description: |
+            Path URL of the external location. Cloud URLs must not contain a query or fragment.
+            Azure abfs/abfss URLs must not contain percent escapes. Unsupported paths fail with INVALID_ARGUMENT.
           type: string
         credential_name:
           description: Name of the storage credential used with this location. Setting it on an external location whose credential was force-deleted repairs the location.

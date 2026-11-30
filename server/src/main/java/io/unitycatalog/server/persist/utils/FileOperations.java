@@ -99,6 +99,26 @@ public interface FileOperations {
       NormalizedURL rootPath, UUID resourceId, CooperativeDeadline deadline);
 
   /**
+   * Opens cleanup operations for an adopted directory. Local ancestor checks start at the trusted
+   * boundary saved during registration, rather than trusting the directory's current ancestors.
+   */
+  default SupportsPrefixOperations getRegisteredCleanupFileIO(
+      NormalizedURL rootPath,
+      NormalizedURL storageRoot,
+      UUID resourceId,
+      CooperativeDeadline deadline) {
+    if (UriScheme.fromURI(rootPath.toUri()) == UriScheme.FILE) {
+      if (storageRoot == null || !ExternalLocationUtils.isStrictSubpath(rootPath, storageRoot)) {
+        throw new BaseException(
+            ErrorCode.FAILED_PRECONDITION,
+            "Registered local cleanup requires its original storage boundary.");
+      }
+      return new SimpleLocalFileIO(Paths.get(storageRoot.toUri()), deadline);
+    }
+    return getCleanupFileIO(rootPath, resourceId, deadline);
+  }
+
+  /**
    * Builds the Iceberg FileIO configuration (credentials, region, token expiry) for the given
    * location by vending temporary storage credentials for it. Returns an empty map for local
    * (file://) paths, which need no cloud credentials.

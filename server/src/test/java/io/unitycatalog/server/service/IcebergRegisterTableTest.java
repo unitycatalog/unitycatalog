@@ -39,6 +39,8 @@ import io.unitycatalog.client.model.CreateVolumeRequestContent;
 import io.unitycatalog.client.model.CredentialPurpose;
 import io.unitycatalog.client.model.DataSourceFormat;
 import io.unitycatalog.client.model.TableType;
+import io.unitycatalog.client.model.UpdateCatalog;
+import io.unitycatalog.client.model.UpdateSchema;
 import io.unitycatalog.client.model.VolumeType;
 import io.unitycatalog.server.base.BaseServerTest;
 import io.unitycatalog.server.cleanup.StorageCleanupTestSupport;
@@ -98,7 +100,9 @@ import org.hibernate.Session;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
+import org.mockito.stubbing.Answer;
 
 /** In-place registration, persisted state, overlap exclusion, and managed storage cleanup. */
 public class IcebergRegisterTableTest extends BaseServerTest {
@@ -230,6 +234,8 @@ public class IcebergRegisterTableTest extends BaseServerTest {
       assertThat(row.getIcebergMetadataLocation())
           .isEqualTo(NormalizedURL.from(file.toUri()).toString());
       assertThat(row.getUrl()).isEqualTo(NormalizedURL.from(directory.toUri()).toString());
+      assertThat(row.getRegistrationStorageRoot())
+          .isEqualTo(NormalizedURL.from(root.toUri()).toString());
     }
     assertThat(client.listTables(catalog, namespace).identifiers())
         .containsExactly(TableIdentifier.of(namespace, "orders"));
@@ -239,6 +245,7 @@ public class IcebergRegisterTableTest extends BaseServerTest {
     try (Session session = hibernateConfigurator.getSessionFactory().openSession()) {
       var task = session.get(StorageCleanupTaskDAO.class, id);
       assertThat(task.getResourceType()).isEqualTo(ManagedResourceType.REGISTERED_TABLE);
+      assertThat(task.getStorageRoot()).isEqualTo(NormalizedURL.from(root.toUri()).toString());
       assertThat(task.getStorageLocation())
           .isEqualTo(NormalizedURL.from(directory.toUri()).toString());
     }
@@ -543,6 +550,44 @@ public class IcebergRegisterTableTest extends BaseServerTest {
           .isEmpty();
     }
     assertThat(Files.readAllBytes(file)).isEqualTo(contents);
+  }
+
+  @ParameterizedTest
+  @CsvSource({"catalog,metadata", "catalog,credentials", "schema,metadata", "schema,credentials"})
+  public void registrationRejectsNamespaceNameReuse(String kind, String phase) throws Exception {
+    Path metadata = writeMetadata(externalRoot.resolve("orders"));
+    byte[] original = Files.readAllBytes(metadata);
+    AtomicInteger opens = new AtomicInteger();
+    Answer<Object> replaceNamespace =
+        invocation -> {
+          if (opens.incrementAndGet() == 1) {
+            if (kind.equals("catalog")) {
+              catalogs.updateCatalog(CATALOG, new UpdateCatalog().newName("moved"));
+              catalogs.createCatalog(new CreateCatalog().name(CATALOG));
+            } else {
+              schemas.updateSchema(CATALOG + "." + NAMESPACE, new UpdateSchema().newName("moved"));
+            }
+            schemas.createSchema(new CreateSchema().catalogName(CATALOG).name(NAMESPACE));
+          }
+          return invocation.callRealMethod();
+        };
+    if (phase.equals("metadata")) {
+      doAnswer(replaceNamespace).when(fileOperations).getFileIO(any(), any());
+    } else {
+      doAnswer(replaceNamespace).when(fileOperations).getFileIOConfig(any(), any(), any());
+    }
+
+    assertIcebergApiException(
+        () -> client.registerTable(CATALOG, NAMESPACE, request("orders", metadata.toString())),
+        400,
+        phase.equals("metadata")
+            ? "registration storage boundary changed"
+            : "registration namespace changed");
+    try (Session session = hibernateConfigurator.getSessionFactory().openSession()) {
+      assertThat(session.createSelectionQuery("FROM TableInfoDAO", TableInfoDAO.class).list())
+          .isEmpty();
+    }
+    assertThat(Files.readAllBytes(metadata)).isEqualTo(original);
   }
 
   @ParameterizedTest

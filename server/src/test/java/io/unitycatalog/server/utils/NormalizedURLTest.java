@@ -7,12 +7,32 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import io.unitycatalog.server.exception.BaseException;
 import io.unitycatalog.server.exception.ErrorCode;
 import java.net.URI;
+import java.util.List;
 import java.util.UUID;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 
 public class NormalizedURLTest {
+
+  @ParameterizedTest
+  @ValueSource(strings = {"abfs", "abfss"})
+  void azureLookupsPreserveCanonicalEscapesWithoutAllowingAliases(String scheme) {
+    String root = scheme + "://container@account.dfs.core.windows.net/root/";
+    for (String path : List.of("a%20b", "a%25b", "caf%C3%A9")) {
+      NormalizedURL location = NormalizedURL.from(root + path);
+      location.validateCloudStoragePath();
+      assertThat(location.toString()).isEqualTo(root + path);
+      assertThatThrownBy(location::validateNewCloudStoragePath)
+          .isInstanceOf(BaseException.class)
+          .hasMessageContaining("must not contain percent escapes");
+    }
+    for (String path : List.of("a%2Fb", "%2e%2e/other", "a%41", "caf%c3%a9")) {
+      assertThatThrownBy(() -> NormalizedURL.from(root + path).validateCloudStoragePath())
+          .isInstanceOf(BaseException.class)
+          .hasMessageContaining("canonical path escapes");
+    }
+  }
 
   void assertNormalizedURL(String url, String expected) {
     assertThat(NormalizedURL.from(url).toString()).isEqualTo(expected);

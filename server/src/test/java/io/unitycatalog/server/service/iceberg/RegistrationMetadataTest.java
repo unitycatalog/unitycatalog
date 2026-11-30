@@ -10,6 +10,10 @@ import static org.mockito.Mockito.when;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ObjectNode;
+import com.linecorp.armeria.common.HttpMethod;
+import com.linecorp.armeria.common.HttpRequest;
+import com.linecorp.armeria.common.util.SafeCloseable;
+import com.linecorp.armeria.server.ServiceRequestContext;
 import io.unitycatalog.server.exception.BaseException;
 import io.unitycatalog.server.exception.ErrorCode;
 import io.unitycatalog.server.persist.utils.FileOperations;
@@ -27,6 +31,9 @@ import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.CancellationException;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.zip.GZIPOutputStream;
 import org.apache.iceberg.BaseTable;
 import org.apache.iceberg.DataFiles;
@@ -123,6 +130,12 @@ class RegistrationMetadataTest {
     assertThat(registered.uuid()).isEqualTo(table.operations().current().uuid());
     assertThat(registered.location()).isEqualTo(tableLocation);
     assertThat(registered.metadataFileLocation()).isEqualTo(metadataLocation);
+  }
+
+  @ParameterizedTest
+  @ValueSource(strings = {"orders", "", "1-1-1-1-1", "00000000-0000-0000-0000-00000000000z"})
+  void rejectsMalformedTableUuid(String uuid) throws Exception {
+    assertRejected(metadataJson().put("table-uuid", uuid), "table-uuid must");
   }
 
   @ParameterizedTest
@@ -340,7 +353,7 @@ class RegistrationMetadataTest {
           .isInstanceOfSatisfying(
               BaseException.class,
               e -> assertThat(e.getErrorCode()).isEqualTo(ErrorCode.INVALID_ARGUMENT))
-          .hasMessageContaining("canonical cloud object path");
+          .hasMessageContaining("must not contain percent escapes");
     }
   }
 
@@ -522,12 +535,8 @@ class RegistrationMetadataTest {
         List.of(new EOFException("truncated"), new FileNotFoundException("missing"))) {
       FileOperations operations = mock();
       FileIO unreadable = mock(FileIO.class, CALLS_REAL_METHODS);
-      when(unreadable.newInputFile(any(String.class))).thenThrow(new RuntimeIOException(failure));
-      if (manifestRead) {
-        when(operations.getFileIO(any())).thenReturn(new SimpleLocalFileIO(directory), unreadable);
-      } else {
-        when(operations.getFileIO(any())).thenReturn(unreadable);
-      }
+      failRegistrationReads(unreadable, failure, manifestRead);
+      when(operations.getFileIO(any())).thenReturn(unreadable);
       assertThatThrownBy(
               () ->
                   new MetadataService(operations)
@@ -546,13 +555,9 @@ class RegistrationMetadataTest {
     appendRecord();
     FileOperations operations = mock();
     FileIO unavailable = mock(FileIO.class, CALLS_REAL_METHODS);
-    when(unavailable.newInputFile(any(String.class)))
-        .thenThrow(new RuntimeIOException(new SocketTimeoutException("private endpoint")));
-    if (manifestRead) {
-      when(operations.getFileIO(any())).thenReturn(new SimpleLocalFileIO(directory), unavailable);
-    } else {
-      when(operations.getFileIO(any())).thenReturn(unavailable);
-    }
+    failRegistrationReads(
+        unavailable, new SocketTimeoutException("private endpoint"), manifestRead);
+    when(operations.getFileIO(any())).thenReturn(unavailable);
     assertThatThrownBy(
             () ->
                 new MetadataService(operations)
@@ -638,6 +643,78 @@ class RegistrationMetadataTest {
             .writeValueAsString(LoadTableResponse.builder().withTableMetadata(metadata).build());
     assertThat(response).contains("manifests", manifests.get(0).asText());
     assertThat(Files.readString(metadataFile)).isEqualTo(json.toString());
+  }
+
+  private void failRegistrationReads(FileIO fileIO, IOException failure, boolean manifestRead) {
+    String metadataFile =
+        NormalizedURL.from(table.operations().current().metadataFileLocation()).toString();
+    when(fileIO.newInputFile(any(String.class)))
+        .thenAnswer(
+            invocation -> {
+              String path = invocation.getArgument(0);
+              if (manifestRead && path.equals(metadataFile)) {
+                return org.apache.iceberg.Files.localInput(
+                    Path.of(NormalizedURL.from(path).toUri()).toFile());
+              }
+              throw new RuntimeIOException(failure);
+            });
+  }
+
+  @ParameterizedTest
+  @ValueSource(booleans = {false, true})
+  void registrationStopsManifestReadsAfterCancellation(boolean interrupted) throws Exception {
+    appendRecord();
+    table
+        .newFastAppend()
+        .appendFile(
+            DataFiles.builder(table.spec())
+                .withPath(table.location() + "/data/second.avro")
+                .withFormat("avro")
+                .withFileSizeInBytes(1)
+                .withRecordCount(1)
+                .build())
+        .commit();
+    ServiceRequestContext context = ServiceRequestContext.of(HttpRequest.of(HttpMethod.GET, "/"));
+    AtomicInteger manifestReads = new AtomicInteger();
+    AtomicBoolean closed = new AtomicBoolean();
+    FileOperations operations = mock();
+    when(operations.getFileIO(any()))
+        .thenAnswer(
+            invocation ->
+                new SimpleLocalFileIO(directory) {
+                  @Override
+                  public InputFile newInputFile(String path) {
+                    if (path.endsWith(".avro") && manifestReads.incrementAndGet() == 1) {
+                      if (interrupted) {
+                        Thread.currentThread().interrupt();
+                      } else {
+                        context.cancel();
+                        context.whenRequestCancelled().join();
+                      }
+                    }
+                    return super.newInputFile(path);
+                  }
+
+                  @Override
+                  public void close() {
+                    closed.set(true);
+                    super.close();
+                  }
+                });
+    try (SafeCloseable ignored = context.push()) {
+      assertThatThrownBy(
+              () ->
+                  new MetadataService(operations)
+                      .readRegistrationMetadata(
+                          NormalizedURL.from(table.operations().current().metadataFileLocation()),
+                          NormalizedURL.from(directory.toUri())))
+          .isInstanceOf(CancellationException.class);
+      assertThat(manifestReads).hasValue(1);
+      assertThat(closed).isTrue();
+      assertThat(Thread.currentThread().isInterrupted()).isFalse();
+    } finally {
+      Thread.interrupted();
+    }
   }
 
   private void appendRecord() throws Exception {

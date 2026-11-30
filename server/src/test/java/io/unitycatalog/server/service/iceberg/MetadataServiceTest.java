@@ -155,7 +155,6 @@ public class MetadataServiceTest {
             storageRoot);
     assertThat(registered.uuid()).isEqualTo(original.uuid());
     assertThat(registered.snapshots()).hasSize(1);
-    verify(mockFileOperations).getFileIO(NormalizedURL.from(tableLocation + "/metadata"));
     verify(mockFileOperations).getFileIO(NormalizedURL.from(tableLocation));
   }
 
@@ -225,9 +224,11 @@ public class MetadataServiceTest {
               assertThat(failure.getErrorCode()).isEqualTo(ErrorCode.INVALID_ARGUMENT);
               assertThat(failure)
                   .hasMessageContaining(
-                      kind.equals("write.metadata.path")
-                          ? "must be a subpath"
-                          : "canonical cloud object path",
+                      switch (kind) {
+                        case "write.metadata.path" -> "must be a subpath";
+                        case "write.data.path" -> "must not contain a query or a fragment";
+                        default -> "canonical cloud object path";
+                      },
                       path);
             });
   }

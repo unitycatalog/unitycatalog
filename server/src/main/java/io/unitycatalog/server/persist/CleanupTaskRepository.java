@@ -11,7 +11,19 @@ import org.hibernate.Session;
 /** Stores storage cleanup tasks; {@link StorageCleanupTaskRepository} is the database one. */
 public interface CleanupTaskRepository {
   record Claim(
-      ManagedResourceType resourceType, UUID resourceId, String storageLocation, UUID leaseToken) {}
+      ManagedResourceType resourceType,
+      UUID resourceId,
+      String storageLocation,
+      UUID leaseToken,
+      String storageRoot) {
+    public Claim(
+        ManagedResourceType resourceType,
+        UUID resourceId,
+        String storageLocation,
+        UUID leaseToken) {
+      this(resourceType, resourceId, storageLocation, leaseToken, null);
+    }
+  }
 
   record CleanupFailureReport(String sanitizedError, Duration retryBackoff) {
     public CleanupFailureReport {

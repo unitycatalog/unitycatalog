@@ -3,6 +3,8 @@ package io.unitycatalog.server.persist.utils;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatCode;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.assertj.core.api.Assertions.catchThrowable;
+import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.mockStatic;
 import static org.mockito.Mockito.when;
@@ -24,6 +26,7 @@ import java.time.Instant;
 import java.util.List;
 import java.util.concurrent.CancellationException;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
 import lombok.SneakyThrows;
@@ -190,6 +193,39 @@ public class SimpleLocalFileIOTest {
   public void deletePrefixAllowsMissingDirectory() {
     assertThatCode(() -> fileIO.deletePrefix(uri(tempDir.resolve("absent"))))
         .doesNotThrowAnyException();
+  }
+
+  @Test
+  public void descendantCleanupKeepsDirectoryHandlesWhenAnAncestorChanges() throws Exception {
+    Path adopted = Files.createDirectories(tempDir.resolve("adopted/table"));
+    Files.writeString(adopted.resolve("data.txt"), "adopted");
+    Path other = Files.createDirectories(outside.resolve("table"));
+    Path keep = Files.writeString(other.resolve("data.txt"), "keep");
+    CooperativeDeadline deadline = mock();
+    AtomicInteger checks = new AtomicInteger();
+    doAnswer(
+            invocation -> {
+              if (checks.incrementAndGet() == 2) {
+                Files.move(tempDir.resolve("adopted"), tempDir.resolve("original"));
+                Files.createSymbolicLink(tempDir.resolve("adopted"), outside);
+              }
+              return null;
+            })
+        .when(deadline)
+        .checkCancelled();
+
+    Throwable failure;
+    try (SimpleLocalFileIO cleanup = new SimpleLocalFileIO(tempDir, deadline)) {
+      failure = catchThrowable(() -> cleanup.deletePrefix(uri(adopted)));
+    }
+    assertThat(checks.get()).isGreaterThanOrEqualTo(2);
+    assertThat(Files.readString(keep)).isEqualTo("keep");
+    if (failure == null) {
+      assertThat(tempDir.resolve("original/table")).doesNotExist();
+    } else {
+      assertThat(failure).isInstanceOf(BaseException.class).hasMessageContaining("symbolic link");
+    }
+    assertThat(Files.isSymbolicLink(tempDir.resolve("adopted"))).isTrue();
   }
 
   @Test

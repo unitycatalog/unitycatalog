@@ -342,6 +342,7 @@ public class UnityCatalogServer implements AutoCloseable {
     cloudCredentialVendor = repositories.getOwnedCloudCredentialVendor().orElse(null);
     // Init metastore
     repositories.getMetastoreRepository().initMetastoreIfNeeded();
+    repositories.getExternalLocationUtils().validateStoredAzureLocations();
     if (unityCatalogServerBuilder.serverProperties.isS3CompatibleStorageEnabled()) {
       warnAboutUnreadableSecrets(repositories);
       if (unityCatalogServerBuilder.serverProperties.getS3CompatibleStaticKeyVending()

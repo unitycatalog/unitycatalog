@@ -92,6 +92,8 @@ The server config file is at the location `etc/conf/server.properties` (relative
 - `server.iceberg-table.enabled`: Turns on the write endpoints of the [Iceberg REST catalog](../usage/api/iceberg.md),
     such as creating, committing to, renaming and dropping tables. Defaults to `true`. Set it to `false` to reject
     namespace and table changes through the Iceberg REST catalog. Tables that were already created stay readable.
+- `server.managed-table.enabled`: Enables managed table operations. Defaults to `true`. Iceberg table
+    registration requires this setting and `server.iceberg-table.enabled` to be `true`.
 - `server.shutdown-timeout`: How long the server waits for in-flight requests when it stops, for example on SIGTERM.
     Defaults to `PT5S`. Stopping takes longer than this: up to 5 seconds more if a storage cleanup attempt is
     running, plus about 2 seconds to stop the HTTP server. With the default, give `docker stop` 15 seconds or more
@@ -104,17 +106,26 @@ The server config file is at the location `etc/conf/server.properties` (relative
     (`file:///../etc`), since the file system would read it as a different path, and a location with a query or
     fragment, which a local path does not have.
     A host is read as the first directory (`file://tmp/x` is `/tmp/x`) and is checked the same way. Other escapes
-    are kept as sent. For an external Iceberg table, a local location must also use only the escapes a path needs
+    are kept as sent. New local allocations and registration must also use only the escapes a path needs
     (`my%20table`, `a%25b`, `caf%C3%A9`); a location with an escape it does not need (`table%41` for `tableA`,
     lowercase hex, raw non-ASCII) is rejected with `400`, and an external location whose URL has such an escape
     cannot hold one.
 
 !!! note "Cloud storage locations"
-    Cloud allocation roots and path-credential requests cannot contain a query or fragment. Azure paths also
-    cannot contain percent escapes. These checks apply when external-location URLs, catalog/schema roots,
-    and deprecated `storage-root.*` properties are set. S3 and GCS retain literal percent sequences in object
+    Cloud allocation roots and path-credential requests cannot contain a query or fragment. New Azure storage
+    paths cannot contain percent escapes. These checks apply when external-location URLs, catalog/schema roots,
+    external table and volume storage locations, managed model locations, staging locations, and deprecated
+    `storage-root.*` properties are set. Lookups and path credentials for stored Azure paths accept canonical
+    escapes such as `%20`; encoded separators, dot segments, and alternate spellings such as `%41` for `A`
+    remain invalid. S3 and GCS retain literal percent sequences in object
     keys: keep existing roots unchanged. See the [registration and upgrade guidance](../usage/api/iceberg.md#register-an-existing-table)
     before upgrading a server with unsupported stored roots.
+
+    Before upgrading, check for external locations that overlap through the `abfs`/`abfss` scheme alias.
+    The server refuses to start with `FAILED_PRECONDITION` if it finds a pair, and names both locations.
+    Stop affected clients and use the earlier server to select one covering location with the intended
+    credential and grants, then remove the duplicate. Do not merge grants without checking their scope.
+    After the upgrade, both scheme spellings resolve through the retained location.
 
 !!! warning "Check deprecated storage roots before upgrading"
     The server validates `storage-root.tables` and `storage-root.models` at startup. If either value

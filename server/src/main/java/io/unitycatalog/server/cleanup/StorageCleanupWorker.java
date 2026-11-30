@@ -11,6 +11,7 @@ import io.unitycatalog.server.persist.utils.FileOperations;
 import io.unitycatalog.server.utils.CooperativeDeadline;
 import io.unitycatalog.server.utils.NormalizedURL;
 import io.unitycatalog.server.utils.ServerProperties;
+import io.unitycatalog.server.utils.UriScheme;
 import io.unitycatalog.server.utils.ValidationUtils;
 import java.io.IOException;
 import java.net.URI;
@@ -183,7 +184,11 @@ public final class StorageCleanupWorker implements AutoCloseable {
     String prefix = location + "/";
     deadline.checkCancelled();
     try (SupportsPrefixOperations prefixOperations =
-        fileOperations.getCleanupFileIO(location, claim.resourceId(), deadline)) {
+        claim.resourceType() == ManagedResourceType.REGISTERED_TABLE
+                && UriScheme.fromURI(location.toUri()) == UriScheme.FILE
+            ? fileOperations.getRegisteredCleanupFileIO(
+                location, NormalizedURL.from(claim.storageRoot()), claim.resourceId(), deadline)
+            : fileOperations.getCleanupFileIO(location, claim.resourceId(), deadline)) {
       deadline.checkCancelled();
       prefixOperations.deletePrefix(prefix);
       deadline.checkCancelled();

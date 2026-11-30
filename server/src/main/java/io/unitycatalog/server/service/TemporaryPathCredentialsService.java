@@ -17,6 +17,7 @@ import io.unitycatalog.server.service.credential.CredentialContext;
 import io.unitycatalog.server.service.credential.CredentialUse;
 import io.unitycatalog.server.service.credential.StorageCredentialVendor;
 import io.unitycatalog.server.utils.NormalizedURL;
+import io.unitycatalog.server.utils.ValidationUtils;
 import java.util.Collections;
 import java.util.Set;
 
@@ -111,7 +112,8 @@ public class TemporaryPathCredentialsService implements UnityCatalogRestService 
       @AuthorizeResourceKey(value = EXTERNAL_LOCATION, key = "url") @AuthorizeKey(key = "operation")
           GenerateTemporaryPathCredential generateTemporaryPathCredential) {
     NormalizedURL location = NormalizedURL.from(generateTemporaryPathCredential.getUrl());
-    ExternalLocationUtils.validateCloudStoragePath(location);
+    ValidationUtils.checkArgument(location != null, "Storage location is null.");
+    location.validateCloudStoragePath();
     externalLocationUtils.validatePathAccess(location);
     return HttpResponse.ofJson(
         storageCredentialVendor.vendCredential(

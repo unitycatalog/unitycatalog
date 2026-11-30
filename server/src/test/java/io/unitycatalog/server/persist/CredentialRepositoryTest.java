@@ -10,12 +10,17 @@ import com.linecorp.armeria.server.ServiceRequestContext;
 import io.unitycatalog.server.exception.BaseException;
 import io.unitycatalog.server.exception.ErrorCode;
 import io.unitycatalog.server.model.AwsIamRoleRequest;
+import io.unitycatalog.server.model.CreateCatalog;
 import io.unitycatalog.server.model.CreateCredentialRequest;
 import io.unitycatalog.server.model.CreateExternalLocation;
+import io.unitycatalog.server.model.CreateSchema;
+import io.unitycatalog.server.model.CreateTable;
 import io.unitycatalog.server.model.CredentialInfo;
 import io.unitycatalog.server.model.CredentialPurpose;
+import io.unitycatalog.server.model.DataSourceFormat;
 import io.unitycatalog.server.model.ExternalLocationInfo;
 import io.unitycatalog.server.model.S3CompatibleRequest;
+import io.unitycatalog.server.model.TableType;
 import io.unitycatalog.server.model.UpdateCredentialRequest;
 import io.unitycatalog.server.model.UpdateExternalLocation;
 import io.unitycatalog.server.persist.dao.CredentialDAO;
@@ -25,6 +30,7 @@ import io.unitycatalog.server.persist.secret.EncryptedCredentialSecretStore;
 import io.unitycatalog.server.service.credential.CloudCredentialVendor;
 import io.unitycatalog.server.testdatabase.TempDatabase;
 import io.unitycatalog.server.testdatabase.TestDatabase;
+import io.unitycatalog.server.utils.NormalizedURL;
 import io.unitycatalog.server.utils.ServerProperties;
 import io.unitycatalog.server.utils.TestUtils;
 import jakarta.persistence.LockModeType;
@@ -199,6 +205,64 @@ class CredentialRepositoryTest {
   private String loadSecret(String name) {
     try (Session session = testDatabase.sessionFactory().openSession()) {
       return credentialRepository.getCredentialDAO(session, name).getS3SecretAccessKey(secretStore);
+    }
+  }
+
+  @Test
+  void registrationRejectsChangedCredentialBeforeBindingAndBeforeInsert() {
+    repositories.getMetastoreRepository().initMetastoreIfNeeded();
+    repositories.getCatalogRepository().addCatalog(new CreateCatalog().name("cat"));
+    repositories
+        .getSchemaRepository()
+        .createSchema(new CreateSchema().catalogName("cat").name("sch"));
+    createS3Compatible("compat", "value");
+    repositories
+        .getExternalLocationRepository()
+        .addExternalLocation(
+            new CreateExternalLocation()
+                .name("location")
+                .url("s3://bucket/path")
+                .credentialName("compat"));
+    var metadata = NormalizedURL.from("s3://bucket/path/t/metadata/v1.metadata.json");
+    var tables = repositories.getTableRepository();
+    var storage = tables.getIcebergRegistrationStorage("cat", "sch", metadata);
+    assertThat(tables.withRegistrationStorageLock(storage, () -> "bound")).isEqualTo("bound");
+    credentialRepository.updateCredential(
+        "compat",
+        new UpdateCredentialRequest()
+            .s3Compatible(s3Compatible("value").s3Endpoint("http://other.example.com:9000")));
+
+    assertThatThrownBy(
+            () ->
+                tables.withRegistrationStorageLock(
+                    storage,
+                    () -> {
+                      throw new IllegalStateException("Changed storage must not be opened");
+                    }))
+        .isInstanceOf(BaseException.class)
+        .hasMessageContaining("storage credential changed");
+    assertThatThrownBy(
+            () ->
+                tables.registerTableForIceberg(
+                    new CreateTable()
+                        .catalogName("cat")
+                        .schemaName("sch")
+                        .name("t")
+                        .tableType(TableType.MANAGED)
+                        .dataSourceFormat(DataSourceFormat.ICEBERG)
+                        .columns(List.of())
+                        .storageLocation("s3://bucket/path/t")
+                        .properties(Map.of()),
+                    metadata,
+                    storage))
+        .isInstanceOf(BaseException.class)
+        .hasMessageContaining("storage credential changed");
+    try (Session session = testDatabase.sessionFactory().openSession()) {
+      assertThat(
+              session
+                  .createSelectionQuery("SELECT count(*) FROM TableInfoDAO", Long.class)
+                  .getSingleResult())
+          .isZero();
     }
   }
 
