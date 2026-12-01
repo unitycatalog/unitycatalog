@@ -40,4 +40,4 @@ addSbtPlugin("software.purpledragon" % "sbt-checkstyle-plugin" % "4.0.1")
 // same version as Spark
 dependencyOverrides += "com.puppycrawl.tools" % "checkstyle" % "9.3"
 
-addSbtPlugin("com.github.sbt" % "sbt-jacoco" % "3.4.0")
+addSbtPlugin("com.github.sbt" % "sbt-jacoco" % "3.7.0")
