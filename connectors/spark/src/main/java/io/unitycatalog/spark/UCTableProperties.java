@@ -72,14 +72,22 @@ public class UCTableProperties {
   }
 
   /**
+   * Whether the bare {@code key} is the copy Spark writes next to an option of a non-Delta table:
+   * {@code option.<key>} (same case) holds the same value.
+   */
+  public static boolean isBareCopyOfOption(Map<String, String> properties, String key) {
+    String value = properties.get(key);
+    return value != null && value.equals(properties.get(TableCatalog.OPTION_PREFIX + key));
+  }
+
+  /**
    * Table properties of a non-Delta table: the properties without the {@code option.} prefix, minus
-   * each bare copy Spark writes next to an option. A bare key is dropped only when {@code
-   * option.<key>} (same case) holds the same value; otherwise it stays a table property.
+   * each bare copy of an option (see {@link #isBareCopyOfOption}).
    */
   public static Map<String, String> tablePropertiesWithoutOptions(Map<String, String> properties) {
     return properties.entrySet().stream()
         .filter(e -> !e.getKey().startsWith(TableCatalog.OPTION_PREFIX))
-        .filter(e -> !e.getValue().equals(properties.get(TableCatalog.OPTION_PREFIX + e.getKey())))
+        .filter(e -> !isBareCopyOfOption(properties, e.getKey()))
         .collect(Collectors.toMap(Map.Entry::getKey, Map.Entry::getValue));
   }
 

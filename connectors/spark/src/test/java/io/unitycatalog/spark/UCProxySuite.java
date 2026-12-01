@@ -901,32 +901,36 @@ public class UCProxySuite {
   /**
    * Spark passes {@code OPTIONS (comment '#')} to the catalog both as {@code option.comment} and as
    * the bare table comment key. A non-Delta table does not take that copy as its comment, while a
-   * Delta table keeps the comment it was given.
+   * Delta table, external or managed, keeps the comment it was given. Every table keeps the option.
    */
   @ParameterizedTest
-  @CsvSource({"csv,", "delta,#"})
-  public void testCreateTableCommentEqualToCommentOption(String provider, String expectedComment)
-      throws Exception {
+  @CsvSource({"csv,false,", "delta,false,#", "delta,true,#"})
+  public void testCreateTableCommentEqualToCommentOption(
+      String provider, boolean managed, String expectedComment) throws Exception {
     Map<String, TableInfo> tables = new HashMap<>();
     fakeTableStore(mockTablesApi, tables);
-    String name = "t_" + provider;
+    String name = "t_" + provider + "_" + managed;
+    Map<String, String> properties = new HashMap<>();
+    properties.put("provider", provider);
+    properties.put("location", "file:/tmp/uc/" + name);
+    properties.put("comment", "#");
+    properties.put("option.comment", "#");
+    if (managed) {
+      properties.put(TableCatalog.PROP_IS_MANAGED_LOCATION, "true");
+    }
 
     proxy.createTable(
         Identifier.of(NAMESPACE, name),
         new StructType().add("i", DataTypes.IntegerType),
         new Transform[0],
-        Map.of(
-            "provider",
-            provider,
-            "location",
-            "file:/tmp/uc/" + name,
-            "comment",
-            "#",
-            "option.comment",
-            "#"));
+        properties);
 
-    assertThat(tables.get("test_catalog.test_schema." + name).getComment())
-        .isEqualTo(expectedComment);
+    TableInfo stored = tables.get("test_catalog.test_schema." + name);
+    assertThat(stored.getTableType()).isEqualTo(managed ? TableType.MANAGED : TableType.EXTERNAL);
+    assertThat(stored.getComment()).isEqualTo(expectedComment);
+    assertThat(stored.getProperties())
+        .containsEntry("option.comment", "#")
+        .doesNotContainKey("comment");
   }
 
   /** With the Delta API on, a name without a schema must not reach Delta's own UC client either. */
