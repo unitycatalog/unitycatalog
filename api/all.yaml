@@ -1256,8 +1256,9 @@ paths:
         `s3_compatible_access_key` fails with `FAILED_PRECONDITION`. The credential holds no endpoint:
         the S3 endpoint of the storage is the `endpoint` of each external location that uses the
         credential, so one credential can serve locations on several storage hosts.
-        `sts_endpoint` is an http or https URL with a host, and without user info, a
-        query or a fragment; other values fail with `INVALID_ARGUMENT`. With
+        `sts_endpoint` is `http[s]://host[:port]`, without a path (not even a trailing `/`), user
+        info, a query or a fragment; other values fail with `INVALID_ARGUMENT`. It is stored with
+        the scheme and host in lowercase. With
         `role_arn`, the key pair signs AssumeRole on the storage's STS, and Unity Catalog vends
         short-lived credentials scoped to the requested path and privilege. Without it, the server
         property `server.s3-compatible-storage.static-key-vending` decides what clients receive:
@@ -1529,14 +1530,16 @@ paths:
         Unless force is true, changing the url fails if the location is in use (as described for
         deleting it), unless the new url is the same as, or a parent of, the old one. Changing
         `endpoint` or `path_style_access` fails the same way while the location is in use, unless
-        force is true.
+        force is true; an `endpoint` that differs from the stored one only in the case of its
+        scheme or host is no change.
         A location whose credential is `s3_compatible_access_key` must have an `s3://`
         URL and an `endpoint`; a location with another credential must not have an `endpoint`. An
         update without `endpoint` keeps the stored one. A location keeps its storage kind, even after
         its credential was force-deleted: one with an `endpoint` can only get an
         `s3_compatible_access_key` credential, and one without can get neither an `endpoint` nor
-        such a credential. To move a location to other storage, delete it and create a new one.
-        Otherwise the request fails with `INVALID_ARGUMENT`. Whoever may update a location is trusted with
+        such a credential. To move a location to other storage, delete it and create a new one. An
+        update that breaks any of these rules fails with `INVALID_ARGUMENT`.
+        Whoever may update a location is trusted with
         where the data under it lives: changing `endpoint` moves data access for every path under
         the location, including tables and volumes other principals own, to the new host, which the
         server itself connects to.
@@ -3161,8 +3164,8 @@ components:
         STS endpoint of the storage to call AssumeRole on, for example
         `https://minio.example.com:9000`: `http[s]://host[:port]`, without a path (not even a
         trailing `/`), user info, a query or a fragment; other values fail with `INVALID_ARGUMENT`.
-        Allowed only with
-        `role_arn`; otherwise the request fails with `INVALID_ARGUMENT`. Absent when not set:
+        Stored with the scheme and host in lowercase. Allowed only with `role_arn`; otherwise the
+        request fails with `INVALID_ARGUMENT`. Absent when not set:
         AssumeRole then goes to the `endpoint` of the external location covering the requested path.
       type: string
     S3CompatibleRoleArn:
@@ -3180,11 +3183,10 @@ components:
         S3 API endpoint of the S3-compatible storage the external location is on, for
         example `https://minio.example.com:9000`: `http[s]://host[:port]`, of at most 2048
         characters, and without a path (not even a trailing `/`), user info, a query or a fragment;
-        other values fail with
-        `INVALID_ARGUMENT`. Set exactly when the location's credential is
-        `s3_compatible_access_key`. Credential vending returns it in
-        `external_location_settings`, with the region and addressing style engines need to reach the
-        storage.
+        other values fail with `INVALID_ARGUMENT`. Stored, returned and vended with the scheme and
+        host in lowercase. Set exactly when the location's credential is `s3_compatible_access_key`.
+        Credential vending returns it in `external_location_settings`, with the region and
+        addressing style engines need to reach the storage.
       type: string
     S3PathStyleAccess:
       description: |
@@ -3192,9 +3194,8 @@ components:
         the path (`<endpoint>/<bucket>/<key>`) rather than in the host name
         (`<bucket>.<endpoint host>/<key>`, virtual-hosted). Self-hosted storage usually serves only
         path-style requests, while some hosted services accept only virtual-hosted ones. Allowed
-        only with an `endpoint`; otherwise the request fails with `INVALID_ARGUMENT`. A create
-        without it is virtual-hosted, an update without it keeps the stored value, and a location
-        with an `endpoint` always returns it. Virtual-hosted requests put the bucket in the host
+        only with an `endpoint`; otherwise the request fails with `INVALID_ARGUMENT`. Left out, the
+        location is virtual-hosted. A location with an `endpoint` always returns it. Virtual-hosted requests put the bucket in the host
         name, so the bucket name must then be a host name label: 3 to 63 lowercase letters, digits
         and hyphens, starting and ending with a letter or digit. A dot is not allowed, since it
         breaks wildcard TLS certificates. Creating or updating a virtual-hosted location whose
@@ -3328,7 +3329,13 @@ components:
         endpoint:
           $ref: "#/components/schemas/S3CompatibleEndpoint"
         path_style_access:
-          $ref: "#/components/schemas/S3PathStyleAccess"
+          description: |
+            Whether requests to the location's `endpoint` name the bucket in the path rather than in
+            the host name, as described for `S3PathStyleAccess`. Allowed only on a location that has
+            a stored `endpoint`; otherwise the request fails with `INVALID_ARGUMENT`. Left out, the
+            stored value is kept. Setting it to false needs a bucket name that is a host name label,
+            as for a create.
+          type: boolean
         comment:
           description: User-provided free-form text description.
           type: string

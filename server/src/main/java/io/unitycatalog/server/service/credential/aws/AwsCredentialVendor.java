@@ -111,11 +111,10 @@ public class AwsCredentialVendor implements AutoCloseable {
   }
 
   // STS clients for s3_compatible_access_key credentials with role_arn, one per STS endpoint and
-  // signing
-  // region. They hold no keys: each AssumeRole is signed with the key pair of the credential
-  // version the request read, so a credential update needs no new client. Endpoints and regions
-  // come from the credential API, so the cache is bounded; a client it evicts closes once the
-  // requests using it are done.
+  // signing region. They hold no keys: each AssumeRole is signed with the key pair of the
+  // credential version the request read, so a credential update needs no new client. Endpoints and
+  // regions come from the credential API, so the cache is bounded; a client it evicts closes once
+  // the requests using it are done.
   private static final int MAX_S3_COMPATIBLE_STS_CLIENTS = 100;
   private static final Duration S3_COMPATIBLE_STS_CLIENT_IDLE_TIME = Duration.ofHours(1);
   private final Cache<StsClientKey, SharedStsGenerator> s3CompatibleStsGenerators =

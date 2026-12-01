@@ -173,7 +173,8 @@ public final class CredentialUtil {
   }
 
   private static boolean isS3Config(DeltaStorageCredentialConfig c) {
-    // An S3 endpoint alone is an S3 config: UC vends only the endpoint when it does not vend keys.
+    // An S3 endpoint alone is an S3 config: UC vends only the location's settings (endpoint,
+    // region, path style) when it does not vend keys.
     return c.getS3AccessKeyId() != null
         || c.getS3SecretAccessKey() != null
         || c.getS3SessionToken() != null

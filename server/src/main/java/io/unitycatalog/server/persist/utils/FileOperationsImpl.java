@@ -216,8 +216,8 @@ public class FileOperationsImpl implements FileOperations {
       Long expirationTime,
       Optional<String> credentialsEndpoint) {
     Map<String, String> config = new HashMap<>();
-    // Keys are absent when the path's credential vends only the S3 endpoint, and the session token
-    // is absent for a static key pair.
+    // Keys are absent when the path's credential vends only the location's settings (endpoint,
+    // region, path style), and the session token is absent for a static key pair.
     Optional.ofNullable(awsCredentials.getAccessKeyId())
         .ifPresent(v -> config.put(S3FileIOProperties.ACCESS_KEY_ID, v));
     Optional.ofNullable(awsCredentials.getSecretAccessKey())

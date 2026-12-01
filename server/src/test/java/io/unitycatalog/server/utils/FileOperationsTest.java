@@ -831,7 +831,8 @@ public class FileOperationsTest {
 
   @Test
   public void testGetFileIOConfigS3EndpointOnlyCarriesNoKeys() {
-    // A credential that does not vend keys returns only the endpoint; the client uses its own keys.
+    // A credential that does not vend keys returns only the location's settings (endpoint,
+    // region, path style); the client uses its own keys.
     StorageCredentialVendor vendor = mock(StorageCredentialVendor.class);
     when(vendor.vendCredential(any(), any(), any()))
         .thenReturn(

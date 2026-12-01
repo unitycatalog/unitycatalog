@@ -198,9 +198,10 @@ public abstract class BaseSparkIntegrationTest extends BaseCRUDTest {
           "org.apache.hadoop.fs.s3a.TemporaryAWSCredentialsProvider,"
               + "org.apache.hadoop.fs.s3a.SimpleAWSCredentialsProvider");
       if (usesAmbientS3Keys()) {
-        // Unity Catalog vends only the endpoint, so the engine brings the storage's keys, the way
-        // an engine set up for that storage would. The routing comes from the vend alone, so the
-        // tests see whether it reaches S3A; only the bucket that gets no vend is routed here.
+        // Unity Catalog vends only the location's settings (endpoint, region, path style), so the
+        // engine brings the storage's keys, the way an engine set up for that storage would. The
+        // routing comes from the vend alone, so the tests see whether it reaches S3A; only the
+        // bucket that gets no vend is routed here.
         TestStorage storage = s3Storage().get();
         String noCredsBucket = "spark.hadoop.fs.s3a.bucket." + NO_CREDS_BUCKET + ".";
         builder

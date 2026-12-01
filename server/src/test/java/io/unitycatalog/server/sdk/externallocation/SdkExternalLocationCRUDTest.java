@@ -75,10 +75,10 @@ public class SdkExternalLocationCRUDTest extends BaseExternalLocationCRUDTest {
     assertThat(vendedS3Endpoint("s3://shared-bucket/b/t")).isEqualTo(endpointB);
 
     // Updating the location's endpoint moves every path under it, for example to the storage's new
-    // host name.
+    // host name, vended as stored, with its scheme and host in lowercase.
     String movedEndpoint = "http://storage-a-moved.invalid:9000";
     externalLocationOperations.updateExternalLocation(
-        "el_a", new UpdateExternalLocation().endpoint(movedEndpoint));
+        "el_a", new UpdateExternalLocation().endpoint("HTTP://Storage-A-Moved.invalid:9000"));
     assertThat(vendedS3Endpoint("s3://shared-bucket/a/t")).isEqualTo(movedEndpoint);
     assertThat(vendedS3Endpoint("s3://shared-bucket/b/t")).isEqualTo(endpointB);
 

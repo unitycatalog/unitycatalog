@@ -195,20 +195,23 @@ public abstract class BaseCredentialCRUDTest extends BaseCRUDTest {
     assertThat(credentialOperations.getCredential(CREDENTIAL_NAME)).isEqualTo(created);
 
     // An update replaces the whole s3_compatible_access_key, or switches a credential that no
-    // external location uses to another type. sts_endpoint is returned as set: without one,
-    // AssumeRole goes to the endpoint of the path's external location at vend time.
-    for (String stsEndpoint : Arrays.asList("http://sts:9000", null)) {
+    // external location uses to another type. sts_endpoint is returned as set, with its scheme
+    // and host in lowercase: without one, AssumeRole goes to the endpoint of the path's external
+    // location at vend time.
+    for (String stsEndpoint : Arrays.asList("HTTP://STS.Example:9000", null)) {
       CredentialInfo withSts =
           credentialOperations.updateCredential(
               CREDENTIAL_NAME,
               new UpdateCredentialRequest()
                   .s3CompatibleAccessKey(keyPair().stsEndpoint(stsEndpoint).roleArn(S3_ROLE_ARN)));
-      assertThat(withSts.getS3CompatibleAccessKey())
-          .isEqualTo(
-              new S3CompatibleAccessKeyResponse()
-                  .accessKeyId("key-id-1")
-                  .stsEndpoint(stsEndpoint)
-                  .roleArn(S3_ROLE_ARN));
+      S3CompatibleAccessKeyResponse expected =
+          new S3CompatibleAccessKeyResponse()
+              .accessKeyId("key-id-1")
+              .stsEndpoint(stsEndpoint == null ? null : "http://sts.example:9000")
+              .roleArn(S3_ROLE_ARN);
+      assertThat(withSts.getS3CompatibleAccessKey()).isEqualTo(expected);
+      assertThat(credentialOperations.getCredential(CREDENTIAL_NAME).getS3CompatibleAccessKey())
+          .isEqualTo(expected);
     }
     CredentialInfo onAws =
         credentialOperations.updateCredential(
@@ -226,8 +229,10 @@ public abstract class BaseCredentialCRUDTest extends BaseCRUDTest {
     String roleArn = "arn:aws:iam::123456789012:role/réle-" + "r".repeat(1000);
     CredentialInfo created =
         credentialOperations.createCredential(
-            request(keyPair().stsEndpoint(S3_ENDPOINT).roleArn(roleArn)));
+            request(keyPair().stsEndpoint("Http://S3:9000").roleArn(roleArn)));
     assertThat(created.getS3CompatibleAccessKey().getRoleArn()).isEqualTo(roleArn);
+    // Stored with its scheme and host in lowercase.
+    assertThat(created.getS3CompatibleAccessKey().getStsEndpoint()).isEqualTo(S3_ENDPOINT);
     assertThat(credentialOperations.getCredential(CREDENTIAL_NAME)).isEqualTo(created);
     assertThat(credentialOperations.listCredentials(Optional.empty(), CredentialPurpose.STORAGE))
         .contains(created);

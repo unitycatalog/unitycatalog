@@ -91,9 +91,10 @@ public class AwsVendedTokenProvider extends GenericCredentialProvider
 
   /**
    * Refuses a renewed credential for other storage than the table load vended for its bucket: the
-   * file system keeps the endpoint and region it was set up with, so the keys would go there, for
-   * example from AWS S3 to S3-compatible storage or back. A bucket without a record was not routed
-   * by the table load and keeps the engine's own routing, so it takes only AWS S3 renewals.
+   * file system keeps the endpoint, region and path style it was set up with, so the keys would go
+   * there, for example from AWS S3 to S3-compatible storage or back. A bucket without a record was
+   * not routed by the table load and keeps the engine's own routing, so it takes only AWS S3
+   * renewals.
    */
   private void checkSameStorage(AwsCredential aws) {
     Optional<String> renewedBucket = S3Paths.bucketIfAny(aws.prefix());

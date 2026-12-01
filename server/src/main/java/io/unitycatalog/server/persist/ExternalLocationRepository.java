@@ -93,7 +93,7 @@ public class ExternalLocationRepository {
             NormalizedURL.isS3Path(url),
             "External locations with an endpoint must be s3:// paths: %s",
             url);
-        validateS3CompatibleSettings(url, endpoint, pathStyleAccess);
+        validateS3CompatibleSettings(url, pathStyleAccess);
       }
       return;
     }
@@ -119,17 +119,30 @@ public class ExternalLocationRepository {
         "Storage credential '%s' is an s3_compatible_access_key credential, so its external"
             + " locations need the endpoint of their storage.",
         credentialDAO.getName());
-    validateS3CompatibleSettings(url, endpoint, pathStyleAccess);
+    validateS3CompatibleSettings(url, pathStyleAccess);
   }
 
-  /** Checks the endpoint and, for virtual-hosted addressing, the bucket name of an s3:// path. */
-  private static void validateS3CompatibleSettings(
-      String url, String endpoint, Boolean pathStyleAccess) {
+  /**
+   * Checks an endpoint a request sets.
+   *
+   * @param endpoint the endpoint, or null if the request sets none
+   * @return the endpoint with its scheme and host in lowercase, as it is stored, or null
+   * @throws BaseException with INVALID_ARGUMENT if it is too long or not {@code
+   *     http[s]://host[:port]}
+   */
+  private static String normalizeEndpoint(String endpoint) {
+    if (endpoint == null) {
+      return null;
+    }
     ValidationUtils.checkArgument(
         endpoint.length() <= ExternalLocationDAO.MAX_ENDPOINT_LENGTH,
         "Invalid endpoint: must be at most %s characters.",
         ExternalLocationDAO.MAX_ENDPOINT_LENGTH);
-    ValidationUtils.validateHttpUrl(endpoint, "endpoint");
+    return ValidationUtils.normalizeHttpUrl(endpoint, "endpoint");
+  }
+
+  /** Checks, for virtual-hosted addressing, the bucket name of an s3:// path. */
+  private static void validateS3CompatibleSettings(String url, Boolean pathStyleAccess) {
     String bucket = NormalizedURL.from(url).toUri().getRawAuthority();
     // Virtual-hosted unless path_style_access is true.
     ValidationUtils.checkArgument(
@@ -158,11 +171,9 @@ public class ExternalLocationRepository {
 
           CredentialDAO credentialDAO =
               validateAndGetCredentialDAO(session, createExternalLocation.getCredentialName());
+          String endpoint = normalizeEndpoint(createExternalLocation.getEndpoint());
           validateForCredential(
-              url.toString(),
-              createExternalLocation.getEndpoint(),
-              createExternalLocation.getPathStyleAccess(),
-              credentialDAO);
+              url.toString(), endpoint, createExternalLocation.getPathStyleAccess(), credentialDAO);
           UUID externalLocationId = UUID.randomUUID();
           ExternalLocationDAO externalLocationDAO =
               ExternalLocationDAO.builder()
@@ -172,7 +183,7 @@ public class ExternalLocationRepository {
                   .comment(createExternalLocation.getComment())
                   .owner(callerId)
                   .credentialId(credentialDAO.getId())
-                  .endpoint(createExternalLocation.getEndpoint())
+                  .endpoint(endpoint)
                   .pathStyleAccess(createExternalLocation.getPathStyleAccess())
                   .createdAt(new Date())
                   .createdBy(callerId)
@@ -305,6 +316,7 @@ public class ExternalLocationRepository {
                   + " endpoint or path_style_access. To move it to S3-compatible storage, delete it"
                   + " and create a new one.",
               name);
+          String endpoint = normalizeEndpoint(updateExternalLocation.getEndpoint());
 
           if (updateExternalLocation.getOwner() != null) {
             existingLocation.setOwner(
@@ -349,7 +361,8 @@ public class ExternalLocationRepository {
           if (updateExternalLocation.getComment() != null) {
             existingLocation.setComment(updateExternalLocation.getComment());
           }
-          if (changesS3CompatibleSettings(existingLocation, updateExternalLocation)) {
+          if (changesS3CompatibleSettings(
+              existingLocation, endpoint, updateExternalLocation.getPathStyleAccess())) {
             if (Boolean.TRUE.equals(updateExternalLocation.getForce())) {
               warnIfInUse(
                   session,
@@ -361,8 +374,8 @@ public class ExternalLocationRepository {
                   session, storedUrlToCheckOrRefuse(storedUrl, name));
             }
           }
-          if (updateExternalLocation.getEndpoint() != null) {
-            existingLocation.setEndpoint(updateExternalLocation.getEndpoint());
+          if (endpoint != null) {
+            existingLocation.setEndpoint(endpoint);
           }
           if (updateExternalLocation.getPathStyleAccess() != null) {
             existingLocation.setPathStyleAccess(updateExternalLocation.getPathStyleAccess());
@@ -409,12 +422,17 @@ public class ExternalLocationRepository {
         Optional.of(Connection.TRANSACTION_READ_COMMITTED));
   }
 
-  /** Whether the update sets an endpoint or path style other than the stored one. */
+  /**
+   * Whether an update sets an endpoint or path style other than the stored one.
+   *
+   * @param endpoint the normalized endpoint the update sets, or null if none
+   * @param pathStyleAccess the path style the update sets, or null if none
+   */
   private static boolean changesS3CompatibleSettings(
-      ExternalLocationDAO location, UpdateExternalLocation update) {
-    return (update.getEndpoint() != null && !update.getEndpoint().equals(location.getEndpoint()))
-        || (update.getPathStyleAccess() != null
-            && update.getPathStyleAccess() != Boolean.TRUE.equals(location.getPathStyleAccess()));
+      ExternalLocationDAO location, String endpoint, Boolean pathStyleAccess) {
+    return (endpoint != null && !endpoint.equals(location.getEndpoint()))
+        || (pathStyleAccess != null
+            && pathStyleAccess != Boolean.TRUE.equals(location.getPathStyleAccess()));
   }
 
   /**

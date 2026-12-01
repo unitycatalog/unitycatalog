@@ -41,9 +41,9 @@ final class S3CredPropsBuilder extends CredPropsBuilder {
 
   @Override
   protected void setS3EndpointKeys(List<GenericCredential> credentials) {
-    // S3A takes one endpoint and region per bucket, so all credentials for a bucket must agree,
-    // including AWS S3 ones (no endpoint): an endpoint set for the bucket would also take their
-    // paths to the other storage.
+    // S3A takes one endpoint, region and path style per bucket, so all credentials for a bucket
+    // must agree, including AWS S3 ones (no endpoint): an endpoint set for the bucket would also
+    // take their paths to the other storage.
     Map<String, AwsCredential> byBucket = new HashMap<>();
     // Without renewal only a single credential's keys are set, so several with keys for
     // S3-compatible storage would reach it with the engine's own keys; and only a
@@ -258,8 +258,9 @@ final class S3CredPropsBuilder extends CredPropsBuilder {
         cred.getClass().getSimpleName());
     AwsCredential aws = (AwsCredential) cred;
     if (!aws.hasKeys() || aws.s3Endpoint() != null) {
-      // Only the S3 endpoint is vended, so the engine's own keys stay in place; or the keys are
-      // for S3-compatible storage, set at the scope of its bucket only.
+      // Only the location's settings (endpoint, region, path style) are vended, so the engine's
+      // own keys stay in place; or the keys are for S3-compatible storage, set at the scope of its
+      // bucket only.
       return Map.of();
     }
     return Map.of(

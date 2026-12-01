@@ -356,8 +356,7 @@ public class ServerProperties {
     AWS_REGION("aws.region"),
     // Base64-encoded 256-bit key that storage credential values are encrypted with in the database.
     CREDENTIAL_ENCRYPTION_KEY("server.credential-encryption-key"),
-    // What clients receive for an s3_compatible_access_key storage credential without role_arn;
-    // see
+    // What clients receive for an s3_compatible_access_key storage credential without role_arn; see
     // S3CompatibleStaticKeyVending. The server's own storage access always uses the key pair.
     S3_COMPATIBLE_STATIC_KEY_VENDING(
         "server.s3-compatible-storage.static-key-vending",
@@ -653,7 +652,9 @@ public class ServerProperties {
    * role_arn.
    */
   public enum S3CompatibleStaticKeyVending {
-    /** The S3 endpoint and region, but no keys; engines bring their own. */
+    /**
+     * The location's settings (endpoint, region, path style), but no keys; engines bring their own.
+     */
     ENDPOINT_ONLY("endpoint-only"),
     /** The key pair itself, with a one-hour lifetime; it is not narrowed to the requested path. */
     STATIC_KEY("static-key");

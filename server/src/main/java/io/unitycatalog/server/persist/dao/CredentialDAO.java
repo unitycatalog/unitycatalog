@@ -240,13 +240,9 @@ public class CredentialDAO extends IdentifiableDAO {
         accessKey.getRoleArn() == null || accessKey.getRoleArn().startsWith("arn:"),
         "s3_compatible_access_key.role_arn must be the ARN of the role to assume, such as"
             + " arn:aws:iam:::role/uc-tables.");
-    if (accessKey.getStsEndpoint() != null) {
-      ValidationUtils.checkArgument(
-          accessKey.getRoleArn() != null,
-          "s3_compatible_access_key.sts_endpoint is allowed only with role_arn.");
-      ValidationUtils.validateHttpUrl(
-          accessKey.getStsEndpoint(), "s3_compatible_access_key.sts_endpoint");
-    }
+    ValidationUtils.checkArgument(
+        accessKey.getStsEndpoint() == null || accessKey.getRoleArn() != null,
+        "s3_compatible_access_key.sts_endpoint is allowed only with role_arn.");
   }
 
   private <T> void setCredential(CredentialType type, T inputCredential) {
@@ -271,7 +267,11 @@ public class CredentialDAO extends IdentifiableDAO {
     // path's external location at vend time.
     return new S3CompatibleAccessKeyResponse()
         .accessKeyId(accessKey.getAccessKeyId())
-        .stsEndpoint(accessKey.getStsEndpoint())
+        .stsEndpoint(
+            accessKey.getStsEndpoint() == null
+                ? null
+                : ValidationUtils.normalizeHttpUrl(
+                    accessKey.getStsEndpoint(), "s3_compatible_access_key.sts_endpoint"))
         .roleArn(accessKey.getRoleArn());
   }
 

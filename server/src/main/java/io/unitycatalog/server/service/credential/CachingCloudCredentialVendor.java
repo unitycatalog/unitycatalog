@@ -138,7 +138,7 @@ public class CachingCloudCredentialVendor extends CloudCredentialVendor {
    * changes the key, so credentials cached under the previous binding are never reused. An {@code
    * s3_compatible_access_key} credential is identified by the fingerprint of its stored payload
    * instead, which every change of its key pair or role changes, and the key also has the
-   * location's endpoint and addressing style, which a vend returns. Server and client vends share
+   * location's endpoint, region and path style, which a vend returns. Server and client vends share
    * an entry: what a client may receive of it is decided after the cache, by the storage vendor.
    */
   private record Key(

@@ -77,10 +77,11 @@ import org.junit.jupiter.api.Test;
  * Checks what every client credential endpoint returns for a path behind an {@code
  * s3_compatible_access_key} credential on real S3-compatible storage. Without {@code role_arn},
  * {@code server.s3-compatible-storage.static-key-vending} decides: {@code endpoint-only} returns
- * the endpoint and region with no keys, and {@code static-key} the key pair. With {@code role_arn},
- * every endpoint returns an STS session whatever the mode; the test runs those storages only in
- * {@code static-key} mode, where a vended key pair in place of a session would show. Runs only when
- * {@code UC_TEST_STORAGE} selects such storage, since the server writes Iceberg metadata to it.
+ * the location's settings (endpoint, region, path style) with no keys, and {@code static-key} the
+ * key pair. With {@code role_arn}, every endpoint returns an STS session whatever the mode; the
+ * test runs those storages only in {@code static-key} mode, where a vended key pair in place of a
+ * session would show. Runs only when {@code UC_TEST_STORAGE} selects such storage, since the server
+ * writes Iceberg metadata to it.
  */
 public class S3CompatibleCredentialVendingTest extends BaseCRUDTest {
   private static final String BUCKET = "vending-bucket";
@@ -304,7 +305,9 @@ public class S3CompatibleCredentialVendingTest extends BaseCRUDTest {
     }
   }
 
-  /** Every vend to a client, with keys or only the endpoint, says when to fetch again. */
+  /**
+   * Every vend to a client, with keys or only the location's settings, says when to fetch again.
+   */
   private void assertExpiration(Long expirationTimeMs) {
     assertThat(expirationTimeMs).isNotNull().isGreaterThan(System.currentTimeMillis());
   }

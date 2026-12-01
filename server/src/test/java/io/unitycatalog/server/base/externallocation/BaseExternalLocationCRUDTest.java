@@ -537,7 +537,12 @@ public abstract class BaseExternalLocationCRUDTest extends BaseCRUDTest {
     String movedEndpoint = "http://storage-moved.invalid:9000";
     String root = "s3://in-use-bucket/root";
     createCompatCredential(COMPAT_CREDENTIAL_NAME);
-    createLocation("el_used", root, COMPAT_CREDENTIAL_NAME, endpoint, true);
+    // Endpoints are stored with their scheme and host in lowercase.
+    assertThat(
+            createLocation(
+                    "el_used", root, COMPAT_CREDENTIAL_NAME, "HTTP://Storage.INVALID:9000", true)
+                .getEndpoint())
+        .isEqualTo(endpoint);
     createLocation("el_free", "s3://free-bucket/root", COMPAT_CREDENTIAL_NAME, endpoint, true);
     VolumeInfo volume =
         volumeOperations.createVolume(
@@ -559,18 +564,26 @@ public abstract class BaseExternalLocationCRUDTest extends BaseCRUDTest {
               + volume.getVolumeId()
               + "'. Set force to true to skip this check.");
     }
-    // Resending the stored values is not a change, and a location not in use may change.
-    assertThat(
-            externalLocationOperations.updateExternalLocation(
-                "el_used", new UpdateExternalLocation().endpoint(endpoint).pathStyleAccess(true)))
-        .returns(endpoint, ExternalLocationInfo::getEndpoint)
-        .returns(true, ExternalLocationInfo::getPathStyleAccess);
+    // Resending the stored values, even in another case, is not a change, and a location not in
+    // use may change.
+    for (String sameEndpoint : List.of(endpoint, "http://STORAGE.invalid:9000")) {
+      assertThat(
+              externalLocationOperations.updateExternalLocation(
+                  "el_used",
+                  new UpdateExternalLocation().endpoint(sameEndpoint).pathStyleAccess(true)))
+          .returns(endpoint, ExternalLocationInfo::getEndpoint)
+          .returns(true, ExternalLocationInfo::getPathStyleAccess);
+    }
     assertThat(
             externalLocationOperations.updateExternalLocation(
                 "el_free",
-                new UpdateExternalLocation().endpoint(movedEndpoint).pathStyleAccess(false)))
+                new UpdateExternalLocation()
+                    .endpoint("HTTP://Storage-Moved.invalid:9000")
+                    .pathStyleAccess(false)))
         .returns(movedEndpoint, ExternalLocationInfo::getEndpoint)
         .returns(false, ExternalLocationInfo::getPathStyleAccess);
+    assertThat(externalLocationOperations.getExternalLocation("el_free").getEndpoint())
+        .isEqualTo(movedEndpoint);
     assertThat(
             externalLocationOperations.updateExternalLocation(
                 "el_used",
