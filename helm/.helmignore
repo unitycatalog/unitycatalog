@@ -23,7 +23,8 @@
 *.tmproj
 .vscode/
 # Maintainer scripts
-*.sh
+/generate-docs.sh
+/package-chart.sh
 
 # Maintainer docs
 RELEASING.md

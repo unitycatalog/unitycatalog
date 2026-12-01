@@ -233,7 +233,7 @@ Example: `https://oauth2.googleapis.com/token`
 not set
 </pre>
 </td>
-			<td>List of users to be created in the system
+			<td>List of users to be created in the system. When auth.enabled is true, each entry requires a nonempty email.
 
 TODO: It is not possible to create proper admin account. This is a workaround.
 
@@ -1260,6 +1260,7 @@ The default `Recreate` stops every old server pod before the new ones start. An 
 schema steps needs this: the old pods must not run on the new schema, and the new release's
 servers refuse an old schema. `RollingUpdate` keeps the old pods serving during the upgrade,
 so use it only for an upgrade without schema steps, at your own risk.
+The chart fails to render when `rollingUpdate` is set and `type` is not `RollingUpdate`.
 
 [Kubernetes docs](https://kubernetes.io/docs/concepts/workloads/controllers/deployment/#updating-a-deployment)
 </td>
