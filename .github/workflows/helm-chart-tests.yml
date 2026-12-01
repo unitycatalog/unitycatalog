@@ -294,6 +294,12 @@ jobs:
           # The server container stays.
           out="$(helm template uc helm --set-string server.config.override=server.env=test)"
           grep -qF 'name: server' <<<"$out"
+          # Helm reads a number in a values file as a float: a whole number renders as an integer, not as 1.8e+06.
+          numbers_file="$(mktemp)"
+          printf 'server:\n  config:\n    extraProperties:\n      x.int: 1800000\n      x.float: 2.5\n' >"$numbers_file"
+          out="$(helm template uc helm -f "$numbers_file" --show-only templates/server/configmap.yaml)"
+          grep -qE '^ *x\.int=1800000$' <<<"$out"
+          grep -qE '^ *x\.float=2\.5$' <<<"$out"
           # Other databases get neither.
           for values in helm/ci/default-values.yaml helm/ci/postgresql-values.yaml; do
             out="$(helm template uc helm -f "$values")"

@@ -36,7 +36,7 @@ gcs.jsonKeyFilePath.{{ $index }}={{ include "unitycatalog.server.gcsKeyFilePath"
 {{- end }}
 
 {{- range $k, $v := .Values.server.config.extraProperties }}
-{{ $k }}={{ $v }}
+{{ $k }}={{ if and (kindIs "float64" $v) (eq $v (float64 (int64 $v))) }}{{ int64 $v }}{{ else }}{{ $v }}{{ end }}
 {{- end }}
 
 {{- end }}
