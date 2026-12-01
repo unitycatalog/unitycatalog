@@ -929,6 +929,57 @@ not set
 </td>
 		</tr>
 		<tr>
+			<td>server.deployment.extraEnv</td>
+			<td>array</td>
+			<td><pre lang="">
+not set
+</pre>
+</td>
+			<td>Extra environment variables for the server and upgrade-schema containers
+
+Example:
+```yaml
+extraEnv:
+  - name: UC_AWS_SECRETKEY
+    valueFrom:
+      secretKeyRef:
+        name: my-aws-secret
+        key: secretKey
+  - name: JAVA_TOOL_OPTIONS
+    value: -Djavax.net.ssl.trustStore=/etc/truststore/cacerts
+```
+
+The server reads a server property from the variable named `UC_` plus the property in upper
+case, with `_` for each character that is not a letter or digit (`aws.secretKey` is
+`UC_AWS_SECRETKEY`), so a secret the chart has no value for can come from a Secret this way.
+An entry cannot set a variable the chart sets from its other values, such as
+`UC_HIBERNATE_CONNECTION_PASSWORD`.
+
+[Kubernetes docs](https://kubernetes.io/docs/tasks/inject-data-application/define-environment-variable-container/)
+</td>
+		</tr>
+		<tr>
+			<td>server.deployment.extraEnvFrom</td>
+			<td>array</td>
+			<td><pre lang="">
+not set
+</pre>
+</td>
+			<td>Extra sources of environment variables for the server and upgrade-schema containers
+
+Example:
+```yaml
+extraEnvFrom:
+  - secretRef:
+      name: my-server-env
+```
+
+A variable in `env`, the chart's or `extraEnv`, takes precedence over one from these sources.
+
+[Kubernetes docs](https://kubernetes.io/docs/tasks/configure-pod-container/configure-pod-configmap/#configure-all-key-value-pairs-in-a-configmap-as-container-environment-variables)
+</td>
+		</tr>
+		<tr>
 			<td>server.deployment.extraInitContainers</td>
 			<td>array</td>
 			<td><pre lang="">

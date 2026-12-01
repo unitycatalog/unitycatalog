@@ -158,6 +158,36 @@ module path instead.
 {{- end }}
 
 {{/*
+The env and envFrom of the server and upgrade-schema containers: the chart's entries ("env", rendered YAML) and then
+server.deployment.extraEnv, in one env list, since a second env key would replace the first and the secrets with it.
+*/}}
+{{- define "unitycatalog.server.containerEnv" -}}
+{{- $deployment := .root.Values.server.deployment }}
+{{- $chartNames := list }}
+{{- range fromYamlArray (default "[]" .env) }}
+{{- $chartNames = append $chartNames .name }}
+{{- end }}
+{{- range $deployment.extraEnv }}
+{{- if has .name $chartNames }}
+{{- fail (printf "server.deployment.extraEnv sets %s, which the chart already sets from its other values" .name) }}
+{{- end }}
+{{- end }}
+{{- if or .env $deployment.extraEnv }}
+env:
+{{- with .env }}
+{{ . | indent 2 }}
+{{- end }}
+{{- with $deployment.extraEnv }}
+{{ toYaml . | indent 2 }}
+{{- end }}
+{{- end }}
+{{- with $deployment.extraEnvFrom }}
+envFrom:
+{{ toYaml . | indent 2 }}
+{{- end }}
+{{- end }}
+
+{{/*
 File DB PVC name}}
 */}}
 {{- define "unitycatalog.server.db.filePvcName" -}}

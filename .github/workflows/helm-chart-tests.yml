@@ -357,6 +357,31 @@ jobs:
               f && /- name:/ {f = 0} f && /mountPath:/ {sub(/^ *mountPath: /, ""); print}' <<<"$server")"
             [ "$mount_path" = "$key_file" ]
           done
+          # extraEnv follows the chart's entries in each container's one env list, and extraEnvFrom renders as envFrom.
+          extra=(--set server.deployment.extraEnv[0].name=UC_AWS_SECRETKEY
+            --set server.deployment.extraEnv[0].valueFrom.secretKeyRef.name=ci-aws
+            --set server.deployment.extraEnv[0].valueFrom.secretKeyRef.key=secretKey
+            --set server.deployment.extraEnvFrom[0].secretRef.name=ci-env)
+          for values in "" "-f helm/ci/secrets-values.yaml"; do
+            out="$(helm template uc helm $values "${extra[@]}" --show-only templates/server/deployment.yaml)"
+            for container in "upgrade-schema:      containers:" "server:          ports:"; do
+              block="$(sed -n "/^        - name: ${container%%:*}\$/,/^${container#*:}\$/p" <<<"$out")"
+              [ "$(grep -c '^          env:$' <<<"$block")" = 1 ]
+              grep -A4 -- '- name: UC_AWS_SECRETKEY$' <<<"$block" | tr -d '\n' | grep -qE 'key: secretKey +name: ci-aws'
+              grep -A2 '^          envFrom:$' <<<"$block" | tr -d '\n' | grep -qE -- '- secretRef: +name: ci-env'
+            done
+          done
+          # The chart's own entries still come first.
+          out="$(helm template uc helm -f helm/ci/secrets-values.yaml "${extra[@]}" --show-only templates/server/deployment.yaml)"
+          server="$(sed -n '/^        - name: server$/,/^          ports:$/p' <<<"$out")"
+          [ "$(grep -n -- '- name: UC_HIBERNATE_CONNECTION_PASSWORD$' <<<"$server" | cut -d: -f1)" -lt \
+            "$(grep -n -- '- name: UC_AWS_SECRETKEY$' <<<"$server" | cut -d: -f1)" ]
+          # An entry cannot set a variable the chart sets.
+          if err="$(helm template uc helm -f helm/ci/secrets-values.yaml \
+            --set server.deployment.extraEnv[0].name=UC_HIBERNATE_CONNECTION_PASSWORD --set server.deployment.extraEnv[0].value=x 2>&1)"; then
+            exit 1
+          fi
+          grep -qF 'server.deployment.extraEnv sets UC_HIBERNATE_CONNECTION_PASSWORD' <<<"$err"
 
       - name: Build the server and UI images
         run: |
