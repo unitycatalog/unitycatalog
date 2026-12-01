@@ -2,6 +2,7 @@ package io.unitycatalog.server.security;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.junit.jupiter.api.Assumptions.assumeTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.argThat;
 import static org.mockito.Mockito.mockStatic;
@@ -11,6 +12,7 @@ import com.auth0.jwt.algorithms.Algorithm;
 import io.unitycatalog.server.utils.ServerProperties;
 import java.io.File;
 import java.io.IOException;
+import java.nio.file.FileSystemException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.attribute.PosixFilePermissions;
@@ -287,6 +289,29 @@ class SecurityConfigurationTest {
   }
 
   @Test
+  void fallsBackToExclusiveFileCreationWhenHardLinksAreUnavailable() throws Exception {
+    Path privateKeyFile = configurationFolder.resolve("private_key.der");
+    Path publicKeyFile = configurationFolder.resolve("public_key.der");
+
+    try (MockedStatic<Files> files = mockStatic(Files.class, Mockito.CALLS_REAL_METHODS)) {
+      files
+          .when(() -> Files.createLink(any(Path.class), any(Path.class)))
+          .thenThrow(new FileSystemException("hard links are unavailable"));
+
+      SecurityConfiguration configuration = new SecurityConfiguration(configurationFolder);
+
+      assertThat(Files.readAllBytes(privateKeyFile))
+          .isEqualTo(configuration.rsaPrivateKey().getEncoded());
+      assertThat(Files.readAllBytes(publicKeyFile))
+          .isEqualTo(configuration.rsaPublicKey().getEncoded());
+    }
+
+    try (var files = Files.list(configurationFolder)) {
+      assertThat(files).containsExactlyInAnyOrder(privateKeyFile, publicKeyFile);
+    }
+  }
+
+  @Test
   void concurrentFirstStartsInstallAMatchingKeyPair() throws Exception {
     Path privateKeyFile = configurationFolder.resolve("private_key.der");
     Path publicKeyFile = configurationFolder.resolve("public_key.der");
@@ -306,9 +331,12 @@ class SecurityConfigurationTest {
                 return new SecurityConfiguration(configurationFolder);
               });
 
-      first.get(30, TimeUnit.SECONDS);
-      second.get(30, TimeUnit.SECONDS);
+      SecurityConfiguration firstConfiguration = first.get(30, TimeUnit.SECONDS);
+      SecurityConfiguration secondConfiguration = second.get(30, TimeUnit.SECONDS);
       SecurityConfiguration persistedConfiguration = new SecurityConfiguration(configurationFolder);
+      assertThat(firstConfiguration.rsaPrivateKey()).isEqualTo(secondConfiguration.rsaPrivateKey());
+      assertThat(firstConfiguration.rsaPrivateKey())
+          .isEqualTo(persistedConfiguration.rsaPrivateKey());
       assertThat(Files.readAllBytes(publicKeyFile))
           .isEqualTo(persistedConfiguration.rsaPublicKey().getEncoded());
       assertThat(Files.readAllBytes(privateKeyFile))
@@ -323,6 +351,8 @@ class SecurityConfigurationTest {
 
   @Test
   void generatedPrivateKeyStagingFileIsGitIgnored() throws Exception {
+    Path repositoryRoot = gitRepositoryRoot();
+    assumeTrue(repositoryRoot != null, "Git and repository metadata are required for this check");
     List<Path> stagedPrivateKeyFiles = new ArrayList<>();
     try (MockedStatic<Files> files = mockStatic(Files.class, Mockito.CALLS_REAL_METHODS)) {
       files
@@ -345,18 +375,37 @@ class SecurityConfigurationTest {
     }
 
     assertThat(stagedPrivateKeyFiles).hasSize(1);
-    Process root =
-        new ProcessBuilder("git", "rev-parse", "--show-toplevel")
-            .directory(new File(System.getProperty("user.dir")))
-            .start();
-    String repositoryRoot = new String(root.getInputStream().readAllBytes()).trim();
-    assertThat(root.waitFor()).isZero();
     String stagedPath = "etc/conf/" + stagedPrivateKeyFiles.get(0).getFileName();
     Process ignored =
         new ProcessBuilder("git", "check-ignore", "-q", stagedPath)
-            .directory(new File(repositoryRoot))
+            .directory(repositoryRoot.toFile())
             .start();
-    assertThat(ignored.waitFor()).as("git check-ignore " + stagedPath).isZero();
+    boolean completed = ignored.waitFor(5, TimeUnit.SECONDS);
+    if (!completed) {
+      ignored.destroyForcibly();
+    }
+    assertThat(completed).as("git check-ignore should finish promptly").isTrue();
+    assertThat(ignored.exitValue()).as("git check-ignore " + stagedPath).isZero();
+  }
+
+  private static Path gitRepositoryRoot() throws Exception {
+    Process process;
+    try {
+      process =
+          new ProcessBuilder("git", "rev-parse", "--show-toplevel")
+              .directory(new File(System.getProperty("user.dir")))
+              .start();
+    } catch (IOException e) {
+      return null;
+    }
+    if (!process.waitFor(5, TimeUnit.SECONDS)) {
+      process.destroyForcibly();
+      return null;
+    }
+    if (process.exitValue() != 0) {
+      return null;
+    }
+    return Path.of(new String(process.getInputStream().readAllBytes()).trim());
   }
 
   @Test
