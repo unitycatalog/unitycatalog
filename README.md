@@ -67,7 +67,7 @@ Let's take Unity Catalog for spin. In this guide, we are going to do the followi
 You have to ensure that your local environment has the following:
 
 - Clone this repository.
-- Ensure the `JAVA_HOME` environment variable your terminal is configured to point to JDK17.
+- Ensure the `JAVA_HOME` environment variable your terminal is configured to point to JDK 17, 21 or 25.
 - Compile the project using `build/sbt package`
 
 ### Run the UC Server
@@ -200,7 +200,7 @@ Refer to [sbt docs](https://www.scala-sbt.org/1.x/docs/) for more commands.
 
 ## Compiling and testing
 
-- Install JDK 17 by whatever mechanism is appropriate for your system, and
+- Install JDK 17, 21 or 25 by whatever mechanism is appropriate for your system, and
   set that version to be the default Java version (e.g. via the env variable `JAVA_HOME`)
 - To compile all the code without running tests, run the following:
   ```sh
@@ -252,8 +252,10 @@ Follow the instructions for [Eclipse](https://github.com/google/google-java-form
 
 ### Using more recent JDKs
 
-The build script [checks for a lower bound on the JDK](./build.sbt#L14) but the [current SBT version](./project/build.properties)
-imposes an upper bound. Please check the [JDK compatibility](https://docs.scala-lang.org/overviews/jdk-compatibility/overview.html) documentation for more information
+The build script [requires JDK 17 or later](./build.sbt). CI runs the tests on JDK 17, 21 and 25. The Java sources
+keep targeting Java 11 (the Java client and the connectors) and Java 17 (the server and the CLI), whichever JDK builds
+them. For JDKs newer than 25, the [current sbt version](./project/build.properties) may impose an upper bound; see the
+[JDK compatibility](https://docs.scala-lang.org/overviews/jdk-compatibility/overview.html) documentation.
 
 ### Serving the documentation with mkdocs
 
