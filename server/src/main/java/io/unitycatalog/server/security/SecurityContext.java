@@ -39,7 +39,7 @@ public class SecurityContext {
 
     algorithm = securityConfiguration.algorithmRSA();
 
-    deleteServiceTokenFile();
+    deleteServiceTokenFile(securityConfiguration.getPrivateKeyFile());
   }
 
   public String createAccessToken(String principalEmail, Duration ttl) {
@@ -75,9 +75,13 @@ public class SecurityContext {
   // folder, so remove that plaintext copy; bin/uc-admin-token prints an admin token when needed.
   // Removing the file does not revoke copies; changing the signing key does. A file it cannot
   // delete is left in place with a warning, so a configuration folder the server cannot write to
-  // does not stop startup.
-  private void deleteServiceTokenFile() {
+  // does not stop startup. A signing key file that is itself named token.txt is kept.
+  private void deleteServiceTokenFile(Path signingKeyFile) {
     try {
+      if (Files.exists(serviceTokenFile) && Files.isSameFile(serviceTokenFile, signingKeyFile)) {
+        LOGGER.warn("Keeping {}: it is the token signing key file.", serviceTokenFile);
+        return;
+      }
       if (Files.deleteIfExists(serviceTokenFile)) {
         LOGGER.warn(
             "Deleted {}: the server no longer writes an admin token, and bin/uc-admin-token"

@@ -26,6 +26,7 @@ import java.security.spec.X509EncodedKeySpec;
 import java.util.Base64;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
+import lombok.Getter;
 import lombok.SneakyThrows;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -68,17 +69,22 @@ public class SecurityConfiguration {
   private final RSAPrivateKey privateKey;
   private final RSAPublicKey publicKey;
 
+  /** The file the private key was read from. */
+  @Getter private final Path privateKeyFile;
+
   /** Uses the key in the configuration folder, generating it if missing. */
   @SneakyThrows
   public SecurityConfiguration(Path configurationFolder) {
-    Path privateKeyFile = configurationFolder.resolve("private_key.der");
+    privateKeyFile = configurationFolder.resolve("private_key.der");
     Path publicKeyFile = configurationFolder.resolve("public_key.der");
     initializeIfMissing(privateKeyFile, publicKeyFile);
     privateKey = readPrivateKey(privateKeyFile);
     publicKey = readPublicKey(publicKeyFile);
   }
 
-  private SecurityConfiguration(RSAPrivateKey privateKey, RSAPublicKey publicKey) {
+  private SecurityConfiguration(
+      Path privateKeyFile, RSAPrivateKey privateKey, RSAPublicKey publicKey) {
+    this.privateKeyFile = privateKeyFile;
     this.privateKey = privateKey;
     this.publicKey = publicKey;
   }
@@ -126,7 +132,8 @@ public class SecurityConfiguration {
   private static SecurityConfiguration fromPrivateKeyFile(Path privateKeyFile) {
     requireFile(privateKeyFile);
     RSAPrivateKey privateKey = readPrivateKey(privateKeyFile);
-    return new SecurityConfiguration(privateKey, publicKeyOf(privateKey, privateKeyFile));
+    return new SecurityConfiguration(
+        privateKeyFile, privateKey, publicKeyOf(privateKey, privateKeyFile));
   }
 
   // A file that exists but cannot be read is reported by the read, with the real cause.

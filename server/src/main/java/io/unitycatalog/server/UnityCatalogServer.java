@@ -122,6 +122,11 @@ public class UnityCatalogServer implements AutoCloseable {
     Configurator.initialize(null, "etc/conf/server.log4j2.properties");
   }
 
+  /** The context that signs and verifies this server's tokens; for tests. */
+  SecurityContext securityContext() {
+    return securityContext;
+  }
+
   private UnityCatalogServer(UnityCatalogServer.Builder unityCatalogServerBuilder) {
     setDefaults(unityCatalogServerBuilder);
     unityCatalogServerBuilder.serverProperties.validateProperties();

@@ -5,6 +5,8 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatCode;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
+import com.auth0.jwt.JWT;
+import com.auth0.jwt.algorithms.Algorithm;
 import com.linecorp.armeria.common.HttpMethod;
 import com.linecorp.armeria.common.HttpRequest;
 import com.linecorp.armeria.common.HttpResponse;
@@ -28,6 +30,7 @@ import io.unitycatalog.server.logging.RequestContextDataProvider;
 import io.unitycatalog.server.migrate.SchemaMigrator;
 import io.unitycatalog.server.observability.MetricsRegistries;
 import io.unitycatalog.server.persist.Repositories;
+import io.unitycatalog.server.security.SecurityConfiguration;
 import io.unitycatalog.server.service.UnityCatalogRestService;
 import io.unitycatalog.server.utils.ServerProperties;
 import io.unitycatalog.server.utils.ServerProperties.Property;
@@ -333,15 +336,41 @@ public class UnityCatalogServerTest extends BaseServerTest {
     properties.setProperty(
         "server.token-signing-private-key-file",
         configurationFolder.resolve("private_key.der").toString());
-    UnityCatalogServer.builder()
-        .port(0)
-        .serverProperties(new ServerProperties(properties))
-        .hibernateConfigurator(hibernateConfigurator)
-        .configurationFolder(folder)
-        .build()
-        .close();
+    try (UnityCatalogServer server =
+        UnityCatalogServer.builder()
+            .port(0)
+            .serverProperties(new ServerProperties(properties))
+            .hibernateConfigurator(hibernateConfigurator)
+            .configurationFolder(folder)
+            .build()) {
+      // The server's tokens are signed with the configured key.
+      Algorithm configured =
+          SecurityConfiguration.load(new ServerProperties(properties), folder).algorithmRSA();
+      JWT.require(configured).build().verify(server.securityContext().createServiceToken());
+    }
     assertThat(folder.resolve("private_key.der")).doesNotExist();
     assertThat(folder.resolve("public_key.der")).doesNotExist();
+  }
+
+  @Test
+  public void startupKeepsASigningKeyFileNamedTokenTxt() throws Exception {
+    Path folder = configurationFolder.resolve("key-named-token");
+    Files.createDirectories(folder);
+    Path keyFile = folder.resolve("token.txt");
+    Files.copy(configurationFolder.resolve("private_key.der"), keyFile);
+    Properties properties = new Properties();
+    properties.putAll(serverProperties);
+    properties.setProperty("server.token-signing-private-key-file", keyFile.toString());
+    for (int i = 0; i < 2; i++) {
+      UnityCatalogServer.builder()
+          .port(0)
+          .serverProperties(new ServerProperties(properties))
+          .hibernateConfigurator(hibernateConfigurator)
+          .configurationFolder(folder)
+          .build()
+          .close();
+      assertThat(keyFile).exists();
+    }
   }
 
   @Test
