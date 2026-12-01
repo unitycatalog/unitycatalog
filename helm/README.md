@@ -166,6 +166,9 @@ not set
 Client secret must contain the following key:
 - `clientId`: OAuth client ID
 
+Required with `ui.enabled`, which signs users in with the client. The server only verifies
+tokens, so without the UI it needs no client.
+
 The server doesn't read the OAuth client secret. A `clientSecret` key is passed only to a
 `server.config.override` or `extraProperties` template that uses `${OAUTH_CLIENT_SECRET}`.
 </td>

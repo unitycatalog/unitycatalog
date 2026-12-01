@@ -112,6 +112,7 @@ spec:
               if command -v bun >/dev/null; then exec bun run start; else exec yarn start; fi
           env:
           {{- if .Values.auth.enabled }}
+          {{- $_ := required "auth.clientSecretName is required with auth.enabled and ui.enabled: the UI signs users in with the OAuth client" .Values.auth.clientSecretName }}
             - name: REACT_APP_GOOGLE_AUTH_ENABLED
               value: "{{ eq .Values.auth.provider "google" }}"
             - name: REACT_APP_GOOGLE_CLIENT_ID

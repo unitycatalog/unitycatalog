@@ -96,7 +96,8 @@ jobs:
           grep -A1 'command:' <<<"$out" | grep -qF -- '- ./bin/start-uc-server'
           # The create-users job calls the server through its Service, so it uses the Service port.
           out="$(helm template uc helm --set server.deployment.port=9000 --set server.service.port=8181 \
-            --set auth.enabled=true --set 'auth.users[0].name=admin' --set 'auth.users[0].email=admin@example.com')"
+            --set auth.enabled=true --set auth.clientSecretName=ci-oauth \
+            --set 'auth.users[0].name=admin' --set 'auth.users[0].email=admin@example.com')"
           grep -qF 'uc-unitycatalog-server:8181/api/' <<<"$out"
           ! grep -qF 'uc-unitycatalog-server:9000' <<<"$out" || exit 1
           # With obsPort, the flag, the container port and the probes all use it.
@@ -357,6 +358,15 @@ jobs:
               f && /- name:/ {f = 0} f && /mountPath:/ {sub(/^ *mountPath: /, ""); print}' <<<"$server")"
             [ "$mount_path" = "$key_file" ]
           done
+          # The server only verifies tokens, so it needs no OAuth client; the UI signs users in with one.
+          out="$(helm template uc helm --set auth.enabled=true --set ui.enabled=false)"
+          grep -qF 'server.authorization=enable' <<<"$out"
+          ! grep -qE 'OAUTH_CLIENT_ID|server\.client-id' <<<"$out" || exit 1
+          out="$(helm template uc helm --set auth.enabled=true --set ui.enabled=false --set auth.clientSecretName=ci-oauth)"
+          grep -qF 'server.client-id=${OAUTH_CLIENT_ID}' <<<"$out"
+          grep -A4 -- '- name: OAUTH_CLIENT_ID$' <<<"$out" | tr -d '\n' | grep -qE 'name: "ci-oauth" +key: "?clientId"?'
+          if err="$(helm template uc helm --set auth.enabled=true 2>&1)"; then exit 1; fi
+          grep -qF 'auth.clientSecretName is required with auth.enabled and ui.enabled' <<<"$err"
 
       - name: Build the server and UI images
         run: |

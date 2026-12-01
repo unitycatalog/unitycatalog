@@ -138,7 +138,8 @@ spec:
                   key: clientSecret
           {{- end }}
           {{- end }}
-          {{- if .Values.auth.enabled }}
+          {{- /* Only for the server.properties template: the server itself doesn't read the client ID. */}}
+          {{- if and .Values.auth.enabled .Values.auth.clientSecretName }}
             - name: OAUTH_CLIENT_ID
               valueFrom:
                 secretKeyRef:
