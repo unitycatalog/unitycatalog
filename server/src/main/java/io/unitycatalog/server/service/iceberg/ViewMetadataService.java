@@ -1,17 +1,20 @@
 package io.unitycatalog.server.service.iceberg;
 
 import com.google.common.hash.Hashing;
-import io.unitycatalog.server.model.IcebergViewContext;
 import io.unitycatalog.server.model.TableInfo;
+import io.unitycatalog.server.model.ViewCreationContext;
 import io.unitycatalog.server.persist.dao.PropertyDAO;
 import io.unitycatalog.server.persist.dao.TableInfoDAO;
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
 import java.util.TreeMap;
+import java.util.TreeSet;
 import org.apache.iceberg.catalog.Namespace;
 import org.apache.iceberg.exceptions.BadRequestException;
 import org.apache.iceberg.rest.requests.CreateViewRequest;
@@ -84,6 +87,7 @@ public final class ViewMetadataService {
     for (int i = 0; i < names.size(); i++) {
       properties.put("view.query.out.col." + i, names.get(i));
     }
+    queryOutputNames(request.schema(), properties, new HashSet<>());
     var keys = new HashSet<String>();
     properties.forEach(
         (key, value) -> {
@@ -115,7 +119,7 @@ public final class ViewMetadataService {
   }
 
   /** Server-owned context; it is not part of the native create request's property map. */
-  public static IcebergViewContext context(ViewVersion version) {
+  public static ViewCreationContext context(ViewVersion version) {
     if (version.defaultNamespace().length() > 1) {
       throw new BadRequestException("Only single-level view namespaces are supported");
     }
@@ -127,7 +131,7 @@ public final class ViewMetadataService {
     for (String part : version.defaultNamespace().levels()) {
       validateText("View default namespace", part, PropertyDAO.MAX_VALUE_LENGTH);
     }
-    return new IcebergViewContext()
+    return new ViewCreationContext()
         .defaultCatalog(version.defaultCatalog())
         .defaultNamespace(List.of(version.defaultNamespace().levels()));
   }
@@ -140,19 +144,21 @@ public final class ViewMetadataService {
     }
   }
 
-  /** CREATE assigns version 1 and LOAD rebuilds that version from UC. */
+  /** Rebuilds the initial version of an IRC-created view. */
   public static ViewMetadata from(TableInfo view) {
     Map<String, String> properties = new TreeMap<>(view.getProperties());
-    IcebergViewContext context = view.getIcebergViewContext();
-    if (context == null) {
-      throw new BadRequestException("IRC view creation context is missing; recreate the view");
-    }
+    ViewCreationContext context = view.getViewCreationContext();
     String catalog = context.getDefaultCatalog();
     Namespace namespace = Namespace.of(context.getDefaultNamespace().toArray(String[]::new));
-    properties.keySet().removeIf(key -> key.startsWith("view."));
     if (view.getComment() != null) {
       properties.put("comment", view.getComment());
     }
+    var schema = IcebergSchemaConverter.toIcebergSchema(view.getColumns());
+    String projection =
+        queryOutputNames(schema, properties, new HashSet<>()).stream()
+            .map(name -> "struct(*).`" + name.replace("`", "``") + "`")
+            .collect(java.util.stream.Collectors.joining(", "));
+    properties.keySet().removeIf(key -> key.startsWith("view."));
     var version =
         ImmutableViewVersion.builder()
             .versionId(1)
@@ -163,17 +169,112 @@ public final class ViewMetadataService {
             .addRepresentations(
                 ImmutableSQLViewRepresentation.builder()
                     .dialect("spark")
-                    .sql(view.getViewDefinition())
+                    .sql(projectQuery(view.getViewDefinition(), projection))
                     .build())
             .build();
     return withMetadataLocation(
         ViewMetadata.builder()
             .assignUUID(view.getTableId())
             .setLocation(location(view.getTableId()))
-            .setCurrentVersion(version, IcebergSchemaConverter.toIcebergSchema(view.getColumns()))
+            .setCurrentVersion(version, schema)
             .setProperties(properties)
             .build(),
         view.getUpdatedAt());
+  }
+
+  static List<String> queryOutputNames(
+      org.apache.iceberg.Schema schema, Map<String, String> properties, Set<String> supported) {
+    String countKey = "view.query.out.numCols";
+    boolean saved = properties.containsKey(countKey);
+    if (saved) {
+      try {
+        if (Integer.parseInt(properties.get(countKey)) != schema.columns().size()) {
+          throw new BadRequestException("View output count does not match its columns");
+        }
+      } catch (NumberFormatException e) {
+        throw new BadRequestException("Invalid view query output count");
+      }
+      supported.add(countKey);
+    }
+    var distinct = new TreeSet<String>(String.CASE_INSENSITIVE_ORDER);
+    var names = new ArrayList<String>();
+    for (int i = 0; i < schema.columns().size(); i++) {
+      String key = "view.query.out.col." + i;
+      String name = saved ? properties.get(key) : schema.columns().get(i).name();
+      if (name == null || name.isEmpty()) {
+        throw new BadRequestException("Missing view query output name: %s", key);
+      }
+      if (!distinct.add(name)) {
+        throw new BadRequestException("Ambiguous view query output: %s", name);
+      }
+      if (saved) {
+        supported.add(key);
+      }
+      names.add(name);
+    }
+    return names;
+  }
+
+  static String projectQuery(String sql, String projection) {
+    String query = withoutTerminator(sql);
+    // Keep a trailing line comment, including one ending in a backslash, inside the subquery.
+    return "SELECT " + projection + " FROM (\n" + query + "\n\n) AS view_source";
+  }
+
+  // Remove a final statement terminator, including before comments, without editing literals.
+  private static String withoutTerminator(String sql) {
+    int terminator = -1;
+    for (int i = 0; i < sql.length(); i++) {
+      char c = sql.charAt(i);
+      if (Character.isWhitespace(c)) {
+        continue;
+      }
+      if (sql.startsWith("--", i)) {
+        i += 2;
+        while (i < sql.length() && sql.charAt(i) != '\r' && sql.charAt(i) != '\n') {
+          if (sql.charAt(i) == '\\' && i + 1 < sql.length() && sql.charAt(i + 1) == '\n') {
+            i++;
+          }
+          i++;
+        }
+      } else if (sql.startsWith("/*", i)) {
+        int depth = 1;
+        i += 2;
+        while (i < sql.length() && depth > 0) {
+          if (sql.startsWith("/*", i)) {
+            depth++;
+            i += 2;
+          } else if (sql.startsWith("*/", i)) {
+            depth--;
+            i += 2;
+          } else {
+            i++;
+          }
+        }
+        i--;
+      } else if (c == '\'' || c == '"' || c == '`') {
+        terminator = -1;
+        boolean raw =
+            i > 0
+                && (sql.charAt(i - 1) == 'r' || sql.charAt(i - 1) == 'R')
+                && (i == 1 || !Character.isJavaIdentifierPart(sql.charAt(i - 2)));
+        while (++i < sql.length()) {
+          char quoted = sql.charAt(i);
+          if (quoted == '\\' && c != '`' && !raw) {
+            i++;
+          } else if (quoted == c) {
+            if (i + 1 < sql.length() && sql.charAt(i + 1) == c) {
+              i++;
+            } else {
+              break;
+            }
+          }
+        }
+      } else {
+        terminator = c == ';' ? i : -1;
+      }
+    }
+    return terminator < 0 ? sql : sql.substring(0, terminator) + sql.substring(terminator + 1);
   }
 
   static String location(String uuid) {

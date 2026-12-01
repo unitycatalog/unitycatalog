@@ -42,8 +42,8 @@ public class IcebergViewDisabledTest extends BaseServerTest {
         tables.listTables("view_catalog", "view_schema", 100, null, false).getTables().get(0);
     assertThat(got.getProperties()).isEqualTo(properties);
     assertThat(listed.getProperties()).isEqualTo(properties);
-    assertThat(got.getIcebergViewContext()).isNull();
-    assertThat(listed.getIcebergViewContext()).isNull();
+    assertThat(got.getViewCreationContext().getDefaultNamespace()).containsExactly("view_schema");
+    assertThat(listed.getViewCreationContext()).isEqualTo(got.getViewCreationContext());
     assertThat(got.getTableId()).isEqualTo(created.getTableId());
     assertIcebergApiException(() -> client.loadView("view_catalog", "view_schema", "v"), 404);
     assertIcebergApiException(

@@ -35,12 +35,7 @@ public class IcebergViewSchemaBindingIntegrationTest extends BaseSparkIntegratio
       try {
         sql("DROP VIEW %s", source);
         sql("CREATE VIEW %s AS SELECT CAST(1 AS DOUBLE) AS amount", source);
-        var nativeReader = session.newSession();
-        String catalog = "spark.sql.catalog." + CATALOG_NAME;
-        nativeReader.conf().set(catalog, UCSingleCatalog.class.getName());
-        nativeReader.conf().set(catalog + "." + OptionsUtil.URI, serverConfig.getServerUrl());
-        nativeReader.conf().set(catalog + "." + OptionsUtil.TOKEN, serverConfig.getAuthToken());
-        nativeReader.conf().set(catalog + "." + OptionsUtil.WAREHOUSE, CATALOG_NAME);
+        var nativeReader = nativeReader();
         for (var reader : List.of(session, nativeReader)) {
           assertThat(reader.sql("SELECT * FROM " + source).schema().apply(0).dataType())
               .isEqualTo(org.apache.spark.sql.types.DataTypes.DoubleType);
@@ -53,6 +48,77 @@ public class IcebergViewSchemaBindingIntegrationTest extends BaseSparkIntegratio
       }
     } finally {
       sql("DROP VIEW IF EXISTS %s", source);
+    }
+  }
+
+  @Test
+  public void bothReadersKeepSavedValuesAfterSourceColumnReorder() {
+    session = createSparkSessionWithCatalogs(CATALOG_NAME);
+    String source = CATALOG_NAME + "." + SCHEMA_NAME + ".reorder_source";
+    String view = CATALOG_NAME + "." + SCHEMA_NAME + ".reorder_view";
+    sql("CREATE VIEW %s AS SELECT CAST(1 AS BIGINT) AS a, CAST(2 AS BIGINT) AS b", source);
+    try {
+      sql("CREATE VIEW %s AS SELECT * FROM %s", view, source);
+      try {
+        sql("DROP VIEW %s", source);
+        sql("CREATE VIEW %s AS SELECT CAST(2 AS BIGINT) AS b, CAST(1 AS BIGINT) AS a", source);
+        var nativeReader = nativeReader();
+        for (var reader : List.of(session, nativeReader)) {
+          assertThat(reader.sql("SELECT a, b FROM " + view).collectAsList())
+              .containsExactly(org.apache.spark.sql.RowFactory.create(1L, 2L));
+        }
+      } finally {
+        sql("DROP VIEW IF EXISTS %s", view);
+      }
+    } finally {
+      sql("DROP VIEW IF EXISTS %s", source);
+    }
+  }
+
+  private org.apache.spark.sql.SparkSession nativeReader() {
+    var reader = session.newSession();
+    String catalog = "spark.sql.catalog." + CATALOG_NAME;
+    reader.conf().set(catalog, UCSingleCatalog.class.getName());
+    reader.conf().set(catalog + "." + OptionsUtil.URI, serverConfig.getServerUrl());
+    reader.conf().set(catalog + "." + OptionsUtil.TOKEN, serverConfig.getAuthToken());
+    reader.conf().set(catalog + "." + OptionsUtil.WAREHOUSE, CATALOG_NAME);
+    return reader;
+  }
+
+  @Test
+  public void namedBindingPreservesQuotedNamesAndSqlLiterals() throws Exception {
+    session = createSparkSessionWithCatalogs(CATALOG_NAME);
+    String sql = "SELECT 'literal; -- value' -- line comment\r AS `a.b`; -- trailing comment";
+    var template =
+        io.unitycatalog.server.utils.IcebergViewTestUtils.request("quoted_sql", "spark", sql);
+    var request =
+        org.apache.iceberg.rest.requests.ImmutableCreateViewRequest.builder()
+            .from(template)
+            .viewVersion(
+                org.apache.iceberg.view.ImmutableViewVersion.builder()
+                    .from(template.viewVersion())
+                    .defaultCatalog(CATALOG_NAME)
+                    .defaultNamespace(org.apache.iceberg.catalog.Namespace.of(SCHEMA_NAME))
+                    .build())
+            .schema(
+                new org.apache.iceberg.Schema(
+                    org.apache.iceberg.types.Types.NestedField.optional(
+                        1, "visible", org.apache.iceberg.types.Types.StringType.get())))
+            .properties(java.util.Map.of("spark.query-column-names", "a.b"))
+            .build();
+    var client = new io.unitycatalog.server.utils.IcebergRestClient(serverConfig);
+    client.createView(CATALOG_NAME, SCHEMA_NAME, request);
+    try {
+      for (var reader : List.of(session, nativeReader())) {
+        reader.conf().set("spark.sql.parser.quotedRegexColumnNames", "true");
+        assertThat(
+                reader
+                    .sql("SELECT visible FROM " + CATALOG_NAME + "." + SCHEMA_NAME + ".quoted_sql")
+                    .collectAsList())
+            .containsExactly(org.apache.spark.sql.RowFactory.create("literal; -- value"));
+      }
+    } finally {
+      client.dropView(CATALOG_NAME, SCHEMA_NAME, "quoted_sql");
     }
   }
 }

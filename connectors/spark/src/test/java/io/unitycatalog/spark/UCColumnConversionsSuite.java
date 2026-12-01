@@ -3,11 +3,17 @@ package io.unitycatalog.spark;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
+import io.unitycatalog.client.model.ColumnInfo;
+import java.util.Map;
 import java.util.stream.Stream;
 import org.apache.spark.sql.connector.catalog.Column;
+import org.apache.spark.sql.internal.SQLConf;
+import org.apache.spark.sql.types.DataType;
 import org.apache.spark.sql.types.DataTypes;
 import org.apache.spark.sql.types.Metadata;
 import org.apache.spark.sql.types.MetadataBuilder;
+import org.apache.spark.sql.types.StructField;
+import org.apache.spark.sql.types.StructType;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
@@ -20,12 +26,128 @@ import org.junit.jupiter.params.provider.MethodSource;
  * type_json} fails with a clear, actionable message instead of an opaque cast/parse exception out
  * of the view-load path.
  *
- * <p>{@code UCColumnConversions} is a shared (non-shim) helper that uses only public V2 APIs
- * present on all supported Spark versions, so this suite lives in the shared {@code src/test/java/}
- * tree even though the {@code Column}-based helpers are only called from the Spark-4.2 view shim
- * today.
+ * <p>The shared helpers preserve DDL collation and JSON field attributes on every supported Spark
+ * version.
  */
 public class UCColumnConversionsSuite {
+
+  static Stream<Arguments> viewTypes() {
+    DataType collated = DataType.fromDDL("string collate UTF8_LCASE");
+    Metadata nested = new MetadataBuilder().putString("comment", "nested").build();
+    return Stream.of(
+        Arguments.of("string collate UTF8_LCASE", DataTypes.StringType, collated),
+        Arguments.of(
+            "array<string collate UTF8_LCASE>",
+            DataTypes.createArrayType(DataTypes.StringType, false),
+            DataTypes.createArrayType(collated, false)),
+        Arguments.of(
+            "map<string collate UTF8_LCASE,array<string collate UTF8_LCASE>>",
+            DataTypes.createMapType(
+                DataTypes.StringType,
+                DataTypes.createArrayType(DataTypes.StringType, false),
+                false),
+            DataTypes.createMapType(collated, DataTypes.createArrayType(collated, false), false)),
+        Arguments.of(
+            "struct<label:string collate UTF8_LCASE>",
+            new StructType(
+                new StructField[] {new StructField("label", DataTypes.StringType, false, nested)}),
+            new StructType(new StructField[] {new StructField("label", collated, false, nested)})));
+  }
+
+  @ParameterizedTest
+  @MethodSource("viewTypes")
+  public void viewColumnsCombineSqlCollationWithJsonAttributes(
+      String sql, DataType jsonType, DataType expected) {
+    var field =
+        new StructField(
+            "c",
+            jsonType,
+            false,
+            new MetadataBuilder()
+                .putString("comment", "a column")
+                .putString("owner", "test")
+                .build());
+    var column =
+        new ColumnInfo().typeText(sql).typeJson(UCColumnConversions.toStructFieldJson(field));
+    Column parsed = UCColumnConversions.parseViewColumn(column);
+    assertThat(parsed.dataType()).isEqualTo(expected);
+    assertThat(parsed.nullable()).isFalse();
+    assertThat(parsed.comment()).isEqualTo("a column");
+    assertThat(Metadata.fromJson(parsed.metadataInJSON()).getString("owner")).isEqualTo("test");
+  }
+
+  static Stream<Arguments> inconsistentViewTypes() {
+    return Stream.of(
+        Arguments.of("int", "bigint"),
+        Arguments.of("array<int>", "array<bigint>"),
+        Arguments.of("map<int,string>", "map<bigint,string>"),
+        Arguments.of("struct<a:int>", "struct<a:int,b:int>"),
+        Arguments.of("struct<a:int>", "struct<b:int>"));
+  }
+
+  @ParameterizedTest
+  @MethodSource("inconsistentViewTypes")
+  public void viewColumnsRejectConflictingSqlAndJsonTypes(String sql, String json) {
+    var field = new StructField("c", DataType.fromDDL(json), true, Metadata.empty());
+    var column =
+        new ColumnInfo().typeText(sql).typeJson(UCColumnConversions.toStructFieldJson(field));
+    assertThatThrownBy(() -> UCColumnConversions.parseViewColumn(column))
+        .isInstanceOf(IllegalArgumentException.class)
+        .hasMessageContaining("disagree");
+  }
+
+  @Test
+  public void viewColumnsWithoutSqlTypeKeepTheJsonType() {
+    var field = new StructField("c", DataTypes.IntegerType, true, Metadata.empty());
+    for (String sql : new String[] {null, ""}) {
+      var column =
+          new ColumnInfo().typeText(sql).typeJson(UCColumnConversions.toStructFieldJson(field));
+      assertThat(UCColumnConversions.parseViewColumn(column).dataType())
+          .isEqualTo(DataTypes.IntegerType);
+    }
+  }
+
+  @Test
+  public void viewTimestampTypesDoNotFollowTheReaderDefault() {
+    SQLConf reader = new SQLConf();
+    reader.setConfString("spark.sql.timestampType", "TIMESTAMP_NTZ");
+    SQLConf.withExistingConf(
+        reader,
+        () -> {
+          var types =
+              Map.of(
+                  "timestamp",
+                  DataTypes.TimestampType,
+                  "timestamp_ntz",
+                  DataTypes.TimestampNTZType,
+                  "array<timestamp>",
+                  DataTypes.createArrayType(DataTypes.TimestampType, false),
+                  "struct<t:timestamp>",
+                  new StructType().add("t", DataTypes.TimestampType, false));
+          for (var entry : types.entrySet()) {
+            DataType expected = entry.getValue();
+            var field = new StructField("c", expected, false, Metadata.empty());
+            var column =
+                new ColumnInfo()
+                    .typeText(entry.getKey())
+                    .typeJson(UCColumnConversions.toStructFieldJson(field));
+            assertThat(UCColumnConversions.parseViewColumn(column).dataType()).isEqualTo(expected);
+            assertThat(SQLConf.get().getConfString("spark.sql.timestampType"))
+                .isEqualTo("TIMESTAMP_NTZ");
+          }
+          var conflict =
+              new ColumnInfo()
+                  .typeText("timestamp_ntz")
+                  .typeJson(
+                      "{\"name\":\"c\",\"type\":\"timestamp\",\"nullable\":true,\"metadata\":{}}");
+          assertThatThrownBy(() -> UCColumnConversions.parseViewColumn(conflict))
+              .isInstanceOf(IllegalArgumentException.class)
+              .hasMessageContaining("disagree");
+          assertThat(SQLConf.get().getConfString("spark.sql.timestampType"))
+              .isEqualTo("TIMESTAMP_NTZ");
+          return null;
+        });
+  }
 
   private Column parse(String json) {
     return UCColumnConversions.parseColumnJson(json);

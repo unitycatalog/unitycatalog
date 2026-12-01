@@ -98,6 +98,24 @@ public class UCViewReadOnlySuite {
   }
 
   @Test
+  public void testLoadTableKeepsDdlOnlyNestedCollation() throws Exception {
+    ColumnInfo column =
+        new ColumnInfo()
+            .name("c")
+            .typeName(ColumnTypeName.ARRAY)
+            .typeText("array<string collate UTF8_LCASE>")
+            .typeJson(
+                "{\"name\":\"c\",\"type\":{\"type\":\"array\",\"elementType\":\"string\","
+                    + "\"containsNull\":false},\"nullable\":false,\"metadata\":{}}")
+            .nullable(false)
+            .position(0);
+    var field = loadPlainViewCatalogTable(List.of(column), null).schema().apply("c");
+    assertThat(field.dataType().catalogString()).isEqualTo("array<string collate UTF8_LCASE>");
+    assertThat(((org.apache.spark.sql.types.ArrayType) field.dataType()).containsNull()).isFalse();
+    assertThat(field.nullable()).isFalse();
+  }
+
+  @Test
   public void testLoadTablePopulatesViewMetadataProperties() throws Exception {
     // v1 has no View API, so Spark reads the view's captured metadata from properties. Mirror the
     // 4.2 View surface: synthesize query-output column names, carry view.sqlConfig.*, default the
