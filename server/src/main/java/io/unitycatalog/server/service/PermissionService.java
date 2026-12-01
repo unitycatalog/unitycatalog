@@ -147,6 +147,22 @@ public class PermissionService implements UnityCatalogRestService {
     return getAuthorization(CREDENTIAL, name, principal);
   }
 
+  /**
+   * Resolves the principal a grants listing is filtered by, so a mistyped or empty principal is an
+   * error rather than an empty list.
+   *
+   * @throws BaseException with NOT_FOUND if the principal is empty or names no user
+   */
+  private UUID getPrincipalFilterId(String email) {
+    if (email.isEmpty()) {
+      throw new BaseException(
+          ErrorCode.NOT_FOUND,
+          "principal is empty: name a user's email, or omit principal to list every grant you can"
+              + " see.");
+    }
+    return UUID.fromString(Objects.requireNonNull(userRepository.getUserByEmail(email).getId()));
+  }
+
   private HttpResponse getAuthorization(
       SecurableType securableType, String name, Optional<String> principal) {
 
@@ -154,6 +170,7 @@ public class PermissionService implements UnityCatalogRestService {
     // grants.
 
     UUID resourceId = getResourceId(securableType, name);
+    Optional<UUID> principalFilterId = principal.map(this::getPrincipalFilterId);
     UUID principalId = userRepository.findPrincipalId();
 
     // TODO: could be more explicit about the hierarchy here.
@@ -234,20 +251,23 @@ public class PermissionService implements UnityCatalogRestService {
                                           Privileges.READ_METADATA)))));
             };
 
+    if (!canReadAllGrants && principalFilterId.filter(id -> !id.equals(principalId)).isPresent()) {
+      throw new BaseException(
+          ErrorCode.PERMISSION_DENIED,
+          String.format(
+              "Only owners, managers and metadata readers of %s %s can see another principal's"
+                  + " grants: name yourself as the principal, or omit it to see your own grants.",
+              securableType.getValue(), name));
+    }
+
     Map<UUID, List<Privileges>> authorizations =
         canReadAllGrants
             ? authorizer.listAuthorizations(resourceId)
             : Map.of(principalId, authorizer.listAuthorizations(principalId, resourceId));
-    // Clients that cannot omit a query parameter send it empty, so empty means no filter.
-    Optional<String> principalFilter = principal.filter(email -> !email.isEmpty());
-    Optional<UUID> principalFilterId = principalFilter.flatMap(userRepository::findUserIdByEmail);
 
     List<PrivilegeAssignment> privilegeAssignments =
         authorizations.entrySet().stream()
-            .filter(
-                entry ->
-                    principalFilter.isEmpty()
-                        || principalFilterId.filter(entry.getKey()::equals).isPresent())
+            .filter(entry -> principalFilterId.map(entry.getKey()::equals).orElse(true))
             .map(
                 entry -> {
                   List<Privilege> privileges =

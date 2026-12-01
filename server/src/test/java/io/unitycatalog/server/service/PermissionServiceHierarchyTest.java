@@ -13,6 +13,8 @@ import static io.unitycatalog.server.persist.model.Privileges.MODIFY;
 import static io.unitycatalog.server.persist.model.Privileges.OWNER;
 import static io.unitycatalog.server.persist.model.Privileges.SELECT;
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
@@ -25,6 +27,8 @@ import com.linecorp.armeria.common.HttpStatus;
 import com.linecorp.armeria.server.Server;
 import io.unitycatalog.control.model.User;
 import io.unitycatalog.server.auth.UnityCatalogAuthorizer;
+import io.unitycatalog.server.exception.BaseException;
+import io.unitycatalog.server.exception.ErrorCode;
 import io.unitycatalog.server.model.CatalogInfo;
 import io.unitycatalog.server.model.CredentialInfo;
 import io.unitycatalog.server.model.ExternalLocationInfo;
@@ -64,6 +68,8 @@ import org.junit.jupiter.params.provider.CsvSource;
 public class PermissionServiceHierarchyTest {
   private static final String ALICE = "alice@example.com";
   private static final String BOB = "bob@example.com";
+  private static final String DAVE = "dave@example.com";
+  private static final String UNKNOWN = "carol@example.com";
   private static final PrivilegeAssignment ALICE_SELECT =
       new PrivilegeAssignment().principal(ALICE).privileges(List.of(Privilege.SELECT));
   private static final PrivilegeAssignment BOB_MODIFY =
@@ -75,6 +81,7 @@ public class PermissionServiceHierarchyTest {
   private final UserRepository users = mock();
   private final UUID principalId = UUID.randomUUID();
   private final UUID otherPrincipalId = UUID.randomUUID();
+  private final UUID daveId = UUID.randomUUID();
   private final Map<SecurableType, UUID> resources =
       Arrays.stream(SecurableType.values())
           .collect(Collectors.toMap(type -> type, type -> UUID.randomUUID()));
@@ -116,8 +123,11 @@ public class PermissionServiceHierarchyTest {
     when(users.findPrincipalId()).thenReturn(principalId);
     when(users.getUser(principalId.toString())).thenReturn(new User().email(ALICE));
     when(users.getUser(otherPrincipalId.toString())).thenReturn(new User().email(BOB));
-    when(users.findUserIdByEmail(ALICE)).thenReturn(Optional.of(principalId));
-    when(users.findUserIdByEmail(BOB)).thenReturn(Optional.of(otherPrincipalId));
+    when(users.getUserByEmail(ALICE)).thenReturn(new User().id(principalId.toString()));
+    when(users.getUserByEmail(BOB)).thenReturn(new User().id(otherPrincipalId.toString()));
+    when(users.getUserByEmail(DAVE)).thenReturn(new User().id(daveId.toString()));
+    when(users.getUserByEmail(UNKNOWN))
+        .thenThrow(new BaseException(ErrorCode.NOT_FOUND, "User not found: " + UNKNOWN));
     when(metastores.getMetastoreId()).thenReturn(resources.get(METASTORE));
     when(catalogs.getCatalog(names.get(CATALOG))).thenReturn(new CatalogInfo().id(id(CATALOG)));
     when(schemas.getSchema(names.get(SCHEMA))).thenReturn(new SchemaInfo().schemaId(id(SCHEMA)));
@@ -179,7 +189,14 @@ public class PermissionServiceHierarchyTest {
     Arrays.stream(SecurableType.values())
         .forEach(type -> stubGrantsAndCallerVisibility(type, /* canReadAllGrants= */ true));
 
-    Server server = Server.builder().http(0).annotatedService("/permissions", service).build();
+    Server server =
+        Server.builder()
+            .http(0)
+            .annotatedService()
+            .pathPrefix("/permissions")
+            .exceptionHandlers(service.exceptionHandler())
+            .build(service)
+            .build();
     server.start().join();
     try {
       WebClient client = WebClient.of("http://127.0.0.1:" + server.activeLocalPort());
@@ -188,9 +205,13 @@ public class PermissionServiceHierarchyTest {
         assertThat(getPermissions(client, path + "?principal=" + BOB))
             .as(path)
             .containsExactly(BOB_MODIFY);
-        assertThat(getPermissions(client, path + "?principal="))
+        assertThat(getPermissions(client, path + "?principal=" + DAVE)).as(path).isEmpty();
+        assertThat(client.get(path + "?principal=").aggregate().join().status())
             .as(path)
-            .containsExactlyInAnyOrder(ALICE_SELECT, BOB_MODIFY);
+            .isEqualTo(HttpStatus.NOT_FOUND);
+        assertThat(client.get(path + "?principal=" + UNKNOWN).aggregate().join().status())
+            .as(path)
+            .isEqualTo(HttpStatus.NOT_FOUND);
         assertThat(getPermissions(client, path))
             .as(path)
             .containsExactlyInAnyOrder(ALICE_SELECT, BOB_MODIFY);
@@ -200,20 +221,36 @@ public class PermissionServiceHierarchyTest {
     }
   }
 
+  /**
+   * The caller is alice. A principal that names no user is NOT_FOUND before visibility is checked,
+   * and a caller without read-all access may name only themselves.
+   */
   @ParameterizedTest
   @CsvSource({
-    "true, alice@example.com, alice@example.com",
-    "true, bob@example.com, bob@example.com",
-    "true, carol@example.com, ''",
-    "true, '', alice@example.com bob@example.com",
-    "false, alice@example.com, alice@example.com",
-    "false, bob@example.com, ''",
-    "false, carol@example.com, ''",
-    "false, '', alice@example.com"
+    "true, alice@example.com, alice@example.com,",
+    "true, bob@example.com, bob@example.com,",
+    "true, dave@example.com, '',",
+    "true, carol@example.com, , NOT_FOUND",
+    "true, '', , NOT_FOUND",
+    "false, alice@example.com, alice@example.com,",
+    "false, bob@example.com, , PERMISSION_DENIED",
+    "false, dave@example.com, , PERMISSION_DENIED",
+    "false, carol@example.com, , NOT_FOUND",
+    "false, '', , NOT_FOUND"
   })
   public void principalParameterOnlyNarrowsTheGrantsTheCallerCanSee(
-      boolean canReadAllGrants, String principal, String expectedEmails) throws Exception {
+      boolean canReadAllGrants, String principal, String expectedEmails, ErrorCode expectedError)
+      throws Exception {
     stubGrantsAndCallerVisibility(CATALOG, canReadAllGrants);
+    if (expectedError != null) {
+      assertThatThrownBy(
+              () -> service.getCatalogAuthorization(names.get(CATALOG), Optional.of(principal)))
+          .isInstanceOfSatisfying(
+              BaseException.class, e -> assertThat(e.getErrorCode()).isEqualTo(expectedError));
+      verify(authorizer, never()).listAuthorizations(any());
+      verify(authorizer, never()).listAuthorizations(any(), any());
+      return;
+    }
     List<String> expected =
         Arrays.stream(expectedEmails.split(" ")).filter(e -> !e.isEmpty()).toList();
 

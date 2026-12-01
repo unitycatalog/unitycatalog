@@ -77,6 +77,7 @@ one principal's grants:
 bin/uc --auth_token $(cat etc/conf/token.txt) permission get --securable_type catalog --name unity --principal bobbie@rocinante
 ```
 
-`--principal` names the principal the same way `permission create` does. A principal with no grants
-on the object gets an empty list, and so does anyone else when the caller can only see their own
-grants.
+`--principal` takes a user's email, the same way `permission create` does. Grants to groups are not
+supported yet. A user with no grants on the object gets an empty list. A principal that names no user
+fails with `NOT_FOUND`, and a caller who can only see their own grants gets `PERMISSION_DENIED` for
+anyone else.
