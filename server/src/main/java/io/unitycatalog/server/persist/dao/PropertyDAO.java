@@ -35,6 +35,8 @@ import org.hibernate.annotations.UuidGenerator;
 @ToString
 @Builder
 public class PropertyDAO {
+  public static final int MAX_VALUE_LENGTH = 16777215;
+
   public static final int MAX_KEY_LENGTH = 255;
 
   @Id
@@ -51,7 +53,7 @@ public class PropertyDAO {
   @Column(name = "property_key", nullable = false, length = MAX_KEY_LENGTH)
   private String key;
 
-  @Column(name = "property_value", nullable = false, length = 16777215)
+  @Column(name = "property_value", nullable = false, length = MAX_VALUE_LENGTH)
   private String value;
 
   public static List<PropertyDAO> from(

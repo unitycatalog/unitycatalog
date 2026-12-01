@@ -40,18 +40,28 @@ The base URI is `/api/2.1/unity-catalog/iceberg`. Obtain `{prefix}` from
 Use standard Iceberg REST models with exactly one SQL representation and dialect `spark`. The
 engine supplies valid SQL and its output schema; UC does not execute or analyze SQL. Views
 require at least one output column. The server assigns metadata locations and reserves `view.*`
-properties for native Spark context. Resolution namespaces have at most one level. Output
+properties for native Spark context. Resolution namespaces have at most one nonempty level;
+use an empty namespace array for zero levels. Output
 schemas support at most 32,768 columns. Column names and property keys must fit in 255 UTF-16
 units, which is portable to H2, MySQL, and PostgreSQL. Property keys must be distinct ignoring
 case. View comments and text also satisfy the supported databases' byte limits; these
-view-specific limits do not restrict Iceberg table create or commit.
+view-specific limits do not restrict Iceberg table create or commit. The shared schema converter
+quotes nested field names containing punctuation or backticks in `type_text`. Existing table
+schemas are unchanged; their next Iceberg metadata write uses that quoted form.
 
-An absent default catalog resolves against the reader's catalog registration name. Its namespace
-is stored separately from Spark's numbered catalog context, which is always complete when
-present. Use the matching UC Spark connector release to preserve this catalog-relative
-namespace. Older connectors do not interpret that new context key. An explicitly supplied
-catalog takes precedence. The server assigns the initial version ID, timestamp, summary, and
-schema IDs when projecting the stored definition. IRC-created views retain their SQL verbatim.
+An absent default catalog resolves against the reader's catalog registration name. UC stores
+this context privately and returns it in the optional, response-only `iceberg_view_context`
+field of native table metadata. Native GET, LIST, CREATE, and ownership PATCH responses preserve
+user properties; a user property cannot select this server-owned context. Metric views do not
+use it. The field requires full metadata visibility and is omitted from BROWSE-only responses.
+
+Use the matching UC Spark connector release to preserve catalog-relative namespaces. Older
+connectors ignore the new field. New connectors reading an older server use the existing native
+context rules and never interpret a user `view.iceberg.defaultNamespace` property as IRC context.
+Complete saved Spark context takes precedence. The server assigns the initial version ID,
+timestamp, summary, and schema IDs when projecting the stored definition. IRC-created views
+retain their SQL verbatim and use Spark's `BINDING` schema mode in the UC connector, matching
+Iceberg's safe upcasts. Native views keep their saved schema mode.
 
 An omitted `properties` map is treated as empty, matching the Iceberg client's serializer. When
 a view declares column names different from its SELECT outputs, Spark sends the query names in
@@ -88,20 +98,29 @@ regular expression depending on the reader's settings. The SQL may include one t
 semicolon. Other semicolons, including those in strings and comments, and Spark variable
 substitutions (`${...}`) are rejected.
 
-For views with the default `COMPENSATION` schema mode, the projected SQL converts `INT` and
-`BIGINT` outputs to their declared types. A null stays null, and an out-of-range value raises
-an error even when the reader disables ANSI mode. Other output types use Iceberg's safe
-upcasts. Other saved schema modes and non-default string collations return HTTP 400.
+For views with the default `COMPENSATION` schema mode, the projected SQL converts scalar outputs
+to their declared types, including `FLOAT`, `DECIMAL`, and `DATE`. Nulls stay null, and failed
+conversions raise an error even when the reader disables ANSI mode. Native complex outputs
+(`ARRAY`, `MAP`, and `STRUCT`) return HTTP 400; read those views through the UC Spark connector.
+This restriction avoids incomplete casts that could change positional struct semantics or lose
+nested nullability. It does not apply to complex views created through IRC, which use `BINDING`.
+Other saved schema modes and non-default string collations return HTTP 400. The UC connector
+reconstructs nested types, nullability, and comments from `type_json`; views require that column
+metadata to be present.
 
 Reads leave the stored UC definition and grants unchanged. The metadata is projected inline
 from one database snapshot. Its `metadata-location` changes with the definition and remains stable
-across repeated reads. Snapshots represent the current definition and do not expose native
-version history.
+across repeated reads. The version timestamp uses the immutable creation time, so ownership
+changes do not rewrite a version. Native view definitions cannot be updated through the supported
+APIs in this release. The server uses projection revision 2 for the generated SQL and schema;
+future projection changes must advance that revision. Snapshots represent the current definition
+and do not expose durable native version history.
 
 Native types without an exact Iceberg representation, including `byte`, `short`, `char`, and
 `varchar` (also when encoded in Spark field metadata), return HTTP 400. The stored SQL type,
 JSON type, type name, and any decimal precision/scale must agree when present. Conflicting
-representations return HTTP 400. Native user properties do not configure the Iceberg snapshot's
+representations return HTTP 400. `DEC` and `NUMERIC` are accepted decimal aliases; an omitted
+precision/scale means `(10,0)`, and an omitted scale means zero. Native user properties do not configure the Iceberg snapshot's
 history size. Metric views are excluded. An authorized Iceberg DROP of a UC-created view returns
 HTTP 400. Delete it through the UC `/tables` API.
 

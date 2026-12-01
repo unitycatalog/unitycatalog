@@ -250,7 +250,7 @@ trait UCProxyViewSupport extends RelationCatalog { self: UCProxy =>
     val queryColumnNames =
       UCViewProperties.extractQueryColumnNames(props).getOrElse(columns.map(_.name()))
     val (currentCatalog, currentNamespace) =
-      UCViewProperties.extractCreationContext(props, self.name()).getOrElse(
+      UCViewProperties.extractCreationContext(props, self.name(), t).getOrElse(
         (t.getCatalogName, Array(t.getSchemaName)))
     // The VIEW_SQL_CONFIG_PREFIX / VIEW_SCHEMA_MODE keys are surfaced via `withSqlConfigs` /
     // `withSchemaMode`; drop them from `props` so they don't also leak into the user-visible

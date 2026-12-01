@@ -161,22 +161,10 @@ public class IcebergViewLifecycleIntegrationTest extends BaseSparkIntegrationTes
             CATALOG_NAME,
             SCHEMA_NAME,
             "native_read",
-            "select id as query_id, array(id) as query_values from native_source where id > 1"
+            "select id as query_id, id + 10 as query_value from native_source where id > 1"
                 + " -- trailing comment \\");
     request
-        .columns(
-            List.of(
-                bigintColumn("declared_id", 0),
-                new ColumnInfo()
-                    .name("declared_values")
-                    .position(1)
-                    .nullable(true)
-                    .typeName(ColumnTypeName.ARRAY)
-                    .typeText("array<bigint>")
-                    .typeJson(
-                        "{\"name\":\"declared_values\",\"type\":{\"type\":\"array\","
-                            + "\"elementType\":\"long\","
-                            + "\"containsNull\":true},\"nullable\":true,\"metadata\":{}}")))
+        .columns(List.of(bigintColumn("declared_id", 0), bigintColumn("declared_value", 1)))
         .properties(
             Map.of(
                 "view.catalogAndNamespace.numParts", "2",
@@ -184,15 +172,15 @@ public class IcebergViewLifecycleIntegrationTest extends BaseSparkIntegrationTes
                 "view.catalogAndNamespace.part.1", SCHEMA_NAME,
                 "view.query.out.numCols", "2",
                 "view.query.out.col.0", "query_id",
-                "view.query.out.col.1", "query_values"));
+                "view.query.out.col.1", "query_value"));
     var created = api.createTable(request);
     try {
       session.catalog().setCurrentCatalog(SPARK_CATALOG);
       session.catalog().setCurrentDatabase("default");
-      var rows = sql("SELECT declared_id, declared_values FROM " + view + " ORDER BY declared_id");
+      var rows = sql("SELECT declared_id, declared_value FROM " + view + " ORDER BY declared_id");
       assertThat(rows)
-          .extracting(row -> List.of(row.getLong(0), row.<Long>getList(1)))
-          .containsExactly(List.of(2L, List.of(2L)), List.of(3L, List.of(3L)));
+          .extracting(row -> List.of(row.getLong(0), row.getLong(1)))
+          .containsExactly(List.of(2L, 12L), List.of(3L, 13L));
       assertThat(api.getTable(view, true, false, false)).isEqualTo(created);
       var client = new IcebergRestClient(serverConfig);
       var loaded = client.loadView(CATALOG_NAME, SCHEMA_NAME, "native_read");

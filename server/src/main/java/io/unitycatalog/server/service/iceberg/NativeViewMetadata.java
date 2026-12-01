@@ -3,6 +3,7 @@ package io.unitycatalog.server.service.iceberg;
 import io.unitycatalog.server.model.TableInfo;
 import io.unitycatalog.server.utils.Constants;
 import java.util.HashSet;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.StringJoiner;
@@ -11,6 +12,8 @@ import java.util.TreeSet;
 import org.apache.iceberg.Schema;
 import org.apache.iceberg.catalog.Namespace;
 import org.apache.iceberg.exceptions.BadRequestException;
+import org.apache.iceberg.types.Type;
+import org.apache.iceberg.types.Types;
 import org.apache.iceberg.view.ImmutableSQLViewRepresentation;
 import org.apache.iceberg.view.ImmutableViewVersion;
 import org.apache.iceberg.view.ViewMetadata;
@@ -18,6 +21,8 @@ import org.apache.iceberg.view.ViewProperties;
 
 /** Projects the current native Spark view definition as an Iceberg snapshot. */
 final class NativeViewMetadata {
+  // Supported APIs keep definitions immutable. Bump this when projected SQL/schema changes.
+  private static final int PROJECTION_VERSION_ID = 2;
   private static final String CONTEXT_COUNT = "view.catalogAndNamespace.numParts";
   private static final String CONTEXT_PART = "view.catalogAndNamespace.part.";
   private static final String SCHEMA_MODE = "view.schemaMode";
@@ -76,10 +81,9 @@ final class NativeViewMetadata {
     }
     var version =
         ImmutableViewVersion.builder()
-            .versionId(1)
+            .versionId(PROJECTION_VERSION_ID)
             .schemaId(0)
-            .timestampMillis(
-                info.getUpdatedAt() != null ? info.getUpdatedAt() : info.getCreatedAt())
+            .timestampMillis(info.getCreatedAt())
             .defaultCatalog(catalog)
             .defaultNamespace(namespace)
             .addRepresentations(
@@ -126,21 +130,14 @@ final class NativeViewMetadata {
       String column = "`" + name + "`";
       // A missing top-level field must fail even if Spark could resolve the name in the session.
       String field = "struct(*)." + column;
-      String type =
-          switch (schema.columns().get(i).type().typeId()) {
-            case INTEGER -> "INT";
-            case LONG -> "BIGINT";
-            default -> null;
-          };
-      // Spark's native view raises on overflow even when the reader disables ANSI mode.
-      if (type != null) {
-        projection.add(
-            ("COALESCE(TRY_CAST(%1$s AS %2$s), IF(%1$s IS NULL, NULL, "
-                    + "RAISE_ERROR('Cannot cast native view output to %2$s'))) AS %3$s")
-                .formatted(field, type, column));
-      } else {
-        projection.add(field + " AS " + column);
+      Type type = schema.columns().get(i).type();
+      if (type.isNestedType()) {
+        throw new BadRequestException(
+            "Native complex view outputs are not supported through Iceberg: %s. Read this view"
+                + " through Unity Catalog.",
+            name);
       }
+      projection.add(compensate(field, type) + " AS " + column);
     }
     String query = sql.stripTrailing();
     if (query.endsWith(";")) {
@@ -155,6 +152,28 @@ final class NativeViewMetadata {
     }
     // End a trailing line comment even when its final backslash escapes the first newline.
     return "SELECT " + projection + " FROM (\n" + query + "\n\n) AS view_source";
+  }
+
+  // Native COMPENSATION raises on failed casts independently of the reader's ANSI setting.
+  private static String compensate(String field, Type type) {
+    String target =
+        type.equals(Types.TimestampType.withZone())
+            ? "TIMESTAMP_LTZ"
+            : IcebergSchemaConverter.typeText(type).toUpperCase(Locale.ROOT);
+    // A JSON null in VARIANT is non-null as a value but casts to SQL NULL, including as STRING.
+    String nullInput =
+        "(%1$s IS NULL OR (typeof(%1$s) = 'variant' AND " + "TRY_CAST(%1$s AS STRING) IS NULL))";
+    if (type.typeId() == Type.TypeID.DECIMAL) {
+      // Spark's ANSI decimal cast also returns NULL for non-finite floating-point inputs.
+      nullInput +=
+          " OR (typeof(%1$s) IN ('float', 'double') AND "
+              + "CAST(%1$s AS STRING) IN ('NaN', 'Infinity', '-Infinity'))";
+    }
+    return ("COALESCE(TRY_CAST(%1$s AS %2$s), IF("
+            + nullInput
+            + ", NULL, "
+            + "RAISE_ERROR('Cannot cast native view output to %2$s')))")
+        .formatted(field, target);
   }
 
   private static String required(

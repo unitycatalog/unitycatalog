@@ -163,7 +163,7 @@ class NativeViewMetadataTest {
     metadata = NativeViewMetadata.from(info, "file:/views/");
     assertThat(metadata.currentVersion().defaultCatalog()).isEqualTo("creation_catalog");
     assertThat(metadata.currentVersion().defaultNamespace()).isEqualTo(Namespace.empty());
-    assertThat(metadata.currentVersion().timestampMillis()).isEqualTo(456L);
+    assertThat(metadata.currentVersion().timestampMillis()).isEqualTo(123L);
   }
 
   @Test
@@ -257,5 +257,36 @@ class NativeViewMetadataTest {
         .isInstanceOf(BadRequestException.class)
         .hasMessageContaining("spark.sql.caseSensitive")
         .hasMessageContaining("Unity Catalog");
+  }
+
+  @Test
+  void ownershipUpdatesDoNotRewriteVersionCreationTime() {
+    var info = view(Map.of());
+    var before = NativeViewMetadata.from(info, "uc://views/test");
+    info.owner("new_owner").updatedAt(456L);
+    var after = NativeViewMetadata.from(info, "uc://views/test");
+    assertThat(after.currentVersion().versionId()).isEqualTo(2);
+    assertThat(after.currentVersion()).isEqualTo(before.currentVersion());
+    assertThat(after.history()).isEqualTo(before.history());
+  }
+
+  @Test
+  void rejectsNativeComplexOutputsBeforeGeneratingPartialCompensation() {
+    var nested =
+        List.of(
+            Types.ListType.ofOptional(2, Types.IntegerType.get()),
+            Types.MapType.ofOptional(2, 3, Types.StringType.get(), Types.IntegerType.get()),
+            Types.StructType.of(Types.NestedField.optional(2, "value", Types.IntegerType.get())));
+    for (var type : nested) {
+      var info =
+          view(Map.of())
+              .columns(
+                  IcebergSchemaConverter.toColumnInfos(
+                      new Schema(Types.NestedField.optional(1, "amount", type))));
+      assertThatThrownBy(() -> NativeViewMetadata.from(info, "file:/views/"))
+          .isInstanceOf(BadRequestException.class)
+          .hasMessageContaining("Native complex view outputs")
+          .hasMessageContaining("Unity Catalog");
+    }
   }
 }

@@ -43,6 +43,9 @@ import org.hibernate.annotations.DynamicUpdate;
 @EqualsAndHashCode(callSuper = true)
 @SuperBuilder
 public class TableInfoDAO extends IdentifiableDAO {
+  public static final int MAX_VIEW_DEFINITION_LENGTH = 16777215;
+  public static final int MAX_COMMENT_LENGTH = 65535;
+
   @Column(name = "schema_id")
   private UUID schemaId;
 
@@ -67,7 +70,7 @@ public class TableInfoDAO extends IdentifiableDAO {
   @Column(name = "data_source_format")
   private String dataSourceFormat;
 
-  @Column(name = "comment", length = 65535)
+  @Column(name = "comment", length = MAX_COMMENT_LENGTH)
   private String comment;
 
   @Column(name = "url", length = MAX_STORAGE_LOCATION_LENGTH)
@@ -92,7 +95,7 @@ public class TableInfoDAO extends IdentifiableDAO {
   private List<ColumnInfoDAO> columns;
 
   @Lob
-  @Column(name = "view_definition", length = 16777215)
+  @Column(name = "view_definition", length = MAX_VIEW_DEFINITION_LENGTH)
   private String viewDefinition;
 
   /**

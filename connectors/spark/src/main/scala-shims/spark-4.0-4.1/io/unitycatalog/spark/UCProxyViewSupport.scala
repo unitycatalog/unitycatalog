@@ -30,8 +30,12 @@ trait UCProxyViewSupport { self: UCProxy =>
   // `viewText` against the view's default catalog/namespace.
   protected[spark] def buildV1ViewTable(t: UCTableInfo): Table = {
     val identifier = TableIdentifier(t.getName, Some(t.getSchemaName), Some(t.getCatalogName))
-    val fields = Option(t.getColumns).map(_.asScala).getOrElse(Seq.empty)
-      .map(self.toStructField).toArray
+    val fields = Option(t.getColumns).map(_.asScala).getOrElse(Seq.empty).map { column =>
+      val parsed = UCColumnConversions.parseColumnJson(column.getTypeJson)
+      org.apache.spark.sql.types.StructField(parsed.name(), parsed.dataType(), parsed.nullable(),
+        UCColumnConversions.metadataOf(column.getName, column.getTypeJson))
+        .withComment(column.getComment)
+    }.toArray
     val base = Option(t.getProperties).map(_.asScala.toMap).getOrElse(Map.empty[String, String])
     // Spark 4.2 surfaces these through the View API (withQueryColumnNames / withSchemaMode); on v1
     // they are read from properties (viewQueryColumnNames / viewSchemaModeFromProperties), so
@@ -51,14 +55,16 @@ trait UCProxyViewSupport { self: UCProxy =>
     val schemaModeDefault =
       if (base.contains(CatalogTable.VIEW_SCHEMA_MODE)) Map.empty[String, String]
       else Map(CatalogTable.VIEW_SCHEMA_MODE -> SchemaCompensation.toString)
-    // Unqualified refs resolve against the creation-time catalog/namespace, which can differ from
-    // the view's location; prefer the persisted `view.catalogAndNamespace.*` in `base`, falling
-    // back to the view's location only when absent (`self.name()` is a same-namespace fallback).
+    // Prefer saved Spark context, or server-provided IRC context with the reader registration.
+    // Preserve an explicitly empty Spark context instead of changing its resolution semantics.
     val viewNamespaceProps =
-      UCViewProperties.extractCreationContext(base.asJava, self.name())
+      UCViewProperties.extractCreationContext(base.asJava, self.name(), t)
         .map { case (catalog, namespace) =>
           CatalogTable.catalogAndNamespaceToProps(catalog, namespace.toSeq)
-        }.getOrElse(CatalogTable.catalogAndNamespaceToProps(self.name(), Seq(t.getSchemaName)))
+        }.getOrElse {
+          if (base.contains(CatalogTable.VIEW_CATALOG_AND_NAMESPACE)) Map.empty[String, String]
+          else CatalogTable.catalogAndNamespaceToProps(self.name(), Seq(t.getSchemaName))
+        }
     val viewTable = CatalogTable(
       identifier = identifier,
       tableType = CatalogTableType.VIEW,

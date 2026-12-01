@@ -48,6 +48,8 @@ class BrowseOnlyConverterTest {
                      "position": 1, "comment": "Duration", "nullable": true}
                   ],
                   "storage_location": "file:///data/asset", "properties": {"private": "value"},
+                  "iceberg_view_context": {"default_catalog":"private_catalog",
+                    "default_namespace":["private_schema"]},
                   "view_definition": "SELECT amount FROM catalog.schema.source",
                   "view_dependencies": {"dependencies": [
                     {"table": {"table_full_name": "catalog.schema.source"}}
@@ -62,7 +64,11 @@ class BrowseOnlyConverterTest {
     ObjectNode expected = full.deepCopy();
     expected.remove(
         java.util.List.of(
-            "storage_location", "properties", "view_definition", "view_dependencies"));
+            "storage_location",
+            "properties",
+            "view_definition",
+            "view_dependencies",
+            "iceberg_view_context"));
     expected.put("browse_only", true);
 
     TableInfo browse = BrowseOnlyConverter.toBrowseOnly(info);
@@ -71,7 +77,11 @@ class BrowseOnlyConverterTest {
     JsonNode wire = new ObjectMapper().valueToTree(browse);
     for (String field :
         java.util.List.of(
-            "storage_location", "properties", "view_definition", "view_dependencies")) {
+            "storage_location",
+            "properties",
+            "view_definition",
+            "view_dependencies",
+            "iceberg_view_context")) {
       assertThat(wire.has(field)).isFalse();
     }
     assertThat(MAPPER.readTree(MAPPER.writeValueAsString(info))).isEqualTo(full);

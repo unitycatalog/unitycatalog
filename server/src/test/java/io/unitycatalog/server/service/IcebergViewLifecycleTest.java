@@ -233,7 +233,12 @@ public class IcebergViewLifecycleTest extends BaseServerTest {
     assertThat(
             assertThrows(
                     BaseException.class,
-                    () -> tables.createViewForIceberg(create, UUID.randomUUID()))
+                    () ->
+                        tables.createViewForIceberg(
+                            create,
+                            UUID.randomUUID(),
+                            new io.unitycatalog.server.model.IcebergViewContext()
+                                .defaultNamespace(List.of())))
                 .getErrorCode())
         .isEqualTo(ErrorCode.INVALID_ARGUMENT);
     create.tableType(io.unitycatalog.server.model.TableType.VIEW);
@@ -241,7 +246,13 @@ public class IcebergViewLifecycleTest extends BaseServerTest {
     try (var ignored = context.push()) {
       var error =
           assertThrows(
-              BaseException.class, () -> tables.createViewForIceberg(create, UUID.randomUUID()));
+              BaseException.class,
+              () ->
+                  tables.createViewForIceberg(
+                      create,
+                      UUID.randomUUID(),
+                      new io.unitycatalog.server.model.IcebergViewContext()
+                          .defaultNamespace(List.of())));
       assertThat(error.getErrorCode()).isEqualTo(ErrorCode.SCHEMA_NOT_FOUND);
       assertThat(error).hasMessage("Schema not found: " + CAT + "." + NS);
     }
@@ -555,7 +566,7 @@ public class IcebergViewLifecycleTest extends BaseServerTest {
             nativeApi
                 .getTable(CAT + "." + NS + ".user_context", true, false, false)
                 .getProperties())
-        .doesNotContainKey("view.iceberg.defaultNamespace");
+        .containsEntry("view.iceberg.defaultNamespace", "other_schema");
     var version = client.loadView(CAT, NS, "user_context").metadata().currentVersion();
     assertThat(version.defaultCatalog()).isNull();
     assertThat(version.defaultNamespace()).isEqualTo(Namespace.of(NS));
@@ -718,5 +729,177 @@ public class IcebergViewLifecycleTest extends BaseServerTest {
     assertIcebergApiException(() -> client.dropView(CAT, NS, "metric"), 404);
     assertThat(nativeApi.getTable(CAT + "." + NS + ".metric", true, false, false).getTableType())
         .isEqualTo(TableType.METRIC_VIEW);
+  }
+
+  @Test
+  public void nativePropertiesRoundTripThroughGetAndList() throws Exception {
+    var props = Map.of("view.iceberg.defaultNamespace", "other_schema", "custom", "value");
+    var created =
+        nativeApi.createTable(
+            nativeRequest(CAT, NS, "property_roundtrip", "select cast(1 as bigint) as id")
+                .properties(props));
+    var patched =
+        nativeApi.updateTable(
+            CAT + "." + NS + ".property_roundtrip",
+            new io.unitycatalog.client.model.UpdateTable().owner(createPatchOwner()));
+    assertThat(created.getProperties()).isEqualTo(props);
+    assertThat(patched.getProperties()).isEqualTo(props);
+    assertThat(created.getIcebergViewContext()).isNull();
+    assertThat(patched.getIcebergViewContext()).isNull();
+    var got = nativeApi.getTable(CAT + "." + NS + ".property_roundtrip", true, false, false);
+    var listed =
+        nativeApi.listTables(CAT, NS, 100, null, false).getTables().stream()
+            .filter(t -> t.getName().equals("property_roundtrip"))
+            .findFirst()
+            .orElseThrow();
+    assertThat(got.getProperties()).isEqualTo(props);
+    assertThat(listed.getProperties()).isEqualTo(props);
+  }
+
+  @Test
+  public void relativeIrcContextIsServerOwnedAndConsistentAcrossNativeReads() throws Exception {
+    var template = request("relative_context", "spark", "select 1 as id");
+    var version =
+        org.apache.iceberg.view.ImmutableViewVersion.builder()
+            .from(template.viewVersion())
+            .defaultCatalog(null)
+            .defaultNamespace(Namespace.of("source_ns"))
+            .build();
+    client.createView(
+        CAT,
+        NS,
+        org.apache.iceberg.rest.requests.ImmutableCreateViewRequest.builder()
+            .from(template)
+            .viewVersion(version)
+            .properties(Map.of("comment", "a view"))
+            .build());
+    var got = nativeApi.getTable(CAT + "." + NS + ".relative_context", true, false, false);
+    var listed =
+        nativeApi.listTables(CAT, NS, 100, null, false).getTables().stream()
+            .filter(t -> t.getName().equals("relative_context"))
+            .findFirst()
+            .orElseThrow();
+    assertThat(got.getIcebergViewContext().getDefaultCatalog()).isNull();
+    assertThat(got.getIcebergViewContext().getDefaultNamespace()).containsExactly("source_ns");
+    assertThat(listed.getIcebergViewContext()).isEqualTo(got.getIcebergViewContext());
+    var patched =
+        nativeApi.updateTable(
+            CAT + "." + NS + ".relative_context",
+            new io.unitycatalog.client.model.UpdateTable().owner(createPatchOwner()));
+    assertThat(patched.getIcebergViewContext()).isEqualTo(got.getIcebergViewContext());
+    assertThat(patched.getProperties()).isEqualTo(got.getProperties());
+    assertThat(got.getComment()).isEqualTo("a view");
+    assertThat(got.getProperties()).doesNotContainKeys("view.iceberg.defaultNamespace", "comment");
+    assertThat(
+            client
+                .loadView(CAT, NS, "relative_context")
+                .metadata()
+                .currentVersion()
+                .defaultNamespace())
+        .isEqualTo(Namespace.of("source_ns"));
+  }
+
+  @Test
+  public void nativeCreateCannotSupplyServerOwnedIrcContext() throws Exception {
+    var mapper = io.unitycatalog.client.JSON.getDefault().getMapper();
+    com.fasterxml.jackson.databind.node.ObjectNode body =
+        mapper.valueToTree(
+            nativeRequest(CAT, NS, "forged_context", "select cast(1 as bigint) as id"));
+    body.set(
+        "iceberg_view_context",
+        mapper.readTree(
+            "{\"default_catalog\":\"other_catalog\",\"default_namespace\":[\"other_schema\"]}"));
+    var response =
+        TestUtils.sendRaw(
+            serverConfig,
+            "POST",
+            "/api/2.1/unity-catalog/tables",
+            java.util.Optional.of(body.toString()));
+    assertThat(response.statusCode()).isEqualTo(200);
+    assertThat(
+            nativeApi
+                .getTable(CAT + "." + NS + ".forged_context", true, false, false)
+                .getIcebergViewContext())
+        .isNull();
+  }
+
+  private String createPatchOwner() {
+    String email = "view-owner@localhost";
+    testDatabase
+        .sessionFactory()
+        .inTransaction(
+            session ->
+                session.persist(
+                    io.unitycatalog.server.persist.dao.UserDAO.builder()
+                        .id(UUID.randomUUID())
+                        .name(email)
+                        .email(email)
+                        .state("ENABLED")
+                        .createdAt(new java.util.Date())
+                        .build()));
+    return email;
+  }
+
+  @Test
+  public void legacyIrcContextIsReadOnlyAfterConfirmingPrivateOrigin() throws Exception {
+    int index = 0;
+    for (String catalog : new String[] {null, CAT}) {
+      for (Namespace namespace : List.of(Namespace.empty(), Namespace.of(NS))) {
+        String name = "legacy_context_" + index++;
+        var template = request(name, "spark", "select 1 as id");
+        var version =
+            org.apache.iceberg.view.ImmutableViewVersion.builder()
+                .from(template.viewVersion())
+                .defaultCatalog(catalog)
+                .defaultNamespace(namespace)
+                .build();
+        var created =
+            client.createView(
+                CAT,
+                NS,
+                org.apache.iceberg.rest.requests.ImmutableCreateViewRequest.builder()
+                    .from(template)
+                    .viewVersion(version)
+                    .build());
+        UUID id = UUID.fromString(created.metadata().uuid());
+        testDatabase
+            .sessionFactory()
+            .inTransaction(
+                session -> {
+                  // Reproduce the older private-origin record and TABLE-scoped context encoding.
+                  io.unitycatalog.server.persist.PropertyRepository.findProperties(
+                          session, id, "iceberg_view")
+                      .stream()
+                      .filter(p -> !p.getKey().equals("origin"))
+                      .forEach(session::remove);
+                  if (catalog == null) {
+                    io.unitycatalog.server.persist.dao.PropertyDAO.from(
+                            Map.of(
+                                "view.iceberg.defaultNamespace",
+                                namespace.isEmpty() ? "" : namespace.level(0)),
+                            id,
+                            "table")
+                        .forEach(session::persist);
+                  }
+                });
+        var got = nativeApi.getTable(CAT + "." + NS + "." + name, true, false, false);
+        assertThat(got.getIcebergViewContext().getDefaultCatalog()).isEqualTo(catalog);
+        assertThat(got.getIcebergViewContext().getDefaultNamespace())
+            .containsExactly(namespace.levels());
+        testDatabase
+            .sessionFactory()
+            .inTransaction(
+                session ->
+                    io.unitycatalog.server.persist.PropertyRepository.findProperties(
+                            session, id, "iceberg_view")
+                        .forEach(session::remove));
+        // The same TABLE properties are ordinary user data without the private origin.
+        assertThat(
+                nativeApi
+                    .getTable(CAT + "." + NS + "." + name, true, false, false)
+                    .getIcebergViewContext())
+            .isNull();
+      }
+    }
   }
 }

@@ -1013,7 +1013,9 @@ public class IcebergRestCatalogService extends AuthorizedService implements Regi
             .properties(ViewMetadataService.nativeProperties(request));
     UUID schemaId = schemaRepository.getSchemaIdOrThrow(catalog, namespace);
     applyGetResponseFilter(SCHEMA, new SchemaInfo().schemaId(schemaId.toString()), null);
-    TableInfo view = tableRepository.createViewForIceberg(create, schemaId);
+    TableInfo view =
+        tableRepository.createViewForIceberg(
+            create, schemaId, ViewMetadataService.context(request.viewVersion()));
     initializeHierarchicalAuthorization(view.getTableId(), schemaId.toString());
     return viewResponse(ViewMetadataService.from(view, true));
   }

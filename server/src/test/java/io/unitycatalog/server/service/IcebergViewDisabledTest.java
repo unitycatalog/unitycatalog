@@ -30,6 +30,21 @@ public class IcebergViewDisabledTest extends BaseServerTest {
             Endpoint.V1_DELETE_VIEW,
             Endpoint.V1_LIST_VIEWS,
             Endpoint.V1_VIEW_EXISTS);
+    var tables = new io.unitycatalog.client.api.TablesApi(api);
+    var properties = java.util.Map.of("view.iceberg.defaultNamespace", "archive");
+    var created =
+        tables.createTable(
+            IcebergViewTestUtils.nativeRequest(
+                    "view_catalog", "view_schema", "native_view", "select cast(1 as bigint) as id")
+                .properties(properties));
+    var got = tables.getTable("view_catalog.view_schema.native_view", true, false, false);
+    var listed =
+        tables.listTables("view_catalog", "view_schema", 100, null, false).getTables().get(0);
+    assertThat(got.getProperties()).isEqualTo(properties);
+    assertThat(listed.getProperties()).isEqualTo(properties);
+    assertThat(got.getIcebergViewContext()).isNull();
+    assertThat(listed.getIcebergViewContext()).isNull();
+    assertThat(got.getTableId()).isEqualTo(created.getTableId());
     assertIcebergApiException(() -> client.loadView("view_catalog", "view_schema", "v"), 404);
     assertIcebergApiException(
         () ->

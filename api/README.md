@@ -114,6 +114,7 @@ All URIs are relative to *http://localhost:8080/api/2.1/unity-catalog*
  - [GenerateTemporaryTableCredential](./Models/GenerateTemporaryTableCredential.md)
  - [GenerateTemporaryVolumeCredential](./Models/GenerateTemporaryVolumeCredential.md)
  - [GetMetastoreSummaryResponse](./Models/GetMetastoreSummaryResponse.md)
+ - [IcebergViewContext](./Models/IcebergViewContext.md)
  - [ListCatalogsResponse](./Models/ListCatalogsResponse.md)
  - [ListCredentialsResponse](./Models/ListCredentialsResponse.md)
  - [ListExternalLocationsResponse](./Models/ListExternalLocationsResponse.md)

@@ -155,8 +155,9 @@ public class UCViewDDLIntegrationTest extends AbstractViewReadIntegrationTest {
     boolean corruptCreated = false;
     try {
       assertThat(getServerTable(view).getProperties())
-          .doesNotContainKey("view.catalogAndNamespace.numParts")
-          .containsEntry("view.iceberg.defaultNamespace", "relative_source");
+          .doesNotContainKeys("view.catalogAndNamespace.numParts", "view.iceberg.defaultNamespace");
+      assertThat(getServerTable(view).getIcebergViewContext().getDefaultNamespace())
+          .containsExactly("relative_source");
       assertThat(sql("SELECT id FROM %s", view))
           .extracting(row -> row.getLong(0))
           .containsExactly(41L);
