@@ -55,7 +55,7 @@ def _generate_runner_script(function_source: str, cpu_time_limit: int, memory_li
     function_source = dedent_code(function_source)
     function_name = _extract_function_name(function_source)
     script = f"""
-import sys, base64, cloudpickle, json, traceback, asyncio, os, linecache
+import sys, base64, cloudpickle, json, traceback, asyncio, os, linecache, types
 
 try:
     import resource
@@ -67,11 +67,12 @@ FUNCTION_SOURCE = {function_source!r}
 linecache.cache[FUNCTION_FILE] = (
     len(FUNCTION_SOURCE), None, FUNCTION_SOURCE.splitlines(True), FUNCTION_FILE
 )
-# The function gets a namespace of its own, so its names can't replace the runner's. It still
-# sees the modules the runner imported, as before.
-function_namespace = {{
-    "__name__": "__main__",
-    "__builtins__": __builtins__,
+# The function runs in a module that stands in for `__main__`. Its names can't replace the
+# runner's, pickle can find the functions and classes it defines, and `__file__` is set.
+# The runner's imports can be used without an import.
+function_module = types.ModuleType("__main__")
+function_module.__file__ = __file__
+function_module.__dict__.update({{
     "sys": sys,
     "base64": base64,
     "cloudpickle": cloudpickle,
@@ -80,8 +81,13 @@ function_namespace = {{
     "asyncio": asyncio,
     "os": os,
     "resource": resource,
-}}
-exec(compile(FUNCTION_SOURCE, FUNCTION_FILE, "exec"), function_namespace)
+}})
+sys.modules["__main__"] = function_module
+exec(compile(FUNCTION_SOURCE, FUNCTION_FILE, "exec"), function_module.__dict__)
+
+def __getattr__(name):
+    # A spawned worker re-runs this file from `__file__` and finds the function's names here.
+    return getattr(function_module, name)
 
 def limit_resources():
     if resource is None:
@@ -101,7 +107,7 @@ def main():
     result_path = sys.argv[2]
     try:
         params = cloudpickle.loads(base64.b64decode(sys.argv[1]))
-        result = function_namespace[{function_name!r}](**params)
+        result = getattr(function_module, {function_name!r})(**params)
         if asyncio.iscoroutine(result):
             result = asyncio.run(result)
         if result is None:
@@ -138,7 +144,6 @@ def _read_result(result_path: str) -> tuple[dict[str, Any] | None, str | None]:
     return result_data, None
 
 
-# TODO(#2359): share the no-result error handling with the sandbox executor.
 def _stderr_tail(stderr: str) -> str:
     if not stderr:
         return ""
@@ -216,6 +221,7 @@ def run_in_sandbox_subprocess(function_source: str, params: dict[str, Any]) -> t
     if proc.stderr:
         _logger.error("Subprocess stderr: %s", proc.stderr)
 
+    # TODO(#2359): share this no-result decision order with the sandbox executor.
     if result_data is not None:
         if result_data.get("success"):
             return True, result_data.get("result")

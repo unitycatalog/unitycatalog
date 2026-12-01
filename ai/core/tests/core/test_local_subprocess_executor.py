@@ -202,6 +202,22 @@ def test_function_stdout_is_logged_at_debug_level(caplog):
     assert _stdout_debug_messages(caplog, printing_function) == ["Subprocess stdout: debug\n"]
 
 
+def test_stdout_of_a_timed_out_run_is_not_logged(monkeypatch, caplog):
+    monkeypatch.setenv("EXECUTOR_TIMEOUT", "1")
+    src = (
+        "def f(a: int, b: int) -> int:\n"
+        "    import time\n"
+        "    print('before')\n"
+        "    time.sleep(2)\n"
+        "    return a + b\n"
+    )
+    with caplog.at_level(logging.DEBUG, logger="unitycatalog.ai.core.executor.local_subprocess"):
+        succeeded, result = run_in_sandbox_subprocess(src, {"a": 1, "b": 2})
+    assert not succeeded
+    assert "The function execution has timed out and has been canceled" in result
+    assert not [r for r in caplog.records if r.getMessage().startswith("Subprocess stdout")]
+
+
 def test_undecodable_function_stdout_is_logged_at_debug_level(caplog):
     assert len(_stdout_debug_messages(caplog, undecodable_stdout_function)) == 1
 
@@ -448,13 +464,47 @@ def test_runner_script_skips_limits_without_resource_module(monkeypatch, capsys)
     script = _generate_runner_script(
         inspect.getsource(simple_function), cpu_time_limit=1, memory_limit=1
     )
-    namespace = {"__name__": "runner"}
+    monkeypatch.setitem(sys.modules, "__main__", sys.modules["__main__"])
+    namespace = {"__name__": "runner", "__file__": __file__}
 
     exec(script, namespace)
     namespace["limit_resources"]()
 
     assert capsys.readouterr().err == ""
-    assert namespace["function_namespace"]["simple_function"](x=1, y=2) == 3
+    assert namespace["function_module"].simple_function(x=1, y=2) == 3
+
+
+def test_function_can_pickle_what_it_defines():
+    src = (
+        "class Point:\n"
+        "    def __init__(self, x):\n"
+        "        self.x = x\n"
+        "\n"
+        "def f(a: int, b: int) -> int:\n"
+        "    import pickle\n"
+        "    return pickle.loads(pickle.dumps(Point(a))).x + b + len(pickle.dumps(f)) * 0\n"
+    )
+    assert run_in_sandbox_subprocess(src, {"a": 1, "b": 2}) == (True, 3)
+
+
+def test_function_can_run_a_spawn_pool():
+    src = (
+        "def f(a: int, b: int) -> int:\n"
+        "    import multiprocessing as mp\n"
+        "    with mp.get_context('spawn').Pool(1) as pool:\n"
+        "        return pool.apply(sq, (a,)) + b\n"
+        "\n"
+        "def sq(x):\n"
+        "    return x * x\n"
+    )
+    assert run_in_sandbox_subprocess(src, {"a": 2, "b": 2}) == (True, 6)
+
+
+def test_function_sees_its_main_name_and_file():
+    src = "def f(a: int, b: int) -> str:\n    return __name__ + '|' + __file__\n"
+    succeeded, result = run_in_sandbox_subprocess(src, {"a": 1, "b": 2})
+    assert succeeded
+    assert result.startswith("__main__|") and result.endswith(".py")
 
 
 def test_function_can_use_the_modules_the_runner_imported_without_importing_them():
