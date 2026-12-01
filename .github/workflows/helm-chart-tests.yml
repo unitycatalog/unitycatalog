@@ -357,6 +357,16 @@ jobs:
               f && /- name:/ {f = 0} f && /mountPath:/ {sub(/^ *mountPath: /, ""); print}' <<<"$server")"
             [ "$mount_path" = "$key_file" ]
           done
+          # The chart generates a signing key only for its default Secret name. Without lookup, as under helm template
+          # or Argo CD, a generated key would replace the one in a named Secret.
+          out="$(helm template uc helm)"
+          grep -qF 'name: "uc-unitycatalog-server-jwt-key"' <<<"$out"
+          grep -qE '^  private_key\.pem: ' <<<"$out"
+          for create in true false; do
+            out="$(helm template uc helm --set server.jwtKeypairSecret.create=$create --set server.jwtKeypairSecret.name=ci-key)"
+            ! grep -qE '^  private_key\.pem: ' <<<"$out" || exit 1
+            grep -qF 'secretName: "ci-key"' <<<"$out"
+          done
 
       - name: Build the server and UI images
         run: |

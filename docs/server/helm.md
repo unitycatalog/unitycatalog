@@ -144,8 +144,10 @@ The endpoints are unauthenticated. See [Observability](observability.md) for res
 
 The server signs its tokens with the RSA private key in the Secret named by `server.jwtKeypairSecret.name` (by
 default, the server's full name plus `-jwt-key`, for example `unitycatalog-server-jwt-key`). By default
-(`server.jwtKeypairSecret.create: true`), the chart generates that Secret on install and keeps it on upgrade. This is
-deprecated, and a later release will stop generating the key.
+(`server.jwtKeypairSecret.create: true` without a `name`), the chart generates that Secret on install and keeps it on
+upgrade. This is deprecated, and a later release will stop generating the key. The chart finds an existing key with
+Helm's `lookup`, which returns nothing when the chart is rendered with `helm template` or by Argo CD, so these render a
+new key each time. The chart never generates a Secret named by `name`.
 
 For an existing release, keep its key: set `create: false` and `name` to the Secret the chart generated. A new key makes
 every token issued so far fail with 401. For a new install, create the Secret yourself:
