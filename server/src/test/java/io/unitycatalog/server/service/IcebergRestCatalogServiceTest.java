@@ -76,6 +76,7 @@ import org.mockito.ArgumentCaptor;
 public class IcebergRestCatalogServiceTest {
 
   private static final String TABLE_LOCATION = "s3://bucket/table";
+  private static final String SPELLED_FILE = TABLE_LOCATION + "/metadata/00000-a.metadata.json";
 
   private static final Schema SCHEMA =
       new Schema(Types.NestedField.required(1, "id", Types.LongType.get()));
@@ -636,8 +637,7 @@ public class IcebergRestCatalogServiceTest {
             .build();
     TableMetadata withBothEntries =
         TableMetadata.buildFrom(withLogEntry)
-            // A dot segment: the file deleted must be the normalized location that was checked.
-            .setPreviousFileLocation(inside.replace("/metadata/", "/metadata/./"))
+            .setPreviousFileLocation(inside)
             .setProperties(Map.of("k", "1"))
             .build();
     String base = metadataFile(1);
@@ -650,15 +650,22 @@ public class IcebergRestCatalogServiceTest {
         .containsExactly(true, false, true);
   }
 
+  /** The spelling of {@link #SPELLED_FILE} that a commit drops, and the one it keeps. */
+  static Stream<Arguments> spellingsOfOneFile() {
+    String dotted = SPELLED_FILE.replace("/metadata/", "/metadata/./");
+    return Stream.of(
+        Arguments.of(dotted, SPELLED_FILE),
+        Arguments.of(SPELLED_FILE, dotted),
+        Arguments.of(SPELLED_FILE, SPELLED_FILE + "?"),
+        Arguments.of(SPELLED_FILE, SPELLED_FILE + "#"));
+  }
+
   @ParameterizedTest
-  @ValueSource(booleans = {true, false})
+  @MethodSource("spellingsOfOneFile")
   public void updateTableKeepsADroppedLogEntryThatTheLogStillNamesWithAnotherSpelling(
-      boolean droppedSpellingHasADotSegment) {
-    String retained = metadataFile(0);
-    String dotted = retained.replace("/metadata/", "/metadata/./");
-    addInMemoryFile(retained);
-    List<String> log =
-        droppedSpellingHasADotSegment ? List.of(dotted, retained) : List.of(retained, dotted);
+      String dropped, String retained) {
+    addInMemoryFile(SPELLED_FILE);
+    List<String> log = List.of(dropped, retained);
     TableMetadata withFirstEntry =
         TableMetadata.buildFrom(
                 newTable(Map.of(TableProperties.METADATA_DELETE_AFTER_COMMIT_ENABLED, "true")))
@@ -675,7 +682,38 @@ public class IcebergRestCatalogServiceTest {
 
     commitProperties(inMemory, Map.of(TableProperties.METADATA_PREVIOUS_VERSIONS_MAX, "2"));
 
-    assertThat(IN_MEMORY.fileExists(retained)).isTrue();
+    assertThat(IN_MEMORY.fileExists(SPELLED_FILE)).isTrue();
+  }
+
+  @ParameterizedTest
+  @ValueSource(booleans = {true, false})
+  public void updateTableSucceedsWhenTheCleanupFileIOFailsToOpenOrClose(boolean failToOpen) {
+    String first = metadataFile(0);
+    IcebergRestCatalogService inMemory =
+        inMemoryMetadataService(
+            newTable(DELETE_AFTER_COMMIT_KEEPING_ONE), first, TrackingFileIO::new);
+    String second = commitProperty(inMemory, "1");
+    FileIO failingToClose =
+        new TrackingFileIO() {
+          @Override
+          public void close() {
+            throw new IllegalStateException("close failed");
+          }
+        };
+    when(fileOperations.getFileIO(any(), any()))
+        .thenAnswer(invocation -> new TrackingFileIO())
+        .thenAnswer(
+            invocation -> {
+              if (failToOpen) {
+                throw new IllegalStateException("no credentials");
+              }
+              return failingToClose;
+            });
+
+    String current = commitProperty(inMemory, "2");
+
+    assertThat(current).isNotEqualTo(second);
+    assertThat(IN_MEMORY.fileExists(first)).isEqualTo(failToOpen);
   }
 
   @Test

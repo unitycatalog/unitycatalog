@@ -17,14 +17,17 @@ import io.unitycatalog.server.exception.ErrorCode;
 import io.unitycatalog.server.persist.utils.FileOperations;
 import io.unitycatalog.server.persist.utils.SimpleLocalFileIO;
 import io.unitycatalog.server.service.credential.CredentialContext;
+import io.unitycatalog.server.service.iceberg.MetadataService.MetadataCleanupPlan;
 import io.unitycatalog.server.utils.NormalizedURL;
 import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.UUID;
+import java.util.stream.Stream;
 import lombok.SneakyThrows;
 import org.apache.iceberg.PartitionSpec;
 import org.apache.iceberg.Schema;
@@ -37,6 +40,9 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
 import org.junit.jupiter.api.extension.RegisterExtension;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.Arguments;
+import org.junit.jupiter.params.provider.MethodSource;
 import software.amazon.awssdk.core.sync.RequestBody;
 import software.amazon.awssdk.services.s3.S3Client;
 
@@ -282,5 +288,43 @@ public class MetadataServiceTest {
     String s3Location = "s3://bucket/table/metadata/v1.metadata.json";
     assertThat(MetadataService.toIcebergMetadataLocation(NormalizedURL.from(s3Location)))
         .isEqualTo(s3Location);
+  }
+
+  /** A base log, the committed log, and the dropped entries deleted and skipped. */
+  static Stream<Arguments> objectStoreCleanupPlans() {
+    String file = "s3://bucket/table/metadata/00000-a.metadata.json";
+    String other = "s3://bucket/table/metadata/00001-b.metadata.json";
+    String dotted = "s3://bucket/table/metadata/./00000-a.metadata.json";
+    String parent = "s3://bucket/table/metadata/../metadata/00000-a.metadata.json";
+    return Stream.of(
+        Arguments.of(List.of(file, other), List.of(other), List.of(file), List.of()),
+        Arguments.of(List.of(file, file + "?"), List.of(file + "?"), List.of(), List.of()),
+        Arguments.of(List.of(file, file + "#x"), List.of(file + "#x"), List.of(), List.of()),
+        Arguments.of(List.of(file, dotted), List.of(dotted), List.of(), List.of()),
+        Arguments.of(List.of(dotted, parent), List.of(), List.of(), List.of(dotted, parent)));
+  }
+
+  @ParameterizedTest
+  @MethodSource("objectStoreCleanupPlans")
+  public void planMetadataCleanupComparesObjectStoreEntriesByTheKeyAsLogged(
+      List<String> baseLog,
+      List<String> committedLog,
+      List<String> deletable,
+      List<String> skipped) {
+    assertThat(
+            MetadataService.planMetadataCleanup(
+                baseLog, committedLog, NormalizedURL.from("s3://bucket/table")))
+        .isEqualTo(new MetadataCleanupPlan(deletable, skipped));
+  }
+
+  @Test
+  public void planMetadataCleanupComparesLocalEntriesByTheDecodedPath(@TempDir Path tableRoot) {
+    NormalizedURL table = NormalizedURL.from(tableRoot.toUri());
+    String plain = table + "/metadata/00000-a.metadata.json";
+    String encoded = table + "/metadata/00000-%61.metadata.json";
+    String dotted = table + "/metadata/./00001-b.metadata.json";
+
+    assertThat(MetadataService.planMetadataCleanup(List.of(plain, dotted), List.of(encoded), table))
+        .isEqualTo(new MetadataCleanupPlan(List.of(dotted), List.of()));
   }
 }
