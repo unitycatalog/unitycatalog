@@ -289,10 +289,11 @@ the setting keeps signing with the key it generated in `etc/conf`, which is depr
 [Configuration](configuration.md#configuration)).
 
 When the server uses the deprecated `etc/conf` key folder, it derives the public key from
-`private_key.der` when that key contains the required RSA CRT fields. It creates `public_key.der`
-only when that file is missing, on a best-effort basis for compatibility with earlier versions;
-existing files are left untouched. Older RSA private keys without CRT fields still require a matching
-`public_key.der`; the server verifies the pair when it starts.
+`private_key.der` when that key contains the required RSA CRT fields. It creates a matching
+`public_key.der` on a best-effort basis for compatibility with earlier versions; if it generates a
+new private key, it replaces any existing public key file with the matching one. On later starts, an
+existing public key file is left untouched. Older RSA private keys without CRT fields still require a
+matching `public_key.der`; the server verifies the pair when it starts.
 
 Other changes to the server's own tokens:
 
@@ -303,15 +304,18 @@ Other changes to the server's own tokens:
 - The server no longer writes `etc/conf/key_id.txt` or `etc/conf/certs.json`, and leaves existing ones in place. An
   earlier version generates a new key when `key_id.txt` is missing, so before rolling back a server that was first
   started on this version, create `etc/conf/key_id.txt` with any value, for example `uc`. Before rolling back, check
-  that `etc/conf/public_key.der` exists and contains the public key for `etc/conf/private_key.der`; this release only
-  creates the public file when it is missing and leaves existing files untouched. Restore the matching public key
-  before starting the earlier version if the file is absent or does not match. An earlier version reads
+  that `etc/conf/public_key.der` exists and contains the public key for `etc/conf/private_key.der`; this release
+  repairs a stale public file when it generates a new private key but leaves existing files untouched on later
+  starts. Restore the matching public key before starting the earlier version if the file is absent or does not
+  match. An earlier version reads
   `private_key.der` as PKCS #8 DER and `public_key.der` as X.509 SubjectPublicKeyInfo DER. If
   `private_key.der` is already in that format, recreate its matching public key before rollback with:
 
   ```sh
   openssl rsa -in etc/conf/private_key.der -inform DER -pubout -outform DER -out etc/conf/public_key.der
   ```
+
+  An earlier version cannot read a PEM-encoded public key from `public_key.der`; convert it to X.509 DER before rollback.
 
   An earlier version also ignores the key file setting, so before rolling back a server that uses it, write its
   key to `etc/conf` in the formats an earlier version reads:
@@ -364,6 +368,20 @@ including access that the corrected rules would deny. Use `false` only while upd
 and grants. Set it back to `true` when the migration is complete.
 
 Use the same value on every server instance. Restart each instance after changing it.
+
+### Native policy storage
+
+Casbin stores grants in `casbin_rule`. The server tries to add the index below at startup if it is
+missing. The index limits the rows scanned by permission changes. Creating it requires the `INDEX`
+privilege on MySQL and ownership of `casbin_rule` on PostgreSQL. If setup fails, the server logs a
+warning and continues to start. On MySQL, ownership transfers can still block unrelated grants and
+revokes until the index exists. Ask a database administrator to run:
+
+```sql
+CREATE INDEX idx_casbin_rule_resource ON casbin_rule (ptype, v1, v2);
+```
+
+Use this exact index name and column order. The server checks the name alone.
 
 ### Multiple server instances
 

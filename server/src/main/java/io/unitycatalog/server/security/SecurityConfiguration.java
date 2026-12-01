@@ -10,6 +10,7 @@ import java.nio.file.FileAlreadyExistsException;
 import java.nio.file.Files;
 import java.nio.file.LinkOption;
 import java.nio.file.Path;
+import java.nio.file.StandardCopyOption;
 import java.nio.file.attribute.PosixFilePermissions;
 import java.security.InvalidKeyException;
 import java.security.KeyFactory;
@@ -37,9 +38,10 @@ import org.slf4j.LoggerFactory;
  * <p>If {@code server.token-signing-private-key-file} is set, it must name an unencrypted PEM
  * private key (PKCS #8 or PKCS #1) or a PKCS #8 DER private key. The key must contain CRT fields.
  * The public key is derived from it once, when the configuration is loaded. Leaving the setting
- * unset is deprecated: the server then uses {@code private_key.der} in the UC configuration folder,
- * deriving the public key from it when possible and creating {@code public_key.der} only if it is
- * missing. For older private keys without CRT fields, it reads and verifies the matching {@code
+ * unset is deprecated: the server then uses {@code private_key.der} in the UC configuration folder.
+ * For CRT keys it derives the public key and creates the matching {@code public_key.der}, replacing
+ * a stale compatibility file only when it generates a new private key. For older private keys
+ * without CRT fields, it reads and verifies the matching {@code
  * public_key.der}.
  */
 public class SecurityConfiguration {
@@ -77,19 +79,21 @@ public class SecurityConfiguration {
   private final RSAPublicKey publicKey;
 
   /**
-   * Uses the private key in the configuration folder, generating it if missing. A non-CRT private
-   * key requires its matching {@code public_key.der}.
+   * Uses the private key in the configuration folder, generating it if missing. For CRT keys, the
+   * matching {@code public_key.der} is created; a stale public key is replaced when a private key
+   * is generated. A non-CRT private key requires its matching public key file. Restore or remove a
+   * dangling {@code private_key.der} symlink before starting.
    */
   @SneakyThrows
   public SecurityConfiguration(Path configurationFolder) {
     Path privateKeyFile = configurationFolder.resolve("private_key.der");
     Path publicKeyFile = configurationFolder.resolve("public_key.der");
-    initializeIfMissing(privateKeyFile);
+    boolean generatedPrivateKey = initializeIfMissing(privateKeyFile);
     privateKey = readPrivateKey(privateKeyFile);
     byte[] signedProbe = signProbe(privateKey, privateKeyFile);
     if (canDerivePublicKey(privateKey)) {
       publicKey = publicKeyOf(privateKey, privateKeyFile);
-      writePublicKeyIfMissing(publicKeyFile, publicKey);
+      writePublicKeyIfMissing(publicKeyFile, publicKey, generatedPrivateKey);
     } else {
       if (Files.notExists(publicKeyFile)) {
         throw new IllegalStateException(
@@ -143,6 +147,7 @@ public class SecurityConfiguration {
   private static SecurityConfiguration fromPrivateKeyFile(Path privateKeyFile) {
     requireFile(privateKeyFile);
     RSAPrivateKey privateKey = readPrivateKey(privateKeyFile);
+    signProbe(privateKey, privateKeyFile);
     return new SecurityConfiguration(privateKey, publicKeyOf(privateKey, privateKeyFile));
   }
 
@@ -173,60 +178,83 @@ public class SecurityConfiguration {
   }
 
   @SneakyThrows
-  private static void initializeIfMissing(Path privateKeyFile) {
+  private static boolean initializeIfMissing(Path privateKeyFile) {
     Path parentDirectory = privateKeyFile.toAbsolutePath().getParent();
     if (parentDirectory != null) {
       Files.createDirectories(parentDirectory);
+    }
+    if (Files.isSymbolicLink(privateKeyFile) && Files.notExists(privateKeyFile)) {
+      throw new IllegalStateException(
+          "The private key path "
+              + privateKeyFile.toAbsolutePath()
+              + " is a dangling symbolic link; restore its target or remove the link");
     }
     if (Files.notExists(privateKeyFile)) {
       log.info("Initializing security configuration.");
       KeyPairGenerator keyPairGenerator = KeyPairGenerator.getInstance("RSA");
       keyPairGenerator.initialize(2048);
       KeyPair keyPair = keyPairGenerator.generateKeyPair();
-      writeOwnerOnly(privateKeyFile, keyPair.getPrivate().getEncoded());
+      return writeOwnerOnly(privateKeyFile, keyPair.getPrivate().getEncoded());
     }
+    return false;
   }
 
-  private static void writePublicKeyIfMissing(Path file, RSAPublicKey publicKey) {
-    Path temporaryFile = null;
+  private static void writePublicKeyIfMissing(
+      Path file, RSAPublicKey publicKey, boolean replaceExisting) {
     try {
-      if (Files.exists(file, LinkOption.NOFOLLOW_LINKS)) {
+      if (!replaceExisting && Files.exists(file, LinkOption.NOFOLLOW_LINKS)) {
+        if (Files.isSymbolicLink(file) && Files.notExists(file)) {
+          log.warn("Compatibility public key path {} is a dangling symbolic link", file);
+        }
         return;
       }
-      temporaryFile = createPublicKeyTempFile(file);
-      Files.write(temporaryFile, publicKey.getEncoded());
-      Files.move(temporaryFile, file);
-      temporaryFile = null;
-    } catch (FileAlreadyExistsException e) {
-      // Another server instance published the compatibility key first.
+      installFile(file, publicKey.getEncoded(), "rw-r--r--", replaceExisting);
     } catch (IOException e) {
       log.warn(
           "Could not write compatibility public key file {}. The server will continue using the"
               + " public key derived from the private key.",
           file,
           e);
-    } finally {
-      if (temporaryFile != null) {
-        try {
-          Files.deleteIfExists(temporaryFile);
-        } catch (IOException e) {
-          log.warn("Could not remove temporary compatibility public key file {}", temporaryFile, e);
-        }
-      }
     }
   }
 
-  private static Path createPublicKeyTempFile(Path file) throws IOException {
+  private static boolean writeOwnerOnly(Path file, byte[] content) throws IOException {
+    return installFile(file, content, "rw-------", false);
+  }
+
+  private static boolean installFile(
+      Path file, byte[] content, String permissions, boolean replaceExisting) throws IOException {
+    Path temporaryFile = createTempFile(file, permissions);
+    try {
+      Files.write(temporaryFile, content);
+      if (replaceExisting) {
+        Files.move(temporaryFile, file, StandardCopyOption.REPLACE_EXISTING);
+      } else {
+        try {
+          Files.createLink(file, temporaryFile);
+        } catch (UnsupportedOperationException e) {
+          Files.move(temporaryFile, file);
+        }
+      }
+      return true;
+    } catch (FileAlreadyExistsException e) {
+      return false;
+    } finally {
+      Files.deleteIfExists(temporaryFile);
+    }
+  }
+
+  private static Path createTempFile(Path file, String permissions) throws IOException {
     Path parentDirectory = file.toAbsolutePath().getParent();
     String prefix = file.getFileName().toString();
     if (file.getFileSystem().supportedFileAttributeViews().contains("posix")) {
       return Files.createTempFile(
           parentDirectory,
           prefix,
-          ".tmp",
-          PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rw-r--r--")));
+          ".der",
+          PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString(permissions)));
     }
-    return Files.createTempFile(parentDirectory, prefix, ".tmp");
+    return Files.createTempFile(parentDirectory, prefix, ".der");
   }
 
   @SneakyThrows
@@ -259,39 +287,17 @@ public class SecurityConfiguration {
       return signer.sign();
     } catch (InvalidKeyException | SignatureException e) {
       throw new IllegalStateException(
-          "The private key in "
+          "Cannot sign tokens with RS512 using the RSA private key in "
               + privateKeyFile.toAbsolutePath()
-              + " cannot sign with "
-              + KEY_PAIR_CHECK_SIGNATURE_ALGORITHM
-              + " (RS512)",
+              + ", which is "
+              + privateKey.getModulus().bitLength()
+              + " bits: "
+              + e.getMessage()
+              + "; set "
+              + Property.TOKEN_SIGNING_PRIVATE_KEY_FILE.getKey()
+              + " to a working RSA key (2048 bits recommended), for example one created with"
+              + " `openssl genrsa -out private_key.pem 2048`",
           e);
-    }
-  }
-
-  // Stages the generated key before installation; concurrent first starts are handled best-effort.
-  private static void writeOwnerOnly(Path file, byte[] content) throws IOException {
-    Path temporaryFile = null;
-    try {
-      Path parentDirectory = file.toAbsolutePath().getParent();
-      if (file.getFileSystem().supportedFileAttributeViews().contains("posix")) {
-        temporaryFile =
-            Files.createTempFile(
-                parentDirectory,
-                file.getFileName().toString(),
-                ".tmp",
-                PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rw-------")));
-      } else {
-        temporaryFile =
-            Files.createTempFile(parentDirectory, file.getFileName().toString(), ".tmp");
-      }
-      Files.write(temporaryFile, content);
-      Files.move(temporaryFile, file);
-    } catch (FileAlreadyExistsException e) {
-      // Another server instance installed the private key first.
-    } finally {
-      if (temporaryFile != null) {
-        Files.deleteIfExists(temporaryFile);
-      }
     }
   }
 

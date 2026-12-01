@@ -6,7 +6,10 @@ import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.argThat;
 import static org.mockito.Mockito.mockStatic;
 
+import com.auth0.jwt.JWT;
+import com.auth0.jwt.algorithms.Algorithm;
 import io.unitycatalog.server.utils.ServerProperties;
+import java.io.File;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -19,8 +22,10 @@ import java.security.PrivateKey;
 import java.security.SignatureException;
 import java.security.interfaces.RSAPrivateCrtKey;
 import java.security.spec.RSAPrivateKeySpec;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Base64;
+import java.util.List;
 import java.util.Properties;
 import java.util.concurrent.CyclicBarrier;
 import java.util.concurrent.ExecutorService;
@@ -72,17 +77,32 @@ class SecurityConfigurationTest {
     }
   }
 
+  // Keys under 2048 bits that can still sign with RS512 must keep loading.
   @Test
-  void loadsConfiguredCrtKeyWithoutSigningProbe() throws Exception {
-    KeyPair keyPair = newKeyPair(512);
-    Path privateKey = keyDirectory.resolve("short-signing.key");
-    Files.write(privateKey, keyPair.getPrivate().getEncoded());
+  void signsWithA1024BitPrivateKey() throws Exception {
+    KeyPairGenerator generator = KeyPairGenerator.getInstance("RSA");
+    generator.initialize(1024);
+    Path privateKey = keyDirectory.resolve("signing.key");
+    Files.write(privateKey, generator.generateKeyPair().getPrivate().getEncoded());
 
-    SecurityConfiguration configuration =
-        SecurityConfiguration.load(settings(privateKey), configurationFolder);
+    Algorithm algorithm =
+        SecurityConfiguration.load(settings(privateKey), configurationFolder).algorithmRSA();
 
-    assertThat(configuration.rsaPrivateKey()).isEqualTo(keyPair.getPrivate());
-    assertThat(configuration.rsaPublicKey()).isEqualTo(keyPair.getPublic());
+    String token = JWT.create().sign(algorithm);
+    assertThat(JWT.require(algorithm).build().verify(token).getAlgorithm()).isEqualTo("RS512");
+  }
+
+  @Test
+  void rejectsDanglingPrivateKeySymlinkWithRecoveryMessage() throws Exception {
+    Path privateKeyFile = configurationFolder.resolve("private_key.der");
+    Files.createSymbolicLink(privateKeyFile, keyDirectory.resolve("missing.der"));
+
+    assertThatThrownBy(() -> new SecurityConfiguration(configurationFolder))
+        .isInstanceOf(IllegalStateException.class)
+        .hasMessageContaining(privateKeyFile.toAbsolutePath().toString())
+        .hasMessageContaining("dangling symbolic link")
+        .hasMessageContaining("restore its target or remove the link");
+    assertThat(Files.isSymbolicLink(privateKeyFile)).isTrue();
   }
 
   // Each row hits a different way a key file is unusable; the error names the file and nothing is
@@ -94,7 +114,9 @@ class SecurityConfigurationTest {
     "certificate only, No PRIVATE KEY PEM block",
     "garbage bytes, Cannot read the RSA private key",
     "EC key, expected an unencrypted RSA private key",
-    "non-CRT key, has no public exponent"
+    "non-CRT key, has no public exponent",
+    "512-bit key, is 512 bits",
+    "512-bit key in PEM, is 512 bits"
   })
   void rejectsAnUnusablePrivateKey(String problem, String message) throws Exception {
     byte[] der = newKeyPair().getPrivate().getEncoded();
@@ -115,6 +137,18 @@ class SecurityConfigurationTest {
             privateKey, pem("PRIVATE" + " KEY", ec.generateKeyPair().getPrivate().getEncoded()));
       }
       case "non-CRT key" -> Files.write(privateKey, nonCrtPrivateKey(newKeyPair()).getEncoded());
+      case "512-bit key" -> {
+        // RS512 cannot sign with a key this small, so loading it must fail, not the first token.
+        KeyPairGenerator small = KeyPairGenerator.getInstance("RSA");
+        small.initialize(512);
+        Files.write(privateKey, small.generateKeyPair().getPrivate().getEncoded());
+      }
+      case "512-bit key in PEM" -> {
+        KeyPairGenerator small = KeyPairGenerator.getInstance("RSA");
+        small.initialize(512);
+        Files.writeString(
+            privateKey, pem("PRIVATE" + " KEY", small.generateKeyPair().getPrivate().getEncoded()));
+      }
       default -> Files.write(privateKey, new byte[] {1, 2, 3});
     }
 
@@ -198,7 +232,7 @@ class SecurityConfigurationTest {
   }
 
   @Test
-  void leavesExistingPublicKeyWhenPrivateKeyIsMissing() throws Exception {
+  void replacesStalePublicKeyWhenGeneratingPrivateKey() throws Exception {
     KeyPair staleKeyPair = newKeyPair();
     Path publicKeyFile = configurationFolder.resolve("public_key.der");
     Files.write(publicKeyFile, staleKeyPair.getPublic().getEncoded());
@@ -206,7 +240,8 @@ class SecurityConfigurationTest {
     SecurityConfiguration configuration = new SecurityConfiguration(configurationFolder);
 
     assertThat(configuration.rsaPublicKey()).isNotEqualTo(staleKeyPair.getPublic());
-    assertThat(Files.readAllBytes(publicKeyFile)).isEqualTo(staleKeyPair.getPublic().getEncoded());
+    assertThat(Files.readAllBytes(publicKeyFile))
+        .isEqualTo(configuration.rsaPublicKey().getEncoded());
   }
 
   @Test
@@ -271,20 +306,57 @@ class SecurityConfigurationTest {
                 return new SecurityConfiguration(configurationFolder);
               });
 
-      SecurityConfiguration firstConfiguration = first.get(30, TimeUnit.SECONDS);
-      SecurityConfiguration secondConfiguration = second.get(30, TimeUnit.SECONDS);
-      assertThat(firstConfiguration.rsaPublicKey()).isEqualTo(secondConfiguration.rsaPublicKey());
-      assertThat(firstConfiguration.rsaPrivateKey()).isEqualTo(secondConfiguration.rsaPrivateKey());
+      first.get(30, TimeUnit.SECONDS);
+      second.get(30, TimeUnit.SECONDS);
+      SecurityConfiguration persistedConfiguration = new SecurityConfiguration(configurationFolder);
       assertThat(Files.readAllBytes(publicKeyFile))
-          .isEqualTo(firstConfiguration.rsaPublicKey().getEncoded());
+          .isEqualTo(persistedConfiguration.rsaPublicKey().getEncoded());
       assertThat(Files.readAllBytes(privateKeyFile))
-          .isEqualTo(firstConfiguration.rsaPrivateKey().getEncoded());
+          .isEqualTo(persistedConfiguration.rsaPrivateKey().getEncoded());
     } finally {
       executor.shutdownNow();
     }
     try (var files = Files.list(configurationFolder)) {
       assertThat(files).containsExactlyInAnyOrder(privateKeyFile, publicKeyFile);
     }
+  }
+
+  @Test
+  void generatedPrivateKeyStagingFileIsGitIgnored() throws Exception {
+    List<Path> stagedPrivateKeyFiles = new ArrayList<>();
+    try (MockedStatic<Files> files = mockStatic(Files.class, Mockito.CALLS_REAL_METHODS)) {
+      files
+          .when(
+              () ->
+                  Files.write(
+                      argThat(
+                          file ->
+                              file != null
+                                  && file.getParent().equals(configurationFolder)
+                                  && file.getFileName().toString().startsWith("private_key.der")),
+                      any(byte[].class)))
+          .thenAnswer(
+              invocation -> {
+                stagedPrivateKeyFiles.add(invocation.getArgument(0));
+                return invocation.callRealMethod();
+              });
+
+      new SecurityConfiguration(configurationFolder);
+    }
+
+    assertThat(stagedPrivateKeyFiles).hasSize(1);
+    Process root =
+        new ProcessBuilder("git", "rev-parse", "--show-toplevel")
+            .directory(new File(System.getProperty("user.dir")))
+            .start();
+    String repositoryRoot = new String(root.getInputStream().readAllBytes()).trim();
+    assertThat(root.waitFor()).isZero();
+    String stagedPath = "etc/conf/" + stagedPrivateKeyFiles.get(0).getFileName();
+    Process ignored =
+        new ProcessBuilder("git", "check-ignore", "-q", stagedPath)
+            .directory(new File(repositoryRoot))
+            .start();
+    assertThat(ignored.waitFor()).as("git check-ignore " + stagedPath).isZero();
   }
 
   @Test
@@ -358,7 +430,7 @@ class SecurityConfigurationTest {
     assertThatThrownBy(() -> new SecurityConfiguration(configurationFolder))
         .isInstanceOf(IllegalStateException.class)
         .hasMessageContaining(privateKeyFile.toAbsolutePath().toString())
-        .hasMessageContaining("cannot sign with SHA512withRSA")
+        .hasMessageContaining("which is 512 bits")
         .satisfies(error -> assertThat(error.getMessage()).doesNotContain("do not match"))
         .hasCauseInstanceOf(InvalidKeyException.class);
   }

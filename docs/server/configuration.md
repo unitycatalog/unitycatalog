@@ -86,9 +86,11 @@ The server config file is at the location `etc/conf/server.properties` (relative
     !!! warning "Deprecated: the generated signing key"
         When the key file is not set, the server signs with a key it keeps in `etc/conf`
         (`private_key.der`, `public_key.der`), generating the private key on first start. For CRT keys it derives
-        the public key and creates `public_key.der` only if missing; an existing non-CRT private key requires its
-        matching public key. With authorization enabled it logs a warning at each start. This still works, but is
+        the public key and creates the matching `public_key.der`; if it generates a private key, it replaces a stale
+        existing public key. An existing non-CRT private key requires its matching public key. With authorization
+        enabled it logs a warning at each start. This still works, but is
         deprecated; set the key file setting instead. A newly generated private key is readable by its owner only.
+        A dangling `private_key.der` symlink must be restored or removed before startup.
         Before rolling back to an earlier version, verify that `public_key.der` contains the public key for
         `private_key.der`; see
         [Upgrading](auth.md#upgrading) in the authentication docs.

@@ -755,8 +755,10 @@ public class UnityCatalogServer implements AutoCloseable {
      * Sets the folder for the {@code token.txt} the server writes when constructed and, unless
      * {@code server.token-signing-private-key-file} is set, the signing keys. The server generates
      * {@code private_key.der} if it is missing; for a CRT private key it derives the public key and
-     * writes {@code public_key.der} only if that file is missing. An existing non-CRT private key
-     * requires its matching public key file. Defaults to {@code etc/conf}.
+     * creates the matching {@code public_key.der}, replacing a stale compatibility file only when
+     * it generates a new private key. An existing non-CRT private key requires its matching public
+     * key file. Restore or remove a dangling {@code private_key.der} symlink before starting.
+     * Defaults to {@code etc/conf}.
      *
      * <p>Tests pass their own folder so concurrent servers do not share these files.
      *
