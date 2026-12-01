@@ -1,11 +1,10 @@
-# syntax=docker/dockerfile:1.7
+# syntax=docker/dockerfile:1.7@sha256:a57df69d0ea827fb7266491f2813635de6f17269be881f696fbfdf2d83dda33e
+
+FROM rust:1.88-bookworm@sha256:af306cfa71d987911a781c37b59d7d67d934f49684058f96cf72079c3626bfe0 AS build
 
 # The buf version web/bun.lock pins, which a local build.rs run uses.
-FROM bufbuild/buf:1.72.0 AS buf
-
-FROM rust:1.88-bookworm AS build
-
-COPY --from=buf /usr/local/bin/buf /usr/local/bin/buf
+COPY --from=bufbuild/buf:1.72.0@sha256:65bd496a89c762ad7151ca9e7d885a45dacb3671a8e8ec39738b9f844d3405ea \
+    /usr/local/bin/buf /usr/local/bin/buf
 
 ARG CARGO_REGISTRY_URL
 
@@ -30,7 +29,7 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
     && cargo "$@" build --locked --release --manifest-path server/Cargo.toml \
     && cp server/target/release/uc-ui-bridge /tmp/uc-ui-bridge
 
-FROM debian:bookworm-slim AS runtime
+FROM debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e AS runtime
 
 RUN apt-get update \
     && apt-get install --no-install-recommends -y ca-certificates curl \

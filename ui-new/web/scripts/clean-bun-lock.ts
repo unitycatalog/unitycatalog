@@ -12,6 +12,9 @@
  * resolutions are left untouched. Names, versions, dependency maps, and
  * integrity hashes are never modified.
  *
+ * It runs as the postinstall script, so `bun install`, `bun add`, and
+ * `bun update` leave bun.lock clean.
+ *
  * Usage:
  *   bun run scripts/clean-bun-lock.ts          # rewrite bun.lock in place
  *   bun run scripts/clean-bun-lock.ts --check   # exit 1 if proxy URLs exist (no write)
