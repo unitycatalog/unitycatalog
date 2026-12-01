@@ -1335,13 +1335,43 @@ kubectl create secret generic <name> --from-file=private_key.pem
 </td>
 		</tr>
 		<tr>
+			<td>server.log4j2ConfigOverride</td>
+			<td>string</td>
+			<td><pre lang="">
+not set
+</pre>
+</td>
+			<td>Server Log4j 2 configuration override
+
+Replaces the whole `server.log4j2.properties`, for example to log JSON:
+
+```yaml
+log4j2ConfigOverride: |
+  appender.console.type=Console
+  appender.console.name=Console
+  appender.console.layout.type=JsonLayout
+  appender.console.layout.compact=true
+  appender.console.layout.eventEol=true
+  rootLogger.level=info
+  rootLogger.appenderRef.console.ref=Console
+```
+
+The chart copies it as it is, so Log4j lookups such as `${hostName}` work. To keep the audit
+log of `server.audit.sink=io.unitycatalog.server.audit.FileAuditSink`, copy the `auditFile`
+appender and the `audit` logger from the chart's default.
+</td>
+		</tr>
+		<tr>
 			<td>server.logLevel</td>
 			<td>string</td>
 			<td><pre lang="">
 info
 </pre>
 </td>
-			<td>Log level for the server</td>
+			<td>Log level for the server
+
+Not used with `log4j2ConfigOverride`.
+</td>
 		</tr>
 		<tr>
 			<td>server.service.port</td>

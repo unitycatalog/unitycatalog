@@ -357,6 +357,14 @@ jobs:
               f && /- name:/ {f = 0} f && /mountPath:/ {sub(/^ *mountPath: /, ""); print}' <<<"$server")"
             [ "$mount_path" = "$key_file" ]
           done
+          # log4j2ConfigOverride replaces the whole Log4j 2 file, and a change to it restarts the server.
+          out="$(helm template uc helm --show-only templates/server/configmap.yaml \
+            --set-string 'server.log4j2ConfigOverride=rootLogger.level=warn')"
+          log4j2="$(sed -n '/server.log4j2.properties.template/,/^  [a-z]/p' <<<"$out")"
+          grep -qE '^    rootLogger\.level=warn$' <<<"$log4j2"
+          ! grep -qE 'appender\.|rootLogger\.level=info' <<<"$log4j2" || exit 1
+          [ "$(helm template uc helm --show-only templates/server/deployment.yaml | grep 'checksum/log4j2Config')" != \
+            "$(helm template uc helm --show-only templates/server/deployment.yaml --set-string 'server.log4j2ConfigOverride=rootLogger.level=warn' | grep 'checksum/log4j2Config')" ]
 
       - name: Build the server and UI images
         run: |
