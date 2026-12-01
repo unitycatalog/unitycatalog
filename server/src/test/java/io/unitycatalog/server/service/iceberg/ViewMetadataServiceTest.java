@@ -29,7 +29,8 @@ class ViewMetadataServiceTest {
         .updatedAt(100L)
         .viewDefinition(ViewMetadataService.sparkSql(request.viewVersion()))
         .columns(IcebergSchemaConverter.toColumnInfos(request.schema()))
-        .properties(ViewMetadataService.nativeProperties(request));
+        .properties(ViewMetadataService.nativeProperties(request))
+        .icebergViewContext(ViewMetadataService.context(request.viewVersion()));
   }
 
   @Test
@@ -219,5 +220,48 @@ class ViewMetadataServiceTest {
             .build();
     assertThat(ViewMetadataService.nativeProperties(request))
         .containsEntry("version.history.num-entries", "1");
+  }
+
+  @Test
+  void emptyNamespaceComponentsAreRejectedInsteadOfChangingMeaning() {
+    var request = IcebergViewTestUtils.request("v", "spark", "select 1 as id");
+    for (String catalog : new String[] {null, "saved_catalog"}) {
+      var version =
+          ImmutableViewVersion.builder()
+              .from(request.viewVersion())
+              .defaultCatalog(catalog)
+              .defaultNamespace(Namespace.of(""))
+              .build();
+      assertThatThrownBy(
+              () ->
+                  ViewMetadataService.nativeProperties(
+                      ImmutableCreateViewRequest.builder()
+                          .from(request)
+                          .viewVersion(version)
+                          .build()))
+          .isInstanceOf(BadRequestException.class)
+          .hasMessageContaining("namespace");
+    }
+  }
+
+  @Test
+  void acceptsTheSqlAndPropertyValueStorageBoundary() {
+    String text = "x".repeat(16777215);
+    var request = IcebergViewTestUtils.request("v", "spark", "select 1 as id");
+    var version =
+        ImmutableViewVersion.builder()
+            .from(request.viewVersion())
+            .representations(
+                List.of(
+                    ImmutableSQLViewRepresentation.builder().dialect("spark").sql(text).build()))
+            .build();
+    assertThat(ViewMetadataService.sparkSql(version)).isEqualTo(text);
+    assertThat(
+            ViewMetadataService.nativeProperties(
+                ImmutableCreateViewRequest.builder()
+                    .from(request)
+                    .properties(Map.of("key", text))
+                    .build()))
+        .containsEntry("key", text);
   }
 }

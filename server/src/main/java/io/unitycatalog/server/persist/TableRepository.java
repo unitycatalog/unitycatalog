@@ -19,6 +19,7 @@ import io.unitycatalog.server.model.ColumnInfo;
 import io.unitycatalog.server.model.CreateTable;
 import io.unitycatalog.server.model.DataSourceFormat;
 import io.unitycatalog.server.model.DependencyList;
+import io.unitycatalog.server.model.IcebergViewContext;
 import io.unitycatalog.server.model.ListTablesResponse;
 import io.unitycatalog.server.model.TableInfo;
 import io.unitycatalog.server.model.TableType;
@@ -49,6 +50,7 @@ import io.unitycatalog.server.utils.ValidationUtils;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.Date;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -263,11 +265,7 @@ public class TableRepository {
               tableInfo.getTableId(),
               Constants.TABLE,
               session);
-          if (tableInfo.getTableType() == TableType.VIEW
-              && tableInfo.getProperties().containsKey(Constants.ICEBERG_VIEW_DEFAULT_NAMESPACE)
-              && !isIcebergView(session, tableInfoDAO.getId())) {
-            tableInfo.getProperties().remove(Constants.ICEBERG_VIEW_DEFAULT_NAMESPACE);
-          }
+          attachIcebergViewContext(session, tableInfo);
           RepositoryUtils.attachDependencies(
               tableInfo, tableInfoDAO, session, repositories.getDependencyRepository());
           return tableInfo;
@@ -810,8 +808,47 @@ public class TableRepository {
         .anyMatch(p -> "origin".equals(p.getKey()) && "irc".equals(p.getValue()));
   }
 
+  private TableInfo attachIcebergViewContext(Session session, TableInfo info) {
+    if (info.getTableType() == TableType.VIEW) {
+      attachIcebergViewContext(
+          info,
+          PropertyDAO.toMap(
+              PropertyRepository.findProperties(
+                  session, UUID.fromString(info.getTableId()), ICEBERG_VIEW)));
+    }
+    return info;
+  }
+
+  private static void attachIcebergViewContext(TableInfo info, Map<String, String> state) {
+    if (info.getTableType() != TableType.VIEW || !"irc".equals(state.get("origin"))) {
+      return;
+    }
+    // Older experimental IRC rows kept context in TABLE properties. Only a private origin
+    // record permits interpreting that encoding; native user properties never select it.
+    boolean hasPrivateContext = state.containsKey("default_namespace");
+    Map<String, String> properties = info.getProperties();
+    String catalog =
+        hasPrivateContext
+            ? state.get("default_catalog")
+            : properties.get("view.catalogAndNamespace.part.0");
+    String namespace =
+        hasPrivateContext
+            ? state.get("default_namespace")
+            : catalog == null
+                ? properties.get("view.iceberg.defaultNamespace")
+                : "2".equals(properties.get("view.catalogAndNamespace.numParts"))
+                    ? properties.get("view.catalogAndNamespace.part.1")
+                    : "";
+    info.setIcebergViewContext(
+        new IcebergViewContext()
+            .defaultCatalog(catalog)
+            .defaultNamespace(
+                namespace == null || namespace.isEmpty() ? List.of() : List.of(namespace)));
+  }
+
   /** Create a view in the schema whose identity was authorized by the handler. */
-  public TableInfo createViewForIceberg(CreateTable request, UUID expectedSchemaId) {
+  public TableInfo createViewForIceberg(
+      CreateTable request, UUID expectedSchemaId, IcebergViewContext context) {
     if (request.getTableType() != TableType.VIEW) {
       throw new BaseException(ErrorCode.INVALID_ARGUMENT, "Expected an ordinary view");
     }
@@ -825,9 +862,16 @@ public class TableRepository {
                 ErrorCode.SCHEMA_NOT_FOUND,
                 "Schema not found: " + request.getCatalogName() + "." + request.getSchemaName());
           }
-          PropertyDAO.from(Map.of("origin", "irc"), dao.getId(), ICEBERG_VIEW)
-              .forEach(session::persist);
-          return info;
+          Map<String, String> state = new HashMap<>();
+          state.put("origin", "irc");
+          state.put(
+              "default_namespace",
+              context.getDefaultNamespace().isEmpty() ? "" : context.getDefaultNamespace().get(0));
+          if (context.getDefaultCatalog() != null) {
+            state.put("default_catalog", context.getDefaultCatalog());
+          }
+          PropertyDAO.from(state, dao.getId(), ICEBERG_VIEW).forEach(session::persist);
+          return info.icebergViewContext(context);
         });
   }
 
@@ -843,8 +887,13 @@ public class TableRepository {
           Map<String, String> properties =
               PropertyDAO.toMap(
                   PropertyRepository.findProperties(session, dao.getId(), Constants.TABLE));
+          Map<String, String> state =
+              PropertyDAO.toMap(
+                  PropertyRepository.findProperties(session, dao.getId(), ICEBERG_VIEW));
+          TableInfo info = dao.toTableInfo(true, catalog, schema).properties(properties);
+          attachIcebergViewContext(info, state);
           requireIcebergView(session, dao, name);
-          return dao.toTableInfo(true, catalog, schema).properties(properties);
+          return info;
         },
         "Failed to load view " + name,
         /* readOnly= */ true,
@@ -1328,6 +1377,14 @@ public class TableRepository {
                 session,
                 tableInfoDAOList.stream().map(TableInfoDAO::getId).toList(),
                 Constants.TABLE);
+    Map<UUID, List<PropertyDAO>> icebergStateByViewId =
+        PropertyRepository.findPropertiesByEntityIds(
+            session,
+            tableInfoDAOList.stream()
+                .filter(dao -> TableType.VIEW.getValue().equals(dao.getType()))
+                .map(TableInfoDAO::getId)
+                .toList(),
+            ICEBERG_VIEW);
     Map<UUID, List<DependencyDAO>> dependenciesByViewId =
         repositories
             .getDependencyRepository()
@@ -1351,6 +1408,9 @@ public class TableRepository {
         tableInfo.setViewDependencies(
             new DependencyList().dependencies(DependencyDAO.toDependencyList(dependencies)));
       }
+      attachIcebergViewContext(
+          tableInfo,
+          PropertyDAO.toMap(icebergStateByViewId.getOrDefault(tableInfoDAO.getId(), List.of())));
       result.add(tableInfo);
     }
     return new ListTablesResponse().tables(result).nextPageToken(nextPageToken);
@@ -1387,8 +1447,9 @@ public class TableRepository {
           TableInfo result = dao.toTableInfo(true, parts[0], parts[1]);
           RepositoryUtils.attachDependencies(
               result, dao, session, repositories.getDependencyRepository());
-          return RepositoryUtils.attachProperties(
+          RepositoryUtils.attachProperties(
               result, TableInfo::setProperties, result.getTableId(), Constants.TABLE, session);
+          return attachIcebergViewContext(session, result);
         },
         "Failed to update table owner",
         /* readOnly= */ false,

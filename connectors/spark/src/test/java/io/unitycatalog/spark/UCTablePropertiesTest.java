@@ -69,23 +69,44 @@ public class UCTablePropertiesTest {
   }
 
   @Test
-  public void viewContextRequiresCompleteSparkPartsAndKeepsRelativeNamespacesSeparate() {
+  public void viewContextRequiresCompleteSparkPartsAndTrustsOnlyServerContext() {
     var properties = new java.util.HashMap<String, String>();
+    var table =
+        new io.unitycatalog.client.model.TableInfo()
+            .tableType(io.unitycatalog.client.model.TableType.VIEW);
+    properties.put("view.iceberg.defaultNamespace", "user_value");
+    assertThat(UCViewProperties.extractCreationContext(properties, "reader", table).isEmpty())
+        .isTrue();
+    table.icebergViewContext(
+        new io.unitycatalog.client.model.IcebergViewContext()
+            .defaultNamespace(java.util.List.of("source")));
+    var context = UCViewProperties.extractCreationContext(properties, "reader", table).get();
+    assertThat(context._1()).isEqualTo("reader");
+    assertThat(context._2()).containsExactly("source");
+    table.tableType(io.unitycatalog.client.model.TableType.METRIC_VIEW);
+    assertThat(UCViewProperties.extractCreationContext(properties, "reader", table).isEmpty())
+        .isTrue();
+    table.tableType(io.unitycatalog.client.model.TableType.VIEW);
+    for (String count : java.util.List.of("-1", "invalid")) {
+      properties.put("view.catalogAndNamespace.numParts", count);
+      org.assertj.core.api.Assertions.assertThatThrownBy(
+              () -> UCViewProperties.extractCreationContext(properties, "reader", table))
+          .isInstanceOf(IllegalStateException.class)
+          .hasMessageContaining("Corrupted view metadata");
+    }
+    properties.put("view.catalogAndNamespace.numParts", "0");
+    assertThat(UCViewProperties.extractCreationContext(properties, "reader", table).isEmpty())
+        .isTrue();
     properties.put("view.catalogAndNamespace.numParts", "2");
     properties.put("view.catalogAndNamespace.part.1", "s");
     org.assertj.core.api.Assertions.assertThatThrownBy(
-            () -> UCViewProperties.extractCreationContext(properties, "reader"))
+            () -> UCViewProperties.extractCreationContext(properties, "reader", table))
         .isInstanceOf(IllegalStateException.class)
         .hasMessageContaining("part.0");
-    properties.clear();
-    properties.put("view.iceberg.defaultNamespace", "source");
-    var context = UCViewProperties.extractCreationContext(properties, "reader").get();
-    assertThat(context._1()).isEqualTo("reader");
-    assertThat(context._2()).containsExactly("source");
-    properties.put("view.catalogAndNamespace.numParts", "2");
+    properties.remove("view.catalogAndNamespace.part.1");
     properties.put("view.catalogAndNamespace.part.0", "saved");
     org.assertj.core.api.Assertions.assertThatThrownBy(
-            () -> UCViewProperties.extractCreationContext(properties, "reader"))
+            () -> UCViewProperties.extractCreationContext(properties, "reader", table))
         .isInstanceOf(IllegalStateException.class)
         .hasMessageContaining("part.1");
   }

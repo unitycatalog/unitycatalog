@@ -516,4 +516,94 @@ public class IcebergSchemaConverterTest {
         .isInstanceOf(BadRequestException.class)
         .hasMessageContaining("type representations disagree");
   }
+
+  @Test
+  void decimalAliasesAndDefaultArgumentsDescribeTheSameType() {
+    for (var spelling :
+        List.of(
+            List.of("NUMERIC(8,2)", "decimal(8,2)"),
+            List.of("DEC(8,2)", "decimal(8,2)"),
+            List.of("DECIMAL(8)", "decimal(8,0)"),
+            List.of("DECIMAL", "decimal(10,0)"))) {
+      var column =
+          nativeColumn(
+                  "{\"name\":\"v\",\"type\":\""
+                      + spelling.get(1)
+                      + "\",\"nullable\":false,\"metadata\":{}}")
+              .typeText(spelling.get(0))
+              .typeName(ColumnTypeName.DECIMAL);
+      assertThat(IcebergSchemaConverter.toIcebergSchema(List.of(column)).columns()).hasSize(1);
+    }
+  }
+
+  @Test
+  void malformedQuotedFieldNamesProduceARequestError() {
+    var column =
+        nativeColumn(
+                """
+                {"name":"v","type":{"type":"struct","fields":[{"name":"x","type":"integer"}]},
+                 "nullable":false,"metadata":{}}
+                """)
+            .typeText("struct<`:int>");
+    assertThatThrownBy(() -> IcebergSchemaConverter.toIcebergSchema(List.of(column)))
+        .isInstanceOf(BadRequestException.class);
+  }
+
+  @Test
+  void acceptsNativeCatalogStringsWithoutReinterpretingFieldNames() {
+    var column =
+        nativeColumn(
+                """
+                {"name":"v","type":{"type":"struct","fields":[
+                 {"name":"numeric field","type":"integer"}]},
+                 "nullable":false,"metadata":{}}
+                """)
+            .typeText("struct<numeric field:int>");
+    assertThat(IcebergSchemaConverter.toIcebergSchema(List.of(column)).findType("v.numeric field"))
+        .isEqualTo(Types.IntegerType.get());
+    column.typeText("struct<decimal field:int>");
+    assertThatThrownBy(() -> IcebergSchemaConverter.toIcebergSchema(List.of(column)))
+        .isInstanceOf(BadRequestException.class);
+  }
+
+  @Test
+  void acceptsTheColumnCommentStorageBoundary() {
+    String comment = "a".repeat(65535);
+    assertThat(
+            IcebergSchemaConverter.toViewColumnInfos(
+                    new Schema(Types.NestedField.optional(1, "id", Types.LongType.get(), comment)))
+                .get(0)
+                .getComment())
+        .isEqualTo(comment);
+  }
+
+  @Test
+  void typeMetadataAcceptsItsExactStorageBoundaries() {
+    for (String unit : List.of("x", "`")) {
+      var small =
+          new Schema(
+              Types.NestedField.optional(
+                  1,
+                  "v",
+                  Types.StructType.of(Types.NestedField.optional(2, unit, Types.LongType.get()))));
+      var smallColumn = IcebergSchemaConverter.toColumnInfos(small).get(0);
+      boolean jsonBoundary = unit.equals("x");
+      int overhead =
+          jsonBoundary
+              ? smallColumn.getTypeJson().length() - 1
+              : smallColumn.getTypeText().length() - 2;
+      int nameLength = (16777215 - overhead) / (jsonBoundary ? 1 : 2);
+      var schema =
+          new Schema(
+              Types.NestedField.optional(
+                  1,
+                  "v",
+                  Types.StructType.of(
+                      Types.NestedField.optional(
+                          2, unit.repeat(nameLength), Types.LongType.get()))));
+      var column = IcebergSchemaConverter.toViewColumnInfos(schema).get(0);
+      assertThat((jsonBoundary ? column.getTypeJson() : column.getTypeText()).length())
+          .isEqualTo(16777215);
+    }
+  }
 }

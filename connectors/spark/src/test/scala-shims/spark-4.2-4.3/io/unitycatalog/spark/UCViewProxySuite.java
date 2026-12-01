@@ -950,6 +950,38 @@ public class UCViewProxySuite {
         .isEqualTo("COMPENSATION");
   }
 
+  @Test
+  public void relativeIrcContextUsesTheReaderRegistrationAndRequiresEverySparkPart()
+      throws Exception {
+    var row =
+        stubPlainView()
+            .catalogName("backend_catalog")
+            .properties(Map.of("view.iceberg.defaultNamespace", "user_schema"))
+            .icebergViewContext(
+                new io.unitycatalog.client.model.IcebergViewContext()
+                    .defaultNamespace(List.of("source_schema")));
+    var loaded = proxyViews.loadView(Identifier.of(NAMESPACE, "v1"));
+    assertThat(loaded.currentCatalog()).isEqualTo(CATALOG_NAME);
+    assertThat(loaded.currentNamespace()).containsExactly("source_schema");
+    assertThat(loaded.properties()).containsEntry("view.iceberg.defaultNamespace", "user_schema");
+    for (var properties :
+        List.of(
+            Map.of(
+                "view.catalogAndNamespace.numParts",
+                "2",
+                "view.catalogAndNamespace.part.1",
+                "source_schema"),
+            Map.of(
+                "view.catalogAndNamespace.numParts",
+                "2",
+                "view.catalogAndNamespace.part.0",
+                "saved_catalog"))) {
+      row.properties(properties);
+      assertThatThrownBy(() -> proxyViews.loadView(Identifier.of(NAMESPACE, "v1")))
+          .hasMessageContaining("Corrupted view metadata");
+    }
+  }
+
   private static final String PLAIN_VIEW_QUERY = "SELECT 1 AS c";
 
   /** A plain-view builder matching {@link #stubPlainView()} (single int column {@code c}). */
@@ -974,22 +1006,22 @@ public class UCViewProxySuite {
   /** Builds a UC {@code VIEW} row named {@code v1} matching {@link #plainViewBuilder()}. */
   private static TableInfo plainViewRow() {
     return new TableInfo()
-            .catalogName(CATALOG_NAME)
-            .schemaName(SCHEMA_NAME)
-            .name("v1")
-            .tableType(TableType.VIEW)
-            .viewDefinition(PLAIN_VIEW_QUERY)
-            .columns(
-                List.of(
-                    new ColumnInfo()
-                        .name("c")
-                        .typeName(ColumnTypeName.INT)
-                        .typeText("int")
-                        .typeJson(
-                            "{\"name\":\"c\",\"type\":\"integer\",\"nullable\":true,"
-                                + "\"metadata\":{}}")
-                        .nullable(true)
-                        .position(0)));
+        .catalogName(CATALOG_NAME)
+        .schemaName(SCHEMA_NAME)
+        .name("v1")
+        .tableType(TableType.VIEW)
+        .viewDefinition(PLAIN_VIEW_QUERY)
+        .columns(
+            List.of(
+                new ColumnInfo()
+                    .name("c")
+                    .typeName(ColumnTypeName.INT)
+                    .typeText("int")
+                    .typeJson(
+                        "{\"name\":\"c\",\"type\":\"integer\",\"nullable\":true,"
+                            + "\"metadata\":{}}")
+                    .nullable(true)
+                    .position(0)));
   }
 
   private static void setCatalogField(UCSingleCatalog catalog, String fieldName, Object value) {
@@ -999,6 +1031,17 @@ public class UCViewProxySuite {
       field.set(catalog, value);
     } catch (ReflectiveOperationException e) {
       throw new RuntimeException(e);
+    }
+  }
+
+  @Test
+  public void legacyAndMetricViewsIgnoreTheUserRelativeNamespaceProperty() throws Exception {
+    var row = stubPlainView().properties(Map.of("view.iceberg.defaultNamespace", "archive"));
+    for (var type : List.of(TableType.VIEW, TableType.METRIC_VIEW)) {
+      row.tableType(type);
+      var loaded = proxyViews.loadView(Identifier.of(NAMESPACE, "v1"));
+      assertThat(loaded.currentNamespace()).containsExactly(SCHEMA_NAME);
+      assertThat(loaded.properties()).containsEntry("view.iceberg.defaultNamespace", "archive");
     }
   }
 }

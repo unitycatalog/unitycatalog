@@ -1,9 +1,10 @@
 package io.unitycatalog.server.service.iceberg;
 
 import com.google.common.hash.Hashing;
+import io.unitycatalog.server.model.IcebergViewContext;
 import io.unitycatalog.server.model.TableInfo;
 import io.unitycatalog.server.persist.dao.PropertyDAO;
-import io.unitycatalog.server.utils.Constants;
+import io.unitycatalog.server.persist.dao.TableInfoDAO;
 import java.nio.charset.StandardCharsets;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -26,8 +27,6 @@ import org.apache.iceberg.view.ViewVersion;
 
 /** Projects Spark view metadata from the canonical UC row and its columns and properties. */
 public final class ViewMetadataService {
-  private static final String DEFAULT_NAMESPACE = Constants.ICEBERG_VIEW_DEFAULT_NAMESPACE;
-
   private static final String CONTEXT_COUNT = "view.catalogAndNamespace.numParts";
   private static final String CONTEXT_PART = "view.catalogAndNamespace.part.";
 
@@ -41,7 +40,7 @@ public final class ViewMetadataService {
       throw new BadRequestException(
           "Views require exactly one nonempty SQL representation with dialect spark");
     }
-    validateText("View SQL", sql.sql(), 16777215);
+    validateText("View SQL", sql.sql(), TableInfoDAO.MAX_VIEW_DEFINITION_LENGTH);
     return sql.sql();
   }
 
@@ -50,9 +49,7 @@ public final class ViewMetadataService {
       throw new BadRequestException(
           "Spark view.* properties are server-owned on the Iceberg view API");
     }
-    if (request.viewVersion().defaultNamespace().length() > 1) {
-      throw new BadRequestException("Only single-level view namespaces are supported");
-    }
+    context(request.viewVersion());
     if (request.schema().columns().isEmpty()) {
       throw new BadRequestException("Views require at least one output column");
     }
@@ -61,18 +58,16 @@ public final class ViewMetadataService {
     }
     Map<String, String> properties = new HashMap<>(request.properties());
     ViewVersion version = request.viewVersion();
-    // Keep Spark's numbered context complete; an absent catalog uses a separate encoding.
-    if (version.defaultCatalog() == null) {
-      properties.put(
-          DEFAULT_NAMESPACE,
-          version.defaultNamespace().isEmpty() ? "" : version.defaultNamespace().level(0));
-    } else {
+    // Complete Spark context also supports older connectors when a catalog was supplied.
+    if (version.defaultCatalog() != null) {
       properties.put(CONTEXT_COUNT, Integer.toString(1 + version.defaultNamespace().length()));
       properties.put(CONTEXT_PART + "0", version.defaultCatalog());
       for (int i = 0; i < version.defaultNamespace().length(); i++) {
         properties.put(CONTEXT_PART + (i + 1), version.defaultNamespace().level(i));
       }
     }
+    // Match Iceberg's safe schema binding when the UC connector reads an IRC-created view.
+    properties.put("view.schemaMode", "BINDING");
     // Spark sends SELECT output names separately from the (possibly aliased) view schema.
     String queryNames = request.properties().get("spark.query-column-names");
     List<String> names =
@@ -101,9 +96,9 @@ public final class ViewMetadataService {
             throw new BadRequestException(
                 "View property keys must be distinct ignoring case: %s", key);
           }
-          validateText("View property value", value, 16777215);
+          validateText("View property value", value, PropertyDAO.MAX_VALUE_LENGTH);
         });
-    validateText("View comment", properties.get("comment"), 65535);
+    validateText("View comment", properties.remove("comment"), TableInfoDAO.MAX_COMMENT_LENGTH);
     try {
       if (PropertyUtil.propertyAsInt(
               properties,
@@ -119,6 +114,24 @@ public final class ViewMetadataService {
         "%s must be a positive integer", ViewProperties.VERSION_HISTORY_SIZE);
   }
 
+  /** Server-owned context; it is not part of the native create request's property map. */
+  public static IcebergViewContext context(ViewVersion version) {
+    if (version.defaultNamespace().length() > 1) {
+      throw new BadRequestException("Only single-level view namespaces are supported");
+    }
+    if ((!version.defaultNamespace().isEmpty() && version.defaultNamespace().level(0).isEmpty())
+        || (version.defaultCatalog() != null && version.defaultCatalog().isBlank())) {
+      throw new BadRequestException("View catalog and namespace components cannot be empty");
+    }
+    validateText("View default catalog", version.defaultCatalog(), PropertyDAO.MAX_VALUE_LENGTH);
+    for (String part : version.defaultNamespace().levels()) {
+      validateText("View default namespace", part, PropertyDAO.MAX_VALUE_LENGTH);
+    }
+    return new IcebergViewContext()
+        .defaultCatalog(version.defaultCatalog())
+        .defaultNamespace(List.of(version.defaultNamespace().levels()));
+  }
+
   private static void validateText(String field, String value, int maxBytes) {
     if (value != null
         && (value.indexOf('\0') >= 0 || value.getBytes(StandardCharsets.UTF_8).length > maxBytes)) {
@@ -130,15 +143,12 @@ public final class ViewMetadataService {
   /** CREATE assigns version 1 and LOAD rebuilds that version from UC. */
   public static ViewMetadata from(TableInfo view) {
     Map<String, String> properties = new TreeMap<>(view.getProperties());
-    String catalog = properties.get(CONTEXT_PART + "0");
-    String savedNamespace =
-        catalog == null
-            ? properties.get(DEFAULT_NAMESPACE)
-            : "2".equals(properties.get(CONTEXT_COUNT)) ? properties.get(CONTEXT_PART + "1") : "";
-    Namespace namespace =
-        savedNamespace == null || savedNamespace.isEmpty()
-            ? Namespace.empty()
-            : Namespace.of(savedNamespace);
+    IcebergViewContext context = view.getIcebergViewContext();
+    if (context == null) {
+      throw new BadRequestException("IRC view creation context is missing; recreate the view");
+    }
+    String catalog = context.getDefaultCatalog();
+    Namespace namespace = Namespace.of(context.getDefaultNamespace().toArray(String[]::new));
     properties.keySet().removeIf(key -> key.startsWith("view."));
     if (view.getComment() != null) {
       properties.put("comment", view.getComment());

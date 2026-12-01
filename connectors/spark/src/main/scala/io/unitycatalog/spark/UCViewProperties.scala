@@ -3,6 +3,9 @@ package io.unitycatalog.spark
 import java.util
 
 import scala.collection.JavaConverters._
+import scala.util.Try
+
+import io.unitycatalog.client.model.{TableInfo, TableType}
 
 import org.apache.spark.sql.catalyst.catalog.CatalogTable
 
@@ -79,14 +82,19 @@ private[spark] object UCViewProperties {
     }
   }
 
-  /** Returns the persisted creation-time catalog and namespace when present. */
+  /** Returns complete saved Spark context or the server-provided IRC creation context. */
   def extractCreationContext(
       properties: util.Map[String, String],
-      fallbackCatalog: String): Option[(String, Array[String])] = {
+      fallbackCatalog: String,
+      table: TableInfo): Option[(String, Array[String])] = {
     // Spark's numbered context is complete whenever present, including on legacy native rows.
     if (properties.containsKey(CatalogTable.VIEW_CATALOG_AND_NAMESPACE)) {
       Option(properties.get(CatalogTable.VIEW_CATALOG_AND_NAMESPACE)).flatMap { numParts =>
-        val count = numParts.toInt
+        val count = Try(numParts.toInt).getOrElse(
+          throw new IllegalStateException("Corrupted view metadata: invalid catalog/namespace count"))
+        if (count < 0) {
+          throw new IllegalStateException("Corrupted view metadata: negative catalog/namespace count")
+        }
         if (count == 0) {
           None
         } else {
@@ -100,9 +108,11 @@ private[spark] object UCViewProperties {
         }
       }
     } else {
-      Option(properties.get("view.iceberg.defaultNamespace")).map { namespace =>
-        (fallbackCatalog, if (namespace.isEmpty) Array.empty[String] else Array(namespace))
-      }
+      Option(table).filter(_.getTableType == TableType.VIEW)
+        .flatMap(t => Option(t.getIcebergViewContext)).map { context =>
+          (Option(context.getDefaultCatalog).getOrElse(fallbackCatalog),
+            context.getDefaultNamespace.asScala.toArray)
+        }
     }
   }
 
@@ -116,7 +126,6 @@ private[spark] object UCViewProperties {
     properties.remove(CatalogTable.VIEW_QUERY_OUTPUT_NUM_COLUMNS)
     properties.keySet().removeIf(_.startsWith(CatalogTable.VIEW_QUERY_OUTPUT_COLUMN_NAME_PREFIX))
     properties.remove(CatalogTable.VIEW_CATALOG_AND_NAMESPACE)
-    properties.remove("view.iceberg.defaultNamespace")
     properties.keySet().removeIf(_.startsWith(CatalogTable.VIEW_CATALOG_AND_NAMESPACE_PART_PREFIX))
   }
 }

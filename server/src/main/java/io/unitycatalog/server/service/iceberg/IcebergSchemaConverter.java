@@ -12,6 +12,7 @@ import io.unitycatalog.server.delta.model.DeltaStructField;
 import io.unitycatalog.server.delta.model.DeltaStructType;
 import io.unitycatalog.server.model.ColumnInfo;
 import io.unitycatalog.server.model.ColumnTypeName;
+import io.unitycatalog.server.persist.dao.ColumnInfoDAO;
 import io.unitycatalog.server.persist.dao.IdentifiableDAO;
 import io.unitycatalog.server.utils.ColumnUtils;
 import java.nio.charset.StandardCharsets;
@@ -42,13 +43,13 @@ import org.apache.iceberg.types.Types;
 public final class IcebergSchemaConverter {
 
   private static final ObjectMapper MAPPER = new ObjectMapper();
-  private static final Pattern DDL_TOKEN = Pattern.compile("`(?:``|[^`])*`|[\\p{L}\\p{N}_]+|\\S");
+  private static final Pattern DDL_TOKEN = Pattern.compile("`(?:``|[^`])*+`|[\\p{L}\\p{N}_]+|\\S");
   private static final Pattern UNQUOTED_IDENTIFIER = Pattern.compile("[A-Za-z_][A-Za-z0-9_]*");
 
   // UC's Spark connector can preserve a collation only in type_text. Skip quoted field names.
   private static final Pattern STRING_COLLATION =
       Pattern.compile(
-          "`(?:``|[^`])*`|\\bstring\\s+collate\\s+([\\w.]+)(?=\\s*[,>]|\\s*$)",
+          "`(?:``|[^`])*+`|\\bstring\\s+collate\\s+([\\w.]+)(?=\\s*[,>]|\\s*$)",
           Pattern.CASE_INSENSITIVE);
 
   private IcebergSchemaConverter() {}
@@ -91,9 +92,9 @@ public final class IcebergSchemaConverter {
             "Column names must fit in %s UTF-16 units without NUL",
             IdentifiableDAO.MAX_NAME_LENGTH);
       }
-      validateViewText("Column comments", column.getComment(), 65535);
-      validateViewText("Column type metadata", column.getTypeText(), 16777215);
-      validateViewText("Column type metadata", column.getTypeJson(), 16777215);
+      validateViewText("Column comments", column.getComment(), ColumnInfoDAO.MAX_COMMENT_LENGTH);
+      validateViewText("Column type metadata", column.getTypeText(), ColumnInfoDAO.MAX_TYPE_LENGTH);
+      validateViewText("Column type metadata", column.getTypeJson(), ColumnInfoDAO.MAX_TYPE_LENGTH);
     }
     if (!TypeUtil.assignIncreasingFreshIds(schema)
         .sameSchema(TypeUtil.assignIncreasingFreshIds(toIcebergSchema(columns)))) {
@@ -125,6 +126,7 @@ public final class IcebergSchemaConverter {
         DeltaStructField field = ColumnUtils.toStructField(column);
         validateNativeField(field);
         if (column.getTypeText() != null
+            && !column.getTypeText().equals(ColumnUtils.toCatalogString(field.getType()))
             && STRING_COLLATION
                 .matcher(column.getTypeText())
                 .results()
@@ -134,7 +136,7 @@ public final class IcebergSchemaConverter {
         }
         int id = ids.incrementAndGet();
         Type type = toIcebergType(field.getType(), ids);
-        validateTypeRepresentations(column, type);
+        validateTypeRepresentations(column, field.getType(), type);
         fields.add(
             Types.NestedField.of(
                 id,
@@ -155,8 +157,10 @@ public final class IcebergSchemaConverter {
     }
   }
 
-  private static void validateTypeRepresentations(ColumnInfo column, Type type) {
+  private static void validateTypeRepresentations(
+      ColumnInfo column, DeltaDataType storedType, Type type) {
     if ((column.getTypeText() != null
+            && !column.getTypeText().equals(ColumnUtils.toCatalogString(storedType))
             && !ddlTokens(column.getTypeText()).equals(ddlTokens(typeText(type))))
         || (column.getTypeName() != null && column.getTypeName() != typeName(type))) {
       throw new BadRequestException(
@@ -176,6 +180,10 @@ public final class IcebergSchemaConverter {
     List<String> result = new ArrayList<>();
     for (int i = 0; i < tokens.size(); i++) {
       String token = tokens.get(i);
+      if (token.startsWith("`") && (token.length() < 2 || !token.endsWith("`"))) {
+        throw new BadRequestException(
+            "Malformed native view type text: unmatched quoted field name");
+      }
       if (i + 1 < tokens.size() && ":".equals(tokens.get(i + 1))) {
         result.add(
             token.startsWith("`")
@@ -184,6 +192,29 @@ public final class IcebergSchemaConverter {
         continue;
       }
       String lower = token.toLowerCase(Locale.ROOT);
+      if (List.of("decimal", "numeric", "dec").contains(lower)) {
+        int precision = 10;
+        int scale = 0;
+        try {
+          if (i + 1 < tokens.size() && "(".equals(tokens.get(i + 1))) {
+            precision = Integer.parseInt(tokens.get(i + 2));
+            i += 3;
+            if (",".equals(tokens.get(i))) {
+              scale = Integer.parseInt(tokens.get(i + 1));
+              i += 2;
+            }
+            if (!")".equals(tokens.get(i))) {
+              throw new BadRequestException("Malformed native view decimal type text");
+            }
+          }
+        } catch (NumberFormatException | IndexOutOfBoundsException e) {
+          throw new BadRequestException(e, "Malformed native view decimal type text");
+        }
+        result.addAll(
+            List.of(
+                "decimal", "(", Integer.toString(precision), ",", Integer.toString(scale), ")"));
+        continue;
+      }
       if (i > 0
           && "string".equalsIgnoreCase(tokens.get(i - 1))
           && "collate".equals(lower)
@@ -336,7 +367,7 @@ public final class IcebergSchemaConverter {
     };
   }
 
-  private static String typeText(Type type) {
+  static String typeText(Type type) {
     return switch (type.typeId()) {
       case STRUCT ->
           ((Types.StructType) type)

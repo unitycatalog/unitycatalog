@@ -1896,6 +1896,27 @@ components:
           type: string
         view_dependencies:
           "$ref": "#/components/schemas/DependencyList"
+        iceberg_view_context:
+          readOnly: true
+          $ref: '#/components/schemas/IcebergViewContext'
+    IcebergViewContext:
+      description: >-
+        Server-owned creation context for an ordinary view created through the Iceberg REST
+        catalog. Returned only with full metadata access. Native clients cannot supply this
+        context through CreateTable or user properties. An absent default_catalog resolves
+        against the reader's catalog registration.
+      type: object
+      required:
+        - default_namespace
+      properties:
+        default_catalog:
+          type: string
+        default_namespace:
+          type: array
+          maxItems: 1
+          items:
+            type: string
+            minLength: 1
     CreateTable:
       type: object
       properties:

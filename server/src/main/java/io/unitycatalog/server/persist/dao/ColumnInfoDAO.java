@@ -35,6 +35,9 @@ import lombok.experimental.SuperBuilder;
 @ToString
 @SuperBuilder
 public class ColumnInfoDAO extends IdentifiableDAO {
+  public static final int MAX_TYPE_LENGTH = 16777215;
+  public static final int MAX_COMMENT_LENGTH = 65535;
+
   @ManyToOne
   @JoinColumn(name = "table_id", nullable = false, referencedColumnName = "id")
   private TableInfoDAO table;
@@ -43,10 +46,10 @@ public class ColumnInfoDAO extends IdentifiableDAO {
   private short ordinalPosition;
 
   @Lob
-  @Column(name = "type_text", nullable = false, length = 16777215)
+  @Column(name = "type_text", nullable = false, length = MAX_TYPE_LENGTH)
   private String typeText;
 
-  @Column(name = "type_json", nullable = false, length = 16777215)
+  @Column(name = "type_json", nullable = false, length = MAX_TYPE_LENGTH)
   private String typeJson;
 
   @Column(name = "type_name", nullable = false, length = 32)
@@ -64,7 +67,7 @@ public class ColumnInfoDAO extends IdentifiableDAO {
   @Column(name = "nullable", nullable = false)
   private boolean nullable;
 
-  @Column(name = "comment", length = 65535)
+  @Column(name = "comment", length = MAX_COMMENT_LENGTH)
   private String comment;
 
   @Column(name = "partition_index")
