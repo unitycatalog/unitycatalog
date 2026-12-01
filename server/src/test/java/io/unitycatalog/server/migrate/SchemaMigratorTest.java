@@ -121,7 +121,8 @@ public class SchemaMigratorTest {
   }
 
   @Test
-  void upgradeKeepsDuplicateTableNamesAndAllowsStartup(@TempDir Path storageRoot) {
+  void upgradeKeepsDuplicateTableNamesAndAllowsStartup(
+      @TempDir Path storageRoot, @TempDir Path configurationFolder) {
     UpgradeTestUtils.createBaselineSchema(db);
     UUID schema = UUID.randomUUID();
     List<UUID> ids = List.of(UUID.randomUUID(), UUID.randomUUID());
@@ -140,7 +141,7 @@ public class SchemaMigratorTest {
             });
 
     new SchemaMigrator(db.dataSource()).upgradeSchema();
-    try (TestServer ignored = TestServer.start(db, storageRoot);
+    try (TestServer ignored = TestServer.start(db, storageRoot, configurationFolder);
         Session session = db.sessionFactory().openSession()) {
       for (UUID id : ids) {
         var table = session.get(TableInfoDAO.class, id);
