@@ -704,11 +704,19 @@ ucdb
 not set
 </pre>
 </td>
-			<td>Postgres params
+			<td>PostgreSQL JDBC URL params
+
+With `ssl.enabled`, the chart sets `sslmode` and `sslrootcert`, and the render fails when a parameter here
+repeats one of them. A name with `&`, `=`, `$`, a backslash or a control character also fails the render, since
+it could add a parameter of its own. So does `dbname`, `host` or `port` in any case, or `PGDBNAME`, `PGHOST`
+or `PGPORT`, since the driver would connect to it instead of `host`, `port` and `dbName`.
+Each value must be a string, number or boolean, not a map or list. Quote numbers, for
+example `socketTimeout: "1000000"`, or pass them with `--set-string`, since Helm reads an unquoted number
+from a values file as a float and renders 1000000 as `1e+06`.
 
 Example:
 ```yaml
-params:
+extraParams:
   sslfactory: my.custom.SSLFactory
 ```
 </td>
@@ -780,7 +788,7 @@ verify-full
 			<td>server.db.postgresqlConfig.ssl.rootCert</td>
 			<td>string</td>
 			<td><pre lang="">
-public root CAs
+not set, and rootCert or rootCertConfigMapName is required when ssl is enabled
 </pre>
 </td>
 			<td>PostgreSQL SSL root certificate
@@ -1012,7 +1020,8 @@ not set
 			<td>Tag for the server image
 
 Use the server image from the same release as the chart. The chart passes secrets to
-the server as environment variables that older server images don't read.
+the server as environment variables that older server images don't read. The chart also
+sets the token signing key file, which older server images ignore.
 </td>
 		</tr>
 		<tr>
@@ -1298,7 +1307,10 @@ true
 </td>
 			<td>Create keypair secret
 
-If set to true, the secret will be created with a random keypair
+If set to true, the chart creates the secret with a random private key on install and keeps
+it on upgrade. **Deprecated:** a later release will stop generating the key. Set `create` to
+false and `name` to the secret the chart generated (`<server full name>-jwt-key`), which
+keeps the current key, or to a secret you created; a new key makes existing tokens fail.
 </td>
 		</tr>
 		<tr>
@@ -1310,11 +1322,16 @@ derived from the chart parameters and metadata
 </td>
 			<td>Name of the keypair secret for JWT signing
 
-The secret must contain the following keys:
-- `private_key.der` or `private_key.pem`: Private key in DER or PEM format
-- `key_id.txt`: Key ID
+The secret must contain `private_key.pem` or `private_key.der`: the RSA private key the
+server signs its tokens with, in PEM, or in PKCS #8 DER. A `key_id.txt` key is
+ignored; keep it while you may still roll back to an earlier chart, which requires it.
 
-[Kubernetes docs](https://github.com/unitycatalog/unitycatalog/blob/main/server/src/main/java/io/unitycatalog/server/security/SecurityConfiguration.java)
+Create one with:
+
+```sh
+openssl genrsa -out private_key.pem 2048
+kubectl create secret generic <name> --from-file=private_key.pem
+```
 </td>
 		</tr>
 		<tr>

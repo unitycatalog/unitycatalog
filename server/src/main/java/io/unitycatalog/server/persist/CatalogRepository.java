@@ -20,6 +20,7 @@ import io.unitycatalog.server.utils.Constants;
 import io.unitycatalog.server.utils.IdentityUtils;
 import io.unitycatalog.server.utils.NormalizedURL;
 import io.unitycatalog.server.utils.ValidationUtils;
+import java.sql.Connection;
 import java.util.ArrayList;
 import java.util.Date;
 import java.util.List;
@@ -115,7 +116,7 @@ public class CatalogRepository {
     for (CatalogInfoDAO catalogInfoDAO : catalogInfoDAOList) {
       CatalogInfo catalogInfo = catalogInfoDAO.toCatalogInfo();
       RepositoryUtils.attachProperties(
-          catalogInfo, catalogInfo.getId(), Constants.CATALOG, session);
+          catalogInfo, CatalogInfo::setProperties, catalogInfo.getId(), Constants.CATALOG, session);
       result.add(catalogInfo);
     }
     return new ListCatalogsResponse().catalogs(result).nextPageToken(nextPageToken);
@@ -128,7 +129,11 @@ public class CatalogRepository {
           CatalogInfoDAO catalogInfoDAO = getCatalogDaoOrThrow(session, name);
           CatalogInfo catalogInfo = catalogInfoDAO.toCatalogInfo();
           return RepositoryUtils.attachProperties(
-              catalogInfo, catalogInfo.getId(), Constants.CATALOG, session);
+              catalogInfo,
+              CatalogInfo::setProperties,
+              catalogInfo.getId(),
+              Constants.CATALOG,
+              session);
         },
         "Failed to get catalog",
         /* readOnly= */ true);
@@ -173,7 +178,11 @@ public class CatalogRepository {
                   || updateCatalog.getProperties().isEmpty())) {
             CatalogInfo catalogInfo = catalogInfoDAO.toCatalogInfo();
             return RepositoryUtils.attachProperties(
-                catalogInfo, catalogInfo.getId(), Constants.CATALOG, session);
+                catalogInfo,
+                CatalogInfo::setProperties,
+                catalogInfo.getId(),
+                Constants.CATALOG,
+                session);
           }
           if (updateCatalog.getNewName() != null
               && RepositoryUtils.getCatalogDaoOpt(session, updateCatalog.getNewName())
@@ -201,10 +210,17 @@ public class CatalogRepository {
           session.merge(catalogInfoDAO);
           CatalogInfo catalogInfo = catalogInfoDAO.toCatalogInfo();
           return RepositoryUtils.attachProperties(
-              catalogInfo, catalogInfo.getId(), Constants.CATALOG, session);
+              catalogInfo,
+              CatalogInfo::setProperties,
+              catalogInfo.getId(),
+              Constants.CATALOG,
+              session);
         },
         "Failed to update catalog",
-        /* readOnly= */ false);
+        /* readOnly= */ false,
+        updateCatalog.getOwner() == null
+            ? Optional.empty()
+            : Optional.of(Connection.TRANSACTION_READ_COMMITTED));
   }
 
   public List<DeletedResource> deleteCatalog(String name, boolean force) {

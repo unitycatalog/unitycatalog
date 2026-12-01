@@ -45,6 +45,22 @@ public class TransactionManager {
   }
 
   /**
+   * Rolls back any implicit transaction and sets isolation. Call before starting a transaction or
+   * changing data. The pool restores isolation when the connection returns.
+   */
+  public static void setIsolationLevel(Session session, int isolationLevel) {
+    // Without autocommit, a pooled connection may carry an open implicit transaction. H2 applies
+    // the isolation change to the NEXT transaction, so that transaction must end first.
+    session.doWork(
+        connection -> {
+          if (!connection.getAutoCommit()) {
+            connection.rollback();
+          }
+          connection.setTransactionIsolation(isolationLevel);
+        });
+  }
+
+  /**
    * Executes a database operation with transaction management and optional custom isolation level.
    *
    * <p>A failure to set the isolation level or begin the transaction is thrown as-is, as is a
@@ -52,6 +68,11 @@ public class TransactionManager {
    * operation's error, and a failed session close to the exception thrown. When that exception is a
    * 4xx or a {@link TransactionRollbackException}, which the error handler does not log, it is
    * logged as a warning with these failures.
+   *
+   * <p>A {@link BaseException} with a 4xx status means nothing was committed: it comes only from
+   * the operation or from a database error that {@link DatabaseErrors} maps, both raised before or
+   * during the commit, never after it. Callers rely on this to undo the side effects of a rejected
+   * write, so a failure whose commit outcome is unknown must not be mapped to a 4xx.
    *
    * @param sessionFactory the Hibernate session factory
    * @param operation the database operation to execute
@@ -79,22 +100,8 @@ public class TransactionManager {
         session.setDefaultReadOnly(true);
       }
 
-      // Set the custom isolation level if specified. Hikari resets it when the connection returns
-      // to the pool.
-      // IMPORTANT: without autocommit, a pooled connection may carry an open implicit transaction
-      // from its prior use. H2's setTransactionIsolation() takes effect for the NEXT transaction,
-      // not the current implicit one, so that transaction has to end first or REPEATABLE_READ
-      // reads can see stale data from before the connection was returned to the pool. MySQL and
-      // PostgreSQL reject rollback() on an autocommit connection, so only roll back when there is
-      // something to end.
       if (isolationLevel.isPresent()) {
-        session.doWork(
-            connection -> {
-              if (!connection.getAutoCommit()) {
-                connection.rollback();
-              }
-              connection.setTransactionIsolation(isolationLevel.get());
-            });
+        setIsolationLevel(session, isolationLevel.get());
       }
 
       Transaction tx = session.beginTransaction();
