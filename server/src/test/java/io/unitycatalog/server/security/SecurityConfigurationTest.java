@@ -3,6 +3,8 @@ package io.unitycatalog.server.security;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
+import com.auth0.jwt.JWT;
+import com.auth0.jwt.algorithms.Algorithm;
 import io.unitycatalog.server.utils.ServerProperties;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -55,6 +57,21 @@ class SecurityConfigurationTest {
     }
   }
 
+  // Keys under 2048 bits that can still sign with RS512 must keep loading.
+  @Test
+  void signsWithA1024BitPrivateKey() throws Exception {
+    KeyPairGenerator generator = KeyPairGenerator.getInstance("RSA");
+    generator.initialize(1024);
+    Path privateKey = keyDirectory.resolve("signing.key");
+    Files.write(privateKey, generator.generateKeyPair().getPrivate().getEncoded());
+
+    Algorithm algorithm =
+        SecurityConfiguration.load(settings(privateKey), configurationFolder).algorithmRSA();
+
+    String token = JWT.create().sign(algorithm);
+    assertThat(JWT.require(algorithm).build().verify(token).getAlgorithm()).isEqualTo("RS512");
+  }
+
   // Each row hits a different way a key file is unusable; the error names the file and nothing is
   // written to the configuration folder.
   @ParameterizedTest
@@ -63,7 +80,9 @@ class SecurityConfigurationTest {
     "encrypted PKCS #1, is encrypted",
     "certificate only, No PRIVATE KEY PEM block",
     "garbage bytes, Cannot read the RSA private key",
-    "EC key, expected an unencrypted RSA private key"
+    "EC key, expected an unencrypted RSA private key",
+    "512-bit key, is 512 bits",
+    "512-bit key in PEM, is 512 bits"
   })
   void rejectsAnUnusablePrivateKey(String problem, String message) throws Exception {
     byte[] der = newKeyPair().getPrivate().getEncoded();
@@ -82,6 +101,18 @@ class SecurityConfigurationTest {
         ec.initialize(256);
         Files.writeString(
             privateKey, pem("PRIVATE" + " KEY", ec.generateKeyPair().getPrivate().getEncoded()));
+      }
+      case "512-bit key" -> {
+        // RS512 cannot sign with a key this small, so loading it must fail, not the first token.
+        KeyPairGenerator small = KeyPairGenerator.getInstance("RSA");
+        small.initialize(512);
+        Files.write(privateKey, small.generateKeyPair().getPrivate().getEncoded());
+      }
+      case "512-bit key in PEM" -> {
+        KeyPairGenerator small = KeyPairGenerator.getInstance("RSA");
+        small.initialize(512);
+        Files.writeString(
+            privateKey, pem("PRIVATE" + " KEY", small.generateKeyPair().getPrivate().getEncoded()));
       }
       default -> Files.write(privateKey, new byte[] {1, 2, 3});
     }
