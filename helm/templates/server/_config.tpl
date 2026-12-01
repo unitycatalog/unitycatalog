@@ -42,6 +42,9 @@ gcs.jsonKeyFilePath.{{ $index }}={{ include "unitycatalog.server.gcsKeyFilePath"
 {{- end }}
 
 {{- define "unitycatalog.server.hibernateConfigTemplate" -}}
+{{- if and .Values.server.db.overrideConfig .Values.server.db.extraProperties }}
+{{- fail "server.db.extraProperties is not used with server.db.overrideConfig: put the properties in overrideConfig" }}
+{{- end }}
 {{- if .Values.server.db.overrideConfig -}}
 {{ .Values.server.db.overrideConfig }}
 {{- else if eq .Values.server.db.type "file" -}}
@@ -110,6 +113,18 @@ hibernate.archive.autodetection=class
 hibernate.use_sql_comments=true
 org.hibernate.SQL=INFO
 org.hibernate.type.descriptor.sql.BasicBinder=TRACE
+
+{{- range $key, $value := .Values.server.db.extraProperties }}
+{{- if has $key (list "hibernate.connection.driver_class" "hibernate.connection.url" "hibernate.connection.user" "hibernate.connection.password") }}
+{{- fail (printf "server.db.extraProperties.%s is set by the chart: use server.db.type and the database's config, and passwordSecretName for the password" $key) }}
+{{- end }}
+{{- /* The init container runs envsubst on the file, and the server reads it with Properties.load. */}}
+{{- if or (regexMatch "[\\s=:$\\\\[:cntrl:]]" $key) (regexMatch "[$\\\\[:cntrl:]]" (toString $value)) }}
+{{- fail (printf "server.db.extraProperties.%q: a name cannot contain whitespace, = or :, and neither a name nor a value can contain $, a backslash or a control character" $key) }}
+{{- end }}
+{{- /* A YAML number is a float64, which prints a large whole number as 1.8e+06. */}}
+{{ $key }}={{ if and (kindIs "float64" $value) (eq $value (float64 (int64 $value))) }}{{ int64 $value }}{{ else }}{{ $value }}{{ end }}
+{{- end }}
 {{- end }}
 
 {{- define "unitycatalog.server.log4j2ConfigTemplate" -}}

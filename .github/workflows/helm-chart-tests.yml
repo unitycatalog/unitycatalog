@@ -357,6 +357,30 @@ jobs:
               f && /- name:/ {f = 0} f && /mountPath:/ {sub(/^ *mountPath: /, ""); print}' <<<"$server")"
             [ "$mount_path" = "$key_file" ]
           done
+          # server.db.extraProperties follow the chart's hibernate properties, with whole numbers as integers.
+          extra_file="$(mktemp)"
+          printf 'server:\n  db:\n    extraProperties:\n      hibernate.hikari.maxLifetime: 1800000\n      hibernate.show_sql: true\n' > "$extra_file"
+          for values in "" "-f helm/ci/postgresql-values.yaml" "-f helm/ci/mysql-values.yaml"; do
+            out="$(helm template uc helm $values -f "$extra_file" --show-only templates/server/configmap.yaml)"
+            grep -qE '^ *hibernate\.hikari\.maxLifetime=1800000$' <<<"$out"
+            [ "$(sed -n 's/^ *hibernate\.show_sql=//p' <<<"$out" | tail -n 1)" = true ]
+          done
+          # The connection properties come from the database's values, and the file is read with Properties.load.
+          # A values file, since --set reads = and a backslash itself.
+          for entry in '"hibernate.connection.url": x' '"hibernate.connection.password": x' '"bad key": x' \
+            '"key=x": x' '"key:x": x' '"key": "a$b"' '"key": "a\\b"'; do
+            printf 'server:\n  db:\n    extraProperties:\n      %s\n' "$entry" > "$extra_file"
+            if err="$(helm template uc helm -f helm/ci/postgresql-values.yaml -f "$extra_file" 2>&1)"; then
+              echo "::error::server.db.extraProperties accepted $entry"; exit 1
+            fi
+            grep -qF 'server.db.extraProperties.' <<<"$err"
+          done
+          printf 'server:\n  db:\n    extraProperties:\n      hibernate.hikari.maximumPoolSize: 5\n' > "$extra_file"
+          if err="$(helm template uc helm -f "$extra_file" \
+            --set-string 'server.db.overrideConfig=hibernate.connection.url=jdbc\:h2\:mem\:uc' 2>&1)"; then
+            exit 1
+          fi
+          grep -qF 'server.db.extraProperties is not used with server.db.overrideConfig' <<<"$err"
 
       - name: Build the server and UI images
         run: |

@@ -498,6 +498,28 @@ another. The chart passes the key to the server container as
 </td>
 		</tr>
 		<tr>
+			<td>server.db.extraProperties</td>
+			<td>object</td>
+			<td><pre lang="">
+not set
+</pre>
+</td>
+			<td>Extra properties that will be added to hibernate.properties
+
+Example:
+```yaml
+extraProperties:
+  hibernate.hikari.maximumPoolSize: 20
+  hibernate.hikari.maxLifetime: 1800000
+```
+
+They come after the chart's own properties, so they override them, except the connection
+driver, URL, user and password, which come from `db.type` and the database's config. The
+server passes each `hibernate.hikari.*` property to its connection pool. Not used with
+`overrideConfig`.
+</td>
+		</tr>
+		<tr>
 			<td>server.db.fileConfig.persistence.accessModes</td>
 			<td>array</td>
 			<td><pre lang="json">
