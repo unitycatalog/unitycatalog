@@ -33,11 +33,13 @@ import io.unitycatalog.server.service.iceberg.MetadataService;
 import io.unitycatalog.server.service.iceberg.TableConfigService;
 import io.unitycatalog.server.utils.NormalizedURL;
 import io.unitycatalog.server.utils.ServerProperties;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Supplier;
 import java.util.stream.Stream;
@@ -68,6 +70,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.MethodSource;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.ArgumentCaptor;
 
 public class IcebergRestCatalogServiceTest {
@@ -97,6 +100,7 @@ public class IcebergRestCatalogServiceTest {
   private final AtomicReference<String> metadataPointer = new AtomicReference<>();
   private final Set<String> inMemoryFiles = ConcurrentHashMap.newKeySet();
   private final Set<String> undeletableFiles = ConcurrentHashMap.newKeySet();
+  private final List<List<String>> bulkDeletes = new CopyOnWriteArrayList<>();
   private IcebergRestCatalogService service;
 
   @BeforeEach
@@ -486,34 +490,103 @@ public class IcebergRestCatalogServiceTest {
   }
 
   @Test
-  public void updateTableDeletesDroppedMetadataFilesInBulkWhenTheFileIOSupportsIt() {
+  public void updateTableDeletesSeveralDroppedMetadataFilesInOneBulkCallWhenTheFileIOSupportsIt() {
     String first = metadataFile(0);
     IcebergRestCatalogService inMemory =
         inMemoryMetadataService(
-            newTable(DELETE_AFTER_COMMIT_KEEPING_ONE), first, BulkOnlyFileIO::new);
-
+            newTable(
+                Map.of(
+                    TableProperties.METADATA_DELETE_AFTER_COMMIT_ENABLED, "true",
+                    TableProperties.METADATA_PREVIOUS_VERSIONS_MAX, "3")),
+            first,
+            BulkOnlyFileIO::new);
     String second = commitProperty(inMemory, "1");
     String third = commitProperty(inMemory, "2");
     String current = commitProperty(inMemory, "3");
 
+    commitProperties(inMemory, Map.of(TableProperties.METADATA_PREVIOUS_VERSIONS_MAX, "1"));
+
+    assertThat(bulkDeletes)
+        .singleElement()
+        .asList()
+        .containsExactlyInAnyOrder(first, second, third);
     assertThat(Stream.of(first, second, third, current).map(IN_MEMORY::fileExists).toList())
-        .containsExactly(false, false, true, true);
+        .containsExactly(false, false, false, true);
+  }
+
+  /** The value of the delete-after-commit property before and after a commit that drops files. */
+  static Stream<Arguments> deleteAfterCommitTransitions() {
+    return Stream.of(Arguments.of("false", "true", false), Arguments.of("true", "false", true));
+  }
+
+  @ParameterizedTest
+  @MethodSource("deleteAfterCommitTransitions")
+  public void updateTableFollowsTheDeleteAfterCommitSettingThatTheCommitStores(
+      String before, String after, boolean droppedFilesRemain) {
+    String first = metadataFile(0);
+    IcebergRestCatalogService inMemory =
+        inMemoryMetadataService(
+            newTable(
+                Map.of(
+                    TableProperties.METADATA_DELETE_AFTER_COMMIT_ENABLED,
+                    before,
+                    TableProperties.METADATA_PREVIOUS_VERSIONS_MAX,
+                    "3")),
+            first,
+            TrackingFileIO::new);
+    String second = commitProperty(inMemory, "1");
+    String third = commitProperty(inMemory, "2");
+    String current = commitProperty(inMemory, "3");
+
+    commitProperties(
+        inMemory,
+        Map.of(
+            TableProperties.METADATA_DELETE_AFTER_COMMIT_ENABLED,
+            after,
+            TableProperties.METADATA_PREVIOUS_VERSIONS_MAX,
+            "1"));
+
+    assertThat(Stream.of(first, second, third).map(IN_MEMORY::fileExists).toList())
+        .containsOnly(droppedFilesRemain);
+    assertThat(IN_MEMORY.fileExists(current)).isTrue();
   }
 
   @Test
-  public void updateTableKeepsTheMetadataLogWhenTheCommitIsRejected() {
+  public void updateTableDeletesNothingOnACommitThatChangesNothing() {
+    String first = metadataFile(0);
+    IcebergRestCatalogService inMemory =
+        inMemoryMetadataService(
+            newTable(DELETE_AFTER_COMMIT_KEEPING_ONE), first, TrackingFileIO::new);
+    String current = commitProperty(inMemory, "1");
+
+    inMemory.updateTable("cat", "ns", "tbl", new UpdateTableRequest(List.of(), List.of()));
+
+    assertThat(metadataPointer.get()).isEqualTo(current);
+    assertThat(Stream.of(first, current).map(IN_MEMORY::fileExists).toList())
+        .containsExactly(true, true);
+  }
+
+  /** A commit that the repository rejects, and one whose outcome is unknown. */
+  static Stream<Arguments> failedCommits() {
+    return Stream.of(
+        Arguments.of(new BaseException(ErrorCode.UPDATE_REQUIREMENT_CONFLICT, "conflict")),
+        Arguments.of(new RuntimeException("connection reset")));
+  }
+
+  @ParameterizedTest
+  @MethodSource("failedCommits")
+  public void updateTableKeepsTheMetadataLogWhenTheCommitFails(RuntimeException failure) {
     String first = metadataFile(0);
     IcebergRestCatalogService inMemory =
         inMemoryMetadataService(
             newTable(DELETE_AFTER_COMMIT_KEEPING_ONE), first, TrackingFileIO::new);
     String second = commitProperty(inMemory, "1");
     String current = commitProperty(inMemory, "2");
-    BaseException conflict = new BaseException(ErrorCode.UPDATE_REQUIREMENT_CONFLICT, "conflict");
-    doThrow(conflict)
+    doThrow(failure)
         .when(tableRepository)
         .commitIcebergTable(any(), any(), any(), any(), any(), any(), any());
 
-    assertThatThrownBy(() -> commitProperty(inMemory, "3")).isSameAs(conflict);
+    assertThatThrownBy(() -> commitProperty(inMemory, "3")).isSameAs(failure);
     assertThat(Stream.of(first, second, current).map(IN_MEMORY::fileExists).toList())
         .containsExactly(false, true, true);
   }
@@ -533,7 +606,19 @@ public class IcebergRestCatalogServiceTest {
         Arguments.of(
             "s3a://bucket/table/metadata/00000-a.metadata.json",
             "s3a://bucket/table/metadata/00000-a.metadata.json"),
-        Arguments.of("s3://bucket/table/data/x.parquet", "s3://bucket/table/data/x.parquet"));
+        Arguments.of("s3://bucket/table/data/x.parquet", "s3://bucket/table/data/x.parquet"),
+        Arguments.of(
+            "s3://bucket/table/data/x.parquet?/00000-a.metadata.json",
+            "s3://bucket/table/data/x.parquet?/00000-a.metadata.json"),
+        Arguments.of(
+            "s3://bucket/table/data/x.parquet#/00000-a.metadata.json",
+            "s3://bucket/table/data/x.parquet#/00000-a.metadata.json"),
+        Arguments.of(
+            "s3://bucket/table/metadata/00000-a.metadata.json?",
+            "s3://bucket/table/metadata/00000-a.metadata.json?"),
+        Arguments.of(
+            "s3://bucket/table/metadata/00000-a.metadata.json#",
+            "s3://bucket/table/metadata/00000-a.metadata.json#"));
   }
 
   @ParameterizedTest
@@ -559,10 +644,38 @@ public class IcebergRestCatalogServiceTest {
     IcebergRestCatalogService inMemory =
         inMemoryMetadataService(withBothEntries, base, TrackingFileIO::new);
 
-    commitKeepingOneVersion(inMemory);
+    commitProperties(inMemory, Map.of(TableProperties.METADATA_PREVIOUS_VERSIONS_MAX, "1"));
 
     assertThat(Stream.of(namedLocation, inside, base).map(IN_MEMORY::fileExists).toList())
         .containsExactly(true, false, true);
+  }
+
+  @ParameterizedTest
+  @ValueSource(booleans = {true, false})
+  public void updateTableKeepsADroppedLogEntryThatTheLogStillNamesWithAnotherSpelling(
+      boolean droppedSpellingHasADotSegment) {
+    String retained = metadataFile(0);
+    String dotted = retained.replace("/metadata/", "/metadata/./");
+    addInMemoryFile(retained);
+    List<String> log =
+        droppedSpellingHasADotSegment ? List.of(dotted, retained) : List.of(retained, dotted);
+    TableMetadata withFirstEntry =
+        TableMetadata.buildFrom(
+                newTable(Map.of(TableProperties.METADATA_DELETE_AFTER_COMMIT_ENABLED, "true")))
+            .setPreviousFileLocation(log.get(0))
+            .setProperties(Map.of("k", "0"))
+            .build();
+    TableMetadata withBothEntries =
+        TableMetadata.buildFrom(withFirstEntry)
+            .setPreviousFileLocation(log.get(1))
+            .setProperties(Map.of("k", "1"))
+            .build();
+    IcebergRestCatalogService inMemory =
+        inMemoryMetadataService(withBothEntries, metadataFile(2), TrackingFileIO::new);
+
+    commitProperties(inMemory, Map.of(TableProperties.METADATA_PREVIOUS_VERSIONS_MAX, "2"));
+
+    assertThat(IN_MEMORY.fileExists(retained)).isTrue();
   }
 
   @Test
@@ -577,7 +690,7 @@ public class IcebergRestCatalogServiceTest {
     String third = commitProperty(inMemory, "2");
     undeletableFiles.add(first);
 
-    commitKeepingOneVersion(inMemory);
+    commitProperties(inMemory, Map.of(TableProperties.METADATA_PREVIOUS_VERSIONS_MAX, "1"));
 
     String current = metadataPointer.get();
     assertThat(current).isNotEqualTo(third);
@@ -631,26 +744,18 @@ public class IcebergRestCatalogServiceTest {
 
   /** Commits a new value of one table property and returns the table's metadata location. */
   private String commitProperty(IcebergRestCatalogService icebergService, String value) {
-    icebergService.updateTable(
-        "cat",
-        "ns",
-        "tbl",
-        new UpdateTableRequest(
-            List.of(), List.of(new MetadataUpdate.SetProperties(Map.of("k", value)))));
-    return metadataPointer.get();
+    return commitProperties(icebergService, Map.of("k", value));
   }
 
-  /** Commits a cut of the metadata log to one entry, which drops every older entry at once. */
-  private void commitKeepingOneVersion(IcebergRestCatalogService icebergService) {
+  /** Commits {@code properties} and returns the table's metadata location. */
+  private String commitProperties(
+      IcebergRestCatalogService icebergService, Map<String, String> properties) {
     icebergService.updateTable(
         "cat",
         "ns",
         "tbl",
-        new UpdateTableRequest(
-            List.of(),
-            List.of(
-                new MetadataUpdate.SetProperties(
-                    Map.of(TableProperties.METADATA_PREVIOUS_VERSIONS_MAX, "1")))));
+        new UpdateTableRequest(List.of(), List.of(new MetadataUpdate.SetProperties(properties))));
+    return metadataPointer.get();
   }
 
   /**
@@ -673,7 +778,10 @@ public class IcebergRestCatalogServiceTest {
     }
   }
 
-  /** A {@link TrackingFileIO} that deletes only in bulk, as an object store batch delete does. */
+  /**
+   * A {@link TrackingFileIO} that deletes only in bulk, as an object store batch delete does, and
+   * records each bulk call in {@link #bulkDeletes}.
+   */
   private class BulkOnlyFileIO extends TrackingFileIO implements SupportsBulkOperations {
     @Override
     public void deleteFile(String path) {
@@ -682,7 +790,10 @@ public class IcebergRestCatalogServiceTest {
 
     @Override
     public void deleteFiles(Iterable<String> paths) {
-      paths.forEach(super::deleteFile);
+      List<String> batch = new ArrayList<>();
+      paths.forEach(batch::add);
+      bulkDeletes.add(batch);
+      batch.forEach(super::deleteFile);
     }
   }
 

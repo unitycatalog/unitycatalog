@@ -7,6 +7,7 @@ import io.unitycatalog.server.service.credential.CredentialContext;
 import io.unitycatalog.server.utils.NormalizedURL;
 import io.unitycatalog.server.utils.UriScheme;
 import io.unitycatalog.server.utils.ValidationUtils;
+import java.net.URI;
 import java.nio.file.Paths;
 import java.util.List;
 import java.util.Map;
@@ -15,13 +16,12 @@ import java.util.UUID;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import java.util.stream.Collectors;
+import org.apache.iceberg.CatalogUtil;
 import org.apache.iceberg.TableMetadata;
 import org.apache.iceberg.TableMetadata.MetadataLogEntry;
 import org.apache.iceberg.TableMetadataParser;
 import org.apache.iceberg.TableProperties;
-import org.apache.iceberg.io.BulkDeletionFailureException;
 import org.apache.iceberg.io.FileIO;
-import org.apache.iceberg.io.SupportsBulkOperations;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -119,69 +119,59 @@ public class MetadataService {
         TableProperties.METADATA_DELETE_AFTER_COMMIT_ENABLED_DEFAULT)) {
       return;
     }
-    Set<String> kept =
+    Set<String> committedFiles =
         committed.previousFiles().stream().map(MetadataLogEntry::file).collect(Collectors.toSet());
+    Set<String> kept =
+        committedFiles.stream()
+            .filter(file -> isMetadataFileUnder(file, persistedTableLocation))
+            .map(file -> NormalizedURL.from(file).toString())
+            .collect(Collectors.toSet());
     Map<Boolean, List<String>> removedByDeletable =
         base.previousFiles().stream()
             .map(MetadataLogEntry::file)
-            .filter(file -> !kept.contains(file))
+            .filter(file -> !committedFiles.contains(file))
             .collect(
                 Collectors.partitioningBy(
                     file -> isMetadataFileUnder(file, persistedTableLocation)));
     List<String> skipped = removedByDeletable.get(false);
     if (!skipped.isEmpty()) {
       LOGGER.warn(
-          "Keeping metadata log entries {} that are not Iceberg metadata files under {}",
+          "Keeping metadata log entries {} that are not Iceberg metadata files under {}. Delete"
+              + " them from storage yourself if nothing else uses them.",
           skipped,
           persistedTableLocation);
     }
     List<String> deletable =
         removedByDeletable.get(true).stream()
             .map(file -> NormalizedURL.from(file).toString())
+            .filter(file -> !kept.contains(file))
+            .distinct()
             .toList();
     if (deletable.isEmpty()) {
       return;
     }
     try (FileIO fileIO =
         fileOperations.getFileIO(persistedTableLocation, CredentialContext.READ_WRITE)) {
-      deleteFiles(fileIO, deletable);
+      CatalogUtil.deleteFiles(fileIO, deletable, "metadata", /* concurrent= */ false);
     } catch (RuntimeException e) {
-      LOGGER.warn("Failed to delete Iceberg metadata files from {} after a commit", deletable, e);
+      LOGGER.warn(
+          "Failed to delete Iceberg metadata files {} after a commit. Delete them from storage to"
+              + " reclaim the space.",
+          deletable,
+          e);
     }
   }
 
   private static boolean isMetadataFileUnder(String file, NormalizedURL persistedTableLocation) {
     try {
       NormalizedURL location = NormalizedURL.from(file);
+      URI uri = location.toUri();
+      if (uri.getRawQuery() != null || uri.getRawFragment() != null) {
+        return false;
+      }
       validateMetadataLocation(location, persistedTableLocation);
       return parseMetadataVersion(location) >= 0;
     } catch (BaseException | IllegalArgumentException e) {
-      return false;
-    }
-  }
-
-  /**
-   * Deletes {@code files} in one bulk request when the FileIO supports it, as Iceberg does.
-   *
-   * @throws BulkDeletionFailureException if any file could not be deleted
-   */
-  private static void deleteFiles(FileIO fileIO, List<String> files) {
-    if (fileIO instanceof SupportsBulkOperations bulkOperations) {
-      bulkOperations.deleteFiles(files);
-      return;
-    }
-    long failures = files.stream().filter(file -> !tryDeleteFile(fileIO, file)).count();
-    if (failures > 0) {
-      throw new BulkDeletionFailureException((int) failures);
-    }
-  }
-
-  private static boolean tryDeleteFile(FileIO fileIO, String file) {
-    try {
-      fileIO.deleteFile(file);
-      return true;
-    } catch (RuntimeException e) {
-      LOGGER.debug("Failed to delete Iceberg metadata file {}", file, e);
       return false;
     }
   }
