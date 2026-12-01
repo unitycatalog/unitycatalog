@@ -175,11 +175,16 @@ public class CachingCloudCredentialVendorTest {
 
   private static CredentialContext s3CompatibleCtx(
       String fingerprint, String s3Endpoint, String s3Region) {
-    return s3CompatibleCtx(fingerprint, s3Endpoint, s3Region, /* isPathStyleAccess= */ true);
+    return s3CompatibleCtx(
+        fingerprint, s3Endpoint, s3Region, /* isPathStyleAccess= */ true, "location-1");
   }
 
   private static CredentialContext s3CompatibleCtx(
-      String fingerprint, String s3Endpoint, String s3Region, boolean isPathStyleAccess) {
+      String fingerprint,
+      String s3Endpoint,
+      String s3Region,
+      boolean isPathStyleAccess,
+      String externalLocationId) {
     CredentialDAO dao = mock(CredentialDAO.class);
     when(dao.getCredentialType()).thenReturn(CredentialDAO.CredentialType.S3_COMPATIBLE);
     when(dao.getId()).thenReturn(S3_ACCESS_KEY_ID);
@@ -193,7 +198,8 @@ public class CachingCloudCredentialVendorTest {
         Optional.of(dao),
         Optional.of(s3Endpoint),
         Optional.of(s3Region),
-        Optional.of(isPathStyleAccess));
+        Optional.of(isPathStyleAccess),
+        Optional.of(externalLocationId));
   }
 
   private static String accessKey(TemporaryCredentials credentials) {
@@ -238,7 +244,7 @@ public class CachingCloudCredentialVendorTest {
             perBucket("s3://bucket/data", "s3://bucket/other")),
         Arguments.of(
             "per-bucket config instead of a credential", original, perBucket(LOC.toString())),
-        // An s3_compatible_access_key credential: its stored value, its location's endpoint and
+        // An s3_compatible_access_key credential: its stored value, its location's id, endpoint and
         // addressing style, and the region the storage reports, which can follow the fallback
         // region at the same endpoint.
         Arguments.of(
@@ -257,12 +263,29 @@ public class CachingCloudCredentialVendorTest {
                 "fp-1",
                 "http://storage.example.com:9000",
                 "us-east-1",
-                /* isPathStyleAccess= */ true),
+                /* isPathStyleAccess= */ true,
+                "location-1"),
             s3CompatibleCtx(
                 "fp-1",
                 "http://storage.example.com:9000",
                 "us-east-1",
-                /* isPathStyleAccess= */ false)));
+                /* isPathStyleAccess= */ false,
+                "location-1")),
+        // A location recreated at the same URL, whose vend returns the new id.
+        Arguments.of(
+            "external location id",
+            s3CompatibleCtx(
+                "fp-1",
+                "http://storage.example.com:9000",
+                "us-east-1",
+                /* isPathStyleAccess= */ true,
+                "location-1"),
+            s3CompatibleCtx(
+                "fp-1",
+                "http://storage.example.com:9000",
+                "us-east-1",
+                /* isPathStyleAccess= */ true,
+                "location-2")));
   }
 
   /** A READ_ONLY context for {@code location} with no credential DAO (per-bucket config). */

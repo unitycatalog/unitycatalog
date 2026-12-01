@@ -3218,6 +3218,9 @@ components:
         the credentials, and must not send their requests to AWS S3.
       type: object
       properties:
+        external_location_id:
+          description: The id of the external location these settings come from.
+          type: string
         s3_compatible:
           $ref: '#/components/schemas/S3CompatibleSettings'
     S3CompatibleSettings:

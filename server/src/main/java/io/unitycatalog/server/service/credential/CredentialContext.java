@@ -47,6 +47,8 @@ public class CredentialContext {
   @Builder.Default private final Optional<String> s3Region = Optional.empty();
   // Whether requests to that S3 endpoint are path-style, set together with s3Endpoint.
   @Builder.Default private final Optional<Boolean> s3PathStyleAccess = Optional.empty();
+  // The id of the external location covering the path, set together with s3Endpoint.
+  @Builder.Default private final Optional<String> externalLocationId = Optional.empty();
 
   /**
    * Creates a CredentialContext for a single storage location that is not on S3-compatible storage.
@@ -59,7 +61,13 @@ public class CredentialContext {
   public static CredentialContext create(
       NormalizedURL location, Set<Privilege> privileges, Optional<CredentialDAO> credentialDAO) {
     return create(
-        location, privileges, credentialDAO, Optional.empty(), Optional.empty(), Optional.empty());
+        location,
+        privileges,
+        credentialDAO,
+        Optional.empty(),
+        Optional.empty(),
+        Optional.empty(),
+        Optional.empty());
   }
 
   /**
@@ -73,6 +81,7 @@ public class CredentialContext {
    * @param s3Endpoint the external location's S3 endpoint for S3-compatible storage, empty for AWS
    * @param s3Region the region of the storage at {@code s3Endpoint}, empty for AWS
    * @param s3PathStyleAccess whether requests to {@code s3Endpoint} are path-style, empty for AWS
+   * @param externalLocationId the id of the external location at {@code s3Endpoint}, empty for AWS
    * @return a new CredentialContext instance
    */
   public static CredentialContext create(
@@ -81,7 +90,8 @@ public class CredentialContext {
       Optional<CredentialDAO> credentialDAO,
       Optional<String> s3Endpoint,
       Optional<String> s3Region,
-      Optional<Boolean> s3PathStyleAccess) {
+      Optional<Boolean> s3PathStyleAccess,
+      Optional<String> externalLocationId) {
     URI locationURI = location.toUri();
     return CredentialContext.builder()
         .privileges(privileges)
@@ -92,6 +102,7 @@ public class CredentialContext {
         .s3Endpoint(s3Endpoint)
         .s3Region(s3Region)
         .s3PathStyleAccess(s3PathStyleAccess)
+        .externalLocationId(externalLocationId)
         .build();
   }
 }
