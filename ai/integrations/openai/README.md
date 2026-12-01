@@ -187,7 +187,9 @@ Construct the OpenAI response from the tool calling result
 # Create a message containing the result of the function call
 function_call_result_message = {
     "role": "tool",
-    "content": json.dumps({"content": result.value}),
+    "content": (
+        result.to_json() if result.error is not None else json.dumps({"content": result.value})
+    ),
     "tool_call_id": tool_call.id,
 }
 assistant_message = response.choices[0].message.to_dict()
@@ -231,4 +233,4 @@ If the response contains multiple choices, you could pass `choice_index` (starti
 
 #### Configurations for UC functions execution within Databricks
 
-We provide configurations for databricks client to control the function execution behaviors, check [function execution arguments section](../../README.md#function-execution-arguments-configuration).
+We provide configurations for databricks client to control the function execution behaviors, check [function execution arguments section](../../core/README.md#function-execution-arguments-configuration).

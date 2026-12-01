@@ -16,6 +16,7 @@ import io.unitycatalog.server.persist.utils.TransactionManager;
 import io.unitycatalog.server.utils.IdentityUtils;
 import io.unitycatalog.server.utils.NormalizedURL;
 import io.unitycatalog.server.utils.ValidationUtils;
+import java.sql.Connection;
 import java.util.ArrayList;
 import java.util.Date;
 import java.util.List;
@@ -99,6 +100,9 @@ public class VolumeRepository {
                   .volumeType(createVolumeRequest.getVolumeType().getValue())
                   .build();
           session.persist(volumeInfoDAO);
+          repositories
+              .getOwnershipRepository()
+              .initializeOwner(session, volumeInfoDAO.getId(), callerId, schemaId);
           LOGGER.info("Added volume: {}", volumeInfoDAO.getName());
           return volumeInfoDAO.toVolumeInfo(
               createVolumeRequest.getCatalogName(), createVolumeRequest.getSchemaName());
@@ -111,10 +115,8 @@ public class VolumeRepository {
     return TransactionManager.executeWithTransaction(
         sessionFactory,
         session -> {
-          String[] namespace = fullName.split("\\.");
-          if (namespace.length != 3) {
-            throw new BaseException(ErrorCode.INVALID_ARGUMENT, "Invalid volume name: " + fullName);
-          }
+          String[] namespace =
+              ValidationUtils.splitFullName(fullName, 3, "Invalid volume name: " + fullName);
           String catalogName = namespace[0];
           String schemaName = namespace[1];
           String volumeName = namespace[2];
@@ -171,15 +173,13 @@ public class VolumeRepository {
    * @param schemaName
    * @param maxResults
    * @param pageToken
-   * @param includeBrowse
    * @return
    */
   public ListVolumesResponseContent listVolumes(
       String catalogName,
       String schemaName,
       Optional<Integer> maxResults,
-      Optional<String> pageToken,
-      Optional<Boolean> includeBrowse) {
+      Optional<String> pageToken) {
     return TransactionManager.executeWithTransaction(
         sessionFactory,
         session -> {
@@ -212,11 +212,16 @@ public class VolumeRepository {
   }
 
   public VolumeInfo updateVolume(String name, UpdateVolumeRequestContent updateVolumeRequest) {
+    return updateVolume(name, updateVolumeRequest, () -> {});
+  }
+
+  public VolumeInfo updateVolume(
+      String name, UpdateVolumeRequestContent updateVolumeRequest, Runnable beforeCommit) {
     if (updateVolumeRequest.getNewName() != null) {
       ValidationUtils.validateSqlObjectName(updateVolumeRequest.getNewName());
     }
     String callerId = IdentityUtils.findPrincipalEmailAddress();
-    String[] namespace = name.split("\\.");
+    String[] namespace = ValidationUtils.splitFullName(name, 3, "Invalid volume name: " + name);
     String catalog = namespace[0], schema = namespace[1], volume = namespace[2];
 
     return TransactionManager.executeWithTransaction(
@@ -225,6 +230,13 @@ public class VolumeRepository {
           VolumeInfoDAO volumeInfo = getVolumeDAO(session, catalog, schema, volume);
           if (volumeInfo == null) {
             throw new BaseException(ErrorCode.NOT_FOUND, "Volume not found: " + name);
+          }
+          if (updateVolumeRequest.getOwner() != null) {
+            volumeInfo.setOwner(
+                repositories
+                    .getOwnershipRepository()
+                    .updateOwner(
+                        session, volumeInfo, updateVolumeRequest.getOwner(), beforeCommit));
           }
           if (updateVolumeRequest.getNewName() != null) {
             VolumeInfoDAO existingVolume =
@@ -236,6 +248,7 @@ public class VolumeRepository {
             }
           }
           if (updateVolumeRequest.getNewName() == null
+              && updateVolumeRequest.getOwner() == null
               && updateVolumeRequest.getComment() == null) {
             return volumeInfo.toVolumeInfo(catalog, schema);
           }
@@ -252,17 +265,18 @@ public class VolumeRepository {
           return volumeInfo.toVolumeInfo(catalog, schema);
         },
         "Failed to update volume",
-        /* readOnly= */ false);
+        /* readOnly= */ false,
+        updateVolumeRequest.getOwner() == null
+            ? Optional.empty()
+            : Optional.of(Connection.TRANSACTION_READ_COMMITTED));
   }
 
   public void deleteVolume(String name) {
     TransactionManager.executeWithTransaction(
         sessionFactory,
         session -> {
-          String[] namespace = name.split("\\.");
-          if (namespace.length != 3) {
-            throw new BaseException(ErrorCode.INVALID_ARGUMENT, "Invalid volume name: " + name);
-          }
+          String[] namespace =
+              ValidationUtils.splitFullName(name, 3, "Invalid volume name: " + name);
           String catalog = namespace[0], schema = namespace[1], volume = namespace[2];
           SchemaInfoDAO schemaInfo =
               repositories.getSchemaRepository().getSchemaDaoOrThrow(session, catalog, schema);

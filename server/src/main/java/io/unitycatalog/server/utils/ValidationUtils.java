@@ -2,6 +2,9 @@ package io.unitycatalog.server.utils;
 
 import io.unitycatalog.server.exception.BaseException;
 import io.unitycatalog.server.exception.ErrorCode;
+import java.net.URI;
+import java.net.URISyntaxException;
+import java.util.Arrays;
 import java.util.regex.Pattern;
 
 public class ValidationUtils {
@@ -60,6 +63,47 @@ public class ValidationUtils {
   }
 
   /**
+   * Checks that {@code value} is exactly {@code http[s]://host[:port]}, with a port from 1 to 65535
+   * if any, and without a path, user info, a query or a fragment, such as a storage service
+   * endpoint.
+   *
+   * @param value the URL to check
+   * @param fieldName the request field holding {@code value}, named in the error message
+   * @throws BaseException with INVALID_ARGUMENT if {@code value} is not an http(s) URL
+   */
+  public static void validateHttpUrl(String value, String fieldName) {
+    checkArgument(value != null && !value.isEmpty(), "%s is required.", fieldName);
+    URI uri;
+    try {
+      uri = new URI(value);
+    } catch (URISyntaxException e) {
+      throw new BaseException(ErrorCode.INVALID_ARGUMENT, "Invalid " + fieldName + ": not a URL.");
+    }
+    // Endpoints are returned to everyone who can read the credential, so they must not carry
+    // anything secret. The messages leave the value out, since a rejected one may.
+    checkArgument(
+        uri.getRawUserInfo() == null && uri.getRawQuery() == null && uri.getRawFragment() == null,
+        "Invalid %s: must not contain user info, a query or a fragment.",
+        fieldName);
+    checkArgument(
+        ("http".equalsIgnoreCase(uri.getScheme()) || "https".equalsIgnoreCase(uri.getScheme()))
+            && uri.getHost() != null
+            // No port is -1; java.net.URI accepts any number.
+            && (uri.getPort() == -1 || (uri.getPort() >= 1 && uri.getPort() <= 65535)),
+        "Invalid %s: must be an http or https URL with a host (a host name holds only letters,"
+            + " digits, '-' and '.') and, if any, a port from 1 to 65535.",
+        fieldName);
+    // Only the S3 and STS protocols are spoken to the host, at its root, as every engine reaches
+    // it: a path, even a lone "/", or an empty port would be joined differently by different
+    // clients.
+    checkArgument(
+        (uri.getRawPath() == null || uri.getRawPath().isEmpty())
+            && !uri.getRawAuthority().endsWith(":"),
+        "Invalid %s: must be http[s]://host[:port], without a path.",
+        fieldName);
+  }
+
+  /**
    * Checks that {@code value} is non-null. If null, throws a BaseException with INVALID_ARGUMENT
    * error code and the specified message. Returns the (non-null) value, mirroring Guava's {@code
    * Preconditions.checkNotNull}, so callers can write {@code Foo f = checkNotNull(...)} with the
@@ -75,5 +119,18 @@ public class ValidationUtils {
       throw new BaseException(ErrorCode.INVALID_ARGUMENT, message);
     }
     return value;
+  }
+
+  /**
+   * Splits a dotted full name into exactly {@code expectedParts} non-empty parts. Throws {@code
+   * INVALID_ARGUMENT} with {@code errorMessage} otherwise, including when any part is empty (such
+   * as {@code a..b} or a trailing dot).
+   */
+  public static String[] splitFullName(String fullName, int expectedParts, String errorMessage) {
+    String[] parts = fullName.split("\\.", -1);
+    if (parts.length != expectedParts || Arrays.stream(parts).anyMatch(String::isEmpty)) {
+      throw new BaseException(ErrorCode.INVALID_ARGUMENT, errorMessage);
+    }
+    return parts;
   }
 }

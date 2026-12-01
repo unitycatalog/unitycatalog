@@ -1,5 +1,7 @@
 etc/db/h2db.mv.db
 etc/db/h2db.trace.db
+# What a killed sample database build leaves behind
+etc/db/building-*
 mlflow.db
 target/
 
@@ -26,6 +28,7 @@ python_engine.log
 etc/conf/certs.json
 etc/conf/*.txt
 etc/conf/*.der
+etc/conf/*.pem
 connectors/spark/etc/conf/certs.json
 connectors/spark/etc/conf/*.txt
 connectors/spark/etc/conf/*.der
@@ -54,3 +57,7 @@ __pycache__
 dist/
 *.egg-info/
 Pipfile
+
+# ui
+node_modules/
+.npmrc

@@ -1,5 +1,6 @@
 package io.unitycatalog.server.utils;
 
+import com.linecorp.armeria.client.Endpoint;
 import io.unitycatalog.server.exception.BaseException;
 import io.unitycatalog.server.exception.ErrorCode;
 import io.unitycatalog.server.model.TableType;
@@ -21,10 +22,13 @@ import java.util.Arrays;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Properties;
 import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.function.IntPredicate;
+import java.util.regex.Pattern;
 import lombok.Getter;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -32,7 +36,27 @@ import org.slf4j.LoggerFactory;
 public class ServerProperties {
 
   private static final Logger LOGGER = LoggerFactory.getLogger(ServerProperties.class);
+
+  // Any key can also be set in the environment variable named by envName(key), such as
+  // UC_SERVER_CLIENT_SECRET or UC_S3_SECRETKEY_0. The prefix keeps variables that runtimes set for
+  // their own use, such as AWS_REGION, from changing settings.
+  private static final String ENV_PREFIX = "UC_";
+
+  /**
+   * Key of the database password in hibernate.properties; the environment variable named by {@link
+   * #envName} overrides it.
+   */
+  public static final String DB_PASSWORD_KEY = "hibernate.connection.password";
+
+  // Secrets, which log a deprecation warning when they are read from server.properties.
+  private static final Pattern SECRET_KEY =
+      Pattern.compile(
+          "server\\.client-secret|server\\.credential-encryption-key|aws\\.secretKey"
+              + "|(s3\\.secretKey|s3\\.sessionToken|adls\\.clientSecret)\\.\\d+");
+
   private final Properties properties = new Properties(generateDefaults());
+  private final Map<String, String> env;
+  private final Set<String> keysFromEnv = ConcurrentHashMap.newKeySet();
 
   /** Validator interface for property values */
   private interface PropertyValidator {
@@ -89,6 +113,32 @@ public class ServerProperties {
         throw new BaseException(
             ErrorCode.INVALID_ARGUMENT,
             String.format("Invalid URL '%s' for property '%s': %s", value, key, e.getMessage()));
+      }
+    }
+  }
+
+  /** Validator for OPA decision URLs that does not expose their values in errors. */
+  private static class OpaDecisionUrlValidator implements PropertyValidator {
+    @Override
+    public void validate(String key, String value) {
+      String invalidUrlMessage =
+          key + " must be an absolute HTTP or HTTPS URL without credentials or a fragment";
+      try {
+        URL url = new URL(value);
+        url.toURI();
+        if (!("http".equalsIgnoreCase(url.getProtocol())
+                || "https".equalsIgnoreCase(url.getProtocol()))
+            || url.getHost().isEmpty()
+            || url.getUserInfo() != null
+            || url.getRef() != null
+            || url.getPort() == 0
+            || url.getPort() > 65535) {
+          throw new BaseException(ErrorCode.INVALID_ARGUMENT, invalidUrlMessage);
+        }
+        Endpoint.parse(url.getAuthority());
+      } catch (MalformedURLException | URISyntaxException | IllegalArgumentException e) {
+        // Parser errors can contain credentials from the URL.
+        throw new BaseException(ErrorCode.INVALID_ARGUMENT, invalidUrlMessage);
       }
     }
   }
@@ -240,6 +290,13 @@ public class ServerProperties {
     SERVER_ENV("server.env", "dev", new EnumValidator(true, "dev", "prod", "test")),
     AUTHORIZATION_ENABLED(
         "server.authorization", "disable", new EnumValidator(true, "enable", "disable")),
+    AUTHORIZATION_PROVIDER(
+        "server.authorization.provider", "casbin", new EnumValidator(true, "casbin", "opa")),
+    OPA_DECISION_URL("server.authorization.opa.decision-url", new OpaDecisionUrlValidator()),
+    OPA_RESPONSE_TIMEOUT(
+        "server.authorization.opa.response-timeout", "PT5S", POSITIVE_DURATION_VALIDATOR),
+    STRICT_PRIVILEGE_CHECKS_ENABLED(
+        "server.authorization.strict-privilege-checks", "true", BOOLEAN_VALIDATOR),
     POLICY_REFRESH_ENABLED("server.authorization.policy-refresh", "false", BOOLEAN_VALIDATOR),
     POLICY_REFRESH_INTERVAL(
         "server.authorization.policy-refresh-interval", "PT1M", DURATION_VALIDATOR),
@@ -261,18 +318,25 @@ public class ServerProperties {
         "server.storage-credential-cache.max-size", "1000", POSITIVE_INTEGER_VALIDATOR),
     STORAGE_CREDENTIAL_CACHE_MAX_AGE(
         "server.storage-credential-cache.max-age", "PT5M", POSITIVE_DURATION_VALIDATOR),
+    AUDIT_SINK("server.audit.sink"),
     AUTHORIZATION_URL("server.authorization-url", URL_VALIDATOR),
     TOKEN_URL("server.token-url", URL_VALIDATOR),
     CLIENT_ID("server.client-id"),
     CLIENT_SECRET("server.client-secret"),
     REDIRECT_PORT("server.redirect-port", POSITIVE_INTEGER_VALIDATOR),
     ALLOWED_ISSUERS("server.allowed-issuers"),
+    ALLOWED_JWKS_URIS("server.allowed-jwks-uris"),
     AUDIENCES("server.audiences"),
     COOKIE_TIMEOUT("server.cookie-timeout", "P5D", DURATION_VALIDATOR),
     ACCESS_TOKEN_TIMEOUT("server.access-token-timeout", "PT24H", DURATION_VALIDATOR),
+    // The operator's token signing private key; see SecurityConfiguration.
+    TOKEN_SIGNING_PRIVATE_KEY_FILE("server.token-signing-private-key-file"),
     READINESS_PROBE_INTERVAL(
         "server.readiness.probe-interval", "PT5S", POSITIVE_DURATION_VALIDATOR),
     READINESS_DB_TIMEOUT("server.readiness.db-timeout", "PT2S", POSITIVE_DURATION_VALIDATOR),
+    // Bounds Armeria's graceful request drain; the blocking-executor drain gets what is left.
+    // Not a total shutdown deadline, so leave headroom under the orchestrator grace period.
+    SHUTDOWN_TIMEOUT("server.shutdown-timeout", "PT5S", POSITIVE_DURATION_VALIDATOR),
     MANAGED_TABLE_ENABLED("server.managed-table.enabled", "true", BOOLEAN_VALIDATOR),
     // Enables native Iceberg tables; when disabled, existing ones stay readable.
     ICEBERG_TABLE_ENABLED("server.iceberg-table.enabled", "true", BOOLEAN_VALIDATOR),
@@ -290,6 +354,20 @@ public class ServerProperties {
     AWS_SECRET_KEY("aws.secretKey"),
     AWS_SESSION_TOKEN("aws.sessionToken"),
     AWS_REGION("aws.region"),
+    // Experimental: s3_compatible storage credentials for S3-compatible storage.
+    S3_COMPATIBLE_STORAGE_ENABLED(
+        "server.s3-compatible-storage.enabled", "false", BOOLEAN_VALIDATOR),
+    // Base64-encoded 256-bit key that storage credential values are encrypted with in the database.
+    CREDENTIAL_ENCRYPTION_KEY("server.credential-encryption-key"),
+    // What clients receive for an s3_compatible storage credential without assume_role; see
+    // S3CompatibleStaticKeyVending. The server's own storage access always uses the key pair.
+    S3_COMPATIBLE_STATIC_KEY_VENDING(
+        "server.s3-compatible-storage.static-key-vending",
+        S3CompatibleStaticKeyVending.ENDPOINT_ONLY.value(),
+        new EnumValidator(
+            false,
+            S3CompatibleStaticKeyVending.ENDPOINT_ONLY.value(),
+            S3CompatibleStaticKeyVending.STATIC_KEY.value())),
     INCLUDE_STACK_TRACE_IN_ERROR("server.include-stacktrace-in-error", "false", BOOLEAN_VALIDATOR);
     // The is not an exhaustive list. Some property keys like s3.bucketPath.0 with a numbering
     // suffix is not included. They are only accessed internally from functions like
@@ -317,17 +395,29 @@ public class ServerProperties {
   }
 
   public ServerProperties() {
+    env = System.getenv();
     // This call is still useful after the default values being validated by constructors of
     // Property because it also validates values picked up from system property and env.
     validateProperties();
   }
 
   public ServerProperties(String propertiesFile) {
+    this(propertiesFile, System.getenv());
+  }
+
+  ServerProperties(String propertiesFile, Map<String, String> env) {
+    this.env = env;
     readPropertiesFromFile(propertiesFile);
+    warnAboutSecretsInFile(propertiesFile);
     validateProperties();
   }
 
   public ServerProperties(Properties inputProperties) {
+    this(inputProperties, System.getenv());
+  }
+
+  ServerProperties(Properties inputProperties, Map<String, String> env) {
+    this.env = env;
     properties.putAll(inputProperties);
     validateProperties();
   }
@@ -337,9 +427,11 @@ public class ServerProperties {
    * initialization to fail fast if any property has an invalid value. It also validates any
    * override value from system property and env if set.
    *
+   * <p>Call this after changing properties and before creating server resources.
+   *
    * @throws BaseException if any property value is invalid
    */
-  private void validateProperties() {
+  public void validateProperties() {
     for (Property property : Property.values()) {
       String value = get(property);
       if (value == null) {
@@ -350,6 +442,24 @@ public class ServerProperties {
     }
     validateAuthAllowlistConfiguration();
     validateStorageCleanupConfiguration();
+    validateOpaConfiguration();
+  }
+
+  private void validateOpaConfiguration() {
+    if (!isOpaAuthorizationEnabled()) {
+      return;
+    }
+    if (!isAuthorizationEnabled()) {
+      throw new BaseException(
+          ErrorCode.INVALID_ARGUMENT,
+          "server.authorization=enable is required when server.authorization.provider=opa");
+    }
+    if (getOpaDecisionUrl() == null) {
+      throw new BaseException(
+          ErrorCode.INVALID_ARGUMENT,
+          "server.authorization.opa.decision-url is required when"
+              + " server.authorization.provider=opa");
+    }
   }
 
   private void validateStorageCleanupConfiguration() {
@@ -403,6 +513,41 @@ public class ServerProperties {
       } catch (IOException ex) {
         LOGGER.error("Exception during loading properties", ex);
       }
+    }
+  }
+
+  private void warnAboutSecretsInFile(String propertiesFile) {
+    for (Object key : properties.keySet()) {
+      String name = key.toString();
+      if (!SECRET_KEY.matcher(name).matches()) {
+        continue;
+      }
+      if (name.equals(Property.CLIENT_SECRET.getKey())) {
+        // Only bin/uc auth login reads it, so a variable in the server's environment does not help.
+        LOGGER.warn(
+            "{} is set in {}. Only bin/uc auth login reads it, and keeping it in this file is"
+                + " deprecated; set the {} environment variable in the shell that runs that command"
+                + " instead.",
+            name,
+            propertiesFile,
+            envName(name));
+      } else if (getOverride(name) == null) {
+        LOGGER.warn(
+            "{} is set in {}. Keeping secrets in this file is deprecated; set the {} environment"
+                + " variable instead.",
+            name,
+            propertiesFile,
+            envName(name));
+      }
+    }
+    // The server never reads the database password from this file. Only the environment
+    // supplies it; a system property does not.
+    if (properties.containsKey(DB_PASSWORD_KEY) && getEnv(DB_PASSWORD_KEY) == null) {
+      LOGGER.warn(
+          "{} in {} is ignored; set the {} environment variable instead.",
+          DB_PASSWORD_KEY,
+          propertiesFile,
+          envName(DB_PASSWORD_KEY));
     }
   }
 
@@ -505,6 +650,33 @@ public class ServerProperties {
     return adlsConfigMap;
   }
 
+  /** What clients receive for an {@code s3_compatible} storage credential without assume_role. */
+  public enum S3CompatibleStaticKeyVending {
+    /** The S3 endpoint and region, but no keys; engines bring their own. */
+    ENDPOINT_ONLY("endpoint-only"),
+    /** The key pair itself, with a one-hour lifetime; it is not narrowed to the requested path. */
+    STATIC_KEY("static-key");
+
+    private final String value;
+
+    S3CompatibleStaticKeyVending(String value) {
+      this.value = value;
+    }
+
+    /** The property value that selects this mode. */
+    public String value() {
+      return value;
+    }
+  }
+
+  /** The mode set by {@code server.s3-compatible-storage.static-key-vending}. */
+  public S3CompatibleStaticKeyVending getS3CompatibleStaticKeyVending() {
+    String value = get(Property.S3_COMPATIBLE_STATIC_KEY_VENDING);
+    return value.equals(S3CompatibleStaticKeyVending.STATIC_KEY.value())
+        ? S3CompatibleStaticKeyVending.STATIC_KEY
+        : S3CompatibleStaticKeyVending.ENDPOINT_ONLY;
+  }
+
   /**
    * Get a property value by key.
    *
@@ -513,7 +685,8 @@ public class ServerProperties {
    *
    * <ol>
    *   <li>System property
-   *   <li>Environment variable
+   *   <li>Environment variable with the key as its name, then {@code UC_} plus the key in upper
+   *       case with {@code _} for each character that is not a letter or digit
    *   <li>server.properties file
    * </ol>
    *
@@ -525,15 +698,52 @@ public class ServerProperties {
 
   /** Get a property value by key name. */
   private String getProperty(String key) {
-    if (System.getProperty(key) != null) {
-      return System.getProperty(key);
-    }
-    if (System.getenv().containsKey(key)) {
-      return System.getenv(key);
+    String override = getOverride(key);
+    if (override != null) {
+      return override;
     }
     // Finally try properties. If not found in properties, this would return default value or null
     // if no default value.
     return properties.getProperty(key);
+  }
+
+  private String getOverride(String key) {
+    String value = System.getProperty(key);
+    return value != null ? value : getEnv(key);
+  }
+
+  /**
+   * Get a value set for a key in the environment, or null: the variable named exactly as the key,
+   * then the one named by {@link #envName}. System properties are not consulted. Settings kept in
+   * other files, such as the database password in hibernate.properties, use this to let the
+   * environment override the file.
+   */
+  public String getEnv(String key) {
+    String name = key;
+    String value = env.get(key);
+    if (value == null) {
+      name = envName(key);
+      // Trailing line breaks are dropped; a Kubernetes Secret made from a file often ends with one.
+      // An empty variable is treated as unset.
+      value = env.getOrDefault(name, "").replaceAll("[\\r\\n]+$", "");
+      if (value.isEmpty()) {
+        return null;
+      }
+    }
+    // Names only, so an operator can see which environment variables change settings. The server
+    // doesn't use the client secret, so it gets no line.
+    if (!key.equals(Property.CLIENT_SECRET.getKey()) && keysFromEnv.add(key)) {
+      LOGGER.info("Using the {} environment variable for {}", name, key);
+    }
+    return value;
+  }
+
+  /**
+   * The environment variable name for a key: {@code UC_}, then the key in upper case with {@code _}
+   * for each character that is not a letter or digit.
+   */
+  public static String envName(String key) {
+    return ENV_PREFIX + key.toUpperCase(Locale.ROOT).replaceAll("[^A-Z0-9]", "_");
   }
 
   public void set(Property property, String value) {
@@ -548,6 +758,26 @@ public class ServerProperties {
 
   public boolean isAuthorizationEnabled() {
     return isTrueOrEnable(get(Property.AUTHORIZATION_ENABLED));
+  }
+
+  /** Whether OPA is selected for privilege decisions. */
+  public boolean isOpaAuthorizationEnabled() {
+    return "opa".equalsIgnoreCase(get(Property.AUTHORIZATION_PROVIDER));
+  }
+
+  /** Returns the configured OPA decision URL, or null when unset. */
+  public String getOpaDecisionUrl() {
+    return get(Property.OPA_DECISION_URL);
+  }
+
+  /** Response timeout for each OPA call, not the complete UC request. */
+  public Duration getOpaResponseTimeout() {
+    return Duration.parse(get(Property.OPA_RESPONSE_TIMEOUT));
+  }
+
+  /** Whether permission checks use the stricter rules instead of the previous rules. */
+  public boolean isStrictPrivilegeChecksEnabled() {
+    return isTrueOrEnable(get(Property.STRICT_PRIVILEGE_CHECKS_ENABLED));
   }
 
   /** Whether cross-instance policy refresh is enabled (poll and deny-path reload). */
@@ -587,6 +817,11 @@ public class ServerProperties {
     return Boolean.parseBoolean(get(Property.STORAGE_CREDENTIAL_CACHE_ENABLED));
   }
 
+  /** The audit sink class name, or null or blank when audit is off. */
+  public String getAuditSink() {
+    return get(Property.AUDIT_SINK);
+  }
+
   public int getStorageCredentialCacheMaxSize() {
     return Integer.parseInt(get(Property.STORAGE_CREDENTIAL_CACHE_MAX_SIZE));
   }
@@ -607,6 +842,14 @@ public class ServerProperties {
    */
   public Duration getReadinessDbTimeout() {
     return Duration.parse(get(Property.READINESS_DB_TIMEOUT));
+  }
+
+  /**
+   * Shared shutdown budget: bounds the graceful HTTP drain in stop, and close's blocking-executor
+   * drain gets what is left. Default 5 seconds.
+   */
+  public Duration getShutdownTimeout() {
+    return Duration.parse(get(Property.SHUTDOWN_TIMEOUT));
   }
 
   public boolean isIncludeStackTraceInError() {
@@ -652,6 +895,25 @@ public class ServerProperties {
           "Iceberg table writes are currently disabled. To enable them, set "
               + "'server.iceberg-table.enabled=true' in server.properties");
     }
+  }
+
+  /**
+   * Check if experimental S3-compatible storage is enabled. This method throws BaseException with
+   * ErrorCode.INVALID_ARGUMENT if it's disabled.
+   */
+  public void checkS3CompatibleStorageEnabled() {
+    if (!isS3CompatibleStorageEnabled()) {
+      throw new BaseException(
+          ErrorCode.INVALID_ARGUMENT,
+          "S3-compatible storage (s3_compatible credentials) is experimental and currently"
+              + " disabled. To enable it, set '"
+              + Property.S3_COMPATIBLE_STORAGE_ENABLED.getKey()
+              + "=true' in server.properties");
+    }
+  }
+
+  public boolean isS3CompatibleStorageEnabled() {
+    return isTrueOrEnable(get(Property.S3_COMPATIBLE_STORAGE_ENABLED));
   }
 
   public boolean isIcebergTableEnabled() {
@@ -754,6 +1016,11 @@ public class ServerProperties {
    */
   public List<String> getAllowedIssuers() {
     return getCommaSeparatedList(Property.ALLOWED_ISSUERS.key);
+  }
+
+  /** Returns exact JWKS URLs allowed in addition to each issuer's own origin. */
+  public List<String> getAllowedJwksUris() {
+    return getCommaSeparatedList(Property.ALLOWED_JWKS_URIS.key);
   }
 
   /**

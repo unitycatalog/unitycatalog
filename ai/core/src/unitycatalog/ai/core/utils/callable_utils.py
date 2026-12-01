@@ -1,9 +1,13 @@
 import ast
+import datetime
+import functools
 import inspect
 import json
+import re
 import warnings
 from dataclasses import dataclass
-from textwrap import dedent, fill, indent
+from textwrap import fill
+from types import UnionType
 from typing import (
     Any,
     Callable,
@@ -17,6 +21,13 @@ from typing import (
     get_type_hints,
 )
 
+from unitycatalog.ai.core.utils.code_layout import (
+    PRIMARY_INDENT,
+    classify_lines,
+    dedent_code,
+    shift_stored_body,
+    to_databricks_body,
+)
 from unitycatalog.ai.core.utils.docstring_utils import DocstringInfo, parse_docstring
 from unitycatalog.ai.core.utils.type_utils import (
     SQL_TYPE_TO_PYTHON_TYPE_MAPPING,
@@ -24,7 +35,6 @@ from unitycatalog.ai.core.utils.type_utils import (
 )
 
 FORBIDDEN_PARAMS = ["self", "cls"]
-PRIMARY_INDENT = " " * 4
 WRAPPED_INDENT = " " * 6
 # Mirrors the server-side minimum environment version that ships the `databricks.secrets`
 # module. Unity Catalog is the authority on this value; it is duplicated here only to fail
@@ -73,13 +83,15 @@ class FunctionBodyExtractor(ast.NodeVisitor):
         if not body:
             return
 
+        source_lines = self.source_code.splitlines(keepends=True)
         start_lineno = body[0].lineno
+        while start_lineno > 1 and source_lines[start_lineno - 2].strip() == "\\":
+            start_lineno -= 1
         end_lineno = body[-1].end_lineno
 
-        source_lines = self.source_code.splitlines(keepends=True)
         function_body_lines = source_lines[start_lineno - 1 : end_lineno]
 
-        self.function_body = dedent("".join(function_body_lines)).rstrip("\n")
+        self.function_body = dedent_code("".join(function_body_lines)).rstrip("\n")
 
         indents = [stmt.col_offset for stmt in body if stmt.col_offset is not None]
         if indents:
@@ -152,10 +164,37 @@ class ServiceCredential:
     is_default: bool = False
 
 
+def _reject_async_function(func: Callable[..., Any]) -> None:
+    """
+    Raises a ValueError if the function, or the function it wraps, is defined with `async def`.
+
+    Unity Catalog runs a stored function body as the body of a regular `def`, so a coroutine
+    or async generator function cannot be stored.
+
+    Args:
+        func: The function to check.
+    """
+    named = func.func if isinstance(func, functools.partial) else func
+    original = inspect.unwrap(named)
+    if not (inspect.iscoroutinefunction(original) or inspect.isasyncgenfunction(original)):
+        return
+    if original is named:
+        problem, target = "is an async function", "it"
+    else:
+        problem, target = "wraps an async function", "the wrapped function"
+    name = getattr(named, "__name__", repr(func))
+    raise ValueError(
+        f"Function '{name}' {problem}. Async functions are not supported in Unity "
+        f"Catalog. Define {target} with a regular 'def' instead of 'async def'."
+    )
+
+
 def extract_function_body(func: Callable[..., Any]) -> tuple[str, int]:
     """
     Extracts the body of a function as a string without the signature or docstring,
-    dedents the code, and returns the indentation unit used in the function.
+    dedents it with `dedent_code`, and returns the indentation unit used in the function.
+    Lines inside multi-line string literals are left as written, and `to_databricks_body`
+    ignores the indentation unit for a body that has such lines.
 
     Args:
         func: The function from which to extract the body.
@@ -165,7 +204,7 @@ def extract_function_body(func: Callable[..., Any]) -> tuple[str, int]:
 
     """
     source_lines, _ = inspect.getsourcelines(func)
-    dedented_source = dedent("".join(source_lines))
+    dedented_source = dedent_code("".join(source_lines))
     func_name = func.__name__
 
     extractor = FunctionBodyExtractor(func_name, dedented_source)
@@ -194,7 +233,7 @@ def extract_wrapped_functions(functions: list[Callable[..., Any]]) -> str:
     sources = []
     for func in functions:
         src, _ = inspect.getsourcelines(func)
-        sources.append(dedent("".join(src)))
+        sources.append(dedent_code("".join(src)))
     return "\n".join(sources)
 
 
@@ -211,8 +250,8 @@ def validate_type_hint(hint: Any) -> str:
     Returns:
         The corresponding SQL type.
     """
-    if hasattr(hint, "__origin__") and hint.__origin__ is Union:
-        non_none_types = [t for t in hint.__args__ if t is not type(None)]
+    if get_origin(hint) in (Union, UnionType):
+        non_none_types = [t for t in get_args(hint) if t is not type(None)]
         if len(non_none_types) == 1:
             return python_type_to_sql_type(non_none_types[0])
         else:
@@ -275,14 +314,36 @@ def format_default_value(default: Any) -> str:
         'NULL'
         >>> format_default_value("default")
         "'default'"
+        >>> format_default_value("don't")
+        "'don\\\\'t'"
         >>> format_default_value(42)
         '42'
+        >>> format_default_value(datetime.date(2024, 1, 15))
+        "'2024-01-15'"
+        >>> format_default_value(datetime.datetime(2024, 1, 15, 10, 30))
+        "'2024-01-15T10:30:00'"
+        >>> format_default_value(b"\\x01\\x02")
+        "X'0102'"
     """
 
     if default is None:
         return "NULL"
     elif isinstance(default, str):
-        return f"'{default}'"
+        # Escape backslashes first, then single quotes, matching how Spark
+        # SQL parses string literals (\' is an escaped quote; '' is not).
+        escaped = default.replace("\\", "\\\\").replace("'", "\\'")
+        return f"'{escaped}'"
+    elif isinstance(default, (datetime.date, datetime.time)):
+        # Date/time defaults are string literals in SQL (datetime is a date
+        # subclass, so one check covers both). Unquoted, a date renders as
+        # arithmetic (2024-01-15 is 2024 - 1 - 15) and a datetime does not
+        # parse as a timestamp at all, so quote the ISO representation.
+        return f"'{default.isoformat()}'"
+    elif isinstance(default, bytes):
+        # Bytes defaults are binary literals in SQL, written in hex form.
+        # The Python repr (b'...') is not valid SQL; Spark SQL binary
+        # literals use the X'<hex>' form.
+        return f"X'{default.hex()}'"
     else:
         return str(default)
 
@@ -333,14 +394,14 @@ def is_valid_default_value(default: Any, type_hint: Any) -> bool:
     args = get_args(type_hint)
 
     if default is None:
-        if origin is Union and type(None) in args:
+        if origin in (Union, UnionType) and type(None) in args:
             return True
         elif type_hint is type(None):
             return True
         else:
             return False
     else:
-        if origin is Union:
+        if origin in (Union, UnionType):
             return any(
                 is_valid_default_value(default, arg) for arg in args if arg is not type(None)
             )
@@ -693,6 +754,11 @@ $$;
     return sql_body
 
 
+def _base_type_name(sql_type: str) -> str:
+    """Returns the base type name, e.g. DECIMAL for DECIMAL(38, 18) and ARRAY for ARRAY<LONG>."""
+    return re.split(r"[<(\s]", sql_type, maxsplit=1)[0]
+
+
 def extract_function_metadata(func: Callable[..., Any]) -> FunctionMetadata:
     """
     Extracts metadata from a Python function necessary for SQL function generation.
@@ -708,13 +774,14 @@ def extract_function_metadata(func: Callable[..., Any]) -> FunctionMetadata:
     """
 
     func = unwrap_function(func)
+    _reject_async_function(func)
     func_name = func.__name__
     signature = inspect.signature(func)
     type_hints = get_type_hints(func)
 
     sql_return_type = validate_return_type(func_name, type_hints)
 
-    base_return_type_name = sql_return_type.split("<", 1)[0]
+    base_return_type_name = _base_type_name(sql_return_type)
 
     docstring = inspect.getdoc(func)
     if not docstring:
@@ -751,7 +818,7 @@ def extract_function_metadata(func: Callable[..., Any]) -> FunctionMetadata:
             error_message = generate_type_hint_error_message(param_name, param_hint, e)
             raise ValueError(error_message) from e
 
-        base_type_name = sql_type.split("<", 1)[0]
+        base_type_name = _base_type_name(sql_type)
 
         param_comment = docstring_info.params.get(param_name)
         if param_comment:
@@ -923,7 +990,9 @@ def create_sql_metadata(function_metadata: FunctionMetadata) -> SQLMetadata:
         sql_param = " ".join(sql_param_parts)
         sql_params.append(sql_param)
 
-    indented_body = indent(function_metadata.function_body, " " * function_metadata.indent_unit)
+    indented_body = to_databricks_body(
+        function_metadata.function_body, function_metadata.indent_unit
+    )
 
     func_comment = function_metadata.docstring_info.description.replace("'", '"')
 
@@ -965,7 +1034,7 @@ def validate_return_type(func_name: str, type_hints: dict[str, Any]) -> str:
             base_msg += (
                 " Please define the inner types, e.g., List[int], Tuple[str, int], Dict[str, int]."
             )
-        elif origin is Union or return_type_hint is Union:
+        elif origin in (Union, UnionType) or return_type_hint is Union:
             base_msg += " Union types are not supported in return types."
         elif return_type_hint is Any:
             base_msg += " 'Any' type is not supported. Please specify a concrete return type."
@@ -1024,17 +1093,17 @@ def check_docstring_signature_consistency(
 
 def _split_generic_types(s: str) -> list[str]:
     """
-    Split a generic type string into its components, ignoring commas inside nested generics.
-    For example, "STRING, ARRAY<STRING>, MAP<STRING, INT>" becomes
-    ["STRING", "ARRAY<STRING>", "MAP<STRING, INT>"].
+    Split a generic type string into its components, ignoring commas inside nested generics
+    and type parameters. For example, "STRING, MAP<STRING, INT>, DECIMAL(38, 18)" becomes
+    ["STRING", "MAP<STRING, INT>", "DECIMAL(38, 18)"].
     """
     parts = []
     current_chars = []
     depth = 0
     for ch in s:
-        if ch == "<":
+        if ch in "<(":
             depth += 1
-        elif ch == ">":
+        elif ch in ">)":
             depth -= 1
 
         if ch == "," and depth == 0:
@@ -1047,6 +1116,17 @@ def _split_generic_types(s: str) -> list[str]:
     return parts
 
 
+def _python_type_annotation(python_type: type) -> str:
+    """
+    Returns the annotation of a Python type in a reconstructed function. Types of the `datetime`
+    module are qualified and `Decimal` is not, the same as in the `repr` of their values, so the
+    definition needs only `import datetime` and `from decimal import Decimal`.
+    """
+    if python_type.__module__ == "datetime":
+        return f"datetime.{python_type.__name__}"
+    return python_type.__name__
+
+
 def _parse_sql_data_type(type_str: str) -> str:
     """
     Convert a full SQL type string (e.g. "MAP<STRING, ARRAY<STRING>>")
@@ -1055,10 +1135,16 @@ def _parse_sql_data_type(type_str: str) -> str:
     type_str = type_str.strip()
 
     if "<" not in type_str:
-        if mapped := SQL_TYPE_TO_PYTHON_TYPE_MAPPING.get(type_str.upper()):
-            return mapped[0].__name__ if isinstance(mapped, tuple) else mapped.__name__
-        else:
+        base_type = _base_type_name(type_str.upper())
+        mapped = SQL_TYPE_TO_PYTHON_TYPE_MAPPING.get(base_type)
+        # Only a day-time interval is a `datetime.timedelta`, not a year-month interval.
+        if mapped is None or (
+            base_type == "INTERVAL" and re.search(r"\b(YEAR|MONTH)\b", type_str.upper())
+        ):
+            # TODO(#2335): year-month INTERVAL, SMALLINT, TINYINT, VARCHAR(n) and TIMESTAMP_LTZ
+            # fall back to SQL text that cannot be loaded, as does the unimported `Variant`.
             return type_str.lower()
+        return _python_type_annotation(mapped[0] if isinstance(mapped, tuple) else mapped)
 
     outer, inner = type_str.split("<", 1)
     outer = outer.strip().upper()
@@ -1146,26 +1232,27 @@ def _parse_routine_definition(routine_definition: str) -> str:
     Normalize the indentation of a function body to a standard 4-space indent.
 
     This function processes a raw routine definition string by:
-      1. Dedenting the entire block (using textwrap.dedent) to remove any common
-         leading whitespace.
-      2. Splitting the dedented text into lines.
-      3. Determining the "standard" indent (i.e. the minimum nonzero indent among lines).
-      4. Calculating an indent factor as int(4 / indent_standard) to scale the original
+      1. Moving it with `shift_stored_body` so that its statements start at 4 spaces. Lines
+         that continue a multi-line string literal move by the same number of columns, which
+         restores their values. The remaining steps keep those lines as they are.
+      2. Determining the "standard" indent (i.e. the minimum nonzero indent, past those 4
+         spaces, among the lines that start a statement).
+      3. Calculating an indent factor as max(1, 4 // indent_standard) to scale the original
          indentation to a 4-space baseline.
-      5. For each nonempty line, computing the new indent level as:
+      4. For each nonempty line outside a string literal, computing the new indent level as:
              new_indent = (original indent) * indent_factor
-         and reformatting the line with that indent (using line.strip() to remove trailing
-         whitespace).
-      6. Finally, reindenting the entire block by an additional 4 spaces (for overall nesting).
+         and reformatting the line with that indent after the 4 spaces.
 
     NB:
-      - The methodology assumes that the smallest nonzero indent found in the block
-        represents the "unit" of indentation in the original text.
-      - If such an indent is found, the indent_factor scales all indentations so that the
-        unit becomes 4 spaces. For example, if the original unit is 2 spaces, the factor will
-        be 2 (i.e. 4 / 2), converting a 2-space indent to 4 spaces and a 6-space indent to 12 spaces.
+      - The methodology assumes that the smallest nonzero indent past the 4-space margin among
+        the lines that start a statement represents the "unit" of indentation in the original
+        text.
+      - If such an indent is found, the indent_factor scales all indentations so that a unit
+        smaller than 4 spaces becomes 4 spaces. For example, if the original unit is 2 spaces,
+        the factor will be 2 (i.e. 4 // 2), converting a 2-space indent to 4 spaces and a
+        6-space indent to 12 spaces. A unit of 4 spaces or more gives a factor of 1.
       - If no nonzero indent is found (i.e. baseline is 0), the indent_factor defaults to 1,
-        and every nonempty line is given a fixed indent of 4 spaces.
+        and every nonempty line outside a string literal is given a fixed indent of 4 spaces.
       - This approach preserves the relative indentation of nested blocks while standardizing
         the overall appearance of the function body.
 
@@ -1173,24 +1260,48 @@ def _parse_routine_definition(routine_definition: str) -> str:
         routine_definition (str): The raw routine definition string with its original indentation.
 
     Returns:
-        str: The normalized function body, where each nonempty line is reindented based on a 4-space standard.
+        str: The normalized function body, where each nonempty line outside a string literal is reindented
+        based on a 4-space standard.
     """
-    dedented = dedent(routine_definition).rstrip()
-    lines = dedented.splitlines()
+    shifted = shift_stored_body(routine_definition.rstrip())
+    string_lines, statement_lines = classify_lines(shifted)
+    lines = shifted.split("\n")
+
+    def indent_past_primary(line: str) -> int:
+        return len(line) - len(line.lstrip()) - len(PRIMARY_INDENT)
 
     indent_standard = min(
-        [len(line) - len(line.lstrip()) for line in lines if len(line.lstrip()) < len(line)],
+        [
+            indent_past_primary(lines[index])
+            for index in statement_lines
+            if indent_past_primary(lines[index]) > 0
+        ],
         default=0,
     )
-    indent_factor = 4 // indent_standard if indent_standard > 0 else 1
+    indent_factor = max(1, 4 // indent_standard) if indent_standard > 0 else 1
     normalized_lines = []
-    for line in lines:
-        if line.strip():
-            indent_level = (len(line) - len(line.lstrip())) * indent_factor
-            normalized_lines.append(" " * indent_level + line.strip())
+    for index, line in enumerate(lines):
+        if index in string_lines:
+            normalized_lines.append(line)
+        elif line.strip():
+            indent_level = indent_past_primary(line) * indent_factor
+            normalized_lines.append(PRIMARY_INDENT + " " * indent_level + line.lstrip())
         else:
             normalized_lines.append("")
-    return indent("\n".join(normalized_lines), PRIMARY_INDENT)
+    return "\n".join(normalized_lines)
+
+
+def _signature_imports(annotations: list[str]) -> str:
+    """
+    Returns the import statements that the annotations of a signature need.
+    """
+    annotation_text = " ".join(annotations)
+    imports = ""
+    if "datetime." in annotation_text:
+        imports += "import datetime\n"
+    if "Decimal" in annotation_text:
+        imports += "from decimal import Decimal\n"
+    return imports
 
 
 def dynamically_construct_python_function(
@@ -1205,7 +1316,8 @@ def dynamically_construct_python_function(
         function_info: The FunctionInfo object containing the function metadata.
 
     Returns:
-        The re-constructed function definition as a string.
+        The re-constructed function definition as a string, preceded by the imports that its
+        annotations need.
     """
     if isinstance(function_info.routine_body, str):
         function_type = function_info.routine_body
@@ -1218,13 +1330,18 @@ def dynamically_construct_python_function(
         )
 
     param_names = []
+    param_types = []
     if function_info.input_params and function_info.input_params.parameters:
         for param in function_info.input_params.parameters:
             param_type = _parse_sql_data_type(param.type_text)
+            param_types.append(param_type)
             param_names.append(f"{param.name}: {param_type}")
     return_type = _parse_sql_data_type(function_info.full_data_type)
     function_head = f"{function_info.name}({', '.join(param_names)}) -> {return_type}"
-    func_def = f"def {function_head}:\n"
+    func_def = _signature_imports([*param_types, return_type])
+    if func_def:
+        func_def += "\n\n"
+    func_def += f"def {function_head}:\n"
 
     docstring = _reconstruct_docstring(function_info)
     if docstring:
@@ -1263,8 +1380,5 @@ def get_callable_definition(function_info: "FunctionInfo") -> str:
     if function_info.input_params and function_info.input_params.parameters:
         param_names = [param.name for param in function_info.input_params.parameters]
     function_head = f"{function_info.name}({', '.join(param_names)})"
-    func_def = f"def {function_head}:\n"
-    for line in function_info.routine_definition.split("\n"):
-        func_def += f"    {line}\n"
-
-    return func_def
+    body = shift_stored_body(function_info.routine_definition)
+    return f"def {function_head}:\n{body}\n"

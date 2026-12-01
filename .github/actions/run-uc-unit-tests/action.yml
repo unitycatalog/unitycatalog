@@ -20,6 +20,10 @@ inputs:
       Leave 'false' for published Spark.
     required: false
     default: 'false'
+  test-database:
+    description: Database the tests run on (default H2).
+    required: false
+    default: 'H2'
 
 runs:
   using: composite
@@ -32,8 +36,8 @@ runs:
         spark-version: ${{ inputs.spark-version }}
         use-spark-source-cache: ${{ inputs.use-spark-source-cache }}
 
-    # Publish UC to local caches BEFORE building Delta — Delta's build resolves
-    # UC artifacts from ~/.ivy2/local via -DunityCatalogVersion.
+    # Publish UC artifacts before building Delta. Delta's build resolves the pinned
+    # coordinates from Maven local, and its setup check also recognizes ~/.ivy2/local.
     - name: Build, package, and publish UC locally
       shell: bash
       run: |
@@ -56,6 +60,7 @@ runs:
       run: |
         if [[ "${{ inputs.delta-version }}" == "master-SNAPSHOT" ]]; then
           echo "DELTA_VERSION=${{ steps.delta-build.outputs.DELTA_VERSION }}" >> $GITHUB_ENV
+          echo "USE_MAVEN_LOCAL=true" >> $GITHUB_ENV
         else
           echo "DELTA_VERSION=${{ inputs.delta-version }}" >> $GITHUB_ENV
         fi
@@ -66,8 +71,15 @@ runs:
       shell: bash
       run: build/sbt -DsparkVersion=${{ inputs.spark-version }} -DdeltaVersion=$DELTA_VERSION -J-Xmx2G integrationTests/test:compile
 
+    # Record the checkout before the tests, so the check after them blames only what the tests left.
+    - name: Record the checkout before the tests
+      shell: bash
+      run: git status --porcelain --untracked-files=all | sort > "$RUNNER_TEMP/status-before-tests.txt"
+
     - name: Run tests with coverage
       shell: bash
+      env:
+        UC_TEST_DATABASE: ${{ inputs.test-database }}
       run: |
         if [[ "${{ inputs.validation-mode }}" == "spark-tests" ]]; then
           echo "Running spark connector tests"
@@ -77,7 +89,26 @@ runs:
           build/sbt -DsparkVersion=${{ inputs.spark-version }} -DdeltaVersion=$DELTA_VERSION -J-Xmx2G +jacoco
         fi
 
+    # A test writes files under a temporary directory (such as JUnit's @TempDir) or target/ only.
+    # A file it creates or changes that git does not ignore fails here. The comparison is of status
+    # lines, so a file already dirty before the tests passes even if the tests change it again; on a
+    # fresh CI checkout there is none.
+    - name: Check that the tests left the checkout clean
+      shell: bash
+      run: |
+        git status --porcelain --untracked-files=all | sort > "$RUNNER_TEMP/status-after-tests.txt"
+        left=$(comm -13 "$RUNNER_TEMP/status-before-tests.txt" "$RUNNER_TEMP/status-after-tests.txt")
+        if [ -n "$left" ]; then
+          echo "$left"
+          echo "::error::The tests left these files in the checkout. Write test files under a temporary directory (such as JUnit's @TempDir) or target/; a child JVM started with the test classpath needs -Djacoco-agent.destfile passed on."
+          exit 1
+        fi
+
+    - name: Check that tests left etc/conf alone
+      shell: bash
+      run: bash project/scripts/check_etc_conf.sh
+
     - name: Run license check
-      if: inputs.validation-mode == 'all-tests'
+      if: inputs.validation-mode == 'all-tests' && inputs.test-database == 'H2'
       shell: bash
       run: build/sbt -DsparkVersion=${{ inputs.spark-version }} -DdeltaVersion=$DELTA_VERSION licenseCheck

@@ -19,10 +19,12 @@ import io.unitycatalog.server.persist.utils.ExternalLocationUtils;
 import io.unitycatalog.server.persist.utils.FileOperations;
 import io.unitycatalog.server.persist.utils.PagedListingHelper;
 import io.unitycatalog.server.persist.utils.RepositoryUtils;
+import io.unitycatalog.server.persist.utils.TransactionManager;
 import io.unitycatalog.server.utils.IdentityUtils;
 import io.unitycatalog.server.utils.NormalizedURL;
 import io.unitycatalog.server.utils.ServerProperties;
 import io.unitycatalog.server.utils.ValidationUtils;
+import java.sql.Connection;
 import java.util.ArrayList;
 import java.util.Date;
 import java.util.List;
@@ -179,7 +181,7 @@ public class ModelRepository {
       session.setDefaultReadOnly(true);
       Transaction tx = session.beginTransaction();
       try {
-        String[] parts = RepositoryUtils.parseFullName(fullName);
+        String[] parts = RepositoryUtils.parseRegisteredModelFullName(fullName);
         String catalogName = parts[0];
         String schemaName = parts[1];
         String registeredModelName = parts[2];
@@ -258,6 +260,10 @@ public class ModelRepository {
         registeredModelInfoDAO.setSchemaId(schemaInfoDAO.getId());
         registeredModelInfoDAO.setMaxVersionNumber(0L);
         session.persist(registeredModelInfoDAO);
+        repositories
+            .getOwnershipRepository()
+            .initializeOwner(
+                session, registeredModelInfoDAO.getId(), callerId, schemaInfoDAO.getId());
         FileOperations.createStorageLocationDir(storageLocation);
         tx.commit();
       } catch (RuntimeException e) {
@@ -375,13 +381,20 @@ public class ModelRepository {
 
   public RegisteredModelInfo updateRegisteredModel(
       String fullName, UpdateRegisteredModel updateRegisteredModel) {
+    return updateRegisteredModel(fullName, updateRegisteredModel, () -> {});
+  }
+
+  public RegisteredModelInfo updateRegisteredModel(
+      String fullName, UpdateRegisteredModel updateRegisteredModel, Runnable beforeCommit) {
     if (updateRegisteredModel.getNewName() != null) {
       ValidationUtils.validateSqlObjectName(updateRegisteredModel.getNewName());
     }
     if (fullName == null) {
       throw new BaseException(ErrorCode.INVALID_ARGUMENT, "No three tier full name specified.");
     }
-    if (updateRegisteredModel.getNewName() == null && updateRegisteredModel.getComment() == null) {
+    if (updateRegisteredModel.getNewName() == null
+        && updateRegisteredModel.getComment() == null
+        && updateRegisteredModel.getOwner() == null) {
       throw new BaseException(ErrorCode.INVALID_ARGUMENT, "No updated fields defined.");
     }
 
@@ -391,7 +404,10 @@ public class ModelRepository {
 
     Transaction tx;
     try (Session session = sessionFactory.openSession()) {
-      String[] parts = RepositoryUtils.parseFullName(fullName);
+      if (updateRegisteredModel.getOwner() != null) {
+        TransactionManager.setIsolationLevel(session, Connection.TRANSACTION_READ_COMMITTED);
+      }
+      String[] parts = RepositoryUtils.parseRegisteredModelFullName(fullName);
       String catalogName = parts[0];
       String schemaName = parts[1];
       String registeredModelName = parts[2];
@@ -415,6 +431,16 @@ public class ModelRepository {
             findRegisteredModel(session, catalogName, schemaName, registeredModelName);
         if (origRegisteredModelInfoDAO == null) {
           throw new BaseException(ErrorCode.NOT_FOUND, "Registered model not found: " + fullName);
+        }
+        if (updateRegisteredModel.getOwner() != null) {
+          origRegisteredModelInfoDAO.setOwner(
+              repositories
+                  .getOwnershipRepository()
+                  .updateOwner(
+                      session,
+                      origRegisteredModelInfoDAO,
+                      updateRegisteredModel.getOwner(),
+                      beforeCommit));
         }
         if (updateRegisteredModel.getNewName() != null) {
           origRegisteredModelInfoDAO.setName(updateRegisteredModel.getNewName());
@@ -451,11 +477,7 @@ public class ModelRepository {
     LOGGER.info("Deleting Registered Model: {}", fullName);
     try (Session session = sessionFactory.openSession()) {
       Transaction tx = session.beginTransaction();
-      String[] parts = fullName.split("\\.");
-      if (parts.length != 3) {
-        throw new BaseException(
-            ErrorCode.INVALID_ARGUMENT, "Invalid registered model name: " + fullName);
-      }
+      String[] parts = RepositoryUtils.parseRegisteredModelFullName(fullName);
       String catalogName = parts[0];
       String schemaName = parts[1];
       String registeredModelName = parts[2];
@@ -518,7 +540,7 @@ public class ModelRepository {
       session.setDefaultReadOnly(true);
       Transaction tx = session.beginTransaction();
       try {
-        String[] parts = RepositoryUtils.parseFullName(fullName);
+        String[] parts = RepositoryUtils.parseRegisteredModelFullName(fullName);
         String catalogName = parts[0];
         String schemaName = parts[1];
         String registeredModelName = parts[2];
@@ -651,12 +673,7 @@ public class ModelRepository {
       Transaction tx = session.beginTransaction();
       try {
         // Check if registered model already exists
-        String[] parts = registeredModelFullName.split("\\.");
-        if (parts.length != 3) {
-          throw new BaseException(
-              ErrorCode.INVALID_ARGUMENT,
-              "Invalid registered model name: " + registeredModelFullName);
-        }
+        String[] parts = RepositoryUtils.parseRegisteredModelFullName(registeredModelFullName);
         String catalogName = parts[0];
         String schemaName = parts[1];
         String registeredModelName = parts[2];
@@ -716,7 +733,7 @@ public class ModelRepository {
 
     Transaction tx;
     try (Session session = sessionFactory.openSession()) {
-      String[] parts = RepositoryUtils.parseFullName(fullName);
+      String[] parts = RepositoryUtils.parseRegisteredModelFullName(fullName);
       String catalogName = parts[0];
       String schemaName = parts[1];
       String registeredModelName = parts[2];
@@ -756,11 +773,7 @@ public class ModelRepository {
 
   public void deleteModelVersion(String fullName, Long version) {
     LOGGER.info("Deleting model version: {}/{}", fullName, version);
-    String[] parts = fullName.split("\\.");
-    if (parts.length != 3) {
-      throw new BaseException(
-          ErrorCode.INVALID_ARGUMENT, "Invalid registered model name: " + fullName);
-    }
+    String[] parts = RepositoryUtils.parseRegisteredModelFullName(fullName);
     String catalogName = parts[0];
     String schemaName = parts[1];
     String registeredModelName = parts[2];
@@ -817,7 +830,7 @@ public class ModelRepository {
 
     Transaction tx;
     try (Session session = sessionFactory.openSession()) {
-      String[] parts = RepositoryUtils.parseFullName(fullName);
+      String[] parts = RepositoryUtils.parseRegisteredModelFullName(fullName);
       String catalogName = parts[0];
       String schemaName = parts[1];
       String registeredModelName = parts[2];
@@ -829,6 +842,12 @@ public class ModelRepository {
         ModelVersionInfoDAO origModelVersionInfoDAO =
             getModelVersionDaoOrThrow(session, schemaId, fullName, registeredModelName, version);
 
+        // Check the creator here so the check and status update use the same stored version.
+        if (serverProperties.isAuthorizationEnabled()
+            && (callerId == null || !callerId.equals(origModelVersionInfoDAO.getCreatedBy()))) {
+          throw new BaseException(
+              ErrorCode.PERMISSION_DENIED, "Only model version creator can finalize model version");
+        }
         if (ModelVersionStatus.valueOf(origModelVersionInfoDAO.getStatus())
             != ModelVersionStatus.PENDING_REGISTRATION) {
           throw new BaseException(

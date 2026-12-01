@@ -7,10 +7,27 @@ import static io.unitycatalog.server.utils.TestUtils.TABLE_FULL_NAME;
 import static io.unitycatalog.server.utils.TestUtils.TABLE_NAME;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatCode;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.assertj.core.api.Assertions.fail;
+import static org.assertj.core.api.Assertions.tuple;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import io.delta.kernel.Snapshot;
+import io.delta.kernel.Table;
+import io.delta.kernel.engine.Engine;
+import io.delta.kernel.types.ByteType;
+import io.delta.kernel.types.DoubleType;
+import io.delta.kernel.types.FloatType;
+import io.delta.kernel.types.IntegerType;
+import io.delta.kernel.types.LongType;
+import io.delta.kernel.types.ShortType;
+import io.delta.kernel.types.StringType;
+import io.delta.kernel.types.StructField;
+import io.delta.kernel.types.StructType;
 import io.unitycatalog.cli.catalog.CliCatalogOperations;
+import io.unitycatalog.cli.delta.DeltaKernelReadUtils;
 import io.unitycatalog.cli.delta.DeltaKernelUtils;
 import io.unitycatalog.cli.schema.CliSchemaOperations;
 import io.unitycatalog.cli.utils.CliException;
@@ -27,23 +44,27 @@ import io.unitycatalog.client.model.TableType;
 import io.unitycatalog.server.base.BaseServerTest;
 import io.unitycatalog.server.base.catalog.CatalogOperations;
 import io.unitycatalog.server.base.schema.SchemaOperations;
-import io.unitycatalog.server.base.table.TableOperations;
 import io.unitycatalog.server.utils.TestUtils;
 import java.io.IOException;
+import java.net.URI;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.stream.IntStream;
+import java.util.stream.Stream;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.EnumSource;
 
 public class CliTableCreationTest extends BaseServerTest {
 
   private CatalogOperations catalogOperations;
   private SchemaOperations schemaOperations;
-  private TableOperations tableOperations;
+  private CliTableOperations tableOperations;
 
   private static final List<ColumnInfo> COLUMNS =
       List.of(
@@ -105,19 +126,197 @@ public class CliTableCreationTest extends BaseServerTest {
     createTableAndAssertReadTableSucceeds(TableType.EXTERNAL, Optional.of(tablePath), COLUMNS);
   }
 
+  @ParameterizedTest
+  @EnumSource(
+      value = DataSourceFormat.class,
+      names = {"PARQUET", "JSON"})
+  public void testCreateExternalNonDeltaTableLeavesDirectoryUnchanged(DataSourceFormat format)
+      throws IOException, ApiException {
+    Path tableDir = testDirectoryRoot.resolve("table");
+    Files.createDirectory(tableDir);
+    Files.writeString(tableDir.resolve("part-00000"), "1,a");
+
+    TableInfo tableInfo = createTableWithFormatArg(tableDir, format.name());
+
+    assertThat(listFileNames(tableDir)).containsExactly("part-00000");
+    assertThat(tableInfo.getDataSourceFormat()).isEqualTo(format);
+    assertThat(tableOperations.getTable(TABLE_FULL_NAME).getDataSourceFormat()).isEqualTo(format);
+  }
+
+  @Test
+  public void testCreateExternalNonDeltaTableDoesNotCreateStorageDirectory()
+      throws IOException, ApiException {
+    Path tableDir = testDirectoryRoot.resolve("table");
+
+    TableInfo tableInfo = createTableWithFormatArg(tableDir, "CSV");
+
+    assertThat(tableDir).doesNotExist();
+    assertThat(tableInfo.getDataSourceFormat()).isEqualTo(DataSourceFormat.CSV);
+  }
+
+  @Test
+  public void testCreateExternalNonDeltaTableLeavesExistingDeltaLogUnchanged()
+      throws IOException, ApiException {
+    Path tableDir = testDirectoryRoot.resolve("table");
+    Path commit = tableDir.resolve("_delta_log").resolve("00000000000000000000.json");
+    Files.createDirectories(commit.getParent());
+    Files.writeString(commit, "existing");
+
+    TableInfo tableInfo = createTableWithFormatArg(tableDir, "PARQUET");
+
+    assertThat(tableInfo.getDataSourceFormat()).isEqualTo(DataSourceFormat.PARQUET);
+    assertThat(listFileNames(tableDir)).containsExactly("_delta_log");
+    assertThat(listFileNames(commit.getParent())).containsExactly("00000000000000000000.json");
+    assertThat(commit).hasContent("existing");
+  }
+
+  @Test
+  public void testCreateExternalIcebergTableRejectedWithoutWritingDeltaLog() throws IOException {
+    Path tableDir = testDirectoryRoot.resolve("table");
+    Files.createDirectory(tableDir);
+
+    assertThatThrownBy(() -> createTableWithFormatArg(tableDir, "ICEBERG"))
+        .isInstanceOf(ApiException.class)
+        .hasMessageContaining("UNSUPPORTED_TABLE_FORMAT")
+        .hasMessageContaining("cannot create native ICEBERG tables");
+
+    assertThat(listFileNames(tableDir)).isEmpty();
+  }
+
+  @Test
+  public void testCreateExternalTableWithLowercaseDeltaFormatWritesDeltaLog()
+      throws IOException, ApiException {
+    Path tableDir = testDirectoryRoot.resolve("table");
+
+    TableInfo tableInfo = createTableWithFormatArg(tableDir, "delta");
+
+    assertThat(tableInfo.getDataSourceFormat()).isEqualTo(DataSourceFormat.DELTA);
+    assertThat(tableDir.resolve("_delta_log").resolve("00000000000000000000.json")).isRegularFile();
+  }
+
   @Test
   public void testCreateManagedTable() throws IOException, ApiException {
     createTableAndAssertReadTableSucceeds(TableType.MANAGED, Optional.empty(), COLUMNS);
 
     // Verify CCv2 (catalog-managed) properties are persisted on the server via direct RPC call
     TablesApi tablesApi = new TablesApi(TestUtils.createApiClient(serverConfig));
-    Map<String, String> props = tablesApi.getTable(TABLE_FULL_NAME, true, true).getProperties();
+    Map<String, String> props =
+        tablesApi.getTable(TABLE_FULL_NAME, true, true, /* includeBrowse= */ false).getProperties();
     assertThat(props).isNotNull();
     assertThat(props).containsEntry("delta.feature.catalogManaged", "supported");
     assertThat(props).containsEntry("delta.feature.vacuumProtocolCheck", "supported");
     assertThat(props).containsEntry("delta.minReaderVersion", "3");
     assertThat(props).containsEntry("delta.minWriterVersion", "7");
     assertThat(props).containsEntry("delta.lastUpdateVersion", "0");
+  }
+
+  @Test
+  public void testCreateTableWithDecimalColumns() throws IOException, ApiException {
+    Path tableDir = testDirectoryRoot.resolve("table");
+    List<ColumnInfo> columns =
+        List.of(
+            new ColumnInfo()
+                .name("price")
+                .typeName(ColumnTypeName.DECIMAL)
+                .typePrecision(10)
+                .typeScale(2),
+            new ColumnInfo().name("amount").typeName(ColumnTypeName.DECIMAL));
+    tableOperations.createTable(
+        new CreateTable()
+            .catalogName(CATALOG_NAME)
+            .schemaName(SCHEMA_NAME)
+            .name(TABLE_NAME)
+            .tableType(TableType.EXTERNAL)
+            .storageLocation(tableDir.toUri().toString())
+            .columns(columns));
+
+    List<ColumnInfo> created = tableOperations.getTable(TABLE_FULL_NAME).getColumns();
+    assertThat(created)
+        .extracting(
+            ColumnInfo::getName,
+            ColumnInfo::getTypeText,
+            ColumnInfo::getTypePrecision,
+            ColumnInfo::getTypeScale)
+        .containsExactly(
+            tuple("price", "decimal(10,2)", 10, 2), tuple("amount", "decimal(10,0)", 10, 0));
+    assertThat(created.get(0).getTypeJson()).contains("\"type\":\"decimal(10,2)\"");
+
+    ObjectMapper mapper = new ObjectMapper();
+    JsonNode metaData = null;
+    for (String line :
+        Files.readAllLines(tableDir.resolve("_delta_log").resolve("00000000000000000000.json"))) {
+      JsonNode action = mapper.readTree(line);
+      if (action.has("metaData")) {
+        metaData = action.get("metaData");
+      }
+    }
+    assertThat(metaData).isNotNull();
+    JsonNode fields = mapper.readTree(metaData.get("schemaString").asText()).get("fields");
+    assertThat(fields)
+        .extracting(field -> field.get("name").asText(), field -> field.get("type").asText())
+        .containsExactly(tuple("price", "decimal(10,2)"), tuple("amount", "decimal(10,0)"));
+  }
+
+  @Test
+  public void testWriteTableAndReadBackSupportedColumnTypes() throws IOException, ApiException {
+    Path tableDir = testDirectoryRoot.resolve("table");
+    tableOperations.createTable(
+        new CreateTable()
+            .catalogName(CATALOG_NAME)
+            .schemaName(SCHEMA_NAME)
+            .name(TABLE_NAME)
+            .tableType(TableType.EXTERNAL)
+            .storageLocation(tableDir.toUri().toString())
+            .columns(
+                List.of(
+                    new ColumnInfo().name("id").typeName(ColumnTypeName.INT),
+                    new ColumnInfo().name("b").typeName(ColumnTypeName.BYTE),
+                    new ColumnInfo().name("s").typeName(ColumnTypeName.SHORT),
+                    new ColumnInfo().name("l").typeName(ColumnTypeName.LONG),
+                    new ColumnInfo().name("f").typeName(ColumnTypeName.FLOAT),
+                    new ColumnInfo().name("d").typeName(ColumnTypeName.DOUBLE),
+                    new ColumnInfo().name("str").typeName(ColumnTypeName.STRING))));
+
+    tableOperations.writeTable(TABLE_FULL_NAME);
+
+    String storageLocation = tableOperations.getTable(TABLE_FULL_NAME).getStorageLocation();
+    Engine engine = DeltaKernelUtils.getEngine(URI.create(storageLocation), null);
+    Snapshot snapshot = Table.forPath(engine, storageLocation).getLatestSnapshot(engine);
+    StructType schema = snapshot.getSchema();
+    assertThat(schema.fields())
+        .extracting(StructField::getName, StructField::getDataType)
+        .containsExactly(
+            tuple("id", IntegerType.INTEGER),
+            tuple("b", ByteType.BYTE),
+            tuple("s", ShortType.SHORT),
+            tuple("l", LongType.LONG),
+            tuple("f", FloatType.FLOAT),
+            tuple("d", DoubleType.DOUBLE),
+            tuple("str", StringType.STRING));
+    List<List<String>> rows =
+        DeltaKernelReadUtils.readData(
+                engine, schema, snapshot.getScanBuilder().withReadSchema(schema).build(), 100)
+            .stream()
+            .map(
+                row ->
+                    IntStream.range(0, schema.length())
+                        .mapToObj(col -> DeltaKernelReadUtils.getValue(row, col))
+                        .toList())
+            .toList();
+
+    assertThat(rows)
+        .extracting(row -> row.get(0))
+        .containsExactlyInAnyOrderElementsOf(
+            IntStream.rangeClosed(1, 15).mapToObj(String::valueOf).toList());
+    for (List<String> row : rows) {
+      assertThat(row).doesNotContainNull();
+      assertThat(Byte.parseByte(row.get(1))).isNotNegative();
+      assertThat(Short.parseShort(row.get(2))).isNotNegative();
+      assertThat(Long.parseLong(row.get(3))).isNotNegative();
+      assertThat(Float.parseFloat(row.get(4))).isNotNegative();
+      assertThat(Double.parseDouble(row.get(5))).isNotNegative();
+      assertThat(row.get(6)).hasSize(10);
+    }
   }
 
   @Test
@@ -151,6 +350,27 @@ public class CliTableCreationTest extends BaseServerTest {
                         .columns(COLUMNS)));
     assertThat(ex2.getMessage())
         .contains("Only Delta tables are supported for managed tables: PARQUET");
+  }
+
+  private TableInfo createTableWithFormatArg(Path tableDir, String formatArg) throws ApiException {
+    return tableOperations.execute(
+        TableInfo.class,
+        "create",
+        List.of(
+            "--full_name",
+            TABLE_FULL_NAME,
+            "--columns",
+            "id INT, name STRING",
+            "--storage_location",
+            tableDir.toUri().toString(),
+            "--format",
+            formatArg));
+  }
+
+  private static List<String> listFileNames(Path dir) throws IOException {
+    try (Stream<Path> entries = Files.list(dir)) {
+      return entries.map(entry -> entry.getFileName().toString()).toList();
+    }
   }
 
   private void createTableAndAssertReadTableSucceeds(

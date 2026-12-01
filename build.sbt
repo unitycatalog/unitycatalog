@@ -21,7 +21,7 @@ lazy val javacRelease17 = Seq("--release", "17")
 
 lazy val scala213 = "2.13.17"
 
-lazy val deltaVersion = sys.props.getOrElse("deltaVersion", "4.3.1")
+lazy val deltaVersion = sys.props.getOrElse("deltaVersion", "4.4.1")
 // Intentionally shadows CrossSparkVersions.autoImport.sparkVersion (SettingKey).
 // This String val is used for libraryDependencies coordinates; the SettingKey is
 // queryable in SBT via `show spark/sparkVersion`.
@@ -32,6 +32,8 @@ lazy val sparkVersion = CrossSparkVersions.getSparkArtifactVersion()
 lazy val hadoopVersion = sys.props.getOrElse("hadoopVersion", "3.4.2")
 
 // Library versions
+// When bumping Iceberg, re-check the Failsafe pin in the server dependencyOverrides: iceberg-aws
+// must not need a Failsafe API that the pinned version lacks.
 lazy val icebergVersion = "1.11.0"
 lazy val jacksonVersion = "2.18.10"
 lazy val openApiToolsJacksonBindNullableVersion = "0.2.11"
@@ -43,12 +45,14 @@ lazy val armeriaVersion = "1.41.1"
 lazy val micrometerVersion = "1.17.0"
 lazy val nettyVersion = "4.2.18.Final"
 lazy val nettyTcnativeVersion = "2.0.84.Final"
-lazy val vertxVersion = "4.5.34"
+lazy val postgresqlVersion = "42.7.14"
+lazy val flywayVersion = "13.10.3"
 // Keep in step with the Caffeine version iceberg-core depends on (2.9.3 in Iceberg 1.11.0).
 lazy val caffeineVersion = "2.9.3"
 lazy val junitJupiterVersion = "5.13.4"
 // Declared in each test module: the jupiter-interface bridge pulls launcher 1.9, which must match.
 lazy val junitPlatformVersion = "1.13.4"
+lazy val testcontainersVersion = "1.21.4"
 val orgApacheHttpVersion = "4.5.14"
 
 // Latest patch on the Jackson line each Spark version ships, used to compile and test the
@@ -93,10 +97,14 @@ lazy val commonSettings = Seq(
   excludeDependencies ++= Seq(
     ExclusionRule("org.slf4j", "slf4j-reload4j")
   ),
-  resolvers += Resolver.mavenLocal,
   autoScalaLibrary := false,
   crossPaths := false,  // No scala cross building
   assembly / assemblyMergeStrategy := {
+    // Merged, not dropped: Flyway finds its database support through its ServiceLoader file.
+    case PathList("META-INF", "services", f) if f.startsWith("org.flywaydb") => MergeStrategy.filterDistinctLines
+    // Keep the Log4j provider registration that adds request_id to log lines.
+    case PathList("META-INF", "services", "org.apache.logging.log4j.core.util.ContextDataProvider") =>
+      MergeStrategy.concat
     case PathList("META-INF", xs @ _*) => MergeStrategy.discard
     case _ => MergeStrategy.first
   },
@@ -114,7 +122,10 @@ lazy val commonSettings = Seq(
       targetDir = packageFile.getParentFile,
       // Also include the jar being built (packageFile) in the classpath
       // This is specifically required by the server project since the server and control models are provided dependencies
-      classpath = (Runtime / dependencyClasspath).value :+ Attributed.blank(packageFile)
+      // The jar replaces the project's own class directory: with both, Flyway finds every
+      // migration step twice.
+      classpath = (Runtime / dependencyClasspath).value
+        .filterNot(_.data == (Compile / classDirectory).value) :+ Attributed.blank(packageFile)
     )
     packageFile
   },
@@ -144,7 +155,7 @@ lazy val commonSettings = Seq(
   },
   
   assembly / test := {}
-)
+) ++ TestParallelization.settings
 
 lazy val log4jProcessSettings = Seq(
   libraryDependencies ++= Seq(
@@ -317,16 +328,25 @@ lazy val pythonClient = (project in file("clients/python"))
           outputDir = outputDir,
           generatorName = "python",
           specs = Seq(
+            // The delta.yaml run goes first because its "__init__.py" filter matches by file name: besides the
+            // delta api/ and models/ inits (patchDeltaDataTypeModule needs the models one), it also writes
+            // unitycatalog/client/__init__.py, which the all.yaml run below must overwrite (checked in
+            // processGeneratedFiles by PythonClientPostBuild.clientPackageInitProblem).
+            OpenApiSpec(
+              inputSpec = (baseDirectory.value.getParentFile.getParentFile / "api" / "delta.yaml").getAbsolutePath,
+              packageName = s"$artifactNamePrefix.client",
+              apiPackage = "delta.api",
+              modelPackage = "delta.models",
+              additionalProperties = commonProps,
+              globalProperties = Map("apis" -> "", "models" -> "", "supportingFiles" -> "__init__.py")
+            ),
             OpenApiSpec(
               inputSpec = (baseDirectory.value.getParentFile.getParentFile / "api" / "all.yaml").getAbsolutePath,
               packageName = s"$artifactNamePrefix.client",
-              additionalProperties = commonProps
-            ),
-            OpenApiSpec(
-              inputSpec = (baseDirectory.value.getParentFile.getParentFile / "api" / "delta.yaml").getAbsolutePath,
-              packageName = s"$artifactNamePrefix.delta",
               additionalProperties = commonProps,
-              globalProperties = Map("apis" -> "", "models" -> "")
+              // Overrides python/asyncio/rest.mustache with the v7.11.0 version (see its header for when to
+              // remove it) and python/api_client.mustache so the shared ApiClient also resolves Delta models.
+              templateDir = (baseDirectory.value / "build" / "templates").getAbsolutePath
             )
           )
         )
@@ -370,8 +390,9 @@ lazy val apiDocs = (project in file("api"))
     }
   )
 
-// Define the custom task key
-lazy val populateTestDB = taskKey[Unit]("Run PopulateTestDatabase main class from the test folder")
+// Builds the quickstart's sample database etc/db/h2db.mv.db (SampleDatabase, in the sampleDatabase
+// project), keeping a file that exists.
+lazy val buildSampleDatabase = taskKey[Unit]("Build the sample database etc/db/h2db.mv.db")
 
 lazy val server = (project in file("server"))
   .dependsOn(client % "test->test")
@@ -411,6 +432,8 @@ lazy val server = (project in file("server"))
       "com.fasterxml.jackson.core" % "jackson-databind" % jacksonVersion,
       "com.fasterxml.jackson.dataformat" % "jackson-dataformat-yaml" % jacksonVersion,
       "com.fasterxml.jackson.datatype" % "jackson-datatype-jsr310" % jacksonVersion,
+      // Delta Kernel validates set-columns schema evolution.
+      "io.delta" % "delta-kernel-api" % deltaVersion,
 
       "com.google.code.findbugs" % "jsr305" % "3.0.2",
       "com.github.ben-manes.caffeine" % "caffeine" % caffeineVersion,
@@ -418,6 +441,9 @@ lazy val server = (project in file("server"))
 
       "org.hibernate.orm" % "hibernate-core" % "6.5.0.Final",
       "com.zaxxer" % "HikariCP" % "7.1.0",
+      "org.flywaydb" % "flyway-core" % flywayVersion,
+      "org.flywaydb" % "flyway-database-postgresql" % flywayVersion,
+      "org.flywaydb" % "flyway-mysql" % flywayVersion,
 
       "jakarta.activation" % "jakarta.activation-api" % "2.1.3",
       "net.bytebuddy" % "byte-buddy" % "1.14.15",
@@ -451,9 +477,6 @@ lazy val server = (project in file("server"))
       // Iceberg's S3FileIO loads the "apache" HTTP client by default, but AWS SDK v2 now pulls in
       // apache5-client instead, so declare apache-client explicitly
       "software.amazon.awssdk" % "apache-client" % awsSdkV2Version,
-      "io.vertx" % "vertx-core" % vertxVersion,
-      "io.vertx" % "vertx-web" % vertxVersion,
-      "io.vertx" % "vertx-web-client" % vertxVersion,
 
       // Hadoop dependencies for ExternalLocationUtils
       "org.apache.hadoop" % "hadoop-client-api" % hadoopVersion,
@@ -464,6 +487,10 @@ lazy val server = (project in file("server"))
       "org.casbin" % "jdbc-adapter" % "2.13.0"
         exclude("com.microsoft.sqlserver", "mssql-jdbc")
         exclude("com.oracle.database.jdbc", "ojdbc6"),
+      // Also a direct dependency so the published POM carries the Failsafe pin from
+      // dependencyOverrides below; see the TODO there.
+      "dev.failsafe" % "failsafe" % "3.2.3",
+      "org.postgresql" % "postgresql" % postgresqlVersion,
       "org.springframework" % "spring-expression" % "6.2.19",
       "com.auth0" % "java-jwt" % "4.6.1",
       "com.auth0" % "jwks-rsa" % "0.24.1",
@@ -479,21 +506,31 @@ lazy val server = (project in file("server"))
         exclude("ch.qos.logback", "logback-classic")
         exclude("org.apache.logging.log4j", "log4j-to-slf4j"),
       "javax.xml.bind" % "jaxb-api" % "2.3.1" % Test,
+      // The upgrade tests run older releases, whose servers read Vert.x's version file at start.
+      "io.vertx" % "vertx-core" % "4.5.34" % Test,
+      // Reads the schema steps' SQL in MigrationStepRulesTest (Apache-2.0 or LGPL-2.1; tests only).
+      "com.github.jsqlparser" % "jsqlparser" % "5.4" % Test,
 
       // Integration testing
-      "org.testcontainers" % "testcontainers" % "1.19.8" % Test,
-      "org.testcontainers" % "postgresql" % "1.19.8" % Test,
-      "org.testcontainers" % "mysql" % "1.19.8" % Test,
-      "org.testcontainers" % "junit-jupiter" % "1.19.8" % Test,
-      "org.postgresql" % "postgresql" % "42.7.13" % Test,
-      "com.mysql" % "mysql-connector-j" % "8.4.0" % Test,
+      "org.testcontainers" % "junit-jupiter" % testcontainersVersion % Test,
 
       // CLI dependencies
       "commons-cli" % "commons-cli" % "1.7.0"
     ),
+    libraryDependencies ++= testDatabaseDependencies,
     // Iceberg 1.11.0 brings its own Jackson version that conflicts with the project's pinned jackson version.
     // Force AWS SDK v2 onto a single release as well (Iceberg and Hadoop otherwise mix 2.24 / 2.27).
     dependencyOverrides ++= Seq(
+      // One PostgreSQL driver: jdbc-adapter brings 42.7.2. Keep in step with the direct dependency.
+      "org.postgresql" % "postgresql" % postgresqlVersion,
+      // jdbc-adapter 2.13.0 calls ExecutionContext.getLastFailure, which Failsafe 3.3.0 removed, so on
+      // the 3.3.2 that iceberg-aws brings a failed policy write throws NoSuchMethodError. iceberg-aws
+      // only uses Failsafe APIs that 3.2.3 has.
+      // TODO(https://github.com/apache/casbin-jcasbin-jdbc-adapter/pull/94): drop this pin once a
+      // jdbc-adapter release includes that change. The pin applies to this project only: serverShaded
+      // ships 3.2.3 because its assembly classpath is this project's, and any other module that depends
+      // on server resolves 3.3.2 unless it pins Failsafe too.
+      "dev.failsafe" % "failsafe" % "3.2.3",
       "software.amazon.awssdk" % "sso" % awsSdkV2Version,
       "software.amazon.awssdk" % "ssooidc" % awsSdkV2Version,
       "software.amazon.awssdk" % "s3" % awsSdkV2Version,
@@ -521,10 +558,6 @@ lazy val server = (project in file("server"))
            |}
            |""".stripMargin)
       Seq(file)
-    },
-    populateTestDB := {
-      val log = streams.value.log
-      (Test / runMain).toTask(s" io.unitycatalog.server.utils.PopulateTestDatabase").value
     },
     Test / javaOptions += s"-Duser.dir=${(ThisBuild / baseDirectory).value.getAbsolutePath}",
     // Include server and control models in the bin package for server
@@ -653,8 +686,49 @@ lazy val cli = (project in file("examples") / "cli")
       "org.junit.platform" % "junit-platform-launcher" % junitPlatformVersion % Test,
       "net.aichler" % "jupiter-interface" % JupiterKeys.jupiterVersion.value % Test,
     ),
-    Test / javaOptions += s"-Duser.dir=${(ThisBuild / baseDirectory).value.getAbsolutePath}",
+    Test / forkOptions := (Test / forkOptions).value.withWorkingDirectory((ThisBuild / baseDirectory).value),
   )
+
+// Builds the quickstart's sample database with the server's schema steps and repositories. A
+// project of its own, so that neither the server jar nor the server's test classes hold it.
+lazy val sampleDatabase = (project in file("examples") / "sample-database")
+  .dependsOn(server)
+  .dependsOn(serverModels)
+  .dependsOn(controlModels)
+  .enablePlugins(CheckstylePlugin)
+  .settings(
+    name := s"$artifactNamePrefix-sample-database",
+    commonSettings,
+    log4jProcessSettings,
+    skipReleaseSettings,
+    javafmtCheckSettings(),
+    javaCheckstyleSettings("dev/checkstyle-config.xml"),
+    Compile / compile / javacOptions ++= javacRelease17,
+    libraryDependencies ++= Seq(
+      "org.junit.jupiter" % "junit-jupiter" % junitJupiterVersion % Test,
+      "org.junit.platform" % "junit-platform-launcher" % junitPlatformVersion % Test,
+      "net.aichler" % "jupiter-interface" % JupiterKeys.jupiterVersion.value % Test,
+      "org.assertj" % "assertj-core" % "3.26.3" % Test,
+    ),
+    buildSampleDatabase := Def.taskDyn {
+      val file = (ThisBuild / baseDirectory).value / "etc" / "db" / "h2db.mv.db"
+      if (file.exists) {
+        Def.task { streams.value.log.info(s"$file already exists; keeping it") }
+      } else {
+        (Compile / runMain).toTask(" io.unitycatalog.server.utils.SampleDatabase \"" + file + "\"")
+      }
+    }.value,
+  )
+
+// What the test-database harness needs to run on PostgreSQL: server, and spark and hadoop, which take
+// the harness from server-shaded.
+lazy val testDatabaseDependencies = Seq(
+  "org.testcontainers" % "testcontainers" % testcontainersVersion % Test,
+  "org.testcontainers" % "postgresql" % testcontainersVersion % Test,
+  "org.postgresql" % "postgresql" % postgresqlVersion % Test,
+  "org.testcontainers" % "mysql" % testcontainersVersion % Test,
+  "com.mysql" % "mysql-connector-j" % "8.4.0" % Test,
+)
 
 /*
   * This project is a combination of the server and client projects, shaded into a single JAR.
@@ -677,6 +751,10 @@ lazy val serverShaded = (project in file("server-shaded"))
       ShadeRule.rename("com.fasterxml.**" -> "shaded.@0").inAll,
       ShadeRule.rename("org.antlr.**" -> "shaded.@0").inAll,
       ShadeRule.rename("io.netty.**" -> "shaded.@0").inAll,
+      // Relocate the bundled Kernel and RoaringBitmap so they cannot clash with the copies that
+      // Spark and Delta put on the connector test classpaths.
+      ShadeRule.rename("io.delta.kernel.**" -> "shaded.@0").inAll,
+      ShadeRule.rename("org.roaringbitmap.**" -> "shaded.@0").inAll,
     ),
     assemblyPackageScala / assembleArtifact := false,
     assembly / fullClasspath := {
@@ -705,6 +783,16 @@ lazy val spark = (project in file("connectors/spark"))
     ),
     // Arrow-backed vectorized reads need java.nio opened for off-heap memory access.
     Test / javaOptions += "--add-opens=java.base/java.nio=ALL-UNNAMED",
+    // Test-only Spark/Delta settings.
+    Test / javaOptions ++= Seq(
+      // No web UI, which would bind a port for every Spark session.
+      "-Dspark.ui.enabled=false",
+      // No progress bars in the test output.
+      "-Dspark.ui.showConsoleProgress=false",
+      // Delta rebuilds table snapshots with 50 partitions by default, sized for real tables; for
+      // tiny test tables that overhead dominates the Delta read/write suites.
+      "-Dspark.databricks.delta.snapshotPartitions=2",
+    ),
     javafmtCheckSettings(),
     javaCheckstyleSettings("dev/checkstyle-config.xml"),
     Compile / compile / javacOptions ++= javacRelease11,
@@ -766,6 +854,7 @@ lazy val spark = (project in file("connectors/spark"))
       "org.antlr" % "antlr4" % "4.13.1",
     ),
     Test / unmanagedJars += (serverShaded / assembly).value,
+    libraryDependencies ++= testDatabaseDependencies,
     // netty-codec-native-quic uses ${packaging.type} in its POM which Ivy (used by sbt-license-report) cannot resolve.
     // Exclude it so Ivy never attempts to fetch it; Coursier (used for normal builds) handles it fine.
     excludeDependencies += ExclusionRule("io.netty", "netty-codec-native-quic"),
@@ -822,6 +911,7 @@ lazy val hadoop = (project in file("connectors/hadoop"))
       "com.google.cloud.bigdataoss" % "gcs-connector" % "3.0.2" % Test classifier "shaded",
     ),
     Test / unmanagedJars += (serverShaded / assembly).value,
+    libraryDependencies ++= testDatabaseDependencies,
   )
 
 lazy val integrationTests = (project in file("integration-tests"))
@@ -862,13 +952,17 @@ lazy val integrationTests = (project in file("integration-tests"))
   )
 
 lazy val root = (project in file("."))
-  .aggregate(serverModels, client, pythonClient, server, cli, spark, hadoop, controlApi, controlModels, apiDocs)
+  .aggregate(serverModels, client, pythonClient, server, cli, sampleDatabase, spark, hadoop, controlApi, controlModels, apiDocs)
   .settings(
     name := s"$artifactNamePrefix",
     createTarballSettings(),
     commonSettings,
-    rootReleaseSettings
+    rootReleaseSettings,
+    // dev/run-tests.py keeps its log and suite durations here, also across a `clean` in the run.
+    cleanKeepFiles ++= Seq(target.value / "test-logs", target.value / "test-durations.csv"),
   )
+
+TestParallelization.globalSettings
 
 def generateClasspathFile(targetDir: File, classpath: Classpath): Unit = {
   // Generate a classpath file with the entire runtime class path.
@@ -879,3 +973,32 @@ def generateClasspathFile(targetDir: File, classpath: Classpath): Unit = {
 }
 
 val generate = taskKey[Unit]("generate code from APIs")
+
+// Runs every project's tests on one test database. One alias per SupportedDatabase constant except
+// H2 (the default).
+def testOnDatabase(database: String): String =
+  s"""; set every Test / envVars := Map("UC_TEST_DATABASE" -> "$database") ; test"""
+addCommandAlias("testPostgres18", testOnDatabase("POSTGRES_18"))
+addCommandAlias("testMySQL8", testOnDatabase("MYSQL_8"))
+
+// Rewrites the schema effect files (server/src/main/resources/schema-effects) from the steps, on
+// every database. PostgreSQL and MySQL need Docker.
+addCommandAlias(
+  "updateSchemaDumps",
+  Seq("H2", "POSTGRES_18", "MYSQL_8").map { database =>
+    s"""; set every Test / envVars := Map("UC_TEST_DATABASE" -> "$database", "UC_TEST_MIGRATION_CHECKS" -> "true", "UC_UPDATE_SCHEMA_EFFECTS" -> "true")""" +
+      " ; server/testOnly io.unitycatalog.server.migrate.MigrationStepRulesTest"
+  }.mkString)
+
+// Runs every project's tests with s3:// paths on one S3-compatible storage. One alias per
+// SupportedStorage constant except EMULATED (the default). Forked tests also inherit the shell's
+// environment, so UC_TEST_DATABASE set there selects the database as well.
+def testOnStorage(storage: String): String =
+  s"""; set every Test / envVars := Map("UC_TEST_STORAGE" -> "$storage") ; test"""
+addCommandAlias("testMinIO", testOnStorage("MINIO"))
+addCommandAlias("testCeph", testOnStorage("CEPH"))
+addCommandAlias("testCephStaticKey", testOnStorage("CEPH_STATIC_KEY"))
+addCommandAlias("testRustFS", testOnStorage("RUSTFS"))
+addCommandAlias("testSeaweedFS", testOnStorage("SEAWEEDFS"))
+addCommandAlias("testGarage", testOnStorage("GARAGE"))
+addCommandAlias("testGarageStaticKey", testOnStorage("GARAGE_STATIC_KEY"))

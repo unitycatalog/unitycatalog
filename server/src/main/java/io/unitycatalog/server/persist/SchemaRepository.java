@@ -28,6 +28,7 @@ import io.unitycatalog.server.utils.Constants;
 import io.unitycatalog.server.utils.IdentityUtils;
 import io.unitycatalog.server.utils.NormalizedURL;
 import io.unitycatalog.server.utils.ValidationUtils;
+import java.sql.Connection;
 import java.util.ArrayList;
 import java.util.Date;
 import java.util.HashMap;
@@ -92,6 +93,9 @@ public class SchemaRepository {
           PropertyDAO.from(schemaInfo.getProperties(), schemaInfoDAO.getId(), Constants.SCHEMA)
               .forEach(session::persist);
           session.persist(schemaInfoDAO);
+          repositories
+              .getOwnershipRepository()
+              .initializeOwner(session, schemaInfoDAO.getId(), callerId, catalogDAO.getId());
           addNamespaceData(schemaInfo, createSchema.getCatalogName());
           return schemaInfo;
         },
@@ -109,7 +113,7 @@ public class SchemaRepository {
     SchemaInfo schemaInfo = schemaInfoDAO.toSchemaInfo();
     addNamespaceData(schemaInfo, catalogName);
     return RepositoryUtils.attachProperties(
-        schemaInfo, schemaInfo.getSchemaId(), Constants.SCHEMA, session);
+        schemaInfo, SchemaInfo::setProperties, schemaInfo.getSchemaId(), Constants.SCHEMA, session);
   }
 
   public SchemaInfoDAO getSchemaDaoOrThrow(
@@ -200,7 +204,11 @@ public class SchemaRepository {
     for (SchemaInfoDAO schemaInfoDAO : schemaInfoDAOList) {
       SchemaInfo schemaInfo = schemaInfoDAO.toSchemaInfo();
       RepositoryUtils.attachProperties(
-          schemaInfo, schemaInfo.getSchemaId(), Constants.SCHEMA, session);
+          schemaInfo,
+          SchemaInfo::setProperties,
+          schemaInfo.getSchemaId(),
+          Constants.SCHEMA,
+          session);
       addNamespaceData(schemaInfo, catalogName);
       result.add(schemaInfo);
     }
@@ -212,9 +220,7 @@ public class SchemaRepository {
         sessionFactory,
         session -> {
           SchemaInfoDAO schemaInfoDAO = getSchemaDaoOrThrow(session, fullName);
-          SchemaInfo schemaInfo = convertFromDAO(session, schemaInfoDAO, fullName);
-          return RepositoryUtils.attachProperties(
-              schemaInfo, schemaInfo.getSchemaId(), Constants.SCHEMA, session);
+          return convertFromDAO(session, schemaInfoDAO, fullName);
         },
         "Failed to get schema",
         /* readOnly= */ true);
@@ -272,6 +278,11 @@ public class SchemaRepository {
   }
 
   public SchemaInfo updateSchema(String fullName, UpdateSchema updateSchema) {
+    return updateSchema(fullName, updateSchema, () -> {});
+  }
+
+  public SchemaInfo updateSchema(
+      String fullName, UpdateSchema updateSchema, Runnable beforeCommit) {
     if (updateSchema.getNewName() != null) {
       ValidationUtils.validateSqlObjectName(updateSchema.getNewName());
     }
@@ -281,11 +292,18 @@ public class SchemaRepository {
         sessionFactory,
         session -> {
           SchemaInfoDAO schemaInfoDAO = getSchemaDaoOrThrow(session, fullName);
+          if (updateSchema.getOwner() != null) {
+            schemaInfoDAO.setOwner(
+                repositories
+                    .getOwnershipRepository()
+                    .updateOwner(session, schemaInfoDAO, updateSchema.getOwner(), beforeCommit));
+          }
           if (updateSchema.getNewName() != null) {
             String catalogName = splitSchemaFullName(fullName).catalogName();
             validateSchemaNotExistInCatalog(session, catalogName, updateSchema.getNewName());
           }
           if (updateSchema.getComment() == null
+              && updateSchema.getOwner() == null
               && updateSchema.getNewName() == null
               && (updateSchema.getProperties() == null || updateSchema.getProperties().isEmpty())) {
             return convertFromDAO(session, schemaInfoDAO, fullName);
@@ -310,7 +328,10 @@ public class SchemaRepository {
           return convertFromDAO(session, schemaInfoDAO, fullName);
         },
         "Failed to update schema",
-        /* readOnly= */ false);
+        /* readOnly= */ false,
+        updateSchema.getOwner() == null
+            ? Optional.empty()
+            : Optional.of(Connection.TRANSACTION_READ_COMMITTED));
   }
 
   public List<DeletedResource> deleteSchema(String fullName, boolean force) {
@@ -515,10 +536,8 @@ public class SchemaRepository {
   }
 
   public CatalogAndSchemaNames splitSchemaFullName(String fullName) {
-    String[] namespace = fullName.split("\\.");
-    if (namespace.length != 2) {
-      throw new BaseException(ErrorCode.INVALID_ARGUMENT, "Invalid schema full name: " + fullName);
-    }
+    String[] namespace =
+        ValidationUtils.splitFullName(fullName, 2, "Invalid schema full name: " + fullName);
     return new CatalogAndSchemaNames(namespace[0], namespace[1]);
   }
 }

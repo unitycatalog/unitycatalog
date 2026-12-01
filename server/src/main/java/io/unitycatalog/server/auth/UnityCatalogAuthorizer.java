@@ -1,5 +1,6 @@
 package io.unitycatalog.server.auth;
 
+import io.unitycatalog.server.model.SecurableType;
 import io.unitycatalog.server.persist.model.Privileges;
 import java.util.List;
 import java.util.Map;
@@ -32,15 +33,34 @@ public interface UnityCatalogAuthorizer {
 
   UUID getHierarchyParent(UUID resource);
 
-  boolean authorize(UUID principal, UUID resource, Privileges action);
+  boolean authorize(UUID principal, SecurableType resourceType, UUID resource, Privileges action);
 
-  boolean authorizeAny(UUID principal, UUID resource, Privileges... actions);
+  boolean authorizeAny(
+      UUID principal, SecurableType resourceType, UUID resource, Privileges... actions);
 
-  boolean authorizeAll(UUID principal, UUID resource, Privileges... actions);
+  boolean authorizeAll(
+      UUID principal, SecurableType resourceType, UUID resource, Privileges... actions);
 
   List<Privileges> listAuthorizations(UUID principal, UUID resource);
 
   Map<UUID, List<Privileges>> listAuthorizations(UUID resource);
+
+  /**
+   * Loads the saved OWNER grant and parent link for a created resource without writing them again.
+   *
+   * <p>Creation saves the native policies in the resource transaction before this call.
+   * Implementations with a separate grant store must handle creation explicitly. The default only
+   * reloads policy.
+   */
+  default void loadOwner(UUID resource) {
+    reloadAuthorizations();
+  }
+
+  /**
+   * Reloads native policy after a committed ownership transfer. Wrappers must forward this to the
+   * authorizer that maintains native grants, even when it does not make permission decisions.
+   */
+  default void reloadAuthorizations() {}
 
   /**
    * Reload cached authorization state after a deny, if supported. Default is a no-op.

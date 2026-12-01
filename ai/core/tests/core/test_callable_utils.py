@@ -1,4 +1,9 @@
+import datetime
+import decimal
+import functools
+import importlib.util
 import re
+import sys
 import textwrap
 import warnings
 from typing import Any, Dict, List, Optional, Tuple, Union
@@ -14,10 +19,27 @@ from unitycatalog.ai.core.utils.callable_utils import (
     construct_dependency_statement,
     construct_secrets_statement,
     dynamically_construct_python_function,
+    extract_function_metadata,
+    format_default_value,
     generate_sql_function_body,
     generate_wrapped_sql_function_body,
+    get_callable_definition,
+)
+from unitycatalog.ai.core.utils.callable_utils_oss import generate_function_info
+from unitycatalog.ai.core.utils.function_processing_utils import (
+    process_function_parameter_defaults,
 )
 from unitycatalog.ai.core.utils.type_utils import SQL_TYPE_TO_PYTHON_TYPE_MAPPING
+from unitycatalog.ai.test_utils.function_utils import (
+    ASYNC_FUNCTION_ERROR,
+    ASYNC_WRAPPER_ERROR,
+    async_int_func,
+    async_int_func_partial,
+    async_int_gen,
+    run_sync,
+)
+from unitycatalog.ai.test_utils.function_utils_oss import generate_function_info_with_params_oss
+from unitycatalog.client.models import FunctionInfo, FunctionParameterInfo, FunctionParameterInfos
 
 # ---------------------------
 # Tests for Simple Functions and Docstrings
@@ -348,6 +370,362 @@ AS $$
 $$;
     """
     assert sql_body.strip() == expected_sql.strip()
+
+
+def test_function_with_multiline_string_literal():
+    def render_letter(name: str) -> str:
+        """
+        Renders a letter.
+
+        Args:
+            name: the recipient
+        """
+        template = """Dear {name},
+Thanks.
+"""
+        return template.format(name=name)
+
+    sql_body = generate_sql_function_body(render_letter, "test_catalog", "test_schema")
+
+    expected_sql = '''
+CREATE FUNCTION `test_catalog`.`test_schema`.`render_letter`(name STRING COMMENT 'the recipient')
+RETURNS STRING
+LANGUAGE PYTHON
+COMMENT 'Renders a letter.'
+AS $$
+    template = """Dear {name},
+Thanks.
+"""
+    return template.format(name=name)
+$$;
+    '''
+    assert sql_body.strip() == expected_sql.strip()
+
+
+def test_two_space_function_with_multiline_string_literal():
+    # fmt: off
+    def render_note(name: str) -> str:
+      """
+      Renders a note.
+
+      Args:
+          name: the recipient
+      """
+      note = """Hi {name},
+Bye.
+"""
+      return note.format(name=name)
+    # fmt: on
+
+    sql_body = generate_sql_function_body(render_note, "test_catalog", "test_schema")
+    body = sql_body.split("AS $$\n")[1].split("\n$$;")[0]
+    function_info = FunctionInfo(
+        name="render_note",
+        input_params=FunctionParameterInfos(
+            parameters=[
+                FunctionParameterInfo(
+                    name="name", type_text="STRING", type_name="STRING", type_json="", position=0
+                )
+            ]
+        ),
+        full_data_type="STRING",
+        routine_body="EXTERNAL",
+        routine_definition=body,
+    )
+    namespace = {}
+
+    exec(get_callable_definition(function_info), namespace)
+
+    assert body == '    note = """Hi {name},\nBye.\n"""\n    return note.format(name=name)'
+    assert namespace["render_note"]("Bo") == "Hi Bo,\nBye.\n"
+
+
+def stored_letter(name: str) -> str:
+    """
+    Renders a letter.
+
+    Args:
+        name: the recipient
+    """
+    template = """Dear {name},
+Thanks.
+"""
+    return template.format(name=name)
+
+
+def stored_query(name: str) -> str:
+    """
+    Renders a query.
+
+    Args:
+        name: the table
+    """
+    query = """
+        SELECT *
+        FROM {name}
+    """
+    return query.format(name=name)
+
+
+@pytest.mark.parametrize(
+    ("func", "stored_body"),
+    [
+        (
+            stored_letter,
+            '    template = """Dear {name},\nThanks.\n"""\n    return template.format(name=name)',
+        ),
+        (
+            stored_query,
+            'query = """\n    SELECT *\n    FROM {name}\n"""\nreturn query.format(name=name)',
+        ),
+    ],
+)
+def test_stored_body_layout_of_top_level_function(func, stored_body):
+    assert generate_function_info(func).routine_definition == stored_body
+
+
+# fmt: off
+def noted_join(name: str) -> str:
+    """
+    Joins two names.
+
+    Args:
+        name: the name
+    """
+    """A note,
+not part of the result."""
+    return """a
+    b""".join([name, name])
+
+
+def noted_join_fstring(name: str) -> str:
+    """
+    Joins two names.
+
+    Args:
+        name: the name
+    """
+    f"""A note about {name},
+not part of the result."""
+    return f"""a
+    b""".join([name, name])
+# fmt: on
+
+
+@pytest.mark.parametrize(
+    ("func", "stored_body"),
+    [
+        (
+            noted_join,
+            '    """A note,\nnot part of the result."""\n    return """a\n    b""".join([name, name])',
+        ),
+        (
+            noted_join_fstring,
+            '    f"""A note about {name},\nnot part of the result."""\n'
+            '    return f"""a\n    b""".join([name, name])',
+        ),
+    ],
+)
+def test_string_statement_keeps_its_lines_as_written(func, stored_body):
+    assert generate_function_info(func).routine_definition == stored_body
+
+
+def generated_body(func, writer):
+    if writer == "oss":
+        return generate_function_info(func).routine_definition
+    sql_body = generate_sql_function_body(func, "test_catalog", "test_schema")
+    return sql_body.split("AS $$\n")[1].split("\n$$;")[0]
+
+
+@pytest.mark.parametrize(
+    "build_definition", [get_callable_definition, dynamically_construct_python_function]
+)
+@pytest.mark.parametrize("writer", ["oss", "databricks"])
+@pytest.mark.parametrize(
+    "docstring_line",
+    [
+        "content\n    indented",
+        "    content",
+        "      content\n  more",
+        "            content\n                more",
+        "\t" * 9 + "tabbed",
+    ],
+)
+def test_nested_function_docstring_keeps_its_value(
+    build_definition, writer, docstring_line, tmp_path
+):
+    module_path = tmp_path / "nested_docstring_module.py"
+    module_path.write_text(
+        "def nested_docstring() -> str:\n"
+        '    """Returns the docstring of a nested function."""\n'
+        "    def helper():\n"
+        '        """Summary.\n'
+        f"{docstring_line}\n"
+        '        """\n'
+        "    return helper.__doc__\n"
+    )
+    spec = importlib.util.spec_from_file_location("nested_docstring_module", module_path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    nested_docstring = module.nested_docstring
+    function_info = FunctionInfo(
+        name="nested_docstring",
+        input_params=FunctionParameterInfos(parameters=[]),
+        full_data_type="STRING",
+        routine_body="EXTERNAL",
+        routine_definition=generated_body(nested_docstring, writer),
+    )
+    namespace = {}
+
+    exec(build_definition(function_info), namespace)
+
+    assert namespace["nested_docstring"]() == nested_docstring()
+
+
+INSPECT_STOPS_AT_COLUMN_0_BACKSLASH = pytest.mark.skipif(
+    sys.version_info < (3, 12),
+    reason="inspect.getsource stops at a backslash line at column 0 before Python 3.12",
+)
+
+
+@pytest.mark.parametrize(
+    "build_definition", [get_callable_definition, dynamically_construct_python_function]
+)
+@pytest.mark.parametrize("writer", ["oss", "databricks"])
+@pytest.mark.parametrize(
+    "body",
+    [
+        pytest.param(
+            "    y = '''a\n  b'''\n\\\n    return y",
+            marks=INSPECT_STOPS_AT_COLUMN_0_BACKSLASH,
+            id="column-0-backslash-line",
+        ),
+        pytest.param(
+            "    y = '''a\n  b'''\n    if y:\n\\\n        return y\n    return ''",
+            marks=INSPECT_STOPS_AT_COLUMN_0_BACKSLASH,
+            id="column-0-backslash-line-in-a-block",
+        ),
+        pytest.param(
+            "    \\\n        y = '''a\n  b'''\n    return y", id="indented-backslash-line"
+        ),
+    ],
+)
+def test_statement_after_a_backslash_line_keeps_its_block(build_definition, writer, body, tmp_path):
+    module_path = tmp_path / "backslash_module.py"
+    module_path.write_text(f'def backslash_line() -> str:\n    """Returns a string."""\n{body}\n')
+    spec = importlib.util.spec_from_file_location("backslash_module", module_path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    function_info = FunctionInfo(
+        name="backslash_line",
+        input_params=FunctionParameterInfos(parameters=[]),
+        full_data_type="STRING",
+        routine_body="EXTERNAL",
+        routine_definition=generated_body(module.backslash_line, writer),
+    )
+    namespace = {}
+
+    exec(build_definition(function_info), namespace)
+
+    assert namespace["backslash_line"]() == "a\n  b"
+
+
+def test_stored_body_that_does_not_tokenize_is_indented_line_by_line(caplog):
+    function_info = FunctionInfo(
+        name="broken",
+        input_params=FunctionParameterInfos(parameters=[]),
+        full_data_type="STRING",
+        routine_body="EXTERNAL",
+        routine_definition='x = (1,\n    2\nreturn """a\n  b',
+    )
+
+    with caplog.at_level("DEBUG", logger="unitycatalog.ai.core.utils.code_layout"):
+        definition = get_callable_definition(function_info)
+
+    assert definition == 'def broken():\n    x = (1,\n        2\n    return """a\n      b\n'
+    assert [
+        (record.levelname, record.getMessage().split(": ")[0])
+        for record in caplog.records
+        if record.name == "unitycatalog.ai.core.utils.code_layout"
+    ] == [("WARNING", "Laying out code that does not tokenize without string lines")]
+
+
+STORED_BODY_CASES = [
+    # OSS body of a string at column 0.
+    (
+        '    template = """Dear {name},\nThanks.\n"""\n    return template.format(name=name)',
+        "Dear Bo,\nThanks.\n",
+    ),
+    # OSS body of a string indented like the code, with an empty line inside the string.
+    (
+        'template = """Dear {name},\n\n    Thanks.\n"""\nreturn template.format(name=name)',
+        "Dear Bo,\n\n        Thanks.\n    ",
+    ),
+    # OSS body of a string indented like the code.
+    (
+        'template = """Dear {name},\n    Thanks.\n"""\nreturn template.format(name=name)',
+        "Dear Bo,\n        Thanks.\n    ",
+    ),
+    # Databricks body of a string indented like the code.
+    (
+        '    template = """Dear {name},\n        Thanks.\n    """\n    return template.format(name=name)',
+        "Dear Bo,\n        Thanks.\n    ",
+    ),
+    # Databricks body of a string at column 0, with string lines indented like the body.
+    (
+        '        template = """Dear {name},\n    Thanks.\n    """\n        return template.format(name=name)',
+        "Dear Bo,\nThanks.\n",
+    ),
+    # Body written by hand, with a string line left of where the shift would move it.
+    (
+        '        template = """Dear {name},\nThanks."""\n        return template.format(name=name)',
+        "Dear Bo,\nThanks.",
+    ),
+    # OSS body of a nested function, with string lines at different columns left of the code.
+    (
+        '        query = """\nSELECT *\n    FROM {name}\n"""\n        return query.format(name=name)',
+        "\nSELECT *\n    FROM Bo\n",
+    ),
+    # Body whose only nested block is 8 columns deep, under a comment indented by 4.
+    (
+        'if name:\n    # greet\n        return "Dear " + name\nreturn ""',
+        "Dear Bo",
+    ),
+    # Body whose only nested block is 8 columns deep, after a string line indented by 4.
+    (
+        'note = """Dear\n    {name}"""\nif name:\n        return note.format(name=name)\nreturn ""',
+        "Dear\n        Bo",
+    ),
+    # Body written by hand with a tab margin.
+    ("\tnote = '''Dear\n\t{name}'''\n\treturn note.format(name=name)", "Dear\n\tBo"),
+    # Body written by hand whose first statement starts with a line continuation.
+    ('\\\n    if name:\n    return "Dear " + name', "Dear Bo"),
+]
+
+
+@pytest.mark.parametrize(
+    "build_definition", [get_callable_definition, dynamically_construct_python_function]
+)
+@pytest.mark.parametrize(("stored_body", "expected"), STORED_BODY_CASES)
+def test_multiline_string_literal_survives_stored_body(build_definition, stored_body, expected):
+    function_info = FunctionInfo(
+        name="render_letter",
+        input_params=FunctionParameterInfos(
+            parameters=[
+                FunctionParameterInfo(
+                    name="name", type_text="STRING", type_name="STRING", type_json="", position=0
+                )
+            ]
+        ),
+        full_data_type="STRING",
+        routine_body="EXTERNAL",
+        routine_definition=stored_body,
+    )
+    namespace = {}
+
+    exec(build_definition(function_info), namespace)
+
+    assert namespace["render_letter"]("Bo") == expected
 
 
 def test_function_with_class():
@@ -892,6 +1270,33 @@ $$;
     assert sql_body.strip() == expected_sql.strip()
 
 
+def test_base_type_names_strip_precision_and_qualifiers():
+    def func(
+        amount: decimal.Decimal, delta: datetime.timedelta, amounts: List[decimal.Decimal]
+    ) -> decimal.Decimal:
+        """
+        A function with parameterized SQL types.
+
+        Args:
+            amount: a decimal
+            delta: a duration
+            amounts: a list of decimals
+        """
+        return amount
+
+    def interval_return() -> datetime.timedelta:
+        """
+        A function that returns a duration.
+        """
+        return datetime.timedelta(minutes=1)
+
+    metadata = extract_function_metadata(func)
+
+    assert [p["base_type_name"] for p in metadata.parameters] == ["DECIMAL", "INTERVAL", "ARRAY"]
+    assert metadata.base_return_type_name == "DECIMAL"
+    assert extract_function_metadata(interval_return).base_return_type_name == "INTERVAL"
+
+
 # ---------------------------
 # Tests for Missing or Incomplete Docstrings
 # ---------------------------
@@ -1260,6 +1665,239 @@ $$;
     assert sql_body.strip() == expected_sql.strip()
 
 
+@pytest.mark.parametrize(
+    ("default", "expected"),
+    [
+        ("plain", "'plain'"),
+        ("", "''"),
+        ("don't", "'don\\'t'"),
+        ("o'clock", "'o\\'clock'"),
+        ("a'b'c", "'a\\'b\\'c'"),
+        ("'", "'\\''"),
+        ("C:\\path", "'C:\\\\path'"),
+        (None, "NULL"),
+        (42, "42"),
+        (datetime.date(2024, 1, 15), "'2024-01-15'"),
+        (datetime.datetime(2024, 1, 15, 10, 30), "'2024-01-15T10:30:00'"),
+        (datetime.datetime(2024, 1, 15, 10, 30, 5, 123456), "'2024-01-15T10:30:05.123456'"),
+        (datetime.time(10, 30), "'10:30:00'"),
+        (b"", "X''"),
+        (b"\x01", "X'01'"),
+        (b"\x01\x02", "X'0102'"),
+        (b"\xff\xfe", "X'fffe'"),
+    ],
+)
+def test_format_default_value(default, expected):
+    assert format_default_value(default) == expected
+
+
+def test_function_with_default_string_containing_quote():
+    def func_with_default_quote(a: str = "don't") -> str:
+        """
+        A function with an optional string parameter.
+
+        Args:
+            a: Optional string parameter whose default contains an apostrophe.
+
+        Returns:
+            str: The input value.
+        """
+        return a
+
+    sql_body = generate_sql_function_body(func_with_default_quote, "test_catalog", "test_schema")
+
+    expected_sql = """
+CREATE FUNCTION `test_catalog`.`test_schema`.`func_with_default_quote`(a STRING DEFAULT 'don\\'t' COMMENT 'Optional string parameter whose default contains an apostrophe.')
+RETURNS STRING
+LANGUAGE PYTHON
+COMMENT 'A function with an optional string parameter.'
+AS $$
+    return a
+$$;
+    """
+    assert sql_body.strip() == expected_sql.strip()
+
+
+def test_function_with_default_date_and_datetime_values():
+    def func_with_default_dates(
+        d: datetime.date = datetime.date(2024, 1, 15),
+        ts: datetime.datetime = datetime.datetime(2024, 1, 15, 10, 30),
+    ) -> str:
+        """
+        A function with optional date and datetime parameters.
+
+        Args:
+            d: Optional date parameter.
+            ts: Optional datetime parameter.
+
+        Returns:
+            str: A greeting.
+        """
+        return "hello"
+
+    sql_body = generate_sql_function_body(func_with_default_dates, "test_catalog", "test_schema")
+
+    expected_sql = """
+CREATE FUNCTION `test_catalog`.`test_schema`.`func_with_default_dates`(d DATE DEFAULT '2024-01-15' COMMENT 'Optional date parameter.', ts TIMESTAMP DEFAULT '2024-01-15T10:30:00' COMMENT 'Optional datetime parameter.')
+RETURNS STRING
+LANGUAGE PYTHON
+COMMENT 'A function with optional date and datetime parameters.'
+AS $$
+    return "hello"
+$$;
+    """
+    assert sql_body.strip() == expected_sql.strip()
+
+
+def test_function_with_default_bytes_value():
+    def func_with_default_bytes(a: bytes = b"\x01\x02") -> bytes:
+        """
+        A function with an optional bytes parameter.
+
+        Args:
+            a: Optional bytes parameter with a default value.
+
+        Returns:
+            bytes: The input value.
+        """
+        return a
+
+    sql_body = generate_sql_function_body(func_with_default_bytes, "test_catalog", "test_schema")
+
+    expected_sql = """
+CREATE FUNCTION `test_catalog`.`test_schema`.`func_with_default_bytes`(a BINARY DEFAULT X'0102' COMMENT 'Optional bytes parameter with a default value.')
+RETURNS BINARY
+LANGUAGE PYTHON
+COMMENT 'A function with an optional bytes parameter.'
+AS $$
+    return a
+$$;
+    """
+    assert sql_body.strip() == expected_sql.strip()
+
+
+@pytest.mark.parametrize(
+    ("default", "stored"),
+    [
+        (b"\x01\x02", "X'0102'"),
+        (b"", "X''"),
+        (b"\xff\x00", "X'ff00'"),
+    ],
+)
+def test_bytes_default_round_trip(default, stored):
+    # The formatted default is stored as parameter metadata and parsed back
+    # when the function is executed with defaults; the X'<hex>' form must
+    # parse back to the original bytes, not to a string.
+    def make_func(value: bytes):
+        def func_with_default(a: bytes = value) -> bytes:
+            """
+            A function with an optional bytes parameter.
+
+            Args:
+                a: Optional bytes parameter.
+
+            Returns:
+                bytes: The input value.
+            """
+            return a
+
+        return func_with_default
+
+    definition = generate_function_info(make_func(default))
+    assert definition.parameters[0].parameter_default == stored
+
+    function_info = FunctionInfo(
+        catalog_name="test_catalog",
+        schema_name="test_schema",
+        name="func_with_default",
+        input_params=FunctionParameterInfos(parameters=definition.parameters),
+    )
+
+    result = process_function_parameter_defaults(function_info, {})
+
+    assert result["a"] == default
+    assert isinstance(result["a"], bytes)
+
+
+@pytest.mark.parametrize("default", ["don't", "'", "C:\\path"])
+def test_string_default_round_trip(default):
+    # The formatted default stored as parameter metadata must parse back to
+    # the original value when the function is executed with defaults.
+    def make_func(value: str):
+        def func_with_default(a: str = value) -> str:
+            """
+            A function with an optional string parameter.
+
+            Args:
+                a: Optional string parameter.
+
+            Returns:
+                str: The input value.
+            """
+            return a
+
+        return func_with_default
+
+    definition = generate_function_info(make_func(default))
+    function_info = FunctionInfo(
+        catalog_name="test_catalog",
+        schema_name="test_schema",
+        name="func_with_default",
+        input_params=FunctionParameterInfos(parameters=definition.parameters),
+    )
+
+    result = process_function_parameter_defaults(function_info, {})
+
+    assert result["a"] == default
+
+
+@pytest.mark.parametrize(
+    ("annotation", "default", "stored", "parsed"),
+    [
+        (datetime.date, datetime.date(2024, 1, 15), "'2024-01-15'", "2024-01-15"),
+        (
+            datetime.datetime,
+            datetime.datetime(2024, 1, 15, 10, 30),
+            "'2024-01-15T10:30:00'",
+            "2024-01-15T10:30:00",
+        ),
+    ],
+)
+def test_date_time_default_round_trip(annotation, default, stored, parsed):
+    # The formatted default is stored as parameter metadata and parsed back
+    # with ast.literal_eval when the function is executed with defaults, so
+    # it must be a quoted literal that parses back to the ISO representation.
+    def make_func(value, annotation):
+        def func_with_default(a=value) -> str:
+            """
+            A function with an optional parameter.
+
+            Args:
+                a: Optional parameter.
+
+            Returns:
+                str: The input value.
+            """
+            return str(a)
+
+        func_with_default.__annotations__["a"] = annotation
+        return func_with_default
+
+    definition = generate_function_info(make_func(default, annotation))
+    assert definition.parameters[0].parameter_default == stored
+
+    function_info = FunctionInfo(
+        catalog_name="test_catalog",
+        schema_name="test_schema",
+        name="func_with_default",
+        input_params=FunctionParameterInfos(parameters=definition.parameters),
+    )
+
+    result = process_function_parameter_defaults(function_info, {})
+
+    assert result["a"] == parsed
+
+
 def test_function_with_default_string_value_using_single_quote():
     def func_with_default_str(a: str = "hello") -> str:
         """
@@ -1344,6 +1982,75 @@ AS $$
 $$;
     """
     assert sql_body.strip() == expected_sql.strip()
+
+
+def test_function_with_pep604_optional_types():
+    def func_with_pep604(a: int | None = None, b: str | None = "default") -> str | None:
+        """
+        A function using PEP 604 optional types.
+
+        Args:
+            a: Optional integer.
+            b: Optional string.
+        """
+        return f"{a}-{b}"
+
+    sql_body = generate_sql_function_body(func_with_pep604, "test_catalog", "test_schema")
+
+    expected_sql = """
+CREATE FUNCTION `test_catalog`.`test_schema`.`func_with_pep604`(a LONG DEFAULT NULL COMMENT 'Optional integer.', b STRING DEFAULT 'default' COMMENT 'Optional string.')
+RETURNS STRING
+LANGUAGE PYTHON
+COMMENT 'A function using PEP 604 optional types.'
+AS $$
+    return f"{a}-{b}"
+$$;
+    """
+    assert sql_body.strip() == expected_sql.strip()
+
+
+def test_pep604_union_param_rejected():
+    def func(a: int | str) -> str:
+        """
+        Takes a union.
+
+        Args:
+            a: An int or a string.
+        """
+        return str(a)
+
+    with pytest.raises(ValueError, match=re.escape("Unsupported type union: int | str")):
+        generate_sql_function_body(func, "test_catalog", "test_schema")
+
+
+def test_pep604_optional_param_with_mismatched_default():
+    def func(a: int | None = "10") -> str:
+        """
+        Takes an optional integer.
+
+        Args:
+            a: An optional integer.
+        """
+        return str(a)
+
+    with pytest.raises(
+        ValueError, match="Default value for parameter 'a' does not match the type hint"
+    ):
+        generate_sql_function_body(func, "test_catalog", "test_schema")
+
+
+def test_pep604_union_return_rejected():
+    def func(a: int) -> int | str:
+        """
+        Returns a union.
+
+        Args:
+            a: An integer.
+        """
+        return a
+
+    with pytest.raises(ValueError, match="Union types are not supported in return types."):
+        generate_sql_function_body(func, "test_catalog", "test_schema")
 
 
 # ---------------------------
@@ -1752,6 +2459,28 @@ class FakeParam:
         ("ARRAY<INT>", "list[int]"),
         ("MAP<STRING, ARRAY<STRING>>", "dict[str, list[str]]"),
         ("MAP<STRING, MAP<STRING, DOUBLE>>", "dict[str, dict[str, float]]"),
+        ("MAP<STRING, DECIMAL(38, 18)>", "dict[str, Decimal]"),
+        ("DATE", "datetime.date"),
+        ("timestamp", "datetime.datetime"),
+        ("TIMESTAMP_NTZ", "datetime.datetime"),
+        ("DECIMAL(38, 18)", "Decimal"),
+        ("decimal(10,2)", "Decimal"),
+        ("INTERVAL DAY TO SECOND", "datetime.timedelta"),
+        ("interval hour to second", "datetime.timedelta"),
+        ("INTERVAL	DAY TO SECOND", "datetime.timedelta"),
+        ("STRING	COLLATE UTF8_BINARY", "str"),
+        ("INTERVAL YEAR TO MONTH", "interval year to month"),
+        ("interval month", "interval month"),
+        ("INTERVAL YEAR", "interval year"),
+        ("INTERVAL", "datetime.timedelta"),
+        ("CHAR(5)", "str"),
+        ("char(10)", "str"),
+        ("STRING COLLATE UTF8_BINARY", "str"),
+        ("ARRAY<STRING COLLATE UTF8_LCASE>", "list[str]"),
+        ("MAP<STRING, CHAR(3)>", "dict[str, str]"),
+        ("ARRAY<TIMESTAMP>", "list[datetime.datetime]"),
+        ("ARRAY<DECIMAL(10,2)>", "list[Decimal]"),
+        ("map<string,date>", "dict[str, datetime.date]"),
         ("STRUCT<field1:INT, field2:STRING>", "dict"),
     ],
 )
@@ -1883,6 +2612,17 @@ test_cases = [
     ("\treturn a + b", "    return a + b"),
     # 10. All flush left.
     ("return a + b", "    return a + b"),
+    # 11. Lines inside a multi-line string move with the code, and trailing spaces on its
+    # opening line are kept.
+    (
+        '        x = """Dear  \n      Bo\n    """\n        return x',
+        '    x = """Dear  \n  Bo\n"""\n    return x',
+    ),
+    # 12. Comment and continuation lines left of the statements do not set the margin.
+    (
+        "    x = 1 + \\\n  2\n# note\n    return x",
+        "    x = 1 + \\\n    2\n    # note\n    return x",
+    ),
 ]
 
 
@@ -1908,6 +2648,78 @@ def test_dynamically_construct_python_function_indentation(input_body, expected_
     reconstructed = dynamically_construct_python_function(dummy)
     expected_def = build_expected_definition("test_func", input_body, "Test function")
     assert reconstructed == expected_def, f"Expected:\n{expected_def}\nGot:\n{reconstructed}"
+
+
+@pytest.mark.parametrize(
+    ("params", "return_type", "expected_head", "expected_returns"),
+    [
+        (
+            {"day": ("DATE", "date"), "amount": ("DECIMAL(10,2)", "decimal(10,2)")},
+            "STRING",
+            [
+                "import datetime",
+                "from decimal import Decimal",
+                "",
+                "",
+                "def test(day: datetime.date, amount: Decimal) -> str:",
+            ],
+            "str",
+        ),
+        (
+            {"count": ("LONG", "long")},
+            "DATE",
+            ["import datetime", "", "", "def test(count: int) -> datetime.date:"],
+            "datetime.date",
+        ),
+        (
+            {"count": ("LONG", "long")},
+            "DECIMAL(10,2)",
+            ["from decimal import Decimal", "", "", "def test(count: int) -> Decimal:"],
+            "Decimal",
+        ),
+        ({"count": ("LONG", "long")}, "STRING", ["def test(count: int) -> str:"], "str"),
+        (
+            {"stamps": ("ARRAY<TIMESTAMP>", "array<timestamp>")},
+            "STRING",
+            ["import datetime", "", "", "def test(stamps: list[datetime.datetime]) -> str:"],
+            "str",
+        ),
+        ({"code": ("CHAR(5)", "char(5)")}, "CHAR(5)", ["def test(code: str) -> str:"], "str"),
+        (
+            {"name": ("STRING COLLATE UTF8_BINARY", "string collate utf8_binary")},
+            "STRING COLLATE UTF8_LCASE",
+            ["def test(name: str) -> str:"],
+            "str",
+        ),
+    ],
+)
+def test_reconstructed_source_starts_with_the_imports_its_annotations_need(
+    params, return_type, expected_head, expected_returns
+):
+    function_info = generate_function_info_with_params_oss(
+        params, routine_definition="return None", full_data_type=return_type
+    )
+
+    source = dynamically_construct_python_function(function_info)
+    namespace = {}
+    exec(compile(source, "<source>", "exec"), namespace)
+
+    assert source.splitlines()[: len(expected_head)] == expected_head
+    assert namespace["test"](*(None for _ in params)) is None
+    assert namespace["test"].__doc__.split("Returns:", 1)[1].strip() == expected_returns
+
+
+def test_year_month_interval_is_not_annotated_as_timedelta():
+    # Loading still fails for this type, tracked in #2335.
+    function_info = generate_function_info_with_params_oss(
+        {"span": ("INTERVAL YEAR TO MONTH", "interval year to month")},
+        routine_definition="return None",
+    )
+
+    source = dynamically_construct_python_function(function_info)
+
+    assert "span: interval year to month" in source
+    assert "timedelta" not in source
 
 
 # ---------------------------
@@ -2212,3 +3024,48 @@ def test_dependencies_reject_backslash(dependency):
 )
 def test_identifiers_are_quoted_verbatim(identifier, expected):
     assert construct_credentials_statement([identifier]) == f"\nCREDENTIALS ({expected})"
+
+
+@pytest.mark.parametrize(
+    "generate",
+    [
+        lambda func: generate_sql_function_body(func, "test_catalog", "test_schema"),
+        generate_function_info,
+    ],
+    ids=["generate_sql_function_body", "generate_function_info"],
+)
+@pytest.mark.parametrize(
+    ("func", "expected_error"),
+    [
+        (async_int_func, ASYNC_FUNCTION_ERROR.format("async_int_func")),
+        (async_int_gen, ASYNC_FUNCTION_ERROR.format("async_int_gen")),
+        (staticmethod(async_int_func), ASYNC_FUNCTION_ERROR.format("async_int_func")),
+        (classmethod(async_int_func), ASYNC_FUNCTION_ERROR.format("async_int_func")),
+        (async_int_func_partial, ASYNC_FUNCTION_ERROR.format("async_int_func")),
+        (run_sync(async_int_func), ASYNC_WRAPPER_ERROR.format("async_int_func")),
+        (
+            functools.partial(run_sync(async_int_func), 1),
+            ASYNC_WRAPPER_ERROR.format("async_int_func"),
+        ),
+    ],
+    ids=[
+        "coroutine",
+        "async_generator",
+        "staticmethod_of_coroutine",
+        "classmethod_of_coroutine",
+        "partial_of_coroutine",
+        "sync_wrapper_of_coroutine",
+        "partial_of_sync_wrapper_of_coroutine",
+    ],
+)
+def test_async_function_is_rejected(generate, func, expected_error):
+    with pytest.raises(ValueError, match=re.escape(expected_error)):
+        generate(func)
+
+
+def test_async_function_is_rejected_before_other_validation():
+    async def undocumented(a: int) -> int:
+        return a
+
+    with pytest.raises(ValueError, match=re.escape(ASYNC_FUNCTION_ERROR.format("undocumented"))):
+        generate_function_info(undocumented)

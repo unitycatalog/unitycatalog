@@ -73,6 +73,24 @@ class OptionParserTest {
     assertThat(out.toString()).contains("Missing argument for option: obs-port");
   }
 
+  @ParameterizedTest
+  @ValueSource(strings = {"--check-schema", "--upgrade-schema"})
+  void testParseSchemaCommand(String command) {
+    NoExitOptionsParser optionParser = new NoExitOptionsParser();
+    optionParser.parse(new String[] {command});
+    assertThat(optionParser.getExitCode()).isEqualTo(-128);
+    assertThat(optionParser.isCheckSchema()).isEqualTo(command.equals("--check-schema"));
+    assertThat(optionParser.isUpgradeSchema()).isEqualTo(command.equals("--upgrade-schema"));
+  }
+
+  @Test
+  void testSchemaCommandsAreExclusive() {
+    NoExitOptionsParser optionParser = new NoExitOptionsParser();
+    optionParser.parse(new String[] {"--check-schema", "--upgrade-schema"});
+    assertThat(optionParser.getExitCode()).isEqualTo(-1);
+    assertThat(out.toString()).contains("Parsing Failed");
+  }
+
   @Test
   void testParseCLIOptionsWithVersion() {
     NoExitOptionsParser optionParser = new NoExitOptionsParser();

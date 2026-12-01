@@ -7,8 +7,8 @@
 #   GATEWAY_CLIENT_ID      OAuth client id of the gateway service principal.
 #   GATEWAY_CLIENT_SECRET  OAuth client secret of the gateway service principal.
 #   GATEWAY_BASE_URL       Gateway base URL, e.g. https://<host>/serving-endpoints
+#   GATEWAY_HOST           Bare hostname of GATEWAY_BASE_URL, for the egress allowlist.
 # Required repository variables:
-#   GATEWAY_HOST      Bare hostname of GATEWAY_BASE_URL, for the egress allowlist.
 #   MODEL                    Default Claude model.
 #   CLAUDE_MAINTAINER_MODEL  Claude maintainer-pass model.
 #   CODEX_MAINTAINER_MODEL   Codex maintainer-pass model.
@@ -17,7 +17,7 @@
 #   secrets.OMNIGENT_BOT_APP_ID + secrets.OMNIGENT_BOT_APP_KEY
 #   vars.OMNIGENT_BOT_LOGIN  Exact GitHub App login used for history deduplication.
 #
-# Trigger: workflow_dispatch (manual) or /review comment from triage-or-higher users.
+# Trigger: workflow_dispatch (manual) or /review comment from users with the triage, moderate, or higher role.
 # Output: artifact only (pilot mode).
 # =============================================================================
 name: AI PR Review
@@ -128,7 +128,7 @@ jobs:
           echo "auth_subject=$auth_subject" >> "$GITHUB_OUTPUT"
           echo "pr_number=$n" >> "$GITHUB_OUTPUT"
 
-      - name: Check trigger subject has triage-or-higher access
+      - name: Check trigger subject has triage, moderate, or higher access
         id: access
         if: steps.trigger.outputs.skip != 'true'
         env:
@@ -140,13 +140,15 @@ jobs:
           # Gate on the granular role (role_name), not the coarse .permission:
           # triage collaborators report .permission == "read", so only role_name
           # distinguishes a triage collaborator from public read access.
+          # moderate is an org custom repository role whose .permission is also
+          # "read"; its holders are maintainer-granted, so they may run reviews.
           role="$(gh api "repos/${REPO}/collaborators/${AUTH_SUBJECT}/permission" --jq '.role_name' 2>/dev/null || echo none)"
           case "$role" in
-            admin|maintain|write|triage)
+            admin|maintain|write|triage|moderate)
               echo "allowed=true" >> "$GITHUB_OUTPUT"
               ;;
             *)
-              echo "::notice::${AUTH_SUBJECT} has '${role}' access, not triage/write/maintain/admin; skipping."
+              echo "::notice::${AUTH_SUBJECT} has '${role}' access, not triage/moderate/write/maintain/admin; skipping."
               echo "allowed=false" >> "$GITHUB_OUTPUT"
               ;;
           esac
@@ -185,11 +187,11 @@ jobs:
     steps:
       - name: Require GATEWAY_HOST for the egress allowlist
         env:
-          GATEWAY_HOST: ${{ vars.GATEWAY_HOST }}
+          GATEWAY_HOST: ${{ secrets.GATEWAY_HOST }}
         run: |
           set -euo pipefail
           if [ -z "${GATEWAY_HOST}" ]; then
-            echo "::error::Repo variable GATEWAY_HOST is not set. It must be the bare hostname of GATEWAY_BASE_URL."
+            echo "::error::Repo secret GATEWAY_HOST is not set. It must be the bare hostname of GATEWAY_BASE_URL."
             exit 1
           fi
           case "${GATEWAY_HOST}" in
@@ -216,7 +218,7 @@ jobs:
             registry.npmjs.org:443
             pypi.org:443
             files.pythonhosted.org:443
-            ${{ vars.GATEWAY_HOST }}:443
+            ${{ secrets.GATEWAY_HOST }}:443
 
       - name: Check LLM credentials available
         id: creds
@@ -925,7 +927,7 @@ jobs:
       - name: Mint LLM gateway token
         if: steps.creds.outputs.available == 'true'
         env:
-          GATEWAY_HOST: ${{ vars.GATEWAY_HOST }}
+          GATEWAY_HOST: ${{ secrets.GATEWAY_HOST }}
           GATEWAY_CLIENT_ID: ${{ secrets.GATEWAY_CLIENT_ID }}
           GATEWAY_CLIENT_SECRET: ${{ secrets.GATEWAY_CLIENT_SECRET }}
         run: |

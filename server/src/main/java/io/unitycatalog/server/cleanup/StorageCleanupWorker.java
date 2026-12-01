@@ -1,9 +1,12 @@
 package io.unitycatalog.server.cleanup;
 
+import io.unitycatalog.server.exception.BaseException;
+import io.unitycatalog.server.observability.StorageCleanupMetrics;
+import io.unitycatalog.server.observability.UnityCatalogMetrics;
+import io.unitycatalog.server.persist.CleanupTaskRepository;
+import io.unitycatalog.server.persist.CleanupTaskRepository.Claim;
+import io.unitycatalog.server.persist.CleanupTaskRepository.CleanupFailureReport;
 import io.unitycatalog.server.persist.ManagedResourceType;
-import io.unitycatalog.server.persist.StorageCleanupTaskRepository;
-import io.unitycatalog.server.persist.StorageCleanupTaskRepository.Claim;
-import io.unitycatalog.server.persist.StorageCleanupTaskRepository.CleanupFailureReport;
 import io.unitycatalog.server.persist.utils.FileOperations;
 import io.unitycatalog.server.utils.CooperativeDeadline;
 import io.unitycatalog.server.utils.NormalizedURL;
@@ -31,7 +34,7 @@ import org.slf4j.LoggerFactory;
 public final class StorageCleanupWorker implements AutoCloseable {
   private static final Logger LOGGER = LoggerFactory.getLogger(StorageCleanupWorker.class);
 
-  private final StorageCleanupTaskRepository taskRepository;
+  private final CleanupTaskRepository taskRepository;
   private final FileOperations fileOperations;
   private final Clock clock;
   private final Duration pollInterval;
@@ -39,6 +42,7 @@ public final class StorageCleanupWorker implements AutoCloseable {
   private final Duration attemptTimeout;
   private final Duration initialDelay;
   private final Duration retryBackoff;
+  private final StorageCleanupMetrics metrics;
   private ScheduledExecutorService executor;
 
   /**
@@ -48,12 +52,14 @@ public final class StorageCleanupWorker implements AutoCloseable {
    * @param fileOperations factory for storage operations with fresh credentials
    * @param clock clock used to measure the cleanup attempt's budget
    * @param serverProperties cleanup timing settings, read when the worker is created
+   * @param metrics the domain metrics that count each cleanup attempt by result
    */
   public StorageCleanupWorker(
-      StorageCleanupTaskRepository taskRepository,
+      CleanupTaskRepository taskRepository,
       FileOperations fileOperations,
       Clock clock,
-      ServerProperties serverProperties) {
+      ServerProperties serverProperties,
+      UnityCatalogMetrics metrics) {
     this.taskRepository = Objects.requireNonNull(taskRepository, "taskRepository");
     this.fileOperations = Objects.requireNonNull(fileOperations, "fileOperations");
     this.clock = Objects.requireNonNull(clock, "clock");
@@ -62,6 +68,7 @@ public final class StorageCleanupWorker implements AutoCloseable {
     this.attemptTimeout = serverProperties.getStorageCleanupAttemptTimeout();
     this.initialDelay = serverProperties.getStorageCleanupInitialDelay();
     this.retryBackoff = serverProperties.getStorageCleanupRetryBackoff();
+    this.metrics = Objects.requireNonNull(metrics, "metrics").getStorageCleanup();
     if (pollInterval.toMillis() <= 0) {
       throw new IllegalArgumentException("Cleanup poll interval must be at least one millisecond");
     }
@@ -144,6 +151,9 @@ public final class StorageCleanupWorker implements AutoCloseable {
     try {
       cleanup(claim, deadline);
       taskRepository.finish(claim.resourceId(), claim.leaseToken());
+      // Counted by this attempt's outcome, even when finish() returns false because the lease
+      // expired: the files were deleted, and a later attempt records its own result.
+      metrics.recordSuccess(claim.resourceType());
     } catch (Exception exception) {
       // Surface the failure to operators: the DB only keeps a sanitized class-name string, so
       // without this a stuck cleanup is invisible. Location/id are the resource's own managed
@@ -154,10 +164,15 @@ public final class StorageCleanupWorker implements AutoCloseable {
           claim.resourceId(),
           claim.storageLocation(),
           exception);
-      taskRepository.reportFailure(
-          claim.resourceId(),
-          claim.leaseToken(),
-          new CleanupFailureReport(safeError(exception), retryBackoff));
+      try {
+        taskRepository.reportFailure(
+            claim.resourceId(),
+            claim.leaseToken(),
+            new CleanupFailureReport(safeError(exception), retryBackoff));
+      } finally {
+        // Count the failure even when reporting it to the database fails.
+        metrics.recordFailure(claim.resourceType());
+      }
     }
     return true;
   }
@@ -168,7 +183,7 @@ public final class StorageCleanupWorker implements AutoCloseable {
     String prefix = location + "/";
     deadline.checkCancelled();
     try (SupportsPrefixOperations prefixOperations =
-        fileOperations.getCleanupFileIO(location, deadline)) {
+        fileOperations.getCleanupFileIO(location, claim.resourceId(), deadline)) {
       deadline.checkCancelled();
       prefixOperations.deletePrefix(prefix);
       deadline.checkCancelled();
@@ -203,6 +218,12 @@ public final class StorageCleanupWorker implements AutoCloseable {
   }
 
   private static String safeError(Exception exception) {
-    return "Storage cleanup failed: " + exception.getClass().getSimpleName();
+    // A general error the server chose, such as for a failed AssumeRole, carries the failure as its
+    // cause; naming its class keeps the record specific without the failure's message.
+    String name =
+        exception instanceof BaseException be && exception.getCause() != null
+            ? be.getErrorCode() + " caused by " + exception.getCause().getClass().getSimpleName()
+            : exception.getClass().getSimpleName();
+    return "Storage cleanup failed: " + name;
   }
 }

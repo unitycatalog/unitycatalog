@@ -1,18 +1,24 @@
 import asyncio
 import atexit
+import base64
+import concurrent.futures
 import datetime
 import decimal
 import logging
+import os
+import threading
 from enum import Enum
-from functools import lru_cache, partial, wraps
+from functools import partial, wraps
 from typing import Any, Callable, Dict, List, Optional, Union
 
 import nest_asyncio
 from typing_extensions import override
 
 from unitycatalog.ai.core.base import BaseFunctionClient, FunctionExecutionResult
+from unitycatalog.ai.core.executor.common import SANDBOX_UNSUPPORTED_MESSAGE
 from unitycatalog.ai.core.executor.local import (
     NO_OUTPUT_MESSAGE,
+    is_sandbox_supported,
     run_in_sandbox,
     run_in_sandbox_async,
 )
@@ -33,6 +39,7 @@ from unitycatalog.ai.core.utils.type_utils import (
 )
 from unitycatalog.ai.core.utils.validation_utils import (
     FullFunctionName,
+    parse_iso_datetime,
     validate_function_name_length,
 )
 from unitycatalog.client import (
@@ -103,6 +110,52 @@ SQL_TYPE_TO_PYTHON_TYPE_MAPPING_UC_OSS = {
 
 _logger = logging.getLogger(__name__)
 
+_SESSION_CLOSED = "Session is closed"
+_REPLACED_CLOSE_TIMEOUT = 30
+_LOOP_PROBE_TIMEOUT = 1
+# Guards installing the REST client adapter, so two clients built on one ApiClient don't race.
+_INSTALL_LOCK = threading.Lock()
+_OTHER_PROCESS = (
+    "The ApiClient was set up in another process. Create a new ApiClient in the child process."
+)
+
+
+def _running_loop() -> Optional[asyncio.AbstractEventLoop]:
+    try:
+        return asyncio.get_running_loop()
+    except RuntimeError:
+        return None
+
+
+async def _loop_responds(loop: asyncio.AbstractEventLoop) -> bool:
+    probe = asyncio.run_coroutine_threadsafe(asyncio.sleep(0), loop)
+    try:
+        await asyncio.wait_for(asyncio.wrap_future(probe), _LOOP_PROBE_TIMEOUT)
+        return True
+    except asyncio.TimeoutError:
+        probe.cancel()
+        return False
+
+
+def _run_on_new_thread(function: Callable[[], Any]) -> concurrent.futures.Future:
+    """
+    Runs `function` on a thread of its own rather than on an executor, whose workers may all be
+    busy.
+    """
+    future = concurrent.futures.Future()
+    # A running future can't be cancelled, so cancelling a caller that waits for it doesn't make
+    # the result below fail to set.
+    future.set_running_or_notify_cancel()
+
+    def run():
+        try:
+            future.set_result(function())
+        except BaseException as e:
+            future.set_exception(e)
+
+    threading.Thread(target=run, name="unitycatalog-client-close", daemon=True).start()
+    return future
+
 
 def syncify_method(sync_method):
     @wraps(sync_method)
@@ -126,8 +179,170 @@ def syncify_method(sync_method):
     return wrapper
 
 
+class _SingleLoopRESTClient:
+    """
+    Takes the place of an ApiClient's REST client and sends every request from one event loop,
+    which it runs on a daemon thread, so the ApiClient works from any thread or event loop.
+
+    An aiohttp session only works on the event loop it is created on, so sharing the ApiClient's
+    own session fails with "Timeout context manager should be used inside a task" anywhere else.
+    Requests are sent with a new REST client of the same class, built from the configuration on
+    the owned loop, and response bodies are read there before the response is returned. The
+    thread starts with the first request, so a client that never sends one has no thread until it
+    is closed. A forked child can't use the client, since the thread that runs the loop doesn't
+    exist there.
+    """
+
+    def __init__(self, api_client: ApiClient):
+        self._configuration = api_client.configuration
+        self._replaced_rest_client = api_client.rest_client
+        # The loop the original session was created on, when the ApiClient was built on a running
+        # loop.
+        self._replaced_loop = _running_loop()
+        self._rest_client = None
+        self._pid = os.getpid()
+        self._lock = threading.Lock()
+        self._closed = False
+        self._teardown_done = threading.Event()
+        self._loop: Optional[asyncio.AbstractEventLoop] = None
+        self._thread: Optional[threading.Thread] = None
+
+    async def request(self, *args, **kwargs):
+        if os.getpid() != self._pid:
+            raise RuntimeError(_OTHER_PROCESS)
+        with self._lock:
+            if self._closed:
+                raise RuntimeError(_SESSION_CLOSED)
+            loop = self._started_loop()
+            future = asyncio.run_coroutine_threadsafe(self._request(*args, **kwargs), loop)
+        return await asyncio.wrap_future(future)
+
+    async def close(self):
+        """
+        Runs `shutdown` on a thread of its own, not on the caller's default executor, whose workers
+        may all be blocked in requests that only `shutdown` can cancel.
+        """
+        await asyncio.wrap_future(_run_on_new_thread(self.shutdown))
+
+    def shutdown(self):
+        """
+        Cancels the requests still running, closes the replaced and the owned sessions, and stops
+        the owned event loop and its thread, even if closing a session fails. The lock is held only
+        to mark the client closed, so requests on other threads and loops don't wait for the close.
+        A second call waits until the first one has finished. If the thread can't be started, the
+        client stays open. Does nothing in a forked child, which shares the sessions' connections
+        with its parent.
+        """
+        if os.getpid() != self._pid:
+            return
+        if threading.current_thread() is self._thread:
+            raise RuntimeError("A client can't be closed from a request on its own loop thread.")
+        with self._lock:
+            first = not self._closed
+            if first:
+                loop = self._started_loop()
+                self._closed = True
+        if not first:
+            self._teardown_done.wait()
+            return
+        close_replaced = True
+        if self._replaced_loop is not None and _running_loop() is self._replaced_loop:
+            self._close_replaced_on_running_loop()
+            close_replaced = False
+        try:
+            asyncio.run_coroutine_threadsafe(self._close(close_replaced), loop).result()
+        finally:
+            loop.call_soon_threadsafe(loop.stop)
+            self._thread.join()
+            loop.close()
+            self._teardown_done.set()
+
+    def _close_replaced_on_running_loop(self):
+        """
+        Closes the original session on the loop it belongs to, when shutdown is called from that
+        loop. The loop is blocked in this call, so the close runs re-entrantly, as syncify_method
+        does for the sync wrappers. A failure is logged, and so is a loop that can't run it.
+        """
+        try:
+            self._replaced_loop.run_until_complete(self._replaced_rest_client.close())
+        except Exception as e:
+            _logger.error(f"Error while closing the ApiClient's original session: {e}")
+
+    def _started_loop(self) -> asyncio.AbstractEventLoop:
+        if self._loop is None:
+            loop = asyncio.new_event_loop()
+            thread = threading.Thread(
+                target=loop.run_forever, name="unitycatalog-client", daemon=True
+            )
+            try:
+                thread.start()
+            except BaseException:
+                loop.close()
+                raise
+            self._loop, self._thread = loop, thread
+        return self._loop
+
+    async def _request(self, *args, **kwargs):
+        try:
+            if self._rest_client is None:
+                self._rest_client = type(self._replaced_rest_client)(self._configuration)
+            response = await self._rest_client.request(*args, **kwargs)
+            await response.read()
+            return response
+        except asyncio.CancelledError:
+            if self._closed:
+                raise RuntimeError(_SESSION_CLOSED) from None
+            raise
+
+    async def _close(self, close_replaced: bool):
+        requests = asyncio.all_tasks() - {asyncio.current_task()}
+        for request in requests:
+            request.cancel()
+        await asyncio.gather(*requests, return_exceptions=True)
+        try:
+            if close_replaced:
+                await self._close_replaced()
+        finally:
+            try:
+                if self._rest_client is not None:
+                    await self._rest_client.close()
+            finally:
+                await self._loop.shutdown_default_executor()
+
+    async def _close_replaced(self):
+        """
+        Closes the original session on the loop it was created on, when that loop is running,
+        because its connections can't be closed from another loop. A loop that is stopped is
+        closed here instead. A busy loop that doesn't respond in time leaves the session open, and
+        that is logged. A failure is logged too, so the close is never dropped silently.
+        """
+        replaced = self._replaced_rest_client
+        owner = self._replaced_loop
+        if owner is None or not owner.is_running():
+            await replaced.close()
+            return
+        if not await _loop_responds(owner):
+            _logger.error(
+                "The ApiClient's original session was left open, because the event loop it was "
+                "created on is busy, so it can't be closed on that loop."
+            )
+            return
+        future = asyncio.run_coroutine_threadsafe(replaced.close(), owner)
+        try:
+            await asyncio.wait_for(asyncio.wrap_future(future), _REPLACED_CLOSE_TIMEOUT)
+        except asyncio.TimeoutError as e:
+            raise RuntimeError(
+                "The ApiClient's original session did not close within "
+                f"{_REPLACED_CLOSE_TIMEOUT} seconds."
+            ) from e
+
+
 class UnitycatalogClient:
     def __init__(self, api_client: ApiClient):
+        with _INSTALL_LOCK:
+            if not isinstance(api_client.rest_client, _SingleLoopRESTClient):
+                api_client.rest_client = _SingleLoopRESTClient(api_client)
+            self._rest_client = api_client.rest_client
         self.api_client = api_client
         self.functions_client = FunctionsApi(api_client=api_client)
         self.catalogs_client = CatalogsApi(api_client=api_client)
@@ -139,10 +354,15 @@ class UnitycatalogClient:
         atexit.register(self.close)
 
     async def close_async(self):
-        """Asynchronously close the underlying ApiClient."""
-        if getattr(self, "_closed", None):
-            return
-        self._closed = True
+        """
+        Asynchronously close the underlying ApiClient: cancel the requests still running, close
+        its connections and stop the background thread that sends requests. A second call waits
+        for the first one to finish, and later calls through this client or its ApiClient raise
+        `RuntimeError("Session is closed")`. Clients built on the same ApiClient share its
+        connections, so closing one closes them for all. If closing fails, the error is logged and
+        the client stays closed. Only a background thread that can't be started leaves the client
+        open, so that a later call can close it. Does nothing in a forked child process.
+        """
         try:
             await self.api_client.close()
             _logger.info("ApiClient successfully closed.")
@@ -150,16 +370,13 @@ class UnitycatalogClient:
             _logger.error(f"Error while closing ApiClient: {e}")
 
     def close(self):
-        """Synchronously close the underlying ApiClient."""
-        if getattr(self, "_closed", None):
-            return
-        self._closed = True
+        """
+        Synchronously close the underlying ApiClient. See `close_async` for what this does. Blocks
+        until the background thread has stopped.
+        """
         try:
-            loop = asyncio.get_event_loop()
-            if loop.is_running():
-                asyncio.ensure_future(self.close_async())
-            else:
-                loop.run_until_complete(self.close_async())
+            self._rest_client.shutdown()
+            _logger.info("ApiClient successfully closed.")
         except Exception as e:
             _logger.error(f"Error while closing ApiClient: {e}")
 
@@ -361,6 +578,8 @@ class UnitycatalogFunctionClient(BaseFunctionClient):
 
         Args:
             api_client: An instance of unitycatalog.client.ApiClient that has been constructed with the desired Configuration.
+                Its requests are sent from an event loop that the client runs on a background thread
+                until the client is closed, so the client can be used from any thread or event loop.
             execution_mode: Set the function execution mode of the client. Options are:
                 - "local": Execute functions directly in the local Python main process. This mode is not recommended for
                     production use as it may lead to unwanted side effects, potential security issues,
@@ -380,6 +599,10 @@ class UnitycatalogFunctionClient(BaseFunctionClient):
 
         self.uc = UnitycatalogClient(api_client)
         self.execution_mode = ExecutionMode.validate(execution_mode)
+        if self.execution_mode == ExecutionMode.SANDBOX and not is_sandbox_supported():
+            # Function calls still fail with SANDBOX_UNSUPPORTED_MESSAGE as their error, which in
+            # toolkit setups only reaches the LLM, so also tell the developer at construction.
+            _logger.warning(SANDBOX_UNSUPPORTED_MESSAGE)
         self.func_cache = {}
         super().__init__()
 
@@ -389,29 +612,12 @@ class UnitycatalogFunctionClient(BaseFunctionClient):
         atexit.register(self.close)
 
     async def close_async(self):
-        """Asynchronously close the underlying ApiClient."""
-        if getattr(self, "_closed", None):
-            return
-        self._closed = True
-        try:
-            await self.uc.api_client.close()
-            _logger.info("ApiClient successfully closed.")
-        except Exception as e:
-            _logger.error(f"Error while closing ApiClient: {e}")
+        """Asynchronously close the underlying ApiClient. See `UnitycatalogClient.close_async`."""
+        await self.uc.close_async()
 
     def close(self):
-        """Synchronously close the underlying ApiClient."""
-        if getattr(self, "_closed", None):
-            return
-        self._closed = True
-        try:
-            loop = asyncio.get_event_loop()
-            if loop.is_running():
-                asyncio.ensure_future(self.close_async())
-            else:
-                loop.run_until_complete(self.close_async())
-        except Exception as e:
-            _logger.error(f"Error while closing ApiClient: {e}")
+        """Synchronously close the underlying ApiClient. See `UnitycatalogClient.close_async`."""
+        self.uc.close()
 
     def __enter__(self):
         """Enter the context manager."""
@@ -501,11 +707,8 @@ class UnitycatalogFunctionClient(BaseFunctionClient):
         function_metadata = await self.uc.functions_client.create_function(
             function_request, _request_timeout=timeout
         )
-        # NB: Clearing the function cache here only if the function creation is successful
-        # to ensure that the cache state is viable and any replacement operations, on next execution,
-        # refresh the cache with the new function definition
         if replace:
-            self.clear_function_cache()
+            self.func_cache.pop(function_metadata.full_name, None)
         return function_metadata
 
     @override
@@ -575,6 +778,10 @@ class UnitycatalogFunctionClient(BaseFunctionClient):
 
         Returns:
             The created FunctionInfo object.
+
+        Raises:
+            ValueError: If `func` is not a valid function to register, for example if it is defined
+                with `async def`.
         """
 
         if not callable(func):
@@ -623,6 +830,10 @@ class UnitycatalogFunctionClient(BaseFunctionClient):
 
         Returns:
             The created FunctionInfo object.
+
+        Raises:
+            ValueError: If `func` is not a valid function to register, for example if it is defined
+                with `async def`.
         """
 
         pass
@@ -657,6 +868,10 @@ class UnitycatalogFunctionClient(BaseFunctionClient):
 
         Returns:
             The created FunctionInfo object.
+
+        Raises:
+            ValueError: If `primary_func` or `functions` are not valid to register, for example if
+                `primary_func` is defined with `async def`.
         """
 
         if not callable(primary_func):
@@ -736,6 +951,10 @@ class UnitycatalogFunctionClient(BaseFunctionClient):
 
         Returns:
             The created FunctionInfo object.
+
+        Raises:
+            ValueError: If `primary_func` or `functions` are not valid to register, for example if
+                `primary_func` is defined with `async def`.
         """
 
         pass
@@ -857,22 +1076,42 @@ class UnitycatalogFunctionClient(BaseFunctionClient):
             )
         validate_param(value, param_info.type_name, param_info.type_text)
 
-    def _prepare_function_and_params(
-        self, function_info: FunctionInfo, parameters: Optional[dict[str, Any]] = None
-    ) -> tuple[Callable[..., Any], dict[str, Any]]:
+    @override
+    def _prepare_parameters(
+        self, function_info: FunctionInfo, parameters: dict[str, Any]
+    ) -> dict[str, Any]:
         """
-        Extracts or dynamically constructs the function from the FunctionInfo,
-        applies parameter defaults, and caches the function for future calls.
+        Applies parameter defaults, then converts every argument from its JSON form with
+        `convert_json_argument`, so the function gets the same type whether the caller passed
+        the argument or it came from the default.
         """
-        parameters = process_function_parameter_defaults(function_info, parameters)
-        if function_info.name in self.func_cache:
-            func = self.func_cache[function_info.name]
-        else:
-            python_function = get_callable_definition(function_info)
-            exec(python_function, self.func_cache)
-            func = self.func_cache[function_info.name]
-            self.func_cache[function_info.name] = lru_cache()(func)
-        return func, parameters
+        input_params = (function_info.input_params and function_info.input_params.parameters) or []
+        param_types = {param.name: param.type_name for param in input_params}
+        arguments = process_function_parameter_defaults(function_info, parameters)
+        return {
+            name: convert_json_argument(name, value, param_types.get(name))
+            for name, value in arguments.items()
+        }
+
+    def _get_callable(self, function_info: FunctionInfo) -> Callable[..., Any]:
+        """
+        Extracts or dynamically constructs the function from the FunctionInfo, and caches it
+        under the function's full name, recording the source it was built from in `_uc_source`.
+
+        The cached function is reused only while the given FunctionInfo produces the same
+        source, so a function that was deleted and recreated, or replaced by another client,
+        is rebuilt instead of running its old body.
+        """
+        python_function = get_callable_definition(function_info)
+        cached_func = self.func_cache.get(function_info.full_name)
+        if getattr(cached_func, "_uc_source", None) == python_function:
+            return cached_func
+        namespace = {}
+        exec(python_function, namespace)
+        func = namespace[function_info.name]
+        func._uc_source = python_function
+        self.func_cache[function_info.full_name] = func
+        return func
 
     @override
     def _execute_uc_function(
@@ -881,7 +1120,7 @@ class UnitycatalogFunctionClient(BaseFunctionClient):
         parameters: Optional[dict[str, Any]] = None,
         **kwargs: Any,
     ) -> FunctionExecutionResult:
-        func, parameters = self._prepare_function_and_params(function_info, parameters)
+        func = self._get_callable(function_info)
         if self.execution_mode == ExecutionMode.LOCAL:
             try:
                 result = func(**parameters)
@@ -895,7 +1134,7 @@ class UnitycatalogFunctionClient(BaseFunctionClient):
             raise NotImplementedError(
                 f"Execution mode {self.execution_mode} is not supported for function execution."
             )
-        if not result:
+        if result is None:
             result = NO_OUTPUT_MESSAGE
         return FunctionExecutionResult(format="SCALAR", value=result)
 
@@ -915,10 +1154,10 @@ class UnitycatalogFunctionClient(BaseFunctionClient):
         """
         with self._lock:
             function_info = self.get_function(function_name, **kwargs)
-        parameters = parameters or {}
+        parameters = self._prepare_parameters(function_info, parameters or {})
         self.validate_input_params(function_info.input_params, parameters)
 
-        func, parameters = self._prepare_function_and_params(function_info, parameters)
+        func = self._get_callable(function_info)
         if self.execution_mode == ExecutionMode.LOCAL:
             try:
                 if asyncio.iscoroutinefunction(func):
@@ -936,7 +1175,7 @@ class UnitycatalogFunctionClient(BaseFunctionClient):
             raise NotImplementedError(
                 f"Execution mode {self.execution_mode} is not supported for function execution."
             )
-        if not result:
+        if result is None:
             result = NO_OUTPUT_MESSAGE
         return FunctionExecutionResult(format="SCALAR", value=result)
 
@@ -1084,6 +1323,48 @@ def validate_input_parameter(
     return parameter
 
 
+def convert_json_argument(name: str, value: Any, column_type: Optional[str]) -> Any:
+    """
+    Convert a JSON value, such as an argument of an LLM tool call, to the python type that a
+    function parameter of the given column type expects. Other values are returned unchanged.
+    DATE and TIMESTAMP strings are parsed as ISO 8601. A TIMESTAMP string with a UTC offset or a
+    trailing "Z" becomes an aware datetime, while a TIMESTAMP_NTZ string must not have an offset.
+    BINARY strings are base64 decoded. DECIMAL numbers or strings become `decimal.Decimal` and
+    must be finite.
+
+    Raises:
+        ValueError: If the value can't be converted, naming the parameter.
+    """
+    try:
+        return _convert_json_value(value, column_type)
+    except (ValueError, decimal.InvalidOperation) as e:
+        raise ValueError(
+            f"Parameter {name} should be of type {column_type}, but got invalid value {value!r}: {e}"
+        ) from e
+
+
+def _convert_json_value(value: Any, column_type: Optional[str]) -> Any:
+    if column_type == "DECIMAL" and isinstance(value, (int, float, str)):
+        if isinstance(value, bool):
+            return value
+        result = decimal.Decimal(str(value))
+        if not result.is_finite():
+            raise ValueError("DECIMAL values must be finite")
+        return result
+    if not isinstance(value, str):
+        return value
+    if column_type == "DATE":
+        return datetime.date.fromisoformat(value)
+    if column_type in ("TIMESTAMP", "TIMESTAMP_NTZ"):
+        result = parse_iso_datetime(value)
+        if column_type == "TIMESTAMP_NTZ" and result.tzinfo is not None:
+            raise ValueError("TIMESTAMP_NTZ values must not have a time zone offset")
+        return result
+    if column_type == "BINARY":
+        return base64.b64decode(value, validate=True)
+    return value
+
+
 def validate_param(param: Any, column_type: str, param_type_text: str) -> None:
     """
     Validate the parameter against the parameter info.
@@ -1096,7 +1377,7 @@ def validate_param(param: Any, column_type: str, param_type_text: str) -> None:
     if (
         column_type == "INTERVAL"
         and isinstance(param, datetime.timedelta)
-        and param_type_text != "interval day to second"
+        and param_type_text.lower() != "interval day to second"
     ):
         raise ValueError(
             f"Invalid interval type text: {param_type_text}, expecting 'interval day to second', "

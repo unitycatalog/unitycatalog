@@ -1,7 +1,7 @@
 import json
 from typing import Any, Optional, Union
 
-from pydantic import BaseModel, Field, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from litellm.types.utils import ChatCompletionMessageToolCall, Choices, Message
 from unitycatalog.ai.core.client import BaseFunctionClient
@@ -12,19 +12,20 @@ from unitycatalog.ai.core.utils.function_processing_utils import (
 
 
 class ConversationMessage(BaseModel):
+    # Keep fields such as `tool_calls`, `tool_call_id` and `name` so the history can be sent back as-is
+    model_config = ConfigDict(extra="allow")
+
     role: str = Field(
         ..., description="The role of the message sender, e.g., 'user' or 'assistant'."
     )
-    content: str = Field(
+    content: Optional[Union[str, list[Any]]] = Field(
         ...,
-        description="The content of the message, e.g. original user question or an assistant response.",
+        description="The content of the message, e.g. original user question or an assistant response. "
+        "It is None for an assistant message that only requests tool calls.",
     )
 
     def to_dict(self) -> dict[str, Any]:
-        return {
-            "role": self.role,
-            "content": self.content,
-        }
+        return self.model_dump()
 
 
 class ToolCallData:
@@ -58,10 +59,11 @@ class ToolCallData:
             client (BaseFunctionClient): The client to use for executing the function.
 
         Returns:
-            str: The result of the function execution.
+            str: The result of the function execution, or the JSON of the execution result,
+            including the error, if the function failed.
         """
         result = client.execute_function(self.function_name, self.arguments)
-        return str(result.value)
+        return result.to_json() if result.error is not None else str(result.value)
 
     def to_tool_result_message(self, result: str) -> dict[str, Any]:
         """
@@ -145,6 +147,7 @@ def generate_tool_call_messages(
 
     Returns:
         A list of messages containing the assistant message and the function call results.
+        The result of a function that failed is the JSON of its execution result, with the error.
     """
     client = validate_or_set_default_client(client)
     if isinstance(conversation_history, dict):

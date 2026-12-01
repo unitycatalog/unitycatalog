@@ -15,11 +15,17 @@ import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 import com.google.auth.oauth2.AccessToken;
+import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
+import io.unitycatalog.server.exception.BaseException;
+import io.unitycatalog.server.exception.ErrorCode;
 import io.unitycatalog.server.model.AwsCredentials;
 import io.unitycatalog.server.model.AwsIamRoleResponse;
 import io.unitycatalog.server.model.AzureUserDelegationSAS;
 import io.unitycatalog.server.model.GcpOauthToken;
 import io.unitycatalog.server.model.TemporaryCredentials;
+import io.unitycatalog.server.observability.UcMetric;
+import io.unitycatalog.server.observability.UcMetricConstants;
+import io.unitycatalog.server.observability.UnityCatalogMetrics;
 import io.unitycatalog.server.persist.dao.CredentialDAO;
 import io.unitycatalog.server.service.credential.aws.AwsCredentialVendor;
 import io.unitycatalog.server.service.credential.azure.AzureCredential;
@@ -27,6 +33,7 @@ import io.unitycatalog.server.service.credential.azure.AzureCredentialVendor;
 import io.unitycatalog.server.service.credential.gcp.GcpCredentialVendor;
 import io.unitycatalog.server.utils.NormalizedURL;
 import io.unitycatalog.server.utils.ServerProperties;
+import io.unitycatalog.server.utils.TestUtils;
 import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
@@ -36,6 +43,7 @@ import java.util.List;
 import java.util.Optional;
 import java.util.Properties;
 import java.util.Set;
+import java.util.UUID;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -57,6 +65,7 @@ import software.amazon.awssdk.services.sts.model.Credentials;
 public class CachingCloudCredentialVendorTest {
 
   private static final NormalizedURL LOC = NormalizedURL.from("s3://bucket/tableA");
+  private static final UUID S3_ACCESS_KEY_ID = UUID.randomUUID();
   private static final long T0 = 1_000_000_000_000L;
   private static final long ONE_HOUR_MS = 3_600_000L;
 
@@ -64,6 +73,8 @@ public class CachingCloudCredentialVendorTest {
   private AzureCredentialVendor azure;
   private GcpCredentialVendor gcp;
   private Clock clock;
+  private SimpleMeterRegistry registry;
+  private UnityCatalogMetrics metrics;
 
   @BeforeEach
   void setUp() {
@@ -72,6 +83,8 @@ public class CachingCloudCredentialVendorTest {
     gcp = mock(GcpCredentialVendor.class);
     clock = mock(Clock.class);
     tick(T0);
+    registry = new SimpleMeterRegistry();
+    metrics = new UnityCatalogMetrics(registry);
   }
 
   private void tick(long epochMs) {
@@ -90,17 +103,25 @@ public class CachingCloudCredentialVendorTest {
         gcp,
         new ServerProperties(p),
         clock,
-        CachingCloudCredentialVendor.DEFAULT_EXPIRY_MARGIN);
+        CachingCloudCredentialVendor.DEFAULT_EXPIRY_MARGIN,
+        metrics);
+  }
+
+  /** The {@link UcMetric#STORAGE_CREDENTIAL_CACHE_REQUESTS} count for {@code result}. */
+  private double requests(String result) {
+    return TestUtils.counterCount(
+        registry, UcMetric.STORAGE_CREDENTIAL_CACHE_REQUESTS, UcMetricConstants.RESULT, result);
   }
 
   /** AWS session credentials as STS returns them; a {@code null} expiry is a static credential. */
-  private static Credentials awsCreds(String accessKey, Long expiryEpochMs) {
-    return Credentials.builder()
-        .accessKeyId(accessKey)
-        .secretAccessKey("SK")
-        .sessionToken("TK")
-        .expiration(expiryEpochMs == null ? null : Instant.ofEpochMilli(expiryEpochMs))
-        .build();
+  private static Optional<Credentials> awsCreds(String accessKey, Long expiryEpochMs) {
+    return Optional.of(
+        Credentials.builder()
+            .accessKeyId(accessKey)
+            .secretAccessKey("SK")
+            .sessionToken("TK")
+            .expiration(expiryEpochMs == null ? null : Instant.ofEpochMilli(expiryEpochMs))
+            .build());
   }
 
   /** Every cloud vends a new, distinct credential on each call, valid for an hour. */
@@ -142,9 +163,34 @@ public class CachingCloudCredentialVendorTest {
   private static CredentialContext ctx(
       String roleArn, String externalId, Set<CredentialContext.Privilege> privileges) {
     CredentialDAO dao = mock(CredentialDAO.class);
+    when(dao.getCredentialType()).thenReturn(CredentialDAO.CredentialType.AWS_IAM_ROLE);
     when(dao.getAwsIamRoleResponse())
         .thenReturn(new AwsIamRoleResponse().roleArn(roleArn).externalId(externalId));
     return CredentialContext.create(LOC, privileges, Optional.of(dao));
+  }
+
+  /** A context on S3-compatible storage with an {@code s3_compatible} credential. */
+  private static CredentialContext s3CompatibleCtx(String fingerprint, boolean isServerAccess) {
+    return s3CompatibleCtx(
+        fingerprint, isServerAccess, "http://storage.example.com:9000", "us-east-1");
+  }
+
+  private static CredentialContext s3CompatibleCtx(
+      String fingerprint, boolean isServerAccess, String s3Endpoint, String s3Region) {
+    CredentialDAO dao = mock(CredentialDAO.class);
+    when(dao.getCredentialType()).thenReturn(CredentialDAO.CredentialType.S3_COMPATIBLE);
+    when(dao.getId()).thenReturn(S3_ACCESS_KEY_ID);
+    when(dao.getCredentialFingerprint()).thenReturn(fingerprint);
+    // As the real DAO does for a credential of another type.
+    when(dao.getAwsIamRoleResponse())
+        .thenThrow(new BaseException(ErrorCode.FAILED_PRECONDITION, "not AWS_IAM_ROLE"));
+    return CredentialContext.create(
+        LOC,
+        READ_ONLY,
+        Optional.of(dao),
+        Optional.of(s3Endpoint),
+        Optional.of(s3Region),
+        isServerAccess);
   }
 
   private static String accessKey(TemporaryCredentials credentials) {
@@ -155,6 +201,9 @@ public class CachingCloudCredentialVendorTest {
   void secondCallForSameBindingIsServedFromTheCache() {
     when(aws.vendAwsCredentials(any())).thenReturn(awsCreds("AK", T0 + ONE_HOUR_MS));
     CachingCloudCredentialVendor cache = cache();
+    // Both series are exposed before the first request.
+    assertEquals(0.0, requests(UcMetricConstants.HIT));
+    assertEquals(0.0, requests(UcMetricConstants.MISS));
 
     cache.vendCredential(ctx("arn:role/A"));
     TemporaryCredentials hit = cache.vendCredential(ctx("arn:role/A"));
@@ -162,6 +211,8 @@ public class CachingCloudCredentialVendorTest {
     // The hit equals the vended AWS credential exactly, with no other cloud's fields added.
     assertEquals(creds("AK", T0 + ONE_HOUR_MS), hit);
     verify(aws, times(1)).vendAwsCredentials(any());
+    assertEquals(1.0, requests(UcMetricConstants.MISS));
+    assertEquals(1.0, requests(UcMetricConstants.HIT));
   }
 
   static Stream<Arguments> changedBindings() {
@@ -183,7 +234,19 @@ public class CachingCloudCredentialVendorTest {
             perBucket("s3://bucket/data"),
             perBucket("s3://bucket/data", "s3://bucket/other")),
         Arguments.of(
-            "per-bucket config instead of a credential", original, perBucket(LOC.toString())));
+            "per-bucket config instead of a credential", original, perBucket(LOC.toString())),
+        // An s3_compatible credential: its stored value, its endpoint, and the region the
+        // storage reports, which can follow the fallback region at the same endpoint.
+        Arguments.of(
+            "s3_compatible value", s3CompatibleCtx("fp-1", false), s3CompatibleCtx("fp-2", false)),
+        Arguments.of(
+            "s3 endpoint",
+            s3CompatibleCtx("fp-1", false, "http://storage-a.example.com:9000", "us-east-1"),
+            s3CompatibleCtx("fp-1", false, "http://storage-b.example.com:9000", "us-east-1")),
+        Arguments.of(
+            "reported region",
+            s3CompatibleCtx("fp-1", false, "http://storage.example.com:9000", "us-east-1"),
+            s3CompatibleCtx("fp-1", false, "http://storage.example.com:9000", "garage")));
   }
 
   /** A READ_ONLY context for {@code location} with no credential DAO (per-bucket config). */
@@ -217,6 +280,8 @@ public class CachingCloudCredentialVendorTest {
     assertEquals(first, cache.vendCredential(original));
     assertEquals(second, cache.vendCredential(updated));
     assertEquals(2, vends());
+    assertEquals(2.0, requests(UcMetricConstants.MISS));
+    assertEquals(2.0, requests(UcMetricConstants.HIT));
   }
 
   @ParameterizedTest
@@ -257,6 +322,9 @@ public class CachingCloudCredentialVendorTest {
     tick(T0 + 62_000L); // the replacement is served without a third vend
     assertEquals("AK_NEW", accessKey(cache.vendCredential(ctx("arn:role/A"))));
     verify(aws, times(2)).vendAwsCredentials(any());
+    // The renewal inside the margin counts as a miss; serving the old credential would count a hit.
+    assertEquals(2.0, requests(UcMetricConstants.MISS));
+    assertEquals(2.0, requests(UcMetricConstants.HIT));
   }
 
   @ParameterizedTest(
@@ -339,7 +407,13 @@ public class CachingCloudCredentialVendorTest {
     when(aws.vendAwsCredentials(any())).thenReturn(awsCreds("AK", T0 + 120_000L));
     CachingCloudCredentialVendor cache =
         new CachingCloudCredentialVendor(
-            aws, azure, gcp, new ServerProperties(new Properties()), clock, Duration.ofSeconds(10));
+            aws,
+            azure,
+            gcp,
+            new ServerProperties(new Properties()),
+            clock,
+            Duration.ofSeconds(10),
+            metrics);
 
     cache.vendCredential(ctx("arn:role/A"));
     tick(T0 + 109_999L);
@@ -428,6 +502,9 @@ public class CachingCloudCredentialVendorTest {
     assertEquals("AK", accessKey(cache.vendCredential(ctx("arn:role/A"))));
 
     verify(aws, times(2)).vendAwsCredentials(any());
+    // A failed vend still counts as a miss.
+    assertEquals(2.0, requests(UcMetricConstants.MISS));
+    assertEquals(1.0, requests(UcMetricConstants.HIT));
   }
 
   @Test
@@ -549,6 +626,7 @@ public class CachingCloudCredentialVendorTest {
       pool.shutdownNow();
     }
     verify(aws, times(callers)).vendAwsCredentials(any());
+    assertEquals(callers, requests(UcMetricConstants.MISS));
   }
 
   @Test
@@ -570,6 +648,7 @@ public class CachingCloudCredentialVendorTest {
           }
         });
     verify(aws, times(1)).vendAwsCredentials(any());
+    assertEquals(8 * 200, requests(UcMetricConstants.HIT));
   }
 
   @Test
@@ -627,5 +706,40 @@ public class CachingCloudCredentialVendorTest {
   @FunctionalInterface
   private interface ThrowingRunnable {
     void run() throws Exception;
+  }
+
+  @Test
+  public void testS3CompatibleServerAndClientVendsAndVersionsAreCachedApart() {
+    // A server vend of an s3_compatible credential always carries keys, so a client must never be
+    // served it; and any update to the credential can change what is vended.
+    vendDistinctCredentials();
+    CachingCloudCredentialVendor cache = cache();
+    String client = accessKey(cache.vendCredential(s3CompatibleCtx("version-1", false)));
+    String server = accessKey(cache.vendCredential(s3CompatibleCtx("version-1", true)));
+    assertNotEquals(client, server);
+    assertEquals(client, accessKey(cache.vendCredential(s3CompatibleCtx("version-1", false))));
+    assertEquals(server, accessKey(cache.vendCredential(s3CompatibleCtx("version-1", true))));
+
+    String updated = accessKey(cache.vendCredential(s3CompatibleCtx("version-2", false)));
+    assertNotEquals(client, updated);
+    verify(aws, times(3)).vendAwsCredentials(any());
+  }
+
+  @Test
+  public void testAwsIamRoleServerAndClientVendsShareAnEntry() {
+    // Only s3_compatible credentials vend differently to the server, so an IAM role vends once.
+    vendDistinctCredentials();
+    CachingCloudCredentialVendor cache = cache();
+    CredentialContext client = ctx("arn:aws:iam::123456789012:role/r");
+    CredentialContext server =
+        CredentialContext.create(
+            LOC,
+            READ_ONLY,
+            client.getCredentialDAO(),
+            Optional.empty(),
+            Optional.empty(),
+            /* isServerAccess= */ true);
+    assertEquals(accessKey(cache.vendCredential(client)), accessKey(cache.vendCredential(server)));
+    verify(aws, times(1)).vendAwsCredentials(any());
   }
 }

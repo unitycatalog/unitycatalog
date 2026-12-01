@@ -1,6 +1,8 @@
 package io.unitycatalog.spark;
 
+import java.util.Map;
 import java.util.Set;
+import java.util.stream.Collectors;
 import org.apache.spark.sql.connector.catalog.TableCatalog;
 
 public class UCTableProperties {
@@ -59,6 +61,36 @@ public class UCTableProperties {
     return key;
   }
 
+  /**
+   * Reader and writer options of a non-Delta table: the {@code option.}-prefixed properties, with
+   * the prefix removed.
+   */
+  public static Map<String, String> dataSourceOptions(Map<String, String> properties) {
+    return properties.entrySet().stream()
+        .filter(e -> e.getKey().startsWith(TableCatalog.OPTION_PREFIX))
+        .collect(Collectors.toMap(e -> withoutOptionPrefix(e.getKey()), Map.Entry::getValue));
+  }
+
+  /**
+   * Whether the bare {@code key} is the copy Spark writes next to an option of a non-Delta table:
+   * {@code option.<key>} (same case) holds the same value.
+   */
+  public static boolean isBareCopyOfOption(Map<String, String> properties, String key) {
+    String value = properties.get(key);
+    return value != null && value.equals(properties.get(TableCatalog.OPTION_PREFIX + key));
+  }
+
+  /**
+   * Table properties of a non-Delta table: the properties without the {@code option.} prefix, minus
+   * each bare copy of an option (see {@link #isBareCopyOfOption}).
+   */
+  public static Map<String, String> tablePropertiesWithoutOptions(Map<String, String> properties) {
+    return properties.entrySet().stream()
+        .filter(e -> !e.getKey().startsWith(TableCatalog.OPTION_PREFIX))
+        .filter(e -> !isBareCopyOfOption(properties, e.getKey()))
+        .collect(Collectors.toMap(Map.Entry::getKey, Map.Entry::getValue));
+  }
+
   public static boolean isSparkDatasourceSchemaProperty(String key) {
     String bare = withoutOptionPrefix(key);
     return bare.equals(SPARK_DATASOURCE_SCHEMA)
@@ -69,15 +101,16 @@ public class UCTableProperties {
 
   /**
    * Keys that must not be forwarded on {@code createTable} / {@code createView}. Reserved V2 fields
-   * are first-class columns on the UC payload; {@code fs.*} is session-scoped credential config;
-   * Spark datasource schema JSON duplicates {@code uc_columns} and overflows varchar(255).
+   * are first-class columns on the UC payload, but an {@code option.} key of the same name, such as
+   * the CSV {@code comment} option, is a reader and writer option and is kept; {@code fs.*} is
+   * session-scoped credential config; Spark datasource schema JSON duplicates {@code uc_columns}
+   * and overflows varchar(255).
    */
   public static boolean shouldPersistProperty(String key) {
-    String bare = withoutOptionPrefix(key);
-    if (V2_TABLE_PROPERTIES.contains(bare)) {
+    if (V2_TABLE_PROPERTIES.contains(key)) {
       return false;
     }
-    if (bare.startsWith("fs.")) {
+    if (withoutOptionPrefix(key).startsWith("fs.")) {
       return false;
     }
     return !isSparkDatasourceSchemaProperty(key);

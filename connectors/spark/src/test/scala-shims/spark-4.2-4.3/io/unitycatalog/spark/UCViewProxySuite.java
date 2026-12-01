@@ -3,15 +3,20 @@ package io.unitycatalog.spark;
 import static io.unitycatalog.spark.UCProxyTestFixture.CATALOG_NAME;
 import static io.unitycatalog.spark.UCProxyTestFixture.NAMESPACE;
 import static io.unitycatalog.spark.UCProxyTestFixture.SCHEMA_NAME;
+import static io.unitycatalog.spark.UCProxyTestFixture.routeToProxy;
+import static io.unitycatalog.spark.UCProxyTestFixture.sessionWithCatalog;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyBoolean;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.ArgumentMatchers.isNull;
 import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
 import io.unitycatalog.client.ApiException;
+import io.unitycatalog.client.api.SchemasApi;
 import io.unitycatalog.client.api.TablesApi;
 import io.unitycatalog.client.model.ColumnInfo;
 import io.unitycatalog.client.model.ColumnTypeName;
@@ -19,12 +24,16 @@ import io.unitycatalog.client.model.CreateTable;
 import io.unitycatalog.client.model.Dependency;
 import io.unitycatalog.client.model.DependencyList;
 import io.unitycatalog.client.model.ListTablesResponse;
+import io.unitycatalog.client.model.SchemaInfo;
 import io.unitycatalog.client.model.TableDependency;
 import io.unitycatalog.client.model.TableInfo;
 import io.unitycatalog.client.model.TableType;
 import java.lang.reflect.Field;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.atomic.AtomicReference;
+import org.apache.spark.sql.SparkSession;
+import org.apache.spark.sql.catalyst.analysis.NoSuchNamespaceException;
 import org.apache.spark.sql.catalyst.analysis.NoSuchTableException;
 import org.apache.spark.sql.catalyst.analysis.NoSuchViewException;
 import org.apache.spark.sql.catalyst.analysis.TableAlreadyExistsException;
@@ -60,15 +69,18 @@ import org.mockito.ArgumentCaptor;
  */
 public class UCViewProxySuite {
 
+  private UCProxyTestFixture fixture;
   private TablesApi mockTablesApi;
+  private SchemasApi mockSchemasApi;
   private TableCatalog proxy;
   private RelationCatalog proxyRelations;
   private ViewCatalog proxyViews;
 
   @BeforeEach
   public void setUp() throws Exception {
-    UCProxyTestFixture fixture = new UCProxyTestFixture().build();
+    fixture = new UCProxyTestFixture().build();
     mockTablesApi = fixture.mockTablesApi;
+    mockSchemasApi = fixture.mockSchemasApi;
     proxy = fixture.proxy;
     // These casts succeed only on the Spark 4.2 build, where UCProxy's UCProxyViewSupport mixes in
     // RelationCatalog (which extends ViewCatalog). On 4.0/4.1 they would throw, which is why this
@@ -86,7 +98,8 @@ public class UCViewProxySuite {
                     new TableInfo().name("table1").tableType(TableType.EXTERNAL),
                     new TableInfo().name("mv1").tableType(TableType.METRIC_VIEW)))
             .nextPageToken(null);
-    when(mockTablesApi.listTables(eq(CATALOG_NAME), eq(SCHEMA_NAME), eq(0), isNull()))
+    when(mockTablesApi.listTables(
+            eq(CATALOG_NAME), eq(SCHEMA_NAME), eq(0), isNull(), /* includeBrowse= */ eq(false)))
         .thenReturn(response);
 
     Identifier[] result = proxyViews.listViews(NAMESPACE);
@@ -155,7 +168,8 @@ public class UCViewProxySuite {
             .properties(Map.of("metric_view.from.type", "ASSET"))
             .viewDependencies(ucDeps);
     when(mockTablesApi.createTable(any(CreateTable.class))).thenReturn(ucMetricView);
-    when(mockTablesApi.getTable(eq("test_catalog.test_schema.mv1"), eq(true), eq(true)))
+    when(mockTablesApi.getTable(
+            eq("test_catalog.test_schema.mv1"), eq(true), eq(true), /* includeBrowse= */ eq(false)))
         .thenReturn(ucMetricView);
 
     View loaded = proxyViews.createView(Identifier.of(NAMESPACE, "mv1"), view);
@@ -206,7 +220,8 @@ public class UCViewProxySuite {
                         .nullable(true)
                         .position(0)))
             .properties(Map.of("metric_view.from.type", "ASSET"));
-    when(mockTablesApi.getTable(eq("test_catalog.test_schema.mv1"), eq(true), eq(true)))
+    when(mockTablesApi.getTable(
+            eq("test_catalog.test_schema.mv1"), eq(true), eq(true), /* includeBrowse= */ eq(false)))
         .thenReturn(ucMetricView);
 
     Relation relation = proxyRelations.loadRelation(Identifier.of(NAMESPACE, "mv1"));
@@ -234,7 +249,8 @@ public class UCViewProxySuite {
             .name("mv1")
             .tableType(TableType.METRIC_VIEW)
             .viewDefinition("version: \"0.1\"");
-    when(mockTablesApi.getTable(eq("test_catalog.test_schema.mv1"), eq(true), eq(true)))
+    when(mockTablesApi.getTable(
+            eq("test_catalog.test_schema.mv1"), eq(true), eq(true), /* includeBrowse= */ eq(false)))
         .thenReturn(ucMetricView);
 
     assertThatThrownBy(() -> proxy.loadTable(Identifier.of(NAMESPACE, "mv1")))
@@ -251,12 +267,14 @@ public class UCViewProxySuite {
             .name("mv1")
             .tableType(TableType.METRIC_VIEW)
             .viewDefinition("version: \"0.1\"");
-    when(mockTablesApi.getTable(eq("test_catalog.test_schema.mv1"), eq(true), eq(true)))
+    when(mockTablesApi.getTable(
+            eq("test_catalog.test_schema.mv1"), eq(true), eq(true), /* includeBrowse= */ eq(false)))
         .thenReturn(ucMetricView);
 
     proxyRelations.loadRelation(Identifier.of(NAMESPACE, "mv1"));
     verify(mockTablesApi, org.mockito.Mockito.times(1))
-        .getTable(eq("test_catalog.test_schema.mv1"), eq(true), eq(true));
+        .getTable(
+            eq("test_catalog.test_schema.mv1"), eq(true), eq(true), /* includeBrowse= */ eq(false));
   }
 
   @Test
@@ -268,7 +286,8 @@ public class UCViewProxySuite {
             .name("mv1")
             .tableType(TableType.METRIC_VIEW)
             .viewDefinition("version: \"0.1\"");
-    when(mockTablesApi.getTable(eq("test_catalog.test_schema.mv1"), eq(true), eq(true)))
+    when(mockTablesApi.getTable(
+            eq("test_catalog.test_schema.mv1"), eq(true), eq(true), /* includeBrowse= */ eq(false)))
         .thenReturn(ucMetricView);
 
     Identifier ident = Identifier.of(NAMESPACE, "mv1");
@@ -284,7 +303,8 @@ public class UCViewProxySuite {
     assertThat(relation).isInstanceOf(View.class);
     verify(delegate).loadTable(eq(ident));
     verify(mockTablesApi, org.mockito.Mockito.times(1))
-        .getTable(eq("test_catalog.test_schema.mv1"), eq(true), eq(true));
+        .getTable(
+            eq("test_catalog.test_schema.mv1"), eq(true), eq(true), /* includeBrowse= */ eq(false));
   }
 
   @Test
@@ -300,7 +320,8 @@ public class UCViewProxySuite {
             .schemaName(SCHEMA_NAME)
             .name("t1")
             .tableType(TableType.EXTERNAL);
-    when(mockTablesApi.getTable(eq("test_catalog.test_schema.t1"), eq(true), eq(true)))
+    when(mockTablesApi.getTable(
+            eq("test_catalog.test_schema.t1"), eq(true), eq(true), /* includeBrowse= */ eq(false)))
         .thenReturn(ucTable);
 
     Identifier ident = Identifier.of(NAMESPACE, "t1");
@@ -318,7 +339,8 @@ public class UCViewProxySuite {
         .isSameAs(delegateError);
     verify(delegate).loadTable(eq(ident));
     verify(mockTablesApi, org.mockito.Mockito.never())
-        .getTable(eq("test_catalog.test_schema.t1"), eq(true), eq(true));
+        .getTable(
+            eq("test_catalog.test_schema.t1"), eq(true), eq(true), /* includeBrowse= */ eq(false));
   }
 
   @Test
@@ -327,7 +349,11 @@ public class UCViewProxySuite {
     // When neither the delegate nor UC knows the identifier, loadRelation surfaces the delegate's
     // NoSuchTableException -- not the NoSuchViewException raised internally by the UC fallback.
     Identifier ident = Identifier.of(NAMESPACE, "missing");
-    when(mockTablesApi.getTable(eq("test_catalog.test_schema.missing"), eq(true), eq(true)))
+    when(mockTablesApi.getTable(
+            eq("test_catalog.test_schema.missing"),
+            eq(true),
+            eq(true),
+            /* includeBrowse= */ eq(false)))
         .thenThrow(new ApiException(404, "not found"));
 
     NoSuchTableException delegateError = new NoSuchTableException(ident);
@@ -344,13 +370,11 @@ public class UCViewProxySuite {
   }
 
   @Test
-  public void testUCSingleCatalogLoadRelationRejectsNonDeltaPathWithoutDelegate()
-      throws Exception {
+  public void testUCSingleCatalogLoadRelationRejectsNonDeltaPathWithoutDelegate() throws Exception {
     // Spark 4.2 RelationResolution.loadRelation only falls back to SQL-on-file for
     // NoSuchTableException. Non-Delta path idents (parquet.`s3://...`) must not reach the
     // delegate, which would call UC and surface "Invalid table name" instead.
-    Identifier ident =
-        Identifier.of(new String[] {"parquet"}, "s3://bucket/dir/file.parquet");
+    Identifier ident = Identifier.of(new String[] {"parquet"}, "s3://bucket/dir/file.parquet");
     TableCatalog delegate = org.mockito.Mockito.mock(TableCatalog.class);
 
     UCSingleCatalog catalog = new UCSingleCatalog();
@@ -360,7 +384,8 @@ public class UCViewProxySuite {
     assertThatThrownBy(() -> ((RelationCatalog) catalog).loadRelation(ident))
         .isInstanceOf(NoSuchTableException.class);
     verify(delegate, org.mockito.Mockito.never()).loadTable(any());
-    verify(mockTablesApi, org.mockito.Mockito.never()).getTable(any(), any(), any());
+    verify(mockTablesApi, org.mockito.Mockito.never())
+        .getTable(any(), any(), any(), /* includeBrowse= */ org.mockito.ArgumentMatchers.any());
   }
 
   @Test
@@ -371,7 +396,8 @@ public class UCViewProxySuite {
             .schemaName(SCHEMA_NAME)
             .name("t1")
             .tableType(TableType.EXTERNAL);
-    when(mockTablesApi.getTable(eq("test_catalog.test_schema.t1"), eq(true), eq(true)))
+    when(mockTablesApi.getTable(
+            eq("test_catalog.test_schema.t1"), eq(true), eq(true), /* includeBrowse= */ eq(false)))
         .thenReturn(ucTable);
 
     assertThatThrownBy(() -> proxyViews.loadView(Identifier.of(NAMESPACE, "t1")))
@@ -389,7 +415,11 @@ public class UCViewProxySuite {
             .schemaName(SCHEMA_NAME)
             .name("mtv1")
             .tableType(TableType.MATERIALIZED_VIEW);
-    when(mockTablesApi.getTable(eq("test_catalog.test_schema.mtv1"), eq(true), eq(true)))
+    when(mockTablesApi.getTable(
+            eq("test_catalog.test_schema.mtv1"),
+            eq(true),
+            eq(true),
+            /* includeBrowse= */ eq(false)))
         .thenReturn(ucMaterializedView);
 
     assertThatThrownBy(() -> proxyViews.loadView(Identifier.of(NAMESPACE, "mtv1")))
@@ -404,7 +434,8 @@ public class UCViewProxySuite {
             .schemaName(SCHEMA_NAME)
             .name("t1")
             .tableType(TableType.EXTERNAL);
-    when(mockTablesApi.getTable(eq("test_catalog.test_schema.t1"), eq(true), eq(true)))
+    when(mockTablesApi.getTable(
+            eq("test_catalog.test_schema.t1"), eq(true), eq(true), /* includeBrowse= */ eq(false)))
         .thenReturn(ucTable);
 
     boolean dropped = proxyViews.dropView(Identifier.of(NAMESPACE, "t1"));
@@ -426,7 +457,11 @@ public class UCViewProxySuite {
             .schemaName(SCHEMA_NAME)
             .name("mtv1")
             .tableType(TableType.MATERIALIZED_VIEW);
-    when(mockTablesApi.getTable(eq("test_catalog.test_schema.mtv1"), eq(true), eq(true)))
+    when(mockTablesApi.getTable(
+            eq("test_catalog.test_schema.mtv1"),
+            eq(true),
+            eq(true),
+            /* includeBrowse= */ eq(false)))
         .thenReturn(ucMaterializedView);
 
     boolean dropped = proxyViews.dropView(Identifier.of(NAMESPACE, "mtv1"));
@@ -450,7 +485,8 @@ public class UCViewProxySuite {
             .viewDefinition("version: \"0.1\"")
             .columns(null)
             .properties(Map.of("metric_view.from.type", "ASSET"));
-    when(mockTablesApi.getTable(eq("test_catalog.test_schema.mv1"), eq(true), eq(true)))
+    when(mockTablesApi.getTable(
+            eq("test_catalog.test_schema.mv1"), eq(true), eq(true), /* includeBrowse= */ eq(false)))
         .thenReturn(ucMetricView);
 
     View loaded = proxyViews.loadView(Identifier.of(NAMESPACE, "mv1"));
@@ -515,7 +551,8 @@ public class UCViewProxySuite {
             .tableType(TableType.METRIC_VIEW)
             .viewDefinition(view.queryText());
     when(mockTablesApi.createTable(any(CreateTable.class))).thenReturn(ucMetricView);
-    when(mockTablesApi.getTable(eq("test_catalog.test_schema.mv1"), eq(true), eq(true)))
+    when(mockTablesApi.getTable(
+            eq("test_catalog.test_schema.mv1"), eq(true), eq(true), /* includeBrowse= */ eq(false)))
         .thenReturn(ucMetricView);
 
     proxyViews.createView(Identifier.of(NAMESPACE, "mv1"), view);
@@ -546,6 +583,40 @@ public class UCViewProxySuite {
 
     assertThatThrownBy(() -> proxyViews.createView(Identifier.of(NAMESPACE, "mv1"), view))
         .isInstanceOf(ViewAlreadyExistsException.class);
+  }
+
+  @Test
+  public void testCreateViewMapsMissingSchemaToNoSuchNamespaceException() throws Exception {
+    View view = plainViewBuilder().build();
+    Identifier ident = Identifier.of(NAMESPACE, "v1");
+    ApiException tableNotFound = UCProxySuite.notFound("TABLE_NOT_FOUND");
+    when(mockSchemasApi.getSchema(CATALOG_NAME + "." + SCHEMA_NAME, false))
+        .thenThrow(UCProxySuite.notFound("SCHEMA_NOT_FOUND"));
+    when(mockTablesApi.createTable(any(CreateTable.class)))
+        .thenThrow(UCProxySuite.notFound("SCHEMA_NOT_FOUND"))
+        .thenThrow(tableNotFound);
+
+    assertThatThrownBy(() -> proxyViews.createView(ident, view))
+        .isInstanceOf(NoSuchNamespaceException.class)
+        .hasMessageContaining("`" + CATALOG_NAME + "`.`" + SCHEMA_NAME + "`");
+    assertThatThrownBy(() -> proxyViews.createView(ident, view)).isSameAs(tableNotFound);
+  }
+
+  /**
+   * The server also reports SCHEMA_NOT_FOUND for a view dependency in a missing schema. When the
+   * view's own schema exists, that error is passed on instead of naming the view's schema.
+   */
+  @Test
+  public void testCreateViewPassesOnMissingDependencySchema() throws Exception {
+    View view = plainViewBuilder().build();
+    ApiException dependencySchemaNotFound = UCProxySuite.notFound("SCHEMA_NOT_FOUND");
+    when(mockSchemasApi.getSchema(CATALOG_NAME + "." + SCHEMA_NAME, false))
+        .thenReturn(
+            new SchemaInfo().catalogName(CATALOG_NAME).name(SCHEMA_NAME).properties(Map.of()));
+    when(mockTablesApi.createTable(any(CreateTable.class))).thenThrow(dependencySchemaNotFound);
+
+    assertThatThrownBy(() -> proxyViews.createView(Identifier.of(NAMESPACE, "v1"), view))
+        .isSameAs(dependencySchemaNotFound);
   }
 
   @Test
@@ -583,7 +654,8 @@ public class UCViewProxySuite {
                     new TableInfo().name("external1").tableType(TableType.EXTERNAL),
                     new TableInfo().name("mv1").tableType(TableType.METRIC_VIEW)))
             .nextPageToken(null);
-    when(mockTablesApi.listTables(eq(CATALOG_NAME), eq(SCHEMA_NAME), eq(0), isNull()))
+    when(mockTablesApi.listTables(
+            eq(CATALOG_NAME), eq(SCHEMA_NAME), eq(0), isNull(), /* includeBrowse= */ eq(false)))
         .thenReturn(response);
 
     TableSummary[] result = proxyRelations.listTableSummaries(NAMESPACE);
@@ -600,7 +672,8 @@ public class UCViewProxySuite {
         .getTable(
             org.mockito.ArgumentMatchers.anyString(),
             org.mockito.ArgumentMatchers.any(),
-            org.mockito.ArgumentMatchers.any());
+            org.mockito.ArgumentMatchers.any(),
+            /* includeBrowse= */ org.mockito.ArgumentMatchers.any());
   }
 
   @Test
@@ -617,7 +690,8 @@ public class UCViewProxySuite {
                     new TableInfo().name("st1").tableType(TableType.STREAMING_TABLE),
                     new TableInfo().name("unknown1").tableType(TableType.UNKNOWN_DEFAULT_OPEN_API)))
             .nextPageToken(null);
-    when(mockTablesApi.listTables(eq(CATALOG_NAME), eq(SCHEMA_NAME), eq(0), isNull()))
+    when(mockTablesApi.listTables(
+            eq(CATALOG_NAME), eq(SCHEMA_NAME), eq(0), isNull(), /* includeBrowse= */ eq(false)))
         .thenReturn(response);
 
     TableSummary[] result = proxyRelations.listTableSummaries(NAMESPACE);
@@ -640,7 +714,8 @@ public class UCViewProxySuite {
                     new TableInfo().name("managed1").tableType(TableType.MANAGED),
                     new TableInfo().name("mv1").tableType(TableType.METRIC_VIEW)))
             .nextPageToken(null);
-    when(mockTablesApi.listTables(eq(CATALOG_NAME), eq(SCHEMA_NAME), eq(0), isNull()))
+    when(mockTablesApi.listTables(
+            eq(CATALOG_NAME), eq(SCHEMA_NAME), eq(0), isNull(), /* includeBrowse= */ eq(false)))
         .thenReturn(response);
 
     TableSummary[] result = proxyRelations.listRelationSummaries(NAMESPACE);
@@ -656,7 +731,8 @@ public class UCViewProxySuite {
         .getTable(
             org.mockito.ArgumentMatchers.anyString(),
             org.mockito.ArgumentMatchers.any(),
-            org.mockito.ArgumentMatchers.any());
+            org.mockito.ArgumentMatchers.any(),
+            /* includeBrowse= */ org.mockito.ArgumentMatchers.any());
   }
 
   @Test
@@ -667,7 +743,8 @@ public class UCViewProxySuite {
         new ListTablesResponse()
             .tables(List.of(new TableInfo().name("managed1").tableType(TableType.MANAGED)))
             .nextPageToken(null);
-    when(mockTablesApi.listTables(eq(CATALOG_NAME), eq(SCHEMA_NAME), eq(0), isNull()))
+    when(mockTablesApi.listTables(
+            eq(CATALOG_NAME), eq(SCHEMA_NAME), eq(0), isNull(), /* includeBrowse= */ eq(false)))
         .thenReturn(response);
 
     // A delegate that would fail if consulted for the listing -- proves ucProxy is used instead.
@@ -688,7 +765,8 @@ public class UCViewProxySuite {
         .getTable(
             org.mockito.ArgumentMatchers.anyString(),
             org.mockito.ArgumentMatchers.any(),
-            org.mockito.ArgumentMatchers.any());
+            org.mockito.ArgumentMatchers.any(),
+            /* includeBrowse= */ org.mockito.ArgumentMatchers.any());
   }
 
   // -- Plain SQL views (TableType.VIEW) --
@@ -703,7 +781,8 @@ public class UCViewProxySuite {
                     new TableInfo().name("v1").tableType(TableType.VIEW),
                     new TableInfo().name("mv1").tableType(TableType.METRIC_VIEW)))
             .nextPageToken(null);
-    when(mockTablesApi.listTables(eq(CATALOG_NAME), eq(SCHEMA_NAME), eq(0), isNull()))
+    when(mockTablesApi.listTables(
+            eq(CATALOG_NAME), eq(SCHEMA_NAME), eq(0), isNull(), /* includeBrowse= */ eq(false)))
         .thenReturn(response);
 
     assertThat(proxyViews.listViews(NAMESPACE))
@@ -737,6 +816,33 @@ public class UCViewProxySuite {
         .isEqualTo(TableSummary.VIEW_TABLE_TYPE);
   }
 
+  /** A view keeps an {@code option.} key named like a reserved one, and not the reserved key. */
+  @Test
+  public void testCreateViewKeepsOptionKeyNamedLikeReservedKey() throws Exception {
+    View view =
+        plainViewBuilder()
+            .withProperties(
+                Map.of(
+                    TableCatalog.PROP_TABLE_TYPE,
+                    TableSummary.VIEW_TABLE_TYPE,
+                    TableCatalog.PROP_COMMENT,
+                    "Daily rows",
+                    "option.comment",
+                    "#"))
+            .build();
+    TableInfo ucView = stubPlainView();
+    when(mockTablesApi.createTable(any(CreateTable.class))).thenReturn(ucView);
+
+    proxyViews.createView(Identifier.of(NAMESPACE, "v1"), view);
+
+    ArgumentCaptor<CreateTable> captor = ArgumentCaptor.forClass(CreateTable.class);
+    verify(mockTablesApi).createTable(captor.capture());
+    assertThat(captor.getValue().getComment()).isEqualTo("Daily rows");
+    assertThat(captor.getValue().getProperties())
+        .containsEntry("option.comment", "#")
+        .doesNotContainKeys(TableCatalog.PROP_COMMENT, TableCatalog.PROP_TABLE_TYPE);
+  }
+
   @Test
   public void testLoadRelationForPlainViewReturnsView() throws Exception {
     stubPlainView();
@@ -766,6 +872,63 @@ public class UCViewProxySuite {
 
     assertThat(dropped).isTrue();
     verify(mockTablesApi).deleteTable(eq("test_catalog.test_schema.v1"));
+  }
+
+  @Test
+  public void testViewPathsRejectEmptyNamespaceBeforeAnyRpc() {
+    String[] empty = new String[0];
+    View view = plainViewBuilder().build();
+
+    assertThatThrownBy(() -> proxyViews.listViews(empty))
+        .isInstanceOf(ApiException.class)
+        .hasMessage("Empty namespaces are not supported: name a schema, as in catalog.schema");
+    assertThatThrownBy(() -> proxyRelations.listTableSummaries(empty))
+        .isInstanceOf(ApiException.class)
+        .hasMessage("Empty namespaces are not supported: name a schema, as in catalog.schema");
+    assertThatThrownBy(() -> proxyViews.createView(Identifier.of(empty, "v1"), view))
+        .isInstanceOf(ApiException.class)
+        .hasMessage(
+            "Empty namespaces are not supported: name a schema for v1, as in catalog.schema.v1");
+    verifyNoInteractions(mockTablesApi);
+  }
+
+  /**
+   * A view created while a UC catalog is current records that catalog and schema default as its
+   * creation context, which Spark uses to resolve the view's unqualified names when it is read.
+   */
+  @Test
+  public void testCreateViewRecordsDefaultSchemaAsCreationContext() throws Exception {
+    TableInfo ucView = plainViewRow();
+    AtomicReference<CreateTable> created = new AtomicReference<>();
+    when(mockTablesApi.getTable(
+            eq("test_catalog.test_schema.v1"), anyBoolean(), anyBoolean(), anyBoolean()))
+        .thenAnswer(
+            invocation -> {
+              if (created.get() == null) {
+                throw new ApiException(404, "Not Found");
+              }
+              return ucView;
+            });
+    when(mockTablesApi.createTable(any(CreateTable.class)))
+        .thenAnswer(
+            invocation -> {
+              created.set(invocation.getArgument(0));
+              return ucView;
+            });
+    SparkSession spark = sessionWithCatalog(CATALOG_NAME);
+    try {
+      routeToProxy(spark, CATALOG_NAME, (UCProxy) fixture.proxyObj);
+      spark.sql("SET CATALOG " + CATALOG_NAME);
+
+      spark.sql("CREATE VIEW test_catalog.test_schema.v1 AS " + PLAIN_VIEW_QUERY);
+
+      assertThat(created.get().getProperties())
+          .containsEntry("view.catalogAndNamespace.numParts", "2")
+          .containsEntry("view.catalogAndNamespace.part.0", CATALOG_NAME)
+          .containsEntry("view.catalogAndNamespace.part.1", "default");
+    } finally {
+      spark.stop();
+    }
   }
 
   // -- schema mode round-trip --
@@ -828,8 +991,16 @@ public class UCViewProxySuite {
 
   /** Builds a UC {@code VIEW} row named {@code v1} and stubs {@code getTable} to return it. */
   private TableInfo stubPlainView() throws Exception {
-    TableInfo ucView =
-        new TableInfo()
+    TableInfo ucView = plainViewRow();
+    when(mockTablesApi.getTable(
+            eq("test_catalog.test_schema.v1"), eq(true), eq(true), /* includeBrowse= */ eq(false)))
+        .thenReturn(ucView);
+    return ucView;
+  }
+
+  /** Builds a UC {@code VIEW} row named {@code v1} matching {@link #plainViewBuilder()}. */
+  private static TableInfo plainViewRow() {
+    return new TableInfo()
             .catalogName(CATALOG_NAME)
             .schemaName(SCHEMA_NAME)
             .name("v1")
@@ -846,9 +1017,6 @@ public class UCViewProxySuite {
                                 + "\"metadata\":{}}")
                         .nullable(true)
                         .position(0)));
-    when(mockTablesApi.getTable(eq("test_catalog.test_schema.v1"), eq(true), eq(true)))
-        .thenReturn(ucView);
-    return ucView;
   }
 
   private static void setCatalogField(UCSingleCatalog catalog, String fieldName, Object value) {

@@ -11,6 +11,7 @@ import com.linecorp.armeria.common.HttpStatus;
 import com.linecorp.armeria.server.annotation.Delete;
 import com.linecorp.armeria.server.annotation.Get;
 import com.linecorp.armeria.server.annotation.Param;
+import com.linecorp.armeria.server.annotation.Patch;
 import com.linecorp.armeria.server.annotation.Post;
 import io.unitycatalog.server.auth.AuthorizeExpressions;
 import io.unitycatalog.server.auth.UnityCatalogAuthorizer;
@@ -19,11 +20,13 @@ import io.unitycatalog.server.auth.annotation.AuthorizeKey;
 import io.unitycatalog.server.auth.annotation.AuthorizeResourceKey;
 import io.unitycatalog.server.auth.annotation.AuthorizeResourceKeys;
 import io.unitycatalog.server.auth.annotation.ResponseAuthorizeFilter;
+import io.unitycatalog.server.auth.decorator.BrowseOnlyConverter;
 import io.unitycatalog.server.model.CreateTable;
 import io.unitycatalog.server.model.ListTablesResponse;
 import io.unitycatalog.server.model.SchemaInfo;
 import io.unitycatalog.server.model.SecurableType;
 import io.unitycatalog.server.model.TableInfo;
+import io.unitycatalog.server.model.UpdateTable;
 import io.unitycatalog.server.persist.Repositories;
 import io.unitycatalog.server.persist.SchemaRepository;
 import io.unitycatalog.server.persist.TableRepository;
@@ -98,25 +101,20 @@ public class TableService extends AuthorizedService implements UnityCatalogRestS
 
   @Get("/{full_name}")
   @AuthorizeExpression(AuthorizeExpressions.GET_TABLE)
+  @ResponseAuthorizeFilter(isList = false, browse = AuthorizeExpressions.BROWSE_CATALOG)
   @AuthorizeResourceKey(METASTORE)
-  public HttpResponse getTable(@Param("full_name") @AuthorizeResourceKey(TABLE) String fullName) {
+  public HttpResponse getTable(
+      @Param("full_name") @AuthorizeResourceKey(TABLE) String fullName,
+      @Param("include_browse") Optional<Boolean> includeBrowse) {
     assert fullName != null;
     TableInfo tableInfo = tableRepository.getTable(fullName);
-    return HttpResponse.ofJson(tableInfo);
+    return HttpResponse.ofJson(
+        applyGetResponseFilter(SecurableType.TABLE, tableInfo, BrowseOnlyConverter::toBrowseOnly));
   }
 
   @Get("")
-  @AuthorizeExpression(
-      """
-      #authorize(#principal, #metastore, OWNER) ||
-      #authorize(#principal, #catalog, OWNER) ||
-      (#authorize(#principal, #schema, OWNER) &&
-          #authorize(#principal, #catalog, USE_CATALOG)) ||
-      (#authorize(#principal, #schema, USE_SCHEMA) &&
-          #authorize(#principal, #catalog, USE_CATALOG) &&
-          #authorizeAny(#principal, #table, OWNER, SELECT, MODIFY))
-      """)
-  @ResponseAuthorizeFilter
+  @AuthorizeExpression(AuthorizeExpressions.GET_TABLE)
+  @ResponseAuthorizeFilter(browse = AuthorizeExpressions.BROWSE_CATALOG)
   @AuthorizeResourceKey(METASTORE)
   public HttpResponse listTables(
       @Param("catalog_name") @AuthorizeResourceKey(CATALOG) String catalogName,
@@ -124,7 +122,8 @@ public class TableService extends AuthorizedService implements UnityCatalogRestS
       @Param("max_results") Optional<Integer> maxResults,
       @Param("page_token") Optional<String> pageToken,
       @Param("omit_properties") Optional<Boolean> omitProperties,
-      @Param("omit_columns") Optional<Boolean> omitColumns) {
+      @Param("omit_columns") Optional<Boolean> omitColumns,
+      @Param("include_browse") Optional<Boolean> includeBrowse) {
 
     ListTablesResponse listTablesResponse =
         tableRepository.listTables(
@@ -135,8 +134,25 @@ public class TableService extends AuthorizedService implements UnityCatalogRestS
             omitProperties.orElse(false),
             omitColumns.orElse(false));
 
-    applyResponseFilter(SecurableType.TABLE, listTablesResponse.getTables());
+    applyResponseFilter(
+        SecurableType.TABLE, listTablesResponse.getTables(), BrowseOnlyConverter::toBrowseOnly);
     return HttpResponse.ofJson(listTablesResponse);
+  }
+
+  @Patch("/{full_name}")
+  @AuthorizeExpression(
+      "#authorize(#principal, #metastore, OWNER) || (" + AuthorizeExpressions.DELETE_TABLE + ")")
+  @AuthorizeResourceKey(METASTORE)
+  public HttpResponse updateTable(
+      @Param("full_name") @AuthorizeResourceKey(TABLE) String fullName, UpdateTable updateTable) {
+    boolean canTransferViewToRecipient = canTransferOwnerTo(updateTable.getOwner());
+    TableInfo result =
+        updateWithOwnerReload(
+            updateTable.getOwner(),
+            beforeCommit ->
+                tableRepository.updateTable(
+                    fullName, updateTable, canTransferViewToRecipient, beforeCommit));
+    return HttpResponse.ofJson(result);
   }
 
   @Delete("/{full_name}")

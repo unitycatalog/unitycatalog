@@ -33,6 +33,7 @@ import io.unitycatalog.server.base.catalog.CatalogOperations;
 import io.unitycatalog.server.base.schema.SchemaOperations;
 import io.unitycatalog.server.base.table.TableOperations;
 import io.unitycatalog.server.persist.dao.StagingTableDAO;
+import io.unitycatalog.server.persist.dao.StorageCleanupTaskDAO;
 import io.unitycatalog.server.persist.dao.TableInfoDAO;
 import io.unitycatalog.server.persist.utils.PagedListingHelper;
 import io.unitycatalog.server.sdk.catalog.SdkCatalogOperations;
@@ -65,11 +66,14 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
+import org.apache.iceberg.CatalogProperties;
 import org.apache.iceberg.MetadataUpdate;
 import org.apache.iceberg.PartitionSpec;
 import org.apache.iceberg.Schema;
 import org.apache.iceberg.Snapshot;
+import org.apache.iceberg.SnapshotsTable;
 import org.apache.iceberg.SortOrder;
+import org.apache.iceberg.Table;
 import org.apache.iceberg.TableMetadata;
 import org.apache.iceberg.UpdateRequirement;
 import org.apache.iceberg.catalog.Namespace;
@@ -83,6 +87,7 @@ import org.apache.iceberg.exceptions.NoSuchNamespaceException;
 import org.apache.iceberg.exceptions.NoSuchTableException;
 import org.apache.iceberg.exceptions.NotFoundException;
 import org.apache.iceberg.exceptions.RESTException;
+import org.apache.iceberg.exceptions.RuntimeIOException;
 import org.apache.iceberg.exceptions.ServiceFailureException;
 import org.apache.iceberg.exceptions.UnprocessableEntityException;
 import org.apache.iceberg.expressions.Expressions;
@@ -92,6 +97,8 @@ import org.apache.iceberg.metrics.ImmutableCommitReport;
 import org.apache.iceberg.metrics.ImmutableScanReport;
 import org.apache.iceberg.metrics.ScanMetrics;
 import org.apache.iceberg.metrics.ScanMetricsResult;
+import org.apache.iceberg.rest.RESTCatalog;
+import org.apache.iceberg.rest.auth.OAuth2Properties;
 import org.apache.iceberg.rest.requests.CreateNamespaceRequest;
 import org.apache.iceberg.rest.requests.CreateTableRequest;
 import org.apache.iceberg.rest.requests.ReportMetricsRequest;
@@ -186,6 +193,7 @@ public class IcebergRestCatalogTest extends BaseServerTest {
                 + "\"POST /v1/{prefix}/namespaces/{namespace}/tables\","
                 + "\"POST /v1/{prefix}/namespaces/{namespace}/tables/{table}\","
                 + "\"DELETE /v1/{prefix}/namespaces/{namespace}/tables/{table}\","
+                + "\"POST /v1/{prefix}/namespaces/{namespace}/tables/{table}/unregister\","
                 + "\"POST /v1/{prefix}/tables/rename\""
                 + "]}");
 
@@ -269,12 +277,19 @@ public class IcebergRestCatalogTest extends BaseServerTest {
           404,
           NoSuchNamespaceException.class);
 
-      // A name Unity Catalog rejects outright, such as the multi-level name a nested namespace
-      // arrives as, is a bad request rather than a missing namespace.
+      // A name Unity Catalog rejects as invalid, such as one containing a period, is a bad request
+      // rather than a missing namespace.
       assertErrorType(
           client.get(TEST_BASE_PREFIX + "/namespaces/nested.namespace").aggregate().join(),
           400,
           BadRequestException.class);
+
+      // Iceberg clients join nested namespace levels with %1F. It is not rewritten to a period, so
+      // the name matches no schema and the namespace is reported missing.
+      assertErrorType(
+          client.get(TEST_BASE_PREFIX + "/namespaces/nested%1Fnamespace").aggregate().join(),
+          404,
+          NoSuchNamespaceException.class);
 
       // non-prefixed URL should result in 404
       resp =
@@ -791,6 +806,167 @@ public class IcebergRestCatalogTest extends BaseServerTest {
       icebergClient.dropTable(
           TestUtils.CATALOG_NAME, TestUtils.SCHEMA_NAME, "managed_iceberg_table");
     }
+  }
+
+  @Test
+  public void testUnregisterManagedIcebergTablePreservesFiles() throws Exception {
+    createCatalogAndNamespace();
+    LoadTableResponse created = createManagedIcebergTable("unregister");
+    LoadTableResponse committed =
+        icebergClient.updateTable(
+            TestUtils.CATALOG_NAME,
+            TestUtils.SCHEMA_NAME,
+            "unregister",
+            new UpdateTableRequest(
+                List.of(), List.of(new MetadataUpdate.SetProperties(Map.of("last", "commit")))));
+    UUID id =
+        UUID.fromString(
+            tableOperations
+                .getTable(TestUtils.CATALOG_NAME + "." + TestUtils.SCHEMA_NAME + ".unregister")
+                .getTableId());
+    Path location = Path.of(URI.create(created.tableMetadata().location()));
+    Files.createDirectories(location.resolve("data"));
+    Path data = Files.writeString(location.resolve("data/part-00000.parquet"), "table data");
+    Path metadata = Path.of(NormalizedURL.from(committed.metadataLocation()).toUri());
+    byte[] metadataBytes = Files.readAllBytes(metadata);
+
+    LoadTableResponse unregistered =
+        icebergClient.unregisterTable(TestUtils.CATALOG_NAME, TestUtils.SCHEMA_NAME, "unregister");
+
+    assertThat(NormalizedURL.from(unregistered.metadataLocation()))
+        .isEqualTo(NormalizedURL.from(committed.metadataLocation()));
+    assertThat(unregistered.tableMetadata().properties()).containsEntry("last", "commit");
+    assertThat(unregistered.config()).isEmpty();
+    assertThat(Files.readAllBytes(metadata)).isEqualTo(metadataBytes);
+    assertThat(Path.of(NormalizedURL.from(created.metadataLocation()).toUri())).exists();
+    assertThat(Files.readString(data)).isEqualTo("table data");
+    try (Session session = hibernateConfigurator.getSessionFactory().openSession()) {
+      assertThat(session.get(TableInfoDAO.class, id)).isNull();
+      assertThat(session.get(StorageCleanupTaskDAO.class, id)).isNull();
+      assertThat(
+              session
+                  .createQuery(
+                      "select count(*) from ColumnInfoDAO where table.id = :id", Long.class)
+                  .setParameter("id", id)
+                  .getSingleResult())
+          .isZero();
+      assertThat(
+              session
+                  .createQuery("select count(*) from PropertyDAO where entityId = :id", Long.class)
+                  .setParameter("id", id)
+                  .getSingleResult())
+          .isZero();
+    }
+    assertThat(
+            icebergClient.tableExists(TestUtils.CATALOG_NAME, TestUtils.SCHEMA_NAME, "unregister"))
+        .isFalse();
+    assertErrorType(
+        () ->
+            icebergClient.unregisterTable(
+                TestUtils.CATALOG_NAME, TestUtils.SCHEMA_NAME, "unregister"),
+        404,
+        NoSuchTableException.class);
+    assertErrorType(
+        () ->
+            icebergClient.updateTable(
+                TestUtils.CATALOG_NAME,
+                TestUtils.SCHEMA_NAME,
+                "unregister",
+                new UpdateTableRequest(
+                    List.of(),
+                    List.of(new MetadataUpdate.SetProperties(Map.of("after", "unregister"))))),
+        404,
+        NoSuchTableException.class);
+
+    createManagedIcebergTable("drop");
+    UUID dropId =
+        UUID.fromString(
+            tableOperations
+                .getTable(TestUtils.CATALOG_NAME + "." + TestUtils.SCHEMA_NAME + ".drop")
+                .getTableId());
+    icebergClient.dropTable(TestUtils.CATALOG_NAME, TestUtils.SCHEMA_NAME, "drop");
+    try (Session session = hibernateConfigurator.getSessionFactory().openSession()) {
+      assertThat(session.get(StorageCleanupTaskDAO.class, dropId)).isNotNull();
+    }
+  }
+
+  @Test
+  public void testUnregisterRejectsExternalAndUniformTables() throws Exception {
+    createUniformIcebergTable();
+    assertUnregisterRejected(TestUtils.TABLE_NAME);
+    icebergClient.createTable(
+        TestUtils.CATALOG_NAME,
+        TestUtils.SCHEMA_NAME,
+        CreateTableRequest.builder()
+            .withName("external")
+            .withSchema(new Schema(Types.NestedField.required(1, "id", Types.LongType.get())))
+            .withLocation(testDirectoryRoot.resolve("external").toUri().toString())
+            .build());
+    assertUnregisterRejected("external");
+  }
+
+  private void assertUnregisterRejected(String name) throws Exception {
+    String fullName = TestUtils.CATALOG_NAME + "." + TestUtils.SCHEMA_NAME + "." + name;
+    TestUtils.assertIcebergApiException(
+        () -> icebergClient.unregisterTable(TestUtils.CATALOG_NAME, TestUtils.SCHEMA_NAME, name),
+        400,
+        "Only managed Iceberg tables can be unregistered: " + fullName);
+    assertThat(tableOperations.getTable(fullName)).isNotNull();
+  }
+
+  @Test
+  public void testUnregisterKeepsTableWhenMetadataCannotBeRead() throws Exception {
+    createCatalogAndNamespace();
+    LoadTableResponse created = createManagedIcebergTable("unreadable");
+    Path metadata = Path.of(NormalizedURL.from(created.metadataLocation()).toUri());
+    Files.writeString(metadata, "invalid metadata");
+
+    assertErrorType(
+        () ->
+            icebergClient.unregisterTable(
+                TestUtils.CATALOG_NAME, TestUtils.SCHEMA_NAME, "unreadable"),
+        500,
+        RuntimeIOException.class);
+
+    TableInfo table =
+        tableOperations.getTable(
+            TestUtils.CATALOG_NAME + "." + TestUtils.SCHEMA_NAME + ".unreadable");
+    try (Session session = hibernateConfigurator.getSessionFactory().openSession()) {
+      assertThat(session.get(StorageCleanupTaskDAO.class, UUID.fromString(table.getTableId())))
+          .isNull();
+    }
+    assertThat(metadata).hasContent("invalid metadata");
+
+    Files.delete(metadata);
+    ApiException failure =
+        assertThrows(
+            ApiException.class,
+            () ->
+                icebergClient.unregisterTable(
+                    TestUtils.CATALOG_NAME, TestUtils.SCHEMA_NAME, "unreadable"));
+    assertThat(failure.getCode()).isEqualTo(500);
+    ErrorResponse error = ErrorResponseParser.fromJson(failure.getResponseBody());
+    assertThat(error.type()).isEqualTo(ServiceFailureException.class.getSimpleName());
+    assertThat(error.message()).isEqualTo("Could not read this table");
+    assertThat(
+            tableOperations
+                .getTable(TestUtils.CATALOG_NAME + "." + TestUtils.SCHEMA_NAME + ".unreadable")
+                .getTableId())
+        .isEqualTo(table.getTableId());
+    try (Session session = hibernateConfigurator.getSessionFactory().openSession()) {
+      assertThat(session.get(StorageCleanupTaskDAO.class, UUID.fromString(table.getTableId())))
+          .isNull();
+    }
+  }
+
+  private LoadTableResponse createManagedIcebergTable(String name) throws ApiException {
+    return icebergClient.createTable(
+        TestUtils.CATALOG_NAME,
+        TestUtils.SCHEMA_NAME,
+        CreateTableRequest.builder()
+            .withName(name)
+            .withSchema(new Schema(Types.NestedField.required(1, "id", Types.LongType.get())))
+            .build());
   }
 
   @Test
@@ -1382,6 +1558,83 @@ public class IcebergRestCatalogTest extends BaseServerTest {
   }
 
   @Test
+  public void testTableRoutesReportAMissingNamespaceAsAMissingTable() throws Exception {
+    createUniformIcebergTable();
+    // One level below the table is the shape an Iceberg metadata table takes on the wire:
+    // schema.table.snapshots arrives as namespace "schema<0x1F>table", table "snapshots". That
+    // namespace does not exist, and the routes addressed to one table answer as the spec says
+    // they do, with NoSuchTableException rather than NoSuchNamespaceException.
+    String nestedNamespace = TestUtils.SCHEMA_NAME + "%1F" + TestUtils.TABLE_NAME;
+    TestUtils.assertIcebergApiException(
+        () -> icebergClient.loadTable(TestUtils.CATALOG_NAME, nestedNamespace, "snapshots"),
+        404,
+        NoSuchTableException.class,
+        "Table does not exist: "
+            + TestUtils.SCHEMA_NAME
+            + "."
+            + TestUtils.TABLE_NAME
+            + ".snapshots");
+    assertErrorType(
+        () -> icebergClient.loadCredentials(TestUtils.CATALOG_NAME, nestedNamespace, "snapshots"),
+        404,
+        NoSuchTableException.class);
+    assertErrorType(
+        () -> icebergClient.dropTable(TestUtils.CATALOG_NAME, nestedNamespace, "snapshots"),
+        404,
+        NoSuchTableException.class);
+    assertErrorType(
+        () ->
+            icebergClient.updateTable(
+                TestUtils.CATALOG_NAME,
+                nestedNamespace,
+                "snapshots",
+                new UpdateTableRequest(
+                    List.of(), List.of(new MetadataUpdate.SetProperties(Map.of("foo", "bar"))))),
+        404,
+        NoSuchTableException.class);
+    assertErrorType(
+        () ->
+            icebergClient.reportMetrics(
+                TestUtils.CATALOG_NAME, nestedNamespace, "snapshots", scanReport()),
+        404,
+        NoSuchTableException.class);
+    // The routes addressed to the namespace still report a missing namespace as one.
+    assertErrorType(
+        () -> icebergClient.listTables(TestUtils.CATALOG_NAME, nestedNamespace),
+        404,
+        NoSuchNamespaceException.class);
+    assertErrorType(
+        () ->
+            icebergClient.createTable(
+                TestUtils.CATALOG_NAME,
+                nestedNamespace,
+                CreateTableRequest.builder()
+                    .withName("snapshots")
+                    .withSchema(
+                        new Schema(Types.NestedField.required(1, "id", Types.LongType.get())))
+                    .build()),
+        404,
+        NoSuchNamespaceException.class);
+
+    // Which is what lets Iceberg's own client resolve the identifier as a metadata table.
+    try (RESTCatalog restCatalog = new RESTCatalog()) {
+      restCatalog.initialize(
+          "uc",
+          Map.of(
+              CatalogProperties.URI,
+              serverConfig.getServerUrl() + ICEBERG_BASE_PATH,
+              CatalogProperties.WAREHOUSE_LOCATION,
+              TestUtils.CATALOG_NAME,
+              OAuth2Properties.TOKEN,
+              serverConfig.getAuthToken()));
+      Table snapshots =
+          restCatalog.loadTable(
+              TableIdentifier.of(TestUtils.SCHEMA_NAME, TestUtils.TABLE_NAME, "snapshots"));
+      assertThat(snapshots).isInstanceOf(SnapshotsTable.class);
+    }
+  }
+
+  @Test
   public void testReportMetrics() throws Exception {
     createUniformIcebergTable();
 
@@ -1835,6 +2088,12 @@ public class IcebergRestCatalogTest extends BaseServerTest {
     assertThat(resp.status().code()).isEqualTo(404);
     assertThat(ErrorResponseParser.fromJson(resp.contentUtf8()).type())
         .isEqualTo(NoSuchNamespaceException.class.getSimpleName());
+
+    // A nested parent, joined with %1F, matches no schema either, so it is missing as well.
+    assertErrorType(
+        client.get(TEST_BASE_PREFIX + "/namespaces?parent=nested%1Fnamespace").aggregate().join(),
+        404,
+        NoSuchNamespaceException.class);
 
     // An empty parent is not a parent at all, so the listing is the whole one.
     resp = client.get(TEST_BASE_PREFIX + "/namespaces?parent=").aggregate().join();

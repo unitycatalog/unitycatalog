@@ -1,4 +1,7 @@
 {{- if .Values.server.enabled -}}
+{{- if and (eq .Values.server.db.type "file") (gt (int .Values.server.deployment.replicaCount) 1) }}
+{{- fail "server.deployment.replicaCount must be 1 with server.db.type=file: the H2 file database supports one server. Use PostgreSQL for more replicas." }}
+{{- end -}}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -30,6 +33,10 @@ spec:
       {{- with .Values.server.deployment.podSecurityContext }}
       securityContext: {{- toYaml . | nindent 8 }}
       {{- end }}
+      {{- /* kindIs keeps an explicit 0, which "with" would drop. */}}
+      {{- if not (kindIs "invalid" .Values.server.deployment.terminationGracePeriodSeconds) }}
+      terminationGracePeriodSeconds: {{ .Values.server.deployment.terminationGracePeriodSeconds }}
+      {{- end }}
       initContainers:
         - name: init
           {{- with .Values.server.deployment.initContainer.securityContext }}
@@ -41,42 +48,29 @@ spec:
             - /bin/sh
             - -c
             - |-
-              apk add --no-cache envsubst openssl curl
+              apk add --no-cache envsubst curl
               envsubst < /home/unitycatalog/etc/confTemplates/server.properties.template > /home/unitycatalog/etc/conf/server.properties
-              envsubst < /home/unitycatalog/etc/confTemplates/server.log4j2.properties.template > /home/unitycatalog/etc/conf/server.log4j2.properties
+              # Copied, not envsubst-ed: envsubst would blank the Log4j ${hostName} lookup.
+              cp /home/unitycatalog/etc/confTemplates/server.log4j2.properties.template /home/unitycatalog/etc/conf/server.log4j2.properties
               envsubst < /home/unitycatalog/etc/confTemplates/hibernate.properties.template > /home/unitycatalog/etc/conf/hibernate.properties
 
-              echo "Generating DER format keys (private_key.der and public_key.der) if they do not exist..."
-              if [ -f /home/unitycatalog/etc/conf/private_key.der ] && [ -f /home/unitycatalog/etc/conf/public_key.der ]; then
-                echo "DER format keys already exist, skipping generation."
-              elif [ -f /home/unitycatalog/etc/confJwtKey/private_key.der ]; then
-                echo "Using /home/unitycatalog/etc/confJwtKey/private_key.der..."
-                cp /home/unitycatalog/etc/confJwtKey/private_key.der /home/unitycatalog/etc/conf/private_key.der
-                openssl rsa -pubout -inform DER -outform DER \
-                    -in /home/unitycatalog/etc/confJwtKey/private_key.der \
-                    -out /home/unitycatalog/etc/conf/public_key.der
-              elif [ -f /home/unitycatalog/etc/confJwtKey/private_key.pem ]; then
-                echo "Using /home/unitycatalog/etc/confJwtKey/private_key.pem..."
-                openssl pkcs8 -topk8 -inform PEM -outform DER -nocrypt \
-                    -in /home/unitycatalog/etc/confJwtKey/private_key.pem \
-                    -out /home/unitycatalog/etc/conf/private_key.der
-                openssl rsa -pubout -inform PEM -outform DER \
-                    -in /home/unitycatalog/etc/confJwtKey/private_key.pem \
-                    -out /home/unitycatalog/etc/conf/public_key.der
+              # The server reads the private key from the Secret mount and derives the public key.
+              KEY_DIR=/home/unitycatalog/etc/confJwtKey
+              if [ -f "$KEY_DIR/private_key.pem" ]; then
+                PRIVATE_KEY="$KEY_DIR/private_key.pem"
+              elif [ -f "$KEY_DIR/private_key.der" ]; then
+                PRIVATE_KEY="$KEY_DIR/private_key.der"
               else
-                echo "ERROR: No private_key.der or private_key.pem found in /home/unitycatalog/etc/conf or /home/unitycatalog/etc/confJwtKey"
+                echo "ERROR: No private_key.pem or private_key.der in the token signing key Secret"
                 exit 1
               fi
-
-              echo "Looking up key_id.txt..."
-              if [ -f /home/unitycatalog/etc/conf/key_id.txt ]; then
-                echo "Key ID file already exists, skipping..."
-              elif [ -f /home/unitycatalog/etc/confJwtKey/key_id.txt ]; then
-                echo "Using /home/unitycatalog/etc/confJwtKey/key_id.txt..."
-                cp /home/unitycatalog/etc/confJwtKey/key_id.txt /home/unitycatalog/etc/conf/key_id.txt
-              else
-                echo "ERROR: No key_id.txt found in /home/unitycatalog/etc/confJwtKey"
-                exit 1
+              # A key file set to a non-empty value through server.config.override or extraProperties is kept.
+              # The server reads the last line that sets it, and extraProperties render after the override.
+              LAST_KEY_FILE="$(grep -E '^[[:space:]]*server\.token-signing-private-key-file([[:space:]=:]|$)' \
+                  /home/unitycatalog/etc/conf/server.properties | tail -n 1)"
+              if ! printf '%s\n' "$LAST_KEY_FILE" | grep -q -E \
+                  '^[[:space:]]*server\.token-signing-private-key-file(([[:space:]]*[=:][[:space:]]*[^[:space:]])|([[:space:]]+[^[:space:]=:]))'; then
+                printf '\nserver.token-signing-private-key-file=%s\n' "$PRIVATE_KEY" >> /home/unitycatalog/etc/conf/server.properties
               fi
 
               {{- if and (eq .Values.server.db.type "postgresql") .Values.server.db.postgresqlConfig.ssl.enabled }}
@@ -94,13 +88,6 @@ spec:
             - name: jwt-key-volume
               mountPath: /home/unitycatalog/etc/confJwtKey
           env:
-          {{- if and (eq .Values.server.db.type "postgresql") .Values.server.db.postgresqlConfig.passwordSecretName }}
-            - name: DB_PASSWORD
-              valueFrom:
-                secretKeyRef:
-                  name: {{ .Values.server.db.postgresqlConfig.passwordSecretName | quote }}
-                  key: {{ required "Password secret key is required" .Values.server.db.postgresqlConfig.passwordSecretKey | quote }}
-          {{- end }}
           {{- if and (eq .Values.server.db.type "postgresql") .Values.server.db.postgresqlConfig.ssl.enabled }}
           {{- if .Values.server.db.postgresqlConfig.ssl.rootCert }}
             - name: DB_ROOT_CERT
@@ -117,6 +104,8 @@ spec:
           {{- end }}
           {{- end }}
           {{- range $index, $config := .Values.storage.credentials.s3 }}
+          {{- /* Deprecated: only for a custom server.properties template that still uses these variables. */}}
+          {{- if or $.Values.server.config.override $.Values.server.config.extraProperties }}
             - name: S3_ACCESS_KEY_{{ $index }}
               valueFrom:
                 secretKeyRef:
@@ -128,7 +117,10 @@ spec:
                   name: {{ $config.credentialsSecretName | quote }}
                   key: secretKey
           {{- end }}
+          {{- end }}
           {{- range $index, $config := .Values.storage.credentials.adls }}
+          {{- /* Deprecated: only for a custom server.properties template that still uses these variables. */}}
+          {{- if or $.Values.server.config.override $.Values.server.config.extraProperties }}
             - name: ADLS_TENANT_ID_{{ $index }}
               valueFrom:
                 secretKeyRef:
@@ -145,40 +137,105 @@ spec:
                   name: {{ $config.credentialsSecretName | quote }}
                   key: clientSecret
           {{- end }}
+          {{- end }}
           {{- if .Values.auth.enabled }}
             - name: OAUTH_CLIENT_ID
               valueFrom:
                 secretKeyRef:
                   name: {{ .Values.auth.clientSecretName | quote }}
                   key: clientId
+          {{- /* Deprecated: only for a custom server.properties template that still uses these variables. */}}
+          {{- if or $.Values.server.config.override $.Values.server.config.extraProperties }}
             - name: OAUTH_CLIENT_SECRET
               valueFrom:
                 secretKeyRef:
                   name: {{ .Values.auth.clientSecretName | quote }}
                   key: clientSecret
+                  # Nothing else in the chart reads this key, so a Secret without it still works.
+                  optional: true
+          {{- end }}
           {{- end }}
       {{- with .Values.server.deployment.extraInitContainers }}
         {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- /* The server does not change a persistent database's schema at start. This container
+      brings it up to date first, after extraInitContainers so that a database proxy run as a native sidecar is up. For an
+      in-memory database it does nothing: the server sets that database up itself. */}}
+        - name: upgrade-schema
+          {{- with .Values.server.deployment.securityContext }}
+          securityContext: {{- toYaml . | nindent 12 }}
+          {{- end }}
+          image: {{ include "unitycatalog.server.image" . | quote }}
+          imagePullPolicy: {{ .Values.server.deployment.image.pullPolicy | quote }}
+          {{- /* The same command as the server container, so that a wrapper image works for both. */}}
+          command: {{- toYaml (.Values.server.deployment.command | default (list "./bin/start-uc-server")) | nindent 12 }}
+          args:
+            - --upgrade-schema
+          {{- $upgradeEnv := list (include "unitycatalog.server.dbPasswordEnv" . | trim) (include "unitycatalog.server.mysqlDriverEnv" . | trim) | compact }}
+          {{- with $upgradeEnv }}
+          env:
+            {{- join "\n" . | nindent 12 }}
+          {{- end }}
+          volumeMounts: {{- include "unitycatalog.server.volumeMounts" . | nindent 12 }}
+      {{- $obsPort := .Values.server.deployment.obsPort }}
+      {{- if and $obsPort (eq (toString $obsPort) (toString .Values.server.deployment.port)) }}
+      {{- fail "server.deployment.obsPort must differ from server.deployment.port" }}
       {{- end }}
       containers:
         - name: server
           {{- with .Values.server.deployment.securityContext }}
           securityContext: {{- toYaml . | nindent 12 }}
           {{- end }}
-          image: "{{ .Values.server.deployment.image.repository }}:{{ .Values.server.deployment.image.tag | default .Chart.AppVersion }}"
+          {{- with .Values.server.deployment.lifecycle }}
+          lifecycle: {{- toYaml . | nindent 12 }}
+          {{- end }}
+          image: {{ include "unitycatalog.server.image" . | quote }}
           imagePullPolicy: {{ .Values.server.deployment.image.pullPolicy | quote }}
+          {{- /* An upgrade with --reuse-values from an older release has no command value. */}}
+          command: {{- toYaml (.Values.server.deployment.command | default (list "./bin/start-uc-server")) | nindent 12 }}
+          args:
+            - --port
+            - {{ .Values.server.deployment.port | quote }}
+            {{- with $obsPort }}
+            - --obs-port
+            - {{ . | quote }}
+            {{- end }}
+          {{- $secretEnv := include "unitycatalog.server.secretEnv" . | trim }}
+          {{- $driverEnv := include "unitycatalog.server.mysqlDriverEnv" . | trim }}
+          {{- /* One env list: a second env key would replace this one, and the secrets with it. */}}
+          {{- if or $secretEnv $driverEnv }}
+          env:
+            {{- with $secretEnv }}
+            # Secrets reach the server as environment variables, not through the properties files.
+            {{- . | nindent 12 }}
+            {{- end }}
+            {{- with $driverEnv }}
+            {{- . | nindent 12 }}
+            {{- end }}
+          {{- end }}
           ports:
             - name: api
               containerPort: {{ .Values.server.deployment.port }}
               protocol: TCP
+            {{- with $obsPort }}
+            - name: obs
+              containerPort: {{ . }}
+              protocol: TCP
+            {{- end }}
 
           {{- if .Values.server.deployment.enableLivenessProbe }}
-          {{- if .Values.server.deployment.livenessProbe }}
+          {{- with .Values.server.deployment.livenessProbe }}
           livenessProbe: {{- toYaml . | nindent 12 }}
           {{- else }}
           livenessProbe:
+            {{- if $obsPort }}
+            httpGet:
+              path: /livez
+              port: obs
+            {{- else }}
             tcpSocket:
               port: api
+            {{- end }}
             timeoutSeconds: 10
             periodSeconds: 10
             failureThreshold: 30 # 5 minutes
@@ -186,20 +243,29 @@ spec:
           {{- end }}
 
           {{- if .Values.server.deployment.enableReadinessProbe }}
-          {{- if .Values.server.deployment.readinessProbe }}
+          {{- with .Values.server.deployment.readinessProbe }}
           readinessProbe: {{- toYaml . | nindent 12 }}
           {{- else }}
           readinessProbe:
+            {{- if $obsPort }}
+            httpGet:
+              path: /readyz
+              port: obs
+            timeoutSeconds: 10
+            periodSeconds: 10
+            failureThreshold: 3
+            {{- else }}
             tcpSocket:
               port: api
             timeoutSeconds: 10
             periodSeconds: 10
             failureThreshold: 30 # 5 minutes
+            {{- end }}
           {{- end }}
           {{- end }}
 
           {{- if .Values.server.deployment.enableStartupProbe }}
-          {{- if .Values.server.deployment.startupProbe }}
+          {{- with .Values.server.deployment.startupProbe }}
           startupProbe: {{- toYaml . | nindent 12 }}
           {{- else }}
           startupProbe:
@@ -211,22 +277,9 @@ spec:
           {{- end }}
           {{- end }}
 
-          volumeMounts:
-            - name: config-volume
-              mountPath: /home/unitycatalog/etc/conf
-          {{- if eq .Values.server.db.type "file" }}
-            - name: db-volume
-              mountPath: /home/unitycatalog/etc/db
-          {{- end }}
-          {{- range $index, $config := .Values.storage.credentials.gcs }}
-            - name: gcs-credentials-{{ $index }}
-              mountPath: /home/unitycatalog/etc/conf/gcs-credentials-{{ $index }}.json
-              subPath: jsonKey
-              readOnly: true
-          {{- end }}
-          {{- with .Values.server.deployment.extraVolumeMounts }}
-            {{- toYaml . | nindent 12 }}
-          {{- end }}
+          volumeMounts: {{- include "unitycatalog.server.volumeMounts" . | nindent 12 }}
+            - name: jwt-key-volume
+              mountPath: /home/unitycatalog/etc/confJwtKey
       {{- with .Values.server.deployment.extraContainers }}
         {{- toYaml . | nindent 8 }}
       {{- end }}
@@ -247,6 +300,10 @@ spec:
           persistentVolumeClaim:
             claimName: {{ include "unitycatalog.server.db.filePvcName" . | quote }}
       {{- end }}
+      {{- if eq .Values.server.db.type "mysql" }}
+        - name: mysql-driver
+          {{- toYaml (required "server.db.mysqlConfig.driver.volume is required: the server image does not include the MySQL JDBC driver" .Values.server.db.mysqlConfig.driver.volume) | nindent 10 }}
+      {{- end }}
       {{- range $index, $config := .Values.storage.credentials.gcs }}
         - name: gcs-credentials-{{ $index }}
           secret:
@@ -264,12 +321,11 @@ spec:
       {{- with .Values.server.deployment.tolerations }}
       tolerations: {{- toYaml . | nindent 8 }}
       {{- end }}
-  strategy:
-  {{- if .Values.server.deployment.updateStrategy }}
-    {{- toYaml .Values.server.deployment.updateStrategy | nindent 4 }}
-  {{- else if and (eq .Values.server.db.type "file") (eq (int .Values.server.deployment.replicaCount) 1) }}
-    type: Recreate
-  {{- else }}
-    type: RollingUpdate
+  {{- /* An upgrade with --reuse-values from an older release has no updateStrategy value. */}}
+  {{- with .Values.server.deployment.updateStrategy | default (dict "type" "Recreate") }}
+  {{- if and .rollingUpdate (ne .type "RollingUpdate") }}
+  {{- fail "server.deployment.updateStrategy.rollingUpdate needs server.deployment.updateStrategy.type=RollingUpdate." }}
+  {{- end }}
+  strategy: {{- toYaml . | nindent 4 }}
   {{- end }}
 {{- end -}}

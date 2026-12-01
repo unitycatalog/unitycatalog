@@ -14,17 +14,18 @@ The `UnitycatalogFunctionClient` is a specialized client within the Unity Catalo
 
 When using the `UnitycatalogFunctionClient` be aware of the following points:
 
-1. **Asynchronous API usage**: The `unitycatalog-client` SDK is based on aiohttp, making it an async client. The `UnitycatalogFuncitonClient` exposes async methods for nearly all of its interfaces (except for `execute_function`) to provide seamless experience for asynchronous calls to a Unity Catalog server. If you are using asynchronous methods within an environment that has a running event loop (such as a Jupyter Notebook), ensure that you are not attempting to create additional event loops for async method calls. Additionally, all methods within `unitycatalog-ai` offer **synchronous** versions, in case you prefer a simpler interface.
-2. **Security Considerations**: Function execution occurs within the environment where a Unity Catalog function is called for execution. Be aware of the contents of any function prior to execution by checking the `routine_definition` entry by calling the `get_function` API if you did not author the function. Additionally, be aware that GenAI-generated Python code (for the use case of building a Unity Catalog function whose sole purpose is to execute arbitrary code) execution is **inherently unsafe and should be performed in an isolated VM** that is not connected to user data or is in an environment that is not ephemeral (a VM is ideal for this use case).
-3. **External Dependencies**: The environment that is executing the function that you're calling needs to have the appropriate packages pre-installed in order for functions that use external non-core-Python import statements. Ensure that dependent libraries are installed via `pip`. Additionally, import statements should be contained within the function body (using local imports) to ensure that the dependency is available for use by your function's internal logic.
-4. **Function overwriting**: The `create_function` and `create_function_async` APIs expose the ability to overwrite a function definition for convenience. Ensure that you are fully aware of the implications of replacing a function as this operation is permanent and could be disruptive to other Agent workflows that are dependent on existing functionality.
+1. **Asynchronous API usage**: The `unitycatalog-client` SDK is based on aiohttp, making it an async client. The `UnitycatalogFunctionClient` exposes async methods for its interfaces to provide seamless experience for asynchronous calls to a Unity Catalog server. The rest of each call still runs on the caller's thread: a synchronous method runs on that thread's event loop, or on a new one when the thread has none. So in an environment that already has a running event loop (such as a Jupyter Notebook), `await` the asynchronous methods there instead of starting another event loop for them, such as with `asyncio.run`. Additionally, all methods within `unitycatalog-ai` offer **synchronous** versions, in case you prefer a simpler interface.
+2. **Background thread**: The client sends every request from its own event loop on a background thread, so its synchronous and asynchronous methods, and direct calls through the `ApiClient` you pass in, work from any thread or event loop. The thread starts with the first request and is shared by the clients built on the same `ApiClient`. Requests use a new REST client of the same class as the `ApiClient`'s `rest_client`, built from its configuration, so attributes set on the original `rest_client` object are not used. Response bodies are read in full on the client's loop before a call returns. Call `close()` or `close_async()` when you are done. `close()` blocks until the thread has stopped, later calls raise `RuntimeError("Session is closed")`, and a failed close is logged and not retried. If you used the `ApiClient` on an event loop before passing it in, create the client on that same loop. Then its original session is closed on that loop if the loop is still running, and the close is waited for. If that loop is busy, the session is left open and the error is logged. If the loop has stopped, the session is closed from the client's own loop. If closing that session fails, the error is logged. A process forked from the one that created the client can't use it, so create a new `ApiClient` there, and end such a child with `os._exit()`, since a normal exit can break the parent's next request on a connection the child inherited.
+3. **Security Considerations**: Function execution occurs within the environment where a Unity Catalog function is called for execution. Be aware of the contents of any function prior to execution by checking the `routine_definition` entry by calling the `get_function` API if you did not author the function. Additionally, be aware that GenAI-generated Python code (for the use case of building a Unity Catalog function whose sole purpose is to execute arbitrary code) execution is **inherently unsafe and should be performed in an isolated VM** that is not connected to user data or is in an environment that is not ephemeral (a VM is ideal for this use case).
+4. **External Dependencies**: The environment that is executing the function that you're calling needs to have the appropriate packages pre-installed in order for functions that use external non-core-Python import statements. Ensure that dependent libraries are installed via `pip`. Additionally, import statements should be contained within the function body (using local imports) to ensure that the dependency is available for use by your function's internal logic.
+5. **Function overwriting**: The `create_function` and `create_function_async` APIs expose the ability to overwrite a function definition for convenience. Ensure that you are fully aware of the implications of replacing a function as this operation is permanent and could be disruptive to other Agent workflows that are dependent on existing functionality.
 
 #### Key Features
 
 - **Asynchronous and Synchronous Operations**: Offers both async and sync methods, allowing flexibility based on the application's concurrency requirements.
 - **Function Management**: Simplifies the process of creating, retrieving, listing, executing, and deleting UC functions.
 - **Integration with GenAI**: Supports the registration of UC functions as tools for Generative AI agents, enabling intelligent tool calling within AI-driven workflows.
-- **Type Validation and Caching**: Ensures that function parameters and return types adhere to defined schemas and caches function executions for optimized performance.
+- **Type Validation and Caching**: Ensures that function parameters and return types adhere to defined schemas and caches the callable built for each function, rebuilding it when the function definition changes.
 - **Wrapped Function Creation**: Registers wrapped functions by in-lining helper functions into a primary function’s definition. The primary function serves as the interface for function execution while helper functions are bundled into the definition, promoting modular design and ease of deployment.
 
 ### Using the UnityCatalog Functions Client
@@ -139,6 +140,7 @@ In order to make a Python callable recognizable to the Unity Catalog functions d
 1. The function must use type hints in both the signature and the return of the function.
 2. A Google-style docstring must be used. A description of the function is required and descriptions of the parameters are strongly recommended for proper use by GenAI agents.
 3. Dependent libraries must be imported within the body of the function. Imports outside of the function will not be resolvable when executing otherwise.
+4. The function you register must be a regular `def`. An `async def` function, or a `functools.wraps` wrapper around an `async def`, is rejected when you create it. This rule is about the function you register, not the client. The async client methods such as `create_python_function_async` still take a regular `def`.
 
 Below, we show a proper function definition (with type hints and docstring) that is then used to register the function to Unity Catalog using the async API for creating functions.
 
@@ -217,6 +219,8 @@ wrapped_function = uc_client.create_wrapped_function(
 ```
 
 This API in-lines the helper functions (`a` and `b`) into the primary function (`wrapper`) so that they are part of the same function definition stored in Unity Catalog.
+
+The primary function must be a regular `def`. A helper can be an `async def` as long as the primary function runs it, for example with `asyncio.run`.
 
 #### Testing a function
 
@@ -556,8 +560,7 @@ The returned value from the `get_function_source` API will be the same as the or
 
 - `tuple` types will be cast to `list` due to the inability to express a Python `tuple` within Unity Catalog
 - The docstring of the original function will be stripped out. Unity Catalog persists the docstring information in the logged function and it is available in the return of the `get_function` API call if needed.
-- Collection types for open source Unity Catalog will only capture the outer type (i.e., `list` or `dict`) as inner collection type metadata is not preserved
-within the `FunctionInfo` object. In Databricks, full typing is supported for collecitons.
+- `DATE` parameters are annotated as `datetime.date`, `TIMESTAMP` and `TIMESTAMP_NTZ` as `datetime.datetime`, day-time `INTERVAL` as `datetime.timedelta` and `DECIMAL` as `Decimal`, also inside `ARRAY` and `MAP` types and in the return type. The definition then starts with the `import datetime` or `from decimal import Decimal` statement that these annotations need. The imports cover the annotations only, so a function body that uses `datetime` or `Decimal` still needs its own import, as it does for `execute_function`. The annotations describe the parameter types, not what `execute_function` passes. `UnitycatalogFunctionClient` converts only top-level `DATE`, `TIMESTAMP`, `TIMESTAMP_NTZ`, `DECIMAL` and `BINARY` arguments, so these values inside an `ARRAY` or a `MAP` reach the function as their JSON values, and it accepts an `INTERVAL` argument only as a `datetime.timedelta`. The `local` execution mode of `DatabricksFunctionClient` converts no arguments, so a `DATE` string reaches the function as a string.
 
 The result of calling the `get_function_source` API on the `sample_python_func` registered function will be (when printed):
 
@@ -648,13 +651,18 @@ These configurations can be controlled by setting the following environment vari
 | Environment Variable          | Default Value | Description                                             |
 |-------------------------------|---------------|---------------------------------------------------------|
 | `EXECUTOR_MAX_CPU_TIME_LIMIT` | 10 (seconds)  | Maximum allowable CPU execution time                    |
-| `EXECUTOR_MAX_MEMORY_LIMIT`   | 100 (MB)      | Maximum allowable Virtual Memory allocation for process |
+| `EXECUTOR_MAX_MEMORY_LIMIT`   | 100 (MB)      | Maximum Virtual Memory the callable can add to process  |
 | `EXECUTOR_TIMEOUT`            | 20 (seconds)  | Maximum Total wall clock time                           |
 | `EXECUTOR_DISALLOWED_MODULES` | (see below)   | A list of blocked library imports                       |
 
 Note that the maximum CPU time limit is not based on wall clock time; rather, it is the time that the CPU has spent at 100% allocation working on executing
 the callable. Based on system scheduling and concurrent process activity, this is almost never equal to wall clock time and is in reality longer in duration
 than the wall clock execution time.
+
+The memory limit applies to the virtual memory that the callable allocates on top of what the sandbox process inherits
+from your application when it is forked, so the callable gets the same allowance no matter how much memory your application
+already uses. The `"local"` mode of the `DatabricksFunctionClient` runs the callable in a fresh subprocess instead, and there
+the limit caps the whole virtual memory of that subprocess.
 
 There are restrictions in which packages can be imported for use within a sandbox environment.
 
@@ -676,6 +684,10 @@ In addition, callables executed within the sandbox environment do not have acces
 
 If your function requires access to these modules or needs to have access to the local operating system's file store, use the `"local"` mode of
 execution instead.
+
+The sandbox runs callables in a forked subprocess, so it needs the `fork` multiprocessing start method, which is not available on Windows.
+On such a platform, the client logs a warning when it is created in `"sandbox"` mode, and each function call fails with an error that points
+to the `"local"` mode.
 
 #### Local Mode
 

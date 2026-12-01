@@ -23,6 +23,7 @@ nav:
           - Functions: usage/api/functions.md
           - Models: usage/api/models.md
           - UC Delta API: usage/api/delta.md
+          - UC Iceberg REST API: usage/api/iceberg.md
       - Tables:
           - Delta Lake: usage/tables/deltalake.md
           - Formats: usage/tables/formats.md
@@ -36,7 +37,9 @@ nav:
       - Auth: server/auth.md
       - Users and Privileges: server/users-privileges.md
       - Deployment: server/deployment.md
+      - Deploy with Helm: server/helm.md
       - Deploy for AWS: server/aws.md
+      - Upgrades: server/upgrades.md
       - Observability: server/observability.md
   - Integrations:
       - Overview: integrations/index.md
@@ -45,6 +48,7 @@ nav:
       - Daft: integrations/unity-catalog-daft.md
       - DuckDB: integrations/unity-catalog-duckdb.md
       - Kuzu: integrations/unity-catalog-kuzu.md
+      - OLake Go: integrations/unity-catalog-olake.md
       - PuppyGraph: integrations/unity-catalog-puppygraph.md
       - SpiceAI: integrations/unity-catalog-spiceai.md
       - Trino: integrations/unity-catalog-trino.md

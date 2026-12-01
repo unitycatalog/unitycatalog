@@ -26,7 +26,9 @@ public class GlobalExceptionHandler extends BaseExceptionHandler {
     // SCIM has its own error format, handle before normalization
     if (cause instanceof Scim2RuntimeException) {
       ScimException scimException = (ScimException) cause.getCause();
-      return HttpResponse.ofJson(HttpStatus.INTERNAL_SERVER_ERROR, scimException.getScimError());
+      HttpStatus status = HttpStatus.valueOf(scimException.getScimError().getStatus());
+      logIfServerError(ctx, status, cause);
+      return HttpResponse.ofJson(status, scimException.getScimError());
     }
     return super.handleException(ctx, req, cause);
   }
@@ -45,6 +47,6 @@ public class GlobalExceptionHandler extends BaseExceptionHandler {
     details.put("reason", exception.getErrorCode().name());
     response.put("details", List.of(details));
 
-    return HttpResponse.ofJson(exception.getErrorCode().getHttpStatus(), response);
+    return HttpResponse.ofJson(httpStatus(exception), response);
   }
 }

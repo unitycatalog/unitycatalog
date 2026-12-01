@@ -10,8 +10,9 @@ import io.unitycatalog.server.persist.ManagedResourceType;
 import io.unitycatalog.server.persist.StorageCleanupTaskRepository;
 import io.unitycatalog.server.persist.dao.ExternalLocationDAO;
 import io.unitycatalog.server.persist.dao.StorageCleanupTaskDAO;
+import io.unitycatalog.server.testdatabase.TempDatabase;
+import io.unitycatalog.server.testdatabase.TestDatabase;
 import io.unitycatalog.server.utils.NormalizedURL;
-import io.unitycatalog.server.utils.ServerProperties;
 import java.nio.file.Path;
 import java.util.List;
 import java.util.Properties;
@@ -32,22 +33,17 @@ public class ExternalLocationUtilsTest {
 
   @TempDir Path tempDir;
 
-  private HibernateConfigurator hibernateConfigurator;
+  @TempDatabase private TestDatabase testDatabase;
   private SessionFactory sessionFactory;
   private Session session;
   private ExternalLocationUtils externalLocationUtils;
 
   @BeforeEach
   public void setUp() {
-    Properties serverProperties = new Properties();
-    serverProperties.setProperty("server.env", "test");
-    Properties properties =
-        HibernateConfigurator.setupHibernateProperties(new ServerProperties(serverProperties));
-    properties.setProperty("hibernate.connection.url", "jdbc:h2:mem:" + UUID.randomUUID());
+    Properties properties = testDatabase.hibernateProperties();
     // A nested transaction cannot borrow a second connection while the caller is using this one.
     properties.setProperty("hibernate.connection.pool_size", "1");
-    hibernateConfigurator = new HibernateConfigurator(properties);
-    sessionFactory = hibernateConfigurator.getSessionFactory();
+    sessionFactory = testDatabase.openHibernateConfigurator(properties).getSessionFactory();
     session = sessionFactory.openSession();
     externalLocationUtils = new ExternalLocationUtils(sessionFactory);
   }
@@ -58,7 +54,6 @@ public class ExternalLocationUtilsTest {
       session.getTransaction().rollback();
     }
     session.close();
-    hibernateConfigurator.close();
   }
 
   /**
@@ -75,6 +70,26 @@ public class ExternalLocationUtilsTest {
               .toList();
       assertThat(parentPathsList).containsExactlyElementsOf(expectedResult);
     }
+  }
+
+  @Test
+  public void testStillCovers() {
+    NormalizedURL current = NormalizedURL.from("s3://b/a");
+    for (String covering : List.of("s3://b/a", "s3://b", "s3://b/")) {
+      assertThat(ExternalLocationUtils.stillCovers(NormalizedURL.from(covering), current))
+          .as(covering)
+          .isTrue();
+    }
+    for (String notCovering :
+        List.of("s3://b/a/c", "s3://b/ab", "s3://b/a-b", "s3://c/a", "s3://c", "gs://b/a")) {
+      assertThat(ExternalLocationUtils.stillCovers(NormalizedURL.from(notCovering), current))
+          .as(notCovering)
+          .isFalse();
+    }
+    assertThat(
+            ExternalLocationUtils.stillCovers(
+                NormalizedURL.from("s3://b/a"), NormalizedURL.from("s3://b/ab")))
+        .isFalse();
   }
 
   @Test

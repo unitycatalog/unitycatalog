@@ -1,20 +1,27 @@
 package io.unitycatalog.server.base;
 
+import com.linecorp.armeria.server.ServerPortBindException;
 import io.unitycatalog.server.UnityCatalogServer;
 import io.unitycatalog.server.persist.utils.FileOperations;
 import io.unitycatalog.server.persist.utils.HibernateConfigurator;
+import io.unitycatalog.server.security.SecurityConfiguration;
 import io.unitycatalog.server.service.credential.CloudCredentialVendor;
+import io.unitycatalog.server.testdatabase.TempDatabase;
+import io.unitycatalog.server.testdatabase.TestDatabase;
 import io.unitycatalog.server.utils.ServerProperties;
 import io.unitycatalog.server.utils.ServerProperties.Property;
+import io.unitycatalog.server.utils.TestUtils;
 import java.io.IOException;
 import java.net.ServerSocket;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.Properties;
+import java.util.concurrent.Callable;
+import java.util.concurrent.CompletionException;
+import java.util.function.Consumer;
+import java.util.stream.Stream;
 import lombok.SneakyThrows;
 import org.hibernate.Session;
-import org.hibernate.SessionFactory;
-import org.hibernate.Transaction;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.io.TempDir;
@@ -23,17 +30,32 @@ public abstract class BaseServerTest {
 
   public static final ServerConfig serverConfig = new ServerConfig("http://localhost", "");
 
+  private static final int MAX_START_ATTEMPTS = 3;
+
   protected ServerConfig observabilityServerConfig;
   protected boolean observabilityEnabled;
   protected UnityCatalogServer unityCatalogServer;
   protected Properties serverProperties;
   protected HibernateConfigurator hibernateConfigurator;
+
+  /** This test's database on the backend selected by UC_TEST_DATABASE. */
+  @TempDatabase protected TestDatabase testDatabase;
+
   protected CloudCredentialVendor cloudCredentialVendor;
 
   // All test data should be written under this directory. It will be cleaned up.
   @TempDir protected Path testDirectoryRoot;
   // The storage root URL for managed tables to be set in server properties.
   protected String tableStorageRoot;
+
+  /**
+   * The server's configuration folder for this test, used instead of the shared {@code etc/conf}
+   * because the server writes {@code token.txt} there on every start.
+   */
+  @TempDir protected Path configurationFolder;
+
+  /** Signing keys generated once per JVM and copied into each test's configuration folder. */
+  private static Path signingKeysFolder;
 
   /**
    * This function should be overriden if the test wants to start UC server to take emulated cloud
@@ -67,6 +89,16 @@ public abstract class BaseServerTest {
         Property.EXTERNAL_LOCAL_ROOTS.getKey(), testDirectoryRoot.toString());
   }
 
+  /**
+   * Enables experimental S3-compatible storage, with a key to encrypt its secrets. Off by default,
+   * as on a server; call it from {@link #setUpProperties()} in tests that need it.
+   */
+  protected void enableS3CompatibleStorage() {
+    serverProperties.setProperty(Property.S3_COMPATIBLE_STORAGE_ENABLED.getKey(), "true");
+    serverProperties.setProperty(
+        Property.CREDENTIAL_ENCRYPTION_KEY.getKey(), TestUtils.CREDENTIAL_ENCRYPTION_KEY);
+  }
+
   protected void setUpCredentialOperations(ServerProperties serverProperties) {}
 
   /**
@@ -77,16 +109,14 @@ public abstract class BaseServerTest {
     return fileOperations;
   }
 
-  /**
-   * Subclasses can override this to customize the hibernate properties before the session factory
-   * is created, e.g. to point the server at an external database such as PostgreSQL via
-   * Testcontainers. Defaults to the H2 in-memory test configuration.
-   */
-  protected void setUpHibernateProperties(Properties hibernateProperties) {}
-
   @SneakyThrows
   @BeforeEach
   public void setUp() {
+    if (unityCatalogServer != null) {
+      throw new IllegalStateException(
+          "setUp() ran twice in one test, starting a second server: override setUp() instead of "
+              + "calling it from another @BeforeEach method");
+    }
     if (serverConfig == null) {
       throw new IllegalArgumentException("Server config is required");
     }
@@ -98,36 +128,73 @@ public abstract class BaseServerTest {
     }
     if (serverConfig.getServerUrl().contains("localhost")) {
       System.out.println("Running tests on localhost..");
-      // Start the server on a random port, reserving a second random port for optional
-      // observability. Both are taken at once so the two ports are guaranteed distinct: sequential
-      // ServerSocket(0) calls can hand back the same port (the first is closed before the second
-      // opens), which the API/observability-port validation would then reject.
-      int[] ports = findTwoAvailablePorts();
-      int port = ports[0];
-      int observabilityPort = ports[1];
       Files.createDirectories(testDirectoryRoot);
 
       setUpProperties();
       ServerProperties initServerProperties = new ServerProperties(serverProperties);
       setUpCredentialOperations(initServerProperties);
-      Properties hibernateProperties =
-          HibernateConfigurator.setupHibernateProperties(initServerProperties);
-      setUpHibernateProperties(hibernateProperties);
-      hibernateConfigurator = new HibernateConfigurator(hibernateProperties);
+      hibernateConfigurator = testDatabase.hibernateConfigurator();
+      copySigningKeys(configurationFolder);
+      startServerOnFreePorts(initServerProperties);
+    }
+  }
+
+  /**
+   * Copies this JVM's signing keys into {@code target}, generating them on first use. Saves the RSA
+   * key generation the server would otherwise do for every test.
+   */
+  private static synchronized void copySigningKeys(Path target) throws IOException {
+    if (signingKeysFolder == null) {
+      Path folder = Files.createTempDirectory("uc-test-keys");
+      new SecurityConfiguration(folder);
+      folder.toFile().deleteOnExit();
+      try (Stream<Path> keys = Files.list(folder)) {
+        keys.forEach(key -> key.toFile().deleteOnExit());
+      }
+      signingKeysFolder = folder;
+    }
+    try (Stream<Path> keys = Files.list(signingKeysFolder)) {
+      for (Path key : keys.toList()) {
+        Files.copy(key, target.resolve(key.getFileName()));
+      }
+    }
+  }
+
+  /**
+   * Starts the server on a random API port, plus a second random port for optional observability.
+   * The ports are only free when chosen, so another process can bind one before the server does;
+   * that start is retried with fresh ports.
+   */
+  private void startServerOnFreePorts(ServerProperties initServerProperties) throws IOException {
+    for (int attempt = 1; ; attempt++) {
+      int[] ports = findTwoAvailablePorts();
+      int port = ports[0];
+      int observabilityPort = ports[1];
       UnityCatalogServer.Builder serverBuilder =
           UnityCatalogServer.builder()
               .port(port)
               .serverProperties(initServerProperties)
               .hibernateConfigurator(hibernateConfigurator)
               .credentialOperations(cloudCredentialVendor)
-              .fileOperationsDecorator(this::decorateFileOperations);
+              .fileOperationsDecorator(this::decorateFileOperations)
+              .configurationFolder(configurationFolder);
       if (observabilityEnabled) {
         serverBuilder.observabilityPort(observabilityPort);
       }
       unityCatalogServer = serverBuilder.build();
-      unityCatalogServer.start();
+      try {
+        unityCatalogServer.start();
+      } catch (CompletionException e) {
+        unityCatalogServer.close();
+        unityCatalogServer = null;
+        if (!(e.getCause() instanceof ServerPortBindException) || attempt == MAX_START_ATTEMPTS) {
+          throw e;
+        }
+        continue;
+      }
       serverConfig.setServerUrl("http://localhost:" + port);
       observabilityServerConfig = new ServerConfig("http://localhost:" + observabilityPort, "");
+      return;
     }
   }
 
@@ -145,36 +212,19 @@ public abstract class BaseServerTest {
 
   @AfterEach
   public void tearDown() {
+    // The server closes here; its database is dropped afterwards (see TempDatabase).
     if (unityCatalogServer != null) {
-
-      // TODO: Figure out a better way to clear the database
-      SessionFactory sessionFactory = hibernateConfigurator.getSessionFactory();
-      Session session = sessionFactory.openSession();
-      Transaction tx = session.beginTransaction();
-      session.createMutationQuery("delete from FunctionParameterInfoDAO").executeUpdate();
-      session.createMutationQuery("delete from FunctionInfoDAO").executeUpdate();
-      session.createMutationQuery("delete from VolumeInfoDAO").executeUpdate();
-      session.createMutationQuery("delete from ColumnInfoDAO").executeUpdate();
-      session.createMutationQuery("delete from TableInfoDAO").executeUpdate();
-      session.createMutationQuery("delete from StagingTableDAO").executeUpdate();
-      session.createMutationQuery("delete from SchemaInfoDAO").executeUpdate();
-      session.createMutationQuery("delete from CatalogInfoDAO").executeUpdate();
-      session.createMutationQuery("delete from UserDAO").executeUpdate();
-      session.createMutationQuery("delete from ExternalLocationDAO").executeUpdate();
-      session.createMutationQuery("delete from CredentialDAO").executeUpdate();
-      tx.commit();
-      session.close();
-
       // close() rather than stop() so a server that built its own SessionFactory releases it;
-      // this harness injects one, so the server leaves it open and we close it below.
+      // this harness injects one, so the server leaves it open.
       unityCatalogServer.close();
-      // Release the factory and pool this harness built and injected in setUp(). setUp() builds
-      // a fresh one per test, so leaked factories would otherwise accumulate for the whole JVM run.
-      // In test env hbm2ddl is create-drop, so closing also drops the schema — keep this after the
-      // cleanup queries above.
-      hibernateConfigurator.close();
       // Null out so tearDown is idempotent if a subclass @AfterEach also invokes it.
       unityCatalogServer = null;
     }
+  }
+
+  /** Races {@code operation} against an uncommitted write; see {@link TestDatabase}. */
+  protected <T> T runBlockedByHeldWrite(Consumer<Session> heldWrite, Callable<T> operation)
+      throws Exception {
+    return testDatabase.runBlockedByHeldWrite(heldWrite, operation);
   }
 }

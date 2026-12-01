@@ -94,7 +94,7 @@ public class SdkCreateTableTest extends BaseCRUDTestWithMockCredentials {
     //
     // The catalogManaged and clusteringColumns entries also pin the server-derived-wins
     // precedence end-to-end. The request's client properties include
-    // "delta.feature.catalogManaged" = "client-override" and "delta.clusteringColumns" =
+    // "delta.feature.catalogManaged" = "client-override" and "clusteringColumns" =
     // "[[\"wrong\"]]"; the assertions below verify the protocol-derived "supported" and the
     // domainMetadata-derived JSON encoding of clusteringColumns=[["id"]] override them.
     assertThat(resp.getMetadata().getProperties())
@@ -135,6 +135,17 @@ public class SdkCreateTableTest extends BaseCRUDTestWithMockCredentials {
                 TestUtils.SCHEMA_NAME2,
                 managedTableRequest("tbl_no_protocol", "s3://test-bucket0/unused").protocol(null)),
         "protocol is required");
+
+    // -------- EXTERNAL protocol without min-reader-version --------
+    assertDeltaInvalidParam(
+        () ->
+            deltaTablesApi.createTable(
+                TestUtils.CATALOG_NAME2,
+                TestUtils.SCHEMA_NAME2,
+                externalTableRequest(
+                        "tbl_ext_no_reader_version", "s3://test-bucket0/external-path/no_reader")
+                    .protocol(new DeltaProtocol().minWriterVersion(2))),
+        "protocol.min-reader-version is required.");
 
     // -------- MANAGED without catalogManaged writer feature rejected --------
     DeltaStagingTableResponse stagingNoCm = createStaging("tbl_no_cm");
@@ -452,7 +463,7 @@ public class SdkCreateTableTest extends BaseCRUDTestWithMockCredentials {
     // featureKey(CATALOG_MANAGED) and CLUSTERING_COLUMNS in testCreateTableEndpoint.
     //   - delta.feature.catalogManaged: protocol-derived (CATALOG_MANAGED is in writerFeatures);
     //     "client-override" loses to the derived "supported".
-    //   - delta.clusteringColumns: domain-metadata-derived (managedTableRequest carries a
+    //   - clusteringColumns: domain-metadata-derived (managedTableRequest carries a
     //     deltaClustering block with clusteringColumns=[["id"]]); "[[\"wrong\"]]" loses to the
     //     derived JSON encoding of the structured block.
     props.put(

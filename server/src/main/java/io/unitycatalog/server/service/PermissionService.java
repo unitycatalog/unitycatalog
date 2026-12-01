@@ -1,5 +1,6 @@
 package io.unitycatalog.server.service;
 
+import static io.unitycatalog.server.auth.decorator.UnityAccessUtil.getHierarchyParentType;
 import static io.unitycatalog.server.model.SecurableType.CATALOG;
 import static io.unitycatalog.server.model.SecurableType.CREDENTIAL;
 import static io.unitycatalog.server.model.SecurableType.EXTERNAL_LOCATION;
@@ -9,12 +10,13 @@ import static io.unitycatalog.server.model.SecurableType.REGISTERED_MODEL;
 import static io.unitycatalog.server.model.SecurableType.SCHEMA;
 import static io.unitycatalog.server.model.SecurableType.TABLE;
 import static io.unitycatalog.server.model.SecurableType.VOLUME;
+import static io.unitycatalog.server.utils.ValidationUtils.checkArgument;
+import static io.unitycatalog.server.utils.ValidationUtils.checkNotNull;
 
 import com.linecorp.armeria.common.HttpResponse;
 import com.linecorp.armeria.server.annotation.Get;
 import com.linecorp.armeria.server.annotation.Param;
 import com.linecorp.armeria.server.annotation.Patch;
-import io.unitycatalog.control.model.User;
 import io.unitycatalog.server.auth.AuthorizeExpressions;
 import io.unitycatalog.server.auth.UnityCatalogAuthorizer;
 import io.unitycatalog.server.auth.annotation.AuthorizeExpression;
@@ -39,6 +41,7 @@ import io.unitycatalog.server.persist.TableRepository;
 import io.unitycatalog.server.persist.UserRepository;
 import io.unitycatalog.server.persist.VolumeRepository;
 import io.unitycatalog.server.persist.model.Privileges;
+import io.unitycatalog.server.utils.ServerProperties;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
@@ -51,6 +54,7 @@ import java.util.stream.Collectors;
 public class PermissionService implements UnityCatalogRestService {
 
   private final UnityCatalogAuthorizer authorizer;
+  private final boolean strictPrivilegeChecks;
   private final MetastoreRepository metastoreRepository;
   private final UserRepository userRepository;
   private final CatalogRepository catalogRepository;
@@ -62,8 +66,12 @@ public class PermissionService implements UnityCatalogRestService {
   private final ExternalLocationRepository externalLocationRepository;
   private final CredentialRepository credentialRepository;
 
-  public PermissionService(UnityCatalogAuthorizer authorizer, Repositories repositories) {
+  public PermissionService(
+      UnityCatalogAuthorizer authorizer,
+      Repositories repositories,
+      ServerProperties serverProperties) {
     this.authorizer = authorizer;
+    this.strictPrivilegeChecks = serverProperties.isStrictPrivilegeChecksEnabled();
     this.metastoreRepository = repositories.getMetastoreRepository();
     this.userRepository = repositories.getUserRepository();
     this.catalogRepository = repositories.getCatalogRepository();
@@ -133,9 +141,8 @@ public class PermissionService implements UnityCatalogRestService {
 
   private HttpResponse getAuthorization(SecurableType securableType, String name) {
 
-    // Only show permissions for the authenticated identity unless they are the owner
-    // or if the authenticated identity is the owner of the parent resource(s)
-    // of the resource or the metastore itself.
+    // Owners, managers, and metadata readers can view all direct grants. Other users see their own
+    // grants.
 
     UUID resourceId = getResourceId(securableType, name);
     UUID principalId = userRepository.findPrincipalId();
@@ -144,16 +151,82 @@ public class PermissionService implements UnityCatalogRestService {
     // For now this is sufficient in that it covers owner on resources parentage.
     UUID parentId = authorizer.getHierarchyParent(resourceId);
     UUID grandparentId = (parentId != null) ? authorizer.getHierarchyParent(parentId) : null;
+    SecurableType parentType = getHierarchyParentType(securableType);
+    SecurableType grandparentType = parentType != null ? getHierarchyParentType(parentType) : null;
 
     boolean isOwner =
-        authorizer.authorize(principalId, metastoreRepository.getMetastoreId(), Privileges.OWNER)
-            || authorizer.authorize(principalId, resourceId, Privileges.OWNER)
-            || (parentId != null && authorizer.authorize(principalId, parentId, Privileges.OWNER))
-            || (grandparentId != null
-                && authorizer.authorize(principalId, grandparentId, Privileges.OWNER));
+        authorizer.authorize(
+                principalId, METASTORE, metastoreRepository.getMetastoreId(), Privileges.OWNER)
+            || authorizer.authorize(principalId, securableType, resourceId, Privileges.OWNER)
+            || (parentType != null
+                && parentId != null
+                && authorizer.authorize(principalId, parentType, parentId, Privileges.OWNER))
+            || (grandparentType != null
+                && grandparentId != null
+                && authorizer.authorize(
+                    principalId, grandparentType, grandparentId, Privileges.OWNER));
+
+    boolean canReadAllGrants =
+        isOwner
+            || authorizer.authorize(
+                principalId,
+                METASTORE,
+                metastoreRepository.getMetastoreId(),
+                Privileges.READ_METADATA)
+            || switch (securableType) {
+              case METASTORE -> false;
+              case CATALOG, CREDENTIAL, EXTERNAL_LOCATION ->
+                  authorizer.authorizeAny(
+                      principalId,
+                      securableType,
+                      resourceId,
+                      Privileges.MANAGE,
+                      Privileges.READ_METADATA);
+              case SCHEMA ->
+                  parentId != null
+                      && (authorizer.authorizeAny(
+                              principalId,
+                              CATALOG,
+                              parentId,
+                              Privileges.MANAGE,
+                              Privileges.READ_METADATA)
+                          || (authorizer.authorize(
+                                  principalId, CATALOG, parentId, Privileges.USE_CATALOG)
+                              && authorizer.authorizeAny(
+                                  principalId,
+                                  SCHEMA,
+                                  resourceId,
+                                  Privileges.MANAGE,
+                                  Privileges.READ_METADATA)));
+              case TABLE, FUNCTION, VOLUME, REGISTERED_MODEL ->
+                  parentId != null
+                      && grandparentId != null
+                      && (authorizer.authorizeAny(
+                              principalId,
+                              CATALOG,
+                              grandparentId,
+                              Privileges.MANAGE,
+                              Privileges.READ_METADATA)
+                          || (authorizer.authorize(
+                                  principalId, CATALOG, grandparentId, Privileges.USE_CATALOG)
+                              && (authorizer.authorizeAny(
+                                      principalId,
+                                      SCHEMA,
+                                      parentId,
+                                      Privileges.MANAGE,
+                                      Privileges.READ_METADATA)
+                                  || (authorizer.authorize(
+                                          principalId, SCHEMA, parentId, Privileges.USE_SCHEMA)
+                                      && authorizer.authorizeAny(
+                                          principalId,
+                                          securableType,
+                                          resourceId,
+                                          Privileges.MANAGE,
+                                          Privileges.READ_METADATA)))));
+            };
 
     Map<UUID, List<Privileges>> authorizations =
-        isOwner
+        canReadAllGrants
             ? authorizer.listAuthorizations(resourceId)
             : Map.of(principalId, authorizer.listAuthorizations(principalId, resourceId));
 
@@ -189,7 +262,8 @@ public class PermissionService implements UnityCatalogRestService {
 
   @Patch("/catalog/{name}")
   @AuthorizeExpression(
-      "#authorize(#principal, #metastore, OWNER) || #authorize(#principal, #catalog, OWNER)")
+      "#authorize(#principal, #metastore, OWNER) || #authorizeAny(#principal, #catalog, OWNER,"
+          + " MANAGE)")
   @AuthorizeResourceKey(METASTORE)
   public HttpResponse updateCatalogAuthorization(
       @Param("name") @AuthorizeResourceKey(CATALOG) String name, UpdatePermissions request) {
@@ -198,11 +272,7 @@ public class PermissionService implements UnityCatalogRestService {
 
   @Patch("/schema/{name}")
   @AuthorizeExpression(
-      """
-      #authorize(#principal, #metastore, OWNER) ||
-      #authorize(#principal, #catalog, OWNER) ||
-      (#authorize(#principal, #schema, OWNER) && #authorize(#principal, #catalog, USE_CATALOG))
-      """)
+      "#authorize(#principal, #metastore, OWNER) || (" + AuthorizeExpressions.UPDATE_SCHEMA + ")")
   @AuthorizeResourceKey(METASTORE)
   public HttpResponse updateSchemaAuthorization(
       @Param("name") @AuthorizeResourceKey(SCHEMA) String name, UpdatePermissions request) {
@@ -211,14 +281,7 @@ public class PermissionService implements UnityCatalogRestService {
 
   @Patch("/table/{name}")
   @AuthorizeExpression(
-      """
-      #authorize(#principal, #metastore, OWNER) ||
-      #authorize(#principal, #catalog, OWNER) ||
-      (#authorize(#principal, #catalog, USE_CATALOG) && #authorize(#principal, #schema, OWNER)) ||
-      (#authorize(#principal, #catalog, USE_CATALOG) &&
-          #authorize(#principal, #schema, USE_SCHEMA) &&
-          #authorize(#principal, #table, OWNER))
-      """)
+      "#authorize(#principal, #metastore, OWNER) || (" + AuthorizeExpressions.DELETE_TABLE + ")")
   @AuthorizeResourceKey(METASTORE)
   public HttpResponse updateTableAuthorization(
       @Param("name") @AuthorizeResourceKey(TABLE) String name, UpdatePermissions request) {
@@ -227,14 +290,7 @@ public class PermissionService implements UnityCatalogRestService {
 
   @Patch("/function/{name}")
   @AuthorizeExpression(
-      """
-      #authorize(#principal, #metastore, OWNER) ||
-      #authorize(#principal, #catalog, OWNER) ||
-      (#authorize(#principal, #catalog, USE_CATALOG) && #authorize(#principal, #schema, OWNER)) ||
-      (#authorize(#principal, #catalog, USE_CATALOG) &&
-          #authorize(#principal, #schema, USE_SCHEMA) &&
-          #authorize(#principal, #function, OWNER))
-      """)
+      "#authorize(#principal, #metastore, OWNER) || (" + AuthorizeExpressions.UPDATE_FUNCTION + ")")
   @AuthorizeResourceKey(METASTORE)
   public HttpResponse updateFunctionAuthorization(
       @Param("name") @AuthorizeResourceKey(FUNCTION) String name, UpdatePermissions request) {
@@ -243,14 +299,7 @@ public class PermissionService implements UnityCatalogRestService {
 
   @Patch("/volume/{name}")
   @AuthorizeExpression(
-      """
-      #authorize(#principal, #metastore, OWNER) ||
-      #authorize(#principal, #catalog, OWNER) ||
-      (#authorize(#principal, #catalog, USE_CATALOG) && #authorize(#principal, #schema, OWNER)) ||
-      (#authorize(#principal, #catalog, USE_CATALOG) &&
-          #authorize(#principal, #schema, USE_SCHEMA) &&
-          #authorize(#principal, #volume, OWNER))
-      """)
+      "#authorize(#principal, #metastore, OWNER) || (" + AuthorizeExpressions.UPDATE_VOLUME + ")")
   @AuthorizeResourceKey(METASTORE)
   public HttpResponse updateVolumeAuthorization(
       @Param("name") @AuthorizeResourceKey(VOLUME) String name, UpdatePermissions request) {
@@ -259,14 +308,9 @@ public class PermissionService implements UnityCatalogRestService {
 
   @Patch("/registered_model/{name}")
   @AuthorizeExpression(
-      """
-      #authorize(#principal, #metastore, OWNER) ||
-      #authorize(#principal, #catalog, OWNER) ||
-      (#authorize(#principal, #catalog, USE_CATALOG) && #authorize(#principal, #schema, OWNER)) ||
-      (#authorize(#principal, #catalog, USE_CATALOG) &&
-          #authorize(#principal, #schema, USE_SCHEMA) &&
-          #authorize(#principal, #registered_model, OWNER))
-      """)
+      "#authorize(#principal, #metastore, OWNER) || ("
+          + AuthorizeExpressions.UPDATE_REGISTERED_MODEL
+          + ")")
   @AuthorizeResourceKey(METASTORE)
   public HttpResponse updateRegisteredModelAuthorization(
       @Param("name") @AuthorizeResourceKey(REGISTERED_MODEL) String name,
@@ -276,8 +320,8 @@ public class PermissionService implements UnityCatalogRestService {
 
   @Patch("/external_location/{name}")
   @AuthorizeExpression(
-      "#authorize(#principal, #metastore, OWNER) || #authorize(#principal, #external_location,"
-          + " OWNER)")
+      "#authorize(#principal, #metastore, OWNER) || #authorizeAny(#principal, #external_location,"
+          + " OWNER, MANAGE)")
   @AuthorizeResourceKey(METASTORE)
   public HttpResponse updateExternalLocationAuthorization(
       @Param("name") @AuthorizeResourceKey(EXTERNAL_LOCATION) String name,
@@ -287,7 +331,8 @@ public class PermissionService implements UnityCatalogRestService {
 
   @Patch("/credential/{name}")
   @AuthorizeExpression(
-      "#authorize(#principal, #metastore, OWNER) || #authorize(#principal, #credential, OWNER)")
+      "#authorize(#principal, #metastore, OWNER) || #authorizeAny(#principal, #credential, OWNER,"
+          + " MANAGE)")
   @AuthorizeResourceKey(METASTORE)
   public HttpResponse updateCredentialAuthorization(
       @Param("name") @AuthorizeResourceKey(CREDENTIAL) String name, UpdatePermissions request) {
@@ -297,13 +342,24 @@ public class PermissionService implements UnityCatalogRestService {
   private HttpResponse updateAuthorization(
       SecurableType securableType, String name, UpdatePermissions request) {
     UUID resourceId = getResourceId(securableType, name);
-    List<PermissionsChange> changes = request.getChanges();
+    List<PermissionsChange> changes = validateChanges(request);
+    validateAddedPrivileges(securableType, changes, strictPrivilegeChecks);
+    // Every principal is resolved before the first grant is written, so a rejected request changes
+    // nothing.
+    Map<String, UUID> principalIdsByEmail =
+        changes.stream()
+            .map(PermissionsChange::getPrincipal)
+            .distinct()
+            .collect(
+                Collectors.toMap(
+                    email -> email,
+                    email ->
+                        UUID.fromString(
+                            Objects.requireNonNull(userRepository.getUserByEmail(email).getId()))));
     Set<UUID> principalIds = new HashSet<>();
     changes.forEach(
         change -> {
-          String principal = change.getPrincipal();
-          User user = userRepository.getUserByEmail(principal);
-          UUID principalId = UUID.fromString(Objects.requireNonNull(user.getId()));
+          UUID principalId = principalIdsByEmail.get(change.getPrincipal());
           principalIds.add(principalId);
           change
               .getAdd()
@@ -344,6 +400,92 @@ public class PermissionService implements UnityCatalogRestService {
             .collect(Collectors.toList());
 
     return HttpResponse.ofJson(new PermissionsList().privilegeAssignments(privilegeAssignments));
+  }
+
+  /**
+   * Rejects a null in a required field of the request, which a JSON null or, for a principal, a
+   * missing field leaves there.
+   *
+   * @param request the request body
+   * @return the request's changes
+   * @throws BaseException with INVALID_ARGUMENT if the changes, a change, a principal, an add or
+   *     remove list, or a privilege in one is null
+   */
+  private static List<PermissionsChange> validateChanges(UpdatePermissions request) {
+    List<PermissionsChange> changes = checkNotNull(request.getChanges(), "changes is required.");
+    for (PermissionsChange change : changes) {
+      checkArgument(change != null, "changes must not contain null.");
+      checkArgument(change.getPrincipal() != null, "principal is required in each change.");
+      checkArgument(
+          change.getAdd() != null && change.getAdd().stream().noneMatch(Objects::isNull),
+          "add must be a list of privileges, without null.");
+      checkArgument(
+          change.getRemove() != null && change.getRemove().stream().noneMatch(Objects::isNull),
+          "remove must be a list of privileges, without null.");
+    }
+    return changes;
+  }
+
+  /** Validates additions only, so grants saved on invalid object types can still be removed. */
+  static void validateAddedPrivileges(
+      SecurableType securableType, List<PermissionsChange> changes) {
+    validateAddedPrivileges(securableType, changes, true);
+  }
+
+  private static void validateAddedPrivileges(
+      SecurableType securableType, List<PermissionsChange> changes, boolean strictPrivilegeChecks) {
+    for (PermissionsChange change : changes) {
+      for (Privilege privilege : change.getAdd()) {
+        if (!strictPrivilegeChecks && privilege != Privilege.MANAGE) {
+          continue;
+        }
+        Set<SecurableType> validTypes =
+            switch (privilege) {
+              case BROWSE -> Set.of(CATALOG, EXTERNAL_LOCATION);
+              case MANAGE ->
+                  Set.of(
+                      CATALOG,
+                      SCHEMA,
+                      TABLE,
+                      VOLUME,
+                      FUNCTION,
+                      REGISTERED_MODEL,
+                      EXTERNAL_LOCATION,
+                      CREDENTIAL);
+              case CREATE_CATALOG, CREATE_STORAGE_CREDENTIAL -> Set.of(METASTORE);
+              case USE_CATALOG, CREATE_SCHEMA -> Set.of(CATALOG);
+              case USE_SCHEMA, CREATE_TABLE, CREATE_FUNCTION, CREATE_VOLUME, CREATE_MODEL ->
+                  Set.of(CATALOG, SCHEMA);
+              case SELECT, MODIFY -> Set.of(CATALOG, SCHEMA, TABLE);
+              case EXECUTE -> Set.of(CATALOG, SCHEMA, FUNCTION, REGISTERED_MODEL);
+              case CREATE_MODEL_VERSION -> Set.of(CATALOG, SCHEMA, REGISTERED_MODEL);
+              case READ_VOLUME, WRITE_VOLUME -> Set.of(CATALOG, SCHEMA, VOLUME);
+              case CREATE_EXTERNAL_LOCATION -> Set.of(METASTORE, CREDENTIAL);
+              case READ_FILES, WRITE_FILES, CREATE_EXTERNAL_TABLE ->
+                  Set.of(EXTERNAL_LOCATION, CREDENTIAL);
+              case CREATE_EXTERNAL_VOLUME, CREATE_MANAGED_STORAGE -> Set.of(EXTERNAL_LOCATION);
+              case READ_METADATA ->
+                  Set.of(
+                      METASTORE,
+                      CATALOG,
+                      SCHEMA,
+                      TABLE,
+                      FUNCTION,
+                      VOLUME,
+                      REGISTERED_MODEL,
+                      EXTERNAL_LOCATION,
+                      CREDENTIAL);
+            };
+        if (!validTypes.contains(securableType)) {
+          throw new BaseException(
+              ErrorCode.INVALID_ARGUMENT,
+              "Privilege "
+                  + privilege.getValue()
+                  + " cannot be granted on "
+                  + securableType.getValue());
+        }
+      }
+    }
   }
 
   private UUID getResourceId(SecurableType securableType, String name) {

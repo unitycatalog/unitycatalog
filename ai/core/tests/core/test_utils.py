@@ -1,5 +1,6 @@
 import datetime
 import decimal
+import json
 from typing import Dict, List, Optional, Tuple, Union
 
 import pytest
@@ -8,12 +9,14 @@ from databricks.sdk.service.catalog import (
     FunctionParameterInfo,
     FunctionParameterInfos,
 )
-from pydantic import BaseModel
+from pydantic import BaseModel, TypeAdapter
 
+from unitycatalog.ai.core.paged_list import PagedList
 from unitycatalog.ai.core.utils.function_processing_utils import (
     FullFunctionName,
     generate_function_input_params_schema,
     param_info_to_pydantic_type,
+    process_function_names,
     process_function_parameter_defaults,
     uc_type_json_to_pydantic_type,
 )
@@ -51,8 +54,25 @@ def test_is_base64_encoded():
             datetime.timedelta(days=1, seconds=1, microseconds=123456),
             "INTERVAL '1 0:0:1.123456' DAY TO SECOND",
         ),
-        (datetime.timedelta(hours=100), "INTERVAL '4 4:0:0.0' DAY TO SECOND"),
-        (datetime.timedelta(days=1, hours=10, minutes=3), "INTERVAL '1 10:3:0.0' DAY TO SECOND"),
+        (datetime.timedelta(hours=100), "INTERVAL '4 4:0:0.000000' DAY TO SECOND"),
+        (
+            datetime.timedelta(days=1, hours=10, minutes=3),
+            "INTERVAL '1 10:3:0.000000' DAY TO SECOND",
+        ),
+        (datetime.timedelta(0), "INTERVAL '0 0:0:0.000000' DAY TO SECOND"),
+        (datetime.timedelta(milliseconds=5), "INTERVAL '0 0:0:0.005000' DAY TO SECOND"),
+        (datetime.timedelta(days=-2), "INTERVAL '-2 0:0:0.000000' DAY TO SECOND"),
+        (datetime.timedelta(hours=-1), "INTERVAL '-0 1:0:0.000000' DAY TO SECOND"),
+        (datetime.timedelta(minutes=-90), "INTERVAL '-0 1:30:0.000000' DAY TO SECOND"),
+        (
+            datetime.timedelta(days=-1, hours=-2, minutes=-30),
+            "INTERVAL '-1 2:30:0.000000' DAY TO SECOND",
+        ),
+        (
+            datetime.timedelta(seconds=-1, microseconds=-500000),
+            "INTERVAL '-0 0:0:1.500000' DAY TO SECOND",
+        ),
+        (datetime.timedelta(microseconds=-1), "INTERVAL '-0 0:0:0.000001' DAY TO SECOND"),
     ],
 )
 def test_convert_timedelta_to_interval_str(time_val, expected):
@@ -435,6 +455,37 @@ def test_generate_function_input_params_schema_with_non_ascii_chars():
     pydantic_model(**{"x": 123})
 
 
+def scalar_param(name: str, type_name: str) -> Dict:
+    return {
+        "name": name,
+        "type_text": type_name.lower(),
+        "type_json": json.dumps(
+            {"name": name, "type": type_name.lower(), "nullable": False, "metadata": {}}
+        ),
+        "type_name": type_name,
+        "position": 0,
+        "parameter_type": "PARAM",
+    }
+
+
+@pytest.mark.parametrize(
+    ("type_names", "strict", "expected_strict"),
+    [
+        (["DATE", "STRING"], True, False),
+        (["STRING", "DATE"], True, False),
+        (["STRING", "LONG"], True, True),
+        ([], True, True),
+        (["STRING"], False, False),
+    ],
+)
+def test_generate_function_input_params_schema_strict(type_names, strict, expected_strict):
+    function_info = generate_function_info(
+        [scalar_param(f"p{i}", type_name) for i, type_name in enumerate(type_names)]
+    )
+    params_schema = generate_function_input_params_schema(function_info, strict=strict)
+    assert params_schema.strict is expected_strict
+
+
 def test_param_info_to_pydantic_type_with_sql_null():
     param_info = FunctionParameterInfo(
         name="nullable_param",
@@ -502,3 +553,115 @@ def test_process_function_parameter_defaults_with_null():
 
     assert result["null_param"] == "override"
     assert result["str_param"] == "default"
+
+
+@pytest.mark.parametrize(
+    ("parameter_default", "expected"),
+    [
+        # Valid binary literals parse back to bytes, not stay strings
+        ("X'0102'", b"\x01\x02"),
+        ("X''", b""),
+        # The prefix match is case-insensitive
+        ("x'0102'", b"\x01\x02"),
+        # Odd-length hex: Spark prepends a 0, so these parse as X'0123' / X'01'
+        ("X'123'", b"\x01\x23"),
+        ("X'1'", b"\x01"),
+        # Malformed hex takes the ValueError fallback and stays a raw string
+        ("X'zz'", "X'zz'"),
+        # Odd-length malformed hex also falls back, after the prepend
+        ("X'12z'", "X'12z'"),
+        ("X'z'", "X'z'"),
+        # Guard misses (too short, no closing quote) also stay raw strings
+        ("X'", "X'"),
+        ("X'01", "X'01"),
+    ],
+)
+def test_process_function_parameter_defaults_with_binary_literal(parameter_default, expected):
+    func_info = FunctionInfo(
+        catalog_name="catalog",
+        schema_name="schema",
+        name="test_func",
+        input_params=FunctionParameterInfos(
+            parameters=[
+                FunctionParameterInfo(
+                    name="bytes_param",
+                    type_name="BINARY",
+                    type_text="binary",
+                    position=0,
+                    parameter_default=parameter_default,
+                ),
+            ]
+        ),
+    )
+
+    result = process_function_parameter_defaults(func_info, {})
+
+    assert result["bytes_param"] == expected
+    assert isinstance(result["bytes_param"], type(expected))
+
+
+@pytest.mark.parametrize("type_name", ["binary", "BINARY"])
+def test_param_info_to_pydantic_type_decodes_base64_binary_in_any_case(type_name):
+    param_info = FunctionParameterInfo(
+        name="data",
+        type_name="BINARY",
+        type_text="binary",
+        position=0,
+        type_json=json.dumps(
+            {"name": "data", "type": type_name, "nullable": False, "metadata": {}}
+        ),
+    )
+
+    field_type = param_info_to_pydantic_type(param_info).pydantic_type
+
+    assert TypeAdapter(field_type).validate_python("YWJjZA==") == b"abcd"
+
+
+class PagedFunctionClient:
+    def __init__(self, pages):
+        self.pages = pages
+
+    def list_functions(self, catalog, schema, max_results=None, page_token=None):
+        return self.pages[page_token]
+
+
+@pytest.mark.parametrize(
+    ("inaccessible", "expected"),
+    [
+        (
+            {"locked"},
+            {
+                "catalog.schema.first": "tool first",
+                "catalog.schema.middle": "tool middle",
+                "catalog.schema.last": "tool last",
+            },
+        ),
+        ({"first", "locked", "middle", "last"}, {}),
+    ],
+)
+def test_process_function_names_wildcard_skips_functions_without_a_tool(inaccessible, expected):
+    client = PagedFunctionClient(
+        {
+            None: PagedList(
+                [
+                    FunctionInfo(full_name=f"catalog.schema.{name}")
+                    for name in ["first", "locked", "middle"]
+                ],
+                "next",
+            ),
+            "next": PagedList([FunctionInfo(full_name="catalog.schema.last")], None),
+        }
+    )
+
+    def to_tool(*, function_name, client):
+        name = function_name.split(".")[-1]
+        return None if name in inaccessible else f"tool {name}"
+
+    tools_dict = process_function_names(
+        function_names=["catalog.schema.*"],
+        tools_dict={},
+        client=client,
+        uc_function_to_tool_func=to_tool,
+    )
+
+    assert tools_dict == expected

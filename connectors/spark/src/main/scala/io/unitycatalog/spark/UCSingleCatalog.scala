@@ -9,6 +9,8 @@ import scala.collection.convert.ImplicitConversions._
 import scala.collection.mutable.ArrayBuffer
 import scala.language.existentials
 
+import com.fasterxml.jackson.core.JsonProcessingException
+import com.fasterxml.jackson.databind.ObjectMapper
 import io.unitycatalog.client.api.{SchemasApi, TablesApi}
 import io.unitycatalog.client.auth.TokenProvider
 import io.unitycatalog.client.model.{
@@ -27,7 +29,7 @@ import org.apache.hadoop.conf.Configuration
 import org.apache.hadoop.fs.Path
 import org.apache.spark.internal.Logging
 import org.apache.spark.sql.SparkSession
-import org.apache.spark.sql.catalyst.TableIdentifier
+import org.apache.spark.sql.catalyst.{QualifiedTableName, TableIdentifier}
 import org.apache.spark.sql.catalyst.analysis.{NamespaceAlreadyExistsException, NoSuchNamespaceException, NoSuchTableException, TableAlreadyExistsException, ViewAlreadyExistsException}
 import org.apache.spark.sql.catalyst.catalog.{CatalogTable, CatalogTableType, CatalogUtils}
 import org.apache.spark.sql.connector.catalog._
@@ -110,7 +112,7 @@ class UCSingleCatalog
         delegate = Class.forName("org.apache.spark.sql.delta.catalog.DeltaCatalog")
           .getDeclaredConstructor().newInstance().asInstanceOf[TableCatalog]
         delegate.asInstanceOf[DelegatingCatalogExtension].setDelegateCatalog(ucProxy)
-        delegate.initialize(name, options)
+        delegate.initialize(name, AuthConfigUtils.withAuthCatalogUri(options))
         UCSingleCatalog.DELTA_CATALOG_LOADED.set(true)
         deltaCatalogLoaded = true
       } catch {
@@ -198,6 +200,9 @@ class UCSingleCatalog
 
   override def name(): String = delegate.name()
 
+  /** Names without a schema resolve against schema `default`, as in Spark's session catalog. */
+  override def defaultNamespace(): Array[String] = Array("default")
+
   override def listTables(namespace: Array[String]): Array[Identifier] = delegate.listTables(namespace)
 
   override def loadTable(ident: Identifier): Table = {
@@ -236,27 +241,35 @@ class UCSingleCatalog
    *
    * Delta and Iceberg path identifiers remain delegated so DeltaCatalog can resolve
    * `delta.`path`` via `loadPathTable` and `iceberg.`path`` via `newIcebergPathTable`.
-   * Nested namespaces fail with [[UCSingleCatalog.checkUnsupportedNestedNamespace]] on load so
-   * they are not mistaken for a missing table.
+   * An empty namespace, as in `<catalog>.t`, is reported as `NoSuchTableException` rather than
+   * rejected, because that is the only exception Spark treats as a missing table. Nested
+   * namespaces fail with [[UCSingleCatalog.checkSingleLevelNamespace]] on load so they are not
+   * mistaken for a missing table.
    */
   private def requireAddressableTableNameOrPathTable(ident: Identifier): Unit = {
     if (isDeltaOrIcebergPath(ident)) {
       return
     }
-    UCSingleCatalog.checkUnsupportedNestedNamespace(ident.namespace())
+    if (ident.namespace().isEmpty) {
+      throw new NoSuchTableException(ident)
+    }
+    UCSingleCatalog.checkSingleLevelNamespace(ident.namespace())
     if (!UCSingleCatalog.isAddressableTableName(ident)) {
       throw new NoSuchTableException(ident)
     }
   }
 
   /**
-   * Parquet-style path identifiers are absent (so Spark can fall through to SQL-on-file). Nested
-   * names still go to the delegate: Delta 4.3+ rejects them client-side with
+   * Parquet-style path identifiers are absent (so Spark can fall through to SQL-on-file). A name
+   * without a schema is absent too, since Delta's own UC client rejects it when the Delta API is
+   * enabled. Nested names still go to the delegate: Delta rejects them client-side with
    * IllegalArgumentException, which Spark DROP/EXISTS tests expect. Do not throw
-   * [[UCSingleCatalog.checkUnsupportedNestedNamespace]] here.
+   * [[UCSingleCatalog.checkSingleLevelNamespace]] here.
    */
   override def tableExists(ident: Identifier): Boolean = {
-    if (isDeltaOrIcebergPath(ident) || ident.namespace().length != 1) {
+    if (ident.namespace().isEmpty) {
+      false
+    } else if (isDeltaOrIcebergPath(ident) || ident.namespace().length != 1) {
       delegate.tableExists(ident)
     } else if (!UCSingleCatalog.isAddressableTableName(ident)) {
       false
@@ -280,7 +293,7 @@ class UCSingleCatalog
       partitions: Array[Transform],
       properties: util.Map[String, String]): Table = {
     val schema = CatalogV2UtilWithColumnMetadata.v2ColumnsToStructType(columns)
-    UCSingleCatalog.checkUnsupportedNestedNamespace(ident.namespace())
+    UCSingleCatalog.checkSingleLevelNamespace(ident)
     val hasExternalClause = properties.containsKey(TableCatalog.PROP_EXTERNAL)
     val hasLocationClause = properties.containsKey(TableCatalog.PROP_LOCATION)
     if (hasExternalClause && !hasLocationClause) {
@@ -317,7 +330,14 @@ class UCSingleCatalog
       .catalogName(name())
       .schemaName(ident.namespace().head)
       .name(ident.name())
-    val stagingTableInfo = tablesApi.createStagingTable(createStagingTable)
+    val stagingTableInfo = try {
+      tablesApi.createStagingTable(createStagingTable)
+    } catch {
+      case e: ApiException if UCSingleCatalog.isTableAlreadyExists(e) =>
+        throw new TableAlreadyExistsException(ident)
+      case e: ApiException if UCSingleCatalog.isNamespaceNotFound(e) =>
+        throw new NoSuchNamespaceException(Array(name(), ident.namespace().head))
+    }
     val stagingLocation = stagingTableInfo.getStagingLocation
     val stagingTableId = stagingTableInfo.getId
 
@@ -392,11 +412,6 @@ class UCSingleCatalog
     // a REPLACE against a non-managed-Delta table still surfaces the precise error rather than
     // tripping the more generic "only supported for catalog-managed UC Delta tables" gate.
     rejectSystemManagedProperties(properties)
-    if (properties.containsKey(TableCatalog.PROP_LOCATION)) {
-      throw new ApiException(
-        s"$operation cannot specify property '${TableCatalog.PROP_LOCATION}' " +
-          s"on an existing UC-managed Delta table.")
-    }
     // Second, make sure UC says this is an existing catalog-managed Delta table and that the
     // metadata we need to reuse it for replace (storage location and table ID) is present.
     if (!isCatalogManagedDeltaTable(tableInfo)) {
@@ -568,6 +583,8 @@ class UCSingleCatalog
 
   override def dropTable(ident: Identifier): Boolean = delegate.dropTable(ident)
 
+  override def invalidateTable(ident: Identifier): Unit = delegate.invalidateTable(ident)
+
   override def renameTable(oldIdent: Identifier, newIdent: Identifier): Unit = {
     throw new UnsupportedOperationException("Renaming a table is not supported yet")
   }
@@ -615,6 +632,12 @@ class UCSingleCatalog
       partitions: Array[Transform],
       properties: util.Map[String, String]): StagedTable = {
     val stagingCatalog = requireStagingCatalog("REPLACE TABLE")
+    if (isDeltaOrIcebergPathTable(ident)) {
+      return stagingCatalog.stageReplace(ident, schema, partitions, properties)
+    }
+    // Reject a name without a schema before the Delta API hand-off. Delta reports nested names.
+    if (ident.namespace().isEmpty) UCSingleCatalog.checkSingleLevelNamespace(ident)
+    rejectExternalReplace("REPLACE TABLE", ident, properties)
     if (shouldDelegateReplaceToDeltaApi(properties)) {
       // Defer load + augment to the Delta-side `buildReplaceProps`. UCSingleCatalog no longer
       // loads the existing table and prepare the properties for replace as this will be done by
@@ -651,6 +674,12 @@ class UCSingleCatalog
       partitions: Array[Transform],
       properties: util.Map[String, String]): StagedTable = {
     val stagingCatalog = requireStagingCatalog("CREATE OR REPLACE TABLE")
+    if (isDeltaOrIcebergPathTable(ident)) {
+      return stagingCatalog.stageCreateOrReplace(ident, schema, partitions, properties)
+    }
+    // Reject a name without a schema before the Delta API hand-off. Delta reports nested names.
+    if (ident.namespace().isEmpty) UCSingleCatalog.checkSingleLevelNamespace(ident)
+    rejectExternalReplace("CREATE OR REPLACE TABLE", ident, properties)
     if (shouldDelegateReplaceToDeltaApi(properties)) {
       // Defer existence-probe + branch (create-staging vs replace) to the Delta catalog.
       // UCSingleCatalog no longer loads the existing table and prepare the properties for replace,
@@ -682,15 +711,51 @@ class UCSingleCatalog
   private def resolveExistingTableForReplace(
       ident: Identifier,
       allowMissingTable: Boolean): Option[UCTableInfo] = {
-    UCSingleCatalog.checkUnsupportedNestedNamespace(ident.namespace())
+    UCSingleCatalog.checkSingleLevelNamespace(ident)
     val fullTableName = UCSingleCatalog.fullTableNameForApi(name(), ident)
     try {
       Some(tablesApi.getTable(fullTableName,
         /* readStreamingTableAsManaged = */ false,
-        /* readMaterializedViewAsManaged = */ false))
+        /* readMaterializedViewAsManaged = */ false,
+        /* includeBrowse = */ false))
     } catch {
       case e: ApiException if e.getCode == 404 && allowMissingTable => None
       case e: ApiException if e.getCode == 404 => throw new NoSuchTableException(ident)
+    }
+  }
+
+  /**
+   * True for a path-based identifier that Delta resolves itself, such as delta.`/tmp/table`.
+   * Unlike [[isDeltaOrIcebergPath]], which only looks at the namespace, the name must also be an
+   * absolute path, so a table in a real UC schema named delta or iceberg is not taken for one. A
+   * name that is not a valid path, such as `ab:cd`, is not a path table, as in Delta's
+   * isPathIdentifier.
+   */
+  private def isDeltaOrIcebergPathTable(ident: Identifier): Boolean =
+    isDeltaOrIcebergPath(ident) && isAbsolutePath(ident.name())
+
+  private def isAbsolutePath(name: String): Boolean =
+    try new Path(name).isAbsolute
+    catch { case _: IllegalArgumentException => false }
+
+  /**
+   * Only catalog-managed Delta tables can be replaced, so a replace that asks for an external table
+   * fails whether or not the table exists. Creating it when it is missing would make the statement
+   * work once and fail on every rerun.
+   */
+  private def rejectExternalReplace(
+      operation: String,
+      ident: Identifier,
+      properties: util.Map[String, String]): Unit = {
+    val clause =
+      if (properties.containsKey(TableCatalog.PROP_LOCATION)) Some("LOCATION")
+      else if (properties.containsKey(TableCatalog.PROP_EXTERNAL)) Some("EXTERNAL")
+      else None
+    clause.foreach { clause =>
+      throw new ApiException(
+        s"$operation with $clause is not supported for " +
+          s"${UCSingleCatalog.fullTableNameForApi(name(), ident)}: external tables cannot be " +
+          "replaced. Use CREATE TABLE ... LOCATION for a new table, or drop the existing one first.")
     }
   }
 
@@ -717,7 +782,7 @@ class UCSingleCatalog
       schema: StructType,
       partitions: Array[Transform],
       properties: util.Map[String, String]): StagedTable = {
-    UCSingleCatalog.checkUnsupportedNestedNamespace(ident.namespace())
+    UCSingleCatalog.checkSingleLevelNamespace(ident)
     val stagingCatalog = requireStagingCatalog("CREATE TABLE AS SELECT (CTAS)")
     if (UCSingleCatalog.isManagedTable(properties, ident)) {
       if (hasDeltaProvider(properties)) {
@@ -738,7 +803,7 @@ class UCSingleCatalog
   }
 }
 
-object UCSingleCatalog {
+object UCSingleCatalog extends Logging {
   // DeltaCatalog loading status for testing purpose.
   val LOAD_DELTA_CATALOG = ThreadLocal.withInitial[Boolean](() => true)
   val DELTA_CATALOG_LOADED = ThreadLocal.withInitial[Boolean](() => false)
@@ -747,6 +812,14 @@ object UCSingleCatalog {
   // DeltaCatalog does not override `loadTable(ident, writePrivileges)` and drops the argument
   // before it reaches the vend site in `UCProxy.loadV1Table`.
   private[spark] val WRITE_INTENT = ThreadLocal.withInitial[Boolean](() => false)
+
+  private[spark] val FILE_SOURCE_FORMATS: Set[DataSourceFormat] = Set(
+    DataSourceFormat.PARQUET,
+    DataSourceFormat.ORC,
+    DataSourceFormat.JSON,
+    DataSourceFormat.CSV,
+    DataSourceFormat.AVRO,
+    DataSourceFormat.TEXT)
 
   /**
    * UC external locations and the temporary path-credentials API use canonical lowercase
@@ -787,6 +860,52 @@ object UCSingleCatalog {
       props
     }
   }
+
+  private val errorResponseMapper = new ObjectMapper()
+
+  /**
+   * Whether a UC REST error response carries `errorCode` in its `error_code` field. UC REST
+   * reports a taken name as 400, the same status as an invalid request, so only the error code
+   * tells them apart.
+   *
+   * @param e the error from a UC REST call
+   * @param errorCode the expected error code, for example `TABLE_ALREADY_EXISTS`
+   * @return false when the body is missing, is not JSON or carries another error code
+   */
+  private[spark] def hasErrorCode(e: ApiException, errorCode: String): Boolean =
+    Option(e.getResponseBody).exists { body =>
+      try {
+        errorResponseMapper.readTree(body).path("error_code").asText() == errorCode
+      } catch {
+        case parseError: JsonProcessingException =>
+          logDebug("Cannot parse the UC error response; keeping the API exception", parseError)
+          false
+      }
+    }
+
+  /**
+   * Whether a table create failed because the name is taken: 400 with `TABLE_ALREADY_EXISTS`
+   * from UC REST, or 409.
+   *
+   * @param e the error from a UC REST table create call
+   * @return true when the error means a table or view already holds the name
+   */
+  private[spark] def isTableAlreadyExists(e: ApiException): Boolean =
+    e.getCode == 409 || hasErrorCode(e, "TABLE_ALREADY_EXISTS")
+
+  /**
+   * Whether a UC REST call failed because its catalog or schema does not exist. Other 404s, such
+   * as `TABLE_NOT_FOUND` for a missing staging table, are not.
+   *
+   * A missing UC catalog is reported as a missing schema too, naming both the catalog and the
+   * schema. Spark's `CatalogNotFoundException` means no catalog is configured under that name,
+   * which is not the case here.
+   *
+   * @param e the error from a UC REST call
+   * @return true when the error code is `SCHEMA_NOT_FOUND` or `CATALOG_NOT_FOUND`
+   */
+  private[spark] def isNamespaceNotFound(e: ApiException): Boolean =
+    hasErrorCode(e, "SCHEMA_NOT_FOUND") || hasErrorCode(e, "CATALOG_NOT_FOUND")
 
   /**
    * HTTP statuses that mean the path is not usable via UC (unmanaged / no permission) and may
@@ -867,10 +986,45 @@ object UCSingleCatalog {
     !hasExternalClause && !hasLocationClause && !isPathTable
   }
 
+  /**
+   * Rejects a nested namespace. An empty namespace passes.
+   *
+   * @param namespace the namespace Spark passed to the catalog
+   * @throws ApiException if the namespace is nested
+   */
   def checkUnsupportedNestedNamespace(namespace: Array[String]): Unit = {
     if (namespace.length > 1) {
       throw new ApiException("Nested namespaces are not supported: " + namespace.mkString("."))
     }
+  }
+
+  /**
+   * Rejects a namespace that is not exactly one schema name.
+   *
+   * @param namespace the namespace Spark passed to the catalog
+   * @throws ApiException if the namespace is empty or nested
+   */
+  def checkSingleLevelNamespace(namespace: Array[String]): Unit = {
+    if (namespace.isEmpty) {
+      throw new ApiException(
+        "Empty namespaces are not supported: name a schema, as in catalog.schema")
+    }
+    checkUnsupportedNestedNamespace(namespace)
+  }
+
+  /**
+   * Rejects an identifier whose namespace is not exactly one schema name.
+   *
+   * @param ident the table or view identifier Spark passed to the catalog
+   * @throws ApiException if the identifier's namespace is empty or nested
+   */
+  def checkSingleLevelNamespace(ident: Identifier): Unit = {
+    if (ident.namespace().isEmpty) {
+      throw new ApiException(
+        s"Empty namespaces are not supported: name a schema for ${ident.name()}, as in " +
+          s"catalog.schema.${ident.name()}")
+    }
+    checkSingleLevelNamespace(ident.namespace())
   }
 
   /**
@@ -890,10 +1044,10 @@ object UCSingleCatalog {
    * @param catalogName the name of the catalog
    * @param ident the table identifier containing the namespace (schema) and table name
    * @return a fully qualified table name in the format "catalog.schema.table"
-   * @throws ApiException if the identifier contains nested namespaces (more than one level)
+   * @throws ApiException if the identifier's namespace is empty or nested
    */
   def fullTableNameForApi(catalogName: String, ident: Identifier): String = {
-    checkUnsupportedNestedNamespace(ident.namespace())
+    checkSingleLevelNamespace(ident)
     Seq(catalogName, ident.namespace()(0), ident.name()).mkString(".")
   }
 
@@ -948,7 +1102,7 @@ private[spark] class UCProxy(
   }
 
   override def listTables(namespace: Array[String]): Array[Identifier] = {
-    UCSingleCatalog.checkUnsupportedNestedNamespace(namespace)
+    UCSingleCatalog.checkSingleLevelNamespace(namespace)
     // Which view-like rows to hide from the table surface is version-specific: on Spark 4.2 all
     // view-like types are served via listViews, while on 4.0/4.1 plain views remain here so they
     // stay readable without a v2 view catalog.
@@ -964,7 +1118,13 @@ private[spark] class UCProxy(
     val tables = ArrayBuffer.empty[UCTableInfo]
     var pageToken: String = null
     do {
-      val response = tablesApi.listTables(catalogName, schemaName, /* limit */ 0, pageToken)
+      val response = try {
+        tablesApi.listTables(
+          catalogName, schemaName, /* limit */ 0, pageToken, /* includeBrowse = */ false)
+      } catch {
+        case e: ApiException if UCSingleCatalog.isNamespaceNotFound(e) =>
+          throw new NoSuchNamespaceException(Array(catalogName, schemaName))
+      }
       tables ++= response.getTables.asScala
       pageToken = response.getNextPageToken
     } while (pageToken != null && pageToken.nonEmpty)
@@ -986,7 +1146,8 @@ private[spark] class UCProxy(
       Some(tablesApi.getTable(
         fullName,
         /* readStreamingTableAsManaged = */ true,
-        /* readMaterializedViewAsManaged = */ true))
+        /* readMaterializedViewAsManaged = */ true,
+        /* includeBrowse = */ false))
     } catch {
       case e: ApiException if e.getCode == 404 => None
     }
@@ -1024,13 +1185,16 @@ private[spark] class UCProxy(
 
   private[spark] def loadV1Table(t: UCTableInfo): Table = {
     val identifier = TableIdentifier(t.getName, Some(t.getSchemaName), Some(t.getCatalogName))
-    val partitionCols = scala.collection.mutable.ArrayBuffer.empty[(String, Int)]
-    val fields = t.getColumns.asScala.map { col =>
-      Option(col.getPartitionIndex).foreach { index =>
-        partitionCols += col.getName -> index
-      }
-      toStructField(col)
-    }.toArray
+    val columns = t.getColumns.asScala.toSeq
+    val (partitionCols, dataCols) = columns.partition(_.getPartitionIndex != null)
+    val sortedPartitionCols = partitionCols.sortBy(_.getPartitionIndex.intValue)
+    // Spark's file sources read and write a table as its data columns followed by its partition
+    // columns, the order Spark's own catalog stores. Other formats keep the declared order.
+    val fields = (if (UCSingleCatalog.FILE_SOURCE_FORMATS.contains(t.getDataSourceFormat)) {
+      dataCols ++ sortedPartitionCols
+    } else {
+      columns
+    }).map(toStructField).toArray
     val locationUri = CatalogUtils.stringToURI(t.getStorageLocation)
     val tableId = t.getTableId
 
@@ -1065,7 +1229,18 @@ private[spark] class UCProxy(
       enableServerSidePlanningConfig(identifier)
     }
 
-    val storageProperties = (t.getProperties.asScala.toMap ++ extraSerdeProps).asJava
+    val isDelta = t.getDataSourceFormat == DataSourceFormat.DELTA
+    // Delta tables keep all UC properties as storage properties, unchanged (Delta reads
+    // UC_TABLE_ID_KEY there), and take their comment and table properties from the Delta log.
+    // Other formats split them like Spark's session catalog: OPTIONS become reader and writer
+    // options, and the rest, minus Spark's bare duplicate of each option, are table properties.
+    val (tableProperties, dataSourceOptions) = if (isDelta) {
+      (Map.empty[String, String], t.getProperties.asScala.toMap)
+    } else {
+      (UCTableProperties.tablePropertiesWithoutOptions(t.getProperties).asScala.toMap,
+        UCTableProperties.dataSourceOptions(t.getProperties).asScala.toMap)
+    }
+    val storageProperties = (dataSourceOptions ++ extraSerdeProps).asJava
     val sparkTable = CatalogTable(
       identifier,
       tableType = if (t.getTableType == TableType.MANAGED) {
@@ -1077,9 +1252,11 @@ private[spark] class UCProxy(
         locationUri, storageProperties),
       schema = StructType(fields),
       provider = Some(t.getDataSourceFormat.getValue.toLowerCase()),
+      properties = tableProperties,
+      comment = if (isDelta) None else Option(t.getComment),
       createTime = t.getCreatedAt,
       tracksPartitionsInCatalog = false,
-      partitionColumnNames = partitionCols.sortBy(_._2).map(_._1).toSeq
+      partitionColumnNames = sortedPartitionCols.map(_.getName)
     )
     // Spark separates table lookup and data source resolution. To support Spark native data
     // sources, here we return the `V1Table` which only contains the table metadata. Spark will
@@ -1088,7 +1265,11 @@ private[spark] class UCProxy(
   }
 
   private[spark] def toStructField(col: ColumnInfo): StructField =
-    StructField(col.getName, DataType.fromDDL(col.getTypeText), col.getNullable)
+    StructField(
+      col.getName,
+      DataType.fromDDL(col.getTypeText),
+      col.getNullable,
+      UCColumnConversions.metadataOf(col.getName, col.getTypeJson))
       .withComment(col.getComment)
 
   private[spark] def asV1Table(catalogTable: CatalogTable): Table = {
@@ -1100,12 +1281,10 @@ private[spark] class UCProxy(
 
   /**
    * Spark 4.2's `TableCatalog` made `createTable(ident, TableInfo)` the canonical entry
-   * point; this legacy 4-arg method carries all the create-table logic, which keeps the diff
-   * vs. main scoped to "add the new overload + 409 -> TableAlreadyExistsException catch required
-   * by the relation catalog's active-rejection contract".
+   * point; this legacy 4-arg method carries all the create-table logic.
    */
   override def createTable(ident: Identifier, schema: StructType, partitions: Array[Transform], properties: util.Map[String, String]): Table = {
-    UCSingleCatalog.checkUnsupportedNestedNamespace(ident.namespace())
+    UCSingleCatalog.checkSingleLevelNamespace(ident)
     UCSingleCatalog.requireProviderSpecified("CREATE TABLE", properties)
 
     val createTable = new CreateTable()
@@ -1147,10 +1326,18 @@ private[spark] class UCProxy(
       if (partitionIdx >= 0) column.setPartitionIndex(partitionIdx)
       column
     }
-    val comment = Option(properties.get(TableCatalog.PROP_COMMENT))
+    val dataSourceFormat = convertDatasourceFormat(format)
+    // Spark also passes each OPTIONS entry without the `option.` prefix, so OPTIONS (comment '#')
+    // arrives as the table comment unless a COMMENT clause replaced it. Non-Delta tables drop that
+    // bare copy here, as they do on load. Spark passes the same properties for an explicit COMMENT
+    // with the same value, so that description is also dropped.
+    val comment = Option(properties.get(TableCatalog.PROP_COMMENT)).filterNot { _ =>
+      dataSourceFormat != DataSourceFormat.DELTA &&
+        UCTableProperties.isBareCopyOfOption(properties, TableCatalog.PROP_COMMENT)
+    }
     comment.foreach(createTable.setComment(_))
     createTable.setColumns(columns)
-    createTable.setDataSourceFormat(convertDatasourceFormat(format))
+    createTable.setDataSourceFormat(dataSourceFormat)
     // Drop V2 reserved keys, vended fs.* credentials, and Spark Hive-metastore schema JSON.
     // Same deny-list as createView; see UCTableProperties.shouldPersistProperty.
     val propertiesToServer = properties.view
@@ -1160,12 +1347,14 @@ private[spark] class UCProxy(
     try {
       tablesApi.createTable(createTable)
     } catch {
-      // RelationCatalog's active-rejection contract: createTable must throw
-      // TableAlreadyExistsException when a view (or another table, race) already sits at
-      // `ident`. UC returns 409 in both cases.
-      case e: ApiException if e.getCode == 409 =>
+      // Spark ignores only TableAlreadyExistsException for CREATE TABLE IF NOT EXISTS, and
+      // RelationCatalog requires it when a view (or a table created concurrently) holds `ident`.
+      case e: ApiException if UCSingleCatalog.isTableAlreadyExists(e) =>
         throw new TableAlreadyExistsException(ident)
+      case e: ApiException if UCSingleCatalog.isNamespaceNotFound(e) =>
+        throw new NoSuchNamespaceException(Array(this.name, ident.namespace().head))
     }
+    invalidateTable(ident)
     loadTable(ident)
   }
 
@@ -1255,7 +1444,29 @@ private[spark] class UCProxy(
     // `deleteTable` returns the (empty) response body, not an HTTP status; a real failure throws
     // ApiException. Issue the delete for its side effect and report success.
     tablesApi.deleteTable(UCSingleCatalog.fullTableNameForApi(this.name, ident))
+    invalidateTable(ident)
     true
+  }
+
+  /**
+   * Drops the relation Spark caches for a table this catalog loads as a [[V1Table]], so the next
+   * read uses the table's current location. Spark caches that relation under the table's name and,
+   * unlike for its built-in session catalog, never drops it when a catalog plugin drops, creates
+   * or refreshes the table. Only the active session's entry is dropped: another session that read
+   * the table keeps reading its old location until it refreshes the table.
+   */
+  override def invalidateTable(ident: Identifier): Unit = {
+    if (UCSingleCatalog.isAddressableTableName(ident)) {
+      SparkSession.getActiveSession match {
+        case Some(spark) =>
+          // Must match the identifier `loadV1Table` builds, which Spark keys the relation by.
+          spark.sessionState.catalog.invalidateCachedTable(
+            QualifiedTableName(name(), ident.namespace().head, ident.name()))
+        case None =>
+          logWarning(
+            s"No active SparkSession, so the cached relation of table $ident was not invalidated.")
+      }
+    }
   }
 
   // UC OSS does not currently expose a rename endpoint for tables or views; stub until UC adds
@@ -1268,7 +1479,8 @@ private[spark] class UCProxy(
     val schemas = ArrayBuffer.empty[Array[String]]
     var pageToken: String = null
     do {
-      val response = schemasApi.listSchemas(name, /* limit */ 0, pageToken)
+      val response = schemasApi.listSchemas(
+        name, /* limit */ 0, pageToken, /* includeBrowse = */ false)
       schemas ++= response.getSchemas.asScala.map(schema => Array(schema.getName))
       pageToken = response.getNextPageToken
     } while (pageToken != null && pageToken.nonEmpty)
@@ -1280,9 +1492,9 @@ private[spark] class UCProxy(
   }
 
   override def loadNamespaceMetadata(namespace: Array[String]): util.Map[String, String] = {
-    UCSingleCatalog.checkUnsupportedNestedNamespace(namespace)
+    UCSingleCatalog.checkSingleLevelNamespace(namespace)
     val schema = try {
-      schemasApi.getSchema(name + "." + namespace(0))
+      schemasApi.getSchema(name + "." + namespace(0), /* includeBrowse = */ false)
     } catch {
       case e: ApiException if e.getCode == 404 =>
         throw new NoSuchNamespaceException(namespace)
@@ -1298,15 +1510,20 @@ private[spark] class UCProxy(
     metadata(SchemaInfo.JSON_PROPERTY_CREATED_AT) = if (schema.getCreatedAt != null) {schema.getCreatedAt.toString} else {"null"}
     metadata(SchemaInfo.JSON_PROPERTY_UPDATED_AT) = if (schema.getUpdatedAt != null) {schema.getUpdatedAt.toString} else {"null"}
     metadata(SchemaInfo.JSON_PROPERTY_SCHEMA_ID) = schema.getSchemaId
+    Option(schema.getStorageRoot).foreach(metadata(SupportsNamespaces.PROP_LOCATION) = _)
     metadata.asJava
   }
 
   override def createNamespace(namespace: Array[String], metadata: util.Map[String, String]): Unit = {
-    UCSingleCatalog.checkUnsupportedNestedNamespace(namespace)
+    UCSingleCatalog.checkSingleLevelNamespace(namespace)
     val createSchema = new CreateSchema()
     createSchema.setCatalogName(this.name)
     createSchema.setName(namespace.head)
-    createSchema.setProperties(metadata)
+    // COMMENT and LOCATION are schema fields in UC, not properties
+    val properties = new util.HashMap[String, String](metadata)
+    Option(properties.remove(SupportsNamespaces.PROP_COMMENT)).foreach(createSchema.setComment)
+    Option(properties.remove(SupportsNamespaces.PROP_LOCATION)).foreach(createSchema.setStorageRoot)
+    createSchema.setProperties(properties)
     // Spark 4.2 removed the namespaceExists() pre-check from CreateNamespaceExec. It relies on the
     // catalog throwing NamespaceAlreadyExistsException for IF NOT EXISTS handling. On Spark 4.0/4.1
     // the pre-check prevents this path.
@@ -1325,7 +1542,7 @@ private[spark] class UCProxy(
   }
 
   override def dropNamespace(namespace: Array[String], cascade: Boolean): Boolean = {
-    UCSingleCatalog.checkUnsupportedNestedNamespace(namespace)
+    UCSingleCatalog.checkSingleLevelNamespace(namespace)
     schemasApi.deleteSchema(name + "." + namespace.head, cascade)
     true
   }

@@ -2,27 +2,66 @@ package io.unitycatalog.server.persist;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.atLeastOnce;
+import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.doReturn;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.spy;
+import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.when;
 
+import com.linecorp.armeria.common.HttpMethod;
+import com.linecorp.armeria.common.HttpRequest;
+import com.linecorp.armeria.common.util.SafeCloseable;
+import com.linecorp.armeria.server.ServiceRequestContext;
+import io.unitycatalog.server.auth.AllowingAuthorizer;
 import io.unitycatalog.server.cleanup.StorageCleanupTestSupport;
 import io.unitycatalog.server.exception.BaseException;
+import io.unitycatalog.server.exception.ErrorCode;
 import io.unitycatalog.server.model.DataSourceFormat;
+import io.unitycatalog.server.model.GcpOauthToken;
 import io.unitycatalog.server.model.TableType;
+import io.unitycatalog.server.model.TemporaryCredentials;
 import io.unitycatalog.server.persist.dao.CatalogInfoDAO;
+import io.unitycatalog.server.persist.dao.ColumnInfoDAO;
 import io.unitycatalog.server.persist.dao.SchemaInfoDAO;
 import io.unitycatalog.server.persist.dao.StorageCleanupTaskDAO;
 import io.unitycatalog.server.persist.dao.TableInfoDAO;
-import io.unitycatalog.server.persist.utils.HibernateConfigurator;
+import io.unitycatalog.server.persist.utils.FileOperations;
+import io.unitycatalog.server.persist.utils.RepositoryUtils;
 import io.unitycatalog.server.persist.utils.TransactionManager;
+import io.unitycatalog.server.service.IcebergRestCatalogService;
+import io.unitycatalog.server.service.credential.CloudCredentialVendor;
+import io.unitycatalog.server.service.credential.CredentialContext;
+import io.unitycatalog.server.service.iceberg.MetadataService;
+import io.unitycatalog.server.service.iceberg.TableConfigService;
+import io.unitycatalog.server.testdatabase.SupportedDatabase;
+import io.unitycatalog.server.testdatabase.TempDatabase;
+import io.unitycatalog.server.testdatabase.TestDatabase;
 import io.unitycatalog.server.utils.NormalizedURL;
 import io.unitycatalog.server.utils.ServerProperties;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.Date;
 import java.util.List;
+import java.util.Map;
+import java.util.Optional;
 import java.util.Properties;
 import java.util.UUID;
 import java.util.function.Function;
+import org.apache.iceberg.PartitionSpec;
+import org.apache.iceberg.Schema;
+import org.apache.iceberg.TableMetadata;
+import org.apache.iceberg.TableMetadataParser;
+import org.apache.iceberg.io.FileIO;
+import org.apache.iceberg.io.InputFile;
+import org.apache.iceberg.rest.responses.LoadTableResponse;
+import org.apache.iceberg.types.Types;
+import org.hibernate.Session;
 import org.hibernate.SessionFactory;
+import org.hibernate.Transaction;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -35,20 +74,19 @@ class ManagedTableCleanupTaskTest {
   @TempDir Path tempDir;
 
   private SessionFactory sessionFactory;
+  @TempDatabase private TestDatabase testDatabase;
   private Repositories repositories;
+  private ServerProperties serverProperties;
   private UUID schemaId;
 
   @BeforeEach
   void setUp() {
     Properties properties = new Properties();
     properties.setProperty("server.env", "test");
-    ServerProperties serverProperties = new ServerProperties(properties);
-    Properties hibernateProperties =
-        HibernateConfigurator.setupHibernateProperties(serverProperties);
-    hibernateProperties.setProperty(
-        "hibernate.connection.url", "jdbc:h2:mem:" + UUID.randomUUID() + ";DB_CLOSE_DELAY=-1");
-    sessionFactory = new HibernateConfigurator(hibernateProperties).getSessionFactory();
-    repositories = new Repositories(sessionFactory, serverProperties);
+    StorageCleanupTestSupport.captureAuditRecords(properties);
+    serverProperties = new ServerProperties(properties);
+    sessionFactory = testDatabase.sessionFactory();
+    repositories = StorageCleanupTestSupport.auditedRepositories(sessionFactory, serverProperties);
 
     UUID catalogId = UUID.randomUUID();
     schemaId = UUID.randomUUID();
@@ -72,7 +110,8 @@ class ManagedTableCleanupTaskTest {
 
   @AfterEach
   void tearDown() {
-    sessionFactory.close();
+    // Every test here, including the rolled-back and cascading drops, records exactly its tasks.
+    StorageCleanupTestSupport.assertQueueCleanupRecordsMatchTasks(sessionFactory);
   }
 
   @Test
@@ -189,6 +228,363 @@ class ManagedTableCleanupTaskTest {
     // present, and the pre-existing task keeps its original location.
     assertThat(findTable(table.getId())).isNotNull();
     assertThat(findTask(table.getId()).getStorageLocation()).isEqualTo(existingTaskLocation);
+  }
+
+  @Test
+  void dropBlockedByCommitLockIsUnavailable() {
+    TableInfoDAO table = createTableWithColumn("locked_table");
+    TableRepository impatientTables = impatientRepositories().getTableRepository();
+
+    try (Session commit = sessionFactory.openSession()) {
+      Transaction tx = commit.beginTransaction();
+      lockAndReplaceColumns(commit, table);
+      // The drop stops at the table lock and fails as UNAVAILABLE, which every API reports as a
+      // retriable 503 (see ErrorCodeTest). A drop that deleted the columns before taking the lock
+      // would block on the column rows this commit replaced and fail as INTERNAL instead.
+      assertThatThrownBy(() -> impatientTables.deleteTable(CATALOG, SCHEMA, table.getName()))
+          .isInstanceOfSatisfying(
+              BaseException.class,
+              e -> assertThat(e.getErrorCode()).isEqualTo(ErrorCode.UNAVAILABLE));
+      tx.rollback();
+    }
+    assertThat(findTable(table.getId())).isNotNull();
+  }
+
+  @Test
+  void forceSchemaDeleteBlockedByCommitLockDeletesNothing() {
+    TableInfoDAO table = createTableWithColumn("locked_table");
+    SchemaRepository impatientSchemas = impatientRepositories().getSchemaRepository();
+
+    try (Session commit = sessionFactory.openSession()) {
+      Transaction tx = commit.beginTransaction();
+      lockAndReplaceColumns(commit, table);
+      // One locked table fails the whole force delete, which runs in a single transaction.
+      assertThatThrownBy(() -> impatientSchemas.deleteSchema(CATALOG + "." + SCHEMA, true))
+          .isInstanceOfSatisfying(
+              BaseException.class,
+              e -> assertThat(e.getErrorCode()).isEqualTo(ErrorCode.UNAVAILABLE));
+      tx.rollback();
+    }
+    assertThat(findTable(table.getId())).isNotNull();
+    try (Session session = sessionFactory.openSession()) {
+      assertThat(session.get(SchemaInfoDAO.class, schemaId)).isNotNull();
+    }
+  }
+
+  @Test
+  void unregisterReadsCloudMetadataWithOneDatabaseConnection() throws Exception {
+    TableInfoDAO table =
+        createTable("cloud_unregister", TableType.MANAGED, id -> "gs://bucket/tables/" + id);
+    String metadataLocation = table.getUrl() + "/metadata/00000.metadata.json";
+    setIcebergState(table, TableType.MANAGED, DataSourceFormat.ICEBERG, metadataLocation);
+    Path metadataFile = tempDir.resolve("00000.metadata.json");
+    TableMetadata metadata =
+        TableMetadata.newTableMetadata(
+            new Schema(Types.NestedField.required(1, "id", Types.LongType.get())),
+            PartitionSpec.unpartitioned(),
+            table.getUrl(),
+            Map.of());
+    TableMetadataParser.write(
+        metadata, org.apache.iceberg.Files.localOutput(metadataFile.toFile()));
+    InputFile input = spy(org.apache.iceberg.Files.localInput(metadataFile.toFile()));
+    doReturn(metadataLocation).when(input).location();
+    CloudCredentialVendor cloudVendor = mock();
+    when(cloudVendor.vendCredential(any()))
+        .thenReturn(
+            new TemporaryCredentials().gcpOauthToken(new GcpOauthToken().oauthToken("test-token")));
+    Properties poolProperties = testDatabase.hibernateProperties();
+    poolProperties.setProperty("hibernate.hikari.maximumPoolSize", "1");
+    poolProperties.setProperty("hibernate.hikari.minimumIdle", "1");
+    poolProperties.setProperty("hibernate.hikari.connectionTimeout", "500");
+    SessionFactory singleConnection =
+        testDatabase.openHibernateConfigurator(poolProperties).getSessionFactory();
+    Repositories cloudRepositories =
+        new Repositories(
+            singleConnection,
+            serverProperties,
+            cloudVendor,
+            operations -> {
+              FileOperations decorated = spy(operations);
+              doAnswer(
+                      invocation -> {
+                        // Keep credential lookup and FileIO construction real; only file reads stay
+                        // local.
+                        FileIO fileIO = spy((FileIO) invocation.callRealMethod());
+                        doReturn(input).when(fileIO).newInputFile(metadataLocation);
+                        return fileIO;
+                      })
+                  .when(decorated)
+                  .getFileIO(NormalizedURL.from(table.getUrl()), CredentialContext.READ_ONLY);
+              return decorated;
+            });
+    FileOperations operations = cloudRepositories.getFileOperations();
+    IcebergRestCatalogService service =
+        new IcebergRestCatalogService(
+            new AllowingAuthorizer(),
+            new TableConfigService(operations),
+            new MetadataService(operations),
+            cloudRepositories,
+            serverProperties);
+
+    LoadTableResponse response = service.unregisterTable(CATALOG, SCHEMA, table.getName());
+
+    assertThat(response.metadataLocation()).isEqualTo(metadataLocation);
+    assertThat(response.tableMetadata().uuid()).isEqualTo(metadata.uuid());
+    assertThat(findTable(table.getId())).isNull();
+    assertThat(allTasks()).isEmpty();
+    verify(cloudVendor, atLeastOnce()).vendCredential(any());
+  }
+
+  @Test
+  void unregisterWaitingForCommitRejectsStaleMetadataThenSucceedsOnRetry() throws Exception {
+    TableInfoDAO table = createTableWithColumn("unregister");
+    setIcebergState(table, TableType.MANAGED, DataSourceFormat.ICEBERG, "metadata-before.json");
+    TableRepository tables = repositories.getTableRepository();
+    TableRepository.IcebergTableState before =
+        tables.getManagedIcebergTableState(CATALOG, SCHEMA, table.getName());
+    assertThatThrownBy(
+            () ->
+                testDatabase.runBlockedByHeldWrite(
+                    commit -> {
+                      lockAndReplaceColumns(commit, table);
+                      commit
+                          .get(TableInfoDAO.class, table.getId())
+                          .setIcebergMetadataLocation("metadata-final.json");
+                    },
+                    () ->
+                        tables.unregisterManagedIcebergTable(
+                            CATALOG,
+                            SCHEMA,
+                            table.getName(),
+                            before.tableId(),
+                            before.metadataLocation())))
+        .isInstanceOfSatisfying(
+            BaseException.class, e -> assertThat(e.getErrorCode()).isEqualTo(ErrorCode.UNAVAILABLE))
+        .hasMessage(
+            "Table changed while reading metadata: catalog.schema.unregister; retry unregister.");
+    assertThat(findTable(table.getId()).getIcebergMetadataLocation())
+        .isEqualTo("metadata-final.json");
+    assertThat(allTasks()).isEmpty();
+
+    TableRepository.IcebergTableState current =
+        tables.getManagedIcebergTableState(CATALOG, SCHEMA, table.getName());
+    TableInfoDAO unregistered =
+        tables.unregisterManagedIcebergTable(
+            CATALOG, SCHEMA, table.getName(), current.tableId(), current.metadataLocation());
+
+    assertThat(unregistered.getIcebergMetadataLocation()).isEqualTo("metadata-final.json");
+    assertThat(findTable(table.getId())).isNull();
+    assertThat(allTasks()).isEmpty();
+  }
+
+  @Test
+  void unregisterRejectsAReplacementTableWithTheSameMetadataPointer() {
+    TableInfoDAO original = createTableWithColumn("replaced");
+    setIcebergState(original, TableType.MANAGED, DataSourceFormat.ICEBERG, "metadata.json");
+    TableRepository tables = repositories.getTableRepository();
+    tables.unregisterManagedIcebergTable(
+        CATALOG, SCHEMA, original.getName(), original.getId(), "metadata.json");
+    TableInfoDAO replacement = createTableWithColumn(original.getName());
+    setIcebergState(replacement, TableType.MANAGED, DataSourceFormat.ICEBERG, "metadata.json");
+
+    assertThatThrownBy(
+            () ->
+                tables.unregisterManagedIcebergTable(
+                    CATALOG, SCHEMA, original.getName(), original.getId(), "metadata.json"))
+        .isInstanceOfSatisfying(
+            BaseException.class, e -> assertThat(e.getErrorCode()).isEqualTo(ErrorCode.UNAVAILABLE))
+        .hasMessage(
+            "Table changed while reading metadata: catalog.schema.replaced; retry unregister.");
+    assertThat(findTable(replacement.getId())).isNotNull();
+    assertThat(allTasks()).isEmpty();
+  }
+
+  @Test
+  void unregisterRejectsOtherTypesAndMissingMetadata() {
+    TableInfoDAO table = createTableWithColumn("unsupported");
+    TableRepository tables = repositories.getTableRepository();
+    for (TableType type : List.of(TableType.MANAGED, TableType.EXTERNAL)) {
+      for (DataSourceFormat format : List.of(DataSourceFormat.ICEBERG, DataSourceFormat.DELTA)) {
+        if (type == TableType.MANAGED && format == DataSourceFormat.ICEBERG) {
+          continue;
+        }
+        setIcebergState(table, type, format, "metadata.json");
+        for (Runnable operation :
+            List.<Runnable>of(
+                () -> tables.getManagedIcebergTableState(CATALOG, SCHEMA, table.getName()),
+                () ->
+                    tables.unregisterManagedIcebergTable(
+                        CATALOG, SCHEMA, table.getName(), table.getId(), "metadata.json"))) {
+          assertThatThrownBy(operation::run)
+              .isInstanceOfSatisfying(
+                  BaseException.class,
+                  e -> assertThat(e.getErrorCode()).isEqualTo(ErrorCode.INVALID_ARGUMENT))
+              .hasMessage(
+                  "Only managed Iceberg tables can be unregistered: catalog.schema.unsupported");
+        }
+        assertThat(findTable(table.getId())).isNotNull();
+      }
+    }
+    setIcebergState(table, TableType.MANAGED, DataSourceFormat.ICEBERG, null);
+    assertThatThrownBy(() -> tables.getManagedIcebergTableState(CATALOG, SCHEMA, table.getName()))
+        .isInstanceOfSatisfying(
+            BaseException.class,
+            e -> assertThat(e.getErrorCode()).isEqualTo(ErrorCode.TABLE_NOT_FOUND))
+        .hasMessage("Table not found: " + table.getName());
+    for (String name : List.of(table.getName(), "missing")) {
+      assertThatThrownBy(
+              () ->
+                  tables.unregisterManagedIcebergTable(
+                      CATALOG, SCHEMA, name, table.getId(), "metadata.json"))
+          .isInstanceOfSatisfying(
+              BaseException.class,
+              e -> assertThat(e.getErrorCode()).isEqualTo(ErrorCode.TABLE_NOT_FOUND))
+          .hasMessage("Table not found: " + name);
+    }
+    assertThat(findTable(table.getId())).isNotNull();
+    assertThat(allTasks()).isEmpty();
+  }
+
+  @Test
+  void commitReadBeforeUnregisterCannotCommitAfterIt() {
+    TableInfoDAO table = createTableWithColumn("unregistered");
+    setIcebergState(table, TableType.MANAGED, DataSourceFormat.ICEBERG, "metadata.json");
+    TableRepository tables = spy(repositories.getTableRepository());
+    doAnswer(
+            invocation -> {
+              TableInfoDAO read = (TableInfoDAO) invocation.callRealMethod();
+              assertThat(read.getId()).isEqualTo(table.getId());
+              repositories
+                  .getTableRepository()
+                  .unregisterManagedIcebergTable(
+                      CATALOG, SCHEMA, table.getName(), table.getId(), "metadata.json");
+              return read;
+            })
+        .when(tables)
+        .findBySchemaIdAndName(any(), eq(schemaId), eq(table.getName()));
+
+    try (SafeCloseable ignored =
+        ServiceRequestContext.of(HttpRequest.of(HttpMethod.POST, "/")).push()) {
+      assertThatThrownBy(
+              () ->
+                  tables.commitIcebergTable(
+                      CATALOG,
+                      SCHEMA,
+                      table.getName(),
+                      "metadata.json",
+                      NormalizedURL.from(table.getUrl() + "/metadata-final.json"),
+                      List.of(),
+                      Map.of()))
+          .isInstanceOfSatisfying(
+              BaseException.class,
+              e -> assertThat(e.getErrorCode()).isEqualTo(ErrorCode.TABLE_NOT_FOUND))
+          .hasMessage("Table not found: catalog.schema.unregistered");
+    }
+    assertThat(findTable(table.getId())).isNull();
+    assertThat(allTasks()).isEmpty();
+  }
+
+  private void setIcebergState(
+      TableInfoDAO table, TableType type, DataSourceFormat format, String metadataLocation) {
+    TransactionManager.executeWithTransaction(
+        sessionFactory,
+        session -> {
+          TableInfoDAO dao = session.get(TableInfoDAO.class, table.getId());
+          dao.setType(type.getValue());
+          dao.setDataSourceFormat(format.getValue());
+          dao.setIcebergMetadataLocation(metadataLocation);
+          return null;
+        },
+        "Failed to set test Iceberg table state",
+        /* readOnly= */ false);
+  }
+
+  @Test
+  void commitOnATableDroppedAfterItWasReadIsNotFound() {
+    TableInfoDAO table = createTableWithColumn("dropped_table");
+    String fullName = CATALOG + "." + SCHEMA + "." + table.getName();
+
+    try (Session commit = sessionFactory.openSession()) {
+      Transaction tx = commit.beginTransaction();
+      TableInfoDAO read = commit.get(TableInfoDAO.class, table.getId());
+      // The drop commits before this commit takes the lock; reading takes no lock, so it does not
+      // wait.
+      repositories.getTableRepository().deleteTable(CATALOG, SCHEMA, table.getName());
+      assertThatThrownBy(
+              () ->
+                  RepositoryUtils.lockTableForCommit(
+                      commit,
+                      read,
+                      read.getId(),
+                      Optional.of(fullName),
+                      ErrorCode.UPDATE_REQUIREMENT_CONFLICT))
+          .isInstanceOfSatisfying(
+              BaseException.class,
+              e -> assertThat(e.getErrorCode()).isEqualTo(ErrorCode.TABLE_NOT_FOUND))
+          .hasMessage("Table not found: " + fullName);
+      tx.rollback();
+    }
+  }
+
+  /**
+   * Repositories on this database whose connections give up waiting for a lock quickly (50 ms; 1 s
+   * on MySQL, its minimum).
+   */
+  private Repositories impatientRepositories() {
+    Properties impatient = testDatabase.hibernateProperties();
+    impatient.setProperty("hibernate.hbm2ddl.auto", "none");
+    // Set on the URL, not with SET: a PostgreSQL SET is undone when its transaction rolls back.
+    impatient.setProperty(
+        "hibernate.connection.url",
+        testDatabase.jdbcUrl()
+            + switch (SupportedDatabase.selected()) {
+              case H2 -> ";LOCK_TIMEOUT=50";
+              case POSTGRES_18 -> "?options=-c%20lock_timeout%3D50";
+              case MYSQL_8 -> "?sessionVariables=innodb_lock_wait_timeout=1";
+            });
+    return StorageCleanupTestSupport.auditedRepositories(
+        testDatabase.openHibernateConfigurator(impatient).getSessionFactory(), serverProperties);
+  }
+
+  /** Takes the table lock in {@code commit} and, like a commit, replaces the table's columns. */
+  private static void lockAndReplaceColumns(Session commit, TableInfoDAO table) {
+    TableInfoDAO locked = commit.get(TableInfoDAO.class, table.getId());
+    RepositoryUtils.lockTableForCommit(
+        commit, locked, locked.getId(), Optional.empty(), ErrorCode.UPDATE_REQUIREMENT_CONFLICT);
+    locked.getColumns().clear();
+    commit.flush();
+    locked.getColumns().add(column(locked, "replacement"));
+    commit.flush();
+  }
+
+  private TableInfoDAO createTableWithColumn(String name) {
+    TableInfoDAO table =
+        createTable(
+            name,
+            TableType.EXTERNAL,
+            id -> tempDir.resolve("external").resolve(id.toString()).toString());
+    TransactionManager.executeWithTransaction(
+        sessionFactory,
+        session -> {
+          session.persist(column(session.get(TableInfoDAO.class, table.getId()), "original"));
+          return null;
+        },
+        "Failed to add test column",
+        /* readOnly= */ false);
+    return table;
+  }
+
+  private static ColumnInfoDAO column(TableInfoDAO table, String name) {
+    return ColumnInfoDAO.builder()
+        .id(UUID.randomUUID())
+        .name(name)
+        .table(table)
+        .ordinalPosition((short) 0)
+        .typeText("int")
+        .typeJson("{\"name\":\"" + name + "\",\"type\":\"integer\",\"nullable\":true}")
+        .typeName("INT")
+        .nullable(true)
+        .build();
   }
 
   private TableInfoDAO createTable(

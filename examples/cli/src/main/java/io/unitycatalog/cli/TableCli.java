@@ -12,6 +12,7 @@ import io.unitycatalog.cli.utils.CliException;
 import io.unitycatalog.cli.utils.CliParams;
 import io.unitycatalog.cli.utils.CliUtils;
 import io.unitycatalog.cli.utils.FileOperations;
+import io.unitycatalog.cli.utils.Pagination;
 import io.unitycatalog.client.ApiClient;
 import io.unitycatalog.client.ApiException;
 import io.unitycatalog.client.api.TablesApi;
@@ -21,6 +22,7 @@ import io.unitycatalog.client.model.CreateStagingTable;
 import io.unitycatalog.client.model.CreateTable;
 import io.unitycatalog.client.model.DataSourceFormat;
 import io.unitycatalog.client.model.GenerateTemporaryTableCredential;
+import io.unitycatalog.client.model.ListTablesResponse;
 import io.unitycatalog.client.model.StagingTableInfo;
 import io.unitycatalog.client.model.TableInfo;
 import io.unitycatalog.client.model.TableOperation;
@@ -36,7 +38,8 @@ public class TableCli {
   private static final ObjectMapper objectMapper = CliUtils.getObjectMapper();
   private static ObjectWriter objectWriter;
 
-  public static void handle(CommandLine cmd, ApiClient apiClient, String authToken)
+  public static void handle(
+      CommandLine cmd, ApiClient apiClient, String serverUrl, String authToken)
       throws JsonProcessingException, ApiException {
     TablesApi tablesApi = new TablesApi(apiClient);
     TemporaryCredentialsApi temporaryCredentialsApi = new TemporaryCredentialsApi(apiClient);
@@ -45,7 +48,6 @@ public class TableCli {
     objectWriter = CliUtils.getObjectWriter(cmd);
     JSONObject json = CliUtils.createJsonFromOptions(cmd);
     String output = EMPTY;
-    String serverUrl = apiClient.getBaseUri();
     switch (subCommand) {
       case CliUtils.CREATE:
         output = createTable(tablesApi, temporaryCredentialsApi, json, serverUrl, authToken);
@@ -93,6 +95,7 @@ public class TableCli {
     // Set fields in json object for seamless deserialization
     List<ColumnInfo> columnInfoList =
         CliUtils.parseColumns(json.getString(CliParams.COLUMNS.getServerParam()));
+    DataSourceFormat dataSourceFormat = DataSourceFormat.valueOf(format.toUpperCase());
     CreateTable createTable =
         new CreateTable()
             .name(json.getString(CliParams.NAME.getServerParam()))
@@ -103,7 +106,7 @@ public class TableCli {
             .tableType(
                 TableType.valueOf(
                     json.getString(CliParams.TABLE_TYPE.getServerParam()).toUpperCase()))
-            .dataSourceFormat(DataSourceFormat.valueOf(format.toUpperCase()));
+            .dataSourceFormat(dataSourceFormat);
     TemporaryCredentials temporaryCredentials;
     String stagingTableId = null;
     if (createTable.getTableType() == TableType.EXTERNAL) {
@@ -129,7 +132,7 @@ public class TableCli {
         throw new CliException("Storage location is not allowed for managed tables");
       }
       // Create staging table if format is Delta
-      if (!DataSourceFormat.DELTA.name().equals(format.toUpperCase())) {
+      if (dataSourceFormat != DataSourceFormat.DELTA) {
         throw new CliException("Only Delta tables are supported for managed tables: " + format);
       }
       CreateStagingTable createStagingTable =
@@ -153,35 +156,37 @@ public class TableCli {
       throw new CliException("Unknown table type: " + createTable.getTableType());
     }
 
-    // try and initialize the directory and initiate Delta log at the location
-    try {
-      Map<String, String> deltaTableProperties =
-          DeltaKernelUtils.createDeltaTable(
-              createTable.getStorageLocation(),
-              columnInfoList,
-              temporaryCredentials,
-              stagingTableId,
-              serverUrl,
-              authToken,
-              createTable.getProperties());
-      if (createTable.getTableType() == TableType.MANAGED) {
-        // Use properties read back from the post-commit snapshot as the source of truth.
-        // They reflect what the kernel actually wrote (including user-specified properties).
-        createTable.setProperties(deltaTableProperties);
-      }
-    } catch (Exception e) {
-      if ((e instanceof TableAlreadyExistsException
-              || e.getCause() instanceof TableAlreadyExistsException)
-          && createTable.getTableType() == TableType.EXTERNAL) {
-        // A common pattern is that many tests would test the failure cases of table creation. But
-        // they often leave the Delta table on disk after failing to register a table in UC. Then
-        // they retry the table creation on the same location. This would allow those tests to
-        // continue. This will only happen to external tables as managed tables would have a unique
-        // new location allocated by UC.
-        // TODO confirm the schema of the existing table matches the schema of the new table
-      } else {
-        throw new CliException(
-            "Failed to create Delta table at " + createTable.getStorageLocation(), e);
+    // Other formats register files already at the location, so only Delta gets a transaction log.
+    if (dataSourceFormat == DataSourceFormat.DELTA) {
+      try {
+        Map<String, String> deltaTableProperties =
+            DeltaKernelUtils.createDeltaTable(
+                createTable.getStorageLocation(),
+                columnInfoList,
+                temporaryCredentials,
+                stagingTableId,
+                serverUrl,
+                authToken,
+                createTable.getProperties());
+        if (createTable.getTableType() == TableType.MANAGED) {
+          // Use properties read back from the post-commit snapshot as the source of truth.
+          // They reflect what the kernel actually wrote (including user-specified properties).
+          createTable.setProperties(deltaTableProperties);
+        }
+      } catch (Exception e) {
+        if ((e instanceof TableAlreadyExistsException
+                || e.getCause() instanceof TableAlreadyExistsException)
+            && createTable.getTableType() == TableType.EXTERNAL) {
+          // A common pattern is that many tests would test the failure cases of table creation.
+          // But they often leave the Delta table on disk after failing to register a table in UC.
+          // Then they retry the table creation on the same location. This would allow those tests
+          // to continue. This will only happen to external tables as managed tables would have a
+          // unique new location allocated by UC.
+          // TODO confirm the schema of the existing table matches the schema of the new table
+        } else {
+          throw new CliException(
+              "Failed to create Delta table at " + createTable.getStorageLocation(), e);
+        }
       }
     }
 
@@ -191,22 +196,16 @@ public class TableCli {
 
   private static String listTables(TablesApi tablesApi, JSONObject json)
       throws JsonProcessingException, ApiException {
-    int maxResults = 100;
-    if (json.has(CliParams.MAX_RESULTS.getServerParam())) {
-      maxResults = json.getInt(CliParams.MAX_RESULTS.getServerParam());
-    }
-    String pageToken = null;
-    if (json.has(CliParams.PAGE_TOKEN.getServerParam())) {
-      pageToken = json.getString(CliParams.PAGE_TOKEN.getServerParam());
-    }
+    String catalogName = json.getString(CliParams.CATALOG_NAME.getServerParam());
+    String schemaName = json.getString(CliParams.SCHEMA_NAME.getServerParam());
     return objectWriter.writeValueAsString(
-        tablesApi
-            .listTables(
-                json.getString(CliParams.CATALOG_NAME.getServerParam()),
-                json.getString(CliParams.SCHEMA_NAME.getServerParam()),
-                maxResults,
-                pageToken)
-            .getTables());
+        Pagination.listAllPages(
+            json,
+            (maxResults, pageToken) ->
+                tablesApi.listTables(
+                    catalogName, schemaName, maxResults, pageToken, /* includeBrowse= */ false),
+            ListTablesResponse::getTables,
+            ListTablesResponse::getNextPageToken));
   }
 
   private static String getTable(TablesApi tablesApi, JSONObject json)
@@ -216,7 +215,8 @@ public class TableCli {
         tablesApi.getTable(
             fullName,
             /* readStreamingTableAsManaged= */ true,
-            /* readMaterializedViewAsManaged= */ true));
+            /* readMaterializedViewAsManaged= */ true,
+            /* includeBrowse= */ false));
   }
 
   private static String readTable(
@@ -227,7 +227,8 @@ public class TableCli {
         tablesApi.getTable(
             fullTableName,
             /* readStreamingTableAsManaged= */ true,
-            /* readMaterializedViewAsManaged= */ true);
+            /* readMaterializedViewAsManaged= */ true,
+            /* includeBrowse= */ false);
     if (!DataSourceFormat.DELTA.equals(info.getDataSourceFormat())) {
       throw new CliException("Only Delta tables are supported for read operations");
     }
@@ -257,7 +258,8 @@ public class TableCli {
         tablesApi.getTable(
             fullTableName,
             /* readStreamingTableAsManaged= */ true,
-            /* readMaterializedViewAsManaged= */ true);
+            /* readMaterializedViewAsManaged= */ true,
+            /* includeBrowse= */ false);
     if (!DataSourceFormat.DELTA.equals(info.getDataSourceFormat())) {
       throw new CliException("Only Delta tables are supported for write operations");
     }

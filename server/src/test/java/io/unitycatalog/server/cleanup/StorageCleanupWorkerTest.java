@@ -12,20 +12,28 @@ import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
+import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
+import io.unitycatalog.server.exception.BaseException;
+import io.unitycatalog.server.exception.ErrorCode;
+import io.unitycatalog.server.observability.UcMetric;
+import io.unitycatalog.server.observability.UcMetricConstants;
+import io.unitycatalog.server.observability.UnityCatalogMetrics;
+import io.unitycatalog.server.persist.CleanupTaskRepository.Claim;
+import io.unitycatalog.server.persist.CleanupTaskRepository.CleanupFailureReport;
 import io.unitycatalog.server.persist.ManagedResourceType;
 import io.unitycatalog.server.persist.StorageCleanupTaskRepository;
-import io.unitycatalog.server.persist.StorageCleanupTaskRepository.Claim;
-import io.unitycatalog.server.persist.StorageCleanupTaskRepository.CleanupFailureReport;
 import io.unitycatalog.server.persist.utils.FileOperations;
 import io.unitycatalog.server.utils.CooperativeDeadline;
 import io.unitycatalog.server.utils.NormalizedURL;
 import io.unitycatalog.server.utils.ServerProperties;
+import io.unitycatalog.server.utils.TestUtils;
 import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.List;
+import java.util.Locale;
 import java.util.Optional;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
@@ -44,6 +52,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.MethodSource;
 import org.junit.jupiter.params.provider.ValueSource;
+import software.amazon.awssdk.services.sts.model.StsException;
 
 @SuppressWarnings("unchecked")
 class StorageCleanupWorkerTest {
@@ -65,13 +74,14 @@ class StorageCleanupWorkerTest {
   private final SupportsPrefixOperations fileIO = mock(SupportsPrefixOperations.class);
   private final Clock clock = mock(Clock.class);
   private final ServerProperties serverProperties = mock(ServerProperties.class);
+  private final SimpleMeterRegistry registry = new SimpleMeterRegistry();
   private StorageCleanupWorker worker;
 
   @BeforeEach
   void setUp() {
     setClaim(ManagedResourceType.TABLE, LOCATION.toString());
     when(clock.instant()).thenReturn(NOW);
-    when(fileOperations.getCleanupFileIO(eq(LOCATION), any())).thenReturn(fileIO);
+    when(fileOperations.getCleanupFileIO(eq(LOCATION), eq(RESOURCE_ID), any())).thenReturn(fileIO);
     when(fileIO.listPrefix(PREFIX)).thenReturn(List.of());
     when(serverProperties.getStorageCleanupPollInterval()).thenReturn(INTERVAL);
     when(serverProperties.getStorageCleanupLeaseDuration()).thenReturn(LEASE_DURATION);
@@ -90,6 +100,60 @@ class StorageCleanupWorkerTest {
     when(taskRepository.claim(LEASE_DURATION, INITIAL_DELAY)).thenReturn(Optional.empty());
     assertThat(worker.runOnce()).isFalse();
     verifyNoInteractions(fileOperations);
+    // Every result and resource type is registered at startup, with the documented tag values.
+    assertThat(registry.get(UcMetric.STORAGE_CLEANUP_ATTEMPTS.getMetricName()).counters())
+        .hasSize(2 * ManagedResourceType.values().length)
+        .allSatisfy(counter -> assertThat(counter.count()).isZero())
+        .extracting(counter -> counter.getId().getTag(UcMetricConstants.RESOURCE_TYPE))
+        .containsOnly("table", "volume", "registered_model", "model_version", "staging_table");
+  }
+
+  @Test
+  void tagsAttemptsWithTheResourceType() {
+    String location = "s3://bucket/" + ManagedResourceType.VOLUME.pathSegment() + "/" + RESOURCE_ID;
+    setClaim(ManagedResourceType.VOLUME, location);
+    when(fileOperations.getCleanupFileIO(eq(NormalizedURL.from(location)), eq(RESOURCE_ID), any()))
+        .thenReturn(fileIO);
+    when(fileIO.listPrefix(location + "/")).thenReturn(List.of());
+
+    assertThat(worker.runOnce()).isTrue();
+
+    assertThat(attempts(UcMetricConstants.SUCCESS, "volume")).isEqualTo(1.0);
+    assertThat(attempts(UcMetricConstants.SUCCESS, "table")).isZero();
+  }
+
+  @Test
+  void countsSuccessWhenLeaseExpiredBeforeFinish() {
+    when(taskRepository.finish(RESOURCE_ID, LEASE_TOKEN)).thenReturn(false);
+
+    assertThat(worker.runOnce()).isTrue();
+
+    verify(taskRepository, never()).reportFailure(any(), any(), any());
+    assertThat(attempts(UcMetricConstants.SUCCESS, ManagedResourceType.TABLE)).isEqualTo(1.0);
+    assertThat(attempts(UcMetricConstants.FAILURE, ManagedResourceType.TABLE)).isZero();
+  }
+
+  @Test
+  void countsFailureWhenFinishFails() {
+    when(taskRepository.finish(RESOURCE_ID, LEASE_TOKEN))
+        .thenThrow(new IllegalStateException("database unavailable"));
+
+    assertThat(worker.runOnce()).isTrue();
+
+    verify(taskRepository).reportFailure(eq(RESOURCE_ID), eq(LEASE_TOKEN), any());
+    assertThat(attempts(UcMetricConstants.FAILURE, ManagedResourceType.TABLE)).isEqualTo(1.0);
+    assertThat(attempts(UcMetricConstants.SUCCESS, ManagedResourceType.TABLE)).isZero();
+  }
+
+  @Test
+  void countsFailedAttemptEvenWhenReportingFails() {
+    doThrow(new IllegalStateException("boom")).when(fileIO).deletePrefix(PREFIX);
+    when(taskRepository.reportFailure(any(), any(), any()))
+        .thenThrow(new IllegalStateException("database unavailable"));
+
+    assertThatThrownBy(worker::runOnce).hasMessage("database unavailable");
+
+    assertThat(attempts(UcMetricConstants.FAILURE, ManagedResourceType.TABLE)).isEqualTo(1.0);
   }
 
   @Test
@@ -110,6 +174,8 @@ class StorageCleanupWorkerTest {
     verify(fileIO).close();
     verify(taskRepository).finish(RESOURCE_ID, LEASE_TOKEN);
     verify(taskRepository, never()).reportFailure(any(), any(), any());
+    assertThat(attempts(UcMetricConstants.SUCCESS, ManagedResourceType.TABLE)).isEqualTo(1.0);
+    assertThat(attempts(UcMetricConstants.FAILURE, ManagedResourceType.TABLE)).isZero();
   }
 
   @Test
@@ -126,6 +192,20 @@ class StorageCleanupWorkerTest {
     when(fileIO.listPrefix(PREFIX)).thenReturn(List.of(new FileInfo(PREFIX + "remaining", 1, 1)));
     assertThat(worker.runOnce()).isTrue();
     verifyFailure("Storage cleanup failed: IllegalStateException");
+  }
+
+  @Test
+  void recordsTheCauseOfAGeneralError() {
+    // For example a failed AssumeRole while vending the cleanup credentials.
+    doThrow(
+            new BaseException(
+                ErrorCode.INTERNAL,
+                "Failed to vend temporary storage credentials.",
+                StsException.builder().message("secret").build()))
+        .when(fileIO)
+        .deletePrefix(PREFIX);
+    assertThat(worker.runOnce()).isTrue();
+    verifyFailure("Storage cleanup failed: INTERNAL caused by StsException");
   }
 
   @Test
@@ -154,7 +234,7 @@ class StorageCleanupWorkerTest {
 
   @Test
   void checksDeadlineAfterCredentialVending() {
-    when(fileOperations.getCleanupFileIO(eq(LOCATION), any()))
+    when(fileOperations.getCleanupFileIO(eq(LOCATION), eq(RESOURCE_ID), any()))
         .thenAnswer(
             ignored -> {
               when(clock.instant()).thenReturn(NOW.plus(ATTEMPT_TIMEOUT));
@@ -197,10 +277,10 @@ class StorageCleanupWorkerTest {
   @Test
   void stopInterruptsCleanupAndWaitsForReporting() throws Exception {
     CountDownLatch deletionStarted = new CountDownLatch(1);
-    when(fileOperations.getCleanupFileIO(eq(LOCATION), any()))
+    when(fileOperations.getCleanupFileIO(eq(LOCATION), eq(RESOURCE_ID), any()))
         .thenAnswer(
             invocation -> {
-              CooperativeDeadline deadline = invocation.getArgument(1);
+              CooperativeDeadline deadline = invocation.getArgument(2);
               doAnswer(
                       ignored -> {
                         deletionStarted.countDown();
@@ -462,7 +542,22 @@ class StorageCleanupWorkerTest {
 
   private StorageCleanupWorker newWorker(Duration attemptTimeout) {
     when(serverProperties.getStorageCleanupAttemptTimeout()).thenReturn(attemptTimeout);
-    return new StorageCleanupWorker(taskRepository, fileOperations, clock, serverProperties);
+    return new StorageCleanupWorker(
+        taskRepository, fileOperations, clock, serverProperties, new UnityCatalogMetrics(registry));
+  }
+
+  private double attempts(String result, ManagedResourceType type) {
+    return attempts(result, type.name().toLowerCase(Locale.ROOT));
+  }
+
+  private double attempts(String result, String resourceType) {
+    return TestUtils.counterCount(
+        registry,
+        UcMetric.STORAGE_CLEANUP_ATTEMPTS,
+        UcMetricConstants.RESULT,
+        result,
+        UcMetricConstants.RESOURCE_TYPE,
+        resourceType);
   }
 
   private void setClaim(ManagedResourceType type, String location) {
@@ -474,5 +569,7 @@ class StorageCleanupWorkerTest {
     verify(taskRepository)
         .reportFailure(RESOURCE_ID, LEASE_TOKEN, new CleanupFailureReport(error, RETRY_BACKOFF));
     verify(taskRepository, never()).finish(eq(RESOURCE_ID), eq(LEASE_TOKEN));
+    assertThat(attempts(UcMetricConstants.FAILURE, ManagedResourceType.TABLE)).isEqualTo(1.0);
+    assertThat(attempts(UcMetricConstants.SUCCESS, ManagedResourceType.TABLE)).isZero();
   }
 }

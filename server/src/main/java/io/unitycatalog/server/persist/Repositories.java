@@ -1,6 +1,6 @@
 package io.unitycatalog.server.persist;
 
-import io.micrometer.core.instrument.composite.CompositeMeterRegistry;
+import io.unitycatalog.server.audit.Auditor;
 import io.unitycatalog.server.auth.decorator.KeyMapper;
 import io.unitycatalog.server.observability.UnityCatalogMetrics;
 import io.unitycatalog.server.persist.utils.ExternalLocationUtils;
@@ -9,8 +9,10 @@ import io.unitycatalog.server.persist.utils.FileOperationsImpl;
 import io.unitycatalog.server.service.credential.CachingCloudCredentialVendor;
 import io.unitycatalog.server.service.credential.CloudCredentialVendor;
 import io.unitycatalog.server.service.credential.StorageCredentialVendor;
+import io.unitycatalog.server.service.credential.StorageCredentialVendorImpl;
 import io.unitycatalog.server.utils.ServerProperties;
 import java.util.Objects;
+import java.util.Optional;
 import java.util.function.UnaryOperator;
 import lombok.Getter;
 import org.hibernate.SessionFactory;
@@ -24,6 +26,8 @@ public class Repositories {
   private final SessionFactory sessionFactory;
   private final ExternalLocationUtils externalLocationUtils;
   private final StorageCredentialVendor storageCredentialVendor;
+  // The vendor built here rather than injected, which the owner of this object closes.
+  private final Optional<CloudCredentialVendor> ownedCloudCredentialVendor;
   private final FileOperations fileOperations;
 
   private final CatalogRepository catalogRepository;
@@ -32,6 +36,7 @@ public class Repositories {
   private final StagingTableRepository stagingTableRepository;
   private final VolumeRepository volumeRepository;
   private final UserRepository userRepository;
+  private final OwnershipRepository ownershipRepository;
   private final MetastoreRepository metastoreRepository;
   private final FunctionRepository functionRepository;
   private final ModelRepository modelRepository;
@@ -39,7 +44,7 @@ public class Repositories {
   private final ExternalLocationRepository externalLocationRepository;
   private final DeltaCommitRepository deltaCommitRepository;
   private final DependencyRepository dependencyRepository;
-  private final StorageCleanupTaskRepository storageCleanupTaskRepository;
+  private final CleanupTaskRepository storageCleanupTaskRepository;
 
   private final KeyMapper keyMapper;
 
@@ -54,13 +59,32 @@ public class Repositories {
     this(sessionFactory, serverProperties, cloudCredentialVendor, UnaryOperator.identity());
   }
 
-  /** Creates repositories with no-op metrics backed by an empty composite registry. */
+  /** Creates repositories with {@link UnityCatalogMetrics#noop() no-op metrics}. */
   public Repositories(
       SessionFactory sessionFactory,
       ServerProperties serverProperties,
       CloudCredentialVendor cloudCredentialVendor,
       UnaryOperator<FileOperations> fileOperationsDecorator) {
     this(sessionFactory, serverProperties, cloudCredentialVendor, fileOperationsDecorator, null);
+  }
+
+  /**
+   * Creates repositories that record no audit events: {@code server.audit.sink} is not read here.
+   * To audit, pass an {@link Auditor} to the full constructor, and close it when done.
+   */
+  public Repositories(
+      SessionFactory sessionFactory,
+      ServerProperties serverProperties,
+      CloudCredentialVendor cloudCredentialVendor,
+      UnaryOperator<FileOperations> fileOperationsDecorator,
+      UnityCatalogMetrics metrics) {
+    this(
+        sessionFactory,
+        serverProperties,
+        cloudCredentialVendor,
+        fileOperationsDecorator,
+        metrics,
+        Optional.empty());
   }
 
   /**
@@ -72,24 +96,32 @@ public class Repositories {
    * @param fileOperationsDecorator wraps the default {@link FileOperations} before use ({@link
    *     UnaryOperator#identity()} leaves it unchanged); lets tests map cloud IO to local storage.
    * @param metrics the domain metrics, or {@code null} for no-op metrics
+   * @param auditor records audit events, or empty for none. The caller owns it and closes it, also
+   *     when this constructor fails.
    */
   public Repositories(
       SessionFactory sessionFactory,
       ServerProperties serverProperties,
       CloudCredentialVendor cloudCredentialVendor,
       UnaryOperator<FileOperations> fileOperationsDecorator,
-      UnityCatalogMetrics metrics) {
+      UnityCatalogMetrics metrics,
+      Optional<Auditor> auditor) {
     UnityCatalogMetrics resolvedMetrics =
-        Objects.requireNonNullElseGet(
-            metrics, () -> new UnityCatalogMetrics(new CompositeMeterRegistry()));
+        Objects.requireNonNullElseGet(metrics, UnityCatalogMetrics::noop);
     this.sessionFactory = sessionFactory;
     this.externalLocationUtils = new ExternalLocationUtils(sessionFactory);
-    CloudCredentialVendor resolvedCloudCredentialVendor =
+    this.ownedCloudCredentialVendor =
         cloudCredentialVendor != null
-            ? cloudCredentialVendor
-            : defaultCloudCredentialVendor(serverProperties);
-    this.storageCredentialVendor =
-        new StorageCredentialVendor(resolvedCloudCredentialVendor, externalLocationUtils);
+            ? Optional.empty()
+            : Optional.of(defaultCloudCredentialVendor(serverProperties, resolvedMetrics));
+    CloudCredentialVendor resolvedCloudCredentialVendor =
+        ownedCloudCredentialVendor.orElse(cloudCredentialVendor);
+    // Wrap the vendor before FileOperationsImpl captures it, so the server's own and cleanup vends
+    // are audited too.
+    StorageCredentialVendor vendor =
+        new StorageCredentialVendorImpl(
+            resolvedCloudCredentialVendor, externalLocationUtils, serverProperties);
+    this.storageCredentialVendor = auditor.map(a -> a.wrap(vendor)).orElse(vendor);
     this.fileOperations =
         fileOperationsDecorator.apply(
             new FileOperationsImpl(storageCredentialVendor, serverProperties));
@@ -97,11 +129,13 @@ public class Repositories {
     this.catalogRepository = new CatalogRepository(this, sessionFactory);
     this.schemaRepository = new SchemaRepository(this, sessionFactory);
     this.tableRepository =
-        new TableRepository(this, sessionFactory, serverProperties, resolvedMetrics.getTables());
+        new TableRepository(this, sessionFactory, serverProperties, resolvedMetrics);
     this.stagingTableRepository =
         new StagingTableRepository(this, sessionFactory, serverProperties);
     this.volumeRepository = new VolumeRepository(this, sessionFactory);
     this.userRepository = new UserRepository(this, sessionFactory);
+    this.ownershipRepository =
+        new OwnershipRepository(userRepository, serverProperties.isAuthorizationEnabled(), auditor);
     this.metastoreRepository = new MetastoreRepository(this, sessionFactory);
     this.functionRepository = new FunctionRepository(this, sessionFactory);
     this.modelRepository = new ModelRepository(this, sessionFactory, serverProperties);
@@ -110,15 +144,17 @@ public class Repositories {
     this.deltaCommitRepository =
         new DeltaCommitRepository(sessionFactory, serverProperties, fileOperations);
     this.dependencyRepository = new DependencyRepository();
-    this.storageCleanupTaskRepository = new StorageCleanupTaskRepository(sessionFactory);
+    CleanupTaskRepository cleanupTasks = new StorageCleanupTaskRepository(sessionFactory);
+    this.storageCleanupTaskRepository = auditor.map(a -> a.wrap(cleanupTasks)).orElse(cleanupTasks);
 
     // KeyMapper uses all the repositories above.
     this.keyMapper = new KeyMapper(this);
   }
 
-  static CloudCredentialVendor defaultCloudCredentialVendor(ServerProperties serverProperties) {
+  static CloudCredentialVendor defaultCloudCredentialVendor(
+      ServerProperties serverProperties, UnityCatalogMetrics metrics) {
     return serverProperties.isStorageCredentialCacheEnabled()
-        ? new CachingCloudCredentialVendor(serverProperties)
+        ? new CachingCloudCredentialVendor(serverProperties, metrics)
         : new CloudCredentialVendor(serverProperties);
   }
 }

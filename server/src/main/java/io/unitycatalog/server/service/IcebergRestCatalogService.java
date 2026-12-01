@@ -33,12 +33,14 @@ import io.unitycatalog.server.exception.BaseException;
 import io.unitycatalog.server.exception.ErrorCode;
 import io.unitycatalog.server.exception.IcebergRestExceptionHandler;
 import io.unitycatalog.server.model.CatalogInfo;
+import io.unitycatalog.server.model.ColumnInfo;
 import io.unitycatalog.server.model.CreateSchema;
 import io.unitycatalog.server.model.CreateStagingTable;
 import io.unitycatalog.server.model.CreateTable;
 import io.unitycatalog.server.model.DataSourceFormat;
 import io.unitycatalog.server.model.ListSchemasResponse;
 import io.unitycatalog.server.model.SchemaInfo;
+import io.unitycatalog.server.model.SecurableType;
 import io.unitycatalog.server.model.StagingTableInfo;
 import io.unitycatalog.server.model.TableInfo;
 import io.unitycatalog.server.model.TableType;
@@ -143,6 +145,7 @@ public class IcebergRestCatalogService extends AuthorizedService implements Regi
           Endpoint.V1_CREATE_TABLE,
           Endpoint.V1_UPDATE_TABLE,
           Endpoint.V1_DELETE_TABLE,
+          Endpoint.create("POST", "/v1/{prefix}/namespaces/{namespace}/tables/{table}/unregister"),
           Endpoint.V1_RENAME_TABLE);
 
   private final TableConfigService tableConfigService;
@@ -375,10 +378,11 @@ public class IcebergRestCatalogService extends AuthorizedService implements Regi
       throw new NoSuchTableException("Table does not exist: %s", namespace + "." + table);
     }
     boolean refsOnly = refsOnly(snapshots);
+    Set<CredentialContext.Privilege> credentialPrivileges = getLoadCredentialPrivileges(state);
 
     // A caller holding this tag already has what this request would return, so answer it without
     // reading the metadata file at all.
-    String etag = metadataETag(state.metadataLocation(), refsOnly);
+    String etag = metadataETag(state.metadataLocation(), refsOnly, credentialPrivileges);
     if (holdsETag(ifNoneMatch, etag)) {
       return HttpResult.of(ResponseHeaders.of(HttpStatus.NOT_MODIFIED, HttpHeaderNames.ETAG, etag));
     }
@@ -395,10 +399,12 @@ public class IcebergRestCatalogService extends AuthorizedService implements Regi
               .build();
     }
     Map<String, String> config =
-        tableConfigService.getTableConfig(
-            tableLocation,
-            getLoadCredentialPrivileges(state),
-            credentialsEndpoint(catalog, namespace, table));
+        credentialPrivileges.isEmpty()
+            ? Map.of()
+            : tableConfigService.getTableConfig(
+                tableLocation,
+                credentialPrivileges,
+                credentialsEndpoint(catalog, namespace, table));
 
     return HttpResult.of(
         ResponseHeaders.builder(HttpStatus.OK)
@@ -410,7 +416,7 @@ public class IcebergRestCatalogService extends AuthorizedService implements Regi
 
   @Get("/v1/catalogs/{catalog}/namespaces/{namespace}/tables/{table}/credentials")
   @ProducesJson
-  @AuthorizeExpression(AuthorizeExpressions.GET_TABLE)
+  @AuthorizeExpression(AuthorizeExpressions.VEND_ICEBERG_TABLE_CREDENTIAL)
   @AuthorizeResourceKey(METASTORE)
   public LoadCredentialsResponse loadCredentials(
       @Param("catalog") @AuthorizeResourceKey(CATALOG) String catalog,
@@ -422,14 +428,14 @@ public class IcebergRestCatalogService extends AuthorizedService implements Regi
       throw new NoSuchTableException("Table does not exist: %s", namespace + "." + table);
     }
 
+    Set<CredentialContext.Privilege> credentialPrivileges = getLoadCredentialPrivileges(state);
+    if (credentialPrivileges.isEmpty()) {
+      throw new BaseException(ErrorCode.PERMISSION_DENIED, "Access denied.");
+    }
     NormalizedURL tableLocation = NormalizedURL.from(state.storageLocation());
     Map<String, String> config =
         tableConfigService.getTableConfig(
-            tableLocation,
-            // Deliberately the same derivation loadTable uses, so renewing a credential can never
-            // widen what the first one granted.
-            getLoadCredentialPrivileges(state),
-            credentialsEndpoint(catalog, namespace, table));
+            tableLocation, credentialPrivileges, credentialsEndpoint(catalog, namespace, table));
     if (config.isEmpty()) {
       // A local (file://) table vends nothing. The response is a list, so answer an empty one:
       // Iceberg's own Credential type rejects an empty config.
@@ -454,24 +460,68 @@ public class IcebergRestCatalogService extends AuthorizedService implements Regi
   }
 
   /**
-   * Storage-credential scope for {@link #loadTable}: non-native (UniForm) tables are read-only;
-   * native tables get READ_WRITE for table {@code OWNER} or {@code SELECT}+{@code MODIFY}, else
-   * READ. Done imperatively because the endpoint's {@code @AuthorizeExpression} only yields a read
-   * pass/fail. (Auth off: principal is null but {@code AllowingAuthorizer} grants all.)
+   * Credential permissions for {@link #loadTable} and {@link #loadCredentials}. Metadata grants
+   * alone return an empty set. Non-native (UniForm) tables are read-only; native tables get
+   * READ_WRITE for table {@code OWNER} or {@code SELECT}+{@code MODIFY}, else READ. (Auth off:
+   * principal is null but {@code AllowingAuthorizer} grants all.)
    */
   Set<CredentialContext.Privilege> getLoadCredentialPrivileges(
       TableRepository.IcebergTableState state) {
+    UUID principalId = userRepository.findPrincipalId();
+    if (serverProperties.isAuthorizationEnabled()) {
+      Map<SecurableType, UUID> resourceIds =
+          keyMapper.mapResourceKeys(Map.of(TABLE, state.tableId().toString(), METASTORE, ""));
+      // Missing read access gives loadTable a metadata-only response.
+      // Check cached permissions directly to avoid UnityAccessEvaluator's policy refresh.
+      boolean canRead =
+          authorizer.authorizeAny(
+                  principalId,
+                  CATALOG,
+                  resourceIds.get(CATALOG),
+                  Privileges.OWNER,
+                  Privileges.USE_CATALOG)
+              && authorizer.authorizeAny(
+                  principalId,
+                  SCHEMA,
+                  resourceIds.get(SCHEMA),
+                  Privileges.OWNER,
+                  Privileges.USE_SCHEMA)
+              && authorizer.authorizeAny(
+                  principalId, TABLE, state.tableId(), Privileges.OWNER, Privileges.SELECT);
+      // With strict checks disabled, metastore/catalog owners, schema owners with USE_CATALOG,
+      // and MODIFY holders with both usage grants also qualify for credentials.
+      // TODO(#2024): Remove with the strict-privilege flag.
+      boolean legacyAccess =
+          !serverProperties.isStrictPrivilegeChecksEnabled()
+              && (authorizer.authorize(
+                      principalId, METASTORE, resourceIds.get(METASTORE), Privileges.OWNER)
+                  || authorizer.authorize(
+                      principalId, CATALOG, resourceIds.get(CATALOG), Privileges.OWNER)
+                  || (authorizer.authorize(
+                          principalId, CATALOG, resourceIds.get(CATALOG), Privileges.USE_CATALOG)
+                      && (authorizer.authorize(
+                              principalId, SCHEMA, resourceIds.get(SCHEMA), Privileges.OWNER)
+                          || (authorizer.authorize(
+                                  principalId,
+                                  SCHEMA,
+                                  resourceIds.get(SCHEMA),
+                                  Privileges.USE_SCHEMA)
+                              && authorizer.authorize(
+                                  principalId, TABLE, state.tableId(), Privileges.MODIFY)))));
+      if (!canRead && !legacyAccess) {
+        return Set.of();
+      }
+    }
     if (state.dataSourceFormat() != DataSourceFormat.ICEBERG) {
       return READ_ONLY;
     }
-    UUID principalId = userRepository.findPrincipalId();
     // No need to check principalId==null:
     // 1. with auth off: AllowingAuthorizer allows READ_WRITE anyway even if it's null
     // 2. with auth on and principalId==null: It should have failed earlier before hitting here.
     boolean canWrite =
-        authorizer.authorize(principalId, state.tableId(), Privileges.OWNER)
+        authorizer.authorize(principalId, TABLE, state.tableId(), Privileges.OWNER)
             || authorizer.authorizeAll(
-                principalId, state.tableId(), Privileges.SELECT, Privileges.MODIFY);
+                principalId, TABLE, state.tableId(), Privileges.SELECT, Privileges.MODIFY);
     return canWrite ? READ_WRITE : READ_ONLY;
   }
 
@@ -573,7 +623,7 @@ public class IcebergRestCatalogService extends AuthorizedService implements Regi
     try {
       tableInfo = tableRepository.createTableForIceberg(createTable, metadataLocation);
     } catch (RuntimeException e) {
-      metadataService.deleteTableMetadata(metadataLocation, tableLocation);
+      deleteMetadataIfRejected(e, metadataLocation, tableLocation);
       if (fromCommit
           && e instanceof BaseException baseException
           && baseException.getErrorCode() == ErrorCode.TABLE_ALREADY_EXISTS) {
@@ -659,6 +709,7 @@ public class IcebergRestCatalogService extends AuthorizedService implements Regi
             .discardChanges()
             .withMetadataLocation(MetadataService.toIcebergMetadataLocation(newMetadataLocation))
             .build();
+    List<ColumnInfo> columns = IcebergSchemaConverter.toColumnInfos(updated.schema());
     metadataService.writeTableMetadata(updated, newMetadataLocation, tableLocation);
     try {
       tableRepository.commitIcebergTable(
@@ -667,12 +718,10 @@ public class IcebergRestCatalogService extends AuthorizedService implements Regi
           table,
           metadataLocation.toString(),
           newMetadataLocation,
-          IcebergSchemaConverter.toColumnInfos(updated.schema()),
+          columns,
           updated.properties());
     } catch (RuntimeException e) {
-      // The metadata file was written before the swap, so any failure (a lost commit race or an
-      // unexpected error) leaves it orphaned unless we clean it up.
-      metadataService.deleteTableMetadata(newMetadataLocation, tableLocation);
+      deleteMetadataIfRejected(e, newMetadataLocation, tableLocation);
       throw e;
     }
 
@@ -682,6 +731,60 @@ public class IcebergRestCatalogService extends AuthorizedService implements Regi
             tableConfigService.getTableConfig(
                 tableLocation, READ_WRITE, credentialsEndpoint(catalog, namespace, table)))
         .build();
+  }
+
+  /**
+   * Deletes the metadata file a failed commit wrote, but only when the failure means the commit did
+   * not happen: a 4xx {@link BaseException}, which the repository raises before or within the
+   * transaction it rolls back. Any other failure, such as a lost connection during the database
+   * commit or a session close failing after it, may have stored this file as the table's metadata
+   * location, so the file is kept: deleting it would leave the table unreadable. Such a failure
+   * typically reaches the client as a 5xx, which an Iceberg client reads on a commit as an unknown
+   * outcome.
+   *
+   * @param failure the exception the repository write threw
+   * @param metadataLocation the metadata file written for the failed commit
+   * @param tableLocation the table location the file must be under
+   */
+  private void deleteMetadataIfRejected(
+      RuntimeException failure, NormalizedURL metadataLocation, NormalizedURL tableLocation) {
+    if (failure instanceof BaseException baseException
+        && baseException.getErrorCode().getHttpStatus().isClientError()) {
+      metadataService.deleteTableMetadata(metadataLocation, tableLocation);
+      return;
+    }
+    LOGGER.warn(
+        "Keeping Iceberg metadata file {}: the commit that wrote it may have succeeded ({})",
+        metadataLocation,
+        failure.toString());
+  }
+
+  /**
+   * Removes a managed Iceberg table's registration and returns its final metadata, preserving
+   * files.
+   */
+  @Post("/v1/catalogs/{catalog}/namespaces/{namespace}/tables/{table}/unregister")
+  @ProducesJson
+  @AuthorizeExpression(AuthorizeExpressions.DELETE_TABLE)
+  @AuthorizeResourceKey(METASTORE)
+  public LoadTableResponse unregisterTable(
+      @Param("catalog") @AuthorizeResourceKey(CATALOG) String catalog,
+      @Param("namespace") @AuthorizeResourceKey(SCHEMA) String namespace,
+      @Param("table") @AuthorizeResourceKey(TABLE) String table) {
+    serverProperties.checkIcebergTableEnabled();
+    TableRepository.IcebergTableState state =
+        tableRepository.getManagedIcebergTableState(catalog, namespace, table);
+    // Cloud FileIO resolves credentials through the database, before the delete holds a connection.
+    TableMetadata metadata =
+        metadataService.readTableMetadata(
+            NormalizedURL.from(state.metadataLocation()),
+            NormalizedURL.from(state.storageLocation()));
+    TableInfoDAO dao =
+        tableRepository.unregisterManagedIcebergTable(
+            catalog, namespace, table, state.tableId(), state.metadataLocation());
+    removeHierarchicalAuthorizations(dao.getId().toString(), dao.getSchemaId().toString());
+    // The unregister response uses the metadata fields of a load response, without credentials.
+    return LoadTableResponse.builder().withTableMetadata(metadata).build();
   }
 
   @Delete("/v1/catalogs/{catalog}/namespaces/{namespace}/tables/{table}")
@@ -903,7 +1006,7 @@ public class IcebergRestCatalogService extends AuthorizedService implements Regi
     IcebergTablePage page;
     do {
       page = tableRepository.listIcebergTables(catalog, namespace, cursor, pageOf);
-      // Drop tables the caller can't read, per-table, matching loadTable and UC REST listTables.
+      // Filter each table with GET_TABLE, as UC REST listTables does.
       List<TableInfoDAO> tables = new ArrayList<>(page.tableDaos());
       applyResponseFilter(TABLE, tables);
       tables.forEach(
@@ -943,12 +1046,19 @@ public class IcebergRestCatalogService extends AuthorizedService implements Regi
    * Names the version of the metadata this endpoint would return for the given snapshots mode. The
    * pointer is hashed rather than returned as-is so the tag does not hand callers a storage
    * location, and the mode is part of it because {@code refs} and {@code all} return different
-   * bodies for the same version. The tag is weak: it identifies the metadata version, not a
-   * byte-for-byte body.
+   * bodies for the same version. Credential permissions are included because grants can change the
+   * response without a metadata update. The tag is weak: it does not identify a byte-for-byte body.
    */
-  private static String metadataETag(String metadataLocation, boolean refsOnly) {
+  private static String metadataETag(
+      String metadataLocation,
+      boolean refsOnly,
+      Set<CredentialContext.Privilege> credentialPrivileges) {
     String version =
-        metadataLocation + "\n" + modeName(refsOnly ? SnapshotMode.REFS : SnapshotMode.ALL);
+        metadataLocation
+            + "\n"
+            + modeName(refsOnly ? SnapshotMode.REFS : SnapshotMode.ALL)
+            + "\n"
+            + credentialPrivileges.stream().sorted().toList();
     return "W/\"" + Hashing.sha256().hashString(version, StandardCharsets.UTF_8) + "\"";
   }
 

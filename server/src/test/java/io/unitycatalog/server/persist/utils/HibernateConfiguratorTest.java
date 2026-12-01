@@ -1,21 +1,24 @@
 package io.unitycatalog.server.persist.utils;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
+import io.unitycatalog.server.utils.ServerProperties;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Path;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Properties;
 import java.util.UUID;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 class HibernateConfiguratorTest {
 
   @Test
   void configuresHikariAndExposesTheSharedDataSource() {
-    Properties properties = new Properties();
-    properties.setProperty("hibernate.connection.driver_class", "org.h2.Driver");
-    properties.setProperty(
-        "hibernate.connection.url", "jdbc:h2:mem:" + UUID.randomUUID() + ";DB_CLOSE_DELAY=-1");
-    properties.setProperty("hibernate.connection.user", "sa");
-    properties.setProperty("hibernate.hbm2ddl.auto", "create-drop");
+    Properties properties = h2Properties();
     properties.setProperty("hibernate.hikari.maximumPoolSize", "3");
     properties.setProperty("hibernate.hikari.minimumIdle", "1");
     properties.setProperty("hibernate.hikari.poolName", "unity-catalog-test");
@@ -27,6 +30,23 @@ class HibernateConfiguratorTest {
       assertThat(configurator.getDataSource().isAutoCommit()).isFalse();
       assertThat(configurator.getDataSource().getUsername()).isEqualTo("sa");
       assertThat(configurator.getSessionFactory().isOpen()).isTrue();
+    }
+  }
+
+  @Test
+  void connectionPoolSizeFallsBackToHibernatePoolSize() {
+    Properties properties = h2Properties();
+    properties.setProperty("hibernate.connection.pool_size", "4");
+
+    try (HibernateConfigurator configurator = new HibernateConfigurator(properties)) {
+      assertThat(configurator.getDataSource().getMaximumPoolSize()).isEqualTo(4);
+    }
+  }
+
+  @Test
+  void connectionPoolSizeDefaultsToTwenty() {
+    try (HibernateConfigurator configurator = new HibernateConfigurator(h2Properties())) {
+      assertThat(configurator.getDataSource().getMaximumPoolSize()).isEqualTo(20);
     }
   }
 
@@ -50,5 +70,141 @@ class HibernateConfiguratorTest {
     properties.setProperty("hibernate.connection.username", "alice");
     properties.setProperty("hibernate.connection.user", "bob");
     assertThat(HibernateConfigurator.resolveConnectionUsername(properties)).isEqualTo("alice");
+  }
+
+  @Test
+  void neverLetsHibernateChangeTheSchema() {
+    Properties properties = h2Properties();
+    properties.setProperty("hibernate.hbm2ddl.auto", "update");
+
+    assertThat(HibernateConfigurator.withSchemaUpdatesOff(properties))
+        .containsEntry("hibernate.hbm2ddl.auto", "none");
+    assertThat(
+            HibernateConfigurator.setupHibernateProperties(new ServerProperties(new Properties())))
+        .containsEntry("hibernate.hbm2ddl.auto", "none");
+  }
+
+  @ParameterizedTest
+  @ValueSource(
+      strings = {
+        "hibernate.hbm2ddl.auto",
+        "hibernate.hbm2ddl.auto.orm",
+        "jakarta.persistence.schema-generation.database.action",
+        "javax.persistence.schema-generation.database.action"
+      })
+  void refusesASchemaActionOtherThanNone(String setting) {
+    Properties properties = h2Properties();
+    properties.setProperty(setting, "create");
+
+    assertThatThrownBy(() -> new HibernateConfigurator(properties))
+        .hasMessageContaining(setting + "=create is not supported");
+  }
+
+  /**
+   * Hibernate reads JVM system properties when its Environment class loads, so a child JVM sets one
+   * and starts a configurator.
+   */
+  @Test
+  void refusesASchemaActionSetAsASystemProperty() throws Exception {
+    String setting = "jakarta.persistence.schema-generation.database.action";
+    List<String> command = new ArrayList<>();
+    command.add(Path.of(System.getProperty("java.home"), "bin", "java").toString());
+    // A coverage run tells this JVM where to write its coverage data. The child gets the same
+    // classes, so it gets the same file, instead of writing jacoco.exec to the working directory.
+    String coverageFile = System.getProperty("jacoco-agent.destfile");
+    if (coverageFile != null) {
+      command.add("-Djacoco-agent.destfile=" + coverageFile);
+    }
+    command.add("-D" + setting + "=drop-and-create");
+    command.add("-cp");
+    command.add(System.getProperty("java.class.path"));
+    command.add(HibernateConfiguratorTest.class.getName());
+    Process child = new ProcessBuilder(command).redirectErrorStream(true).start();
+    String output = new String(child.getInputStream().readAllBytes(), StandardCharsets.UTF_8);
+
+    assertThat(child.waitFor()).isZero();
+    assertThat(output).contains(setting + "=drop-and-create is not supported");
+  }
+
+  /** The child JVM of {@link #refusesASchemaActionSetAsASystemProperty}. */
+  public static void main(String[] args) {
+    try (HibernateConfigurator configurator = new HibernateConfigurator(h2Properties())) {
+      System.out.println("started");
+    } catch (IllegalStateException e) {
+      System.out.println(e.getMessage());
+    }
+  }
+
+  @Test
+  void refusesHibernatesOwnDefaultSchema() {
+    Properties properties = h2Properties();
+    properties.setProperty("hibernate.default_schema", "uc");
+
+    assertThatThrownBy(() -> new HibernateConfigurator(properties))
+        .hasMessageContaining("set the schema in the JDBC URL instead");
+  }
+
+  @ParameterizedTest
+  @ValueSource(
+      strings = {
+        "jdbc:h2:mem:",
+        "jdbc:h2:mem:;DB_CLOSE_DELAY=-1",
+        "JDBC:H2:MEM:;MODE=MySQL",
+        "jdbc:h2:.",
+        "jdbc:h2:.;DB_CLOSE_DELAY=-1",
+        "jdbc:p6spy:h2:mem:",
+        "dataSource:jdbc:h2:mem:"
+      })
+  void refusesAnUnnamedInMemoryDatabase(String url) {
+    Properties properties = h2Properties();
+    if (url.startsWith("dataSource:")) {
+      // A pool set up by data source class: the URL is a data source property.
+      properties.remove("hibernate.connection.url");
+      properties.setProperty(
+          "hibernate.hikari.dataSource.URL", url.substring("dataSource:".length()));
+    } else {
+      properties.setProperty("hibernate.connection.url", url);
+    }
+
+    assertThatThrownBy(() -> new HibernateConfigurator(properties))
+        .hasMessageContaining("has no database name")
+        .hasMessageContaining("jdbc:h2:mem:<name>;DB_CLOSE_DELAY=-1");
+  }
+
+  @Test
+  void prefersThePasswordFromTheEnvironmentToTheFile() {
+    Properties fileProperties = new Properties();
+    fileProperties.setProperty("hibernate.connection.password", "file-password");
+    HibernateConfigurator.applyPasswordOverride(
+        fileProperties, null, Path.of("hibernate.properties"));
+    assertThat(fileProperties.getProperty("hibernate.connection.password"))
+        .isEqualTo("file-password");
+    HibernateConfigurator.applyPasswordOverride(
+        fileProperties, "env-password", Path.of("hibernate.properties"));
+    assertThat(fileProperties.getProperty("hibernate.connection.password"))
+        .isEqualTo("env-password");
+
+    // setupHibernateProperties takes the password from the environment.
+    ServerProperties withPassword =
+        new ServerProperties(new Properties()) {
+          @Override
+          public String getEnv(String key) {
+            return key.equals("hibernate.connection.password") ? "env-password" : null;
+          }
+        };
+    assertThat(
+            HibernateConfigurator.setupHibernateProperties(withPassword)
+                .getProperty("hibernate.connection.password"))
+        .isEqualTo("env-password");
+  }
+
+  private static Properties h2Properties() {
+    Properties properties = new Properties();
+    properties.setProperty("hibernate.connection.driver_class", "org.h2.Driver");
+    properties.setProperty(
+        "hibernate.connection.url", "jdbc:h2:mem:" + UUID.randomUUID() + ";DB_CLOSE_DELAY=-1");
+    properties.setProperty("hibernate.connection.user", "sa");
+    properties.setProperty("hibernate.hbm2ddl.auto", "none");
+    return properties;
   }
 }

@@ -79,8 +79,10 @@ To have Unity Catalog work with cloud object storage as the storage location for
     s3.awsRoleArn.0=<S3_ROLE>
     # Optional (If blank, it will use DefaultCredentialsProviderChain)
     s3.accessKey.0=<SECRET>
-    s3.secretKey.0=<SECRET>
     ```
+
+    Set the secret key in the `UC_S3_SECRETKEY_0` environment variable. Keeping `s3.secretKey.0` in
+    `server.properties` is deprecated (see [Secrets](../server/configuration.md#secrets)).
 
 === "Azure ADLSgen2"
 
@@ -89,8 +91,10 @@ To have Unity Catalog work with cloud object storage as the storage location for
     adls.storageAccountName.0=<ADLS_STORAGEACCOUNTNAME>
     adls.tenantId.0=<ADLS_TENANTID>
     adls.clientId.0=<ADLS_CLIENTID>
-    adls.clientSecret.0=<SECRET>
     ```
+
+    Set the client secret in the `UC_ADLS_CLIENTSECRET_0` environment variable. Keeping `adls.clientSecret.0` in
+    `server.properties` is deprecated (see [Secrets](../server/configuration.md#secrets)).
 
 === "Google Cloud Storage"
 
@@ -127,7 +131,7 @@ You can run the code below to work with data stored in a Unity Catalog server. T
 
     bin/spark-sql --name "local-uc-test" \
         --master "local[*]" \
-        --packages "io.delta:delta-spark_4.0_2.13:4.4.0,io.unitycatalog:unitycatalog-spark_4.0_2.13:0.6.0" \
+        --packages "io.delta:delta-spark_4.0_2.13:4.4.1,io.unitycatalog:unitycatalog-spark_4.0_2.13:0.7.0" \
         --conf "spark.sql.extensions=io.delta.sql.DeltaSparkSessionExtension" \
         --conf "spark.sql.catalog.spark_catalog=org.apache.spark.sql.delta.catalog.DeltaCatalog" \
         --conf "spark.sql.catalog.$CATALOG_NAME=io.unitycatalog.spark.UCSingleCatalog" \
@@ -145,7 +149,7 @@ You can run the code below to work with data stored in a Unity Catalog server. T
 
     bin/pyspark --name "local-uc-test" \
         --master "local[*]" \
-        --packages "io.delta:delta-spark_4.0_2.13:4.4.0,io.unitycatalog:unitycatalog-spark_4.0_2.13:0.6.0" \
+        --packages "io.delta:delta-spark_4.0_2.13:4.4.1,io.unitycatalog:unitycatalog-spark_4.0_2.13:0.7.0" \
         --conf "spark.sql.extensions=io.delta.sql.DeltaSparkSessionExtension" \
         --conf "spark.sql.catalog.spark_catalog=org.apache.spark.sql.delta.catalog.DeltaCatalog" \
         --conf "spark.sql.catalog.$CATALOG_NAME=io.unitycatalog.spark.UCSingleCatalog" \
@@ -163,7 +167,7 @@ You can run the code below to work with data stored in a Unity Catalog server. T
 
     bin/spark-sql --name "local-uc-test" \
         --master "local[*]" \
-        --packages "io.delta:delta-spark_4.1_2.13:4.4.0,io.unitycatalog:unitycatalog-spark_4.1_2.13:0.6.0" \
+        --packages "io.delta:delta-spark_4.1_2.13:4.4.1,io.unitycatalog:unitycatalog-spark_4.1_2.13:0.7.0" \
         --conf "spark.sql.extensions=io.delta.sql.DeltaSparkSessionExtension" \
         --conf "spark.sql.catalog.spark_catalog=org.apache.spark.sql.delta.catalog.DeltaCatalog" \
         --conf "spark.sql.catalog.$CATALOG_NAME=io.unitycatalog.spark.UCSingleCatalog" \
@@ -181,7 +185,7 @@ You can run the code below to work with data stored in a Unity Catalog server. T
 
     bin/pyspark --name "local-uc-test" \
         --master "local[*]" \
-        --packages "io.delta:delta-spark_4.1_2.13:4.4.0,io.unitycatalog:unitycatalog-spark_4.1_2.13:0.6.0" \
+        --packages "io.delta:delta-spark_4.1_2.13:4.4.1,io.unitycatalog:unitycatalog-spark_4.1_2.13:0.7.0" \
         --conf "spark.sql.extensions=io.delta.sql.DeltaSparkSessionExtension" \
         --conf "spark.sql.catalog.spark_catalog=org.apache.spark.sql.delta.catalog.DeltaCatalog" \
         --conf "spark.sql.catalog.$CATALOG_NAME=io.unitycatalog.spark.UCSingleCatalog" \
@@ -199,7 +203,7 @@ You can run the code below to work with data stored in a Unity Catalog server. T
 
     bin/spark-sql --name "local-uc-test" \
         --master "local[*]" \
-        --packages "io.delta:delta-spark_4.2_2.13:4.4.0,io.unitycatalog:unitycatalog-spark_4.2_2.13:0.6.0" \
+        --packages "io.delta:delta-spark_4.2_2.13:4.4.1,io.unitycatalog:unitycatalog-spark_4.2_2.13:0.7.0" \
         --conf "spark.sql.extensions=io.delta.sql.DeltaSparkSessionExtension" \
         --conf "spark.sql.catalog.spark_catalog=org.apache.spark.sql.delta.catalog.DeltaCatalog" \
         --conf "spark.sql.catalog.$CATALOG_NAME=io.unitycatalog.spark.UCSingleCatalog" \
@@ -217,7 +221,7 @@ You can run the code below to work with data stored in a Unity Catalog server. T
 
     bin/pyspark --name "local-uc-test" \
         --master "local[*]" \
-        --packages "io.delta:delta-spark_4.2_2.13:4.4.0,io.unitycatalog:unitycatalog-spark_4.2_2.13:0.6.0" \
+        --packages "io.delta:delta-spark_4.2_2.13:4.4.1,io.unitycatalog:unitycatalog-spark_4.2_2.13:0.7.0" \
         --conf "spark.sql.extensions=io.delta.sql.DeltaSparkSessionExtension" \
         --conf "spark.sql.catalog.spark_catalog=org.apache.spark.sql.delta.catalog.DeltaCatalog" \
         --conf "spark.sql.catalog.$CATALOG_NAME=io.unitycatalog.spark.UCSingleCatalog" \
@@ -252,13 +256,29 @@ Notice the following packages (`--packages`) and configurations (`--conf`)
     As noted in [Unity Catalog 101](https://www.unitycatalog.io/blogs/unity-catalog-oss), UC has a three-part naming
     convention of [`catalog`].[`schema`].[`asset`]. In the following examples, you can use the three-part notation such
     as `SELECT * FROM <catalog_name>.default.marksheet;` or the two-part notation `SELECT * FROM default.marksheet;` as the
-    `defaultCatalog` is already configured.
+    `defaultCatalog` is already configured. A name without a schema, such as `SELECT * FROM marksheet;`, resolves to
+    `<catalog_name>.default` unless a different schema was selected with `USE <schema_name>`. The default schema must
+    exist. If it does not, create it with `CREATE SCHEMA <catalog_name>.default` or qualify the name. Be careful with
+    unqualified writes: when the current schema is `default`, `DROP TABLE t` and `INSERT INTO t` act on
+    `<catalog_name>.default.t`. `SELECT current_schema()` shows the current schema. `spark.catalog.listTables()` without
+    arguments does not list the tables of `<catalog_name>.default`, even when it is the current schema. Pass the full
+    namespace, as in `spark.catalog.listTables("<catalog_name>.default")`.
 
 ### [Optional] Running Spark SQL for Cloud Object Stores
 
 If you would like to run this against cloud object storage, use the matching Spark and UC connector artifacts for
-your Spark version. Use `hadoop-aws` and `hadoop-azure` **3.4.1** with Spark 4.0.x and **3.4.2** with Spark 4.1.x
-and 4.2.x (`hadoop-azure` requires 3.4.1 or later; see [issue #1175](https://github.com/unitycatalog/unitycatalog/issues/1175)).
+your Spark version, plus the cloud storage module that matches the Hadoop version bundled with Spark:
+
+| Spark version | Bundled Hadoop | AWS S3 | Azure ADLSgen2 | Google Cloud Storage |
+| --- | --- | --- | --- | --- |
+| Apache Spark 4.0.x | 3.4.1 | `org.apache.hadoop:hadoop-aws:3.4.1` | `org.apache.hadoop:hadoop-azure:3.4.1` | `gcs-connector-4.0.10-shaded.jar` |
+| Apache Spark 4.1.x | 3.4.2 | `org.apache.hadoop:hadoop-aws:3.4.2` | `org.apache.hadoop:hadoop-azure:3.4.2` | `gcs-connector-4.0.10-shaded.jar` |
+| Apache Spark 4.2.x | 3.5.0 | `org.apache.hadoop:hadoop-aws:3.5.0` | `org.apache.hadoop:hadoop-azure:3.5.0` | `gcs-connector-4.0.10-shaded.jar` |
+
+`hadoop-azure` requires 3.4.1 or later (see [issue #1175](https://github.com/unitycatalog/unitycatalog/issues/1175)).
+Every Spark version loads Google's Google Cloud Storage connector with `--jars`. Hadoop 3.4 has no GCS module of its own,
+and the `hadoop-gcp` module in Hadoop 3.5 (Spark 4.2.x) cannot use the access tokens Unity Catalog vends, so Spark 4.2.x
+needs Google's connector too, with the `fs.gs.impl` settings shown below.
 
 === "AWS S3 (Spark 4.0.x)"
 
@@ -269,7 +289,7 @@ and 4.2.x (`hadoop-azure` requires 3.4.1 or later; see [issue #1175](https://git
 
     bin/spark-sql --name "s3-uc-test" \
         --master "local[*]" \
-        --packages "org.apache.hadoop:hadoop-aws:3.4.1,io.delta:delta-spark_4.0_2.13:4.4.0,io.unitycatalog:unitycatalog-spark_4.0_2.13:0.6.0" \
+        --packages "org.apache.hadoop:hadoop-aws:3.4.1,io.delta:delta-spark_4.0_2.13:4.4.1,io.unitycatalog:unitycatalog-spark_4.0_2.13:0.7.0" \
         --conf "spark.sql.extensions=io.delta.sql.DeltaSparkSessionExtension" \
         --conf "spark.sql.catalog.spark_catalog=org.apache.spark.sql.delta.catalog.DeltaCatalog" \
         --conf "spark.hadoop.fs.s3.impl=org.apache.hadoop.fs.s3a.S3AFileSystem" \
@@ -288,7 +308,7 @@ and 4.2.x (`hadoop-azure` requires 3.4.1 or later; see [issue #1175](https://git
 
     bin/spark-sql --name "s3-uc-test" \
         --master "local[*]" \
-        --packages "org.apache.hadoop:hadoop-aws:3.4.2,io.delta:delta-spark_4.1_2.13:4.4.0,io.unitycatalog:unitycatalog-spark_4.1_2.13:0.6.0" \
+        --packages "org.apache.hadoop:hadoop-aws:3.4.2,io.delta:delta-spark_4.1_2.13:4.4.1,io.unitycatalog:unitycatalog-spark_4.1_2.13:0.7.0" \
         --conf "spark.sql.extensions=io.delta.sql.DeltaSparkSessionExtension" \
         --conf "spark.sql.catalog.spark_catalog=org.apache.spark.sql.delta.catalog.DeltaCatalog" \
         --conf "spark.hadoop.fs.s3.impl=org.apache.hadoop.fs.s3a.S3AFileSystem" \
@@ -307,7 +327,7 @@ and 4.2.x (`hadoop-azure` requires 3.4.1 or later; see [issue #1175](https://git
 
     bin/spark-sql --name "s3-uc-test" \
         --master "local[*]" \
-        --packages "org.apache.hadoop:hadoop-aws:3.4.2,io.delta:delta-spark_4.2_2.13:4.4.0,io.unitycatalog:unitycatalog-spark_4.2_2.13:0.6.0" \
+        --packages "org.apache.hadoop:hadoop-aws:3.5.0,io.delta:delta-spark_4.2_2.13:4.4.1,io.unitycatalog:unitycatalog-spark_4.2_2.13:0.7.0" \
         --conf "spark.sql.extensions=io.delta.sql.DeltaSparkSessionExtension" \
         --conf "spark.sql.catalog.spark_catalog=org.apache.spark.sql.delta.catalog.DeltaCatalog" \
         --conf "spark.hadoop.fs.s3.impl=org.apache.hadoop.fs.s3a.S3AFileSystem" \
@@ -326,7 +346,7 @@ and 4.2.x (`hadoop-azure` requires 3.4.1 or later; see [issue #1175](https://git
 
     bin/spark-sql --name "azure-uc-test" \
         --master "local[*]" \
-        --packages "org.apache.hadoop:hadoop-azure:3.4.1,io.delta:delta-spark_4.0_2.13:4.4.0,io.unitycatalog:unitycatalog-spark_4.0_2.13:0.6.0" \
+        --packages "org.apache.hadoop:hadoop-azure:3.4.1,io.delta:delta-spark_4.0_2.13:4.4.1,io.unitycatalog:unitycatalog-spark_4.0_2.13:0.7.0" \
         --conf "spark.sql.extensions=io.delta.sql.DeltaSparkSessionExtension" \
         --conf "spark.sql.catalog.spark_catalog=org.apache.spark.sql.delta.catalog.DeltaCatalog" \
         --conf "spark.sql.catalog.$CATALOG_NAME=io.unitycatalog.spark.UCSingleCatalog" \
@@ -344,7 +364,7 @@ and 4.2.x (`hadoop-azure` requires 3.4.1 or later; see [issue #1175](https://git
 
     bin/spark-sql --name "azure-uc-test" \
         --master "local[*]" \
-        --packages "org.apache.hadoop:hadoop-azure:3.4.2,io.delta:delta-spark_4.1_2.13:4.4.0,io.unitycatalog:unitycatalog-spark_4.1_2.13:0.6.0" \
+        --packages "org.apache.hadoop:hadoop-azure:3.4.2,io.delta:delta-spark_4.1_2.13:4.4.1,io.unitycatalog:unitycatalog-spark_4.1_2.13:0.7.0" \
         --conf "spark.sql.extensions=io.delta.sql.DeltaSparkSessionExtension" \
         --conf "spark.sql.catalog.spark_catalog=org.apache.spark.sql.delta.catalog.DeltaCatalog" \
         --conf "spark.sql.catalog.$CATALOG_NAME=io.unitycatalog.spark.UCSingleCatalog" \
@@ -362,7 +382,7 @@ and 4.2.x (`hadoop-azure` requires 3.4.1 or later; see [issue #1175](https://git
 
     bin/spark-sql --name "azure-uc-test" \
         --master "local[*]" \
-        --packages "org.apache.hadoop:hadoop-azure:3.4.2,io.delta:delta-spark_4.2_2.13:4.4.0,io.unitycatalog:unitycatalog-spark_4.2_2.13:0.6.0" \
+        --packages "org.apache.hadoop:hadoop-azure:3.5.0,io.delta:delta-spark_4.2_2.13:4.4.1,io.unitycatalog:unitycatalog-spark_4.2_2.13:0.7.0" \
         --conf "spark.sql.extensions=io.delta.sql.DeltaSparkSessionExtension" \
         --conf "spark.sql.catalog.spark_catalog=org.apache.spark.sql.delta.catalog.DeltaCatalog" \
         --conf "spark.sql.catalog.$CATALOG_NAME=io.unitycatalog.spark.UCSingleCatalog" \
@@ -380,12 +400,14 @@ and 4.2.x (`hadoop-azure` requires 3.4.1 or later; see [issue #1175](https://git
 
     bin/spark-sql --name "gcs-uc-test" \
         --master "local[*]" \
-        --jars "https://repo1.maven.org/maven2/com/google/cloud/bigdataoss/gcs-connector/3.0.2/gcs-connector-3.0.2-shaded.jar" \
-        --packages "io.delta:delta-spark_4.0_2.13:4.4.0,io.unitycatalog:unitycatalog-spark_4.0_2.13:0.6.0" \
+        --jars "https://repo1.maven.org/maven2/com/google/cloud/bigdataoss/gcs-connector/4.0.10/gcs-connector-4.0.10-shaded.jar" \
+        --packages "io.delta:delta-spark_4.0_2.13:4.4.1,io.unitycatalog:unitycatalog-spark_4.0_2.13:0.7.0" \
         --conf "spark.sql.extensions=io.delta.sql.DeltaSparkSessionExtension" \
         --conf "spark.sql.catalog.spark_catalog=org.apache.spark.sql.delta.catalog.DeltaCatalog" \
         --conf "spark.hadoop.fs.gs.impl=com.google.cloud.hadoop.fs.gcs.GoogleHadoopFileSystem" \
         --conf "spark.hadoop.fs.AbstractFileSystem.gs.impl=com.google.cloud.hadoop.fs.gcs.GoogleHadoopFS" \
+        --conf "spark.hadoop.fs.gs.hierarchical.namespace.folders.enable=false" \
+        --conf "spark.hadoop.fs.gs.implicit.dir.repair.enable=false" \
         --conf "spark.sql.catalog.$CATALOG_NAME=io.unitycatalog.spark.UCSingleCatalog" \
         --conf "spark.sql.catalog.$CATALOG_NAME.uri=$UC_URI" \
         --conf "spark.sql.catalog.$CATALOG_NAME.token=$UC_TOKEN" \
@@ -401,12 +423,14 @@ and 4.2.x (`hadoop-azure` requires 3.4.1 or later; see [issue #1175](https://git
 
     bin/spark-sql --name "gcs-uc-test" \
         --master "local[*]" \
-        --jars "https://repo1.maven.org/maven2/com/google/cloud/bigdataoss/gcs-connector/3.0.2/gcs-connector-3.0.2-shaded.jar" \
-        --packages "io.delta:delta-spark_4.1_2.13:4.4.0,io.unitycatalog:unitycatalog-spark_4.1_2.13:0.6.0" \
+        --jars "https://repo1.maven.org/maven2/com/google/cloud/bigdataoss/gcs-connector/4.0.10/gcs-connector-4.0.10-shaded.jar" \
+        --packages "io.delta:delta-spark_4.1_2.13:4.4.1,io.unitycatalog:unitycatalog-spark_4.1_2.13:0.7.0" \
         --conf "spark.sql.extensions=io.delta.sql.DeltaSparkSessionExtension" \
         --conf "spark.sql.catalog.spark_catalog=org.apache.spark.sql.delta.catalog.DeltaCatalog" \
         --conf "spark.hadoop.fs.gs.impl=com.google.cloud.hadoop.fs.gcs.GoogleHadoopFileSystem" \
         --conf "spark.hadoop.fs.AbstractFileSystem.gs.impl=com.google.cloud.hadoop.fs.gcs.GoogleHadoopFS" \
+        --conf "spark.hadoop.fs.gs.hierarchical.namespace.folders.enable=false" \
+        --conf "spark.hadoop.fs.gs.implicit.dir.repair.enable=false" \
         --conf "spark.sql.catalog.$CATALOG_NAME=io.unitycatalog.spark.UCSingleCatalog" \
         --conf "spark.sql.catalog.$CATALOG_NAME.uri=$UC_URI" \
         --conf "spark.sql.catalog.$CATALOG_NAME.token=$UC_TOKEN" \
@@ -422,17 +446,39 @@ and 4.2.x (`hadoop-azure` requires 3.4.1 or later; see [issue #1175](https://git
 
     bin/spark-sql --name "gcs-uc-test" \
         --master "local[*]" \
-        --jars "https://repo1.maven.org/maven2/com/google/cloud/bigdataoss/gcs-connector/3.0.2/gcs-connector-3.0.2-shaded.jar" \
-        --packages "io.delta:delta-spark_4.2_2.13:4.4.0,io.unitycatalog:unitycatalog-spark_4.2_2.13:0.6.0" \
+        --jars "https://repo1.maven.org/maven2/com/google/cloud/bigdataoss/gcs-connector/4.0.10/gcs-connector-4.0.10-shaded.jar" \
+        --packages "io.delta:delta-spark_4.2_2.13:4.4.1,io.unitycatalog:unitycatalog-spark_4.2_2.13:0.7.0" \
         --conf "spark.sql.extensions=io.delta.sql.DeltaSparkSessionExtension" \
         --conf "spark.sql.catalog.spark_catalog=org.apache.spark.sql.delta.catalog.DeltaCatalog" \
         --conf "spark.hadoop.fs.gs.impl=com.google.cloud.hadoop.fs.gcs.GoogleHadoopFileSystem" \
         --conf "spark.hadoop.fs.AbstractFileSystem.gs.impl=com.google.cloud.hadoop.fs.gcs.GoogleHadoopFS" \
+        --conf "spark.hadoop.fs.gs.create.items.conflict.check.enable=false" \
+        --conf "spark.hadoop.fs.gs.hierarchical.namespace.folders.enable=false" \
+        --conf "spark.hadoop.fs.gs.implicit.dir.repair.enable=false" \
         --conf "spark.sql.catalog.$CATALOG_NAME=io.unitycatalog.spark.UCSingleCatalog" \
         --conf "spark.sql.catalog.$CATALOG_NAME.uri=$UC_URI" \
         --conf "spark.sql.catalog.$CATALOG_NAME.token=$UC_TOKEN" \
         --conf "spark.sql.defaultCatalog=$CATALOG_NAME"
     ```
+
+!!! note "Unity Catalog Spark connector before 0.8.0"
+    Three settings of Google's connector touch more than the table's own folder, which the folder-scoped tokens Unity
+    Catalog vends cannot do, so the call fails with `403`:
+
+    - `fs.gs.hierarchical.namespace.folders.enable` reads the bucket's layout when a folder is deleted or renamed. The
+      connector turns it on itself, on every Spark version. Parquet tables fail because their commit deletes folders;
+      Delta tables do not.
+    - `fs.gs.create.items.conflict.check.enable` reads every folder above a new file or folder. Hadoop 3.5 (Spark 4.2.x)
+      turns it on. Creating a table or writing to it fails.
+    - `fs.gs.implicit.dir.repair.enable` looks up the parent folder after a folder is deleted. The connector turns it on
+      itself, and it breaks `INSERT OVERWRITE` on parquet tables.
+
+    From 0.8.0 Unity Catalog turns all three off itself, so the `--conf` lines for them in the commands above can be
+    dropped. If your credentials are broad enough for those calls (for example on a hierarchical-namespace bucket), set
+    one to `true` in your Spark config and the connector keeps your value. Hadoop 3.5's own `true` for the conflict check
+    does not count as setting it, so if you relied on that default, set the key to `true` yourself. With the hierarchical namespace setting off,
+    folder delete and rename on hierarchical-namespace buckets use the connector's non-native path; setting it to `true`
+    needs credentials that cover the bucket.
 
 ## Querying cloud paths with Unity Catalog credentials
 
@@ -473,6 +519,21 @@ SELECT 1 AS i, 'a' AS s;
 
     If Unity Catalog cannot vend for a path (not managed by UC, or no permission), Spark falls back to ambient Hadoop
     credentials already configured on the session.
+
+## Structured Streaming checkpoints
+
+Unity Catalog vends credentials for the table's own folder, and Delta uses them for the data and commits it writes
+there. The `checkpointLocation` of a streaming query is different: Spark writes its offsets and commit log there
+itself, not through the table, so Unity Catalog vends nothing for it. The Spark session needs its own access to the
+checkpoint location, for example a machine identity or an application default login (on GCS, also set
+`spark.hadoop.fs.gs.auth.type=APPLICATION_DEFAULT`). Unity Catalog sets its own auth type for each table or path it
+vends a token for, so that session-wide setting only applies to locations Unity Catalog does not vend for, such as the
+checkpoint. The one exception is a table or path that gets several tokens while credential renewal is off
+(`spark.sql.catalog.<name>.renewCredential.enabled=false`), which also uses the session-wide setting.
+
+!!! warning
+    Limit that login to the checkpoint location. If it can also read the table's storage, Spark can bypass the
+    short-lived credentials Unity Catalog vends for the table.
 
 ## Using Spark SQL to query Unity Catalog schemas and tables
 
@@ -592,6 +653,20 @@ Let’s extend this example by executing various CRUD operations on our UC table
     # Example location:
     # LOCATION '/tmp/tables/mytable'
     ```
+
+In a partitioned table of a file-source format (Parquet, ORC, JSON, CSV, Avro or text), Spark puts the partition columns
+after the other columns, in `PARTITIONED BY` order, as Spark's built-in catalog does. So `DESCRIBE TABLE` and `SELECT *`
+list them last, and `INSERT INTO ... VALUES` without a column list takes the values in that order. Tables of other
+formats, such as Delta and Iceberg, keep the declared order.
+Unity Catalog itself keeps the declared column order, which is what the REST API and other engines see. For example, a
+Parquet table created with columns `(a, p, b)` and `PARTITIONED BY (p)` lists `a, p, b` through the REST API and
+`a, b, p` in Spark.
+
+`CREATE OR REPLACE TABLE` and `REPLACE TABLE` with a `LOCATION` are not supported, because Unity Catalog can only
+replace catalog-managed Delta tables and external tables cannot be replaced. `CREATE OR REPLACE TABLE` fails even when
+the table does not exist yet, and Spark rejects `REPLACE TABLE` on a missing table before it reaches Unity Catalog. The
+same applies to `createOrReplace()` and `replace()` on `df.writeTo(...)` with a `location` table property. Use
+`CREATE TABLE ... LOCATION` to create a new external table, or drop the existing table first and then create it again.
 
 ### Insert New Rows into Table
 
@@ -854,6 +929,10 @@ letters.write.format("parquet").saveAsTable("stores.whatever.letters", path="/tm
 ```
 
 When you manually specify the path, as in the example above, Spark creates an unmanaged table.
+
+For a non-Delta external table, `OPTIONS (...)` such as a CSV `header` or `delimiter` are used when reading and
+writing the table, while `TBLPROPERTIES (...)` and `COMMENT` are only metadata. Tables created outside Spark follow the
+same rule through `option.`-prefixed properties; see [table create](../usage/cli.md#create-a-table) in the CLI docs.
 
 Let’s look at a visualization of our current tables:
 

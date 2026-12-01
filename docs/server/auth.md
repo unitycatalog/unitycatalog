@@ -27,7 +27,7 @@ To try out authentication and authorization, first configure your preferred exte
 instructions. Ultimately you will have configuration properties to configure:
 
 * `etc/conf/server.properties` to fill in the Identity Provider authorization parameters
-* [Optional] `ui/.env` so the Unity Catalog UI can also use the same `client_id`.  
+* [Optional] `ui/.env` so the [Unity Catalog UI](../usage/ui.md) can also use the same `client_id`.  
 
 !!! note "Unity Catalog UI supported Identity Authentication Providers"
     Currently, the Unity Catalog User Interface supports Google Identity Provider.
@@ -38,24 +38,154 @@ Once you have configured your identity provider, the next step is to configure y
 
 ## Configure UC Server Settings
 
-Start by editing `etc/conf/server.properties` with the **Client ID** and **Client secret** provided to you by the
-Identity Provider.
+Start by editing `etc/conf/server.properties` with the **Client ID** provided to you by the Identity Provider.
+`bin/uc auth login` reads the **Client secret** from the `UC_SERVER_CLIENT_SECRET` environment variable, so set it in
+the shell where you run that command; the server does not need it. Setting `server.client-secret` in
+`server.properties` still works but is deprecated (see [Secrets](configuration.md#secrets)).
 
 ```sh
 server.authorization=enable
 server.authorization-url=https://accounts.google.com/o/oauth2/auth
 server.token-url=https://oauth2.googleapis.com/token
 server.client-id=<Client ID provided earlier>
-server.client-secret=<Client secret provided earlier>
 server.allowed-issuers=https://accounts.google.com
+server.allowed-jwks-uris=https://www.googleapis.com/oauth2/v3/certs
 server.audiences=<Client ID provided earlier>
 ```
+
+```sh
+export UC_SERVER_CLIENT_SECRET='<Client secret provided earlier>'
+```
+
+### List authorization
+
+For both Casbin and OPA, permission denials and client errors (HTTP 4xx) filter out
+individual items. Unexpected errors during authorization or resource resolution fail
+the whole request.
+
+### OPA authorization
+
+Casbin is the default authorization backend. To use Open Policy Agent (OPA) for privilege
+decisions, add these settings to `etc/conf/server.properties` and restart UC:
+
+```properties
+server.authorization=enable
+server.authorization.provider=opa
+server.authorization.opa.decision-url=http://localhost:8181/v1/data/uc/authz
+server.authorization.opa.response-timeout=PT5S
+```
+
+The decision URL is the full OPA data API URL for your policy package. It must use HTTP or
+HTTPS, without credentials in the URL or a fragment. Use HTTPS or a trusted local connection.
+Selecting OPA requires authorization to be enabled and a decision URL; otherwise startup fails.
+Authentication and UC user provisioning work as before. UC does not forward the user's token
+to OPA.
+
+UC keeps its existing authorization expressions and asks OPA about each evaluated privilege,
+including `OWNER`. For example, creating a table in `analytics.reports` can require:
+
+| Privilege | Resource |
+| --- | --- |
+| `USE_CATALOG` | Catalog `analytics` |
+| `USE_SCHEMA` | Schema `analytics.reports` |
+| `CREATE_TABLE` | Schema `analytics.reports` |
+| `CREATE_EXTERNAL_TABLE` | The external location, when an external table resolves to one |
+
+Each privilege is a separate request. UC checks the existing `OWNER` alternatives too and
+short-circuits when an expression allows or denies the operation. Path resolution, overlap
+validation, and staging-table creator checks remain in UC.
+
+For the `CREATE_TABLE` check, UC sends:
+
+```json
+{
+  "input": {
+    "principal": { "id": "<UC user UUID>", "email": "alice@example.com" },
+    "privilege": "CREATE_TABLE",
+    "resource": {
+      "id": "<schema UUID>", "type": "SCHEMA", "name": "reports",
+      "parents": [
+        { "id": "<catalog UUID>", "type": "CATALOG", "name": "analytics" }
+      ]
+    }
+  }
+}
+```
+
+`principal.external_id` is included when provisioned on the UC user. UC has no group or role
+membership to include; your policy can resolve it using your own data sources. Privileges and
+resource types use uppercase enum names, such as `CREATE_TABLE` and `REGISTERED_MODEL`.
+Names are local names. Parents are ordered from schema to catalog for data objects; schemas
+have a catalog parent. Catalogs, external locations, credentials, and the metastore have empty
+parent arrays. The metastore has no name. Staging table IDs use resource type `TABLE`.
+UC sends no native grants, owner fields, or cloud credentials.
+
+OPA must return a boolean `result.allow`:
+
+```json
+{ "result": { "allow": true } }
+```
+
+An explicit `false` follows UC's normal deny or list-filter behavior. Transport errors, timeouts,
+HTTP errors, and missing or invalid decisions fail the UC request with HTTP 503. UC never falls
+back to native grants. UC reuses identical checks within one expression evaluation or across list
+items evaluated with the same expression. Full-access and BROWSE expressions have separate caches.
+Other checks in the same request can repeat OPA calls. Decisions are not reused across requests.
+The response timeout applies to each OPA call and is an ISO-8601 duration of at least 1 ms
+(`PT0.001S`). UC also cancels pending OPA HTTP calls when the UC request times out or is cancelled.
+A large list can still require calls for every item.
+
+If the user, resource, or a parent is missing while building OPA input, the privilege check is
+denied. Other UC metadata failures keep their UC error code, usually HTTP 500.
+
+**Native permission APIs remain available.** Grant/revoke/list APIs still manage UC's native
+records, but those grants do not affect OPA decisions. Resource creation and deletion also
+maintain native owner and hierarchy records. Switching back to Casbin uses those records,
+including changes made while OPA was selected. OPA's `OWNER`, `MANAGE`, and `READ_METADATA` decisions,
+combined with UC's usage checks, control access to other users' native grants.
+
+SCIM also asks OPA whether the target user has `OWNER` on the metastore before deleting or
+deactivating that user. An allow decision prevents the change. Native ownership alone does not
+provide this protection in OPA mode; the policy must grant metastore `OWNER` to protected users.
+
+#### Try a policy
+
+The example in [`etc/conf/opa-example.rego`](https://github.com/unitycatalog/unitycatalog/blob/main/etc/conf/opa-example.rego)
+allows the local bootstrap account (`admin`) and looks up other privileges in OPA's own
+`data.grants`. Replace this example with your policy for deployment.
+
+From the repository root, start OPA 1.x:
+
+```sh
+opa run --server --addr=127.0.0.1:8181 etc/conf/opa-example.rego
+```
+
+In another terminal, add grants directly to OPA. Replace the UUID placeholders with the UC
+catalog and schema IDs:
+
+```sh
+curl -X PUT http://localhost:8181/v1/data/grants \
+  -H 'Content-Type: application/json' \
+  -d '[
+    {"principal":"alice@example.com","privilege":"USE_CATALOG","type":"CATALOG","id":"<catalog UUID>"},
+    {"principal":"alice@example.com","privilege":"USE_SCHEMA","type":"SCHEMA","id":"<schema UUID>"},
+    {"principal":"alice@example.com","privilege":"CREATE_TABLE","type":"SCHEMA","id":"<schema UUID>"}
+  ]'
+```
+
+With Alice provisioned in UC, these grants let her create tables in that schema. An external
+table under a registered external location also needs `CREATE_EXTERNAL_TABLE` on that location.
+The example grants no table read or ownership privileges to Alice; add those to your OPA policy
+as needed. OPA policy and data administration is separate from UC's grant APIs.
 
 ### Issuer and Audience Validation
 
 When authorization is enabled, the server validates incoming identity tokens against configured issuers and audiences:
 
 - **server.allowed-issuers**: Comma-separated list of allowed token issuers (exact match or wildcard with `*`). Tokens from issuers not in this list will be rejected. This prevents attackers from using their own identity provider to forge tokens.
+- **server.allowed-jwks-uris**: Comma-separated list of exact JWKS URLs on other origins. By default, the discovery document's `jwks_uri` must use the issuer's scheme, host, and port. Set this property when the provider publishes keys on another origin. For example, Google requires `https://www.googleapis.com/oauth2/v3/certs`. Match the URL from discovery, including any explicit port; `https://host:443/certs` differs from `https://host/certs`. Wildcards are not supported. HTTPS issuers require HTTPS key URLs, even for configured URLs. HTTP issuers can use HTTP key URLs for local or private providers. Restart the server after changing this property.
+  Each entry must be an absolute HTTP or HTTPS URL without credentials or a fragment.
+  An invalid entry prevents server startup, even when authorization is disabled.
 - **server.audiences**: Comma-separated list of expected JWT audience values. Tokens must contain an `aud` value matching one of these entries (exact match or wildcard with `*`). A single value of `*` disables audience validation (issuer and user checks still apply); that sentinel cannot be combined with other values.
 
 #### Programmatic exchange (service principals)
@@ -67,12 +197,25 @@ Service integrations exchange an upstream OAuth access token on `POST /auth/toke
 
 Create UC users with a human-readable `email` for grants and set `externalId` to the OAuth client id for programmatic exchange. The issued UC access token always uses the resolved user's `email`.
 
+#### Browser cookie authentication
+
+The authentication cookie uses `Secure`, `HttpOnly`, and `SameSite=Strict`.
+Send `X-Requested-With: XMLHttpRequest` when requesting a cookie with
+`POST /auth/tokens?ext=cookie`.
+With authorization enabled, cookie-authenticated requests also need it,
+except GET, HEAD, and OPTIONS. A missing or incorrect header returns HTTP 403 `PERMISSION_DENIED`.
+The UI sends the header automatically. Cookie-based scripts must add it to writes.
+Clients that use `Authorization: Bearer <token>` do not need this header.
+Cross-origin browser requests with this header need CORS preflight approval.
+The server does not enable cross-origin access.
+
 #### Multiple Identity Providers
 
 You can configure multiple issuers and audiences by separating them with commas:
 
 ```properties
 server.allowed-issuers=https://accounts.google.com,https://login.microsoftonline.com/{tenant-id}/v2.0
+server.allowed-jwks-uris=https://www.googleapis.com/oauth2/v3/certs
 server.audiences=your-google-client-id,your-azure-client-id
 ```
 
@@ -110,7 +253,118 @@ values under that pattern can steer JWKS fetches (an SSRF-style surface).
 Use wildcard issuers only where necessary, only for domains you control, and avoid patterns that
 cover internal or sensitive hosts. Prefer exact issuer URLs and `https://` issuers when possible.
 
+#### Signing-key requests
+
+The server rejects discovery and JWKS redirects and limits response size and wait time. Issuer URLs
+cannot contain credentials, a query, or a fragment. JWKS URLs cannot contain credentials or a fragment.
+
+The server caches external providers and signing keys with size and lifetime limits. Concurrent
+requests for one issuer share discovery. Failed discovery requests have a retry delay. Each provider
+caches the full signing-key set and limits HTTP refreshes, including failed requests. Unknown key IDs
+do not block keys already in that set. A newly published key can require a wait until the next allowed
+refresh. Provider expiry removes the cached keys.
+
+Each distinct wildcard issuer can trigger discovery. The provider cache does not limit discovery
+requests across different issuers, and cache eviction can cause an earlier reload.
+
+The issuer allowlist and extra JWKS URLs define trusted destinations, including their DNS records.
+These settings do not replace network egress rules.
+
+#### Upgrading
+
+When upgrading, set `server.allowed-jwks-uris` for each provider whose keys use another origin.
+For Google deployments that do not use Helm, set
+`server.allowed-jwks-uris=https://www.googleapis.com/oauth2/v3/certs` in `server.properties`
+before starting the new server. Helm includes this URL by default.
+
+Move `server.client-secret` from `server.properties` to the `UC_SERVER_CLIENT_SECRET` environment variable of the shell
+where you run `bin/uc auth login`; the server does not read it. The file still works, but is deprecated (see
+[Secrets](configuration.md#secrets)).
+
+Set `server.token-signing-private-key-file` to your own private key. To keep the tokens issued before the upgrade
+working, point it at the key the server already has, `etc/conf/private_key.der`, or a copy of it; a new key makes
+those tokens fail with 401. A server without the setting keeps signing with the key it generated in `etc/conf`, which
+is deprecated (see [Configuration](configuration.md#configuration)).
+
+Other changes to the server's own tokens:
+
+- A token signed with a different key always gets 401. Before, one with a key ID the server did not know got 500,
+  which clients such as the Spark connector retried.
+- The server's own tokens must be signed with RS512. Before, RS256 and RS384 tokens signed with the server's key were
+  also accepted; the server and the Helm chart have always signed with RS512.
+- The server no longer writes `etc/conf/key_id.txt` or `etc/conf/certs.json`, and leaves existing ones in place. An
+  earlier version generates a new key when `key_id.txt` is missing, so before rolling back a server that was first
+  started on this version, create `etc/conf/key_id.txt` with any value, for example `uc`. An earlier version also
+  ignores the key file setting, so before rolling back a server that uses it, write its key to `etc/conf` in the
+  formats an earlier version reads:
+  `openssl pkcs8 -topk8 -nocrypt -in private_key.pem -outform DER -out etc/conf/private_key.der` and
+  `openssl rsa -in private_key.pem -pubout -outform DER -out etc/conf/public_key.der`.
+- A newly generated `etc/conf/private_key.der` is readable by its owner only, on file systems with POSIX permissions.
+- With authorization enabled and no key file setting, the server logs a warning at each start.
+- Helm: use the server image from the chart's release, which is the default. An older server image ignores the key
+  file setting and generates its own key in each pod, so tokens from other pods and from the create-users job are
+  rejected.
+- Helm: an earlier chart requires `key_id.txt` in the key Secret: with `jwtKeypairSecret.create: true` its render fails,
+  and with `create: false` its init container exits. A Secret this chart creates has none, and neither does one made
+  with the [Helm guide](helm.md#token-signing-key). Before rolling back to an earlier chart, add a `key_id.txt` key with
+  any value to the Secret.
+- Helm: if the key Secret holds both `private_key.pem` and `private_key.der`, the chart uses `private_key.pem`.
+- Helm: a key file setting set through `server.config.override` or `extraProperties` must point at the key in the key
+  Secret. The create-users job signs with that key and retries without a limit, so with another key the install or
+  upgrade waits until Helm's timeout.
+
+### Permission-check migration
+
+`server.authorization.strict-privilege-checks` is a temporary migration setting. It defaults to
+`true` and will be removed in a future release. Permission fixes that use this setting apply the
+corrected rules by default. With OPA, this setting also changes which privileges UC asks OPA
+to authorize.
+
+The setting covers:
+
+- [Grant validation](#valid-privilege-grants): Reject new grants on the wrong object type.
+  `MANAGE` grants are always validated. Existing invalid grants can still be removed.
+- [Iceberg credentials](#table-credential-permissions): returning credentials from `loadTable`
+  or `loadCredentials` requires `USE CATALOG`, `USE SCHEMA`, and `SELECT`, or ownership at each level.
+- Table metadata: `MODIFY` no longer substitutes for `SELECT` for table details, listings,
+  and existence checks across the UC REST, Delta, and Iceberg REST APIs. Existing usage and
+  ownership rules still apply.
+- Volume rename by an owner: Also require permission to create volumes in the containing schema.
+- Model rename by an owner: Also require permission to create models in the containing schema.
+
+The access checks apply only when `server.authorization=enable`.
+Grant validation also applies when authorization is disabled.
+
+To keep the previous rules during a migration, set:
+
+```properties
+server.authorization.strict-privilege-checks=false
+```
+
+The setting does not disable authorization. It selects the previous rules for these checks,
+including access that the corrected rules would deny. Use `false` only while updating applications
+and grants. Set it back to `true` when the migration is complete.
+
+Use the same value on every server instance. Restart each instance after changing it.
+
+### Native policy storage
+
+Casbin stores grants in `casbin_rule`. The server tries to add the index below at startup if it is
+missing. The index limits the rows scanned by permission changes. Creating it requires the `INDEX`
+privilege on MySQL and ownership of `casbin_rule` on PostgreSQL. If setup fails, the server logs a
+warning and continues to start. On MySQL, ownership transfers can still block unrelated grants and
+revokes until the index exists. Ask a database administrator to run:
+
+```sql
+CREATE INDEX idx_casbin_rule_resource ON casbin_rule (ptype, v1, v2);
+```
+
+Use this exact index name and column order. The server checks the name alone.
+
 ### Multiple server instances
+
+This section applies to Casbin. With OPA, `server.authorization.policy-refresh` does not change
+authorization decisions.
 
 Authorization decisions use an in-memory Casbin policy loaded from the shared `casbin_rule` table.
 A grant or revoke written on one server process is not visible to other processes until they reload
@@ -130,9 +384,107 @@ Optional tuning:
 | `server.authorization.policy-refresh-interval` | `PT1M` | How often each instance polls `casbin_rule` |
 | `server.authorization.policy-refresh-min-probe-interval` | `PT1S` | Minimum gap between deny-path `max(id)` probes. Quiet traffic is unlikely to wait. Lower toward `PT0S` under heavy 403 load for faster grant visibility; that increases `casbin_rule` queries. |
 
-Revocations propagate on the poll interval. A stale deny can trigger one `max(id)` probe
-before returning 403. Concurrent denials and list-filter items share a probe that started after the
-request.
+Each poll compares the policy row count and maximum row ID. Concurrent commits can leave both
+values unchanged, so a poll can miss an ownership transfer until another detectable policy change
+or a restart. The poll interval is not a guaranteed revocation deadline. A stale deny can trigger
+one `max(id)` probe before returning 403. Concurrent denials and list-filter items share a probe
+that started after the request.
+
+### Valid privilege grants
+
+Each privilege can be granted only on the object types below. Catalog and schema grants still
+apply to their matching child objects. For example, catalog `SELECT` applies to the tables in
+that catalog.
+
+Grant validation also runs when `server.authorization=disable`.
+
+| Privilege | Object types |
+| --- | --- |
+| `CREATE CATALOG`, `CREATE STORAGE CREDENTIAL` | Metastore |
+| `USE CATALOG`, `CREATE SCHEMA` | Catalog |
+| `BROWSE` | Catalog, external location |
+| `USE SCHEMA`, `CREATE TABLE`, `CREATE FUNCTION`, `CREATE VOLUME`, `CREATE MODEL` | Catalog, schema |
+| `SELECT`, `MODIFY` | Catalog, schema, table |
+| `EXECUTE` | Catalog, schema, function, registered model |
+| `CREATE MODEL VERSION` | Catalog, schema, registered model |
+| `READ VOLUME`, `WRITE VOLUME` | Catalog, schema, volume |
+| `CREATE EXTERNAL LOCATION` | Metastore, storage credential |
+| `READ FILES`, `WRITE FILES`, `CREATE EXTERNAL TABLE` | External location, storage credential |
+| `CREATE EXTERNAL VOLUME`, `CREATE MANAGED STORAGE` | External location |
+| `READ METADATA` | Metastore, catalog, schema, table, function, volume, registered model, external location, storage credential |
+| `MANAGE` | Catalog, schema, table/view, volume, function, registered model, external location, storage credential |
+
+Volume write credentials require `USE CATALOG` and `USE SCHEMA`, plus both `READ VOLUME`
+and `WRITE VOLUME`. Volume ownership satisfies the volume check. Catalog or schema ownership
+satisfies only that parent's usage check. This applies to both volume and path credentials.
+
+For example, `USE CATALOG` on a schema is invalid. Grant it on the containing catalog instead.
+If any addition is invalid, the server rejects the full request with `INVALID_ARGUMENT` before
+saving its grants or revokes.
+
+After an upgrade, existing grants stay in place. The server does not remove invalid grants
+automatically. You can still remove them through the permissions API. Update grant scripts
+to use the correct object types before adding or reapplying grants.
+
+### MANAGE
+
+`MANAGE` permits full metadata and grant inspection, grant changes, supported metadata updates,
+deletion, and ownership transfer. Managers can grant themselves other privileges, including data
+access.
+
+Catalog and schema grants also cover their children. Usage grants are required only above the
+scope where `MANAGE` is granted. A schema grant needs `USE CATALOG`. A grant on an object inside
+a schema needs both `USE CATALOG` and `USE SCHEMA`. Catalogs, external locations, and storage
+credentials need no usage grants.
+
+The metastore does not support `MANAGE`.
+
+Renaming a catalog, schema, table, volume, or registered model through `MANAGE` also requires
+the matching creation permission. This applies even when strict privilege checks are disabled.
+
+### Discover objects with BROWSE
+
+Catalog `BROWSE` lets a user discover the catalog and its schemas, tables, views, functions,
+registered models, and volumes without usage grants. External location `BROWSE` applies only to
+that location. Native get and list APIs require `include_browse=true` to use these grants.
+
+Ordinary access returns full metadata. Otherwise, BROWSE returns `browse_only=true` and the
+object's discovery fields. Catalogs and schemas keep their properties and storage paths.
+Tables hide storage details, properties, and view definitions. Functions hide `routine_definition`.
+Models and volumes keep their storage paths. External locations hide credential references.
+BROWSE does not permit data access, credentials, changes, or engine table loads.
+
+Lists can mix full and browse-only objects. A filtered page can be empty and still have a
+`next_page_token`; continue until the token is absent.
+
+### Ownership transfer
+
+Set `owner` in an object's PATCH request to transfer ownership to an existing user. Table and
+function PATCH requests support only ownership changes. For views, functions, and models, a user
+can transfer ownership to themselves; a metastore admin can transfer to another user.
+
+Omit `owner` when updating other fields. In v0.3.0, credential and external location PATCH
+requests accepted `owner` but ignored it. These requests now transfer ownership when `owner`
+is set. Update clients that copy an object's old owner into PATCH requests. No database
+migration is required.
+
+Catalog, schema, volume, and registered model PATCH requests also accept `owner` for ownership
+transfer.
+
+The object owner and its `OWNER` grant are saved in one database transaction. After commit,
+the server reloads its local permission cache. Enable [policy refresh](#multiple-server-instances)
+on every instance to detect changes from other servers, subject to its concurrent-commit limitation.
+
+If the local reload fails, the request returns `UNAVAILABLE` even though the transfer may have
+committed. With native authorization, permission checks on this instance deny every user,
+including metastore admins, until a reload succeeds. A denied request retries the reload even
+when policy refresh is disabled. Native grant changes and permission listings also retry the
+reload. Read the owner after recovery before retrying a transfer.
+
+Creation also saves its `OWNER` grant and any parent permission link in the resource transaction.
+A failed cache load returns `UNAVAILABLE` after creation commits. Later denied requests and native
+grant operations retry the load, even when policy refresh is disabled. Read the object after
+recovery before retrying creation.
 
 ### Restart the UC Server
 
@@ -144,7 +496,8 @@ bin/start-uc-server
 
 Behind the scenes, on startup, the UC server will configure itself with the following:
 
-* Creation of internal signing keys and authentication files in `etc/conf`
+* Creation of an internal signing key in `etc/conf` on first start, unless the
+  [token signing key file](configuration.md#configuration) is set; generating the key is deprecated
 * Creation of an admin access token in `etc/conf/token.txt`
 * Creation of an admin account in the user database
 * Granting the admin account as the metastore admin for the server
@@ -335,6 +688,29 @@ SHOW ALL TABLES;
 SELECT * from unity.default.numbers;
 ```
 
+## Table credential permissions
+
+With authorization enabled, Unity Catalog and Delta credential requests for existing tables
+require the permissions below. Iceberg uses the same read checks before returning credentials
+from `loadTable` or `loadCredentials`.
+
+| Object | Required to read |
+| --- | --- |
+| Containing catalog | `USE CATALOG` or catalog ownership |
+| Containing schema | `USE SCHEMA` or schema ownership |
+| Table | `SELECT` or table ownership |
+
+The caller must meet all three rows. `SELECT` inherited from a catalog or schema is valid.
+Metastore administration, parent ownership, or `MODIFY` alone does not meet these requirements.
+Read/write credentials also require `MODIFY` or table ownership. Iceberg credentials for UniForm
+tables remain read-only.
+
+Iceberg `loadTable` returns metadata to callers with metadata access. Credentials and their
+refresh endpoint are included only when the caller has read access. `loadCredentials` rejects
+requests without read access.
+
+`READ METADATA` alone does not permit table credentials.
+
 ## Spark and Java client authentication types
 
 The Java and Spark clients always construct a token provider (`TokenProvider.create`).
@@ -353,7 +729,7 @@ Key names differ by client:
 | Server | Client |
 | --- | --- |
 | `server.authorization=disable` (default) | Java: `type=static` with `token=""`. Spark: legacy `token=""` (`export UC_TOKEN=`), or `auth.type=static` with `auth.token=""`. The client may send `Authorization: Bearer ` with an empty token; the server ignores it. |
-| `server.authorization=enable` | Java: `type=static` with a real token, or `type=oauth` with `oauth.uri`, `oauth.clientId`, and `oauth.clientSecret`. Spark: the same keys under the `auth.` prefix, or a non-empty legacy `token`. See the sections below. |
+| `server.authorization=enable` | Java: `type=static` with a real Unity Catalog token, or `type=oauth` with `oauth.uri`, `oauth.clientId`, `oauth.clientSecret`, `oauth.exchangeForUcToken=true` and `catalogUri`, because the server only accepts tokens it issued (see [Exchanging the OAuth token for a Unity Catalog token](#exchanging-the-oauth-token-for-a-unity-catalog-token)). Spark: the same keys under the `auth.` prefix, with `catalogUri` taken from the catalog `uri` (catalog-managed Delta tables also need `auth.catalogUri` for now, see the same section); or a non-empty legacy `token`. See the sections below. |
 
 Spark maps a present `token` catalog property to `type=static` even when the value is empty.
 Hive JDBC / Beeline URLs that omit empty query parameters cannot express an empty token;
@@ -386,7 +762,7 @@ export UC_TOKEN=$token
 
 bin/spark-sql --name "local-uc-test" \
     --master "local[*]" \
-    --packages "io.delta:delta-spark_4.2_2.13:4.4.0,io.unitycatalog:unitycatalog-spark_4.2_2.13:0.6.0" \
+    --packages "io.delta:delta-spark_4.2_2.13:4.4.1,io.unitycatalog:unitycatalog-spark_4.2_2.13:0.7.0" \
     --conf "spark.sql.extensions=io.delta.sql.DeltaSparkSessionExtension" \
     --conf "spark.sql.catalog.spark_catalog=org.apache.spark.sql.delta.catalog.DeltaCatalog" \
     --conf "spark.sql.catalog.$CATALOG_NAME=io.unitycatalog.spark.UCSingleCatalog" \
@@ -430,6 +806,96 @@ Spark catalog configuration uses the same key with the catalog auth prefix:
 The value can contain one or more space-separated scopes defined by the Identity Provider. For
 Microsoft Entra ID, a resource's default scope typically has the form
 `<resource-application-id-uri>/.default`.
+
+To send no scope at all, set `oauth.scope` to an empty value. Use this when your Identity Provider
+rejects `all-apis` with `invalid_scope` and you want its defaults rather than naming a scope. OAuth
+makes the scope optional for client credentials ([RFC 6749, section
+3.3](https://datatracker.ietf.org/doc/html/rfc6749#section-3.3)): the Identity Provider then either
+applies its own default scopes (for example Amazon Cognito grants all the scopes the app client is
+allowed) or rejects the request as having no scope, so check how yours behaves.
+
+- An unset `oauth.scope` still sends `all-apis`.
+- An empty or whitespace-only value sends no scope. An empty value, for example from an unset
+  template variable, used to fail at setup.
+
+```java
+Map<String, String> configs = Map.of(
+    "type", "oauth",
+    "oauth.uri", "<identity provider token endpoint>",
+    "oauth.clientId", "<client ID>",
+    "oauth.clientSecret", "<client secret>",
+    "oauth.scope", "");
+```
+
+```sh
+--conf "spark.sql.catalog.<catalog_name>.auth.oauth.scope="
+```
+
+The provider caches the token and renews it shortly before it expires. It takes the expiry from the
+token response's `expires_in`, or, when the Identity Provider omits it, from the token's own `exp`
+claim if the token is a JWT. A token with neither is used for one request only, so every request
+fetches a new token; the provider logs a warning the first time.
+
+### Exchanging the OAuth token for a Unity Catalog token
+
+By default the OAuth token provider sends the Identity Provider's token to Unity Catalog as is.
+The Unity Catalog server only accepts tokens it issued itself on API calls, so against a Unity
+Catalog server with authorization enabled, set `oauth.exchangeForUcToken=true`. The provider then
+exchanges the Identity Provider's token at the server's token exchange endpoint
+(`<catalogUri>/api/1.0/unity-control/auth/tokens`, see
+[Programmatic exchange](#programmatic-exchange-service-principals)) and caches and renews the
+Unity Catalog token instead.
+
+The exchange requires `server.authorization=enable`; otherwise the endpoint rejects it with
+"Authorization is disabled". The server must also allow the token's issuer and audience. It then
+picks an enabled Unity Catalog user from the token's claims:
+
+- If the token has an `email` claim, the user with that email; failing that, the user whose
+  `externalId` matches the token's `azp` (or `client_id`).
+- Otherwise, the user whose `externalId` matches `azp` (or `client_id`); failing that, the user
+  whose email is the token's `sub`.
+
+So if your Identity Provider puts an `email` claim in client-credentials tokens and a user has that
+email, that user is chosen even if another user's `externalId` matches the client ID.
+
+The exchange endpoint is derived from the catalog URI, set with the `catalogUri` key. Spark takes
+it from the catalog `uri` option:
+
+```sh
+--conf "spark.sql.catalog.<catalog_name>.uri=https://uc.example.com" \
+--conf "spark.sql.catalog.<catalog_name>.auth.type=oauth" \
+--conf "spark.sql.catalog.<catalog_name>.auth.oauth.uri=<identity provider token endpoint>" \
+--conf "spark.sql.catalog.<catalog_name>.auth.oauth.clientId=<client ID>" \
+--conf "spark.sql.catalog.<catalog_name>.auth.oauth.clientSecret=<client secret>" \
+--conf "spark.sql.catalog.<catalog_name>.auth.oauth.exchangeForUcToken=true"
+```
+
+!!! note "Catalog-managed Delta tables"
+    With Delta releases that don't include
+    [delta-io/delta#7951](https://github.com/delta-io/delta/pull/7951), the Delta commit
+    coordinator and server-side planning build their own token provider from the Spark
+    configuration and do not get the catalog `uri`. For catalog-managed tables, also set
+    `auth.catalogUri` to the same value as `uri`:
+
+    ```sh
+    --conf "spark.sql.catalog.<catalog_name>.auth.catalogUri=https://uc.example.com"
+    ```
+
+    Unity Catalog itself ignores this key and always uses `uri`. It is no longer needed once Delta
+    includes that change (tracked in
+    [#2074](https://github.com/unitycatalog/unitycatalog/issues/2074)).
+
+Java clients set `catalogUri` themselves:
+
+```java
+Map<String, String> configs = Map.of(
+    "type", "oauth",
+    "catalogUri", "https://uc.example.com",
+    "oauth.uri", "<identity provider token endpoint>",
+    "oauth.clientId", "<client ID>",
+    "oauth.clientSecret", "<client secret>",
+    "oauth.exchangeForUcToken", "true");
+```
 
 ## Using Google Identity with Unity Catalog UI
 

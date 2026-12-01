@@ -6,7 +6,10 @@ import com.github.benmanes.caffeine.cache.Caffeine;
 import com.github.benmanes.caffeine.cache.Expiry;
 import io.unitycatalog.server.model.AwsIamRoleResponse;
 import io.unitycatalog.server.model.TemporaryCredentials;
+import io.unitycatalog.server.observability.StorageCredentialCacheMetrics;
+import io.unitycatalog.server.observability.UnityCatalogMetrics;
 import io.unitycatalog.server.persist.dao.CredentialDAO;
+import io.unitycatalog.server.persist.dao.CredentialDAO.CredentialType;
 import io.unitycatalog.server.service.credential.aws.AwsCredentialVendor;
 import io.unitycatalog.server.service.credential.azure.AzureCredentialVendor;
 import io.unitycatalog.server.service.credential.gcp.GcpCredentialVendor;
@@ -19,6 +22,7 @@ import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
+import java.util.UUID;
 import java.util.concurrent.TimeUnit;
 import lombok.SneakyThrows;
 
@@ -29,10 +33,14 @@ import lombok.SneakyThrows;
  * binding before calling it, so only the cloud vend is skipped; the binding is re-read on every
  * request.
  *
- * <p>An entry is keyed by {@code (locations, privileges, roleArn, externalId)}. It is served until
- * {@code min(vendTime + maxAge, credentialExpiry - expiryMargin)}, where {@code vendTime} is read
- * before the cloud call; a static credential with no expiry is bounded by the max age alone.
- * Callers always receive a copy, so they cannot change a cached credential.
+ * <p>An entry is keyed by {@code (locations, privileges, roleArn, externalId)}, plus, for
+ * S3-compatible storage, the storage credential's version, its S3 endpoint and region, and whether
+ * the server or a client uses it. It is served until {@code min(vendTime + maxAge, credentialExpiry
+ * - expiryMargin)}, where {@code vendTime} is read before the cloud call; a static credential with
+ * no expiry is bounded by the max age alone. Callers always receive a copy, so they cannot change a
+ * cached credential.
+ *
+ * <p>Each request is recorded as a hit or a miss in {@link StorageCredentialCacheMetrics}.
  */
 public class CachingCloudCredentialVendor extends CloudCredentialVendor {
   /** A cached credential is never served within this time of its expiry. */
@@ -42,9 +50,12 @@ public class CachingCloudCredentialVendor extends CloudCredentialVendor {
   private final long maxAgeMs;
   private final long expiryMarginMs;
   private final Cache<Key, Entry> entries;
+  private final StorageCredentialCacheMetrics cacheMetrics;
 
-  public CachingCloudCredentialVendor(ServerProperties serverProperties) {
-    this(serverProperties, Clock.systemUTC(), DEFAULT_EXPIRY_MARGIN);
+  /** Records each request's cache hit or miss in {@code metrics}. */
+  public CachingCloudCredentialVendor(
+      ServerProperties serverProperties, UnityCatalogMetrics metrics) {
+    this(serverProperties, Clock.systemUTC(), DEFAULT_EXPIRY_MARGIN, metrics);
   }
 
   /**
@@ -52,14 +63,18 @@ public class CachingCloudCredentialVendor extends CloudCredentialVendor {
    * #DEFAULT_EXPIRY_MARGIN}; tests pass a manual clock and a margin shorter than their credentials.
    */
   public CachingCloudCredentialVendor(
-      ServerProperties serverProperties, Clock clock, Duration expiryMargin) {
+      ServerProperties serverProperties,
+      Clock clock,
+      Duration expiryMargin,
+      UnityCatalogMetrics metrics) {
     this(
         new AwsCredentialVendor(serverProperties),
         new AzureCredentialVendor(serverProperties),
         new GcpCredentialVendor(serverProperties),
         serverProperties,
         clock,
-        expiryMargin);
+        expiryMargin,
+        metrics);
   }
 
   /** Vends through the given cloud-specific vendors; unit tests pass mocks. */
@@ -69,11 +84,13 @@ public class CachingCloudCredentialVendor extends CloudCredentialVendor {
       GcpCredentialVendor gcpCredentialVendor,
       ServerProperties serverProperties,
       Clock clock,
-      Duration expiryMargin) {
+      Duration expiryMargin,
+      UnityCatalogMetrics metrics) {
     super(awsCredentialVendor, azureCredentialVendor, gcpCredentialVendor);
     this.clock = Objects.requireNonNull(clock, "clock");
     this.maxAgeMs = serverProperties.getStorageCredentialCacheMaxAge().toMillis();
     this.expiryMarginMs = Objects.requireNonNull(expiryMargin, "expiryMargin").toMillis();
+    this.cacheMetrics = Objects.requireNonNull(metrics, "metrics").getStorageCredentialCache();
     this.entries =
         Caffeine.newBuilder()
             .maximumSize(serverProperties.getStorageCredentialCacheMaxSize())
@@ -88,9 +105,13 @@ public class CachingCloudCredentialVendor extends CloudCredentialVendor {
   public TemporaryCredentials vendCredential(CredentialContext context) {
     Key key = Key.of(context);
     Entry cached = entries.getIfPresent(key);
-    if (cached != null) {
+    // Check the entry's own deadline too: a renewal can overwrite the cache entry while this read
+    // is in progress, so Caffeine may judge the old credential by the new entry's deadline.
+    if (cached != null && cached.serveUntilMs() > now()) {
+      cacheMetrics.recordHit();
       return copy(cached.credential());
     }
+    cacheMetrics.recordMiss();
     // Read before the call: the cloud checks the binding (for example the AWS trust policy) during
     // the vend, so max age counts from then.
     long vendStartMs = now();
@@ -113,13 +134,24 @@ public class CachingCloudCredentialVendor extends CloudCredentialVendor {
 
   /**
    * The resolved credential binding. Changing the role or external ID of a location's credential
-   * changes the key, so credentials cached under the previous binding are never reused.
+   * changes the key, so credentials cached under the previous binding are never reused. An {@code
+   * s3_compatible} credential is identified by the fingerprint of its stored payload instead, which
+   * every change of its key pair, endpoint or role changes. Server and client vends of such a
+   * credential can differ: without {@code assume_role}, the server gets the key pair without an
+   * expiration, and clients get only the endpoint ({@code endpoint-only}) or the key pair with a
+   * refetch time ({@code static-key}). So for every {@code s3_compatible} credential they never
+   * share an entry; {@code server.s3-compatible-storage.static-key-vending} is read once at
+   * startup, so entries never span two modes.
    */
   private record Key(
       List<NormalizedURL> locations,
       Set<CredentialContext.Privilege> privileges,
       String roleArn,
-      String externalId) {
+      String externalId,
+      Optional<CredentialVersion> s3CompatibleVersion,
+      Optional<String> s3Endpoint,
+      Optional<String> s3Region,
+      boolean isServerAccess) {
     Key {
       // AWS and GCP scope a credential to every location in the context, so the key has them all.
       locations = List.copyOf(locations);
@@ -127,17 +159,31 @@ public class CachingCloudCredentialVendor extends CloudCredentialVendor {
     }
 
     static Key of(CredentialContext context) {
-      // Per-bucket config vends have no credential DAO, so both role fields are null. AWS IAM role
-      // is the only DB-backed credential type today; a new type must add its binding to the key.
+      // Per-bucket config vends have no credential DAO, so both role fields are null. A new
+      // DB-backed credential type must add its binding to the key.
       Optional<AwsIamRoleResponse> awsIamRole =
-          context.getCredentialDAO().map(CredentialDAO::getAwsIamRoleResponse);
+          context
+              .getCredentialDAO()
+              .filter(dao -> dao.getCredentialType() == CredentialType.AWS_IAM_ROLE)
+              .map(CredentialDAO::getAwsIamRoleResponse);
+      Optional<CredentialVersion> s3CompatibleVersion =
+          context
+              .getCredentialDAO()
+              .filter(dao -> dao.getCredentialType() == CredentialType.S3_COMPATIBLE)
+              .map(dao -> new CredentialVersion(dao.getId(), dao.getCredentialFingerprint()));
       return new Key(
           context.getLocations(),
           context.getPrivileges(),
           awsIamRole.map(AwsIamRoleResponse::getRoleArn).orElse(null),
-          awsIamRole.map(AwsIamRoleResponse::getExternalId).orElse(null));
+          awsIamRole.map(AwsIamRoleResponse::getExternalId).orElse(null),
+          s3CompatibleVersion,
+          context.getS3Endpoint(),
+          context.getS3Region(),
+          context.isServerAccess() && s3CompatibleVersion.isPresent());
     }
   }
+
+  private record CredentialVersion(UUID id, String fingerprint) {}
 
   private record Entry(TemporaryCredentials credential, long serveUntilMs) {}
 
