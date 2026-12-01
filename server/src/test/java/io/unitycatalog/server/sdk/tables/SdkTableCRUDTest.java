@@ -207,6 +207,50 @@ public class SdkTableCRUDTest extends BaseTableCRUDTest {
   }
 
   @Test
+  public void testCreateTableRejectsColumnMissingTypeNameOrPosition() throws Exception {
+    assertCreateTableRejectsColumn(
+        "missing_type_name", validColumn().typeName(null), "type_name is required for column id");
+    assertCreateTableRejectsColumn(
+        "missing_position", validColumn().position(null), "position is required for column id");
+  }
+
+  private static ColumnInfo validColumn() {
+    return new ColumnInfo()
+        .name("id")
+        .typeText("int")
+        .typeJson("{\"name\":\"id\",\"type\":\"integer\",\"nullable\":true,\"metadata\":{}}")
+        .typeName(ColumnTypeName.INT)
+        .position(0)
+        .nullable(true);
+  }
+
+  private void assertCreateTableRejectsColumn(
+      String tableName, ColumnInfo column, String expectedMessage) throws Exception {
+    CreateTable createTableRequest =
+        new CreateTable()
+            .name(tableName)
+            .catalogName(TestUtils.CATALOG_NAME)
+            .schemaName(TestUtils.SCHEMA_NAME)
+            .columns(List.of(column))
+            .tableType(TableType.EXTERNAL)
+            .dataSourceFormat(DataSourceFormat.DELTA)
+            .storageLocation(Files.createTempDirectory(testDirectoryRoot, "table").toString());
+
+    assertThatExceptionOfType(ApiException.class)
+        .isThrownBy(() -> localTablesApi.createTable(createTableRequest))
+        .satisfies(
+            ex ->
+                assertThat(ex.getCode())
+                    .isEqualTo(ErrorCode.INVALID_ARGUMENT.getHttpStatus().code()))
+        .withMessageContaining(expectedMessage);
+    assertThat(
+            tableOperations.listTables(
+                TestUtils.CATALOG_NAME, TestUtils.SCHEMA_NAME, Optional.empty()))
+        .extracting(TableInfo::getName)
+        .doesNotContain(tableName);
+  }
+
+  @Test
   public void testCreateTableKeepsColumnTypeTextCase() throws Exception {
     String typeText = "STRUCT<UserId:INT,Tags:ARRAY<STRING>>";
     ColumnInfo structColumn =
