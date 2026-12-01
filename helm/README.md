@@ -1064,6 +1064,21 @@ not set
 			<td>Tag for the render config container, pinned by digest</td>
 		</tr>
 		<tr>
+			<td>server.deployment.initContainer.installPackages</td>
+			<td>bool</td>
+			<td><pre lang="json">
+true
+</pre>
+</td>
+			<td>Install the packages the init container needs at start
+
+The init container writes the server's configuration with `envsubst`, which the Alpine
+image doesn't include, so by default it installs it with `apk` from the Alpine package
+repositories each time the pod starts. For a cluster without access to them, set this to
+false and `image` to an image that has `envsubst`; the init container fails if it doesn't.
+</td>
+		</tr>
+		<tr>
 			<td>server.deployment.initContainer.securityContext</td>
 			<td>object</td>
 			<td><pre lang="">

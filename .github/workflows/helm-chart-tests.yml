@@ -357,6 +357,15 @@ jobs:
               f && /- name:/ {f = 0} f && /mountPath:/ {sub(/^ *mountPath: /, ""); print}' <<<"$server")"
             [ "$mount_path" = "$key_file" ]
           done
+          # The init container installs envsubst unless told not to, and then needs it in its image.
+          for values in "" "--set server.deployment.initContainer.installPackages=null"; do
+            init="$(helm template uc helm --show-only templates/server/deployment.yaml $values | sed -n '/^        - name: init$/,/^        - name: upgrade-schema$/p')"
+            grep -qE '^ *apk add --no-cache envsubst$' <<<"$init"
+          done
+          init="$(helm template uc helm --show-only templates/server/deployment.yaml --set server.deployment.initContainer.installPackages=false \
+            | sed -n '/^        - name: init$/,/^        - name: upgrade-schema$/p')"
+          ! grep -qF 'apk add' <<<"$init" || exit 1
+          grep -qF 'if ! command -v envsubst > /dev/null; then' <<<"$init"
 
       - name: Build the server and UI images
         run: |

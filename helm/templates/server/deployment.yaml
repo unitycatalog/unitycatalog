@@ -48,7 +48,16 @@ spec:
             - /bin/sh
             - -c
             - |-
-              apk add --no-cache envsubst curl
+              {{- $installPackages := .Values.server.deployment.initContainer.installPackages }}
+              {{- /* An upgrade with --reuse-values from an older release has no installPackages value. */}}
+              {{- if or $installPackages (kindIs "invalid" $installPackages) }}
+              apk add --no-cache envsubst
+              {{- else }}
+              if ! command -v envsubst > /dev/null; then
+                echo "ERROR: The init container image has no envsubst. Use an image with it, or set server.deployment.initContainer.installPackages=true"
+                exit 1
+              fi
+              {{- end }}
               envsubst < /home/unitycatalog/etc/confTemplates/server.properties.template > /home/unitycatalog/etc/conf/server.properties
               # Copied, not envsubst-ed: envsubst would blank the Log4j ${hostName} lookup.
               cp /home/unitycatalog/etc/confTemplates/server.log4j2.properties.template /home/unitycatalog/etc/conf/server.log4j2.properties
