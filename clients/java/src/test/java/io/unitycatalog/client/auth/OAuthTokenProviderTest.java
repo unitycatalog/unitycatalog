@@ -29,6 +29,7 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.Flow;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicReference;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.mockito.ArgumentCaptor;
@@ -427,12 +428,15 @@ public class OAuthTokenProviderTest {
       assertThat(renewalStarted.await(5, TimeUnit.SECONDS)).isTrue();
 
       // With no valid token the caller waits for the lock, and an interrupt ends that wait.
+      AtomicReference<Thread> waiter = new AtomicReference<>();
       Future<String> waiting =
           executor.submit(
               () -> {
-                Thread.currentThread().interrupt();
+                waiter.set(Thread.currentThread());
                 return provider.accessToken();
               });
+      awaitParked(waiter);
+      waiter.get().interrupt();
       assertThatThrownBy(() -> waiting.get(5, TimeUnit.SECONDS))
           .isInstanceOf(ExecutionException.class)
           .cause()
@@ -633,6 +637,19 @@ public class OAuthTokenProviderTest {
   }
 
   @Test
+  public void testTokenWithExpiryIsCachedAgainAfterOneWithout() throws Exception {
+    mockTokenResponses(
+        tokenResponse("{\"access_token\":\"" + ACCESS_TOKEN_1 + "\"}"),
+        tokenResponse(ACCESS_TOKEN_2, 60L));
+    OAuthTokenProvider provider = defaultOAuthTokenProvider();
+
+    assertThat(provider.accessToken()).isEqualTo(ACCESS_TOKEN_1);
+    assertThat(provider.accessToken()).isEqualTo(ACCESS_TOKEN_2);
+    assertThat(provider.accessToken()).isEqualTo(ACCESS_TOKEN_2);
+    verifyOAuthRequest(2);
+  }
+
+  @Test
   public void testExchangeDoesNotNeedOAuthTokenExpiry() throws Exception {
     mockTokenResponses(
         tokenResponse("{\"access_token\":\"" + ACCESS_TOKEN_1 + "\"}"),
@@ -797,6 +814,15 @@ public class OAuthTokenProviderTest {
       throws Exception {
     when(mockHttpClient.send(any(HttpRequest.class), any(HttpResponse.BodyHandler.class)))
         .thenReturn(first, rest);
+  }
+
+  /** Waits until the thread is parked, which for a caller here means queued on the lock. */
+  private static void awaitParked(AtomicReference<Thread> thread) throws InterruptedException {
+    long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+    while (thread.get() == null || thread.get().getState() != Thread.State.WAITING) {
+      assertThat(System.nanoTime()).as("thread parked within 5s").isLessThan(deadline);
+      Thread.sleep(10);
+    }
   }
 
   /** Helper method to verify OAuth request was made expected number of times. */

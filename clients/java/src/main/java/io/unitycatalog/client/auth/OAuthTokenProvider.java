@@ -174,13 +174,19 @@ class OAuthTokenProvider implements TokenProvider {
    * interrupted.
    *
    * <p>Once a token turns out to have no expiry, every caller fetches its own token without the
-   * lock, since none of them could be cached anyway.
+   * lock, since none of them could be cached anyway. The first fetched token that has an expiry is
+   * stored again, so the provider goes back to caching once the identity provider does.
    */
   @Override
   public String accessToken() {
     TempToken current = tempToken;
     if (current != null && current.expirationTime == null) {
-      return renewToken().token();
+      TempToken fetched = renewToken();
+      if (fetched.expirationTime != null) {
+        // The identity provider sent an expiry again, so this token can be cached and shared.
+        tempToken = fetched;
+      }
+      return fetched.token();
     }
     if (current != null && !current.isExpired()) {
       // Keep the valid token unless it's time to renew, the last failure is still backing off, or
