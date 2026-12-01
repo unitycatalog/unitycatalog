@@ -6,15 +6,21 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import io.unitycatalog.client.ApiException;
 import io.unitycatalog.client.internal.Preconditions;
+import io.unitycatalog.client.model.ColumnInfo;
 import java.util.ArrayList;
 import java.util.List;
 import org.apache.spark.SparkRuntimeException;
 import org.apache.spark.sql.connector.catalog.Column;
 import org.apache.spark.sql.connector.expressions.NamedReference;
 import org.apache.spark.sql.connector.expressions.Transform;
+import org.apache.spark.sql.internal.SQLConf;
+import org.apache.spark.sql.types.ArrayType;
 import org.apache.spark.sql.types.DataType;
+import org.apache.spark.sql.types.MapType;
 import org.apache.spark.sql.types.Metadata;
+import org.apache.spark.sql.types.StringType;
 import org.apache.spark.sql.types.StructField;
+import org.apache.spark.sql.types.StructType;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -129,6 +135,69 @@ public final class UCColumnConversions {
     String metadataInJSON = metadataObj.isEmpty() ? null : writeValueAsString(metadataObj);
 
     return Column.create(name, dataType, nullable, comment, metadataInJSON);
+  }
+
+  /** Reconciles SQL collation with JSON nullability and field metadata for a view column. */
+  public static Column parseViewColumn(ColumnInfo column) {
+    Column parsed = parseColumnJson(column.getTypeJson());
+    if (column.getTypeText() == null || column.getTypeText().isEmpty()) {
+      return parsed;
+    }
+    // Stored "timestamp" means LTZ regardless of the reader's timestamp default.
+    SQLConf conf = new SQLConf();
+    conf.setConfString("spark.sql.timestampType", "TIMESTAMP_LTZ");
+    DataType sqlType = SQLConf.withExistingConf(conf, () -> DataType.fromDDL(column.getTypeText()));
+    DataType type = mergeViewTypes(sqlType, parsed.dataType());
+    return Column.create(
+        parsed.name(), type, parsed.nullable(), parsed.comment(), parsed.metadataInJSON());
+  }
+
+  private static DataType mergeViewTypes(DataType sql, DataType json) {
+    if (sql instanceof StringType && json instanceof StringType) {
+      return sql;
+    }
+    if (sql instanceof ArrayType && json instanceof ArrayType) {
+      ArrayType sqlArray = (ArrayType) sql;
+      ArrayType jsonArray = (ArrayType) json;
+      return new ArrayType(
+          mergeViewTypes(sqlArray.elementType(), jsonArray.elementType()),
+          jsonArray.containsNull());
+    }
+    if (sql instanceof MapType && json instanceof MapType) {
+      MapType sqlMap = (MapType) sql;
+      MapType jsonMap = (MapType) json;
+      return new MapType(
+          mergeViewTypes(sqlMap.keyType(), jsonMap.keyType()),
+          mergeViewTypes(sqlMap.valueType(), jsonMap.valueType()),
+          jsonMap.valueContainsNull());
+    }
+    if (sql instanceof StructType && json instanceof StructType) {
+      StructField[] sqlFields = ((StructType) sql).fields();
+      StructField[] jsonFields = ((StructType) json).fields();
+      Preconditions.checkArgument(
+          sqlFields.length == jsonFields.length, "View column SQL and JSON field counts disagree");
+      StructField[] fields = new StructField[jsonFields.length];
+      for (int i = 0; i < fields.length; i++) {
+        Preconditions.checkArgument(
+            sqlFields[i].name().equals(jsonFields[i].name()),
+            "View column SQL and JSON field names disagree: %s and %s",
+            sqlFields[i].name(),
+            jsonFields[i].name());
+        fields[i] =
+            new StructField(
+                jsonFields[i].name(),
+                mergeViewTypes(sqlFields[i].dataType(), jsonFields[i].dataType()),
+                jsonFields[i].nullable(),
+                jsonFields[i].metadata());
+      }
+      return new StructType(fields);
+    }
+    Preconditions.checkArgument(
+        sql.equals(json),
+        "View column SQL and JSON types disagree: %s and %s",
+        sql.catalogString(),
+        json.catalogString());
+    return json;
   }
 
   /**

@@ -35,7 +35,7 @@ trait UCProxyViewSupport { self: UCProxy =>
       if (column.getTypeJson == null || column.getTypeJson.isEmpty) {
         self.toStructField(column)
       } else {
-        val parsed = UCColumnConversions.parseColumnJson(column.getTypeJson)
+        val parsed = UCColumnConversions.parseViewColumn(column)
         org.apache.spark.sql.types.StructField(parsed.name(), parsed.dataType(), parsed.nullable(),
           UCColumnConversions.metadataOf(column.getName, column.getTypeJson))
           .withComment(column.getComment)

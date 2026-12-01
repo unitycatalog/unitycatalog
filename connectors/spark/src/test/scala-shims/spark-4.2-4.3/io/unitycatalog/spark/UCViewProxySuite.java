@@ -954,16 +954,16 @@ public class UCViewProxySuite {
   public void relativeIrcContextUsesTheReaderRegistrationAndRequiresEverySparkPart()
       throws Exception {
     var row =
-        stubPlainView()
+        stubPlainView(
+                new io.unitycatalog.client.model.ViewCreationContext()
+                    .defaultNamespace(List.of("source_schema")))
             .catalogName("backend_catalog")
-            .properties(Map.of("view.iceberg.defaultNamespace", "user_schema"))
-            .icebergViewContext(
-                new io.unitycatalog.client.model.IcebergViewContext()
-                    .defaultNamespace(List.of("source_schema")));
+            .properties(Map.of("view.iceberg.defaultNamespace", "user_schema"));
     var loaded = proxyViews.loadView(Identifier.of(NAMESPACE, "v1"));
     assertThat(loaded.currentCatalog()).isEqualTo(CATALOG_NAME);
     assertThat(loaded.currentNamespace()).containsExactly("source_schema");
     assertThat(loaded.properties()).containsEntry("view.iceberg.defaultNamespace", "user_schema");
+    row = stubPlainView();
     for (var properties :
         List.of(
             Map.of(
@@ -984,6 +984,24 @@ public class UCViewProxySuite {
 
   private static final String PLAIN_VIEW_QUERY = "SELECT 1 AS c";
 
+  @Test
+  public void viewColumnsKeepDdlCollationAndJsonNullability() throws Exception {
+    stubPlainView()
+        .columns(
+            List.of(
+                new ColumnInfo()
+                    .name("c")
+                    .typeText("array<string collate UTF8_LCASE>")
+                    .nullable(false)
+                    .typeJson(
+                        "{\"name\":\"c\",\"type\":{\"type\":\"array\",\"elementType\":\"string\","
+                            + "\"containsNull\":false},\"nullable\":false,\"metadata\":{}}")));
+    var column = proxyViews.loadView(Identifier.of(NAMESPACE, "v1")).columns()[0];
+    assertThat(column.dataType().catalogString()).isEqualTo("array<string collate UTF8_LCASE>");
+    assertThat(((org.apache.spark.sql.types.ArrayType) column.dataType()).containsNull()).isFalse();
+    assertThat(column.nullable()).isFalse();
+  }
+
   /** A plain-view builder matching {@link #stubPlainView()} (single int column {@code c}). */
   private View.Builder plainViewBuilder() {
     return new View.Builder()
@@ -996,7 +1014,12 @@ public class UCViewProxySuite {
 
   /** Builds a UC {@code VIEW} row named {@code v1} and stubs {@code getTable} to return it. */
   private TableInfo stubPlainView() throws Exception {
-    TableInfo ucView = plainViewRow();
+    return stubPlainView(null);
+  }
+
+  private TableInfo stubPlainView(io.unitycatalog.client.model.ViewCreationContext context)
+      throws Exception {
+    TableInfo ucView = plainViewRow(context);
     when(mockTablesApi.getTable(
             eq("test_catalog.test_schema.v1"), eq(true), eq(true), /* includeBrowse= */ eq(false)))
         .thenReturn(ucView);
@@ -1005,7 +1028,11 @@ public class UCViewProxySuite {
 
   /** Builds a UC {@code VIEW} row named {@code v1} matching {@link #plainViewBuilder()}. */
   private static TableInfo plainViewRow() {
-    return new TableInfo()
+    return plainViewRow(null);
+  }
+
+  private static TableInfo plainViewRow(io.unitycatalog.client.model.ViewCreationContext context) {
+    return new TableInfo(context)
         .catalogName(CATALOG_NAME)
         .schemaName(SCHEMA_NAME)
         .name("v1")

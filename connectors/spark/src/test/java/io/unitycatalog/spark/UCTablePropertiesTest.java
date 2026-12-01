@@ -77,14 +77,21 @@ public class UCTablePropertiesTest {
     properties.put("view.iceberg.defaultNamespace", "user_value");
     assertThat(UCViewProperties.extractCreationContext(properties, "reader", table).isEmpty())
         .isTrue();
-    table.icebergViewContext(
-        new io.unitycatalog.client.model.IcebergViewContext()
-            .defaultNamespace(java.util.List.of("source")));
-    var context = UCViewProperties.extractCreationContext(properties, "reader", table).get();
+    var serverTable =
+        new io.unitycatalog.client.model.TableInfo(
+                new io.unitycatalog.client.model.ViewCreationContext()
+                    .defaultNamespace(java.util.List.of("source")))
+            .tableType(io.unitycatalog.client.model.TableType.VIEW);
+    var context = UCViewProperties.extractCreationContext(properties, "reader", serverTable).get();
     assertThat(context._1()).isEqualTo("reader");
     assertThat(context._2()).containsExactly("source");
-    table.tableType(io.unitycatalog.client.model.TableType.METRIC_VIEW);
-    assertThat(UCViewProperties.extractCreationContext(properties, "reader", table).isEmpty())
+    properties.put("view.catalogAndNamespace.numParts", "invalid");
+    assertThat(
+            UCViewProperties.extractCreationContext(properties, "reader", serverTable).get()._2())
+        .containsExactly("source");
+    properties.remove("view.catalogAndNamespace.numParts");
+    serverTable.tableType(io.unitycatalog.client.model.TableType.METRIC_VIEW);
+    assertThat(UCViewProperties.extractCreationContext(properties, "reader", serverTable).isEmpty())
         .isTrue();
     table.tableType(io.unitycatalog.client.model.TableType.VIEW);
     for (String count : java.util.List.of("-1", "invalid")) {

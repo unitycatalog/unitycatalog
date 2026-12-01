@@ -1,4 +1,4 @@
-# IcebergViewContext
+# ViewCreationContext
 ## Properties
 
 | Name | Type | Description | Notes |

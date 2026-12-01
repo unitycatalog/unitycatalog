@@ -70,11 +70,9 @@ class NativeViewMetadataTest {
     var properties =
         Map.of("view.iceberg", "true", "view.iceberg.defaultNamespace", "other_schema");
     var info = view(properties);
-    var metadata = NativeViewMetadata.from(info, "file:/views/");
-    assertThat(metadata.currentVersion().defaultCatalog()).isNull();
-    assertThat(metadata.currentVersion().defaultNamespace()).isEqualTo(Namespace.of("schema"));
-    assertThat(metadata.properties())
-        .doesNotContainKeys("view.iceberg", "view.iceberg.defaultNamespace");
+    assertThatThrownBy(() -> NativeViewMetadata.from(info, "file:/views/"))
+        .isInstanceOf(BadRequestException.class)
+        .hasMessageContaining("Unsupported native view resolution property");
     assertThat(info.getProperties()).isEqualTo(properties);
   }
 
@@ -113,7 +111,7 @@ class NativeViewMetadataTest {
                 Types.NestedField.optional(2, "b", Types.LongType.get()))));
     assertThatThrownBy(() -> NativeViewMetadata.from(info, "file:/views/"))
         .isInstanceOf(BadRequestException.class)
-        .hasMessageContaining("Ambiguous native view query output");
+        .hasMessageContaining("Ambiguous view query output");
     for (String name : List.of("a.*", "a`b", "${field}")) {
       info.setProperties(
           Map.of(

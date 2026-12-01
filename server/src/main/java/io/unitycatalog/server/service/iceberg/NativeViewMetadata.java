@@ -1,14 +1,12 @@
 package io.unitycatalog.server.service.iceberg;
 
 import io.unitycatalog.server.model.TableInfo;
-import io.unitycatalog.server.utils.Constants;
 import java.util.HashSet;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.StringJoiner;
 import java.util.TreeMap;
-import java.util.TreeSet;
 import org.apache.iceberg.Schema;
 import org.apache.iceberg.catalog.Namespace;
 import org.apache.iceberg.exceptions.BadRequestException;
@@ -27,8 +25,6 @@ final class NativeViewMetadata {
   private static final String CONTEXT_PART = "view.catalogAndNamespace.part.";
   private static final String SCHEMA_MODE = "view.schemaMode";
   private static final String SQL_CONFIG = "view.sqlConfig.";
-  private static final String OUTPUT_COUNT = "view.query.out.numCols";
-  private static final String OUTPUT_COLUMN = "view.query.out.col.";
 
   private NativeViewMetadata() {}
 
@@ -40,8 +36,6 @@ final class NativeViewMetadata {
     }
     Map<String, String> properties = new TreeMap<>(info.getProperties());
     // These native user properties must not select an origin or configure projected history.
-    properties.remove(Constants.ICEBERG_VIEW_PROPERTY);
-    properties.remove(Constants.ICEBERG_VIEW_DEFAULT_NAMESPACE);
     properties.remove(ViewProperties.VERSION_HISTORY_SIZE);
     Set<String> supported = new HashSet<>();
     // With no saved catalog, Iceberg resolves names in the catalog that loaded the view.
@@ -103,23 +97,10 @@ final class NativeViewMetadata {
   // select those names in their saved order, even when a SELECT * expands in a different order.
   private static String bindOutputs(
       String sql, Schema schema, Map<String, String> properties, Set<String> supported) {
-    boolean hasSavedNames = properties.containsKey(OUTPUT_COUNT);
-    if (hasSavedNames) {
-      if (count(properties, OUTPUT_COUNT) != schema.columns().size()) {
-        throw new BadRequestException("Native view output count does not match its columns");
-      }
-      supported.add(OUTPUT_COUNT);
-    }
-    var names = new TreeSet<String>(String.CASE_INSENSITIVE_ORDER);
+    var outputNames = ViewMetadataService.queryOutputNames(schema, properties, supported);
     var projection = new StringJoiner(", ");
     for (int i = 0; i < schema.columns().size(); i++) {
-      String name =
-          hasSavedNames
-              ? required(properties, OUTPUT_COLUMN + i, supported)
-              : schema.columns().get(i).name();
-      if (!names.add(name)) {
-        throw new BadRequestException("Ambiguous native view query output: %s", name);
-      }
+      String name = outputNames.get(i);
       // Spark can interpret punctuation inside backticks as a regex column selector.
       if (name.isEmpty()
           || !name.codePoints().allMatch(c -> Character.isLetterOrDigit(c) || c == '_')) {

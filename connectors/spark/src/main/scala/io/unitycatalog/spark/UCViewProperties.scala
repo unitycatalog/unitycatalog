@@ -82,12 +82,19 @@ private[spark] object UCViewProperties {
     }
   }
 
-  /** Returns complete saved Spark context or the server-provided IRC creation context. */
+  /** Uses server-derived context, falling back to Spark properties from older servers. */
   def extractCreationContext(
       properties: util.Map[String, String],
       fallbackCatalog: String,
       table: TableInfo): Option[(String, Array[String])] = {
-    // Spark's numbered context is complete whenever present, including on legacy native rows.
+    val context = Option(table).filter(_.getTableType == TableType.VIEW)
+      .flatMap(t => Option(t.getViewCreationContext))
+    if (context.isDefined) {
+      val saved = context.get
+      return Some((Option(saved.getDefaultCatalog).getOrElse(fallbackCatalog),
+        saved.getDefaultNamespace.asScala.toArray))
+    }
+    // Compatibility with released servers that only return Spark's numbered properties.
     if (properties.containsKey(CatalogTable.VIEW_CATALOG_AND_NAMESPACE)) {
       Option(properties.get(CatalogTable.VIEW_CATALOG_AND_NAMESPACE)).flatMap { numParts =>
         val count = Try(numParts.toInt).getOrElse(
@@ -108,11 +115,7 @@ private[spark] object UCViewProperties {
         }
       }
     } else {
-      Option(table).filter(_.getTableType == TableType.VIEW)
-        .flatMap(t => Option(t.getIcebergViewContext)).map { context =>
-          (Option(context.getDefaultCatalog).getOrElse(fallbackCatalog),
-            context.getDefaultNamespace.asScala.toArray)
-        }
+      None
     }
   }
 

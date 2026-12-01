@@ -235,7 +235,7 @@ trait UCProxyViewSupport extends RelationCatalog { self: UCProxy =>
     // `type_json` guard in `parseColumnJson` -- so a missing list degrades to an empty schema
     // rather than NPE-ing out of `loadView` / `loadRelation`.
     val columns = Option(t.getColumns).map(_.asScala).getOrElse(Seq.empty).map { col =>
-      UCColumnConversions.parseColumnJson(col.getTypeJson)
+      UCColumnConversions.parseViewColumn(col)
     }.toArray
 
     val props = new util.HashMap[String, String]()

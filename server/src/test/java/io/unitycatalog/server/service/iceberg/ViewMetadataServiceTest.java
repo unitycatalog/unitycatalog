@@ -23,14 +23,14 @@ import org.junit.jupiter.params.provider.ValueSource;
 
 class ViewMetadataServiceTest {
   private static TableInfo view(CreateViewRequest request) {
-    return new TableInfo()
+    return new TableInfo(ViewMetadataService.context(request.viewVersion()))
         .tableId(UUID.randomUUID().toString())
         .createdAt(100L)
         .updatedAt(100L)
         .viewDefinition(ViewMetadataService.sparkSql(request.viewVersion()))
+        .comment(request.properties().get("comment"))
         .columns(IcebergSchemaConverter.toColumnInfos(request.schema()))
-        .properties(ViewMetadataService.nativeProperties(request))
-        .icebergViewContext(ViewMetadataService.context(request.viewVersion()));
+        .properties(ViewMetadataService.nativeProperties(request));
   }
 
   @Test
@@ -103,7 +103,7 @@ class ViewMetadataServiceTest {
     stored.viewDefinition("select 2 as id");
     var changed = ViewMetadataService.from(stored, true);
     assertThat(changed.metadataFileLocation()).isNotEqualTo(first.metadataFileLocation());
-    assertThat(ViewMetadataService.sparkSql(changed.currentVersion())).isEqualTo("select 2 as id");
+    assertThat(ViewMetadataService.sparkSql(changed.currentVersion())).contains("select 2 as id");
     stored.putPropertiesItem("tag", "value");
     var tagged = ViewMetadataService.from(stored, true);
     assertThat(tagged.metadataFileLocation()).isNotEqualTo(changed.metadataFileLocation());
@@ -117,7 +117,7 @@ class ViewMetadataServiceTest {
   }
 
   @Test
-  void preservesOptionalCatalogAndNamespaceWithVerbatimSql() {
+  void preservesOptionalCatalogAndNamespaceAndBindsTheOriginalQuery() {
     var request = IcebergViewTestUtils.request("v", "spark", "SELECT x FROM source /* verbatim */");
     for (String catalog : new String[] {null, "saved_catalog"}) {
       for (Namespace namespace : List.of(Namespace.empty(), Namespace.of("source_ns"))) {
@@ -137,11 +137,47 @@ class ViewMetadataServiceTest {
         assertThat(metadata.currentVersion().defaultCatalog()).isEqualTo(catalog);
         assertThat(metadata.currentVersion().defaultNamespace()).isEqualTo(namespace);
         assertThat(ViewMetadataService.sparkSql(metadata.currentVersion()))
-            .isEqualTo("SELECT x FROM source /* verbatim */");
+            .isEqualTo(
+                "SELECT struct(*).`id` FROM (\n"
+                    + "SELECT x FROM source /* verbatim */\n\n"
+                    + ") AS view_source");
         assertThat(metadata.properties())
             .doesNotContainKeys("view.iceberg", "view.query.out.numCols");
       }
     }
+  }
+
+  @Test
+  void bindingPreservesQuotedTextAndTrailingComments() {
+    for (var pair :
+        List.of(
+            List.of("select '; -- literal' as id; -- end", "select '; -- literal' as id -- end"),
+            List.of("select 1 -- comment\r as id;", "select 1 -- comment\r as id"),
+            List.of(
+                "select 1 as id; -- escaped\\\n still a comment",
+                "select 1 as id -- escaped\\\n still a comment"),
+            List.of(
+                "select 1 as id; /* outer /* nested */ end */",
+                "select 1 as id /* outer /* nested */ end */"),
+            List.of("select 'it''s; -- text' as id;", "select 'it''s; -- text' as id"),
+            List.of("select r'raw; -- text' as id;", "select r'raw; -- text' as id"),
+            List.of("select 1 as `a``;--b`;", "select 1 as `a``;--b`"))) {
+      assertThat(ViewMetadataService.projectQuery(pair.get(0), "struct(*).`id`"))
+          .isEqualTo("SELECT struct(*).`id` FROM (\n" + pair.get(1) + "\n\n) AS view_source");
+    }
+  }
+
+  @Test
+  void projectedPropertiesPreserveCommentAndUserValues() {
+    var request =
+        ImmutableCreateViewRequest.builder()
+            .from(IcebergViewTestUtils.request("v", "spark", "select 1 as id"))
+            .properties(Map.of("comment", "a view", "team", "analytics"))
+            .build();
+    assertThat(ViewMetadataService.from(view(request), true).properties())
+        .containsEntry("comment", "a view")
+        .containsEntry("team", "analytics")
+        .doesNotContainKeys("view.schemaMode", "view.query.out.numCols");
   }
 
   @Test
@@ -168,6 +204,23 @@ class ViewMetadataServiceTest {
           .isInstanceOf(BadRequestException.class)
           .hasMessageContaining("spark.query-column-names");
     }
+  }
+
+  @Test
+  void ambiguousQueryOutputNamesAreRejectedBeforeCreate() {
+    var request = IcebergViewTestUtils.request("v", "spark", "select 1 as x");
+    var invalid =
+        ImmutableCreateViewRequest.builder()
+            .from(request)
+            .schema(
+                new Schema(
+                    Types.NestedField.optional(1, "a", Types.LongType.get()),
+                    Types.NestedField.optional(2, "b", Types.LongType.get())))
+            .properties(Map.of("spark.query-column-names", "x,X"))
+            .build();
+    assertThatThrownBy(() -> ViewMetadataService.nativeProperties(invalid))
+        .isInstanceOf(BadRequestException.class)
+        .hasMessageContaining("Ambiguous view query output");
   }
 
   @Test

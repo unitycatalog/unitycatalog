@@ -5,9 +5,9 @@ import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.when;
 
 import io.unitycatalog.client.model.ColumnInfo;
-import io.unitycatalog.client.model.IcebergViewContext;
 import io.unitycatalog.client.model.TableInfo;
 import io.unitycatalog.client.model.TableType;
+import io.unitycatalog.client.model.ViewCreationContext;
 import java.util.List;
 import java.util.Map;
 import org.apache.spark.sql.catalyst.catalog.CatalogTable;
@@ -30,7 +30,11 @@ public class UCViewMetadataTest {
   }
 
   private TableInfo view() {
-    return new TableInfo()
+    return view(null);
+  }
+
+  private TableInfo view(ViewCreationContext context) {
+    return new TableInfo(context)
         .name("v")
         .catalogName("reader")
         .schemaName("schema")
@@ -85,8 +89,7 @@ public class UCViewMetadataTest {
 
   @Test
   public void serverContextUsesTheReaderRegistration() throws Exception {
-    var row =
-        view().icebergViewContext(new IcebergViewContext().defaultNamespace(List.of("source")));
+    var row = view(new ViewCreationContext().defaultNamespace(List.of("source")));
     var table = load(row);
     assertThat(table.properties().apply("view.catalogAndNamespace.part.0")).isEqualTo("reader");
     assertThat(table.properties().apply("view.catalogAndNamespace.part.1")).isEqualTo("source");

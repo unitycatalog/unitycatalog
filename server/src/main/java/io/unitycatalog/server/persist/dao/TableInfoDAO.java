@@ -5,6 +5,7 @@ import static io.unitycatalog.server.utils.Constants.MAX_STORAGE_LOCATION_LENGTH
 import io.unitycatalog.server.model.DataSourceFormat;
 import io.unitycatalog.server.model.TableInfo;
 import io.unitycatalog.server.model.TableType;
+import io.unitycatalog.server.model.ViewCreationContext;
 import io.unitycatalog.server.utils.NormalizedURL;
 import jakarta.persistence.CascadeType;
 import jakarta.persistence.Column;
@@ -143,8 +144,13 @@ public class TableInfoDAO extends IdentifiableDAO {
   }
 
   public TableInfo toTableInfo(boolean fetchColumns, String catalogName, String schemaName) {
+    return toTableInfo(fetchColumns, catalogName, schemaName, null);
+  }
+
+  public TableInfo toTableInfo(
+      boolean fetchColumns, String catalogName, String schemaName, ViewCreationContext context) {
     TableInfo tableInfo =
-        new TableInfo()
+        new TableInfo(context)
             .tableId(getId().toString())
             .name(getName())
             .catalogName(catalogName)

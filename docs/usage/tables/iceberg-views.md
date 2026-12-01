@@ -22,8 +22,7 @@ UC stores each view's identity, SQL, columns, properties, and grants in the cata
 Iceberg responses include the metadata inline. Their `metadata-location` is an opaque `uc://`
 identifier derived from the canonical definition and its stored revision. Back up the catalog
 database to preserve the views. The server records IRC creation in a private property scope,
-separate from user properties. Copying a native property map does not copy this origin. A
-user-supplied `view.iceberg` property is ignored as proof of origin.
+separate from user properties. Copying a native property map does not copy this origin.
 
 ## API
 
@@ -49,31 +48,26 @@ view-specific limits do not restrict Iceberg table create or commit. The shared 
 quotes nested field names containing punctuation or backticks in `type_text`. Existing table
 schemas are unchanged; their next Iceberg metadata write uses that quoted form.
 
-An absent default catalog resolves against the reader's catalog registration name. UC stores
-this context privately and returns it in the optional, response-only `iceberg_view_context`
-field of native table metadata. Native GET, LIST, CREATE, and ownership PATCH responses preserve
-user properties; a user property cannot select this server-owned context. Metric views do not
-use it. The field requires full metadata visibility and is omitted from BROWSE-only responses.
+An absent default catalog resolves against the reader's catalog registration name. The optional,
+response-only `view_creation_context` field in UC table metadata describes an ordinary view's
+creation catalog and namespace. For UC-created views it is derived from saved Spark context, or
+from the view's schema when no context was captured. For IRC-created views it comes from private
+catalog state. Native GET, LIST, CREATE, and ownership PATCH responses preserve user properties.
+Clients cannot set the response-only field. It requires full metadata visibility, is omitted from
+BROWSE-only responses, and is not used for metric views.
 
-Use the matching UC Spark connector release to preserve catalog-relative namespaces. Older
-connectors ignore the new field. New connectors reading an older server use the existing native
-context rules and never interpret a user `view.iceberg.defaultNamespace` property as IRC context.
-Complete saved Spark context takes precedence. The server assigns the initial version ID,
-timestamp, summary, and schema IDs when projecting the stored definition. IRC-created views
-retain their SQL verbatim and use Spark's `BINDING` schema mode in the UC connector, matching
-Iceberg's safe upcasts. Native views keep their saved schema mode.
+New connectors prefer this field. When reading an older server, they fall back to the released
+Spark context properties. An explicitly empty or incomplete saved native context leaves the
+field absent, so the connector preserves its existing context handling. New servers do not infer
+IRC context from user properties or from unreleased intermediate row formats.
 
-An omitted `properties` map is treated as empty, matching the Iceberg client's serializer. When
-a view declares column names different from its SELECT outputs, Spark sends the query names in
-`spark.query-column-names` so the UC connector can resolve the view. Clients that omit this
-property must use the SELECT output names in the view schema. Use explicit SELECT aliases for
-query output names that contain commas.
-
-Create checks authority on the parent schema. Load and exists require full native metadata
-visibility; catalog `BROWSE` alone does not grant access. Drop uses the native deletion policy.
-A view grants no credentials or access to its base tables. Create persists the view and its
-native columns and properties in one database transaction. Drop removes the catalog object and
-its grants.
+For IRC-created views, the server assigns initial version ID 1 and rebuilds that version on load.
+Both readers select the saved query-output names in their creation-time order, including after
+source-column reordering. When `spark.query-column-names` is absent from a create request, the
+declared schema column names are used and must match the SQL's output names. Output names must
+be nonempty and distinct ignoring case. Spark supplies query-output names separately when a
+view declares output aliases. Complex IRC-created views use `BINDING`, which rejects source type
+changes that require compensation.
 
 ## Reading native UC views
 
@@ -105,8 +99,8 @@ conversions raise an error even when the reader disables ANSI mode. Native compl
 This restriction avoids incomplete casts that could change positional struct semantics or lose
 nested nullability. It does not apply to complex views created through IRC, which use `BINDING`.
 Other saved schema modes and non-default string collations return HTTP 400. The UC connector
-reconstructs nested types, nullability, and comments from `type_json`; views require that column
-metadata to be present.
+combines string collations from `type_text` with nested nullability, metadata, and comments from
+`type_json`. Spark 4.0 and 4.1 retain the SQL-type fallback for older rows without JSON.
 
 Reads leave the stored UC definition and grants unchanged. The metadata is projected inline
 from one database snapshot. Its `metadata-location` changes with the definition and remains stable
