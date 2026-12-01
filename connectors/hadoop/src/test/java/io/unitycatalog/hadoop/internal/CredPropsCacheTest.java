@@ -141,25 +141,45 @@ class CredPropsCacheTest {
   }
 
   /**
-   * A cached credential is reused only while at least half of the lifetime it had left when
-   * received remains. Without renewal it is written as fixed keys that nothing refreshes, so a
-   * query never starts on one that is about to expire.
+   * Without renewal a credential is written as fixed keys that nothing refreshes, so the cache
+   * reuses it only while at least half of the lifetime it had left when received remains, and never
+   * reuses a cached credential that is about to expire. With renewal the vended provider renews it,
+   * so it is reused until the renewal lead time.
    */
   @ParameterizedTest(name = "{0} renew={1}")
   @MethodSource("entryPointsByRenewal")
-  void cachedCredentialIsReusedUntilHalfItsLifetimeRemains(EntryPoint entryPoint, boolean renew)
-      throws Exception {
+  void cachedCredentialIsReusedUntilHalfItsLifetimeRemainsWithoutRenewal(
+      EntryPoint entryPoint, boolean renew) throws Exception {
     AtomicInteger fetches = installCountingFetcher(Duration.ofHours(1), Duration.ZERO);
     Configuration conf = clockConf(30_000L);
     String tokenKey = renew ? "fs.s3a.init.session.token" : "fs.s3a.session.token";
+    Duration reusedFor = renew ? Duration.ofHours(1).minusSeconds(30) : Duration.ofMinutes(30);
 
     entryPoint.call(renew, conf, "s3", "http://uc");
-    clock.sleep(Duration.ofMinutes(30).minusMillis(1));
+    clock.sleep(reusedFor.minusMillis(1));
     assertThat(entryPoint.call(renew, conf, "s3", "http://uc")).containsEntry(tokenKey, "st1");
     assertThat(fetches.get()).isEqualTo(1);
 
     clock.sleep(Duration.ofMillis(1));
     assertThat(entryPoint.call(renew, conf, "s3", "http://uc")).containsEntry(tokenKey, "st2");
+    assertThat(fetches.get()).isEqualTo(2);
+  }
+
+  /**
+   * A load without renewal never gets a credential cached by a load with renewal, which would hand
+   * it fixed keys with only the renewal lead time guaranteed.
+   */
+  @Test
+  void loadsWithAndWithoutRenewalNeverShareACachedCredential() throws Exception {
+    AtomicInteger fetches = installCountingFetcher(Duration.ofHours(1), Duration.ZERO);
+    Configuration conf = clockConf(30_000L);
+
+    EntryPoint.TABLE.call(true, conf, "s3", "http://uc");
+    clock.sleep(Duration.ofMinutes(45));
+    assertThat(EntryPoint.TABLE.call(false, conf, "s3", "http://uc"))
+        .containsEntry("fs.s3a.session.token", "st2");
+    assertThat(EntryPoint.TABLE.call(true, conf, "s3", "http://uc"))
+        .containsEntry("fs.s3a.init.session.token", "st1");
     assertThat(fetches.get()).isEqualTo(2);
   }
 

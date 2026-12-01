@@ -6,9 +6,9 @@ import java.util.List;
 import java.util.stream.Collectors;
 
 /**
- * Caches vended credentials keyed by the supplied key ({@code K}). A cached value is reused while
- * it is still valid and re-fetched via the supplied factory only once it is about to expire, as
- * decided by the cached entry's {@link RenewableCredential#readyToRenew()} implementation.
+ * Caches vended credentials keyed by the supplied key ({@code K}). A cached value is reused until
+ * its {@link RenewableCredential#readyToRenew()} reports true, and is then re-fetched via the
+ * supplied factory.
  */
 public class CredentialCache<K, T> {
   private static final int DEFAULT_MAX_SIZE = 1024;
