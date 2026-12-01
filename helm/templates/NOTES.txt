@@ -1,4 +1,4 @@
-{{- if and .Values.server.enabled .Values.server.jwtKeypairSecret.create }}
+{{- if and .Values.server.enabled .Values.server.jwtKeypairSecret.create (not .Values.server.jwtKeypairSecret.name) }}
 WARNING: server.jwtKeypairSecret.create=true is deprecated. The chart generates the key the
 server signs its tokens with, and a later release will stop doing so. Set
 server.jwtKeypairSecret.create=false and server.jwtKeypairSecret.name to the Secret the chart
