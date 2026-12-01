@@ -21,6 +21,8 @@ import io.unitycatalog.client.model.CreateStagingTable;
 import io.unitycatalog.client.model.CreateTable;
 import io.unitycatalog.client.model.CreateVolumeRequestContent;
 import io.unitycatalog.client.model.DataSourceFormat;
+import io.unitycatalog.client.model.Dependency;
+import io.unitycatalog.client.model.DependencyList;
 import io.unitycatalog.client.model.FunctionInfo;
 import io.unitycatalog.client.model.FunctionParameterInfo;
 import io.unitycatalog.client.model.FunctionParameterInfos;
@@ -32,6 +34,7 @@ import io.unitycatalog.client.model.PrivilegeAssignment;
 import io.unitycatalog.client.model.SchemaInfo;
 import io.unitycatalog.client.model.SecurableType;
 import io.unitycatalog.client.model.StagingTableInfo;
+import io.unitycatalog.client.model.TableDependency;
 import io.unitycatalog.client.model.TableInfo;
 import io.unitycatalog.client.model.TableType;
 import io.unitycatalog.client.model.UpdatePermissions;
@@ -51,7 +54,7 @@ import java.util.Set;
 
 /**
  * The data an upgrade must keep: a catalog, a schema, a managed and an external table with one
- * column of every type, a volume, a function with one parameter of every type and return
+ * column of every type, a view, a volume, a function with one parameter of every type and return
  * parameters, a user, and a grant to that user on each. {@link #write} creates it through a
  * server's API; {@link #assertReadBack} checks it through another's, as whole objects. It writes
  * only fields {@link SchemaMigrator#ADOPTED_RELEASE} stores.
@@ -64,6 +67,12 @@ final class DataSet {
   private static final String COMMENT = "kept across upgrades";
   private static final Map<String, String> PROPERTIES = Map.of("upgrade.key", "upgrade value");
   private static final String TABLE_ID_PROPERTY = "io.unitycatalog.tableId";
+
+  /**
+   * Over 255 characters, with two-, three- and four-byte characters in UTF-8: the view's
+   * definition, its column's type text and the function's definition hold it.
+   */
+  private static final String LONG_TEXT = "réle-日-𝄞 ".repeat(30);
 
   /** The fields a server fills in itself: ids, names derived from names, owner and audit. */
   private static final String GENERATED = "id|.*Id|fullName|owner|(created|updated)(At|By)";
@@ -87,6 +96,7 @@ final class DataSet {
   private final String schema;
   private final String managedTable;
   private final String externalTable;
+  private final String view;
   private final String volume;
   private final String function;
   private final String user;
@@ -100,6 +110,7 @@ final class DataSet {
     schema = catalog + ".upgrade_schema";
     managedTable = schema + ".managed_table";
     externalTable = schema + ".external_table";
+    view = schema + ".upgrade_view";
     volume = schema + ".upgrade_volume";
     function = schema + ".upgrade_function";
     user = "upgrade-reader-" + copy + "@example.com";
@@ -123,6 +134,7 @@ final class DataSet {
               managedTable(staging.getId()).storageLocation(staging.getStagingLocation()),
               CreateTable.class));
       tables.createTable(as(api, externalTable(), CreateTable.class));
+      tables.createTable(as(api, view(), CreateTable.class));
 
       new VolumesApi(api).createVolume(as(api, volume(), CreateVolumeRequestContent.class));
       new FunctionsApi(api)
@@ -166,6 +178,9 @@ final class DataSet {
       TableInfo external = tables.getTable(externalTable, null, null, false);
       assertListKept(external.getColumns(), externalColumns(), "external table columns");
       assertKept(external, externalTable(), "external table");
+      TableInfo view = tables.getTable(this.view, null, null, false);
+      assertListKept(view.getColumns(), view().getColumns(), "view columns");
+      assertKept(view, view(), "view");
 
       assertKept(new VolumesApi(api).getVolume(volume, false), volume(), "volume");
       FunctionInfo function = new FunctionsApi(api).getFunction(this.function, false);
@@ -253,6 +268,33 @@ final class DataSet {
     return table(externalTable, TableType.EXTERNAL, DataSourceFormat.PARQUET, externalColumns())
         .storageLocation(storage + copy + "_" + name(externalTable))
         .properties(PROPERTIES);
+  }
+
+  /**
+   * A view of the external table, whose definition and column type text hold {@link #LONG_TEXT}.
+   */
+  private TableInfo view() {
+    String typeText = "struct<`" + LONG_TEXT + "`:string>";
+    String typeJson = "{\"type\":\"struct\",\"fields\":[" + field(LONG_TEXT, "\"string\"") + "]}";
+    ColumnInfo column =
+        new ColumnInfo()
+            .name("labels")
+            .typeName(ColumnTypeName.STRUCT)
+            .typeText(typeText)
+            .typeJson(
+                "{\"name\":\"labels\",\"type\":" + typeJson + ",\"nullable\":true,\"metadata\":{}}")
+            .nullable(true)
+            .comment("the labels column")
+            .position(0);
+    return table(view, TableType.VIEW, null, List.of(column))
+        .viewDefinition(
+            "SELECT named_struct('" + LONG_TEXT + "', string_col) AS labels FROM " + externalTable)
+        .viewDependencies(
+            new DependencyList()
+                .dependencies(
+                    List.of(
+                        new Dependency()
+                            .table(new TableDependency().tableFullName(externalTable)))));
   }
 
   private TableInfo table(
@@ -441,7 +483,7 @@ final class DataSet {
         .isDeterministic(true)
         .isNullCall(false)
         .routineBody(FunctionInfo.RoutineBodyEnum.EXTERNAL)
-        .routineDefinition("return [(len(string_col), string_col)]")
+        .routineDefinition("return [(len(string_col), string_col)]  # " + LONG_TEXT)
         .externalLanguage("python")
         .securityType(FunctionInfo.SecurityTypeEnum.DEFINER)
         .specificName(name(function))
