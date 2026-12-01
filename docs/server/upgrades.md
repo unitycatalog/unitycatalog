@@ -193,7 +193,9 @@ column, so going back to it needs the backup.
 On PostgreSQL, schema steps V17 to V19 store `uc_tables.view_definition`, `uc_columns.type_text`
 and `uc_functions.routine_definition` as text instead of large objects, the way step V4 stores
 credentials. A server then reads them with the rows instead of fetching each large object, which
-made listing tables with many columns slow. The steps change nothing on H2 and MySQL.
+made listing tables with many columns slow. The steps change nothing on H2 and MySQL. Afterwards,
+as for credentials after step V4, a database user with `SELECT` on these tables can read the
+values: large object privileges no longer apply to them.
 
 Each step rewrites its whole table and holds an `ACCESS EXCLUSIVE` lock on it until the step
 commits. The steps read the large objects as step V4 does, so `--upgrade-schema` must connect as a
