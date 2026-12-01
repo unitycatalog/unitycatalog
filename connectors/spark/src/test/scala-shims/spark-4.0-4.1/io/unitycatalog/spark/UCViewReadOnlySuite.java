@@ -32,6 +32,8 @@ import org.apache.spark.sql.connector.expressions.Transform;
 import org.apache.spark.sql.types.DataTypes;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.NullAndEmptySource;
 
 /**
  * Spark-4.0/4.1 view tests -- the pre-view-API counterpart to the Spark-4.2 {@code
@@ -74,11 +76,25 @@ public class UCViewReadOnlySuite {
 
   // -- loadTable: plain views resolve as V1 VIEW tables; other view kinds cannot --
 
-  @Test
-  public void testLoadTableResolvesPlainViewAsV1View() throws Exception {
-    CatalogTable catalogTable = loadPlainViewCatalogTable(List.of(intColumn("c")), null);
+  @ParameterizedTest
+  @NullAndEmptySource
+  public void testLoadTableResolvesPlainViewAsV1View(String typeJson) throws Exception {
+    ColumnInfo column = intColumn("c").typeJson(typeJson).nullable(false).comment("view column");
+    CatalogTable catalogTable = loadPlainViewCatalogTable(List.of(column), null);
     assertThat(catalogTable.tableType().name()).isEqualTo("VIEW");
     assertThat(catalogTable.viewText().get()).isEqualTo(PLAIN_VIEW_QUERY);
+    assertThat(catalogTable.schema().fieldNames()).containsExactly("c");
+    assertThat(catalogTable.schema().apply("c").dataType()).isEqualTo(DataTypes.IntegerType);
+    assertThat(catalogTable.schema().apply("c").nullable()).isFalse();
+    assertThat(catalogTable.schema().apply("c").getComment().get()).isEqualTo("view column");
+  }
+
+  @Test
+  public void testLoadTablePlainViewRejectsMalformedTypeJson() {
+    assertThatThrownBy(
+            () -> loadPlainViewCatalogTable(List.of(intColumn("c").typeJson("{not json")), null))
+        .isInstanceOf(IllegalArgumentException.class)
+        .hasMessageContaining("Malformed column JSON");
   }
 
   @Test

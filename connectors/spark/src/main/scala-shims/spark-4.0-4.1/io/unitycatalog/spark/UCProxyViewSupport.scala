@@ -31,10 +31,15 @@ trait UCProxyViewSupport { self: UCProxy =>
   protected[spark] def buildV1ViewTable(t: UCTableInfo): Table = {
     val identifier = TableIdentifier(t.getName, Some(t.getSchemaName), Some(t.getCatalogName))
     val fields = Option(t.getColumns).map(_.asScala).getOrElse(Seq.empty).map { column =>
-      val parsed = UCColumnConversions.parseColumnJson(column.getTypeJson)
-      org.apache.spark.sql.types.StructField(parsed.name(), parsed.dataType(), parsed.nullable(),
-        UCColumnConversions.metadataOf(column.getName, column.getTypeJson))
-        .withComment(column.getComment)
+      // Older and non-Spark writers can omit type_json.
+      if (column.getTypeJson == null || column.getTypeJson.isEmpty) {
+        self.toStructField(column)
+      } else {
+        val parsed = UCColumnConversions.parseColumnJson(column.getTypeJson)
+        org.apache.spark.sql.types.StructField(parsed.name(), parsed.dataType(), parsed.nullable(),
+          UCColumnConversions.metadataOf(column.getName, column.getTypeJson))
+          .withComment(column.getComment)
+      }
     }.toArray
     val base = Option(t.getProperties).map(_.asScala.toMap).getOrElse(Map.empty[String, String])
     // Spark 4.2 surfaces these through the View API (withQueryColumnNames / withSchemaMode); on v1
