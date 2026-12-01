@@ -15,14 +15,18 @@ inputs:
       building and saving it on a cache miss. Leave 'false' for published Spark.
     required: false
     default: 'false'
+  java-version:
+    description: JDK major version to build and test with.
+    required: false
+    default: '17'
 
 runs:
   using: composite
   steps:
-    - name: Set up JDK 17
+    - name: Set up JDK ${{ inputs.java-version }}
       uses: actions/setup-java@c1e323688fd81a25caa38c78aa6df2d33d3e20d9 # v4.8.0
       with:
-        java-version: '17'
+        java-version: ${{ inputs.java-version }}
         distribution: 'zulu'
         cache: 'sbt'
 
