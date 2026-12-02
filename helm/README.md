@@ -1309,7 +1309,8 @@ true
 
 If set to true and `name` is not set, the chart creates the secret with a random private key
 on install and keeps it on upgrade. It checks for the secret with `lookup`, which finds
-nothing under `helm template` or Argo CD, so these render a new key on every run.
+nothing under `helm template` or Argo CD, so with the default name these render a new key
+on every run.
 **Deprecated:** a later release will stop generating the key. Set `create` to
 false and `name` to the secret the chart generated (`<server full name>-jwt-key`), which
 keeps the current key, or to a secret you created; a new key makes existing tokens fail.

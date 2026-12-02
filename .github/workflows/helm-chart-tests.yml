@@ -360,12 +360,15 @@ jobs:
           # The chart generates a signing key only for its default Secret name. Without lookup, as under helm template
           # or Argo CD, a generated key would replace the one in a named Secret.
           out="$(helm template uc helm)"
-          grep -qF 'name: "uc-unitycatalog-server-jwt-key"' <<<"$out"
+          grep -qE '^  name: "uc-unitycatalog-server-jwt-key"$' <<<"$out"
           grep -qE '^  private_key\.pem: ' <<<"$out"
-          for create in true false; do
-            out="$(helm template uc helm --set server.jwtKeypairSecret.create=$create --set server.jwtKeypairSecret.name=ci-key)"
+          # create: false with or without a name, and create: true with one: no key, and the pods mount the Secret.
+          for args in "--set server.jwtKeypairSecret.create=true --set server.jwtKeypairSecret.name=ci-key|ci-key" \
+            "--set server.jwtKeypairSecret.create=false --set server.jwtKeypairSecret.name=ci-key|ci-key" \
+            "--set server.jwtKeypairSecret.create=false|uc-unitycatalog-server-jwt-key"; do
+            out="$(helm template uc helm ${args%|*})"
             ! grep -qE '^  private_key\.pem: ' <<<"$out" || exit 1
-            grep -qF 'secretName: "ci-key"' <<<"$out"
+            grep -qF "secretName: \"${args#*|}\"" <<<"$out"
           done
 
       - name: Build the server and UI images
@@ -419,6 +422,23 @@ jobs:
           version: v0.33.0
           node_image: kindest/node:v1.37.0@sha256:a1ed56cfb0e7b93589bdf97c8cd566405a265939e3620fc4f5de89adff580ae5
           kubectl_version: v1.37.1
+
+      - name: Check the install notes
+        # helm template leaves out NOTES. A client dry run renders them and installs nothing, but Helm 3 still needs a
+        # cluster to reach.
+        if: matrix.db == 'file'
+        run: |
+          # The deprecation warning only when the chart generates the key, and otherwise that the Secret must exist.
+          for args in "--set server.jwtKeypairSecret.create=true --set server.jwtKeypairSecret.name=ci-key|ci-key" \
+            "--set server.jwtKeypairSecret.create=false --set server.jwtKeypairSecret.name=ci-key|ci-key" \
+            "--set server.jwtKeypairSecret.create=false|uc-unitycatalog-server-jwt-key"; do
+            notes="$(helm install uc helm --dry-run=client ${args%|*} | sed -n '/^NOTES:$/,$p')"
+            grep -qF "\"${args#*|}\", which the chart does not create" <<<"$notes"
+            ! grep -qF 'is deprecated' <<<"$notes" || exit 1
+          done
+          notes="$(helm install uc helm --dry-run=client | sed -n '/^NOTES:$/,$p')"
+          grep -qF 'server.jwtKeypairSecret.create=true is deprecated' <<<"$notes"
+          ! grep -qF 'which the chart does not create' <<<"$notes" || exit 1
 
       - name: Load the images into kind
         # package-chart.sh 0.0.0-ci stamps app version v0.0.0-ci, which sets both image tags.

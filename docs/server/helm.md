@@ -147,7 +147,8 @@ default, the server's full name plus `-jwt-key`, for example `unitycatalog-serve
 (`server.jwtKeypairSecret.create: true` without a `name`), the chart generates that Secret on install and keeps it on
 upgrade. This is deprecated, and a later release will stop generating the key. The chart finds an existing key with
 Helm's `lookup`, which returns nothing when the chart is rendered with `helm template` or by Argo CD, so these render a
-new key each time. The chart never generates a Secret named by `name`.
+new key each time. The chart never generates a Secret named by `name`, even with `create: true`, so it must exist before
+the server pods start: until it does, they stay in `ContainerCreating` with a `FailedMount` event.
 
 For an existing release, keep its key: set `create: false` and `name` to the Secret the chart generated. A new key makes
 every token issued so far fail with 401. For a new install, create the Secret yourself:
