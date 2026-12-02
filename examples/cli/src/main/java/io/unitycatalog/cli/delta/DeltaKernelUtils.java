@@ -25,6 +25,7 @@ import io.unitycatalog.client.auth.TokenProvider;
 import io.unitycatalog.client.model.AwsCredentials;
 import io.unitycatalog.client.model.ColumnInfo;
 import io.unitycatalog.client.model.ColumnTypeName;
+import io.unitycatalog.client.model.S3CompatibleSettings;
 import io.unitycatalog.client.model.TemporaryCredentials;
 import java.net.URI;
 import java.util.HashMap;
@@ -161,28 +162,28 @@ public class DeltaKernelUtils {
       throw new IllegalArgumentException("URI scheme is missing");
     }
     if (scheme.equals(Constants.URI_SCHEME_S3)) {
+      // The settings of the location on S3-compatible storage; absent for AWS S3.
+      S3CompatibleSettings s3Compatible =
+          temporaryCredentials.getExternalLocationSettings() == null
+              ? null
+              : temporaryCredentials.getExternalLocationSettings().getS3Compatible();
       AwsCredentials awsTempCredentials = temporaryCredentials.getAwsTempCredentials();
-      if (awsTempCredentials == null) {
+      // S3-compatible storage may vend only its settings, leaving the keys to the environment.
+      boolean isEndpointOnly = s3Compatible != null && awsTempCredentials == null;
+      if (awsTempCredentials == null && !isEndpointOnly) {
         throw new IllegalArgumentException("AWS temporary credentials are missing");
       }
-      // S3-compatible storage may vend only its endpoint, leaving the keys to the environment.
-      boolean isEndpointOnly =
-          awsTempCredentials.getS3Endpoint() != null
-              && awsTempCredentials.getAccessKeyId() == null
-              && awsTempCredentials.getSecretAccessKey() == null
-              && awsTempCredentials.getSessionToken() == null;
       if (!isEndpointOnly) {
         requireValue(awsTempCredentials.getAccessKeyId(), "AWS access key is missing");
         requireValue(awsTempCredentials.getSecretAccessKey(), "AWS secret key is missing");
         // Only S3-compatible storage vends a key pair without a session token; one that is set
         // must not be empty.
-        if (awsTempCredentials.getS3Endpoint() == null
-            || awsTempCredentials.getSessionToken() != null) {
+        if (s3Compatible == null || awsTempCredentials.getSessionToken() != null) {
           requireValue(awsTempCredentials.getSessionToken(), "AWS session token is missing");
         }
         // Keys for S3-compatible storage go only to its bucket, below, so that a file of the table
         // in another bucket, on AWS S3 by default, does not get them.
-        if (awsTempCredentials.getS3Endpoint() == null) {
+        if (s3Compatible == null) {
           conf.set("fs.s3a.access.key", awsTempCredentials.getAccessKeyId());
           conf.set("fs.s3a.secret.key", awsTempCredentials.getSecretAccessKey());
           conf.set("fs.s3a.session.token", awsTempCredentials.getSessionToken());
@@ -190,19 +191,21 @@ public class DeltaKernelUtils {
       }
       conf.set("fs.s3a.impl", "org.apache.hadoop.fs.s3a.S3AFileSystem");
       // Hadoop caches a file system by scheme, bucket and user, not by endpoint or keys, so a
-      // cached
-      // one could keep the endpoint and keys of an earlier table in the same bucket name.
+      // cached one could keep the endpoint and keys of an earlier table in the same bucket name.
       conf.set("fs.s3a.impl.disable.cache", "true");
       conf.set("fs.s3a.path.style.access", "true");
-      if (awsTempCredentials.getS3Endpoint() != null) {
+      if (s3Compatible != null) {
         // At the table's bucket scope, since a bucket option in core-site.xml overrides the global
         // one.
         String bucketPrefix = "fs.s3a.bucket." + tablePathUri.getAuthority();
-        conf.set(bucketPrefix + ".endpoint", awsTempCredentials.getS3Endpoint());
-        if (awsTempCredentials.getS3Region() != null) {
-          conf.set(bucketPrefix + ".endpoint.region", awsTempCredentials.getS3Region());
+        conf.set(bucketPrefix + ".endpoint", s3Compatible.getEndpoint());
+        if (s3Compatible.getRegion() != null) {
+          conf.set(bucketPrefix + ".endpoint.region", s3Compatible.getRegion());
         }
-        conf.set(bucketPrefix + ".path.style.access", "true");
+        // Virtual-hosted when the setting is missing.
+        conf.set(
+            bucketPrefix + ".path.style.access",
+            String.valueOf(Boolean.TRUE.equals(s3Compatible.getPathStyleAccess())));
         if (!isEndpointOnly) {
           conf.set(bucketPrefix + ".access.key", awsTempCredentials.getAccessKeyId());
           conf.set(bucketPrefix + ".secret.key", awsTempCredentials.getSecretAccessKey());

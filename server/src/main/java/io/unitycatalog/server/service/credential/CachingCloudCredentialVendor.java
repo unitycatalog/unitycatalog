@@ -34,12 +34,12 @@ import lombok.SneakyThrows;
  * request.
  *
  * <p>An entry is keyed by {@code (locations, privileges, roleArn, externalId)}, plus, for
- * S3-compatible storage, the storage credential's version and its S3 endpoint and region. The
- * server and clients share an entry: what a client receives of it is decided after the cache, in
- * {@link StorageCredentialVendorImpl}. It is served until {@code min(vendTime + maxAge,
- * credentialExpiry - expiryMargin)}, where {@code vendTime} is read before the cloud call; a static
- * credential with no expiry is bounded by the max age alone. Callers always receive a copy, so they
- * cannot change a cached credential.
+ * S3-compatible storage, the storage credential's version and its location's endpoint, region and
+ * path style. The server and clients share an entry: what a client receives of it is decided after
+ * the cache, in {@link StorageCredentialVendorImpl}. It is served until {@code min(vendTime +
+ * maxAge, credentialExpiry - expiryMargin)}, where {@code vendTime} is read before the cloud call;
+ * a static credential with no expiry is bounded by the max age alone. Callers always receive a
+ * copy, so they cannot change a cached credential.
  *
  * <p>Each request is recorded as a hit or a miss in {@link StorageCredentialCacheMetrics}.
  */
@@ -136,9 +136,10 @@ public class CachingCloudCredentialVendor extends CloudCredentialVendor {
   /**
    * The resolved credential binding. Changing the role or external ID of a location's credential
    * changes the key, so credentials cached under the previous binding are never reused. An {@code
-   * s3_compatible} credential is identified by the fingerprint of its stored payload instead, which
-   * every change of its key pair, endpoint or role changes. Server and client vends share an entry:
-   * what a client may receive of it is decided after the cache, by the storage vendor.
+   * s3_compatible_access_key} credential is identified by the fingerprint of its stored payload
+   * instead, which every change of its key pair or role changes, and the key also has the
+   * location's endpoint, region and path style, which a vend returns. Server and client vends share
+   * an entry: what a client may receive of it is decided after the cache, by the storage vendor.
    */
   private record Key(
       List<NormalizedURL> locations,
@@ -147,7 +148,8 @@ public class CachingCloudCredentialVendor extends CloudCredentialVendor {
       String externalId,
       Optional<CredentialVersion> s3CompatibleVersion,
       Optional<String> s3Endpoint,
-      Optional<String> s3Region) {
+      Optional<String> s3Region,
+      Optional<Boolean> s3PathStyleAccess) {
     Key {
       // AWS and GCP scope a credential to every location in the context, so the key has them all.
       locations = List.copyOf(locations);
@@ -174,7 +176,8 @@ public class CachingCloudCredentialVendor extends CloudCredentialVendor {
           awsIamRole.map(AwsIamRoleResponse::getExternalId).orElse(null),
           s3CompatibleVersion,
           context.getS3Endpoint(),
-          context.getS3Region());
+          context.getS3Region(),
+          context.getS3PathStyleAccess());
     }
   }
 

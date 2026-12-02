@@ -168,13 +168,18 @@ public class CachingCloudCredentialVendorTest {
     return CredentialContext.create(LOC, privileges, Optional.of(dao));
   }
 
-  /** A context on S3-compatible storage with an {@code s3_compatible} credential. */
+  /** A context on S3-compatible storage with an {@code s3_compatible_access_key} credential. */
   private static CredentialContext s3CompatibleCtx(String fingerprint) {
     return s3CompatibleCtx(fingerprint, "http://storage.example.com:9000", "us-east-1");
   }
 
   private static CredentialContext s3CompatibleCtx(
       String fingerprint, String s3Endpoint, String s3Region) {
+    return s3CompatibleCtx(fingerprint, s3Endpoint, s3Region, /* isPathStyleAccess= */ true);
+  }
+
+  private static CredentialContext s3CompatibleCtx(
+      String fingerprint, String s3Endpoint, String s3Region, boolean isPathStyleAccess) {
     CredentialDAO dao = mock(CredentialDAO.class);
     when(dao.getCredentialType()).thenReturn(CredentialDAO.CredentialType.S3_COMPATIBLE);
     when(dao.getId()).thenReturn(S3_ACCESS_KEY_ID);
@@ -183,7 +188,12 @@ public class CachingCloudCredentialVendorTest {
     when(dao.getAwsIamRoleResponse())
         .thenThrow(new BaseException(ErrorCode.FAILED_PRECONDITION, "not AWS_IAM_ROLE"));
     return CredentialContext.create(
-        LOC, READ_ONLY, Optional.of(dao), Optional.of(s3Endpoint), Optional.of(s3Region));
+        LOC,
+        READ_ONLY,
+        Optional.of(dao),
+        Optional.of(s3Endpoint),
+        Optional.of(s3Region),
+        Optional.of(isPathStyleAccess));
   }
 
   private static String accessKey(TemporaryCredentials credentials) {
@@ -228,9 +238,11 @@ public class CachingCloudCredentialVendorTest {
             perBucket("s3://bucket/data", "s3://bucket/other")),
         Arguments.of(
             "per-bucket config instead of a credential", original, perBucket(LOC.toString())),
-        // An s3_compatible credential: its stored value, its endpoint, and the region the
-        // storage reports, which can follow the fallback region at the same endpoint.
-        Arguments.of("s3_compatible value", s3CompatibleCtx("fp-1"), s3CompatibleCtx("fp-2")),
+        // An s3_compatible_access_key credential: its stored value, its location's endpoint and
+        // addressing style, and the region the storage reports, which can follow the fallback
+        // region at the same endpoint.
+        Arguments.of(
+            "s3_compatible_access_key value", s3CompatibleCtx("fp-1"), s3CompatibleCtx("fp-2")),
         Arguments.of(
             "s3 endpoint",
             s3CompatibleCtx("fp-1", "http://storage-a.example.com:9000", "us-east-1"),
@@ -238,7 +250,19 @@ public class CachingCloudCredentialVendorTest {
         Arguments.of(
             "reported region",
             s3CompatibleCtx("fp-1", "http://storage.example.com:9000", "us-east-1"),
-            s3CompatibleCtx("fp-1", "http://storage.example.com:9000", "garage")));
+            s3CompatibleCtx("fp-1", "http://storage.example.com:9000", "garage")),
+        Arguments.of(
+            "path-style access",
+            s3CompatibleCtx(
+                "fp-1",
+                "http://storage.example.com:9000",
+                "us-east-1",
+                /* isPathStyleAccess= */ true),
+            s3CompatibleCtx(
+                "fp-1",
+                "http://storage.example.com:9000",
+                "us-east-1",
+                /* isPathStyleAccess= */ false)));
   }
 
   /** A READ_ONLY context for {@code location} with no credential DAO (per-bucket config). */
