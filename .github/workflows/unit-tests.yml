@@ -47,8 +47,7 @@ jobs:
     #   "All tests (Spark 4.0.0, Delta 4.4.1)"
     #   "[Non Blocking] Spark tests (Spark 4.2.0, Delta master-SNAPSHOT)"
     #   "All tests (Spark 4.0.0, Delta 4.4.1, POSTGRES_18)"
-    #   "All tests (Spark 4.0.0, Delta 4.4.1, MYSQL_8)"
-    #   "All tests (Spark 4.0.0, Delta 4.4.1, Java 21)"
+    #   "All tests (Spark 4.0.0, Delta 4.4.1, MYSQL_8, Java 21)"
     #   "All tests (Spark 4.2.0, Delta 4.4.1, Java 25)"
     # Keep this event list the same as the one in continue-on-error below.
     name: >-
@@ -83,21 +82,17 @@ jobs:
             spark-source-build: false
           - spark-version: "4.0.0"
             delta-version: "4.4.1"
-            # Primary combo on MySQL 8.4: every test project runs on MySQL.
+            # Primary combo on MySQL 8.4: every test project runs on MySQL. It also covers JDK 21, since
+            # the database path does not depend on the JDK. Rows without java-version run on JDK 17.
             validation-mode: "all-tests"
             test-database: "MYSQL_8"
-            non-blocking: false
-            spark-source-build: false
-          - spark-version: "4.0.0"
-            delta-version: "4.4.1"
-            # Primary combo on JDK 21. Rows without java-version run on JDK 17, the baseline.
-            validation-mode: "all-tests"
             java-version: "21"
             non-blocking: false
             spark-source-build: false
           - spark-version: "4.2.0"
             delta-version: "4.4.1"
-            # JDK 25 on Spark 4.2, the first Spark line that bundles Hadoop 3.5, which JDK 25 needs.
+            # JDK 25 on Spark 4.2: Spark 4.0 and 4.1 bundle Hadoop 3.4.1 and 3.4.2, which cannot run on
+            # JDK 25, and Spark 4.2.0 upgrades to Hadoop 3.5.0.
             validation-mode: "all-tests"
             java-version: "25"
             non-blocking: false
