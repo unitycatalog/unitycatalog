@@ -233,7 +233,7 @@ Example: `https://oauth2.googleapis.com/token`
 not set
 </pre>
 </td>
-			<td>List of users to be created in the system. When auth.enabled is true, each entry requires a nonempty email.
+			<td>List of users to be created in the system. When auth.enabled is true, each entry requires a nonempty email string with no leading or trailing spaces, an optional name must be a string, and an optional canCreateCatalogs must be true or false.
 
 TODO: It is not possible to create proper admin account. This is a workaround.
 

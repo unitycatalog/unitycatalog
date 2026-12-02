@@ -32,7 +32,7 @@ done
 
 METASTORE_ID=$(curl --fail-with-body -H "Authorization: Bearer ${TOKEN}" \
 -X GET "${SERVER_URL}/api/2.1/unity-catalog/metastore_summary" \
--H "Content-Type: application/json" | jq -e '.metastore_id')
+-H "Content-Type: application/json" | jq -er '.metastore_id')
 
 jq -c '.[]' "${USERS_FILE}" | while IFS= read -r ENTRY
 do

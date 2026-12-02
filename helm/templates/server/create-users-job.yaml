@@ -1,8 +1,16 @@
 {{- if and .Values.auth.enabled .Values.auth.users -}}
 {{- $users := list }}
 {{- range .Values.auth.users }}
-{{- $email := required "auth.users[].email is required" .email | toString }}
-{{- $users = append $users (dict "email" $email "name" (.name | default "" | toString) "canCreateCatalogs" (not (empty .canCreateCatalogs))) }}
+{{- if not (and (kindIs "string" .email) .email (eq .email (trim .email))) }}
+{{- fail (printf "auth.users[].email is required: set it to a nonempty string with no leading or trailing spaces, not %s" (toJson .email)) }}
+{{- end }}
+{{- if not (or (kindIs "invalid" .name) (kindIs "string" .name)) }}
+{{- fail (printf "auth.users[].name of %s must be a string, not %s" .email (toJson .name)) }}
+{{- end }}
+{{- if not (or (kindIs "invalid" .canCreateCatalogs) (kindIs "bool" .canCreateCatalogs)) }}
+{{- fail (printf "auth.users[].canCreateCatalogs of %s must be true or false without quotes, not %s" .email (toJson .canCreateCatalogs)) }}
+{{- end }}
+{{- $users = append $users (dict "email" .email "name" (.name | default "") "canCreateCatalogs" (.canCreateCatalogs | default false)) }}
 {{- end -}}
 apiVersion: v1
 kind: ConfigMap

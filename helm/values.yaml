@@ -65,7 +65,7 @@ auth:
   # -- (bool) Enable OAuth authentication
   enabled: false
 
-  # -- (array) List of users to be created in the system. When auth.enabled is true, each entry requires a nonempty email.
+  # -- (array) List of users to be created in the system. When auth.enabled is true, each entry requires a nonempty email string with no leading or trailing spaces, an optional name must be a string, and an optional canCreateCatalogs must be true or false.
   # @default -- not set
   # @notationType -- yaml
   # @raw
