@@ -73,6 +73,7 @@ public class FunctionInfoDAO extends IdentifiableDAO {
   @Column(name = "routine_body")
   private FunctionInfo.RoutineBodyEnum routineBody;
 
+  // Text, not a large object, so PostgreSQL returns it with the row.
   @Column(name = "routine_definition", length = 16777215)
   private String routineDefinition;
 

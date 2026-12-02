@@ -90,6 +90,7 @@ public class TableInfoDAO extends IdentifiableDAO {
   @OrderBy("ordinalPosition ASC")
   private List<ColumnInfoDAO> columns;
 
+  // Text, not a large object, so PostgreSQL returns it with the row.
   @Column(name = "view_definition", length = 16777215)
   private String viewDefinition;
 
