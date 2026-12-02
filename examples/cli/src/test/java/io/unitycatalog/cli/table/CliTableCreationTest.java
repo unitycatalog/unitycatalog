@@ -37,13 +37,16 @@ import io.unitycatalog.client.model.ColumnInfo;
 import io.unitycatalog.client.model.ColumnTypeName;
 import io.unitycatalog.client.model.CreateCatalog;
 import io.unitycatalog.client.model.CreateSchema;
+import io.unitycatalog.client.model.CreateStagingTable;
 import io.unitycatalog.client.model.CreateTable;
 import io.unitycatalog.client.model.DataSourceFormat;
+import io.unitycatalog.client.model.StagingTableInfo;
 import io.unitycatalog.client.model.TableInfo;
 import io.unitycatalog.client.model.TableType;
 import io.unitycatalog.server.base.BaseServerTest;
 import io.unitycatalog.server.base.catalog.CatalogOperations;
 import io.unitycatalog.server.base.schema.SchemaOperations;
+import io.unitycatalog.server.service.delta.DeltaConsts;
 import io.unitycatalog.server.utils.TestUtils;
 import java.io.IOException;
 import java.net.URI;
@@ -329,32 +332,94 @@ public class CliTableCreationTest extends BaseServerTest {
             .tableType(TableType.MANAGED)
             .columns(COLUMNS));
 
-    // Each write appends 15 rows, committed through Unity Catalog; the second write builds on the
-    // first, and the read sees both before Unity Catalog copies them into the table's _delta_log.
-    tableOperations.writeTable(TABLE_FULL_NAME);
-    tableOperations.writeTable(TABLE_FULL_NAME);
+    // Each write appends 15 rows, committed through Unity Catalog. More writes than Unity Catalog
+    // keeps unpublished commits for, so a write that does not publish them first fails.
+    for (int i = 0; i < 12; i++) {
+      tableOperations.writeTable(TABLE_FULL_NAME);
+    }
 
-    assertThat(readTableRowCount(TABLE_FULL_NAME)).isEqualTo(30);
+    assertThat(readTableRowCount(TABLE_FULL_NAME)).isEqualTo(12 * 15);
   }
 
   @Test
-  public void testCreateExternalTableOnS3RequestsPathCredentials() {
-    // No external location covers the path, so the path credentials the CLI now requests are
-    // refused, before it writes anything.
+  public void testWriteFilesystemManagedTableAndReadBack() throws Exception {
+    // A managed table from before catalog-managed commits, as the sample marksheet table is: its
+    // Delta log is committed by path, and it has no catalogManaged table feature.
+    TablesApi tablesApi = new TablesApi(TestUtils.createApiClient(serverConfig));
+    StagingTableInfo staging =
+        tablesApi.createStagingTable(
+            new CreateStagingTable()
+                .catalogName(CATALOG_NAME)
+                .schemaName(SCHEMA_NAME)
+                .name(TABLE_NAME));
+    DeltaKernelUtils.createDeltaTable(
+        staging.getStagingLocation(), COLUMNS, null, null, null, null, null);
+    tablesApi.createTable(
+        new CreateTable()
+            .catalogName(CATALOG_NAME)
+            .schemaName(SCHEMA_NAME)
+            .name(TABLE_NAME)
+            .tableType(TableType.MANAGED)
+            .dataSourceFormat(DataSourceFormat.DELTA)
+            .storageLocation(staging.getStagingLocation())
+            .columns(
+                List.of(
+                    new ColumnInfo()
+                        .name("id")
+                        .typeName(ColumnTypeName.INT)
+                        .typeText("int")
+                        .typeJson(
+                            "{\"name\":\"id\",\"type\":\"integer\",\"nullable\":true,\"metadata\":{}}")
+                        .position(0),
+                    new ColumnInfo()
+                        .name("name")
+                        .typeName(ColumnTypeName.STRING)
+                        .typeText("string")
+                        .typeJson(
+                            "{\"name\":\"name\",\"type\":\"string\",\"nullable\":true,\"metadata\":{}}")
+                        .position(1)))
+            .properties(Map.of(DeltaConsts.TableProperties.UC_TABLE_ID, staging.getId())));
+
+    tableOperations.writeTable(TABLE_FULL_NAME);
+
+    assertThat(readTableRowCount(TABLE_FULL_NAME)).isEqualTo(15);
+  }
+
+  @Test
+  public void testCreateExternalTablesOnS3() throws ApiException {
+    // A Parquet table only registers the files already at its location, so the CLI requests no
+    // credentials and touches no storage.
+    tableOperations.createTable(
+        new CreateTable()
+            .catalogName(CATALOG_NAME)
+            .schemaName(SCHEMA_NAME)
+            .name(TABLE_NAME)
+            .tableType(TableType.EXTERNAL)
+            .dataSourceFormat(DataSourceFormat.PARQUET)
+            .storageLocation("s3://cli-bucket/parquet")
+            .columns(COLUMNS));
+    assertThat(tableOperations.getTable(TABLE_FULL_NAME).getStorageLocation())
+        .isEqualTo("s3://cli-bucket/parquet");
+
+    // A Delta table gets its transaction log written there, so the CLI requests path credentials
+    // first. The server has no credential for the bucket, so it refuses them and nothing is
+    // created.
+    String deltaTable = TABLE_FULL_NAME + "_delta";
     assertThatThrownBy(
             () ->
                 tableOperations.createTable(
                     new CreateTable()
                         .catalogName(CATALOG_NAME)
                         .schemaName(SCHEMA_NAME)
-                        .name(TABLE_NAME)
+                        .name(TABLE_NAME + "_delta")
                         .tableType(TableType.EXTERNAL)
-                        .storageLocation("s3://not-registered-bucket/table")
+                        .storageLocation("s3://cli-bucket/delta")
                         .columns(COLUMNS)))
         .isInstanceOf(ApiException.class)
-        .hasMessageContaining("generateTemporaryPathCredentials");
-    assertThatThrownBy(() -> tableOperations.getTable(TABLE_FULL_NAME))
-        .isInstanceOf(ApiException.class);
+        .hasMessageContaining("generateTemporaryPathCredentials")
+        .hasMessageContaining("FAILED_PRECONDITION")
+        .hasMessageContaining("S3 bucket configuration not found");
+    assertThatThrownBy(() -> tableOperations.getTable(deltaTable)).isInstanceOf(ApiException.class);
   }
 
   @Test
@@ -409,7 +474,8 @@ public class CliTableCreationTest extends BaseServerTest {
   private long readTableRowCount(String tableFullName) {
     String output =
         io.unitycatalog.cli.TestUtils.executeCliCommandForOutput(
-            serverConfig, List.of("table", "read", "--full_name", tableFullName));
+            serverConfig,
+            List.of("table", "read", "--full_name", tableFullName, "--max_results", "1000"));
     // A row line starts with the table's left border; the first one is the column header.
     return output.lines().filter(line -> line.startsWith("│")).count() - 1;
   }

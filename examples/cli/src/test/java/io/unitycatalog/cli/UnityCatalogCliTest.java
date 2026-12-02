@@ -20,6 +20,7 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.MethodSource;
 import org.mockito.MockedStatic;
 import org.mockito.Mockito;
@@ -150,6 +151,41 @@ public class UnityCatalogCliTest {
     }
     assertThat(requestPaths)
         .containsExactly(expectedPrefix + "/api/2.1/unity-catalog/metastore_summary");
+  }
+
+  @ParameterizedTest
+  @CsvSource({
+    "s3://bucket/table, DELTA, true",
+    "s3://bucket/table, PARQUET, false",
+    "/tmp/uc-cli-table, DELTA, false"
+  })
+  public void testExternalTableCreateRequestsPathCredentialsForDeltaOnCloudStorage(
+      String location, String format, boolean isPathCredentialRequested) {
+    responseBody = "{}";
+    try (MockedStatic<DeltaKernelUtils> deltaKernelUtils =
+        Mockito.mockStatic(DeltaKernelUtils.class)) {
+      deltaKernelUtils
+          .when(
+              () ->
+                  DeltaKernelUtils.createDeltaTable(
+                      any(), any(), any(), any(), any(), any(), any()))
+          .thenReturn(Map.of());
+      runCli(
+          "",
+          "table",
+          "create",
+          "--full_name",
+          "c.s.t",
+          "--columns",
+          "id INT",
+          "--storage_location",
+          location,
+          "--format",
+          format);
+    }
+    assertThat(requestPaths.contains("/api/2.1/unity-catalog/temporary-path-credentials"))
+        .isEqualTo(isPathCredentialRequested);
+    assertThat(requestPaths).contains("/api/2.1/unity-catalog/tables");
   }
 
   private JsonNode runCli(String serverPath, String... args) {

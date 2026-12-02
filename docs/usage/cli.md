@@ -503,8 +503,12 @@ bin/uc table create \
   --storage_location "/path/to/storage"
 ```
 
-When running against UC server, the storage location can be a local path(absolute path) or an S3 path.
-When S3 path is provided, the [server configuration](../server/configuration.md) will vend temporary credentials to access the S3 bucket and server properties must be set up accordingly.
+When running against UC server, the storage location can be a local path(absolute path) or a cloud storage path,
+such as an S3 path. For a `DELTA` table on cloud storage, the CLI asks the server for temporary credentials for the
+path before it writes the Delta log there, so the server must be able to vend them, from the storage credential of an
+external location covering the path or from the [server configuration](../server/configuration.md). With
+authorization enabled, an external location must cover the path, and the caller needs `CREATE_EXTERNAL_TABLE` (or
+ownership) on it. Other formats only register files already at the location, so they need no credentials.
 
 ### Read a Delta Table
 

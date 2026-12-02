@@ -30,7 +30,6 @@ import io.delta.kernel.utils.CloseableIterator;
 import io.delta.kernel.utils.DataFileStatus;
 import io.unitycatalog.cli.UnityCatalogCli;
 import io.unitycatalog.client.model.TableInfo;
-import io.unitycatalog.client.model.TableType;
 import io.unitycatalog.client.model.TemporaryCredentials;
 import java.io.IOException;
 import java.net.URI;
@@ -56,12 +55,12 @@ public class DeltaKernelWriteUtils {
   private static final Random random = new Random();
 
   /**
-   * Appends sample data to a Delta table. A managed table is catalog-managed, so its commit goes
-   * through Unity Catalog; an external table's commit goes to its storage path.
+   * Appends sample data to a Delta table. A catalog-managed table's commit goes through Unity
+   * Catalog; any other table's commit goes to its storage path.
    *
    * @param table the table, as Unity Catalog returns it
    * @param temporaryCredentials the credentials for the table's storage, or null for local paths
-   * @param serverUrl the Unity Catalog server URL, used for a managed table
+   * @param serverUrl the Unity Catalog server URL, used for a catalog-managed table
    * @param authToken the bearer token for the server, or null for none
    * @return a message naming the table written to
    */
@@ -75,9 +74,12 @@ public class DeltaKernelWriteUtils {
       StructType schema = DeltaKernelUtils.getSchema(table.getColumns());
       Engine engine = DeltaKernelUtils.getEngine(URI.create(tablePath), temporaryCredentials);
       String kernelPath = DeltaKernelUtils.substituteSchemeForS3(tablePath);
-      if (table.getTableType() == TableType.MANAGED) {
+      if (DeltaKernelUtils.isCatalogManaged(table)) {
+        // Unity Catalog keeps a limited number of unpublished commits and refuses more, so publish
+        // them to _delta_log first.
         Transaction txn =
             DeltaKernelUtils.loadLatestSnapshot(engine, table, serverUrl, authToken)
+                .publish(engine)
                 .buildUpdateTableTransaction(UnityCatalogCli.class.toString(), Operation.WRITE)
                 .build(engine);
         appendSampleData(engine, txn, schema, kernelPath);

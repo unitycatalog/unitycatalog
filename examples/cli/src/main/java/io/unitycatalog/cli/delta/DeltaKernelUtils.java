@@ -73,8 +73,8 @@ public class DeltaKernelUtils {
         // Catalog-managed table: use UCCatalogManagedClient for coordinated commits.
         commitResult =
             catalogManagedClient(serverUrl, authToken)
-                .buildCreateTableTransaction(
-                    tableId, substituteSchemeForS3(tablePath), tableSchema, ENGINE_INFO)
+                // Unity Catalog takes the table's own s3:// URI; fs.s3.impl serves it.
+                .buildCreateTableTransaction(tableId, tablePath, tableSchema, ENGINE_INFO)
                 // TODO: temporary workaround — Delta Kernel should auto-enable all features
                 // required by catalogManaged. Remove once that is fixed in the kernel.
                 // User-specified properties are also passed here so the kernel writes them into
@@ -202,6 +202,8 @@ public class DeltaKernelUtils {
         }
       }
       conf.set("fs.s3a.impl", "org.apache.hadoop.fs.s3a.S3AFileSystem");
+      // Catalog-managed tables keep their s3:// URI, which Unity Catalog checks on each commit.
+      conf.set("fs.s3.impl", "org.apache.hadoop.fs.s3a.S3AFileSystem");
       // Hadoop caches a file system by scheme, bucket and user, not by endpoint or keys, so a
       // cached one could keep the endpoint and keys of an earlier table in the same bucket name.
       conf.set("fs.s3a.impl.disable.cache", "true");
@@ -249,27 +251,42 @@ public class DeltaKernelUtils {
   }
 
   /**
-   * The latest snapshot of a Delta table. A managed table is catalog-managed, so its snapshot comes
-   * through Unity Catalog, which knows the commits not yet copied into the table's {@code
-   * _delta_log}; an external table's snapshot is read from its storage path.
+   * Whether a table's commits go through Unity Catalog: a managed table with the {@code
+   * catalogManaged} table feature. A managed table from before that feature, such as the sample
+   * {@code marksheet} table, is committed to by path, as an external table is.
+   *
+   * @param table the table, as Unity Catalog returns it
+   * @return whether the table is catalog-managed
+   */
+  static boolean isCatalogManaged(TableInfo table) {
+    return table.getTableType() == TableType.MANAGED
+        && table.getProperties() != null
+        && "supported".equals(table.getProperties().get("delta.feature.catalogManaged"));
+  }
+
+  /**
+   * The latest snapshot of a Delta table. A catalog-managed table's snapshot comes through Unity
+   * Catalog, which knows the commits not yet published to the table's {@code _delta_log}; any other
+   * table's snapshot is read from its storage path.
    *
    * @param engine the engine for the table's storage
    * @param table the table, as Unity Catalog returns it
-   * @param serverUrl the Unity Catalog server URL, used for a managed table
+   * @param serverUrl the Unity Catalog server URL, used for a catalog-managed table
    * @param authToken the bearer token for the server, or null for none
    * @return the latest snapshot
    */
   public static Snapshot loadLatestSnapshot(
       Engine engine, TableInfo table, String serverUrl, String authToken) {
-    String tablePath = substituteSchemeForS3(table.getStorageLocation());
-    if (table.getTableType() != TableType.MANAGED) {
-      return Table.forPath(engine, tablePath).getLatestSnapshot(engine);
+    if (!isCatalogManaged(table)) {
+      return Table.forPath(engine, substituteSchemeForS3(table.getStorageLocation()))
+          .getLatestSnapshot(engine);
     }
+    // Unity Catalog takes the table's own s3:// URI; fs.s3.impl serves it.
     return catalogManagedClient(serverUrl, authToken)
         .loadSnapshot(
             engine,
             table.getTableId(),
-            tablePath,
+            table.getStorageLocation(),
             new UCTableIdentifier(table.getCatalogName(), table.getSchemaName(), table.getName()),
             Optional.empty() /* versionOpt */,
             Optional.empty() /* timestampOpt */);
@@ -281,7 +298,7 @@ public class DeltaKernelUtils {
    * @param table the table, as Unity Catalog returns it
    * @param temporaryCredentials the credentials for the table's storage, or null for local paths
    * @param maxResults the most rows to read
-   * @param serverUrl the Unity Catalog server URL, used for a managed table
+   * @param serverUrl the Unity Catalog server URL, used for a catalog-managed table
    * @param authToken the bearer token for the server, or null for none
    * @return the rows, with a header of column names and types
    */
