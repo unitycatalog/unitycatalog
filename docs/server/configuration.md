@@ -91,6 +91,8 @@ The server config file is at the location `etc/conf/server.properties` (relative
         enabled it logs a warning at each start. This still works, but is
         deprecated; set the key file setting instead. A newly generated private key is readable by its owner only.
         A dangling `private_key.der` symlink must be restored or removed before startup.
+        Generating the folder key requires hard-link support in the file system; without it, startup fails
+        without creating key files. Set `server.token-signing-private-key-file` to an operator-provided key instead.
         Before rolling back to an earlier version, verify that `public_key.der` contains the public key for
         `private_key.der`; see
         [Upgrading](auth.md#upgrading) in the authentication docs.

@@ -7,6 +7,7 @@ import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.FileAlreadyExistsException;
+import java.nio.file.FileSystemException;
 import java.nio.file.Files;
 import java.nio.file.LinkOption;
 import java.nio.file.Path;
@@ -81,7 +82,9 @@ public class SecurityConfiguration {
    * Uses the private key in the configuration folder, generating it if missing. For CRT keys, the
    * matching {@code public_key.der} is created; a stale public key is replaced when a private key
    * is generated. A non-CRT private key requires its matching public key file. Restore or remove a
-   * dangling {@code private_key.der} symlink before starting.
+   * dangling {@code private_key.der} symlink before starting. Generating a key requires hard-link
+   * support in the configuration folder's file system; otherwise, set {@code
+   * server.token-signing-private-key-file} to a key file instead.
    */
   @SneakyThrows
   public SecurityConfiguration(Path configurationFolder) {
@@ -237,11 +240,13 @@ public class SecurityConfiguration {
           Files.createLink(file, temporaryFile);
         } catch (FileAlreadyExistsException e) {
           throw e;
-        } catch (UnsupportedOperationException e) {
+        } catch (UnsupportedOperationException | FileSystemException e) {
           throw new IOException(
               "Cannot atomically install key file "
                   + file.toAbsolutePath()
-                  + " because this file system does not support hard links",
+                  + " because this file system does not support hard links; set "
+                  + Property.TOKEN_SIGNING_PRIVATE_KEY_FILE.getKey()
+                  + " to a key file or create the key file beforehand",
               e);
         }
       }

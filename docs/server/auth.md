@@ -294,6 +294,9 @@ When the server uses the deprecated `etc/conf` key folder, it derives the public
 new private key, it replaces any existing public key file with the matching one. On later starts, an
 existing public key file is left untouched. Older RSA private keys without CRT fields still require a
 matching `public_key.der`; the server verifies the pair when it starts.
+Generating the folder key requires hard-link support in the configuration folder's file system. If
+hard links are unavailable, startup fails without creating key files; configure
+`server.token-signing-private-key-file` with an operator-provided key instead.
 
 Other changes to the server's own tokens:
 

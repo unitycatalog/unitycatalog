@@ -312,8 +312,11 @@ class SecurityConfigurationTest {
           .thenThrow(new FileSystemException("hard links are unavailable"));
 
       assertThatThrownBy(() -> new SecurityConfiguration(configurationFolder))
-          .isInstanceOf(FileSystemException.class)
-          .hasMessageContaining("hard links are unavailable");
+          .isInstanceOf(IOException.class)
+          .hasMessageContaining("Cannot atomically install key file")
+          .hasMessageContaining("does not support hard links")
+          .hasMessageContaining("server.token-signing-private-key-file")
+          .hasCauseInstanceOf(FileSystemException.class);
     }
 
     try (var files = Files.list(configurationFolder)) {
