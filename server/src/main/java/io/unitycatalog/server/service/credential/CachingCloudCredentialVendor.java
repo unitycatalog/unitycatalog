@@ -143,10 +143,9 @@ public class CachingCloudCredentialVendor extends CloudCredentialVendor {
    * endpoint, region and path style, which a vend returns. Server and client vends share an entry;
    * an endpoint-only client is answered before the cache, by the storage vendor.
    *
-   * <p>A {@code gcp_service_account_key} credential is not vended yet: a request under its external
-   * location fails with {@code UNIMPLEMENTED}. Its id and fingerprint are part of the key, so a
-   * token cached for the server's {@code gcs.*} settings cannot satisfy that request, and once
-   * vending lands, entries are replaced when the key changes.
+   * <p>A {@code gcp_service_account_key} credential's id and fingerprint are part of the key, so a
+   * token cached for the server's {@code gcs.*} settings cannot satisfy a request that uses it, and
+   * entries are replaced when the key changes.
    */
   private record Key(
       List<NormalizedURL> locations,
