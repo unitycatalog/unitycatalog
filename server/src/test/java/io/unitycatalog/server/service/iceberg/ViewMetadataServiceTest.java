@@ -317,4 +317,29 @@ class ViewMetadataServiceTest {
                     .build()))
         .containsEntry("key", text);
   }
+
+  @Test
+  void privateVersionMetadataPreservesWriterFieldsAndRejectsCorruption() {
+    var template = IcebergViewTestUtils.request("v", "spark", "select 1 as id");
+    var version =
+        ImmutableViewVersion.builder()
+            .from(template.viewVersion())
+            .summary(Map.of("engine-name", "spark", "custom", "value"))
+            .timestampMillis(123456L)
+            .build();
+    var request = ImmutableCreateViewRequest.builder().from(template).viewVersion(version).build();
+    var stored = view(request);
+    var metadata = ViewMetadataService.from(stored, ViewMetadataService.versionState(version));
+    assertThat(metadata.currentVersion().summary()).isEqualTo(version.summary());
+    assertThat(metadata.currentVersion().timestampMillis()).isEqualTo(123456L);
+    for (String summary : List.of("not json", "null", "{\"key\":null}")) {
+      assertThatThrownBy(() -> ViewMetadataService.from(stored, Map.of("version_summary", summary)))
+          .isInstanceOf(BadRequestException.class)
+          .hasMessageContaining("private view version summary");
+    }
+    assertThatThrownBy(
+            () -> ViewMetadataService.from(stored, Map.of("version_timestamp", "invalid")))
+        .isInstanceOf(BadRequestException.class)
+        .hasMessageContaining("private view version timestamp");
+  }
 }

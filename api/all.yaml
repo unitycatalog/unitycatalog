@@ -1904,6 +1904,8 @@ components:
       description: >-
         Server-derived creation context for an ordinary view. Returned only with full metadata
         access when context is available. Native Spark context comes from its saved properties;
+        without saved context, the field uses the view's own schema and omits default_catalog.
+        Explicitly empty, malformed or incomplete saved context leaves the field absent.
         IRC-created context comes from private catalog state. Clients cannot supply this field
         through CreateTable. An absent default_catalog resolves
         against the reader's catalog registration.

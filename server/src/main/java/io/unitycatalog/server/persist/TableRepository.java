@@ -41,6 +41,7 @@ import io.unitycatalog.server.service.delta.DeltaConsts.TableProperties;
 import io.unitycatalog.server.service.delta.DeltaUniformUtils;
 import io.unitycatalog.server.service.delta.DeltaUpdateTableMapper;
 import io.unitycatalog.server.service.delta.UcManagedDeltaContract;
+import io.unitycatalog.server.service.iceberg.ViewMetadataService;
 import io.unitycatalog.server.utils.ColumnUtils;
 import io.unitycatalog.server.utils.Constants;
 import io.unitycatalog.server.utils.IdentityUtils;
@@ -61,6 +62,8 @@ import java.util.function.BiFunction;
 import java.util.function.Consumer;
 import java.util.stream.Collectors;
 import org.apache.commons.lang3.tuple.Pair;
+import org.apache.iceberg.exceptions.BadRequestException;
+import org.apache.iceberg.view.ViewMetadata;
 import org.hibernate.Session;
 import org.hibernate.SessionFactory;
 import org.hibernate.query.Query;
@@ -869,7 +872,10 @@ public class TableRepository {
 
   /** Create a view in the schema whose identity was authorized by the handler. */
   public TableInfo createViewForIceberg(
-      CreateTable request, UUID expectedSchemaId, ViewCreationContext context) {
+      CreateTable request,
+      UUID expectedSchemaId,
+      ViewCreationContext context,
+      Map<String, String> versionState) {
     if (request.getTableType() != TableType.VIEW) {
       throw new BaseException(ErrorCode.INVALID_ARGUMENT, "Expected an ordinary view");
     }
@@ -883,7 +889,7 @@ public class TableRepository {
                 ErrorCode.SCHEMA_NOT_FOUND,
                 "Schema not found: " + request.getCatalogName() + "." + request.getSchemaName());
           }
-          Map<String, String> state = new HashMap<>();
+          Map<String, String> state = new HashMap<>(versionState);
           state.put("origin", "irc");
           state.put(
               "default_namespace",
@@ -926,6 +932,40 @@ public class TableRepository {
         "Failed to load view " + name,
         /* readOnly= */ true,
         // H2 REPEATABLE_READ does not snapshot property rows before their first query.
+        Optional.of(TRANSACTION_SERIALIZABLE));
+  }
+
+  /**
+   * Loads an authorized view; the canonical metadata and private version fields share one snapshot.
+   */
+  public ViewMetadata loadIcebergViewMetadata(
+      String catalog, String schema, String name, UUID expectedId) {
+    return TransactionManager.executeWithTransaction(
+        sessionFactory,
+        session -> {
+          TableInfoDAO found = findTableOrThrow(session, catalog, schema, name);
+          if (!found.getId().equals(expectedId)) {
+            throw new BaseException(ErrorCode.PERMISSION_DENIED, "Access denied.");
+          }
+          TableInfoDAO dao = found;
+          if (!TableType.VIEW.getValue().equals(dao.getType())) {
+            throw new BaseException(ErrorCode.TABLE_NOT_FOUND, "View does not exist: " + name);
+          }
+          TableInfo info = tableWithProperties(session, dao, catalog, schema);
+          var rows = PropertyRepository.findProperties(session, expectedId, ICEBERG_VIEW);
+          Map<String, String> state = new HashMap<>(PropertyDAO.toMap(rows));
+          boolean irc = "irc".equals(state.get("origin"));
+          if (!irc) {
+            throw new BaseException(ErrorCode.TABLE_NOT_FOUND, "View does not exist: " + name);
+          }
+          try {
+            return ViewMetadataService.from(info, state);
+          } catch (BadRequestException e) {
+            throw new BaseException(ErrorCode.INVALID_ARGUMENT, e.getMessage(), e);
+          }
+        },
+        "Failed to load view " + name,
+        /* readOnly= */ true,
         Optional.of(TRANSACTION_SERIALIZABLE));
   }
 

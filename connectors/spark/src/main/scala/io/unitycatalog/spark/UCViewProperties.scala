@@ -14,8 +14,9 @@ import org.apache.spark.sql.catalyst.catalog.CatalogTable
  *
  * Spark's v2 `View` exposes the resolution-critical view metadata (SQL configs, query-output
  * column names, creation catalog/namespace, ...) through typed accessors, but persists it as a flat
- * bag of `view.*` string properties (`CatalogTable.VIEW_*`). UC has no first-class fields for these,
- * so the connector round-trips them through the generic properties map. This object owns that
+ * bag of `view.*` string properties (`CatalogTable.VIEW_*`). Writes retain that encoding.
+ * Reads prefer UC's `view_creation_context` field for creation context and fall back to the
+ * numbered properties on older servers. This object owns that
  * encoding in one place, kept free of Spark-4.2-only types so it compiles on all supported Spark
  * versions and is shared by the Spark 4.2 `createView` / `toView` load paths.
  *

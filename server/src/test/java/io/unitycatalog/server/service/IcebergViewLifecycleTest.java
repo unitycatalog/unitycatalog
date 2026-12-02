@@ -231,7 +231,8 @@ public class IcebergViewLifecycleTest extends BaseServerTest {
                             create,
                             UUID.randomUUID(),
                             new io.unitycatalog.server.model.ViewCreationContext()
-                                .defaultNamespace(List.of())))
+                                .defaultNamespace(List.of()),
+                            Map.of()))
                 .getErrorCode())
         .isEqualTo(ErrorCode.INVALID_ARGUMENT);
     create.tableType(io.unitycatalog.server.model.TableType.VIEW);
@@ -245,7 +246,8 @@ public class IcebergViewLifecycleTest extends BaseServerTest {
                       create,
                       UUID.randomUUID(),
                       new io.unitycatalog.server.model.ViewCreationContext()
-                          .defaultNamespace(List.of())));
+                          .defaultNamespace(List.of()),
+                      Map.of()));
       assertThat(error.getErrorCode()).isEqualTo(ErrorCode.SCHEMA_NOT_FOUND);
       assertThat(error).hasMessage("Schema not found: " + CAT + "." + NS);
     }
@@ -824,5 +826,37 @@ public class IcebergViewLifecycleTest extends BaseServerTest {
       assertThat(omitted.getProperties()).isEmpty();
       assertThat(omitted.getColumns()).isEmpty();
     }
+  }
+
+  @Test
+  public void privateVersionStateRoundTripsSummaryTimestampAndEmptyNamespace() throws Exception {
+    var template = request("version_state", "spark", "select 1 as id");
+    var version =
+        org.apache.iceberg.view.ImmutableViewVersion.builder()
+            .from(template.viewVersion())
+            .defaultCatalog(null)
+            .defaultNamespace(Namespace.empty())
+            .timestampMillis(123456L)
+            .summary(Map.of("engine-name", "spark", "custom", "value"))
+            .build();
+    var created =
+        client.createView(
+            CAT,
+            NS,
+            org.apache.iceberg.rest.requests.ImmutableCreateViewRequest.builder()
+                .from(template)
+                .viewVersion(version)
+                .build());
+    var loaded = client.loadView(CAT, NS, "version_state");
+    assertThat(loaded.metadataLocation()).isEqualTo(created.metadataLocation());
+    assertThat(loaded.metadata().currentVersion().summary()).isEqualTo(version.summary());
+    assertThat(loaded.metadata().currentVersion().timestampMillis()).isEqualTo(123456L);
+    assertThat(loaded.metadata().currentVersion().defaultNamespace()).isEqualTo(Namespace.empty());
+    assertThat(
+            nativeApi
+                .getTable(CAT + "." + NS + ".version_state", true, false, false)
+                .getViewCreationContext()
+                .getDefaultNamespace())
+        .isEmpty();
   }
 }

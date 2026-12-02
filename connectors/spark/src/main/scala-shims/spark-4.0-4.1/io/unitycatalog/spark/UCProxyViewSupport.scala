@@ -60,7 +60,7 @@ trait UCProxyViewSupport { self: UCProxy =>
     val schemaModeDefault =
       if (base.contains(CatalogTable.VIEW_SCHEMA_MODE)) Map.empty[String, String]
       else Map(CatalogTable.VIEW_SCHEMA_MODE -> SchemaCompensation.toString)
-    // Prefer saved Spark context, or server-provided IRC context with the reader registration.
+    // Prefer server-derived view context, falling back to Spark properties from older servers.
     // Preserve an explicitly empty Spark context instead of changing its resolution semantics.
     val viewNamespaceProps =
       UCViewProperties.extractCreationContext(base.asJava, self.name(), t)

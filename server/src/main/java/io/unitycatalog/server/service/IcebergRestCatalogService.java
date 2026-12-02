@@ -965,7 +965,10 @@ public class IcebergRestCatalogService extends AuthorizedService implements Regi
     if (!serverProperties.isIcebergViewEnabled()) {
       throw new NoSuchViewException("View does not exist: %s", namespace + "." + view);
     }
-    return viewResponse(ViewMetadataService.from(authorizedView(catalog, namespace, view)));
+    var info = authorizedView(catalog, namespace, view);
+    return viewResponse(
+        tableRepository.loadIcebergViewMetadata(
+            catalog, namespace, view, UUID.fromString(info.getTableId())));
   }
 
   private TableInfo authorizedView(String catalog, String namespace, String view) {
@@ -1012,11 +1015,12 @@ public class IcebergRestCatalogService extends AuthorizedService implements Regi
             .properties(ViewMetadataService.nativeProperties(request));
     UUID schemaId = schemaRepository.getSchemaIdOrThrow(catalog, namespace);
     applyGetResponseFilter(SCHEMA, new SchemaInfo().schemaId(schemaId.toString()), null);
+    var versionState = ViewMetadataService.versionState(request.viewVersion());
     TableInfo view =
         tableRepository.createViewForIceberg(
-            create, schemaId, ViewMetadataService.context(request.viewVersion()));
+            create, schemaId, ViewMetadataService.context(request.viewVersion()), versionState);
     initializeHierarchicalAuthorization(view.getTableId(), schemaId.toString());
-    return viewResponse(ViewMetadataService.from(view));
+    return viewResponse(ViewMetadataService.from(view, versionState));
   }
 
   @Head("/v1/catalogs/{catalog}/namespaces/{namespace}/views/{view}")

@@ -61,12 +61,13 @@ Spark context properties. An explicitly empty or incomplete saved native context
 field absent, so the connector preserves its existing context handling. New servers do not infer
 IRC context from user properties or from unreleased intermediate row formats.
 
-For IRC-created views, the server assigns initial version ID 1 and rebuilds that version on load.
+For IRC-created views, the server assigns initial version ID 1 and retains the writer's version
+summary and timestamp in private state for both CREATE and LOAD.
 Both readers select the saved query-output names in their creation-time order, including after
 source-column reordering. When `spark.query-column-names` is absent from a create request, the
 declared schema column names are used and must match the SQL's output names. Output names must
 be nonempty and distinct ignoring case. Spark supplies query-output names separately when a
-view declares output aliases. Complex IRC-created views use `BINDING`, which rejects source type
+view declares output aliases. All IRC-created views use `BINDING`, which rejects source type
 changes that require compensation.
 
 Listing, replacement, property updates, rename/register, and secure or definer-rights execution

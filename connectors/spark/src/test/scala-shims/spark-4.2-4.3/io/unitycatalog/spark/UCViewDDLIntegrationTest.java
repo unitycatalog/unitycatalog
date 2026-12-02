@@ -81,4 +81,19 @@ public class UCViewDDLIntegrationTest extends AbstractViewReadIntegrationTest {
   private TableInfo getServerTable(String fullName) {
     return tableOperations.getTable(fullName);
   }
+
+  @Test
+  public void nativeViewsReloadDottedFieldsAndJsonCollation() {
+    session = createSparkSessionWithCatalogs(CATALOG_NAME);
+    String view = CATALOG_NAME + "." + SCHEMA_NAME + ".nested_reload";
+    sql(
+        "CREATE VIEW %s AS SELECT named_struct('a.b', 1) AS c, " + "'A' COLLATE UTF8_LCASE AS word",
+        view);
+    try {
+      assertThat(sql("SELECT c.`a.b`, word = 'a' FROM %s", view))
+          .containsExactly(org.apache.spark.sql.RowFactory.create(1, true));
+    } finally {
+      sql("DROP VIEW IF EXISTS %s", view);
+    }
+  }
 }
