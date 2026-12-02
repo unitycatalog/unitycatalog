@@ -240,7 +240,8 @@ public class IcebergViewLifecycleTest extends BaseServerTest {
                             create,
                             UUID.randomUUID(),
                             new io.unitycatalog.server.model.ViewCreationContext()
-                                .defaultNamespace(List.of())))
+                                .defaultNamespace(List.of()),
+                            Map.of()))
                 .getErrorCode())
         .isEqualTo(ErrorCode.INVALID_ARGUMENT);
     create.tableType(io.unitycatalog.server.model.TableType.VIEW);
@@ -254,7 +255,8 @@ public class IcebergViewLifecycleTest extends BaseServerTest {
                       create,
                       UUID.randomUUID(),
                       new io.unitycatalog.server.model.ViewCreationContext()
-                          .defaultNamespace(List.of())));
+                          .defaultNamespace(List.of()),
+                      Map.of()));
       assertThat(error.getErrorCode()).isEqualTo(ErrorCode.SCHEMA_NOT_FOUND);
       assertThat(error).hasMessage("Schema not found: " + CAT + "." + NS);
     }
@@ -647,9 +649,8 @@ public class IcebergViewLifecycleTest extends BaseServerTest {
                 return invocation.callRealMethod();
               });
       var snapshot = tables.getIcebergView(CAT, NS, "snapshot");
-      assertThat(snapshot.view().getProperties()).isEqualTo(before.getProperties());
-      assertThat(snapshot.view().getColumns()).hasSize(1);
-      assertThat(snapshot.isIcebergCreated()).isTrue();
+      assertThat(snapshot.getProperties()).isEqualTo(before.getProperties());
+      assertThat(snapshot.getColumns()).hasSize(1);
       dropped.get().get(30, java.util.concurrent.TimeUnit.SECONDS);
     } finally {
       executor.shutdownNow();
@@ -930,6 +931,221 @@ public class IcebergViewLifecycleTest extends BaseServerTest {
           .isEqualTo(got.getViewCreationContext());
       assertThat(omitted.getProperties()).isEmpty();
       assertThat(omitted.getColumns()).isEmpty();
+    }
+  }
+
+  @Test
+  public void schemaRenameAllocatesANewProjectedVersion() throws Exception {
+    var created =
+        nativeApi.createTable(nativeRequest(CAT, NS, "rename_context", "select 1L as id"));
+    var before = client.loadView(CAT, NS, "rename_context").metadata();
+    var schemas = new SchemasApi(TestUtils.createApiClient(serverConfig));
+    schemas.updateSchema(
+        CAT + "." + NS, new io.unitycatalog.client.model.UpdateSchema().newName("renamed_schema"));
+    var after = client.loadView(CAT, "renamed_schema", "rename_context").metadata();
+    assertThat(after.uuid()).isEqualTo(before.uuid());
+    assertThat(after.currentVersionId()).isGreaterThan(before.currentVersionId());
+    assertThat(after.currentVersion().defaultNamespace()).isEqualTo(Namespace.of("renamed_schema"));
+    assertThat(client.loadView(CAT, "renamed_schema", "rename_context").metadata().currentVersion())
+        .isEqualTo(after.currentVersion());
+    schemas.updateSchema(
+        CAT + ".renamed_schema", new io.unitycatalog.client.model.UpdateSchema().newName(NS));
+    var returned = client.loadView(CAT, NS, "rename_context").metadata();
+    assertThat(returned.currentVersionId()).isGreaterThan(after.currentVersionId());
+    assertThat(nativeApi.getTable(CAT + "." + NS + ".rename_context", true, false, false))
+        .isEqualTo(created);
+  }
+
+  @Test
+  public void privateVersionStateRoundTripsSummaryTimestampAndEmptyNamespace() throws Exception {
+    var template = request("version_state", "spark", "select 1 as id");
+    var version =
+        org.apache.iceberg.view.ImmutableViewVersion.builder()
+            .from(template.viewVersion())
+            .defaultCatalog(null)
+            .defaultNamespace(Namespace.empty())
+            .timestampMillis(123456L)
+            .summary(Map.of("engine-name", "spark", "custom", "value"))
+            .build();
+    var created =
+        client.createView(
+            CAT,
+            NS,
+            org.apache.iceberg.rest.requests.ImmutableCreateViewRequest.builder()
+                .from(template)
+                .viewVersion(version)
+                .build());
+    var loaded = client.loadView(CAT, NS, "version_state");
+    assertThat(loaded.metadataLocation()).isEqualTo(created.metadataLocation());
+    assertThat(loaded.metadata().currentVersion().summary()).isEqualTo(version.summary());
+    assertThat(loaded.metadata().currentVersion().timestampMillis()).isEqualTo(123456L);
+    assertThat(loaded.metadata().currentVersion().defaultNamespace()).isEqualTo(Namespace.empty());
+    assertThat(
+            nativeApi
+                .getTable(CAT + "." + NS + ".version_state", true, false, false)
+                .getViewCreationContext()
+                .getDefaultNamespace())
+        .isEmpty();
+  }
+
+  @Test
+  public void nativeProjectionVersionsAreSerializedAndCleanedUp() throws Exception {
+    var created =
+        nativeApi.createTable(nativeRequest(CAT, NS, "parallel_version", "select 1L as id"));
+    assertThat(client.viewExists(CAT, NS, "parallel_version")).isTrue();
+    var tables =
+        new Repositories(
+                testDatabase.sessionFactory(),
+                new ServerProperties(serverProperties),
+                cloudCredentialVendor)
+            .getTableRepository();
+    var denied =
+        assertThrows(
+            BaseException.class,
+            () -> tables.loadIcebergViewMetadata(CAT, NS, "parallel_version", UUID.randomUUID()));
+    assertThat(denied.getErrorCode()).isEqualTo(ErrorCode.PERMISSION_DENIED);
+    try (var session = testDatabase.sessionFactory().openSession()) {
+      assertThat(
+              io.unitycatalog.server.persist.PropertyRepository.findProperties(
+                  session, UUID.fromString(created.getTableId()), "iceberg_view"))
+          .isEmpty();
+    }
+    var executor = java.util.concurrent.Executors.newFixedThreadPool(4);
+    try {
+      var calls = new java.util.ArrayList<java.util.concurrent.Callable<Integer>>();
+      for (int i = 0; i < 8; i++) {
+        calls.add(() -> client.loadView(CAT, NS, "parallel_version").metadata().currentVersionId());
+      }
+      for (var future : executor.invokeAll(calls)) {
+        assertThat(future.get()).isEqualTo(3);
+      }
+    } finally {
+      executor.shutdownNow();
+    }
+    var before = client.loadView(CAT, NS, "parallel_version").metadata();
+    nativeApi.updateTable(
+        CAT + "." + NS + ".parallel_version",
+        new io.unitycatalog.client.model.UpdateTable().owner(createPatchOwner()));
+    assertThat(client.loadView(CAT, NS, "parallel_version").metadata().currentVersion())
+        .isEqualTo(before.currentVersion());
+    nativeApi.deleteTable(CAT + "." + NS + ".parallel_version");
+    try (var session = testDatabase.sessionFactory().openSession()) {
+      assertThat(
+              io.unitycatalog.server.persist.PropertyRepository.findProperties(
+                  session, UUID.fromString(created.getTableId()), "iceberg_view"))
+          .isEmpty();
+    }
+  }
+
+  @Test
+  public void nativeVersionStateRejectsOverflowAndCannotComeFromUserProperties() throws Exception {
+    var created =
+        nativeApi.createTable(
+            nativeRequest(CAT, NS, "version_bounds", "select 1L as id")
+                .properties(
+                    Map.of(
+                        "native_projection_version",
+                        "999",
+                        "native_projection_signature",
+                        "user")));
+    assertThat(client.loadView(CAT, NS, "version_bounds").metadata().currentVersionId())
+        .isEqualTo(3);
+    UUID id = UUID.fromString(created.getTableId());
+    for (String value : List.of("not-an-int", "0", Integer.toString(Integer.MAX_VALUE))) {
+      testDatabase
+          .sessionFactory()
+          .inTransaction(
+              session -> {
+                var rows =
+                    io.unitycatalog.server.persist.PropertyRepository.findProperties(
+                        session, id, "iceberg_view");
+                rows.stream()
+                    .filter(p -> p.getKey().equals("native_projection_signature"))
+                    .forEach(p -> p.setValue("changed"));
+                rows.stream()
+                    .filter(p -> p.getKey().equals("native_projection_version"))
+                    .forEach(p -> p.setValue(value));
+              });
+      assertIcebergApiException(
+          () -> client.loadView(CAT, NS, "version_bounds"),
+          400,
+          "Cannot advance private view version");
+    }
+    testDatabase
+        .sessionFactory()
+        .inTransaction(
+            session ->
+                io.unitycatalog.server.persist.PropertyRepository.findProperties(
+                        session, id, "iceberg_view")
+                    .stream()
+                    .filter(p -> p.getKey().equals("native_projection_timestamp"))
+                    .forEach(session::remove));
+    assertIcebergApiException(
+        () -> client.loadView(CAT, NS, "version_bounds"),
+        400,
+        "Private view version state is incomplete");
+    assertThat(nativeApi.getTable(CAT + "." + NS + ".version_bounds", true, false, false))
+        .isEqualTo(created);
+  }
+
+  @Test
+  public void projectedContextIsStableWhileASchemaRenameWaits() throws Exception {
+    var created =
+        nativeApi.createTable(nativeRequest(CAT, NS, "rename_snapshot", "select 1L as id"));
+    UUID id = UUID.fromString(created.getTableId());
+    var tables =
+        new Repositories(
+                testDatabase.sessionFactory(),
+                new ServerProperties(serverProperties),
+                cloudCredentialVendor)
+            .getTableRepository();
+    var executor = java.util.concurrent.Executors.newSingleThreadExecutor();
+    var renamed = new java.util.concurrent.atomic.AtomicReference<java.util.concurrent.Future<?>>();
+    try (var properties =
+        org.mockito.Mockito.mockStatic(
+            io.unitycatalog.server.persist.PropertyRepository.class,
+            org.mockito.Mockito.CALLS_REAL_METHODS)) {
+      properties
+          .when(
+              () ->
+                  io.unitycatalog.server.persist.PropertyRepository.findProperties(
+                      org.mockito.ArgumentMatchers.any(org.hibernate.Session.class),
+                      org.mockito.ArgumentMatchers.eq(id),
+                      org.mockito.ArgumentMatchers.eq("table")))
+          .thenAnswer(
+              invocation -> {
+                if (renamed.get() == null) {
+                  var writer =
+                      executor.submit(
+                          () -> {
+                            new SchemasApi(TestUtils.createApiClient(serverConfig))
+                                .updateSchema(
+                                    CAT + "." + NS,
+                                    new io.unitycatalog.client.model.UpdateSchema()
+                                        .newName("renamed_snapshot"));
+                            return null;
+                          });
+                  renamed.set(writer);
+                  long deadline =
+                      System.nanoTime() + java.util.concurrent.TimeUnit.SECONDS.toNanos(15);
+                  while (!writer.isDone()
+                      && !testDatabase.hasLockWaiter()
+                      && System.nanoTime() < deadline) {
+                    Thread.sleep(50);
+                  }
+                  assertThat(testDatabase.hasLockWaiter()).isTrue();
+                }
+                return invocation.callRealMethod();
+              });
+      var before = tables.loadIcebergViewMetadata(CAT, NS, "rename_snapshot", id);
+      assertThat(before.currentVersion().defaultNamespace()).isEqualTo(Namespace.of(NS));
+      renamed.get().get(30, java.util.concurrent.TimeUnit.SECONDS);
+      var after = client.loadView(CAT, "renamed_snapshot", "rename_snapshot").metadata();
+      assertThat(after.currentVersionId()).isGreaterThan(before.currentVersionId());
+      assertThat(after.currentVersion().defaultNamespace())
+          .isEqualTo(Namespace.of("renamed_snapshot"));
+    } finally {
+      executor.shutdownNow();
     }
   }
 }

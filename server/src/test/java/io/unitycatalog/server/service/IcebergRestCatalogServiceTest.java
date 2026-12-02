@@ -111,8 +111,7 @@ public class IcebergRestCatalogServiceTest {
     UUID authorizedId = UUID.randomUUID();
     UUID snapshotId = UUID.randomUUID();
     when(tableRepository.getIcebergView("cat", "ns", "v"))
-        .thenReturn(
-            new TableRepository.ViewState(new TableInfo().tableId(snapshotId.toString()), true));
+        .thenReturn(new TableInfo().tableId(snapshotId.toString()));
     var context = ServiceRequestContext.of(HttpRequest.of(HttpMethod.GET, "/"));
     context.setAttr(
         UnityAccessDecorator.RESULT_FILTER_ATTR,
@@ -174,8 +173,7 @@ public class IcebergRestCatalogServiceTest {
     var views = authorizedViewService();
     UUID viewId = UUID.randomUUID();
     TableInfo view = new TableInfo().tableId(viewId.toString());
-    when(tableRepository.getIcebergView("cat", "ns", "v"))
-        .thenReturn(new TableRepository.ViewState(view, true));
+    when(tableRepository.getIcebergView("cat", "ns", "v")).thenReturn(view);
     var filter = mock(ResultFilter.class);
     when(filter.filterResult(SecurableType.TABLE, view, null)).thenReturn(view);
     var context = ServiceRequestContext.of(HttpRequest.of(HttpMethod.DELETE, "/"));

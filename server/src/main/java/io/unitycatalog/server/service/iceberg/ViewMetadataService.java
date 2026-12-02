@@ -1,10 +1,13 @@
 package io.unitycatalog.server.service.iceberg;
 
+import com.fasterxml.jackson.core.JsonProcessingException;
+import com.fasterxml.jackson.core.type.TypeReference;
 import com.google.common.hash.Hashing;
 import io.unitycatalog.server.model.TableInfo;
 import io.unitycatalog.server.model.ViewCreationContext;
 import io.unitycatalog.server.persist.dao.PropertyDAO;
 import io.unitycatalog.server.persist.dao.TableInfoDAO;
+import io.unitycatalog.server.utils.JsonUtils;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.HashMap;
@@ -15,6 +18,7 @@ import java.util.Map;
 import java.util.Set;
 import java.util.TreeMap;
 import java.util.TreeSet;
+import org.apache.iceberg.SchemaParser;
 import org.apache.iceberg.catalog.Namespace;
 import org.apache.iceberg.exceptions.BadRequestException;
 import org.apache.iceberg.rest.requests.CreateViewRequest;
@@ -27,13 +31,68 @@ import org.apache.iceberg.view.ViewMetadata;
 import org.apache.iceberg.view.ViewMetadataParser;
 import org.apache.iceberg.view.ViewProperties;
 import org.apache.iceberg.view.ViewVersion;
+import org.apache.iceberg.view.ViewVersionParser;
 
 /** Projects Spark view metadata from the canonical UC row and its columns and properties. */
 public final class ViewMetadataService {
   private static final String CONTEXT_COUNT = "view.catalogAndNamespace.numParts";
   private static final String CONTEXT_PART = "view.catalogAndNamespace.part.";
 
+  public static final String NATIVE_SIGNATURE = "native_projection_signature";
+  public static final String NATIVE_VERSION = "native_projection_version";
+  public static final String NATIVE_TIMESTAMP = "native_projection_timestamp";
+
   private ViewMetadataService() {}
+
+  /** Private IRC version fields retained independently of user properties. */
+  public static Map<String, String> versionState(ViewVersion version) {
+    try {
+      String summary = JsonUtils.getInstance().writeValueAsString(version.summary());
+      validateText("View version summary", summary, PropertyDAO.MAX_VALUE_LENGTH);
+      return Map.of(
+          "version_summary",
+          summary,
+          "version_timestamp",
+          Long.toString(version.timestampMillis()));
+    } catch (JsonProcessingException e) {
+      throw new BadRequestException("Cannot encode view version summary");
+    }
+  }
+
+  /** Fingerprints immutable version content and schema, excluding mutable table properties. */
+  public static String nativeProjectionFingerprint(ViewMetadata metadata) {
+    return Hashing.sha256()
+        .hashString(
+            ViewVersionParser.toJson(metadata.currentVersion())
+                + "\n"
+                + SchemaParser.toJson(metadata.schema()),
+            StandardCharsets.UTF_8)
+        .toString();
+  }
+
+  private static long versionTimestamp(Map<String, String> state, String key, long fallback) {
+    try {
+      return Long.parseLong(state.getOrDefault(key, Long.toString(fallback)));
+    } catch (NumberFormatException e) {
+      throw new BadRequestException("Invalid private view version timestamp; recreate the view");
+    }
+  }
+
+  private static Map<String, String> versionSummary(Map<String, String> state) {
+    try {
+      Map<String, String> summary =
+          JsonUtils.getInstance()
+              .readValue(
+                  state.getOrDefault("version_summary", "{}"),
+                  new TypeReference<Map<String, String>>() {});
+      if (summary == null || summary.values().stream().anyMatch(java.util.Objects::isNull)) {
+        throw new BadRequestException("Invalid private view version summary; recreate the view");
+      }
+      return summary;
+    } catch (JsonProcessingException e) {
+      throw new BadRequestException("Invalid private view version summary; recreate the view");
+    }
+  }
 
   public static String sparkSql(ViewVersion version) {
     if (version.representations().size() != 1
@@ -144,10 +203,30 @@ public final class ViewMetadataService {
     }
   }
 
-  /** Rebuilds the initial IRC-created version or projects the current UC view revision. */
+  /**
+   * Builds an initial IRC version or a native generator template for fingerprinting. Native LOAD
+   * renders the private-state overload after the repository allocates its version ID.
+   */
   public static ViewMetadata from(TableInfo view, boolean isIcebergCreated) {
+    return from(view, isIcebergCreated, Map.of());
+  }
+
+  public static ViewMetadata from(
+      TableInfo view, boolean isIcebergCreated, Map<String, String> state) {
     if (!isIcebergCreated) {
-      return NativeViewMetadata.from(view, location(view.getTableId()));
+      var projected = NativeViewMetadata.from(view, location(view.getTableId()));
+      if (!state.containsKey(NATIVE_VERSION)) return projected;
+      try {
+        int id = Integer.parseInt(state.get(NATIVE_VERSION));
+        if (id < 1) throw new NumberFormatException();
+        return NativeViewMetadata.from(
+            view,
+            location(view.getTableId()),
+            id,
+            versionTimestamp(state, NATIVE_TIMESTAMP, view.getCreatedAt()));
+      } catch (NumberFormatException e) {
+        throw new BadRequestException("Invalid private view version; recreate the view");
+      }
     }
     Map<String, String> properties = new TreeMap<>(view.getProperties());
     ViewCreationContext context = view.getViewCreationContext();
@@ -166,7 +245,8 @@ public final class ViewMetadataService {
         ImmutableViewVersion.builder()
             .versionId(1)
             .schemaId(0)
-            .timestampMillis(view.getCreatedAt())
+            .timestampMillis(versionTimestamp(state, "version_timestamp", view.getCreatedAt()))
+            .summary(versionSummary(state))
             .defaultCatalog(catalog)
             .defaultNamespace(namespace)
             .addRepresentations(

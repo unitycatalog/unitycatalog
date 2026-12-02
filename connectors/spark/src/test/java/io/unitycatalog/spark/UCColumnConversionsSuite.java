@@ -79,6 +79,11 @@ public class UCColumnConversionsSuite {
   static Stream<Arguments> inconsistentViewTypes() {
     return Stream.of(
         Arguments.of("int", "bigint"),
+        Arguments.of("string", "char(4)"),
+        Arguments.of("char(4)", "string"),
+        Arguments.of("string", "varchar(4)"),
+        Arguments.of("varchar(4)", "string"),
+        Arguments.of("varchar(4)", "varchar(8)"),
         Arguments.of("array<int>", "array<bigint>"),
         Arguments.of("map<int,string>", "map<bigint,string>"),
         Arguments.of("struct<a:int>", "struct<a:int,b:int>"),
@@ -147,6 +152,56 @@ public class UCColumnConversionsSuite {
               .isEqualTo("TIMESTAMP_NTZ");
           return null;
         });
+  }
+
+  @Test
+  public void viewColumnsReloadDottedAndQuotedNestedNames() {
+    for (String name : java.util.List.of("a.b", "has space", "a`b")) {
+      var type = new StructType().add(name, DataTypes.IntegerType, false);
+      var field = new StructField("c", type, false, Metadata.empty());
+      var column =
+          new ColumnInfo()
+              .typeText(type.catalogString())
+              .typeJson(UCColumnConversions.toStructFieldJson(field));
+      assertThat(UCColumnConversions.parseViewColumn(column).dataType()).isEqualTo(type);
+    }
+  }
+
+  @Test
+  public void viewColumnsKeepJsonCollationAtEveryDepth() throws Exception {
+    DataType string = DataType.fromDDL("string collate UTF8_LCASE");
+    for (DataType type :
+        java.util.List.of(
+            string,
+            new StructType().add("label", string, false),
+            new StructType().add("a.b", string, false),
+            DataTypes.createArrayType(string, false),
+            DataTypes.createMapType(DataTypes.StringType, string, false))) {
+      var field = new StructField("c", type, false, Metadata.empty());
+      var column =
+          new ColumnInfo()
+              .typeText(type.catalogString().replace(" collate UTF8_LCASE", ""))
+              .typeJson(
+                  new com.fasterxml.jackson.databind.ObjectMapper()
+                      .readTree(new StructType(new StructField[] {field}).json())
+                      .get("fields")
+                      .get(0)
+                      .toString());
+      assertThat(UCColumnConversions.parseViewColumn(column).dataType()).isEqualTo(type);
+    }
+    var field = new StructField("c", string, true, Metadata.empty());
+    var conflict =
+        new ColumnInfo()
+            .typeText("string collate UNICODE")
+            .typeJson(
+                new com.fasterxml.jackson.databind.ObjectMapper()
+                    .readTree(new StructType(new StructField[] {field}).json())
+                    .get("fields")
+                    .get(0)
+                    .toString());
+    assertThatThrownBy(() -> UCColumnConversions.parseViewColumn(conflict))
+        .isInstanceOf(IllegalArgumentException.class)
+        .hasMessageContaining("collation");
   }
 
   private Column parse(String json) {

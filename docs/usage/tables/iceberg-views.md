@@ -61,12 +61,13 @@ Spark context properties. An explicitly empty or incomplete saved native context
 field absent, so the connector preserves its existing context handling. New servers do not infer
 IRC context from user properties or from unreleased intermediate row formats.
 
-For IRC-created views, the server assigns initial version ID 1 and rebuilds that version on load.
+For IRC-created views, the server assigns initial version ID 1 and retains the writer's version
+summary and timestamp in private state for both CREATE and LOAD.
 Both readers select the saved query-output names in their creation-time order, including after
 source-column reordering. When `spark.query-column-names` is absent from a create request, the
 declared schema column names are used and must match the SQL's output names. Output names must
 be nonempty and distinct ignoring case. Spark supplies query-output names separately when a
-view declares output aliases. Complex IRC-created views use `BINDING`, which rejects source type
+view declares output aliases. All IRC-created views use `BINDING`, which rejects source type
 changes that require compensation.
 
 ## Reading native UC views
@@ -92,23 +93,31 @@ regular expression depending on the reader's settings. The SQL may include one t
 semicolon. Other semicolons, including those in strings and comments, and Spark variable
 substitutions (`${...}`) are rejected.
 
-For views with the default `COMPENSATION` schema mode, the projected SQL converts scalar outputs
+For native UC views with the default `COMPENSATION` schema mode, the projected SQL converts scalar outputs
 to their declared types, including `FLOAT`, `DECIMAL`, and `DATE`. Nulls stay null, and failed
 conversions raise an error even when the reader disables ANSI mode. Native complex outputs
 (`ARRAY`, `MAP`, and `STRUCT`) return HTTP 400; read those views through the UC Spark connector.
 This restriction avoids incomplete casts that could change positional struct semantics or lose
-nested nullability. It does not apply to complex views created through IRC, which use `BINDING`.
+nested nullability. All views created through IRC use `BINDING` and are not compensated by these casts.
 Other saved schema modes and non-default string collations return HTTP 400. The UC connector
-combines string collations from `type_text` with nested nullability, metadata, and comments from
-`type_json`. Spark 4.0 and 4.1 retain the SQL-type fallback for older rows without JSON.
+preserves a non-default string collation from either `type_text` or `type_json`, retains JSON
+nullability, metadata and comments, and rejects differing non-default collations or other type
+disagreements. A default SQL string collation preserves the JSON collation.
+Both Spark reader families apply this validation; rows with conflicting types that previously
+loaded through the Spark 4.2 JSON-only path now return an error. Spark 4.0 and 4.1 retain the SQL-type fallback for older rows without JSON.
 
-Reads leave the stored UC definition and grants unchanged. The metadata is projected inline
-from one database snapshot. Its `metadata-location` changes with the definition and remains stable
-across repeated reads. The version timestamp uses the immutable creation time, so ownership
-changes do not rewrite a version. Native view definitions cannot be updated through the supported
-APIs in this release. The server uses projection revision 2 for the generated SQL and schema;
-future projection changes must advance that revision. Snapshots represent the current definition
-and do not expose durable native version history.
+Loading a native UC view through IRC preserves its SQL, user properties, identity and grants. It maintains private
+version bookkeeping in the catalog database, so the database connection must allow those writes.
+After the caller's metadata access is checked, the loader locks the same view UUID and reads the
+response's canonical metadata and private state in one transaction. Repeated and concurrent loads
+retain the same version ID and timestamp. A change to effective context, including a parent schema
+rename or a rename back, allocates a new monotonically increasing version ID. Owner changes do not
+change version content. HEAD checks do not allocate versions.
+
+The server's projection revision is 3. An exact SQL/schema fixture pins that revision; future
+projection changes must advance it and will allocate new native version IDs. Private state tracks
+the current projection's identity and timestamp, rather than durable history of older definitions.
+The opaque `metadata-location` changes with metadata and remains stable across repeated reads.
 
 Native types without an exact Iceberg representation, including `byte`, `short`, `char`, and
 `varchar` (also when encoded in Spark field metadata), return HTTP 400. The stored SQL type,

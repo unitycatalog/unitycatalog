@@ -41,6 +41,7 @@ import io.unitycatalog.server.service.delta.DeltaConsts.TableProperties;
 import io.unitycatalog.server.service.delta.DeltaUniformUtils;
 import io.unitycatalog.server.service.delta.DeltaUpdateTableMapper;
 import io.unitycatalog.server.service.delta.UcManagedDeltaContract;
+import io.unitycatalog.server.service.iceberg.ViewMetadataService;
 import io.unitycatalog.server.utils.ColumnUtils;
 import io.unitycatalog.server.utils.Constants;
 import io.unitycatalog.server.utils.IdentityUtils;
@@ -61,6 +62,9 @@ import java.util.function.BiFunction;
 import java.util.function.Consumer;
 import java.util.stream.Collectors;
 import org.apache.commons.lang3.tuple.Pair;
+import org.apache.iceberg.exceptions.BadRequestException;
+import org.apache.iceberg.view.ViewMetadata;
+import org.hibernate.LockMode;
 import org.hibernate.Session;
 import org.hibernate.SessionFactory;
 import org.hibernate.query.Query;
@@ -796,9 +800,6 @@ public class TableRepository {
   // Native property APIs always use the TABLE scope; this scope is server-owned.
   private static final String ICEBERG_VIEW = "iceberg_view";
 
-  /** View metadata and its server-recorded origin from the same database snapshot. */
-  public record ViewState(TableInfo view, boolean isIcebergCreated) {}
-
   private static boolean isIcebergView(Session session, UUID id) {
     return PropertyRepository.findProperties(session, id, ICEBERG_VIEW).stream()
         .anyMatch(p -> "origin".equals(p.getKey()) && "irc".equals(p.getValue()));
@@ -872,7 +873,10 @@ public class TableRepository {
 
   /** Create a view in the schema whose identity was authorized by the handler. */
   public TableInfo createViewForIceberg(
-      CreateTable request, UUID expectedSchemaId, ViewCreationContext context) {
+      CreateTable request,
+      UUID expectedSchemaId,
+      ViewCreationContext context,
+      Map<String, String> versionState) {
     if (request.getTableType() != TableType.VIEW) {
       throw new BaseException(ErrorCode.INVALID_ARGUMENT, "Expected an ordinary view");
     }
@@ -886,7 +890,7 @@ public class TableRepository {
                 ErrorCode.SCHEMA_NOT_FOUND,
                 "Schema not found: " + request.getCatalogName() + "." + request.getSchemaName());
           }
-          Map<String, String> state = new HashMap<>();
+          Map<String, String> state = new HashMap<>(versionState);
           state.put("origin", "irc");
           state.put(
               "default_namespace",
@@ -902,7 +906,7 @@ public class TableRepository {
   }
 
   /** Read the canonical ordinary view definition in one database snapshot. */
-  public ViewState getIcebergView(String catalog, String schema, String name) {
+  public TableInfo getIcebergView(String catalog, String schema, String name) {
     return TransactionManager.executeWithTransaction(
         sessionFactory,
         session -> {
@@ -923,12 +927,117 @@ public class TableRepository {
                       schema,
                       viewCreationContext(TableType.VIEW, schema, properties, state))
                   .properties(properties);
-          return new ViewState(info, "irc".equals(state.get("origin")));
+          return info;
         },
         "Failed to load view " + name,
         /* readOnly= */ true,
         // H2 REPEATABLE_READ does not snapshot property rows before their first query.
         Optional.of(TRANSACTION_SERIALIZABLE));
+  }
+
+  /** Loads an authorized view; native version allocation is serialized on its existing row. */
+  public ViewMetadata loadIcebergViewMetadata(
+      String catalog, String schema, String name, UUID expectedId) {
+    return TransactionManager.executeWithTransaction(
+        sessionFactory,
+        session -> {
+          TableInfoDAO found = findTableOrThrow(session, catalog, schema, name);
+          if (!found.getId().equals(expectedId)) {
+            throw new BaseException(ErrorCode.PERMISSION_DENIED, "Access denied.");
+          }
+          // Lock the parent before the view, matching name-changing operations.
+          SchemaInfoDAO parent =
+              RepositoryUtils.unavailableOnLockFailure(
+                  "schema " + schema,
+                  () -> {
+                    SchemaInfoDAO locked =
+                        session
+                            .createSelectionQuery(
+                                "from SchemaInfoDAO where id = :id and name = :name",
+                                SchemaInfoDAO.class)
+                            .setParameter("id", found.getSchemaId())
+                            .setParameter("name", schema)
+                            .setHibernateLockMode(LockMode.PESSIMISTIC_READ)
+                            .getSingleResultOrNull();
+                    if (locked != null) {
+                      session.refresh(locked, LockMode.PESSIMISTIC_READ);
+                    }
+                    return locked;
+                  });
+          if (parent == null) {
+            throw new BaseException(ErrorCode.SCHEMA_NOT_FOUND, "Schema not found: " + schema);
+          }
+          TableInfoDAO dao =
+              RepositoryUtils.lockByKey(
+                  session,
+                  TableInfoDAO.class,
+                  expectedId,
+                  Map.of("name", name, "schemaId", parent.getId()),
+                  "view " + name,
+                  () ->
+                      new BaseException(ErrorCode.TABLE_NOT_FOUND, "View does not exist: " + name));
+          if (!TableType.VIEW.getValue().equals(dao.getType())) {
+            throw new BaseException(ErrorCode.TABLE_NOT_FOUND, "View does not exist: " + name);
+          }
+          TableInfo info = tableWithProperties(session, dao, catalog, parent.getName());
+          var rows = PropertyRepository.findProperties(session, expectedId, ICEBERG_VIEW);
+          Map<String, String> state = new HashMap<>(PropertyDAO.toMap(rows));
+          boolean irc = "irc".equals(state.get("origin"));
+          if (!irc) {
+            updateNativeProjectionState(session, expectedId, info, rows, state);
+          }
+          return icebergViewMetadata(info, irc, state);
+        },
+        "Failed to load view " + name,
+        /* readOnly= */ false,
+        Optional.of(TRANSACTION_READ_COMMITTED));
+  }
+
+  private static ViewMetadata icebergViewMetadata(
+      TableInfo info, boolean irc, Map<String, String> state) {
+    try {
+      return ViewMetadataService.from(info, irc, state);
+    } catch (BadRequestException e) {
+      throw new BaseException(ErrorCode.INVALID_ARGUMENT, e.getMessage(), e);
+    }
+  }
+
+  private void updateNativeProjectionState(
+      Session session, UUID id, TableInfo info, List<PropertyDAO> rows, Map<String, String> state) {
+    var required =
+        List.of(
+            ViewMetadataService.NATIVE_SIGNATURE,
+            ViewMetadataService.NATIVE_VERSION,
+            ViewMetadataService.NATIVE_TIMESTAMP);
+    if (required.stream().anyMatch(state::containsKey) && !state.keySet().containsAll(required)) {
+      throw new BaseException(
+          ErrorCode.INVALID_ARGUMENT,
+          "Private view version state is incomplete; recreate the view");
+    }
+    var projected = icebergViewMetadata(info, false, Map.of());
+    String signature = ViewMetadataService.nativeProjectionFingerprint(projected);
+    if (signature.equals(state.get(ViewMetadataService.NATIVE_SIGNATURE))) {
+      return;
+    }
+    int version = projected.currentVersionId();
+    long timestamp = info.getCreatedAt();
+    if (state.containsKey(ViewMetadataService.NATIVE_VERSION)) {
+      try {
+        int previous = Integer.parseInt(state.get(ViewMetadataService.NATIVE_VERSION));
+        if (previous < 1) throw new ArithmeticException();
+        version = Math.addExact(previous, 1);
+      } catch (NumberFormatException | ArithmeticException e) {
+        throw new BaseException(
+            ErrorCode.INVALID_ARGUMENT, "Cannot advance private view version; recreate the view");
+      }
+      timestamp = System.currentTimeMillis();
+    }
+    state.put(ViewMetadataService.NATIVE_SIGNATURE, signature);
+    state.put(ViewMetadataService.NATIVE_VERSION, Integer.toString(version));
+    state.put(ViewMetadataService.NATIVE_TIMESTAMP, Long.toString(timestamp));
+    rows.forEach(session::remove);
+    session.flush();
+    PropertyDAO.from(state, id, ICEBERG_VIEW).forEach(session::persist);
   }
 
   private static void requireIcebergView(Session session, TableInfoDAO dao, String name) {

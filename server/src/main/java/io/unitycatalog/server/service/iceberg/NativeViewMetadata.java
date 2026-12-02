@@ -19,8 +19,8 @@ import org.apache.iceberg.view.ViewProperties;
 
 /** Projects the current native Spark view definition as an Iceberg snapshot. */
 final class NativeViewMetadata {
-  // Supported APIs keep definitions immutable. Bump this when projected SQL/schema changes.
-  private static final int PROJECTION_VERSION_ID = 2;
+  // Bump when generated SQL/schema changes; private state allocates IDs across context changes.
+  private static final int PROJECTION_REVISION = 3;
   private static final String CONTEXT_COUNT = "view.catalogAndNamespace.numParts";
   private static final String CONTEXT_PART = "view.catalogAndNamespace.part.";
   private static final String SCHEMA_MODE = "view.schemaMode";
@@ -29,6 +29,10 @@ final class NativeViewMetadata {
   private NativeViewMetadata() {}
 
   static ViewMetadata from(TableInfo info, String location) {
+    return from(info, location, PROJECTION_REVISION, info.getCreatedAt());
+  }
+
+  static ViewMetadata from(TableInfo info, String location, int versionId, long timestamp) {
     if (info.getViewDefinition() == null
         || info.getViewDefinition().isBlank()
         || info.getColumns().isEmpty()) {
@@ -75,9 +79,9 @@ final class NativeViewMetadata {
     }
     var version =
         ImmutableViewVersion.builder()
-            .versionId(PROJECTION_VERSION_ID)
+            .versionId(versionId)
             .schemaId(0)
-            .timestampMillis(info.getCreatedAt())
+            .timestampMillis(timestamp)
             .defaultCatalog(catalog)
             .defaultNamespace(namespace)
             .addRepresentations(

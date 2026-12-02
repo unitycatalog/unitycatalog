@@ -263,7 +263,7 @@ class NativeViewMetadataTest {
     var before = NativeViewMetadata.from(info, "uc://views/test");
     info.owner("new_owner").updatedAt(456L);
     var after = NativeViewMetadata.from(info, "uc://views/test");
-    assertThat(after.currentVersion().versionId()).isEqualTo(2);
+    assertThat(after.currentVersion().versionId()).isEqualTo(3);
     assertThat(after.currentVersion()).isEqualTo(before.currentVersion());
     assertThat(after.history()).isEqualTo(before.history());
   }
@@ -286,5 +286,26 @@ class NativeViewMetadataTest {
           .hasMessageContaining("Native complex view outputs")
           .hasMessageContaining("Unity Catalog");
     }
+  }
+
+  @Test
+  void projectionRevisionPinsExactSqlAndSchema() {
+    var metadata =
+        NativeViewMetadata.from(
+            view(Map.of("view.query.out.numCols", "1", "view.query.out.col.0", "id")),
+            "uc://views/test");
+    assertThat(metadata.currentVersionId()).isEqualTo(3);
+    assertThat(ViewMetadataService.sparkSql(metadata.currentVersion()))
+        .isEqualTo(
+            "SELECT COALESCE(TRY_CAST(struct(*).`id` AS BIGINT), IF((struct(*).`id` IS NULL OR"
+                + " (typeof(struct(*).`id`) = 'variant' AND TRY_CAST(struct(*).`id` AS STRING) IS"
+                + " NULL)), NULL, RAISE_ERROR('Cannot cast native view output to BIGINT'))) AS"
+                + " `id` FROM (\n"
+                + "select cast(1 as bigint) as id\n\n"
+                + ") AS view_source");
+    assertThat(org.apache.iceberg.SchemaParser.toJson(metadata.schema()))
+        .isEqualTo(
+            "{\"type\":\"struct\",\"schema-id\":0,\"fields\":[{\"id\":1,\"name\":\"declared_id\","
+                + "\"required\":false,\"type\":\"long\"}]}");
   }
 }

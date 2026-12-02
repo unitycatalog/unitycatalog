@@ -15,12 +15,15 @@ import org.apache.spark.sql.connector.expressions.NamedReference;
 import org.apache.spark.sql.connector.expressions.Transform;
 import org.apache.spark.sql.internal.SQLConf;
 import org.apache.spark.sql.types.ArrayType;
+import org.apache.spark.sql.types.CharType;
 import org.apache.spark.sql.types.DataType;
+import org.apache.spark.sql.types.DataTypes;
 import org.apache.spark.sql.types.MapType;
 import org.apache.spark.sql.types.Metadata;
 import org.apache.spark.sql.types.StringType;
 import org.apache.spark.sql.types.StructField;
 import org.apache.spark.sql.types.StructType;
+import org.apache.spark.sql.types.VarcharType;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -113,15 +116,18 @@ public final class UCColumnConversions {
         nameNode);
     String name = nameNode.asText();
 
-    // Re-serialize the type sub-node to a compact string for DataType.fromJson.
-    DataType dataType = DataType.fromJson(writeValueAsString(parsed.get(FIELD_TYPE)));
-
     JsonNode nullableNode = parsed.get(FIELD_NULLABLE);
     Preconditions.checkArgument(
         nullableNode != null && nullableNode.isBoolean(),
         "Expected boolean `nullable` in StructField JSON, got: %s",
         nullableNode);
     boolean nullable = nullableNode.asBoolean();
+
+    // Parse the complete field so Spark also sees its top-level collation metadata.
+    ObjectNode schema = MAPPER.createObjectNode().put("type", "struct");
+    schema.putArray("fields").add(parsed);
+    DataType dataType =
+        ((StructType) DataType.fromJson(writeValueAsString(schema))).fields()[0].dataType();
 
     JsonNode metadataNode = parsed.get(FIELD_METADATA);
     ObjectNode metadataObj =
@@ -140,7 +146,10 @@ public final class UCColumnConversions {
   /** Reconciles SQL collation with JSON nullability and field metadata for a view column. */
   public static Column parseViewColumn(ColumnInfo column) {
     Column parsed = parseColumnJson(column.getTypeJson());
-    if (column.getTypeText() == null || column.getTypeText().isEmpty()) {
+    if (column.getTypeText() == null
+        || column.getTypeText().isEmpty()
+        || column.getTypeText().equals(parsed.dataType().catalogString())
+        || column.getTypeText().equals(catalogStringWithoutCollation(parsed.dataType()))) {
       return parsed;
     }
     // Stored "timestamp" means LTZ regardless of the reader's timestamp default.
@@ -152,8 +161,42 @@ public final class UCColumnConversions {
         parsed.name(), type, parsed.nullable(), parsed.comment(), parsed.metadataInJSON());
   }
 
+  // Some writers retain string collation only in JSON and leave catalog field names unquoted.
+  private static String catalogStringWithoutCollation(DataType type) {
+    if (isString(type)) return "string";
+    if (type instanceof ArrayType) {
+      return "array<" + catalogStringWithoutCollation(((ArrayType) type).elementType()) + ">";
+    }
+    if (type instanceof MapType) {
+      MapType map = (MapType) type;
+      return "map<"
+          + catalogStringWithoutCollation(map.keyType())
+          + ","
+          + catalogStringWithoutCollation(map.valueType())
+          + ">";
+    }
+    if (type instanceof StructType) {
+      return java.util.Arrays.stream(((StructType) type).fields())
+          .map(f -> f.name() + ":" + catalogStringWithoutCollation(f.dataType()))
+          .collect(java.util.stream.Collectors.joining(",", "struct<", ">"));
+    }
+    return type.catalogString();
+  }
+
+  private static boolean isString(DataType type) {
+    return type instanceof StringType
+        && !(type instanceof CharType)
+        && !(type instanceof VarcharType);
+  }
+
   private static DataType mergeViewTypes(DataType sql, DataType json) {
-    if (sql instanceof StringType && json instanceof StringType) {
+    if (isString(sql) && isString(json)) {
+      if (sql.equals(DataTypes.StringType)) return json;
+      Preconditions.checkArgument(
+          json.equals(DataTypes.StringType) || sql.equals(json),
+          "View column SQL and JSON collations disagree: %s and %s",
+          sql.catalogString(),
+          json.catalogString());
       return sql;
     }
     if (sql instanceof ArrayType && json instanceof ArrayType) {
