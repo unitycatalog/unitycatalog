@@ -5,6 +5,8 @@ import os
 import time
 import requests
 import signal
+import tempfile
+from pathlib import Path
 
 from unitycatalog.client import (
     ApiClient,
@@ -24,11 +26,17 @@ from unitycatalog.client.delta.api import DeltaTablesApi, DeltaTemporaryCredenti
 
 @pytest.fixture(scope="session", autouse=True)
 def uc_server():
-    # Start server
-    try:
+    """Starts the server with its own configuration folder; yields that folder as a Path."""
+    with tempfile.TemporaryDirectory(prefix="uc-conf-") as conf_dir:
+        # An exact-name server.configuration-folder entry would win over the prefixed variable.
+        env = {k: v for k, v in os.environ.items() if k != "server.configuration-folder"}
+        env["UC_SERVER_CONFIGURATION_FOLDER"] = conf_dir
         log_file = "/tmp/server_log.txt"
-        with open(log_file, 'w') as fp:
-            process = subprocess.Popen("bin/start-uc-server", shell=True, stdout=fp, stderr=fp, preexec_fn=os.setsid)
+        process = None
+        try:
+            with open(log_file, 'w') as fp:
+                process = subprocess.Popen(["bin/start-uc-server"], stdout=fp, stderr=fp,
+                                           env=env, start_new_session=True)
             print(f">> Started server with PID {os.getpgid(process.pid)}")
             return_code = process.poll()
             if return_code is not None:
@@ -42,24 +50,30 @@ def uc_server():
                     if response.status_code == 200:
                         print("Server is running.")
                         break
-                except requests.RequestException as e:
+                except requests.RequestException:
                     pass
 
                 time.sleep(2)
             else:
                 with open(log_file, 'r') as lf:
-                    print(f">> Server is taking too long to get ready, failing tests. Log:\n{lf.read()}")
-                raise Exception(f"Server took too long to start. Log:\n{lf.read()}")
-        yield
+                    log = lf.read()
+                print(f">> Server is taking too long to get ready, failing tests. Log:\n{log}")
+                raise Exception(f"Server took too long to start. Log:\n{log}")
+            yield Path(conf_dir)
 
-    # Stop server
-    finally:
-        try:
-            os.killpg(os.getpgid(process.pid), signal.SIGTERM)
-            print(">> Stopped the server")
-        except ProcessLookupError:
-            # Process already terminated
-            pass
+        # Stop server, and wait for it before the folder is removed
+        finally:
+            if process is not None:
+                try:
+                    os.killpg(os.getpgid(process.pid), signal.SIGTERM)
+                    process.wait(timeout=30)
+                    print(">> Stopped the server")
+                except ProcessLookupError:
+                    # Process already terminated
+                    pass
+                except subprocess.TimeoutExpired:
+                    os.killpg(os.getpgid(process.pid), signal.SIGKILL)
+                    process.wait()
 
 
 @pytest_asyncio.fixture()

@@ -216,9 +216,10 @@ def test_api_client_serializes_delta_requests_with_struct_columns():
     assert body == request
 
 
-def test_uc_server_keeps_generated_credentials_out_of_checkout():
-    # The session-scoped uc_server fixture has started bin/start-uc-server by now. The server must
-    # not leave its signing keys or token.txt in the checkout's etc/conf.
+def test_uc_server_keeps_generated_credentials_out_of_checkout(uc_server):
+    # The server must write its signing keys and token.txt into the fixture's own folder, not the
+    # checkout's etc/conf.
+    assert (uc_server / "token.txt").exists()
     ignored = subprocess.run(
         ["git", "status", "--porcelain", "--ignored", "etc/conf"],
         capture_output=True,
