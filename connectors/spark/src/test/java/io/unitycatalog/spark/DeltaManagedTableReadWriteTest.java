@@ -11,6 +11,7 @@ import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import io.unitycatalog.client.ApiException;
 import io.unitycatalog.client.model.ColumnInfo;
+import io.unitycatalog.client.model.ColumnTypeName;
 import io.unitycatalog.client.model.DataSourceFormat;
 import io.unitycatalog.client.model.TableInfo;
 import io.unitycatalog.client.model.TableType;
@@ -319,6 +320,38 @@ public abstract class DeltaManagedTableReadWriteTest extends BaseTableReadWriteT
 
     assertThatThrownBy(() -> sql("ALTER TABLE %s RENAME COLUMN i TO renamed_i", fullTableName))
         .hasMessageContaining("ALTER TABLE RENAME COLUMN");
+  }
+
+  /**
+   * ALTER TABLE ADD COLUMNS reaches Delta through {@code UCSingleCatalog.alterTable}, and the Delta
+   * commit replaces the columns UC stores. Checks UC's columns, not Spark's schema, which Delta
+   * reads from its own log and would show the new column even if UC kept the old one.
+   */
+  @Test
+  @EnabledIf("canUpdateColumnsToUC")
+  public void testAlterTableAddColumnUpdatesUcColumns() throws ApiException {
+    session = createSparkSessionWithCatalogs(SPARK_CATALOG, CATALOG_NAME);
+    ensureSparkCatalogSchemaExists();
+    String fullTableName =
+        setupTable(new TableSetupOptions().setCatalogName(CATALOG_NAME).setTableName(TEST_TABLE));
+    sql("INSERT INTO %s SELECT 1, 'a'", fullTableName);
+
+    sql("ALTER TABLE %s ADD COLUMNS (d DOUBLE COMMENT 'added')", fullTableName);
+    sql("INSERT INTO %s SELECT 2, 'b', 2.5", fullTableName);
+
+    List<ColumnInfo> columns = loadTableInfo(fullTableName).getColumns();
+    assertThat(columns).extracting(ColumnInfo::getName).containsExactly("i", "s", "d");
+    assertThat(columns).extracting(ColumnInfo::getPosition).containsExactly(0, 1, 2);
+    ColumnInfo added = columns.get(2);
+    assertThat(added.getTypeName()).isEqualTo(ColumnTypeName.DOUBLE);
+    assertThat(added.getTypeText()).isEqualTo("double");
+    assertThat(added.getComment()).isEqualTo("added");
+    assertThat(added.getNullable()).isTrue();
+
+    List<Row> rows = sql("SELECT i, s, d FROM %s ORDER BY i", fullTableName);
+    assertThat(rows).hasSize(2);
+    assertThat(rows.get(0).isNullAt(2)).isTrue();
+    assertThat(rows.get(1).getDouble(2)).isEqualTo(2.5);
   }
 
   /**
