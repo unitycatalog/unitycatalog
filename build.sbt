@@ -53,6 +53,8 @@ lazy val junitJupiterVersion = "5.13.4"
 // Declared in each test module: the jupiter-interface bridge pulls launcher 1.9, which must match.
 lazy val junitPlatformVersion = "1.13.4"
 lazy val testcontainersVersion = "1.21.4"
+lazy val mockitoVersion = "5.20.0"
+lazy val lombokVersion = "1.18.42"
 val orgApacheHttpVersion = "4.5.14"
 
 // Latest patch on the Jackson line each Spark version ships, used to compile and test the
@@ -241,9 +243,9 @@ lazy val client = (project in file("clients/java"))
       "jakarta.annotation" % "jakarta.annotation-api" % "3.0.0" % Provided,
 
       // Test dependencies
-      "org.mockito" % "mockito-core" % "5.20.0" % Test,
+      "org.mockito" % "mockito-core" % mockitoVersion % Test,
       "org.mockito" % "mockito-inline" % "5.2.0" % Test,
-      "org.mockito" % "mockito-junit-jupiter" % "5.20.0" % Test,
+      "org.mockito" % "mockito-junit-jupiter" % mockitoVersion % Test,
       "org.junit.jupiter" % "junit-jupiter" % junitJupiterVersion % Test,
       "org.junit.platform" % "junit-platform-launcher" % junitPlatformVersion % Test,
       "net.aichler" % "jupiter-interface" % JupiterKeys.jupiterVersion.value % Test,
@@ -447,7 +449,7 @@ lazy val server = (project in file("server"))
 
       "jakarta.activation" % "jakarta.activation-api" % "2.1.3",
       "net.bytebuddy" % "byte-buddy" % "1.17.7",
-      "org.projectlombok" % "lombok" % "1.18.42" % Provided,
+      "org.projectlombok" % "lombok" % lombokVersion % Provided,
 
       // For ALDS access
       "com.azure" % "azure-identity" % "1.18.6",
@@ -498,9 +500,9 @@ lazy val server = (project in file("server"))
       // Test dependencies
       "org.junit.jupiter" % "junit-jupiter" % junitJupiterVersion % Test,
       "org.junit.platform" % "junit-platform-launcher" % junitPlatformVersion % Test,
-      "org.mockito" % "mockito-core" % "5.20.0" % Test,
+      "org.mockito" % "mockito-core" % mockitoVersion % Test,
       "org.mockito" % "mockito-inline" % "5.2.0" % Test,
-      "org.mockito" % "mockito-junit-jupiter" % "5.20.0" % Test,
+      "org.mockito" % "mockito-junit-jupiter" % mockitoVersion % Test,
       "net.aichler" % "jupiter-interface" % JupiterKeys.jupiterVersion.value % Test,
       "com.adobe.testing" % "s3mock-junit5" % "3.9.1" % Test
         exclude("ch.qos.logback", "logback-classic")
@@ -834,13 +836,13 @@ lazy val spark = (project in file("connectors/spark"))
       "org.junit.jupiter" % "junit-jupiter" % junitJupiterVersion % Test,
       "org.junit.platform" % "junit-platform-launcher" % junitPlatformVersion % Test,
       "org.assertj" % "assertj-core" % "3.26.3" % Test,
-      "org.mockito" % "mockito-core" % "5.20.0" % Test,
+      "org.mockito" % "mockito-core" % mockitoVersion % Test,
       "org.mockito" % "mockito-inline" % "5.2.0" % Test,
-      "org.mockito" % "mockito-junit-jupiter" % "5.20.0" % Test,
+      "org.mockito" % "mockito-junit-jupiter" % mockitoVersion % Test,
       "net.aichler" % "jupiter-interface" % JupiterKeys.jupiterVersion.value % Test,
       "org.apache.hadoop" % "hadoop-client-runtime" % hadoopVersion,
       "org.apache.hadoop" % "hadoop-aws" % hadoopVersion % Test,
-      "org.projectlombok" % "lombok" % "1.18.42" % Test,
+      "org.projectlombok" % "lombok" % lombokVersion % Test,
       "com.google.cloud.bigdataoss" % "gcs-connector" % "3.0.2" % Test classifier "shaded",
     ) ++ CrossSparkVersions.deltaSparkTestDeps(deltaVersion)
       ++ CrossSparkVersions.icebergSparkTestDeps(icebergVersion),
@@ -902,9 +904,9 @@ lazy val hadoop = (project in file("connectors/hadoop"))
       "org.junit.jupiter" % "junit-jupiter" % junitJupiterVersion % Test,
       "org.junit.platform" % "junit-platform-launcher" % junitPlatformVersion % Test,
       "org.assertj" % "assertj-core" % "3.26.3" % Test,
-      "org.mockito" % "mockito-core" % "5.20.0" % Test,
+      "org.mockito" % "mockito-core" % mockitoVersion % Test,
       "org.mockito" % "mockito-inline" % "5.2.0" % Test,
-      "org.mockito" % "mockito-junit-jupiter" % "5.20.0" % Test,
+      "org.mockito" % "mockito-junit-jupiter" % mockitoVersion % Test,
       "net.aichler" % "jupiter-interface" % JupiterKeys.jupiterVersion.value % Test,
       "org.apache.hadoop" % "hadoop-client-runtime" % hadoopVersion % Test,
       "org.apache.hadoop" % "hadoop-aws" % hadoopVersion % Test,
@@ -932,7 +934,7 @@ lazy val integrationTests = (project in file("integration-tests"))
       "org.junit.platform" % "junit-platform-launcher" % junitPlatformVersion % Test,
       "net.aichler" % "jupiter-interface" % JupiterKeys.jupiterVersion.value % Test,
       "org.assertj" % "assertj-core" % "3.26.3" % Test,
-      "org.projectlombok" % "lombok" % "1.18.42" % Provided,
+      "org.projectlombok" % "lombok" % lombokVersion % Provided,
       "org.apache.spark" %% "spark-sql" % sparkVersion % Test,
       "org.apache.hadoop" % "hadoop-aws" % hadoopVersion % Test,
       "org.apache.hadoop" % "hadoop-azure" % hadoopVersion % Test,
