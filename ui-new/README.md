@@ -136,9 +136,10 @@ and storage settings in place of theirs. Before the server starts, a one-shot
 `upgrade-schema` service runs `bin/start-uc-server --upgrade-schema`, as the
 Helm chart's init container does, to set up or upgrade the PostgreSQL schema.
 
-Once the server is up, `storage-init` registers RustFS as an `s3_compatible`
-storage credential with an external location for `s3://uc-warehouse`, so the
-server reaches the bucket at RustFS and vends short-lived sessions scoped to the
+Once the server is up, `storage-init` registers RustFS's keys as an
+`s3_compatible_access_key` storage credential, and `s3://uc-warehouse` as an
+external location on RustFS's endpoint with path-style requests, so the server
+reaches the bucket at RustFS and vends short-lived sessions scoped to the
 requested path. `RUSTFS_ACCESS_KEY` and `RUSTFS_SECRET_KEY` (both `rustfsadmin`
 by default) set RustFS's root keys, and `storage-init` updates the credential to
 the current keys on every start. It passes the secret key to `bin/uc` as an
@@ -185,11 +186,11 @@ The server encrypts the storage credential's secret with
 (`openssl rand -base64 32`), to use your own key. Left empty, the server uses a
 key that `config-init` generates once into the `uc_conf` volume. `storage-init`
 re-encrypts its own credential with the current key on every start, but any
-other `s3_compatible` credential stored with one key can't be read with another,
-so keep using the same key while the database holds such credentials. For the
-same reason, keep or remove the `uc_conf` and `uc_postgres_data` volumes
-together, as `docker compose down --volumes` does: the fallback key lives in one
-and the credentials it encrypts in the other.
+other `s3_compatible_access_key` credential stored with one key can't be read
+with another, so keep using the same key while the database holds such
+credentials. For the same reason, keep or remove the `uc_conf` and
+`uc_postgres_data` volumes together, as `docker compose down --volumes` does:
+the fallback key lives in one and the credentials it encrypts in the other.
 
 Use the remote Compose file to omit Unity Catalog, PostgreSQL, and RustFS and
 point the bridge at an existing open-source Unity Catalog server:

@@ -85,8 +85,6 @@ expect "keeps a setting whose key starts with an overridden one" \
   "$(count server.authorization-url= "$conf/server.properties")" = 1
 expect "turns authorization off, in place of the template's value" \
   "$(setting server.properties server.authorization)" = disable
-expect "turns on s3_compatible credentials" \
-  "$(setting server.properties server.s3-compatible-storage.enabled)" = true
 expect "sets the table storage root" \
   "$(setting server.properties storage-root.tables)" = s3://uc-warehouse
 expect "points the server at PostgreSQL, in place of H2" \
@@ -103,7 +101,7 @@ first_key="$(cat "$key")"
 
 run
 expect "keeps one value per key on a second run" \
-  "$(setting server.properties server.s3-compatible-storage.enabled)" = true
+  "$(setting server.properties server.authorization)" = disable
 expect "keeps the key on a second run" "$(cat "$key")" = "$first_key"
 expect "doesn't create the bucket again" "$(count create-bucket "$work/calls")" = 1
 

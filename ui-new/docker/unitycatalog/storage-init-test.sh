@@ -168,10 +168,10 @@ printed() {
 role=arn:aws:iam::000000000000:role/unity-catalog
 
 check missing 0 "credential create,external_location create,"
-passed "the credential names RustFS's endpoint, the default keys and the role" \
-  "credential create --name rustfs --s3_endpoint http://rustfs:9000 --s3_access_key_id rustfsadmin --s3_secret_access_key rustfsadmin --s3_role_arn $role"
-passed "the location covers the bucket with the credential" \
-  "external_location create --name rustfs_warehouse --url s3://uc-warehouse --credential_name rustfs"
+passed "the credential holds the default keys and the role" \
+  "credential create --name rustfs --s3_access_key_id rustfsadmin --s3_secret_access_key rustfsadmin --s3_role_arn $role"
+passed "the location covers the bucket on RustFS's endpoint, path-style, with the credential" \
+  "external_location create --name rustfs_warehouse --url s3://uc-warehouse --credential_name rustfs --endpoint http://rustfs:9000 --path_style_access true"
 
 # The update is what re-encrypts the credential with the current key, so it
 # sends every field again.
@@ -180,9 +180,9 @@ RUSTFS_SECRET_KEY=sk
 export RUSTFS_ACCESS_KEY RUSTFS_SECRET_KEY
 check exists 0 "credential update,external_location update,"
 passed "the update sends every credential field, with the configured keys" \
-  "credential update --name rustfs --s3_endpoint http://rustfs:9000 --s3_access_key_id ak --s3_secret_access_key sk --s3_role_arn $role"
-passed "the update keeps the location on the bucket and the credential" \
-  "external_location update --name rustfs_warehouse --url s3://uc-warehouse --credential_name rustfs"
+  "credential update --name rustfs --s3_access_key_id ak --s3_secret_access_key sk --s3_role_arn $role"
+passed "the update keeps the location's bucket, endpoint, path style and credential" \
+  "external_location update --name rustfs_warehouse --url s3://uc-warehouse --credential_name rustfs --endpoint http://rustfs:9000 --path_style_access true"
 unset RUSTFS_ACCESS_KEY RUSTFS_SECRET_KEY
 
 # A first start that stopped after registering the credential.
@@ -196,13 +196,13 @@ check exists-write-help 1 "credential update,"
 check write-error 1 "credential create,"
 check location-write-help 1 "credential create,external_location create,"
 
-# As if the CLI no longer took --s3_endpoint: it prints help for the write.
+# As if the CLI no longer took --endpoint: it prints help for the location write.
 cp -R "$work/cli" "$work/renamed"
-for command in credential-create credential-update; do
-  grep -v -x s3_endpoint "$work/cli/$command.takes" > "$work/renamed/$command.takes"
+for command in external_location-create external_location-update; do
+  grep -v -x endpoint "$work/cli/$command.takes" > "$work/renamed/$command.takes"
 done
 CLI_OPTIONS="$work/renamed"
-check renamed-option 1 "credential create,"
+check renamed-option 1 "credential create,external_location create,"
 CLI_OPTIONS="$work/cli"
 
 [ "$failures" -eq 0 ]

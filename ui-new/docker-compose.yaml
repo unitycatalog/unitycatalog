@@ -56,8 +56,8 @@ services:
       - uc_conf:/home/unitycatalog/etc/conf
     init: true
 
-  # Registers RustFS as an s3_compatible storage credential and an external
-  # location for the bucket once the server is up.
+  # Registers RustFS's keys as a storage credential, and the bucket as an
+  # external location on RustFS's endpoint, once the server is up.
   storage-init:
     <<: *local-uc-image
     command: ["sh", "/docker/storage-init.sh"]

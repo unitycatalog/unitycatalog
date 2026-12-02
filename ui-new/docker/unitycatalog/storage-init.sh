@@ -1,7 +1,8 @@
 #!/bin/sh
-# Registers RustFS with Unity Catalog as an s3_compatible storage credential and
-# an external location for the bucket, so the server reaches the bucket at
-# RustFS's endpoint and vends short-lived, path-scoped sessions for it. Runs on
+# Registers RustFS's keys with Unity Catalog as an s3_compatible_access_key
+# storage credential, and the bucket as an external location on RustFS's
+# endpoint, so the server reaches the bucket there and vends short-lived,
+# path-scoped sessions for it. Runs on
 # every start: an existing credential or location is updated to the current
 # settings, which also re-encrypts the credential with the current key.
 
@@ -68,14 +69,18 @@ register() {
   fi
 }
 
-# RustFS ignores the role: its STS issues sessions with the key's own
-# permissions, narrowed by the session policy the server sends.
+# The server calls STS at the location's endpoint. RustFS ignores the role: its
+# STS issues sessions with the key's own permissions, narrowed by the session
+# policy the server sends.
 register credential "$credential" \
-  --s3_endpoint "$endpoint" \
   --s3_access_key_id "${RUSTFS_ACCESS_KEY:-rustfsadmin}" \
   --s3_secret_access_key "${RUSTFS_SECRET_KEY:-rustfsadmin}" \
   --s3_role_arn arn:aws:iam::000000000000:role/unity-catalog
 
+# Path-style, since a virtual-hosted bucket address such as uc-warehouse.rustfs
+# doesn't resolve on the Compose network.
 register external_location "$location" \
   --url "s3://$bucket" \
-  --credential_name "$credential"
+  --credential_name "$credential" \
+  --endpoint "$endpoint" \
+  --path_style_access true
