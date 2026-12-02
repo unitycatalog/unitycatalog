@@ -160,7 +160,7 @@ public class PermissionService implements UnityCatalogRestService {
           "principal is empty: name a user's email, or omit principal to list every grant you can"
               + " see.");
     }
-    return UUID.fromString(Objects.requireNonNull(userRepository.getUserByEmail(email).getId()));
+    return UUID.fromString(userRepository.getUserByEmail(email).getId());
   }
 
   private HttpResponse getAuthorization(

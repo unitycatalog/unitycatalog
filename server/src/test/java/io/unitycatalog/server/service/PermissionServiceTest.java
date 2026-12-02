@@ -267,6 +267,38 @@ public class PermissionServiceTest extends SdkAccessControlBaseCRUDTest {
   }
 
   @Test
+  @SneakyThrows
+  public void nonOwnerSeesOnlyTheirOwnGrantsWhateverPrincipalTheyName() {
+    grantsApi.update(
+        SecurableType.CATALOG, CATALOG_NAME, addPrivileges(REGULAR_1, Privilege.USE_CATALOG));
+    grantsApi.update(
+        SecurableType.CATALOG, CATALOG_NAME, addPrivileges(REGULAR_2, Privilege.USE_CATALOG));
+    GrantsApi regular1 = grantsApiFor(REGULAR_1);
+    PermissionsList ownGrants =
+        new PermissionsList()
+            .privilegeAssignments(
+                List.of(
+                    new PrivilegeAssignment()
+                        .principal(REGULAR_1)
+                        .privileges(List.of(Privilege.USE_CATALOG))));
+
+    assertThat(regular1.get(SecurableType.CATALOG, CATALOG_NAME, null)).isEqualTo(ownGrants);
+    assertThat(regular1.get(SecurableType.CATALOG, CATALOG_NAME, REGULAR_1)).isEqualTo(ownGrants);
+    assertApiException(
+        () -> regular1.get(SecurableType.CATALOG, CATALOG_NAME, REGULAR_2),
+        ErrorCode.PERMISSION_DENIED,
+        "can see another principal's grants");
+    assertApiException(
+        () -> regular1.get(SecurableType.CATALOG, CATALOG_NAME, "unknown@example.com"),
+        ErrorCode.NOT_FOUND,
+        "User not found: unknown@example.com");
+    assertApiException(
+        () -> regular1.get(SecurableType.CATALOG, CATALOG_NAME, ""),
+        ErrorCode.NOT_FOUND,
+        "principal is empty");
+  }
+
+  @Test
   public void unauthenticatedRequestIsRejected() {
     // No bearer token -> the AuthDecorator rejects the request before it reaches the service.
     GrantsApi unauthGrantsApi = new GrantsApi(TestUtils.createApiClient(serverConfig));
