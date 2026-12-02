@@ -19,7 +19,7 @@ val artifactNamePrefix = "unitycatalog"
 lazy val javacRelease11 = Seq("--release", "11")
 lazy val javacRelease17 = Seq("--release", "17")
 
-lazy val scala213 = "2.13.17"
+lazy val scala213 = "2.13.18"
 
 lazy val deltaVersion = sys.props.getOrElse("deltaVersion", "4.4.1")
 // Intentionally shadows CrossSparkVersions.autoImport.sparkVersion (SettingKey).
