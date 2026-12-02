@@ -502,6 +502,30 @@ public class CliTableCreationTest extends BaseServerTest {
   }
 
   @Test
+  public void testCreateExternalDeltaTableOnOtherCloudStorageFails() throws ApiException {
+    // The CLI writes a Delta log only to S3 or a local path, so it asks for no credentials for
+    // another cloud's path; a vend here would fail first, since no credential covers the path.
+    for (String location : List.of("gs://cli-bucket/delta", "abfss://c@account.example/delta")) {
+      assertThatThrownBy(
+              () ->
+                  tableOperations.createTable(
+                      new CreateTable()
+                          .catalogName(CATALOG_NAME)
+                          .schemaName(SCHEMA_NAME)
+                          .name(TABLE_NAME)
+                          .tableType(TableType.EXTERNAL)
+                          .storageLocation(location)
+                          .columns(COLUMNS)))
+          .as(location)
+          .isInstanceOf(CliException.class)
+          .hasMessageContaining("Failed to create Delta table at " + location)
+          .hasRootCauseMessage("Unsupported URI scheme: " + URI.create(location).getScheme());
+    }
+    assertThatThrownBy(() -> tableOperations.getTable(TABLE_FULL_NAME))
+        .isInstanceOf(ApiException.class);
+  }
+
+  @Test
   public void testCreateManagedTableAndFail() {
     // This fails due to setting a storage location for managed table.
     CliException ex1 =

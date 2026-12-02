@@ -122,12 +122,11 @@ public class TableCli {
               json.getString(CliParams.STORAGE_LOCATION.getServerParam()));
       createTable.setStorageLocation(storageLocation);
       // Only a Delta table gets a transaction log written here; other formats register files
-      // already at the location. A local path needs no credentials, and usually no external
-      // location covers it.
+      // already at the location. The CLI writes a Delta log only to S3 or a local path, and a
+      // local path needs no credentials (usually no external location covers it).
       temporaryCredentials =
           dataSourceFormat == DataSourceFormat.DELTA
-                  && Constants.SUPPORTED_CLOUD_SCHEMES.contains(
-                      URI.create(storageLocation).getScheme())
+                  && Constants.URI_SCHEME_S3.equals(URI.create(storageLocation).getScheme())
               ? temporaryCredentialsApi.generateTemporaryPathCredentials(
                   new GenerateTemporaryPathCredential()
                       .url(storageLocation)
