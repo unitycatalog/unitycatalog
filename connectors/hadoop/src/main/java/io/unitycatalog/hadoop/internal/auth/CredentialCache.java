@@ -45,8 +45,9 @@ public class CredentialCache<K, T> {
    * Returns the value for {@code key}, handling three cases:
    *
    * <ul>
-   *   <li>Cached and still valid: return it as is.
-   *   <li>Cached but about to expire: create a fresh one via {@code factory}, cache it, return it.
+   *   <li>Cached and its {@link RenewableCredential#readyToRenew()} reports false: return it as is.
+   *   <li>Cached and its {@link RenewableCredential#readyToRenew()} reports true: create a fresh
+   *       one via {@code factory}, cache it, return it.
    *   <li>Not cached: create it via {@code factory}, cache it, return it.
    * </ul>
    *

@@ -148,7 +148,7 @@ class CredPropsCacheTest {
    */
   @ParameterizedTest(name = "{0} renew={1}")
   @MethodSource("entryPointsByRenewal")
-  void cachedCredentialIsReusedUntilHalfItsLifetimeRemainsWithoutRenewal(
+  void cachedCredentialIsReusedUntilHalfItsLifetimeOrUntilTheRenewalLeadTime(
       EntryPoint entryPoint, boolean renew) throws Exception {
     AtomicInteger fetches = installCountingFetcher(Duration.ofHours(1), Duration.ZERO);
     Configuration conf = clockConf(30_000L);
