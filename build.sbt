@@ -29,9 +29,7 @@ lazy val sparkVersion = CrossSparkVersions.getSparkArtifactVersion()
 
 // Apache Snapshots resolver is in build/sbt-config/repositories (global).
 // No per-module sparkResolvers needed.
-lazy val hadoopVersion = sys.props.getOrElse("hadoopVersion", "3.5.0")
-// Hadoop 3.5 sets fs.gs.block.size as a byte size (64m), which the GCS connector parses from 3.1.
-lazy val gcsConnectorVersion = "3.1.22"
+lazy val hadoopVersion = sys.props.getOrElse("hadoopVersion", "3.4.3")
 
 // Library versions
 // When bumping Iceberg, re-check the Failsafe pin in the server dependencyOverrides: iceberg-aws
@@ -827,7 +825,7 @@ lazy val spark = (project in file("connectors/spark"))
       "com.fasterxml.jackson.dataformat" % "jackson-dataformat-xml" % sparkJacksonVersion,
       "org.antlr" % "antlr4-runtime" % "4.13.1",
       "org.antlr" % "antlr4" % "4.13.1",
-      "com.google.cloud.bigdataoss" % "util-hadoop" % gcsConnectorVersion % Provided,
+      "com.google.cloud.bigdataoss" % "util-hadoop" % "3.0.2" % Provided,
       "org.apache.hadoop" % "hadoop-azure" % hadoopVersion % Provided,
       "software.amazon.awssdk" % "auth" % awsSdkV2Version % Provided,
     ),
@@ -840,10 +838,10 @@ lazy val spark = (project in file("connectors/spark"))
       "org.mockito" % "mockito-inline" % "5.2.0" % Test,
       "org.mockito" % "mockito-junit-jupiter" % "5.12.0" % Test,
       "net.aichler" % "jupiter-interface" % JupiterKeys.jupiterVersion.value % Test,
-      "org.apache.hadoop" % "hadoop-client-runtime" % hadoopVersion,
+      "org.apache.hadoop" % "hadoop-client-runtime" % hadoopVersion % Provided,
       "org.apache.hadoop" % "hadoop-aws" % hadoopVersion % Test,
       "org.projectlombok" % "lombok" % "1.18.32" % Test,
-      "com.google.cloud.bigdataoss" % "gcs-connector" % gcsConnectorVersion % Test classifier "shaded",
+      "com.google.cloud.bigdataoss" % "gcs-connector" % "3.0.2" % Test classifier "shaded",
     ) ++ CrossSparkVersions.deltaSparkTestDeps(deltaVersion)
       ++ CrossSparkVersions.icebergSparkTestDeps(icebergVersion),
     dependencyOverrides ++= Seq(
@@ -895,7 +893,7 @@ lazy val hadoop = (project in file("connectors/hadoop"))
     Compile / compile / javacOptions ++= javacRelease11,
     libraryDependencies ++= Seq(
       "org.apache.hadoop" % "hadoop-client-api" % hadoopVersion % Provided,
-      "com.google.cloud.bigdataoss" % "util-hadoop" % gcsConnectorVersion % Provided,
+      "com.google.cloud.bigdataoss" % "util-hadoop" % "3.0.2" % Provided,
       "org.apache.hadoop" % "hadoop-azure" % hadoopVersion % Provided,
       "software.amazon.awssdk" % "auth" % awsSdkV2Version % Provided,
     ),
@@ -910,7 +908,7 @@ lazy val hadoop = (project in file("connectors/hadoop"))
       "net.aichler" % "jupiter-interface" % JupiterKeys.jupiterVersion.value % Test,
       "org.apache.hadoop" % "hadoop-client-runtime" % hadoopVersion % Test,
       "org.apache.hadoop" % "hadoop-aws" % hadoopVersion % Test,
-      "com.google.cloud.bigdataoss" % "gcs-connector" % gcsConnectorVersion % Test classifier "shaded",
+      "com.google.cloud.bigdataoss" % "gcs-connector" % "3.0.2" % Test classifier "shaded",
     ),
     Test / unmanagedJars += (serverShaded / assembly).value,
     libraryDependencies ++= testDatabaseDependencies,
@@ -936,9 +934,10 @@ lazy val integrationTests = (project in file("integration-tests"))
       "org.assertj" % "assertj-core" % "3.26.3" % Test,
       "org.projectlombok" % "lombok" % "1.18.32" % Provided,
       "org.apache.spark" %% "spark-sql" % sparkVersion % Test,
+      "org.apache.hadoop" % "hadoop-client-runtime" % hadoopVersion % Test,
       "org.apache.hadoop" % "hadoop-aws" % hadoopVersion % Test,
       "org.apache.hadoop" % "hadoop-azure" % hadoopVersion % Test,
-      "com.google.cloud.bigdataoss" % "gcs-connector" % gcsConnectorVersion % Test classifier "shaded",
+      "com.google.cloud.bigdataoss" % "gcs-connector" % "3.0.2" % Test classifier "shaded",
     ) ++ CrossSparkVersions.deltaSparkTestDeps(deltaVersion),
     dependencyOverrides ++= Seq(
       "com.fasterxml.jackson.core" % "jackson-databind" % sparkJacksonVersion,
