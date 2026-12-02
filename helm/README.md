@@ -952,8 +952,12 @@ extraEnv:
 The server reads a server property from the variable named `UC_` plus the property in upper
 case, with `_` for each character that is not a letter or digit (`aws.secretKey` is
 `UC_AWS_SECRETKEY`), so a secret the chart has no value for can come from a Secret this way.
-An entry cannot set a variable the chart sets from its other values, such as
-`UC_HIBERNATE_CONNECTION_PASSWORD`.
+The server reads a variable named exactly as the property first, so an entry cannot set a
+variable the chart sets from its other values, such as `UC_HIBERNATE_CONNECTION_PASSWORD`,
+or the property name for one (`hibernate.connection.password`), or the same name twice.
+
+A `value` must be a string: Kubernetes rejects a number or a boolean, so quote it in a
+values file, or use `--set-string`.
 
 [Kubernetes docs](https://kubernetes.io/docs/tasks/inject-data-application/define-environment-variable-container/)
 </td>
@@ -975,6 +979,9 @@ extraEnvFrom:
 ```
 
 A variable in `env`, the chart's or `extraEnv`, takes precedence over one from these sources.
+The chart cannot see the keys of these sources, so it does not check them: a key named as a
+property, such as `hibernate.connection.password`, overrides the variable the chart sets for
+it, since the server reads that name first.
 
 [Kubernetes docs](https://kubernetes.io/docs/tasks/configure-pod-container/configure-pod-configmap/#configure-all-key-value-pairs-in-a-configmap-as-container-environment-variables)
 </td>

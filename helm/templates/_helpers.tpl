@@ -158,8 +158,14 @@ module path instead.
 {{- end }}
 
 {{/*
-The env and envFrom of the server and upgrade-schema containers: the chart's entries ("env", rendered YAML) and then
+The env and envFrom of the server and upgrade-schema containers: the chart's entries and then
 server.deployment.extraEnv, in one env list, since a second env key would replace the first and the secrets with it.
+Takes a dict:
+- root: the chart's root context.
+- env: the chart's entries for this container, as rendered YAML; it is parsed again for their names.
+The render fails when an extraEnv entry sets a name the chart sets or an earlier entry set, or a property name whose
+UC_ variable the chart sets: the server reads the variable named as the property before the UC_ one.
+The keys of an extraEnvFrom source are not known at render time, so they are not checked.
 */}}
 {{- define "unitycatalog.server.containerEnv" -}}
 {{- $deployment := .root.Values.server.deployment }}
@@ -167,10 +173,24 @@ server.deployment.extraEnv, in one env list, since a second env key would replac
 {{- range fromYamlArray (default "[]" .env) }}
 {{- $chartNames = append $chartNames .name }}
 {{- end }}
+{{- $names := $chartNames }}
 {{- range $deployment.extraEnv }}
-{{- if has .name $chartNames }}
-{{- fail (printf "server.deployment.extraEnv sets %s, which the chart already sets from its other values" .name) }}
+{{- if not (kindIs "map" .) }}
+{{- fail "each server.deployment.extraEnv entry must be a map with a name and a value or valueFrom" }}
 {{- end }}
+{{- $name := required "each server.deployment.extraEnv entry needs a name" .name }}
+{{- if has $name $chartNames }}
+{{- fail (printf "server.deployment.extraEnv sets %s, which the chart already sets from its other values" $name) }}
+{{- end }}
+{{- if has $name $names }}
+{{- fail (printf "server.deployment.extraEnv sets %s more than once" $name) }}
+{{- end }}
+{{- /* Property names have lower case letters, so an upper case name is never one. */}}
+{{- $ucName := printf "UC_%s" (regexReplaceAll "[^A-Z0-9]" (upper $name) "_") }}
+{{- if and (regexMatch "[a-z]" $name) (has $ucName $chartNames) }}
+{{- fail (printf "server.deployment.extraEnv sets %s, which the server reads in place of %s, which the chart sets from its other values" $name $ucName) }}
+{{- end }}
+{{- $names = append $names $name }}
 {{- end }}
 {{- if or .env $deployment.extraEnv }}
 env:
