@@ -120,9 +120,10 @@ Let’s start running some Spark SQL queries in the Spark SQL shell (`bin/spark-
 within the terminal of your Apache Spark installation against your local UC.
 
 !!! warning "Java version for Spark 4.0.x and 4.1.x"
-    Spark 4.0.x and 4.1.x bundle Hadoop 3.4.x, which calls `Subject.getSubject`, an API that Java 25 removed. Start
-    those Spark shells with Java 17 or 21, even if the Unity Catalog server runs on Java 25. Spark 4.2.x bundles
-    Hadoop 3.5.0 and runs on Java 25. This also applies to the cloud storage examples below.
+    Spark 4.0.x and 4.1.x bundle older Hadoop releases (before 3.4.3) that call `Subject.getSubject`, which throws
+    `UnsupportedOperationException` on Java 25. Start those Spark shells with Java 17 or 21, even if the Unity Catalog
+    server runs on Java 25. Spark 4.2.x bundles Hadoop 3.5.0 and runs on Java 25. This also applies to the cloud
+    storage examples below.
 
 You can run the code below to work with data stored in a Unity Catalog server. The examples use the preloaded
 `unity` catalog; change `CATALOG_NAME` if you are using a different catalog.
