@@ -289,25 +289,19 @@ class SecurityConfigurationTest {
   }
 
   @Test
-  void fallsBackToExclusiveFileCreationWhenHardLinksAreUnavailable() throws Exception {
-    Path privateKeyFile = configurationFolder.resolve("private_key.der");
-    Path publicKeyFile = configurationFolder.resolve("public_key.der");
-
+  void failsSafelyWhenHardLinksAreUnavailable() throws Exception {
     try (MockedStatic<Files> files = mockStatic(Files.class, Mockito.CALLS_REAL_METHODS)) {
       files
           .when(() -> Files.createLink(any(Path.class), any(Path.class)))
           .thenThrow(new FileSystemException("hard links are unavailable"));
 
-      SecurityConfiguration configuration = new SecurityConfiguration(configurationFolder);
-
-      assertThat(Files.readAllBytes(privateKeyFile))
-          .isEqualTo(configuration.rsaPrivateKey().getEncoded());
-      assertThat(Files.readAllBytes(publicKeyFile))
-          .isEqualTo(configuration.rsaPublicKey().getEncoded());
+      assertThatThrownBy(() -> new SecurityConfiguration(configurationFolder))
+          .isInstanceOf(FileSystemException.class)
+          .hasMessageContaining("hard links are unavailable");
     }
 
     try (var files = Files.list(configurationFolder)) {
-      assertThat(files).containsExactlyInAnyOrder(privateKeyFile, publicKeyFile);
+      assertThat(files).isEmpty();
     }
   }
 

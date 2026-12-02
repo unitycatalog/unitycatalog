@@ -5,17 +5,12 @@ import io.unitycatalog.server.utils.ServerProperties;
 import io.unitycatalog.server.utils.ServerProperties.Property;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
-import java.nio.ByteBuffer;
-import java.nio.channels.SeekableByteChannel;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.FileAlreadyExistsException;
-import java.nio.file.FileSystemException;
 import java.nio.file.Files;
 import java.nio.file.LinkOption;
-import java.nio.file.OpenOption;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
-import java.nio.file.StandardOpenOption;
 import java.nio.file.attribute.PosixFilePermissions;
 import java.security.InvalidKeyException;
 import java.security.KeyFactory;
@@ -31,7 +26,6 @@ import java.security.spec.PKCS8EncodedKeySpec;
 import java.security.spec.RSAPublicKeySpec;
 import java.security.spec.X509EncodedKeySpec;
 import java.util.Base64;
-import java.util.Set;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import lombok.SneakyThrows;
@@ -239,8 +233,12 @@ public class SecurityConfiguration {
           Files.createLink(file, temporaryFile);
         } catch (FileAlreadyExistsException e) {
           throw e;
-        } catch (UnsupportedOperationException | FileSystemException e) {
-          writeNewFile(file, content, permissions);
+        } catch (UnsupportedOperationException e) {
+          throw new IOException(
+              "Cannot atomically install key file "
+                  + file.toAbsolutePath()
+                  + " because this file system does not support hard links",
+              e);
         }
       }
       return true;
@@ -248,35 +246,6 @@ public class SecurityConfiguration {
       return false;
     } finally {
       Files.deleteIfExists(temporaryFile);
-    }
-  }
-
-  private static void writeNewFile(Path file, byte[] content, String permissions)
-      throws IOException {
-    Set<OpenOption> options = Set.of(StandardOpenOption.CREATE_NEW, StandardOpenOption.WRITE);
-    boolean posix = file.getFileSystem().supportedFileAttributeViews().contains("posix");
-    boolean created = false;
-    try (SeekableByteChannel channel =
-        posix
-            ? Files.newByteChannel(
-                file,
-                options,
-                PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString(permissions)))
-            : Files.newByteChannel(file, options)) {
-      created = true;
-      ByteBuffer buffer = ByteBuffer.wrap(content);
-      while (buffer.hasRemaining()) {
-        channel.write(buffer);
-      }
-    } catch (IOException | RuntimeException e) {
-      if (created) {
-        try {
-          Files.deleteIfExists(file);
-        } catch (IOException cleanupException) {
-          e.addSuppressed(cleanupException);
-        }
-      }
-      throw e;
     }
   }
 
