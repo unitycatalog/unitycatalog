@@ -71,7 +71,6 @@ public class DeltaKernelWriteUtils {
       String authToken) {
     String tablePath = table.getStorageLocation();
     try {
-      StructType schema = DeltaKernelUtils.getSchema(table.getColumns());
       Engine engine = DeltaKernelUtils.getEngine(URI.create(tablePath), temporaryCredentials);
       String kernelPath = DeltaKernelUtils.substituteSchemeForS3(tablePath);
       if (DeltaKernelUtils.isCatalogManaged(table)) {
@@ -82,9 +81,10 @@ public class DeltaKernelWriteUtils {
                 .publish(engine)
                 .buildUpdateTableTransaction(UnityCatalogCli.class.toString(), Operation.WRITE)
                 .build(engine);
-        appendSampleData(engine, txn, schema, kernelPath);
+        appendSampleData(engine, txn, kernelPath);
       } else {
-        writeSampleDataToExistingDeltaTable(engine, kernelPath, schema);
+        writeSampleDataToExistingDeltaTable(
+            engine, kernelPath, DeltaKernelUtils.getSchema(table.getColumns()));
       }
       return "Table written to successfully at: " + tablePath;
     } catch (Exception e) {
@@ -94,7 +94,8 @@ public class DeltaKernelWriteUtils {
 
   /**
    * Appends sample data to the Delta table at the given path. If the path has no Delta log yet, the
-   * table is created with the given schema in the same commit.
+   * table is created with the given schema in the same commit; otherwise the rows follow the
+   * table's own schema.
    */
   public static void writeSampleDataToExistingDeltaTable(
       Engine engine, String tablePath, StructType tableSchema) throws IOException {
@@ -111,12 +112,17 @@ public class DeltaKernelWriteUtils {
     if (isNewTable) {
       txnBuilder = txnBuilder.withSchema(engine, tableSchema);
     }
-    appendSampleData(engine, txnBuilder.build(engine), tableSchema, tablePath);
+    appendSampleData(engine, txnBuilder.build(engine), tablePath);
   }
 
-  /** Writes 15 rows of sample data with {@code txn} and commits it. */
-  private static void appendSampleData(
-      Engine engine, Transaction txn, StructType tableSchema, String tablePath) throws IOException {
+  /**
+   * Writes 15 rows of sample data with {@code txn} and commits it. The rows follow the schema of
+   * the transaction, since the columns registered in Unity Catalog can differ from the Delta
+   * schema.
+   */
+  private static void appendSampleData(Engine engine, Transaction txn, String tablePath)
+      throws IOException {
+    StructType tableSchema = txn.getSchema(engine);
     // Get the transaction state
     Row txnState = txn.getTransactionState(engine);
     // Generate the sample data for the table that confirms to the table schema

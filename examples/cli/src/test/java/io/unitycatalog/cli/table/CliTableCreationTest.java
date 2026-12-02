@@ -384,6 +384,43 @@ public class CliTableCreationTest extends BaseServerTest {
   }
 
   @Test
+  public void testWriteFollowsTheDeltaSchema() throws Exception {
+    // The Delta table has a column that the table registered in Unity Catalog does not.
+    Path tableDir = testDirectoryRoot.resolve("table");
+    DeltaKernelUtils.createDeltaTable(
+        tableDir.toUri().toString(),
+        List.of(
+            COLUMNS.get(0),
+            COLUMNS.get(1),
+            new ColumnInfo().name("extra").typeName(ColumnTypeName.LONG)),
+        null,
+        null,
+        null,
+        null,
+        null);
+    // The CLI registers a table at a path that already has a Delta log, with the given columns.
+    tableOperations.createTable(
+        new CreateTable()
+            .catalogName(CATALOG_NAME)
+            .schemaName(SCHEMA_NAME)
+            .name(TABLE_NAME)
+            .tableType(TableType.EXTERNAL)
+            .storageLocation(tableDir.toUri().toString())
+            .columns(COLUMNS));
+    assertThat(tableOperations.getTable(TABLE_FULL_NAME).getColumns())
+        .extracting(ColumnInfo::getName)
+        .containsExactly("id", "name");
+
+    tableOperations.writeTable(TABLE_FULL_NAME);
+
+    Engine engine = DeltaKernelUtils.getEngine(tableDir.toUri(), null);
+    Snapshot snapshot =
+        Table.forPath(engine, tableDir.toUri().toString()).getLatestSnapshot(engine);
+    assertThat(snapshot.getSchema().fieldNames()).containsExactly("id", "name", "extra");
+    assertThat(readTableRowCount(TABLE_FULL_NAME)).isEqualTo(15);
+  }
+
+  @Test
   public void testWriteFilesystemManagedTableAndReadBack() throws Exception {
     // A managed table from before catalog-managed commits, as the sample marksheet table is: its
     // Delta log is committed by path, and it has no catalogManaged table feature.
