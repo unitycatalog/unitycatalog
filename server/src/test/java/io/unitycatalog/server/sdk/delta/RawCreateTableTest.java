@@ -119,11 +119,8 @@ public class RawCreateTableTest extends BaseCRUDTest {
 
     // -------- column with an unsupported primitive type --------
     // Pins that primitive type names go through validatePrimitiveType -> resolveColumnTypeName
-    // at the API boundary. PR #1524 hardened the closely-related Spark-connector type_json path,
-    // so we mirror that rejection on the UC Delta API create-table path with a raw-HTTP test. The
-    // validator
-    // prefixes the resolver's error with the field path so the message follows the same shape
-    // as every other validation error in this file.
+    // at the API boundary. The validator prefixes the resolver's error with the field path so
+    // the message follows the same shape as every other validation error in this file.
     assertRejected(
         staging,
         """
