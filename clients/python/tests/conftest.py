@@ -47,7 +47,9 @@ def uc_server():
             for _ in range(90):
                 try:
                     response = requests.head("http://localhost:8080", timeout=60)
-                    if response.status_code == 200:
+                    # token.txt is this server's own startup output; HTTP alone could be answered by
+                    # another process on the port.
+                    if response.status_code == 200 and (Path(conf_dir) / "token.txt").exists():
                         print("Server is running.")
                         break
                 except requests.RequestException:
