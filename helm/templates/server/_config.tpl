@@ -8,7 +8,9 @@ server.env=prod
 server.authorization=enable
 server.authorization-url={{ .Values.auth.authorizationUrl }}
 server.token-url={{ .Values.auth.tokenUrl }}
+{{- if .Values.auth.clientSecretName }}
 server.client-id=${OAUTH_CLIENT_ID}
+{{- end }}
 server.redirect-port={{ .Values.auth.redirectPort }}
 server.cookie-timeout={{ .Values.auth.cookieTimeout }}
 server.access-token-timeout={{ .Values.auth.accessTokenTimeout }}
