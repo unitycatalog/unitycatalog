@@ -12,13 +12,11 @@ services:
         MAVEN_PROXY_URL: "${MAVEN_PROXY_URL:-}"
     command: ["sh", "/docker/start-server.sh"]
     restart: unless-stopped
-    # The server can need 15 seconds to stop with its default settings; see
-    # server.shutdown-timeout in docs/server/configuration.md.
+    # The server can need 15 seconds to stop with its default settings.
     stop_grace_period: 20s
     environment:
-      # Set it to use your own key, as the Helm chart's
-      # server.credentialEncryptionKeySecret does; empty uses the key
-      # config-init generated into the uc_conf volume.
+      # Set it to use your own key; empty uses the key config-init
+      # generated into the uc_conf volume.
       UC_SERVER_CREDENTIAL_ENCRYPTION_KEY: "${UC_SERVER_CREDENTIAL_ENCRYPTION_KEY:-}"
       UC_HIBERNATE_CONNECTION_PASSWORD: "${POSTGRES_PASSWORD:-uc_default_password}"
     depends_on:
@@ -37,9 +35,8 @@ services:
       retries: 24
     init: true
 
-  # Sets up or upgrades the PostgreSQL schema before the server starts, as the
-  # Helm chart's upgrade-schema init container does; the server refuses to
-  # start on a database without it.
+  # Sets up or upgrades the PostgreSQL schema before the server starts; the
+  # server refuses to start on a database without it.
   upgrade-schema:
     # The unitycatalog service builds this image; never pull it.
     image: unitycatalog-ui-new-local-uc
@@ -91,8 +88,7 @@ services:
     volumes:
       - rustfs_data:/data
 
-  # Creates the bucket and writes the server's configuration volume; see
-  # docker/unitycatalog/config-init.sh.
+  # Creates the bucket and writes the server's configuration volume.
   config-init:
     image: amazon/aws-cli:2.38.0@sha256:ed3233c28ad56d6a66e9e7623a495ab2d7eb08d425f8eea0fdbdfacb12de2ba8
     depends_on:
@@ -163,6 +159,9 @@ services:
       args:
         NPM_REGISTRY_URL: "${NPM_REGISTRY_URL:-}"
     restart: unless-stopped
+    # Lets Nginx finish proxying an RPC that is waiting on the bridge's
+    # 30-second Unity Catalog timeout.
+    stop_grace_period: 35s
     depends_on:
       bridge:
         condition: service_healthy

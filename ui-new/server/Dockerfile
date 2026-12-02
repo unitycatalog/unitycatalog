@@ -34,8 +34,8 @@ FROM debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad
 RUN apt-get update \
     && apt-get install --no-install-recommends -y ca-certificates curl \
     && rm -rf /var/lib/apt/lists/* \
-    && groupadd --system --gid 10001 unitycatalog \
-    && useradd --system --uid 10001 --gid unitycatalog --home-dir /app unitycatalog \
+    && groupadd --gid 10001 unitycatalog \
+    && useradd --uid 10001 --gid unitycatalog --home-dir /app unitycatalog \
     && mkdir -p /app \
     && chown unitycatalog:unitycatalog /app
 

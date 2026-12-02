@@ -9,8 +9,10 @@ script="$(cd "$(dirname "$0")" && pwd)/config-init.sh"
 work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
 mkdir "$work/bin" "$work/templates" "$work/conf"
-printf 'server.port=8080\n' > "$work/templates/server.properties"
-printf 'hibernate.connection.url=jdbc:h2:file:./etc/db/h2db\n' > "$work/templates/hibernate.properties"
+printf '%s\n' server.port=8080 server.authorization=enable server.authorization-url= \
+  > "$work/templates/server.properties"
+printf '%s\n' hibernate.connection.driver_class=org.h2.Driver \
+  hibernate.connection.url=jdbc:h2:file:./etc/db/h2db > "$work/templates/hibernate.properties"
 conf="$work/conf"
 key="$conf/credential-encryption.key"
 
@@ -58,32 +60,29 @@ count() {
   grep -c -x -F "$1" "$2" || true
 }
 
-last_url() {
-  grep '^hibernate.connection.url=' "$conf/hibernate.properties" | tail -n 1
-}
-
-server_override() {
-  count "$1" "$conf/server.properties"
-}
-
-hibernate_override() {
-  count "$1" "$conf/hibernate.properties"
+# setting <file> <key>: the file's values for the key, one per line.
+setting() {
+  grep "^$2=" "$conf/$1" | cut -d = -f 2-
 }
 
 run
 expect "creates the bucket" "$(count create-bucket "$work/calls")" = 1
-expect "keeps the template's settings" "$(count server.port=8080 "$conf/server.properties")" = 1
-expect "turns authorization off" "$(server_override server.authorization=disable)" = 1
+expect "keeps the template's other settings" \
+  "$(setting server.properties server.port)" = 8080
+expect "keeps a setting whose key starts with an overridden one" \
+  "$(count server.authorization-url= "$conf/server.properties")" = 1
+expect "turns authorization off, in place of the template's value" \
+  "$(setting server.properties server.authorization)" = disable
 expect "turns on s3_compatible credentials" \
-  "$(server_override server.s3-compatible-storage.enabled=true)" = 1
+  "$(setting server.properties server.s3-compatible-storage.enabled)" = true
 expect "sets the table storage root" \
-  "$(server_override storage-root.tables=s3://uc-warehouse)" = 1
-expect "points the server at PostgreSQL" \
-  "$(last_url)" = hibernate.connection.url=jdbc:postgresql://postgres:5432/ucdb
-expect "uses the PostgreSQL driver" \
-  "$(hibernate_override hibernate.connection.driver_class=org.postgresql.Driver)" = 1
+  "$(setting server.properties storage-root.tables)" = s3://uc-warehouse
+expect "points the server at PostgreSQL, in place of H2" \
+  "$(setting hibernate.properties hibernate.connection.url)" = jdbc:postgresql://postgres:5432/ucdb
+expect "uses the PostgreSQL driver, in place of H2's" \
+  "$(setting hibernate.properties hibernate.connection.driver_class)" = org.postgresql.Driver
 expect "connects as the PostgreSQL user" \
-  "$(hibernate_override hibernate.connection.username=uc_default_user)" = 1
+  "$(setting hibernate.properties hibernate.connection.username)" = uc_default_user
 expect "gives the volume to the server's user" "$(cat "$work/chown")" = "-R 100:101 $conf"
 expect "leaves no temporary files" -z "$(find "$conf" -name '*.tmp')"
 expect "generates a 32-byte key" "$(base64 -d < "$key" | wc -c | tr -d ' ')" = 32
@@ -91,8 +90,8 @@ expect "keeps the key private" -n "$(find "$key" -perm 600)"
 first_key="$(cat "$key")"
 
 run
-expect "appends the overrides once on a second run" \
-  "$(server_override server.s3-compatible-storage.enabled=true)" = 1
+expect "keeps one value per key on a second run" \
+  "$(setting server.properties server.s3-compatible-storage.enabled)" = true
 expect "keeps the key on a second run" "$(cat "$key")" = "$first_key"
 expect "doesn't create the bucket again" "$(count create-bucket "$work/calls")" = 1
 

@@ -131,8 +131,8 @@ sets up no identity provider; to try sign-in, run the remote Compose file
 against a server that has it on.
 
 The repository's `etc/conf` remains the configuration source: `config-init`
-copies its `.properties` files into a runtime volume and appends local
-PostgreSQL and storage overrides. Before the server starts, a one-shot
+copies its `.properties` files into a runtime volume, with local PostgreSQL
+and storage settings in place of theirs. Before the server starts, a one-shot
 `upgrade-schema` service runs `bin/start-uc-server --upgrade-schema`, as the
 Helm chart's init container does, to set up or upgrade the PostgreSQL schema.
 
@@ -165,8 +165,10 @@ catalog without one: `config-init` sets the deprecated `storage-root.tables`
 fallback to the bucket.
 
 To restart the stack in order, run `docker compose down` and then
-`docker compose up`; the volumes are kept. `docker compose restart` restarts
-every service at once, without that order. Docker restarts the long-running
+`docker compose up`; the volumes are kept. `up` starts the images it built
+before, so add `--build` after changing the server, bridge, or web code.
+`docker compose restart` restarts every service at once, without that order.
+Docker restarts the long-running
 services when they exit, including after a daemon restart, so the server comes
 back if it starts before PostgreSQL is ready. `upgrade-schema` and
 `storage-init` reuse the image the `unitycatalog` service builds, so run

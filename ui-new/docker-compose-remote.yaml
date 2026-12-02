@@ -30,6 +30,9 @@ services:
       args:
         NPM_REGISTRY_URL: "${NPM_REGISTRY_URL:-}"
     restart: unless-stopped
+    # Lets Nginx finish proxying an RPC that is waiting on the bridge's
+    # 30-second Unity Catalog timeout.
+    stop_grace_period: 35s
     depends_on:
       bridge:
         condition: service_healthy

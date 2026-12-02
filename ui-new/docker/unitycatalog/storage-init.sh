@@ -9,7 +9,8 @@ set -eu
 
 server="${UC_SERVER:-http://unitycatalog:8080}"
 endpoint="${RUSTFS_ENDPOINT:-http://rustfs:9000}"
-# The bucket config-init creates; see the note there on why it is fixed.
+# The bucket config-init creates. It is fixed: the server refuses to move an
+# external location in use to another bucket.
 bucket=uc-warehouse
 credential=rustfs
 location=rustfs_warehouse
@@ -55,12 +56,13 @@ register() {
   shift 2
   if output="$(uc "$entity" get --name "$name" 2>&1)" && names "$name" "$output"; then
     action=update
+    log "updating $entity $name"
   elif printf '%s\n' "$output" | grep -q '"error_code":"NOT_FOUND"'; then
     action=create
+    log "creating $entity $name"
   else
     fail "could not look up $entity $name:" "$output"
   fi
-  log "${action%e}ing $entity $name"
   if ! output="$(uc "$entity" "$action" --name "$name" "$@" 2>&1)" || ! names "$name" "$output"; then
     fail "could not $action $entity $name:" "$output"
   fi
