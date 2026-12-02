@@ -37,14 +37,17 @@ setting.
 
 Each commit that changes the table writes a new metadata file and keeps the last `write.metadata.previous-versions-max`
 earlier ones in the table's metadata log. A commit that changes nothing writes no file. When the table property
-`write.metadata.delete-after-commit.enabled` is `true` (it defaults to `false`), the server deletes the metadata files that a commit drops from
-the log, since an Iceberg client leaves this to a REST catalog. This applies to managed and external tables alike, and
-the setting in effect is the one the commit stores, so a commit that turns the property on already deletes the files it
-drops. The deletion is best effort and never fails the commit. Only files named like Iceberg metadata files under the
-table location are deleted, and a file the new log still names, in any spelling, is kept. Any other entry a commit drops
-from the log, including one whose spelling such as `metadata/./` names a different object in storage than its
-normalized form, is kept and logged by the server, so you can remove it yourself. A commit whose outcome is unknown, such as one that fails with a server error, deletes nothing. If
-such a commit did succeed, the files it dropped from the log stay in storage.
+`write.metadata.delete-after-commit.enabled` is `true` (it defaults to `false`), the server deletes the metadata files
+that a commit drops from the log, since an Iceberg client leaves this to a REST catalog. This applies to managed and
+external tables alike, and the setting in effect is the one the commit stores, so a commit that turns the property on
+already deletes the files it drops. The deletion is best effort and never fails the commit. Only files named like
+Iceberg metadata files under the table location are deleted, and a file the new log still names, in any spelling, is
+kept. Any other entry a commit drops from the log, including one whose spelling such as `metadata/./` names a different
+object in storage than its normalized form, is kept and logged by the server, so you can remove it yourself.
+
+If the server can't confirm that a commit was stored, it deletes nothing, so if that commit did succeed, the files it
+dropped from the log stay in storage. The cleanup runs before the server prepares its response, so an error while
+preparing or sending the response can come after the files were deleted.
 
 ## Endpoints
 

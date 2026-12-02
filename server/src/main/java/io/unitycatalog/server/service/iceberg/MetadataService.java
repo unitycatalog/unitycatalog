@@ -33,6 +33,8 @@ public class MetadataService {
 
   private static final Pattern METADATA_FILE_VERSION =
       Pattern.compile("^(?:v)?(\\d+)-?.*\\.metadata\\.json(?:\\.gz)?$");
+  // Two or more characters, so a Windows drive letter is not read as a scheme.
+  private static final Pattern URI_SCHEME = Pattern.compile("^[a-zA-Z][a-zA-Z0-9+.-]+:");
 
   private final FileOperations fileOperations;
 
@@ -163,7 +165,8 @@ public class MetadataService {
    * Plans which entries of {@code baseLog} that {@code committedLog} dropped are deleted. Entries
    * are compared by the storage object they name, so a dropped entry is never deleted while the
    * committed log names the same object with another spelling. A dropped entry is deleted only when
-   * it names, as logged, an Iceberg metadata file under the table location.
+   * it names, as logged, an Iceberg metadata file under the table location, and is deleted by its
+   * normalized location, which names the same object.
    */
   static MetadataCleanupPlan planMetadataCleanup(
       List<String> baseLog, List<String> committedLog, NormalizedURL persistedTableLocation) {
@@ -176,7 +179,23 @@ public class MetadataService {
             .collect(
                 Collectors.partitioningBy(
                     file -> isMetadataFileUnder(file, persistedTableLocation)));
-    return new MetadataCleanupPlan(droppedByDeletable.get(true), droppedByDeletable.get(false));
+    return new MetadataCleanupPlan(
+        droppedByDeletable.get(true).stream()
+            .map(file -> toLocation(file).toString())
+            .distinct()
+            .toList(),
+        droppedByDeletable.get(false));
+  }
+
+  /**
+   * Reads a log entry as a location. The server logs local metadata files as decoded filesystem
+   * paths (see {@link #toIcebergMetadataLocation}), which may hold characters such as a space, '%',
+   * '#' or '?' that a URI would escape, so an entry with no URI scheme is read as a path.
+   */
+  private static NormalizedURL toLocation(String file) {
+    return URI_SCHEME.matcher(file).find()
+        ? NormalizedURL.from(file)
+        : NormalizedURL.from(Paths.get(file).toAbsolutePath().toUri());
   }
 
   private static List<String> logFiles(TableMetadata metadata) {
@@ -189,7 +208,7 @@ public class MetadataService {
    */
   private static boolean isMetadataFileUnder(String file, NormalizedURL persistedTableLocation) {
     try {
-      NormalizedURL location = NormalizedURL.from(file);
+      NormalizedURL location = toLocation(file);
       URI uri = location.toUri();
       if (uri.getRawQuery() != null
           || uri.getRawFragment() != null
@@ -209,7 +228,7 @@ public class MetadataService {
    */
   private static Stream<String> storageObjects(String file) {
     try {
-      return Stream.of(storageObject(file), storageObject(NormalizedURL.from(file).toString()));
+      return Stream.of(storageObject(file), storageObject(toLocation(file).toString()));
     } catch (BaseException | IllegalArgumentException e) {
       return Stream.of(storageObject(file));
     }
@@ -221,13 +240,15 @@ public class MetadataService {
    * any query or fragment, where Iceberg's S3 location parsing ends the key.
    */
   private static String storageObject(String file) {
-    String key = file.split("\\?", -1)[0].split("#", -1)[0];
     try {
-      URI uri = NormalizedURL.from(key).toUri();
-      return UriScheme.fromURI(uri) == UriScheme.FILE ? Paths.get(uri).normalize().toString() : key;
+      URI uri = toLocation(file).toUri();
+      if (UriScheme.fromURI(uri) == UriScheme.FILE) {
+        return Paths.get(uri).normalize().toString();
+      }
     } catch (BaseException | IllegalArgumentException e) {
-      return key;
+      // Not a location the server can read, so compare it as an object store key.
     }
+    return file.split("\\?", -1)[0].split("#", -1)[0];
   }
 
   /** Builds the location of the next metadata file, following Iceberg's naming scheme. */
