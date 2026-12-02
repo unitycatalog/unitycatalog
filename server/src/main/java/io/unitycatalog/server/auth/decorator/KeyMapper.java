@@ -343,7 +343,7 @@ public class KeyMapper {
         resourceIds.put(CREDENTIAL, (UUID) resourceObject);
       } else {
         String name = (String) resourceObject;
-        String credentialId = credentialRepository.getCredential(name).getId();
+        String credentialId = credentialRepository.getCredentialId(name);
         resourceIds.put(CREDENTIAL, UUID.fromString(credentialId));
       }
     }

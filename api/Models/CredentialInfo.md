@@ -7,6 +7,7 @@
 | **aws\_iam\_role** | [**AwsIamRoleResponse**](AwsIamRoleResponse.md) |  | [optional] [default to null] |
 | **s3\_compatible\_access\_key** | [**S3CompatibleAccessKeyResponse**](S3CompatibleAccessKeyResponse.md) |  | [optional] [default to null] |
 | **gcp\_service\_account\_key** | [**GcpServiceAccountKeyResponse**](GcpServiceAccountKeyResponse.md) |  | [optional] [default to null] |
+| **gcp\_server\_identity** | [**GcpServerIdentityResponse**](GcpServerIdentityResponse.md) |  | [optional] [default to null] |
 | **comment** | **String** | Comment associated with the credential. | [optional] [default to null] |
 | **owner** | **String** | Username of current owner of credential. | [optional] [default to null] |
 | **full\_name** | **String** | The full name of the credential. | [optional] [default to null] |
