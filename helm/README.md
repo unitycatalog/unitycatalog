@@ -48,24 +48,20 @@ server:
 ```
 
 ## S3-compatible storage credentials
-The experimental `s3_compatible` storage credentials need both the server flag and a key that the
-server encrypts their secret values with in its database. Create the key once and keep it for as
-long as such credentials exist:
+`s3_compatible_access_key` storage credentials need a key that the server encrypts their secret
+values with in its database. Create the key once and keep it for as long as such credentials exist:
 
 ```sh
 kubectl create secret generic uc-credential-encryption \
   --from-literal=encryptionKey="$(openssl rand -base64 32)"
 ```
 
-Then set both values:
+Then name the Secret:
 
 ```yaml
 server:
   credentialEncryptionKeySecret:
     name: uc-credential-encryption
-  config:
-    extraProperties:
-      server.s3-compatible-storage.enabled: "true"
 ```
 
 ## Configuration
@@ -488,12 +484,12 @@ not set
 </td>
 			<td>Name of a Secret with the key that the server encrypts the secret values of storage credentials with in its database
 
-Only the experimental `s3_compatible` storage credentials need it, and only when
-`server.s3-compatible-storage.enabled` is `"true"`: setting the Secret alone leaves them
-disabled. With the flag set, the server refuses to start with a malformed key. Keep the same
-key for as long as such credentials exist: values stored with a key cannot be read with
-another. The chart passes the key to the server container as
-`UC_SERVER_CREDENTIAL_ENCRYPTION_KEY`. See
+Only `s3_compatible_access_key` storage credentials need it: without it, the server cannot
+create them or read their secret, so it cannot use them for its own storage access or vend
+their keys; an `endpoint-only` client vend, which reads no secret, still works. The server
+refuses to start with a malformed key. Keep the same key for as long as such credentials
+exist: values stored with a key cannot be read with another. The chart passes the key to the
+server container as `UC_SERVER_CREDENTIAL_ENCRYPTION_KEY`. See
 [S3-compatible storage credentials](#s3-compatible-storage-credentials) for a complete example.
 </td>
 		</tr>
