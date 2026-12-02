@@ -17,9 +17,10 @@ public class NormalizedURLTest {
 
   @ParameterizedTest
   @ValueSource(strings = {"abfs", "abfss"})
-  void azureLookupsPreserveCanonicalEscapesWithoutAllowingAliases(String scheme) {
+  void azureCredentialRequestsPreserveStoredEscapesWithoutChangingSegments(String scheme) {
     String root = scheme + "://container@account.dfs.core.windows.net/root/";
-    for (String path : List.of("a%20b", "a%25b", "caf%C3%A9")) {
+    for (String path :
+        List.of("a%20b", "a%25b", "a%2Db", "a%2db", "%2520", "a%41", "caf%C3%A9", "caf%c3%a9")) {
       NormalizedURL location = NormalizedURL.from(root + path);
       location.validateCloudStoragePath();
       assertThat(location.toString()).isEqualTo(root + path);
@@ -27,11 +28,18 @@ public class NormalizedURLTest {
           .isInstanceOf(BaseException.class)
           .hasMessageContaining("must not contain percent escapes");
     }
-    for (String path : List.of("a%2Fb", "%2e%2e/other", "a%41", "caf%c3%a9")) {
+    for (String path : List.of("a%2Fb", "%2e%2e/other")) {
       assertThatThrownBy(() -> NormalizedURL.from(root + path).validateCloudStoragePath())
           .isInstanceOf(BaseException.class)
-          .hasMessageContaining("canonical path escapes");
+          .hasMessageContaining("without encoded separators or dot segments");
     }
+    assertThatThrownBy(() -> NormalizedURL.from(root + "café").validateNewCloudStoragePath())
+        .isInstanceOf(BaseException.class)
+        .hasMessageContaining("canonical path escapes");
+    assertThatThrownBy(
+            () -> NormalizedURL.from(scheme + ":relative/path").validateCloudStoragePath())
+        .isInstanceOf(BaseException.class)
+        .hasMessageContaining("hierarchical path");
   }
 
   void assertNormalizedURL(String url, String expected) {

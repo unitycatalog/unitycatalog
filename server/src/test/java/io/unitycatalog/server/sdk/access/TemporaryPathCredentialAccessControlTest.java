@@ -52,6 +52,7 @@ import io.unitycatalog.server.base.ServerConfig;
 import io.unitycatalog.server.exception.ErrorCode;
 import io.unitycatalog.server.persist.ManagedResourceType;
 import io.unitycatalog.server.persist.StorageCleanupTaskRepository;
+import io.unitycatalog.server.persist.dao.ExternalLocationDAO;
 import io.unitycatalog.server.persist.dao.StorageCleanupTaskDAO;
 import io.unitycatalog.server.persist.model.Privileges;
 import io.unitycatalog.server.persist.utils.TransactionManager;
@@ -72,6 +73,7 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.EnumSource;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.ArgumentCaptor;
 import org.mockito.Mock;
 import software.amazon.awssdk.services.sts.model.Credentials;
@@ -183,6 +185,64 @@ public class TemporaryPathCredentialAccessControlTest extends SdkAccessControlBa
         Privileges.USE_SCHEMA,
         Privileges.CREATE_TABLE,
         Privileges.CREATE_VOLUME);
+  }
+
+  @ParameterizedTest
+  @ValueSource(strings = {"?query=1", "#fragment"})
+  public void storedRootSuffixDoesNotAuthorizeAnAmbiguousCredentialRequest(String suffix) {
+    String url = TEST_EXTERNAL_LOCATION_URL + suffix;
+    hibernateConfigurator
+        .getSessionFactory()
+        .inTransaction(
+            session -> {
+              ExternalLocationDAO location =
+                  session
+                      .createSelectionQuery(
+                          "FROM ExternalLocationDAO WHERE name = :name", ExternalLocationDAO.class)
+                      .setParameter("name", TEST_EXTERNAL_LOCATION_NAME)
+                      .getSingleResult();
+              location.setUrl(url);
+            });
+    clearInvocations(mockCloudCredentialVendor);
+    for (PathOperation operation : List.of(PATH_READ, PATH_READ_WRITE, PATH_CREATE_TABLE)) {
+      TestUtils.assertApiException(
+          () ->
+              locationOwnerTempCredsApi.generateTemporaryPathCredentials(
+                  new GenerateTemporaryPathCredential().url(url).operation(operation)),
+          ErrorCode.INVALID_ARGUMENT,
+          "Cloud storage path ('" + url + "') must not contain a query or a fragment.");
+    }
+    verify(mockCloudCredentialVendor, never()).vendCredential(any());
+  }
+
+  @ParameterizedTest
+  @ValueSource(strings = {"abfs", "abfss"})
+  @SneakyThrows
+  public void storedAzureRootEscapesKeepTheirAuthorizedIdentity(String scheme) {
+    String root = scheme + "://container@account.dfs.core.windows.net/root%2Dold";
+    hibernateConfigurator
+        .getSessionFactory()
+        .inTransaction(
+            session -> {
+              ExternalLocationDAO location =
+                  session
+                      .createSelectionQuery(
+                          "FROM ExternalLocationDAO WHERE name = :name", ExternalLocationDAO.class)
+                      .setParameter("name", TEST_EXTERNAL_LOCATION_NAME)
+                      .getSingleResult();
+              location.setUrl(root);
+            });
+    clearInvocations(mockCloudCredentialVendor);
+    String path = root + "/child";
+    TemporaryCredentials response =
+        locationOwnerTempCredsApi.generateTemporaryPathCredentials(
+            new GenerateTemporaryPathCredential().url(path).operation(PATH_READ));
+    assertThat(response.getUrl()).isEqualTo(path);
+    ArgumentCaptor<CredentialContext> context = ArgumentCaptor.forClass(CredentialContext.class);
+    verify(mockCloudCredentialVendor).vendCredential(context.capture());
+    assertThat(context.getValue().getLocations()).containsExactly(NormalizedURL.from(path));
+    assertThat(context.getValue().getCredentialDAO().orElseThrow().getName())
+        .isEqualTo(TEST_CREDENTIAL_NAME);
   }
 
   @SneakyThrows

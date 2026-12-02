@@ -110,13 +110,29 @@ public class SdkTemporaryPathCredentialTest extends BaseCRUDTestWithMockCredenti
 
   @ParameterizedTest
   @ValueSource(strings = {"abfs", "abfss"})
-  public void testPathCredentialsPreserveCanonicalAzureEscapes(String scheme) throws ApiException {
-    String url = getTestCloudPath(scheme, true).replace("abfs:", scheme + ":") + "/a%20b";
-    assertTemporaryCredentials(
-        temporaryCredentialsApi.generateTemporaryPathCredentials(
-            new GenerateTemporaryPathCredential().url(url).operation(PathOperation.PATH_READ)),
-        scheme,
-        url);
+  public void testPathCredentialsPreserveStoredAzureEscapes(String scheme) throws ApiException {
+    String root = getTestCloudPath(scheme, true).replace("abfs:", scheme + ":");
+    for (String suffix : List.of("/a%20b", "/a%2Db", "/a%2db", "/%2520", "/caf%c3%a9", "/café")) {
+      String url = root + suffix;
+      assertTemporaryCredentials(
+          temporaryCredentialsApi.generateTemporaryPathCredentials(
+              new GenerateTemporaryPathCredential().url(url).operation(PathOperation.PATH_READ)),
+          scheme,
+          url);
+    }
+    for (String suffix : List.of("/a%2Fb", "/%2e%2e/other")) {
+      String url = root + suffix;
+      TestUtils.assertApiException(
+          () ->
+              temporaryCredentialsApi.generateTemporaryPathCredentials(
+                  new GenerateTemporaryPathCredential()
+                      .url(url)
+                      .operation(PathOperation.PATH_READ)),
+          ErrorCode.INVALID_ARGUMENT,
+          "Azure storage path ('"
+              + url
+              + "') must have a hierarchical path without encoded separators or dot segments.");
+    }
   }
 
   @Test

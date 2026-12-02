@@ -30,6 +30,7 @@ import java.nio.file.Path;
 import java.util.Date;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 import java.util.Optional;
 import java.util.Properties;
 import java.util.UUID;
@@ -592,12 +593,12 @@ public class ExternalLocationUtilsTest {
         "abfs://c@a.dfs.core.windows.net",
         "abfss://c@a.dfs.core.windows.net"
       })
-  public void cloudAllocationAndPathCredentialsRejectAmbiguousUris(String storage) {
+  public void cloudAllocationAndCredentialRequestsRejectAmbiguousUris(String storage) {
     for (String suffix : List.of("/orders?query=1", "/orders#fragment")) {
       NormalizedURL path = NormalizedURL.from(storage + "/root" + suffix);
       for (Runnable operation :
           List.<Runnable>of(
-              () -> externalLocationUtils.getMapResourceIdsForPath(path),
+              path::validateCloudStoragePath,
               () -> ExternalLocationUtils.validateNotOverlapWithRegisteredTables(session, path))) {
         assertThatThrownBy(operation::run)
             .isInstanceOfSatisfying(
@@ -606,6 +607,95 @@ public class ExternalLocationUtilsTest {
             .hasMessageContaining("must not contain a query or a fragment");
       }
     }
+  }
+
+  @ParameterizedTest
+  @ValueSource(
+      strings = {
+        "s3://bucket",
+        "gs://bucket",
+        "abfs://c@a.dfs.core.windows.net",
+        "abfss://c@a.dfs.core.windows.net"
+      })
+  public void storedCloudRootsRetainTheirSpellingForResourceLookup(String storage) {
+    for (String suffix :
+        List.of("?query=1", "#fragment", "/a%2Db", "/a%2db", "/%2520", "/caf%c3%a9", "/café")) {
+      UUID id = UUID.randomUUID();
+      String url = storage + "/root_" + id + suffix;
+      session.beginTransaction();
+      UUID credentialId = createCredential();
+      session.persist(
+          ExternalLocationDAO.builder()
+              .id(id)
+              .name("location_" + id)
+              .url(url)
+              .credentialId(credentialId)
+              .build());
+      session.getTransaction().commit();
+      for (boolean isStorageRoot : List.of(false, true)) {
+        assertThat(
+                externalLocationUtils.getMapResourceIdsForPath(
+                    NormalizedURL.from(url), isStorageRoot))
+            .containsExactlyEntriesOf(Map.of(SecurableType.EXTERNAL_LOCATION, id));
+      }
+      if (suffix.startsWith("/")) {
+        NormalizedURL path = NormalizedURL.from(url);
+        path.validateCloudStoragePath();
+        externalLocationUtils.validatePathAccess(path);
+      }
+    }
+  }
+
+  @ParameterizedTest
+  @ValueSource(booleans = {false, true})
+  public void azureStoredSpellingCannotSkipManagedStorageOrRetiredReservations(boolean retired) {
+    String root = "abfss://container@account.dfs.core.windows.net/warehouse";
+    String table = root + "/orders-current";
+    UUID id = UUID.randomUUID();
+    session.beginTransaction();
+    UUID credentialId = createCredential();
+    session.persist(
+        ExternalLocationDAO.builder()
+            .id(UUID.randomUUID())
+            .name("warehouse")
+            .url(root)
+            .credentialId(credentialId)
+            .build());
+    if (retired) {
+      new StorageCleanupTaskRepository(sessionFactory)
+          .create(session, ManagedResourceType.REGISTERED_TABLE, id, "orders", table);
+    } else {
+      UUID catalogId = UUID.randomUUID();
+      UUID schemaId = UUID.randomUUID();
+      session.persist(
+          CatalogInfoDAO.builder().id(catalogId).name("cat").createdAt(new Date()).build());
+      session.persist(
+          SchemaInfoDAO.builder()
+              .id(schemaId)
+              .catalogId(catalogId)
+              .name("sch")
+              .createdAt(new Date())
+              .build());
+      session.persist(
+          TableInfoDAO.builder()
+              .id(id)
+              .schemaId(schemaId)
+              .name("orders")
+              .type("MANAGED")
+              .dataSourceFormat("ICEBERG")
+              .url(table)
+              .createdAt(new Date())
+              .build());
+    }
+    session.getTransaction().commit();
+
+    NormalizedURL storedSpelling = NormalizedURL.from(root + "/orders%2Dcurrent/data");
+    storedSpelling.validateCloudStoragePath();
+    assertThatThrownBy(() -> externalLocationUtils.validatePathAccess(storedSpelling))
+        .isInstanceOfSatisfying(
+            BaseException.class,
+            e -> assertThat(e.getErrorCode()).isEqualTo(ErrorCode.PERMISSION_DENIED))
+        .hasMessageContaining(retired ? "storage cleanup" : "different storage resource");
   }
 
   @ParameterizedTest

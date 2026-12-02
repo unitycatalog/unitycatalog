@@ -115,10 +115,12 @@ The server config file is at the location `etc/conf/server.properties` (relative
     Cloud allocation roots and path-credential requests cannot contain a query or fragment. New Azure storage
     paths cannot contain percent escapes. These checks apply when external-location URLs, catalog/schema roots,
     external table and volume storage locations, managed model locations, staging locations, and deprecated
-    `storage-root.*` properties are set. Lookups and path credentials for stored Azure paths accept canonical
-    escapes such as `%20`; encoded separators, dot segments, and alternate spellings such as `%41` for `A`
-    remain invalid. S3 and GCS retain literal percent sequences in object
-    keys: keep existing roots unchanged. See the [registration and upgrade guidance](../usage/api/iceberg.md#register-an-existing-table)
+    `storage-root.*` properties are set. Lookups and path credentials retain stored Azure escapes such as
+    `%20` or `%2D`. Credential requests reject encoded separators, dot segments, and conflicting decoded
+    resource identities; cleanup reservations are checked for the decoded identity too. Resource lookups also
+    retain query/fragment suffixes on stored roots; those suffixes remain invalid in path-credential requests.
+    S3 and GCS retain literal percent sequences in object keys: keep existing roots unchanged.
+    See the [registration and upgrade guidance](../usage/api/iceberg.md#register-an-existing-table)
     before upgrading a server with unsupported stored roots.
 
     Before upgrading, check for external locations that overlap through the `abfs`/`abfss` scheme alias.

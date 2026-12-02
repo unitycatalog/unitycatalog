@@ -151,17 +151,20 @@ registration or authorization is disabled. New Azure storage paths reject percen
 Azure credential and cleanup paths decode them. These rules apply when external-location URLs,
 namespace roots, external table and volume locations, managed model and staging locations, and the
 deprecated `storage-root.*` properties are written. Azure registration rejects percent escapes in
-all embedded paths too. Lookups and path credentials for stored Azure paths accept canonical escapes
-such as `%20`, while escapes that change path segments or introduce a second spelling remain invalid.
+all embedded paths too. Lookups and path credentials retain stored Azure spellings such as `%20` or
+`%2D`. Credential requests reject escapes that change path segments or resolve to a different
+storage resource, and also check the decoded identity for cleanup reservations. Stored roots with a
+query or fragment still resolve for resource lookups; those suffixes remain invalid in path-credential
+requests.
 
 Before upgrading, check existing cloud storage roots for query/fragment suffixes and Azure roots for
 percent escapes. If either deprecated `storage-root.tables` or `storage-root.models` has one of these
 values, the server refuses to start with `INVALID_ARGUMENT`; change the setting to a supported root
 before upgrading, including any environment override. See [server configuration](../../server/configuration.md#configuration).
 For roots stored on catalog/schema or external-location rows, the Azure percent restriction applies
-to new allocation and registration. Canonical escaped roots remain available for lookup and path
-credentials. Before upgrading, reconcile external locations that overlap through the `abfs`/`abfss`
-scheme alias; startup refuses ambiguous pairs and names both locations. Keep one covering location
+to new allocation and registration. Stored roots keep their spelling for resource lookup and path
+credentials, subject to the request restrictions above. Before upgrading, reconcile external locations
+that overlap through the `abfs`/`abfss` scheme alias; startup refuses ambiguous pairs and names both locations. Keep one covering location
 with the intended credential and grants, using the earlier server while affected clients are stopped.
 Changing a deprecated default root does not
 move files or rewrite stored resource locations. Do not decode a percent escape or remove a suffix

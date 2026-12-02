@@ -95,10 +95,10 @@ public final class NormalizedURL {
   }
 
   /**
-   * Validates a cloud path used for lookup or credentials. Stored Azure paths may retain canonical
-   * escapes, but an escape must not change path segments or give one path a second spelling.
+   * Validates a cloud credential request. Azure escapes retain their stored spelling, except when
+   * decoding them would change path segments. Resource lookups do not apply request validation.
    *
-   * @throws BaseException with INVALID_ARGUMENT for a query, fragment, or ambiguous Azure escape
+   * @throws BaseException with INVALID_ARGUMENT for a query, fragment, or ambiguous Azure path
    */
   public void validateCloudStoragePath() {
     URI uri = toUri();
@@ -110,6 +110,31 @@ public final class NormalizedURL {
           this);
     }
     if (scheme == UriScheme.ABFS || scheme == UriScheme.ABFSS) {
+      ValidationUtils.checkArgument(
+          !uri.isOpaque() && !hasEncodedSeparatorOrDotSegment(uri),
+          "Azure storage path ('%s') must have a hierarchical path without encoded separators"
+              + " or dot segments.",
+          this);
+    }
+  }
+
+  /**
+   * Validates a new allocation or registration root. Azure percent escapes are rejected because
+   * credential and cleanup operations decode them; other noncanonical spellings are rejected too.
+   *
+   * @throws BaseException with INVALID_ARGUMENT for an unsupported cloud path
+   */
+  public void validateNewCloudStoragePath() {
+    URI uri = toUri();
+    UriScheme scheme = UriScheme.fromURI(uri);
+    if (scheme == UriScheme.ABFS || scheme == UriScheme.ABFSS) {
+      ValidationUtils.checkArgument(
+          !toString().contains("%"),
+          "Azure storage path ('%s') must not contain percent escapes.",
+          this);
+    }
+    validateCloudStoragePath();
+    if (scheme == UriScheme.ABFS || scheme == UriScheme.ABFSS) {
       try {
         String canonical = new URI(null, null, uri.getPath(), null).toASCIIString();
         ValidationUtils.checkArgument(
@@ -120,23 +145,6 @@ public final class NormalizedURL {
         throw new BaseException(ErrorCode.INVALID_ARGUMENT, "Invalid Azure storage path.", e);
       }
     }
-  }
-
-  /**
-   * Validates a new allocation or registration root. Azure escapes remain unsupported for new
-   * storage because credential and cleanup operations decode them.
-   *
-   * @throws BaseException with INVALID_ARGUMENT for an unsupported cloud path
-   */
-  public void validateNewCloudStoragePath() {
-    UriScheme scheme = UriScheme.fromURI(toUri());
-    if (scheme == UriScheme.ABFS || scheme == UriScheme.ABFSS) {
-      ValidationUtils.checkArgument(
-          !toString().contains("%"),
-          "Azure storage path ('%s') must not contain percent escapes.",
-          this);
-    }
-    validateCloudStoragePath();
   }
 
   /**

@@ -24,6 +24,8 @@ import io.unitycatalog.server.persist.dao.VolumeInfoDAO;
 import io.unitycatalog.server.utils.Constants;
 import io.unitycatalog.server.utils.NormalizedURL;
 import io.unitycatalog.server.utils.UriScheme;
+import java.net.URI;
+import java.net.URISyntaxException;
 import java.nio.file.Paths;
 import java.util.ArrayList;
 import java.util.Comparator;
@@ -201,17 +203,46 @@ public class ExternalLocationUtils {
   }
 
   /**
-   * Rejects cleanup reservations before path credentials are vended, in either authorization mode.
+   * Rejects cleanup reservations and conflicting Azure identities before credentials are vended, in
+   * either authorization mode.
+   *
+   * @param url the path after cloud credential-request syntax validation
    */
   public void validatePathAccess(NormalizedURL url) {
     TransactionManager.executeWithTransaction(
         sessionFactory,
         session -> {
           validateNoCleanupReservation(session, url, /* includeSubdir= */ true);
+          validateAzurePathIdentity(session, url);
           return null;
         },
         "Failed to check storage cleanup reservations",
         /* readOnly= */ true);
+  }
+
+  /** Checks the decoded Azure identity before a stored spelling can receive credentials. */
+  private void validateAzurePathIdentity(Session session, NormalizedURL url) {
+    URI uri = url.toUri();
+    UriScheme scheme = UriScheme.fromURI(uri);
+    if (scheme != UriScheme.ABFS && scheme != UriScheme.ABFSS) {
+      return;
+    }
+    NormalizedURL canonical;
+    try {
+      String path = new URI(null, null, uri.getPath(), null).toASCIIString();
+      canonical = NormalizedURL.from(uri.getScheme() + "://" + uri.getRawAuthority() + path);
+    } catch (URISyntaxException e) {
+      throw new BaseException(ErrorCode.INVALID_ARGUMENT, "Invalid Azure storage path.", e);
+    }
+    if (canonical.equals(url)) {
+      return;
+    }
+    Map<SecurableType, UUID> canonicalIds = getMapResourceIdsForPath(session, canonical);
+    if (!canonicalIds.isEmpty() && !canonicalIds.equals(getMapResourceIdsForPath(session, url))) {
+      throw new BaseException(
+          ErrorCode.PERMISSION_DENIED,
+          "Azure path spelling resolves to a different storage resource.");
+    }
   }
 
   /** A namespace storage root allocates a separate directory; it does not grant path access. */
@@ -231,7 +262,6 @@ public class ExternalLocationUtils {
 
   private Map<SecurableType, UUID> getMapResourceIdsForPath(
       Session session, NormalizedURL url, boolean isStorageRoot) {
-    url.validateCloudStoragePath();
     // 1. A raw storage root grants allocation, not broad path credentials.
     validateNoCleanupReservation(session, url, !isStorageRoot);
 
