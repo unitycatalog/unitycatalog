@@ -226,6 +226,18 @@ public class SdkTableCRUDTest extends BaseTableCRUDTest {
         "position is required for column id2");
   }
 
+  @Test
+  public void testCreateTableChecksColumnsBeforeTableExists() throws Exception {
+    // The column check runs before the existence check, so this is a 400, not a 409.
+    localTablesApi.createTable(createTableRequest("existing_table", List.of(validColumn("id", 0))));
+    CreateTable duplicateRequest =
+        createTableRequest("existing_table", List.of(validColumn("id", 0).position(null)));
+    TestUtils.assertApiException(
+        () -> localTablesApi.createTable(duplicateRequest),
+        ErrorCode.INVALID_ARGUMENT,
+        "position is required for column id");
+  }
+
   private static ColumnInfo validColumn(String name, int position) {
     return new ColumnInfo()
         .name(name)
@@ -237,25 +249,25 @@ public class SdkTableCRUDTest extends BaseTableCRUDTest {
         .nullable(true);
   }
 
+  private CreateTable createTableRequest(String tableName, List<ColumnInfo> columns)
+      throws Exception {
+    return new CreateTable()
+        .name(tableName)
+        .catalogName(TestUtils.CATALOG_NAME)
+        .schemaName(TestUtils.SCHEMA_NAME)
+        .columns(columns)
+        .tableType(TableType.EXTERNAL)
+        .dataSourceFormat(DataSourceFormat.DELTA)
+        .storageLocation(Files.createTempDirectory(testDirectoryRoot, "table").toString());
+  }
+
   private void assertCreateTableRejectsColumns(
       String tableName, List<ColumnInfo> columns, String expectedMessage) throws Exception {
-    CreateTable createTableRequest =
-        new CreateTable()
-            .name(tableName)
-            .catalogName(TestUtils.CATALOG_NAME)
-            .schemaName(TestUtils.SCHEMA_NAME)
-            .columns(columns)
-            .tableType(TableType.EXTERNAL)
-            .dataSourceFormat(DataSourceFormat.DELTA)
-            .storageLocation(Files.createTempDirectory(testDirectoryRoot, "table").toString());
-
-    assertThatExceptionOfType(ApiException.class)
-        .isThrownBy(() -> localTablesApi.createTable(createTableRequest))
-        .satisfies(
-            ex ->
-                assertThat(ex.getCode())
-                    .isEqualTo(ErrorCode.INVALID_ARGUMENT.getHttpStatus().code()))
-        .withMessageContaining(expectedMessage);
+    CreateTable createTableRequest = createTableRequest(tableName, columns);
+    TestUtils.assertApiException(
+        () -> localTablesApi.createTable(createTableRequest),
+        ErrorCode.INVALID_ARGUMENT,
+        expectedMessage);
     assertThat(
             tableOperations.listTables(
                 TestUtils.CATALOG_NAME, TestUtils.SCHEMA_NAME, Optional.empty()))
