@@ -212,7 +212,9 @@ public class DeltaKernelUtils {
       conf.set("fs.s3.impl", "org.apache.hadoop.fs.s3a.S3AFileSystem");
       // Hadoop caches a file system by scheme, bucket and user, not by endpoint or keys, so a
       // cached one could keep the endpoint and keys of an earlier table in the same bucket name.
+      // The setting is per scheme, so both schemes need it.
       conf.set("fs.s3a.impl.disable.cache", "true");
+      conf.set("fs.s3.impl.disable.cache", "true");
       conf.set("fs.s3a.path.style.access", "true");
       if (s3Compatible != null) {
         // At the table's bucket scope, since a bucket option in core-site.xml overrides the global
