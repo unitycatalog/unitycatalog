@@ -514,9 +514,15 @@ extraProperties:
 ```
 
 They come after the chart's own properties, so they override them, except the connection
-driver, URL, user and password, which come from `db.type` and the database's config. The
-server passes each `hibernate.hikari.*` property to its connection pool. Not used with
-`overrideConfig`.
+driver, URL, user (or username) and password, which come from `db.type` and the database's
+config. The server passes each `hibernate.hikari.*` property to its connection pool, so
+advanced ones such as `hibernate.hikari.dataSourceClassName` and
+`hibernate.hikari.dataSource.*` can change the database the server connects to. Setting
+this together with `overrideConfig` fails the render.
+
+Names and values must be printable ASCII without `$` or a backslash; a name cannot contain
+whitespace, `=` or `:`, or start with `#` or `!`, and a value cannot start with a space.
+Values are written to a ConfigMap, so keep secrets out of them.
 </td>
 		</tr>
 		<tr>

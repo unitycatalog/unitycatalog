@@ -366,15 +366,39 @@ jobs:
             [ "$(sed -n 's/^ *hibernate\.show_sql=//p' <<<"$out" | tail -n 1)" = true ]
           done
           # The connection properties come from the database's values, and the file is read with Properties.load.
-          # A values file, since --set reads = and a backslash itself.
-          for entry in '"hibernate.connection.url": x' '"hibernate.connection.password": x' '"bad key": x' \
-            '"key=x": x' '"key:x": x' '"key": "a$b"' '"key": "a\\b"'; do
+          # A values file, since --set reads = and a backslash itself. Each line: a YAML entry, then | and
+          # a fragment of the message it must fail with.
+          while IFS='|' read -r entry want; do
             printf 'server:\n  db:\n    extraProperties:\n      %s\n' "$entry" > "$extra_file"
             if err="$(helm template uc helm -f helm/ci/postgresql-values.yaml -f "$extra_file" 2>&1)"; then
               echo "::error::server.db.extraProperties accepted $entry"; exit 1
             fi
-            grep -qF 'server.db.extraProperties.' <<<"$err"
-          done
+            grep -qF "$want" <<<"$err" || { echo "::error::$entry failed without '$want': $err"; exit 1; }
+          done <<'EOF'
+          "hibernate.connection.driver_class": x|"hibernate.connection.driver_class" is set by the chart
+          "hibernate.connection.url": x|"hibernate.connection.url" is set by the chart
+          "hibernate.connection.user": x|"hibernate.connection.user" is set by the chart
+          "hibernate.connection.username": x|"hibernate.connection.username" is set by the chart
+          "hibernate.connection.password": x|"hibernate.connection.password" is set by the chart
+          "key": null|the value of "key" must be a string, number or boolean
+          "key": {a: b}|the value of "key" must be a string, number or boolean
+          "key": [a]|the value of "key" must be a string, number or boolean
+          "": x|the name "" must not
+          "#key": x|the name "#key" must not
+          "!key": x|the name "!key" must not
+          "bad key": x|the name "bad key" must not
+          "key=x": x|the name "key=x" must not
+          "key:x": x|the name "key:x" must not
+          "key$x": x|the name "key$x" must not
+          "key\\x": x|the name "key\\x" must not
+          "key\u0001": x|the name "key\x01" must not
+          "kéy": x|the name "kéy" must not
+          "key": " x"|the value of "key" must not
+          "key": "a$b"|the value of "key" must not
+          "key": "a\\b"|the value of "key" must not
+          "key": "a\nb"|the value of "key" must not
+          "key": "é"|the value of "key" must not
+          EOF
           printf 'server:\n  db:\n    extraProperties:\n      hibernate.hikari.maximumPoolSize: 5\n' > "$extra_file"
           if err="$(helm template uc helm -f "$extra_file" \
             --set-string 'server.db.overrideConfig=hibernate.connection.url=jdbc\:h2\:mem\:uc' 2>&1)"; then

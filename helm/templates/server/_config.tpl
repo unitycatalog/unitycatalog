@@ -115,15 +115,25 @@ org.hibernate.SQL=INFO
 org.hibernate.type.descriptor.sql.BasicBinder=TRACE
 
 {{- range $key, $value := .Values.server.db.extraProperties }}
-{{- if has $key (list "hibernate.connection.driver_class" "hibernate.connection.url" "hibernate.connection.user" "hibernate.connection.password") }}
-{{- fail (printf "server.db.extraProperties.%s is set by the chart: use server.db.type and the database's config, and passwordSecretName for the password" $key) }}
+{{- /* The server reads hibernate.connection.username before hibernate.connection.user. */}}
+{{- if has $key (list "hibernate.connection.driver_class" "hibernate.connection.url" "hibernate.connection.user" "hibernate.connection.username" "hibernate.connection.password") }}
+{{- fail (printf "server.db.extraProperties: %q is set by the chart: use server.db.type and the database's config, and passwordSecretName for the password" $key) }}
 {{- end }}
-{{- /* The init container runs envsubst on the file, and the server reads it with Properties.load. */}}
-{{- if or (regexMatch "[\\s=:$\\\\[:cntrl:]]" $key) (regexMatch "[$\\\\[:cntrl:]]" (toString $value)) }}
-{{- fail (printf "server.db.extraProperties.%q: a name cannot contain whitespace, = or :, and neither a name nor a value can contain $, a backslash or a control character" $key) }}
+{{- if not (has (kindOf $value) (list "string" "bool" "float64" "int64" "int")) }}
+{{- fail (printf "server.db.extraProperties: the value of %q must be a string, number or boolean: write a dotted property name as one key, not as nested maps" $key) }}
 {{- end }}
-{{- /* A YAML number is a float64, which prints a large whole number as 1.8e+06. */}}
-{{ $key }}={{ if and (kindIs "float64" $value) (eq $value (float64 (int64 $value))) }}{{ int64 $value }}{{ else }}{{ $value }}{{ end }}
+{{- /*
+  The init container runs envsubst on the file, and the server reads it with Properties.load, which
+  decodes ISO-8859-1, drops a leading space in a value, and reads a line starting with # or ! as a comment.
+*/}}
+{{- if regexMatch "^$|^[#!]|[\\s=:$\\\\]|[^ -~]" $key }}
+{{- fail (printf "server.db.extraProperties: the name %q must not be empty or start with # or !, and must be printable ASCII without whitespace, =, :, $ or a backslash" $key) }}
+{{- end }}
+{{- if regexMatch "^ |[$\\\\]|[^ -~]" (toString $value) }}
+{{- fail (printf "server.db.extraProperties: the value of %q must not start with a space, and must be printable ASCII without $ or a backslash" $key) }}
+{{- end }}
+{{- /* A YAML number is a float64, which prints a large whole number as 1.8e+06; toJson prints 1800000. */}}
+{{ $key }}={{ if kindIs "float64" $value }}{{ toJson $value }}{{ else }}{{ $value }}{{ end }}
 {{- end }}
 {{- end }}
 
