@@ -448,11 +448,13 @@ public class CloudCredentialVendorTest {
 
   private static final String S3_ENDPOINT = "http://storage.example.com:9000";
   private static final String COMPAT_PATH = "s3://compat-bucket/data";
-  // What every vend for COMPAT_PATH carries beside the keys: the location's endpoint, the region
-  // the
-  // storage reports, and virtual-hosted requests, as the location does not say otherwise.
+  // What every vend for COMPAT_PATH carries beside the keys: the location's id and endpoint, the
+  // region the storage reports, and virtual-hosted requests, as the location does not say
+  // otherwise.
+  private static final UUID COMPAT_LOCATION_ID = UUID.randomUUID();
   private static final ExternalLocationSettings COMPAT_SETTINGS =
       new ExternalLocationSettings()
+          .externalLocationId(COMPAT_LOCATION_ID.toString())
           .s3Compatible(
               new S3CompatibleSettings()
                   .endpoint(S3_ENDPOINT)
@@ -469,6 +471,7 @@ public class CloudCredentialVendorTest {
                 dao ->
                     new LocationCredential(
                         ExternalLocationDAO.builder()
+                            .id(COMPAT_LOCATION_ID)
                             .name("location")
                             .endpoint(
                                 dao.getCredentialType() == CredentialType.S3_COMPATIBLE
@@ -497,6 +500,7 @@ public class CloudCredentialVendorTest {
               Optional.of(
                   new LocationCredential(
                       ExternalLocationDAO.builder()
+                          .id(COMPAT_LOCATION_ID)
                           .name("location")
                           .endpoint(S3_ENDPOINT)
                           .pathStyleAccess(isPathStyle)

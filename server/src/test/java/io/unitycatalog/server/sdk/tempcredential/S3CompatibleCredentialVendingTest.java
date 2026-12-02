@@ -86,6 +86,8 @@ import org.junit.jupiter.api.Test;
 public class S3CompatibleCredentialVendingTest extends BaseCRUDTest {
   private static final String BUCKET = "vending-bucket";
 
+  // The external location covering every path of the test, which each vend names.
+  private String locationId;
   private TestStorage storage;
   private String root;
   private ApiClient apiClient;
@@ -138,16 +140,18 @@ public class S3CompatibleCredentialVendingTest extends BaseCRUDTest {
                           .accessKeyId(storage.accessKeyId())
                           .secretAccessKey(storage.secretAccessKey())
                           .roleArn(storage.roleArn().orElse(null))));
-      new ExternalLocationsApi(apiClient)
-          .createExternalLocation(
-              new CreateExternalLocation()
-                  .name("vending_location")
-                  .url("s3://" + BUCKET)
-                  .credentialName("vending_credential")
-                  .endpoint(storage.s3Endpoint())
-                  // The harness reaches its storage at 127.0.0.1, so no bucket host name
-                  // resolves.
-                  .pathStyleAccess(true));
+      locationId =
+          new ExternalLocationsApi(apiClient)
+              .createExternalLocation(
+                  new CreateExternalLocation()
+                      .name("vending_location")
+                      .url("s3://" + BUCKET)
+                      .credentialName("vending_credential")
+                      .endpoint(storage.s3Endpoint())
+                      // The harness reaches its storage at 127.0.0.1, so no bucket host name
+                      // resolves.
+                      .pathStyleAccess(true))
+              .getId();
       catalogOperations.createCatalog(
           new CreateCatalog().name(CATALOG_NAME).storageRoot(root + "/managed"));
       new SchemasApi(apiClient)
@@ -263,6 +267,8 @@ public class S3CompatibleCredentialVendingTest extends BaseCRUDTest {
     if (aws == null) {
       aws = new AwsCredentials();
     }
+    assertThat(credentials.getExternalLocationSettings().getExternalLocationId())
+        .isEqualTo(locationId);
     S3CompatibleSettings s3Compatible = credentials.getExternalLocationSettings().getS3Compatible();
     assertThat(s3Compatible.getEndpoint()).isEqualTo(storage.s3Endpoint());
     assertThat(s3Compatible.getRegion()).isNotBlank();

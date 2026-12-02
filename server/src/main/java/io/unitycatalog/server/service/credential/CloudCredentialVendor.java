@@ -93,6 +93,7 @@ public class CloudCredentialVendor implements AutoCloseable {
         .map(
             endpoint ->
                 new ExternalLocationSettings()
+                    .externalLocationId(context.getExternalLocationId().orElse(null))
                     .s3Compatible(
                         new S3CompatibleSettings()
                             .endpoint(endpoint)

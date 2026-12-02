@@ -69,10 +69,19 @@ public class SdkExternalLocationCRUDTest extends BaseExternalLocationCRUDTest {
     String endpointA = "http://storage-a.invalid:9000";
     String endpointB = "http://storage-b.invalid:9000";
     createCompatCredential(COMPAT_CREDENTIAL_NAME);
-    createLocation("el_a", "s3://shared-bucket/a", COMPAT_CREDENTIAL_NAME, endpointA);
-    createLocation("el_b", "s3://shared-bucket/b", COMPAT_CREDENTIAL_NAME, endpointB);
+    String idA =
+        createLocation("el_a", "s3://shared-bucket/a", COMPAT_CREDENTIAL_NAME, endpointA).getId();
+    String idB =
+        createLocation("el_b", "s3://shared-bucket/b", COMPAT_CREDENTIAL_NAME, endpointB).getId();
     assertThat(vendedS3Endpoint("s3://shared-bucket/a/t")).isEqualTo(endpointA);
     assertThat(vendedS3Endpoint("s3://shared-bucket/b/t")).isEqualTo(endpointB);
+    // The vend names the location behind the shared credential.
+    assertThat(
+            vended("s3://shared-bucket/a/t").getExternalLocationSettings().getExternalLocationId())
+        .isEqualTo(idA);
+    assertThat(
+            vended("s3://shared-bucket/b/t").getExternalLocationSettings().getExternalLocationId())
+        .isEqualTo(idB);
 
     // Updating the location's endpoint moves every path under it, for example to the storage's new
     // host name, vended as stored, with its scheme and host in lowercase.
