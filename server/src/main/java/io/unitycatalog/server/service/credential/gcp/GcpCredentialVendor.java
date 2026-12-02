@@ -2,6 +2,7 @@ package io.unitycatalog.server.service.credential.gcp;
 
 import static java.lang.String.format;
 
+import com.google.api.client.http.HttpResponseException;
 import com.google.auth.Retryable;
 import com.google.auth.http.HttpTransportFactory;
 import com.google.auth.oauth2.AccessToken;
@@ -18,6 +19,7 @@ import io.unitycatalog.server.model.GcpServiceAccountKeyResponse;
 import io.unitycatalog.server.persist.dao.CredentialDAO;
 import io.unitycatalog.server.persist.secret.CredentialSecretStore;
 import io.unitycatalog.server.service.credential.CredentialContext;
+import io.unitycatalog.server.utils.GcpApplicationDefaultCredentials;
 import io.unitycatalog.server.utils.GcpServiceAccountKeys;
 import io.unitycatalog.server.utils.NormalizedURL;
 import io.unitycatalog.server.utils.ServerProperties;
@@ -25,6 +27,7 @@ import java.io.IOException;
 import java.net.URI;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
@@ -47,11 +50,23 @@ public class GcpCredentialVendor {
       new ConcurrentHashMap<>();
   private final CredentialSecretStore secretStore;
   private final Function<GcpServiceAccountKeyRequest, GcpCredentialGenerator> keyGenerators;
+  private final GcpApplicationDefaultCredentials defaultCredentials;
+  private final GcpCredentialGenerator serverIdentityGenerator;
   // How Google's token endpoints are reached, or null for the library's default; tests pass a mock.
   private final HttpTransportFactory transportFactory;
 
   public GcpCredentialVendor(ServerProperties serverProperties) {
-    this(serverProperties, CredentialSecretStore.from(serverProperties), null);
+    this(serverProperties, GcpApplicationDefaultCredentials.DEFAULT);
+  }
+
+  public GcpCredentialVendor(
+      ServerProperties serverProperties, GcpApplicationDefaultCredentials defaultCredentials) {
+    this(
+        serverProperties,
+        CredentialSecretStore.from(serverProperties),
+        null,
+        defaultCredentials,
+        null);
   }
 
   /**
@@ -63,7 +78,12 @@ public class GcpCredentialVendor {
       ServerProperties serverProperties,
       CredentialSecretStore secretStore,
       Function<GcpServiceAccountKeyRequest, GcpCredentialGenerator> keyGenerators) {
-    this(serverProperties, secretStore, keyGenerators, null);
+    this(
+        serverProperties,
+        secretStore,
+        keyGenerators,
+        GcpApplicationDefaultCredentials.DEFAULT,
+        null);
   }
 
   /**
@@ -75,20 +95,47 @@ public class GcpCredentialVendor {
       CredentialSecretStore secretStore,
       Function<GcpServiceAccountKeyRequest, GcpCredentialGenerator> keyGenerators,
       HttpTransportFactory transportFactory) {
+    this(
+        serverProperties,
+        secretStore,
+        keyGenerators,
+        GcpApplicationDefaultCredentials.DEFAULT,
+        transportFactory);
+  }
+
+  /**
+   * @param defaultCredentials loads the server's Application Default Credentials for {@code
+   *     gcp_server_identity} credentials
+   * @param transportFactory how the stored key signs in and how its token is downscoped, or null
+   *     for the library's default; tests pass one that does not call Google
+   */
+  GcpCredentialVendor(
+      ServerProperties serverProperties,
+      CredentialSecretStore secretStore,
+      Function<GcpServiceAccountKeyRequest, GcpCredentialGenerator> keyGenerators,
+      GcpApplicationDefaultCredentials defaultCredentials,
+      HttpTransportFactory transportFactory) {
     this.gcsConfigurations = serverProperties.getGcsConfigurations();
     this.secretStore = secretStore;
     this.keyGenerators = keyGenerators != null ? keyGenerators : this::createKeyGenerator;
+    this.defaultCredentials =
+        Objects.requireNonNullElse(defaultCredentials, GcpApplicationDefaultCredentials.DEFAULT);
     this.transportFactory = transportFactory;
+    this.serverIdentityGenerator = createServerIdentityGenerator();
   }
 
   public AccessToken vendGcpCredential(CredentialContext credentialContext) {
     Optional<CredentialDAO> credentialDAO = credentialContext.getCredentialDAO();
     if (credentialDAO.isPresent()) {
-      // The storage credential of the external location holds the service account key.
       CredentialDAO dao = credentialDAO.get();
-      GcpServiceAccountKeyRequest key = storedKey(dao);
+      GcpCredentialGenerator generator =
+          dao.getCredentialType() == CredentialDAO.CredentialType.GCP_SERVER_IDENTITY
+              ? serverIdentityGenerator
+              // The storage credential of the external location holds the service account key (or
+              // is a non-GCP credential type that storedKey rejects without naming the credential).
+              : keyGenerators.apply(storedKey(dao));
       try {
-        return keyGenerators.apply(key).generate(credentialContext);
+        return generator.generate(credentialContext);
       } catch (BaseException e) {
         // The caller gets a message without the credential; the administrator gets it here.
         LOGGER.warn(
@@ -167,6 +214,22 @@ public class GcpCredentialVendor {
                 ? ServiceAccountCredentials.fromStream(Files.localInput(path).newStream())
                 : GoogleCredentials.getApplicationDefault(),
         GcpCredentialVendor::credentialError);
+  }
+
+  private GcpCredentialGenerator createServerIdentityGenerator() {
+    return new ServiceAccountCredentialGenerator(
+        () -> {
+          try {
+            return defaultCredentials.load();
+          } catch (IOException | RuntimeException e) {
+            throw new BaseException(
+                ErrorCode.FAILED_PRECONDITION,
+                "The server has no usable Google Cloud Application Default Credentials. Contact the"
+                    + " server administrator.",
+                e);
+          }
+        },
+        GcpCredentialVendor::serverIdentityError);
   }
 
   private GcpCredentialGenerator createKeyGenerator(GcpServiceAccountKeyRequest key) {
@@ -304,7 +367,7 @@ public class GcpCredentialVendor {
    * invalid, for example because the access boundary is over its size limit, the location is the
    * cause, so the error is {@code INVALID_ARGUMENT}.
    */
-  static BaseException credentialError(IOException e) {
+  static BaseException credentialError(Exception e) {
     // The token service's OAuth error, formatted by google-auth as "Error code <code>: <text>".
     if (e.getMessage() != null && e.getMessage().startsWith("Error code invalid_request")) {
       return new BaseException(
@@ -334,13 +397,37 @@ public class GcpCredentialVendor {
    * No message names an account or key, since whoever asks for access may not be allowed to read
    * the credential.
    */
-  static BaseException storedKeyError(IOException e) {
+  static BaseException storedKeyError(Exception e) {
+    return gcpTokenError(
+        e,
+        "Google rejected the service account key of the storage credential for this location:"
+            + " it may have been disabled, deleted or revoked. Contact the server administrator.",
+        /* checkMetadataErrors= */ false);
+  }
+
+  /**
+   * Maps a failure to get a downscoped token using the server's Application Default Credentials.
+   * Same error classification as {@link #storedKeyError}, plus Compute Engine metadata 401/403/404
+   * (unauthorized/forbidden or no service account / scopes on the instance) as {@code
+   * FAILED_PRECONDITION}.
+   */
+  static BaseException serverIdentityError(Exception e) {
+    return gcpTokenError(
+        e,
+        "Google rejected the server's Google Cloud credentials for this location. Contact the"
+            + " server administrator.",
+        /* checkMetadataErrors= */ true);
+  }
+
+  private static BaseException gcpTokenError(
+      Exception e, String rejectedCredentialsMessage, boolean checkMetadataErrors) {
     if (String.valueOf(e.getMessage()).startsWith("Error code invalid_request")) {
       return credentialError(e);
     }
-    // Google's answer to the key is in the causes: the downscoping step reports only that it could
-    // not refresh the source credential. The strings are the error codes and descriptions of
-    // Google's OAuth token endpoint, as google-auth puts them in its exception messages.
+    // Google's answer to the source credential is in the causes: the downscoping step reports only
+    // that it could not refresh the source credential. The strings are the error codes and
+    // descriptions of Google's OAuth token endpoint, as google-auth puts them in its exception
+    // messages.
     String reasons = causeMessages(e);
     // invalid_grant also means the server's clock is off, which the key cannot fix.
     if (reasons.contains("Token must be a short-lived token")) {
@@ -352,10 +439,30 @@ public class GcpCredentialVendor {
     if (reasons.contains("invalid_grant")
         || reasons.contains("invalid_client")
         || reasons.contains("unauthorized_client")) {
+      return new BaseException(ErrorCode.FAILED_PRECONDITION, rejectedCredentialsMessage, e);
+    }
+    if (checkMetadataErrors
+        && (reasons.contains("Error code 401 trying to get security access token")
+            || reasons.contains("Error code 403 trying to get security access token"))) {
+      return new BaseException(ErrorCode.FAILED_PRECONDITION, rejectedCredentialsMessage, e);
+    }
+    if (checkMetadataErrors
+        && reasons.contains("Error code 404 trying to get security access token")) {
       return new BaseException(
           ErrorCode.FAILED_PRECONDITION,
-          "Google rejected the service account key of the storage credential for this location:"
-              + " it may have been disabled, deleted or revoked. Contact the server administrator.",
+          "The server's Compute Engine instance has no service account or permission scopes for"
+              + " Google Cloud Storage. Contact the server administrator.",
+          e);
+    }
+    // STS converts JSON error responses to OAuthException with isRetryable() == false and no
+    // HttpResponseException in the cause chain, so transient OAuth error codes must be classified
+    // as UNAVAILABLE before checking Retryable.
+    if (reasons.contains("Error code temporarily_unavailable")
+        || reasons.contains("Error code server_error")
+        || reasons.contains("Error code internal_failure")) {
+      return new BaseException(
+          ErrorCode.UNAVAILABLE,
+          "Could not get a Google access token for this location. Try again.",
           e);
     }
     if (isPermanentFailure(e)) {
@@ -371,9 +478,16 @@ public class GcpCredentialVendor {
         e);
   }
 
-  /** Whether google-auth says that asking again cannot succeed, e.g. an HTTP 403 or 400. */
+  /**
+   * Whether the failure is permanent and asking again cannot succeed: a non-retryable 4xx {@link
+   * HttpResponseException} (excluding 408 and 429) or a {@link Retryable} marked non-retryable.
+   */
   private static boolean isPermanentFailure(Throwable failure) {
     for (Throwable cause = failure; cause != null; cause = cause.getCause()) {
+      if (cause instanceof HttpResponseException response) {
+        int status = response.getStatusCode();
+        return status >= 400 && status < 500 && status != 408 && status != 429;
+      }
       if (cause instanceof Retryable retryable && !retryable.isRetryable()) {
         return true;
       }
@@ -406,10 +520,10 @@ public class GcpCredentialVendor {
 
   private final class ServiceAccountCredentialGenerator implements GcpCredentialGenerator {
     private final CredentialsSource source;
-    private final Function<IOException, BaseException> errorMapper;
+    private final Function<Exception, BaseException> errorMapper;
 
     private ServiceAccountCredentialGenerator(
-        CredentialsSource source, Function<IOException, BaseException> errorMapper) {
+        CredentialsSource source, Function<Exception, BaseException> errorMapper) {
       this.source = source;
       this.errorMapper = errorMapper;
     }
@@ -418,8 +532,16 @@ public class GcpCredentialVendor {
     public AccessToken generate(CredentialContext context) {
       try {
         GoogleCredentials creds = source.load();
-        return downscopeGcpCreds(creds.createScoped(INITIAL_SCOPES), context).refreshAccessToken();
-      } catch (IOException e) {
+        OAuth2Credentials scoped = downscopeGcpCreds(creds.createScoped(INITIAL_SCOPES), context);
+        try {
+          return scoped.refreshAccessToken();
+        } catch (NullPointerException | ClassCastException e) {
+          throw new BaseException(
+              ErrorCode.UNAVAILABLE,
+              "Google returned an invalid token-service response. Try again.",
+              e);
+        }
+      } catch (IOException | IllegalStateException e) {
         throw errorMapper.apply(e);
       }
     }
