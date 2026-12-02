@@ -56,10 +56,9 @@ public class RepositoryUtils {
    * <p>The row is locked first and read second. Refreshing the entity under the lock would load its
    * columns with an outer join, and on PostgreSQL Hibernate locks such a query in a separate
    * statement after the read, so a commit that waited for the lock would continue on the state it
-   * read before the other commit landed. The re-read is a locking read as well: on MySQL's default
-   * REPEATABLE READ, a plain read returns the snapshot the transaction took at its first read,
-   * which can be from before the other commit. A table deleted while this waited for the lock is
-   * reported as {@link ErrorCode#TABLE_NOT_FOUND}.
+   * read before the other commit landed. The re-read is a locking read as well (see {@link
+   * #refreshUnderLock}). A table deleted while this waited for the lock is reported as {@link
+   * ErrorCode#TABLE_NOT_FOUND}.
    *
    * @param session the Hibernate session running the commit transaction
    * @param dao the table row to lock; re-read after the lock is held
@@ -75,16 +74,16 @@ public class RepositoryUtils {
       ErrorCode lockContentionError) {
     String tableName = tableFullNameForLogging.orElseGet(tableId::toString);
     try {
-      TableInfoDAO locked =
+      UUID locked =
           session
-              .createSelectionQuery("from TableInfoDAO where id = :id", TableInfoDAO.class)
+              .createSelectionQuery("select id from TableInfoDAO where id = :id", UUID.class)
               .setParameter("id", dao.getId())
               .setHibernateLockMode(LockMode.PESSIMISTIC_WRITE)
               .getSingleResultOrNull();
       if (locked == null) {
         throw new BaseException(ErrorCode.TABLE_NOT_FOUND, "Table not found: " + tableName);
       }
-      session.refresh(dao, LockMode.PESSIMISTIC_WRITE);
+      refreshUnderLock(session, dao);
     } catch (RuntimeException e) {
       // The lock query wraps Hibernate's lock exception in a JPA one, so check the cause as well.
       // A deadlock victim arrives as OptimisticLockException wrapping LockAcquisitionException.
@@ -173,17 +172,34 @@ public class RepositoryUtils {
     return unavailableOnLockFailure(
         description,
         () -> {
-          SelectionQuery<T> query =
+          SelectionQuery<UUID> query =
               session.createSelectionQuery(
-                  "from " + type.getSimpleName() + " where " + predicate(key), type);
+                  "select id from " + type.getSimpleName() + " where " + predicate(key),
+                  UUID.class);
           bindKey(query, id, key);
-          T locked = query.setHibernateLockMode(LockMode.PESSIMISTIC_WRITE).getSingleResultOrNull();
-          if (locked != null) {
-            // The locking query returns an entity already in the session as it was first read.
-            session.refresh(locked, LockMode.PESSIMISTIC_WRITE);
+          if (query.setHibernateLockMode(LockMode.PESSIMISTIC_WRITE).getSingleResultOrNull()
+              == null) {
+            return null;
           }
+          // An entity already in the session is returned as it was first read.
+          T locked = session.find(type, id);
+          refreshUnderLock(session, locked);
           return locked;
         });
+  }
+
+  /**
+   * Re-reads {@code entity} with a locking read once a query that selects only its id has locked
+   * its row. On MySQL's default REPEATABLE READ a plain read returns the snapshot the transaction
+   * took at its first read, which can be from before a commit that held the lock. Hibernate makes
+   * no locking read for an entity it already holds locked: a locking query that returned the entity
+   * itself would leave this refresh a plain read. An entity already locked was re-read here under
+   * the same lock earlier in the transaction, so it is current.
+   */
+  private static void refreshUnderLock(Session session, Object entity) {
+    if (session.getCurrentLockMode(entity).lessThan(LockMode.PESSIMISTIC_WRITE)) {
+      session.refresh(entity, LockMode.PESSIMISTIC_WRITE);
+    }
   }
 
   /**

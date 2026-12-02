@@ -7,6 +7,8 @@ import static org.mockito.Mockito.RETURNS_DEEP_STUBS;
 import static org.mockito.Mockito.RETURNS_SELF;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 import io.unitycatalog.server.exception.BaseException;
@@ -68,10 +70,10 @@ public class RepositoryUtilsTest {
         .toArray(RuntimeException[]::new);
   }
 
-  /** The row-lock query that lockTableForCommit and lockByKey run on {@code session}. */
+  /** The row-lock query, selecting the row's id, that lockTableForCommit and lockByKey run. */
   @SuppressWarnings("unchecked")
-  private static SelectionQuery<TableInfoDAO> lockQuery(Session session) {
-    SelectionQuery<TableInfoDAO> query = mock(SelectionQuery.class, RETURNS_SELF);
+  private static SelectionQuery<UUID> lockQuery(Session session) {
+    SelectionQuery<UUID> query = mock(SelectionQuery.class, RETURNS_SELF);
     when(session.createSelectionQuery(any(String.class), any(Class.class))).thenReturn(query);
     return query;
   }
@@ -118,7 +120,8 @@ public class RepositoryUtilsTest {
   public void lockFailureOnTheReReadRaisesTheCallerSuppliedError(RuntimeException lockFailure) {
     Session session = mock();
     TableInfoDAO dao = mock();
-    when(lockQuery(session).getSingleResultOrNull()).thenReturn(dao);
+    when(lockQuery(session).getSingleResultOrNull()).thenReturn(TABLE_ID);
+    when(session.getCurrentLockMode(dao)).thenReturn(LockMode.READ);
     doThrow(lockFailure).when(session).refresh(dao, LockMode.PESSIMISTIC_WRITE);
 
     assertThatThrownBy(
@@ -135,6 +138,23 @@ public class RepositoryUtilsTest {
               assertThat(e.getErrorCode()).isEqualTo(ErrorCode.COMMIT_STATE_UNKNOWN);
               assertThat(e.getCause()).isSameAs(lockFailure);
             });
+  }
+
+  /**
+   * An entity this transaction already holds locked was re-read under that lock. Refreshing it
+   * again would be a plain read, which on MySQL's REPEATABLE READ returns an older snapshot.
+   */
+  @Test
+  public void anAlreadyLockedTableIsNotReRead() {
+    Session session = mock();
+    TableInfoDAO dao = mock();
+    when(lockQuery(session).getSingleResultOrNull()).thenReturn(TABLE_ID);
+    when(session.getCurrentLockMode(dao)).thenReturn(LockMode.PESSIMISTIC_WRITE);
+
+    RepositoryUtils.lockTableForCommit(
+        session, dao, TABLE_ID, Optional.empty(), ErrorCode.COMMIT_STATE_UNKNOWN);
+
+    verify(session, never()).refresh(any(), any(LockMode.class));
   }
 
   /**
@@ -252,7 +272,9 @@ public class RepositoryUtilsTest {
   public void lockByKeyReportsALockFailureOnTheReReadAsUnavailable(RuntimeException lockFailure) {
     Session session = mock();
     TableInfoDAO dao = mock();
-    when(lockQuery(session).getSingleResultOrNull()).thenReturn(dao);
+    when(lockQuery(session).getSingleResultOrNull()).thenReturn(TABLE_ID);
+    when(session.find(TableInfoDAO.class, TABLE_ID)).thenReturn(dao);
+    when(session.getCurrentLockMode(dao)).thenReturn(LockMode.READ);
     doThrow(lockFailure).when(session).refresh(dao, LockMode.PESSIMISTIC_WRITE);
 
     assertThatThrownBy(
