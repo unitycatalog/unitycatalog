@@ -11,6 +11,7 @@ import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.clearInvocations;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
@@ -37,6 +38,7 @@ import io.unitycatalog.server.auth.decorator.UnityAccessEvaluator;
 import io.unitycatalog.server.exception.BaseException;
 import io.unitycatalog.server.exception.ErrorCode;
 import io.unitycatalog.server.model.TableInfo;
+import io.unitycatalog.server.persist.TableRepository.TableHierarchy;
 import io.unitycatalog.server.persist.dao.CatalogInfoDAO;
 import io.unitycatalog.server.persist.dao.SchemaInfoDAO;
 import io.unitycatalog.server.persist.dao.TableInfoDAO;
@@ -178,6 +180,40 @@ class OpaAuthorizerTest {
     assertThat(authorizer.authorize(principal, TABLE, table, SELECT)).isFalse();
     assertThat(requests).hasSize(2);
     verifyNoInteractions(nativeAuthorizer);
+  }
+
+  @Test
+  void tableExistenceSendsCapturedCanonicalNamesForEveryHierarchyLevel() throws Exception {
+    TableHierarchy hierarchy =
+        new TableHierarchy(table, catalog, schema, "Orders", "Analytics", "Reports");
+    ResultFilter filter =
+        new ResultFilter(
+            new UnityAccessEvaluator(authorizer, true),
+            principal,
+            "#authorize(#principal, #catalog, USE_CATALOG) && #authorizeAny(#principal, #schema,"
+                + " USE_SCHEMA) && #authorizeAll(#principal, #table, SELECT)",
+            "",
+            Map.of(),
+            Map.of(),
+            mock(KeyMapper.class));
+
+    filter.authorizeResolved(hierarchy);
+
+    assertThat(requests)
+        .extracting(r -> r.body().at("/input/resource/name").textValue())
+        .containsExactly("Analytics", "Reports", "Orders");
+    assertThat(requests.get(0).body().at("/input/resource/parents").size()).isZero();
+    assertThat(requests.get(1).body().at("/input/resource/parents/0/name").textValue())
+        .isEqualTo("Analytics");
+    JsonNode tableResource = requests.get(2).body().at("/input/resource");
+    assertThat(tableResource.path("id").textValue()).isEqualTo(table.toString());
+    assertThat(tableResource.at("/parents/0/name").textValue()).isEqualTo("Reports");
+    assertThat(tableResource.at("/parents/0/id").textValue()).isEqualTo(schema.toString());
+    assertThat(tableResource.at("/parents/1/name").textValue()).isEqualTo("Analytics");
+    assertThat(tableResource.at("/parents/1/id").textValue()).isEqualTo(catalog.toString());
+    verify(session, never()).get(CatalogInfoDAO.class, catalog);
+    verify(session, never()).get(SchemaInfoDAO.class, schema);
+    verify(session, never()).get(TableInfoDAO.class, table);
   }
 
   @Test

@@ -1,5 +1,6 @@
 package io.unitycatalog.server.service;
 
+import static io.unitycatalog.server.auth.annotation.ResponseAuthorizeFilter.Mode.SINGLE;
 import static io.unitycatalog.server.model.SecurableType.CATALOG;
 import static io.unitycatalog.server.model.SecurableType.EXTERNAL_LOCATION;
 import static io.unitycatalog.server.model.SecurableType.METASTORE;
@@ -103,7 +104,7 @@ public class SchemaService extends AuthorizedService implements UnityCatalogRest
 
   @Get("/{full_name}")
   @AuthorizeExpression(AuthorizeExpressions.GET_SCHEMA)
-  @ResponseAuthorizeFilter(isList = false, browse = AuthorizeExpressions.BROWSE_CATALOG)
+  @ResponseAuthorizeFilter(mode = SINGLE, browse = AuthorizeExpressions.BROWSE_CATALOG)
   @AuthorizeResourceKey(METASTORE)
   public HttpResponse getSchema(
       @Param("full_name") @AuthorizeResourceKey(SCHEMA) String fullName,

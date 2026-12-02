@@ -6,6 +6,7 @@ Use the `/tables` endpoint to work with tables.
 | ------ | ------------------------------------- | ---------------------------- |
 | GET    | Retrieve a list of tables             | /tables                      |
 | GET    | Retrieve metadata of a specific table | /tables/catalog.schema.table |
+| GET    | Check whether a table exists          | /tables/catalog.schema.table/exists |
 | POST   | Create a new table                    | /tables                      |
 | DELETE | Remove a table                        | /tables/catalog.schema.table |
 
@@ -87,6 +88,43 @@ This will return all available metadata for the specified table:
    'type_json': '{"name":"marks","type":"integer","nullable":true,"metadata":{}}',
    ...
 ```
+
+## How to check whether a table exists
+
+Send a GET request with the three-part table name to check its existence.
+
+```python
+import os
+import requests
+
+BASE_URL = "http://localhost:8080/api/2.1/unity-catalog"
+token = os.environ.get("UC_TOKEN")
+headers = {"Authorization": f"Bearer {token}"} if token else {}
+response = requests.get(
+    f"{BASE_URL}/tables/unity.default.marksheet/exists", headers=headers
+)
+response.raise_for_status()
+print(response.text)
+```
+
+```json
+{"table_exists":true}
+```
+
+The response covers registered tables, views and metric views. It contains `false` for a
+missing catalog, schema or table, or a staging-only table. Use three nonempty name parts.
+A lookup can find names that were valid when the object was created.
+
+On a secured server, the example sends the bearer token in the `Authorization` header. You can
+also send a valid session cookie with `requests.get(url, cookies={"UC_TOKEN": token})`.
+With the Python SDK, pass `header_name="Authorization", header_value=f"Bearer {token}"`
+or `cookie=f"UC_TOKEN={token}"` when constructing `ApiClient`.
+
+Callers need metadata access or `BROWSE` on the parent catalog. Missing credentials return
+HTTP 401. A rejected identity or insufficient privileges return HTTP 403, so a caller cannot
+infer existence from an authorization error alone. An invalid name returns HTTP 400. If the
+requested name keeps changing during authorization, the server can return HTTP 503. Retry
+the request in that case.
 
 ## How to create a table
 

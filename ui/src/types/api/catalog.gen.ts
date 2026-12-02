@@ -222,6 +222,26 @@ export interface paths {
     patch: operations['updateTable'];
     trace?: never;
   };
+  '/tables/{full_name}/exists': {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    /**
+     * Check whether a table exists
+     * @description Checks a registered table or view, including a metric view, by its three-part name. A missing catalog, schema, or table and a staging-only table return false. With authorization enabled, the caller must authenticate and have metadata access or BROWSE on the parent catalog. Catalog BROWSE applies without an include_browse parameter. An existing table the caller cannot see returns a permission error. Stored names from older releases remain valid. If no table matches, each name part must satisfy current naming rules. Repeated concurrent changes may return a retryable service-unavailable error.
+     */
+    get: operations['tableExists'];
+    put?: never;
+    post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
   '/volumes': {
     parameters: {
       query?: never;
@@ -1005,6 +1025,10 @@ export interface components {
       catalog_name: string;
       /** @description Name of parent schema relative to its parent catalog. */
       schema_name: string;
+    };
+    TableExistsResponse: {
+      /** @description Whether the table exists. */
+      table_exists: boolean;
     };
     ListTablesResponse: {
       /** @description An array of table information objects. */
@@ -2325,6 +2349,29 @@ export interface operations {
         };
         content: {
           'application/json': components['schemas']['TableInfo'];
+        };
+      };
+    };
+  };
+  tableExists: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        /** @description Full name of the table, in the form catalog.schema.table. */
+        full_name: string;
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description The table existence check completed. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          'application/json': components['schemas']['TableExistsResponse'];
         };
       };
     };

@@ -12,13 +12,14 @@ import java.lang.annotation.Target;
  * Annotation to mark service methods that require response filtering for authorization.
  *
  * <p>When a method is annotated with {@code @ResponseAuthorizeFilter}, it indicates that the method
- * returns resources that must be filtered based on the user's permissions. The service method MUST
- * call {@code applyResponseFilter()} to filter the results before returning them to the client.
+ * returns resources that must be authorized before a successful response. The service method must
+ * use list filtering, single-result filtering, or resolved-ID authorization. A deferred lookup that
+ * finds no resource completes through {@code completeAbsentResult()}.
  *
  * <p>This annotation works in conjunction with {@link AuthorizeExpression} to implement
  * authorization for GET and LIST operations. The {@link UnityAccessDecorator} creates a {@link
  * ResultFilter} instance and stores it in the request context. The service method retrieves this
- * filter and applies it to the response by calling {@code applyResponseFilter()}.
+ * filter and calls the appropriate authorization method.
  *
  * <p><b>Security Enforcement:</b> If a method is annotated with {@code @ResponseAuthorizeFilter}
  * but does not call the filter on successful responses, the decorator will throw a security
@@ -43,15 +44,24 @@ import java.lang.annotation.Target;
  * @see AuthorizeExpression
  * @see ResultFilter
  * @see AuthorizedService#applyResponseFilter
+ * @see AuthorizedService#applyGetResponseFilter
+ * @see AuthorizedService#authorizeResolved
+ * @see AuthorizedService#completeAbsentResult
  */
 @Retention(RetentionPolicy.RUNTIME)
 @Target(ElementType.METHOD)
 public @interface ResponseAuthorizeFilter {
-  /**
-   * Whether the handler returns a list. Single-object requests check ordinary access before the
-   * handler runs when the BROWSE fallback is disabled.
-   */
-  boolean isList() default true;
+  /** How the handler authorizes its response. */
+  Mode mode() default Mode.LIST;
+
+  enum Mode {
+    /** The handler filters a page of results. */
+    LIST,
+    /** The decorator pre-checks a single object when the BROWSE fallback is disabled. */
+    SINGLE,
+    /** The handler resolves the object itself and may complete an absent lookup. */
+    DEFERRED_SINGLE
+  }
 
   /**
    * Optional BROWSE fallback, evaluated only with {@code include_browse=true} after ordinary

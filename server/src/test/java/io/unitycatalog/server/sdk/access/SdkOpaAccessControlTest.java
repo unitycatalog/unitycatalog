@@ -104,7 +104,7 @@ public class SdkOpaAccessControlTest extends SdkAccessControlBaseCRUDTest {
   @SneakyThrows
   public void setUp() {
     opaAdmin = WebClient.of("http://" + OPA.getHost() + ":" + OPA.getMappedPort(8181));
-    installPolicy();
+    installPolicy("");
     updateGrants();
     cloudCredentialVendor = mock(CloudCredentialVendor.class);
     when(cloudCredentialVendor.vendCredential(any()))
@@ -170,6 +170,31 @@ public class SdkOpaAccessControlTest extends SdkAccessControlBaseCRUDTest {
     String bobId = createTestUser(BOB).getId();
     adminTables.updateTable(fullName, new UpdateTable().owner(BOB));
     assertOwnerGrants(table.getTableId(), bobId);
+  }
+
+  @Test
+  public void tableExistsUsesTableAndParentNamesInOpaDecisions() throws Exception {
+    CreateTable request =
+        externalTable("published", testDirectoryRoot.resolve("published").toUri().toString());
+    adminTables.createTable(request);
+    String fullName = TestUtils.SCHEMA_FULL_NAME + "." + request.getName();
+    allow(ALICE, SecurableType.CATALOG, catalogId, Privileges.USE_CATALOG);
+    allow(ALICE, SecurableType.SCHEMA, schemaId, Privileges.USE_SCHEMA);
+    assertPermissionDenied(() -> aliceTables.tableExists(fullName));
+
+    installPolicy(
+        """
+        allow if {
+            input.principal.email == "%s"
+            input.privilege == "SELECT"
+            input.resource.type == "TABLE"
+            input.resource.name == "%s"
+            input.resource.parents[0].name == "%s"
+            input.resource.parents[1].name == "%s"
+        }
+        """
+            .formatted(ALICE, request.getName(), TestUtils.SCHEMA_NAME, TestUtils.CATALOG_NAME));
+    assertThat(aliceTables.tableExists(fullName).getTableExists()).isTrue();
   }
 
   @ParameterizedTest
@@ -385,7 +410,7 @@ public class SdkOpaAccessControlTest extends SdkAccessControlBaseCRUDTest {
           DeltaErrorType.SERVICE_UNAVAILABLE_EXCEPTION,
           "OPA response must contain a boolean result.allow");
     } finally {
-      installPolicy();
+      installPolicy("");
     }
     assertThat(listAllTables(adminTables, TestUtils.CATALOG_NAME, TestUtils.SCHEMA_NAME))
         .extracting(TableInfo::getName)
@@ -431,13 +456,13 @@ public class SdkOpaAccessControlTest extends SdkAccessControlBaseCRUDTest {
         .isTrue();
   }
 
-  private void installPolicy() throws Exception {
+  private void installPolicy(String additionalRules) throws Exception {
+    String examplePolicy = Files.readString(Path.of("etc/conf/opa-example.rego"));
     assertThat(
             opaAdmin
                 .prepare()
                 .put("/v1/policies/uc")
-                .content(
-                    MediaType.PLAIN_TEXT, Files.readString(Path.of("etc/conf/opa-example.rego")))
+                .content(MediaType.PLAIN_TEXT, examplePolicy + "\n" + additionalRules)
                 .execute()
                 .aggregate()
                 .join()

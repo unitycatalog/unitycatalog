@@ -19,6 +19,7 @@ import io.unitycatalog.server.auth.annotation.AuthorizeExpression;
 import io.unitycatalog.server.auth.annotation.AuthorizeKey;
 import io.unitycatalog.server.auth.annotation.AuthorizeResourceKey;
 import io.unitycatalog.server.auth.annotation.ResponseAuthorizeFilter;
+import io.unitycatalog.server.auth.annotation.ResponseAuthorizeFilter.Mode;
 import io.unitycatalog.server.exception.BaseException;
 import io.unitycatalog.server.exception.ErrorCode;
 import io.unitycatalog.server.model.SecurableType;
@@ -372,7 +373,7 @@ public class UnityAccessDecorator implements DecoratingHttpServiceFunction {
       Boolean includeBrowse = ctx.queryParams().getBoolean("include_browse");
       String browseExpression = Boolean.TRUE.equals(includeBrowse) ? annotation.browse() : "";
       // Leave invalid Boolean values to Armeria's parameter binding.
-      if (!annotation.isList()
+      if (annotation.mode() == Mode.SINGLE
           && browseExpression.isEmpty()
           && (includeBrowse != null || ctx.queryParam("include_browse") == null)
           && !evaluator.evaluate(principal, expression, resourceIds, nonResourceValues)) {
@@ -386,13 +387,14 @@ public class UnityAccessDecorator implements DecoratingHttpServiceFunction {
               browseExpression,
               resourceIds,
               nonResourceValues,
-              keyMapper);
+              keyMapper,
+              annotation.mode());
       ctx.setAttr(RESULT_FILTER_ATTR, resultFilter);
     }
 
     @Override
     protected boolean needsSuccessCheck() {
-      // The handler is trusted to call applyResponseFilter(); nothing upstream can confirm it did,
+      // The handler must complete response authorization; nothing upstream can confirm it did,
       // so this action always needs the response-time check.
       return true;
     }
@@ -400,11 +402,10 @@ public class UnityAccessDecorator implements DecoratingHttpServiceFunction {
     @Override
     protected void successCheck() {
       // beforeRequestRan is already confirmed by the base class, so resultFilter is non-null here.
-      // Additionally require the handler to have actually applied the response filter.
+      // Require a filtering, resolved-ID, or explicit absent-result completion call.
       if (!resultFilter.wasCalled()) {
         LOGGER.error(
-            "SECURITY VIOLATION: Method {} with @ResponseAuthorizeFilter did not call "
-                + "applyResponseFilter(). This is a security vulnerability!",
+            "SECURITY VIOLATION: Method {} did not complete response authorization",
             method().getName());
         throw new BaseException(ErrorCode.PERMISSION_DENIED, ERR_AUTH_NOT_EXECUTED);
       }

@@ -1,9 +1,11 @@
 package io.unitycatalog.server.auth;
 
 import io.unitycatalog.server.model.SecurableType;
+import io.unitycatalog.server.persist.TableRepository.TableHierarchy;
 import io.unitycatalog.server.persist.model.Privileges;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.UUID;
 
 /**
@@ -40,6 +42,21 @@ public interface UnityCatalogAuthorizer {
 
   boolean authorizeAll(
       UUID principal, SecurableType resourceType, UUID resource, Privileges... actions);
+
+  /**
+   * Optionally evaluates privileges using the table and ancestor names captured by the lookup.
+   * ID-based backends use their ordinary authorize methods. Metadata-based backends return the
+   * decision for the supplied snapshot or propagate a provider failure.
+   */
+  default Optional<Boolean> authorizeResolvedTable(
+      UUID principal,
+      SecurableType type,
+      UUID resource,
+      TableHierarchy table,
+      boolean requireAll,
+      Privileges... privileges) {
+    return Optional.empty();
+  }
 
   List<Privileges> listAuthorizations(UUID principal, UUID resource);
 

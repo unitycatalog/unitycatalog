@@ -3,6 +3,7 @@ package io.unitycatalog.server.auth.decorator;
 import io.unitycatalog.server.auth.UnityCatalogAuthorizer;
 import io.unitycatalog.server.exception.BaseException;
 import io.unitycatalog.server.model.SecurableType;
+import io.unitycatalog.server.persist.TableRepository.TableHierarchy;
 import io.unitycatalog.server.persist.model.Privileges;
 import java.lang.invoke.MethodHandle;
 import java.lang.invoke.MethodHandles;
@@ -11,6 +12,7 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
+import java.util.function.BooleanSupplier;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.expression.Expression;
@@ -120,7 +122,27 @@ public class UnityAccessEvaluator {
       Map<String, Object> nonResourceValues,
       long operationStartNanos) {
     return new Batch(
-        principal, parser.parseExpression(expression), nonResourceValues, operationStartNanos);
+        principal,
+        parser.parseExpression(expression),
+        nonResourceValues,
+        operationStartNanos,
+        null);
+  }
+
+  /** Evaluates one expression using the same canonical resource metadata as the table lookup. */
+  boolean evaluateTable(
+      UUID principal,
+      String expression,
+      Map<SecurableType, UUID> resourceIds,
+      Map<String, Object> nonResourceValues,
+      TableHierarchy table) {
+    return new Batch(
+            principal,
+            parser.parseExpression(expression),
+            nonResourceValues,
+            System.nanoTime(),
+            table)
+        .evaluate(resourceIds);
   }
 
   private record Resource(SecurableType type, UUID id) {}
@@ -135,6 +157,7 @@ public class UnityAccessEvaluator {
     private final Expression expression;
     private final Map<String, Object> nonResourceValues;
     private final long operationStartNanos;
+    private final TableHierarchy table;
     private final MethodHandle boundAuthorize;
     private final MethodHandle boundAuthorizeAny;
     private final MethodHandle boundAuthorizeAll;
@@ -145,7 +168,9 @@ public class UnityAccessEvaluator {
         UUID principal,
         Expression expression,
         Map<String, Object> nonResourceValues,
-        long operationStartNanos) {
+        long operationStartNanos,
+        TableHierarchy table) {
+      this.table = table;
       this.principal = principal;
       this.expression = expression;
       this.nonResourceValues = nonResourceValues;
@@ -227,10 +252,30 @@ public class UnityAccessEvaluator {
       }
     }
 
-    boolean authorize(UUID principalId, Resource resource, Privileges privilege) {
+    private boolean decide(Decision decision, boolean requireAll, BooleanSupplier byId) {
       return decisions.computeIfAbsent(
+          decision,
+          d -> {
+            if (table != null) {
+              return authorizer
+                  .authorizeResolvedTable(
+                      d.principal(),
+                      d.resource().type(),
+                      d.resource().id(),
+                      table,
+                      requireAll,
+                      d.actions().toArray(Privileges[]::new))
+                  .orElseGet(byId::getAsBoolean);
+            }
+            return byId.getAsBoolean();
+          });
+    }
+
+    boolean authorize(UUID principalId, Resource resource, Privileges privilege) {
+      return decide(
           new Decision("authorize", principalId, resource, List.of(privilege)),
-          d -> authorizer.authorize(principalId, resource.type(), resource.id(), privilege));
+          false,
+          () -> authorizer.authorize(principalId, resource.type(), resource.id(), privilege));
     }
 
     boolean authorizeAny(Object... parameters) {
@@ -238,9 +283,10 @@ public class UnityAccessEvaluator {
       UUID principalId = (UUID) parameters[0];
       Resource resource = (Resource) parameters[1];
       Privileges[] privileges = privileges(parameters);
-      return decisions.computeIfAbsent(
+      return decide(
           new Decision("authorizeAny", principalId, resource, List.of(privileges)),
-          d -> authorizer.authorizeAny(principalId, resource.type(), resource.id(), privileges));
+          false,
+          () -> authorizer.authorizeAny(principalId, resource.type(), resource.id(), privileges));
     }
 
     boolean authorizeAll(Object... parameters) {
@@ -248,9 +294,10 @@ public class UnityAccessEvaluator {
       UUID principalId = (UUID) parameters[0];
       Resource resource = (Resource) parameters[1];
       Privileges[] privileges = privileges(parameters);
-      return decisions.computeIfAbsent(
+      return decide(
           new Decision("authorizeAll", principalId, resource, List.of(privileges)),
-          d -> authorizer.authorizeAll(principalId, resource.type(), resource.id(), privileges));
+          true,
+          () -> authorizer.authorizeAll(principalId, resource.type(), resource.id(), privileges));
     }
 
     private static Privileges[] privileges(Object[] parameters) {

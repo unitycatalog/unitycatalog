@@ -96,6 +96,15 @@ public class TableRepository {
       String metadataLocation,
       String storageLocation) {}
 
+  /** Table and parent identities and canonical names captured in the same lookup. */
+  public record TableHierarchy(
+      UUID tableId,
+      UUID catalogId,
+      UUID schemaId,
+      String tableName,
+      String catalogName,
+      String schemaName) {}
+
   /**
    * Retrieves the storage location for a table or staging table by its ID, plus the table type.
    * Staging tables are counted as Managed tables too. First attempts to find a regular table with
@@ -169,6 +178,36 @@ public class TableRepository {
         sessionFactory,
         session -> findTableOrThrow(session, catalog, schema, table),
         "Failed to find table " + catalog + "." + schema + "." + table,
+        /* readOnly= */ true);
+  }
+
+  /**
+   * Loads a regular table's hierarchy from one database snapshot, including concurrent renames.
+   *
+   * @param catalog the catalog name
+   * @param schema the schema name
+   * @param table the table name
+   * @return the stored table and parent IDs and names, or empty if any component is absent
+   */
+  public Optional<TableHierarchy> findTableHierarchy(String catalog, String schema, String table) {
+    return TransactionManager.executeWithTransaction(
+        sessionFactory,
+        session ->
+            session
+                .createQuery(
+                    """
+                    SELECT t.id, c.id, s.id, t.name, c.name, s.name
+                    FROM TableInfoDAO t
+                    JOIN SchemaInfoDAO s ON t.schemaId = s.id
+                    JOIN CatalogInfoDAO c ON s.catalogId = c.id
+                    WHERE c.name = :catalog AND s.name = :schema AND t.name = :table
+                    """,
+                    TableHierarchy.class)
+                .setParameter("catalog", catalog)
+                .setParameter("schema", schema)
+                .setParameter("table", table)
+                .uniqueResultOptional(),
+        "Failed to find table hierarchy",
         /* readOnly= */ true);
   }
 

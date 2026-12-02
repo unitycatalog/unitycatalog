@@ -11,6 +11,7 @@ import io.unitycatalog.server.exception.ErrorCode;
 import io.unitycatalog.server.model.SecurableType;
 import io.unitycatalog.server.persist.MetastoreRepository;
 import io.unitycatalog.server.persist.Repositories;
+import io.unitycatalog.server.persist.TableRepository.TableHierarchy;
 import io.unitycatalog.server.persist.UserRepository;
 import io.unitycatalog.server.persist.model.DeletedResource;
 import io.unitycatalog.server.utils.IdentityUtils;
@@ -182,9 +183,8 @@ public abstract class AuthorizedService {
    * When authorization is enabled, it retrieves the {@link ResultFilter} from the request context
    * and applies it to the provided list, removing items that the user is not authorized to access.
    *
-   * <p><b>IMPORTANT:</b> Service methods annotated with {@code @ResponseAuthorizeFilter} MUST call
-   * this method before returning a successful response. Failure to do so will result in a security
-   * exception being thrown by {@link UnityAccessDecorator}.
+   * <p>Annotated methods must complete list/single-result filtering, resolved-ID authorization, or
+   * an absent-result lookup before returning success. The decorator rejects unchecked responses.
    *
    * @param securableType The type of resources being filtered (TABLE, VOLUME, FUNCTION, etc.)
    * @param items The list of items to filter. The list is modified in-place by removing
@@ -209,6 +209,24 @@ public abstract class AuthorizedService {
     return serverProperties.isAuthorizationEnabled()
         ? getResponseFilter().filterResult(securableType, item, browseOnly)
         : item;
+  }
+
+  /**
+   * Authorizes the table and parent identities and names captured in one lookup.
+   *
+   * @param hierarchy the table hierarchy captured by the repository
+   */
+  protected void authorizeResolved(TableHierarchy hierarchy) {
+    if (serverProperties.isAuthorizationEnabled()) {
+      getResponseFilter().authorizeResolved(hierarchy);
+    }
+  }
+
+  /** Completes a deferred lookup after the repository has confirmed the object is absent. */
+  protected void completeAbsentResult() {
+    if (serverProperties.isAuthorizationEnabled()) {
+      getResponseFilter().completeAbsentResult();
+    }
   }
 
   private ResultFilter getResponseFilter() {
