@@ -1815,8 +1815,9 @@ export interface components {
      *     other values fail with `INVALID_ARGUMENT`. Stored, returned and vended with the scheme and
      *     host in lowercase. Set exactly when the location is on S3-compatible storage: required with
      *     an `s3_compatible_access_key` credential and refused with another, and kept when the
-     *     credential is force-deleted (see `updateExternalLocation`). Credential vending returns it in `external_location_settings`, with the region and
-     *     addressing style engines need to reach the storage.
+     *     credential is force-deleted (see `updateExternalLocation`). Credential vending returns it in
+     *     `external_location_settings`, with the region and addressing style engines need to reach the
+     *     storage.
      */
     S3CompatibleEndpoint: string;
     /**
@@ -1924,7 +1925,13 @@ export interface components {
       url?: string;
       /** @description Name of the storage credential used with this location. Setting it on an external location whose credential was force-deleted repairs the location. */
       credential_name?: string;
-      endpoint?: components['schemas']['S3CompatibleEndpoint'];
+      /**
+       * @description The new S3 API endpoint of the location, in the form described for
+       *     `S3CompatibleEndpoint`. Allowed only on a location that has a stored `endpoint`;
+       *     otherwise the request fails with `INVALID_ARGUMENT`. Left out, the stored value is kept.
+       *     Changing it on a location in use needs `force` (see `updateExternalLocation`).
+       */
+      endpoint?: string;
       /**
        * @description Whether requests to the location's `endpoint` name the bucket in the path rather than in
        *     the host name, as described for `S3PathStyleAccess`. Allowed only on a location that has
