@@ -30,6 +30,18 @@ runs:
         distribution: 'zulu'
         cache: 'sbt'
 
+    # The job names say which JDK a row runs on, so fail if the JDK on the path is a different one.
+    - name: Check the JDK version
+      shell: bash
+      env:
+        EXPECTED_JAVA_VERSION: ${{ inputs.java-version }}
+      run: |
+        actual="$(java -XshowSettings:properties -version 2>&1 | awk -F' = ' '/java.specification.version/ {print $2}')"
+        if [[ "$actual" != "$EXPECTED_JAVA_VERSION" ]]; then
+          echo "::error::Expected JDK $EXPECTED_JAVA_VERSION, but java on the path is JDK $actual"
+          exit 1
+        fi
+
     - name: Resolve Spark source build
       if: inputs.use-spark-source-cache == 'true'
       id: spark-source
