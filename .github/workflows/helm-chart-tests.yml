@@ -58,7 +58,27 @@ jobs:
         with:
           version: v3.20.0
 
+      # The action retries its download of chart-testing only on the errors curl counts as transient
+      # (timeouts and a few HTTP codes, such as 503). GitHub's release download can also fail with
+      # other codes, such as 618, so a failed setup runs once more, after removing chart-testing
+      # from the tool cache.
       - name: Set up chart-testing
+        id: chart-testing
+        continue-on-error: true
+        uses: helm/chart-testing-action@720270857a28afd41e2426521a7801db09e9b510 # v2.9.0
+        with:
+          uv_version: 0.13.1
+
+      - name: Clear the chart-testing cache and wait
+        if: steps.chart-testing.outcome == 'failure'
+        # The failed attempt can leave ct in the cache without its Python tools, and the action
+        # then skips installing them.
+        run: |
+          rm -rf "${RUNNER_TOOL_CACHE}/ct"
+          sleep 30
+
+      - name: Set up chart-testing again
+        if: steps.chart-testing.outcome == 'failure'
         uses: helm/chart-testing-action@720270857a28afd41e2426521a7801db09e9b510 # v2.9.0
         with:
           uv_version: 0.13.1
@@ -463,13 +483,12 @@ jobs:
           done
           values=()
           [ "$DB" = file ] || values=(--values "helm/ci/$DB-values.yaml")
-          # The PostgreSQL case also turns on s3_compatible credentials, with an encryption key from a
+          # The PostgreSQL case also passes the key for s3_compatible_access_key credentials from a
           # Secret; the other cases keep the default install.
           if [ "$DB" = postgresql ]; then
             kubectl create secret generic credential-encryption --namespace uc \
               --from-literal=encryptionKey="$(openssl rand -base64 32)"
-            values+=(--set server.credentialEncryptionKeySecret.name=credential-encryption \
-              --set-string 'server.config.extraProperties.server\.s3-compatible-storage\.enabled=true')
+            values+=(--set server.credentialEncryptionKeySecret.name=credential-encryption)
           fi
           helm install uc "$RUNNER_TEMP/unitycatalog-chart-0.0.0-ci.tgz" --namespace uc --create-namespace --wait --timeout 600s \
             "${values[@]}" \
@@ -480,7 +499,7 @@ jobs:
             --set ui.deployment.image.repository=unitycatalog-ui \
             --set ui.deployment.image.pullPolicy=Never
           if [ "$DB" = postgresql ]; then
-            # The server read the key, which it checks at startup with the feature on.
+            # The server read the key, which it checks at startup.
             kubectl logs --namespace uc deployment/uc-unitycatalog-server --container server \
               | grep -F 'Using the UC_SERVER_CREDENTIAL_ENCRYPTION_KEY environment variable' > /dev/null \
               || { echo "::error::The server did not read the credential encryption key"; exit 1; }
