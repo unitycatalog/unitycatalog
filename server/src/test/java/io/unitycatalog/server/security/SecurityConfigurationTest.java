@@ -118,7 +118,8 @@ class SecurityConfigurationTest {
     "EC key, expected an unencrypted RSA private key",
     "non-CRT key, has no public exponent",
     "512-bit key, is 512 bits",
-    "512-bit key in PEM, is 512 bits"
+    "512-bit key in PEM, is 512 bits",
+    "directory, is not a regular file"
   })
   void rejectsAnUnusablePrivateKey(String problem, String message) throws Exception {
     byte[] der = newKeyPair().getPrivate().getEncoded();
@@ -151,12 +152,27 @@ class SecurityConfigurationTest {
         Files.writeString(
             privateKey, pem("PRIVATE" + " KEY", small.generateKeyPair().getPrivate().getEncoded()));
       }
+      case "directory" -> Files.createDirectory(privateKey);
       default -> Files.write(privateKey, new byte[] {1, 2, 3});
     }
 
     assertThatThrownBy(() -> SecurityConfiguration.load(settings(privateKey), configurationFolder))
         .hasMessageContaining(message)
         .hasMessageContaining(privateKey.toString());
+    try (var files = Files.list(configurationFolder)) {
+      assertThat(files).isEmpty();
+    }
+  }
+
+  @Test
+  void reportsTheFilesystemErrorWhenTheParentIsNotADirectory() throws Exception {
+    Path parent = keyDirectory.resolve("not-a-directory");
+    Files.writeString(parent, "regular file");
+    Path privateKey = parent.resolve("signing.key");
+
+    assertThatThrownBy(() -> SecurityConfiguration.load(settings(privateKey), configurationFolder))
+        .isInstanceOf(IOException.class)
+        .hasMessageContaining("not-a-directory");
     try (var files = Files.list(configurationFolder)) {
       assertThat(files).isEmpty();
     }
