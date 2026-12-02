@@ -8,6 +8,7 @@ from pathlib import Path
 import pytest
 
 from unitycatalog.ai.core.executor.local_subprocess import (
+    _function_file_source,
     _generate_runner_script,
     run_in_sandbox_subprocess,
 )
@@ -459,13 +460,16 @@ def test_non_callable_function():
         run_in_sandbox_subprocess(12345, {})
 
 
-def test_runner_script_skips_limits_without_resource_module(monkeypatch, capsys):
+def test_runner_script_skips_limits_without_resource_module(monkeypatch, capsys, tmp_path):
     monkeypatch.setitem(sys.modules, "resource", None)
+    source = inspect.getsource(simple_function)
+    function_path = tmp_path / "function.py"
+    function_path.write_text(_function_file_source(source), encoding="utf-8")
     script = _generate_runner_script(
-        inspect.getsource(simple_function), cpu_time_limit=1, memory_limit=1
+        source, cpu_time_limit=1, memory_limit=1, function_path=str(function_path)
     )
     monkeypatch.setitem(sys.modules, "__main__", sys.modules["__main__"])
-    namespace = {"__name__": "runner", "__file__": __file__}
+    namespace = {"__name__": "runner"}
 
     exec(script, namespace)
     namespace["limit_resources"]()
@@ -505,6 +509,31 @@ def test_function_sees_its_main_name_and_file():
     succeeded, result = run_in_sandbox_subprocess(src, {"a": 1, "b": 2})
     assert succeeded
     assert result.startswith("__main__|") and result.endswith(".py")
+
+
+@pytest.mark.parametrize("name", ["limit_resources", "main", "json"])
+def test_function_named_like_a_runner_name_works_in_a_spawn_pool(name):
+    src = (
+        "def f(a: int, b: int) -> int:\n"
+        "    import multiprocessing as mp\n"
+        "    with mp.get_context('spawn').Pool(1) as pool:\n"
+        f"        return pool.apply({name}, (a,)) + b\n"
+        "\n"
+        f"def {name}(x: int) -> int:\n"
+        "    return x * 2\n"
+    )
+    assert run_in_sandbox_subprocess(src, {"a": 2, "b": 2}) == (True, 6)
+
+
+def test_inspect_reads_the_source_of_a_class_defined_in_the_function():
+    src = (
+        "def f(a: int, b: int) -> int:\n"
+        "    import inspect\n"
+        "    class C:\n"
+        "        pass\n"
+        "    return a + b if 'class C' in inspect.getsource(C) else -1\n"
+    )
+    assert run_in_sandbox_subprocess(src, {"a": 1, "b": 2}) == (True, 3)
 
 
 def test_function_can_use_the_modules_the_runner_imported_without_importing_them():

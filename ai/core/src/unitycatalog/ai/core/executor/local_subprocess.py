@@ -47,47 +47,31 @@ def _extract_function_name(function_source: str) -> str:
     raise ValueError("No function definition found in the provided source code.")
 
 
-def _generate_runner_script(function_source: str, cpu_time_limit: int, memory_limit: int) -> str:
+def _generate_runner_script(
+    function_source: str, cpu_time_limit: int, memory_limit: int, function_path: str
+) -> str:
     """
-    Generates a Python runner script that sets resource limits and embeds the function's source code
-    directly into the script that will be executed in a subprocess.
+    Generates a Python runner script that sets resource limits and runs the function from the file
+    at `function_path`, which holds the source written by `_function_file_source`.
     """
     function_source = dedent_code(function_source)
     function_name = _extract_function_name(function_source)
     script = f"""
-import sys, base64, cloudpickle, json, traceback, asyncio, os, linecache, types
+import sys, base64, cloudpickle, json, traceback, asyncio, os, types
 
 try:
     import resource
 except ImportError:
     resource = None
 
-FUNCTION_FILE = "<unity catalog function>"
-FUNCTION_SOURCE = {function_source!r}
-linecache.cache[FUNCTION_FILE] = (
-    len(FUNCTION_SOURCE), None, FUNCTION_SOURCE.splitlines(True), FUNCTION_FILE
-)
-# The function runs in a module that stands in for `__main__`. Its names can't replace the
-# runner's, pickle can find the functions and classes it defines, and `__file__` is set.
-# The runner's imports can be used without an import.
+# The function runs as the `__main__` module of its own file. Its names can't replace the runner's,
+# pickle and spawned workers find its functions and classes there, and inspect reads their source.
+FUNCTION_FILE = {function_path!r}
 function_module = types.ModuleType("__main__")
-function_module.__file__ = __file__
-function_module.__dict__.update({{
-    "sys": sys,
-    "base64": base64,
-    "cloudpickle": cloudpickle,
-    "json": json,
-    "traceback": traceback,
-    "asyncio": asyncio,
-    "os": os,
-    "resource": resource,
-}})
+function_module.__file__ = FUNCTION_FILE
 sys.modules["__main__"] = function_module
-exec(compile(FUNCTION_SOURCE, FUNCTION_FILE, "exec"), function_module.__dict__)
-
-def __getattr__(name):
-    # A spawned worker re-runs this file from `__file__` and finds the function's names here.
-    return getattr(function_module, name)
+with open(FUNCTION_FILE, encoding="utf-8") as f:
+    exec(compile(f.read(), FUNCTION_FILE, "exec"), function_module.__dict__)
 
 def limit_resources():
     if resource is None:
@@ -154,6 +138,35 @@ def _stderr_tail(stderr: str) -> str:
     )
 
 
+_FUNCTION_FILE_IMPORTS = """\
+import sys, base64, cloudpickle, json, traceback, asyncio, os
+try:
+    import resource
+except ImportError:
+    resource = None
+"""
+
+
+def _function_file_source(function_source: str) -> str:
+    """
+    Returns the source of the file that holds the function: the modules it may use without an
+    import, then the function's source.
+    """
+    return _FUNCTION_FILE_IMPORTS + dedent_code(function_source)
+
+
+def _write_temp_script(text: str, temp_paths: list[str]) -> str:
+    """
+    Writes `text` to a temporary `.py` file, adds it to `temp_paths` for removal, and returns its path.
+    The file is closed before the subprocess reads it: the tempfile context manager holds a lock on
+    the file, which prevents the subprocess from reading it.
+    """
+    with tempfile.NamedTemporaryFile("w", delete=False, suffix=".py", encoding="utf-8") as f:
+        temp_paths.append(f.name)
+        f.write(text)
+    return f.name
+
+
 def run_in_sandbox_subprocess(function_source: str, params: dict[str, Any]) -> tuple[bool, Any]:
     """
     Executes a Python source in a sandboxed subprocess.
@@ -179,10 +192,6 @@ def run_in_sandbox_subprocess(function_source: str, params: dict[str, Any]) -> t
     cpu_time_limit = EXECUTOR_MAX_CPU_TIME_LIMIT.get()
     memory_limit = EXECUTOR_MAX_MEMORY_LIMIT.get()
 
-    script = _generate_runner_script(
-        function_source=function_source, cpu_time_limit=cpu_time_limit, memory_limit=memory_limit
-    )
-
     env = os.environ.copy()
     env["PYTHONPATH"] = os.pathsep.join(sys.path)
 
@@ -190,13 +199,16 @@ def run_in_sandbox_subprocess(function_source: str, params: dict[str, Any]) -> t
     os.close(result_fd)
     temp_paths = [result_path]
     try:
-        # NB: The script file is left on disk and is removed in the `finally` block after the
-        # subprocess completes. The tempfile context manager holds a lock on the file, which
-        # prevents the subprocess from reading it.
-        with tempfile.NamedTemporaryFile("w", delete=False, suffix=".py") as f:
-            temp_paths.append(f.name)
-            f.write(script)
-            script_path = f.name
+        function_path = _write_temp_script(_function_file_source(function_source), temp_paths)
+        script_path = _write_temp_script(
+            _generate_runner_script(
+                function_source=function_source,
+                cpu_time_limit=cpu_time_limit,
+                memory_limit=memory_limit,
+                function_path=function_path,
+            ),
+            temp_paths,
+        )
         proc = subprocess.run(
             [sys.executable, script_path, b64_params, result_path],
             capture_output=True,
