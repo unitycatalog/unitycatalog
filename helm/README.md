@@ -1350,6 +1350,7 @@ log4j2ConfigOverride: |
   appender.console.type=Console
   appender.console.name=Console
   appender.console.layout.type=JsonLayout
+  appender.console.layout.properties=true
   appender.console.layout.compact=true
   appender.console.layout.eventEol=true
   rootLogger.level=info
