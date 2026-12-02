@@ -199,10 +199,12 @@ public class ColumnUtils {
   }
 
   /**
-   * Rejects a column that lacks {@code type_name} or {@code position}, which {@link
-   * ColumnInfoDAO#from} needs to store it.
+   * Rejects a column that lacks {@code type_text}, {@code type_name} or {@code position}, which
+   * {@link ColumnInfoDAO#from} needs to store it. Call it after {@link #validateTypeJson}, which
+   * rejects a null column; this method does not check for one.
    */
   public static void validateRequiredFields(ColumnInfo column) {
+    requireColumnField(column, column.getTypeText(), "type_text");
     requireColumnField(column, column.getTypeName(), "type_name");
     requireColumnField(column, column.getPosition(), "position");
   }

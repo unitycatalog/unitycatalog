@@ -207,31 +207,44 @@ public class SdkTableCRUDTest extends BaseTableCRUDTest {
   }
 
   @Test
-  public void testCreateTableRejectsColumnMissingTypeNameOrPosition() throws Exception {
-    assertCreateTableRejectsColumn(
-        "missing_type_name", validColumn().typeName(null), "type_name is required for column id");
-    assertCreateTableRejectsColumn(
-        "missing_position", validColumn().position(null), "position is required for column id");
+  public void testCreateTableRejectsColumnMissingRequiredField() throws Exception {
+    assertCreateTableRejectsColumns(
+        "missing_type_text",
+        List.of(validColumn("id", 0).typeText(null)),
+        "type_text is required for column id");
+    assertCreateTableRejectsColumns(
+        "missing_type_name",
+        List.of(validColumn("id", 0).typeName(null)),
+        "type_name is required for column id");
+    assertCreateTableRejectsColumns(
+        "missing_position",
+        List.of(validColumn("id", 0).position(null)),
+        "position is required for column id");
+    assertCreateTableRejectsColumns(
+        "second_column_missing_position",
+        List.of(validColumn("id", 0), validColumn("id2", 1).position(null)),
+        "position is required for column id2");
   }
 
-  private static ColumnInfo validColumn() {
+  private static ColumnInfo validColumn(String name, int position) {
     return new ColumnInfo()
-        .name("id")
+        .name(name)
         .typeText("int")
-        .typeJson("{\"name\":\"id\",\"type\":\"integer\",\"nullable\":true,\"metadata\":{}}")
+        .typeJson(
+            "{\"name\":\"" + name + "\",\"type\":\"integer\",\"nullable\":true,\"metadata\":{}}")
         .typeName(ColumnTypeName.INT)
-        .position(0)
+        .position(position)
         .nullable(true);
   }
 
-  private void assertCreateTableRejectsColumn(
-      String tableName, ColumnInfo column, String expectedMessage) throws Exception {
+  private void assertCreateTableRejectsColumns(
+      String tableName, List<ColumnInfo> columns, String expectedMessage) throws Exception {
     CreateTable createTableRequest =
         new CreateTable()
             .name(tableName)
             .catalogName(TestUtils.CATALOG_NAME)
             .schemaName(TestUtils.SCHEMA_NAME)
-            .columns(List.of(column))
+            .columns(columns)
             .tableType(TableType.EXTERNAL)
             .dataSourceFormat(DataSourceFormat.DELTA)
             .storageLocation(Files.createTempDirectory(testDirectoryRoot, "table").toString());
