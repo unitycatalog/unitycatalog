@@ -1,6 +1,6 @@
 package io.unitycatalog.server.service.iceberg;
 
-import io.unitycatalog.server.persist.dao.CredentialDAO;
+import io.unitycatalog.server.persist.utils.ExternalLocationUtils.LocationCredential;
 import io.unitycatalog.server.persist.utils.FileOperations;
 import io.unitycatalog.server.service.credential.CredentialContext;
 import io.unitycatalog.server.utils.NormalizedURL;
@@ -42,14 +42,15 @@ public class TableConfigService {
    * @param tableLocation the table directory validated against the registration boundary
    * @param privileges the storage privileges already authorized for registration
    * @param credentialsEndpoint the table's credential-renewal endpoint, relative to the catalog URI
-   * @param credential the checked payload, or empty for local storage or per-bucket configuration
+   * @param credential the checked location and credential, or empty for local storage or per-bucket
+   *     configuration
    * @return the client's FileIO configuration
    */
   public Map<String, String> getTableConfig(
       NormalizedURL tableLocation,
       Set<CredentialContext.Privilege> privileges,
       String credentialsEndpoint,
-      Optional<CredentialDAO> credential) {
+      Optional<LocationCredential> credential) {
     return fileOperations.getFileIOConfig(
         tableLocation, privileges, Optional.of(credentialsEndpoint), credential);
   }

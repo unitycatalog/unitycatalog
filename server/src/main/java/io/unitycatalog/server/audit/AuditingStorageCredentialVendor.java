@@ -1,7 +1,7 @@
 package io.unitycatalog.server.audit;
 
 import io.unitycatalog.server.model.TemporaryCredentials;
-import io.unitycatalog.server.persist.dao.CredentialDAO;
+import io.unitycatalog.server.persist.utils.ExternalLocationUtils.LocationCredential;
 import io.unitycatalog.server.service.credential.CredentialContext;
 import io.unitycatalog.server.service.credential.CredentialUse;
 import io.unitycatalog.server.service.credential.StorageCredentialVendor;
@@ -32,7 +32,7 @@ final class AuditingStorageCredentialVendor implements StorageCredentialVendor {
       NormalizedURL path,
       Set<CredentialContext.Privilege> privileges,
       CredentialUse use,
-      Optional<CredentialDAO> snapshot) {
+      Optional<LocationCredential> snapshot) {
     TemporaryCredentials credential = delegate.vendCredential(path, privileges, use, snapshot);
     auditor.recordCredential(path, privileges, use, credential);
     return credential;

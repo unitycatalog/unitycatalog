@@ -627,34 +627,38 @@ export interface paths {
     put?: never;
     /**
      * Create a credential
-     * @description Creates a new credential. The type of credential to be created is determined by the **purpose** field.
-     *     Set exactly one of `aws_iam_role` and `s3_compatible`; otherwise the request fails with
-     *     `INVALID_ARGUMENT`.
+     * @description Creates a new credential. The credential type is determined by which credential field is set.
+     *     Set exactly one of `aws_iam_role` and `s3_compatible_access_key`; otherwise the request
+     *     fails with `INVALID_ARGUMENT`.
      *
-     *     EXPERIMENTAL: `s3_compatible` is available only when the server property
-     *     `server.s3-compatible-storage.enabled` is `true`. Otherwise a create or update request that
-     *     sets `s3_compatible`, and vending for a path under one, fail with `INVALID_ARGUMENT`; other
-     *     updates, reads, lists and deletes of existing ones still work. An `s3_compatible`
-     *     credential holds an access key pair of S3-compatible storage and the storage's S3 endpoint.
-     *     `s3_endpoint` and `assume_role.sts_endpoint` are http or https URLs with a host, and
-     *     without user info, a query or a fragment; other values fail with `INVALID_ARGUMENT`. With
-     *     `assume_role`, the key pair signs AssumeRole on the storage's STS, and Unity Catalog vends
+     *     An `s3_compatible_access_key` credential holds an access key pair of S3-compatible storage.
+     *     The server stores its secret access key encrypted with the server property
+     *     `server.credential-encryption-key`; without that key, a create or update request that sets
+     *     `s3_compatible_access_key` fails with `FAILED_PRECONDITION`. The credential holds no S3
+     *     endpoint: the S3 endpoint of the storage is the `endpoint` of each external location that
+     *     uses the credential, so one credential can serve locations on several storage hosts, and
+     *     vended credentials carry that location `endpoint`. The credential's optional `sts_endpoint`
+     *     is where the server itself calls STS; it is never vended. `sts_endpoint` is `http[s]://host[:port]`, without a path (not even a trailing `/`), user
+     *     info, a query or a fragment; other values fail with `INVALID_ARGUMENT`. It is stored with
+     *     the scheme and host in lowercase. With
+     *     `role_arn`, the key pair signs AssumeRole on the storage's STS, and Unity Catalog vends
      *     short-lived credentials scoped to the requested path and privilege. Without it, the server
      *     property `server.s3-compatible-storage.static-key-vending` decides what clients receive:
      *
-     *     * `endpoint-only` (default): the S3 endpoint and region, but no keys; engines bring their
-     *       own.
+     *     * `endpoint-only` (default): the location's `external_location_settings`, but no keys;
+     *       engines bring their own.
      *     * `static-key`: the key pair itself. It is not scoped to the requested path or privilege,
      *       and changing Unity Catalog permissions does not revoke a key pair already vended.
      *
-     *     Vends with keys (`assume_role` sessions and `static-key` key pairs) suit only servers whose
-     *     clients all read `s3_endpoint`: a client that does not would send the keys to AWS S3.
-     *     Without `assume_role`, in both modes the vended `expiration_time` is a refetch time an hour
+     *     Vends with keys (`role_arn` sessions and `static-key` key pairs) suit only servers whose
+     *     clients all read the vended `external_location_settings`: a client that does not would send
+     *     the keys to AWS S3.
+     *     Without `role_arn`, in both modes the vended `expiration_time` is a refetch time an hour
      *     ahead, not when the keys expire, and the Iceberg REST table config of a `static-key` vend
      *     carries no expiration. A running client need not fetch again then; the UC Hadoop connector
      *     picks up a changed endpoint on its first table load after `expiration_time`. The external
-     *     locations of an `s3_compatible` credential must be `s3://` paths. Paths stay
-     *     `s3://<bucket>/<path>` everywhere: a path reaches the storage of the credential of the
+     *     locations of an `s3_compatible_access_key` credential must be `s3://` paths. Paths stay
+     *     `s3://<bucket>/<path>` everywhere: a path reaches the storage at the `endpoint` of the
      *     external location covering it, so one bucket name can be on several storage systems under
      *     different, non-overlapping locations.
      */
@@ -697,19 +701,18 @@ export interface paths {
      * @description Updates a credential.
      *     The caller must be a metastore admin, the credential owner,
      *     or have MANAGE on the credential.
-     *     Set at most one of `aws_iam_role` and `s3_compatible`; setting both fails with
+     *     Set at most one of `aws_iam_role` and `s3_compatible_access_key`; setting both fails with
      *     `INVALID_ARGUMENT`. Either one replaces the stored credential as a whole, with no field-level
-     *     merge, and can change its type: an `s3_compatible` update carries `secret_access_key` again,
-     *     and leaving out `assume_role` removes it. Updates without either, such as of the name or
-     *     comment, keep the stored credential.
+     *     merge: an `s3_compatible_access_key` update carries `secret_access_key` again, and leaving
+     *     out `role_arn` removes it. Either one can change the credential's type only while no
+     *     external location uses it; otherwise the request fails with `INVALID_ARGUMENT`. Updates
+     *     without either, such as of the name or comment, keep the stored credential.
      *
-     *     EXPERIMENTAL: whoever may update a credential is trusted with where the data under it lives.
-     *     Changing `s3_endpoint` of an `s3_compatible` credential moves data access for every path
-     *     under its external locations, including tables and volumes other principals own, to the new
-     *     host; changing `sts_endpoint` moves where their credentials are issued. The server itself
-     *     connects to both endpoints. An `s3_compatible` credential has only `s3://` external
-     *     locations: setting `s3_compatible` while a location outside `s3://` uses the credential,
-     *     or creating or updating such a location to use it, fails with `INVALID_ARGUMENT`.
+     *     Whoever may update a credential is trusted with how the data under it is
+     *     reached. Changing `sts_endpoint` of an `s3_compatible_access_key` credential
+     *     moves where the credentials for every path under its external locations are issued,
+     *     including for tables and volumes other principals own. The server itself connects to that
+     *     endpoint.
      */
     patch: operations['updateCredential'];
     trace?: never;
@@ -732,8 +735,9 @@ export interface paths {
     /**
      * Create an external location
      * @description Creates a new external location entry in the metastore. The caller must be a metastore admin to be able to create external locations.
-     *     EXPERIMENTAL: a location whose credential is `s3_compatible` must have an `s3://` URL;
-     *     otherwise the request fails with `INVALID_ARGUMENT`.
+     *     A location whose credential is `s3_compatible_access_key` must have an `s3://`
+     *     URL and an `endpoint`; a location with another credential must not have an `endpoint`.
+     *     Otherwise the request fails with `INVALID_ARGUMENT`.
      */
     post: operations['createExternalLocation'];
     delete?: never;
@@ -779,9 +783,22 @@ export interface paths {
      *     The caller must be a metastore admin, the external location owner,
      *     or have MANAGE on the external location.
      *     Unless force is true, changing the url fails if the location is in use (as described for
-     *     deleting it), unless the new url is the same as, or a parent of, the old one.
-     *     EXPERIMENTAL: a location whose credential is `s3_compatible` must have an `s3://` URL;
-     *     otherwise the request fails with `INVALID_ARGUMENT`.
+     *     deleting it), unless the new url is the same as, or a parent of, the old one. Changing
+     *     `endpoint` or `path_style_access` fails the same way while the location is in use, unless
+     *     force is true; an `endpoint` that differs from the stored one only in the case of its
+     *     scheme or host is no change. Such a refusal fails with `INVALID_ARGUMENT`, or with
+     *     `FAILED_PRECONDITION` when a storage cleanup is pending at, above or under the url.
+     *     A location whose credential is `s3_compatible_access_key` must have an `s3://`
+     *     URL and an `endpoint`; a location with another credential must not have an `endpoint`. An
+     *     update without `endpoint` keeps the stored one. A location keeps its storage kind, even after
+     *     its credential was force-deleted: one with an `endpoint` can only get an
+     *     `s3_compatible_access_key` credential, and one without can get neither an `endpoint` nor
+     *     such a credential. To move a location to other storage, delete it and create a new one. An
+     *     update that breaks any of these storage rules fails with `INVALID_ARGUMENT`.
+     *     Whoever may update a location is trusted with
+     *     where the data under it lives: changing `endpoint` moves data access for every path under
+     *     the location, including tables and volumes other principals own, to the new host, which the
+     *     server itself connects to.
      */
     patch: operations['updateExternalLocation'];
     trace?: never;
@@ -1457,10 +1474,6 @@ export interface components {
       secret_access_key?: string;
       /** @description The token that users must pass to AWS API to use the temporary credentials. */
       session_token?: string;
-      /** @description EXPERIMENTAL. The S3 API endpoint to send requests for the path to, set when the path is on S3-compatible storage. It is the `s3_endpoint` of the storage credential of the external location covering the path. Requests to it always use path-style addressing. Absent for AWS S3. When that credential does not vend keys, this and `s3_region` are the only fields set. A client that does not support this field must not use the credentials, and must not send their requests to AWS S3. */
-      s3_endpoint?: string;
-      /** @description EXPERIMENTAL. The region to sign S3 requests with, set together with `s3_endpoint`. Unity Catalog asks the storage for the bucket's region, and uses `us-east-1` if it does not say. */
-      s3_region?: string;
     };
     AzureUserDelegationSAS: {
       /** @description Azure SAS Token */
@@ -1632,13 +1645,14 @@ export interface components {
     };
     TemporaryCredentials: {
       aws_temp_credentials?: components['schemas']['AwsCredentials'];
+      external_location_settings?: components['schemas']['ExternalLocationSettings'];
       azure_user_delegation_sas?: components['schemas']['AzureUserDelegationSAS'];
       gcp_oauth_token?: components['schemas']['GcpOauthToken'];
       /**
        * Format: int64
        * @description Server time when the credential will expire, in epoch milliseconds.
        *     The API client is advised to cache the credential given this expiration time.
-       *     EXPERIMENTAL: for S3-compatible storage without `assume_role`, it is a refetch time an
+       *     For S3-compatible storage without `role_arn`, it is a refetch time an
        *     hour ahead, not when the keys expire: a vended key pair stays valid until the storage
        *     rotates or revokes it, and a vend without keys has none to expire. A running client
        *     need not fetch again then; the UC Hadoop connector picks up a changed endpoint on its
@@ -1695,7 +1709,7 @@ export interface components {
       /** @description The credential name. The name must be unique within the metastore. */
       name?: string;
       aws_iam_role?: components['schemas']['AwsIamRoleResponse'];
-      s3_compatible?: components['schemas']['S3CompatibleResponse'];
+      s3_compatible_access_key?: components['schemas']['S3CompatibleAccessKeyResponse'];
       /** @description Comment associated with the credential. */
       comment?: string;
       /** @description Username of current owner of credential. */
@@ -1726,8 +1740,8 @@ export interface components {
       /** @description Comment associated with the credential. */
       comment?: string;
       aws_iam_role?: components['schemas']['AwsIamRoleRequest'];
-      s3_compatible?: components['schemas']['S3CompatibleRequest'];
-      purpose?: components['schemas']['CredentialPurpose'];
+      s3_compatible_access_key?: components['schemas']['S3CompatibleAccessKeyRequest'];
+      purpose: components['schemas']['CredentialPurpose'];
     };
     UpdateCredentialRequest: {
       /** @description Comment associated with the credential. */
@@ -1735,7 +1749,7 @@ export interface components {
       /** @description Username of the new owner. The user must already exist. */
       owner?: string;
       aws_iam_role?: components['schemas']['AwsIamRoleRequest'];
-      s3_compatible?: components['schemas']['S3CompatibleRequest'];
+      s3_compatible_access_key?: components['schemas']['S3CompatibleAccessKeyRequest'];
       /** @description New name for the credential. */
       new_name?: string;
     };
@@ -1752,16 +1766,15 @@ export interface components {
       external_id?: string;
     };
     /**
-     * @description EXPERIMENTAL. Available only when the server property `server.s3-compatible-storage.enabled`
-     *     is `true`; otherwise a create or update request that sets one, and vending for paths under
-     *     one, fail with `INVALID_ARGUMENT`. Access key pair of S3-compatible storage, and the
-     *     storage's S3 endpoint. With `assume_role`, the key pair signs AssumeRole on the storage's
-     *     STS, and Unity Catalog vends the resulting short-lived credentials scoped to the requested
-     *     path and privilege. Without `assume_role`, the key pair is the only identity, and the
-     *     server property `server.s3-compatible-storage.static-key-vending` decides what clients
-     *     receive:
-     *      * `endpoint-only` (default): the S3 endpoint and region, but no keys. The server uses the
-     *        key pair for its own storage access; engines bring their own keys. Its
+     * @description Access key pair of S3-compatible storage, whose secret access key the server stores
+     *     encrypted with `server.credential-encryption-key` (see `createCredential`). The storage's
+     *     S3 endpoint is the `endpoint` of each external location that uses the credential. With
+     *     `role_arn`, the key pair signs AssumeRole on the storage's STS, and Unity Catalog vends
+     *     the resulting short-lived credentials scoped to the requested path and privilege. Without
+     *     `role_arn`, the key pair is the only identity, and the server property
+     *     `server.s3-compatible-storage.static-key-vending` decides what clients receive:
+     *      * `endpoint-only` (default): the location's `external_location_settings`, but no keys. The
+     *        server uses the key pair for its own storage access; engines bring their own keys. Its
      *        `expiration_time`, an hour ahead, tells engines when they may fetch again, to pick up a
      *        changed endpoint; one that does not, such as the UC Hadoop connector, picks it up on
      *        its first table load after that time.
@@ -1772,60 +1785,101 @@ export interface components {
      *        key pair's own permissions rather than the requested path and privilege. The Iceberg REST
      *        table config carries no expiration, so Iceberg clients keep the key pair until they
      *        load the table again.
-     *     Paths stay `s3://<bucket>/<path>` everywhere: a path reaches the storage of the credential
+     *     Paths stay `s3://<bucket>/<path>` everywhere: a path reaches the storage at the `endpoint`
      *     of the external location covering it. External locations cannot overlap, so each path has
      *     one storage, and one bucket name can be on several storage systems under different
-     *     locations. An update replaces the whole object (see `updateCredential`); changing the
-     *     endpoint moves every path under the credential's locations, for example to the storage's new
-     *     host name.
+     *     locations. An update replaces the whole object (see `updateCredential`).
      */
-    S3CompatibleRequest: {
-      s3_endpoint: components['schemas']['S3CompatibleS3Endpoint'];
-      /** @description EXPERIMENTAL. The access key ID. */
+    S3CompatibleAccessKeyRequest: {
+      /** @description The access key ID. */
       access_key_id: string;
-      /** @description EXPERIMENTAL. The secret access key. Write-only; never returned. */
+      /** @description The secret access key. Write-only; never returned. */
       secret_access_key: string;
-      assume_role?: components['schemas']['S3AssumeRole'];
+      sts_endpoint?: components['schemas']['S3CompatibleStsEndpoint'];
+      role_arn?: components['schemas']['S3CompatibleRoleArn'];
     };
     /**
-     * @description EXPERIMENTAL. An `s3_compatible` storage credential as returned, without its write-only
-     *     `secret_access_key`; see `S3CompatibleRequest`.
+     * @description An `s3_compatible_access_key` storage credential as returned, without its
+     *     write-only `secret_access_key`; see `S3CompatibleAccessKeyRequest`.
      */
-    S3CompatibleResponse: {
-      s3_endpoint: components['schemas']['S3CompatibleS3Endpoint'];
-      /** @description EXPERIMENTAL. The access key ID. */
+    S3CompatibleAccessKeyResponse: {
+      /** @description The access key ID. */
       access_key_id: string;
-      assume_role?: components['schemas']['S3AssumeRole'];
+      sts_endpoint?: components['schemas']['S3CompatibleStsEndpoint'];
+      role_arn?: components['schemas']['S3CompatibleRoleArn'];
     };
     /**
-     * @description EXPERIMENTAL. S3 API endpoint of the S3-compatible storage, for example
-     *     `https://minio.example.com:9000`: an http or https URL with a host, and without user info, a
-     *     query or a fragment; other values fail with `INVALID_ARGUMENT`. Credential vending returns
-     *     it with the region engines need to reach the storage; requests to it use path-style
-     *     addressing.
+     * @description STS endpoint of the storage to call AssumeRole on, for example
+     *     `https://minio.example.com:9000`: `http[s]://host[:port]`, without a path (not even a
+     *     trailing `/`), user info, a query or a fragment; other values fail with `INVALID_ARGUMENT`.
+     *     Stored with the scheme and host in lowercase. Allowed only with `role_arn`; otherwise the
+     *     request fails with `INVALID_ARGUMENT`. Absent when not set:
+     *     AssumeRole then goes to the `endpoint` of the external location covering the requested path.
      */
-    S3CompatibleS3Endpoint: string;
+    S3CompatibleStsEndpoint: string;
     /**
-     * @description EXPERIMENTAL. AssumeRole on the STS of S3-compatible storage, signed with the credential's
-     *     key pair; see `S3CompatibleRequest`.
+     * @description The ARN of the role to assume, for example `arn:aws:iam:::role/uc-tables`;
+     *     storage that ignores the role, such as MinIO, still needs an ARN-shaped value. Unity
+     *     Catalog sends it unchanged as AssumeRole's `RoleArn`; a value that does not start with
+     *     `arn:` fails with `INVALID_ARGUMENT`. When set, the key pair signs AssumeRole on the
+     *     storage's STS, and Unity Catalog vends the resulting short-lived credentials scoped to the
+     *     requested path and privilege. AssumeRole is signed with the region the server detects for
+     *     the requested path's bucket.
      */
-    S3AssumeRole: {
+    S3CompatibleRoleArn: string;
+    /**
+     * @description S3 API endpoint of the S3-compatible storage the external location is on, for
+     *     example `https://minio.example.com:9000`: `http[s]://host[:port]`, of at most 2048
+     *     characters, and without a path (not even a trailing `/`), user info, a query or a fragment;
+     *     other values fail with `INVALID_ARGUMENT`. Stored, returned and vended with the scheme and
+     *     host in lowercase. Set exactly when the location is on S3-compatible storage: required with
+     *     an `s3_compatible_access_key` credential and refused with another, and kept when the
+     *     credential is force-deleted (see `updateExternalLocation`). Credential vending returns it in `external_location_settings`, with the region and
+     *     addressing style engines need to reach the storage.
+     */
+    S3CompatibleEndpoint: string;
+    /**
+     * @description Whether requests to the `endpoint` of an external location name the bucket in
+     *     the path (`<endpoint>/<bucket>/<key>`) rather than in the host name
+     *     (`<bucket>.<endpoint host>/<key>`, virtual-hosted). Self-hosted storage usually serves only
+     *     path-style requests, while some hosted services accept only virtual-hosted ones. Allowed
+     *     only with an `endpoint`; otherwise the request fails with `INVALID_ARGUMENT`. Left out, the
+     *     location is virtual-hosted. A location with an `endpoint` always returns it, except in a
+     *     `browse_only` response, which leaves out both. Virtual-hosted requests put the bucket in the
+     *     host name, so the bucket name must then be a host name label: 3 to 63 lowercase letters, digits
+     *     and hyphens, starting and ending with a letter or digit. A dot is not allowed, since it
+     *     breaks wildcard TLS certificates. Creating or updating a virtual-hosted location whose
+     *     bucket does not qualify fails with `INVALID_ARGUMENT`.
+     */
+    S3PathStyleAccess: boolean;
+    /**
+     * @description Settings of the external location covering a vended path that a client needs,
+     *     beside the credential, to reach the storage: the credential carries only keys, so the
+     *     endpoint, region and addressing style match the keys it signs with. Set exactly when the
+     *     path is on S3-compatible storage. A client that does not support this field must not use
+     *     the credentials, and must not send their requests to AWS S3.
+     */
+    ExternalLocationSettings: {
+      s3_compatible?: components['schemas']['S3CompatibleSettings'];
+    };
+    /** @description How to reach the S3-compatible storage of the external location. */
+    S3CompatibleSettings: {
       /**
-       * @description EXPERIMENTAL. STS endpoint of the storage to call AssumeRole on, for example
-       *     `https://minio.example.com:9000`: an http or https URL with a host, and without user
-       *     info, a query or a fragment; other values fail with `INVALID_ARGUMENT`. Absent when not
-       *     set: AssumeRole then goes to the credential's `s3_endpoint`, so a change of
-       *     `s3_endpoint` moves it too.
+       * @description The S3 API endpoint to send requests for the path to: the `endpoint` of
+       *     the external location covering it.
        */
-      sts_endpoint?: string;
-      /** @description EXPERIMENTAL. The role to assume. */
-      role_arn: string;
+      endpoint?: string;
       /**
-       * @description EXPERIMENTAL. The region to sign the AssumeRole request with, of letters, digits, '.',
-       *     '_' and '-'. If not set, the region of the S3-compatible storage holding the requested
-       *     path is used.
+       * @description The region to sign S3 requests with. Unity Catalog asks the storage for
+       *     the bucket's region, and uses `us-east-1` if it does not say.
        */
-      sts_region?: string;
+      region?: string;
+      /**
+       * @description Whether requests name the bucket in the path rather than in the host name,
+       *     as the external location says; always set. A client that finds it missing uses
+       *     virtual-hosted requests.
+       */
+      path_style_access?: boolean;
     };
     ListCredentialsResponse: {
       /** @description An array of credential information objects. */
@@ -1855,6 +1909,8 @@ export interface components {
       owner?: string;
       /** @description Unique ID of the location's storage credential. */
       credential_id?: string;
+      endpoint?: components['schemas']['S3CompatibleEndpoint'];
+      path_style_access?: components['schemas']['S3PathStyleAccess'];
       /**
        * Format: int64
        * @description Time at which this external location was created, in epoch milliseconds.
@@ -1880,6 +1936,8 @@ export interface components {
       url: string;
       /** @description Name of the storage credential used with this location. */
       credential_name: string;
+      endpoint?: components['schemas']['S3CompatibleEndpoint'];
+      path_style_access?: components['schemas']['S3PathStyleAccess'];
       /** @description User-provided free-form text description. */
       comment?: string;
     };
@@ -1891,13 +1949,22 @@ export interface components {
       url?: string;
       /** @description Name of the storage credential used with this location. Setting it on an external location whose credential was force-deleted repairs the location. */
       credential_name?: string;
+      endpoint?: components['schemas']['S3CompatibleEndpoint'];
+      /**
+       * @description Whether requests to the location's `endpoint` name the bucket in the path rather than in
+       *     the host name, as described for `S3PathStyleAccess`. Allowed only on a location that has
+       *     a stored `endpoint`; otherwise the request fails with `INVALID_ARGUMENT`. Left out, the
+       *     stored value is kept. Setting it to false needs a bucket name that is a host name label,
+       *     as for a create.
+       */
+      path_style_access?: boolean;
       /** @description User-provided free-form text description. */
       comment?: string;
       /** @description Username of the new owner. The user must already exist. */
       owner?: string;
       /** @description New name for the external location. */
       new_name?: string;
-      /** @description Force the url change even if the external location is in use. */
+      /** @description Force a change of the url, endpoint or path_style_access even if the external location is in use. */
       force?: boolean;
     };
     ListExternalLocationsResponse: {

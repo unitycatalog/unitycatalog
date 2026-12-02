@@ -166,7 +166,7 @@ public class IcebergRestCatalogServiceTest {
     verify(authorizer)
         .authorize(any(), eq(SecurableType.SCHEMA), eq(schemaId), eq(Privileges.OWNER));
     verifyNoInteractions(metadataService, tableConfigService);
-    verify(tableRepository, never()).getRegistrationCredentialDAO(any());
+    verify(tableRepository, never()).getRegistrationLocationCredential(any());
     verify(tableRepository, never()).registerTableForIceberg(any(), any(), any());
   }
 
@@ -188,7 +188,7 @@ public class IcebergRestCatalogServiceTest {
         TableMetadata.newTableMetadata(
             SCHEMA, PartitionSpec.unpartitioned(), TABLE_LOCATION, Map.of());
     when(metadataService.readRegistrationMetadata(any(), any(), any(), any())).thenReturn(metadata);
-    when(tableRepository.getRegistrationCredentialDAO(any())).thenReturn(Optional.empty());
+    when(tableRepository.getRegistrationLocationCredential(any())).thenReturn(Optional.empty());
     when(tableConfigService.getTableConfig(any(), any(), any(), any())).thenReturn(Map.of());
     when(tableRepository.registerTableForIceberg(any(), any(), any()))
         .thenAnswer(

@@ -1,6 +1,6 @@
 package io.unitycatalog.server.utils;
 
-import io.unitycatalog.server.persist.dao.CredentialDAO;
+import io.unitycatalog.server.persist.utils.ExternalLocationUtils.LocationCredential;
 import io.unitycatalog.server.persist.utils.FileOperations;
 import io.unitycatalog.server.service.credential.CredentialContext;
 import java.nio.file.Path;
@@ -67,7 +67,7 @@ public class LocalMappingFileOperations implements FileOperations {
   public FileIO getFileIO(
       NormalizedURL rootPath,
       Set<CredentialContext.Privilege> privileges,
-      Optional<CredentialDAO> credential) {
+      Optional<LocationCredential> credential) {
     UriScheme scheme = UriScheme.fromURI(rootPath.toUri());
     if (scheme == UriScheme.FILE || scheme == UriScheme.NULL) {
       return delegate.getFileIO(rootPath, privileges, credential);
@@ -124,7 +124,7 @@ public class LocalMappingFileOperations implements FileOperations {
       NormalizedURL path,
       Set<CredentialContext.Privilege> privileges,
       Optional<String> credentialsEndpoint,
-      Optional<CredentialDAO> credential) {
+      Optional<LocationCredential> credential) {
     return delegate.getFileIOConfig(path, privileges, credentialsEndpoint, credential);
   }
 }

@@ -2,7 +2,7 @@ package io.unitycatalog.server.persist.utils;
 
 import io.unitycatalog.server.exception.BaseException;
 import io.unitycatalog.server.exception.ErrorCode;
-import io.unitycatalog.server.persist.dao.CredentialDAO;
+import io.unitycatalog.server.persist.utils.ExternalLocationUtils.LocationCredential;
 import io.unitycatalog.server.service.credential.CredentialContext;
 import io.unitycatalog.server.utils.CooperativeDeadline;
 import io.unitycatalog.server.utils.NormalizedURL;
@@ -96,7 +96,7 @@ public interface FileOperations {
   FileIO getFileIO(
       NormalizedURL rootPath,
       Set<CredentialContext.Privilege> privileges,
-      Optional<CredentialDAO> credential);
+      Optional<LocationCredential> credential);
 
   /**
    * Returns fresh, write-enabled prefix operations sharing the attempt's cancellation checks.
@@ -177,5 +177,5 @@ public interface FileOperations {
       NormalizedURL path,
       Set<CredentialContext.Privilege> privileges,
       Optional<String> credentialsEndpoint,
-      Optional<CredentialDAO> credential);
+      Optional<LocationCredential> credential);
 }

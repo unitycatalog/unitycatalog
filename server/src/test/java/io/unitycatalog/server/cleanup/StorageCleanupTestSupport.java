@@ -14,6 +14,7 @@ import io.unitycatalog.server.utils.ServerProperties.Property;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Duration;
+import java.util.Date;
 import java.util.List;
 import java.util.Properties;
 import java.util.UUID;
@@ -28,6 +29,17 @@ public final class StorageCleanupTestSupport {
   public static StorageCleanupTaskDAO findTask(SessionFactory sessionFactory, UUID resourceId) {
     try (var session = sessionFactory.openSession()) {
       return session.get(StorageCleanupTaskDAO.class, resourceId);
+    }
+  }
+
+  /**
+   * Returns the database's current time, the same clock {@code StorageCleanupTaskRepository} uses
+   * for {@code deleted_at}. Bound timestamp assertions with this rather than the JVM clock, which
+   * can drift from the database's (e.g. a containerized database on macOS).
+   */
+  public static Date databaseNow(SessionFactory sessionFactory) {
+    try (var session = sessionFactory.openSession()) {
+      return session.createQuery("SELECT CURRENT_TIMESTAMP", Date.class).getSingleResult();
     }
   }
 

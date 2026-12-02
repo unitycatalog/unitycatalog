@@ -577,9 +577,10 @@ public class ExternalLocationUtilsTest {
     for (String scheme : List.of("abfs", "abfss")) {
       assertThat(
               externalLocationUtils
-                  .getExternalLocationCredentialDaoForPath(
+                  .getExternalLocationCredentialForPath(
                       NormalizedURL.from(scheme + suffix + "/table"))
                   .orElseThrow()
+                  .credential()
                   .getId())
           .isEqualTo(credentialId);
     }
@@ -887,6 +888,68 @@ public class ExternalLocationUtilsTest {
       assertThat(ExternalLocationUtils.hasPendingCleanupOverlap(session, NormalizedURL.from(path)))
           .isTrue();
     }
+  }
+
+  /**
+   * The location and its credential come from one snapshot: a credential change committed between
+   * the two reads is not seen, so the pair is one that existed together.
+   */
+  @Test
+  public void testLocationAndCredentialAreReadFromOneSnapshot() {
+    UUID credentialId = UUID.randomUUID();
+    session.beginTransaction();
+    session.persist(
+        CredentialDAO.builder()
+            .id(credentialId)
+            .name("before")
+            .credentialType(CredentialDAO.CredentialType.AWS_IAM_ROLE)
+            .credential("{}")
+            .purpose(CredentialPurpose.STORAGE)
+            .createdAt(new Date())
+            .build());
+    session.persist(
+        ExternalLocationDAO.builder()
+            .id(UUID.randomUUID())
+            .name("external")
+            .url("s3://bucket/external")
+            .credentialId(credentialId)
+            .build());
+    session.getTransaction().commit();
+
+    // The pool has one connection, which the lookup holds, so the change uses its own.
+    Properties properties = testDatabase.hibernateProperties();
+    try (SessionFactory writerFactory =
+        testDatabase.openHibernateConfigurator(properties).getSessionFactory()) {
+      Runnable renameCredential =
+          () ->
+              TransactionManager.executeWithTransaction(
+                  writerFactory,
+                  writer ->
+                      writer
+                          .createMutationQuery(
+                              "UPDATE CredentialDAO SET name = :name WHERE id = :id")
+                          .setParameter("name", "after")
+                          .setParameter("id", credentialId)
+                          .executeUpdate(),
+                  "Failed to rename the credential",
+                  /* readOnly= */ false);
+      assertThat(
+              externalLocationUtils
+                  .getExternalLocationCredentialForPath(
+                      NormalizedURL.from("s3://bucket/external/t"), renameCredential)
+                  .orElseThrow()
+                  .credential()
+                  .getName())
+          .isEqualTo("before");
+    }
+    // A later lookup sees the change.
+    assertThat(
+            externalLocationUtils
+                .getExternalLocationCredentialForPath(NormalizedURL.from("s3://bucket/external/t"))
+                .orElseThrow()
+                .credential()
+                .getName())
+        .isEqualTo("after");
   }
 
   private StorageCleanupTaskDAO createCleanupTask(String location) {

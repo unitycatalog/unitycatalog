@@ -5,10 +5,12 @@
 |------------ | ------------- | ------------- | -------------|
 | **url** | **String** | Path URL of the external location. Cloud URLs must not contain a query or fragment. Azure abfs/abfss URLs must not contain percent escapes. Unsupported paths fail with INVALID_ARGUMENT.  | [optional] [default to null] |
 | **credential\_name** | **String** | Name of the storage credential used with this location. Setting it on an external location whose credential was force-deleted repairs the location. | [optional] [default to null] |
+| **endpoint** | **String** | S3 API endpoint of the S3-compatible storage the external location is on, for example &#x60;https://minio.example.com:9000&#x60;: &#x60;http[s]://host[:port]&#x60;, of at most 2048 characters, and without a path (not even a trailing &#x60;/&#x60;), user info, a query or a fragment; other values fail with &#x60;INVALID_ARGUMENT&#x60;. Stored, returned and vended with the scheme and host in lowercase. Set exactly when the location is on S3-compatible storage: required with an &#x60;s3_compatible_access_key&#x60; credential and refused with another, and kept when the credential is force-deleted (see &#x60;updateExternalLocation&#x60;). Credential vending returns it in &#x60;external_location_settings&#x60;, with the region and addressing style engines need to reach the storage.  | [optional] [default to null] |
+| **path\_style\_access** | **Boolean** | Whether requests to the location&#39;s &#x60;endpoint&#x60; name the bucket in the path rather than in the host name, as described for &#x60;S3PathStyleAccess&#x60;. Allowed only on a location that has a stored &#x60;endpoint&#x60;; otherwise the request fails with &#x60;INVALID_ARGUMENT&#x60;. Left out, the stored value is kept. Setting it to false needs a bucket name that is a host name label, as for a create.  | [optional] [default to null] |
 | **comment** | **String** | User-provided free-form text description. | [optional] [default to null] |
 | **owner** | **String** | Username of the new owner. The user must already exist. | [optional] [default to null] |
 | **new\_name** | **String** | New name for the external location. | [optional] [default to null] |
-| **force** | **Boolean** | Force the url change even if the external location is in use. | [optional] [default to null] |
+| **force** | **Boolean** | Force a change of the url, endpoint or path_style_access even if the external location is in use. | [optional] [default to null] |
 
 [[Back to Model list]](../README.md#documentation-for-models) [[Back to API list]](../README.md#documentation-for-api-endpoints) [[Back to README]](../README.md)
 

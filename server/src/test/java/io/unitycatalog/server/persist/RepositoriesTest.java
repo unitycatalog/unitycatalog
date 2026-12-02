@@ -25,11 +25,11 @@ import io.unitycatalog.server.observability.UcMetric;
 import io.unitycatalog.server.observability.UcMetricConstants;
 import io.unitycatalog.server.observability.UnityCatalogMetrics;
 import io.unitycatalog.server.persist.dao.CatalogInfoDAO;
-import io.unitycatalog.server.persist.dao.CredentialDAO;
 import io.unitycatalog.server.persist.dao.PropertyDAO;
 import io.unitycatalog.server.persist.dao.SchemaInfoDAO;
 import io.unitycatalog.server.persist.dao.TableInfoDAO;
 import io.unitycatalog.server.persist.dao.UserDAO;
+import io.unitycatalog.server.persist.utils.ExternalLocationUtils.LocationCredential;
 import io.unitycatalog.server.persist.utils.FileOperations;
 import io.unitycatalog.server.persist.utils.FileOperationsImpl;
 import io.unitycatalog.server.service.credential.CachingCloudCredentialVendor;
@@ -301,7 +301,7 @@ class RepositoriesTest {
     public FileIO getFileIO(
         NormalizedURL rootPath,
         Set<CredentialContext.Privilege> privileges,
-        Optional<CredentialDAO> credential) {
+        Optional<LocationCredential> credential) {
       return delegate.getFileIO(rootPath, privileges, credential);
     }
 
@@ -324,7 +324,7 @@ class RepositoriesTest {
         NormalizedURL path,
         Set<CredentialContext.Privilege> privileges,
         Optional<String> credentialsEndpoint,
-        Optional<CredentialDAO> credential) {
+        Optional<LocationCredential> credential) {
       return delegate.getFileIOConfig(path, privileges, credentialsEndpoint, credential);
     }
   }

@@ -35,6 +35,7 @@ import io.unitycatalog.server.persist.dao.SchemaInfoDAO;
 import io.unitycatalog.server.persist.dao.StagingTableDAO;
 import io.unitycatalog.server.persist.dao.TableInfoDAO;
 import io.unitycatalog.server.persist.utils.ExternalLocationUtils;
+import io.unitycatalog.server.persist.utils.ExternalLocationUtils.LocationCredential;
 import io.unitycatalog.server.persist.utils.ExternalLocationUtils.RegistrationStorage;
 import io.unitycatalog.server.persist.utils.PagedListingHelper;
 import io.unitycatalog.server.persist.utils.RepositoryUtils;
@@ -827,17 +828,19 @@ public class TableRepository {
    * detached snapshot after the connection is released; insertion checks the binding again.
    *
    * @param storage the boundary and identities captured before registration reads storage
-   * @return the detached credential, or empty for local storage or per-bucket configuration
+   * @return the detached location and credential, or empty for local storage or per-bucket
+   *     configuration
    * @throws BaseException if the captured external location or credential binding changed
    */
-  public Optional<CredentialDAO> getRegistrationCredentialDAO(RegistrationStorage storage) {
+  public Optional<LocationCredential> getRegistrationLocationCredential(
+      RegistrationStorage storage) {
     if (storage.credential().isEmpty()) {
       return Optional.empty();
     }
     return TransactionManager.executeWithTransaction(
         sessionFactory,
         session -> {
-          Optional<CredentialDAO> credential = lockRegistrationCredential(session, storage);
+          Optional<LocationCredential> credential = lockRegistrationCredential(session, storage);
           CooperativeDeadline.checkRequestCancelled();
           return credential;
         },
@@ -846,7 +849,7 @@ public class TableRepository {
         Optional.of(TRANSACTION_READ_COMMITTED));
   }
 
-  private static Optional<CredentialDAO> lockRegistrationCredential(
+  private static Optional<LocationCredential> lockRegistrationCredential(
       Session session, RegistrationStorage storage) {
     return storage
         .credential()
@@ -858,7 +861,10 @@ public class TableRepository {
               ValidationUtils.checkArgument(
                   location != null
                       && expected.location().equals(NormalizedURL.from(location.getUrl()))
-                      && expected.credentialId().equals(location.getCredentialId()),
+                      && expected.credentialId().equals(location.getCredentialId())
+                      && Objects.equals(expected.endpoint(), location.getEndpoint())
+                      && Objects.equals(
+                          expected.pathStyleAccess(), location.getS3PathStyleAccess()),
                   "The registration storage credential changed; retry the request.");
               CredentialDAO credential =
                   RepositoryUtils.getForUpdate(
@@ -867,7 +873,7 @@ public class TableRepository {
                   credential != null
                       && expected.fingerprint().equals(credential.getCredentialFingerprint()),
                   "The registration storage credential changed; retry the request.");
-              return credential;
+              return new LocationCredential(location, credential);
             });
   }
 

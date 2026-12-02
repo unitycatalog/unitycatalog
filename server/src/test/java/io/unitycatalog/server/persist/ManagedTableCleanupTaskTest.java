@@ -736,20 +736,18 @@ class ManagedTableCleanupTaskTest {
     assertThat(task.getName()).isEqualTo(table.getName());
     assertThat(task.getResourceType()).isEqualTo(ManagedResourceType.TABLE);
     assertThat(task.getStorageLocation()).isEqualTo(NormalizedURL.normalize(table.getUrl()));
-    assertThat(task.getDeletedAt()).isBetween(beforeDrop, databaseNow());
-  }
-
-  private Date databaseNow() {
-    // Cleanup timestamps use the database clock, which may differ from the JVM clock.
-    try (Session session = sessionFactory.openSession()) {
-      return session.createQuery("SELECT CURRENT_TIMESTAMP", Date.class).getSingleResult();
-    }
+    assertThat(task.getDeletedAt().getTime())
+        .isBetween(beforeDrop.getTime(), databaseNow().getTime());
   }
 
   private TableInfoDAO findTable(UUID id) {
     try (var session = sessionFactory.openSession()) {
       return session.get(TableInfoDAO.class, id);
     }
+  }
+
+  private Date databaseNow() {
+    return StorageCleanupTestSupport.databaseNow(sessionFactory);
   }
 
   private StorageCleanupTaskDAO findTask(UUID id) {

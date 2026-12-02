@@ -198,10 +198,11 @@ public class CredPropsUtil {
             hadoopConf, apiClient, catalogUri, tokenProvider, appVersions, credId);
     // A table's credentials are assumed to be all with keys or all without: this connector does
     // not yet support mixing them, as it sets one S3A credentials provider for every path, while a
-    // location vended only its S3 endpoint relies on the engine's own keys.
+    // location vended only its settings (endpoint, region, path style) relies on the engine's own
+    // keys.
     // TODO: support a table whose credentials mix storage, by processing each credential on its
     // own, for example with a per-bucket fs.s3a.bucket.<bucket>.aws.credentials.provider, as the
-    // endpoint and region already are.
+    // endpoint, region and path style already are.
     boolean anyHasKeys = credentials.stream().anyMatch(CredPropsUtil::hasKeys);
     Preconditions.checkArgument(
         !anyHasKeys || credentials.stream().allMatch(CredPropsUtil::hasKeys),
