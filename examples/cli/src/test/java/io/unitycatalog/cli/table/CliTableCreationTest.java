@@ -14,6 +14,7 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import io.delta.kernel.Operation;
 import io.delta.kernel.Snapshot;
 import io.delta.kernel.Table;
 import io.delta.kernel.engine.Engine;
@@ -26,6 +27,7 @@ import io.delta.kernel.types.ShortType;
 import io.delta.kernel.types.StringType;
 import io.delta.kernel.types.StructField;
 import io.delta.kernel.types.StructType;
+import io.delta.kernel.utils.CloseableIterable;
 import io.unitycatalog.cli.catalog.CliCatalogOperations;
 import io.unitycatalog.cli.delta.DeltaKernelReadUtils;
 import io.unitycatalog.cli.delta.DeltaKernelUtils;
@@ -339,6 +341,46 @@ public class CliTableCreationTest extends BaseServerTest {
     }
 
     assertThat(readTableRowCount(TABLE_FULL_NAME)).isEqualTo(12 * 15);
+  }
+
+  @Test
+  public void testWriteManagedTableKeepsCatalogProperties() throws ApiException {
+    tableOperations.execute(
+        TableInfo.class,
+        "create",
+        List.of(
+            "--full_name",
+            TABLE_FULL_NAME,
+            "--columns",
+            "id INT, name STRING",
+            "--table_type",
+            "MANAGED",
+            "--properties",
+            "{\"" + DeltaConsts.TableProperties.ENABLE_ROW_TRACKING + "\": \"true\"}"));
+    TablesApi tablesApi = new TablesApi(TestUtils.createApiClient(serverConfig));
+
+    // A write on a row-tracking table moves its row id high water mark, which Unity Catalog keeps.
+    tableOperations.writeTable(TABLE_FULL_NAME);
+    assertThat(tablesApi.getTable(TABLE_FULL_NAME, true, true, false).getProperties())
+        .containsEntry("delta.feature.catalogManaged", "supported")
+        .containsEntry(DeltaConsts.TableProperties.ROW_TRACKING_ROW_ID_HIGH_WATER_MARK, "14");
+
+    // A metadata change by another writer, then a CLI write, keep the table catalog-managed.
+    TableInfo table = tablesApi.getTable(TABLE_FULL_NAME, true, true, false);
+    Engine engine = DeltaKernelUtils.getEngine(URI.create(table.getStorageLocation()), null);
+    DeltaKernelUtils.loadLatestSnapshot(
+            engine, table, serverConfig.getServerUrl(), serverConfig.getAuthToken())
+        .buildUpdateTableTransaction("test", Operation.MANUAL_UPDATE)
+        .withTablePropertiesAdded(Map.of("cli.test.property", "1"))
+        .build(engine)
+        .commit(engine, CloseableIterable.emptyIterable());
+    tableOperations.writeTable(TABLE_FULL_NAME);
+
+    assertThat(tablesApi.getTable(TABLE_FULL_NAME, true, true, false).getProperties())
+        .containsEntry("delta.feature.catalogManaged", "supported")
+        .containsEntry("cli.test.property", "1")
+        .containsEntry(DeltaConsts.TableProperties.ROW_TRACKING_ROW_ID_HIGH_WATER_MARK, "29");
+    assertThat(readTableRowCount(TABLE_FULL_NAME)).isEqualTo(30);
   }
 
   @Test

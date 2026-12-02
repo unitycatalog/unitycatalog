@@ -20,9 +20,8 @@ import io.delta.kernel.unitycatalog.UCCatalogManagedClient;
 import io.delta.kernel.unitycatalog.UCTableIdentifier;
 import io.delta.kernel.unitycatalog.UnityCatalogUtils;
 import io.delta.kernel.utils.CloseableIterable;
-import io.delta.storage.commit.uccommitcoordinator.UCTokenBasedRestClient;
+import io.delta.storage.commit.uccommitcoordinator.UCDeltaTokenBasedRestClient;
 import io.unitycatalog.cli.utils.Constants;
-import io.unitycatalog.client.auth.TokenProvider;
 import io.unitycatalog.client.model.AwsCredentials;
 import io.unitycatalog.client.model.ColumnInfo;
 import io.unitycatalog.client.model.ColumnTypeName;
@@ -130,11 +129,18 @@ public class DeltaKernelUtils {
    * @return the client
    */
   public static UCCatalogManagedClient catalogManagedClient(String serverUrl, String authToken) {
-    // "type"="static" means a pre-configured bearer token; see TokenProvider.create() javadoc.
-    TokenProvider tokenProvider =
-        TokenProvider.create(Map.of("type", "static", "token", authToken != null ? authToken : ""));
+    // The UC Delta API client, whose commits keep the table's properties in Unity Catalog in sync
+    // with its Delta metadata. "static" means a pre-configured bearer token.
     return new UCCatalogManagedClient(
-        new UCTokenBasedRestClient(serverUrl, tokenProvider, Map.of()));
+        new UCDeltaTokenBasedRestClient(
+            Map.of(
+                "uri",
+                serverUrl,
+                "auth.type",
+                "static",
+                "auth.token",
+                authToken != null ? authToken : ""),
+            Configuration::new));
   }
 
   /** Merges two property maps, with the second map taking precedence on key conflicts. */
