@@ -230,7 +230,7 @@ lazy val client = (project in file("clients/java"))
     Compile / compile / javacOptions ++= javacRelease11,
     javaCheckstyleTestOnlySettings("dev/checkstyle-config.xml"),
     // Include generated OpenAPI sources (from both all.yaml and delta.yaml, same output dir)
-    Compile / unmanagedSourceDirectories += (file(".") / "clients" / "java" / "target" / "src" / "main" / "java"),
+    Compile / unmanagedSourceDirectories += baseDirectory.value / "target" / "src" / "main" / "java",
     libraryDependencies ++= Seq(
       "com.fasterxml.jackson.core" % "jackson-annotations" % jacksonVersion,
       "com.fasterxml.jackson.core" % "jackson-core" % jacksonVersion,
@@ -252,9 +252,8 @@ lazy val client = (project in file("clients/java"))
     (Compile / compile) := ((Compile / compile) dependsOn generate).value,
     (Compile / doc) := ((Compile / doc) dependsOn generate).value,
 
-    // Add custom test sources and shared test resources from clients/java directory
-    Test / unmanagedSourceDirectories += (file(".") / "clients" / "java" / "src" / "test" / "java"),
-    Test / unmanagedResourceDirectories += (file(".") / "server" / "src" / "test" / "resources"),
+    // Share the server's test resources
+    Test / unmanagedResourceDirectories += (ThisBuild / baseDirectory).value / "server" / "src" / "test" / "resources",
 
     // Generate from both all.yaml and delta.yaml into the same output directory
     generate := {
