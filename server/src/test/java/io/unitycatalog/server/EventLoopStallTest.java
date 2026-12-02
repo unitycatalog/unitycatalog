@@ -11,12 +11,16 @@ import com.linecorp.armeria.common.HttpRequest;
 import com.linecorp.armeria.common.HttpResponse;
 import com.linecorp.armeria.common.HttpStatus;
 import com.linecorp.armeria.common.util.BlockingTaskExecutor;
+import com.linecorp.armeria.common.util.TimeoutMode;
 import com.linecorp.armeria.server.DecoratingHttpServiceFunction;
 import com.linecorp.armeria.server.Server;
+import com.linecorp.armeria.server.ServiceRequestContext;
 import com.linecorp.armeria.server.annotation.Get;
 import io.unitycatalog.server.service.UnityCatalogRestService;
 import io.unitycatalog.server.utils.ServerProperties;
+import io.unitycatalog.server.utils.ServerProperties.Property;
 import java.net.ServerSocket;
+import java.time.Duration;
 import java.util.Properties;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
@@ -43,6 +47,12 @@ class EventLoopStallTest {
    */
   private static final long WAIT_SECONDS = 30;
 
+  /**
+   * The request timeout of a held request, on the server and in the client: long enough for a
+   * request held through every wait in a test, so neither side gives up first.
+   */
+  private static final Duration REQUEST_TIMEOUT = Duration.ofSeconds(3 * WAIT_SECONDS);
+
   @Test
   void secondStreamStartsWhileFirstIsBlocked() throws Exception {
     CountDownLatch entered = new CountDownLatch(1);
@@ -52,8 +62,7 @@ class EventLoopStallTest {
     DecoratingHttpServiceFunction blockingAuth =
         (delegate, ctx, req) -> {
           if (req.path().endsWith("/hold")) {
-            entered.countDown();
-            release.await();
+            hold(ctx, entered, release);
           }
           return delegate.serve(ctx, req);
         };
@@ -103,6 +112,10 @@ class EventLoopStallTest {
 
   @Test
   void stopWaitsForBlockedRequestAndExecutorRemainsActive() throws Exception {
+    // Long enough to outlast the waits below, unlike the default of 5s: stop() must still be
+    // waiting for the held request when it is released.
+    Properties properties = new Properties();
+    properties.setProperty(Property.SHUTDOWN_TIMEOUT.getKey(), "PT" + WAIT_SECONDS + "S");
     CountDownLatch entered = new CountDownLatch(1);
     CountDownLatch release = new CountDownLatch(1);
     BlockingTaskExecutor blockingTaskExecutor =
@@ -112,7 +125,7 @@ class EventLoopStallTest {
             findAvailablePort(),
             "/api/",
             "/control/",
-            new ServerProperties(new Properties()),
+            new ServerProperties(properties),
             blockingTaskExecutor);
     builder.annotate("probe", new BlockingProbe(entered, release, new CountDownLatch(1)));
 
@@ -122,7 +135,7 @@ class EventLoopStallTest {
       int port = server.activeLocalPort();
       WebClient client =
           WebClient.builder("h2c://127.0.0.1:" + port)
-              .responseTimeoutMillis(TimeUnit.SECONDS.toMillis(WAIT_SECONDS))
+              .responseTimeoutMillis(REQUEST_TIMEOUT.toMillis())
               .build();
 
       CompletableFuture<AggregatedHttpResponse> response =
@@ -130,8 +143,8 @@ class EventLoopStallTest {
       assertThat(entered.await(WAIT_SECONDS, TimeUnit.SECONDS)).isTrue();
 
       // Armeria spends about 2s in its own quiet period even without draining, so wait past that
-      // (but within the 5s shutdown timeout) before releasing: a stop that does not drain has
-      // closed the connection by then and the response below fails.
+      // (but within the shutdown timeout set above) before releasing: a stop that does not drain
+      // has closed the connection by then and the response below fails.
       CompletableFuture<Void> stopping = server.stop();
       assertThatThrownBy(() -> stopping.get(3, TimeUnit.SECONDS))
           .isInstanceOf(TimeoutException.class);
@@ -161,8 +174,7 @@ class EventLoopStallTest {
     DecoratingHttpServiceFunction blockingAuth =
         (delegate, ctx, req) -> {
           if (req.path().endsWith("/hold")) {
-            entered.countDown();
-            release.await();
+            hold(ctx, entered, release);
           } else {
             fastAuthCalls.incrementAndGet();
           }
@@ -190,7 +202,7 @@ class EventLoopStallTest {
       // their frames in order.
       WebClient client =
           WebClient.builder("h2c://127.0.0.1:" + server.activeLocalPort())
-              .responseTimeoutMillis(TimeUnit.SECONDS.toMillis(WAIT_SECONDS))
+              .responseTimeoutMillis(REQUEST_TIMEOUT.toMillis())
               .build();
       CompletableFuture<AggregatedHttpResponse> held = client.get("/api/probe/hold").aggregate();
       assertThat(entered.await(WAIT_SECONDS, TimeUnit.SECONDS)).isTrue();
@@ -227,6 +239,22 @@ class EventLoopStallTest {
     }
   }
 
+  /**
+   * Marks the request as entered, then holds it until {@code release}. Raises the request's own
+   * timeout first: Armeria's default of 10s would otherwise fail a request held that long.
+   *
+   * @param ctx the held request's context
+   * @param entered counted down once the request is held
+   * @param release awaited before the request continues
+   */
+  private static void hold(
+      ServiceRequestContext ctx, CountDownLatch entered, CountDownLatch release)
+      throws InterruptedException {
+    ctx.setRequestTimeout(TimeoutMode.SET_FROM_START, REQUEST_TIMEOUT);
+    entered.countDown();
+    release.await();
+  }
+
   // The API surface is a port-based virtual host, which needs a concrete port rather than 0.
   private static int findAvailablePort() throws Exception {
     try (ServerSocket socket = new ServerSocket(0)) {
@@ -249,7 +277,7 @@ class EventLoopStallTest {
       // what a single JDK HttpClient does against this server.
       WebClient client =
           WebClient.builder("h2c://127.0.0.1:" + port)
-              .responseTimeoutMillis(TimeUnit.SECONDS.toMillis(WAIT_SECONDS))
+              .responseTimeoutMillis(REQUEST_TIMEOUT.toMillis())
               .build();
 
       CompletableFuture<AggregatedHttpResponse> held = client.get("/api/probe/hold").aggregate();
@@ -313,8 +341,7 @@ class EventLoopStallTest {
 
     @Get("/hold")
     public HttpResponse hold() throws InterruptedException {
-      entered.countDown();
-      release.await();
+      EventLoopStallTest.hold(ServiceRequestContext.current(), entered, release);
       return HttpResponse.of("hold");
     }
 
