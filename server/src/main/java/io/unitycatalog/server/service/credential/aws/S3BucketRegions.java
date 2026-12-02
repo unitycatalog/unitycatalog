@@ -40,15 +40,16 @@ public class S3BucketRegions {
   // that a region configured later is picked up without a restart.
   static final Duration NO_REGION_RECHECK_DELAY = Duration.ofMinutes(5);
 
-  /** The form of a region name, as {@code assume_role.sts_region} takes it. */
+  /** The form of a region name: letters, digits, '.', '_' and '-'. */
   private static final String REGION_PATTERN = "[A-Za-z0-9._-]+";
 
   /** The region S3-compatible storage commonly expects when it is not configured with one. */
   public static final String DEFAULT_S3_COMPATIBLE_REGION = Region.US_EAST_1.id();
 
   private final Supplier<S3ClientBuilder> s3ClientBuilderSupplier;
-  // Endpoints come from the credential API and buckets from request paths, so the caches are
-  // bounded. A reported region is asked again after REPORTED_REGION_TTL, so that a region fixed at
+  // Endpoints come from the external location API and buckets from request paths, so the caches
+  // are bounded. A reported region is asked again after REPORTED_REGION_TTL, so that a region fixed
+  // at
   // the storage, or an endpoint moved to other storage, is picked up without a restart; it stays in
   // use while that request fails.
   static final Duration REPORTED_REGION_TTL = Duration.ofHours(1);
@@ -59,7 +60,7 @@ public class S3BucketRegions {
   private final Map<StorageBucket, CompletableFuture<String>> lookups = new ConcurrentHashMap<>();
   private final LongSupplier currentTimeMillis;
 
-  private record StorageBucket(String s3Endpoint, String bucket) {}
+  private record StorageBucket(String s3Endpoint, String bucket, boolean isPathStyleAccess) {}
 
   /** A region the storage reported, and when, in epoch milliseconds, to ask it again. */
   private record Reported(String region, long recheckAtMs) {}
@@ -133,19 +134,20 @@ public class S3BucketRegions {
 
   /**
    * The region of a bucket on S3-compatible storage. A region the storage reports is cached per S3
-   * endpoint and bucket, and asked again after {@link #REPORTED_REGION_TTL}. Otherwise the default
-   * region is used. After a failed request or a transient error, the last reported region, or the
-   * default, is used and the storage is asked again after {@link #FAILURE_RETRY_DELAY}; a missing
-   * bucket (which may be created later) does the same with the default. After an answer without a
-   * region, the default is used for {@link #NO_REGION_RECHECK_DELAY}. One lookup runs per bucket at
-   * a time.
+   * endpoint, bucket and addressing style, and asked again after {@link #REPORTED_REGION_TTL}.
+   * Otherwise the default region is used. After a failed request or a transient error, the last
+   * reported region, or the default, is used and the storage is asked again after {@link
+   * #FAILURE_RETRY_DELAY}; a missing bucket (which may be created later) does the same with the
+   * default. After an answer without a region, the default is used for {@link
+   * #NO_REGION_RECHECK_DELAY}. One lookup runs per endpoint, bucket and addressing style at a time.
    *
    * @param s3Endpoint the storage's S3 endpoint
    * @param bucket the bucket name
+   * @param isPathStyleAccess whether requests to {@code s3Endpoint} are path-style
    * @return the reported region, otherwise {@link #DEFAULT_S3_COMPATIBLE_REGION}
    */
-  public String getS3CompatibleRegion(String s3Endpoint, String bucket) {
-    StorageBucket storageBucket = new StorageBucket(s3Endpoint, bucket);
+  public String getS3CompatibleRegion(String s3Endpoint, String bucket, boolean isPathStyleAccess) {
+    StorageBucket storageBucket = new StorageBucket(s3Endpoint, bucket, isPathStyleAccess);
     Optional<String> known = knownRegion(storageBucket);
     if (known.isPresent()) {
       return known.get();
@@ -211,14 +213,14 @@ public class S3BucketRegions {
             .credentialsProvider(AnonymousCredentialsProvider.create())
             .region(Region.US_EAST_1)
             .endpointOverride(URI.create(s3Endpoint))
-            .forcePathStyle(true)
+            .forcePathStyle(storageBucket.isPathStyleAccess())
             .overrideConfiguration(c -> c.apiCallTimeout(DISCOVERY_TIMEOUT))
             .build()) {
       Optional<String> region = headBucketRegion(s3Client, bucket);
       if (region.isEmpty() || region.get().isBlank()) {
         return withoutRegion(storageBucket, "no region header");
       }
-      // The header signs requests and reaches clients, so it takes the form sts_region does.
+      // The header signs requests and reaches clients, so it must be a plain region name.
       if (!region.get().matches(REGION_PATTERN)) {
         return withoutRegion(storageBucket, "a malformed region header");
       }

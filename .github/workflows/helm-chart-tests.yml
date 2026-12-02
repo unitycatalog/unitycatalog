@@ -483,13 +483,12 @@ jobs:
           done
           values=()
           [ "$DB" = file ] || values=(--values "helm/ci/$DB-values.yaml")
-          # The PostgreSQL case also turns on s3_compatible credentials, with an encryption key from a
+          # The PostgreSQL case also passes the key for s3_compatible_access_key credentials from a
           # Secret; the other cases keep the default install.
           if [ "$DB" = postgresql ]; then
             kubectl create secret generic credential-encryption --namespace uc \
               --from-literal=encryptionKey="$(openssl rand -base64 32)"
-            values+=(--set server.credentialEncryptionKeySecret.name=credential-encryption \
-              --set-string 'server.config.extraProperties.server\.s3-compatible-storage\.enabled=true')
+            values+=(--set server.credentialEncryptionKeySecret.name=credential-encryption)
           fi
           helm install uc "$RUNNER_TEMP/unitycatalog-chart-0.0.0-ci.tgz" --namespace uc --create-namespace --wait --timeout 600s \
             "${values[@]}" \
@@ -500,7 +499,7 @@ jobs:
             --set ui.deployment.image.repository=unitycatalog-ui \
             --set ui.deployment.image.pullPolicy=Never
           if [ "$DB" = postgresql ]; then
-            # The server read the key, which it checks at startup with the feature on.
+            # The server read the key, which it checks at startup.
             kubectl logs --namespace uc deployment/uc-unitycatalog-server --container server \
               | grep -F 'Using the UC_SERVER_CREDENTIAL_ENCRYPTION_KEY environment variable' > /dev/null \
               || { echo "::error::The server did not read the credential encryption key"; exit 1; }

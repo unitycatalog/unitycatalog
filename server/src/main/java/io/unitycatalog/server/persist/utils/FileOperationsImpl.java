@@ -4,7 +4,9 @@ import io.unitycatalog.server.exception.BaseException;
 import io.unitycatalog.server.exception.ErrorCode;
 import io.unitycatalog.server.model.AwsCredentials;
 import io.unitycatalog.server.model.AzureUserDelegationSAS;
+import io.unitycatalog.server.model.ExternalLocationSettings;
 import io.unitycatalog.server.model.GcpOauthToken;
+import io.unitycatalog.server.model.S3CompatibleSettings;
 import io.unitycatalog.server.model.TemporaryCredentials;
 import io.unitycatalog.server.service.credential.CredentialContext;
 import io.unitycatalog.server.service.credential.CredentialUse;
@@ -157,9 +159,15 @@ public class FileOperationsImpl implements FileOperations {
           path, cred.getAzureUserDelegationSas(), cred.getExpirationTime(), credentialsEndpoint);
     } else if (cred.getGcpOauthToken() != null) {
       return getGCSConfig(cred.getGcpOauthToken(), cred.getExpirationTime(), credentialsEndpoint);
-    } else if (cred.getAwsTempCredentials() != null) {
+    } else if (cred.getAwsTempCredentials() != null || cred.getExternalLocationSettings() != null) {
+      // A vend for S3-compatible storage without keys carries only the location's settings.
       return getS3Config(
-          path, cred.getAwsTempCredentials(), cred.getExpirationTime(), credentialsEndpoint);
+          path,
+          Optional.ofNullable(cred.getAwsTempCredentials()).orElseGet(AwsCredentials::new),
+          Optional.ofNullable(cred.getExternalLocationSettings())
+              .map(ExternalLocationSettings::getS3Compatible),
+          cred.getExpirationTime(),
+          credentialsEndpoint);
     } else {
       // Cloud vend returned no recognized credential type. This should not happen for a cloud
       // scheme, so fail loudly rather than silently returning an empty (credential-less) config
@@ -204,26 +212,28 @@ public class FileOperationsImpl implements FileOperations {
   private Map<String, String> getS3Config(
       NormalizedURL path,
       AwsCredentials awsCredentials,
+      Optional<S3CompatibleSettings> s3Compatible,
       Long expirationTime,
       Optional<String> credentialsEndpoint) {
     Map<String, String> config = new HashMap<>();
-    // Keys are absent when the path's credential vends only the S3 endpoint, and the session token
-    // is absent for a static key pair.
+    // Keys are absent when the path's credential vends only the location's settings (endpoint,
+    // region, path style), and the session token is absent for a static key pair.
     Optional.ofNullable(awsCredentials.getAccessKeyId())
         .ifPresent(v -> config.put(S3FileIOProperties.ACCESS_KEY_ID, v));
     Optional.ofNullable(awsCredentials.getSecretAccessKey())
         .ifPresent(v -> config.put(S3FileIOProperties.SECRET_ACCESS_KEY, v));
     Optional.ofNullable(awsCredentials.getSessionToken())
         .ifPresent(v -> config.put(S3FileIOProperties.SESSION_TOKEN, v));
-    if (awsCredentials.getS3Endpoint() != null) {
-      // S3-compatible storage: the bucket is not on AWS, so its region is vended with the endpoint
-      // rather than discovered here. These stores commonly cannot serve virtual-hosted bucket
-      // names, so use path-style access.
-      config.put(S3FileIOProperties.ENDPOINT, awsCredentials.getS3Endpoint());
-      config.put(S3FileIOProperties.PATH_STYLE_ACCESS, "true");
+    if (s3Compatible.isPresent()) {
+      // S3-compatible storage: the bucket is not on AWS, so its region and addressing style are
+      // vended with the endpoint rather than discovered here.
+      config.put(S3FileIOProperties.ENDPOINT, s3Compatible.get().getEndpoint());
+      config.put(
+          S3FileIOProperties.PATH_STYLE_ACCESS,
+          String.valueOf(Boolean.TRUE.equals(s3Compatible.get().getPathStyleAccess())));
       config.put(
           AwsClientProperties.CLIENT_REGION,
-          Optional.ofNullable(awsCredentials.getS3Region())
+          Optional.ofNullable(s3Compatible.get().getRegion())
               .orElse(S3BucketRegions.DEFAULT_S3_COMPATIBLE_REGION));
     } else {
       config.put(AwsClientProperties.CLIENT_REGION, getRegion(path.getStorageBase()));
