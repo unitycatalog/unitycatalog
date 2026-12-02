@@ -1252,8 +1252,10 @@ paths:
 
         A `gcp_service_account_key` credential holds a Google Cloud service account key: the server
         encrypts its `private_key` with `server.credential-encryption-key` and never returns it, and
-        its external locations must be `gs://` paths. For now it is only stored: a request for access
-        under such a location fails with `UNIMPLEMENTED`.
+        its external locations must be `gs://` paths. A request for access under such a location is
+        vended from the stored key. It fails with `FAILED_PRECONDITION` if Google rejects or refuses
+        the key, `INVALID_ARGUMENT` if Google rejects the location, `UNAVAILABLE` if Google cannot be
+        reached, and `INTERNAL` if Google rejects the server's clock.
 
         An `s3_compatible_access_key` credential holds an access key pair of S3-compatible storage.
         The server stores its secret access key encrypted with the server property
