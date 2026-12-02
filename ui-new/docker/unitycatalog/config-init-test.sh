@@ -1,7 +1,7 @@
 #!/bin/sh
-# Runs config-init.sh against stand-ins for aws and chown and temporary
-# directories, three times, and checks the configuration it writes, the key it
-# keeps, and the owner it gives the volume.
+# Runs config-init.sh against stand-ins for aws, chown and sleep and temporary
+# directories, and checks the configuration it writes, the key it keeps, the
+# owner it gives the volume, and what it prints when RustFS refuses its keys.
 
 set -eu
 
@@ -16,10 +16,16 @@ printf '%s\n' hibernate.connection.driver_class=org.h2.Driver \
 conf="$work/conf"
 key="$conf/credential-encryption.key"
 
-# The stand-in reports the bucket as existing once create-bucket has run.
+# The stand-in reports the bucket as existing once create-bucket has run, and
+# refuses the keys while $AWS_STATE/bad-keys exists.
 cat > "$work/bin/aws" <<'EOF'
 #!/bin/sh
 case "$*" in
+  *list-buckets*)
+    if [ -f "$AWS_STATE/bad-keys" ]; then
+      echo 'An error occurred (InvalidAccessKeyId) when calling the ListBuckets operation' >&2
+      exit 254
+    fi ;;
   *head-bucket*) [ -f "$AWS_STATE/bucket" ] ;;
   *create-bucket*) touch "$AWS_STATE/bucket"; echo create-bucket >> "$AWS_STATE/calls" ;;
 esac
@@ -29,13 +35,19 @@ cat > "$work/bin/chown" <<'EOF'
 #!/bin/sh
 echo "$*" >> "$AWS_STATE/chown"
 EOF
-chmod +x "$work/bin/aws" "$work/bin/chown"
+# Waits return at once.
+printf '#!/bin/sh\n' > "$work/bin/sleep"
+chmod +x "$work/bin/aws" "$work/bin/chown" "$work/bin/sleep"
 : > "$work/calls"
+
+config_init() {
+  PATH="$work/bin:$PATH" AWS_STATE="$work" CONF_DIR="$conf" \
+    TEMPLATES_DIR="$work/templates" sh "$script" > "$work/out" 2>&1
+}
 
 run() {
   : > "$work/chown"
-  if ! PATH="$work/bin:$PATH" AWS_STATE="$work" CONF_DIR="$conf" \
-    TEMPLATES_DIR="$work/templates" sh "$script" > "$work/out" 2>&1; then
+  if ! config_init; then
     echo "FAIL config-init exited non-zero:"
     sed 's/^/     /' "$work/out"
     exit 1
@@ -102,5 +114,12 @@ expect "regenerates an empty key" "$(base64 -d < "$key" | wc -c | tr -d ' ')" = 
 expect "replaces the empty key with a new one" "$(cat "$key")" != "$first_key"
 expect "doesn't put a stale temporary file in place" ! -e "$conf/removed.properties"
 expect "removes a stale temporary file" -z "$(find "$conf" -name '*.tmp')"
+
+touch "$work/bad-keys"
+status=0
+config_init || status=$?
+expect "stops when RustFS keeps refusing its keys" "$status" = 1
+expect "prints the last attempt's error, once" \
+  "$(grep -c -F InvalidAccessKeyId "$work/out" || true)" = 1
 
 [ "$failures" -eq 0 ]

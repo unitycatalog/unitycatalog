@@ -1,10 +1,15 @@
 name: unitycatalog-ui-new
 
+# The server image this checkout builds. The unitycatalog service builds it and
+# the setup services reuse it; it is never pulled, so `up` builds it when it's
+# missing.
+x-local-uc-image: &local-uc-image
+  image: unitycatalog-ui-new-local-uc
+  pull_policy: never
+
 services:
   unitycatalog:
-    image: unitycatalog-ui-new-local-uc
-    # Built from this checkout, never pulled: `up` builds it when it's missing.
-    pull_policy: never
+    <<: *local-uc-image
     build:
       context: ..
       dockerfile: Dockerfile
@@ -38,9 +43,7 @@ services:
   # Sets up or upgrades the PostgreSQL schema before the server starts; the
   # server refuses to start on a database without it.
   upgrade-schema:
-    # The unitycatalog service builds this image; never pull it.
-    image: unitycatalog-ui-new-local-uc
-    pull_policy: never
+    <<: *local-uc-image
     command: ["./bin/start-uc-server", "--upgrade-schema"]
     environment:
       UC_HIBERNATE_CONNECTION_PASSWORD: "${POSTGRES_PASSWORD:-uc_default_password}"
@@ -56,8 +59,7 @@ services:
   # Registers RustFS as an s3_compatible storage credential and an external
   # location for the bucket once the server is up.
   storage-init:
-    image: unitycatalog-ui-new-local-uc
-    pull_policy: never
+    <<: *local-uc-image
     command: ["sh", "/docker/storage-init.sh"]
     environment:
       UC_SERVER: http://unitycatalog:8080
@@ -140,6 +142,8 @@ services:
     stop_grace_period: 35s
     environment:
       UC_SERVER: http://unitycatalog:8080
+      # Gates only the UI: Unity Catalog's own port stays open without
+      # authorization.
       UI_AUTH_ENABLED: "${UI_AUTH_ENABLED:-false}"
       GOOGLE_CLIENT_ID: "${GOOGLE_CLIENT_ID:-}"
       OKTA_AUTH_ENABLED: "${OKTA_AUTH_ENABLED:-false}"

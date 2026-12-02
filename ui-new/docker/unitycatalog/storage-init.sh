@@ -36,14 +36,14 @@ fail() {
 }
 
 # Compose starts this once the server is healthy, but `docker compose restart`
-# restarts every service at once.
+# restarts every service at once. A CLI that can't start fails here too, so a
+# timeout prints the last attempt's output.
 log "waiting for Unity Catalog at $server"
 attempt=0
-until uc catalog list >/dev/null 2>&1; do
+until output="$(uc catalog list 2>&1)"; do
   attempt=$((attempt + 1))
   if [ "$attempt" -ge 60 ]; then
-    log "Unity Catalog did not become ready in time" >&2
-    exit 1
+    fail "Unity Catalog did not become ready in time; the last attempt printed:" "$output"
   fi
   sleep 2
 done

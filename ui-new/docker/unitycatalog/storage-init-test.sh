@@ -9,18 +9,32 @@ script="$(cd "$(dirname "$0")" && pwd)/storage-init.sh"
 work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
 mkdir "$work/bin" "$work/cli"
+# The script's settings keep their defaults unless a check sets them.
+unset UC_SERVER RUSTFS_ENDPOINT RUSTFS_ACCESS_KEY RUSTFS_SECRET_KEY
 
 # The CLI's option table, CliUtils.cliOptions, and the option names in
 # CliParams, with whitespace removed.
-cli="$(cd "$(dirname "$0")/../../.." && pwd)/examples/cli/src/main/java/io/unitycatalog/cli/utils"
-table="$(tr -d ' \n' < "$cli/CliUtils.java")"
-params="$(tr -d ' \n' < "$cli/CliParams.java")"
+cli=examples/cli/src/main/java/io/unitycatalog/cli/utils
+root="$(cd "$(dirname "$0")/../../.." && pwd)"
+table="$(tr -d ' \n' < "$root/$cli/CliUtils.java")"
+params="$(tr -d ' \n' < "$root/$cli/CliParams.java")"
+
+# unreadable <file> <what>: stops the test, naming the CLI source it could not
+# parse, as after a change to how that file declares its options.
+unreadable() {
+  echo "FAIL storage-init-test.sh could not read $2 from $cli/$1; update its parser to match" >&2
+  exit 1
+}
+
 common="$(printf '%s' "$table" | sed -n 's/.*commonOptions=Arrays\.asList(\([^)]*\));.*/\1/p')"
+[ -n "$common" ] || unreadable CliUtils.java commonOptions
 
 # option_names <CliParams constants, comma-separated>: one option name per line.
 option_names() {
   for param in $(printf '%s' "$1" | sed 's/CliParams\.//g; s/,/ /g'); do
-    printf '%s' "$params" | grep -o "[{,]$param(\"[^\"]*\"" | cut -d '"' -f 2
+    name="$(printf '%s' "$params" | grep -o "[{,]$param(\"[^\"]*\"" | cut -d '"' -f 2)"
+    [ -n "$name" ] || unreadable CliParams.java "the option name of CliParams.$param"
+    echo "$name"
   done
 }
 
@@ -36,10 +50,7 @@ options() {
   lists="$(printf '%s' "$table" \
     | sed -n "s/.*put($(constant "$1"),newHashMap<String,CliOptions>(){{\([^}]*\)}}.*/\1/p" \
     | sed -n "s/.*put($(constant "$2"),newCliOptions(List\.of(\([^)]*\)),List\.of(\([^)]*\))));.*/\1;\2/p")"
-  if [ -z "$lists" ] || [ -z "$common" ]; then
-    echo "FAIL could not read bin/uc $1 $2 from CliUtils.cliOptions"
-    exit 1
-  fi
+  [ -n "$lists" ] || unreadable CliUtils.java "the options of bin/uc $1 $2 in cliOptions"
   option_names "${lists%%;*}" > "$work/cli/$1-$2.required"
   {
     option_names "${lists%%;*}"
@@ -87,10 +98,16 @@ while read -r option; do
 done < "$CLI_OPTIONS/$entity-$operation.required"
 json="{\"name\":\"$name\",\"id\":\"1\"}"
 case "$operation" in
-  list) ;;
+  list)
+    if [ "$STUB_MODE" = unreachable ]; then
+      echo 'Exception in thread "main" java.net.ConnectException: Connection refused'
+      exit 1
+    fi ;;
   get)
     case "$STUB_MODE" in
       exists | exists-write-help) echo "$json" ;;
+      credential-exists)
+        if [ "$entity" = credential ]; then echo "$json"; else echo '404 - {"error_code":"NOT_FOUND"}'; exit 1; fi ;;
       error) echo '503 - {"error_code":"UNAVAILABLE"}'; exit 1 ;;
       get-help) echo "$help" ;;
       *) echo '404 - {"error_code":"NOT_FOUND"}'; exit 1 ;;
@@ -104,7 +121,9 @@ case "$operation" in
     esac ;;
 esac
 EOF
-chmod +x "$work/bin/uc"
+# Waits return at once.
+printf '#!/bin/sh\n' > "$work/bin/sleep"
+chmod +x "$work/bin/uc" "$work/bin/sleep"
 
 failures=0
 
@@ -112,7 +131,8 @@ failures=0
 check() {
   : > "$work/calls"
   status=0
-  (cd "$work" && STUB_MODE=$1 STUB_CALLS="$work/calls" sh "$script" > "$work/out" 2>&1) || status=$?
+  (cd "$work" && PATH="$work/bin:$PATH" STUB_MODE=$1 STUB_CALLS="$work/calls" \
+    sh "$script" > "$work/out" 2>&1) || status=$?
   writes="$(cut -d ' ' -f 1,2 < "$work/calls" | tr '\n' ',')"
   if [ "$status" = "$2" ] && [ "$writes" = "$3" ]; then
     echo "ok   $1"
@@ -134,12 +154,41 @@ passed() {
   fi
 }
 
-check exists 0 "credential update,external_location update,"
+# printed <description> <text the last check's output must contain>
+printed() {
+  if grep -q -F -e "$2" "$work/out"; then
+    echo "ok   $1"
+  else
+    echo "FAIL $1: the output was:"
+    sed 's/^/     /' "$work/out"
+    failures=$((failures + 1))
+  fi
+}
+
+role=arn:aws:iam::000000000000:role/unity-catalog
+
 check missing 0 "credential create,external_location create,"
-passed "the credential names RustFS's endpoint" \
-  "credential create --name rustfs --s3_endpoint http://rustfs:9000"
+passed "the credential names RustFS's endpoint, the default keys and the role" \
+  "credential create --name rustfs --s3_endpoint http://rustfs:9000 --s3_access_key_id rustfsadmin --s3_secret_access_key rustfsadmin --s3_role_arn $role"
 passed "the location covers the bucket with the credential" \
   "external_location create --name rustfs_warehouse --url s3://uc-warehouse --credential_name rustfs"
+
+# The update is what re-encrypts the credential with the current key, so it
+# sends every field again.
+RUSTFS_ACCESS_KEY=ak
+RUSTFS_SECRET_KEY=sk
+export RUSTFS_ACCESS_KEY RUSTFS_SECRET_KEY
+check exists 0 "credential update,external_location update,"
+passed "the update sends every credential field, with the configured keys" \
+  "credential update --name rustfs --s3_endpoint http://rustfs:9000 --s3_access_key_id ak --s3_secret_access_key sk --s3_role_arn $role"
+passed "the update keeps the location on the bucket and the credential" \
+  "external_location update --name rustfs_warehouse --url s3://uc-warehouse --credential_name rustfs"
+unset RUSTFS_ACCESS_KEY RUSTFS_SECRET_KEY
+
+# A first start that stopped after registering the credential.
+check credential-exists 0 "credential update,external_location create,"
+check unreachable 1 ""
+printed "a timeout prints the last attempt's error" "java.net.ConnectException: Connection refused"
 check error 1 ""
 check get-help 1 ""
 check write-help 1 "credential create,"

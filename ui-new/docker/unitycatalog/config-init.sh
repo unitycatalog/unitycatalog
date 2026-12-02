@@ -29,12 +29,14 @@ log() {
   echo "[config-init] $*"
 }
 
+# Wrong keys fail here too, so a timeout prints the last attempt's output.
 log "waiting for RustFS at $endpoint"
 attempt=0
-until aws --endpoint-url "$endpoint" s3api list-buckets >/dev/null 2>&1; do
+until output="$(aws --endpoint-url "$endpoint" s3api list-buckets 2>&1)"; do
   attempt=$((attempt + 1))
   if [ "$attempt" -ge 60 ]; then
-    log "RustFS did not become ready in time" >&2
+    log "RustFS did not become ready in time; the last attempt printed:" >&2
+    printf '%s\n' "$output" >&2
     exit 1
   fi
   sleep 2

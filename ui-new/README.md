@@ -224,10 +224,11 @@ to publish on other interfaces. In the default file, Unity Catalog's
 authorization is off, and PostgreSQL and RustFS use default credentials unless
 `POSTGRES_PASSWORD`, `RUSTFS_ACCESS_KEY`, and `RUSTFS_SECRET_KEY` are set, so
 publish it only on a network you trust. `UI_AUTH_ENABLED` gates only the UI:
-Unity Catalog's own port stays open without authorization. PostgreSQL keeps the
-password its volume was created with, so set `POSTGRES_PASSWORD` before the
-first start. Local state is kept in named volumes; remove it with
-`docker compose down --volumes`.
+Unity Catalog's own port stays open without authorization, so anyone who
+reaches it can change the catalog and get credentials for the bucket.
+PostgreSQL keeps the password its volume was created with, so set
+`POSTGRES_PASSWORD` before the first start. Local state is kept in named
+volumes; remove it with `docker compose down --volumes`.
 
 Set `CARGO_CONFIG_FILE` to pass private Cargo registry settings into the bridge
 build stage as a BuildKit secret. When unset, Compose uses a checked-in inert
