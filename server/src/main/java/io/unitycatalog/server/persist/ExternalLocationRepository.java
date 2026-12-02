@@ -154,6 +154,7 @@ public class ExternalLocationRepository {
 
   public ExternalLocationInfo addExternalLocation(CreateExternalLocation createExternalLocation) {
     ValidationUtils.validateSqlObjectName(createExternalLocation.getName());
+    ValidationUtils.checkArgument(createExternalLocation.getUrl() != null, "url is required.");
     String callerId = IdentityUtils.findPrincipalEmailAddress();
 
     return TransactionManager.executeWithTransaction(
