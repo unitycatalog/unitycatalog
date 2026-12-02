@@ -1809,15 +1809,16 @@ export interface components {
      */
     S3CompatibleRoleArn: string;
     /**
-     * @description S3 API endpoint of the S3-compatible storage the external location is on, for
-     *     example `https://minio.example.com:9000`: `http[s]://host[:port]`, of at most 2048
-     *     characters, and without a path (not even a trailing `/`), user info, a query or a fragment;
-     *     other values fail with `INVALID_ARGUMENT`. Stored, returned and vended with the scheme and
-     *     host in lowercase. Set exactly when the location is on S3-compatible storage: required with
-     *     an `s3_compatible_access_key` credential and refused with another, and kept when the
-     *     credential is force-deleted (see `updateExternalLocation`). Credential vending returns it in
-     *     `external_location_settings`, with the region and addressing style engines need to reach the
-     *     storage.
+     * @description S3 API endpoint of the S3-compatible storage an external location is on, for example
+     *     `https://minio.example.com:9000`: `http[s]://host[:port]`, of at most 2048 characters, and
+     *     without a path (not even a trailing `/`), user info, a query or a fragment; other values fail
+     *     with `INVALID_ARGUMENT`. Stored, returned and vended with the scheme and host in lowercase.
+     *     A location has an endpoint exactly when it is on S3-compatible storage: creating a location
+     *     with an `s3_compatible_access_key` credential requires one, and any other location is refused
+     *     one. A location keeps its endpoint when its credential is force-deleted, and an update that
+     *     leaves it out keeps the stored one (see `updateExternalLocation`, also for when changing it
+     *     needs `force`). Credential vending returns it in `external_location_settings`, with the
+     *     region and addressing style engines need to reach the storage.
      */
     S3CompatibleEndpoint: string;
     /**
@@ -1925,13 +1926,7 @@ export interface components {
       url?: string;
       /** @description Name of the storage credential used with this location. Setting it on an external location whose credential was force-deleted repairs the location. */
       credential_name?: string;
-      /**
-       * @description The new S3 API endpoint of the location, in the form described for
-       *     `S3CompatibleEndpoint`. Allowed only on a location that has a stored `endpoint`;
-       *     otherwise the request fails with `INVALID_ARGUMENT`. Left out, the stored value is kept.
-       *     Changing it on a location in use needs `force` (see `updateExternalLocation`).
-       */
-      endpoint?: string;
+      endpoint?: components['schemas']['S3CompatibleEndpoint'];
       /**
        * @description Whether requests to the location's `endpoint` name the bucket in the path rather than in
        *     the host name, as described for `S3PathStyleAccess`. Allowed only on a location that has
