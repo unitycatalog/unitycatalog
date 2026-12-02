@@ -244,7 +244,6 @@ lazy val client = (project in file("clients/java"))
 
       // Test dependencies
       "org.mockito" % "mockito-core" % mockitoVersion % Test,
-      "org.mockito" % "mockito-inline" % "5.2.0" % Test,
       "org.mockito" % "mockito-junit-jupiter" % mockitoVersion % Test,
       "org.junit.jupiter" % "junit-jupiter" % junitJupiterVersion % Test,
       "org.junit.platform" % "junit-platform-launcher" % junitPlatformVersion % Test,
@@ -448,6 +447,8 @@ lazy val server = (project in file("server"))
       "org.flywaydb" % "flyway-mysql" % flywayVersion,
 
       "jakarta.activation" % "jakarta.activation-api" % "2.1.3",
+      // Hibernate 6 generates its proxies with byte-buddy at runtime; 1.14.x cannot define classes on JDK 25.
+      // Matches the version mockito-core depends on. Hibernate 7.x would make this pin unnecessary (#2404).
       "net.bytebuddy" % "byte-buddy" % "1.17.7",
       "org.projectlombok" % "lombok" % lombokVersion % Provided,
 
@@ -501,7 +502,6 @@ lazy val server = (project in file("server"))
       "org.junit.jupiter" % "junit-jupiter" % junitJupiterVersion % Test,
       "org.junit.platform" % "junit-platform-launcher" % junitPlatformVersion % Test,
       "org.mockito" % "mockito-core" % mockitoVersion % Test,
-      "org.mockito" % "mockito-inline" % "5.2.0" % Test,
       "org.mockito" % "mockito-junit-jupiter" % mockitoVersion % Test,
       "net.aichler" % "jupiter-interface" % JupiterKeys.jupiterVersion.value % Test,
       "com.adobe.testing" % "s3mock-junit5" % "3.9.1" % Test
@@ -837,7 +837,6 @@ lazy val spark = (project in file("connectors/spark"))
       "org.junit.platform" % "junit-platform-launcher" % junitPlatformVersion % Test,
       "org.assertj" % "assertj-core" % "3.26.3" % Test,
       "org.mockito" % "mockito-core" % mockitoVersion % Test,
-      "org.mockito" % "mockito-inline" % "5.2.0" % Test,
       "org.mockito" % "mockito-junit-jupiter" % mockitoVersion % Test,
       "net.aichler" % "jupiter-interface" % JupiterKeys.jupiterVersion.value % Test,
       "org.apache.hadoop" % "hadoop-client-runtime" % hadoopVersion,
@@ -905,7 +904,6 @@ lazy val hadoop = (project in file("connectors/hadoop"))
       "org.junit.platform" % "junit-platform-launcher" % junitPlatformVersion % Test,
       "org.assertj" % "assertj-core" % "3.26.3" % Test,
       "org.mockito" % "mockito-core" % mockitoVersion % Test,
-      "org.mockito" % "mockito-inline" % "5.2.0" % Test,
       "org.mockito" % "mockito-junit-jupiter" % mockitoVersion % Test,
       "net.aichler" % "jupiter-interface" % JupiterKeys.jupiterVersion.value % Test,
       "org.apache.hadoop" % "hadoop-client-runtime" % hadoopVersion % Test,
