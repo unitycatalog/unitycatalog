@@ -196,6 +196,29 @@ public class SimpleLocalFileIOTest {
   }
 
   @Test
+  public void descendantCleanupWaitsForMissingBoundaryToReturn() throws Exception {
+    Path boundary = Files.createDirectory(tempDir.resolve("boundary"));
+    Path table = Files.createDirectories(boundary.resolve("table"));
+    Path marker = Files.writeString(table.resolve("data.txt"), "data");
+    Path unavailable = tempDir.resolve("unavailable");
+    try (SimpleLocalFileIO cleanup = new SimpleLocalFileIO(boundary)) {
+      Files.move(boundary, unavailable);
+      assertThatThrownBy(() -> cleanup.deletePrefix(uri(table)))
+          .isInstanceOfSatisfying(
+              BaseException.class,
+              e -> {
+                assertThat(e.getErrorCode()).isEqualTo(ErrorCode.FAILED_PRECONDITION);
+                assertThat(e).hasMessageContaining("cleanup storage boundary is missing");
+              });
+      assertThat(unavailable.resolve("table/data.txt")).hasContent("data");
+      Files.move(unavailable, boundary);
+      cleanup.deletePrefix(uri(table));
+      assertThat(marker).doesNotExist();
+      assertThat(boundary).isDirectory();
+    }
+  }
+
+  @Test
   public void descendantCleanupKeepsDirectoryHandlesWhenAnAncestorChanges() throws Exception {
     Path adopted = Files.createDirectories(tempDir.resolve("adopted/table"));
     Files.writeString(adopted.resolve("data.txt"), "adopted");

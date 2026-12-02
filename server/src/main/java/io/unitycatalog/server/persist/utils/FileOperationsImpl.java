@@ -6,6 +6,7 @@ import io.unitycatalog.server.model.AwsCredentials;
 import io.unitycatalog.server.model.AzureUserDelegationSAS;
 import io.unitycatalog.server.model.GcpOauthToken;
 import io.unitycatalog.server.model.TemporaryCredentials;
+import io.unitycatalog.server.persist.dao.CredentialDAO;
 import io.unitycatalog.server.service.credential.CredentialContext;
 import io.unitycatalog.server.service.credential.CredentialUse;
 import io.unitycatalog.server.service.credential.StorageCredentialVendor;
@@ -82,6 +83,26 @@ public class FileOperationsImpl implements FileOperations {
   // TODO: Cache fileIOs
   @Override
   public FileIO getFileIO(NormalizedURL rootPath, Set<CredentialContext.Privilege> privileges) {
+    return createFileIO(
+        rootPath, () -> serverFileIOConfig(rootPath, privileges, CredentialUse.SERVER));
+  }
+
+  @Override
+  public FileIO getFileIO(
+      NormalizedURL rootPath,
+      Set<CredentialContext.Privilege> privileges,
+      Optional<CredentialDAO> credential) {
+    return createFileIO(
+        rootPath,
+        () ->
+            toFileIOConfig(
+                rootPath,
+                storageCredentialVendor.vendCredential(
+                    rootPath, privileges, CredentialUse.SERVER, credential),
+                Optional.empty()));
+  }
+
+  private FileIO createFileIO(NormalizedURL rootPath, Supplier<Map<String, String>> config) {
     return switch (UriScheme.fromURI(rootPath.toUri())) {
       // Local paths are served by SimpleLocalFileIO (backed by java.nio + iceberg-core). We
       // deliberately do NOT route these through ResolvingFileIO: it resolves the file:// scheme to
@@ -91,7 +112,7 @@ public class FileOperationsImpl implements FileOperations {
       case FILE, NULL -> new SimpleLocalFileIO(Paths.get(rootPath.toUri()));
       case S3, GS, ABFS, ABFSS -> {
         ResolvingFileIO fileio = new ResolvingFileIO();
-        fileio.initialize(serverFileIOConfig(rootPath, privileges, CredentialUse.SERVER));
+        fileio.initialize(config.get());
         yield fileio;
       }
     };
@@ -141,6 +162,20 @@ public class FileOperationsImpl implements FileOperations {
         path,
         storageCredentialVendor.vendCredential(path, privileges, CredentialUse.CLIENT),
         credentialsEndpoint);
+  }
+
+  @Override
+  public Map<String, String> getFileIOConfig(
+      NormalizedURL path,
+      Set<CredentialContext.Privilege> privileges,
+      Optional<String> credentialsEndpoint,
+      Optional<CredentialDAO> credential) {
+    TemporaryCredentials vended =
+        storageCredentialVendor.vendCredential(path, privileges, CredentialUse.CLIENT, credential);
+    UriScheme scheme = UriScheme.fromURI(path.toUri());
+    return scheme == UriScheme.FILE || scheme == UriScheme.NULL
+        ? Map.of()
+        : toFileIOConfig(path, vended, credentialsEndpoint);
   }
 
   /** The FileIO config for credentials the server uses itself, labeled with their purpose. */

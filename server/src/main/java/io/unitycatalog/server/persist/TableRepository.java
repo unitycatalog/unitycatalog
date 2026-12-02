@@ -60,7 +60,6 @@ import java.util.Objects;
 import java.util.Optional;
 import java.util.UUID;
 import java.util.function.Consumer;
-import java.util.function.Supplier;
 import java.util.stream.Collectors;
 import org.apache.commons.lang3.tuple.Pair;
 import org.hibernate.Session;
@@ -824,27 +823,34 @@ public class TableRepository {
   }
 
   /**
-   * Pins a registration credential while an operation builds its FileIO or response credentials.
-   * Storage reads use that FileIO after the locks are released; the insert checks the binding
-   * again.
+   * Loads the checked credential snapshot in a short transaction. Storage operations use the
+   * detached snapshot after the connection is released; insertion checks the binding again.
+   *
+   * @param storage the boundary and identities captured before registration reads storage
+   * @return the detached credential, or empty for local storage or per-bucket configuration
+   * @throws BaseException if the captured external location or credential binding changed
    */
-  public <T> T withRegistrationStorageLock(RegistrationStorage storage, Supplier<T> operation) {
+  public Optional<CredentialDAO> getRegistrationCredentialDAO(RegistrationStorage storage) {
+    if (storage.credential().isEmpty()) {
+      return Optional.empty();
+    }
     return TransactionManager.executeWithTransaction(
         sessionFactory,
         session -> {
-          lockRegistrationCredential(session, storage);
+          Optional<CredentialDAO> credential = lockRegistrationCredential(session, storage);
           CooperativeDeadline.checkRequestCancelled();
-          return operation.get();
+          return credential;
         },
         "Failed to bind registration storage",
         /* readOnly= */ false,
         Optional.of(TRANSACTION_READ_COMMITTED));
   }
 
-  private static void lockRegistrationCredential(Session session, RegistrationStorage storage) {
-    storage
+  private static Optional<CredentialDAO> lockRegistrationCredential(
+      Session session, RegistrationStorage storage) {
+    return storage
         .credential()
-        .ifPresent(
+        .map(
             expected -> {
               ExternalLocationDAO location =
                   RepositoryUtils.getForUpdate(
@@ -861,6 +867,7 @@ public class TableRepository {
                   credential != null
                       && expected.fingerprint().equals(credential.getCredentialFingerprint()),
                   "The registration storage credential changed; retry the request.");
+              return credential;
             });
   }
 

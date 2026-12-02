@@ -645,16 +645,14 @@ public class IcebergRestCatalogService extends AuthorizedService implements Regi
                             catalog, namespace, location)),
                     "The registration storage boundary changed; retry the request."),
             root ->
-                tableRepository.withRegistrationStorageLock(
-                    storage, () -> fileOperations.getFileIO(root)));
+                fileOperations.getFileIO(
+                    root, READ_ONLY, tableRepository.getRegistrationCredentialDAO(storage)));
     Map<String, String> config =
-        tableRepository.withRegistrationStorageLock(
-            storage,
-            () ->
-                tableConfigService.getTableConfig(
-                    NormalizedURL.from(metadata.location()),
-                    READ_WRITE,
-                    credentialsEndpoint(catalog, namespace, request.name())));
+        tableConfigService.getTableConfig(
+            NormalizedURL.from(metadata.location()),
+            READ_WRITE,
+            credentialsEndpoint(catalog, namespace, request.name()),
+            tableRepository.getRegistrationCredentialDAO(storage));
     CooperativeDeadline.checkRequestCancelled();
     TableInfo tableInfo =
         tableRepository.registerTableForIceberg(

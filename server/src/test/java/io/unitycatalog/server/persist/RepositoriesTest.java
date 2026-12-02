@@ -25,6 +25,7 @@ import io.unitycatalog.server.observability.UcMetric;
 import io.unitycatalog.server.observability.UcMetricConstants;
 import io.unitycatalog.server.observability.UnityCatalogMetrics;
 import io.unitycatalog.server.persist.dao.CatalogInfoDAO;
+import io.unitycatalog.server.persist.dao.CredentialDAO;
 import io.unitycatalog.server.persist.dao.PropertyDAO;
 import io.unitycatalog.server.persist.dao.SchemaInfoDAO;
 import io.unitycatalog.server.persist.dao.TableInfoDAO;
@@ -297,6 +298,14 @@ class RepositoriesTest {
     }
 
     @Override
+    public FileIO getFileIO(
+        NormalizedURL rootPath,
+        Set<CredentialContext.Privilege> privileges,
+        Optional<CredentialDAO> credential) {
+      return delegate.getFileIO(rootPath, privileges, credential);
+    }
+
+    @Override
     public SupportsPrefixOperations getCleanupFileIO(
         NormalizedURL rootPath, UUID resourceId, CooperativeDeadline deadline) {
       return delegate.getCleanupFileIO(rootPath, resourceId, deadline);
@@ -308,6 +317,15 @@ class RepositoriesTest {
         Set<CredentialContext.Privilege> privileges,
         Optional<String> credentialsEndpoint) {
       return delegate.getFileIOConfig(path, privileges, credentialsEndpoint);
+    }
+
+    @Override
+    public Map<String, String> getFileIOConfig(
+        NormalizedURL path,
+        Set<CredentialContext.Privilege> privileges,
+        Optional<String> credentialsEndpoint,
+        Optional<CredentialDAO> credential) {
+      return delegate.getFileIOConfig(path, privileges, credentialsEndpoint, credential);
     }
   }
 }

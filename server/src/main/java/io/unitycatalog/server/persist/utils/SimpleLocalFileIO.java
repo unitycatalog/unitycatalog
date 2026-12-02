@@ -56,8 +56,9 @@ import org.slf4j.LoggerFactory;
  *   <li>the ancestors of the root are not checked.
  * </ul>
  *
- * <p>Deletion below the root uses secure directory handles when the filesystem provides them. Other
- * filesystems check ancestors before each deletion.
+ * <p>Recursive prefix deletion below the root uses secure directory handles when the filesystem
+ * provides them. Other filesystems check ancestors before each recursive deletion. Individual file
+ * deletion uses a separate path check and delete.
  *
  * <p>For reads, writes, and deletion without secure directory streams, the check is not atomic with
  * file access: a link created after it (including before a returned {@link InputFile} or {@link
@@ -165,13 +166,12 @@ public class SimpleLocalFileIO implements DelegateFileIO {
   }
 
   private void deleteWithinRoot(Path directory) {
+    validateCleanupBoundary();
     Path parent = root.getParent();
     try (DirectoryStream<Path> stream = Files.newDirectoryStream(parent == null ? root : parent)) {
       if (!(stream instanceof SecureDirectoryStream<Path> secure)) {
         deleteDirectory(directory, deadline, path -> resolve(path.toUri().toString()));
-        return;
-      }
-      if (parent == null) {
+      } else if (parent == null) {
         deleteRelativeDirectory(secure, root.relativize(directory));
       } else {
         try (SecureDirectoryStream<Path> boundary =
@@ -180,9 +180,17 @@ public class SimpleLocalFileIO implements DelegateFileIO {
         }
       }
     } catch (NoSuchFileException ignored) {
-      // A missing directory is already clean.
+      // A missing descendant is clean only if the original boundary is still available.
     } catch (IOException e) {
       throw new UncheckedIOException("Failed to delete directory " + directory, e);
+    }
+    validateCleanupBoundary();
+  }
+
+  private void validateCleanupBoundary() {
+    if (!existsRejectingLink(root, root.toUri().toString())) {
+      throw new BaseException(
+          ErrorCode.FAILED_PRECONDITION, "Local cleanup storage boundary is missing: " + root);
     }
   }
 

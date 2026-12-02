@@ -111,6 +111,13 @@ public class SdkIcebergRestCatalogAccessControlTest extends SdkAccessControlBase
                     : CREDENTIAL_CONFIG)
         .when(operations)
         .getFileIOConfig(any(), any(), any());
+    doAnswer(
+            invocation ->
+                READ_WRITE.equals(invocation.getArgument(1))
+                    ? READ_WRITE_CREDENTIAL_CONFIG
+                    : CREDENTIAL_CONFIG)
+        .when(operations)
+        .getFileIOConfig(any(), any(), any(), any());
     return operations;
   }
 
@@ -452,9 +459,11 @@ public class SdkIcebergRestCatalogAccessControlTest extends SdkAccessControlBase
           return invocation.callRealMethod();
         };
     if (change.equals("metadata")) {
-      doAnswer(changeStorage).when(registrationFileOperations).getFileIO(any(), any());
+      doAnswer(changeStorage).when(registrationFileOperations).getFileIO(any(), any(), any());
     } else {
-      doAnswer(changeStorage).when(registrationFileOperations).getFileIOConfig(any(), any(), any());
+      doAnswer(changeStorage)
+          .when(registrationFileOperations)
+          .getFileIOConfig(any(), any(), any(), any());
     }
 
     assertIcebergApiException(

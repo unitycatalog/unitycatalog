@@ -38,7 +38,6 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.UUID;
-import java.util.function.Supplier;
 import java.util.stream.Stream;
 import org.apache.iceberg.MetadataUpdate;
 import org.apache.iceberg.PartitionSpec;
@@ -132,6 +131,46 @@ public class IcebergRestCatalogServiceTest {
   }
 
   @Test
+  public void registrationRejectsCapturedNamespaceBeforeReadingMetadata() {
+    UUID schemaId = UUID.randomUUID();
+    when(serverProperties.isAuthorizationEnabled()).thenReturn(true);
+    when(userRepository.findPrincipalId()).thenReturn(UUID.randomUUID());
+    when(authorizer.authorizeAny(any(), eq(SecurableType.CATALOG), any(), any(Privileges[].class)))
+        .thenReturn(true);
+    when(tableRepository.getTable("cat.ns.t"))
+        .thenThrow(new BaseException(ErrorCode.TABLE_NOT_FOUND, "Table not found"));
+    when(tableRepository.getIcebergRegistrationStorage(any(), any(), any()))
+        .thenReturn(
+            new RegistrationStorage(
+                NormalizedURL.from(TABLE_LOCATION),
+                UUID.randomUUID(),
+                schemaId,
+                Optional.empty(),
+                Optional.empty()));
+
+    assertThatThrownBy(
+            () ->
+                service.registerTable(
+                    "cat",
+                    "ns",
+                    ImmutableRegisterTableRequest.builder()
+                        .name("t")
+                        .metadataLocation(TABLE_LOCATION + "/metadata/v1.metadata.json")
+                        .build()))
+        .isInstanceOfSatisfying(
+            BaseException.class,
+            e -> {
+              assertThat(e.getErrorCode()).isEqualTo(ErrorCode.PERMISSION_DENIED);
+              assertThat(e).hasMessage("Access denied.");
+            });
+    verify(authorizer)
+        .authorize(any(), eq(SecurableType.SCHEMA), eq(schemaId), eq(Privileges.OWNER));
+    verifyNoInteractions(metadataService, tableConfigService);
+    verify(tableRepository, never()).getRegistrationCredentialDAO(any());
+    verify(tableRepository, never()).registerTableForIceberg(any(), any(), any());
+  }
+
+  @Test
   public void registrationLoadsPersistedAuthorizationWithoutLookingUpNamespaceAfterCommit() {
     UUID tableId = UUID.randomUUID();
     UUID schemaId = UUID.randomUUID();
@@ -149,9 +188,8 @@ public class IcebergRestCatalogServiceTest {
         TableMetadata.newTableMetadata(
             SCHEMA, PartitionSpec.unpartitioned(), TABLE_LOCATION, Map.of());
     when(metadataService.readRegistrationMetadata(any(), any(), any(), any())).thenReturn(metadata);
-    when(tableRepository.withRegistrationStorageLock(any(), any()))
-        .thenAnswer(invocation -> ((Supplier<?>) invocation.getArgument(1)).get());
-    when(tableConfigService.getTableConfig(any(), any(), any())).thenReturn(Map.of());
+    when(tableRepository.getRegistrationCredentialDAO(any())).thenReturn(Optional.empty());
+    when(tableConfigService.getTableConfig(any(), any(), any(), any())).thenReturn(Map.of());
     when(tableRepository.registerTableForIceberg(any(), any(), any()))
         .thenAnswer(
             invocation -> {

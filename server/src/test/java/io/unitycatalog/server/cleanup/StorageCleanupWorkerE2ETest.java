@@ -172,9 +172,9 @@ class StorageCleanupWorkerE2ETest {
   }
 
   @ParameterizedTest
-  @CsvSource({"false,true", "true,true", "false,false"})
+  @CsvSource({"false,true,false", "true,true,false", "false,false,false", "false,true,true"})
   void registeredLocalCleanupUsesOriginalStorageBoundary(
-      boolean replaceAncestor, boolean hasBoundary) throws Exception {
+      boolean replaceAncestor, boolean hasBoundary, boolean missingBoundary) throws Exception {
     UUID tableId = UUID.randomUUID();
     Path root = Files.createDirectory(tempDir.resolve("external"));
     Path directory = Files.createDirectories(root.resolve("adopted/table"));
@@ -200,17 +200,32 @@ class StorageCleanupWorkerE2ETest {
       Files.createSymbolicLink(root.resolve("adopted"), outside.getParent());
     }
 
+    Path unavailable = root.resolveSibling("unavailable");
+    if (missingBoundary) {
+      Files.move(root, unavailable);
+    }
     repositories.getTableRepository().deleteTable(CATALOG, SCHEMA, "registered");
     assertThat(findTask(tableId).getStorageRoot())
         .isEqualTo(hasBoundary ? NormalizedURL.from(root.toUri()).toString() : null);
     assertThat(localWorker().runOnce()).isTrue();
     assertThat(Files.readString(marker)).isEqualTo("keep");
     StorageCleanupTaskDAO task = findTask(tableId);
-    if (replaceAncestor || !hasBoundary) {
+    if (replaceAncestor || !hasBoundary || missingBoundary) {
       assertThat(task.getCompletedAt()).isNull();
       assertThat(task.getFailureCount()).isOne();
-      Path original = replaceAncestor ? root.resolve("original/table") : directory;
+      Path original =
+          missingBoundary
+              ? unavailable.resolve("adopted/table")
+              : replaceAncestor ? root.resolve("original/table") : directory;
       assertThat(Files.readString(original.resolve("data.txt"))).isEqualTo("original");
+      if (missingBoundary) {
+        Files.move(unavailable, root);
+        sessionFactory.inTransaction(
+            session -> session.get(StorageCleanupTaskDAO.class, tableId).setLeaseExpiresAt(null));
+        assertThat(localWorker().runOnce()).isTrue();
+        assertThat(findTask(tableId).getCompletedAt()).isNotNull();
+        assertThat(directory).doesNotExist();
+      }
     } else {
       assertThat(task.getCompletedAt()).isNotNull();
       assertThat(Files.exists(directory)).isFalse();

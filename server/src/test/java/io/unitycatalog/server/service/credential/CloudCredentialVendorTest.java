@@ -12,6 +12,7 @@ import static org.mockito.Mockito.reset;
 import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
@@ -114,6 +115,31 @@ public class CloudCredentialVendorTest {
             credentialsOperations, externalLocationUtils, serverProperties, s3BucketRegions);
     return storageCredentialVendor.vendCredential(
         NormalizedURL.from(path), privileges, CredentialUse.CLIENT);
+  }
+
+  @ParameterizedTest
+  @ValueSource(booleans = {false, true})
+  public void testRegistrationUsesCheckedSnapshotWithoutAnotherLookup(boolean hasCredential) {
+    reset(externalLocationUtils);
+    Optional<CredentialDAO> snapshot =
+        hasCredential ? Optional.of(Mockito.mock(CredentialDAO.class)) : Optional.empty();
+    CloudCredentialVendor cloud = Mockito.mock(CloudCredentialVendor.class);
+    TemporaryCredentials expected = new TemporaryCredentials();
+    when(cloud.vendCredential(any())).thenReturn(expected);
+    StorageCredentialVendor vendor =
+        new StorageCredentialVendorImpl(
+            cloud, externalLocationUtils, serverProperties, s3BucketRegions);
+    NormalizedURL path = NormalizedURL.from("gs://bucket/table");
+
+    assertThat(
+            vendor.vendCredential(
+                path, CredentialContext.READ_ONLY, CredentialUse.SERVER, snapshot))
+        .isSameAs(expected);
+    ArgumentCaptor<CredentialContext> context = ArgumentCaptor.forClass(CredentialContext.class);
+    verify(cloud).vendCredential(context.capture());
+    assertThat(context.getValue().getCredentialDAO()).isEqualTo(snapshot);
+    assertThat(context.getValue().isServerAccess()).isTrue();
+    verifyNoInteractions(externalLocationUtils);
   }
 
   @Test

@@ -14,6 +14,7 @@ import io.unitycatalog.server.utils.UriScheme;
 import io.unitycatalog.server.utils.ValidationUtils;
 import java.util.Optional;
 import java.util.Set;
+import java.util.function.Supplier;
 
 /**
  * Vends temporary cloud storage credentials for accessing data at specific paths.
@@ -64,6 +65,27 @@ public class StorageCredentialVendorImpl implements StorageCredentialVendor {
   @Override
   public TemporaryCredentials vendCredential(
       NormalizedURL path, Set<CredentialContext.Privilege> privileges, CredentialUse use) {
+    return vendCredential(
+        path,
+        privileges,
+        use,
+        () -> externalLocationUtils.getExternalLocationCredentialDaoForPath(path));
+  }
+
+  @Override
+  public TemporaryCredentials vendCredential(
+      NormalizedURL path,
+      Set<CredentialContext.Privilege> privileges,
+      CredentialUse use,
+      Optional<CredentialDAO> credential) {
+    return vendCredential(path, privileges, use, () -> credential);
+  }
+
+  private TemporaryCredentials vendCredential(
+      NormalizedURL path,
+      Set<CredentialContext.Privilege> privileges,
+      CredentialUse use,
+      Supplier<Optional<CredentialDAO>> credentialLookup) {
     if (path == null) {
       throw new BaseException(ErrorCode.INVALID_ARGUMENT, "Storage location is null.");
     }
@@ -82,8 +104,7 @@ public class StorageCredentialVendorImpl implements StorageCredentialVendor {
     }
 
     // Permission authorization is already done before calling this function.
-    Optional<CredentialDAO> credentialDAO =
-        externalLocationUtils.getExternalLocationCredentialDaoForPath(path);
+    Optional<CredentialDAO> credentialDAO = credentialLookup.get();
     // A path on S3-compatible storage reaches the storage of its location's credential.
     Optional<String> s3Endpoint =
         credentialDAO

@@ -226,19 +226,17 @@ class CredentialRepositoryTest {
     var metadata = NormalizedURL.from("s3://bucket/path/t/metadata/v1.metadata.json");
     var tables = repositories.getTableRepository();
     var storage = tables.getIcebergRegistrationStorage("cat", "sch", metadata);
-    assertThat(tables.withRegistrationStorageLock(storage, () -> "bound")).isEqualTo("bound");
+    CredentialDAO snapshot = tables.getRegistrationCredentialDAO(storage).orElseThrow();
+    assertThat(snapshot.getCredentialFingerprint())
+        .isEqualTo(storage.credential().orElseThrow().fingerprint());
     credentialRepository.updateCredential(
         "compat",
         new UpdateCredentialRequest()
             .s3Compatible(s3Compatible("value").s3Endpoint("http://other.example.com:9000")));
 
-    assertThatThrownBy(
-            () ->
-                tables.withRegistrationStorageLock(
-                    storage,
-                    () -> {
-                      throw new IllegalStateException("Changed storage must not be opened");
-                    }))
+    assertThat(snapshot.getCredentialFingerprint())
+        .isEqualTo(storage.credential().orElseThrow().fingerprint());
+    assertThatThrownBy(() -> tables.getRegistrationCredentialDAO(storage))
         .isInstanceOf(BaseException.class)
         .hasMessageContaining("storage credential changed");
     assertThatThrownBy(

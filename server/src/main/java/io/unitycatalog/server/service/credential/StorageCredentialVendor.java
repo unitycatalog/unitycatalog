@@ -1,7 +1,9 @@
 package io.unitycatalog.server.service.credential;
 
 import io.unitycatalog.server.model.TemporaryCredentials;
+import io.unitycatalog.server.persist.dao.CredentialDAO;
 import io.unitycatalog.server.utils.NormalizedURL;
+import java.util.Optional;
 import java.util.Set;
 
 /** Vends temporary cloud storage credentials for accessing data at specific paths. */
@@ -20,4 +22,20 @@ public interface StorageCredentialVendor {
    */
   TemporaryCredentials vendCredential(
       NormalizedURL path, Set<CredentialContext.Privilege> privileges, CredentialUse use);
+
+  /**
+   * Vends credentials from a checked snapshot without another database lookup. An empty snapshot
+   * selects per-bucket configuration. The caller must validate its storage boundary and binding.
+   *
+   * @param path the authorized storage path
+   * @param privileges the required storage privileges
+   * @param use who will use the credential, as for the lookup-based overload
+   * @param credential the checked credential payload, or empty for per-bucket configuration
+   * @return temporary credentials scoped to the path and privileges
+   */
+  TemporaryCredentials vendCredential(
+      NormalizedURL path,
+      Set<CredentialContext.Privilege> privileges,
+      CredentialUse use,
+      Optional<CredentialDAO> credential);
 }

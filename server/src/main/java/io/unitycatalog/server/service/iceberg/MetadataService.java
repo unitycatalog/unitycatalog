@@ -192,6 +192,10 @@ public class MetadataService {
         .forEach(
             file ->
                 validateRegistrationLocation(file.path(), tableLocation, /* isDirectory= */ false));
+    ValidationUtils.checkArgument(
+        metadata.spec() != null,
+        "Iceberg metadata references unknown default partition spec %s.",
+        metadata.defaultSpecId());
     if (metadata.snapshots().isEmpty()) {
       return metadata;
     }

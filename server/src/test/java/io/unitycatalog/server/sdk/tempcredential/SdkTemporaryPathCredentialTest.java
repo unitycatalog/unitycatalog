@@ -25,6 +25,7 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.function.Executable;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.MethodSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
@@ -129,9 +130,9 @@ public class SdkTemporaryPathCredentialTest extends BaseCRUDTestWithMockCredenti
   }
 
   @ParameterizedTest
-  @ValueSource(booleans = {false, true})
-  public void testPathCredentialsRejectCleanupWithoutAuthorization(boolean completed)
-      throws ApiException {
+  @CsvSource({"REGISTERED_TABLE,false", "REGISTERED_TABLE,true", "VOLUME,false"})
+  public void testPathCredentialsRejectCleanupWithoutAuthorization(
+      ManagedResourceType resourceType, boolean completed) throws ApiException {
     String root = getTestCloudPath("s3", true);
     String retired = root + "/retired";
     var factory = hibernateConfigurator.getSessionFactory();
@@ -139,12 +140,7 @@ public class SdkTemporaryPathCredentialTest extends BaseCRUDTestWithMockCredenti
         session -> {
           var task =
               new StorageCleanupTaskRepository(factory)
-                  .create(
-                      session,
-                      ManagedResourceType.REGISTERED_TABLE,
-                      UUID.randomUUID(),
-                      "retired",
-                      retired);
+                  .create(session, resourceType, UUID.randomUUID(), "retired", retired);
           if (completed) {
             task.setCompletedAt(new Date());
           }

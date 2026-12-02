@@ -218,10 +218,13 @@ volumes, and models. Clients that share the file system read and write data file
 server acts on behalf of every principal that can write those directories:
 
 - Make local storage directories writable only by principals you trust with the server's file access.
-- The server does not follow a symbolic link at or below a table's location, but it does not check the directories
-    above the location. A principal that can replace one of those with a link can redirect the server's reads,
-    writes, and deletes elsewhere.
-- The check runs when an operation starts, so a link created while an operation runs is not detected.
+- For table reads, writes, and individual file deletion, the server checks for symbolic links at or below
+    the table's location. It does not check directories above that location. Those checks are separate from
+    file access; a link created after a check can redirect access.
+- Recursive cleanup of an adopted table starts at the original storage boundary saved during registration.
+    Below that boundary, cleanup uses secure directory handles where the filesystem supports them. Other
+    filesystems check ancestors before each deletion; those checks are separate from file access. A missing
+    saved boundary leaves cleanup pending. Keep the boundary and its parents trusted.
 
 For a deployment shared by users who should not have each other's file access, use cloud storage, where the server
 vends credentials scoped to each location.

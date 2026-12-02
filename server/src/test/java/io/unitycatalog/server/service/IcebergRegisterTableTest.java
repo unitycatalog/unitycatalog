@@ -540,7 +540,7 @@ public class IcebergRegisterTableTest extends BaseServerTest {
                   io.unitycatalog.server.exception.ErrorCode.UNAVAILABLE, "vend failed");
             })
         .when(fileOperations)
-        .getFileIOConfig(any(), any(), any());
+        .getFileIOConfig(any(), any(), any(), any());
     assertIcebergApiException(
         () -> client.registerTable(CATALOG, NAMESPACE, request("orders", file.toString())),
         503,
@@ -572,9 +572,9 @@ public class IcebergRegisterTableTest extends BaseServerTest {
           return invocation.callRealMethod();
         };
     if (phase.equals("metadata")) {
-      doAnswer(replaceNamespace).when(fileOperations).getFileIO(any(), any());
+      doAnswer(replaceNamespace).when(fileOperations).getFileIO(any(), any(), any());
     } else {
-      doAnswer(replaceNamespace).when(fileOperations).getFileIOConfig(any(), any(), any());
+      doAnswer(replaceNamespace).when(fileOperations).getFileIOConfig(any(), any(), any(), any());
     }
 
     assertIcebergApiException(
@@ -967,6 +967,36 @@ public class IcebergRegisterTableTest extends BaseServerTest {
           .isEqualTo(NormalizedURL.from(directory.toUri()).toString());
     }
     assertThat(file).exists();
+  }
+
+  @ParameterizedTest
+  @ValueSource(ints = {1, 2, 3})
+  public void registrationRejectsUnknownDefaultSpecBeforePersisting(int version) throws Exception {
+    Path directory = externalRoot.resolve("invalid_spec");
+    Path file = directory.resolve("metadata/v1.metadata.json");
+    Files.createDirectories(file.getParent());
+    TableMetadata metadata =
+        TableMetadata.buildFromEmpty(version)
+            .setLocation(NormalizedURL.from(directory.toUri()).toString())
+            .setCurrentSchema(SCHEMA, SCHEMA.highestFieldId())
+            .setDefaultPartitionSpec(PartitionSpec.unpartitioned())
+            .setDefaultSortOrder(org.apache.iceberg.SortOrder.unsorted())
+            .build();
+    ObjectNode json =
+        (ObjectNode) new ObjectMapper().readTree(TableMetadataParser.toJson(metadata));
+    json.put("default-spec-id", 7);
+    Files.writeString(file, json.toString());
+    byte[] original = Files.readAllBytes(file);
+
+    assertIcebergApiException(
+        () -> client.registerTable(CATALOG, NAMESPACE, request("invalid_spec", file.toString())),
+        400,
+        "unknown default partition spec 7");
+    try (Session session = hibernateConfigurator.getSessionFactory().openSession()) {
+      assertThat(session.createSelectionQuery("FROM TableInfoDAO", TableInfoDAO.class).list())
+          .isEmpty();
+    }
+    assertThat(Files.readAllBytes(file)).isEqualTo(original);
   }
 
   @ParameterizedTest

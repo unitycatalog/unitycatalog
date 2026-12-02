@@ -177,15 +177,21 @@ differs from the filesystem path. Recreate affected storage entries with canonic
 occupied directories still cannot be adopted. Missing paths below the same resolved ancestor are
 reserved without distinguishing case, including after cleanup removes a registered directory.
 
+The current schema must use types supported by UC's Iceberg schema conversion. For example, a
+`TIME` column returns HTTP 400 before insertion. Registration does not rewrite unsupported types.
+
 Registration keeps the metadata file, table UUID, snapshots, schema, and properties. UC assigns a
 separate catalog table ID. The table becomes `MANAGED`: dropping it schedules deletion of its original
 directory after the normal storage cleanup delay. Stop other catalogs and writers from using this
 directory before registering it. Registration does not copy files or coordinate with another catalog.
-Registration retains the destination IDs and credential binding while it validates the table. A
-namespace rename, location change, or credential change before the insert requires a new attempt.
-Its metadata and manifest reads use one FileIO bound to the checked credential. Cancellation is
+Registration retains the destination IDs and storage boundary while it validates the table. A
+namespace rename or location change before insertion requires a new attempt. For cloud storage,
+UC uses the checked credential snapshot for metadata reads and response credentials. A changed
+cloud credential binding requires a new attempt. Local storage uses the server's filesystem identity
+and captures no credential binding. The same FileIO serves metadata and manifest reads. Cancellation is
 checked between storage operations and before persistence; it does not abort an in-flight cloud call.
-The table, owner grant, and schema hierarchy link are saved in one database transaction.
+When authorization is enabled, the table, owner grant, and schema hierarchy link are saved in one
+database transaction.
 For local cleanup, UC saves the original storage boundary. It uses secure directory handles below
 that boundary where the filesystem supports them; other filesystems check ancestors before each
 deletion. Keep the boundary and its parents trusted. A detected link change or a missing saved boundary
@@ -199,7 +205,8 @@ schema can use a parent raw storage root if its generated storage directory is d
 applies when cleanup below the raw root is still pending; the root itself grants no path access. Path
 credentials remain blocked for the retired directory and its ancestors and descendants, because
 credentials for an ancestor could allow writes into the retired directory.
-These cleanup reservation checks also apply when authorization is disabled.
+Path credentials also reject ancestors and descendants of pending cleanup for every resource type,
+including volumes. These checks apply with authorization enabled or disabled.
 
 External Iceberg creates check directory overlaps under the allocation lock before storage writes
 or staged credential vending. External staged writes have no durable reservation. Stop these writers,

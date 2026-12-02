@@ -1,5 +1,6 @@
 package io.unitycatalog.server.utils;
 
+import io.unitycatalog.server.persist.dao.CredentialDAO;
 import io.unitycatalog.server.persist.utils.FileOperations;
 import io.unitycatalog.server.service.credential.CredentialContext;
 import java.nio.file.Path;
@@ -63,6 +64,23 @@ public class LocalMappingFileOperations implements FileOperations {
   }
 
   @Override
+  public FileIO getFileIO(
+      NormalizedURL rootPath,
+      Set<CredentialContext.Privilege> privileges,
+      Optional<CredentialDAO> credential) {
+    UriScheme scheme = UriScheme.fromURI(rootPath.toUri());
+    if (scheme == UriScheme.FILE || scheme == UriScheme.NULL) {
+      return delegate.getFileIO(rootPath, privileges, credential);
+    }
+    return new LocalMappingFileIO(
+        cloudPrefix,
+        localDir,
+        delegate.getFileIOConfig(rootPath, privileges, Optional.empty(), credential),
+        expectedCredentials,
+        privileges);
+  }
+
+  @Override
   public SupportsPrefixOperations getCleanupFileIO(
       NormalizedURL rootPath, UUID resourceId, CooperativeDeadline deadline) {
     UriScheme scheme = UriScheme.fromURI(rootPath.toUri());
@@ -99,5 +117,14 @@ public class LocalMappingFileOperations implements FileOperations {
       Set<CredentialContext.Privilege> privileges,
       Optional<String> credentialsEndpoint) {
     return delegate.getFileIOConfig(path, privileges, credentialsEndpoint);
+  }
+
+  @Override
+  public Map<String, String> getFileIOConfig(
+      NormalizedURL path,
+      Set<CredentialContext.Privilege> privileges,
+      Optional<String> credentialsEndpoint,
+      Optional<CredentialDAO> credential) {
+    return delegate.getFileIOConfig(path, privileges, credentialsEndpoint, credential);
   }
 }

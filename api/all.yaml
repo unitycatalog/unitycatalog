@@ -1670,7 +1670,8 @@ components:
         storage_location:
           type: string
           description: |
-            Storage location for an external volume. Cloud URLs must not contain a query or fragment.
+            Storage location for an external volume. Local file URLs must use canonical path escapes.
+            Cloud URLs must not contain a query or fragment.
             Azure abfs/abfss URLs must not contain percent escapes. Unsupported paths fail with INVALID_ARGUMENT.
       required:
         - catalog_name
@@ -1921,7 +1922,8 @@ components:
             $ref: '#/components/schemas/ColumnInfo'
         storage_location:
           description: |
-            Storage root URL for external table. Cloud URLs must not contain a query or fragment.
+            Storage root URL for external table. Local file URLs must use canonical path escapes.
+            Cloud URLs must not contain a query or fragment.
             Azure abfs/abfss URLs must not contain percent escapes. Unsupported paths fail with INVALID_ARGUMENT.
           type: string
         comment:
@@ -2060,7 +2062,8 @@ components:
           description: |
             Storage root URL for managed storage location of schema. If not set, managed securables
             under this schema will try to use the storage_location of the parent catalog instead.
-            Example: s3://bucket/ucroot. Cloud URLs must not contain a query or fragment.
+            Example: s3://bucket/ucroot. Local file URLs must use canonical path escapes.
+            Cloud URLs must not contain a query or fragment.
             Azure abfs/abfss URLs must not contain percent escapes. Unsupported paths fail with INVALID_ARGUMENT.
           type: string
       required:
@@ -2152,8 +2155,8 @@ components:
         storage_root:
           description: |
             Storage root URL for managed storage location of catalog. Example: s3://bucket/ucroot.
-            Cloud URLs must not contain a query or fragment. Azure abfs/abfss URLs must not contain
-            percent escapes. Unsupported paths fail with INVALID_ARGUMENT.
+            Local file URLs must use canonical path escapes. Cloud URLs must not contain a query or fragment.
+            Azure abfs/abfss URLs must not contain percent escapes. Unsupported paths fail with INVALID_ARGUMENT.
           type: string
       required:
         - name
