@@ -480,6 +480,42 @@ public class CloudCredentialVendorTest {
         .getExternalLocationCredentialForPath(any());
   }
 
+  /**
+   * The region is looked up, and the vend says to send requests, as the location addresses them.
+   */
+  @Test
+  public void testS3CompatibleVendUsesTheLocationAddressingStyle() {
+    for (boolean isPathStyle : List.of(true, false)) {
+      CredentialDAO credentialDAO =
+          useS3Compatible(
+              new S3CompatibleAccessKeyRequest()
+                  .accessKeyId("key-id-1")
+                  .secretAccessKey("key-value-1"));
+      // The same location, with the addressing style under test.
+      reset(externalLocationUtils);
+      doReturn(
+              Optional.of(
+                  new LocationCredential(
+                      ExternalLocationDAO.builder()
+                          .name("location")
+                          .endpoint(S3_ENDPOINT)
+                          .pathStyleAccess(isPathStyle)
+                          .build(),
+                      credentialDAO)))
+          .when(externalLocationUtils)
+          .getExternalLocationCredentialForPath(any());
+      credentialsOperations =
+          new CloudCredentialVendor(new AwsCredentialVendor(serverProperties), null, null);
+      assertThat(
+              vendCredential(COMPAT_PATH, CredentialContext.READ_ONLY)
+                  .getExternalLocationSettings()
+                  .getS3Compatible()
+                  .getPathStyleAccess())
+          .isEqualTo(isPathStyle);
+      verify(s3BucketRegions).getS3CompatibleRegion(S3_ENDPOINT, "compat-bucket", isPathStyle);
+    }
+  }
+
   /** Points every path at an external location on S3-compatible storage with this key pair. */
   private CredentialDAO useS3Compatible(S3CompatibleAccessKeyRequest s3Compatible) {
     // A spy, so tests can check when the secret is loaded.

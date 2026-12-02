@@ -47,13 +47,16 @@ public class ExternalLocationDAO extends IdentifiableDAO {
   /** The most characters an endpoint may have. */
   public static final int MAX_ENDPOINT_LENGTH = 2048;
 
-  // The S3 endpoint of S3-compatible storage, set exactly when the credential is
-  // s3_compatible_access_key (ExternalLocationRepository#validateForCredential), of at most
-  // MAX_ENDPOINT_LENGTH characters.
+  // The S3 endpoint of S3-compatible storage, of at most MAX_ENDPOINT_LENGTH characters. Set
+  // exactly when the location is on S3-compatible storage: required with an
+  // s3_compatible_access_key credential and refused with another
+  // (ExternalLocationRepository#validateForCredential), and kept when the credential is
+  // force-deleted.
   @Column(name = "endpoint", length = MAX_ENDPOINT_LENGTH)
   private String endpoint;
 
-  // Whether requests to the endpoint are path-style; set only with the endpoint.
+  // Whether requests to the endpoint are path-style, false for virtual-hosted; set exactly with the
+  // endpoint.
   @Column(name = "path_style_access")
   private Boolean pathStyleAccess;
 
@@ -70,8 +73,8 @@ public class ExternalLocationDAO extends IdentifiableDAO {
   private String updatedBy;
 
   /**
-   * @return whether requests to the endpoint are path-style rather than virtual-hosted, which a
-   *     location without a stored value is, or null without an endpoint
+   * @return whether requests to the endpoint are path-style rather than virtual-hosted, or null
+   *     without an endpoint
    */
   public Boolean getS3PathStyleAccess() {
     return endpoint == null ? null : Boolean.TRUE.equals(pathStyleAccess);

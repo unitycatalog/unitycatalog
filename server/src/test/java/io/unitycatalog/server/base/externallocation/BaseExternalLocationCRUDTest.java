@@ -564,6 +564,26 @@ public abstract class BaseExternalLocationCRUDTest extends BaseCRUDTest {
               + volume.getVolumeId()
               + "'. Set force to true to skip this check.");
     }
+    // Nor is resending the false a virtual-hosted location returns, which it was created without.
+    String hostedRoot = "s3://hosted-in-use/root";
+    createLocation("el_hosted", hostedRoot, COMPAT_CREDENTIAL_NAME, endpoint);
+    volumeOperations.createVolume(
+        new CreateVolumeRequestContent()
+            .name(VOLUME_NAME + "_hosted")
+            .catalogName(CATALOG_NAME)
+            .schemaName(SCHEMA_NAME)
+            .volumeType(VolumeType.EXTERNAL)
+            .storageLocation(hostedRoot + "/volume"));
+    ExternalLocationInfo hosted = externalLocationOperations.getExternalLocation("el_hosted");
+    assertThat(hosted.getPathStyleAccess()).isFalse();
+    assertThat(
+            externalLocationOperations.updateExternalLocation(
+                "el_hosted",
+                new UpdateExternalLocation()
+                    .endpoint(hosted.getEndpoint())
+                    .pathStyleAccess(hosted.getPathStyleAccess())))
+        .returns(false, ExternalLocationInfo::getPathStyleAccess);
+
     // Resending the stored values, even in another case, is not a change, and a location not in
     // use may change.
     for (String sameEndpoint : List.of(endpoint, "http://STORAGE.invalid:9000")) {

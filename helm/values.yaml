@@ -787,9 +787,11 @@ server:
     # @raw
     #
     # Only `s3_compatible_access_key` storage credentials need it: without it, the server cannot
-    # create or use them. The server refuses to start with a malformed key. Keep the same key for as
-    # long as such credentials exist: values stored with a key cannot be read with another. The
-    # chart passes the key to the server container as `UC_SERVER_CREDENTIAL_ENCRYPTION_KEY`. See
+    # create them or read their secret, so it cannot use them for its own storage access or vend
+    # their keys; an `endpoint-only` client vend, which reads no secret, still works. The server
+    # refuses to start with a malformed key. Keep the same key for as long as such credentials
+    # exist: values stored with a key cannot be read with another. The chart passes the key to the
+    # server container as `UC_SERVER_CREDENTIAL_ENCRYPTION_KEY`. See
     # [S3-compatible storage credentials](#s3-compatible-storage-credentials) for a complete example.
     #
     name:

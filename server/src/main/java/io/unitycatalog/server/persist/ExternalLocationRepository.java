@@ -184,7 +184,12 @@ public class ExternalLocationRepository {
                   .owner(callerId)
                   .credentialId(credentialDAO.getId())
                   .endpoint(endpoint)
-                  .pathStyleAccess(createExternalLocation.getPathStyleAccess())
+                  // Virtual-hosted is stored as false, so every location with an endpoint has a
+                  // value.
+                  .pathStyleAccess(
+                      endpoint == null
+                          ? null
+                          : Boolean.TRUE.equals(createExternalLocation.getPathStyleAccess()))
                   .createdAt(new Date())
                   .createdBy(callerId)
                   .build();

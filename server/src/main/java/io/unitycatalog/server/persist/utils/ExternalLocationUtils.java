@@ -302,6 +302,10 @@ public class ExternalLocationUtils {
    * vend a temporary credential for data access; the location holds the storage's S3 endpoint for
    * S3-compatible storage.
    *
+   * <p>Both are read from one snapshot ({@link TransactionManager#snapshotIsolation}), so a
+   * concurrent update can never pair the location with a credential from another committed state,
+   * such as a credential of another type after the location moved to a new one.
+   *
    * @param url the storage path to find credentials for (e.g., s3://bucket/path/to/data)
    * @return the location and its credential if an external location covers this path, empty
    *     otherwise
@@ -309,15 +313,25 @@ public class ExternalLocationUtils {
    *     state), or if the credential referenced by the external location was deleted
    */
   public Optional<LocationCredential> getExternalLocationCredentialForPath(NormalizedURL url) {
+    return getExternalLocationCredentialForPath(url, () -> {});
+  }
+
+  /**
+   * Like {@link #getExternalLocationCredentialForPath(NormalizedURL)}, running {@code
+   * afterLocationRead} between reading the location and reading its credential.
+   */
+  Optional<LocationCredential> getExternalLocationCredentialForPath(
+      NormalizedURL url, Runnable afterLocationRead) {
     return TransactionManager.executeWithTransaction(
         sessionFactory,
-        session -> getExternalLocationCredentialForPath(session, url),
+        session -> getExternalLocationCredentialForPath(session, url, afterLocationRead),
         "Failed to get storage credential by URL",
-        /* readOnly= */ true);
+        /* readOnly= */ true,
+        Optional.of(TransactionManager.snapshotIsolation(sessionFactory)));
   }
 
   private Optional<LocationCredential> getExternalLocationCredentialForPath(
-      Session session, NormalizedURL url) {
+      Session session, NormalizedURL url, Runnable afterLocationRead) {
     // Get the external location
     // Find out the external location that covers the input URL. Either the external location is
     // a parent path of input URL, or is the same URL.
@@ -346,6 +360,7 @@ public class ExternalLocationUtils {
 
     // Get the credential that is assigned to the external location
     ExternalLocationDAO location = externalLocationDAOs.get(0);
+    afterLocationRead.run();
     CredentialDAO credentialDAO = session.get(CredentialDAO.class, location.getCredentialId());
     if (credentialDAO == null) {
       throw new BaseException(

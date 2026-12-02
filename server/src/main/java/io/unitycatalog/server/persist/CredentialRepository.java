@@ -287,8 +287,8 @@ public class CredentialRepository {
   }
 
   /**
-   * Rejects changing the type of a credential that an external location uses, since a location has
-   * an endpoint exactly when its credential is {@code s3_compatible_access_key}.
+   * Rejects changing the type of a credential that an external location uses, since a location with
+   * a credential has an endpoint exactly when that credential is {@code s3_compatible_access_key}.
    */
   private void validateTypeKeptWhileUsed(
       Session session, CredentialDAO credentialDAO, CredentialType newType) {
