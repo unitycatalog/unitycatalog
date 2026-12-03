@@ -1,3 +1,17 @@
+/*
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
 import java.net.URL
 
 import sbt._
@@ -24,19 +38,36 @@ object CoursierLicenseReport extends AutoPlugin {
 
   override lazy val projectSettings: Seq[Setting[_]] = Seq(
     updateLicenses := {
-      val report = update.value
-      val configs = licenseConfigurations.value
-      val categories = licenseSelection.value
-      val overrides = licenseOverrides.value.lift
-      val exclusions = licenseDepExclusions.value.lift
-      val originating = DepModuleInfo(organization.value, name.value, version.value)
+      buildReport(
+        report = update.value,
+        configs = licenseConfigurations.value,
+        categories = licenseSelection.value,
+        overrides = licenseOverrides.value.lift,
+        exclusions = licenseDepExclusions.value.lift,
+        originating = DepModuleInfo(organization.value, name.value, version.value),
+        projectName = name.value
+      )
+    }
+  )
 
-      val byModule = scala.collection.mutable.LinkedHashMap.empty[DepModuleInfo, DepLicense]
-      for {
-        configName <- configs.toSeq.sorted
-        configReport <- report.configuration(ConfigRef(configName)).toSeq
-        moduleReport <- configReport.modules if !moduleReport.evicted
-      } {
+  def buildReport(
+      report: UpdateReport,
+      configs: Set[String],
+      categories: Seq[LicenseCategory],
+      overrides: DepModuleInfo => Option[LicenseInfo],
+      exclusions: DepModuleInfo => Option[Boolean],
+      originating: DepModuleInfo,
+      projectName: String
+  ): LicenseReport = {
+    val byModule = scala.collection.mutable.LinkedHashMap.empty[DepModuleInfo, DepLicense]
+    for (configName <- configs.toSeq.sorted) {
+      val configReport = report.configuration(ConfigRef(configName)).getOrElse {
+        sys.error(
+          s"Configuration '$configName' not found in update report for $projectName. " +
+            s"Available configurations: ${report.configurations.map(_.configuration.name).mkString(", ")}"
+        )
+      }
+      for (moduleReport <- configReport.modules if !moduleReport.evicted) {
         val m = moduleReport.module
         val dep = DepModuleInfo(m.organization, m.name, m.revision)
         if (!exclusions(dep).contains(true)) {
@@ -50,12 +81,14 @@ object CoursierLicenseReport extends AutoPlugin {
           }
         }
       }
-
-      LicenseReport(byModule.values.toSeq, /* orig = */ null)
     }
-  )
 
-  private def pickLicense(
+    // sbt-license-report 1.6.1 does not read LicenseReport.orig in licenseCheck or
+    // dumpLicenseReport. Re-verify this if sbt-license-report is bumped in project/plugins.sbt.
+    LicenseReport(byModule.values.toSeq, /* orig = */ null)
+  }
+
+  def pickLicense(
       categories: Seq[LicenseCategory],
       licenses: Seq[(String, Option[String])]
   ): LicenseInfo = {

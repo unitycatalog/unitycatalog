@@ -855,9 +855,6 @@ lazy val spark = (project in file("connectors/spark"))
     ),
     Test / unmanagedJars += (serverShaded / assembly).value,
     libraryDependencies ++= testDatabaseDependencies,
-    // netty-codec-native-quic uses ${packaging.type} in its POM which Ivy (used by sbt-license-report) cannot resolve.
-    // Exclude it so Ivy never attempts to fetch it; Coursier (used for normal builds) handles it fine.
-    excludeDependencies += ExclusionRule("io.netty", "netty-codec-native-quic"),
     licenseDepExclusions := {
       case DepModuleInfo("org.hibernate.orm", _, _) => true
       case DepModuleInfo("jakarta.annotation", "jakarta.annotation-api", _) => true
