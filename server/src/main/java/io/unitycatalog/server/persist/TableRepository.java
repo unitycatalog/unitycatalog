@@ -790,19 +790,26 @@ public class TableRepository {
     TransactionManager.executeWithTransaction(
         sessionFactory,
         session -> {
-          validateExternalTableLocation(session, storageLocation, dataSourceFormat);
+          validateExternalTableLocation(
+              session, storageLocation, storageLocation.toString(), dataSourceFormat);
           return null;
         },
         "Failed to validate external table location",
         /* readOnly= */ true);
   }
 
+  /**
+   * @param requestedLocation the location as the request spelled it, for the error message
+   */
   private void validateExternalTableLocation(
-      Session session, NormalizedURL storageLocation, DataSourceFormat dataSourceFormat) {
+      Session session,
+      NormalizedURL storageLocation,
+      String requestedLocation,
+      DataSourceFormat dataSourceFormat) {
     ValidationUtils.checkArgument(
         !storageLocation.isCloudStorageRoot(),
         "External table storage location must include a non-empty path prefix: %s",
-        storageLocation);
+        requestedLocation);
     ExternalLocationUtils.validateNotOverlapWithManagedStorage(session, storageLocation);
     repositories
         .getStorageLocationValidator()
@@ -931,7 +938,10 @@ public class TableRepository {
           if (tableType == TableType.EXTERNAL) {
             storageLocation = NormalizedURL.from(createTable.getStorageLocation());
             validateExternalTableLocation(
-                session, storageLocation, createTable.getDataSourceFormat());
+                session,
+                storageLocation,
+                createTable.getStorageLocation(),
+                createTable.getDataSourceFormat());
             tableUUID = UUID.randomUUID();
           } else if (tableType == TableType.MANAGED) {
             storageLocation = NormalizedURL.from(createTable.getStorageLocation());
