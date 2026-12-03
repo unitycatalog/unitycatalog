@@ -2,7 +2,6 @@ package io.unitycatalog.server.migrate;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
-import static org.assertj.core.api.Assertions.catchThrowable;
 import static org.junit.jupiter.api.Assumptions.assumeTrue;
 
 import io.unitycatalog.client.ApiClient;
@@ -11,7 +10,6 @@ import io.unitycatalog.client.api.CatalogsApi;
 import io.unitycatalog.client.api.TablesApi;
 import io.unitycatalog.client.model.CreateCatalog;
 import io.unitycatalog.server.migrate.SchemaMigrator.DatabaseKind;
-import io.unitycatalog.server.testdatabase.SupportedDatabase;
 import io.unitycatalog.server.testdatabase.TempDatabase;
 import io.unitycatalog.server.testdatabase.TestDatabase;
 import java.nio.file.Path;
@@ -28,6 +26,8 @@ import java.util.regex.Pattern;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.condition.EnabledIfEnvironmentVariable;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 /**
  * Each release of {@link OldServer#releaseChain()}, oldest first, writes its copy of the {@link
@@ -104,21 +104,26 @@ public class RealUpgradeTest {
   }
 
   /**
-   * The quickstart's sample H2 database, as release 0.7.0 shipped it and then ran on it, also lets
-   * its catalogs', schemas', tables' and volumes' names be NULL, which a database that 0.7.0 set up
-   * does not, so the schema upgrade refuses it for these columns too. The repair SQL removes these
-   * differences as well; the upgrade then keeps the sample data and what 0.7.0 wrote.
+   * An H2 database that release 0.1.0 set up, such as the quickstart's sample database that each
+   * release up to 0.7.0 shipped, differs from a database that 0.7.0 set up even after 0.7.0 ran on
+   * it: its catalogs', schemas', tables' and volumes' names allow NULL, and 0.1.0's sample also
+   * keeps the index idx_updated_at. The schema upgrade refuses it for these too; the repair SQL
+   * removes them, and the upgrade then keeps the sample data and what 0.7.0 wrote. Each distinct
+   * sample database file that a release shipped is checked.
    */
-  @Test
+  @ParameterizedTest
+  @ValueSource(strings = {"v0.1.0", "v0.2.0", "v0.7.0"})
   @EnabledIfEnvironmentVariable(named = "UC_TEST_UPGRADES", matches = "true")
-  void upgradesTheSampleDatabaseOnceItIsRepaired(@TempDir Path workDir, @TempDir Path storageRoot)
+  void upgradesTheSampleDatabaseOnceItIsRepaired(
+      String sampleRelease, @TempDir Path workDir, @TempDir Path storageRoot)
       throws ApiException, SQLException {
-    assumeTrue(SupportedDatabase.selected() == SupportedDatabase.H2, "the sample database is H2");
     String url = db.jdbcUrl();
+    assumeTrue(url.startsWith("jdbc:h2:file:"), "the sample database is an H2 file");
     OldServer.exportSampleDatabase(
-        "v0.7.0", Path.of(url.substring("jdbc:h2:file:".length()) + ".mv.db"));
-    // Its only user has an empty name, and the old server connects as db's user. Its
-    // DB_CLOSE_DELAY -1 would keep it open in this JVM, locking the old server out of the file.
+        sampleRelease, Path.of(url.substring("jdbc:h2:file:".length()) + ".mv.db"));
+    // Its only user has an empty name and password, and the old server connects as db's user. The
+    // DB_CLOSE_DELAY=-1 of the shipped URL is persisted in the file and would keep the database
+    // open in this JVM, locking the old server out of it.
     Properties hibernate = db.hibernateProperties();
     try (Connection connection = DriverManager.getConnection(url, "", "");
         Statement statement = connection.createStatement()) {
@@ -133,10 +138,12 @@ public class RealUpgradeTest {
     OldServer.run("v0.7.0", db, workDir, storageRoot, api -> createCatalog(api, "v0.7.0"));
 
     SchemaMigrator migrator = new SchemaMigrator(db.dataSource());
-    Throwable refused = catchThrowable(migrator::upgradeSchema);
-    for (String table : List.of("uc_catalogs", "uc_schemas", "uc_tables", "uc_volumes")) {
-      assertThat(refused).hasMessageContaining("unexpected column " + table + ".name ");
-    }
+    assertThatThrownBy(migrator::upgradeSchema)
+        .hasMessageContainingAll(
+            "unexpected column uc_catalogs.name ",
+            "unexpected column uc_schemas.name ",
+            "unexpected column uc_tables.name ",
+            "unexpected column uc_volumes.name ");
     repair();
     migrator.upgradeSchema();
 

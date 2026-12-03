@@ -59,8 +59,9 @@ The first baseline release is 0.7.0: schema version 1 is its schema. A database 
 history is adopted at the version whose schema it matches exactly: version 1, the latest version,
 or a version between them; `--check-schema` lists every difference. A database from an earlier
 release must be upgraded to 0.7.0 first: start a 0.7.0 server on it once, stop it, then upgrade it
-to this release. Such a database still differs from version 1 in two checks, and one that started
-as the quickstart's sample database also in four columns, so repair it first (see
+to this release. Such a database still differs from version 1 in two checks. An H2 database that
+release 0.1.0 set up, such as the quickstart's sample database, also differs in four columns and an
+index. Repair the database first (see
 [Repairing a database from before 0.7.0](#repairing-a-database-from-before-070)).
 
 ### Repairing a database from before 0.7.0
@@ -77,24 +78,32 @@ missing check uc_functions "DATA_TYPE" BETWEEN 0 AND 21
 unexpected check uc_functions "DATA_TYPE" BETWEEN 0 AND 20
 ```
 
-An H2 database that started as the quickstart's sample database (`etc/db/h2db.mv.db`, which every
-release up to 0.7.0 shipped) also lets the `name` columns of `uc_catalogs`, `uc_schemas`,
-`uc_tables` and `uc_volumes` hold NULL, while version 1 does not. Hibernate's update never changed
-that, so these differences are listed too, for each of the four tables:
+An H2 database that release 0.1.0 set up, such as the quickstart's sample database
+(`etc/db/h2db.mv.db`, which every release up to 0.7.0 shipped), also lets the `name` columns of
+`uc_catalogs`, `uc_schemas`, `uc_tables` and `uc_volumes` hold NULL, while version 1 does not.
+Hibernate's update never changed that, so these differences are listed too, for each of the four
+tables:
 
 ```console
 missing column uc_catalogs.name type=character varying size=255 nullable=NO default=null
 unexpected column uc_catalogs.name type=character varying size=255 nullable=YES default=null
 ```
 
+The sample database of release 0.1.0 also has an index that later releases do not have:
+
+```console
+unexpected index uc_tables.idx_updated_at unique=false column=updated_at#1
+```
+
 To repair the database, stop all servers, back it up, and replace the two checks. On H2, the last
-four statements also make the `name` columns NOT NULL, and change nothing where they already are.
+five statements also make the `name` columns NOT NULL and drop that index. They change nothing
+where the columns already are NOT NULL and the index does not exist.
 The database named the checks itself when it created them, so first find their names: each query
 below returns one name. Put it in place of the `<...>` in the statements that follow, run them,
 then run `bin/start-uc-server --upgrade-schema`.
 
 - H2 (open the database file with the H2 shell while no server runs; the sample database's user
-  name is empty):
+  name and password are both empty):
 
     ```sql
     -- <check of uc_functions.data_type>
@@ -110,6 +119,7 @@ then run `bin/start-uc-server --upgrade-schema`.
     ALTER TABLE uc_schemas ALTER COLUMN name SET NOT NULL;
     ALTER TABLE uc_tables ALTER COLUMN name SET NOT NULL;
     ALTER TABLE uc_volumes ALTER COLUMN name SET NOT NULL;
+    DROP INDEX IF EXISTS idx_updated_at;
     ```
 
 - PostgreSQL:
