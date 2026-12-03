@@ -192,7 +192,7 @@ public class UnityAccessDecorator implements DecoratingHttpServiceFunction {
 
     EvaluationAction evaluateAction =
         filterAnnotation
-            .<EvaluationAction>map(x -> new ResultFilterAction(ctx, method))
+            .<EvaluationAction>map(annotation -> new ResultFilterAction(ctx, method, annotation))
             .orElseGet(() -> new RequestEvaluationAction(method));
 
     if (payloadLocators.isEmpty()) {
@@ -353,13 +353,31 @@ public class UnityAccessDecorator implements DecoratingHttpServiceFunction {
     protected void successCheck() {}
   }
 
+  @SuppressWarnings("deprecation")
+  private static Mode resolveFilterMode(ResponseAuthorizeFilter annotation) {
+    Mode mode = annotation.mode();
+    if (mode == Mode.UNSPECIFIED) {
+      return annotation.isList() ? Mode.LIST : Mode.SINGLE;
+    }
+    if (!annotation.isList()) {
+      throw new BaseException(
+          ErrorCode.INTERNAL, "@ResponseAuthorizeFilter cannot combine isList = false with mode.");
+    }
+    return mode;
+  }
+
   private class ResultFilterAction extends EvaluationAction {
     private final ServiceRequestContext ctx;
+    private final Mode mode;
+    private final String browse;
     private volatile ResultFilter resultFilter = null;
 
-    ResultFilterAction(ServiceRequestContext ctx, Method method) {
+    ResultFilterAction(
+        ServiceRequestContext ctx, Method method, ResponseAuthorizeFilter annotation) {
       super(method);
       this.ctx = ctx;
+      this.mode = resolveFilterMode(annotation);
+      this.browse = annotation.browse();
     }
 
     @Override
@@ -369,11 +387,10 @@ public class UnityAccessDecorator implements DecoratingHttpServiceFunction {
         Map<SecurableType, UUID> resourceIds,
         Map<String, Object> nonResourceValues) {
       // Handlers declare @Param("include_browse") so Armeria validates the value.
-      ResponseAuthorizeFilter annotation = method().getAnnotation(ResponseAuthorizeFilter.class);
       Boolean includeBrowse = ctx.queryParams().getBoolean("include_browse");
-      String browseExpression = Boolean.TRUE.equals(includeBrowse) ? annotation.browse() : "";
+      String browseExpression = Boolean.TRUE.equals(includeBrowse) ? browse : "";
       // Leave invalid Boolean values to Armeria's parameter binding.
-      if (annotation.mode() == Mode.SINGLE
+      if (mode == Mode.SINGLE
           && browseExpression.isEmpty()
           && (includeBrowse != null || ctx.queryParam("include_browse") == null)
           && !evaluator.evaluate(principal, expression, resourceIds, nonResourceValues)) {
@@ -388,7 +405,7 @@ public class UnityAccessDecorator implements DecoratingHttpServiceFunction {
               resourceIds,
               nonResourceValues,
               keyMapper,
-              annotation.mode());
+              mode);
       ctx.setAttr(RESULT_FILTER_ATTR, resultFilter);
     }
 
@@ -404,12 +421,13 @@ public class UnityAccessDecorator implements DecoratingHttpServiceFunction {
       // beforeRequestRan is already confirmed by the base class, so resultFilter is non-null here.
       // Require a filtering, resolved-ID, or explicit absent-result completion call.
       if (!resultFilter.wasCalled()) {
-        Mode mode = method().getAnnotation(ResponseAuthorizeFilter.class).mode();
         String expectedCall =
             switch (mode) {
               case LIST -> "applyResponseFilter";
               case SINGLE -> "applyGetResponseFilter";
               case DEFERRED_SINGLE -> "authorizeResolved or completeAbsentResult";
+              case UNSPECIFIED ->
+                  throw new IllegalStateException("Unresolved response filter mode");
             };
         LOGGER.error(
             "SECURITY VIOLATION: Method {} did not complete {} response authorization. Call {}.",

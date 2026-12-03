@@ -50,8 +50,18 @@ import java.lang.annotation.Target;
 @Retention(RetentionPolicy.RUNTIME)
 @Target(ElementType.METHOD)
 public @interface ResponseAuthorizeFilter {
-  /** How the handler authorizes its response. */
-  Mode mode() default Mode.LIST;
+  /**
+   * How the handler authorizes its response. When omitted, the handler uses {@link Mode#LIST}
+   * unless it declares the legacy {@code isList = false} setting.
+   */
+  Mode mode() default Mode.UNSPECIFIED;
+
+  /**
+   * @deprecated Use {@link #mode()} for new handlers. Existing handlers using {@code isList =
+   *     false} retain {@link Mode#SINGLE} behavior. Use only one of these settings.
+   */
+  @Deprecated
+  boolean isList() default true;
 
   /** How the handler completes response authorization and when the decorator checks access. */
   enum Mode {
@@ -64,7 +74,9 @@ public @interface ResponseAuthorizeFilter {
      * authorization expression applies. The {@link ResponseAuthorizeFilter#browse()} fallback is
      * unused.
      */
-    DEFERRED_SINGLE
+    DEFERRED_SINGLE,
+    /** Use the legacy {@link ResponseAuthorizeFilter#isList()} setting to select the mode. */
+    UNSPECIFIED
   }
 
   /**

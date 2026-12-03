@@ -1,6 +1,7 @@
 package io.unitycatalog.server;
 
 import static io.unitycatalog.server.auth.annotation.ResponseAuthorizeFilter.Mode.DEFERRED_SINGLE;
+import static io.unitycatalog.server.auth.annotation.ResponseAuthorizeFilter.Mode.LIST;
 import static io.unitycatalog.server.auth.annotation.ResponseAuthorizeFilter.Mode.SINGLE;
 import static io.unitycatalog.server.utils.TestUtils.sendRawGet;
 import static org.assertj.core.api.Assertions.assertThat;
@@ -29,6 +30,7 @@ import io.unitycatalog.server.exception.BaseException;
 import io.unitycatalog.server.exception.ErrorCode;
 import io.unitycatalog.server.logging.RequestContextDataProvider;
 import io.unitycatalog.server.migrate.SchemaMigrator;
+import io.unitycatalog.server.model.SecurableType;
 import io.unitycatalog.server.observability.MetricsRegistries;
 import io.unitycatalog.server.persist.Repositories;
 import io.unitycatalog.server.security.SecurityConfiguration;
@@ -482,7 +484,18 @@ public class UnityCatalogServerTest extends BaseServerTest {
           assertThat(denied.statusCode()).isEqualTo(403);
           TestUtils.assertHttpApiException(denied, ErrorCode.PERMISSION_DENIED, "Access denied.");
         }
+        TestUtils.assertHttpApiException(
+            sendRawGet(serverConfig, "/api/unfiltered/legacy-single"),
+            ErrorCode.PERMISSION_DENIED,
+            "Access denied.");
+        TestUtils.assertHttpApiException(
+            sendRawGet(serverConfig, "/api/unfiltered/conflicting-modes"),
+            ErrorCode.INTERNAL,
+            "cannot combine isList = false with mode");
         assertThat(service.deniedCalls.get()).isZero();
+        var list = sendRawGet(serverConfig, "/api/unfiltered/default-list");
+        assertThat(list.statusCode()).isEqualTo(200);
+        assertThat(list.body()).isEqualTo("[]");
         TestUtils.assertHttpApiException(
             sendRawGet(serverConfig, "/api/unfiltered/deferred-unchecked"),
             ErrorCode.PERMISSION_DENIED,
@@ -497,9 +510,37 @@ public class UnityCatalogServerTest extends BaseServerTest {
     }
   }
 
+  @SuppressWarnings("deprecation") // Exercise the annotation used by existing handlers.
   public static class UnfilteredResponseService implements UnityCatalogRestService {
     private final AtomicInteger deniedCalls = new AtomicInteger();
     private final AtomicInteger deferredCalls = new AtomicInteger();
+
+    @Get("/legacy-single")
+    @AuthorizeExpression("false")
+    @ResponseAuthorizeFilter(isList = false)
+    public HttpResponse legacySingleResponse() {
+      deniedCalls.incrementAndGet();
+      return HttpResponse.ofJson(List.of());
+    }
+
+    @Get("/conflicting-modes")
+    @AuthorizeExpression("true")
+    @ResponseAuthorizeFilter(isList = false, mode = LIST)
+    public HttpResponse conflictingModes() {
+      deniedCalls.incrementAndGet();
+      return HttpResponse.ofJson(List.of());
+    }
+
+    @Get("/default-list")
+    @AuthorizeExpression("false")
+    @ResponseAuthorizeFilter
+    public HttpResponse defaultList() {
+      var items = List.of();
+      ServiceRequestContext.current()
+          .attr(UnityAccessDecorator.RESULT_FILTER_ATTR)
+          .filter(SecurableType.TABLE, items);
+      return HttpResponse.ofJson(items);
+    }
 
     @Get("/deferred-unchecked")
     @AuthorizeExpression("false")

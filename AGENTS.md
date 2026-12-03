@@ -124,7 +124,7 @@ public HttpResponse getCatalog(@Param("name") @AuthorizeResourceKey(CATALOG) Str
 - `@AuthorizeResourceKey` binds a parameter (or the method) to a `SecurableType` so the evaluator can resolve which resource is being checked. `@AuthorizeKey` extracts a raw scalar value (for example a `storage_root` path).
 - `@ResponseAuthorizeFilter` requires the handler to complete authorization before returning success. Choose the mode that matches the handler.
   - `LIST` (default) filters a page of results with `applyResponseFilter(...)`.
-  - `SINGLE` checks one result with `applyGetResponseFilter(...)`. The decorator also checks ordinary access before the handler runs when the BROWSE fallback is disabled.
+  - `SINGLE` checks one result with `applyGetResponseFilter(...)`. The decorator also checks ordinary access before the handler runs when the BROWSE fallback is disabled. Existing handlers that declare `isList = false` retain this behavior.
   - `DEFERRED_SINGLE` lets the handler resolve the object. Call `authorizeResolved(...)` with the captured hierarchy when the object exists, or `completeAbsentResult()` when the lookup finds no object.
 - The authorizer is behind the `UnityCatalogAuthorizer` interface: `JCasbinAuthorizer` in normal operation, `AllowingAuthorizer` (permissive) in tests and simple setups.
 

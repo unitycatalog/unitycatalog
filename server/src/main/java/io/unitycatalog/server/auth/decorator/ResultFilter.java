@@ -88,6 +88,9 @@ public class ResultFilter {
       Map<String, Object> nonResourceValues,
       KeyMapper keyMapper,
       Mode mode) {
+    if (mode == Mode.UNSPECIFIED) {
+      throw new IllegalArgumentException("ResultFilter requires a resolved authorization mode.");
+    }
     this.mode = mode;
     this.principalId = principalId;
     this.expression = expression;
