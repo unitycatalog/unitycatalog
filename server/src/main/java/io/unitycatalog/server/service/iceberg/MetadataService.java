@@ -7,11 +7,19 @@ import io.unitycatalog.server.service.credential.CredentialContext;
 import io.unitycatalog.server.utils.NormalizedURL;
 import io.unitycatalog.server.utils.UriScheme;
 import io.unitycatalog.server.utils.ValidationUtils;
+import java.net.URI;
 import java.nio.file.Paths;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
 import java.util.UUID;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
+import java.util.stream.Collectors;
+import java.util.stream.Stream;
+import org.apache.iceberg.CatalogUtil;
 import org.apache.iceberg.TableMetadata;
+import org.apache.iceberg.TableMetadata.MetadataLogEntry;
 import org.apache.iceberg.TableMetadataParser;
 import org.apache.iceberg.TableProperties;
 import org.apache.iceberg.io.FileIO;
@@ -25,6 +33,8 @@ public class MetadataService {
 
   private static final Pattern METADATA_FILE_VERSION =
       Pattern.compile("^(?:v)?(\\d+)-?.*\\.metadata\\.json(?:\\.gz)?$");
+  // Two or more characters, so a Windows drive letter is not read as a scheme.
+  private static final Pattern URI_SCHEME = Pattern.compile("^[a-zA-Z][a-zA-Z0-9+.-]+:");
 
   private final FileOperations fileOperations;
 
@@ -93,6 +103,152 @@ public class MetadataService {
       // diagnosable rather than being silently swallowed.
       LOGGER.warn("Best-effort cleanup of Iceberg metadata file {} failed", metadataLocation, e);
     }
+  }
+
+  /**
+   * Best-effort deletion of the metadata files a commit dropped from the table's metadata log, when
+   * the committed metadata sets {@link TableProperties#METADATA_DELETE_AFTER_COMMIT_ENABLED}. A
+   * REST client leaves this to the catalog. See {@link #planMetadataCleanup} for which files are
+   * deleted.
+   *
+   * @param base the metadata the commit replaced
+   * @param committed the metadata the commit stored
+   * @param persistedTableLocation the table location every deleted file must be under
+   */
+  public void deleteRemovedMetadataFiles(
+      TableMetadata base, TableMetadata committed, NormalizedURL persistedTableLocation) {
+    if (!committed.propertyAsBoolean(
+        TableProperties.METADATA_DELETE_AFTER_COMMIT_ENABLED,
+        TableProperties.METADATA_DELETE_AFTER_COMMIT_ENABLED_DEFAULT)) {
+      return;
+    }
+    MetadataCleanupPlan plan =
+        planMetadataCleanup(logFiles(base), logFiles(committed), persistedTableLocation);
+    if (!plan.skipped().isEmpty()) {
+      LOGGER.warn(
+          "Keeping metadata log entries {} that do not name an Iceberg metadata file under {} as"
+              + " logged. Delete them from storage yourself if nothing else uses them.",
+          plan.skipped(),
+          persistedTableLocation);
+    }
+    if (plan.deletable().isEmpty()) {
+      return;
+    }
+    FileIO fileIO;
+    try {
+      fileIO = fileOperations.getFileIO(persistedTableLocation, CredentialContext.READ_WRITE);
+    } catch (RuntimeException e) {
+      LOGGER.warn(
+          "Could not open {} to delete the Iceberg metadata files {} that a commit dropped from the"
+              + " log. Delete them from storage to reclaim the space.",
+          persistedTableLocation,
+          plan.deletable(),
+          e);
+      return;
+    }
+    // CatalogUtil never throws: it logs the files that fail, by name where the FileIO reports them.
+    try (fileIO) {
+      CatalogUtil.deleteFiles(fileIO, plan.deletable(), "metadata", /* concurrent= */ false);
+    } catch (RuntimeException e) {
+      LOGGER.warn(
+          "Failed to close the FileIO for {} after a metadata cleanup", persistedTableLocation, e);
+    }
+  }
+
+  /**
+   * The entries a commit dropped from the metadata log that are deleted, and those kept and logged
+   * because they do not name an Iceberg metadata file under the table location as logged.
+   */
+  record MetadataCleanupPlan(List<String> deletable, List<String> skipped) {}
+
+  /**
+   * Plans which entries of {@code baseLog} that {@code committedLog} dropped are deleted. Entries
+   * are compared by the storage object they name, so a dropped entry is never deleted while the
+   * committed log names the same object with another spelling. A dropped entry is deleted only when
+   * it names, as logged, an Iceberg metadata file under the table location, and is deleted by its
+   * normalized location, which names the same object.
+   */
+  static MetadataCleanupPlan planMetadataCleanup(
+      List<String> baseLog, List<String> committedLog, NormalizedURL persistedTableLocation) {
+    Set<String> kept =
+        committedLog.stream().flatMap(MetadataService::storageObjects).collect(Collectors.toSet());
+    Map<Boolean, List<String>> droppedByDeletable =
+        baseLog.stream()
+            .filter(file -> storageObjects(file).noneMatch(kept::contains))
+            .distinct()
+            .collect(
+                Collectors.partitioningBy(
+                    file -> isMetadataFileUnder(file, persistedTableLocation)));
+    return new MetadataCleanupPlan(
+        droppedByDeletable.get(true).stream()
+            .map(file -> toLocation(file).toString())
+            .distinct()
+            .toList(),
+        droppedByDeletable.get(false));
+  }
+
+  /**
+   * Reads a log entry as a location. The server logs local metadata files as decoded filesystem
+   * paths (see {@link #toIcebergMetadataLocation}), which may hold characters such as a space, '%',
+   * '#' or '?' that a URI would escape, so an entry with no URI scheme is read as a path.
+   */
+  private static NormalizedURL toLocation(String file) {
+    return URI_SCHEME.matcher(file).find()
+        ? NormalizedURL.from(file)
+        : NormalizedURL.from(Paths.get(file).toAbsolutePath().toUri());
+  }
+
+  private static List<String> logFiles(TableMetadata metadata) {
+    return metadata.previousFiles().stream().map(MetadataLogEntry::file).toList();
+  }
+
+  /**
+   * Whether {@code file} names an Iceberg metadata file under the table location, and names the
+   * same storage object as its normalized form, which is the one checked.
+   */
+  private static boolean isMetadataFileUnder(String file, NormalizedURL persistedTableLocation) {
+    try {
+      NormalizedURL location = toLocation(file);
+      URI uri = location.toUri();
+      if (uri.getRawQuery() != null
+          || uri.getRawFragment() != null
+          || !storageObject(file).equals(storageObject(location.toString()))) {
+        return false;
+      }
+      validateMetadataLocation(location, persistedTableLocation);
+      return parseMetadataVersion(location) >= 0;
+    } catch (BaseException | IllegalArgumentException e) {
+      return false;
+    }
+  }
+
+  /**
+   * The storage objects a log entry may name, as logged and once normalized, since a client's
+   * FileIO may read it either way.
+   */
+  private static Stream<String> storageObjects(String file) {
+    try {
+      return Stream.of(storageObject(file), storageObject(toLocation(file).toString()));
+    } catch (BaseException | IllegalArgumentException e) {
+      return Stream.of(storageObject(file));
+    }
+  }
+
+  /**
+   * The storage object a location names: the decoded path for a local file, which is what {@link
+   * io.unitycatalog.server.persist.utils.SimpleLocalFileIO} opens, and otherwise the location up to
+   * any query or fragment, where Iceberg's S3 location parsing ends the key.
+   */
+  private static String storageObject(String file) {
+    try {
+      URI uri = toLocation(file).toUri();
+      if (UriScheme.fromURI(uri) == UriScheme.FILE) {
+        return Paths.get(uri).normalize().toString();
+      }
+    } catch (BaseException | IllegalArgumentException e) {
+      // Not a location the server can read, so compare it as an object store key.
+    }
+    return file.split("\\?", -1)[0].split("#", -1)[0];
   }
 
   /** Builds the location of the next metadata file, following Iceberg's naming scheme. */

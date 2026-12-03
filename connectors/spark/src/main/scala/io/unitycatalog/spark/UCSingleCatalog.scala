@@ -8,6 +8,7 @@ import scala.collection.JavaConverters._
 import scala.collection.convert.ImplicitConversions._
 import scala.collection.mutable.ArrayBuffer
 import scala.language.existentials
+import scala.util.control.NonFatal
 
 import com.fasterxml.jackson.core.JsonProcessingException
 import com.fasterxml.jackson.databind.ObjectMapper
@@ -32,6 +33,7 @@ import org.apache.spark.sql.SparkSession
 import org.apache.spark.sql.catalyst.{QualifiedTableName, TableIdentifier}
 import org.apache.spark.sql.catalyst.analysis.{NamespaceAlreadyExistsException, NoSuchNamespaceException, NoSuchTableException, TableAlreadyExistsException, ViewAlreadyExistsException}
 import org.apache.spark.sql.catalyst.catalog.{CatalogTable, CatalogTableType, CatalogUtils}
+import org.apache.spark.sql.catalyst.parser.ParseException
 import org.apache.spark.sql.connector.catalog._
 import org.apache.spark.sql.connector.expressions.Transform
 import org.apache.spark.sql.internal.SQLConf
@@ -1267,7 +1269,25 @@ private[spark] class UCProxy(
   private[spark] def toStructField(col: ColumnInfo): StructField =
     StructField(
       col.getName,
-      DataType.fromDDL(col.getTypeText),
+      // Prefer Spark's DDL parser, falling back to type_json when Delta stores a type string that
+      // fromDDL rejects (such as geometry(OGC:CRS84)) but fromJson reads.
+      try {
+        DataType.fromDDL(col.getTypeText)
+      } catch {
+        case ddlError: ParseException if col.getTypeJson != null =>
+          try {
+            UCColumnConversions.stripDeltaColumnMappingMetadata(
+              DataType.fromJson(s"""{"type":"struct","fields":[${col.getTypeJson}]}""")
+                .asInstanceOf[StructType]
+                .fields
+                .head
+                .dataType)
+          } catch {
+            case NonFatal(jsonError) =>
+              ddlError.addSuppressed(jsonError)
+              throw ddlError
+          }
+      },
       col.getNullable,
       UCColumnConversions.metadataOf(col.getName, col.getTypeJson))
       .withComment(col.getComment)
@@ -1396,7 +1416,7 @@ private[spark] class UCProxy(
       case _: NullType => ColumnTypeName.NULL
       case _: UserDefinedType[_] => ColumnTypeName.USER_DEFINED_TYPE
       case _: VariantType => ColumnTypeName.VARIANT
-      case _ => ColumnTypeName.UNKNOWN_DEFAULT_OPEN_API
+      case _ => GeoTypes.typeName(dataType).getOrElse(ColumnTypeName.UNKNOWN_DEFAULT_OPEN_API)
     }
   }
 
