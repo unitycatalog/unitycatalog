@@ -160,6 +160,7 @@ public class ExternalLocationRepository {
     return TransactionManager.executeWithTransaction(
         sessionFactory,
         session -> {
+          lockExternalLocationUrls(session);
           if (getExternalLocationDAO(session, createExternalLocation.getName()) != null) {
             throw new BaseException(
                 ErrorCode.EXTERNAL_LOCATION_ALREADY_EXISTS,
@@ -307,6 +308,9 @@ public class ExternalLocationRepository {
     return TransactionManager.executeWithTransaction(
         sessionFactory,
         session -> {
+          if (updateExternalLocation.getUrl() != null) {
+            lockExternalLocationUrls(session);
+          }
           // The location, then its credential, are locked on their first read in this session.
           ExternalLocationDAO existingLocation = getExternalLocationDAOForUpdate(session, name);
           if (existingLocation == null) {
@@ -509,6 +513,22 @@ public class ExternalLocationRepository {
         },
         "Failed to delete external location",
         /* readOnly= */ false);
+  }
+
+  /**
+   * Locks the metastore row until the transaction ends. Every change that checks a URL against the
+   * other external locations takes it first, before any other lock, so the checks take turns and
+   * each sees the locations the others committed. No unique constraint can keep one URL from being
+   * under another, and two unlocked checks would each miss the other's uncommitted location.
+   *
+   * @throws BaseException with INTERNAL if the server has not initialized the metastore
+   */
+  private void lockExternalLocationUrls(Session session) {
+    if (repositories.getMetastoreRepository().getMetastoreDAOForUpdate(session) == null) {
+      throw new BaseException(
+          ErrorCode.INTERNAL,
+          "No metastore found. Please check if the server is initialized properly.");
+    }
   }
 
   /**

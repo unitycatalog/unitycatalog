@@ -4,8 +4,10 @@ import io.unitycatalog.server.exception.BaseException;
 import io.unitycatalog.server.exception.ErrorCode;
 import io.unitycatalog.server.model.GetMetastoreSummaryResponse;
 import io.unitycatalog.server.persist.dao.MetastoreDAO;
+import io.unitycatalog.server.persist.utils.RepositoryUtils;
 import io.unitycatalog.server.persist.utils.TransactionManager;
 import java.util.UUID;
+import org.hibernate.LockMode;
 import org.hibernate.Session;
 import org.hibernate.SessionFactory;
 import org.hibernate.query.Query;
@@ -44,6 +46,23 @@ public class MetastoreRepository {
     Query<MetastoreDAO> query = session.createQuery("FROM MetastoreDAO", MetastoreDAO.class);
     query.setMaxResults(1);
     return query.uniqueResult();
+  }
+
+  /**
+   * Reads the metastore with a write lock on its row until the transaction ends. A change that must
+   * be checked against rows other than its own takes it first, so such changes take turns.
+   *
+   * @return the metastore, or null if the server has not initialized one
+   * @throws BaseException with UNAVAILABLE, to retry, if the lock is not acquired
+   */
+  MetastoreDAO getMetastoreDAOForUpdate(Session session) {
+    return RepositoryUtils.unavailableOnLockFailure(
+        "the metastore",
+        () ->
+            session
+                .createSelectionQuery("FROM MetastoreDAO", MetastoreDAO.class)
+                .setHibernateLockMode(LockMode.PESSIMISTIC_WRITE)
+                .getSingleResultOrNull());
   }
 
   public MetastoreDAO initMetastoreIfNeeded() {
