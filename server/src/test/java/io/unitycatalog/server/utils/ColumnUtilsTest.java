@@ -392,7 +392,7 @@ public class ColumnUtilsTest {
    */
   @Test
   public void testToColumnInfoRejectsUnsupportedPrimitives() {
-    for (String unsupported : List.of("hyperdecimal")) {
+    for (String unsupported : List.of("interval", "hyperdecimal")) {
       DeltaStructField field =
           new DeltaStructField()
               .name("x")
@@ -552,6 +552,9 @@ public class ColumnUtilsTest {
     assertThat(column.getTypeName()).isEqualTo(ColumnTypeName.NULL);
     assertThat(column.getTypeText()).isEqualTo("void");
     assertThat(column.getTypeJson()).contains("\"type\":\"void\"");
+    assertThat(ColumnUtils.getTypeText(ColumnTypeName.NULL)).isEqualTo("void");
+    assertThat(ColumnUtils.getTypeJson(ColumnTypeName.NULL, "n", true, null))
+        .isEqualTo("{\"name\":\"n\",\"type\":\"void\",\"nullable\":true,\"metadata\":{}}");
   }
 
   // ---------- applyPartitionColumns ----------

@@ -474,8 +474,8 @@ public class ColumnUtils {
     if (type instanceof DeltaMapType) return ColumnTypeName.MAP;
     if (type instanceof DeltaStructType) return ColumnTypeName.STRUCT;
     // DeltaPrimitiveType: the discriminator string IS the primitive name. The accepted set is the
-    // closed list of Delta-protocol primitives ("void" is stored as NULL). Reject
-    // with INVALID_ARGUMENT for anything else; the server-side ColumnTypeName enum has no
+    // closed list of Delta-protocol primitives plus Spark's "void" (stored as ColumnTypeName.NULL).
+    // Reject with INVALID_ARGUMENT for anything else; the server-side ColumnTypeName enum has no
     // UNKNOWN_DEFAULT_OPEN_API sentinel (OpenAPI generator adds it only for clients).
     //
     // Not handled, and why:
