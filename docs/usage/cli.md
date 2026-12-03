@@ -65,6 +65,30 @@ storage access role trust in `unity_catalog_iam_arn`, additionally with an `exte
 trust relationship must check. Please refer to [Deploy for AWS](../server/aws.md) on how to properly
 configure both roles to make it working.
 
+Here's how to create a Credential for S3-compatible storage, such as MinIO, Ceph or Garage. The server
+stores the secret encrypted, so it needs `server.credential-encryption-key` set (see
+[Secrets](../server/configuration.md#secrets)). The endpoint of the storage is set on the external
+location that uses the credential (see [Create an External Location](#create-an-external-location)).
+
+```sh
+bin/uc credential create \
+  --name <name> # (1) \
+  --s3_access_key_id <access_key_id> # (2) \
+  --s3_secret_access_key <secret_access_key> # (3) \
+  [--s3_role_arn arn:aws:iam:::role/uc-tables] # (4) \
+  [--s3_sts_endpoint https://sts.example.com] # (5)
+```
+
+1. `name`: The name of the Credential.
+2. `s3_access_key_id`: The access key id of the storage user.
+3. `s3_secret_access_key`: The secret access key paired with `s3_access_key_id`. Responses never return it.
+4. `s3_role_arn`: _\[Optional\]_ The ARN of the role to assume with STS, which makes the server vend
+   short-lived sessions scoped to the requested path. Storage that ignores the role, such as MinIO, still needs an
+   ARN-shaped value. Without it, clients get only the endpoint unless the server sets
+   `server.s3-compatible-storage.static-key-vending` to `static-key`.
+5. `s3_sts_endpoint`: _\[Optional\]_ The STS endpoint to assume `s3_role_arn` at, allowed only with
+   `s3_role_arn`. Defaults to the endpoint of the external location.
+
 ### List Credentials
 
 Here's how to list Credentials contained in a Unity Catalog instance.
