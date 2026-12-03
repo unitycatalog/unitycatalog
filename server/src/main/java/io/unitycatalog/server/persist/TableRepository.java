@@ -986,7 +986,11 @@ public class TableRepository {
     // rule decided in the create branches below, and those checks must be the ones that reject the
     // request so the caller gets INVALID_ARGUMENT instead of an NPE here.
     List<ColumnInfo> columnInfos = Optional.ofNullable(createTable.getColumns()).orElse(List.of());
-    columnInfos.forEach(c -> ColumnUtils.validateTypeJson(c, format));
+    columnInfos.forEach(
+        c -> {
+          ColumnUtils.validateTypeJson(c, format);
+          ColumnUtils.validateRequiredFields(c);
+        });
     Long createTime = System.currentTimeMillis();
     String fullName = getTableFullName(createTable);
     LOGGER.debug("Creating table: {}", fullName);

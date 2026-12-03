@@ -143,7 +143,7 @@ public class ExternalLocationRepository {
 
   /** Checks, for virtual-hosted addressing, the bucket name of an s3:// path. */
   private static void validateS3CompatibleSettings(String url, Boolean pathStyleAccess) {
-    String bucket = NormalizedURL.from(url).toUri().getRawAuthority();
+    String bucket = NormalizedURL.from(url).getS3Bucket();
     // Virtual-hosted unless path_style_access is true.
     ValidationUtils.checkArgument(
         Boolean.TRUE.equals(pathStyleAccess) || VIRTUAL_HOSTED_BUCKET.matcher(bucket).matches(),
@@ -154,6 +154,7 @@ public class ExternalLocationRepository {
 
   public ExternalLocationInfo addExternalLocation(CreateExternalLocation createExternalLocation) {
     ValidationUtils.validateSqlObjectName(createExternalLocation.getName());
+    ValidationUtils.checkArgument(createExternalLocation.getUrl() != null, "url is required.");
     String callerId = IdentityUtils.findPrincipalEmailAddress();
 
     return TransactionManager.executeWithTransaction(

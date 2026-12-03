@@ -2,6 +2,10 @@ package io.unitycatalog.server.sdk.externallocation;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
+import com.linecorp.armeria.client.WebClient;
+import com.linecorp.armeria.common.AggregatedHttpResponse;
+import com.linecorp.armeria.common.HttpStatus;
+import com.linecorp.armeria.common.MediaType;
 import io.unitycatalog.client.ApiException;
 import io.unitycatalog.client.api.TemporaryCredentialsApi;
 import io.unitycatalog.client.model.CreateExternalLocation;
@@ -176,6 +180,34 @@ public class SdkExternalLocationCRUDTest extends BaseExternalLocationCRUDTest {
         "el_s3", new UpdateExternalLocation().credentialName(ANOTHER_COMPAT_CREDENTIAL_NAME));
     assertThat(vendedS3Endpoint(path)).isEqualTo(endpoint);
     credentialOperations.deleteCredential(ANOTHER_COMPAT_CREDENTIAL_NAME, Optional.of(true));
+  }
+
+  /**
+   * The spec marks {@code url} required, but the generated model accepts null, so a body with a
+   * null or missing url must be rejected as the caller's fault, naming the field.
+   */
+  @Test
+  public void testCreateExternalLocationNullUrlRaw() {
+    WebClient client = WebClient.builder(serverConfig.getServerUrl()).build();
+    for (String body :
+        List.of(
+            "{\"name\":\"e\",\"url\":null,\"credential_name\":\"x\"}",
+            "{\"name\":\"e\",\"credential_name\":\"x\"}")) {
+      AggregatedHttpResponse response =
+          client
+              .prepare()
+              .post("/api/2.1/unity-catalog/external-locations")
+              .content(MediaType.JSON, body)
+              .execute()
+              .aggregate()
+              .join();
+      assertThat(response.status())
+          .as("body: %s, response: %s", body, response.contentUtf8())
+          .isEqualTo(HttpStatus.BAD_REQUEST);
+      assertThat(response.contentUtf8())
+          .contains(ErrorCode.INVALID_ARGUMENT.name())
+          .contains("url");
+    }
   }
 
   /** The S3 endpoint vended for a path. */

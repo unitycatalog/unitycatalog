@@ -118,7 +118,9 @@ public class TemporaryPathCredentialsService implements UnityCatalogRestService 
     return HttpResponse.ofJson(
         storageCredentialVendor.vendCredential(
             location,
-            pathOperationToPrivileges(generateTemporaryPathCredential.getOperation()),
+            pathOperationToPrivileges(
+                ValidationUtils.checkNotNull(
+                    generateTemporaryPathCredential.getOperation(), "operation is required.")),
             CredentialUse.CLIENT));
   }
 }

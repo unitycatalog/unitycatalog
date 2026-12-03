@@ -264,7 +264,7 @@ public class FileOperationsImpl implements FileOperations {
           Optional.ofNullable(s3Compatible.get().getRegion())
               .orElse(S3BucketRegions.DEFAULT_S3_COMPATIBLE_REGION));
     } else {
-      config.put(AwsClientProperties.CLIENT_REGION, getRegion(path.getStorageBase()));
+      config.put(AwsClientProperties.CLIENT_REGION, getRegion(path));
     }
     // Iceberg's refreshing credentials provider requires a session token, so a vended key pair goes
     // without its lifetime and the refresh endpoint, and an Iceberg client keeps it until the table
@@ -282,17 +282,16 @@ public class FileOperationsImpl implements FileOperations {
   }
 
   /**
-   * The configured region of an AWS bucket, otherwise the region it reports.
+   * The configured region of the AWS bucket of {@code path}, otherwise the region it reports.
    *
-   * @throws BaseException {@code FAILED_PRECONDITION} if the region cannot be determined, or {@code
-   *     INTERNAL} if the lookup failed transiently (retriable); see {@link
-   *     S3BucketRegions#getAwsRegion}
+   * @throws BaseException {@code INVALID_ARGUMENT} if {@code path} has no valid bucket name, which
+   *     is checked as written: {@link NormalizedURL#getStorageBase()} decodes escapes; {@code
+   *     FAILED_PRECONDITION} if the region cannot be determined, or {@code INTERNAL} if the lookup
+   *     failed transiently (retriable); see {@link S3BucketRegions#getAwsRegion}
    */
-  private String getRegion(NormalizedURL storageBase) {
-    String configured = configuredS3Regions.get(storageBase);
-    // getAuthority(), not getHost(): a valid bucket name is not always a valid host name.
-    return configured != null
-        ? configured
-        : s3BucketRegions.getAwsRegion(storageBase.toUri().getAuthority());
+  private String getRegion(NormalizedURL path) {
+    String bucket = path.getS3Bucket();
+    String configured = configuredS3Regions.get(NormalizedURL.from("s3://" + bucket));
+    return configured != null ? configured : s3BucketRegions.getAwsRegion(bucket);
   }
 }

@@ -117,7 +117,7 @@ jobs:
           # The create-users job calls the server through its Service, so it uses the Service port.
           out="$(helm template uc helm --set server.deployment.port=9000 --set server.service.port=8181 \
             --set auth.enabled=true --set 'auth.users[0].name=admin' --set 'auth.users[0].email=admin@example.com')"
-          grep -qF 'uc-unitycatalog-server:8181/api/' <<<"$out"
+          grep -qF 'value: "http://uc-unitycatalog-server:8181"' <<<"$out"
           ! grep -qF 'uc-unitycatalog-server:9000' <<<"$out" || exit 1
           # With obsPort, the flag, the container port and the probes all use it.
           out="$(helm template uc helm --set server.deployment.obsPort=9099 \
@@ -376,6 +376,161 @@ jobs:
             mount_path="$(awk -v n="gcs-credentials-$i" '$0 ~ "- name: " n "$" {f = 1; next}
               f && /- name:/ {f = 0} f && /mountPath:/ {sub(/^ *mountPath: /, ""); print}' <<<"$server")"
             [ "$mount_path" = "$key_file" ]
+          done
+
+      - name: Run the create-users job script against a stub server
+        if: matrix.db == 'file'
+        run: |
+          set -euo pipefail
+          dir="$(mktemp -d)"
+          mkdir "$dir/bin" "$dir/key" "$dir/scripts"
+          render_job() {
+            helm template uc helm --set auth.enabled=true -f "$1" --show-only templates/server/create-users-job.yaml
+          }
+          # The users go into the ConfigMap, so the Job and its command stay the same for any number of users.
+          for n in 1 500; do
+            { printf 'auth:\n  users:\n'; seq -f '    - {email: user%g@example.com}' "$n"; } > "$dir/users.yaml"
+            render_job "$dir/users.yaml" | yq 'select(.kind == "Job")' > "$dir/job-$n.yaml"
+          done
+          diff "$dir/job-1.yaml" "$dir/job-500.yaml"
+          # A user without a usable email, or with a name or canCreateCatalogs of the wrong type, fails the render.
+          while IFS='|' read -r user message; do
+            printf 'auth:\n  users:\n    - %s\n' "$user" > "$dir/users.yaml"
+            if err="$(render_job "$dir/users.yaml" 2>&1)"; then exit 1; fi
+            grep -qF "$message" <<<"$err"
+          done <<'CASES'
+          {name: a}|auth.users[].email is required
+          {name: a, email: ""}|auth.users[].email is required
+          {name: a, email: "\n"}|auth.users[].email is required
+          {name: a, email: " a@example.com"}|auth.users[].email is required
+          {name: a, email: []}|auth.users[].email is required
+          {name: a, email: {}}|auth.users[].email is required
+          {name: a, email: [a@example.com]}|auth.users[].email is required
+          {name: [a], email: a@example.com}|auth.users[].name of a@example.com must be a string
+          {email: a@example.com, canCreateCatalogs: "false"}|auth.users[].canCreateCatalogs of a@example.com must be true or false
+          CASES
+          touch "$dir/key/private_key.pem"
+          printf '#!/bin/sh\n' > "$dir/bin/apk"
+          printf '#!/bin/sh\necho token\n' > "$dir/bin/jwt"
+          cp "$dir/bin/jwt" "$dir/bin/uuidgen"
+          chmod +x "$dir/bin/"*
+          # SCIM compares emails ignoring case, so the filter does too. The lookup misses raced@, as when another
+          # client creates it after the lookup.
+          python3 - "$dir" <<'PY' &
+          import json, os, re, sys
+          from http.server import BaseHTTPRequestHandler, HTTPServer
+          from urllib.parse import parse_qs, urlsplit
+          users = ["CaseUser@example.com", 'existing+"quoted"@example.com', "raced@example.com"]
+          log = open(f"{sys.argv[1]}/requests.jsonl", "a")
+          USERS = "/api/1.0/unity-control/scim2/Users"
+          class Stub(BaseHTTPRequestHandler):
+              def log_message(self, *args):
+                  pass
+              def reply(self, status, body):
+                  self.send_response(status)
+                  self.end_headers()
+                  self.wfile.write(json.dumps(body).encode())
+              def handle_one(self):
+                  url = urlsplit(self.path)
+                  length = int(self.headers.get("Content-Length", 0))
+                  body = json.loads(self.rfile.read(length)) if length else None
+                  query = parse_qs(url.query)
+                  log.write(json.dumps({"method": self.command, "path": url.path, "query": query, "body": body}) + "\n")
+                  log.flush()
+                  if self.headers.get("Authorization") != "Bearer token":
+                      return self.reply(401, {"detail": "no token"})
+                  if (self.command, url.path) == ("GET", "/api/2.1/unity-catalog/metastore_summary"):
+                      return self.reply(200, {"metastore_id": "m"})
+                  if (self.command, url.path) == ("PATCH", "/api/2.1/unity-catalog/permissions/metastore/m"):
+                      return self.reply(200, {})
+                  if self.command not in ("GET", "POST") or url.path != USERS:
+                      return self.reply(404, {"detail": "unknown path"})
+                  if self.command == "POST":
+                      email = body["emails"][0]["value"]
+                      if email.startswith("fail"):
+                          return self.reply(500, {"detail": "failed"})
+                      if email in users:
+                          return self.reply(409, {"detail": "exists"})
+                      users.append(email)
+                      return self.reply(200 if email.startswith("created200") else 201, {"id": email})
+                  if "filter" not in query:
+                      return self.reply(200, {"Resources": []})
+                  m = re.fullmatch(r'emails\.value eq (".*")', query["filter"][0])
+                  if not m:
+                      return self.reply(400, {"detail": "bad filter"})
+                  email = json.loads(m[1])
+                  if email.startswith("lookupfail"):
+                      return self.reply(500, {"detail": "failed"})
+                  found = [u for u in users if u.lower() == email.lower() and u != "raced@example.com"]
+                  self.reply(200, {"Resources": [{"emails": [{"value": u}]} for u in found]})
+              do_GET = do_POST = do_PATCH = handle_one
+          server = HTTPServer(("127.0.0.1", 0), Stub)
+          open(f"{sys.argv[1]}/port.tmp", "w").write(str(server.server_port))
+          os.rename(f"{sys.argv[1]}/port.tmp", f"{sys.argv[1]}/port")
+          server.serve_forever()
+          PY
+          stub=$!
+          trap 'kill "$stub"' EXIT
+          for _ in $(seq 50); do [ -f "$dir/port" ] && break; sleep 0.1; done
+          port="$(cat "$dir/port")"
+          # Renders the chart for the users in $1 and runs the Job's container as rendered, with its image, command,
+          # environment and mounts, but with the stub's URL. The image's shell, curl and jq run the script.
+          service_url="$(helm template uc helm --show-only templates/server/service.yaml \
+            | yq '"http://" + .metadata.name + ":" + (.spec.ports[] | select(.name == "api") | .port | tostring)')"
+          run_job() {
+            render_job "$1" > "$dir/job.yaml"
+            container='select(.kind == "Job") | .spec.template.spec.containers[0]'
+            # The Job mounts the rendered ConfigMap and calls the server's Service.
+            [ "$(yq 'select(.kind == "Job") | .spec.template.spec.volumes[] | select(.name == "create-users")
+              | .configMap.name' "$dir/job.yaml")" = "$(yq 'select(.kind == "ConfigMap") | .metadata.name' "$dir/job.yaml")" ]
+            [ "$(yq "$container | .env[] | select(.name == \"SERVER_URL\") | .value" "$dir/job.yaml")" = "$service_url" ]
+            for file in create-users.sh users.json; do
+              yq "select(.kind == \"ConfigMap\") | .data[\"$file\"]" "$dir/job.yaml" > "$dir/scripts/$file"
+            done
+            mount() { yq "$container | .volumeMounts[] | select(.name == \"$1\") | .mountPath" "$dir/job.yaml"; }
+            mapfile -t env < <(yq "$container | .env[] | select(.name != \"SERVER_URL\") | \"--env=\" + .name + \"=\" + .value" \
+              "$dir/job.yaml")
+            mapfile -t command < <(yq "$container | .command[]" "$dir/job.yaml")
+            : > "$dir/requests.jsonl"
+            # The script waits for the server forever, so a wrong URL would hang the step.
+            timeout 300 docker run --rm --network host -v "$dir:$dir" -v "$dir/key:$(mount jwt-key-volume)" \
+              -v "$dir/scripts:$(mount create-users)" "${env[@]}" --env SERVER_URL="http://127.0.0.1:$port" \
+              "$(yq "$container | .image" "$dir/job.yaml")" /bin/sh -c \
+              'apk add --no-cache curl jq > /dev/null && PATH="$1:$PATH" && shift && exec "$@"' sh "$dir/bin" "${command[@]}"
+          }
+          cat > "$dir/users.yaml" <<'YAML'
+          auth:
+            users:
+              - {name: existing, email: 'existing+"quoted"@example.com', canCreateCatalogs: true}
+              - {name: raced, email: raced@example.com, canCreateCatalogs: true}
+              - {name: "O'Neil \"New\"", email: "o'neil+new@example.com", canCreateCatalogs: true}
+              - {name: created200, email: created200@example.com, canCreateCatalogs: true}
+              - {email: caseuser@example.com}
+          YAML
+          run_job "$dir/users.yaml"
+          # The lookup finds the existing user, and a 409 for the raced user still allows its grant.
+          jq -r 'select(.method == "GET" and .query.filter) | .query.filter[0]' "$dir/requests.jsonl" > "$dir/filters"
+          printf '%s\n' 'emails.value eq "existing+\"quoted\"@example.com"' 'emails.value eq "raced@example.com"' \
+            "emails.value eq \"o'neil+new@example.com\"" 'emails.value eq "created200@example.com"' \
+            'emails.value eq "caseuser@example.com"' | diff - "$dir/filters"
+          jq -c 'select(.method == "POST") | .body' "$dir/requests.jsonl" > "$dir/posts"
+          printf '%s\n' '{"displayName":"raced","emails":[{"primary":true,"value":"raced@example.com"}]}' \
+            "{\"displayName\":\"O'Neil \\\"New\\\"\",\"emails\":[{\"primary\":true,\"value\":\"o'neil+new@example.com\"}]}" \
+            '{"displayName":"created200","emails":[{"primary":true,"value":"created200@example.com"}]}' \
+            '{"displayName":"","emails":[{"primary":true,"value":"caseuser@example.com"}]}' | diff - "$dir/posts"
+          jq -r 'select(.method == "PATCH") | .body.changes[] | "\(.principal) \(.add)"' "$dir/requests.jsonl" > "$dir/grants"
+          printf '%s\n' 'existing+"quoted"@example.com ["CREATE CATALOG"]' 'raced@example.com ["CREATE CATALOG"]' \
+            "o'neil+new@example.com [\"CREATE CATALOG\"]" 'created200@example.com ["CREATE CATALOG"]' \
+            | diff - "$dir/grants"
+          jq -r 'select(.method == "PATCH") | .path' "$dir/requests.jsonl" | sort -u \
+            | diff - <(echo /api/2.1/unity-catalog/permissions/metastore/m)
+          # A failed lookup or create stops the job at that request, before any grant.
+          for case in GET:lookupfail@example.com POST:fail@example.com; do
+            printf 'auth:\n  users:\n    - {name: f, email: %s, canCreateCatalogs: true}\n' "${case#*:}" > "$dir/users.yaml"
+            if run_job "$dir/users.yaml"; then exit 1; fi
+            jq -se --arg method "${case%%:*}" --arg email "${case#*:}" \
+              'all(.[]; .method != "PATCH") and (last | .method == $method and (tostring | contains($email)))' \
+              "$dir/requests.jsonl" > /dev/null
           done
 
       - name: Build the server and UI images

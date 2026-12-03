@@ -14,6 +14,7 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import io.delta.kernel.Operation;
 import io.delta.kernel.Snapshot;
 import io.delta.kernel.Table;
 import io.delta.kernel.engine.Engine;
@@ -26,6 +27,7 @@ import io.delta.kernel.types.ShortType;
 import io.delta.kernel.types.StringType;
 import io.delta.kernel.types.StructField;
 import io.delta.kernel.types.StructType;
+import io.delta.kernel.utils.CloseableIterable;
 import io.unitycatalog.cli.catalog.CliCatalogOperations;
 import io.unitycatalog.cli.delta.DeltaKernelReadUtils;
 import io.unitycatalog.cli.delta.DeltaKernelUtils;
@@ -37,13 +39,16 @@ import io.unitycatalog.client.model.ColumnInfo;
 import io.unitycatalog.client.model.ColumnTypeName;
 import io.unitycatalog.client.model.CreateCatalog;
 import io.unitycatalog.client.model.CreateSchema;
+import io.unitycatalog.client.model.CreateStagingTable;
 import io.unitycatalog.client.model.CreateTable;
 import io.unitycatalog.client.model.DataSourceFormat;
+import io.unitycatalog.client.model.StagingTableInfo;
 import io.unitycatalog.client.model.TableInfo;
 import io.unitycatalog.client.model.TableType;
 import io.unitycatalog.server.base.BaseServerTest;
 import io.unitycatalog.server.base.catalog.CatalogOperations;
 import io.unitycatalog.server.base.schema.SchemaOperations;
+import io.unitycatalog.server.service.delta.DeltaConsts;
 import io.unitycatalog.server.utils.TestUtils;
 import java.io.IOException;
 import java.net.URI;
@@ -320,6 +325,207 @@ public class CliTableCreationTest extends BaseServerTest {
   }
 
   @Test
+  public void testWriteManagedTableAndReadBack() throws ApiException {
+    tableOperations.createTable(
+        new CreateTable()
+            .catalogName(CATALOG_NAME)
+            .schemaName(SCHEMA_NAME)
+            .name(TABLE_NAME)
+            .tableType(TableType.MANAGED)
+            .columns(COLUMNS));
+
+    // Each write appends 15 rows, committed through Unity Catalog. More writes than Unity Catalog
+    // keeps unpublished commits for, so a write that does not publish them first fails.
+    for (int i = 0; i < 12; i++) {
+      tableOperations.writeTable(TABLE_FULL_NAME);
+    }
+
+    assertThat(readTableRowCount(TABLE_FULL_NAME)).isEqualTo(12 * 15);
+  }
+
+  @Test
+  public void testWriteManagedTableKeepsCatalogProperties() throws ApiException {
+    tableOperations.execute(
+        TableInfo.class,
+        "create",
+        List.of(
+            "--full_name",
+            TABLE_FULL_NAME,
+            "--columns",
+            "id INT, name STRING",
+            "--table_type",
+            "MANAGED",
+            "--properties",
+            "{\"" + DeltaConsts.TableProperties.ENABLE_ROW_TRACKING + "\": \"true\"}"));
+    TablesApi tablesApi = new TablesApi(TestUtils.createApiClient(serverConfig));
+
+    // A write on a row-tracking table moves its row id high water mark, which Unity Catalog keeps.
+    tableOperations.writeTable(TABLE_FULL_NAME);
+    assertThat(tablesApi.getTable(TABLE_FULL_NAME, true, true, false).getProperties())
+        .containsEntry("delta.feature.catalogManaged", "supported")
+        .containsEntry(DeltaConsts.TableProperties.ROW_TRACKING_ROW_ID_HIGH_WATER_MARK, "14");
+
+    // A metadata change by another writer, then a CLI write, keep the table catalog-managed.
+    TableInfo table = tablesApi.getTable(TABLE_FULL_NAME, true, true, false);
+    Engine engine = DeltaKernelUtils.getEngine(URI.create(table.getStorageLocation()), null);
+    DeltaKernelUtils.loadLatestSnapshot(
+            engine, table, serverConfig.getServerUrl(), serverConfig.getAuthToken())
+        .buildUpdateTableTransaction("test", Operation.MANUAL_UPDATE)
+        .withTablePropertiesAdded(Map.of("cli.test.property", "1"))
+        .build(engine)
+        .commit(engine, CloseableIterable.emptyIterable());
+    tableOperations.writeTable(TABLE_FULL_NAME);
+
+    assertThat(tablesApi.getTable(TABLE_FULL_NAME, true, true, false).getProperties())
+        .containsEntry("delta.feature.catalogManaged", "supported")
+        .containsEntry("cli.test.property", "1")
+        .containsEntry(DeltaConsts.TableProperties.ROW_TRACKING_ROW_ID_HIGH_WATER_MARK, "29");
+    assertThat(readTableRowCount(TABLE_FULL_NAME)).isEqualTo(30);
+  }
+
+  @Test
+  public void testWriteFollowsTheDeltaSchema() throws Exception {
+    // The Delta table has a column that the table registered in Unity Catalog does not.
+    Path tableDir = testDirectoryRoot.resolve("table");
+    DeltaKernelUtils.createDeltaTable(
+        tableDir.toUri().toString(),
+        List.of(
+            COLUMNS.get(0),
+            COLUMNS.get(1),
+            new ColumnInfo().name("extra").typeName(ColumnTypeName.LONG)),
+        null,
+        null,
+        null,
+        null,
+        null);
+    // The CLI registers a table at a path that already has a Delta log, with the given columns.
+    tableOperations.createTable(
+        new CreateTable()
+            .catalogName(CATALOG_NAME)
+            .schemaName(SCHEMA_NAME)
+            .name(TABLE_NAME)
+            .tableType(TableType.EXTERNAL)
+            .storageLocation(tableDir.toUri().toString())
+            .columns(COLUMNS));
+    assertThat(tableOperations.getTable(TABLE_FULL_NAME).getColumns())
+        .extracting(ColumnInfo::getName)
+        .containsExactly("id", "name");
+
+    tableOperations.writeTable(TABLE_FULL_NAME);
+
+    Engine engine = DeltaKernelUtils.getEngine(tableDir.toUri(), null);
+    Snapshot snapshot =
+        Table.forPath(engine, tableDir.toUri().toString()).getLatestSnapshot(engine);
+    assertThat(snapshot.getSchema().fieldNames()).containsExactly("id", "name", "extra");
+    assertThat(readTableRowCount(TABLE_FULL_NAME)).isEqualTo(15);
+  }
+
+  @Test
+  public void testWriteFilesystemManagedTableAndReadBack() throws Exception {
+    // A managed table from before catalog-managed commits, as the sample marksheet table is: its
+    // Delta log is committed by path, and it has no catalogManaged table feature.
+    TablesApi tablesApi = new TablesApi(TestUtils.createApiClient(serverConfig));
+    StagingTableInfo staging =
+        tablesApi.createStagingTable(
+            new CreateStagingTable()
+                .catalogName(CATALOG_NAME)
+                .schemaName(SCHEMA_NAME)
+                .name(TABLE_NAME));
+    DeltaKernelUtils.createDeltaTable(
+        staging.getStagingLocation(), COLUMNS, null, null, null, null, null);
+    tablesApi.createTable(
+        new CreateTable()
+            .catalogName(CATALOG_NAME)
+            .schemaName(SCHEMA_NAME)
+            .name(TABLE_NAME)
+            .tableType(TableType.MANAGED)
+            .dataSourceFormat(DataSourceFormat.DELTA)
+            .storageLocation(staging.getStagingLocation())
+            .columns(
+                List.of(
+                    new ColumnInfo()
+                        .name("id")
+                        .typeName(ColumnTypeName.INT)
+                        .typeText("int")
+                        .typeJson(
+                            "{\"name\":\"id\",\"type\":\"integer\",\"nullable\":true,\"metadata\":{}}")
+                        .position(0),
+                    new ColumnInfo()
+                        .name("name")
+                        .typeName(ColumnTypeName.STRING)
+                        .typeText("string")
+                        .typeJson(
+                            "{\"name\":\"name\",\"type\":\"string\",\"nullable\":true,\"metadata\":{}}")
+                        .position(1)))
+            .properties(Map.of(DeltaConsts.TableProperties.UC_TABLE_ID, staging.getId())));
+
+    tableOperations.writeTable(TABLE_FULL_NAME);
+
+    assertThat(readTableRowCount(TABLE_FULL_NAME)).isEqualTo(15);
+  }
+
+  @Test
+  public void testCreateExternalTablesOnS3() throws ApiException {
+    // A Parquet table only registers the files already at its location, so the CLI requests no
+    // credentials and touches no storage.
+    tableOperations.createTable(
+        new CreateTable()
+            .catalogName(CATALOG_NAME)
+            .schemaName(SCHEMA_NAME)
+            .name(TABLE_NAME)
+            .tableType(TableType.EXTERNAL)
+            .dataSourceFormat(DataSourceFormat.PARQUET)
+            .storageLocation("s3://cli-bucket/parquet")
+            .columns(COLUMNS));
+    assertThat(tableOperations.getTable(TABLE_FULL_NAME).getStorageLocation())
+        .isEqualTo("s3://cli-bucket/parquet");
+
+    // A Delta table gets its transaction log written there, so the CLI requests path credentials
+    // first. The server has no credential for the bucket, so it refuses them and nothing is
+    // created.
+    String deltaTable = TABLE_FULL_NAME + "_delta";
+    assertThatThrownBy(
+            () ->
+                tableOperations.createTable(
+                    new CreateTable()
+                        .catalogName(CATALOG_NAME)
+                        .schemaName(SCHEMA_NAME)
+                        .name(TABLE_NAME + "_delta")
+                        .tableType(TableType.EXTERNAL)
+                        .storageLocation("s3://cli-bucket/delta")
+                        .columns(COLUMNS)))
+        .isInstanceOf(ApiException.class)
+        .hasMessageContaining("generateTemporaryPathCredentials")
+        .hasMessageContaining("FAILED_PRECONDITION")
+        .hasMessageContaining("S3 bucket configuration not found");
+    assertThatThrownBy(() -> tableOperations.getTable(deltaTable)).isInstanceOf(ApiException.class);
+  }
+
+  @Test
+  public void testCreateExternalDeltaTableOnOtherCloudStorageFails() throws ApiException {
+    // The CLI writes a Delta log only to S3 or a local path, so it asks for no credentials for
+    // another cloud's path; a vend here would fail first, since no credential covers the path.
+    for (String location : List.of("gs://cli-bucket/delta", "abfss://c@account.example/delta")) {
+      assertThatThrownBy(
+              () ->
+                  tableOperations.createTable(
+                      new CreateTable()
+                          .catalogName(CATALOG_NAME)
+                          .schemaName(SCHEMA_NAME)
+                          .name(TABLE_NAME)
+                          .tableType(TableType.EXTERNAL)
+                          .storageLocation(location)
+                          .columns(COLUMNS)))
+          .as(location)
+          .isInstanceOf(CliException.class)
+          .hasMessageContaining("Failed to create Delta table at " + location)
+          .hasRootCauseMessage("Unsupported URI scheme: " + URI.create(location).getScheme());
+    }
+    assertThatThrownBy(() -> tableOperations.getTable(TABLE_FULL_NAME))
+        .isInstanceOf(ApiException.class);
+  }
+
+  @Test
   public void testCreateManagedTableAndFail() {
     // This fails due to setting a storage location for managed table.
     CliException ex1 =
@@ -367,6 +573,16 @@ public class CliTableCreationTest extends BaseServerTest {
             formatArg));
   }
 
+  /** The number of data rows that {@code uc table read} prints for the table. */
+  private long readTableRowCount(String tableFullName) {
+    String output =
+        io.unitycatalog.cli.TestUtils.executeCliCommandForOutput(
+            serverConfig,
+            List.of("table", "read", "--full_name", tableFullName, "--max_results", "1000"));
+    // A row line starts with the table's left border; the first one is the column header.
+    return output.lines().filter(line -> line.startsWith("│")).count() - 1;
+  }
+
   private static List<String> listFileNames(Path dir) throws IOException {
     try (Stream<Path> entries = Files.list(dir)) {
       return entries.map(entry -> entry.getFileName().toString()).toList();
@@ -401,7 +617,11 @@ public class CliTableCreationTest extends BaseServerTest {
     assertThatCode(
             () ->
                 DeltaKernelUtils.readDeltaTable(
-                    tableOperations.getTable(TABLE_FULL_NAME).getStorageLocation(), null, 100))
+                    tableOperations.getTable(TABLE_FULL_NAME),
+                    null,
+                    100,
+                    serverConfig.getServerUrl(),
+                    serverConfig.getAuthToken()))
         .doesNotThrowAnyException();
     // Table and directory cleanup is handled by @AfterEach via cascade-deleting the catalog.
     // For managed tables, the temp directory is also cleaned up by JUnit @TempDir.

@@ -83,8 +83,8 @@ public enum CliParams {
       "aws_iam_role_arn", "The ARN of the AWS IAM role for credential", "aws_iam_role_arn"),
   ENDPOINT(
       "endpoint",
-      "The S3 API endpoint of the S3-compatible storage of the external location; required with an"
-          + " s3_compatible_access_key credential",
+      "The S3 API endpoint of the S3-compatible storage of the external location; a location with"
+          + " an s3_compatible_access_key credential has one, and other locations have none",
       "endpoint"),
   PATH_STYLE_ACCESS(
       "path_style_access",

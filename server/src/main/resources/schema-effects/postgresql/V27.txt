@@ -1,1 +1,1 @@
-+ column uc_storage_cleanup_tasks.storage_root type=varchar size=4096 nullable=YES default=null
+- check uc_function_params (((type_name >= 0) AND (type_name <= 21)))
