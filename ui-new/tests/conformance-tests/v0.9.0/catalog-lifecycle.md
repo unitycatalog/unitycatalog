@@ -1,10 +1,10 @@
 # Test the Catalog lifecycle in the local Console
 
-Use `UC-001` as the charter ID in run records.
+Charter ID `UC-001`.
 
 In the real `ui-new` browser, create a catalog, verify that invalid and duplicate names are rejected, revisit the catalog after refresh and restart, and remove the run-owned fixture. See [issue #1952](https://github.com/unitycatalog/unitycatalog/issues/1952) and [the local Compose setup in PR #2368](https://github.com/unitycatalog/unitycatalog/pull/2368). The original pilot used `1c38fe9423efb680e14bd72bb006ccb73a55ac61`. Record the SHA and observations for each new run.
 
-Use the [local no-auth Compose setup](../../../../ui-new/tests/conformance-tests/README.md#local-compose-setup).
+Use the [local no-auth Compose setup](../README.md#local-compose-setup).
 
 ## Run inputs and evidence
 
@@ -32,7 +32,9 @@ Before submitting, verify the fixture name is absent in Java and record the inte
 | T07 | With restart authorized, record the full Java detail, container start information, image IDs, and volume identities and mounts. Use the ordered restart below and repeat preflight. Reopen the Console, verify fresh read RPCs and the original name and comment, and check the **Catalog ID** under **Details**. Compare the full Java detail and volume evidence before and after. Report BLOCKED if restart prerequisites are missing. |
 | T08 | With cleanup authorized, verify the fixture ID in Java and open **Delete catalog** on its detail page. Type the exact fixture name in the confirmation and click **Delete permanently**. Verify successful `DeleteCatalog` and list reads, no matching main-list card, Java detail `404 CATALOG_NOT_FOUND`, and absence from the complete Java list. Record any leftover fixture. |
 
-For T07, use the shared [ordered restart](../../../../ui-new/tests/conformance-tests/README.md#ordered-restart) with the same checkout, images, Compose project, files and settings. Preserve all volumes, including the configuration and PostgreSQL volumes.
+For T07, use the shared [ordered restart](../README.md#ordered-restart) with the same checkout, images, Compose project, files and settings. Preserve all volumes, including the configuration and PostgreSQL volumes.
+
+T08 runs in the cleanup phase, after any exploration and investigation. Its one deletion supplies both the scenario verdict and the cleanup record.
 
 ## Optional exploration
 
