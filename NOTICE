@@ -88,6 +88,10 @@ License - https://github.com/snakeyaml/snakeyaml/blob/master/LICENSE.txt
 hibernate/hibernate-orm - https://github.com/hibernate/hibernate-orm
 Copyright hibernate-orm authors
 License - https://github.com/hibernate/hibernate-orm/blob/main/LICENSE.txt
+
+hibernate/hibernate-models - https://github.com/hibernate/hibernate-models
+Copyright hibernate-models authors
+License - https://github.com/hibernate/hibernate-models/blob/main/LICENSE
 —--
 
 This Software contains code from the following open source projects, licensed under the MIT license:

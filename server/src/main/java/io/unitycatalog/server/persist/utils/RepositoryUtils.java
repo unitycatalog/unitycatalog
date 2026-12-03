@@ -56,9 +56,8 @@ public class RepositoryUtils {
    * <p>The row is locked first and read second. Refreshing the entity under the lock would load its
    * columns with an outer join, and on PostgreSQL Hibernate locks such a query in a separate
    * statement after the read, so a commit that waited for the lock would continue on the state it
-   * read before the other commit landed. The re-read is a locking read as well (see {@link
-   * #refreshUnderLock}). A table deleted while this waited for the lock is reported as {@link
-   * ErrorCode#TABLE_NOT_FOUND}.
+   * read before the other commit landed. The re-read is a locking read as well. A table deleted
+   * while this waited for the lock is reported as {@link ErrorCode#TABLE_NOT_FOUND}.
    *
    * @param session the Hibernate session running the commit transaction
    * @param dao the table row to lock; re-read after the lock is held
@@ -183,6 +182,10 @@ public class RepositoryUtils {
           }
           // An entity already in the session is returned as it was first read.
           T locked = session.find(type, id);
+          if (locked == null) {
+            // Not in the snapshot of a REPEATABLE READ transaction that began before it committed.
+            return null;
+          }
           refreshUnderLock(session, locked);
           return locked;
         });
@@ -194,7 +197,8 @@ public class RepositoryUtils {
    * took at its first read, which can be from before a commit that held the lock. Hibernate makes
    * no locking read for an entity it already holds locked: a locking query that returned the entity
    * itself would leave this refresh a plain read. An entity already locked was re-read here under
-   * the same lock earlier in the transaction, so it is current.
+   * the same lock earlier in the transaction, so it is current. That holds only while every path
+   * that locks an entity at PESSIMISTIC_WRITE re-reads it through this method; a new one must too.
    */
   private static void refreshUnderLock(Session session, Object entity) {
     if (session.getCurrentLockMode(entity).lessThan(LockMode.PESSIMISTIC_WRITE)) {

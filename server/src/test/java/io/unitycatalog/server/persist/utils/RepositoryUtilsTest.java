@@ -294,6 +294,50 @@ public class RepositoryUtilsTest {
             });
   }
 
+  /**
+   * A row the lock query found can be missing from the plain read that follows, on MySQL's
+   * REPEATABLE READ when it committed after the transaction's snapshot; that is not found.
+   */
+  @Test
+  public void lockByKeyReportsARowMissingFromTheReReadAsNotFound() {
+    Session session = mock();
+    when(lockQuery(session).getSingleResultOrNull()).thenReturn(TABLE_ID);
+    when(session.find(TableInfoDAO.class, TABLE_ID)).thenReturn(null);
+
+    assertThatThrownBy(
+            () ->
+                RepositoryUtils.lockByKey(
+                    session,
+                    TableInfoDAO.class,
+                    TABLE_ID,
+                    Map.of("name", "tbl"),
+                    "table tbl",
+                    NOT_FOUND))
+        .isInstanceOfSatisfying(
+            BaseException.class,
+            e -> assertThat(e.getErrorCode()).isEqualTo(ErrorCode.CATALOG_NOT_FOUND));
+    verify(session, never()).refresh(any(), any(LockMode.class));
+  }
+
+  /** Hibernate records the lock the re-read took, so a second lock in the transaction skips it. */
+  @Test
+  public void lockByKeyLeavesTheEntityLockedForTheRestOfTheTransaction() {
+    UUID id = persistCatalog("lock_twice", "c");
+    Map<String, Object> key = Map.of("name", "lock_twice");
+    inTransaction(
+        session -> {
+          CatalogInfoDAO first =
+              RepositoryUtils.lockByKey(
+                  session, CatalogInfoDAO.class, id, key, "catalog", NOT_FOUND);
+          assertThat(session.getCurrentLockMode(first)).isEqualTo(LockMode.PESSIMISTIC_WRITE);
+          assertThat(
+                  RepositoryUtils.lockByKey(
+                      session, CatalogInfoDAO.class, id, key, "catalog", NOT_FOUND))
+              .isSameAs(first);
+          return null;
+        });
+  }
+
   /** A delete whose key no longer matches changes nothing and reports not found. */
   @Test
   public void deleteByKeyMatchesNothingWhenTheKeyDiffers() {
