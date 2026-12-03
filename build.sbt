@@ -926,6 +926,11 @@ lazy val integrationTests = (project in file("integration-tests"))
     javafmtCheckSettings(),
     javaCheckstyleSettings("dev/checkstyle-config.xml"),
     skipReleaseSettings,
+    // JDK 23 and later do not run annotation processors found only on the classpath.
+    Test / compile / javacOptions ++= Seq(
+      "-processor",
+      "lombok.launch.AnnotationProcessorHider$AnnotationProcessor"
+    ),
     libraryDependencies ++= Seq(
       "org.junit.jupiter" % "junit-jupiter" % junitJupiterVersion % Test,
       "org.junit.platform" % "junit-platform-launcher" % junitPlatformVersion % Test,
