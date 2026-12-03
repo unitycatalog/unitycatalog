@@ -332,6 +332,45 @@ public class ExternalLocationUtils {
 
   private Optional<LocationCredential> getExternalLocationCredentialForPath(
       Session session, NormalizedURL url, Runnable afterLocationRead) {
+    Optional<ExternalLocationDAO> location = findCoveringLocation(session, url);
+    if (location.isEmpty()) {
+      return Optional.empty();
+    }
+    afterLocationRead.run();
+    CredentialDAO credentialDAO =
+        session.get(CredentialDAO.class, location.get().getCredentialId());
+    if (credentialDAO == null) {
+      throw new BaseException(
+          ErrorCode.INTERNAL,
+          String.format(
+              "The storage credential for '%s' no longer exists. Update the external location "
+                  + "that covers this path with a new credential.",
+              url));
+    }
+    return Optional.of(new LocationCredential(location.get(), credentialDAO));
+  }
+
+  /**
+   * Finds the storage credential of the external location that covers the URL.
+   *
+   * @throws BaseException with INTERNAL if multiple external locations cover the path (invalid
+   *     state)
+   */
+  public CoveringCredential findCoveringCredential(Session session, NormalizedURL url) {
+    return findCoveringLocation(session, url)
+        .<CoveringCredential>map(
+            location -> {
+              CredentialDAO credentialDAO =
+                  session.get(CredentialDAO.class, location.getCredentialId());
+              return credentialDAO == null
+                  ? new CoveringCredential.Deleted()
+                  : new CoveringCredential.Covered(credentialDAO);
+            })
+        .orElseGet(CoveringCredential.NotCovered::new);
+  }
+
+  private static Optional<ExternalLocationDAO> findCoveringLocation(
+      Session session, NormalizedURL url) {
     // Get the external location
     // Find out the external location that covers the input URL. Either the external location is
     // a parent path of input URL, or is the same URL.
@@ -357,20 +396,7 @@ public class ExternalLocationUtils {
       throw new BaseException(
           ErrorCode.INTERNAL, "More than one external location with URL '" + url + "' exist.");
     }
-
-    // Get the credential that is assigned to the external location
-    ExternalLocationDAO location = externalLocationDAOs.get(0);
-    afterLocationRead.run();
-    CredentialDAO credentialDAO = session.get(CredentialDAO.class, location.getCredentialId());
-    if (credentialDAO == null) {
-      throw new BaseException(
-          ErrorCode.INTERNAL,
-          String.format(
-              "The storage credential for '%s' no longer exists. Update the external location "
-                  + "that covers this path with a new credential.",
-              url));
-    }
-    return Optional.of(new LocationCredential(location, credentialDAO));
+    return Optional.of(externalLocationDAOs.get(0));
   }
 
   /**
