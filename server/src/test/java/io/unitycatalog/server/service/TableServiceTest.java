@@ -82,6 +82,30 @@ class TableServiceTest {
     verify(tables, times(4)).findTableHierarchy("catalog", "schema", "table");
   }
 
+  @Test
+  void replacementStabilizingOnThirdAttemptReturnsTrue() {
+    TableHierarchy original = newHierarchy();
+    TableHierarchy firstReplacement = newHierarchy();
+    TableHierarchy secondReplacement = newHierarchy();
+    when(tables.findTableHierarchy("catalog", "schema", "table"))
+        .thenReturn(Optional.of(original))
+        .thenReturn(Optional.of(firstReplacement))
+        .thenReturn(Optional.of(secondReplacement));
+    doThrow(new BaseException(ErrorCode.PERMISSION_DENIED, "Access denied."))
+        .when(filter)
+        .authorizeResolved(original);
+    TableService service = newService(true);
+
+    try (SafeCloseable ignored = pushResponseFilter()) {
+      assertThat(service.tableExists("catalog.schema.table").aggregate().join().contentUtf8())
+          .isEqualTo("{\"table_exists\":true}");
+    }
+    verify(filter).authorizeResolved(original);
+    verify(filter).authorizeResolved(firstReplacement);
+    verify(filter).authorizeResolved(secondReplacement);
+    verify(tables, times(4)).findTableHierarchy("catalog", "schema", "table");
+  }
+
   @ParameterizedTest
   @EnumSource(
       value = ErrorCode.class,

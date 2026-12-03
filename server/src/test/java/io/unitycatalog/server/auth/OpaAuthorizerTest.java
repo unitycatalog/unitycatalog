@@ -32,6 +32,7 @@ import com.linecorp.armeria.server.RequestCancellationException;
 import com.linecorp.armeria.server.RequestTimeoutException;
 import com.linecorp.armeria.server.ServiceRequestContext;
 import com.sun.net.httpserver.HttpServer;
+import io.unitycatalog.server.auth.annotation.ResponseAuthorizeFilter.Mode;
 import io.unitycatalog.server.auth.decorator.KeyMapper;
 import io.unitycatalog.server.auth.decorator.ResultFilter;
 import io.unitycatalog.server.auth.decorator.UnityAccessEvaluator;
@@ -195,7 +196,8 @@ class OpaAuthorizerTest {
             "",
             Map.of(),
             Map.of(),
-            mock(KeyMapper.class));
+            mock(KeyMapper.class),
+            Mode.DEFERRED_SINGLE);
 
     filter.authorizeResolved(hierarchy);
 

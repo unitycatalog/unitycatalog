@@ -121,8 +121,10 @@ With the Python SDK, pass `header_name="Authorization", header_value=f"Bearer {t
 or `cookie=f"UC_TOKEN={token}"` when constructing `ApiClient`.
 
 Callers need metadata access or `BROWSE` on the parent catalog. Missing credentials return
-HTTP 401. A rejected identity or insufficient privileges return HTTP 403, so a caller cannot
-infer existence from an authorization error alone. An invalid name returns HTTP 400. If the
+HTTP 401. If the server accepts the caller’s identity, a valid name that does not exist
+returns HTTP 200 with `{"table_exists": false}`. An existing table the caller lacks permission
+to see returns HTTP 403. The server can also return HTTP 403 before looking up the name,
+for example when the caller’s account is inactive. An invalid name returns HTTP 400. If the
 requested name keeps changing during authorization, the server can return HTTP 503. Retry
 the request in that case.
 

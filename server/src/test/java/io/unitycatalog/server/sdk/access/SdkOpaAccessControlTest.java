@@ -336,6 +336,9 @@ public class SdkOpaAccessControlTest extends SdkAccessControlBaseCRUDTest {
             .operation(TableOperation.READ_WRITE);
     assertPermissionDenied(() -> credentials.generateTemporaryTableCredentials(credentialRequest));
     allow(ALICE, SecurableType.TABLE, staging.getId(), Privileges.OWNER);
+    assertThat(
+            aliceTables.tableExists(TestUtils.SCHEMA_FULL_NAME + ".managed_table").getTableExists())
+        .isFalse();
     credentials.generateTemporaryTableCredentials(credentialRequest);
 
     createTestUser(BOB);

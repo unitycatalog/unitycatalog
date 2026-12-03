@@ -192,12 +192,14 @@ public class ResultFilter {
   }
 
   /**
-   * Authorizes a table using its resolved identity and canonical names.
+   * Authorizes a deferred lookup using the table's resolved identity and canonical names.
    *
    * @param hierarchy the table and parent IDs and names captured by the repository
-   * @throws BaseException with PERMISSION_DENIED if the expression denies access
+   * @throws BaseException with PERMISSION_DENIED if the mode is not deferred or the expression
+   *     denies access
    */
   public void authorizeResolved(TableHierarchy hierarchy) {
+    requireDeferredSingle();
     called.set(true);
     Map<SecurableType, UUID> combined =
         new HashMap<>(
@@ -227,11 +229,15 @@ public class ResultFilter {
 
   /** Completes a deferred lookup that found no resource to authorize. */
   public void completeAbsentResult() {
+    requireDeferredSingle();
+    called.set(true);
+  }
+
+  private void requireDeferredSingle() {
     if (mode != Mode.DEFERRED_SINGLE) {
       throw new BaseException(
           ErrorCode.PERMISSION_DENIED, UnityAccessDecorator.ERR_AUTH_NOT_EXECUTED);
     }
-    called.set(true);
   }
 
   private <T> T filterItem(

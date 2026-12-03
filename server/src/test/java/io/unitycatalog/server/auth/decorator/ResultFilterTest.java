@@ -47,10 +47,11 @@ class ResultFilterTest {
   @EnumSource(
       value = Mode.class,
       names = {"LIST", "SINGLE"})
-  void onlyDeferredLookupsMayCompleteAnAbsentResult(Mode mode) {
+  void onlyDeferredLookupsMayAuthorizeResolvedOrCompleteAbsent(Mode mode) {
+    UnityAccessEvaluator evaluator = mock(UnityAccessEvaluator.class);
     ResultFilter filter =
         new ResultFilter(
-            mock(UnityAccessEvaluator.class),
+            evaluator,
             UUID.randomUUID(),
             "true",
             "",
@@ -59,11 +60,27 @@ class ResultFilterTest {
             mock(KeyMapper.class),
             mode);
 
+    TableHierarchy hierarchy =
+        new TableHierarchy(
+            UUID.randomUUID(),
+            UUID.randomUUID(),
+            UUID.randomUUID(),
+            "orders",
+            "analytics",
+            "reports");
+    assertThatThrownBy(() -> filter.authorizeResolved(hierarchy))
+        .isInstanceOfSatisfying(
+            BaseException.class,
+            error -> assertThat(error.getErrorCode()).isEqualTo(ErrorCode.PERMISSION_DENIED))
+        .hasMessage(UnityAccessDecorator.ERR_AUTH_NOT_EXECUTED);
+    assertThat(filter.wasCalled()).isFalse();
     assertThatThrownBy(filter::completeAbsentResult)
         .isInstanceOfSatisfying(
             BaseException.class,
-            error -> assertThat(error.getErrorCode()).isEqualTo(ErrorCode.PERMISSION_DENIED));
+            error -> assertThat(error.getErrorCode()).isEqualTo(ErrorCode.PERMISSION_DENIED))
+        .hasMessage(UnityAccessDecorator.ERR_AUTH_NOT_EXECUTED);
     assertThat(filter.wasCalled()).isFalse();
+    verifyNoInteractions(evaluator);
   }
 
   @ParameterizedTest
@@ -142,7 +159,8 @@ class ResultFilterTest {
             "",
             Map.of(METASTORE, UUID.randomUUID()),
             Map.of(),
-            keyMapper);
+            keyMapper,
+            Mode.DEFERRED_SINGLE);
     TableHierarchy hierarchy =
         new TableHierarchy(table, catalog, schema, "orders", "analytics", "reports");
     if (catalogGranted && schemaGranted) {
@@ -172,7 +190,8 @@ class ResultFilterTest {
             "",
             Map.of(CATALOG, catalog),
             Map.of("expected", true),
-            keyMapper);
+            keyMapper,
+            Mode.DEFERRED_SINGLE);
 
     filter.authorizeResolved(
         new TableHierarchy(
@@ -388,7 +407,8 @@ class ResultFilterTest {
             "",
             Map.of(METASTORE, UUID.randomUUID()),
             Map.of(),
-            keyMapper);
+            keyMapper,
+            Mode.DEFERRED_SINGLE);
 
     assertThatThrownBy(() -> filter.authorizeResolved(hierarchy)).isSameAs(failure);
     assertThatThrownBy(() -> filter.authorizeResolved(hierarchy))
