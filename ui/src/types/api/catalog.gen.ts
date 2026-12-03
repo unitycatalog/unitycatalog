@@ -1809,10 +1809,10 @@ export interface components {
      */
     S3CompatibleRoleArn: string;
     /**
-     * @description S3 API endpoint of the S3-compatible storage an external location is on, for example
-     *     `https://minio.example.com:9000`: `http[s]://host[:port]`, of at most 2048 characters, and
-     *     without a path (not even a trailing `/`), user info, a query or a fragment; other values fail
-     *     with `INVALID_ARGUMENT`. Stored, returned and vended with the scheme and host in lowercase.
+     * @description S3 API endpoint of the S3-compatible storage an external location is on, in the form
+     *     `http[s]://host[:port]`, for example `https://minio.example.com:9000`. It has at most 2048
+     *     characters, and no path (not even a trailing `/`), user info, query or fragment; other values
+     *     fail with `INVALID_ARGUMENT`. Stored, returned and vended with the scheme and host in lowercase.
      *     A location has an endpoint exactly when it is on S3-compatible storage: creating a location
      *     with an `s3_compatible_access_key` credential requires one, and any other location is refused
      *     one. A location keeps its endpoint when its credential is force-deleted, and an update that
