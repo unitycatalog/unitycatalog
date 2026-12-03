@@ -1325,9 +1325,12 @@ def validate_input_parameter(
 
 
 def _parameter_type(param: FunctionParameterInfo) -> Union[str, Dict[str, Any]]:
-    if param.type_name in ("ARRAY", "MAP", "STRUCT"):
+    if param.type_name not in ("ARRAY", "MAP", "STRUCT"):
+        return param.type_name
+    try:
         return json.loads(param.type_json)["type"]
-    return param.type_name
+    except (TypeError, ValueError, KeyError):
+        return param.type_name
 
 
 def convert_json_argument(

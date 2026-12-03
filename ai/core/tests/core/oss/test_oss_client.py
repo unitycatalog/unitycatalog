@@ -1063,9 +1063,13 @@ async def test_execute_function_rejects_invalid_json_arguments(
 ):
     function_info = repr_arg_function_info(type_name, type_text)
     with mock.patch.object(local_execution_client, "get_function", return_value=function_info):
-        with pytest.raises(ValueError, match=rf"Parameter x .*{type_name}, but got invalid value"):
+        with pytest.raises(
+            ValueError, match=rf"^Parameter x should be of type {type_name}, but got invalid value"
+        ):
             local_execution_client.execute_function(function_info.full_name, {"x": param_value})
-        with pytest.raises(ValueError, match=rf"Parameter x .*{type_name}, but got invalid value"):
+        with pytest.raises(
+            ValueError, match=rf"^Parameter x should be of type {type_name}, but got invalid value"
+        ):
             await local_execution_client.execute_function_async(
                 function_info.full_name, {"x": param_value}
             )
@@ -1108,8 +1112,20 @@ def struct_type(**field_types):
         (
             "ARRAY",
             array_type("decimal(10,2)"),
-            [decimal.Decimal("1.10")],
-            [decimal.Decimal("1.10")],
+            ["1.10", 2],
+            [decimal.Decimal("1.10"), decimal.Decimal("2")],
+        ),
+        (
+            "ARRAY",
+            array_type(array_type("date")),
+            [None, ["2026-01-11"]],
+            [None, [datetime.date(2026, 1, 11)]],
+        ),
+        (
+            "MAP",
+            map_type("string", map_type("string", "date")),
+            {"a": None, "b": {"k": "2026-01-11"}},
+            {"a": None, "b": {"k": datetime.date(2026, 1, 11)}},
         ),
         (
             "MAP",
@@ -1191,6 +1207,22 @@ async def test_execute_function_rejects_invalid_nested_json_arguments(
             await local_execution_client.execute_function_async(
                 function_info.full_name, {"x": param_value}
             )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("type_json", ["not json", '{"name": "x"}', '"array<date>"'])
+async def test_execute_function_passes_nested_arguments_unchanged_without_a_usable_type_json(
+    local_execution_client, type_json
+):
+    function_info = repr_arg_function_info("ARRAY", "array<date>")
+    function_info.input_params.parameters[0].type_json = type_json
+    with mock.patch.object(local_execution_client, "get_function", return_value=function_info):
+        result = local_execution_client.execute_function(
+            function_info.full_name, {"x": ["2026-01-11"]}
+        )
+
+    assert result.error is None
+    assert result.value == repr(["2026-01-11"])
 
 
 @pytest.mark.asyncio
