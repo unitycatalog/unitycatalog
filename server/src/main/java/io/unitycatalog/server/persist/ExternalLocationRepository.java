@@ -24,6 +24,7 @@ import java.util.Date;
 import java.util.List;
 import java.util.Optional;
 import java.util.UUID;
+import java.util.regex.Pattern;
 import org.hibernate.Session;
 import org.hibernate.SessionFactory;
 import org.hibernate.query.Query;
@@ -65,28 +66,90 @@ public class ExternalLocationRepository {
     return credentialDAO;
   }
 
+  // A bucket name that is also a host name label, which virtual-hosted requests put in the host;
+  // no dots, since a dot breaks wildcard TLS certificates.
+  private static final Pattern VIRTUAL_HOSTED_BUCKET =
+      Pattern.compile("[a-z0-9][a-z0-9-]{1,61}[a-z0-9]");
+
   /**
-   * Checks that a location can be reached with its credential: an {@code s3_compatible} credential
-   * names S3-compatible storage, so its locations must be {@code s3://} paths.
+   * Checks that a location can be reached with its credential: an {@code s3_compatible_access_key}
+   * credential reaches S3-compatible storage, so its locations must be {@code s3://} paths with the
+   * storage's endpoint, and other credentials' locations have neither an endpoint nor a path-style
+   * setting.
    *
    * @param url the location URL
+   * @param endpoint the location's endpoint, or null if it has none
+   * @param pathStyleAccess whether the location's requests are path-style, or null if not set
    * @param credentialDAO the location's storage credential, or null if it was force-deleted
    * @throws BaseException with INVALID_ARGUMENT if the credential cannot reach the URL
    */
-  static void validateUrlForCredential(String url, CredentialDAO credentialDAO) {
-    // Only an s3_compatible credential limits its locations' URLs, so a location an earlier release
-    // stored with a URL that no longer parses can still change otherwise; such a URL is not an
-    // s3:// path.
-    if (credentialDAO == null
-        || credentialDAO.getCredentialType() != CredentialType.S3_COMPATIBLE) {
+  static void validateForCredential(
+      String url, String endpoint, Boolean pathStyleAccess, CredentialDAO credentialDAO) {
+    // A force-deleted credential leaves only the location's own settings to check; setting a new
+    // one checks again.
+    if (credentialDAO == null) {
+      if (endpoint != null) {
+        ValidationUtils.checkArgument(
+            NormalizedURL.isS3Path(url),
+            "External locations with an endpoint must be s3:// paths: %s",
+            url);
+        validateS3CompatibleSettings(url, pathStyleAccess);
+      }
       return;
     }
+    if (credentialDAO.getCredentialType() != CredentialType.S3_COMPATIBLE) {
+      ValidationUtils.checkArgument(
+          endpoint == null && pathStyleAccess == null,
+          "Storage credential '%s' is not an s3_compatible_access_key credential, so its external"
+              + " locations have no endpoint or path_style_access.",
+          credentialDAO.getName());
+      return;
+    }
+    // Only an s3_compatible_access_key credential limits its locations' URLs, so a location an
+    // earlier release stored with a URL that no longer parses can still change otherwise; such a
+    // URL is not an s3:// path.
     ValidationUtils.checkArgument(
         NormalizedURL.isS3Path(url),
-        "Storage credential '%s' is an s3_compatible credential, so its external locations must be"
-            + " s3:// paths: %s",
+        "Storage credential '%s' is an s3_compatible_access_key credential, so its external"
+            + " locations must be s3:// paths: %s",
         credentialDAO.getName(),
         url);
+    ValidationUtils.checkArgument(
+        endpoint != null,
+        "Storage credential '%s' is an s3_compatible_access_key credential, so its external"
+            + " locations need the endpoint of their storage.",
+        credentialDAO.getName());
+    validateS3CompatibleSettings(url, pathStyleAccess);
+  }
+
+  /**
+   * Checks an endpoint a request sets.
+   *
+   * @param endpoint the endpoint, or null if the request sets none
+   * @return the endpoint with its scheme and host in lowercase, as it is stored, or null
+   * @throws BaseException with INVALID_ARGUMENT if it is too long or not {@code
+   *     http[s]://host[:port]}
+   */
+  private static String normalizeEndpoint(String endpoint) {
+    if (endpoint == null) {
+      return null;
+    }
+    ValidationUtils.checkArgument(
+        endpoint.length() <= ExternalLocationDAO.MAX_ENDPOINT_LENGTH,
+        "Invalid endpoint: must be at most %s characters.",
+        ExternalLocationDAO.MAX_ENDPOINT_LENGTH);
+    return ValidationUtils.normalizeHttpUrl(endpoint, "endpoint");
+  }
+
+  /** Checks, for virtual-hosted addressing, the bucket name of an s3:// path. */
+  private static void validateS3CompatibleSettings(String url, Boolean pathStyleAccess) {
+    String bucket = NormalizedURL.from(url).toUri().getRawAuthority();
+    // Virtual-hosted unless path_style_access is true.
+    ValidationUtils.checkArgument(
+        Boolean.TRUE.equals(pathStyleAccess) || VIRTUAL_HOSTED_BUCKET.matcher(bucket).matches(),
+        "Bucket '%s' cannot be addressed virtual-hosted: use 3 to 63 lowercase letters, digits and"
+            + " hyphens, starting and ending with a letter or digit, or set path_style_access.",
+        bucket);
   }
 
   public ExternalLocationInfo addExternalLocation(CreateExternalLocation createExternalLocation) {
@@ -108,7 +171,9 @@ public class ExternalLocationRepository {
 
           CredentialDAO credentialDAO =
               validateAndGetCredentialDAO(session, createExternalLocation.getCredentialName());
-          validateUrlForCredential(url.toString(), credentialDAO);
+          String endpoint = normalizeEndpoint(createExternalLocation.getEndpoint());
+          validateForCredential(
+              url.toString(), endpoint, createExternalLocation.getPathStyleAccess(), credentialDAO);
           UUID externalLocationId = UUID.randomUUID();
           ExternalLocationDAO externalLocationDAO =
               ExternalLocationDAO.builder()
@@ -118,6 +183,13 @@ public class ExternalLocationRepository {
                   .comment(createExternalLocation.getComment())
                   .owner(callerId)
                   .credentialId(credentialDAO.getId())
+                  .endpoint(endpoint)
+                  // Virtual-hosted is stored as false, so every location with an endpoint has a
+                  // value.
+                  .pathStyleAccess(
+                      endpoint == null
+                          ? null
+                          : Boolean.TRUE.equals(createExternalLocation.getPathStyleAccess()))
                   .createdAt(new Date())
                   .createdBy(callerId)
                   .build();
@@ -203,15 +275,23 @@ public class ExternalLocationRepository {
    * <p>Changing the URL fails while the external location is in use, as described for {@link
    * #deleteExternalLocation}, unless the new URL is the same as, or a parent of, the current one,
    * so everything under the current URL keeps getting credentials from it. Set force to change the
-   * URL anyway. A forced change of a location in use is logged as a warning.
+   * URL anyway. Changing the endpoint or {@code path_style_access} of a location in use fails the
+   * same way unless force is set, since it moves where the data under the location is read from. A
+   * forced change of a location in use is logged as a warning.
+   *
+   * <p>A location keeps its storage kind, which its endpoint decides: one with an endpoint can only
+   * get another {@code s3_compatible_access_key} credential, and one without can get neither an
+   * endpoint nor such a credential. Moving a location to other storage means deleting it and
+   * creating a new one.
    *
    * @param name The name of the external location to update
    * @param updateExternalLocation The fields to change
    * @return The updated external location
    * @throws BaseException with NOT_FOUND if the external location doesn't exist
-   * @throws BaseException with INVALID_ARGUMENT if the URL change is refused because the location
-   *     is in use, or the new URL is invalid or overlaps another external location
-   * @throws BaseException with FAILED_PRECONDITION if the URL change is refused because a storage
+   * @throws BaseException with INVALID_ARGUMENT if the change is refused because the location is in
+   *     use, or the new URL is invalid or overlaps another external location, or the update would
+   *     change the location's storage kind
+   * @throws BaseException with FAILED_PRECONDITION if the change is refused because a storage
    *     cleanup is pending at, above, or under the current URL
    */
   public ExternalLocationInfo updateExternalLocation(
@@ -231,6 +311,17 @@ public class ExternalLocationRepository {
           if (existingLocation == null) {
             throw new BaseException(ErrorCode.NOT_FOUND, "External location not found: " + name);
           }
+          String storedUrl = existingLocation.getUrl();
+          String storedEndpoint = existingLocation.getEndpoint();
+          ValidationUtils.checkArgument(
+              storedEndpoint != null
+                  || (updateExternalLocation.getEndpoint() == null
+                      && updateExternalLocation.getPathStyleAccess() == null),
+              "External location '%s' is not on S3-compatible storage, so it cannot get an"
+                  + " endpoint or path_style_access. To move it to S3-compatible storage, delete it"
+                  + " and create a new one.",
+              name);
+          String endpoint = normalizeEndpoint(updateExternalLocation.getEndpoint());
 
           if (updateExternalLocation.getOwner() != null) {
             existingLocation.setOwner(
@@ -275,13 +366,37 @@ public class ExternalLocationRepository {
           if (updateExternalLocation.getComment() != null) {
             existingLocation.setComment(updateExternalLocation.getComment());
           }
+          if (changesS3CompatibleSettings(
+              existingLocation, endpoint, updateExternalLocation.getPathStyleAccess())) {
+            if (Boolean.TRUE.equals(updateExternalLocation.getForce())) {
+              warnIfInUse(
+                  session,
+                  storedUrl,
+                  Optional.empty(),
+                  "Changing the endpoint or path_style_access of external location '" + name + "'");
+            } else {
+              ExternalLocationUtils.validateExternalLocationNotInUse(
+                  session, storedUrlToCheckOrRefuse(storedUrl, name));
+            }
+          }
+          if (endpoint != null) {
+            existingLocation.setEndpoint(endpoint);
+          }
+          if (updateExternalLocation.getPathStyleAccess() != null) {
+            existingLocation.setPathStyleAccess(updateExternalLocation.getPathStyleAccess());
+          }
           String credentialName;
           if (updateExternalLocation.getCredentialName() != null) {
             // Setting a new credential
             credentialName = updateExternalLocation.getCredentialName();
             CredentialDAO credentialDAO = validateAndGetCredentialDAO(session, credentialName);
+            validateStorageKindKept(name, storedEndpoint, credentialDAO);
             existingLocation.setCredentialId(credentialDAO.getId());
-            validateUrlForCredential(existingLocation.getUrl(), credentialDAO);
+            validateForCredential(
+                existingLocation.getUrl(),
+                existingLocation.getEndpoint(),
+                existingLocation.getPathStyleAccess(),
+                credentialDAO);
           } else {
             // Keep the current credential. Locked on its first read in this session: a lock taken
             // on an entity already loaded does not refresh it, so a concurrent type change could go
@@ -291,7 +406,11 @@ public class ExternalLocationRepository {
                     session, CredentialDAO.class, existingLocation.getCredentialId());
             credentialName = current == null ? null : current.getName();
             // Checked whether or not the URL changes, against the credential's committed type.
-            validateUrlForCredential(existingLocation.getUrl(), current);
+            validateForCredential(
+                existingLocation.getUrl(),
+                existingLocation.getEndpoint(),
+                existingLocation.getPathStyleAccess(),
+                current);
           }
 
           existingLocation.setUpdatedAt(new Date());
@@ -306,6 +425,46 @@ public class ExternalLocationRepository {
         // Reads after the row lock see what was committed while it waited (see
         // RepositoryUtils#getForUpdateByName).
         Optional.of(Connection.TRANSACTION_READ_COMMITTED));
+  }
+
+  /**
+   * Whether an update sets an endpoint or path style other than the stored one.
+   *
+   * @param endpoint the normalized endpoint the update sets, or null if none
+   * @param pathStyleAccess the path style the update sets, or null if none
+   */
+  private static boolean changesS3CompatibleSettings(
+      ExternalLocationDAO location, String endpoint, Boolean pathStyleAccess) {
+    return (endpoint != null && !endpoint.equals(location.getEndpoint()))
+        || (pathStyleAccess != null
+            && pathStyleAccess != Boolean.TRUE.equals(location.getPathStyleAccess()));
+  }
+
+  /**
+   * Rejects a credential that would change the location's storage kind. The stored endpoint decides
+   * the kind, so it holds also when the location's credential was force-deleted.
+   *
+   * @param name the location's name
+   * @param storedEndpoint the location's endpoint before the update, or null if it has none
+   * @param next the credential the update sets
+   */
+  private static void validateStorageKindKept(
+      String name, String storedEndpoint, CredentialDAO next) {
+    boolean isS3Compatible = next.getCredentialType() == CredentialType.S3_COMPATIBLE;
+    ValidationUtils.checkArgument(
+        storedEndpoint == null || isS3Compatible,
+        "External location '%s' is on S3-compatible storage, so its credential must be an"
+            + " s3_compatible_access_key credential: %s. To move it to other storage, delete it and"
+            + " create a new one.",
+        name,
+        next.getName());
+    ValidationUtils.checkArgument(
+        storedEndpoint != null || !isS3Compatible,
+        "External location '%s' is not on S3-compatible storage, so its credential cannot be an"
+            + " s3_compatible_access_key credential: %s. To move it to S3-compatible storage,"
+            + " delete it and create a new one.",
+        name,
+        next.getName());
   }
 
   /**
