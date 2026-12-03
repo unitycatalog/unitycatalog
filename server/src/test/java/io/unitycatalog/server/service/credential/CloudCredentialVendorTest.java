@@ -860,6 +860,24 @@ public class CloudCredentialVendorTest {
         .hasMessageContaining("encrypted with key");
   }
 
+  // The bucket is checked as written, before the region lookup, also for endpoint-only vends.
+  @Test
+  public void testS3CompatibleEscapedBucketIsRefusedBeforeTheRegionLookup() {
+    useS3Compatible(
+        new S3CompatibleAccessKeyRequest().accessKeyId("key-id-1").secretAccessKey("key-value-1"));
+    credentialsOperations =
+        new CloudCredentialVendor(new AwsCredentialVendor(serverProperties), null, null);
+
+    assertThatThrownBy(
+            () ->
+                vendCredential(
+                    "s3://%63ompat-bucket/data", Set.of(CredentialContext.Privilege.SELECT)))
+        .isInstanceOfSatisfying(
+            BaseException.class,
+            e -> assertThat(e.getErrorCode()).isEqualTo(ErrorCode.INVALID_ARGUMENT));
+    verify(s3BucketRegions, never()).getS3CompatibleRegion(any(), any(), anyBoolean());
+  }
+
   @Test
   public void testS3CompatibleLocationWithoutAnEndpointIsNotVended() {
     // Creating and updating a location require the endpoint; a row without one is the server's
