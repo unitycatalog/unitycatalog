@@ -12,12 +12,15 @@ services:
       - type: bind
         source: ./etc/conf/server.properties
         target: /home/unitycatalog/etc/conf/server.properties
+        read_only: true
       - type: bind
         source: ./etc/conf/hibernate.properties
         target: /home/unitycatalog/etc/conf/hibernate.properties
+        read_only: true
       - type: bind
         source: ./etc/conf/server.log4j2.properties
         target: /home/unitycatalog/etc/conf/server.log4j2.properties
+        read_only: true
       - type: volume
         source: unitycatalog_db
         target: /home/unitycatalog/etc/db
@@ -34,7 +37,7 @@ services:
       - server
 
 volumes:
-  # Persist the database and the data across container restarts and recreation. On first use, Docker
-  # copies the image's sample database and data into each empty volume.
+  # Persist the database and the data across container restarts and recreation. When Compose creates
+  # the container, Docker copies the image's sample database and data into each empty volume.
   unitycatalog_db:
   unitycatalog_data:

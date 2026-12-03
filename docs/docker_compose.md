@@ -66,7 +66,10 @@ UC server can be configured by editing these files on the host. The server reads
 them when it starts, so run `docker compose restart server` to apply a change.
 The files come from your checkout, so check out the release that matches the
 image. Other files in the container's `etc/conf`, such as the signing keys the
-server generates, are not on the host.
+server generates, are not on the host. A recreated container generates a new key,
+and tokens signed with the old one stop working. To keep tokens valid, mount your
+own private key file and set `server.token-signing-private-key-file` to its path
+in the container.
 
 Set secrets as environment variables of the `server` service, not in the mounted
 `server.properties` or `hibernate.properties`, where they are deprecated (see
@@ -84,12 +87,34 @@ Compose fills in each `${...}` from your shell or a `.env` file, so the secrets 
 out of `compose.yaml`.
 
 The configuration will also create two named volumes, one for the server's H2
-database in `etc/db` and one for its data in `etc/data`. On the first start,
-Docker copies the image's sample database and data into them. They persist when
-the container restarts or is recreated, for example by `docker compose down` and
-`docker compose up`, and `docker compose down --volumes` deletes them. After you
-pull a newer image, stop the server and upgrade the kept database with
-`docker compose run --rm server ./bin/start-uc-server --upgrade-schema` (see
-[Upgrading the database schema](./server/upgrades.md)). See the
-[deployment](./server/deployment.md) page for more details on how to configure other
-databases like Postgres.
+database in `etc/db` and one for its data in `etc/data`. When Compose creates the
+server container, Docker copies the image's sample database and data into each
+volume that is empty. The volumes persist when the container restarts or is
+recreated, for example by `docker compose down` and `docker compose up`, and
+`docker compose down --volumes` deletes them.
+
+An earlier version of `compose.yaml` kept the database and data in the container
+itself, so they survived `docker compose stop` and `start` but not a recreated
+container. Before you run `docker compose up` with this version, copy them out
+with `docker compose cp server:/home/unitycatalog/etc/db ./db-backup` and
+`docker compose cp server:/home/unitycatalog/etc/data ./data-backup`. To restore
+them after `docker compose up`, run `docker compose stop server`, then
+`docker compose cp ./db-backup/. server:/home/unitycatalog/etc/db` and
+`docker compose cp ./data-backup/. server:/home/unitycatalog/etc/data`, then give
+the files back to the server user with
+`docker compose run --rm --user root server chown -R 100:101 etc/db etc/data`, and
+start the server again with `docker compose start server`.
+
+To move to a newer image, keep the database and upgrade its schema (see
+[Upgrading the database schema](./server/upgrades.md)):
+
+```sh
+docker compose pull server
+docker compose stop server
+docker compose run --rm server ./bin/start-uc-server --check-schema
+docker compose run --rm server ./bin/start-uc-server --upgrade-schema
+docker compose up -d
+```
+
+See the [deployment](./server/deployment.md) page for more details on how to
+configure other databases like Postgres.
