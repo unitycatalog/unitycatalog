@@ -93,6 +93,12 @@ public class IcebergRestCatalogServiceTest {
 
   private static final Schema SCHEMA =
       new Schema(Types.NestedField.required(1, "id", Types.LongType.get()));
+  private static final Map<String, String> FORMAT_V2 = Map.of(TableProperties.FORMAT_VERSION, "2");
+  // Iceberg rejects a variant column below format version 3 with an IllegalStateException.
+  private static final Schema VARIANT_SCHEMA =
+      new Schema(
+          Types.NestedField.required(1, "id", Types.LongType.get()),
+          Types.NestedField.optional(2, "v", Types.VariantType.get()));
 
   private static final Map<String, String> DELETE_AFTER_COMMIT_KEEPING_ONE =
       Map.of(
@@ -571,27 +577,38 @@ public class IcebergRestCatalogServiceTest {
     verifyNothingWritten();
   }
 
-  /** Updates Iceberg rejects for a reason a retry cannot fix, and the message prefix each gets. */
+  /**
+   * Updates of a v2 table that Iceberg rejects for a reason a retry cannot fix, and the message
+   * prefix each gets.
+   */
   static Stream<Arguments> rejectedUpdates() {
     return Stream.of(
         Arguments.of(
-            new MetadataUpdate.SetSnapshotRef(
-                "main", 999L, SnapshotRefType.BRANCH, null, null, null),
+            List.of(
+                new MetadataUpdate.SetSnapshotRef(
+                    "main", 999L, SnapshotRefType.BRANCH, null, null, null)),
             "Invalid table metadata: "),
-        Arguments.of(new MetadataUpdate.SetCurrentViewVersion(1), "Invalid table update: "));
+        Arguments.of(
+            List.of(
+                new MetadataUpdate.AddSchema(VARIANT_SCHEMA),
+                new MetadataUpdate.SetCurrentSchema(-1)),
+            "Invalid table metadata: "),
+        Arguments.of(
+            List.of(new MetadataUpdate.SetCurrentViewVersion(1)), "Invalid table update: "),
+        Arguments.of(List.of(new MetadataUpdate.AddViewVersion(null)), "Invalid table update: "));
   }
 
   @ParameterizedTest
   @MethodSource("rejectedUpdates")
   public void updateTableAnswersAnUpdateIcebergRejectsAsABadRequest(
-      MetadataUpdate update, String messagePrefix) {
+      List<MetadataUpdate> updates, String messagePrefix) {
     TableMetadata base =
         TableMetadata.newTableMetadata(
-            SCHEMA, PartitionSpec.unpartitioned(), TABLE_LOCATION, Map.of());
+            SCHEMA, PartitionSpec.unpartitioned(), TABLE_LOCATION, FORMAT_V2);
     givenTable(base);
     UpdateTableRequest request =
         new UpdateTableRequest(
-            List.of(new UpdateRequirement.AssertTableUUID(base.uuid())), List.of(update));
+            List.of(new UpdateRequirement.AssertTableUUID(base.uuid())), updates);
 
     ErrorResponse error =
         icebergErrorResponse(
@@ -613,20 +630,21 @@ public class IcebergRestCatalogServiceTest {
         rejectedUpdates(),
         Stream.of(
             Arguments.of(
-                new MetadataUpdate.AddSnapshot(
-                    TestUtils.icebergAppendSnapshot(TABLE_LOCATION, 1, 7L, 0)),
+                List.of(
+                    new MetadataUpdate.AddSnapshot(
+                        TestUtils.icebergAppendSnapshot(TABLE_LOCATION, 1, 7L, 0))),
                 "Invalid table metadata: ")));
   }
 
   @ParameterizedTest
   @MethodSource("rejectedCreateUpdates")
   public void stagedCreateCommitAnswersAnUpdateIcebergRejectsAsABadRequest(
-      MetadataUpdate update, String messagePrefix) {
-    UpdateTableRequest staged = stagedCreateCommit();
+      List<MetadataUpdate> updates, String messagePrefix) {
+    UpdateTableRequest staged = stagedCreateCommit(FORMAT_V2);
     UpdateTableRequest request =
         new UpdateTableRequest(
             staged.requirements(),
-            Stream.concat(staged.updates().stream(), Stream.of(update)).toList());
+            Stream.concat(staged.updates().stream(), updates.stream()).toList());
 
     ErrorResponse error =
         icebergErrorResponse(
@@ -639,22 +657,33 @@ public class IcebergRestCatalogServiceTest {
     verify(tableRepository, never()).createTableForIceberg(any(), any());
   }
 
-  /** The location of an external create, and none for a managed one. */
-  static Stream<Arguments> createLocations() {
-    return Stream.of(Arguments.of(TABLE_LOCATION), Arguments.of((String) null));
+  /**
+   * Creates Iceberg rejects: a metrics mode for a column the schema does not have, and a variant
+   * column in a v2 table. Each is external (with a location) or managed (without one), staged or
+   * not.
+   */
+  static Stream<Arguments> rejectedCreates() {
+    return Stream.of(
+            Arguments.of(SCHEMA, Map.of("write.metadata.metrics.column.missing", "full")),
+            Arguments.of(VARIANT_SCHEMA, FORMAT_V2))
+        .map(Arguments::get)
+        .flatMap(
+            create ->
+                Stream.of(
+                    Arguments.of(create[0], create[1], TABLE_LOCATION, false),
+                    Arguments.of(create[0], create[1], TABLE_LOCATION, true),
+                    Arguments.of(create[0], create[1], null, false),
+                    Arguments.of(create[0], create[1], null, true)));
   }
 
   @ParameterizedTest
-  @MethodSource("createLocations")
-  public void createTableAnswersMetadataIcebergRejectsAsABadRequest(String location) {
-    CreateTableRequest request =
-        CreateTableRequest.builder()
-            .withName("tbl")
-            .withSchema(SCHEMA)
-            .withLocation(location)
-            // A metrics mode for a column the schema does not have.
-            .setProperty("write.metadata.metrics.column.missing", "full")
-            .build();
+  @MethodSource("rejectedCreates")
+  public void createTableAnswersMetadataIcebergRejectsAsABadRequest(
+      Schema schema, Map<String, String> properties, String location, boolean stage) {
+    CreateTableRequest.Builder builder =
+        CreateTableRequest.builder().withName("tbl").withSchema(schema).withLocation(location);
+    properties.forEach(builder::setProperty);
+    CreateTableRequest request = stage ? builder.stageCreate().build() : builder.build();
 
     ErrorResponse error =
         icebergErrorResponse(catchThrowable(() -> service.createTable("cat", "ns", request)));
@@ -710,6 +739,46 @@ public class IcebergRestCatalogServiceTest {
                 () -> service.loadTable("cat", "ns", "tbl", Optional.empty(), Optional.empty())));
 
     assertThat(error.code()).isEqualTo(500);
+  }
+
+  @Test
+  public void updateTableOfStoredMetadataIcebergRejectsIsAServerError() {
+    givenTable(
+        TableMetadata.newTableMetadata(
+            SCHEMA, PartitionSpec.unpartitioned(), TABLE_LOCATION, Map.of()));
+    when(metadataService.readTableMetadata(any(), any()))
+        .thenThrow(new ValidationException("Invalid snapshot"));
+    UpdateTableRequest request =
+        new UpdateTableRequest(
+            List.of(), List.of(new MetadataUpdate.SetProperties(Map.of("k", "v"))));
+
+    ErrorResponse error =
+        icebergErrorResponse(
+            catchThrowable(() -> service.updateTable("cat", "ns", "tbl", request)));
+
+    assertThat(error.code()).isEqualTo(500);
+    verifyNothingWritten();
+  }
+
+  @Test
+  public void updateTableAnswersAViewRequirementAsABadRequest() {
+    TableMetadata base =
+        TableMetadata.newTableMetadata(
+            SCHEMA, PartitionSpec.unpartitioned(), TABLE_LOCATION, Map.of());
+    givenTable(base);
+    UpdateTableRequest request =
+        new UpdateTableRequest(
+            List.of(new UpdateRequirement.AssertViewUUID(base.uuid())),
+            List.of(new MetadataUpdate.SetProperties(Map.of("k", "v"))));
+
+    ErrorResponse error =
+        icebergErrorResponse(
+            catchThrowable(() -> service.updateTable("cat", "ns", "tbl", request)));
+
+    assertThat(error.code()).isEqualTo(400);
+    assertThat(error.type()).isEqualTo("BadRequestException");
+    assertThat(error.message()).startsWith("Invalid table requirement: ");
+    verifyNothingWritten();
   }
 
   /** Serves {@code metadata} as the current metadata of table {@code cat.ns.tbl}. */
@@ -1125,9 +1194,14 @@ public class IcebergRestCatalogServiceTest {
 
   /** The commit an Iceberg client sends to finish a staged create of an external table. */
   private static UpdateTableRequest stagedCreateCommit() {
+    return stagedCreateCommit(Map.of());
+  }
+
+  /** {@link #stagedCreateCommit()} of a table with {@code properties}. */
+  private static UpdateTableRequest stagedCreateCommit(Map<String, String> properties) {
     TableMetadata staged =
         TableMetadata.newTableMetadata(
-            SCHEMA, PartitionSpec.unpartitioned(), TABLE_LOCATION, Map.of());
+            SCHEMA, PartitionSpec.unpartitioned(), TABLE_LOCATION, properties);
     return new UpdateTableRequest(
         List.of(new UpdateRequirement.AssertTableDoesNotExist()), staged.changes());
   }

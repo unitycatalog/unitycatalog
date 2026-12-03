@@ -570,6 +570,7 @@ public class IcebergRestCatalogService extends AuthorizedService implements Regi
       LocalStorageLocationValidator.validateLocalLocation(
           location, serverProperties, externalLocationUtils);
     }
+    // The first build validated everything but the location, which setLocation only records.
     TableMetadata tableMetadata =
         TableMetadata.buildFrom(withoutLocation).setLocation(location.toString()).build();
 
@@ -690,7 +691,13 @@ public class IcebergRestCatalogService extends AuthorizedService implements Regi
     NormalizedURL tableLocation = NormalizedURL.from(state.storageLocation());
     NormalizedURL metadataLocation = NormalizedURL.from(state.metadataLocation());
     TableMetadata base = metadataService.readTableMetadata(metadataLocation, tableLocation);
-    request.requirements().forEach(requirement -> requirement.validate(base));
+    try {
+      request.requirements().forEach(requirement -> requirement.validate(base));
+    } catch (ValidationException e) {
+      // A requirement that only applies to a view. A stale requirement throws
+      // CommitFailedException, which stays a 409.
+      throw new BadRequestException(e, "Invalid table requirement: %s", e.getMessage());
+    }
 
     TableMetadata updatedWithoutLocation;
     try {
@@ -700,7 +707,7 @@ public class IcebergRestCatalogService extends AuthorizedService implements Regi
       // past since the caller read the table. A CommitFailedException makes an Iceberg client
       // refresh and retry, as Iceberg's reference catalog answers it.
       throw new CommitFailedException(e, "Validation failed, please retry: %s", e.getMessage());
-    } catch (ValidationException e) {
+    } catch (ValidationException | IllegalStateException e) {
       throw invalidMetadata(e);
     }
     if (updatedWithoutLocation.changes().isEmpty()) {
@@ -777,22 +784,22 @@ public class IcebergRestCatalogService extends AuthorizedService implements Regi
   }
 
   /**
-   * Applies a commit's updates to {@code builder} and builds the result. An update that only
-   * applies to a view, such as {@code add-view-version}, is answered as a bad request.
+   * Applies a commit's updates to {@code builder} and builds the result.
    *
    * @param builder the builder of the table metadata the commit produces
    * @param request the commit whose updates are applied
    * @return the table metadata the updates produce
-   * @throws BadRequestException if an update does not apply to a table
+   * @throws BadRequestException if an update applies only to a view
    */
   private static TableMetadata applyUpdates(
       TableMetadata.Builder builder, UpdateTableRequest request) {
     for (MetadataUpdate update : request.updates()) {
-      try {
-        update.applyTo(builder);
-      } catch (UnsupportedOperationException e) {
-        throw new BadRequestException(e, "Invalid table update: %s", e.getMessage());
+      if (update instanceof MetadataUpdate.AddViewVersion
+          || update instanceof MetadataUpdate.SetCurrentViewVersion) {
+        throw new BadRequestException(
+            "Invalid table update: %s applies only to a view", update.getClass().getSimpleName());
       }
+      update.applyTo(builder);
     }
     return builder.build();
   }
@@ -809,12 +816,12 @@ public class IcebergRestCatalogService extends AuthorizedService implements Regi
   private static TableMetadata rejectInvalidMetadata(Supplier<TableMetadata> build) {
     try {
       return build.get();
-    } catch (ValidationException e) {
+    } catch (ValidationException | IllegalStateException e) {
       throw invalidMetadata(e);
     }
   }
 
-  private static BadRequestException invalidMetadata(ValidationException rejection) {
+  private static BadRequestException invalidMetadata(RuntimeException rejection) {
     return new BadRequestException(rejection, "Invalid table metadata: %s", rejection.getMessage());
   }
 
