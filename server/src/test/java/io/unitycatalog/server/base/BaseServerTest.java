@@ -50,7 +50,7 @@ public abstract class BaseServerTest {
 
   /**
    * The server's configuration folder for this test, used instead of the shared {@code etc/conf}
-   * because the server writes {@code token.txt} there on every start.
+   * because the server reads, and may generate, its signing keys there.
    */
   @TempDir protected Path configurationFolder;
 
@@ -90,11 +90,11 @@ public abstract class BaseServerTest {
   }
 
   /**
-   * Enables experimental S3-compatible storage, with a key to encrypt its secrets. Off by default,
-   * as on a server; call it from {@link #setUpProperties()} in tests that need it.
+   * Sets the key that encrypts the secrets of {@code s3_compatible_access_key} credentials, which a
+   * server needs to create them. Unset by default, as on a server; call it from {@link
+   * #setUpProperties()} in tests that need it.
    */
-  protected void enableS3CompatibleStorage() {
-    serverProperties.setProperty(Property.S3_COMPATIBLE_STORAGE_ENABLED.getKey(), "true");
+  protected void setCredentialEncryptionKey() {
     serverProperties.setProperty(
         Property.CREDENTIAL_ENCRYPTION_KEY.getKey(), TestUtils.CREDENTIAL_ENCRYPTION_KEY);
   }

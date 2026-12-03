@@ -5,6 +5,7 @@ import io.unitycatalog.server.exception.ErrorCode;
 import java.net.URI;
 import java.net.URISyntaxException;
 import java.util.Arrays;
+import java.util.Locale;
 import java.util.regex.Pattern;
 
 public class ValidationUtils {
@@ -65,13 +66,15 @@ public class ValidationUtils {
   /**
    * Checks that {@code value} is exactly {@code http[s]://host[:port]}, with a port from 1 to 65535
    * if any, and without a path, user info, a query or a fragment, such as a storage service
-   * endpoint.
+   * endpoint, and returns it with its scheme and host in lowercase, so that equal endpoints are
+   * stored alike.
    *
    * @param value the URL to check
    * @param fieldName the request field holding {@code value}, named in the error message
+   * @return {@code value} with its scheme and host in lowercase
    * @throws BaseException with INVALID_ARGUMENT if {@code value} is not an http(s) URL
    */
-  public static void validateHttpUrl(String value, String fieldName) {
+  public static String normalizeHttpUrl(String value, String fieldName) {
     checkArgument(value != null && !value.isEmpty(), "%s is required.", fieldName);
     URI uri;
     try {
@@ -101,6 +104,10 @@ public class ValidationUtils {
             && !uri.getRawAuthority().endsWith(":"),
         "Invalid %s: must be http[s]://host[:port], without a path.",
         fieldName);
+    // Without user info, the authority is the host and the port.
+    return uri.getScheme().toLowerCase(Locale.ROOT)
+        + "://"
+        + uri.getRawAuthority().toLowerCase(Locale.ROOT);
   }
 
   /**
