@@ -3,6 +3,7 @@ package io.unitycatalog.server.persist;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.assertj.core.api.Assertions.fail;
+import static org.assertj.core.api.Assertions.tuple;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doReturn;
@@ -21,13 +22,16 @@ import io.unitycatalog.server.model.CredentialPurpose;
 import io.unitycatalog.server.model.ExternalLocationInfo;
 import io.unitycatalog.server.model.SecurableType;
 import io.unitycatalog.server.model.UpdateExternalLocation;
+import io.unitycatalog.server.persist.dao.MetastoreDAO;
 import io.unitycatalog.server.persist.utils.ExternalLocationUtils;
+import io.unitycatalog.server.testdatabase.SupportedDatabase;
 import io.unitycatalog.server.testdatabase.TempDatabase;
 import io.unitycatalog.server.testdatabase.TestDatabase;
 import io.unitycatalog.server.utils.NormalizedURL;
 import io.unitycatalog.server.utils.ServerProperties;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.Properties;
 import java.util.UUID;
 import java.util.concurrent.Callable;
@@ -36,7 +40,9 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
+import org.hibernate.LockMode;
 import org.hibernate.Session;
+import org.hibernate.Transaction;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -54,33 +60,39 @@ class ExternalLocationRepositoryTest {
     repositories.getMetastoreRepository().initMetastoreIfNeeded();
     try (SafeCloseable ignored =
         ServiceRequestContext.of(HttpRequest.of(HttpMethod.POST, "/")).push()) {
-      repositories
-          .getCredentialRepository()
-          .addCredential(
-              new CreateCredentialRequest()
-                  .name("role")
-                  .purpose(CredentialPurpose.STORAGE)
-                  .awsIamRole(new AwsIamRoleRequest().roleArn("arn:aws:iam::123456789012:role/r")));
+      for (String credential : List.of("role", "other_role")) {
+        repositories
+            .getCredentialRepository()
+            .addCredential(
+                new CreateCredentialRequest()
+                    .name(credential)
+                    .purpose(CredentialPurpose.STORAGE)
+                    .awsIamRole(
+                        new AwsIamRoleRequest().roleArn("arn:aws:iam::123456789012:role/r")));
+      }
     }
-    create(repositories.getExternalLocationRepository(), "other", "s3://other/path");
+    create(repositories.getExternalLocationRepository(), "other", "s3://other/path", "other_role");
   }
 
   /**
    * A change that checks its URL while a create of an overlapping location is not yet committed
    * waits for that create, then is refused, so paths under the created location keep resolving to
-   * it alone.
+   * it alone. The create uses credential {@code role}, and {@code credential} is the one of the
+   * racing location.
    */
-  @ParameterizedTest(name = "{0} {1}")
+  @ParameterizedTest(name = "{0} {1} with {2}")
   @CsvSource({
-    "create, s3://bucket/a/b",
-    "create, s3://bucket/a",
-    "create, s3://bucket",
-    "update, s3://bucket/a/b"
+    "create, s3://bucket/a/b, other_role",
+    "create, s3://bucket/a, other_role",
+    "create, s3://bucket, other_role",
+    "create, s3://bucket/a/b, role",
+    "update, s3://bucket/a/b, other_role"
   })
-  void overlappingChangeRacingACreateIsRefused(String change, String url) throws Exception {
+  void overlappingChangeRacingACreateIsRefused(String change, String url, String credential)
+      throws Exception {
     CountDownLatch paused = new CountDownLatch(1);
     CountDownLatch resume = new CountDownLatch(1);
-    // Holds the create after it wrote its location, before it commits.
+    // Holds the create after it added its location to the session, before it commits.
     OwnershipRepository ownership = spy(repositories.getOwnershipRepository());
     doAnswer(
             invocation -> {
@@ -97,13 +109,13 @@ class ExternalLocationRepositoryTest {
     ExternalLocationRepository locations = repositories.getExternalLocationRepository();
     Callable<ExternalLocationInfo> racingChange =
         change.equals("create")
-            ? () -> create(locations, "racing", url)
+            ? () -> create(locations, "racing", url, credential)
             : () -> updateUrl(locations, "other", url);
 
     ExecutorService executor = Executors.newFixedThreadPool(2);
     try {
       Future<ExternalLocationInfo> parent =
-          executor.submit(() -> create(pausedLocations, "parent", "s3://bucket/a"));
+          executor.submit(() -> create(pausedLocations, "parent", "s3://bucket/a", "role"));
       assertThat(paused.await(30, TimeUnit.SECONDS)).isTrue();
       Future<ExternalLocationInfo> racing = executor.submit(racingChange);
       awaitLockWaitOrDone(racing);
@@ -138,7 +150,7 @@ class ExternalLocationRepositoryTest {
 
     for (Callable<ExternalLocationInfo> change :
         List.<Callable<ExternalLocationInfo>>of(
-            () -> create(locations, "new", "s3://bucket/new"),
+            () -> create(locations, "new", "s3://bucket/new", "role"),
             () -> updateUrl(locations, "other", "s3://other/moved"))) {
       assertThatThrownBy(change::call)
           .isInstanceOf(BaseException.class)
@@ -147,6 +159,72 @@ class ExternalLocationRepositoryTest {
           .isEqualTo(ErrorCode.INTERNAL);
     }
     assertThat(locations.getExternalLocation("other").getUrl()).isEqualTo("s3://other/path");
+  }
+
+  @Test
+  void urlChangesLockOneMetastoreRowWhenThereAreTwo() {
+    testDatabase
+        .sessionFactory()
+        .inTransaction(
+            session -> session.persist(MetastoreDAO.builder().id(UUID.randomUUID()).build()));
+
+    assertThat(
+            create(repositories.getExternalLocationRepository(), "new", "s3://bucket/new", "role"))
+        .returns("s3://bucket/new", ExternalLocationInfo::getUrl);
+  }
+
+  /**
+   * A change of a URL that cannot get the lock in time is refused with UNAVAILABLE, to retry, and
+   * changes nothing. An update that keeps the URL does not wait for that lock.
+   */
+  @Test
+  void urlChangeLockTimeoutIsUnavailable() {
+    Properties impatient = testDatabase.hibernateProperties();
+    impatient.setProperty(
+        "hibernate.connection.url",
+        testDatabase.jdbcUrl()
+            + switch (SupportedDatabase.selected()) {
+              case H2 -> ";LOCK_TIMEOUT=50";
+              case POSTGRES_18 -> "?options=-c%20lock_timeout%3D50";
+              case MYSQL_8 -> "?sessionVariables=innodb_lock_wait_timeout=1";
+            });
+    ExternalLocationRepository locations =
+        new ExternalLocationRepository(
+            repositories, testDatabase.openHibernateConfigurator(impatient).getSessionFactory());
+    try (Session held = testDatabase.sessionFactory().openSession()) {
+      Transaction transaction = held.beginTransaction();
+      try {
+        held.createSelectionQuery("FROM MetastoreDAO", MetastoreDAO.class)
+            .setHibernateLockMode(LockMode.PESSIMISTIC_WRITE)
+            .getSingleResult();
+        for (Callable<ExternalLocationInfo> change :
+            List.<Callable<ExternalLocationInfo>>of(
+                () -> create(locations, "new", "s3://bucket/new", "role"),
+                () -> updateUrl(locations, "other", "s3://other/moved"))) {
+          assertThatThrownBy(change::call)
+              .isInstanceOf(BaseException.class)
+              .extracting(e -> ((BaseException) e).getErrorCode())
+              .isEqualTo(ErrorCode.UNAVAILABLE);
+        }
+        try (SafeCloseable ignored =
+            ServiceRequestContext.of(HttpRequest.of(HttpMethod.PATCH, "/")).push()) {
+          assertThat(
+                  locations.updateExternalLocation(
+                      "other", new UpdateExternalLocation().comment("kept url")))
+              .returns("s3://other/path", ExternalLocationInfo::getUrl)
+              .returns("kept url", ExternalLocationInfo::getComment);
+        }
+      } finally {
+        transaction.rollback();
+      }
+    }
+    assertThat(
+            repositories
+                .getExternalLocationRepository()
+                .listExternalLocations(Optional.empty(), Optional.empty())
+                .getExternalLocations())
+        .extracting(ExternalLocationInfo::getName, ExternalLocationInfo::getUrl)
+        .containsExactly(tuple("other", "s3://other/path"));
   }
 
   /** Waits until a connection waits for a row lock, or {@code racing} is done without waiting. */
@@ -161,11 +239,11 @@ class ExternalLocationRepositoryTest {
   }
 
   private static ExternalLocationInfo create(
-      ExternalLocationRepository locations, String name, String url) {
+      ExternalLocationRepository locations, String name, String url, String credential) {
     try (SafeCloseable ignored =
         ServiceRequestContext.of(HttpRequest.of(HttpMethod.POST, "/")).push()) {
       return locations.addExternalLocation(
-          new CreateExternalLocation().name(name).url(url).credentialName("role"));
+          new CreateExternalLocation().name(name).url(url).credentialName(credential));
     }
   }
 

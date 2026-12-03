@@ -49,8 +49,8 @@ public class MetastoreRepository {
   }
 
   /**
-   * Reads the metastore with a write lock on its row until the transaction ends. A change that must
-   * be checked against rows other than its own takes it first, so such changes take turns.
+   * Reads the metastore with a write lock on its row until the transaction ends. External location
+   * creates and URL changes take it first, so their overlap checks take turns.
    *
    * @return the metastore, or null if the server has not initialized one
    * @throws BaseException with UNAVAILABLE, to retry, if the lock is not acquired
@@ -60,7 +60,8 @@ public class MetastoreRepository {
         "the metastore",
         () ->
             session
-                .createSelectionQuery("FROM MetastoreDAO", MetastoreDAO.class)
+                .createSelectionQuery("FROM MetastoreDAO ORDER BY id", MetastoreDAO.class)
+                .setMaxResults(1)
                 .setHibernateLockMode(LockMode.PESSIMISTIC_WRITE)
                 .getSingleResultOrNull());
   }
