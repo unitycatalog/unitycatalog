@@ -9,7 +9,6 @@ import com.auth0.jwt.algorithms.Algorithm;
 import com.auth0.jwt.interfaces.DecodedJWT;
 import io.unitycatalog.server.utils.ServerProperties;
 import java.io.ByteArrayOutputStream;
-import java.io.IOException;
 import java.io.OutputStream;
 import java.io.PrintStream;
 import java.nio.charset.StandardCharsets;
@@ -141,14 +140,16 @@ class SecurityConfigurationTest {
   }
 
   @Test
-  void reportsTheFilesystemErrorWhenTheParentIsNotADirectory() throws Exception {
+  void reportsAParentThatIsNotADirectory() throws Exception {
     Path parent = keyDirectory.resolve("not-a-directory");
     Files.writeString(parent, "regular file");
     Path privateKey = parent.resolve("signing.key");
 
     assertThatThrownBy(() -> SecurityConfiguration.load(settings(privateKey), configurationFolder))
-        .isInstanceOf(IOException.class)
-        .hasMessageContaining("not-a-directory");
+        .isInstanceOf(IllegalStateException.class)
+        .hasMessage(
+            "The parent of the token signing key path is not a directory: "
+                + parent.toAbsolutePath());
     try (var files = Files.list(configurationFolder)) {
       assertThat(files).isEmpty();
     }

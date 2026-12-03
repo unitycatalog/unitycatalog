@@ -138,6 +138,13 @@ public class SecurityConfiguration {
 
   // A file that exists but cannot be read is reported by the read, with the real cause.
   private static void requireFile(Path file) {
+    // JDK 25 reports a file under a parent that is not a directory as missing, and JDK 17 as an
+    // I/O error, so check the parent first.
+    Path parent = file.toAbsolutePath().getParent();
+    if (parent != null && Files.exists(parent) && !Files.isDirectory(parent)) {
+      throw new IllegalStateException(
+          "The parent of the token signing key path is not a directory: " + parent);
+    }
     if (Files.notExists(file)) {
       throw new IllegalStateException("No token signing key file at " + file.toAbsolutePath());
     }
