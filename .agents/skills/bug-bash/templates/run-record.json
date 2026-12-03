@@ -1,21 +1,32 @@
 {
+  "version": 1,
   "run_id": "",
-  "charter": "",
+  "plan": {
+    "milestone": null,
+    "charters": [],
+    "selected_scenarios": []
+  },
   "environment": {
     "revision": "",
     "checkout": "",
     "target": "",
     "backend": "",
+    "browser": "",
     "compose_project": "",
     "compose_files": [],
     "compose_settings": {},
-    "auth_mode": "",
-    "browser": ""
+    "auth_mode": ""
   },
-  "selected_scenarios": [],
+  "authorizations": {
+    "restart": false,
+    "cleanup": false
+  },
   "scenarios": {},
   "fixtures": [],
-  "last_action": null,
+  "pending_mutation": null,
+  "last_mutation": null,
+  "exploration": [],
+  "findings": [],
   "cleanup": {
     "status": "pending",
     "leftovers": []
