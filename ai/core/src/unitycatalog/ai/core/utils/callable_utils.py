@@ -229,9 +229,13 @@ def _quote_annotations(source: str) -> str:
         source: The dedented source of a wrapped callable.
 
     Returns:
-        The source with quoted annotations, or `source` itself if it does not define a function.
+        The source with quoted annotations, or `source` itself if it does not parse on its own or
+        does not define a function.
     """
-    node = ast.parse(source).body[0]
+    try:
+        node = ast.parse(source).body[0]
+    except SyntaxError:
+        return source
     if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
         return source
     arguments = [arg for arg in ast.walk(node.args) if isinstance(arg, ast.arg)]

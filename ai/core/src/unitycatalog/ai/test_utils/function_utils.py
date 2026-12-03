@@ -430,7 +430,7 @@ def typed_sum(
     return (total(values) + start) * scale
 
 
-async def async_typed_sum(values: List[int], label: str = "é", start: int = 0) -> int:
+async def async_typed_sum(values: List[int], label: "str" = "é", start: int = 0) -> int:
     return sum(values) + start
 
 

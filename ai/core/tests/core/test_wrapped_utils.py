@@ -69,6 +69,14 @@ def test_extract_wrapped_functions_keeps_class_as_written():
     assert extract_wrapped_functions([Point]) == "class Point:\n    x: int = 0\n"
 
 
+def test_extract_wrapped_functions_keeps_source_that_does_not_parse_alone():
+    helpers = sorted(
+        [lambda x: x], key=id
+    )  # fmt: skip
+
+    assert extract_wrapped_functions(helpers) == "[lambda x: x], key=id\n"
+
+
 def test_extract_wrapped_functions_quotes_annotations_of_helper_signatures():
     assert extract_wrapped_functions(TYPED_HELPERS) == textwrap.dedent("""\
         def doubled(func):
@@ -92,7 +100,7 @@ def test_extract_wrapped_functions_quotes_annotations_of_helper_signatures():
 
             return (total(values) + start) * scale
 
-        async def async_typed_sum(values: 'List[int]', label: 'str' = "é", start: 'int' = 0) -> 'int':
+        async def async_typed_sum(values: 'List[int]', label: "'str'" = "é", start: 'int' = 0) -> 'int':
             return sum(values) + start
         """)
 
