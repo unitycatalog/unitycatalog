@@ -488,10 +488,6 @@ public class UnityCatalogServerTest extends BaseServerTest {
             sendRawGet(serverConfig, "/api/unfiltered/legacy-single"),
             ErrorCode.PERMISSION_DENIED,
             "Access denied.");
-        TestUtils.assertHttpApiException(
-            sendRawGet(serverConfig, "/api/unfiltered/conflicting-modes"),
-            ErrorCode.INTERNAL,
-            "cannot combine isList = false with mode");
         assertThat(service.deniedCalls.get()).isZero();
         var list = sendRawGet(serverConfig, "/api/unfiltered/default-list");
         assertThat(list.statusCode()).isEqualTo(200);
@@ -510,6 +506,39 @@ public class UnityCatalogServerTest extends BaseServerTest {
     }
   }
 
+  @Test
+  public void conflictingResponseAuthorizationPreventsServerStartup() {
+    int port = URI.create(serverConfig.getServerUrl()).getPort();
+    BlockingTaskExecutor executor = BlockingTaskExecutor.builder().numThreads(1).build();
+    try {
+      assertThatThrownBy(
+              () ->
+                  new ArmeriaServerBuilder(
+                          port,
+                          "/api/",
+                          "/control/",
+                          new ServerProperties(serverProperties),
+                          executor)
+                      .annotate("conflicting", new ConflictingResponseService())
+                      .build())
+          .isInstanceOf(IllegalArgumentException.class)
+          .hasMessageContaining("ConflictingResponseService#conflictingModes")
+          .hasMessageContaining("remove the deprecated isList setting");
+    } finally {
+      executor.shutdown();
+    }
+  }
+
+  @SuppressWarnings("deprecation")
+  public static class ConflictingResponseService implements UnityCatalogRestService {
+    @Get("")
+    @AuthorizeExpression("true")
+    @ResponseAuthorizeFilter(isList = false, mode = LIST)
+    public HttpResponse conflictingModes() {
+      return HttpResponse.ofJson(List.of());
+    }
+  }
+
   @SuppressWarnings("deprecation") // Exercise the annotation used by existing handlers.
   public static class UnfilteredResponseService implements UnityCatalogRestService {
     private final AtomicInteger deniedCalls = new AtomicInteger();
@@ -519,14 +548,6 @@ public class UnityCatalogServerTest extends BaseServerTest {
     @AuthorizeExpression("false")
     @ResponseAuthorizeFilter(isList = false)
     public HttpResponse legacySingleResponse() {
-      deniedCalls.incrementAndGet();
-      return HttpResponse.ofJson(List.of());
-    }
-
-    @Get("/conflicting-modes")
-    @AuthorizeExpression("true")
-    @ResponseAuthorizeFilter(isList = false, mode = LIST)
-    public HttpResponse conflictingModes() {
       deniedCalls.incrementAndGet();
       return HttpResponse.ofJson(List.of());
     }

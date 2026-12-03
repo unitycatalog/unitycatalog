@@ -1,7 +1,7 @@
 package io.unitycatalog.server.service;
 
 import com.linecorp.armeria.server.ServiceRequestContext;
-import io.unitycatalog.server.TableHierarchy;
+import io.unitycatalog.server.auth.TableHierarchy;
 import io.unitycatalog.server.auth.UnityCatalogAuthorizer;
 import io.unitycatalog.server.auth.decorator.KeyMapper;
 import io.unitycatalog.server.auth.decorator.ResultFilter;
@@ -183,8 +183,7 @@ public abstract class AuthorizedService {
    * When authorization is enabled, it retrieves the {@link ResultFilter} from the request context
    * and applies it to the provided list, removing items that the user is not authorized to access.
    *
-   * <p>Annotated methods must complete list/single-result filtering, resolved-ID authorization, or
-   * an absent-result lookup before returning success. The decorator rejects unchecked responses.
+   * <p>List handlers call this method before returning a successful response.
    *
    * @param securableType The type of resources being filtered (TABLE, VOLUME, FUNCTION, etc.)
    * @param items The list of items to filter. The list is modified in-place by removing

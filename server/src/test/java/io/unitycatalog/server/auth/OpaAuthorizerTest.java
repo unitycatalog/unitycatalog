@@ -32,7 +32,6 @@ import com.linecorp.armeria.server.RequestCancellationException;
 import com.linecorp.armeria.server.RequestTimeoutException;
 import com.linecorp.armeria.server.ServiceRequestContext;
 import com.sun.net.httpserver.HttpServer;
-import io.unitycatalog.server.TableHierarchy;
 import io.unitycatalog.server.auth.annotation.ResponseAuthorizeFilter.Mode;
 import io.unitycatalog.server.auth.decorator.KeyMapper;
 import io.unitycatalog.server.auth.decorator.ResultFilter;
@@ -186,7 +185,7 @@ class OpaAuthorizerTest {
   @Test
   void tableExistenceSendsCapturedCanonicalNamesForEveryHierarchyLevel() throws Exception {
     TableHierarchy hierarchy =
-        new TableHierarchy(table, catalog, schema, "Orders", "Analytics", "Reports");
+        new TableHierarchy(catalog, "Analytics", schema, "Reports", table, "Orders");
     ResultFilter filter =
         new ResultFilter(
             new UnityAccessEvaluator(authorizer, true),

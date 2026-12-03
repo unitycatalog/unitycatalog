@@ -3,7 +3,7 @@ package io.unitycatalog.server.persist;
 import static java.sql.Connection.TRANSACTION_READ_COMMITTED;
 import static java.sql.Connection.TRANSACTION_REPEATABLE_READ;
 
-import io.unitycatalog.server.TableHierarchy;
+import io.unitycatalog.server.auth.TableHierarchy;
 import io.unitycatalog.server.delta.model.DeltaCommit;
 import io.unitycatalog.server.delta.model.DeltaLoadTableResponse;
 import io.unitycatalog.server.delta.model.DeltaMaintenanceOperation;
@@ -174,7 +174,7 @@ public class TableRepository {
   }
 
   /**
-   * Loads a regular table's hierarchy from one database snapshot, including concurrent renames.
+   * Captures the table and parent IDs and stored names in a single database query.
    *
    * @param catalog the catalog name
    * @param schema the schema name
@@ -188,7 +188,7 @@ public class TableRepository {
             session
                 .createQuery(
                     """
-                    SELECT t.id, c.id, s.id, t.name, c.name, s.name
+                    SELECT c.id, c.name, s.id, s.name, t.id, t.name
                     FROM TableInfoDAO t
                     JOIN SchemaInfoDAO s ON t.schemaId = s.id
                     JOIN CatalogInfoDAO c ON s.catalogId = c.id

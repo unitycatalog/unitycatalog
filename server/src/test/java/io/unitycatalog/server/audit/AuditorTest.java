@@ -14,7 +14,7 @@ import com.linecorp.armeria.common.HttpMethod;
 import com.linecorp.armeria.common.HttpRequest;
 import com.linecorp.armeria.common.util.SafeCloseable;
 import com.linecorp.armeria.server.ServiceRequestContext;
-import io.unitycatalog.server.TableHierarchy;
+import io.unitycatalog.server.auth.TableHierarchy;
 import io.unitycatalog.server.auth.UnityCatalogAuthorizer;
 import io.unitycatalog.server.model.SecurableType;
 import io.unitycatalog.server.model.TemporaryCredentials;
@@ -405,7 +405,7 @@ class AuditorTest {
     UnityCatalogAuthorizer delegate = mock(UnityCatalogAuthorizer.class);
     UUID principal = UUID.randomUUID();
     TableHierarchy table =
-        new TableHierarchy(ID, UUID.randomUUID(), UUID.randomUUID(), "orders", "sales", "daily");
+        new TableHierarchy(UUID.randomUUID(), "sales", UUID.randomUUID(), "daily", ID, "orders");
     when(delegate.authorizeResolvedTable(
             principal, SecurableType.TABLE, ID, table, false, Privileges.SELECT))
         .thenReturn(Optional.of(false));

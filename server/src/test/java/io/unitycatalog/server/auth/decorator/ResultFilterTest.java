@@ -21,8 +21,8 @@ import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
-import io.unitycatalog.server.TableHierarchy;
 import io.unitycatalog.server.auth.AuthorizeExpressions;
+import io.unitycatalog.server.auth.TableHierarchy;
 import io.unitycatalog.server.auth.UnityCatalogAuthorizer;
 import io.unitycatalog.server.auth.annotation.ResponseAuthorizeFilter.Mode;
 import io.unitycatalog.server.exception.BaseException;
@@ -64,11 +64,11 @@ class ResultFilterTest {
     TableHierarchy hierarchy =
         new TableHierarchy(
             UUID.randomUUID(),
-            UUID.randomUUID(),
-            UUID.randomUUID(),
-            "orders",
             "analytics",
-            "reports");
+            UUID.randomUUID(),
+            "reports",
+            UUID.randomUUID(),
+            "orders");
     assertThatThrownBy(() -> filter.authorizeResolved(hierarchy))
         .isInstanceOfSatisfying(
             BaseException.class,
@@ -163,7 +163,7 @@ class ResultFilterTest {
             keyMapper,
             Mode.DEFERRED_SINGLE);
     TableHierarchy hierarchy =
-        new TableHierarchy(table, catalog, schema, "orders", "analytics", "reports");
+        new TableHierarchy(catalog, "analytics", schema, "reports", table, "orders");
     if (catalogGranted && schemaGranted) {
       filter.authorizeResolved(hierarchy);
     } else {
@@ -172,8 +172,37 @@ class ResultFilterTest {
               BaseException.class,
               error -> assertThat(error.getErrorCode()).isEqualTo(ErrorCode.PERMISSION_DENIED));
     }
-    assertThat(filter.wasCalled()).isTrue();
+    assertThat(filter.wasCalled()).isEqualTo(catalogGranted && schemaGranted);
     verifyNoInteractions(keyMapper);
+  }
+
+  @Test
+  void deferredAuthorizationCompletesOnlyAfterTheLatestSuccessfulAttempt() throws Exception {
+    UnityCatalogAuthorizer authorizer = mock(UnityCatalogAuthorizer.class);
+    UUID principal = UUID.randomUUID();
+    UUID table = UUID.randomUUID();
+    when(authorizer.authorize(principal, TABLE, table, OWNER)).thenReturn(true, false);
+    ResultFilter filter =
+        new ResultFilter(
+            new UnityAccessEvaluator(authorizer, true),
+            principal,
+            "#authorize(#principal, #table, OWNER)",
+            "",
+            Map.of(),
+            Map.of(),
+            mock(KeyMapper.class),
+            Mode.DEFERRED_SINGLE);
+    TableHierarchy hierarchy =
+        new TableHierarchy(
+            UUID.randomUUID(), "analytics", UUID.randomUUID(), "reports", table, "orders");
+
+    filter.authorizeResolved(hierarchy);
+    assertThat(filter.wasCalled()).isTrue();
+    assertThatThrownBy(() -> filter.authorizeResolved(hierarchy)).isInstanceOf(BaseException.class);
+    assertThat(filter.wasCalled()).isFalse();
+
+    filter.completeAbsentResult();
+    assertThat(filter.wasCalled()).isTrue();
   }
 
   @Test
@@ -200,7 +229,7 @@ class ResultFilterTest {
             Mode.DEFERRED_SINGLE);
 
     filter.authorizeResolved(
-        new TableHierarchy(table, catalog, schema, "orders", "analytics", "reports"));
+        new TableHierarchy(catalog, "analytics", schema, "reports", table, "orders"));
 
     assertThat(filter.wasCalled()).isTrue();
     verify(authorizer).authorize(principal, METASTORE, metastore, OWNER);
@@ -227,11 +256,11 @@ class ResultFilterTest {
     TableHierarchy hierarchy =
         new TableHierarchy(
             UUID.randomUUID(),
-            UUID.randomUUID(),
-            UUID.randomUUID(),
-            "orders",
             "analytics",
-            "reports");
+            UUID.randomUUID(),
+            "reports",
+            UUID.randomUUID(),
+            "orders");
 
     assertThatThrownBy(() -> filter.authorizeResolved(hierarchy))
         .isInstanceOfSatisfying(
@@ -429,7 +458,7 @@ class ResultFilterTest {
     UUID table = UUID.randomUUID();
     UUID catalog = UUID.randomUUID();
     TableHierarchy hierarchy =
-        new TableHierarchy(table, catalog, UUID.randomUUID(), "orders", "analytics", "reports");
+        new TableHierarchy(catalog, "analytics", UUID.randomUUID(), "reports", table, "orders");
     BaseException failure = new BaseException(ErrorCode.INTERNAL, "Authorization unavailable");
     RuntimeException unexpectedFailure = new IllegalStateException("Authorization failed");
     when(authorizer.authorize(principal, CATALOG, catalog, USE_CATALOG))

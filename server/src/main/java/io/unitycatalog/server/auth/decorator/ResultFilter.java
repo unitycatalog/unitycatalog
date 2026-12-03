@@ -5,7 +5,7 @@ import static io.unitycatalog.server.model.SecurableType.REGISTERED_MODEL;
 import static io.unitycatalog.server.model.SecurableType.SCHEMA;
 import static io.unitycatalog.server.model.SecurableType.TABLE;
 
-import io.unitycatalog.server.TableHierarchy;
+import io.unitycatalog.server.auth.TableHierarchy;
 import io.unitycatalog.server.auth.annotation.ResponseAuthorizeFilter;
 import io.unitycatalog.server.auth.annotation.ResponseAuthorizeFilter.Mode;
 import io.unitycatalog.server.exception.BaseException;
@@ -124,6 +124,10 @@ public class ResultFilter {
 
   /** Filters a page, replacing BROWSE-only items with the supplied allowed fields. */
   public <T> void filter(SecurableType securableType, List<T> items, UnaryOperator<T> browseOnly) {
+    if (mode == Mode.DEFERRED_SINGLE) {
+      throw new BaseException(
+          ErrorCode.PERMISSION_DENIED, UnityAccessDecorator.ERR_AUTH_NOT_EXECUTED);
+    }
     called.set(true);
 
     if (items == null || items.isEmpty()) {
@@ -177,6 +181,10 @@ public class ResultFilter {
 
   /** Filters a GET result only if its ID matches the resource resolved from the request. */
   public <T> T filterResult(SecurableType securableType, T item, UnaryOperator<T> browseOnly) {
+    if (mode == Mode.DEFERRED_SINGLE) {
+      throw new BaseException(
+          ErrorCode.PERMISSION_DENIED, UnityAccessDecorator.ERR_AUTH_NOT_EXECUTED);
+    }
     called.set(true);
     if (!resolveResourceId(securableType, item).equals(resourceIds.get(securableType))) {
       throw new BaseException(ErrorCode.PERMISSION_DENIED, "Access denied.");
@@ -204,6 +212,7 @@ public class ResultFilter {
    */
   public void authorizeResolved(TableHierarchy hierarchy) {
     requireDeferredSingle();
+    called.set(false);
     Map<SecurableType, UUID> combined = new HashMap<>(resourceIds);
     Map<SecurableType, UUID> captured =
         Map.of(
@@ -220,7 +229,6 @@ public class ResultFilter {
             ErrorCode.INTERNAL, "Conflicting resource bindings for authorization.");
       }
     }
-    called.set(true);
     boolean allowed;
     try {
       allowed =
@@ -235,6 +243,7 @@ public class ResultFilter {
     if (!allowed) {
       throw new BaseException(ErrorCode.PERMISSION_DENIED, "Access denied.");
     }
+    called.set(true);
   }
 
   /** Completes a deferred lookup that found no resource to authorize. */

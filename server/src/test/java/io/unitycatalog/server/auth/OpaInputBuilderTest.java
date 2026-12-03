@@ -12,7 +12,6 @@ import static io.unitycatalog.server.model.SecurableType.VOLUME;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatExceptionOfType;
 
-import io.unitycatalog.server.TableHierarchy;
 import io.unitycatalog.server.exception.BaseException;
 import io.unitycatalog.server.exception.ErrorCode;
 import io.unitycatalog.server.model.AwsIamRoleRequest;
@@ -170,12 +169,12 @@ public class OpaInputBuilderTest {
   void capturedHierarchyChecksTableIdsAndResolvesMetastoreFromStorage() {
     TableHierarchy hierarchy =
         new TableHierarchy(
-            UUID.randomUUID(),
             catalog.getId(),
-            schema.getId(),
-            "orders",
             catalog.getName(),
-            schema.getName());
+            schema.getId(),
+            schema.getName(),
+            UUID.randomUUID(),
+            "orders");
     MetastoreDAO metastore = MetastoreDAO.builder().id(UUID.randomUUID()).build();
 
     assertThatExceptionOfType(BaseException.class)

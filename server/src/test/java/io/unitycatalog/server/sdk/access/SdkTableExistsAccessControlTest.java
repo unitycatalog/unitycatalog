@@ -46,6 +46,8 @@ import io.unitycatalog.server.service.credential.CloudCredentialVendor;
 import io.unitycatalog.server.utils.ServerProperties;
 import io.unitycatalog.server.utils.TestUtils;
 import java.lang.reflect.Field;
+import java.net.URI;
+import java.net.http.HttpClient;
 import java.net.http.HttpResponse;
 import java.util.List;
 import java.util.Map;
@@ -114,6 +116,23 @@ public class SdkTableExistsAccessControlTest extends SdkAccessControlBaseCRUDTes
       }
     }
     assertExists(regularConfig, TestUtils.TABLE_FULL_NAME, true);
+  }
+
+  @Test
+  void tableExistsAcceptsAnAuthenticatedSessionCookie() throws Exception {
+    var request =
+        java.net.http.HttpRequest.newBuilder(
+                URI.create(
+                    adminConfig.getServerUrl()
+                        + TABLES_PATH
+                        + TestUtils.TABLE_FULL_NAME
+                        + "/exists"))
+            .header("Cookie", "UC_TOKEN=" + adminConfig.getAuthToken())
+            .GET()
+            .build();
+    var response = HttpClient.newHttpClient().send(request, HttpResponse.BodyHandlers.ofString());
+    assertThat(response.statusCode()).isEqualTo(200);
+    assertThat(MAPPER.readTree(response.body()).get("table_exists").asBoolean()).isTrue();
   }
 
   @Test
@@ -256,7 +275,7 @@ public class SdkTableExistsAccessControlTest extends SdkAccessControlBaseCRUDTes
       }
     }
     assertThat(deleted).isTrue();
-    assertThat(filter.wasCalled()).isTrue();
+    assertThat(filter.wasCalled()).isEqualTo(!replacement.equals("hidden"));
     if (replacement.equals("hidden")) {
       assertDenied();
     } else {

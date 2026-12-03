@@ -1,6 +1,5 @@
 package io.unitycatalog.server.auth;
 
-import io.unitycatalog.server.TableHierarchy;
 import io.unitycatalog.server.model.SecurableType;
 import io.unitycatalog.server.persist.model.Privileges;
 import java.util.List;

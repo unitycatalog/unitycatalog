@@ -353,15 +353,29 @@ public class UnityAccessDecorator implements DecoratingHttpServiceFunction {
     protected void successCheck() {}
   }
 
+  /** Validates response-filter settings on an annotated route before the server starts. */
+  public static void validateResponseFilter(HttpService service) {
+    Method method = findServiceMethod(service);
+    if (method != null) {
+      ResponseAuthorizeFilter annotation = method.getAnnotation(ResponseAuthorizeFilter.class);
+      if (annotation != null) {
+        resolveFilterMode(method, annotation);
+      }
+    }
+  }
+
   @SuppressWarnings("deprecation")
-  private static Mode resolveFilterMode(ResponseAuthorizeFilter annotation) {
+  private static Mode resolveFilterMode(Method method, ResponseAuthorizeFilter annotation) {
     Mode mode = annotation.mode();
     if (mode == Mode.UNSPECIFIED) {
       return annotation.isList() ? Mode.LIST : Mode.SINGLE;
     }
     if (!annotation.isList()) {
-      throw new BaseException(
-          ErrorCode.INTERNAL, "@ResponseAuthorizeFilter cannot combine isList = false with mode.");
+      throw new IllegalArgumentException(
+          method.getDeclaringClass().getName()
+              + "#"
+              + method.getName()
+              + ": remove the deprecated isList setting when specifying mode.");
     }
     return mode;
   }
@@ -376,7 +390,7 @@ public class UnityAccessDecorator implements DecoratingHttpServiceFunction {
         ServiceRequestContext ctx, Method method, ResponseAuthorizeFilter annotation) {
       super(method);
       this.ctx = ctx;
-      this.mode = resolveFilterMode(annotation);
+      this.mode = resolveFilterMode(method, annotation);
       this.browse = annotation.browse();
     }
 

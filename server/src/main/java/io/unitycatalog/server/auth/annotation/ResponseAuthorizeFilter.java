@@ -35,7 +35,7 @@ import java.lang.annotation.Target;
  *     @AuthorizeResourceKey(CATALOG) String catalogName,
  *     @AuthorizeResourceKey(SCHEMA) String schemaName) {
  *   List<TableInfo> tables = tableRepository.listTables(catalogName, schemaName);
- *   applyResponseFilter(TABLE, tables);  // REQUIRED - filters based on user permissions
+ *   applyResponseFilter(TABLE, tables);  // Required in LIST mode
  *   return HttpResponse.ofJson(new ListTablesResponse().tables(tables));
  * }
  * }</pre>
@@ -57,6 +57,8 @@ public @interface ResponseAuthorizeFilter {
   Mode mode() default Mode.UNSPECIFIED;
 
   /**
+   * Whether the handler returns a list.
+   *
    * @deprecated Use {@link #mode()} for new handlers. Existing handlers using {@code isList =
    *     false} retain {@link Mode#SINGLE} behavior. Use only one of these settings.
    */
@@ -65,12 +67,16 @@ public @interface ResponseAuthorizeFilter {
 
   /** How the handler completes response authorization and when the decorator checks access. */
   enum Mode {
-    /** The handler filters a page of results. */
+    /** The handler filters a page using {@link AuthorizedService#applyResponseFilter}. */
     LIST,
-    /** The decorator pre-checks a single object when the BROWSE fallback is disabled. */
+    /**
+     * The handler calls {@link AuthorizedService#applyGetResponseFilter}. The decorator pre-checks
+     * access when the BROWSE fallback is disabled.
+     */
     SINGLE,
     /**
-     * The handler authorizes the resolved object or completes an absent lookup. Only the handler's
+     * The handler calls {@link AuthorizedService#authorizeResolved} for a match or {@link
+     * AuthorizedService#completeAbsentResult} for an absent lookup. Only the handler's
      * authorization expression applies. The {@link ResponseAuthorizeFilter#browse()} fallback is
      * unused.
      */

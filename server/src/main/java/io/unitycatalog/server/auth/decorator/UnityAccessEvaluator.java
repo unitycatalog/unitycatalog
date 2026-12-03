@@ -1,6 +1,6 @@
 package io.unitycatalog.server.auth.decorator;
 
-import io.unitycatalog.server.TableHierarchy;
+import io.unitycatalog.server.auth.TableHierarchy;
 import io.unitycatalog.server.auth.UnityCatalogAuthorizer;
 import io.unitycatalog.server.exception.BaseException;
 import io.unitycatalog.server.model.SecurableType;

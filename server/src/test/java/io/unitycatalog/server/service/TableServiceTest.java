@@ -18,7 +18,7 @@ import com.linecorp.armeria.common.HttpRequest;
 import com.linecorp.armeria.common.HttpStatus;
 import com.linecorp.armeria.common.util.SafeCloseable;
 import com.linecorp.armeria.server.ServiceRequestContext;
-import io.unitycatalog.server.TableHierarchy;
+import io.unitycatalog.server.auth.TableHierarchy;
 import io.unitycatalog.server.auth.UnityCatalogAuthorizer;
 import io.unitycatalog.server.auth.decorator.ResultFilter;
 import io.unitycatalog.server.auth.decorator.UnityAccessDecorator;
@@ -157,12 +157,12 @@ class TableServiceTest {
     TableHierarchy original = newHierarchy();
     TableHierarchy replacement =
         new TableHierarchy(
-            UUID.randomUUID(),
             original.catalogId(),
-            original.schemaId(),
-            "table",
             "catalog",
-            "schema");
+            original.schemaId(),
+            "schema",
+            UUID.randomUUID(),
+            "table");
     when(tables.findTableHierarchy("catalog", "schema", "table"))
         .thenReturn(Optional.of(original))
         .thenReturn(Optional.of(replacement));
@@ -219,11 +219,11 @@ class TableServiceTest {
     TableHierarchy original =
         new TableHierarchy(
             UUID.randomUUID(),
-            UUID.randomUUID(),
-            UUID.randomUUID(),
-            legacyName,
             "catalog",
-            "schema");
+            UUID.randomUUID(),
+            "schema",
+            UUID.randomUUID(),
+            legacyName);
     when(tables.findTableHierarchy("catalog", "schema", legacyName))
         .thenReturn(Optional.of(original))
         .thenReturn(Optional.empty());
@@ -258,6 +258,6 @@ class TableServiceTest {
 
   private static TableHierarchy newHierarchy() {
     return new TableHierarchy(
-        UUID.randomUUID(), UUID.randomUUID(), UUID.randomUUID(), "table", "catalog", "schema");
+        UUID.randomUUID(), "catalog", UUID.randomUUID(), "schema", UUID.randomUUID(), "table");
   }
 }

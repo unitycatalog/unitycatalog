@@ -10,11 +10,16 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import io.unitycatalog.client.api.SchemasApi;
 import io.unitycatalog.client.api.TablesApi;
 import io.unitycatalog.client.model.CreateStagingTable;
+import io.unitycatalog.client.model.CreateTable;
 import io.unitycatalog.client.model.DataSourceFormat;
+import io.unitycatalog.client.model.Dependency;
+import io.unitycatalog.client.model.DependencyList;
 import io.unitycatalog.client.model.SecurableType;
+import io.unitycatalog.client.model.TableDependency;
 import io.unitycatalog.client.model.TableInfo;
 import io.unitycatalog.client.model.TableType;
 import io.unitycatalog.client.model.UpdateSchema;
+import io.unitycatalog.server.auth.TableHierarchy;
 import io.unitycatalog.server.base.ServerConfig;
 import io.unitycatalog.server.base.catalog.CatalogOperations;
 import io.unitycatalog.server.base.schema.SchemaOperations;
@@ -107,6 +112,34 @@ public class SdkTableExistsTest extends BaseTableCRUDTestEnv {
 
   @ParameterizedTest
   @EnumSource(
+      value = TableType.class,
+      names = {"VIEW", "METRIC_VIEW"})
+  void tableExistsTracksViewsWithoutAuthorization(TableType type) throws Exception {
+    TableInfo source = createAndVerifyExternalTable();
+    String name = TestUtils.SCHEMA_FULL_NAME + ".test_view";
+    tablesApi.createTable(
+        new CreateTable()
+            .name("test_view")
+            .catalogName(TestUtils.CATALOG_NAME)
+            .schemaName(TestUtils.SCHEMA_NAME)
+            .tableType(type)
+            .columns(source.getColumns())
+            .viewDefinition("SELECT * FROM " + TestUtils.TABLE_FULL_NAME)
+            .viewDependencies(
+                new DependencyList()
+                    .dependencies(
+                        List.of(
+                            new Dependency()
+                                .table(
+                                    new TableDependency()
+                                        .tableFullName(TestUtils.TABLE_FULL_NAME))))));
+    assertExists(name, true);
+    tablesApi.deleteTable(name);
+    assertExists(name, false);
+  }
+
+  @ParameterizedTest
+  @EnumSource(
       value = SecurableType.class,
       names = {"CATALOG", "SCHEMA", "TABLE"})
   void tableExistsAcceptsStoredLegacyNames(SecurableType type) throws Exception {
@@ -182,6 +215,19 @@ public class SdkTableExistsTest extends BaseTableCRUDTestEnv {
             hibernateConfigurator.getSessionFactory(),
             new ServerProperties(serverProperties),
             mock(CloudCredentialVendor.class));
+    var catalog = repositories.getCatalogRepository().getCatalog(TestUtils.CATALOG_NAME);
+    var schema = repositories.getSchemaRepository().getSchema(TestUtils.SCHEMA_FULL_NAME);
+    assertThat(
+            repositories
+                .getTableRepository()
+                .findTableHierarchy(
+                    TestUtils.CATALOG_NAME, TestUtils.SCHEMA_NAME, TestUtils.TABLE_NAME))
+        .contains(
+            new TableHierarchy(
+                UUID.fromString(catalog.getId()), catalog.getName(),
+                UUID.fromString(schema.getSchemaId()), schema.getName(),
+                UUID.fromString(created.getTableId()), created.getName()));
+
     AtomicBoolean renamed = new AtomicBoolean();
     SessionFactory lookupFactory = mock(SessionFactory.class);
     when(lookupFactory.openSession())
