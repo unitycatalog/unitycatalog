@@ -778,6 +778,41 @@ public class TableRepository {
     return dao;
   }
 
+  /**
+   * Checks an external table location as creating the table checks it, without writing anything. An
+   * Iceberg staged create calls this before it prepares the location, and a staged commit before it
+   * writes the first metadata file, so neither leaves files at a location the create rejects.
+   *
+   * @throws BaseException with {@link ErrorCode#INVALID_ARGUMENT} if a table can't be created there
+   */
+  public void validateExternalTableLocation(
+      NormalizedURL storageLocation, DataSourceFormat dataSourceFormat) {
+    TransactionManager.executeWithTransaction(
+        sessionFactory,
+        session -> {
+          validateExternalTableLocation(session, storageLocation, dataSourceFormat);
+          return null;
+        },
+        "Failed to validate external table location",
+        /* readOnly= */ true);
+  }
+
+  private void validateExternalTableLocation(
+      Session session, NormalizedURL storageLocation, DataSourceFormat dataSourceFormat) {
+    ValidationUtils.checkArgument(
+        !storageLocation.isCloudStorageRoot(),
+        "External table storage location must include a non-empty path prefix: %s",
+        storageLocation);
+    ExternalLocationUtils.validateNotOverlapWithManagedStorage(session, storageLocation);
+    repositories
+        .getStorageLocationValidator()
+        .validateLocation(
+            session,
+            storageLocation,
+            Constants.MAX_STORAGE_LOCATION_LENGTH,
+            StorageLimits.Extent.ofTable(dataSourceFormat));
+  }
+
   public TableInfo createTable(CreateTable createTable) {
     requireNonIcebergFormat(createTable, "createTable");
     return createTableImpl(
@@ -895,18 +930,8 @@ public class TableRepository {
           NormalizedURL storageLocation;
           if (tableType == TableType.EXTERNAL) {
             storageLocation = NormalizedURL.from(createTable.getStorageLocation());
-            ValidationUtils.checkArgument(
-                !storageLocation.isCloudStorageRoot(),
-                "External table storage location must include a non-empty path prefix: %s",
-                createTable.getStorageLocation());
-            ExternalLocationUtils.validateNotOverlapWithManagedStorage(session, storageLocation);
-            repositories
-                .getStorageLocationValidator()
-                .validateLocation(
-                    session,
-                    storageLocation,
-                    Constants.MAX_STORAGE_LOCATION_LENGTH,
-                    StorageLimits.Extent.ofTable(createTable.getDataSourceFormat()));
+            validateExternalTableLocation(
+                session, storageLocation, createTable.getDataSourceFormat());
             tableUUID = UUID.randomUUID();
           } else if (tableType == TableType.MANAGED) {
             storageLocation = NormalizedURL.from(createTable.getStorageLocation());

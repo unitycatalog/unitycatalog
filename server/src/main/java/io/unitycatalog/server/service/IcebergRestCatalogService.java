@@ -558,6 +558,7 @@ public class IcebergRestCatalogService extends AuthorizedService implements Regi
       // Validate before the server creates a directory or writes metadata there.
       LocalStorageLocationValidator.validateLocalLocation(
           location, serverProperties, externalLocationUtils);
+      tableRepository.validateExternalTableLocation(location, DataSourceFormat.ICEBERG);
     }
     Map<String, String> properties = request.properties() == null ? Map.of() : request.properties();
     PartitionSpec spec = request.spec() == null ? PartitionSpec.unpartitioned() : request.spec();
@@ -883,8 +884,10 @@ public class IcebergRestCatalogService extends AuthorizedService implements Regi
       // metadata.
       stagingTableRepository.requireOwnedStagingTable(NormalizedURL.from(tableMetadata.location()));
     } else {
+      NormalizedURL location = NormalizedURL.from(tableMetadata.location());
       LocalStorageLocationValidator.validateLocalLocation(
-          NormalizedURL.from(tableMetadata.location()), serverProperties, externalLocationUtils);
+          location, serverProperties, externalLocationUtils);
+      tableRepository.validateExternalTableLocation(location, DataSourceFormat.ICEBERG);
     }
     return finalizeIcebergTableCreation(catalog, namespace, table, tableType, tableMetadata, true);
   }

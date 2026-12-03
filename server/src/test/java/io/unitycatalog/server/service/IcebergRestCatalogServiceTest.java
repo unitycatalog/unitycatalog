@@ -65,6 +65,7 @@ import org.apache.iceberg.rest.requests.UpdateTableRequest;
 import org.apache.iceberg.rest.responses.ConfigResponse;
 import org.apache.iceberg.rest.responses.LoadCredentialsResponse;
 import org.apache.iceberg.types.Types;
+import org.assertj.core.api.ThrowableAssert.ThrowingCallable;
 import org.hibernate.SessionFactory;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
@@ -941,6 +942,32 @@ public class IcebergRestCatalogServiceTest {
 
     assertThatThrownBy(() -> service.updateTable("cat", "ns", "tbl", request)).isSameAs(failure);
     return writtenMetadataLocation();
+  }
+
+  @ParameterizedTest
+  @ValueSource(strings = {"staged create", "create", "staged create commit"})
+  public void externalCreateChecksTheLocationBeforeWritingThere(String create) {
+    BaseException rejection = new BaseException(ErrorCode.INVALID_ARGUMENT, "too long");
+    doThrow(rejection)
+        .when(tableRepository)
+        .validateExternalTableLocation(
+            NormalizedURL.from(TABLE_LOCATION), DataSourceFormat.ICEBERG);
+    CreateTableRequest.Builder request =
+        CreateTableRequest.builder()
+            .withName("tbl")
+            .withSchema(SCHEMA)
+            .withLocation(TABLE_LOCATION);
+    ThrowingCallable call =
+        switch (create) {
+          case "staged create" ->
+              () -> service.createTable("cat", "ns", request.stageCreate().build());
+          case "create" -> () -> service.createTable("cat", "ns", request.build());
+          default -> () -> service.updateTable("cat", "ns", "tbl", stagedCreateCommit());
+        };
+
+    assertThatThrownBy(call).isSameAs(rejection);
+    verify(metadataService, never()).prepareTableLocation(any(), any());
+    verify(metadataService, never()).writeTableMetadata(any(), any(), any());
   }
 
   @Test

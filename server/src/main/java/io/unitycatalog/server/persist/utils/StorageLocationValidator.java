@@ -100,8 +100,7 @@ public class StorageLocationValidator {
    * Validates a location given in a request, such as an external table or volume location.
    *
    * @param maxLength the width of the column the location is stored in, in characters
-   * @param extent {@link Extent#OBJECT_OR_PREFIX} only for a location that may be a single file,
-   *     such as a CSV table, otherwise {@link Extent#PREFIX}
+   * @param extent {@link Extent#ofTable} for a table, otherwise {@link Extent#PREFIX}
    * @throws BaseException with {@link ErrorCode#INVALID_ARGUMENT} if the location is too long
    */
   public void validateLocation(
@@ -163,7 +162,8 @@ public class StorageLocationValidator {
    * Validates a location the server derived for a new managed entity.
    *
    * @param maxBytes the width of the column the location is stored in, counted in UTF-8 bytes
-   * @param extent {@link Extent#MANAGED_DELTA_TABLE} for a table, otherwise {@link Extent#PREFIX}
+   * @param extent {@link Extent#MANAGED_DELTA_TABLE} for a managed Delta table, {@link
+   *     Extent#ICEBERG_TABLE} for a managed Iceberg table, otherwise {@link Extent#PREFIX}
    * @throws BaseException with {@link ErrorCode#INVALID_ARGUMENT} if the location is too long
    */
   public void validateManagedLocation(

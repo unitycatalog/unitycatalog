@@ -652,6 +652,40 @@ public class StorageLocationValidatorTest {
         .doesNotThrowAnyException();
   }
 
+  /**
+   * A location is a URL, so a percent escape counts as the character it decodes to, the name a vend
+   * for the location grants: the S3 policy and the GCS access boundary name the decoded path too.
+   */
+  @Test
+  public void testEscapesCountAsTheCharactersTheyDecodeTo() {
+    StorageLocationValidator validator = validatorFor(Optional.empty());
+    String container = "abfss://container@account.dfs.core.windows.net/";
+    NormalizedURL longest = NormalizedURL.from(container + "%C3%A9".repeat(1024));
+    NormalizedURL deepest =
+        NormalizedURL.from(container + String.join("%2F", Collections.nCopies(254, "s")));
+
+    assertThatCode(() -> validator.validateLocation(null, longest, 8192, Extent.OBJECT_OR_PREFIX))
+        .doesNotThrowAnyException();
+    assertThatThrownBy(
+            () ->
+                validator.validateLocation(
+                    null, NormalizedURL.from(longest + "b"), 8192, Extent.OBJECT_OR_PREFIX))
+        .isInstanceOf(BaseException.class)
+        .hasMessage(
+            "Storage location is too long: its Azure blob name has 1025 characters, and the limit"
+                + " is 1024.");
+    assertThatCode(() -> validator.validateLocation(null, deepest, 8192, Extent.OBJECT_OR_PREFIX))
+        .doesNotThrowAnyException();
+    assertThatThrownBy(
+            () ->
+                validator.validateLocation(
+                    null, NormalizedURL.from(deepest + "%2Fs"), 8192, Extent.OBJECT_OR_PREFIX))
+        .isInstanceOf(BaseException.class)
+        .hasMessage(
+            "Storage location is too long: its Azure blob name has 255 path segments, and the"
+                + " limit is 254.");
+  }
+
   @Test
   public void testExternalLocationNeedsRoomForAFileUnderIt() {
     StorageLocationValidator validator = validatorFor(Optional.empty());
