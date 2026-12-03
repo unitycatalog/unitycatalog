@@ -780,6 +780,12 @@ public class FileOperationsTest {
         fileOps.getFileIOConfig(NormalizedURL.from("s3://my-bucket/table"));
 
     assertThat(config).containsEntry(AwsClientProperties.CLIENT_REGION, "us-west-2");
+    // The bucket is checked as written, so an escape does not reach the configured region.
+    NormalizedURL escaped = NormalizedURL.from("s3://%6Dy-bucket/table");
+    assertThatThrownBy(() -> fileOps.getFileIOConfig(escaped))
+        .isInstanceOfSatisfying(
+            BaseException.class,
+            e -> assertThat(e.getErrorCode()).isEqualTo(ErrorCode.INVALID_ARGUMENT));
     verify(supplier, never()).get();
   }
 
