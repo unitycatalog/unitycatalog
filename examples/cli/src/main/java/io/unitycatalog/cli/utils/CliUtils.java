@@ -101,6 +101,8 @@ public class CliUtils {
     }
   }
 
+  // ui-new/docker/unitycatalog/storage-init-test.sh parses this table and commonOptions, so a
+  // change to how they are declared needs a change to its parser.
   public static final Map<String, Map<String, CliOptions>> cliOptions =
       new HashMap<String, Map<String, CliOptions>>() {
         {
