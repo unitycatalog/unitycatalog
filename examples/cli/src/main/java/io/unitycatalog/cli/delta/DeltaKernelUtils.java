@@ -17,21 +17,24 @@ import io.delta.kernel.types.IntegerType;
 import io.delta.kernel.types.StructType;
 import io.delta.kernel.types.VariantType;
 import io.delta.kernel.unitycatalog.UCCatalogManagedClient;
+import io.delta.kernel.unitycatalog.UCTableIdentifier;
 import io.delta.kernel.unitycatalog.UnityCatalogUtils;
 import io.delta.kernel.utils.CloseableIterable;
-import io.delta.storage.commit.uccommitcoordinator.UCTokenBasedRestClient;
+import io.delta.storage.commit.uccommitcoordinator.UCDeltaTokenBasedRestClient;
 import io.unitycatalog.cli.utils.Constants;
-import io.unitycatalog.client.auth.TokenProvider;
 import io.unitycatalog.client.model.AwsCredentials;
 import io.unitycatalog.client.model.ColumnInfo;
 import io.unitycatalog.client.model.ColumnTypeName;
 import io.unitycatalog.client.model.S3CompatibleSettings;
+import io.unitycatalog.client.model.TableInfo;
+import io.unitycatalog.client.model.TableType;
 import io.unitycatalog.client.model.TemporaryCredentials;
 import java.net.URI;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Optional;
 import java.util.stream.IntStream;
 import org.apache.hadoop.conf.Configuration;
 import org.apache.hadoop.fs.FileSystem;
@@ -67,17 +70,10 @@ public class DeltaKernelUtils {
       TransactionCommitResult commitResult;
       if (tableId != null) {
         // Catalog-managed table: use UCCatalogManagedClient for coordinated commits.
-        // "type"="static" means a pre-configured bearer token; see TokenProvider.create() javadoc.
-        TokenProvider tokenProvider =
-            TokenProvider.create(
-                Map.of("type", "static", "token", authToken != null ? authToken : ""));
-        UCTokenBasedRestClient ucClient =
-            new UCTokenBasedRestClient(serverUrl, tokenProvider, Map.of());
-        UCCatalogManagedClient ucCatalogManagedClient = new UCCatalogManagedClient(ucClient);
         commitResult =
-            ucCatalogManagedClient
-                .buildCreateTableTransaction(
-                    tableId, substituteSchemeForS3(tablePath), tableSchema, ENGINE_INFO)
+            catalogManagedClient(serverUrl, authToken)
+                // Unity Catalog takes the table's own s3:// URI; fs.s3.impl serves it.
+                .buildCreateTableTransaction(tableId, tablePath, tableSchema, ENGINE_INFO)
                 // TODO: temporary workaround — Delta Kernel should auto-enable all features
                 // required by catalogManaged. Remove once that is fixed in the kernel.
                 // User-specified properties are also passed here so the kernel writes them into
@@ -123,6 +119,28 @@ public class DeltaKernelUtils {
       String errorMsg = String.format("Failed to create Delta table at '%s'", tablePath);
       throw new IllegalArgumentException(errorMsg, e);
     }
+  }
+
+  /**
+   * A client that commits to and loads catalog-managed tables through the Unity Catalog server.
+   *
+   * @param serverUrl the Unity Catalog server URL
+   * @param authToken the bearer token for the server, or null for none
+   * @return the client
+   */
+  public static UCCatalogManagedClient catalogManagedClient(String serverUrl, String authToken) {
+    // The UC Delta API client, whose commits keep the table's properties in Unity Catalog in sync
+    // with its Delta metadata. "static" means a pre-configured bearer token.
+    return new UCCatalogManagedClient(
+        new UCDeltaTokenBasedRestClient(
+            Map.of(
+                "uri",
+                serverUrl,
+                "auth.type",
+                "static",
+                "auth.token",
+                authToken != null ? authToken : ""),
+            Configuration::new));
   }
 
   /** Merges two property maps, with the second map taking precedence on key conflicts. */
@@ -190,9 +208,13 @@ public class DeltaKernelUtils {
         }
       }
       conf.set("fs.s3a.impl", "org.apache.hadoop.fs.s3a.S3AFileSystem");
+      // Catalog-managed tables keep their s3:// URI, which Unity Catalog checks on each commit.
+      conf.set("fs.s3.impl", "org.apache.hadoop.fs.s3a.S3AFileSystem");
       // Hadoop caches a file system by scheme, bucket and user, not by endpoint or keys, so a
       // cached one could keep the endpoint and keys of an earlier table in the same bucket name.
+      // The setting is per scheme, so both schemes need it.
       conf.set("fs.s3a.impl.disable.cache", "true");
+      conf.set("fs.s3.impl.disable.cache", "true");
       conf.set("fs.s3a.path.style.access", "true");
       if (s3Compatible != null) {
         // At the table's bucket scope, since a bucket option in core-site.xml overrides the global
@@ -236,12 +258,67 @@ public class DeltaKernelUtils {
     }
   }
 
+  /**
+   * Whether a table's commits go through Unity Catalog: a managed table with the {@code
+   * catalogManaged} table feature. A managed table from before that feature, such as the sample
+   * {@code marksheet} table, is committed to by path, as an external table is.
+   *
+   * @param table the table, as Unity Catalog returns it
+   * @return whether the table is catalog-managed
+   */
+  static boolean isCatalogManaged(TableInfo table) {
+    return table.getTableType() == TableType.MANAGED
+        && table.getProperties() != null
+        && "supported".equals(table.getProperties().get("delta.feature.catalogManaged"));
+  }
+
+  /**
+   * The latest snapshot of a Delta table. A catalog-managed table's snapshot comes through Unity
+   * Catalog, which knows the commits not yet published to the table's {@code _delta_log}; any other
+   * table's snapshot is read from its storage path.
+   *
+   * @param engine the engine for the table's storage
+   * @param table the table, as Unity Catalog returns it
+   * @param serverUrl the Unity Catalog server URL, used for a catalog-managed table
+   * @param authToken the bearer token for the server, or null for none
+   * @return the latest snapshot
+   */
+  public static Snapshot loadLatestSnapshot(
+      Engine engine, TableInfo table, String serverUrl, String authToken) {
+    if (!isCatalogManaged(table)) {
+      return Table.forPath(engine, substituteSchemeForS3(table.getStorageLocation()))
+          .getLatestSnapshot(engine);
+    }
+    // Unity Catalog takes the table's own s3:// URI; fs.s3.impl serves it.
+    return catalogManagedClient(serverUrl, authToken)
+        .loadSnapshot(
+            engine,
+            table.getTableId(),
+            table.getStorageLocation(),
+            new UCTableIdentifier(table.getCatalogName(), table.getSchemaName(), table.getName()),
+            Optional.empty() /* versionOpt */,
+            Optional.empty() /* timestampOpt */);
+  }
+
+  /**
+   * Reads up to {@code maxResults} rows of a Delta table, rendered as a text table.
+   *
+   * @param table the table, as Unity Catalog returns it
+   * @param temporaryCredentials the credentials for the table's storage, or null for local paths
+   * @param maxResults the most rows to read
+   * @param serverUrl the Unity Catalog server URL, used for a catalog-managed table
+   * @param authToken the bearer token for the server, or null for none
+   * @return the rows, with a header of column names and types
+   */
   public static String readDeltaTable(
-      String tablePath, TemporaryCredentials temporaryCredentials, int maxResults) {
-    Engine engine = getEngine(URI.create(tablePath), temporaryCredentials);
+      TableInfo table,
+      TemporaryCredentials temporaryCredentials,
+      int maxResults,
+      String serverUrl,
+      String authToken) {
+    Engine engine = getEngine(URI.create(table.getStorageLocation()), temporaryCredentials);
     try {
-      Table table = Table.forPath(engine, substituteSchemeForS3(tablePath));
-      Snapshot snapshot = table.getLatestSnapshot(engine);
+      Snapshot snapshot = loadLatestSnapshot(engine, table, serverUrl, authToken);
       StructType readSchema = snapshot.getSchema();
       Object[] schema =
           readSchema.fields().stream()
