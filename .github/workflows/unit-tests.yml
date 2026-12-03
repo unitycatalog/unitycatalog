@@ -75,9 +75,11 @@ jobs:
           - spark-version: "4.2.0"
             delta-version: "4.4.1"
             # Combo on PostgreSQL 18: every test project runs on PostgreSQL. It also covers JDK 25,
-            # since the database path depends on neither the JDK nor the Spark line. It runs Spark 4.2
-            # because Spark 4.0 and 4.1 bundle Hadoop 3.4.1 and 3.4.2, which cannot run on JDK 25, and
-            # Spark 4.2.0 upgrades to Hadoop 3.5.0.
+            # since the database path does not depend on the JDK. It runs Spark 4.2 because Spark 4.0
+            # and 4.1 bundle Hadoop 3.4.1 and 3.4.2, which cannot run on JDK 25, and Spark 4.2.0
+            # upgrades to Hadoop 3.5.0. Spark 4.2 has no Iceberg support, so the Spark connector's
+            # Iceberg suites skip here; they run on the Spark 4.0 and 4.1 rows. The server's Iceberg
+            # REST tests still run on PostgreSQL.
             validation-mode: "all-tests"
             test-database: "POSTGRES_18"
             java-version: "25"
@@ -128,6 +130,8 @@ jobs:
           # to H2 here; an empty value would skip the license check and fail the database lookup.
           test-database: ${{ matrix.test-database || 'H2' }}
           use-spark-source-cache: ${{ matrix.spark-source-build }}
+          # Rows without java-version pass an empty string, not the action's default, so fall back
+          # to JDK 17 here.
           java-version: ${{ matrix.java-version || '17' }}
       - name: Check that the schema step checks ran
         if: matrix.validation-mode == 'all-tests'
