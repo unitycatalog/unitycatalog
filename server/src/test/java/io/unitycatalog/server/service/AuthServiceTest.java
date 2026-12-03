@@ -183,7 +183,7 @@ public class AuthServiceTest extends BaseAuthCRUDTest {
 
     // SERVICE tokens are long-lived machine credentials, not login sessions: logout must leave them
     // usable so it cannot brick the shipped admin credential.
-    String serviceToken = securityContext.getServiceToken();
+    String serviceToken = securityContext.createServiceToken();
     assertThat(logout(serviceToken).status()).as("service logout").isEqualTo(HttpStatus.OK);
     assertThat(listCatalogs(serviceToken).status())
         .as("service list after")
