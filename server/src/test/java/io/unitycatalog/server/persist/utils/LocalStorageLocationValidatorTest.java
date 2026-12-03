@@ -106,8 +106,8 @@ public class LocalStorageLocationValidatorTest {
   public void testLocationWithOnlyNeededEscapesIsAllowed() {
     validate("/data/uc-external", "file:///data/uc-external/my%20table");
     validate("/data/uc-external", "file:///data/uc-external/a%25b");
-    // The server spells a name the way Path#toUri() does: NFC as given, or NFD on macOS.
-    String spelling = Paths.get("/data/uc-external/café").toUri().toString();
+    // Path#toUri() spells this NFC name as given on Linux, and in NFD on macOS.
+    String spelling = Paths.get("/data/uc-external/caf\u00e9").toUri().toString(); // NFC é
     assertThat(spelling)
         .isIn("file:///data/uc-external/caf%C3%A9", "file:///data/uc-external/cafe%CC%81");
     validate("/data/uc-external", spelling);
