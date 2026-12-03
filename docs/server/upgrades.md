@@ -59,7 +59,8 @@ The first baseline release is 0.7.0: schema version 1 is its schema. A database 
 history is adopted at the version whose schema it matches exactly: version 1, the latest version,
 or a version between them; `--check-schema` lists every difference. A database from an earlier
 release must be upgraded to 0.7.0 first: start a 0.7.0 server on it once, stop it, then upgrade it
-to this release. Such a database still differs from version 1 in two checks, so repair it first (see
+to this release. Such a database still differs from version 1 in two checks, and one that started
+as the quickstart's sample database also in four columns, so repair it first (see
 [Repairing a database from before 0.7.0](#repairing-a-database-from-before-070)).
 
 ### Repairing a database from before 0.7.0
@@ -76,12 +77,24 @@ missing check uc_functions "DATA_TYPE" BETWEEN 0 AND 21
 unexpected check uc_functions "DATA_TYPE" BETWEEN 0 AND 20
 ```
 
-To repair the database, stop all servers, back it up, and replace the two checks. The database
-named the checks itself when it created them, so first find their names: each query below returns
-one name. Put it in place of the `<...>` in the statements that follow, run them, then run
-`bin/start-uc-server --upgrade-schema`.
+An H2 database that started as the quickstart's sample database (`etc/db/h2db.mv.db`, which every
+release up to 0.7.0 shipped) also lets the `name` columns of `uc_catalogs`, `uc_schemas`,
+`uc_tables` and `uc_volumes` hold NULL, while version 1 does not. Hibernate's update never changed
+that, so these differences are listed too, for each of the four tables:
 
-- H2 (open the database file with the H2 shell while no server runs):
+```console
+missing column uc_catalogs.name type=character varying size=255 nullable=NO default=null
+unexpected column uc_catalogs.name type=character varying size=255 nullable=YES default=null
+```
+
+To repair the database, stop all servers, back it up, and replace the two checks. On H2, the last
+four statements also make the `name` columns NOT NULL, and change nothing where they already are.
+The database named the checks itself when it created them, so first find their names: each query
+below returns one name. Put it in place of the `<...>` in the statements that follow, run them,
+then run `bin/start-uc-server --upgrade-schema`.
+
+- H2 (open the database file with the H2 shell while no server runs; the sample database's user
+  name is empty):
 
     ```sql
     -- <check of uc_functions.data_type>
@@ -93,6 +106,10 @@ one name. Put it in place of the `<...>` in the statements that follow, run them
     ALTER TABLE uc_functions ADD CHECK (data_type BETWEEN 0 AND 21);
     ALTER TABLE uc_function_params DROP CONSTRAINT "<check of uc_function_params.type_name>";
     ALTER TABLE uc_function_params ADD CHECK (type_name BETWEEN 0 AND 21);
+    ALTER TABLE uc_catalogs ALTER COLUMN name SET NOT NULL;
+    ALTER TABLE uc_schemas ALTER COLUMN name SET NOT NULL;
+    ALTER TABLE uc_tables ALTER COLUMN name SET NOT NULL;
+    ALTER TABLE uc_volumes ALTER COLUMN name SET NOT NULL;
     ```
 
 - PostgreSQL:

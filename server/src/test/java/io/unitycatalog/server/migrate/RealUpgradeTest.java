@@ -2,21 +2,27 @@ package io.unitycatalog.server.migrate;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.assertj.core.api.Assertions.catchThrowable;
+import static org.junit.jupiter.api.Assumptions.assumeTrue;
 
 import io.unitycatalog.client.ApiClient;
 import io.unitycatalog.client.ApiException;
 import io.unitycatalog.client.api.CatalogsApi;
+import io.unitycatalog.client.api.TablesApi;
 import io.unitycatalog.client.model.CreateCatalog;
 import io.unitycatalog.server.migrate.SchemaMigrator.DatabaseKind;
+import io.unitycatalog.server.testdatabase.SupportedDatabase;
 import io.unitycatalog.server.testdatabase.TempDatabase;
 import io.unitycatalog.server.testdatabase.TestDatabase;
 import java.nio.file.Path;
 import java.sql.Connection;
+import java.sql.DriverManager;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Statement;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Properties;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import org.junit.jupiter.api.Test;
@@ -94,6 +100,55 @@ public class RealUpgradeTest {
       DataSet data = new DataSet("HEAD", storageRoot);
       data.write(server.apiClient());
       data.assertReadBack(server.apiClient());
+    }
+  }
+
+  /**
+   * The quickstart's sample H2 database, as release 0.7.0 shipped it and then ran on it, also lets
+   * its catalogs', schemas', tables' and volumes' names be NULL, which a database that 0.7.0 set up
+   * does not, so the schema upgrade refuses it for these columns too. The repair SQL removes these
+   * differences as well; the upgrade then keeps the sample data and what 0.7.0 wrote.
+   */
+  @Test
+  @EnabledIfEnvironmentVariable(named = "UC_TEST_UPGRADES", matches = "true")
+  void upgradesTheSampleDatabaseOnceItIsRepaired(@TempDir Path workDir, @TempDir Path storageRoot)
+      throws ApiException, SQLException {
+    assumeTrue(SupportedDatabase.selected() == SupportedDatabase.H2, "the sample database is H2");
+    String url = db.jdbcUrl();
+    OldServer.exportSampleDatabase(
+        "v0.7.0", Path.of(url.substring("jdbc:h2:file:".length()) + ".mv.db"));
+    // Its only user has an empty name, and the old server connects as db's user. Its
+    // DB_CLOSE_DELAY -1 would keep it open in this JVM, locking the old server out of the file.
+    Properties hibernate = db.hibernateProperties();
+    try (Connection connection = DriverManager.getConnection(url, "", "");
+        Statement statement = connection.createStatement()) {
+      statement.execute(
+          "CREATE USER "
+              + hibernate.getProperty("hibernate.connection.username")
+              + " PASSWORD '"
+              + hibernate.getProperty("hibernate.connection.password")
+              + "' ADMIN");
+      statement.execute("SET DB_CLOSE_DELAY 0");
+    }
+    OldServer.run("v0.7.0", db, workDir, storageRoot, api -> createCatalog(api, "v0.7.0"));
+
+    SchemaMigrator migrator = new SchemaMigrator(db.dataSource());
+    Throwable refused = catchThrowable(migrator::upgradeSchema);
+    for (String table : List.of("uc_catalogs", "uc_schemas", "uc_tables", "uc_volumes")) {
+      assertThat(refused).hasMessageContaining("unexpected column " + table + ".name ");
+    }
+    repair();
+    migrator.upgradeSchema();
+
+    try (TestServer server = TestServer.start(db, storageRoot, workDir.resolve("conf"))) {
+      assertThat(
+              new TablesApi(server.apiClient())
+                  .getTable("unity.default.numbers", null, null, /* includeBrowse= */ false)
+                  .getName())
+          .isEqualTo("numbers");
+      String name = catalogOf("v0.7.0");
+      assertThat(new CatalogsApi(server.apiClient()).getCatalog(name, false).getName())
+          .isEqualTo(name);
     }
   }
 
