@@ -1,0 +1,1 @@
++ column uc_external_locations.path_style_access type=boolean size=1 nullable=YES default=null

@@ -106,12 +106,20 @@ Here's how to create an external location, after having the credential created.
 bin/uc external_location create \
   --name <name> # (1) \
   --url <URL> # (2) \
-  --credential_name <credential_name> # (3)
+  --credential_name <credential_name> # (3) \
+  [--endpoint <endpoint>] # (4) \
+  [--path_style_access true] # (5)
 ```
 
 1. `name`: The name of the credential.
 2. `url`: The URL of the storage location. Example: s3://my-bucket/path
 3. `credential_name`: The name of the credential to be associated with.
+4. `endpoint`: _\[Optional\]_ The S3 API endpoint of the S3-compatible storage the location is on, as
+   `http[s]://host[:port]` without a path, for example `https://minio.example.com:9000`. Required with an
+   `s3_compatible_access_key` credential, and refused with any other.
+5. `path_style_access`: _\[Optional\]_ Whether requests to the endpoint name the bucket in the path (`true`) rather
+   than in the host name (`false`, the default). Allowed only with `endpoint`. Virtual-hosted requests need a bucket
+   name that is a host name label: 3 to 63 lowercase letters, digits and hyphens, with no dots.
 
 ### List External Location
 
@@ -145,8 +153,10 @@ bin/uc external_location update \
 [--new_name <new_name>] \ # (2)
 [--url <url>] \ # (3)
 [--credential_name <credential_name>] \ # (4)
-[--comment <comment>] \ # (5)
-[--force true] # (6)
+[--endpoint <endpoint>] \ # (5)
+[--path_style_access <true|false>] \ # (6)
+[--comment <comment>] \ # (7)
+[--force true] # (8)
 ```
 
 1. `name`: The name of the existing external location.
@@ -154,10 +164,17 @@ bin/uc external_location update \
 3. `url`: _\[Optional\]_ The new URL of the external location. Changing it fails while the external location is in
    use, unless the new URL covers the old one. It is in use while a table, volume or registered model is stored under
    it, a catalog or schema keeps its managed storage under it, or a storage cleanup is pending there.
-4. `credential_name`: _\[Optional\]_ The name of the credential to be associated with.
-5. `comment`: _\[Optional\]_ The new description of the external location.
-6. `force`: _\[Optional\]_ Change the URL even if the external location is in use. Whatever is stored under the old
-   URL can no longer get credentials from this external location.
+4. `credential_name`: _\[Optional\]_ The name of the credential to be associated with. A location with an endpoint
+   can only get another `s3_compatible_access_key` credential, and one without cannot get one: to move a location to
+   other storage, delete it and create a new one.
+5. `endpoint`: _\[Optional\]_ The new S3 API endpoint, allowed only on a location that has one. Changing it fails
+   while the external location is in use, as for `url`.
+6. `path_style_access`: _\[Optional\]_ The new addressing style, allowed only on a location that has an endpoint.
+   Changing it fails while the external location is in use, as for `url`.
+7. `comment`: _\[Optional\]_ The new description of the external location.
+8. `force`: _\[Optional\]_ Change the URL, the endpoint or the addressing style even if the external location is in
+   use. Whatever is stored under the old URL can no longer get credentials from this external location, and a new
+   endpoint or addressing style moves where the data under it is read from.
 
 !!! note "At least one of the optional parameters other than `force` must be specified."
 
@@ -486,8 +503,14 @@ bin/uc table create \
   --storage_location "/path/to/storage"
 ```
 
-When running against UC server, the storage location can be a local path(absolute path) or an S3 path.
-When S3 path is provided, the [server configuration](../server/configuration.md) will vend temporary credentials to access the S3 bucket and server properties must be set up accordingly.
+When running against UC server, the storage location can be a local path(absolute path) or a cloud storage path,
+such as an S3 path. For a `DELTA` table, the CLI writes the Delta log itself, which it supports only on S3 (`s3://`,
+including S3-compatible storage) and local paths; other cloud schemes, such as `gs://` or `abfss://`, fail. For a
+`DELTA` table on S3, the CLI asks the server for temporary credentials for the path before it writes the Delta log
+there, so the server must be able to vend them, from the storage credential of an
+external location covering the path or from the [server configuration](../server/configuration.md). With
+authorization enabled, an external location must cover the path, and the caller needs `CREATE_EXTERNAL_TABLE` (or
+ownership) on it. Other formats only register files already at the location, so they need no credentials.
 
 ### Read a Delta Table
 

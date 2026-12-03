@@ -3,16 +3,15 @@ package io.unitycatalog.server.service.credential;
 import com.google.auth.oauth2.AccessToken;
 import io.unitycatalog.server.model.AwsCredentials;
 import io.unitycatalog.server.model.AzureUserDelegationSAS;
+import io.unitycatalog.server.model.ExternalLocationSettings;
 import io.unitycatalog.server.model.GcpOauthToken;
+import io.unitycatalog.server.model.S3CompatibleSettings;
 import io.unitycatalog.server.model.TemporaryCredentials;
-import io.unitycatalog.server.service.credential.aws.AwsCredentialGenerator;
 import io.unitycatalog.server.service.credential.aws.AwsCredentialVendor;
 import io.unitycatalog.server.service.credential.azure.AzureCredential;
 import io.unitycatalog.server.service.credential.azure.AzureCredentialVendor;
 import io.unitycatalog.server.service.credential.gcp.GcpCredentialVendor;
 import io.unitycatalog.server.utils.ServerProperties;
-import java.time.Instant;
-import java.util.Optional;
 import software.amazon.awssdk.services.sts.model.Credentials;
 
 public class CloudCredentialVendor implements AutoCloseable {
@@ -68,31 +67,37 @@ public class CloudCredentialVendor implements AutoCloseable {
   }
 
   private TemporaryCredentials vendAwsCredential(CredentialContext context) {
-    AwsCredentials awsCredentials =
-        new AwsCredentials()
-            .s3Endpoint(context.getS3Endpoint().orElse(null))
-            .s3Region(context.getS3Region().orElse(null));
     TemporaryCredentials temporaryCredentials =
-        new TemporaryCredentials().awsTempCredentials(awsCredentials);
-    Optional<Credentials> vended = awsCredentialVendor.vendAwsCredentials(context);
-    if (vended.isEmpty()) {
-      // The path's credential does not vend keys: return only the S3 endpoint, and the client uses
-      // its own keys. The lifetime, as for a vended key pair, tells clients when they may fetch
-      // again to pick up a changed endpoint; one that does not refetch a vend without keys, such
-      // as the UC Hadoop connector, picks it up on its first table load after that time.
-      return temporaryCredentials.expirationTime(
-          Instant.now().plus(AwsCredentialGenerator.SESSION_DURATION).toEpochMilli());
-    }
-    Credentials credentials = vended.get();
-    awsCredentials
-        .accessKeyId(credentials.accessKeyId())
-        .secretAccessKey(credentials.secretAccessKey())
-        .sessionToken(credentials.sessionToken());
+        new TemporaryCredentials().externalLocationSettings(s3CompatibleSettings(context));
+    Credentials credentials = awsCredentialVendor.vendAwsCredentials(context);
+    temporaryCredentials.awsTempCredentials(
+        new AwsCredentials()
+            .accessKeyId(credentials.accessKeyId())
+            .secretAccessKey(credentials.secretAccessKey())
+            .sessionToken(credentials.sessionToken()));
     // Explicitly set the expiration time for the temporary credentials if it's a non-static
     // credential. For static credential, the expiration time can be nullable.
     if (credentials.expiration() != null) {
       temporaryCredentials.expirationTime(credentials.expiration().toEpochMilli());
     }
     return temporaryCredentials;
+  }
+
+  /**
+   * @return the settings of the external location covering the path, which a client needs beside
+   *     the keys to reach S3-compatible storage, or null for AWS S3
+   */
+  static ExternalLocationSettings s3CompatibleSettings(CredentialContext context) {
+    return context
+        .getS3Endpoint()
+        .map(
+            endpoint ->
+                new ExternalLocationSettings()
+                    .s3Compatible(
+                        new S3CompatibleSettings()
+                            .endpoint(endpoint)
+                            .region(context.getS3Region().orElse(null))
+                            .pathStyleAccess(context.getS3PathStyleAccess().orElse(false))))
+        .orElse(null);
   }
 }

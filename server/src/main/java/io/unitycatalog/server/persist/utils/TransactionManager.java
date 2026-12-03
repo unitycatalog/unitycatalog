@@ -4,10 +4,14 @@ import io.unitycatalog.server.exception.BaseException;
 import io.unitycatalog.server.exception.ErrorCode;
 import io.unitycatalog.server.exception.StorageExceptions;
 import io.unitycatalog.server.exception.TransactionRollbackException;
+import java.sql.Connection;
 import java.util.Optional;
 import org.hibernate.Session;
 import org.hibernate.SessionFactory;
 import org.hibernate.Transaction;
+import org.hibernate.dialect.Dialect;
+import org.hibernate.dialect.H2Dialect;
+import org.hibernate.engine.spi.SessionFactoryImplementor;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -42,6 +46,38 @@ public class TransactionManager {
       boolean readOnly) {
     return executeWithTransaction(
         sessionFactory, operation, errorMessage, readOnly, Optional.empty());
+  }
+
+  /**
+   * The isolation level at which every read of a transaction comes from one snapshot, including
+   * rows first read after another transaction changed them: REPEATABLE READ on PostgreSQL and
+   * MySQL, and SERIALIZABLE on H2, whose REPEATABLE READ keeps only the rows already read.
+   *
+   * @param sessionFactory the session factory of the database
+   * @return the isolation level, a {@link Connection} constant
+   */
+  public static int snapshotIsolation(SessionFactory sessionFactory) {
+    Dialect dialect =
+        sessionFactory.unwrap(SessionFactoryImplementor.class).getJdbcServices().getDialect();
+    return dialect instanceof H2Dialect
+        ? Connection.TRANSACTION_SERIALIZABLE
+        : Connection.TRANSACTION_REPEATABLE_READ;
+  }
+
+  /**
+   * Rolls back any implicit transaction and sets isolation. Call before starting a transaction or
+   * changing data. The pool restores isolation when the connection returns.
+   */
+  public static void setIsolationLevel(Session session, int isolationLevel) {
+    // Without autocommit, a pooled connection may carry an open implicit transaction. H2 applies
+    // the isolation change to the NEXT transaction, so that transaction must end first.
+    session.doWork(
+        connection -> {
+          if (!connection.getAutoCommit()) {
+            connection.rollback();
+          }
+          connection.setTransactionIsolation(isolationLevel);
+        });
   }
 
   /**
@@ -84,22 +120,8 @@ public class TransactionManager {
         session.setDefaultReadOnly(true);
       }
 
-      // Set the custom isolation level if specified. Hikari resets it when the connection returns
-      // to the pool.
-      // IMPORTANT: without autocommit, a pooled connection may carry an open implicit transaction
-      // from its prior use. H2's setTransactionIsolation() takes effect for the NEXT transaction,
-      // not the current implicit one, so that transaction has to end first or REPEATABLE_READ
-      // reads can see stale data from before the connection was returned to the pool. MySQL and
-      // PostgreSQL reject rollback() on an autocommit connection, so only roll back when there is
-      // something to end.
       if (isolationLevel.isPresent()) {
-        session.doWork(
-            connection -> {
-              if (!connection.getAutoCommit()) {
-                connection.rollback();
-              }
-              connection.setTransactionIsolation(isolationLevel.get());
-            });
+        setIsolationLevel(session, isolationLevel.get());
       }
 
       Transaction tx = session.beginTransaction();

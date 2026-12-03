@@ -1,7 +1,5 @@
 package io.unitycatalog.server.base;
 
-import static java.nio.file.StandardCopyOption.REPLACE_EXISTING;
-
 import com.linecorp.armeria.server.ServerPortBindException;
 import io.unitycatalog.server.UnityCatalogServer;
 import io.unitycatalog.server.persist.utils.FileOperations;
@@ -92,11 +90,11 @@ public abstract class BaseServerTest {
   }
 
   /**
-   * Enables experimental S3-compatible storage, with a key to encrypt its secrets. Off by default,
-   * as on a server; call it from {@link #setUpProperties()} in tests that need it.
+   * Sets the key that encrypts the secrets of {@code s3_compatible_access_key} credentials, which a
+   * server needs to create them. Unset by default, as on a server; call it from {@link
+   * #setUpProperties()} in tests that need it.
    */
-  protected void enableS3CompatibleStorage() {
-    serverProperties.setProperty(Property.S3_COMPATIBLE_STORAGE_ENABLED.getKey(), "true");
+  protected void setCredentialEncryptionKey() {
     serverProperties.setProperty(
         Property.CREDENTIAL_ENCRYPTION_KEY.getKey(), TestUtils.CREDENTIAL_ENCRYPTION_KEY);
   }
@@ -114,6 +112,11 @@ public abstract class BaseServerTest {
   @SneakyThrows
   @BeforeEach
   public void setUp() {
+    if (unityCatalogServer != null) {
+      throw new IllegalStateException(
+          "setUp() ran twice in one test, starting a second server: override setUp() instead of "
+              + "calling it from another @BeforeEach method");
+    }
     if (serverConfig == null) {
       throw new IllegalArgumentException("Server config is required");
     }
@@ -150,11 +153,9 @@ public abstract class BaseServerTest {
       }
       signingKeysFolder = folder;
     }
-    // Replace: setUp() runs twice in one test when a subclass declares another @BeforeEach method
-    // that calls super.setUp(), instead of overriding setUp().
     try (Stream<Path> keys = Files.list(signingKeysFolder)) {
       for (Path key : keys.toList()) {
-        Files.copy(key, target.resolve(key.getFileName()), REPLACE_EXISTING);
+        Files.copy(key, target.resolve(key.getFileName()));
       }
     }
   }
