@@ -5,6 +5,7 @@ import os
 import time
 import requests
 import signal
+import socket
 import tempfile
 from pathlib import Path
 
@@ -24,10 +25,32 @@ from unitycatalog.client import (
 from unitycatalog.client.delta.api import DeltaTablesApi, DeltaTemporaryCredentialsApi
 
 
+SERVER_PORT = 8080
+
+
+def snapshot_etc_conf():
+    """Maps each file under the checkout's etc/conf to its size and mtime."""
+    return {
+        str(f): (f.stat().st_size, f.stat().st_mtime_ns)
+        for f in sorted(Path("etc/conf").rglob("*"))
+        if f.is_file()
+    }
+
+
+@pytest.fixture(scope="session")
+def etc_conf_before_server():
+    """The checkout's etc/conf as it was before the server started."""
+    return snapshot_etc_conf()
+
+
 @pytest.fixture(scope="session", autouse=True)
-def uc_server():
+def uc_server(etc_conf_before_server):
     """Starts the server with its own configuration folder; yields that folder as a Path."""
     with tempfile.TemporaryDirectory(prefix="uc-conf-") as conf_dir:
+        # The tests talk to this port, so another listener on it would be taken for our server.
+        with socket.socket() as probe:
+            if probe.connect_ex(("localhost", SERVER_PORT)) == 0:
+                raise Exception(f"Port {SERVER_PORT} is already in use by another process")
         # An exact-name server.configuration-folder entry would win over the prefixed variable.
         env = {k: v for k, v in os.environ.items() if k != "server.configuration-folder"}
         env["UC_SERVER_CONFIGURATION_FOLDER"] = conf_dir
@@ -45,10 +68,15 @@ def uc_server():
                 raise Exception(f"Failed to start server. Return code: {return_code}")
             print(">> Waiting for server to accept connections ...")
             for _ in range(90):
+                return_code = process.poll()
+                if return_code is not None:
+                    with open(log_file, 'r') as lf:
+                        log = lf.read()
+                    raise Exception(f"Server exited with code {return_code}. Log:\n{log}")
                 try:
-                    response = requests.head("http://localhost:8080", timeout=60)
-                    # token.txt is this server's own startup output; HTTP alone could be answered by
-                    # another process on the port.
+                    response = requests.head(f"http://localhost:{SERVER_PORT}", timeout=60)
+                    # The port was free at launch, so a 200 comes from our server; token.txt is
+                    # written while it is still starting up.
                     if response.status_code == 200 and (Path(conf_dir) / "token.txt").exists():
                         print("Server is running.")
                         break

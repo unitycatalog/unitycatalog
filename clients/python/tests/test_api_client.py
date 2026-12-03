@@ -8,6 +8,8 @@ import subprocess
 
 import pytest
 
+import conftest
+
 import unitycatalog.client.delta.api as delta_api
 import unitycatalog.client.delta.models as delta_models
 from unitycatalog.client import ApiClient, CatalogsApi, Configuration
@@ -216,15 +218,17 @@ def test_api_client_serializes_delta_requests_with_struct_columns():
     assert body == request
 
 
-def test_uc_server_keeps_generated_credentials_out_of_checkout(uc_server):
-    # The server must write its signing keys and token.txt into the fixture's own folder, not the
-    # checkout's etc/conf.
+def test_uc_server_keeps_generated_credentials_out_of_checkout(uc_server, etc_conf_before_server):
+    # The server must write its signing keys and token.txt into the fixture's own folder; the
+    # checkout's etc/conf, including any files already there, stays as it was before startup.
     assert (uc_server / "token.txt").exists()
-    ignored = subprocess.run(
-        ["git", "status", "--porcelain", "--ignored", "etc/conf"],
-        capture_output=True,
-        text=True,
-        check=True,
-    ).stdout
 
-    assert ignored == ""
+    assert conftest.snapshot_etc_conf() == etc_conf_before_server
+
+
+def test_uc_server_fixture_fails_when_the_port_is_taken(uc_server):
+    # uc_server already holds the port, so a second launch must fail instead of reporting the
+    # first server as its own.
+    fixture = conftest.uc_server._get_wrapped_function()
+    with pytest.raises(Exception, match="already in use"):
+        next(fixture(etc_conf_before_server={}))
