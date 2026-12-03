@@ -26,6 +26,13 @@ from unitycatalog.client.delta.api import DeltaTablesApi, DeltaTemporaryCredenti
 
 
 SERVER_PORT = 8080
+STARTUP_POLL_SECONDS = 2
+
+
+def port_is_taken(port):
+    """True when something already listens on the local port."""
+    with socket.socket() as probe:
+        return probe.connect_ex(("localhost", port)) == 0
 
 
 def snapshot_etc_conf():
@@ -35,6 +42,13 @@ def snapshot_etc_conf():
         for f in sorted(Path("etc/conf").rglob("*"))
         if f.is_file()
     }
+
+
+def free_port():
+    """A port nothing listens on right now."""
+    with socket.socket() as s:
+        s.bind(("localhost", 0))
+        return s.getsockname()[1]
 
 
 @pytest.fixture(scope="session")
@@ -48,17 +62,20 @@ def uc_server(etc_conf_before_server):
     """Starts the server with its own configuration folder; yields that folder as a Path."""
     with tempfile.TemporaryDirectory(prefix="uc-conf-") as conf_dir:
         # The tests talk to this port, so another listener on it would be taken for our server.
-        with socket.socket() as probe:
-            if probe.connect_ex(("localhost", SERVER_PORT)) == 0:
-                raise Exception(f"Port {SERVER_PORT} is already in use by another process")
+        if port_is_taken(SERVER_PORT):
+            raise Exception(f"Port {SERVER_PORT} is already in use by another process")
         # An exact-name server.configuration-folder entry would win over the prefixed variable.
         env = {k: v for k, v in os.environ.items() if k != "server.configuration-folder"}
         env["UC_SERVER_CONFIGURATION_FOLDER"] = conf_dir
+        # Our JVM serves /readyz on this port in the same start() that binds SERVER_PORT, so a 200
+        # there comes from our server and not from whatever else may answer on SERVER_PORT.
+        obs_port = free_port()
         log_file = "/tmp/server_log.txt"
         process = None
         try:
             with open(log_file, 'w') as fp:
-                process = subprocess.Popen(["bin/start-uc-server"], stdout=fp, stderr=fp,
+                process = subprocess.Popen(["bin/start-uc-server", "--obs-port", str(obs_port)],
+                                           stdout=fp, stderr=fp,
                                            env=env, start_new_session=True)
             print(f">> Started server with PID {os.getpgid(process.pid)}")
             return_code = process.poll()
@@ -74,16 +91,14 @@ def uc_server(etc_conf_before_server):
                         log = lf.read()
                     raise Exception(f"Server exited with code {return_code}. Log:\n{log}")
                 try:
-                    response = requests.head(f"http://localhost:{SERVER_PORT}", timeout=60)
-                    # The port was free at launch, so a 200 comes from our server; token.txt is
-                    # written while it is still starting up.
-                    if response.status_code == 200 and (Path(conf_dir) / "token.txt").exists():
+                    response = requests.get(f"http://localhost:{obs_port}/readyz", timeout=60)
+                    if response.status_code == 200:
                         print("Server is running.")
                         break
                 except requests.RequestException:
                     pass
 
-                time.sleep(2)
+                time.sleep(STARTUP_POLL_SECONDS)
             else:
                 with open(log_file, 'r') as lf:
                     log = lf.read()

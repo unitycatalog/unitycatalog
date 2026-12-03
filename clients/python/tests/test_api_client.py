@@ -5,6 +5,7 @@ import inspect
 import json
 import pkgutil
 import subprocess
+import sys
 
 import pytest
 
@@ -231,4 +232,25 @@ def test_uc_server_fixture_fails_when_the_port_is_taken(uc_server):
     # first server as its own.
     fixture = conftest.uc_server._get_wrapped_function()
     with pytest.raises(Exception, match="already in use"):
+        next(fixture(etc_conf_before_server={}))
+
+
+def test_uc_server_fixture_ignores_a_listener_that_appears_after_the_port_check(
+        monkeypatch, tmp_path):
+    # Another server answers on the port once the port check is past, while our child has written
+    # its token.txt but never starts serving. The session's uc_server plays that other server.
+    # The fixture must not report ready on its answer.
+    real_popen = subprocess.Popen
+    child = (
+        "import os, pathlib, time\n"
+        "pathlib.Path(os.environ['UC_SERVER_CONFIGURATION_FOLDER'], 'token.txt').write_text('t')\n"
+        "time.sleep(60)\n"
+    )
+    monkeypatch.setattr(conftest, "port_is_taken", lambda port: False)
+    monkeypatch.setattr(conftest, "STARTUP_POLL_SECONDS", 0.01)
+    monkeypatch.setattr(
+        conftest.subprocess, "Popen",
+        lambda args, **kwargs: real_popen([sys.executable, "-c", child], **kwargs))
+    fixture = conftest.uc_server._get_wrapped_function()
+    with pytest.raises(Exception, match="took too long"):
         next(fixture(etc_conf_before_server={}))
