@@ -72,7 +72,7 @@ public HttpResponse createCatalog(CreateCatalog createCatalog) {
 }
 ```
 
-HTTP verb annotations (`@Post`, `@Get`, `@Patch`, `@Delete`) select the handler, and `@Param` binds query and path parameters. In this example, the decorator checks `@AuthorizeExpression` before calling `createCatalog`. Request and response bodies use generated model types such as `*Info`, `Create*` and `Update*`. The handler returns `HttpResponse.ofJson(...)` on success.
+Key points: HTTP verb annotations (`@Post`, `@Get`, `@Patch`, `@Delete`) with `@Param` for query/path params; `@AuthorizeExpression` runs before the body executes; request/response bodies are generated `*Info` / `Create*` / `Update*` model types; success returns `HttpResponse.ofJson(...)`.
 
 ### Module and package map
 

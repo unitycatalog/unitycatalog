@@ -2,6 +2,7 @@ package io.unitycatalog.server.service;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doThrow;
@@ -11,10 +12,13 @@ import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
+import com.linecorp.armeria.common.AggregatedHttpResponse;
 import com.linecorp.armeria.common.HttpMethod;
 import com.linecorp.armeria.common.HttpRequest;
+import com.linecorp.armeria.common.HttpStatus;
 import com.linecorp.armeria.common.util.SafeCloseable;
 import com.linecorp.armeria.server.ServiceRequestContext;
+import io.unitycatalog.server.TableHierarchy;
 import io.unitycatalog.server.auth.UnityCatalogAuthorizer;
 import io.unitycatalog.server.auth.decorator.ResultFilter;
 import io.unitycatalog.server.auth.decorator.UnityAccessDecorator;
@@ -22,7 +26,6 @@ import io.unitycatalog.server.exception.BaseException;
 import io.unitycatalog.server.exception.ErrorCode;
 import io.unitycatalog.server.persist.Repositories;
 import io.unitycatalog.server.persist.TableRepository;
-import io.unitycatalog.server.persist.TableRepository.TableHierarchy;
 import io.unitycatalog.server.utils.ServerProperties;
 import java.util.Optional;
 import java.util.UUID;
@@ -72,11 +75,18 @@ class TableServiceTest {
     }
     TableService service = newService(true);
     try (SafeCloseable ignored = pushResponseFilter()) {
-      assertThatThrownBy(() -> service.tableExists("catalog.schema.table"))
-          .isInstanceOfSatisfying(
-              BaseException.class,
-              error -> assertThat(error.getErrorCode()).isEqualTo(ErrorCode.UNAVAILABLE))
-          .hasMessage("Table changed while checking existence; retry the request.");
+      BaseException failure =
+          assertThrows(BaseException.class, () -> service.tableExists("catalog.schema.table"));
+      assertThat(failure.getErrorCode()).isEqualTo(ErrorCode.UNAVAILABLE);
+      assertThat(failure).hasMessage("Table changed while checking existence; retry the request.");
+      ServiceRequestContext context = ServiceRequestContext.current();
+      AggregatedHttpResponse response =
+          service
+              .exceptionHandler()
+              .handleException(context, context.request(), failure)
+              .aggregate()
+              .join();
+      assertThat(response.status()).isEqualTo(HttpStatus.SERVICE_UNAVAILABLE);
     }
     verify(filter, times(3)).authorizeResolved(any(TableHierarchy.class));
     verify(tables, times(4)).findTableHierarchy("catalog", "schema", "table");
@@ -168,8 +178,9 @@ class TableServiceTest {
     verify(filter, never()).completeAbsentResult();
   }
 
-  @Test
-  void allowedDecisionAfterRenameDoesNotConfirmTheOldName() {
+  @ParameterizedTest
+  @ValueSource(booleans = {false, true})
+  void renameDuringAuthorizationCompletesTheAbsentResult(boolean allowed) {
     AtomicBoolean renamed = new AtomicBoolean();
     TableHierarchy original = newHierarchy();
     when(tables.findTableHierarchy("catalog", "schema", "table"))
@@ -184,16 +195,49 @@ class TableServiceTest {
     doAnswer(
             invocation -> {
               renamed.set(true);
+              if (!allowed) {
+                throw new BaseException(ErrorCode.PERMISSION_DENIED, "Access denied.");
+              }
               return null;
             })
         .when(filter)
-        .authorizeResolved(any(TableHierarchy.class));
+        .authorizeResolved(original);
 
     try (SafeCloseable ignored = pushResponseFilter()) {
-      assertThat(service.tableExists("catalog.schema.table").aggregate().join().contentUtf8())
-          .isEqualTo("{\"table_exists\":false}");
+      AggregatedHttpResponse response =
+          service.tableExists("catalog.schema.table").aggregate().join();
+      assertThat(response.status()).isEqualTo(HttpStatus.OK);
+      assertThat(response.contentUtf8()).isEqualTo("{\"table_exists\":false}");
     }
     verify(filter).completeAbsentResult();
+    verify(tables, times(2)).findTableHierarchy("catalog", "schema", "table");
+  }
+
+  @Test
+  void validatesStoredLegacyNameWhenRecheckFindsItAbsent() {
+    String legacyName = "table+archive";
+    TableHierarchy original =
+        new TableHierarchy(
+            UUID.randomUUID(),
+            UUID.randomUUID(),
+            UUID.randomUUID(),
+            legacyName,
+            "catalog",
+            "schema");
+    when(tables.findTableHierarchy("catalog", "schema", legacyName))
+        .thenReturn(Optional.of(original))
+        .thenReturn(Optional.empty());
+    TableService service = newService(true);
+
+    try (SafeCloseable ignored = pushResponseFilter()) {
+      assertThatThrownBy(() -> service.tableExists("catalog.schema." + legacyName))
+          .isInstanceOfSatisfying(
+              BaseException.class,
+              error -> assertThat(error.getErrorCode()).isEqualTo(ErrorCode.INVALID_ARGUMENT));
+    }
+    verify(filter).authorizeResolved(original);
+    verify(filter, never()).completeAbsentResult();
+    verify(tables, times(2)).findTableHierarchy("catalog", "schema", legacyName);
   }
 
   private TableService newService(boolean authorizationEnabled) {

@@ -21,9 +21,8 @@ import java.lang.annotation.Target;
  * ResultFilter} instance and stores it in the request context. The service method retrieves this
  * filter and calls the appropriate authorization method.
  *
- * <p><b>Security Enforcement:</b> If a method is annotated with {@code @ResponseAuthorizeFilter}
- * but does not call the filter on successful responses, the decorator will throw a security
- * exception to prevent unauthorized data leakage.
+ * <p>The decorator rejects a successful response if the handler did not complete response
+ * authorization.
  *
  * <p><b>Usage Example:</b>
  *
@@ -54,12 +53,17 @@ public @interface ResponseAuthorizeFilter {
   /** How the handler authorizes its response. */
   Mode mode() default Mode.LIST;
 
+  /** How the handler completes response authorization and when the decorator checks access. */
   enum Mode {
     /** The handler filters a page of results. */
     LIST,
     /** The decorator pre-checks a single object when the BROWSE fallback is disabled. */
     SINGLE,
-    /** The handler resolves the object itself and may complete an absent lookup. */
+    /**
+     * The handler authorizes the resolved object or completes an absent lookup. Only the handler's
+     * authorization expression applies. The {@link ResponseAuthorizeFilter#browse()} fallback is
+     * unused.
+     */
     DEFERRED_SINGLE
   }
 

@@ -15,6 +15,7 @@ import com.linecorp.armeria.server.annotation.Get;
 import com.linecorp.armeria.server.annotation.Param;
 import com.linecorp.armeria.server.annotation.Patch;
 import com.linecorp.armeria.server.annotation.Post;
+import io.unitycatalog.server.TableHierarchy;
 import io.unitycatalog.server.auth.AuthorizeExpressions;
 import io.unitycatalog.server.auth.UnityCatalogAuthorizer;
 import io.unitycatalog.server.auth.annotation.AuthorizeExpression;
@@ -35,7 +36,6 @@ import io.unitycatalog.server.model.UpdateTable;
 import io.unitycatalog.server.persist.Repositories;
 import io.unitycatalog.server.persist.SchemaRepository;
 import io.unitycatalog.server.persist.TableRepository;
-import io.unitycatalog.server.persist.TableRepository.TableHierarchy;
 import io.unitycatalog.server.persist.dao.TableInfoDAO;
 import io.unitycatalog.server.utils.ServerProperties;
 import io.unitycatalog.server.utils.ValidationUtils;
@@ -43,6 +43,8 @@ import java.util.Optional;
 import lombok.SneakyThrows;
 
 public class TableService extends AuthorizedService implements UnityCatalogRestService {
+
+  private static final int MAX_TABLE_AUTHORIZATION_ATTEMPTS = 3;
 
   private final TableRepository tableRepository;
   private final SchemaRepository schemaRepository;
@@ -121,24 +123,19 @@ public class TableService extends AuthorizedService implements UnityCatalogRestS
 
   /** Checks a three-part name and authorizes the hierarchy returned by the lookup. */
   @Get("/{full_name}/exists")
-  @AuthorizeExpression(
-      "(" + AuthorizeExpressions.GET_TABLE + ") || " + AuthorizeExpressions.BROWSE_CATALOG)
+  @AuthorizeExpression(AuthorizeExpressions.CHECK_TABLE_EXISTS)
   @ResponseAuthorizeFilter(mode = DEFERRED_SINGLE)
   @AuthorizeResourceKey(METASTORE)
   public HttpResponse tableExists(@Param("full_name") String fullName) {
     String[] parts = ValidationUtils.splitFullName(fullName, 3, "Invalid table name: " + fullName);
     Optional<TableHierarchy> table =
         tableRepository.findTableHierarchy(parts[0], parts[1], parts[2]);
-    // Existing metadata may retain names accepted by older releases.
-    if (table.isEmpty()) {
-      for (String part : parts) {
-        ValidationUtils.validateSqlObjectName(part);
-      }
+    if (table.isPresent() && !serverProperties.isAuthorizationEnabled()) {
+      return HttpResponse.ofJson(new TableExistsResponse().tableExists(true));
     }
-    if (!serverProperties.isAuthorizationEnabled()) {
-      return HttpResponse.ofJson(new TableExistsResponse().tableExists(table.isPresent()));
-    }
-    for (int attempt = 0; attempt < 3 && table.isPresent(); attempt++) {
+    for (int attempt = 0;
+        attempt < MAX_TABLE_AUTHORIZATION_ATTEMPTS && table.isPresent();
+        attempt++) {
       TableHierarchy current = table.get();
       BaseException denial = null;
       try {
@@ -164,6 +161,10 @@ public class TableService extends AuthorizedService implements UnityCatalogRestS
     if (table.isPresent()) {
       throw new BaseException(
           ErrorCode.UNAVAILABLE, "Table changed while checking existence; retry the request.");
+    }
+    // Existing metadata may retain names accepted by older releases.
+    for (String part : parts) {
+      ValidationUtils.validateSqlObjectName(part);
     }
     completeAbsentResult();
     return HttpResponse.ofJson(new TableExistsResponse().tableExists(false));

@@ -3,6 +3,7 @@ package io.unitycatalog.server.persist;
 import static java.sql.Connection.TRANSACTION_READ_COMMITTED;
 import static java.sql.Connection.TRANSACTION_REPEATABLE_READ;
 
+import io.unitycatalog.server.TableHierarchy;
 import io.unitycatalog.server.delta.model.DeltaCommit;
 import io.unitycatalog.server.delta.model.DeltaLoadTableResponse;
 import io.unitycatalog.server.delta.model.DeltaMaintenanceOperation;
@@ -95,15 +96,6 @@ public class TableRepository {
       DataSourceFormat dataSourceFormat,
       String metadataLocation,
       String storageLocation) {}
-
-  /** Table and parent identities and canonical names captured in the same lookup. */
-  public record TableHierarchy(
-      UUID tableId,
-      UUID catalogId,
-      UUID schemaId,
-      String tableName,
-      String catalogName,
-      String schemaName) {}
 
   /**
    * Retrieves the storage location for a table or staging table by its ID, plus the table type.

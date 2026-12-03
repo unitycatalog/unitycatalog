@@ -230,7 +230,7 @@ public class SdkTableExistsAccessControlTest extends SdkAccessControlBaseCRUDTes
         new ResultFilter(
             new UnityAccessEvaluator(racing, true),
             regularUserId,
-            "(" + AuthorizeExpressions.GET_TABLE + ") || " + AuthorizeExpressions.BROWSE_CATALOG,
+            AuthorizeExpressions.CHECK_TABLE_EXISTS,
             "",
             Map.of(
                 io.unitycatalog.server.model.SecurableType.METASTORE,

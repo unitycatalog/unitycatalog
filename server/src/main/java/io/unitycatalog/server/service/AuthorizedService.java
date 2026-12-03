@@ -1,6 +1,7 @@
 package io.unitycatalog.server.service;
 
 import com.linecorp.armeria.server.ServiceRequestContext;
+import io.unitycatalog.server.TableHierarchy;
 import io.unitycatalog.server.auth.UnityCatalogAuthorizer;
 import io.unitycatalog.server.auth.decorator.KeyMapper;
 import io.unitycatalog.server.auth.decorator.ResultFilter;
@@ -11,7 +12,6 @@ import io.unitycatalog.server.exception.ErrorCode;
 import io.unitycatalog.server.model.SecurableType;
 import io.unitycatalog.server.persist.MetastoreRepository;
 import io.unitycatalog.server.persist.Repositories;
-import io.unitycatalog.server.persist.TableRepository.TableHierarchy;
 import io.unitycatalog.server.persist.UserRepository;
 import io.unitycatalog.server.persist.model.DeletedResource;
 import io.unitycatalog.server.utils.IdentityUtils;

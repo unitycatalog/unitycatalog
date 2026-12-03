@@ -21,6 +21,7 @@ import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
+import io.unitycatalog.server.TableHierarchy;
 import io.unitycatalog.server.auth.AuthorizeExpressions;
 import io.unitycatalog.server.auth.UnityCatalogAuthorizer;
 import io.unitycatalog.server.auth.annotation.ResponseAuthorizeFilter.Mode;
@@ -28,8 +29,8 @@ import io.unitycatalog.server.exception.BaseException;
 import io.unitycatalog.server.exception.ErrorCode;
 import io.unitycatalog.server.model.CatalogInfo;
 import io.unitycatalog.server.model.RegisteredModelInfo;
+import io.unitycatalog.server.model.SecurableType;
 import io.unitycatalog.server.model.TableInfo;
-import io.unitycatalog.server.persist.TableRepository.TableHierarchy;
 import io.unitycatalog.server.persist.model.Privileges;
 import java.util.ArrayList;
 import java.util.HashMap;
@@ -176,35 +177,69 @@ class ResultFilterTest {
   }
 
   @Test
-  void resolvedAuthorizationPreservesRequestBindings() throws Exception {
+  void resolvedAuthorizationPreservesMatchingRequestBindings() throws Exception {
     UnityCatalogAuthorizer authorizer = mock(UnityCatalogAuthorizer.class);
     KeyMapper keyMapper = mock(KeyMapper.class);
     UUID principal = UUID.randomUUID();
+    UUID metastore = UUID.randomUUID();
     UUID catalog = UUID.randomUUID();
+    UUID schema = UUID.randomUUID();
+    UUID table = UUID.randomUUID();
+    when(authorizer.authorize(principal, METASTORE, metastore, OWNER)).thenReturn(true);
     when(authorizer.authorize(principal, CATALOG, catalog, BROWSE)).thenReturn(true);
     ResultFilter filter =
         new ResultFilter(
             new UnityAccessEvaluator(authorizer, true),
             principal,
-            "#expected && #authorize(#principal, #catalog, BROWSE)",
+            "#expected && #authorize(#principal, #metastore, OWNER) && #authorize(#principal,"
+                + " #catalog, BROWSE)",
             "",
-            Map.of(CATALOG, catalog),
+            Map.of(METASTORE, metastore, CATALOG, catalog, SCHEMA, schema, TABLE, table),
             Map.of("expected", true),
             keyMapper,
             Mode.DEFERRED_SINGLE);
 
     filter.authorizeResolved(
+        new TableHierarchy(table, catalog, schema, "orders", "analytics", "reports"));
+
+    assertThat(filter.wasCalled()).isTrue();
+    verify(authorizer).authorize(principal, METASTORE, metastore, OWNER);
+    verify(authorizer).authorize(principal, CATALOG, catalog, BROWSE);
+    verifyNoInteractions(keyMapper);
+  }
+
+  @ParameterizedTest
+  @EnumSource(
+      value = SecurableType.class,
+      names = {"TABLE", "SCHEMA", "CATALOG"})
+  void resolvedAuthorizationRejectsConflictingRequestBindings(SecurableType type) {
+    UnityAccessEvaluator evaluator = mock(UnityAccessEvaluator.class);
+    ResultFilter filter =
+        new ResultFilter(
+            evaluator,
+            UUID.randomUUID(),
+            "true",
+            "",
+            Map.of(type, UUID.randomUUID()),
+            Map.of(),
+            mock(KeyMapper.class),
+            Mode.DEFERRED_SINGLE);
+    TableHierarchy hierarchy =
         new TableHierarchy(
             UUID.randomUUID(),
             UUID.randomUUID(),
             UUID.randomUUID(),
             "orders",
             "analytics",
-            "reports"));
+            "reports");
 
-    assertThat(filter.wasCalled()).isTrue();
-    verify(authorizer).authorize(principal, CATALOG, catalog, BROWSE);
-    verifyNoInteractions(keyMapper);
+    assertThatThrownBy(() -> filter.authorizeResolved(hierarchy))
+        .isInstanceOfSatisfying(
+            BaseException.class,
+            error -> assertThat(error.getErrorCode()).isEqualTo(ErrorCode.INTERNAL))
+        .hasMessage("Conflicting resource bindings for authorization.");
+    assertThat(filter.wasCalled()).isFalse();
+    verifyNoInteractions(evaluator);
   }
 
   @Test

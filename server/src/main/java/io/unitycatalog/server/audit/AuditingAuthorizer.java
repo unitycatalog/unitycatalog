@@ -1,8 +1,8 @@
 package io.unitycatalog.server.audit;
 
+import io.unitycatalog.server.TableHierarchy;
 import io.unitycatalog.server.auth.UnityCatalogAuthorizer;
 import io.unitycatalog.server.model.SecurableType;
-import io.unitycatalog.server.persist.TableRepository.TableHierarchy;
 import io.unitycatalog.server.persist.model.Privileges;
 import java.util.List;
 import java.util.Map;

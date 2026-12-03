@@ -404,9 +404,18 @@ public class UnityAccessDecorator implements DecoratingHttpServiceFunction {
       // beforeRequestRan is already confirmed by the base class, so resultFilter is non-null here.
       // Require a filtering, resolved-ID, or explicit absent-result completion call.
       if (!resultFilter.wasCalled()) {
+        Mode mode = method().getAnnotation(ResponseAuthorizeFilter.class).mode();
+        String expectedCall =
+            switch (mode) {
+              case LIST -> "applyResponseFilter";
+              case SINGLE -> "applyGetResponseFilter";
+              case DEFERRED_SINGLE -> "authorizeResolved or completeAbsentResult";
+            };
         LOGGER.error(
-            "SECURITY VIOLATION: Method {} did not complete response authorization",
-            method().getName());
+            "SECURITY VIOLATION: Method {} did not complete {} response authorization. Call {}.",
+            method().getName(),
+            mode,
+            expectedCall);
         throw new BaseException(ErrorCode.PERMISSION_DENIED, ERR_AUTH_NOT_EXECUTED);
       }
     }

@@ -12,6 +12,7 @@ import static io.unitycatalog.server.model.SecurableType.VOLUME;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatExceptionOfType;
 
+import io.unitycatalog.server.TableHierarchy;
 import io.unitycatalog.server.exception.BaseException;
 import io.unitycatalog.server.exception.ErrorCode;
 import io.unitycatalog.server.model.AwsIamRoleRequest;
@@ -163,6 +164,31 @@ public class OpaInputBuilderTest {
     assertInput(TABLE, staging, parents);
     assertInput(CREDENTIAL, credential, List.of());
     assertInput(EXTERNAL_LOCATION, location, List.of());
+  }
+
+  @Test
+  void capturedHierarchyChecksTableIdsAndResolvesMetastoreFromStorage() {
+    TableHierarchy hierarchy =
+        new TableHierarchy(
+            UUID.randomUUID(),
+            catalog.getId(),
+            schema.getId(),
+            "orders",
+            catalog.getName(),
+            schema.getName());
+    MetastoreDAO metastore = MetastoreDAO.builder().id(UUID.randomUUID()).build();
+
+    assertThatExceptionOfType(BaseException.class)
+        .isThrownBy(() -> inputBuilder.build(user.getId(), TABLE, metastore.getId(), hierarchy))
+        .withCauseInstanceOf(IllegalArgumentException.class)
+        .satisfies(error -> assertThat(error.getErrorCode()).isEqualTo(ErrorCode.INTERNAL));
+    assertThatExceptionOfType(BaseException.class)
+        .isThrownBy(() -> inputBuilder.build(user.getId(), METASTORE, metastore.getId(), hierarchy))
+        .satisfies(error -> assertThat(error.getErrorCode()).isEqualTo(ErrorCode.NOT_FOUND));
+
+    persist(metastore);
+    assertThat(inputBuilder.build(user.getId(), METASTORE, metastore.getId(), hierarchy))
+        .isEqualTo(inputBuilder.build(user.getId(), METASTORE, metastore.getId()));
   }
 
   @Test

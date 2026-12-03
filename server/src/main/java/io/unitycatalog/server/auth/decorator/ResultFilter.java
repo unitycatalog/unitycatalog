@@ -5,6 +5,7 @@ import static io.unitycatalog.server.model.SecurableType.REGISTERED_MODEL;
 import static io.unitycatalog.server.model.SecurableType.SCHEMA;
 import static io.unitycatalog.server.model.SecurableType.TABLE;
 
+import io.unitycatalog.server.TableHierarchy;
 import io.unitycatalog.server.auth.annotation.ResponseAuthorizeFilter;
 import io.unitycatalog.server.auth.annotation.ResponseAuthorizeFilter.Mode;
 import io.unitycatalog.server.exception.BaseException;
@@ -18,7 +19,6 @@ import io.unitycatalog.server.model.SchemaInfo;
 import io.unitycatalog.server.model.SecurableType;
 import io.unitycatalog.server.model.TableInfo;
 import io.unitycatalog.server.model.VolumeInfo;
-import io.unitycatalog.server.persist.TableRepository.TableHierarchy;
 import io.unitycatalog.server.persist.dao.TableInfoDAO;
 import io.unitycatalog.server.service.AuthorizedService;
 import java.util.HashMap;
@@ -58,6 +58,7 @@ public class ResultFilter {
   private final AtomicBoolean called;
   private final Mode mode;
 
+  /** Creates a response filter for a list handler. */
   public ResultFilter(
       UnityAccessEvaluator evaluator,
       UUID principalId,
@@ -77,6 +78,7 @@ public class ResultFilter {
         Mode.LIST);
   }
 
+  /** Binds the handler's authorization mode and the resources resolved from this request. */
   public ResultFilter(
       UnityAccessEvaluator evaluator,
       UUID principalId,
@@ -102,7 +104,6 @@ public class ResultFilter {
    *
    * <p>Each item supplies its own ID. The request normally supplies the parent IDs. Registered
    * model lists without parent filters resolve those IDs from the model's catalog and schema names.
-   * Deferred single-object handlers supply the matching object and parent IDs directly.
    *
    * <p>Explicit denials and 4xx {@link BaseException}s filter out the item. Unexpected errors fail
    * the request so a failed authorization check cannot look like a successful list.
@@ -196,21 +197,27 @@ public class ResultFilter {
    *
    * @param hierarchy the table and parent IDs and names captured by the repository
    * @throws BaseException with PERMISSION_DENIED if the mode is not deferred or the expression
-   *     denies access
+   *     denies access, or INTERNAL if a request-bound ID conflicts with the hierarchy
    */
   public void authorizeResolved(TableHierarchy hierarchy) {
     requireDeferredSingle();
+    Map<SecurableType, UUID> combined = new HashMap<>(resourceIds);
+    Map<SecurableType, UUID> captured =
+        Map.of(
+            TABLE,
+            hierarchy.tableId(),
+            CATALOG,
+            hierarchy.catalogId(),
+            SCHEMA,
+            hierarchy.schemaId());
+    for (var entry : captured.entrySet()) {
+      UUID boundId = combined.put(entry.getKey(), entry.getValue());
+      if (boundId != null && !boundId.equals(entry.getValue())) {
+        throw new BaseException(
+            ErrorCode.INTERNAL, "Conflicting resource bindings for authorization.");
+      }
+    }
     called.set(true);
-    Map<SecurableType, UUID> combined =
-        new HashMap<>(
-            Map.of(
-                TABLE,
-                hierarchy.tableId(),
-                CATALOG,
-                hierarchy.catalogId(),
-                SCHEMA,
-                hierarchy.schemaId()));
-    combined.putAll(resourceIds);
     boolean allowed;
     try {
       allowed =
