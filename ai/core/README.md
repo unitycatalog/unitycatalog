@@ -163,6 +163,8 @@ function_info = uc_client.create_wrapped_function(
 )
 ```
 
+The helpers are defined at the top of the stored function body, before any import in the primary function runs. Their parameter and return annotations are stored as strings, as with `from __future__ import annotations`, so a helper annotated with a type such as `List[int]` or `datetime.date` can be defined without importing it. A helper's decorators and default values are evaluated when it is defined, so they can only use built-in names and helpers listed before it.
+
 #### Retrieving a UC Function
 
 To retrieve details of a specific UC function, use the get_function method with the full function name in the format `<catalog>.<schema>.<function_name>`:

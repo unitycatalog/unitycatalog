@@ -38,9 +38,11 @@ from unitycatalog.ai.core.client import (
 from unitycatalog.ai.core.executor.common import SANDBOX_UNSUPPORTED_MESSAGE
 from unitycatalog.ai.core.executor.local import run_in_sandbox, run_in_sandbox_async
 from unitycatalog.ai.core.types import Variant
+from unitycatalog.ai.core.utils.callable_utils_oss import generate_wrapped_function_info
 from unitycatalog.ai.core.utils.execution_utils import load_function_from_string
 from unitycatalog.ai.test_utils.function_utils import (
     CATALOG,
+    TYPED_HELPERS,
     async_int_func,
     int_func_no_doc,
     int_func_with_doc,
@@ -49,6 +51,7 @@ from unitycatalog.ai.test_utils.function_utils import (
     str_func_with_doc,
     wrap_func_no_doc,
     wrap_func_with_doc,
+    wrap_typed_helpers,
 )
 from unitycatalog.client import (
     ApiClient,
@@ -1670,6 +1673,21 @@ async def test_create_wrapped_function_rejects_async_function(mocked_store_clien
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("use_async", [False, True])
+async def test_wrapped_function_with_annotated_helpers_executes(mocked_store_client, use_async):
+    full_name = f"{CATALOG}.{SCHEMA}.wrap_typed_helpers"
+    info = generate_wrapped_function_info(wrap_typed_helpers, TYPED_HELPERS)
+    serve_functions(
+        mocked_store_client,
+        stored_python_function(full_name, info.routine_definition, info.data_type, info.parameters),
+    )
+
+    result = await execute(mocked_store_client, use_async, full_name, {"values": [1, 2, 3]})
+
+    assert (result.error, result.value) == (None, 22)
+
+
+@pytest.mark.asyncio
 async def test_function_with_invalid_list_return_type(uc_client):
     def func_with_invalid_list_return(a: int) -> List:
         """A function returning a list without specifying the element type."""
@@ -1788,7 +1806,7 @@ async def test_create_wrapped_function_async_with_doc(uc_client: UnitycatalogFun
     assert func_info.comment == "A function that takes two arguments and returns a string."
 
     expected_definition = textwrap.dedent("""\
-        def int_func_with_doc(a: int) -> int:
+        def int_func_with_doc(a: 'int') -> 'int':
             \"\"\"
         A function that takes an integer and returns an integer.
 
@@ -1800,7 +1818,7 @@ async def test_create_wrapped_function_async_with_doc(uc_client: UnitycatalogFun
         \"\"\"
             return a + 10
 
-        def str_func_with_doc(b: str) -> str:
+        def str_func_with_doc(b: 'str') -> 'str':
             \"\"\"
         A function that takes a string and returns a string.
 

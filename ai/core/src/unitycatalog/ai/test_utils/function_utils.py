@@ -7,7 +7,7 @@ import json
 import logging
 import uuid
 from contextlib import contextmanager
-from typing import Any, AsyncIterator, Callable, Generator, NamedTuple, Optional
+from typing import Any, AsyncIterator, Callable, Dict, Generator, List, NamedTuple, Optional
 from unittest import mock
 
 from databricks.sdk.service.catalog import (
@@ -402,6 +402,55 @@ def wrap_func_with_doc(a: int, b: str) -> str:
     func2 = str_func_with_doc(b)
 
     return f"{func1} {func2}"
+
+
+def doubled(func):
+    def run(*args, **kwargs):
+        return 2 * func(*args, **kwargs)
+
+    run.__wrapped__ = func
+    return run
+
+
+@doubled
+def typed_sum(
+    values: List[int],  # values: List[int]
+    /,
+    start: int = len("ab"),
+    *dates: datetime.date,
+    scale: decimal.Decimal = 1,
+    **weights: Dict[
+        str,
+        int,
+    ],
+) -> Optional[int]:
+    def total(xs: List[int]) -> int:
+        return sum(xs)
+
+    return (total(values) + start) * scale
+
+
+async def async_typed_sum(values: List[int], label: str = "é", start: int = 0) -> int:
+    return sum(values) + start
+
+
+def wrap_typed_helpers(values: List[int]) -> int:
+    """
+    Calls helpers annotated with types that this function imports.
+
+    Args:
+        values: The values to add.
+
+    Returns:
+        The combined sums.
+    """
+    import asyncio
+    from typing import Dict, List, Optional  # noqa: F401
+
+    return typed_sum(values) + asyncio.run(async_typed_sum(values))
+
+
+TYPED_HELPERS = [doubled, typed_sum, async_typed_sum]
 
 
 async def async_int_func(a: int) -> int:

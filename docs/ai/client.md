@@ -222,6 +222,8 @@ This API in-lines the helper functions (`a` and `b`) into the primary function (
 
 The primary function must be a regular `def`. A helper can be an `async def` as long as the primary function runs it, for example with `asyncio.run`.
 
+The helpers are defined at the top of the stored function body, before any import in the primary function runs. Their parameter and return annotations are stored as strings, as with `from __future__ import annotations`, so a helper annotated with a type such as `List[int]` or `datetime.date` can be defined without importing it. A helper's decorators and default values are evaluated when it is defined, so they can only use built-in names and helpers listed before it.
+
 #### Testing a function
 
 Before attempting to use the function within an Agent integration, you can validate that the function is behaving as

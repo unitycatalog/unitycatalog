@@ -1,3 +1,4 @@
+import inspect
 import re
 import textwrap
 
@@ -13,6 +14,7 @@ from unitycatalog.ai.core.utils.callable_utils_oss import generate_wrapped_funct
 from unitycatalog.ai.core.utils.execution_utils import load_function_from_string
 from unitycatalog.ai.test_utils.function_utils import (
     ASYNC_FUNCTION_ERROR,
+    TYPED_HELPERS,
     async_int_func,
     int_func_no_doc,
     int_func_with_doc,
@@ -20,6 +22,7 @@ from unitycatalog.ai.test_utils.function_utils import (
     str_func_with_doc,
     wrap_func_no_doc,
     wrap_func_with_doc,
+    wrap_typed_helpers,
 )
 
 skip_pydantic_v1 = pytest.mark.skipif(
@@ -41,8 +44,8 @@ def test_extract_wrapped_functions():
     function_content_with_doc = extract_wrapped_functions([int_func_with_doc, str_func_with_doc])
 
     assert function_content_with_doc == (
-        'def int_func_with_doc(a: int) -> int:\n    """\n    A function that takes an integer and returns an integer.\n\n    Args:\n        a: An integer.\n\n    Returns:\n        An integer.\n    """\n    return a + 10\n\n'
-        'def str_func_with_doc(b: str) -> str:\n    """\n    A function that takes a string and returns a string.\n\n    Args:\n        b: A string.\n\n    Returns:\n        A string.\n    """\n    return f"str value: {b}"\n'
+        'def int_func_with_doc(a: \'int\') -> \'int\':\n    """\n    A function that takes an integer and returns an integer.\n\n    Args:\n        a: An integer.\n\n    Returns:\n        An integer.\n    """\n    return a + 10\n\n'
+        'def str_func_with_doc(b: \'str\') -> \'str\':\n    """\n    A function that takes a string and returns a string.\n\n    Args:\n        b: A string.\n\n    Returns:\n        A string.\n    """\n    return f"str value: {b}"\n'
     )
 
 
@@ -57,6 +60,41 @@ Thanks.
         'def render_letter(name):\n    template = """Dear {name},\nThanks.\n"""\n'
         "    return template.format(name=name)\n"
     )
+
+
+def test_extract_wrapped_functions_keeps_class_as_written():
+    class Point:
+        x: int = 0
+
+    assert extract_wrapped_functions([Point]) == "class Point:\n    x: int = 0\n"
+
+
+def test_extract_wrapped_functions_quotes_annotations_of_helper_signatures():
+    assert extract_wrapped_functions(TYPED_HELPERS) == textwrap.dedent("""\
+        def doubled(func):
+            def run(*args, **kwargs):
+                return 2 * func(*args, **kwargs)
+
+            run.__wrapped__ = func
+            return run
+
+        @doubled
+        def typed_sum(
+            values: 'List[int]',  # values: List[int]
+            /,
+            start: 'int' = len("ab"),
+            *dates: 'datetime.date',
+            scale: 'decimal.Decimal' = 1,
+            **weights: 'Dict[str, int]',
+        ) -> 'Optional[int]':
+            def total(xs: List[int]) -> int:
+                return sum(xs)
+
+            return (total(values) + start) * scale
+
+        async def async_typed_sum(values: 'List[int]', label: 'str' = "é", start: 'int' = 0) -> 'int':
+            return sum(values) + start
+        """)
 
 
 # --------------------------
@@ -110,7 +148,7 @@ def test_generated_wrapped_function_info_with_doc():
     assert (
         func_info.routine_definition
         == """
-def int_func_with_doc(a: int) -> int:
+def int_func_with_doc(a: 'int') -> 'int':
     \"\"\"
 A function that takes an integer and returns an integer.
 
@@ -122,7 +160,7 @@ Returns:
 \"\"\"
     return a + 10
 
-def str_func_with_doc(b: str) -> str:
+def str_func_with_doc(b: 'str') -> 'str':
     \"\"\"
 A function that takes a string and returns a string.
 
@@ -193,7 +231,7 @@ def test_generate_wrapped_sql_function_body_with_doc():
         LANGUAGE PYTHON
         COMMENT 'A function that takes two arguments and returns a string.'
         AS $$
-            def int_func_with_doc(a: int) -> int:
+            def int_func_with_doc(a: 'int') -> 'int':
                 \"\"\"
             A function that takes an integer and returns an integer.
 
@@ -205,7 +243,7 @@ def test_generate_wrapped_sql_function_body_with_doc():
             \"\"\"
                 return a + 10
 
-            def str_func_with_doc(b: str) -> str:
+            def str_func_with_doc(b: 'str') -> 'str':
                 \"\"\"
             A function that takes a string and returns a string.
 
@@ -258,19 +296,24 @@ def run_async_helper(a: int) -> int:
     return asyncio.run(async_int_func(a))
 
 
-def _load_stored_function(body: str):
-    return load_function_from_string(
-        "def run_async_helper(a: int) -> int:\n" + textwrap.indent(body, "    "),
-        register_function=False,
+def _run_stored_bodies(primary, helpers, *args):
+    oss_body = generate_wrapped_function_info(primary, helpers).routine_definition
+    sql_statement = generate_wrapped_sql_function_body(
+        primary, helpers, "test_catalog", "test_schema"
     )
+    sql_body = textwrap.dedent(sql_statement.split("AS $$\n", 1)[1].rsplit("\n$$", 1)[0])
+    header = f"def {primary.__name__}({', '.join(inspect.signature(primary).parameters)}):\n"
+    return [
+        load_function_from_string(header + textwrap.indent(body, "    "), register_function=False)(
+            *args
+        )
+        for body in (oss_body, sql_body)
+    ]
 
 
 def test_async_helper_run_by_regular_primary_is_stored_and_runs():
-    oss_body = generate_wrapped_function_info(run_async_helper, [async_int_func]).routine_definition
-    sql_statement = generate_wrapped_sql_function_body(
-        run_async_helper, [async_int_func], "test_catalog", "test_schema"
-    )
-    sql_body = sql_statement.split("AS $$\n", 1)[1].rsplit("\n$$", 1)[0]
+    assert _run_stored_bodies(run_async_helper, [async_int_func], 1) == [11, 11]
 
-    assert _load_stored_function(oss_body)(1) == 11
-    assert _load_stored_function(textwrap.dedent(sql_body))(1) == 11
+
+def test_helpers_with_annotations_are_stored_and_run():
+    assert _run_stored_bodies(wrap_typed_helpers, TYPED_HELPERS, [1, 2, 3]) == [22, 22]

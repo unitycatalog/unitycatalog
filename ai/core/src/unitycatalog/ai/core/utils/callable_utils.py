@@ -2,6 +2,7 @@ import ast
 import datetime
 import functools
 import inspect
+import itertools
 import json
 import re
 import warnings
@@ -214,10 +215,43 @@ def extract_function_body(func: Callable[..., Any]) -> tuple[str, int]:
     return extractor.function_body, extractor.indent_unit
 
 
+def _quote_annotations(source: str) -> str:
+    """
+    Turns the parameter and return annotations of the function defined in `source` into string
+    literals, as `from __future__ import annotations` would, and keeps the rest of the source as
+    written.
+
+    Helpers are defined at the top of the primary function's body, so their annotations would
+    otherwise be evaluated before any import in that body runs. Functions nested in a helper are
+    left as they are, since their annotations are only evaluated when the helper runs.
+
+    Args:
+        source: The dedented source of a wrapped callable.
+
+    Returns:
+        The source with quoted annotations, or `source` itself if it does not define a function.
+    """
+    node = ast.parse(source).body[0]
+    if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+        return source
+    arguments = [arg for arg in ast.walk(node.args) if isinstance(arg, ast.arg)]
+    annotations = filter(None, [*(arg.annotation for arg in arguments), node.returns])
+    # AST column offsets count UTF-8 bytes, so the source is edited as bytes.
+    code = source.encode()
+    line_starts = [0, *itertools.accumulate(map(len, code.splitlines(keepends=True)))]
+    for annotation in sorted(annotations, key=lambda a: (a.lineno, a.col_offset), reverse=True):
+        start = line_starts[annotation.lineno - 1] + annotation.col_offset
+        end = line_starts[annotation.end_lineno - 1] + annotation.end_col_offset
+        code = code[:start] + repr(ast.unparse(annotation)).encode() + code[end:]
+    return code.decode()
+
+
 def extract_wrapped_functions(functions: list[Callable[..., Any]]) -> str:
     """
-    Extracts the contents of callables that will be wrapped without modification or metadata extraction
-    for the purposes of in-lining their definitions into a wrapper function that will be registered to UC.
+    Extracts the contents of callables that will be wrapped for the purposes of in-lining their
+    definitions into a wrapper function that will be registered to UC. The parameter and return
+    annotations of each function are turned into string literals, and the rest of its source is
+    kept as written.
 
     Args:
         functions: List of callables to extract.
@@ -233,7 +267,7 @@ def extract_wrapped_functions(functions: list[Callable[..., Any]]) -> str:
     sources = []
     for func in functions:
         src, _ = inspect.getsourcelines(func)
-        sources.append(dedent_code("".join(src)))
+        sources.append(_quote_annotations(dedent_code("".join(src))))
     return "\n".join(sources)
 
 
