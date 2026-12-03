@@ -957,7 +957,15 @@ async def local_execution_client():
     await client.close_async()
 
 
-def repr_arg_function_info(type_name: str, type_text: str) -> FunctionInfo:
+def repr_arg_function_info(
+    type_name: str, type_text: str, type_json_type: Union[str, Dict[str, Any], None] = None
+) -> FunctionInfo:
+    type_json = {
+        "name": "x",
+        "type": type_json_type or type_text,
+        "nullable": False,
+        "metadata": {},
+    }
     return FunctionInfo(
         name="repr_arg",
         catalog_name=CATALOG,
@@ -969,7 +977,7 @@ def repr_arg_function_info(type_name: str, type_text: str) -> FunctionInfo:
                     name="x",
                     type_name=type_name,
                     type_text=type_text,
-                    type_json=f'{{"name":"x","type":"{type_text}","nullable":false,"metadata":{{}}}}',
+                    type_json=json.dumps(type_json),
                     position=0,
                 )
             ]
@@ -1061,6 +1069,162 @@ async def test_execute_function_rejects_invalid_json_arguments(
             await local_execution_client.execute_function_async(
                 function_info.full_name, {"x": param_value}
             )
+
+
+def array_type(element_type):
+    return {"type": "array", "elementType": element_type, "containsNull": True}
+
+
+def map_type(key_type, value_type):
+    return {"type": "map", "keyType": key_type, "valueType": value_type, "valueContainsNull": True}
+
+
+def struct_type(**field_types):
+    return {
+        "type": "struct",
+        "fields": [
+            {"name": name, "type": field_type, "nullable": True, "metadata": {}}
+            for name, field_type in field_types.items()
+        ],
+    }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("type_name", "type_json_type", "param_value", "expected"),
+    [
+        (
+            "ARRAY",
+            array_type("date"),
+            ["2026-01-11", None],
+            [datetime.date(2026, 1, 11), None],
+        ),
+        (
+            "ARRAY",
+            array_type("timestamp"),
+            ("2026-01-11T05:00:00Z",),
+            (datetime.datetime(2026, 1, 11, 5, tzinfo=datetime.timezone.utc),),
+        ),
+        (
+            "ARRAY",
+            array_type("decimal(10,2)"),
+            [decimal.Decimal("1.10")],
+            [decimal.Decimal("1.10")],
+        ),
+        (
+            "MAP",
+            map_type("string", "decimal(10,2)"),
+            {"a": "1.10", "b": 2, "c": None},
+            {"a": decimal.Decimal("1.10"), "b": decimal.Decimal("2"), "c": None},
+        ),
+        (
+            "MAP",
+            map_type("date", "binary"),
+            {"2026-01-11": "aGk="},
+            {datetime.date(2026, 1, 11): b"hi"},
+        ),
+        (
+            "MAP",
+            map_type("string", array_type("timestamp_ntz")),
+            {"k": ["2026-01-11T05:00:00"]},
+            {"k": [datetime.datetime(2026, 1, 11, 5)]},
+        ),
+        (
+            "ARRAY",
+            array_type(struct_type(d="date", b="binary")),
+            [{"d": "2026-01-11", "b": "aGk="}, None],
+            [{"d": datetime.date(2026, 1, 11), "b": b"hi"}, None],
+        ),
+        (
+            "STRUCT",
+            struct_type(m=map_type("string", "date"), s="string"),
+            {"m": {"k": "2026-01-11"}, "s": "2026-01-11", "extra": "2026-01-11"},
+            {"m": {"k": datetime.date(2026, 1, 11)}, "s": "2026-01-11", "extra": "2026-01-11"},
+        ),
+    ],
+)
+async def test_execute_function_converts_nested_json_arguments(
+    local_execution_client, type_name, type_json_type, param_value, expected
+):
+    function_info = repr_arg_function_info(type_name, type_name.lower(), type_json_type)
+    with mock.patch.object(local_execution_client, "get_function", return_value=function_info):
+        result = local_execution_client.execute_function(
+            function_info.full_name, {"x": param_value}
+        )
+        async_result = await local_execution_client.execute_function_async(
+            function_info.full_name, {"x": param_value}
+        )
+
+    assert result.error is None
+    assert result.value == repr(expected)
+    assert async_result.value == repr(expected)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("type_name", "type_json_type", "param_value", "message"),
+    [
+        ("ARRAY", array_type("date"), ["2026-01-11", "2026-13-01"], "x[1] should be of type DATE"),
+        (
+            "MAP",
+            map_type("string", "decimal(10,2)"),
+            {"a": "abc"},
+            "x['a'] should be of type DECIMAL(10,2)",
+        ),
+        ("MAP", map_type("date", "string"), {"today": "v"}, "x key 'today' should be of type DATE"),
+        (
+            "ARRAY",
+            array_type(struct_type(b="binary")),
+            [{"b": "not base64!"}],
+            "x[0].b should be of type BINARY",
+        ),
+    ],
+)
+async def test_execute_function_rejects_invalid_nested_json_arguments(
+    local_execution_client, type_name, type_json_type, param_value, message
+):
+    function_info = repr_arg_function_info(type_name, type_name.lower(), type_json_type)
+    with mock.patch.object(local_execution_client, "get_function", return_value=function_info):
+        with pytest.raises(ValueError, match=rf"^Parameter {re.escape(message)}, but got invalid"):
+            local_execution_client.execute_function(function_info.full_name, {"x": param_value})
+        with pytest.raises(ValueError, match=rf"^Parameter {re.escape(message)}, but got invalid"):
+            await local_execution_client.execute_function_async(
+                function_info.full_name, {"x": param_value}
+            )
+
+
+@pytest.mark.asyncio
+async def test_execute_function_converts_nested_json_arguments_of_python_function(
+    mocked_store_client,
+):
+    def latest_price(prices: Dict[datetime.date, List[decimal.Decimal]]) -> str:
+        """
+        Returns the latest day and its prices.
+
+        Args:
+            prices: The prices by day.
+        """
+        latest = max(prices)
+        return repr((latest, prices[latest]))
+
+    async def store(create_function_request, **_):
+        function_info = create_function_request.function_info
+        return FunctionInfo.from_dict(
+            {**function_info.to_dict(), "full_name": f"{CATALOG}.{SCHEMA}.latest_price"}
+        )
+
+    mocked_store_client.uc.functions_client.create_function.side_effect = store
+    function_info = mocked_store_client.create_python_function(
+        func=latest_price, catalog=CATALOG, schema=SCHEMA, replace=True
+    )
+    mocked_store_client.uc.functions_client.get_function.return_value = function_info
+
+    result = mocked_store_client.execute_function(
+        function_info.full_name, {"prices": {"2026-01-11": [1.5], "2026-01-02": [9]}}
+    )
+
+    assert result.error is None
+    assert result.value == repr((datetime.date(2026, 1, 11), [decimal.Decimal("1.5")]))
 
 
 @pytest.mark.asyncio

@@ -4,6 +4,7 @@ import base64
 import concurrent.futures
 import datetime
 import decimal
+import json
 import logging
 import os
 import threading
@@ -1086,7 +1087,7 @@ class UnitycatalogFunctionClient(BaseFunctionClient):
         the argument or it came from the default.
         """
         input_params = (function_info.input_params and function_info.input_params.parameters) or []
-        param_types = {param.name: param.type_name for param in input_params}
+        param_types = {param.name: _parameter_type(param) for param in input_params}
         arguments = process_function_parameter_defaults(function_info, parameters)
         return {
             name: convert_json_argument(name, value, param_types.get(name))
@@ -1323,7 +1324,15 @@ def validate_input_parameter(
     return parameter
 
 
-def convert_json_argument(name: str, value: Any, column_type: Optional[str]) -> Any:
+def _parameter_type(param: FunctionParameterInfo) -> Union[str, Dict[str, Any]]:
+    if param.type_name in ("ARRAY", "MAP", "STRUCT"):
+        return json.loads(param.type_json)["type"]
+    return param.type_name
+
+
+def convert_json_argument(
+    name: str, value: Any, column_type: Union[str, Dict[str, Any], None]
+) -> Any:
     """
     Convert a JSON value, such as an argument of an LLM tool call, to the python type that a
     function parameter of the given column type expects. Other values are returned unchanged.
@@ -1332,19 +1341,51 @@ def convert_json_argument(name: str, value: Any, column_type: Optional[str]) -> 
     BINARY strings are base64 decoded. DECIMAL numbers or strings become `decimal.Decimal` and
     must be finite.
 
+    An ARRAY, MAP or STRUCT column type is given as its type from the parameter's type_json, such
+    as {"type": "array", "elementType": "date", "containsNull": true}, and each element, map key
+    and value, and struct field is converted by its own type.
+
     Raises:
-        ValueError: If the value can't be converted, naming the parameter.
+        ValueError: If the value can't be converted, naming the parameter, and the element, key
+            or field within it, such as `dates[1]`, `prices['a']` or `address.zip`.
     """
+    if isinstance(column_type, dict):
+        return _convert_json_nested_value(name, value, column_type)
+    scalar_type = (column_type or "").upper()
     try:
-        return _convert_json_value(value, column_type)
+        return _convert_json_value(value, scalar_type)
     except (ValueError, decimal.InvalidOperation) as e:
         raise ValueError(
-            f"Parameter {name} should be of type {column_type}, but got invalid value {value!r}: {e}"
+            f"Parameter {name} should be of type {scalar_type}, but got invalid value {value!r}: {e}"
         ) from e
 
 
-def _convert_json_value(value: Any, column_type: Optional[str]) -> Any:
-    if column_type == "DECIMAL" and isinstance(value, (int, float, str)):
+def _convert_json_nested_value(name: str, value: Any, type_json: Dict[str, Any]) -> Any:
+    kind = type_json["type"]
+    if kind == "array" and isinstance(value, (list, tuple)):
+        elements = [
+            convert_json_argument(f"{name}[{i}]", element, type_json["elementType"])
+            for i, element in enumerate(value)
+        ]
+        return tuple(elements) if isinstance(value, tuple) else elements
+    if kind == "map" and isinstance(value, dict):
+        return {
+            convert_json_argument(f"{name} key {key!r}", key, type_json["keyType"]): (
+                convert_json_argument(f"{name}[{key!r}]", item, type_json["valueType"])
+            )
+            for key, item in value.items()
+        }
+    if kind == "struct" and isinstance(value, dict):
+        field_types = {field["name"]: field["type"] for field in type_json["fields"]}
+        return {
+            key: convert_json_argument(f"{name}.{key}", item, field_types.get(key))
+            for key, item in value.items()
+        }
+    return value
+
+
+def _convert_json_value(value: Any, column_type: str) -> Any:
+    if column_type.startswith("DECIMAL") and isinstance(value, (int, float, str)):
         if isinstance(value, bool):
             return value
         result = decimal.Decimal(str(value))
