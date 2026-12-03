@@ -31,7 +31,7 @@ Create an external location
 
 ### Authorization
 
-No authorization required
+See the [authentication requirements](../README.md#documentation-for-authorization).
 
 ### HTTP request headers
 
@@ -59,7 +59,7 @@ null (empty response body)
 
 ### Authorization
 
-No authorization required
+See the [authentication requirements](../README.md#documentation-for-authorization).
 
 ### HTTP request headers
 
@@ -87,7 +87,7 @@ Get an external location
 
 ### Authorization
 
-No authorization required
+See the [authentication requirements](../README.md#documentation-for-authorization).
 
 ### HTTP request headers
 
@@ -116,7 +116,7 @@ List external locations
 
 ### Authorization
 
-No authorization required
+See the [authentication requirements](../README.md#documentation-for-authorization).
 
 ### HTTP request headers
 
@@ -144,7 +144,7 @@ Update an external location
 
 ### Authorization
 
-No authorization required
+See the [authentication requirements](../README.md#documentation-for-authorization).
 
 ### HTTP request headers
 

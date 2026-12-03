@@ -30,7 +30,7 @@ Get permissions
 
 ### Authorization
 
-No authorization required
+See the [authentication requirements](../README.md#documentation-for-authorization).
 
 ### HTTP request headers
 
@@ -59,7 +59,7 @@ Update a permission
 
 ### Authorization
 
-No authorization required
+See the [authentication requirements](../README.md#documentation-for-authorization).
 
 ### HTTP request headers
 

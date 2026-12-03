@@ -26,7 +26,7 @@ Commit changes to a specified Delta table. The server has a limit defined in con
 
 ### Authorization
 
-No authorization required
+See the [authentication requirements](../README.md#documentation-for-authorization).
 
 ### HTTP request headers
 
@@ -53,7 +53,7 @@ List unbackfilled Delta table commits. WARNING: This API is experimental and may
 
 ### Authorization
 
-No authorization required
+See the [authentication requirements](../README.md#documentation-for-authorization).
 
 ### HTTP request headers
 

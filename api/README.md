@@ -163,4 +163,4 @@ All URIs are relative to *http://localhost:8080/api/2.1/unity-catalog*
 <a name="documentation-for-authorization"></a>
 ## Documentation for Authorization
 
-All endpoints do not require authorization.
+When server authorization is enabled, authenticate with a bearer token or a `UC_TOKEN` session cookie. When it is disabled, requests can be anonymous. See [server authentication and authorization](../docs/server/auth.md) for cookie requirements and privileges.

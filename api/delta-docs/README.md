@@ -82,4 +82,4 @@ All URIs are relative to *https://localhost:8080/api/2.1/unity-catalog*
 <a name="documentation-for-authorization"></a>
 ## Documentation for Authorization
 
-All endpoints do not require authorization.
+The [UC Delta API specification](../delta.yaml) requires an `Authorization: Bearer <token>` header on every request.
