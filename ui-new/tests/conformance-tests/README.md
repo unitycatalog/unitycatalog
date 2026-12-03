@@ -35,3 +35,7 @@ docker compose -p "$uc_project" up --detach --no-build --pull never
 ```
 
 Record container start information, image IDs and volume identities and mounts before and after. Repeat preflight and any charter-specific independent metadata comparisons.
+
+## Investigation
+
+When evidence warrants investigation, open the relevant entry in the [Console workflow map](console-workflows.md).
