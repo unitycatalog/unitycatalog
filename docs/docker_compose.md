@@ -60,9 +60,13 @@ server with `bin/start-uc-server`, and the server reads its configuration from
 
 Docker Compose is configured in the `./compose.yaml` file.
 
-The configuration will create a bind mount to the local files in `./etc/conf`.
-The UC server can be configured by editing the configuration files on the host,
-and the mount will reflect the changes in the container.
+The configuration will bind mount `server.properties`, `hibernate.properties`
+and `server.log4j2.properties` from `./etc/conf` into the server container. The
+UC server can be configured by editing these files on the host. The server reads
+them when it starts, so run `docker compose restart server` to apply a change.
+The files come from your checkout, so check out the release that matches the
+image. Other files in the container's `etc/conf`, such as the signing keys the
+server generates, are not on the host.
 
 Set secrets as environment variables of the `server` service, not in the mounted
 `server.properties` or `hibernate.properties`, where they are deprecated (see
@@ -79,7 +83,13 @@ services:
 Compose fills in each `${...}` from your shell or a `.env` file, so the secrets stay
 out of `compose.yaml`.
 
-The configuration will also create a persistent, named volume to store the
-server's data. This will persist between restarts of the container. See the
+The configuration will also create two named volumes, one for the server's H2
+database in `etc/db` and one for its data in `etc/data`. On the first start,
+Docker copies the image's sample database and data into them. They persist when
+the container restarts or is recreated, for example by `docker compose down` and
+`docker compose up`, and `docker compose down --volumes` deletes them. After you
+pull a newer image, stop the server and upgrade the kept database with
+`docker compose run --rm server ./bin/start-uc-server --upgrade-schema` (see
+[Upgrading the database schema](./server/upgrades.md)). See the
 [deployment](./server/deployment.md) page for more details on how to configure other
 databases like Postgres.
