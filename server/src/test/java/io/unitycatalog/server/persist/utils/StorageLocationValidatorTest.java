@@ -15,8 +15,7 @@ import io.unitycatalog.server.model.AwsIamRoleRequest;
 import io.unitycatalog.server.model.CreateCredentialRequest;
 import io.unitycatalog.server.model.CredentialPurpose;
 import io.unitycatalog.server.model.DataSourceFormat;
-import io.unitycatalog.server.model.S3AssumeRole;
-import io.unitycatalog.server.model.S3CompatibleRequest;
+import io.unitycatalog.server.model.S3CompatibleAccessKeyRequest;
 import io.unitycatalog.server.persist.dao.CredentialDAO;
 import io.unitycatalog.server.persist.secret.EncryptedCredentialSecretStore;
 import io.unitycatalog.server.service.credential.CloudCredentialVendor;
@@ -326,12 +325,11 @@ public class StorageLocationValidatorTest {
             new CreateCredentialRequest()
                 .name("compat-credential")
                 .purpose(CredentialPurpose.STORAGE)
-                .s3Compatible(
-                    new S3CompatibleRequest()
-                        .s3Endpoint("http://storage.example.com:9000")
+                .s3CompatibleAccessKey(
+                    new S3CompatibleAccessKeyRequest()
                         .accessKeyId("key-id")
                         .secretAccessKey("key-value")
-                        .assumeRole(new S3AssumeRole().roleArn(ROLE_ARN))),
+                        .roleArn(ROLE_ARN)),
             "test-user",
             SECRET_STORE);
     NormalizedURL root = NormalizedURL.from("s3://compat-bucket/" + "r".repeat(1500));

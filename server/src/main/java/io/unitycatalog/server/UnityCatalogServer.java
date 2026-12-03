@@ -342,15 +342,13 @@ public class UnityCatalogServer implements AutoCloseable {
     cloudCredentialVendor = repositories.getOwnedCloudCredentialVendor().orElse(null);
     // Init metastore
     repositories.getMetastoreRepository().initMetastoreIfNeeded();
-    if (unityCatalogServerBuilder.serverProperties.isS3CompatibleStorageEnabled()) {
-      warnAboutUnreadableSecrets(repositories);
-      if (unityCatalogServerBuilder.serverProperties.getS3CompatibleStaticKeyVending()
-          == ServerProperties.S3CompatibleStaticKeyVending.STATIC_KEY) {
-        LOGGER.warn(
-            "{}=static-key: clients get the key pair of s3_compatible credentials without"
-                + " assume_role, which is not scoped to the requested path or privilege",
-            ServerProperties.Property.S3_COMPATIBLE_STATIC_KEY_VENDING.getKey());
-      }
+    warnAboutUnreadableSecrets(repositories);
+    if (unityCatalogServerBuilder.serverProperties.getS3CompatibleStaticKeyVending()
+        == ServerProperties.S3CompatibleStaticKeyVending.STATIC_KEY) {
+      LOGGER.warn(
+          "{}=static-key: clients get the key pair of s3_compatible_access_key credentials"
+              + " without role_arn, which is not scoped to the requested path or privilege",
+          ServerProperties.Property.S3_COMPATIBLE_STATIC_KEY_VENDING.getKey());
     }
     // Init authorizer
     authorizer =

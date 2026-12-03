@@ -3,7 +3,7 @@ package io.unitycatalog.server.service.credential;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
-import static org.mockito.Mockito.doCallRealMethod;
+import static org.mockito.ArgumentMatchers.anyBoolean;
 import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.lenient;
@@ -15,18 +15,24 @@ import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
+import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import io.unitycatalog.server.exception.BaseException;
 import io.unitycatalog.server.exception.ErrorCode;
 import io.unitycatalog.server.model.AwsCredentials;
 import io.unitycatalog.server.model.AwsIamRoleRequest;
 import io.unitycatalog.server.model.CreateCredentialRequest;
 import io.unitycatalog.server.model.CredentialPurpose;
-import io.unitycatalog.server.model.S3AssumeRole;
-import io.unitycatalog.server.model.S3CompatibleRequest;
+import io.unitycatalog.server.model.ExternalLocationSettings;
+import io.unitycatalog.server.model.S3CompatibleAccessKeyRequest;
+import io.unitycatalog.server.model.S3CompatibleSettings;
 import io.unitycatalog.server.model.TemporaryCredentials;
+import io.unitycatalog.server.observability.UnityCatalogMetrics;
 import io.unitycatalog.server.persist.dao.CredentialDAO;
+import io.unitycatalog.server.persist.dao.CredentialDAO.CredentialType;
+import io.unitycatalog.server.persist.dao.ExternalLocationDAO;
 import io.unitycatalog.server.persist.secret.EncryptedCredentialSecretStore;
 import io.unitycatalog.server.persist.utils.ExternalLocationUtils;
+import io.unitycatalog.server.persist.utils.ExternalLocationUtils.LocationCredential;
 import io.unitycatalog.server.service.credential.aws.AwsCredentialVendor;
 import io.unitycatalog.server.service.credential.aws.S3BucketRegions;
 import io.unitycatalog.server.service.credential.aws.S3StorageConfig;
@@ -96,15 +102,15 @@ public class CloudCredentialVendorTest {
     lenient()
         .when(serverProperties.get(ServerProperties.Property.CREDENTIAL_ENCRYPTION_KEY))
         .thenReturn(TestUtils.CREDENTIAL_ENCRYPTION_KEY);
-    // The key is read only with s3-compatible storage enabled.
-    lenient().when(serverProperties.isS3CompatibleStorageEnabled()).thenReturn(true);
     // Assumes no external location (or credential)
-    doReturn(Optional.empty())
-        .when(externalLocationUtils)
-        .getExternalLocationCredentialDaoForPath(any());
+    locate(Optional.empty());
     lenient()
-        .when(s3BucketRegions.getS3CompatibleRegion(any(), any()))
+        .when(s3BucketRegions.getS3CompatibleRegion(any(), any(), anyBoolean()))
         .thenReturn(DISCOVERED_REGION);
+    // The server's default mode for key pairs.
+    lenient()
+        .when(serverProperties.getS3CompatibleStaticKeyVending())
+        .thenReturn(S3CompatibleStaticKeyVending.ENDPOINT_ONLY);
   }
 
   private TemporaryCredentials vendCredential(
@@ -330,9 +336,7 @@ public class CloudCredentialVendorTest {
     // Reset the mock to override the default stub from setUp()
     reset(externalLocationUtils);
     // Mock the external location utils to return this credential for the path
-    doReturn(Optional.of(credentialDAO))
-        .when(externalLocationUtils)
-        .getExternalLocationCredentialDaoForPath(any());
+    locate(Optional.of(credentialDAO));
 
     // No per-bucket configurations needed when using credential from external location
     when(serverProperties.getS3Configurations()).thenReturn(Map.of());
@@ -428,9 +432,7 @@ public class CloudCredentialVendorTest {
             SECRET_STORE);
     for (Optional<CredentialDAO> credential :
         List.of(Optional.<CredentialDAO>empty(), Optional.of(role))) {
-      doReturn(credential)
-          .when(externalLocationUtils)
-          .getExternalLocationCredentialDaoForPath(any());
+      locate(credential);
       assertThatThrownBy(
               () ->
                   vendCredential(
@@ -446,10 +448,76 @@ public class CloudCredentialVendorTest {
 
   private static final String S3_ENDPOINT = "http://storage.example.com:9000";
   private static final String COMPAT_PATH = "s3://compat-bucket/data";
+  // What every vend for COMPAT_PATH carries beside the keys: the location's endpoint, the region
+  // the
+  // storage reports, and virtual-hosted requests, as the location does not say otherwise.
+  private static final ExternalLocationSettings COMPAT_SETTINGS =
+      new ExternalLocationSettings()
+          .s3Compatible(
+              new S3CompatibleSettings()
+                  .endpoint(S3_ENDPOINT)
+                  .region(DISCOVERED_REGION)
+                  .pathStyleAccess(false));
+
+  /**
+   * Makes the path lookup find {@code credential} through an external location, with the endpoint
+   * {@link #S3_ENDPOINT} when the credential is S3-compatible, or no external location when empty.
+   */
+  private void locate(Optional<CredentialDAO> credential) {
+    doReturn(
+            credential.map(
+                dao ->
+                    new LocationCredential(
+                        ExternalLocationDAO.builder()
+                            .name("location")
+                            .endpoint(
+                                dao.getCredentialType() == CredentialType.S3_COMPATIBLE
+                                    ? S3_ENDPOINT
+                                    : null)
+                            .build(),
+                        dao)))
+        .when(externalLocationUtils)
+        .getExternalLocationCredentialForPath(any());
+  }
+
+  /**
+   * The region is looked up, and the vend says to send requests, as the location addresses them.
+   */
+  @Test
+  public void testS3CompatibleVendUsesTheLocationAddressingStyle() {
+    for (boolean isPathStyle : List.of(true, false)) {
+      CredentialDAO credentialDAO =
+          useS3Compatible(
+              new S3CompatibleAccessKeyRequest()
+                  .accessKeyId("key-id-1")
+                  .secretAccessKey("key-value-1"));
+      // The same location, with the addressing style under test.
+      reset(externalLocationUtils);
+      doReturn(
+              Optional.of(
+                  new LocationCredential(
+                      ExternalLocationDAO.builder()
+                          .name("location")
+                          .endpoint(S3_ENDPOINT)
+                          .pathStyleAccess(isPathStyle)
+                          .build(),
+                      credentialDAO)))
+          .when(externalLocationUtils)
+          .getExternalLocationCredentialForPath(any());
+      credentialsOperations =
+          new CloudCredentialVendor(new AwsCredentialVendor(serverProperties), null, null);
+      assertThat(
+              vendCredential(COMPAT_PATH, CredentialContext.READ_ONLY)
+                  .getExternalLocationSettings()
+                  .getS3Compatible()
+                  .getPathStyleAccess())
+          .isEqualTo(isPathStyle);
+      verify(s3BucketRegions).getS3CompatibleRegion(S3_ENDPOINT, "compat-bucket", isPathStyle);
+    }
+  }
 
   /** Points every path at an external location on S3-compatible storage with this key pair. */
-  private CredentialDAO useS3Compatible(S3CompatibleRequest s3Compatible) {
-    s3Compatible.s3Endpoint(S3_ENDPOINT);
+  private CredentialDAO useS3Compatible(S3CompatibleAccessKeyRequest s3Compatible) {
     // A spy, so tests can check when the secret is loaded.
     CredentialDAO credentialDAO =
         spy(
@@ -457,13 +525,11 @@ public class CloudCredentialVendorTest {
                 new CreateCredentialRequest()
                     .name("compat-credential")
                     .purpose(CredentialPurpose.STORAGE)
-                    .s3Compatible(s3Compatible),
+                    .s3CompatibleAccessKey(s3Compatible),
                 "test-user",
                 SECRET_STORE));
     reset(externalLocationUtils);
-    doReturn(Optional.of(credentialDAO))
-        .when(externalLocationUtils)
-        .getExternalLocationCredentialDaoForPath(any());
+    locate(Optional.of(credentialDAO));
     when(serverProperties.getS3Configurations()).thenReturn(Map.of());
     // The master AWS identity and region must not be used for S3-compatible storage.
     doReturn(
@@ -477,17 +543,19 @@ public class CloudCredentialVendorTest {
     return credentialDAO;
   }
 
-  // AssumeRole goes to the STS endpoint, or to the S3 endpoint when the credential has none.
+  // AssumeRole goes to the STS endpoint, or to the location's endpoint when the credential has
+  // none.
   @ParameterizedTest
   @NullSource
   @ValueSource(strings = "http://sts.storage.example.com:9000")
   public void testS3CompatibleAssumesRoleOnItsOwnStsEndpoint(String stsEndpoint) {
     final String ROLE_ARN = "arn:aws:iam::123456789012:role/compat-role";
     useS3Compatible(
-        new S3CompatibleRequest()
+        new S3CompatibleAccessKeyRequest()
             .accessKeyId("key-id-1")
             .secretAccessKey("key-value-1")
-            .assumeRole(new S3AssumeRole().stsEndpoint(stsEndpoint).roleArn(ROLE_ARN)));
+            .stsEndpoint(stsEndpoint)
+            .roleArn(ROLE_ARN));
 
     StsClient mockStsClient = Mockito.mock(StsClient.class);
     ArgumentCaptor<AssumeRoleRequest> requestCaptor =
@@ -511,9 +579,8 @@ public class CloudCredentialVendorTest {
     ArgumentCaptor<AwsCredentialsProvider> providerCaptor =
         ArgumentCaptor.forClass(AwsCredentialsProvider.class);
 
-    // A credential with assume_role always vends sessions, whatever the mode for key pairs.
-    when(serverProperties.getS3CompatibleStaticKeyVending())
-        .thenReturn(S3CompatibleStaticKeyVending.STATIC_KEY);
+    // A credential with role_arn vends sessions to clients even in the default endpoint-only
+    // mode, which holds back only key pairs.
     try (MockedStatic<StsClient> mockedStsClient = Mockito.mockStatic(StsClient.class)) {
       mockedStsClient.when(StsClient::builder).thenReturn(mockBuilder);
       credentialsOperations =
@@ -526,9 +593,8 @@ public class CloudCredentialVendorTest {
               new AwsCredentials()
                   .accessKeyId("vended-id")
                   .secretAccessKey("vended-value")
-                  .sessionToken("vended-session")
-                  .s3Endpoint(S3_ENDPOINT)
-                  .s3Region(DISCOVERED_REGION));
+                  .sessionToken("vended-session"));
+      assertThat(credentials.getExternalLocationSettings()).isEqualTo(COMPAT_SETTINGS);
       assertThat(credentials.getUrl()).isEqualTo(COMPAT_PATH);
 
       // S3-compatible STS publishes no session policy limit, so a policy longer than AWS STS
@@ -584,69 +650,15 @@ public class CloudCredentialVendorTest {
     return signer(request).resolveCredentials().accessKeyId();
   }
 
-  private record RegionCase(String stsRegion, String expectedStsRegion) {}
-
-  @Test
-  public void testS3CompatibleStsRegionResolvesFromConfigurationThenStorage() {
-    List<RegionCase> cases =
-        List.of(
-            // Nothing configured: AssumeRole is signed with the region the storage reports.
-            new RegionCase(null, DISCOVERED_REGION),
-            // An STS region applies to AssumeRole only; S3 keeps the reported region.
-            new RegionCase("sts-region-1", "sts-region-1"));
-    for (RegionCase c : cases) {
-      useS3Compatible(
-          new S3CompatibleRequest()
-              .accessKeyId("key-id-1")
-              .secretAccessKey("key-value-1")
-              .assumeRole(
-                  new S3AssumeRole()
-                      .stsEndpoint("http://storage.example.com:9000")
-                      .roleArn("arn:aws:iam::123456789012:role/compat-role")
-                      .stsRegion(c.stsRegion())));
-      StsClient mockStsClient = Mockito.mock(StsClient.class);
-      when(mockStsClient.assumeRole(any(AssumeRoleRequest.class)))
-          .thenReturn(
-              AssumeRoleResponse.builder()
-                  .credentials(
-                      Credentials.builder()
-                          .accessKeyId("vended-id")
-                          .secretAccessKey("vended-value")
-                          .sessionToken("vended-session")
-                          .expiration(SESSION_EXPIRATION)
-                          .build())
-                  .build());
-      StsClientBuilder mockBuilder = Mockito.mock(StsClientBuilder.class);
-      when(mockBuilder.region(any())).thenReturn(mockBuilder);
-      when(mockBuilder.credentialsProvider(any())).thenReturn(mockBuilder);
-      when(mockBuilder.endpointOverride(any())).thenReturn(mockBuilder);
-      when(mockBuilder.build()).thenReturn(mockStsClient);
-
-      try (MockedStatic<StsClient> mockedStsClient = Mockito.mockStatic(StsClient.class)) {
-        mockedStsClient.when(StsClient::builder).thenReturn(mockBuilder);
-        credentialsOperations =
-            new CloudCredentialVendor(new AwsCredentialVendor(serverProperties), null, null);
-        TemporaryCredentials credentials = vendCredential(COMPAT_PATH, CredentialContext.READ_ONLY);
-
-        assertThat(credentials.getAwsTempCredentials().getS3Region())
-            .as(c.toString())
-            .isEqualTo(DISCOVERED_REGION);
-      }
-      verify(mockBuilder).region(Region.of(c.expectedStsRegion()));
-    }
-  }
-
   @Test
   public void testS3CompatibleStsGeneratorPerSigningRegion() {
     // One credential used for storage in two regions gets an STS client for each.
     useS3Compatible(
-        new S3CompatibleRequest()
+        new S3CompatibleAccessKeyRequest()
             .accessKeyId("key-id-1")
             .secretAccessKey("key-value-1")
-            .assumeRole(
-                new S3AssumeRole()
-                    .stsEndpoint("http://storage.example.com:9000")
-                    .roleArn("arn:aws:iam::123456789012:role/compat-role")));
+            .stsEndpoint("http://storage.example.com:9000")
+            .roleArn("arn:aws:iam::123456789012:role/compat-role"));
     StsClient mockStsClient = Mockito.mock(StsClient.class);
     when(mockStsClient.assumeRole(any(AssumeRoleRequest.class)))
         .thenReturn(
@@ -664,7 +676,7 @@ public class CloudCredentialVendorTest {
     when(mockBuilder.credentialsProvider(any())).thenReturn(mockBuilder);
     when(mockBuilder.endpointOverride(any())).thenReturn(mockBuilder);
     when(mockBuilder.build()).thenReturn(mockStsClient);
-    when(s3BucketRegions.getS3CompatibleRegion(any(), any()))
+    when(s3BucketRegions.getS3CompatibleRegion(any(), any(), anyBoolean()))
         .thenReturn("region-a", "region-b", "region-a");
 
     try (MockedStatic<StsClient> mockedStsClient = Mockito.mockStatic(StsClient.class)) {
@@ -682,34 +694,33 @@ public class CloudCredentialVendorTest {
 
   @Test
   public void testS3CompatibleSignsWithTheCredentialVersionItRead() {
-    S3AssumeRole assumeRole =
-        new S3AssumeRole()
-            .stsEndpoint("http://storage.example.com:9000")
-            .roleArn("arn:aws:iam::123456789012:role/compat-role");
+    String stsEndpoint = "http://storage.example.com:9000";
+    String roleArn = "arn:aws:iam::123456789012:role/compat-role";
     CredentialDAO credentialDAO =
         useS3Compatible(
-            new S3CompatibleRequest()
+            new S3CompatibleAccessKeyRequest()
                 .accessKeyId("key-id-1")
                 .secretAccessKey("key-value-1")
-                .assumeRole(assumeRole));
+                .stsEndpoint(stsEndpoint)
+                .roleArn(roleArn));
     // The same credential as a request read it before the updates below.
-    S3CompatibleRequest firstVersion =
-        new S3CompatibleRequest()
+    S3CompatibleAccessKeyRequest firstVersion =
+        new S3CompatibleAccessKeyRequest()
             .accessKeyId("key-id-1")
             .secretAccessKey("key-value-1")
-            .s3Endpoint(S3_ENDPOINT)
-            .assumeRole(assumeRole);
+            .stsEndpoint(stsEndpoint)
+            .roleArn(roleArn);
     CredentialDAO earlierRead =
         CredentialDAO.from(
             new CreateCredentialRequest()
                 .name("compat-credential")
                 .purpose(CredentialPurpose.STORAGE)
-                .s3Compatible(firstVersion),
+                .s3CompatibleAccessKey(firstVersion),
             "test-user",
             SECRET_STORE);
     // Stored again under the credential's id, which the stored value is bound to.
     earlierRead.setId(credentialDAO.getId());
-    earlierRead.setS3Compatible(firstVersion, SECRET_STORE);
+    earlierRead.setS3CompatibleAccessKey(firstVersion, SECRET_STORE);
     List<StsClient> clients = List.of(Mockito.mock(StsClient.class), Mockito.mock(StsClient.class));
     List<AssumeRoleRequest> requests = new ArrayList<>();
     for (StsClient client : clients) {
@@ -741,35 +752,28 @@ public class CloudCredentialVendorTest {
       vendCredential(COMPAT_PATH, CredentialContext.READ_ONLY);
 
       // A new key pair needs no new client: the request carries it.
-      credentialDAO.setS3Compatible(
-          new S3CompatibleRequest()
+      credentialDAO.setS3CompatibleAccessKey(
+          new S3CompatibleAccessKeyRequest()
               .accessKeyId("key-id-2")
               .secretAccessKey("key-value-2")
-              .s3Endpoint(S3_ENDPOINT)
-              .assumeRole(assumeRole),
+              .stsEndpoint(stsEndpoint)
+              .roleArn(roleArn),
           SECRET_STORE);
       vendCredential(COMPAT_PATH, CredentialContext.READ_ONLY);
 
       // A request that read the credential before that update signs with the key pair it read.
-      doReturn(Optional.of(earlierRead))
-          .when(externalLocationUtils)
-          .getExternalLocationCredentialDaoForPath(any());
+      locate(Optional.of(earlierRead));
       vendCredential(COMPAT_PATH, CredentialContext.READ_ONLY);
 
       // Another STS endpoint gets its own client, and the request goes there with its own keys.
-      credentialDAO.setS3Compatible(
-          new S3CompatibleRequest()
+      credentialDAO.setS3CompatibleAccessKey(
+          new S3CompatibleAccessKeyRequest()
               .accessKeyId("key-id-3")
               .secretAccessKey("key-value-3")
-              .s3Endpoint(S3_ENDPOINT)
-              .assumeRole(
-                  new S3AssumeRole()
-                      .stsEndpoint("http://sts.other.example.com:9000")
-                      .roleArn(assumeRole.getRoleArn())),
+              .stsEndpoint("http://sts.other.example.com:9000")
+              .roleArn(roleArn),
           SECRET_STORE);
-      doReturn(Optional.of(credentialDAO))
-          .when(externalLocationUtils)
-          .getExternalLocationCredentialDaoForPath(any());
+      locate(Optional.of(credentialDAO));
       vendCredential(COMPAT_PATH, CredentialContext.READ_ONLY);
     }
     assertThat(requests.stream().map(CloudCredentialVendorTest::signingKeyId))
@@ -785,13 +789,11 @@ public class CloudCredentialVendorTest {
   @Test
   public void testS3CompatibleStsFailureReturnsGeneralError() {
     useS3Compatible(
-        new S3CompatibleRequest()
+        new S3CompatibleAccessKeyRequest()
             .accessKeyId("key-id-1")
             .secretAccessKey("key-value-1")
-            .assumeRole(
-                new S3AssumeRole()
-                    .stsEndpoint("http://sts.storage.example.com:9000")
-                    .roleArn("arn:aws:iam::123456789012:role/compat-role")));
+            .stsEndpoint("http://sts.storage.example.com:9000")
+            .roleArn("arn:aws:iam::123456789012:role/compat-role"));
     StsClient mockStsClient = Mockito.mock(StsClient.class);
     when(mockStsClient.assumeRole(any(AssumeRoleRequest.class)))
         .thenThrow(
@@ -852,7 +854,7 @@ public class CloudCredentialVendorTest {
   public void testUnreadableSecretReturnsGeneralError() {
     // The reason names the server's key, so the caller gets the general error; the server logs it.
     useS3Compatible(
-        new S3CompatibleRequest().accessKeyId("key-id-1").secretAccessKey("key-value-1"));
+        new S3CompatibleAccessKeyRequest().accessKeyId("key-id-1").secretAccessKey("key-value-1"));
     when(serverProperties.getS3CompatibleStaticKeyVending())
         .thenReturn(S3CompatibleStaticKeyVending.STATIC_KEY);
     when(serverProperties.get(ServerProperties.Property.CREDENTIAL_ENCRYPTION_KEY))
@@ -868,29 +870,36 @@ public class CloudCredentialVendorTest {
   }
 
   @Test
-  public void testS3CompatibleIsNotVendedWhenS3CompatibleStorageIsDisabled() {
-    // The flag is off, as by default.
-    doCallRealMethod().when(serverProperties).checkS3CompatibleStorageEnabled();
-    doCallRealMethod().when(serverProperties).isS3CompatibleStorageEnabled();
-    useS3Compatible(
-        new S3CompatibleRequest().accessKeyId("key-id-1").secretAccessKey("key-value-1"));
-    StorageCredentialVendor vendor =
-        new StorageCredentialVendorImpl(
-            new CloudCredentialVendor(new AwsCredentialVendor(serverProperties), null, null),
-            externalLocationUtils,
-            serverProperties,
-            s3BucketRegions);
+  public void testS3CompatibleLocationWithoutAnEndpointIsNotVended() {
+    // Creating and updating a location require the endpoint; a row without one is the server's
+    // own inconsistency, and vending keys without an endpoint would send them to AWS S3.
+    CredentialDAO credentialDAO =
+        CredentialDAO.from(
+            new CreateCredentialRequest()
+                .name("compat-credential")
+                .purpose(CredentialPurpose.STORAGE)
+                .s3CompatibleAccessKey(
+                    new S3CompatibleAccessKeyRequest()
+                        .accessKeyId("key-id-1")
+                        .secretAccessKey("key-value-1")),
+            "test-user",
+            SECRET_STORE);
+    reset(externalLocationUtils);
+    doReturn(
+            Optional.of(
+                new LocationCredential(
+                    ExternalLocationDAO.builder().name("location").build(), credentialDAO)))
+        .when(externalLocationUtils)
+        .getExternalLocationCredentialForPath(any());
 
-    assertThatThrownBy(
-            () ->
-                vendor.vendCredential(
-                    NormalizedURL.from(COMPAT_PATH),
-                    CredentialContext.READ_ONLY,
-                    CredentialUse.CLIENT))
+    assertThatThrownBy(() -> vendCredential(COMPAT_PATH, CredentialContext.READ_ONLY))
         .isInstanceOf(BaseException.class)
-        .hasMessageContaining("server.s3-compatible-storage.enabled=true");
-    // Rejected before the storage is asked for the bucket's region.
-    verify(s3BucketRegions, never()).getS3CompatibleRegion(any(), any());
+        .hasMessage(
+            "External location 'location' has an s3_compatible_access_key credential but no"
+                + " endpoint.")
+        .extracting(e -> ((BaseException) e).getErrorCode())
+        .isEqualTo(ErrorCode.INTERNAL);
+    verify(s3BucketRegions, never()).getS3CompatibleRegion(any(), any(), anyBoolean());
   }
 
   private record StaticKeyCase(
@@ -899,18 +908,14 @@ public class CloudCredentialVendorTest {
   @Test
   public void testS3CompatibleWithoutAssumeRoleVendsPerServerMode() {
     AwsCredentials keyPair =
-        new AwsCredentials()
-            .accessKeyId("key-id-1")
-            .secretAccessKey("key-value-1")
-            .s3Endpoint(S3_ENDPOINT)
-            .s3Region(DISCOVERED_REGION);
+        new AwsCredentials().accessKeyId("key-id-1").secretAccessKey("key-value-1");
     List<StaticKeyCase> cases =
         List.of(
-            // Clients get only the endpoint and region, and use their own keys.
+            // Clients get only the location's settings, and use their own keys.
             new StaticKeyCase(
                 S3CompatibleStaticKeyVending.ENDPOINT_ONLY,
                 CredentialUse.CLIENT,
-                new AwsCredentials().s3Endpoint(S3_ENDPOINT).s3Region(DISCOVERED_REGION)),
+                /* expected= */ null),
             new StaticKeyCase(
                 S3CompatibleStaticKeyVending.STATIC_KEY, CredentialUse.CLIENT, keyPair),
             // The server, and the storage cleanup it runs, always need usable keys.
@@ -930,7 +935,9 @@ public class CloudCredentialVendorTest {
       when(serverProperties.getS3CompatibleStaticKeyVending()).thenReturn(c.mode());
       CredentialDAO credentialDAO =
           useS3Compatible(
-              new S3CompatibleRequest().accessKeyId("key-id-1").secretAccessKey("key-value-1"));
+              new S3CompatibleAccessKeyRequest()
+                  .accessKeyId("key-id-1")
+                  .secretAccessKey("key-value-1"));
       credentialsOperations =
           new CloudCredentialVendor(new AwsCredentialVendor(serverProperties), null, null);
       StorageCredentialVendor vendor =
@@ -942,20 +949,78 @@ public class CloudCredentialVendorTest {
               NormalizedURL.from(COMPAT_PATH), CredentialContext.READ_ONLY, c.use());
 
       assertThat(credentials.getAwsTempCredentials()).as(c.toString()).isEqualTo(c.expected());
+      assertThat(credentials.getExternalLocationSettings())
+          .as(c.toString())
+          .isEqualTo(COMPAT_SETTINGS);
       // Only a vend that returns the key pair loads the secret from its store.
-      verify(credentialDAO, times(c.expected().getSecretAccessKey() == null ? 0 : 1))
-          .getS3SecretAccessKey(any());
-      if (c.use().equals(CredentialUse.CLIENT)) {
-        // What clients get, the key pair or only the endpoint, carries the lifetime of an STS
-        // session, so clients vend again and pick up an updated key pair or endpoint.
-        long lifetime = Duration.ofHours(1).toMillis();
-        assertThat(credentials.getExpirationTime())
-            .as(c.toString())
-            .isBetween(before + lifetime, System.currentTimeMillis() + lifetime);
-      } else {
-        assertThat(credentials.getExpirationTime()).as(c.toString()).isNull();
-      }
+      verify(credentialDAO, times(c.expected() == null ? 0 : 1)).getS3SecretAccessKey(any());
+      // What every caller gets, the key pair or only the location's settings, carries the lifetime
+      // of an STS session, so it vends again and picks up an updated key pair or endpoint; the
+      // server and clients share one cached vend.
+      long lifetime = Duration.ofHours(1).toMillis();
+      assertThat(credentials.getExpirationTime())
+          .as(c.toString())
+          .isBetween(before + lifetime, System.currentTimeMillis() + lifetime);
     }
+
+    // The server and a static-key client share one cached vend: the secret is loaded once.
+    when(serverProperties.getS3CompatibleStaticKeyVending())
+        .thenReturn(S3CompatibleStaticKeyVending.STATIC_KEY);
+    when(serverProperties.getStorageCredentialCacheMaxAge()).thenReturn(Duration.ofMinutes(30));
+    when(serverProperties.getStorageCredentialCacheMaxSize()).thenReturn(100);
+    CredentialDAO shared =
+        useS3Compatible(
+            new S3CompatibleAccessKeyRequest()
+                .accessKeyId("key-id-1")
+                .secretAccessKey("key-value-1"));
+    StorageCredentialVendor cached =
+        new StorageCredentialVendorImpl(
+            new CachingCloudCredentialVendor(
+                serverProperties, new UnityCatalogMetrics(new SimpleMeterRegistry())),
+            externalLocationUtils,
+            serverProperties,
+            s3BucketRegions);
+    for (CredentialUse use : List.of(CredentialUse.SERVER, CredentialUse.CLIENT)) {
+      assertThat(
+              cached
+                  .vendCredential(NormalizedURL.from(COMPAT_PATH), CredentialContext.READ_ONLY, use)
+                  .getAwsTempCredentials())
+          .as(use.toString())
+          .isEqualTo(keyPair);
+    }
+    verify(shared, times(1)).getS3SecretAccessKey(any());
+
+    // In endpoint-only mode the client policy applies after the cache: a client never gets the key
+    // pair that the server's vend cached, and its own requests do not go through the cache.
+    when(serverProperties.getS3CompatibleStaticKeyVending())
+        .thenReturn(S3CompatibleStaticKeyVending.ENDPOINT_ONLY);
+    CredentialDAO endpointOnly =
+        useS3Compatible(
+            new S3CompatibleAccessKeyRequest()
+                .accessKeyId("key-id-1")
+                .secretAccessKey("key-value-1"));
+    CachingCloudCredentialVendor cache =
+        spy(
+            new CachingCloudCredentialVendor(
+                serverProperties, new UnityCatalogMetrics(new SimpleMeterRegistry())));
+    StorageCredentialVendor endpointOnlyVendor =
+        new StorageCredentialVendorImpl(
+            cache, externalLocationUtils, serverProperties, s3BucketRegions);
+    for (CredentialUse use :
+        List.of(CredentialUse.CLIENT, CredentialUse.SERVER, CredentialUse.CLIENT)) {
+      TemporaryCredentials vended =
+          endpointOnlyVendor.vendCredential(
+              NormalizedURL.from(COMPAT_PATH), CredentialContext.READ_ONLY, use);
+      // A client gets only the location's settings; everyone gets them.
+      assertThat(vended.getAwsTempCredentials())
+          .as(use.toString())
+          .isEqualTo(use == CredentialUse.CLIENT ? null : keyPair);
+      assertThat(vended.getExternalLocationSettings())
+          .as(use.toString())
+          .isEqualTo(COMPAT_SETTINGS);
+    }
+    verify(cache, times(1)).vendCredential(any());
+    verify(endpointOnly, times(1)).getS3SecretAccessKey(any());
   }
 
   @Test
@@ -974,9 +1039,7 @@ public class CloudCredentialVendorTest {
             SECRET_STORE);
 
     reset(externalLocationUtils);
-    doReturn(Optional.of(credentialDAO))
-        .when(externalLocationUtils)
-        .getExternalLocationCredentialDaoForPath(any());
+    locate(Optional.of(credentialDAO));
 
     when(serverProperties.getS3Configurations()).thenReturn(Map.of());
     // Master region intentionally commercial: the assumed role ARN must still select aws-us-gov.

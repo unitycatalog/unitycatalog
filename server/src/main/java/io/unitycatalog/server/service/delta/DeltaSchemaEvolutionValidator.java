@@ -10,6 +10,7 @@ import io.delta.kernel.internal.util.ColumnMapping;
 import io.delta.kernel.internal.util.SchemaUtils;
 import io.delta.kernel.types.ArrayType;
 import io.delta.kernel.types.DataType;
+import io.delta.kernel.types.GeographyType;
 import io.delta.kernel.types.MapType;
 import io.delta.kernel.types.StructField;
 import io.delta.kernel.types.StructType;
@@ -23,9 +24,11 @@ import io.unitycatalog.server.exception.BaseException;
 import io.unitycatalog.server.exception.ErrorCode;
 import io.unitycatalog.server.model.ColumnInfo;
 import io.unitycatalog.server.utils.ColumnUtils;
+import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.stream.Collectors;
@@ -134,14 +137,54 @@ final class DeltaSchemaEvolutionValidator {
   private static StructType toKernelSchema(List<ColumnInfo> columns, String schemaName) {
     String fields = columns.stream().map(ColumnInfo::getTypeJson).collect(Collectors.joining(","));
     try {
-      return DataTypeJsonSerDe.deserializeStructType(
-          "{\"type\":\"struct\",\"fields\":[" + fields + "]}");
+      StructType parsed =
+          DataTypeJsonSerDe.deserializeStructType(
+              "{\"type\":\"struct\",\"fields\":[" + fields + "]}");
+      return (StructType) normalizeGeoAlgorithms(parsed);
     } catch (RuntimeException e) {
       throw new BaseException(
           ErrorCode.INVALID_ARGUMENT,
           "set-columns: " + schemaName + " cannot be read: " + e.getMessage(),
           e);
     }
+  }
+
+  /**
+   * Delta Kernel validates geography algorithms case-insensitively on parse but compares them
+   * case-sensitively in {@link GeographyType#equals}. Lowercase algorithm names before evolution
+   * checks so a rename between e.g. {@code SPHERICAL} and {@code spherical} is not rejected.
+   */
+  private static DataType normalizeGeoAlgorithms(DataType type) {
+    if (type instanceof GeographyType g) {
+      String lower = g.getAlgorithm().toLowerCase(Locale.ROOT);
+      return lower.equals(g.getAlgorithm()) ? g : new GeographyType(g.getCRS(), lower);
+    }
+    if (type instanceof StructType s) {
+      boolean changed = false;
+      List<StructField> fields = new ArrayList<>(s.fields().size());
+      for (StructField f : s.fields()) {
+        DataType normalized = normalizeGeoAlgorithms(f.getDataType());
+        if (normalized != f.getDataType()) {
+          changed = true;
+          fields.add(f.withDataType(normalized));
+        } else {
+          fields.add(f);
+        }
+      }
+      return changed ? new StructType(fields) : s;
+    }
+    if (type instanceof ArrayType a) {
+      DataType elem = normalizeGeoAlgorithms(a.getElementType());
+      return elem == a.getElementType() ? a : new ArrayType(elem, a.containsNull());
+    }
+    if (type instanceof MapType m) {
+      DataType key = normalizeGeoAlgorithms(m.getKeyType());
+      DataType val = normalizeGeoAlgorithms(m.getValueType());
+      return (key == m.getKeyType() && val == m.getValueType())
+          ? m
+          : new MapType(key, val, m.isValueContainsNull());
+    }
+    return type;
   }
 
   /**
