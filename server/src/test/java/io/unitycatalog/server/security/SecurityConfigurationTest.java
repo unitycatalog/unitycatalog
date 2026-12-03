@@ -139,17 +139,31 @@ class SecurityConfigurationTest {
     }
   }
 
-  @Test
-  void reportsAParentThatIsNotADirectory() throws Exception {
+  @ParameterizedTest
+  @ValueSource(strings = {"signing.key", "sub/signing.key"})
+  void reportsAParentThatIsNotADirectory(String keyPath) throws Exception {
     Path parent = keyDirectory.resolve("not-a-directory");
     Files.writeString(parent, "regular file");
-    Path privateKey = parent.resolve("signing.key");
+    Path privateKey = parent.resolve(keyPath);
 
     assertThatThrownBy(() -> SecurityConfiguration.load(settings(privateKey), configurationFolder))
         .isInstanceOf(IllegalStateException.class)
         .hasMessage(
-            "The parent of the token signing key path is not a directory: "
+            "A parent of the token signing key path is not a directory: "
                 + parent.toAbsolutePath());
+    try (var files = Files.list(configurationFolder)) {
+      assertThat(files).isEmpty();
+    }
+  }
+
+  // A missing parent directory is a missing key file, not a parent that is not a directory.
+  @Test
+  void reportsAKeyUnderAMissingDirectoryAsMissing() throws Exception {
+    Path privateKey = keyDirectory.resolve("missing/signing.key");
+
+    assertThatThrownBy(() -> SecurityConfiguration.load(settings(privateKey), configurationFolder))
+        .isInstanceOf(IllegalStateException.class)
+        .hasMessage("No token signing key file at " + privateKey.toAbsolutePath());
     try (var files = Files.list(configurationFolder)) {
       assertThat(files).isEmpty();
     }
