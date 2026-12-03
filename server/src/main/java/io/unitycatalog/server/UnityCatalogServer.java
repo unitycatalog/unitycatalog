@@ -757,7 +757,7 @@ public class UnityCatalogServer implements AutoCloseable {
      * {@code private_key.der} if it is missing; for a CRT private key it derives the public key and
      * creates the matching {@code public_key.der}, replacing a stale compatibility file only when
      * it generates a new private key. An existing non-CRT private key requires its matching public
-     * key file. Restore or remove a dangling {@code private_key.der} symlink before starting.
+     * key file. A dangling {@code private_key.der} symlink fails startup; no key is generated.
      * Defaults to {@code etc/conf}.
      *
      * <p>Tests pass their own folder so concurrent servers do not share these files.

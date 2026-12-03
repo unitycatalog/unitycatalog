@@ -310,15 +310,15 @@ Other changes to the server's own tokens:
   that `etc/conf/public_key.der` exists and contains the public key for `etc/conf/private_key.der`; this release
   repairs a stale public file when it generates a new private key but leaves existing files untouched on later
   starts. Restore the matching public key before starting the earlier version if the file is absent or does not
-  match. An earlier version reads
-  `private_key.der` as PKCS #8 DER and `public_key.der` as X.509 SubjectPublicKeyInfo DER. If
-  `private_key.der` is already in that format, recreate its matching public key before rollback with:
+  match. An earlier version reads `private_key.der` as PKCS #8 DER and `public_key.der` as X.509
+  SubjectPublicKeyInfo DER, and it does not read PEM. If `public_key.der` is PEM text, convert it in
+  place with `openssl pkey -pubin -in etc/conf/public_key.der -outform DER -out etc/conf/public_key.der.tmp`
+  and rename `public_key.der.tmp` over `public_key.der`. If `private_key.der` is already in the DER
+  format, recreate its matching public key before rollback with:
 
   ```sh
   openssl rsa -in etc/conf/private_key.der -inform DER -pubout -outform DER -out etc/conf/public_key.der
   ```
-
-  An earlier version cannot read a PEM-encoded public key from `public_key.der`; convert it to X.509 DER before rollback.
 
   An earlier version also ignores the key file setting, so before rolling back a server that uses it, write its
   key to `etc/conf` in the formats an earlier version reads:

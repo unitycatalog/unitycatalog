@@ -90,12 +90,13 @@ The server config file is at the location `etc/conf/server.properties` (relative
         existing public key. An existing non-CRT private key requires its matching public key. With authorization
         enabled it logs a warning at each start. This still works, but is
         deprecated; set the key file setting instead. A newly generated private key is readable by its owner only.
-        A dangling `private_key.der` symlink must be restored or removed before startup.
+        A dangling `private_key.der` symlink fails startup; the message names the path and the missing target. No key is generated in its place.
         Generating the folder key requires hard-link support in the file system; without it, startup fails
         without creating key files. Set `server.token-signing-private-key-file` to an operator-provided key instead.
         Before rolling back to an earlier version, verify that `public_key.der` contains the public key for
         `private_key.der`; see
         [Upgrading](auth.md#upgrading) in the authentication docs.
+        The compatibility public_key.der is published without a hard link. If it cannot be written, startup continues with a warning and the file stays absent, so create it before rolling back to an earlier version.
 - `server.iceberg-table.enabled`: Turns on the write endpoints of the [Iceberg REST catalog](../usage/api/iceberg.md),
     such as creating, committing to, renaming and dropping tables. Defaults to `true`. Set it to `false` to reject
     namespace and table changes through the Iceberg REST catalog. Tables that were already created stay readable.

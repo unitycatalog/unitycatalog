@@ -5,6 +5,7 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.junit.jupiter.api.Assumptions.assumeTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.argThat;
+import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.mockStatic;
 
 import com.auth0.jwt.JWT;
@@ -12,9 +13,11 @@ import com.auth0.jwt.algorithms.Algorithm;
 import io.unitycatalog.server.utils.ServerProperties;
 import java.io.File;
 import java.io.IOException;
+import java.nio.file.FileAlreadyExistsException;
 import java.nio.file.FileSystemException;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.StandardCopyOption;
 import java.nio.file.attribute.PosixFilePermissions;
 import java.security.InvalidKeyException;
 import java.security.KeyFactory;
@@ -34,6 +37,7 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicReference;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -102,9 +106,12 @@ class SecurityConfigurationTest {
     assertThatThrownBy(() -> new SecurityConfiguration(configurationFolder))
         .isInstanceOf(IllegalStateException.class)
         .hasMessageContaining(privateKeyFile.toAbsolutePath().toString())
-        .hasMessageContaining("dangling symbolic link")
-        .hasMessageContaining("restore its target or remove the link");
+        .hasMessageContaining("dangling symbolic link: its target is missing");
+    assertThat(Files.notExists(keyDirectory.resolve("missing.der"))).isTrue();
     assertThat(Files.isSymbolicLink(privateKeyFile)).isTrue();
+    try (var files = Files.list(configurationFolder)) {
+      assertThat(files).containsExactly(privateKeyFile);
+    }
   }
 
   // Each row hits a different way a key file is unusable; the error names the file and nothing is
@@ -263,16 +270,26 @@ class SecurityConfigurationTest {
   }
 
   @Test
-  void startsWhenCompatibilityPublicKeyCannotBeUpdated() throws Exception {
-    KeyPair keyPair = newKeyPair();
-    Files.write(configurationFolder.resolve("private_key.der"), keyPair.getPrivate().getEncoded());
+  void attemptsToReplaceCompatibilityPublicKeyWhenGeneratingPrivateKey() throws Exception {
     Path publicKeyFile = configurationFolder.resolve("public_key.der");
     Files.createDirectory(publicKeyFile);
+    Path occupant = Files.createFile(publicKeyFile.resolve("occupant"));
 
-    SecurityConfiguration configuration = new SecurityConfiguration(configurationFolder);
+    try (MockedStatic<Files> files = mockStatic(Files.class, Mockito.CALLS_REAL_METHODS)) {
+      SecurityConfiguration configuration = new SecurityConfiguration(configurationFolder);
+      assertThat(configuration.rsaPublicKey()).isNotNull();
+      files.verify(
+          () ->
+              Files.move(
+                  any(Path.class), eq(publicKeyFile), eq(StandardCopyOption.REPLACE_EXISTING)));
+    }
 
-    assertThat(configuration.rsaPublicKey()).isEqualTo(keyPair.getPublic());
     assertThat(publicKeyFile).isDirectory();
+    assertThat(occupant).exists();
+    try (var files = Files.list(configurationFolder)) {
+      assertThat(files)
+          .containsExactlyInAnyOrder(configurationFolder.resolve("private_key.der"), publicKeyFile);
+    }
   }
 
   @Test
@@ -306,22 +323,84 @@ class SecurityConfigurationTest {
 
   @Test
   void failsSafelyWhenHardLinksAreUnavailable() throws Exception {
+    FileSystemException unsupported =
+        new FileSystemException(null, null, "Operation not supported");
     try (MockedStatic<Files> files = mockStatic(Files.class, Mockito.CALLS_REAL_METHODS)) {
-      files
-          .when(() -> Files.createLink(any(Path.class), any(Path.class)))
-          .thenThrow(new FileSystemException("hard links are unavailable"));
+      files.when(() -> Files.createLink(any(Path.class), any(Path.class))).thenThrow(unsupported);
 
       assertThatThrownBy(() -> new SecurityConfiguration(configurationFolder))
           .isInstanceOf(IOException.class)
           .hasMessageContaining("Cannot atomically install key file")
           .hasMessageContaining("does not support hard links")
           .hasMessageContaining("server.token-signing-private-key-file")
-          .hasCauseInstanceOf(FileSystemException.class);
+          .hasCause(unsupported);
     }
-
     try (var files = Files.list(configurationFolder)) {
       assertThat(files).isEmpty();
     }
+  }
+
+  @Test
+  void preservesNonCapabilityHardLinkFailureAndSuppressesCleanupFailure() throws Exception {
+    Path privateKeyFile = configurationFolder.resolve("private_key.der");
+    AtomicReference<Path> stagedPrivateKey = new AtomicReference<>();
+    FileSystemException linkFailure = new FileSystemException(null, null, "Permission denied");
+    IOException cleanupFailure = new IOException("cleanup failed");
+
+    try (MockedStatic<Files> files = mockStatic(Files.class, Mockito.CALLS_REAL_METHODS)) {
+      files.when(() -> Files.createLink(any(Path.class), any(Path.class))).thenThrow(linkFailure);
+      files
+          .when(
+              () ->
+                  Files.write(
+                      argThat(
+                          file ->
+                              file != null
+                                  && file.getParent().equals(configurationFolder)
+                                  && file.getFileName().toString().startsWith("private_key.der")
+                                  && !file.equals(privateKeyFile)),
+                      any(byte[].class)))
+          .thenAnswer(
+              invocation -> {
+                stagedPrivateKey.set(invocation.getArgument(0));
+                return invocation.callRealMethod();
+              });
+      files.when(() -> Files.deleteIfExists(any(Path.class))).thenThrow(cleanupFailure);
+
+      assertThatThrownBy(() -> new SecurityConfiguration(configurationFolder))
+          .isSameAs(linkFailure)
+          .hasMessageContaining("Permission denied")
+          .satisfies(error -> assertThat(error.getSuppressed()).contains(cleanupFailure));
+    }
+
+    assertThat(stagedPrivateKey.get()).isNotNull();
+    Files.deleteIfExists(stagedPrivateKey.get());
+    try (var files = Files.list(configurationFolder)) {
+      assertThat(files).isEmpty();
+    }
+  }
+
+  @Test
+  void publishesCompatibilityPublicKeyWithMoveWithoutHardLink() throws Exception {
+    KeyPair keyPair = newKeyPair();
+    Path privateKeyFile = configurationFolder.resolve("private_key.der");
+    Path publicKeyFile = configurationFolder.resolve("public_key.der");
+    Files.write(privateKeyFile, keyPair.getPrivate().getEncoded());
+
+    try (MockedStatic<Files> files = mockStatic(Files.class, Mockito.CALLS_REAL_METHODS)) {
+      files
+          .when(() -> Files.move(any(Path.class), eq(publicKeyFile)))
+          .thenAnswer(
+              invocation -> {
+                invocation.callRealMethod();
+                throw new FileAlreadyExistsException(publicKeyFile.toString());
+              });
+      SecurityConfiguration configuration = new SecurityConfiguration(configurationFolder);
+      assertThat(configuration.rsaPublicKey()).isEqualTo(keyPair.getPublic());
+      files.verify(() -> Files.createLink(any(Path.class), any(Path.class)), Mockito.never());
+      files.verify(() -> Files.move(any(Path.class), eq(publicKeyFile)));
+    }
+    assertThat(Files.readAllBytes(publicKeyFile)).isEqualTo(keyPair.getPublic().getEncoded());
   }
 
   @Test
