@@ -42,6 +42,7 @@ import org.flywaydb.core.api.MigrationInfo;
 import org.flywaydb.core.api.MigrationInfoService;
 import org.flywaydb.core.api.MigrationVersion;
 import org.flywaydb.core.api.configuration.FluentConfiguration;
+import org.flywaydb.core.api.migration.JavaMigration;
 import org.flywaydb.core.api.output.MigrateResult;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -88,12 +89,15 @@ public final class SchemaMigrator implements AutoCloseable {
      * @throws IllegalArgumentException for any other database
      */
     static DatabaseKind of(DataSource dataSource) {
-      String product;
       try (Connection connection = dataSource.getConnection()) {
-        product = connection.getMetaData().getDatabaseProductName();
+        return of(connection);
       } catch (SQLException e) {
         throw new IllegalStateException("Could not connect to the database: " + e.getMessage(), e);
       }
+    }
+
+    static DatabaseKind of(Connection connection) throws SQLException {
+      String product = connection.getMetaData().getDatabaseProductName();
       return switch (product) {
         case "H2" -> H2;
         case "PostgreSQL" -> POSTGRESQL;
@@ -474,11 +478,20 @@ public final class SchemaMigrator implements AutoCloseable {
     }
   }
 
+  /** Java migration steps that need runtime catalog lookups (e.g. dropping unnamed CHECKs). */
+  public static JavaMigration[] javaMigrations() {
+    return new JavaMigration[] {
+      new V25__drop_old_function_data_type_check(),
+      new V27__drop_old_function_param_type_name_check()
+    };
+  }
+
   /** This build's Flyway configuration; tests add callbacks to it. */
   FluentConfiguration flyway() {
     return Flyway.configure()
         .dataSource(dataSource)
         .locations(locations)
+        .javaMigrations(javaMigrations())
         .table(HISTORY_TABLE)
         .failOnMissingLocations(true)
         .validateMigrationNaming(true);
@@ -768,7 +781,10 @@ public final class SchemaMigrator implements AutoCloseable {
     return indexes;
   }
 
-  /** The text of {@code step}'s script, from the first of the step locations that has it. */
+  /**
+   * The text of {@code step}'s SQL script, from the first of the step locations that has it, or an
+   * empty string for a Java migration step.
+   */
   private String stepScript(String step) {
     String script =
         resolvedSteps(flyway().load().info()).stream()
@@ -776,6 +792,9 @@ public final class SchemaMigrator implements AutoCloseable {
             .map(MigrationInfo::getScript)
             .findFirst()
             .orElseThrow();
+    if (!script.endsWith(".sql")) {
+      return "";
+    }
     for (String location : locations) {
       String path = location.replaceFirst("^classpath:", "") + "/" + script;
       try (InputStream in = SchemaMigrator.class.getClassLoader().getResourceAsStream(path)) {
@@ -790,6 +809,9 @@ public final class SchemaMigrator implements AutoCloseable {
   }
 
   private static final Pattern CONSTRAINT = Pattern.compile("(?i)\\bconstraint\\s+(\\w+)");
+
+  private static final Pattern NAMED_CHECK_CONSTRAINT =
+      Pattern.compile("(?i)\\bconstraint\\s+(\\w+)\\s+check\\b");
 
   private static final Pattern DROP_CONSTRAINT =
       Pattern.compile("(?i)\\bdrop\\s+constraint\\s+(if\\s+exists\\s+)?(\\w+)");
@@ -819,12 +841,26 @@ public final class SchemaMigrator implements AutoCloseable {
       List<String> pending, boolean adopted, BiConsumer<String, Boolean> onStep) {
     SchemaSnapshot schema = SchemaSnapshot.of(dataSource);
     Set<String> available = pending.isEmpty() ? new HashSet<>() : constraintKeys();
+    Set<String> mysqlCheckConstraints =
+        pending.isEmpty() || kind != DatabaseKind.MYSQL
+            ? new HashSet<>()
+            : mysqlCheckConstraintKeys();
+    Set<String> existingTables = pending.isEmpty() ? Set.of() : tableNamesLowerCase();
     Set<String> checkedTables = new HashSet<>();
     for (String step : pending) {
       boolean runs = !adopted && runs(step, schema);
       onStep.accept(step, runs);
       if (!runs) {
         continue; // its change is already in the database, and so are its names
+      }
+      for (JavaMigration migration : javaMigrations()) {
+        if (migration instanceof DropRangeCheckMigration drop
+            && step.equals(migration.getVersion().getVersion())
+            && existingTables.contains(drop.table())) {
+          String droppedKey = constraintKey(drop.table(), drop.verifySingleMatch(dataSource, kind));
+          available.remove(droppedKey);
+          mysqlCheckConstraints.remove(droppedKey);
+        }
       }
       // One entry per statement (a step's statements do not contain a semicolon otherwise).
       String[] statements = stepScript(step).replaceAll("(?m)--.*$", "").split(";");
@@ -868,11 +904,45 @@ public final class SchemaMigrator implements AutoCloseable {
           .filter(e -> e.startsWith("check "))
           .forEach(e -> checkedTables.add(e.split(" ")[1].toLowerCase(Locale.ROOT)));
       available.removeAll(dropped);
+      mysqlCheckConstraints.removeAll(dropped);
       for (String statement : statements) {
         String table = statementTable(statement);
-        Matcher created = CONSTRAINT.matcher(DROP_CONSTRAINT.matcher(statement).replaceAll(""));
+        boolean alterTable = statement.trim().regionMatches(true, 0, "ALTER TABLE", 0, 11);
+        String stripped = DROP_CONSTRAINT.matcher(statement).replaceAll("");
+        Set<String> createdChecks = new HashSet<>();
+        Matcher checkMatcher = NAMED_CHECK_CONSTRAINT.matcher(stripped);
+        while (checkMatcher.find()) {
+          createdChecks.add(checkMatcher.group(1).toLowerCase(Locale.ROOT));
+        }
+        Matcher created = CONSTRAINT.matcher(stripped);
         while (created.find()) {
-          available.add(constraintKey(table, created.group(1)));
+          String name = created.group(1).toLowerCase(Locale.ROOT);
+          boolean isCheck = createdChecks.contains(name);
+          String key = constraintKey(table, name);
+          String holder =
+              alterTable
+                  ? existingConstraintHolder(available, mysqlCheckConstraints, table, name, isCheck)
+                  : null;
+          if (holder != null) {
+            String conflict =
+                holder.equals(table.toLowerCase(Locale.ROOT))
+                    ? ", which already has a constraint of that name."
+                    : ", but table " + holder + " already has a constraint of that name.";
+            throw new IllegalStateException(
+                "Schema step "
+                    + step
+                    + " creates the constraint "
+                    + name
+                    + " on table "
+                    + table
+                    + conflict
+                    + " Rename the existing constraint, or restore the backup, then run the command"
+                    + " again.");
+          }
+          available.add(key);
+          if (isCheck && kind == DatabaseKind.MYSQL) {
+            mysqlCheckConstraints.add(key);
+          }
         }
       }
       schema = after;
@@ -884,6 +954,34 @@ public final class SchemaMigrator implements AutoCloseable {
   private static String statementTable(String statement) {
     Matcher m = STATEMENT_TABLE.matcher(statement);
     return m.find() ? m.group(1) : "";
+  }
+
+  /**
+   * Returns the lower-case owning table name if {@code name} is already taken according to this
+   * database's constraint namespace (per-table on PostgreSQL, schema-wide on H2, and schema-wide
+   * among CHECK constraints on MySQL), or {@code null} when free.
+   */
+  private String existingConstraintHolder(
+      Set<String> available,
+      Set<String> mysqlCheckConstraints,
+      String table,
+      String name,
+      boolean isCheck) {
+    String lowerTable = table.toLowerCase(Locale.ROOT);
+    if (available.contains(constraintKey(lowerTable, name))) {
+      return lowerTable;
+    }
+    if (kind == DatabaseKind.POSTGRESQL || (kind == DatabaseKind.MYSQL && !isCheck)) {
+      return null;
+    }
+    Set<String> scope = kind == DatabaseKind.MYSQL ? mysqlCheckConstraints : available;
+    String suffix = "." + name.toLowerCase(Locale.ROOT);
+    return scope.stream()
+        .filter(k -> k.endsWith(suffix))
+        .map(k -> k.substring(0, k.indexOf('.')))
+        .sorted()
+        .findFirst()
+        .orElse(null);
   }
 
   /** The constraints in the database's schema, as {@link #constraintKey}s. */
@@ -901,6 +999,17 @@ public final class SchemaMigrator implements AutoCloseable {
               "SELECT TABLE_NAME, CONSTRAINT_NAME FROM information_schema.TABLE_CONSTRAINTS"
                   + " WHERE CONSTRAINT_SCHEMA = DATABASE()";
         };
+    return queryConstraintKeys(sql);
+  }
+
+  /** MySQL CHECK constraints in the database's schema, as {@link #constraintKey}s. */
+  private Set<String> mysqlCheckConstraintKeys() {
+    return queryConstraintKeys(
+        "SELECT TABLE_NAME, CONSTRAINT_NAME FROM information_schema.TABLE_CONSTRAINTS"
+            + " WHERE CONSTRAINT_SCHEMA = DATABASE() AND CONSTRAINT_TYPE = 'CHECK'");
+  }
+
+  private Set<String> queryConstraintKeys(String sql) {
     Set<String> keys = new HashSet<>();
     try (Connection connection = dataSource.getConnection();
         Statement statement = connection.createStatement();
@@ -920,7 +1029,7 @@ public final class SchemaMigrator implements AutoCloseable {
    * creating its index, as it creates indexes only if they don't exist, or fail part way. The names
    * that clash are those the database shares between tables: H2's index names and constraint names
    * in a schema, PostgreSQL's names of the schema's tables, views, sequences and indexes, and
-   * MySQL's foreign key names in a database.
+   * MySQL's foreign key and CHECK constraint names in a database.
    */
   private void refuseTakenNames(String step) {
     Set<String> added = new HashSet<>(expected(step).entries());
@@ -929,9 +1038,15 @@ public final class SchemaMigrator implements AutoCloseable {
     Set<String> indexes = namesOf(added, "index ");
     Set<String> foreignKeys = namesOf(added, "fk ");
     Set<String> constraints = new HashSet<>();
-    Matcher m = CONSTRAINT.matcher(stepScript(step));
+    String script = stepScript(step);
+    Matcher m = CONSTRAINT.matcher(script);
     while (m.find()) {
       constraints.add(m.group(1).toLowerCase(Locale.ROOT));
+    }
+    Set<String> checkConstraints = new HashSet<>();
+    Matcher checkMatcher = NAMED_CHECK_CONSTRAINT.matcher(script);
+    while (checkMatcher.find()) {
+      checkConstraints.add(checkMatcher.group(1).toLowerCase(Locale.ROOT));
     }
     String sql =
         switch (kind) {
@@ -960,6 +1075,9 @@ public final class SchemaMigrator implements AutoCloseable {
               "SELECT 'foreign key', CONSTRAINT_NAME, TABLE_NAME"
                   + " FROM information_schema.TABLE_CONSTRAINTS"
                   + " WHERE CONSTRAINT_SCHEMA = DATABASE() AND CONSTRAINT_TYPE = 'FOREIGN KEY'"
+                  + " UNION ALL SELECT 'check constraint', CONSTRAINT_NAME, TABLE_NAME"
+                  + " FROM information_schema.TABLE_CONSTRAINTS"
+                  + " WHERE CONSTRAINT_SCHEMA = DATABASE() AND CONSTRAINT_TYPE = 'CHECK'"
                   + " UNION ALL SELECT 'view', TABLE_NAME, NULL FROM information_schema.TABLES"
                   + " WHERE TABLE_SCHEMA = DATABASE() AND TABLE_TYPE = 'VIEW'";
         };
@@ -989,7 +1107,11 @@ public final class SchemaMigrator implements AutoCloseable {
                   holder.equals("type")
                       ? tables.contains(name)
                       : indexes.contains(name) || tables.contains(name);
-              case MYSQL -> (holder.equals("view") ? tables : foreignKeys).contains(name);
+              case MYSQL ->
+                  (holder.equals("view")
+                          ? tables
+                          : holder.equals("check constraint") ? checkConstraints : foreignKeys)
+                      .contains(name);
             };
         if (taken) {
           throw new IllegalStateException(

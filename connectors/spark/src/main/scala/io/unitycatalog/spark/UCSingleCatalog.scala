@@ -1326,10 +1326,18 @@ private[spark] class UCProxy(
       if (partitionIdx >= 0) column.setPartitionIndex(partitionIdx)
       column
     }
-    val comment = Option(properties.get(TableCatalog.PROP_COMMENT))
+    val dataSourceFormat = convertDatasourceFormat(format)
+    // Spark also passes each OPTIONS entry without the `option.` prefix, so OPTIONS (comment '#')
+    // arrives as the table comment unless a COMMENT clause replaced it. Non-Delta tables drop that
+    // bare copy here, as they do on load. Spark passes the same properties for an explicit COMMENT
+    // with the same value, so that description is also dropped.
+    val comment = Option(properties.get(TableCatalog.PROP_COMMENT)).filterNot { _ =>
+      dataSourceFormat != DataSourceFormat.DELTA &&
+        UCTableProperties.isBareCopyOfOption(properties, TableCatalog.PROP_COMMENT)
+    }
     comment.foreach(createTable.setComment(_))
     createTable.setColumns(columns)
-    createTable.setDataSourceFormat(convertDatasourceFormat(format))
+    createTable.setDataSourceFormat(dataSourceFormat)
     // Drop V2 reserved keys, vended fs.* credentials, and Spark Hive-metastore schema JSON.
     // Same deny-list as createView; see UCTableProperties.shouldPersistProperty.
     val propertiesToServer = properties.view
