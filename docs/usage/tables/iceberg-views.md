@@ -47,6 +47,8 @@ case. View comments and text also satisfy the supported databases' byte limits; 
 view-specific limits do not restrict Iceberg table create or commit. The shared schema converter
 quotes nested field names containing punctuation or backticks in `type_text`. Existing table
 schemas are unchanged; their next Iceberg metadata write uses that quoted form.
+Geometry and geography output types, including nested fields, are unsupported for IRC views
+and return HTTP 400. Iceberg table support for these types is unchanged.
 
 An absent default catalog resolves against the reader's catalog registration name. The optional,
 response-only `view_creation_context` field in UC table metadata describes an ordinary view's

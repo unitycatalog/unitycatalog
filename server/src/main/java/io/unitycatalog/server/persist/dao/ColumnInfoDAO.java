@@ -5,7 +5,6 @@ import io.unitycatalog.server.model.ColumnTypeName;
 import jakarta.persistence.Column;
 import jakarta.persistence.Entity;
 import jakarta.persistence.JoinColumn;
-import jakarta.persistence.Lob;
 import jakarta.persistence.ManyToOne;
 import jakarta.persistence.Table;
 import jakarta.persistence.UniqueConstraint;
@@ -45,7 +44,7 @@ public class ColumnInfoDAO extends IdentifiableDAO {
   @Column(name = "ordinal_position", nullable = false)
   private short ordinalPosition;
 
-  @Lob
+  // Text, not a large object, so PostgreSQL returns it with the row.
   @Column(name = "type_text", nullable = false, length = MAX_TYPE_LENGTH)
   private String typeText;
 

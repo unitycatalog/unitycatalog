@@ -4,6 +4,7 @@ import io.unitycatalog.server.delta.model.DeltaCredentialOperation;
 import io.unitycatalog.server.delta.model.DeltaCredentialsResponse;
 import io.unitycatalog.server.delta.model.DeltaStorageCredential;
 import io.unitycatalog.server.delta.model.DeltaStorageCredentialConfig;
+import io.unitycatalog.server.model.S3CompatibleSettings;
 import io.unitycatalog.server.model.TemporaryCredentials;
 import java.util.List;
 
@@ -39,11 +40,14 @@ public final class DeltaCredentialsMapper {
       config.setS3AccessKeyId(aws.getAccessKeyId());
       config.setS3SecretAccessKey(aws.getSecretAccessKey());
       config.setS3SessionToken(aws.getSessionToken());
-      if (aws.getS3Endpoint() != null) {
-        // Requests to it always use path-style addressing, which the API implies.
-        config.setS3Endpoint(aws.getS3Endpoint());
-        config.setClientRegion(aws.getS3Region());
-      }
+    }
+    var settings = credentials.getExternalLocationSettings();
+    if (settings != null && settings.getS3Compatible() != null) {
+      // The Delta API carries the location's settings as config keys, as Iceberg names them.
+      S3CompatibleSettings s3Compatible = settings.getS3Compatible();
+      config.setS3Endpoint(s3Compatible.getEndpoint());
+      config.setClientRegion(s3Compatible.getRegion());
+      config.setS3PathStyleAccess(Boolean.TRUE.equals(s3Compatible.getPathStyleAccess()));
     }
     var azure = credentials.getAzureUserDelegationSas();
     if (azure != null) {
