@@ -67,8 +67,9 @@ jobs:
         include:
           - spark-version: "4.0.0"
             delta-version: "4.4.1"
-            # Primary combo: runs ALL tests (unit, spark, license). Other combos run only
-            # spark connector tests since unit/license checks don't depend on Spark/Delta.
+            # Primary combo: runs ALL tests (unit, spark, license). The PostgreSQL and MySQL rows
+            # below also run all tests except the license check; the other combos run only spark
+            # connector tests since unit/license checks don't depend on Spark/Delta.
             validation-mode: "all-tests"
             non-blocking: false
             spark-source-build: false
@@ -78,8 +79,8 @@ jobs:
             # since the database path does not depend on the JDK. It runs Spark 4.2 because Spark 4.0
             # and 4.1 bundle Hadoop 3.4.1 and 3.4.2, which cannot run on JDK 25, and Spark 4.2.0
             # upgrades to Hadoop 3.5.0. Spark 4.2 has no Iceberg support, so the Spark connector's
-            # Iceberg suites skip here; they run on the Spark 4.0 and 4.1 rows. The server's Iceberg
-            # REST tests still run on PostgreSQL.
+            # Iceberg suites are not compiled here; they run on the Spark 4.0 and 4.1 rows. The
+            # server's Iceberg REST tests still run on PostgreSQL.
             validation-mode: "all-tests"
             test-database: "POSTGRES_18"
             java-version: "25"
