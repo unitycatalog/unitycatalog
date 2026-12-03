@@ -448,6 +448,9 @@ public class CloudCredentialVendorTest {
 
   private static final String S3_ENDPOINT = "http://storage.example.com:9000";
   private static final String COMPAT_PATH = "s3://compat-bucket/data";
+  // The key pair that useS3Compatible stores, as a static-key vend returns it.
+  private static final AwsCredentials COMPAT_KEY_PAIR =
+      new AwsCredentials().accessKeyId("key-id-1").secretAccessKey("key-value-1");
   // What every vend for COMPAT_PATH carries beside the keys: the location's endpoint, the region
   // the
   // storage reports, and virtual-hosted requests, as the location does not say otherwise.
@@ -895,8 +898,6 @@ public class CloudCredentialVendorTest {
 
   @Test
   public void testS3CompatibleWithoutAssumeRoleVendsPerServerMode() {
-    AwsCredentials keyPair =
-        new AwsCredentials().accessKeyId("key-id-1").secretAccessKey("key-value-1");
     List<StaticKeyCase> cases =
         List.of(
             // Clients get only the location's settings, and use their own keys.
@@ -905,20 +906,20 @@ public class CloudCredentialVendorTest {
                 CredentialUse.CLIENT,
                 /* expected= */ null),
             new StaticKeyCase(
-                S3CompatibleStaticKeyVending.STATIC_KEY, CredentialUse.CLIENT, keyPair),
+                S3CompatibleStaticKeyVending.STATIC_KEY, CredentialUse.CLIENT, COMPAT_KEY_PAIR),
             // The server, and the storage cleanup it runs, always need usable keys.
             new StaticKeyCase(
-                S3CompatibleStaticKeyVending.ENDPOINT_ONLY, CredentialUse.SERVER, keyPair),
+                S3CompatibleStaticKeyVending.ENDPOINT_ONLY, CredentialUse.SERVER, COMPAT_KEY_PAIR),
             new StaticKeyCase(
-                S3CompatibleStaticKeyVending.STATIC_KEY, CredentialUse.SERVER, keyPair),
+                S3CompatibleStaticKeyVending.STATIC_KEY, CredentialUse.SERVER, COMPAT_KEY_PAIR),
             new StaticKeyCase(
                 S3CompatibleStaticKeyVending.ENDPOINT_ONLY,
                 CredentialUse.cleanup(UUID.randomUUID()),
-                keyPair),
+                COMPAT_KEY_PAIR),
             new StaticKeyCase(
                 S3CompatibleStaticKeyVending.STATIC_KEY,
                 CredentialUse.cleanup(UUID.randomUUID()),
-                keyPair));
+                COMPAT_KEY_PAIR));
     for (StaticKeyCase c : cases) {
       when(serverProperties.getS3CompatibleStaticKeyVending()).thenReturn(c.mode());
       CredentialDAO credentialDAO =
@@ -940,22 +941,32 @@ public class CloudCredentialVendorTest {
       assertThat(credentials.getExternalLocationSettings())
           .as(c.toString())
           .isEqualTo(COMPAT_SETTINGS);
+      assertThat(credentials.getUrl()).as(c.toString()).isEqualTo(COMPAT_PATH);
       // Only a vend that returns the key pair loads the secret from its store.
       verify(credentialDAO, times(c.expected() == null ? 0 : 1)).getS3SecretAccessKey(any());
       // What every caller gets, the key pair or only the location's settings, carries the lifetime
-      // of an STS session, so it vends again and picks up an updated key pair or endpoint; the
-      // server and clients share one cached vend.
+      // of an STS session, so it vends again and picks up an updated key pair or endpoint.
       long lifetime = Duration.ofHours(1).toMillis();
       assertThat(credentials.getExpirationTime())
           .as(c.toString())
           .isBetween(before + lifetime, System.currentTimeMillis() + lifetime);
     }
+  }
 
-    // The server and a static-key client share one cached vend: the secret is loaded once.
-    when(serverProperties.getS3CompatibleStaticKeyVending())
-        .thenReturn(S3CompatibleStaticKeyVending.STATIC_KEY);
+  private CachingCloudCredentialVendor s3CompatibleCache() {
     when(serverProperties.getStorageCredentialCacheMaxAge()).thenReturn(Duration.ofMinutes(30));
     when(serverProperties.getStorageCredentialCacheMaxSize()).thenReturn(100);
+    return spy(
+        new CachingCloudCredentialVendor(
+            serverProperties, new UnityCatalogMetrics(new SimpleMeterRegistry())));
+  }
+
+  // The server and a static-key client share one cached vend: the secret is loaded once, and the
+  // hit returns the key pair with the same expiration.
+  @Test
+  public void testS3CompatibleKeyPairVendIsSharedByServerAndClient() {
+    when(serverProperties.getS3CompatibleStaticKeyVending())
+        .thenReturn(S3CompatibleStaticKeyVending.STATIC_KEY);
     CredentialDAO shared =
         useS3Compatible(
             new S3CompatibleAccessKeyRequest()
@@ -963,23 +974,28 @@ public class CloudCredentialVendorTest {
                 .secretAccessKey("key-value-1"));
     StorageCredentialVendor cached =
         new StorageCredentialVendorImpl(
-            new CachingCloudCredentialVendor(
-                serverProperties, new UnityCatalogMetrics(new SimpleMeterRegistry())),
-            externalLocationUtils,
-            serverProperties,
-            s3BucketRegions);
-    for (CredentialUse use : List.of(CredentialUse.SERVER, CredentialUse.CLIENT)) {
-      assertThat(
-              cached
-                  .vendCredential(NormalizedURL.from(COMPAT_PATH), CredentialContext.READ_ONLY, use)
-                  .getAwsTempCredentials())
-          .as(use.toString())
-          .isEqualTo(keyPair);
-    }
-    verify(shared, times(1)).getS3SecretAccessKey(any());
+            s3CompatibleCache(), externalLocationUtils, serverProperties, s3BucketRegions);
+    long before = System.currentTimeMillis();
+    TemporaryCredentials server =
+        cached.vendCredential(
+            NormalizedURL.from(COMPAT_PATH), CredentialContext.READ_ONLY, CredentialUse.SERVER);
+    long lifetime = Duration.ofHours(1).toMillis();
+    assertThat(server.getAwsTempCredentials()).isEqualTo(COMPAT_KEY_PAIR);
+    assertThat(server.getExpirationTime())
+        .isBetween(before + lifetime, System.currentTimeMillis() + lifetime);
 
-    // In endpoint-only mode the client policy applies after the cache: a client never gets the key
-    // pair that the server's vend cached, and its own requests do not go through the cache.
+    TemporaryCredentials client =
+        cached.vendCredential(
+            NormalizedURL.from(COMPAT_PATH), CredentialContext.READ_ONLY, CredentialUse.CLIENT);
+    assertThat(client.getAwsTempCredentials()).isEqualTo(COMPAT_KEY_PAIR);
+    assertThat(client.getExpirationTime()).isEqualTo(server.getExpirationTime());
+    verify(shared, times(1)).getS3SecretAccessKey(any());
+  }
+
+  // In endpoint-only mode a client never gets the key pair that the server's vend cached: its
+  // requests return before the cache.
+  @Test
+  public void testS3CompatibleEndpointOnlyClientBypassesTheCache() {
     when(serverProperties.getS3CompatibleStaticKeyVending())
         .thenReturn(S3CompatibleStaticKeyVending.ENDPOINT_ONLY);
     CredentialDAO endpointOnly =
@@ -987,10 +1003,7 @@ public class CloudCredentialVendorTest {
             new S3CompatibleAccessKeyRequest()
                 .accessKeyId("key-id-1")
                 .secretAccessKey("key-value-1"));
-    CachingCloudCredentialVendor cache =
-        spy(
-            new CachingCloudCredentialVendor(
-                serverProperties, new UnityCatalogMetrics(new SimpleMeterRegistry())));
+    CachingCloudCredentialVendor cache = s3CompatibleCache();
     StorageCredentialVendor endpointOnlyVendor =
         new StorageCredentialVendorImpl(
             cache, externalLocationUtils, serverProperties, s3BucketRegions);
@@ -1002,7 +1015,7 @@ public class CloudCredentialVendorTest {
       // A client gets only the location's settings; everyone gets them.
       assertThat(vended.getAwsTempCredentials())
           .as(use.toString())
-          .isEqualTo(use == CredentialUse.CLIENT ? null : keyPair);
+          .isEqualTo(use == CredentialUse.CLIENT ? null : COMPAT_KEY_PAIR);
       assertThat(vended.getExternalLocationSettings())
           .as(use.toString())
           .isEqualTo(COMPAT_SETTINGS);
