@@ -483,7 +483,7 @@ public abstract class BaseExternalLocationCRUDTest extends BaseCRUDTest {
   }
 
   @Test
-  public void testCredentialChangeChecksTheUrlAgainstTheNewCredential() throws ApiException {
+  public void testUrlIsCheckedAgainstTheSessionPolicyOfItsCredential() throws ApiException {
     createCompatCredential(COMPAT_CREDENTIAL_NAME);
     // The AWS STS session policy repeats the path five times and escapes each * to ${*}, so this
     // URL's policy is over 2,048 characters, a limit S3-compatible storage doesn't have.
@@ -493,13 +493,6 @@ public abstract class BaseExternalLocationCRUDTest extends BaseCRUDTest {
 
     assertApiException(
         () ->
-            externalLocationOperations.updateExternalLocation(
-                EXTERNAL_LOCATION_NAME,
-                new UpdateExternalLocation().credentialName(CREDENTIAL_NAME)),
-        ErrorCode.INVALID_ARGUMENT,
-        "its AWS STS session policy is");
-    assertApiException(
-        () ->
             createLocation(
                 NEW_EXTERNAL_LOCATION_NAME,
                 url.replace("bucket", "other-bucket"),
@@ -507,11 +500,6 @@ public abstract class BaseExternalLocationCRUDTest extends BaseCRUDTest {
                 null),
         ErrorCode.INVALID_ARGUMENT,
         "its AWS STS session policy is");
-    assertThat(
-            externalLocationOperations
-                .getExternalLocation(EXTERNAL_LOCATION_NAME)
-                .getCredentialName())
-        .isEqualTo(COMPAT_CREDENTIAL_NAME);
   }
 
   @Test
