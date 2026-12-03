@@ -41,6 +41,7 @@ import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Supplier;
 import java.util.stream.Stream;
@@ -733,25 +734,26 @@ public class IcebergRestCatalogServiceTest {
   @MethodSource("spellingsOfOneFile")
   public void updateTableKeepsADroppedLogEntryThatTheLogStillNamesWithAnotherSpelling(
       String dropped, String retained) {
-    addInMemoryFile(SPELLED_FILE);
-    List<String> log = List.of(dropped, retained);
-    TableMetadata withFirstEntry =
-        TableMetadata.buildFrom(
-                newTable(Map.of(TableProperties.METADATA_DELETE_AFTER_COMMIT_ENABLED, "true")))
-            .setPreviousFileLocation(log.get(0))
-            .setProperties(Map.of("k", "0"))
-            .build();
-    TableMetadata withBothEntries =
-        TableMetadata.buildFrom(withFirstEntry)
-            .setPreviousFileLocation(log.get(1))
-            .setProperties(Map.of("k", "1"))
-            .build();
+    // Every object either spelling could name, and a file the commit also drops, which is deleted.
+    List<String> named = List.of(SPELLED_FILE, SPELLED_FILE.replace("/metadata/", "/metadata/./"));
+    String alsoDropped = TABLE_LOCATION + "/metadata/00000-b.metadata.json";
+    Stream.concat(named.stream(), Stream.of(alsoDropped)).forEach(this::addInMemoryFile);
+    TableMetadata withLog =
+        newTable(Map.of(TableProperties.METADATA_DELETE_AFTER_COMMIT_ENABLED, "true"));
+    for (String entry : List.of(alsoDropped, dropped, retained)) {
+      withLog =
+          TableMetadata.buildFrom(withLog)
+              .setPreviousFileLocation(entry)
+              .setProperties(Map.of("k", entry))
+              .build();
+    }
     IcebergRestCatalogService inMemory =
-        inMemoryMetadataService(withBothEntries, metadataFile(2), TrackingFileIO::new);
+        inMemoryMetadataService(withLog, metadataFile(3), TrackingFileIO::new);
 
     commitProperties(inMemory, Map.of(TableProperties.METADATA_PREVIOUS_VERSIONS_MAX, "2"));
 
-    assertThat(IN_MEMORY.fileExists(SPELLED_FILE)).isTrue();
+    assertThat(IN_MEMORY.fileExists(alsoDropped)).isFalse();
+    assertThat(named).allMatch(IN_MEMORY::fileExists);
   }
 
   @ParameterizedTest
@@ -769,10 +771,21 @@ public class IcebergRestCatalogServiceTest {
             throw new IllegalStateException("close failed");
           }
         };
+    // Only the cleanup, which runs after the metadata pointer moves, gets the failing FileIO.
+    AtomicBoolean committed = new AtomicBoolean();
+    doAnswer(
+            invocation -> {
+              committed.set(true);
+              return metadataPointer.getAndSet(invocation.getArgument(4).toString());
+            })
+        .when(tableRepository)
+        .commitIcebergTable(eq("cat"), eq("ns"), eq("tbl"), any(), any(), any(), any());
     when(fileOperations.getFileIO(any(), any()))
-        .thenAnswer(invocation -> new TrackingFileIO())
         .thenAnswer(
             invocation -> {
+              if (!committed.get()) {
+                return new TrackingFileIO();
+              }
               if (failToOpen) {
                 throw new IllegalStateException("no credentials");
               }
