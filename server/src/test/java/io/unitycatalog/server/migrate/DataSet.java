@@ -38,6 +38,7 @@ import io.unitycatalog.client.model.TableDependency;
 import io.unitycatalog.client.model.TableInfo;
 import io.unitycatalog.client.model.TableType;
 import io.unitycatalog.client.model.UpdatePermissions;
+import io.unitycatalog.client.model.ViewCreationContext;
 import io.unitycatalog.client.model.VolumeInfo;
 import io.unitycatalog.client.model.VolumeType;
 import io.unitycatalog.control.api.UsersApi;
@@ -180,7 +181,11 @@ final class DataSet {
       assertKept(external, externalTable(), "external table");
       TableInfo view = tables.getTable(this.view, null, null, false);
       assertListKept(view.getColumns(), view().getColumns(), "view columns");
-      assertKept(view, view(), "view");
+      assertKept(
+          view.getViewCreationContext(),
+          new ViewCreationContext().defaultNamespace(List.of(name(schema))),
+          "view creation context");
+      assertKept(view, view(), "view", "viewCreationContext");
 
       assertKept(new VolumesApi(api).getVolume(volume, false), volume(), "volume");
       FunctionInfo function = new FunctionsApi(api).getFunction(this.function, false);

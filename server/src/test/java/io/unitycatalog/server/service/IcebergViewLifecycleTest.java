@@ -1093,12 +1093,12 @@ public class IcebergViewLifecycleTest extends BaseServerTest {
     var created =
         nativeApi.createTable(nativeRequest(CAT, NS, "rename_snapshot", "select 1L as id"));
     UUID id = UUID.fromString(created.getTableId());
-    var tables =
+    var repositories =
         new Repositories(
-                testDatabase.sessionFactory(),
-                new ServerProperties(serverProperties),
-                cloudCredentialVendor)
-            .getTableRepository();
+            testDatabase.sessionFactory(),
+            new ServerProperties(serverProperties),
+            cloudCredentialVendor);
+    var tables = repositories.getTableRepository();
     var executor = java.util.concurrent.Executors.newSingleThreadExecutor();
     var renamed = new java.util.concurrent.atomic.AtomicReference<java.util.concurrent.Future<?>>();
     try (var properties =
@@ -1118,22 +1118,31 @@ public class IcebergViewLifecycleTest extends BaseServerTest {
                   var writer =
                       executor.submit(
                           () -> {
-                            new SchemasApi(TestUtils.createApiClient(serverConfig))
-                                .updateSchema(
-                                    CAT + "." + NS,
-                                    new io.unitycatalog.client.model.UpdateSchema()
-                                        .newName("renamed_snapshot"));
+                            // A deliberately blocked rename must outlive the HTTP deadline.
+                            try (var ignored =
+                                ServiceRequestContext.of(HttpRequest.of(HttpMethod.PATCH, "/"))
+                                    .push()) {
+                              repositories
+                                  .getSchemaRepository()
+                                  .updateSchema(
+                                      CAT + "." + NS,
+                                      new io.unitycatalog.server.model.UpdateSchema()
+                                          .newName("renamed_snapshot"));
+                            }
                             return null;
                           });
                   renamed.set(writer);
                   long deadline =
                       System.nanoTime() + java.util.concurrent.TimeUnit.SECONDS.toNanos(15);
-                  while (!writer.isDone()
-                      && !testDatabase.hasLockWaiter()
-                      && System.nanoTime() < deadline) {
-                    Thread.sleep(50);
+                  boolean waiting = testDatabase.hasLockWaiter();
+                  while (!writer.isDone() && !waiting && System.nanoTime() < deadline) {
+                    Thread.sleep(100);
+                    waiting = testDatabase.hasLockWaiter();
                   }
-                  assertThat(testDatabase.hasLockWaiter()).isTrue();
+                  if (writer.isDone()) {
+                    writer.get();
+                  }
+                  assertThat(waiting).isTrue();
                 }
                 return invocation.callRealMethod();
               });
