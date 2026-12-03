@@ -20,6 +20,7 @@ import java.util.Map;
 import java.util.stream.Collectors;
 import org.apache.commons.lang3.tuple.Pair;
 import org.apache.spark.sql.Row;
+import org.apache.spark.sql.RowFactory;
 import org.apache.spark.sql.connector.catalog.TableCatalog;
 import org.apache.spark.sql.types.DataTypes;
 import org.apache.spark.sql.types.Metadata;
@@ -323,13 +324,14 @@ public abstract class DeltaManagedTableReadWriteTest extends BaseTableReadWriteT
   }
 
   /**
-   * ALTER TABLE ADD COLUMNS reaches Delta through {@code UCSingleCatalog.alterTable}, and the Delta
-   * commit replaces the columns UC stores. Checks UC's columns, not Spark's schema, which Delta
-   * reads from its own log and would show the new column even if UC kept the old one.
+   * ALTER TABLE ADD COLUMNS reaches Delta through {@code UCSingleCatalog.alterTable}, and Delta's
+   * commit through the UC Delta API sends a {@code set-columns} update that replaces the columns UC
+   * stores. Checks UC's columns, not Spark's schema, which Delta reads from its own log and would
+   * show the new column even if UC kept the old one.
    */
   @Test
   @EnabledIf("canUpdateColumnsToUC")
-  public void testAlterTableAddColumnUpdatesUcColumns() throws ApiException {
+  public void testAlterTableAddColumnUpdatesUcColumns() throws Exception {
     session = createSparkSessionWithCatalogs(SPARK_CATALOG, CATALOG_NAME);
     ensureSparkCatalogSchemaExists();
     String fullTableName =
@@ -337,7 +339,6 @@ public abstract class DeltaManagedTableReadWriteTest extends BaseTableReadWriteT
     sql("INSERT INTO %s SELECT 1, 'a'", fullTableName);
 
     sql("ALTER TABLE %s ADD COLUMNS (d DOUBLE COMMENT 'added')", fullTableName);
-    sql("INSERT INTO %s SELECT 2, 'b', 2.5", fullTableName);
 
     List<ColumnInfo> columns = loadTableInfo(fullTableName).getColumns();
     assertThat(columns).extracting(ColumnInfo::getName).containsExactly("i", "s", "d");
@@ -347,11 +348,14 @@ public abstract class DeltaManagedTableReadWriteTest extends BaseTableReadWriteT
     assertThat(added.getTypeText()).isEqualTo("double");
     assertThat(added.getComment()).isEqualTo("added");
     assertThat(added.getNullable()).isTrue();
+    // UCProxy.toStructField builds the Spark field from type_json.
+    JsonNode addedTypeJson = new ObjectMapper().readTree(added.getTypeJson());
+    assertThat(addedTypeJson.get("type").asText()).isEqualTo("double");
+    assertThat(addedTypeJson.get("nullable").asBoolean()).isTrue();
 
-    List<Row> rows = sql("SELECT i, s, d FROM %s ORDER BY i", fullTableName);
-    assertThat(rows).hasSize(2);
-    assertThat(rows.get(0).isNullAt(2)).isTrue();
-    assertThat(rows.get(1).getDouble(2)).isEqualTo(2.5);
+    sql("INSERT INTO %s SELECT 2, 'b', 2.5", fullTableName);
+    assertThat(sql("SELECT i, s, d FROM %s ORDER BY i", fullTableName))
+        .containsExactly(RowFactory.create(1, "a", null), RowFactory.create(2, "b", 2.5));
   }
 
   /**
