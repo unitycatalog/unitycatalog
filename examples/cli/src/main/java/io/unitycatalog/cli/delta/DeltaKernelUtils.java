@@ -10,9 +10,13 @@ import io.delta.kernel.data.Row;
 import io.delta.kernel.defaults.engine.DefaultEngine;
 import io.delta.kernel.engine.Engine;
 import io.delta.kernel.internal.SnapshotImpl;
+// Kernel has no public JSON type deserializer for GeometryType/GeographyType yet.
+import io.delta.kernel.internal.types.DataTypeJsonSerDe;
 import io.delta.kernel.types.BasePrimitiveType;
 import io.delta.kernel.types.DataType;
 import io.delta.kernel.types.DecimalType;
+import io.delta.kernel.types.GeographyType;
+import io.delta.kernel.types.GeometryType;
 import io.delta.kernel.types.IntegerType;
 import io.delta.kernel.types.StructType;
 import io.delta.kernel.types.VariantType;
@@ -367,7 +371,41 @@ public class DeltaKernelUtils {
       }
       return new DecimalType(column.getTypePrecision(), column.getTypeScale());
     }
+    if (column.getTypeName() == ColumnTypeName.GEOMETRY
+        || column.getTypeName() == ColumnTypeName.GEOGRAPHY) {
+      return parseGeoType(column);
+    }
     return findBasicTypeFromString(column.getTypeName().toString());
+  }
+
+  /** Reads a geo type, with its CRS and algorithm, from the column's {@code type_json}. */
+  private static DataType parseGeoType(ColumnInfo column) {
+    if (column.getTypeJson() == null) {
+      throw new IllegalArgumentException("Column type JSON is missing: " + column.getName());
+    }
+    DataType parsed;
+    try {
+      parsed =
+          DataTypeJsonSerDe.deserializeStructType(
+                  "{\"type\":\"struct\",\"fields\":[" + column.getTypeJson() + "]}")
+              .at(0)
+              .getDataType();
+    } catch (Exception e) {
+      throw new IllegalArgumentException(
+          "Failed to parse " + column.getTypeName() + " column type JSON: " + column.getName(), e);
+    }
+    if ((column.getTypeName() == ColumnTypeName.GEOMETRY && !(parsed instanceof GeometryType))
+        || (column.getTypeName() == ColumnTypeName.GEOGRAPHY
+            && !(parsed instanceof GeographyType))) {
+      throw new IllegalArgumentException(
+          "Column "
+              + column.getName()
+              + " type_json does not match type_name "
+              + column.getTypeName()
+              + ": "
+              + parsed);
+    }
+    return parsed;
   }
 
   public static DataType findBasicTypeFromString(String typeText) {
