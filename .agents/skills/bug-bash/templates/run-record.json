@@ -1,0 +1,23 @@
+{
+  "run_id": "",
+  "charter": "",
+  "environment": {
+    "revision": "",
+    "checkout": "",
+    "target": "",
+    "backend": "",
+    "compose_project": "",
+    "compose_files": [],
+    "compose_settings": {},
+    "auth_mode": "",
+    "browser": ""
+  },
+  "selected_scenarios": [],
+  "scenarios": {},
+  "fixtures": [],
+  "last_action": null,
+  "cleanup": {
+    "status": "pending",
+    "leftovers": []
+  }
+}
