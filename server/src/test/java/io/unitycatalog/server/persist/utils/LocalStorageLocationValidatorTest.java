@@ -1,5 +1,6 @@
 package io.unitycatalog.server.persist.utils;
 
+import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.verifyNoInteractions;
@@ -10,6 +11,7 @@ import io.unitycatalog.server.exception.ErrorCode;
 import io.unitycatalog.server.utils.NormalizedURL;
 import io.unitycatalog.server.utils.ServerProperties;
 import io.unitycatalog.server.utils.ServerProperties.Property;
+import java.nio.file.Paths;
 import java.util.List;
 import java.util.Properties;
 import org.junit.jupiter.api.Test;
@@ -104,7 +106,11 @@ public class LocalStorageLocationValidatorTest {
   public void testLocationWithOnlyNeededEscapesIsAllowed() {
     validate("/data/uc-external", "file:///data/uc-external/my%20table");
     validate("/data/uc-external", "file:///data/uc-external/a%25b");
-    validate("/data/uc-external", "file:///data/uc-external/caf%C3%A9");
+    // The server spells a name the way Path#toUri() does: NFC as given, or NFD on macOS.
+    String spelling = Paths.get("/data/uc-external/café").toUri().toString();
+    assertThat(spelling)
+        .isIn("file:///data/uc-external/caf%C3%A9", "file:///data/uc-external/cafe%CC%81");
+    validate("/data/uc-external", spelling);
     // A plain root path is literal: the root is a directory named "a%41".
     validate("/data/a%41", "file:///data/a%2541/t");
   }
