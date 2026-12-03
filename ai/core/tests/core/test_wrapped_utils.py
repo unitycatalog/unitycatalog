@@ -62,14 +62,15 @@ Thanks.
     )
 
 
-def test_extract_wrapped_functions_keeps_class_as_written():
+def test_extract_wrapped_functions_quotes_class_variable_annotations():
     class Point:
-        x: int = 0
+        x: int
+        y: int = 0
 
-    assert extract_wrapped_functions([Point]) == "class Point:\n    x: int = 0\n"
+    assert extract_wrapped_functions([Point]) == "class Point:\n    x: 'int'\n    y: 'int' = 0\n"
 
 
-def test_extract_wrapped_functions_keeps_source_that_does_not_parse_alone():
+def test_extract_wrapped_functions_stores_lambda_that_does_not_parse_alone_as_before():
     helpers = sorted(
         [lambda x: x], key=id
     )  # fmt: skip
@@ -77,7 +78,7 @@ def test_extract_wrapped_functions_keeps_source_that_does_not_parse_alone():
     assert extract_wrapped_functions(helpers) == "[lambda x: x], key=id\n"
 
 
-def test_extract_wrapped_functions_quotes_annotations_of_helper_signatures():
+def test_extract_wrapped_functions_quotes_annotations_of_helper_definitions():
     assert extract_wrapped_functions(TYPED_HELPERS) == textwrap.dedent("""\
         def doubled(func):
             def run(*args, **kwargs):
@@ -102,6 +103,22 @@ def test_extract_wrapped_functions_quotes_annotations_of_helper_signatures():
 
         async def async_typed_sum(values: 'List[int]', label: "'str'" = "é", start: 'int' = 0) -> 'int':
             return sum(values) + start
+
+        class TypedCounter:
+            seen: 'List[int]'
+            start: 'int' = 0
+
+            class Settings:
+                scale: 'Optional[int]' = 2
+
+                def factor(self) -> 'Optional[int]':
+                    return self.scale
+
+            def count(self, xs: 'List[int]') -> 'int':
+                def is_positive(x: int) -> bool:
+                    return x > 0
+
+                return self.start + sum(filter(is_positive, xs)) * self.Settings().factor()
         """)
 
 
@@ -324,4 +341,4 @@ def test_async_helper_run_by_regular_primary_is_stored_and_runs():
 
 
 def test_helpers_with_annotations_are_stored_and_run():
-    assert _run_stored_bodies(wrap_typed_helpers, TYPED_HELPERS, [1, 2, 3]) == [22, 22]
+    assert _run_stored_bodies(wrap_typed_helpers, TYPED_HELPERS, [1, 2, 3]) == [34, 34]

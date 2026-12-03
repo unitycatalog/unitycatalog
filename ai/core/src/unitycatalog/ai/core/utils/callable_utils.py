@@ -215,31 +215,47 @@ def extract_function_body(func: Callable[..., Any]) -> tuple[str, int]:
     return extractor.function_body, extractor.indent_unit
 
 
+def _definition_annotations(node: ast.stmt) -> list[Optional[ast.expr]]:
+    """
+    Returns the annotations that Python evaluates when the definition `node` runs: the parameter
+    and return annotations of a function, and for a class the annotations of its class-level
+    variables and of the signatures of its methods and nested classes. Annotations inside
+    function bodies are not returned, since they are only evaluated when the function runs.
+    Missing annotations are returned as None.
+
+    Args:
+        node: A statement of the helper source.
+    """
+    if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+        arguments = [arg for arg in ast.walk(node.args) if isinstance(arg, ast.arg)]
+        return [*(arg.annotation for arg in arguments), node.returns]
+    if isinstance(node, ast.ClassDef):
+        return [annotation for stmt in node.body for annotation in _definition_annotations(stmt)]
+    if isinstance(node, ast.AnnAssign):
+        return [node.annotation]
+    return []
+
+
 def _quote_annotations(source: str) -> str:
     """
-    Turns the parameter and return annotations of the function defined in `source` into string
-    literals, as `from __future__ import annotations` would, and keeps the rest of the source as
-    written.
+    Turns the annotations that are evaluated when the function or class defined in `source` is
+    defined into string literals, as `from __future__ import annotations` would, and keeps the
+    rest of the source as written.
 
     Helpers are defined at the top of the primary function's body, so their annotations would
-    otherwise be evaluated before any import in that body runs. Functions nested in a helper are
-    left as they are, since their annotations are only evaluated when the helper runs.
+    otherwise be evaluated before any import in that body runs.
 
     Args:
         source: The dedented source of a wrapped callable.
 
     Returns:
-        The source with quoted annotations, or `source` itself if it does not parse on its own or
-        does not define a function.
+        The source with quoted annotations, or `source` itself if it does not parse on its own.
     """
     try:
         node = ast.parse(source).body[0]
     except SyntaxError:
         return source
-    if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-        return source
-    arguments = [arg for arg in ast.walk(node.args) if isinstance(arg, ast.arg)]
-    annotations = filter(None, [*(arg.annotation for arg in arguments), node.returns])
+    annotations = filter(None, _definition_annotations(node))
     # AST column offsets count UTF-8 bytes, so the source is edited as bytes.
     code = source.encode()
     line_starts = [0, *itertools.accumulate(map(len, code.splitlines(keepends=True)))]
@@ -253,9 +269,9 @@ def _quote_annotations(source: str) -> str:
 def extract_wrapped_functions(functions: list[Callable[..., Any]]) -> str:
     """
     Extracts the contents of callables that will be wrapped for the purposes of in-lining their
-    definitions into a wrapper function that will be registered to UC. The parameter and return
-    annotations of each function are turned into string literals, and the rest of its source is
-    kept as written.
+    definitions into a wrapper function that will be registered to UC. The annotations that are
+    evaluated when each callable is defined are turned into string literals, and the rest of its
+    source is kept as written.
 
     Args:
         functions: List of callables to extract.

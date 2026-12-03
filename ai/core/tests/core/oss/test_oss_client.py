@@ -1684,7 +1684,7 @@ async def test_wrapped_function_with_annotated_helpers_executes(mocked_store_cli
 
     result = await execute(mocked_store_client, use_async, full_name, {"values": [1, 2, 3]})
 
-    assert (result.error, result.value) == (None, 22)
+    assert (result.error, result.value) == (None, 34)
 
 
 @pytest.mark.asyncio

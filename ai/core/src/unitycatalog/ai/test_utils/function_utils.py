@@ -434,6 +434,23 @@ async def async_typed_sum(values: List[int], label: "str" = "é", start: int = 0
     return sum(values) + start
 
 
+class TypedCounter:
+    seen: List[int]
+    start: int = 0
+
+    class Settings:
+        scale: Optional[int] = 2
+
+        def factor(self) -> Optional[int]:
+            return self.scale
+
+    def count(self, xs: List[int]) -> int:
+        def is_positive(x: int) -> bool:
+            return x > 0
+
+        return self.start + sum(filter(is_positive, xs)) * self.Settings().factor()
+
+
 def wrap_typed_helpers(values: List[int]) -> int:
     """
     Calls helpers annotated with types that this function imports.
@@ -447,10 +464,11 @@ def wrap_typed_helpers(values: List[int]) -> int:
     import asyncio
     from typing import Dict, List, Optional  # noqa: F401
 
-    return typed_sum(values) + asyncio.run(async_typed_sum(values))
+    counted = TypedCounter().count(values)
+    return typed_sum(values) + asyncio.run(async_typed_sum(values)) + counted
 
 
-TYPED_HELPERS = [doubled, typed_sum, async_typed_sum]
+TYPED_HELPERS = [doubled, typed_sum, async_typed_sum, TypedCounter]
 
 
 async def async_int_func(a: int) -> int:
