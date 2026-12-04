@@ -549,7 +549,8 @@ public class IcebergRestCatalogService extends AuthorizedService implements Regi
         rejectInvalidMetadata(
             () ->
                 TableMetadata.newTableMetadata(
-                    request.schema(), spec, writeOrder, null, properties));
+                    request.schema(), spec, writeOrder, null, properties),
+            /* retryStale= */ false);
     NormalizedURL location;
     TableType tableType;
     if (request.location() == null || request.location().isEmpty()) {
@@ -699,17 +700,9 @@ public class IcebergRestCatalogService extends AuthorizedService implements Regi
       throw new BadRequestException(e, "Invalid table requirement: %s", e.getMessage());
     }
 
-    TableMetadata updatedWithoutLocation;
-    try {
-      updatedWithoutLocation = applyUpdates(TableMetadata.buildFrom(base), request);
-    } catch (RetryableValidationException e) {
-      // The update carries table state, such as a sequence number, that another commit has moved
-      // past since the caller read the table. A CommitFailedException makes an Iceberg client
-      // refresh and retry, as Iceberg's reference catalog answers it.
-      throw new CommitFailedException(e, "Validation failed, please retry: %s", e.getMessage());
-    } catch (ValidationException | IllegalStateException e) {
-      throw invalidMetadata(e);
-    }
+    TableMetadata.Builder builder = TableMetadata.buildFrom(base);
+    TableMetadata updatedWithoutLocation =
+        rejectInvalidMetadata(() -> applyUpdates(builder, request), /* retryStale= */ true);
     if (updatedWithoutLocation.changes().isEmpty()) {
       // No-op update: requirements were validated, but there is no new metadata file or DAO write.
       return LoadTableResponse.builder()
@@ -810,19 +803,28 @@ public class IcebergRestCatalogService extends AuthorizedService implements Regi
    * validation is a server error, not the caller's.
    *
    * @param build builds the metadata from the request
+   * @param retryStale whether a {@link RetryableValidationException} asks the caller to retry: the
+   *     request carries table state, such as a sequence number, that another commit has moved past
+   *     since the caller read the table. A {@link CommitFailedException} makes an Iceberg client
+   *     refresh and retry, as Iceberg's reference catalog answers it.
    * @return the metadata {@code build} returns
-   * @throws BadRequestException if Iceberg rejects the metadata, with that rejection as its cause
+   * @throws CommitFailedException if {@code retryStale} is set and Iceberg rejects the metadata as
+   *     stale
+   * @throws BadRequestException if Iceberg rejects the metadata otherwise, with that rejection as
+   *     its cause
    */
-  private static TableMetadata rejectInvalidMetadata(Supplier<TableMetadata> build) {
+  private static TableMetadata rejectInvalidMetadata(
+      Supplier<TableMetadata> build, boolean retryStale) {
     try {
       return build.get();
     } catch (ValidationException | IllegalStateException e) {
-      throw invalidMetadata(e);
+      // Catching every IllegalStateException is deliberate: Iceberg throws no narrower type for a
+      // column type or default value the format version does not support, such as a v2 variant.
+      if (retryStale && e instanceof RetryableValidationException) {
+        throw new CommitFailedException(e, "Validation failed, please retry: %s", e.getMessage());
+      }
+      throw new BadRequestException(e, "Invalid table metadata: %s", e.getMessage());
     }
-  }
-
-  private static BadRequestException invalidMetadata(RuntimeException rejection) {
-    return new BadRequestException(rejection, "Invalid table metadata: %s", rejection.getMessage());
   }
 
   /**
@@ -927,7 +929,8 @@ public class IcebergRestCatalogService extends AuthorizedService implements Regi
     // buildFromEmpty(int) seeds the requested version; the no-arg overload uses the default.
     TableMetadata.Builder builder =
         formatVersion.map(TableMetadata::buildFromEmpty).orElseGet(TableMetadata::buildFromEmpty);
-    TableMetadata tableMetadata = rejectInvalidMetadata(() -> applyUpdates(builder, request));
+    TableMetadata tableMetadata =
+        rejectInvalidMetadata(() -> applyUpdates(builder, request), /* retryStale= */ false);
     if (tableMetadata.location() == null || tableMetadata.location().isEmpty()) {
       throw new BadRequestException(
           "Create commit for %s must include a set-location update", fullName);
