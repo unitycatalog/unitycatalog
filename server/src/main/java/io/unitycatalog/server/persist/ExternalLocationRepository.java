@@ -152,6 +152,20 @@ public class ExternalLocationRepository {
         bucket);
   }
 
+  /**
+   * Creates an external location. The create waits for other creates and URL changes of external
+   * locations, so its overlap check sees the locations they committed.
+   *
+   * @param createExternalLocation The external location to create
+   * @return The created external location
+   * @throws BaseException with EXTERNAL_LOCATION_ALREADY_EXISTS if the name is taken
+   * @throws BaseException with NOT_FOUND if the credential doesn't exist
+   * @throws BaseException with INVALID_ARGUMENT if the name, URL or settings are invalid, or the URL
+   *     overlaps another external location or managed storage
+   * @throws BaseException with UNAVAILABLE, to retry, if a lock is not acquired within the
+   *     database's lock timeout
+   * @throws BaseException with INTERNAL if the server has not initialized the metastore
+   */
   public ExternalLocationInfo addExternalLocation(CreateExternalLocation createExternalLocation) {
     ValidationUtils.validateSqlObjectName(createExternalLocation.getName());
     ValidationUtils.checkArgument(createExternalLocation.getUrl() != null, "url is required.");
@@ -295,6 +309,10 @@ public class ExternalLocationRepository {
    *     change the location's storage kind
    * @throws BaseException with FAILED_PRECONDITION if the change is refused because a storage
    *     cleanup is pending at, above, or under the current URL
+   * @throws BaseException with UNAVAILABLE, to retry, if a lock is not acquired within the
+   *     database's lock timeout
+   * @throws BaseException with INTERNAL if the update includes a URL and the server has not
+   *     initialized the metastore
    */
   public ExternalLocationInfo updateExternalLocation(
       String name, UpdateExternalLocation updateExternalLocation) {

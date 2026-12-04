@@ -52,12 +52,13 @@ class ExternalLocationRepositoryTest {
   @TempDatabase private TestDatabase testDatabase;
 
   private Repositories repositories;
+  private UUID metastoreId;
 
   @BeforeEach
   void setUp() {
     repositories =
         new Repositories(testDatabase.sessionFactory(), new ServerProperties(new Properties()));
-    repositories.getMetastoreRepository().initMetastoreIfNeeded();
+    metastoreId = repositories.getMetastoreRepository().initMetastoreIfNeeded().getId();
     try (SafeCloseable ignored =
         ServiceRequestContext.of(HttpRequest.of(HttpMethod.POST, "/")).push()) {
       for (String credential : List.of("role", "other_role")) {
@@ -97,7 +98,7 @@ class ExternalLocationRepositoryTest {
     doAnswer(
             invocation -> {
               paused.countDown();
-              resume.await(30, TimeUnit.SECONDS);
+              assertThat(resume.await(30, TimeUnit.SECONDS)).isTrue();
               return invocation.callRealMethod();
             })
         .when(ownership)
@@ -106,7 +107,8 @@ class ExternalLocationRepositoryTest {
     doReturn(ownership).when(pausing).getOwnershipRepository();
     ExternalLocationRepository pausedLocations =
         new ExternalLocationRepository(pausing, testDatabase.sessionFactory());
-    ExternalLocationRepository locations = repositories.getExternalLocationRepository();
+    // Waits for the paused create well past any slow runner, rather than H2's short default.
+    ExternalLocationRepository locations = locationsWithLockTimeout(30_000);
     Callable<ExternalLocationInfo> racingChange =
         change.equals("create")
             ? () -> create(locations, "racing", url, credential)
@@ -161,63 +163,69 @@ class ExternalLocationRepositoryTest {
     assertThat(locations.getExternalLocation("other").getUrl()).isEqualTo("s3://other/path");
   }
 
+  /**
+   * With two metastore rows, creates and URL changes lock the first by id, so they keep working and
+   * still take turns on one row.
+   */
   @Test
-  void urlChangesLockOneMetastoreRowWhenThereAreTwo() {
+  void urlChangesLockTheFirstMetastoreRowWhenThereAreTwo() {
+    UUID first = new UUID(0, 0);
     testDatabase
         .sessionFactory()
-        .inTransaction(
-            session -> session.persist(MetastoreDAO.builder().id(UUID.randomUUID()).build()));
+        .inTransaction(session -> session.persist(MetastoreDAO.builder().id(first).build()));
+    ExternalLocationRepository locations = locationsWithLockTimeout(50);
 
-    assertThat(
-            create(repositories.getExternalLocationRepository(), "new", "s3://bucket/new", "role"))
-        .returns("s3://bucket/new", ExternalLocationInfo::getUrl);
+    whileMetastoreRowIsLocked(
+        metastoreId,
+        () ->
+            assertThat(create(locations, "new", "s3://bucket/new", "role"))
+                .returns("s3://bucket/new", ExternalLocationInfo::getUrl));
+    whileMetastoreRowIsLocked(
+        first,
+        () ->
+            assertThatThrownBy(() -> updateUrl(locations, "new", "s3://bucket/moved"))
+                .isInstanceOf(BaseException.class)
+                .extracting(e -> ((BaseException) e).getErrorCode())
+                .isEqualTo(ErrorCode.UNAVAILABLE));
+    assertThat(locations.getExternalLocation("new").getUrl()).isEqualTo("s3://bucket/new");
   }
 
   /**
    * A change of a URL that cannot get the lock in time is refused with UNAVAILABLE, to retry, and
-   * changes nothing. An update that keeps the URL does not wait for that lock.
+   * changes nothing. An update without a URL, a rename and a delete do not wait for that lock.
    */
   @Test
   void urlChangeLockTimeoutIsUnavailable() {
-    Properties impatient = testDatabase.hibernateProperties();
-    impatient.setProperty(
-        "hibernate.connection.url",
-        testDatabase.jdbcUrl()
-            + switch (SupportedDatabase.selected()) {
-              case H2 -> ";LOCK_TIMEOUT=50";
-              case POSTGRES_18 -> "?options=-c%20lock_timeout%3D50";
-              case MYSQL_8 -> "?sessionVariables=innodb_lock_wait_timeout=1";
-            });
-    ExternalLocationRepository locations =
-        new ExternalLocationRepository(
-            repositories, testDatabase.openHibernateConfigurator(impatient).getSessionFactory());
-    try (Session held = testDatabase.sessionFactory().openSession()) {
-      Transaction transaction = held.beginTransaction();
-      try {
-        held.createSelectionQuery("FROM MetastoreDAO", MetastoreDAO.class)
-            .setHibernateLockMode(LockMode.PESSIMISTIC_WRITE)
-            .getSingleResult();
-        for (Callable<ExternalLocationInfo> change :
-            List.<Callable<ExternalLocationInfo>>of(
-                () -> create(locations, "new", "s3://bucket/new", "role"),
-                () -> updateUrl(locations, "other", "s3://other/moved"))) {
-          assertThatThrownBy(change::call)
-              .isInstanceOf(BaseException.class)
-              .extracting(e -> ((BaseException) e).getErrorCode())
-              .isEqualTo(ErrorCode.UNAVAILABLE);
-        }
-        try (SafeCloseable ignored =
-            ServiceRequestContext.of(HttpRequest.of(HttpMethod.PATCH, "/")).push()) {
-          assertThat(
-                  locations.updateExternalLocation(
-                      "other", new UpdateExternalLocation().comment("kept url")))
-              .returns("s3://other/path", ExternalLocationInfo::getUrl)
-              .returns("kept url", ExternalLocationInfo::getComment);
-        }
-      } finally {
-        transaction.rollback();
-      }
-    }
+    ExternalLocationRepository locations = locationsWithLockTimeout(50);
+    create(locations, "spare", "s3://spare/path", "role");
+
+    whileMetastoreRowIsLocked(
+        metastoreId,
+        () -> {
+          for (Callable<ExternalLocationInfo> change :
+              List.<Callable<ExternalLocationInfo>>of(
+                  () -> create(locations, "new", "s3://bucket/new", "role"),
+                  () -> updateUrl(locations, "other", "s3://other/moved"))) {
+            assertThatThrownBy(change::call)
+                .isInstanceOf(BaseException.class)
+                .extracting(e -> ((BaseException) e).getErrorCode())
+                .isEqualTo(ErrorCode.UNAVAILABLE);
+          }
+          try (SafeCloseable ignored =
+              ServiceRequestContext.of(HttpRequest.of(HttpMethod.PATCH, "/")).push()) {
+            assertThat(
+                    locations.updateExternalLocation(
+                        "other", new UpdateExternalLocation().comment("kept url")))
+                .returns("s3://other/path", ExternalLocationInfo::getUrl)
+                .returns("kept url", ExternalLocationInfo::getComment);
+            assertThat(
+                    locations.updateExternalLocation(
+                        "spare", new UpdateExternalLocation().newName("renamed")))
+                .returns("renamed", ExternalLocationInfo::getName);
+            assertThat(locations.deleteExternalLocation("renamed", false).getName())
+                .isEqualTo("renamed");
+          }
+        });
     assertThat(
             repositories
                 .getExternalLocationRepository()
@@ -225,6 +233,37 @@ class ExternalLocationRepositoryTest {
                 .getExternalLocations())
         .extracting(ExternalLocationInfo::getName, ExternalLocationInfo::getUrl)
         .containsExactly(tuple("other", "s3://other/path"));
+  }
+
+  /** An external location repository whose row lock waits time out after {@code millis}. */
+  private ExternalLocationRepository locationsWithLockTimeout(int millis) {
+    Properties properties = testDatabase.hibernateProperties();
+    properties.setProperty(
+        "hibernate.connection.url",
+        testDatabase.jdbcUrl()
+            + switch (SupportedDatabase.selected()) {
+              case H2 -> ";LOCK_TIMEOUT=" + millis;
+              case POSTGRES_18 -> "?options=-c%20lock_timeout%3D" + millis;
+              case MYSQL_8 -> "?sessionVariables=innodb_lock_wait_timeout=" + (millis + 999) / 1000;
+            });
+    return new ExternalLocationRepository(
+        repositories, testDatabase.openHibernateConfigurator(properties).getSessionFactory());
+  }
+
+  /** Runs {@code checks} while another transaction holds the lock on the metastore row {@code id}. */
+  private void whileMetastoreRowIsLocked(UUID id, Runnable checks) {
+    try (Session held = testDatabase.sessionFactory().openSession()) {
+      Transaction transaction = held.beginTransaction();
+      try {
+        held.createSelectionQuery("FROM MetastoreDAO WHERE id = :id", MetastoreDAO.class)
+            .setParameter("id", id)
+            .setHibernateLockMode(LockMode.PESSIMISTIC_WRITE)
+            .getSingleResult();
+        checks.run();
+      } finally {
+        transaction.rollback();
+      }
+    }
   }
 
   /** Waits until a connection waits for a row lock, or {@code racing} is done without waiting. */
