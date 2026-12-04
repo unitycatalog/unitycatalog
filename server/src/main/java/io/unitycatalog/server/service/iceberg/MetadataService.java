@@ -11,6 +11,7 @@ import java.net.URI;
 import java.nio.file.Paths;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
 import java.util.regex.Matcher;
@@ -171,31 +172,90 @@ public class MetadataService {
   static MetadataCleanupPlan planMetadataCleanup(
       List<String> baseLog, List<String> committedLog, NormalizedURL persistedTableLocation) {
     Set<String> kept =
-        committedLog.stream().flatMap(MetadataService::storageObjects).collect(Collectors.toSet());
-    Map<Boolean, List<String>> droppedByDeletable =
+        committedLog.stream()
+            .map(LogEntry::parse)
+            .flatMap(LogEntry::storageObjects)
+            .collect(Collectors.toSet());
+    Map<Boolean, List<LogEntry>> droppedByDeletable =
         baseLog.stream()
-            .filter(file -> storageObjects(file).noneMatch(kept::contains))
             .distinct()
+            .map(LogEntry::parse)
+            .filter(entry -> entry.storageObjects().noneMatch(kept::contains))
             .collect(
                 Collectors.partitioningBy(
-                    file -> isMetadataFileUnder(file, persistedTableLocation)));
+                    entry -> entry.isMetadataFileUnder(persistedTableLocation)));
     return new MetadataCleanupPlan(
         droppedByDeletable.get(true).stream()
-            .map(file -> toLocation(file).toString())
+            .map(entry -> entry.location().orElseThrow().toString())
             .distinct()
             .toList(),
-        droppedByDeletable.get(false));
+        droppedByDeletable.get(false).stream().map(LogEntry::file).toList());
+  }
+
+  /**
+   * A metadata log entry, parsed once.
+   *
+   * @param location the entry read as a location, or empty if the server can't read it as one
+   * @param loggedObject the storage object the entry names as logged
+   * @param normalizedObject the storage object its normalized location names, if it has one
+   */
+  private record LogEntry(
+      String file,
+      Optional<NormalizedURL> location,
+      String loggedObject,
+      Optional<String> normalizedObject) {
+
+    static LogEntry parse(String file) {
+      Optional<NormalizedURL> location = readLocation(file);
+      return new LogEntry(
+          file,
+          location,
+          storageObject(file, location),
+          location.map(normalized -> storageObject(normalized.toString(), location)));
+    }
+
+    /** The storage objects the entry may name, since a client's FileIO may read it either way. */
+    Stream<String> storageObjects() {
+      return Stream.concat(Stream.of(loggedObject), normalizedObject.stream());
+    }
+
+    /**
+     * Whether the entry names an Iceberg metadata file under the table location, and names the same
+     * storage object as its normalized location, which is the one checked.
+     */
+    boolean isMetadataFileUnder(NormalizedURL persistedTableLocation) {
+      if (location.isEmpty() || !normalizedObject.orElseThrow().equals(loggedObject)) {
+        return false;
+      }
+      try {
+        URI uri = location.get().toUri();
+        if (uri.getRawQuery() != null || uri.getRawFragment() != null) {
+          return false;
+        }
+        validateMetadataLocation(location.get(), persistedTableLocation);
+        return parseMetadataVersion(location.get()) >= 0;
+      } catch (BaseException | IllegalArgumentException e) {
+        return false;
+      }
+    }
   }
 
   /**
    * Reads a log entry as a location. The server logs local metadata files as decoded filesystem
    * paths (see {@link #toIcebergMetadataLocation}), which may hold characters such as a space, '%',
    * '#' or '?' that a URI would escape, so an entry with no URI scheme is read as a path.
+   *
+   * @return the location, or empty if the entry is not one the server can read
    */
-  private static NormalizedURL toLocation(String file) {
-    return URI_SCHEME.matcher(file).find()
-        ? NormalizedURL.from(file)
-        : NormalizedURL.from(Paths.get(file).toAbsolutePath().toUri());
+  private static Optional<NormalizedURL> readLocation(String file) {
+    try {
+      return Optional.of(
+          URI_SCHEME.matcher(file).find()
+              ? NormalizedURL.from(file)
+              : NormalizedURL.from(Paths.get(file).toAbsolutePath().toUri()));
+    } catch (BaseException | IllegalArgumentException e) {
+      return Optional.empty();
+    }
   }
 
   private static List<String> logFiles(TableMetadata metadata) {
@@ -203,52 +263,24 @@ public class MetadataService {
   }
 
   /**
-   * Whether {@code file} names an Iceberg metadata file under the table location, and names the
-   * same storage object as its normalized form, which is the one checked.
+   * The storage object a spelling of a location names: the decoded path for a local file, which is
+   * what {@link io.unitycatalog.server.persist.utils.SimpleLocalFileIO} opens, and otherwise the
+   * spelling up to any query or fragment, where Iceberg's S3 location parsing ends the key.
+   *
+   * @param location the location the spelling reads as, or empty if the server can't read it
    */
-  private static boolean isMetadataFileUnder(String file, NormalizedURL persistedTableLocation) {
+  private static String storageObject(String spelling, Optional<NormalizedURL> location) {
     try {
-      NormalizedURL location = toLocation(file);
-      URI uri = location.toUri();
-      if (uri.getRawQuery() != null
-          || uri.getRawFragment() != null
-          || !storageObject(file).equals(storageObject(location.toString()))) {
-        return false;
-      }
-      validateMetadataLocation(location, persistedTableLocation);
-      return parseMetadataVersion(location) >= 0;
-    } catch (BaseException | IllegalArgumentException e) {
-      return false;
-    }
-  }
-
-  /**
-   * The storage objects a log entry may name, as logged and once normalized, since a client's
-   * FileIO may read it either way.
-   */
-  private static Stream<String> storageObjects(String file) {
-    try {
-      return Stream.of(storageObject(file), storageObject(toLocation(file).toString()));
-    } catch (BaseException | IllegalArgumentException e) {
-      return Stream.of(storageObject(file));
-    }
-  }
-
-  /**
-   * The storage object a location names: the decoded path for a local file, which is what {@link
-   * io.unitycatalog.server.persist.utils.SimpleLocalFileIO} opens, and otherwise the location up to
-   * any query or fragment, where Iceberg's S3 location parsing ends the key.
-   */
-  private static String storageObject(String file) {
-    try {
-      URI uri = toLocation(file).toUri();
-      if (UriScheme.fromURI(uri) == UriScheme.FILE) {
-        return Paths.get(uri).normalize().toString();
+      if (location.isPresent()) {
+        URI uri = location.get().toUri();
+        if (UriScheme.fromURI(uri) == UriScheme.FILE) {
+          return Paths.get(uri).normalize().toString();
+        }
       }
     } catch (BaseException | IllegalArgumentException e) {
       // Not a location the server can read, so compare it as an object store key.
     }
-    return file.split("\\?", -1)[0].split("#", -1)[0];
+    return spelling.split("\\?", -1)[0].split("#", -1)[0];
   }
 
   /** Builds the location of the next metadata file, following Iceberg's naming scheme. */
