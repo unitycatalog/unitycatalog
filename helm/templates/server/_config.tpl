@@ -36,7 +36,8 @@ gcs.jsonKeyFilePath.{{ $index }}={{ include "unitycatalog.server.gcsKeyFilePath"
 {{- end }}
 
 {{- range $k, $v := .Values.server.config.extraProperties }}
-{{ $k }}={{ $v }}
+{{- /* A YAML number is a float64, which prints a large whole number as 1.8e+06; toJson prints 1800000. */}}
+{{ $k }}={{ if kindIs "float64" $v }}{{ toJson $v }}{{ else }}{{ $v }}{{ end }}
 {{- end }}
 
 {{- end }}
