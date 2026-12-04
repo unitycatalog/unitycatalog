@@ -1,4 +1,5 @@
 import ast
+import builtins
 import datetime
 import functools
 import inspect
@@ -13,6 +14,7 @@ from typing import (
     Any,
     Callable,
     Dict,
+    Iterable,
     List,
     Optional,
     Set,
@@ -215,47 +217,99 @@ def extract_function_body(func: Callable[..., Any]) -> tuple[str, int]:
     return extractor.function_body, extractor.indent_unit
 
 
-def _definition_annotations(node: ast.stmt) -> list[Optional[ast.expr]]:
+_FUNCTION_DEFINITIONS = (ast.FunctionDef, ast.AsyncFunctionDef)
+
+
+def _bound_names(statement: ast.stmt) -> set[str]:
     """
-    Returns the annotations that Python evaluates when the definition `node` runs: the parameter
-    and return annotations of a function, and for a class the annotations of its class-level
-    variables and of the signatures of its methods and nested classes. Annotations inside
-    function bodies are not returned, since they are only evaluated when the function runs.
-    Missing annotations are returned as None.
+    Returns the names that `statement` binds in the scope it runs in. A statement that binds
+    names only on some paths, such as `if` or `for`, returns none, so that an annotation using
+    those names is quoted.
+    """
+    if isinstance(statement, (*_FUNCTION_DEFINITIONS, ast.ClassDef)):
+        return {statement.name}
+    if isinstance(statement, ast.Import):
+        return {alias.asname or alias.name.partition(".")[0] for alias in statement.names}
+    if isinstance(statement, ast.ImportFrom):
+        return {alias.asname or alias.name for alias in statement.names}
+    if isinstance(statement, ast.Assign):
+        targets = [node for target in statement.targets for node in ast.walk(target)]
+        return {node.id for node in targets if isinstance(node, ast.Name)}
+    if isinstance(statement, ast.AnnAssign) and statement.value:
+        return {statement.target.id} if isinstance(statement.target, ast.Name) else set()
+    return set()
+
+
+def _type_parameter_names(definition: ast.stmt) -> set[str]:
+    return {parameter.name for parameter in getattr(definition, "type_params", [])}
+
+
+def _uses_missing_name(annotation: Optional[ast.expr], names: set[str]) -> bool:
+    if annotation is None:
+        return False
+    loaded = {node.id for node in ast.walk(annotation) if isinstance(node, ast.Name)}
+    return not loaded <= names
+
+
+def _annotations_to_quote(
+    statements: list[ast.stmt], names: set[str], function_names: set[str], in_class: bool
+) -> list[ast.expr]:
+    """
+    Returns the annotations that Python evaluates when `statements` run and that use a name that
+    is not bound at that point: the parameter and return annotations of functions, and in a class
+    body also the variable annotations. Annotations inside function bodies only run when the
+    function is called, so they are not returned.
 
     Args:
-        node: A statement of the helper source.
+        statements: The statements of one block.
+        names: The names bound before the first statement in the scope the block runs in.
+        function_names: The names a class body in the block can use. A class body sees the names
+            of the function around it but not those of a class around it.
+        in_class: Whether the block runs in a class body.
     """
-    if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-        arguments = [arg for arg in ast.walk(node.args) if isinstance(arg, ast.arg)]
-        return [*(arg.annotation for arg in arguments), node.returns]
-    if isinstance(node, ast.ClassDef):
-        return [annotation for stmt in node.body for annotation in _definition_annotations(stmt)]
-    if isinstance(node, ast.AnnAssign):
-        return [node.annotation]
-    return []
+    found = []
+    for statement in statements:
+        if isinstance(statement, _FUNCTION_DEFINITIONS):
+            args = statement.args
+            arguments = [*args.posonlyargs, *args.args, args.vararg, *args.kwonlyargs, args.kwarg]
+            annotations = [arg.annotation for arg in arguments if arg] + [statement.returns]
+            visible = names | _type_parameter_names(statement)
+            found += [a for a in annotations if _uses_missing_name(a, visible)]
+        elif isinstance(statement, ast.ClassDef):
+            outer = (function_names if in_class else names) | _type_parameter_names(statement)
+            found += _annotations_to_quote(statement.body, outer, outer, in_class=True)
+        elif isinstance(statement, ast.AnnAssign):
+            if in_class and _uses_missing_name(statement.annotation, names):
+                found.append(statement.annotation)
+        else:
+            blocks = [getattr(statement, field, []) for field in ("body", "orelse", "finalbody")]
+            blocks += [handler.body for handler in getattr(statement, "handlers", [])]
+            blocks += [case.body for case in getattr(statement, "cases", [])]
+            for block in blocks:
+                found += _annotations_to_quote(block, names, function_names, in_class)
+        names = names | _bound_names(statement)
+    return found
 
 
-def _quote_annotations(source: str) -> str:
+def _quote_annotations(source: str, names: set[str]) -> tuple[str, set[str]]:
     """
-    Turns the annotations that are evaluated when the function or class defined in `source` is
-    defined into string literals, as `from __future__ import annotations` would, and keeps the
-    rest of the source as written.
-
-    Helpers are defined at the top of the primary function's body, so their annotations would
-    otherwise be evaluated before any import in that body runs.
+    Turns the annotations that are evaluated when the helper defined in `source` is defined, and
+    that use a name missing from `names`, into string literals, as `from __future__ import
+    annotations` would, and keeps the rest of the source as written.
 
     Args:
         source: The dedented source of a wrapped callable.
+        names: The names bound where the helper is defined.
 
     Returns:
-        The source with quoted annotations, or `source` itself if it does not parse on its own.
+        The source with those annotations quoted and the names the source binds, or `source`
+        itself and no names if it does not parse on its own.
     """
     try:
-        node = ast.parse(source).body[0]
+        statements = ast.parse(source).body
     except SyntaxError:
-        return source
-    annotations = filter(None, _definition_annotations(node))
+        return source, set()
+    annotations = _annotations_to_quote(statements, names, names, in_class=False)
     # AST column offsets count UTF-8 bytes, so the source is edited as bytes.
     code = source.encode()
     line_starts = [0, *itertools.accumulate(map(len, code.splitlines(keepends=True)))]
@@ -263,18 +317,22 @@ def _quote_annotations(source: str) -> str:
         start = line_starts[annotation.lineno - 1] + annotation.col_offset
         end = line_starts[annotation.end_lineno - 1] + annotation.end_col_offset
         code = code[:start] + repr(ast.unparse(annotation)).encode() + code[end:]
-    return code.decode()
+    return code.decode(), {name for statement in statements for name in _bound_names(statement)}
 
 
-def extract_wrapped_functions(functions: list[Callable[..., Any]]) -> str:
+def extract_wrapped_functions(
+    functions: list[Callable[..., Any]], names: Iterable[str] = ()
+) -> str:
     """
     Extracts the contents of callables that will be wrapped for the purposes of in-lining their
-    definitions into a wrapper function that will be registered to UC. The annotations that are
-    evaluated when each callable is defined are turned into string literals, and the rest of its
-    source is kept as written.
+    definitions into a wrapper function that will be registered to UC. An annotation that is
+    evaluated when a callable is defined and that uses a name that is not a built-in, not in
+    `names` and not defined by an earlier callable is turned into a string literal, and the rest
+    of the source is kept as written.
 
     Args:
         functions: List of callables to extract.
+        names: The names bound where the callables are defined.
     Returns:
         The extracted code as a string, prepared for in-lining into the primary function's body.
     """
@@ -284,11 +342,62 @@ def extract_wrapped_functions(functions: list[Callable[..., Any]]) -> str:
             "Unable to process functions. Ensure that all functions are valid callables."
         )
 
+    available = set(vars(builtins)) | set(names)
     sources = []
     for func in functions:
         src, _ = inspect.getsourcelines(func)
-        sources.append(_quote_annotations(dedent_code("".join(src))))
+        source, bound = _quote_annotations(dedent_code("".join(src)), available)
+        sources.append(source)
+        available |= bound
     return "\n".join(sources)
+
+
+def _leading_imports(body: str) -> list[ast.stmt]:
+    """
+    Returns the import statements that start `body`, up to the last one that ends its line.
+    """
+    try:
+        statements = ast.parse(body).body
+    except SyntaxError:
+        return []
+    imports = list(
+        itertools.takewhile(
+            lambda statement: isinstance(statement, (ast.Import, ast.ImportFrom)), statements
+        )
+    )
+    lines = body.encode().split(b"\n")
+    ends_line = [
+        count
+        for count, statement in enumerate(imports, start=1)
+        if lines[statement.end_lineno - 1][statement.end_col_offset :].strip()[:1] in (b"", b"#")
+    ]
+    return imports[: ends_line[-1]] if ends_line else []
+
+
+def inline_wrapped_functions(
+    functions: list[Callable[..., Any]], primary_metadata: FunctionMetadata
+) -> str:
+    """
+    Returns the primary function's body with the definitions of `functions` in-lined after the
+    imports that start it, so that the helpers can use the names those imports bind and the
+    primary function's parameters.
+
+    Args:
+        functions: List of callables to in-line.
+        primary_metadata: The metadata of the primary function.
+    """
+    body = primary_metadata.function_body
+    imports = _leading_imports(body)
+    imported = {name for statement in imports for name in _bound_names(statement)}
+    helpers = extract_wrapped_functions(
+        functions, {*primary_metadata.signature.parameters, *imported}
+    )
+    if not imports:
+        return helpers + "\n" + body
+    lines = body.split("\n")
+    end = imports[-1].end_lineno
+    rest = "\n".join(lines[end:]).lstrip("\n")
+    return "\n".join(lines[:end]) + "\n\n" + helpers + "\n" + rest
 
 
 def validate_type_hint(hint: Any) -> str:
@@ -995,14 +1104,8 @@ def generate_wrapped_sql_function_body(
         SQL statement for creating the UDF.
     """
 
-    wrapped_function_content = extract_wrapped_functions(functions)
-
     primary_metadata = extract_function_metadata(primary_func)
-
-    # Update the primary function's body with the wrapped functions in-lined into the top of the body
-    primary_metadata.function_body = (
-        wrapped_function_content + "\n" + primary_metadata.function_body
-    )
+    primary_metadata.function_body = inline_wrapped_functions(functions, primary_metadata)
 
     sql_metadata = create_sql_metadata(primary_metadata)
 

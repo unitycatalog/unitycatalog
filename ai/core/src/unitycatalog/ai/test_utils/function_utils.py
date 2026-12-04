@@ -1,4 +1,5 @@
 import asyncio
+import collections.abc
 import dataclasses
 import datetime
 import decimal
@@ -6,6 +7,7 @@ import functools
 import json
 import logging
 import uuid
+from collections import Counter
 from contextlib import contextmanager
 from typing import Any, AsyncIterator, Callable, Dict, Generator, List, NamedTuple, Optional
 from unittest import mock
@@ -404,34 +406,36 @@ def wrap_func_with_doc(a: int, b: str) -> str:
     return f"{func1} {func2}"
 
 
-def doubled(func):
+def as_return_type(func):
+    convert = func.__annotations__["return"]
+
     def run(*args, **kwargs):
-        return 2 * func(*args, **kwargs)
+        return convert(func(*args, **kwargs))
 
     run.__wrapped__ = func
     return run
 
 
-@doubled
+@as_return_type
 def typed_sum(
     values: List[int],  # values: List[int]
     /,
     start: int = len("ab"),
     *dates: datetime.date,
-    scale: decimal.Decimal = 1,
+    scale: decimal.Decimal = decimal.Decimal(2),
     **weights: Dict[
         str,
         int,
     ],
-) -> Optional[int]:
+) -> decimal.Decimal:
     def total(xs: List[int]) -> int:
         return sum(xs)
 
     return (total(values) + start) * scale
 
 
-async def async_typed_sum(values: List[int], label: "str" = "é", start: int = 0) -> int:
-    return sum(values) + start
+async def async_typed_sum(values: List[int], label: "str" = "é", tally: Counter = None) -> int:
+    return sum(values)
 
 
 class TypedCounter:
@@ -444,16 +448,22 @@ class TypedCounter:
         def factor(self) -> Optional[int]:
             return self.scale
 
-    def count(self, xs: List[int]) -> int:
-        def is_positive(x: int) -> bool:
-            return x > 0
+    if Settings.scale:
+        tally: Counter
 
-        return self.start + sum(filter(is_positive, xs)) * self.Settings().factor()
+        def count(self, xs: List[int]) -> Counter:
+            def is_positive(x: int) -> bool:
+                return x > 0
+
+            return Counter(filter(is_positive, xs))
+
+    def total(self, xs: collections.abc.Iterable[int]) -> int:
+        return self.start + sum(self.count(xs).elements()) * self.Settings().factor()
 
 
 def wrap_typed_helpers(values: List[int]) -> int:
     """
-    Calls helpers annotated with types that this function imports.
+    Calls helpers annotated with types that this function imports, at its start and later.
 
     Args:
         values: The values to add.
@@ -462,13 +472,18 @@ def wrap_typed_helpers(values: List[int]) -> int:
         The combined sums.
     """
     import asyncio
+    import collections.abc  # noqa: F401
+    import datetime  # noqa: F401
+    import decimal  # noqa: F401
     from typing import Dict, List, Optional  # noqa: F401
 
-    counted = TypedCounter().count(values)
-    return typed_sum(values) + asyncio.run(async_typed_sum(values)) + counted
+    sums = int(typed_sum(values)) + asyncio.run(async_typed_sum(values))
+    from collections import Counter  # noqa: F401
+
+    return sums + TypedCounter().total(values)
 
 
-TYPED_HELPERS = [doubled, typed_sum, async_typed_sum, TypedCounter]
+TYPED_HELPERS = [as_return_type, typed_sum, async_typed_sum, TypedCounter]
 
 
 async def async_int_func(a: int) -> int:

@@ -1806,7 +1806,7 @@ async def test_create_wrapped_function_async_with_doc(uc_client: UnitycatalogFun
     assert func_info.comment == "A function that takes two arguments and returns a string."
 
     expected_definition = textwrap.dedent("""\
-        def int_func_with_doc(a: 'int') -> 'int':
+        def int_func_with_doc(a: int) -> int:
             \"\"\"
         A function that takes an integer and returns an integer.
 
@@ -1818,7 +1818,7 @@ async def test_create_wrapped_function_async_with_doc(uc_client: UnitycatalogFun
         \"\"\"
             return a + 10
 
-        def str_func_with_doc(b: 'str') -> 'str':
+        def str_func_with_doc(b: str) -> str:
             \"\"\"
         A function that takes a string and returns a string.
 
