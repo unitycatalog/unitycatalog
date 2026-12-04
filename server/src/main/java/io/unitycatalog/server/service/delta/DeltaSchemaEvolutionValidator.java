@@ -137,6 +137,8 @@ final class DeltaSchemaEvolutionValidator {
   private static StructType toKernelSchema(List<ColumnInfo> columns, String schemaName) {
     String fields = columns.stream().map(ColumnInfo::getTypeJson).collect(Collectors.joining(","));
     try {
+      // TODO: Kernel 4.4.1 rejects "void", so set-columns renames and id-identity changes on a
+      // managed table with a void column fail here until UC upgrades to Delta 4.5.0.
       StructType parsed =
           DataTypeJsonSerDe.deserializeStructType(
               "{\"type\":\"struct\",\"fields\":[" + fields + "]}");

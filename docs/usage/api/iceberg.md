@@ -42,8 +42,9 @@ that a commit drops from the log, since an Iceberg client leaves this to a REST 
 external tables alike, and the setting in effect is the one the commit stores, so a commit that turns the property on
 already deletes the files it drops. The deletion is best effort and never fails the commit. Only files named like
 Iceberg metadata files under the table location are deleted, and a file the new log still names, in any spelling, is
-kept. Any other entry a commit drops from the log, including one whose spelling such as `metadata/./` names a different
-object in storage than its normalized form, is kept and logged by the server, so you can remove it yourself.
+kept. Any other entry a commit drops from the log is kept and logged by the server, so you can remove it yourself. On
+an object store this includes an entry spelled with a segment such as `metadata/./`, since its key differs from that of
+its normalized form. A local table deletes such an entry by its normalized path.
 
 If the server can't confirm that a commit was stored, it deletes nothing, so if that commit did succeed, the files it
 dropped from the log stay in storage. The cleanup runs before the server prepares its response, so an error while
