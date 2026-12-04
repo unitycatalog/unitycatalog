@@ -3836,7 +3836,7 @@ wheels = [
 
 [[package]]
 name = "unitycatalog-ai"
-version = "0.8.0.dev0"
+version = "0.9.0.dev0"
 source = { editable = "../../core" }
 dependencies = [
     { name = "cloudpickle" },
@@ -3898,7 +3898,7 @@ provides-extras = ["databricks", "databricks-dev", "dev"]
 
 [[package]]
 name = "unitycatalog-anthropic"
-version = "0.8.0.dev0"
+version = "0.9.0.dev0"
 source = { editable = "." }
 dependencies = [
     { name = "anthropic" },
