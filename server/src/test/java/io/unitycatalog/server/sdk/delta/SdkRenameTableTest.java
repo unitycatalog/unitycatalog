@@ -20,6 +20,7 @@ import io.unitycatalog.server.persist.dao.TableInfoDAO;
 import io.unitycatalog.server.sdk.catalog.SdkCatalogOperations;
 import io.unitycatalog.server.sdk.schema.SdkSchemaOperations;
 import io.unitycatalog.server.sdk.tables.SdkTableOperations;
+import io.unitycatalog.server.testdatabase.TestDatabase;
 import io.unitycatalog.server.utils.TestUtils;
 import java.util.Map;
 import java.util.Optional;
@@ -217,6 +218,37 @@ public class SdkRenameTableTest extends DeltaBaseTableCRUDTestEnv {
       assertThat(renamed.getName()).isEqualTo("renameCommitTarget");
       assertThat(renamed.getIcebergMetadataLocation()).isEqualTo(committedLocation);
     }
+  }
+
+  /** A rename that waits for the source lock must see a target name taken in the meantime. */
+  @Test
+  public void renameSeesTargetCommittedWhileWaitingForSourceLock() throws Exception {
+    Handle source = createDeltaManaged("renameRaceSource", Map.of());
+    Handle other = createDeltaManaged("renameRaceOther", Map.of());
+
+    TestUtils.assertDeltaApiException(
+        () ->
+            runBlockedByHeldWrite(
+                held -> {
+                  TestDatabase.setColumn(
+                      held,
+                      TableInfoDAO.class,
+                      source.tableId(),
+                      "icebergMetadataLocation",
+                      "file:///held/metadata.json");
+                  TestDatabase.setColumn(
+                      held, TableInfoDAO.class, other.tableId(), "name", "renameRaceTarget");
+                },
+                () -> {
+                  deltaTablesApi.renameTable(
+                      TestUtils.CATALOG_NAME,
+                      TestUtils.SCHEMA_NAME,
+                      "renameRaceSource",
+                      new DeltaRenameTableRequest().newName("renameRaceTarget"));
+                  return null;
+                }),
+        DeltaErrorType.ALREADY_EXISTS_EXCEPTION,
+        "already exists");
   }
 
   private static void assertTableStateUnchanged(
