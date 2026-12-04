@@ -1354,11 +1354,14 @@ async def test_function_is_reexecuted_instead_of_memoized(
         ),
         ("DECIMAL", 'decimal.Decimal("12345678901234567890.25")', "12345678901234567890.25"),
         ("BINARY", 'b"\\xff\\x00"', "/wA="),
+        ("BINARY", 'bytearray(b"hi")', "aGk="),
         (
             "INTERVAL",
             "datetime.timedelta(days=1, hours=2, microseconds=5)",
             "INTERVAL '1 2:0:0.000005' DAY TO SECOND",
         ),
+        ("INTERVAL", "-datetime.timedelta(seconds=1)", "INTERVAL '-0 0:0:1.000000' DAY TO SECOND"),
+        ("ARRAY", '(datetime.date(2024, 1, 2), "a")', ["2024-01-02", "a"]),
         ("ARRAY", "[datetime.date(2024, 1, 2), None]", ["2024-01-02", None]),
         (
             "STRUCT",
@@ -1385,6 +1388,24 @@ async def test_execute_function_returns_json_serializable_value(
 
     assert (result.error, result.value) == (None, expected)
     assert json.loads(result.to_json()) == {"format": "SCALAR", "value": expected}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("use_async", [False, True])
+async def test_execute_function_keeps_dict_keys_that_are_not_dates_or_bytes(
+    mocked_store_client, use_async
+):
+    mocked_store_client.execution_mode = "local"
+    function_name = f"{CATALOG}.{SCHEMA}.typed_keys"
+    returned = '{(1, 2): datetime.date(2024, 1, 2), 3: b"hi", "a": None}'
+    serve_functions(
+        mocked_store_client,
+        stored_python_function(function_name, f"import datetime\nreturn {returned}", "MAP"),
+    )
+
+    result = await execute(mocked_store_client, use_async, function_name, {})
+
+    assert (result.error, result.value) == (None, {(1, 2): "2024-01-02", 3: "aGk=", "a": None})
 
 
 @pytest.mark.asyncio

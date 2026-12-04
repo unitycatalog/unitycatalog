@@ -152,9 +152,19 @@ def convert_to_json_value(value: Any) -> Any:
     Convert a function's return value to a value that `json.dumps` can serialize. DATE and
     TIMESTAMP values become ISO 8601 strings, DECIMAL values become strings so that no precision
     is lost, BINARY values become base64 strings and day-time INTERVAL values become
-    `INTERVAL '...' DAY TO SECOND` strings. Values and keys inside lists, tuples and dicts are
-    converted too, and all other values are returned unchanged.
+    `INTERVAL '...' DAY TO SECOND` strings. Values inside lists, tuples and dicts and keys of
+    these types are converted too, tuples become lists, and all other values are returned unchanged.
     """
+    if isinstance(value, (list, tuple)):
+        return [convert_to_json_value(item) for item in value]
+    if isinstance(value, dict):
+        return {
+            _convert_scalar_to_json_value(k): convert_to_json_value(v) for k, v in value.items()
+        }
+    return _convert_scalar_to_json_value(value)
+
+
+def _convert_scalar_to_json_value(value: Any) -> Any:
     if isinstance(value, datetime.date):
         return value.isoformat()
     if isinstance(value, datetime.timedelta):
@@ -163,10 +173,6 @@ def convert_to_json_value(value: Any) -> Any:
         return str(value)
     if isinstance(value, (bytes, bytearray)):
         return base64.b64encode(value).decode("ascii")
-    if isinstance(value, (list, tuple)):
-        return [convert_to_json_value(item) for item in value]
-    if isinstance(value, dict):
-        return {convert_to_json_value(k): convert_to_json_value(v) for k, v in value.items()}
     return value
 
 
