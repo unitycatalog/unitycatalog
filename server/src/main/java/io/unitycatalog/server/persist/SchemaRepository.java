@@ -385,7 +385,8 @@ public class SchemaRepository {
               session, catalog.getId(), names.catalogName(), names.schemaName(), force);
         },
         "Failed to delete schema",
-        /* readOnly= */ false);
+        /* readOnly= */ false,
+        Optional.of(TRANSACTION_READ_COMMITTED));
   }
 
   private List<DeletedResource> deleteChildTables(

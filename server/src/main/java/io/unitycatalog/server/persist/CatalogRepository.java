@@ -315,6 +315,7 @@ public class CatalogRepository {
           return deleted;
         },
         "Failed to delete catalog",
-        /* readOnly= */ false);
+        /* readOnly= */ false,
+        Optional.of(TRANSACTION_READ_COMMITTED));
   }
 }

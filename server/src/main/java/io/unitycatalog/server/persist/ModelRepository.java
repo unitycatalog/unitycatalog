@@ -504,6 +504,9 @@ public class ModelRepository {
   public void deleteRegisteredModel(String fullName, boolean force) {
     LOGGER.info("Deleting Registered Model: {}", fullName);
     try (Session session = sessionFactory.openSession()) {
+      // READ COMMITTED so the version queries after the model lock see versions committed
+      // meanwhile.
+      TransactionManager.setIsolationLevel(session, Connection.TRANSACTION_READ_COMMITTED);
       Transaction tx = session.beginTransaction();
       String[] parts = RepositoryUtils.parseRegisteredModelFullName(fullName);
       String catalogName = parts[0];

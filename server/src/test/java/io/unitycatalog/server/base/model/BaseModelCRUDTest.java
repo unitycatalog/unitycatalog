@@ -649,4 +649,66 @@ public abstract class BaseModelCRUDTest extends BaseCRUDTest {
           .isZero();
     }
   }
+
+  /**
+   * A drop that waits for the model row lock while a version create commits must see that version.
+   */
+  @Test
+  public void dropRacingAVersionCreateSeesTheVersion() throws Exception {
+    createModel("drop_version_race_first");
+    for (boolean force : new boolean[] {false, true}) {
+      String name = "drop_version_race_" + force;
+      UUID id =
+          UUID.fromString(
+              modelOperations
+                  .createRegisteredModel(
+                      new CreateRegisteredModel()
+                          .name(name)
+                          .catalogName(CATALOG_NAME)
+                          .schemaName(SCHEMA_NAME))
+                  .getId());
+      UUID versionId = UUID.randomUUID();
+      Runnable drop =
+          () -> {
+            try {
+              runBlockedByHeldWrite(
+                  held -> {
+                    setColumn(held, RegisteredModelInfoDAO.class, id, "maxVersionNumber", 1L);
+                    held.persist(
+                        ModelVersionInfoDAO.builder()
+                            .id(versionId)
+                            .registeredModelId(id)
+                            .version(1L)
+                            .source(MV_SOURCE)
+                            .status(ModelVersionStatus.READY.toString())
+                            .build());
+                  },
+                  () -> {
+                    modelOperations.deleteRegisteredModel(modelFullName(name), Optional.of(force));
+                    return null;
+                  });
+            } catch (RuntimeException e) {
+              throw e;
+            } catch (Exception e) {
+              throw new RuntimeException(e);
+            }
+          };
+      if (!force) {
+        assertThatThrownBy(drop::run).hasMessageContaining("existing model versions");
+      } else {
+        drop.run();
+      }
+      try (Session session = hibernateConfigurator.getSessionFactory().openSession()) {
+        assertThat(
+                session
+                    .createSelectionQuery(
+                        "select count(*) from ModelVersionInfoDAO where registeredModelId = :id",
+                        Long.class)
+                    .setParameter("id", id)
+                    .getSingleResult())
+            .as("version rows left for force=%s", force)
+            .isEqualTo(force ? 0L : 1L);
+      }
+    }
+  }
 }
