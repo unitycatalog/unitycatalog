@@ -7,6 +7,8 @@ import static org.mockito.Mockito.RETURNS_DEEP_STUBS;
 import static org.mockito.Mockito.RETURNS_SELF;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 import io.unitycatalog.server.exception.BaseException;
@@ -31,6 +33,7 @@ import org.hibernate.query.SelectionQuery;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.MethodSource;
+import org.junit.jupiter.params.provider.ValueSource;
 
 public class RepositoryUtilsTest {
 
@@ -68,10 +71,10 @@ public class RepositoryUtilsTest {
         .toArray(RuntimeException[]::new);
   }
 
-  /** The row-lock query that lockTableForCommit and lockByKey run on {@code session}. */
+  /** The row-lock query, selecting the row's id, that lockTableForCommit and lockByKey run. */
   @SuppressWarnings("unchecked")
-  private static SelectionQuery<TableInfoDAO> lockQuery(Session session) {
-    SelectionQuery<TableInfoDAO> query = mock(SelectionQuery.class, RETURNS_SELF);
+  private static SelectionQuery<UUID> lockQuery(Session session) {
+    SelectionQuery<UUID> query = mock(SelectionQuery.class, RETURNS_SELF);
     when(session.createSelectionQuery(any(String.class), any(Class.class))).thenReturn(query);
     return query;
   }
@@ -118,7 +121,8 @@ public class RepositoryUtilsTest {
   public void lockFailureOnTheReReadRaisesTheCallerSuppliedError(RuntimeException lockFailure) {
     Session session = mock();
     TableInfoDAO dao = mock();
-    when(lockQuery(session).getSingleResultOrNull()).thenReturn(dao);
+    when(lockQuery(session).getSingleResultOrNull()).thenReturn(TABLE_ID);
+    when(session.getCurrentLockMode(dao)).thenReturn(LockMode.READ);
     doThrow(lockFailure).when(session).refresh(dao, LockMode.PESSIMISTIC_WRITE);
 
     assertThatThrownBy(
@@ -135,6 +139,37 @@ public class RepositoryUtilsTest {
               assertThat(e.getErrorCode()).isEqualTo(ErrorCode.COMMIT_STATE_UNKNOWN);
               assertThat(e.getCause()).isSameAs(lockFailure);
             });
+  }
+
+  /**
+   * An entity this transaction already holds locked was re-read under that lock. Refreshing it
+   * again would be a plain read, which on MySQL's REPEATABLE READ returns an older snapshot.
+   */
+  @Test
+  public void anAlreadyLockedTableIsNotReRead() {
+    Session session = mock();
+    TableInfoDAO dao = mock();
+    when(lockQuery(session).getSingleResultOrNull()).thenReturn(TABLE_ID);
+    when(session.getCurrentLockMode(dao)).thenReturn(LockMode.PESSIMISTIC_WRITE);
+
+    RepositoryUtils.lockTableForCommit(
+        session, dao, TABLE_ID, Optional.empty(), ErrorCode.COMMIT_STATE_UNKNOWN);
+
+    verify(session, never()).refresh(any(), any(LockMode.class));
+  }
+
+  /** WRITE, a change this transaction flushed, ranks above PESSIMISTIC_WRITE but is re-read. */
+  @Test
+  public void tableThisTransactionChangedIsReRead() {
+    Session session = mock();
+    TableInfoDAO dao = mock();
+    when(lockQuery(session).getSingleResultOrNull()).thenReturn(TABLE_ID);
+    when(session.getCurrentLockMode(dao)).thenReturn(LockMode.WRITE);
+
+    RepositoryUtils.lockTableForCommit(
+        session, dao, TABLE_ID, Optional.empty(), ErrorCode.COMMIT_STATE_UNKNOWN);
+
+    verify(session).refresh(dao, LockMode.PESSIMISTIC_WRITE);
   }
 
   /**
@@ -252,7 +287,9 @@ public class RepositoryUtilsTest {
   public void lockByKeyReportsALockFailureOnTheReReadAsUnavailable(RuntimeException lockFailure) {
     Session session = mock();
     TableInfoDAO dao = mock();
-    when(lockQuery(session).getSingleResultOrNull()).thenReturn(dao);
+    when(lockQuery(session).getSingleResultOrNull()).thenReturn(TABLE_ID);
+    when(session.find(TableInfoDAO.class, TABLE_ID)).thenReturn(dao);
+    when(session.getCurrentLockMode(dao)).thenReturn(LockMode.READ);
     doThrow(lockFailure).when(session).refresh(dao, LockMode.PESSIMISTIC_WRITE);
 
     assertThatThrownBy(
@@ -270,6 +307,84 @@ public class RepositoryUtilsTest {
               assertThat(e.getErrorCode()).isEqualTo(ErrorCode.UNAVAILABLE);
               assertThat(e.getCause()).isSameAs(lockFailure);
             });
+  }
+
+  /**
+   * A row the lock query found can be missing from the plain read that follows, on MySQL's
+   * REPEATABLE READ when it committed after the transaction's snapshot; that is not found.
+   */
+  @Test
+  public void lockByKeyReportsARowMissingFromTheReReadAsNotFound() {
+    Session session = mock();
+    when(lockQuery(session).getSingleResultOrNull()).thenReturn(TABLE_ID);
+    when(session.find(TableInfoDAO.class, TABLE_ID)).thenReturn(null);
+
+    assertThatThrownBy(
+            () ->
+                RepositoryUtils.lockByKey(
+                    session,
+                    TableInfoDAO.class,
+                    TABLE_ID,
+                    Map.of("name", "tbl"),
+                    "table tbl",
+                    NOT_FOUND))
+        .isInstanceOfSatisfying(
+            BaseException.class,
+            e -> assertThat(e.getErrorCode()).isEqualTo(ErrorCode.CATALOG_NOT_FOUND));
+    verify(session, never()).refresh(any(), any(LockMode.class));
+  }
+
+  /** Hibernate records the lock the re-read took, so a second lock in the transaction skips it. */
+  @Test
+  public void lockByKeyLeavesTheEntityLockedForTheRestOfTheTransaction() {
+    UUID id = persistCatalog("lock_twice", "c");
+    Map<String, Object> key = Map.of("name", "lock_twice");
+    inTransaction(
+        session -> {
+          CatalogInfoDAO first =
+              RepositoryUtils.lockByKey(
+                  session, CatalogInfoDAO.class, id, key, "catalog", NOT_FOUND);
+          assertThat(session.getCurrentLockMode(first)).isEqualTo(LockMode.PESSIMISTIC_WRITE);
+          assertThat(
+                  RepositoryUtils.lockByKey(
+                      session, CatalogInfoDAO.class, id, key, "catalog", NOT_FOUND))
+              .isSameAs(first);
+          return null;
+        });
+  }
+
+  /**
+   * The entity returned reflects a change another transaction committed after this one first read
+   * it: on MySQL's REPEATABLE READ only a locking re-read sees it, and when this transaction
+   * changed another column first, the flushed entity keeps its old value unless it is re-read.
+   */
+  @ParameterizedTest
+  @ValueSource(booleans = {false, true})
+  public void lockByKeyReadsAChangeCommittedAfterTheFirstRead(boolean changedHere) {
+    UUID id = persistCatalog("lock_reread", "c");
+    inTransaction(
+        session -> {
+          CatalogInfoDAO entity = session.get(CatalogInfoDAO.class, id);
+          inTransaction(
+              other -> {
+                other.get(CatalogInfoDAO.class, id).setOwner("other");
+                return null;
+              });
+          if (changedHere) {
+            entity.setComment("changed");
+          }
+          CatalogInfoDAO locked =
+              RepositoryUtils.lockByKey(
+                  session,
+                  CatalogInfoDAO.class,
+                  id,
+                  Map.of("name", "lock_reread"),
+                  "catalog",
+                  NOT_FOUND);
+          assertThat(locked.getOwner()).isEqualTo("other");
+          assertThat(locked.getComment()).isEqualTo(changedHere ? "changed" : "c");
+          return null;
+        });
   }
 
   /** A delete whose key no longer matches changes nothing and reports not found. */
