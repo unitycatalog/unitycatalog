@@ -711,4 +711,58 @@ public abstract class BaseModelCRUDTest extends BaseCRUDTest {
       }
     }
   }
+
+  /**
+   * A forced schema or catalog delete that waits for a model's row lock while a version create
+   * commits must see that version, so no version row is left behind.
+   */
+  @Test
+  public void forceCascadeRacingAVersionCreateSeesTheVersion() throws Exception {
+    for (boolean catalogDelete : new boolean[] {false, true}) {
+      String catalog = "cascade_race_catalog_" + catalogDelete;
+      String schema = "cascade_race_schema";
+      catalogOperations.createCatalog(new CreateCatalog().name(catalog).comment(COMMENT));
+      schemaOperations.createSchema(new CreateSchema().name(schema).catalogName(catalog));
+      UUID id =
+          UUID.fromString(
+              modelOperations
+                  .createRegisteredModel(
+                      new CreateRegisteredModel()
+                          .name("cascade_race_model")
+                          .catalogName(catalog)
+                          .schemaName(schema))
+                  .getId());
+      runBlockedByHeldWrite(
+          held -> {
+            setColumn(held, RegisteredModelInfoDAO.class, id, "maxVersionNumber", 1L);
+            held.persist(
+                ModelVersionInfoDAO.builder()
+                    .id(UUID.randomUUID())
+                    .registeredModelId(id)
+                    .version(1L)
+                    .source(MV_SOURCE)
+                    .status(ModelVersionStatus.READY.toString())
+                    .build());
+          },
+          () -> {
+            if (catalogDelete) {
+              catalogOperations.deleteCatalog(catalog, Optional.of(true));
+            } else {
+              schemaOperations.deleteSchema(catalog + "." + schema, Optional.of(true));
+            }
+            return null;
+          });
+      try (Session session = hibernateConfigurator.getSessionFactory().openSession()) {
+        assertThat(
+                session
+                    .createSelectionQuery(
+                        "select count(*) from ModelVersionInfoDAO where registeredModelId = :id",
+                        Long.class)
+                    .setParameter("id", id)
+                    .getSingleResult())
+            .as("version rows left, catalogDelete=%s", catalogDelete)
+            .isEqualTo(0L);
+      }
+    }
+  }
 }
