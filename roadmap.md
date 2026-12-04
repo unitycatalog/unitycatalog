@@ -5,33 +5,45 @@ features may move in/out of milestones pending available resources, priorities, 
 
 ## Release priorities
 
-### 0.8: S3-compatible storage, identity, and authorization
+### 0.9: Catalog interoperability, identity, and production operation
 
-We plan to add S3-compatible external locations with scoped, short-lived credential vending,
-GCP storage credentials and external locations, and work toward modular OAuth/OIDC integration.
-Identity and authorization work includes groups and group grants, ownership transfer,
-BROWSE, MANAGE, READ METADATA, WRITE VOLUME, CREATE MODEL VERSION, and consistent
-authorization checks across supported operations. We also plan to add pluggable
-authorization with OPA and refresh the catalog browsing and editing UI. Production
-work includes database schema upgrades and server-side storage credential caching.
+For 0.9, we plan to add Iceberg REST view lifecycle support, Azure storage credentials
+and external locations, service principals, and Open Sharing server integration.
+We also plan to improve external Delta table compatibility through the UC Delta APIs,
+including schema and properties on create/load and metadata updates without a data commit.
+Production work focuses on concurrency and uniqueness safeguards, safe database upgrades,
+and hardening the new console's deployment and CI.
 
-### Beyond 0.8: Catalog interoperability, production operation, and migration
+Object tags on catalogs, schemas, and tables, and reference lineage integration with
+OpenLineage and DataHub are proposed for 0.9. These integrations do not imply native
+row filtering, column masking, or automatic table and column lineage.
 
-We plan to add Iceberg REST view lifecycle support, service principals, tags on catalogs,
-schemas and tables, Open Sharing server integration, and lineage integration with OpenLineage.
-We also plan to add Hive Metastore bulk migration tooling, register/unregister APIs for tables,
-and Azure storage credentials and external locations. Production work includes
-deployment and upgrade guidance, backend database and upgrade testing, and validation of
-multi-instance operation, recovery and scale.
+### 0.8 release baseline
 
-> **Note:** The projected roadmap is tentative and may change. For details of what shipped in each release, see the [Unity Catalog release notes](https://github.com/unitycatalog/unitycatalog/releases).
+The upcoming 0.8 release focuses on S3-compatible external locations and credential vending,
+ownership transfer, expanded privileges (BROWSE, MANAGE, READ METADATA, WRITE VOLUME,
+and CREATE MODEL VERSION), pluggable catalog authorization with OPA, an experimental
+catalog UI, versioned database schema upgrades, and server-side storage credential caching.
+S3-compatible providers with STS support can return scoped, short-lived credentials;
+static-key configurations remain available for providers without STS.
+
+The 0.8 plan also includes GCP credential objects and vending, group management and
+grants, and modular OIDC integration. Iceberg REST views are planned for 0.9.
+
+### Beyond 0.9
+
+Longer-term plans include Hive Metastore bulk migration tooling, broader table
+registration APIs, and validation of multi-instance operation, recovery, and scale.
+Other unassigned and exploratory features remain in the matrix below.
+
+> **Note:** The projected roadmap is tentative and may change. The 0.8 baseline describes release scope under preparation, not a published release. For details of what shipped in each release, see the [Unity Catalog release notes](https://github.com/unitycatalog/unitycatalog/releases).
 
 ## Full roadmap
 
-The matrix is cumulative. ✅ marks included scope, — unavailable scope, and
-❓ items under consideration. Future columns indicate planned scope.
-Releases through 0.5 are consolidated; 0.6, 0.7, and 0.8 remain separate.
-Beyond 0.8 combines later plans and unassigned features without assigning a release.
+The matrix is cumulative. ✅ marks included scope in historical releases and planned
+scope in future releases, — scope outside that release, and ❓ proposed or exploratory
+scope. Releases through 0.5 are consolidated. The 0.8 column describes the upcoming
+release; 0.9 is planned, and Beyond 0.9 retains later plans and unassigned features.
 
 <table>
   <tr>
@@ -40,15 +52,17 @@ Beyond 0.8 combines later plans and unassigned features without assigning a rele
     <td><b>Through v0.5</b></td>
     <td><b>v0.6</b></td>
     <td><b>v0.7</b></td>
-    <td><b>v0.8 (planned)</b></td>
-    <td><b>Beyond 0.8</b></td>
+    <td><b>v0.8 (upcoming)</b></td>
+    <td><b>v0.9 (planned)</b></td>
+    <td><b>Beyond 0.9</b></td>
   </tr>
   <tr>
-    <td colspan="7" bgcolor="grey" align="center">Core</td>
+    <td colspan="8" bgcolor="grey" align="center">Core</td>
   </tr>
   <tr>
     <td>Catalog</td>
     <td>API + Server</td>
+    <td align="center">✅</td>
     <td align="center">✅</td>
     <td align="center">✅</td>
     <td align="center">✅</td>
@@ -63,10 +77,12 @@ Beyond 0.8 combines later plans and unassigned features without assigning a rele
     <td align="center">✅</td>
     <td align="center">✅</td>
     <td align="center">✅</td>
+    <td align="center">✅</td>
   </tr>
   <tr>
     <td>Managed location in catalog</td>
     <td>API + Server</td>
+    <td align="center">✅</td>
     <td align="center">✅</td>
     <td align="center">✅</td>
     <td align="center">✅</td>
@@ -81,10 +97,12 @@ Beyond 0.8 combines later plans and unassigned features without assigning a rele
     <td align="center">✅</td>
     <td align="center">✅</td>
     <td align="center">✅</td>
+    <td align="center">✅</td>
   </tr>
   <tr>
     <td>Credential</td>
     <td>API + Server</td>
+    <td align="center">✅</td>
     <td align="center">✅</td>
     <td align="center">✅</td>
     <td align="center">✅</td>
@@ -99,10 +117,12 @@ Beyond 0.8 combines later plans and unassigned features without assigning a rele
     <td align="center">✅</td>
     <td align="center">✅</td>
     <td align="center">✅</td>
+    <td align="center">✅</td>
   </tr>
   <tr>
     <td>AWS storage</td>
     <td>API + Server</td>
+    <td align="center">✅</td>
     <td align="center">✅</td>
     <td align="center">✅</td>
     <td align="center">✅</td>
@@ -117,6 +137,7 @@ Beyond 0.8 combines later plans and unassigned features without assigning a rele
     <td align="center">—</td>
     <td align="center">✅</td>
     <td align="center">✅</td>
+    <td align="center">✅</td>
   </tr>
   <tr>
     <td>Azure storage credentials and external locations</td>
@@ -126,10 +147,12 @@ Beyond 0.8 combines later plans and unassigned features without assigning a rele
     <td align="center">—</td>
     <td align="center">—</td>
     <td align="center">✅</td>
+    <td align="center">✅</td>
   </tr>
   <tr>
     <td>Multi-tenancy</td>
     <td>API + Server</td>
+    <td align="center">—</td>
     <td align="center">—</td>
     <td align="center">—</td>
     <td align="center">—</td>
@@ -144,22 +167,25 @@ Beyond 0.8 combines later plans and unassigned features without assigning a rele
     <td align="center">—</td>
     <td align="center">✅</td>
     <td align="center">✅</td>
+    <td align="center">✅</td>
   </tr>
   <tr>
-    <td>Refreshed catalog UI</td>
+    <td>Refreshed catalog UI (experimental)</td>
     <td>UI</td>
     <td align="center">—</td>
     <td align="center">—</td>
     <td align="center">—</td>
     <td align="center">✅</td>
     <td align="center">✅</td>
+    <td align="center">✅</td>
   </tr>
   <tr>
-    <td colspan="7" bgcolor="grey" align="center">Identity &amp; Authentication</td>
+    <td colspan="8" bgcolor="grey" align="center">Identity &amp; Authentication</td>
   </tr>
   <tr>
     <td>Local identity management (user)</td>
     <td>API + Server</td>
+    <td align="center">✅</td>
     <td align="center">✅</td>
     <td align="center">✅</td>
     <td align="center">✅</td>
@@ -174,6 +200,7 @@ Beyond 0.8 combines later plans and unassigned features without assigning a rele
     <td align="center">—</td>
     <td align="center">✅</td>
     <td align="center">✅</td>
+    <td align="center">✅</td>
   </tr>
   <tr>
     <td>Support for Machine identities (SPs)</td>
@@ -182,6 +209,7 @@ Beyond 0.8 combines later plans and unassigned features without assigning a rele
     <td align="center">—</td>
     <td align="center">—</td>
     <td align="center">—</td>
+    <td align="center">✅</td>
     <td align="center">✅</td>
   </tr>
   <tr>
@@ -192,10 +220,12 @@ Beyond 0.8 combines later plans and unassigned features without assigning a rele
     <td align="center">✅</td>
     <td align="center">✅</td>
     <td align="center">✅</td>
+    <td align="center">✅</td>
   </tr>
   <tr>
     <td>SCIM group provisioning</td>
     <td>API + Server</td>
+    <td align="center">—</td>
     <td align="center">—</td>
     <td align="center">—</td>
     <td align="center">—</td>
@@ -210,6 +240,7 @@ Beyond 0.8 combines later plans and unassigned features without assigning a rele
     <td align="center">✅</td>
     <td align="center">✅</td>
     <td align="center">✅</td>
+    <td align="center">✅</td>
   </tr>
   <tr>
     <td>Pluggable OIDC providers (Okta, Entra ID, proxy passthrough)</td>
@@ -219,10 +250,12 @@ Beyond 0.8 combines later plans and unassigned features without assigning a rele
     <td align="center">—</td>
     <td align="center">✅</td>
     <td align="center">✅</td>
+    <td align="center">✅</td>
   </tr>
   <tr>
     <td>OAuth/OIDC for Services</td>
     <td>API + Server</td>
+    <td align="center">—</td>
     <td align="center">—</td>
     <td align="center">—</td>
     <td align="center">—</td>
@@ -237,6 +270,7 @@ Beyond 0.8 combines later plans and unassigned features without assigning a rele
     <td align="center">✅</td>
     <td align="center">✅</td>
     <td align="center">✅</td>
+    <td align="center">✅</td>
   </tr>
   <tr>
     <td>SAML authentication support</td>
@@ -245,10 +279,11 @@ Beyond 0.8 combines later plans and unassigned features without assigning a rele
     <td align="center">—</td>
     <td align="center">—</td>
     <td align="center">—</td>
+    <td align="center">—</td>
     <td align="center">❓</td>
   </tr>
   <tr>
-    <td colspan="7" bgcolor="grey" align="center">Access Control &amp; Governance</td>
+    <td colspan="8" bgcolor="grey" align="center">Access Control &amp; Governance</td>
   </tr>
   <tr>
     <td>Support for change of ownership</td>
@@ -258,10 +293,12 @@ Beyond 0.8 combines later plans and unassigned features without assigning a rele
     <td align="center">—</td>
     <td align="center">✅</td>
     <td align="center">✅</td>
+    <td align="center">✅</td>
   </tr>
   <tr>
     <td>MODIFY and core CREATE_* privileges</td>
     <td>API + Server</td>
+    <td align="center">✅</td>
     <td align="center">✅</td>
     <td align="center">✅</td>
     <td align="center">✅</td>
@@ -276,6 +313,7 @@ Beyond 0.8 combines later plans and unassigned features without assigning a rele
     <td align="center">—</td>
     <td align="center">✅</td>
     <td align="center">✅</td>
+    <td align="center">✅</td>
   </tr>
   <tr>
     <td>Expanded privileges</td>
@@ -285,10 +323,12 @@ Beyond 0.8 combines later plans and unassigned features without assigning a rele
     <td align="center">—</td>
     <td align="center">✅</td>
     <td align="center">✅</td>
+    <td align="center">✅</td>
   </tr>
   <tr>
     <td>Temporary credential vending for tables</td>
     <td>API + Server</td>
+    <td align="center">✅</td>
     <td align="center">✅</td>
     <td align="center">✅</td>
     <td align="center">✅</td>
@@ -303,10 +343,12 @@ Beyond 0.8 combines later plans and unassigned features without assigning a rele
     <td align="center">✅</td>
     <td align="center">✅</td>
     <td align="center">✅</td>
+    <td align="center">✅</td>
   </tr>
   <tr>
     <td>Temporary credential vending for models</td>
     <td>API + Server</td>
+    <td align="center">✅</td>
     <td align="center">✅</td>
     <td align="center">✅</td>
     <td align="center">✅</td>
@@ -321,6 +363,7 @@ Beyond 0.8 combines later plans and unassigned features without assigning a rele
     <td align="center">✅</td>
     <td align="center">✅</td>
     <td align="center">✅</td>
+    <td align="center">✅</td>
   </tr>
   <tr>
     <td>Pluggable authorization / OPA</td>
@@ -328,6 +371,7 @@ Beyond 0.8 combines later plans and unassigned features without assigning a rele
     <td align="center">—</td>
     <td align="center">—</td>
     <td align="center">—</td>
+    <td align="center">✅</td>
     <td align="center">✅</td>
     <td align="center">✅</td>
   </tr>
@@ -338,11 +382,13 @@ Beyond 0.8 combines later plans and unassigned features without assigning a rele
     <td align="center">—</td>
     <td align="center">—</td>
     <td align="center">—</td>
+    <td align="center">❓</td>
     <td align="center">✅</td>
   </tr>
   <tr>
     <td>Auditing</td>
     <td>API + Server</td>
+    <td align="center">—</td>
     <td align="center">—</td>
     <td align="center">—</td>
     <td align="center">—</td>
@@ -356,11 +402,13 @@ Beyond 0.8 combines later plans and unassigned features without assigning a rele
     <td align="center">—</td>
     <td align="center">—</td>
     <td align="center">—</td>
+    <td align="center">—</td>
     <td align="center">❓</td>
   </tr>
   <tr>
     <td>RBAC</td>
     <td>API + Server</td>
+    <td align="center">—</td>
     <td align="center">—</td>
     <td align="center">—</td>
     <td align="center">—</td>
@@ -374,11 +422,13 @@ Beyond 0.8 combines later plans and unassigned features without assigning a rele
     <td align="center">—</td>
     <td align="center">—</td>
     <td align="center">—</td>
+    <td align="center">—</td>
     <td align="center">❓</td>
   </tr>
   <tr>
     <td>Column level masks</td>
     <td>API + Server</td>
+    <td align="center">—</td>
     <td align="center">—</td>
     <td align="center">—</td>
     <td align="center">—</td>
@@ -392,6 +442,7 @@ Beyond 0.8 combines later plans and unassigned features without assigning a rele
     <td align="center">—</td>
     <td align="center">—</td>
     <td align="center">—</td>
+    <td align="center">—</td>
     <td align="center">❓</td>
   </tr>
   <tr>
@@ -401,10 +452,11 @@ Beyond 0.8 combines later plans and unassigned features without assigning a rele
     <td align="center">—</td>
     <td align="center">—</td>
     <td align="center">—</td>
+    <td align="center">❓</td>
     <td align="center">✅</td>
   </tr>
   <tr>
-    <td colspan="7" bgcolor="grey" align="center">Production operation and migration</td>
+    <td colspan="8" bgcolor="grey" align="center">Production operation and migration</td>
   </tr>
   <tr>
     <td>Monitoring and Telemetry</td>
@@ -412,6 +464,7 @@ Beyond 0.8 combines later plans and unassigned features without assigning a rele
     <td align="center">—</td>
     <td align="center">—</td>
     <td align="center" bgcolor="green">✅</td>
+    <td align="center">✅</td>
     <td align="center">✅</td>
     <td align="center">✅</td>
   </tr>
@@ -423,10 +476,12 @@ Beyond 0.8 combines later plans and unassigned features without assigning a rele
     <td align="center">—</td>
     <td align="center">✅</td>
     <td align="center">✅</td>
+    <td align="center">✅</td>
   </tr>
   <tr>
     <td>Change events</td>
     <td>API + Server</td>
+    <td align="center">—</td>
     <td align="center">—</td>
     <td align="center">—</td>
     <td align="center">—</td>
@@ -441,10 +496,12 @@ Beyond 0.8 combines later plans and unassigned features without assigning a rele
     <td align="center">—</td>
     <td align="center">✅</td>
     <td align="center">✅</td>
+    <td align="center">✅</td>
   </tr>
   <tr>
     <td>Server-side FileIO caching</td>
     <td>API + Server</td>
+    <td align="center">—</td>
     <td align="center">—</td>
     <td align="center">—</td>
     <td align="center">—</td>
@@ -459,6 +516,7 @@ Beyond 0.8 combines later plans and unassigned features without assigning a rele
     <td align="center">✅</td>
     <td align="center">✅</td>
     <td align="center">✅</td>
+    <td align="center">✅</td>
   </tr>
   <tr>
     <td>Managed tables and volumes lifecycle</td>
@@ -466,6 +524,7 @@ Beyond 0.8 combines later plans and unassigned features without assigning a rele
     <td align="center">—</td>
     <td align="center">—</td>
     <td align="center" bgcolor="green">✅</td>
+    <td align="center">✅</td>
     <td align="center">✅</td>
     <td align="center">✅</td>
   </tr>
@@ -477,6 +536,17 @@ Beyond 0.8 combines later plans and unassigned features without assigning a rele
     <td align="center">—</td>
     <td align="center">—</td>
     <td align="center">✅</td>
+    <td align="center">✅</td>
+  </tr>
+  <tr>
+    <td>Concurrency and uniqueness safeguards</td>
+    <td>API + Server</td>
+    <td align="center">—</td>
+    <td align="center">—</td>
+    <td align="center">—</td>
+    <td align="center">—</td>
+    <td align="center">✅</td>
+    <td align="center">✅</td>
   </tr>
   <tr>
     <td>Hive Metastore bulk migration tooling</td>
@@ -485,14 +555,16 @@ Beyond 0.8 combines later plans and unassigned features without assigning a rele
     <td align="center">—</td>
     <td align="center">—</td>
     <td align="center">—</td>
+    <td align="center">—</td>
     <td align="center">✅</td>
   </tr>
   <tr>
-    <td colspan="7" bgcolor="grey" align="center">Tables</td>
+    <td colspan="8" bgcolor="grey" align="center">Tables</td>
   </tr>
   <tr>
     <td rowspan="3">External table reads &amp; writes</td>
     <td>API + Server</td>
+    <td align="center">✅</td>
     <td align="center">✅</td>
     <td align="center">✅</td>
     <td align="center">✅</td>
@@ -506,6 +578,7 @@ Beyond 0.8 combines later plans and unassigned features without assigning a rele
     <td align="center">✅</td>
     <td align="center">✅</td>
     <td align="center">✅</td>
+    <td align="center">✅</td>
   </tr>
   <tr>
     <td>Delta integration</td>
@@ -514,10 +587,32 @@ Beyond 0.8 combines later plans and unassigned features without assigning a rele
     <td align="center">✅</td>
     <td align="center">✅</td>
     <td align="center">✅</td>
+    <td align="center">✅</td>
+  </tr>
+  <tr>
+    <td>External Delta table metadata through the UC Delta APIs</td>
+    <td>API + Server</td>
+    <td align="center">—</td>
+    <td align="center">—</td>
+    <td align="center">—</td>
+    <td align="center">—</td>
+    <td align="center">✅</td>
+    <td align="center">✅</td>
+  </tr>
+  <tr>
+    <td>Unregister managed Iceberg tables without deleting data</td>
+    <td>API + Server</td>
+    <td align="center">—</td>
+    <td align="center">—</td>
+    <td align="center">—</td>
+    <td align="center">✅</td>
+    <td align="center">✅</td>
+    <td align="center">✅</td>
   </tr>
   <tr>
     <td>Register/unregister APIs for tables</td>
     <td>API + Server</td>
+    <td align="center">—</td>
     <td align="center">—</td>
     <td align="center">—</td>
     <td align="center">—</td>
@@ -532,9 +627,11 @@ Beyond 0.8 combines later plans and unassigned features without assigning a rele
     <td align="center">✅</td>
     <td align="center">✅</td>
     <td align="center">✅</td>
+    <td align="center">✅</td>
   </tr>
   <tr>
     <td>Delta+Spark integration</td>
+    <td align="center">✅</td>
     <td align="center">✅</td>
     <td align="center">✅</td>
     <td align="center">✅</td>
@@ -549,6 +646,7 @@ Beyond 0.8 combines later plans and unassigned features without assigning a rele
     <td align="center">✅</td>
     <td align="center">✅</td>
     <td align="center">✅</td>
+    <td align="center">✅</td>
   </tr>
   <tr>
     <td>Delta-Spark integration</td>
@@ -557,9 +655,11 @@ Beyond 0.8 combines later plans and unassigned features without assigning a rele
     <td align="center">✅</td>
     <td align="center">✅</td>
     <td align="center">✅</td>
+    <td align="center">✅</td>
   </tr>
   <tr>
     <td>Delta Kernel integration</td>
+    <td align="center">—</td>
     <td align="center">—</td>
     <td align="center">—</td>
     <td align="center">—</td>
@@ -574,9 +674,11 @@ Beyond 0.8 combines later plans and unassigned features without assigning a rele
     <td align="center">✅</td>
     <td align="center">✅</td>
     <td align="center">✅</td>
+    <td align="center">✅</td>
   </tr>
   <tr>
     <td>Delta integration</td>
+    <td align="center">✅</td>
     <td align="center">✅</td>
     <td align="center">✅</td>
     <td align="center">✅</td>
@@ -591,10 +693,12 @@ Beyond 0.8 combines later plans and unassigned features without assigning a rele
     <td align="center" bgcolor="green">✅</td>
     <td align="center">✅</td>
     <td align="center">✅</td>
+    <td align="center">✅</td>
   </tr>
   <tr>
     <td>Multi-engine data types for column definitions</td>
     <td>API + Server</td>
+    <td align="center">✅</td>
     <td align="center">✅</td>
     <td align="center">✅</td>
     <td align="center">✅</td>
@@ -608,6 +712,7 @@ Beyond 0.8 combines later plans and unassigned features without assigning a rele
     <td align="center">—</td>
     <td align="center">—</td>
     <td align="center">—</td>
+    <td align="center">—</td>
     <td align="center">❓</td>
   </tr>
   <tr>
@@ -617,10 +722,11 @@ Beyond 0.8 combines later plans and unassigned features without assigning a rele
     <td align="center">—</td>
     <td align="center">—</td>
     <td align="center">—</td>
+    <td align="center">—</td>
     <td align="center">✅</td>
   </tr>
   <tr>
-    <td colspan="7" bgcolor="grey" align="center">Views</td>
+    <td colspan="8" bgcolor="grey" align="center">Views</td>
   </tr>
   <tr>
     <td>Basic Spark SQL flavor views</td>
@@ -630,10 +736,12 @@ Beyond 0.8 combines later plans and unassigned features without assigning a rele
     <td align="center">✅</td>
     <td align="center">✅</td>
     <td align="center">✅</td>
+    <td align="center">✅</td>
   </tr>
   <tr>
     <td>Multi-dialect views</td>
     <td>API + Server</td>
+    <td align="center">—</td>
     <td align="center">—</td>
     <td align="center">—</td>
     <td align="center">—</td>
@@ -648,10 +756,12 @@ Beyond 0.8 combines later plans and unassigned features without assigning a rele
     <td align="center">—</td>
     <td align="center">—</td>
     <td align="center">✅</td>
+    <td align="center">✅</td>
   </tr>
   <tr>
     <td>Materialized views</td>
     <td>API + Server</td>
+    <td align="center">—</td>
     <td align="center">—</td>
     <td align="center">—</td>
     <td align="center">—</td>
@@ -666,13 +776,15 @@ Beyond 0.8 combines later plans and unassigned features without assigning a rele
     <td align="center">✅</td>
     <td align="center">✅</td>
     <td align="center">✅</td>
+    <td align="center">✅</td>
   </tr>
   <tr>
-    <td colspan="7" bgcolor="grey" align="center">Non-tabular and AI assets</td>
+    <td colspan="8" bgcolor="grey" align="center">Non-tabular and AI assets</td>
   </tr>
   <tr>
     <td>Skills</td>
     <td>API + Server</td>
+    <td align="center">—</td>
     <td align="center">—</td>
     <td align="center">—</td>
     <td align="center">—</td>
@@ -687,6 +799,7 @@ Beyond 0.8 combines later plans and unassigned features without assigning a rele
     <td align="center">✅</td>
     <td align="center">✅</td>
     <td align="center">✅</td>
+    <td align="center">✅</td>
   </tr>
   <tr>
     <td>ML integrations with advanced python SDK</td>
@@ -695,9 +808,11 @@ Beyond 0.8 combines later plans and unassigned features without assigning a rele
     <td align="center">✅</td>
     <td align="center">✅</td>
     <td align="center">✅</td>
+    <td align="center">✅</td>
   </tr>
   <tr>
     <td>Spark integration</td>
+    <td align="center">—</td>
     <td align="center">—</td>
     <td align="center">—</td>
     <td align="center">—</td>
@@ -711,11 +826,13 @@ Beyond 0.8 combines later plans and unassigned features without assigning a rele
     <td align="center">—</td>
     <td align="center">—</td>
     <td align="center">—</td>
+    <td align="center">—</td>
     <td align="center">❓</td>
   </tr>
   <tr>
     <td>Remote functions</td>
     <td>API + Server</td>
+    <td align="center">—</td>
     <td align="center">—</td>
     <td align="center">—</td>
     <td align="center">—</td>
@@ -730,9 +847,11 @@ Beyond 0.8 combines later plans and unassigned features without assigning a rele
     <td align="center">✅</td>
     <td align="center">✅</td>
     <td align="center">✅</td>
+    <td align="center">✅</td>
   </tr>
   <tr>
     <td>Spark integration</td>
+    <td align="center">—</td>
     <td align="center">—</td>
     <td align="center">—</td>
     <td align="center">—</td>
@@ -747,9 +866,11 @@ Beyond 0.8 combines later plans and unassigned features without assigning a rele
     <td align="center">✅</td>
     <td align="center">✅</td>
     <td align="center">✅</td>
+    <td align="center">✅</td>
   </tr>
   <tr>
     <td>Spark integration</td>
+    <td align="center">—</td>
     <td align="center">—</td>
     <td align="center">—</td>
     <td align="center">—</td>
@@ -764,6 +885,7 @@ Beyond 0.8 combines later plans and unassigned features without assigning a rele
     <td align="center">✅</td>
     <td align="center">✅</td>
     <td align="center">✅</td>
+    <td align="center">✅</td>
   </tr>
   <tr>
     <td>MLflow integration</td>
@@ -772,9 +894,11 @@ Beyond 0.8 combines later plans and unassigned features without assigning a rele
     <td align="center">✅</td>
     <td align="center">✅</td>
     <td align="center">✅</td>
+    <td align="center">✅</td>
   </tr>
   <tr>
     <td>Spark integration</td>
+    <td align="center">—</td>
     <td align="center">—</td>
     <td align="center">—</td>
     <td align="center">—</td>
@@ -788,6 +912,7 @@ Beyond 0.8 combines later plans and unassigned features without assigning a rele
     <td align="center">—</td>
     <td align="center">—</td>
     <td align="center">—</td>
+    <td align="center">—</td>
     <td align="center">❓</td>
   </tr>
   <tr>
@@ -797,10 +922,11 @@ Beyond 0.8 combines later plans and unassigned features without assigning a rele
     <td align="center">—</td>
     <td align="center">—</td>
     <td align="center">—</td>
+    <td align="center">—</td>
     <td align="center">❓</td>
   </tr>
   <tr>
-    <td colspan="7" bgcolor="grey" align="center">Sharing</td>
+    <td colspan="8" bgcolor="grey" align="center">Sharing</td>
   </tr>
   <tr>
     <td>Open Sharing</td>
@@ -810,10 +936,12 @@ Beyond 0.8 combines later plans and unassigned features without assigning a rele
     <td align="center">—</td>
     <td align="center">—</td>
     <td align="center">✅</td>
+    <td align="center">✅</td>
   </tr>
   <tr>
     <td>Shares</td>
     <td>API + Server</td>
+    <td align="center">—</td>
     <td align="center">—</td>
     <td align="center">—</td>
     <td align="center">—</td>
@@ -827,6 +955,7 @@ Beyond 0.8 combines later plans and unassigned features without assigning a rele
     <td align="center">—</td>
     <td align="center">—</td>
     <td align="center">—</td>
+    <td align="center">—</td>
     <td align="center">✅</td>
   </tr>
   <tr>
@@ -836,14 +965,16 @@ Beyond 0.8 combines later plans and unassigned features without assigning a rele
     <td align="center">—</td>
     <td align="center">—</td>
     <td align="center">—</td>
+    <td align="center">—</td>
     <td align="center">✅</td>
   </tr>
   <tr>
-    <td colspan="7" bgcolor="grey" align="center">Federation</td>
+    <td colspan="8" bgcolor="grey" align="center">Federation</td>
   </tr>
   <tr>
     <td>Connections</td>
     <td>API + Server</td>
+    <td align="center">—</td>
     <td align="center">—</td>
     <td align="center">—</td>
     <td align="center">—</td>
@@ -857,11 +988,13 @@ Beyond 0.8 combines later plans and unassigned features without assigning a rele
     <td align="center">—</td>
     <td align="center">—</td>
     <td align="center">—</td>
+    <td align="center">—</td>
     <td align="center">❓</td>
   </tr>
   <tr>
     <td>Support for different data sources: JDBC, Iceberg REST, HMS</td>
     <td>API + Server</td>
+    <td align="center">—</td>
     <td align="center">—</td>
     <td align="center">—</td>
     <td align="center">—</td>
