@@ -58,6 +58,11 @@ bin/start-uc-server
 
     If no port is specified, the server defaults to port **8080**.
 
+!!! note "Keeping generated credentials out of `etc/conf`"
+    Set the `UC_SERVER_CONFIGURATION_FOLDER` environment variable to a directory and the server writes the
+    signing keys it generates (`private_key.der`, `public_key.der`) and `token.txt` there instead of in `etc/conf`.
+    Property files are still read from `etc/conf`, and a separately configured signing key file is unaffected.
+
 ## Configuration
 
 The server config file is at the location `etc/conf/server.properties` (relative to the project root).

@@ -598,6 +598,11 @@ public class UnityCatalogServer implements AutoCloseable {
     if (options.getObservabilityPort() != null) {
       serverBuilder.observabilityPort(options.getObservabilityPort());
     }
+    // Environment only: redirects the generated signing keys and token.txt away from etc/conf.
+    String configurationFolder = serverProperties.getEnv("server.configuration-folder");
+    if (configurationFolder != null) {
+      serverBuilder.configurationFolder(Path.of(configurationFolder));
+    }
     UnityCatalogServer unityCatalogServer = serverBuilder.build();
     unityCatalogServer.printArt();
     // A failed start, such as a port that cannot be bound or a cleanup worker that cannot start
