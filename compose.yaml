@@ -3,16 +3,37 @@ name: unitycatalog
 services:
 
   server:
-    image: unitycatalog/unitycatalog:latest
+    # Built from this checkout, so the server matches the configuration files mounted below.
+    # `docker compose up --build` rebuilds it after the checkout changes.
+    image: unitycatalog-local
+    pull_policy: never
+    build:
+      context: .
+      dockerfile: Dockerfile
     ports:
       - "8080:8080"
+    # The configuration files are mounted one by one: the server writes its signing keys to etc/conf,
+    # which it can't do in a mounted host folder owned by another user. The server runs as uid 100
+    # and gid 101, so each mounted file must be readable by them (see docs/docker_compose.md).
     volumes:
       - type: bind
-        source: ./etc/conf
-        target: /opt/unitycatalog/etc/conf
+        source: ./etc/conf/server.properties
+        target: /home/unitycatalog/etc/conf/server.properties
+        read_only: true
+      - type: bind
+        source: ./etc/conf/hibernate.properties
+        target: /home/unitycatalog/etc/conf/hibernate.properties
+        read_only: true
+      - type: bind
+        source: ./etc/conf/server.log4j2.properties
+        target: /home/unitycatalog/etc/conf/server.log4j2.properties
+        read_only: true
+      - type: volume
+        source: unitycatalog_db
+        target: /home/unitycatalog/etc/db
       - type: volume
         source: unitycatalog_data
-        target: /opt/unitycatalog/etc/data
+        target: /home/unitycatalog/etc/data
   ui:
     build:
       context: ui/
@@ -23,5 +44,7 @@ services:
       - server
 
 volumes:
-  # Persist docker volume across container restarts
+  # Persist the database and the data across container restarts and recreation. When Compose creates
+  # the container, Docker copies the image's sample database and data into each empty volume.
+  unitycatalog_db:
   unitycatalog_data:
