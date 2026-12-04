@@ -58,6 +58,7 @@ from unitycatalog.client import (
     SchemasApi,
 )
 from unitycatalog.client.exceptions import NotFoundException, ServiceException
+from unitycatalog.client.rest import RESTClientObject
 
 nest_asyncio.apply()
 
@@ -318,7 +319,12 @@ class _SingleLoopRESTClient:
         """
         replaced = self._replaced_rest_client
         owner = self._replaced_loop
-        if owner is None or not owner.is_running():
+        # A custom REST client may own other loop-bound resources.
+        if (
+            (type(replaced) is RESTClientObject and replaced.pool_manager is None)
+            or owner is None
+            or not owner.is_running()
+        ):
             await replaced.close()
             return
         if not await _loop_responds(owner):

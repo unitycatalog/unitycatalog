@@ -1,3 +1,4 @@
+import os
 import shutil
 import subprocess
 import tempfile
@@ -34,6 +35,7 @@ class VersionSyncTest(unittest.TestCase):
             lock = '[[package]]\nname = "unitycatalog-ai"\nversion = "0.4.1"\n'
             if package.name != "core":
                 lock += f'[[package]]\nname = "{name}"\nversion = "0.4.1"\n'
+            lock += '[[package]]\nname = "unitycatalog-client"\nversion = "0.4.0"\n'
             lock += '[[package]]\nname = "other"\nversion = "1.2.3"\n'
             (package / "uv.lock").write_text(lock)
 
@@ -70,11 +72,11 @@ class VersionSyncTest(unittest.TestCase):
                     self.assertEqual(version_file.read_text(), f'VERSION = "{version}"\n')
                     lock = (package / "uv.lock").read_text()
                     self.assertEqual(
-                        lock.count(f'version = "{version}"'), 1 if package.name == "core" else 2
+                        lock.count(f'version = "{version}"'), 2 if package.name == "core" else 3
                     )
                     self.assertIn('name = "other"\nversion = "1.2.3"', lock)
                 self.assertIn(
-                    "unitycatalog-client>=0.4.0, <0.5.0",
+                    f"unitycatalog-client>={version},<{upper}",
                     (self.packages[0] / "pyproject.toml").read_text(),
                 )
                 integration = (self.packages[1] / "pyproject.toml").read_text()
@@ -99,6 +101,58 @@ class VersionSyncTest(unittest.TestCase):
 
     def test_missing_lock_entry_fails(self):
         (self.packages[1] / "uv.lock").write_text('[[package]]\nname = "other"\nversion = "1.0"\n')
+        result = self.run_sync("0.8.0")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("Expected one match", result.stderr)
+
+    def test_release_build_accepts_release_candidate_snapshot(self):
+        release_script = self.root / "ai/build/build-release.sh"
+        release_script.parent.mkdir(parents=True)
+        shutil.copy(
+            Path(__file__).resolve().parents[3] / "ai/build/build-release.sh", release_script
+        )
+        fake_bin = self.root / "bin"
+        fake_bin.mkdir()
+        fake_python = fake_bin / "python"
+        fake_python.write_text("#!/bin/sh\nmkdir -p dist\ntouch dist/package.whl\n")
+        fake_python.chmod(0o755)
+        (self.root / "version.sbt").write_text('ThisBuild / version := "0.9.0-rc1-SNAPSHOT"\n')
+        result = subprocess.run(
+            ["bash", str(release_script), "0.9.0-rc1.dev0", "core"],
+            cwd=self.root,
+            env={**os.environ, "PATH": f"{fake_bin}{os.pathsep}{os.environ['PATH']}"},
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            universal_newlines=True,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+        self.assertIn("Successfully built and validated package", result.stdout)
+        self.assertIn(
+            "unitycatalog-client>=0.9.0-rc1.dev0,<0.10.0",
+            (self.packages[0] / "pyproject.toml").read_text(),
+        )
+        for version in ("0.9.0-rc", "0.9.0+unexpected"):
+            with self.subTest(version=version):
+                invalid = subprocess.run(
+                    ["bash", str(release_script), version, "core"],
+                    cwd=self.root,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    universal_newlines=True,
+                )
+                self.assertNotEqual(invalid.returncode, 0)
+                self.assertIn("Invalid release version format", invalid.stdout)
+
+    def test_missing_client_dependency_fails(self):
+        project = self.packages[0] / "pyproject.toml"
+        project.write_text(project.read_text().replace("unitycatalog-client", "other"))
+        result = self.run_sync("0.8.0")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("No unitycatalog-client dependency", result.stderr)
+
+    def test_missing_client_lock_entry_fails(self):
+        lock = self.packages[0] / "uv.lock"
+        lock.write_text(lock.read_text().replace('name = "unitycatalog-client"', 'name = "absent"'))
         result = self.run_sync("0.8.0")
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("Expected one match", result.stderr)

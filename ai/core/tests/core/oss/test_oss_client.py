@@ -3186,23 +3186,27 @@ async def test_close_closes_the_original_session_on_its_own_loop(
         if used:
             with pytest.raises(NotFoundException):
                 await FunctionsApi(api_client).delete_function("catalog.schema.missing")
-        session = getattr(api_client.rest_client, "pool_manager", None)
+        replaced = api_client.rest_client
         # The client is built on the loop that owns the session, as the docs say to do.
-        return session, UnitycatalogFunctionClient(api_client=api_client)
+        return replaced, UnitycatalogFunctionClient(api_client=api_client)
 
     try:
         if owner == "running":
             thread.start()
-            session, client = asyncio.run_coroutine_threadsafe(build_api_client(), loop).result(30)
+            replaced, client = asyncio.run_coroutine_threadsafe(build_api_client(), loop).result(30)
         else:
-            session, client = await asyncio.to_thread(loop.run_until_complete, build_api_client())
+            replaced, client = await asyncio.to_thread(loop.run_until_complete, build_api_client())
             if owner == "closed":
                 loop.close()
-        assert session is not None
+        session = replaced.pool_manager
+        assert (session is not None) == used
 
-        await asyncio.wait_for(client.close_async(), 30)
+        with mock.patch.object(replaced, "close", wraps=replaced.close) as close:
+            await asyncio.wait_for(client.close_async(), 30)
+            close.assert_awaited_once()
 
-        assert session.closed, "the original session was not closed"
+        if session is not None:
+            assert session.closed, "the original session was not closed"
         if used and owner == "running":
             await eventually(
                 lambda: KeepAliveNotFoundHandler.closed_ports
@@ -3224,6 +3228,31 @@ async def test_close_closes_the_original_session_on_its_own_loop(
     else:
         assert errors == []
     await assert_session_closed(client)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("is_subclass", [False, True], ids=["custom", "subclass"])
+async def test_custom_rest_client_closes_on_its_owner_loop(is_subclass):
+    class CustomRESTClient:
+        async def close(self):
+            self.closed_on = asyncio.get_running_loop()
+
+    class CustomRESTClientSubclass(RESTClientObject):
+        async def close(self):
+            self.closed_on = asyncio.get_running_loop()
+            await super().close()
+
+    api_client = ApiClient()
+    await api_client.rest_client.close()
+    replaced = (
+        CustomRESTClientSubclass(api_client.configuration) if is_subclass else CustomRESTClient()
+    )
+    api_client.rest_client = replaced
+    client = UnitycatalogFunctionClient(api_client=api_client)
+
+    await client.close_async()
+
+    assert replaced.closed_on is asyncio.get_running_loop()
 
 
 @pytest.mark.asyncio
@@ -3782,21 +3811,23 @@ def test_a_replaced_session_closed_from_its_own_loop_is_not_dropped(not_found_se
     assert holder["session"].closed, "the original session was dropped"
 
 
+@pytest.mark.parametrize("used", [False, True], ids=["unused", "used"])
 def test_a_close_while_the_owning_loop_is_blocked_returns_and_is_not_dropped(
-    keep_alive_server, caplog
+    keep_alive_server, caplog, used
 ):
     loop = asyncio.new_event_loop()
     owner_thread = threading.Thread(target=loop.run_forever, daemon=True)
     owner_thread.start()
 
-    async def build_used_client():
+    async def build_client():
         api_client = ApiClient(configuration=Configuration(host=keep_alive_server))
-        with pytest.raises(NotFoundException):
-            await FunctionsApi(api_client).delete_function("catalog.schema.missing")
+        if used:
+            with pytest.raises(NotFoundException):
+                await FunctionsApi(api_client).delete_function("catalog.schema.missing")
         replaced = api_client.rest_client
         return replaced, UnitycatalogFunctionClient(api_client=api_client)
 
-    replaced, client = asyncio.run_coroutine_threadsafe(build_used_client(), loop).result(30)
+    replaced, client = asyncio.run_coroutine_threadsafe(build_client(), loop).result(30)
     closed = threading.Event()
     close_seconds = []
 
@@ -3820,4 +3851,8 @@ def test_a_close_while_the_owning_loop_is_blocked_returns_and_is_not_dropped(
         loop.call_soon_threadsafe(loop.stop)
         owner_thread.join(30)
     session = replaced.pool_manager
-    assert session.closed or client_errors(caplog), "the original session was dropped"
+    if used:
+        assert session.closed or client_errors(caplog), "the original session was dropped"
+    else:
+        assert session is None
+        assert client_errors(caplog) == []

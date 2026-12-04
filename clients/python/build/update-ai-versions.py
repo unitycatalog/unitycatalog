@@ -31,19 +31,19 @@ def main(version):
         replace_once(pyproject, r'^version = "[^"]+"$', f'version = "{version}"')
         version_file = package / "src" / "unitycatalog" / "ai" / package.name / "version.py"
         replace_once(version_file, r'^VERSION = "[^"]+"$', f'VERSION = "{version}"')
-        if package.name != "core":
-            text = pyproject.read_text()
-            text, count = re.subn(
-                r"(unitycatalog-ai(?:\[[^]]+\])?)>=[^,\"]+,\s*<[^\"]+",
-                lambda m: f"{m[1]}>={version},<{upper_bound}",
-                text,
-            )
-            if count == 0:
-                raise ValueError(f"No unitycatalog-ai dependency in {pyproject}")
-            pyproject.write_text(text)
-        # Only the editable project versions change; the dependency resolution stays the same.
+        dependency = "unitycatalog-client" if package.name == "core" else "unitycatalog-ai"
+        text = pyproject.read_text()
+        text, count = re.subn(
+            rf"({dependency}(?:\[[^]]+\])?)>=[^,\"]+,\s*<[^\"]+",
+            lambda m: f"{m[1]}>={version},<{upper_bound}",
+            text,
+        )
+        if count == 0:
+            raise ValueError(f"No {dependency} dependency in {pyproject}")
+        pyproject.write_text(text)
+        # Local project versions change without changing the dependency resolution.
         lock = package / "uv.lock"
-        for locked_name in {name, "unitycatalog-ai"}:
+        for locked_name in {name, "unitycatalog-ai", "unitycatalog-client"}:
             replace_once(
                 lock,
                 rf'(^name = "{re.escape(locked_name)}"\nversion = ")[^"]+("$)',

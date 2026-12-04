@@ -240,9 +240,8 @@ RELEASE_VERSION="$1"
 shift
 PACKAGES=("$@")
 
-# Version validation regex to accept formats like:
-# 1.2.3, 1.2.3-beta, 1.2.3beta, 1.2.3.beta, 1.2.3rc1, 1.2.3.dev0, etc.
-if [[ ! "$RELEASE_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+([.-]?[A-Za-z0-9]+)?$ ]]; then
+# Accept the same release, release candidate, and development versions as the version sync.
+if [[ ! "$RELEASE_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-?rc[0-9]+)?(\.dev[0-9]+)?$ ]]; then
   echo -e "${RED}${BOLD}Error:${NC} Invalid release version format."
   usage
 fi
