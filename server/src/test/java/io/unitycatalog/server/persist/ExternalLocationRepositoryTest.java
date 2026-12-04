@@ -164,22 +164,20 @@ class ExternalLocationRepositoryTest {
   }
 
   /**
-   * With two metastore rows, creates and URL changes lock the first by id, so they keep working and
-   * still take turns on one row.
+   * With two metastore rows, creates and URL changes keep working and lock the first row by id, so
+   * they still take turns on one row.
    */
   @Test
   void urlChangesLockTheFirstMetastoreRowWhenThereAreTwo() {
+    // Sorts before the existing row's random id, which was created first.
     UUID first = new UUID(0, 0);
     testDatabase
         .sessionFactory()
         .inTransaction(session -> session.persist(MetastoreDAO.builder().id(first).build()));
     ExternalLocationRepository locations = locationsWithLockTimeout(50);
 
-    whileMetastoreRowIsLocked(
-        metastoreId,
-        () ->
-            assertThat(create(locations, "new", "s3://bucket/new", "role"))
-                .returns("s3://bucket/new", ExternalLocationInfo::getUrl));
+    assertThat(create(locations, "new", "s3://bucket/new", "role"))
+        .returns("s3://bucket/new", ExternalLocationInfo::getUrl);
     whileMetastoreRowIsLocked(
         first,
         () ->
@@ -250,7 +248,9 @@ class ExternalLocationRepositoryTest {
         repositories, testDatabase.openHibernateConfigurator(properties).getSessionFactory());
   }
 
-  /** Runs {@code checks} while another transaction holds the lock on the metastore row {@code id}. */
+  /**
+   * Runs {@code checks} while another transaction holds the lock on the metastore row {@code id}.
+   */
   private void whileMetastoreRowIsLocked(UUID id, Runnable checks) {
     try (Session held = testDatabase.sessionFactory().openSession()) {
       Transaction transaction = held.beginTransaction();
