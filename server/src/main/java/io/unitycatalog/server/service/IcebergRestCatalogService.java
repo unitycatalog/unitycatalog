@@ -94,6 +94,7 @@ import org.apache.iceberg.exceptions.CommitFailedException;
 import org.apache.iceberg.exceptions.NamespaceNotEmptyException;
 import org.apache.iceberg.exceptions.NoSuchTableException;
 import org.apache.iceberg.exceptions.NoSuchViewException;
+import org.apache.iceberg.exceptions.ServiceFailureException;
 import org.apache.iceberg.exceptions.ValidationException;
 import org.apache.iceberg.rest.Endpoint;
 import org.apache.iceberg.rest.RESTCatalogProperties;
@@ -705,7 +706,14 @@ public class IcebergRestCatalogService extends AuthorizedService implements Regi
       throw new BadRequestException(e, "Invalid table requirement: %s", e.getMessage());
     }
 
-    TableMetadata.Builder builder = TableMetadata.buildFrom(base);
+    // Outside rejectInvalidMetadata: stored metadata Iceberg cannot update is a server error, not
+    // the caller's. Iceberg's message names internal classes, so the response leaves it out.
+    TableMetadata.Builder builder;
+    try {
+      builder = TableMetadata.buildFrom(base);
+    } catch (IllegalStateException e) {
+      throw new ServiceFailureException(e, "Could not update this table");
+    }
     TableMetadata updatedWithoutLocation =
         rejectInvalidMetadata(() -> applyUpdates(builder, request), /* retryStale= */ true);
     if (updatedWithoutLocation.changes().isEmpty()) {
@@ -803,9 +811,10 @@ public class IcebergRestCatalogService extends AuthorizedService implements Regi
   }
 
   /**
-   * Builds table metadata from a request, answering metadata Iceberg rejects as a bad request. Only
-   * metadata built from the request goes through this: metadata read from storage that fails
-   * validation is a server error, not the caller's.
+   * Builds table metadata from a request, answering metadata Iceberg rejects as a bad request.
+   * Stored metadata Iceberg cannot start an update from is answered as a server error before this
+   * runs. A defect in stored metadata that Iceberg finds only together with the request's updates
+   * is still answered here, as a bad request.
    *
    * @param build builds the metadata from the request
    * @param retryStale whether a {@link RetryableValidationException} asks the caller to retry: the

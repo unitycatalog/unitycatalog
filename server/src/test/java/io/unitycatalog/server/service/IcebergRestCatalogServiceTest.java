@@ -781,6 +781,8 @@ public class IcebergRestCatalogServiceTest {
             catchThrowable(() -> service.updateTable("cat", "ns", "tbl", request)));
 
     assertThat(error.code()).isEqualTo(500);
+    assertThat(error.type()).isEqualTo("ServiceFailureException");
+    assertThat(error.message()).isEqualTo("Could not update this table");
     verifyNothingWritten();
   }
 
@@ -801,6 +803,7 @@ public class IcebergRestCatalogServiceTest {
 
     assertThat(error.code()).isEqualTo(400);
     assertThat(error.type()).isEqualTo("BadRequestException");
+    assertThat(error.message()).contains("unsupported format version");
     verify(metadataService, never()).writeTableMetadata(any(), any(), any());
     verify(tableRepository, never()).createTableForIceberg(any(), any());
   }
