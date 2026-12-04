@@ -274,6 +274,31 @@ public abstract class BaseVolumeCRUDTest extends BaseVolumeCRUDTestEnv {
         .isNull();
   }
 
+  /** A drop that waits for an unrelated concurrent edit still deletes the volume. */
+  @ParameterizedTest
+  @EnumSource(
+      value = VolumeType.class,
+      names = {"EXTERNAL", "MANAGED"})
+  public void dropWaitingBehindACommentEditSucceeds(VolumeType type) throws Exception {
+    UUID id =
+        type == VolumeType.EXTERNAL
+            ? UUID.fromString(createExternalVolume("drop_edit").getVolumeId())
+            : insertManagedVolume("drop_edit");
+
+    runBlockedByHeldWrite(
+        held -> setColumn(held, VolumeInfoDAO.class, id, "comment", "held comment"),
+        () -> {
+          volumeOperations.deleteVolume(SCHEMA_FULL_NAME + ".drop_edit");
+          return null;
+        });
+
+    assertThatThrownBy(() -> volumeOperations.getVolume(SCHEMA_FULL_NAME + ".drop_edit"))
+        .isInstanceOf(Exception.class);
+    // Only a managed volume owns storage that the drop must queue for cleanup.
+    assertThat(StorageCleanupTestSupport.findTask(hibernateConfigurator.getSessionFactory(), id))
+        .satisfies(task -> assertThat(task != null).isEqualTo(type == VolumeType.MANAGED));
+  }
+
   /** A rename that waits for a concurrent edit of another column keeps that edit. */
   @Test
   public void renameKeepsAConcurrentCommentEdit() throws Exception {
