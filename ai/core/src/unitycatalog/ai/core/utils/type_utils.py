@@ -149,19 +149,46 @@ def convert_timedelta_to_interval_str(time_val: datetime.timedelta) -> str:
 
 def convert_to_json_value(value: Any) -> Any:
     """
-    Convert a function's return value to a value that `json.dumps` can serialize. DATE and
+    Convert a function's return value to the form that is sent to an LLM as JSON. DATE and
     TIMESTAMP values become ISO 8601 strings, DECIMAL values become strings so that no precision
     is lost, BINARY values become base64 strings and day-time INTERVAL values become
-    `INTERVAL '...' DAY TO SECOND` strings. Values inside lists, tuples and dicts and keys of
-    these types are converted too, tuples become lists, and all other values are returned unchanged.
+    `INTERVAL '...' DAY TO SECOND` strings. Values inside lists, tuples and dicts, and dict keys
+    that are such values, are converted too, and tuples become lists. Other values, including dict
+    keys of other types such as tuples, are returned unchanged.
+
+    Raises:
+        ValueError: If the value contains itself, or if two keys of a dict convert to the same key.
     """
-    if isinstance(value, (list, tuple)):
-        return [convert_to_json_value(item) for item in value]
+    return _convert_to_json_value(value, frozenset())
+
+
+def _convert_to_json_value(value: Any, ancestor_ids: frozenset[int]) -> Any:
+    if not isinstance(value, (list, tuple, dict)):
+        return _convert_scalar_to_json_value(value)
+    if id(value) in ancestor_ids:
+        raise ValueError("Circular reference detected")
+    ancestor_ids = ancestor_ids | {id(value)}
     if isinstance(value, dict):
-        return {
-            _convert_scalar_to_json_value(k): convert_to_json_value(v) for k, v in value.items()
+        converted = {
+            _convert_scalar_to_json_value(k): _convert_to_json_value(v, ancestor_ids)
+            for k, v in value.items()
         }
-    return _convert_scalar_to_json_value(value)
+        if len(converted) < len(value):
+            _raise_key_collision(value)
+        return converted
+    return [_convert_to_json_value(item, ancestor_ids) for item in value]
+
+
+def _raise_key_collision(value: dict) -> None:
+    keys_by_converted_key = {}
+    for key in value:
+        converted_key = _convert_scalar_to_json_value(key)
+        if converted_key in keys_by_converted_key:
+            raise ValueError(
+                f"The dict keys {keys_by_converted_key[converted_key]!r} and {key!r} both convert "
+                f"to the key {converted_key!r}, so the dict can't be converted to JSON"
+            )
+        keys_by_converted_key[converted_key] = key
 
 
 def _convert_scalar_to_json_value(value: Any) -> Any:

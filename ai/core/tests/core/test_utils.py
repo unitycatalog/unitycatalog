@@ -1,6 +1,8 @@
+import copy
 import datetime
 import decimal
 import json
+import re
 from typing import Dict, List, Optional, Tuple, Union
 
 import pytest
@@ -23,6 +25,7 @@ from unitycatalog.ai.core.utils.function_processing_utils import (
 from unitycatalog.ai.core.utils.type_utils import (
     column_type_to_python_type,
     convert_timedelta_to_interval_str,
+    convert_to_json_value,
 )
 from unitycatalog.ai.core.utils.validation_utils import is_base64_encoded
 
@@ -77,6 +80,101 @@ def test_is_base64_encoded():
 )
 def test_convert_timedelta_to_interval_str(time_val, expected):
     assert convert_timedelta_to_interval_str(time_val) == expected
+
+
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [
+        (datetime.date(2024, 1, 2), "2024-01-02"),
+        (datetime.datetime(2024, 1, 2, 3, 4, 5, 6), "2024-01-02T03:04:05.000006"),
+        (decimal.Decimal("-0.10"), "-0.10"),
+        (b"", ""),
+        (bytearray(b"\x00\xff"), "AP8="),
+        (datetime.timedelta(hours=-1), "INTERVAL '-0 1:0:0.000000' DAY TO SECOND"),
+        (True, True),
+        (1.5, 1.5),
+        (0, 0),
+        ("2024-01-02", "2024-01-02"),
+        (None, None),
+        ([], []),
+        ((), []),
+        ({}, {}),
+        (
+            {"a": [({"b": (datetime.date(2024, 1, 2), [b"hi"])},)], "c": False},
+            {"a": [[{"b": ["2024-01-02", ["aGk="]]}]], "c": False},
+        ),
+        (
+            {
+                datetime.date(2024, 1, 2): 1,
+                datetime.datetime(2024, 1, 2, 3, 4): 2,
+                decimal.Decimal("1.5"): 3,
+                b"hi": 4,
+                datetime.timedelta(0): 5,
+                (1, 2): 6,
+                7: 8,
+                None: 9,
+            },
+            {
+                "2024-01-02": 1,
+                "2024-01-02T03:04:00": 2,
+                "1.5": 3,
+                "aGk=": 4,
+                "INTERVAL '0 0:0:0.000000' DAY TO SECOND": 5,
+                (1, 2): 6,
+                7: 8,
+                None: 9,
+            },
+        ),
+    ],
+)
+def test_convert_to_json_value(value, expected):
+    original = copy.deepcopy(value)
+
+    converted = convert_to_json_value(value)
+
+    assert repr(converted) == repr(expected)
+    assert repr(value) == repr(original)
+
+
+def test_convert_to_json_value_converts_a_value_that_appears_twice():
+    shared = [datetime.date(2024, 1, 2)]
+
+    assert convert_to_json_value({"a": shared, "b": [shared]}) == {
+        "a": ["2024-01-02"],
+        "b": [["2024-01-02"]],
+    }
+
+
+@pytest.mark.parametrize(
+    ("value", "first", "second", "converted"),
+    [
+        ({b"hi": "a", "aGk=": "b"}, "b'hi'", "'aGk='", "'aGk='"),
+        (
+            {"2024-01-02": 1, datetime.date(2024, 1, 2): 2},
+            "'2024-01-02'",
+            "datetime.date(2024, 1, 2)",
+            "'2024-01-02'",
+        ),
+        ({decimal.Decimal("1.0"): 1, "1.0": 2}, "Decimal('1.0')", "'1.0'", "'1.0'"),
+        ([{"x": [{b"": 1, "": 2}]}], "b''", "''", "''"),
+    ],
+)
+def test_convert_to_json_value_rejects_colliding_dict_keys(value, first, second, converted):
+    message = f"The dict keys {first} and {second} both convert to the key {converted}"
+
+    with pytest.raises(ValueError, match=re.escape(message)):
+        convert_to_json_value(value)
+
+
+def test_convert_to_json_value_rejects_circular_references():
+    looped_list = [1]
+    looped_list.append([looped_list])
+    looped_dict = {}
+    looped_dict["self"] = (looped_dict,)
+
+    for value in (looped_list, looped_dict):
+        with pytest.raises(ValueError, match="Circular reference detected"):
+            convert_to_json_value(value)
 
 
 @pytest.mark.parametrize(

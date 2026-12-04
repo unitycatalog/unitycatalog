@@ -35,7 +35,6 @@ from unitycatalog.ai.core.utils.execution_utils import ExecutionMode, load_funct
 from unitycatalog.ai.core.utils.function_processing_utils import process_function_parameter_defaults
 from unitycatalog.ai.core.utils.type_utils import (
     column_type_to_python_type,
-    convert_to_json_value,
     is_value_of_column_type,
 )
 from unitycatalog.ai.core.utils.validation_utils import (
@@ -1137,7 +1136,7 @@ class UnitycatalogFunctionClient(BaseFunctionClient):
             )
         if result is None:
             result = NO_OUTPUT_MESSAGE
-        return FunctionExecutionResult(format="SCALAR", value=convert_to_json_value(result))
+        return FunctionExecutionResult(format="SCALAR", value=result)
 
     async def execute_function_async(
         self,
@@ -1178,7 +1177,7 @@ class UnitycatalogFunctionClient(BaseFunctionClient):
             )
         if result is None:
             result = NO_OUTPUT_MESSAGE
-        return FunctionExecutionResult(format="SCALAR", value=convert_to_json_value(result))
+        return FunctionExecutionResult(format="SCALAR", value=result)
 
     async def delete_function_async(
         self,
