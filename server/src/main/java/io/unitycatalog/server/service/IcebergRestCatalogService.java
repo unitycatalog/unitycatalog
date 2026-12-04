@@ -128,6 +128,9 @@ public class IcebergRestCatalogService extends AuthorizedService implements Regi
   /** Query-parameter spellings of a boolean, lowercased; the set Armeria itself converts. */
   private static final Set<String> BOOLEAN_SPELLINGS = Set.of("true", "false", "1", "0");
 
+  /** Stands in for the table location while a create request's metadata is validated. */
+  private static final String VALIDATION_LOCATION = "file:/unitycatalog-create-validation";
+
   private static final List<Endpoint> READ_ENDPOINTS =
       List.of(
           Endpoint.V1_LIST_NAMESPACES,
@@ -545,11 +548,13 @@ public class IcebergRestCatalogService extends AuthorizedService implements Regi
     SortOrder writeOrder =
         request.writeOrder() == null ? SortOrder.unsorted() : request.writeOrder();
     // Built before the location is known so that metadata Iceberg rejects leaves no staging row.
+    // Iceberg 1.12 requires a location for format v2 metadata, so a placeholder stands in;
+    // setLocation below replaces it before anything is written.
     TableMetadata withoutLocation =
         rejectInvalidMetadata(
             () ->
                 TableMetadata.newTableMetadata(
-                    request.schema(), spec, writeOrder, null, properties),
+                    request.schema(), spec, writeOrder, VALIDATION_LOCATION, properties),
             /* retryStale= */ false);
     NormalizedURL location;
     TableType tableType;
