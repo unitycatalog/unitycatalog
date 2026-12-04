@@ -311,6 +311,17 @@ public abstract class BaseFunctionCRUDTest extends BaseCRUDTest {
                                   List.of(functionParameter("a", 0), functionParameter("b", 1))))));
     }
 
+    List<UUID> functionIds;
+    try (Session session = testDatabase.sessionFactory().openSession()) {
+      functionIds =
+          session
+              .createSelectionQuery(
+                  "select id from FunctionInfoDAO where schemaId = :id", UUID.class)
+              .setParameter("id", schemaId)
+              .getResultList();
+    }
+    assertThat(functionIds).hasSize(2);
+
     schemaOperations.deleteSchema(CATALOG_NAME + "." + SCHEMA_NAME, Optional.of(true));
 
     try (Session session = testDatabase.sessionFactory().openSession()) {
@@ -325,9 +336,9 @@ public abstract class BaseFunctionCRUDTest extends BaseCRUDTest {
               session
                   .createSelectionQuery(
                       "select count(*) from FunctionParameterInfoDAO p"
-                          + " where p.function.schemaId = :id",
+                          + " where p.function.id in :ids",
                       Long.class)
-                  .setParameter("id", schemaId)
+                  .setParameterList("ids", functionIds)
                   .getSingleResult())
           .isZero();
     }
