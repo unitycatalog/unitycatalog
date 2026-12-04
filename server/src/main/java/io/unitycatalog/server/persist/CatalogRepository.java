@@ -180,12 +180,6 @@ public class CatalogRepository {
         sessionFactory,
         session -> {
           CatalogInfoDAO catalogInfoDAO = getCatalogDaoOrThrow(session, name);
-          if (updateCatalog.getOwner() != null) {
-            catalogInfoDAO.setOwner(
-                repositories
-                    .getOwnershipRepository()
-                    .updateOwner(session, catalogInfoDAO, updateCatalog.getOwner(), beforeCommit));
-          }
           if (updateCatalog.getNewName() == null
               && updateCatalog.getOwner() == null
               && updateCatalog.getComment() == null
@@ -199,6 +193,15 @@ public class CatalogRepository {
                 Constants.CATALOG,
                 session);
           }
+          lockCatalog(session, catalogInfoDAO, name);
+          Map<String, Object> changes = new HashMap<>();
+          if (updateCatalog.getOwner() != null) {
+            changes.put(
+                "owner",
+                repositories
+                    .getOwnershipRepository()
+                    .updateOwner(session, catalogInfoDAO, updateCatalog.getOwner(), beforeCommit));
+          }
           if (updateCatalog.getNewName() != null
               && RepositoryUtils.getCatalogDaoOpt(session, updateCatalog.getNewName())
                   .isPresent()) {
@@ -206,8 +209,6 @@ public class CatalogRepository {
                 ErrorCode.CATALOG_ALREADY_EXISTS,
                 "Catalog already exists: " + updateCatalog.getNewName());
           }
-          lockCatalog(session, catalogInfoDAO, name);
-          Map<String, Object> changes = new HashMap<>();
           if (updateCatalog.getNewName() != null) {
             changes.put("name", updateCatalog.getNewName());
           }
