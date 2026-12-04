@@ -45,6 +45,7 @@ import io.unitycatalog.server.utils.ServerProperties;
 import io.unitycatalog.server.utils.ServerProperties.Property;
 import io.unitycatalog.server.utils.TestUtils;
 import java.nio.file.Path;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Optional;
 import java.util.UUID;
@@ -511,6 +512,51 @@ public abstract class BaseModelCRUDTest extends BaseCRUDTest {
     assertThat(modelOperations.getRegisteredModel(modelFullName("locked_version")).getId())
         .isEqualTo(id.toString());
     assertThat(countChildren(ModelVersionInfoDAO.class, "registeredModelId", id)).isEqualTo(1);
+  }
+
+  /**
+   * A force delete fails closed when a listed version is deleted while the cascade waits: nothing
+   * is deleted, including the version the cascade had already removed, and no cleanup is queued.
+   */
+  @Test
+  public void forceDeleteFailsClosedWhenAVersionWasDroppedWhileItWasBlocked() throws Exception {
+    UUID id = UUID.fromString(createModel("vanished_version").getId());
+    List<UUID> versionIds = new ArrayList<>();
+    for (int i = 0; i < 2; i++) {
+      versionIds.add(
+          UUID.fromString(
+              modelOperations
+                  .createModelVersion(
+                      new CreateModelVersion()
+                          .catalogName(CATALOG_NAME)
+                          .schemaName(SCHEMA_NAME)
+                          .modelName("vanished_version")
+                          .source(MV_SOURCE))
+                  .getId()));
+    }
+
+    TestUtils.assertApiException(
+        () ->
+            runBlockedByHeldWrite(
+                // Version 1 is deleted first; the cascade then waits on version 2.
+                held ->
+                    held.createMutationQuery("delete from ModelVersionInfoDAO where id = :id")
+                        .setParameter("id", versionIds.get(1))
+                        .executeUpdate(),
+                () -> {
+                  modelOperations.deleteRegisteredModel(
+                      modelFullName("vanished_version"), Optional.of(true));
+                  return null;
+                }),
+        ErrorCode.UNAVAILABLE,
+        "Concurrent modification in progress on registered model "
+            + modelFullName("vanished_version"));
+
+    assertThat(modelOperations.getRegisteredModel(modelFullName("vanished_version")).getId())
+        .isEqualTo(id.toString());
+    assertThat(countChildren(ModelVersionInfoDAO.class, "registeredModelId", id)).isEqualTo(1);
+    assertThat(StorageCleanupTestSupport.findTask(hibernateConfigurator.getSessionFactory(), id))
+        .isNull();
   }
 
   /** Finalizing a version that a concurrent writer already made READY is rejected. */
