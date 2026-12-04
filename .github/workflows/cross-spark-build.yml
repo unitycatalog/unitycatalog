@@ -31,6 +31,9 @@ jobs:
       - name: Verify sbt Maven local opt-in
         run: python3 project/tests/test_sbt_resolvers.py
 
+      - name: Verify sbt launcher checksum checks
+        run: python3 project/tests/test_sbt_launcher.py
+
       - name: Verify dev/run-tests.py
         run: python3 project/tests/test_run_tests.py
 
