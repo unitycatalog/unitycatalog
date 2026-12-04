@@ -8,7 +8,7 @@ description: Run or resume a bug-bash charter or milestone suite in an authorize
 ## Select the work
 
 - For an explicit charter path, read that charter and its linked setup. Otherwise use the repository's [suite indexes](../../../ui-new/tests/conformance-tests/README.md) to resolve a charter by its descriptive ID or name, or to select a milestone suite. Read only the selected charters and their prerequisites.
-- Resolve ambiguity and verify the target before making changes. Confirm any restart and destructive cleanup are explicitly authorized for the run.
+- Resolve ambiguity and verify the target before making changes. Confirm any restart, fixture setup, checkpoint reuse, and destructive cleanup are authorized for the recorded scope.
 
 ## Run or resume
 

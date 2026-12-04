@@ -2,7 +2,7 @@
 
 Charter ID `catalog-lifecycle`.
 
-In the real `ui-new` browser, create a catalog, verify that invalid and duplicate names are rejected, revisit the catalog after refresh and restart, and remove the run-owned fixture. See [issue #1952](https://github.com/unitycatalog/unitycatalog/issues/1952) and [the local Compose setup in PR #2368](https://github.com/unitycatalog/unitycatalog/pull/2368). The original pilot used `1c38fe9423efb680e14bd72bb006ccb73a55ac61`. Record the SHA and observations for each new run.
+In the real `ui-new` browser, create a catalog, verify that invalid and duplicate names are rejected, revisit the catalog after refresh and restart, and remove the run-owned fixture. See [issue #1952](https://github.com/unitycatalog/unitycatalog/issues/1952) and [the local Compose setup in PR #2368](https://github.com/unitycatalog/unitycatalog/pull/2368). Record the SHA and observations for each run.
 
 Use the [local no-auth Compose setup](../README.md#local-compose-setup).
 

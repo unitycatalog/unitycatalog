@@ -12,37 +12,25 @@ Use concise, descriptive lowercase words separated by hyphens. Each charter has 
 
 Keep IDs stable when a charter or scenario moves to another milestone, changes order, or receives wording edits. Assign a new ID when introducing a distinct charter or check. Retired IDs stay reserved. Keep the milestone and revision as separate fields.
 
-### Historical ID mapping
-
-Historical evidence and checkpoints retain their original IDs. Use this mapping to compare records and cite the original evidence under its recorded ID. Keep an older run on its recorded revision and plan when resuming.
-
-| Historical ID | Current ID |
-| --- | --- |
-| `UC-001` | `catalog-lifecycle` |
-| `UC-002` | `schema-lifecycle` |
-| `UC-001/T01` | `catalog-lifecycle/open-list` |
-| `UC-001/T02` | `catalog-lifecycle/create` |
-| `UC-001/T03` | `catalog-lifecycle/reject-duplicate` |
-| `UC-001/T04` | `catalog-lifecycle/reject-empty-name` |
-| `UC-001/T05` | `catalog-lifecycle/reject-invalid-name` |
-| `UC-001/T06` | `catalog-lifecycle/revisit` |
-| `UC-001/T07` | `catalog-lifecycle/restart-persistence` |
-| `UC-001/T08` | `catalog-lifecycle/delete` |
-| `UC-002/S01` | `schema-lifecycle/create` |
-| `UC-002/S02` | `schema-lifecycle/reject-duplicate` |
-| `UC-002/S03` | `schema-lifecycle/rename` |
-| `UC-002/S04` | `schema-lifecycle/revisit` |
-| `UC-002/S05` | `schema-lifecycle/delete` |
-
-Setup and exploratory activities are separate from conformance scenarios. For historical auxiliary activities, associate the charter prefix using the mapping and retain the activity ID recorded by that run.
-
 ## Local Compose setup
 
 Read [ui-new/AGENTS.md](../../AGENTS.md) and the [Containers instructions](../../README.md#containers) in the product checkout. Use Docker Compose v2 with BuildKit and network access to the Buf Schema Registry for builds. Use a local engine, a unique project with its own volumes, and unused loopback ports. The `storage-init` job updates fixed names on its target server.
 
-Record the Docker context and inspected endpoint, project name and directory, absolute Compose files and env files in order, and non-secret settings that affect resolution, including ports, auth, profiles and image overrides. Use the same explicit flags and settings for every Compose call, including config, logs, ps, exec, down and up. Preserve any needed secret inputs in the local environment and record only non-secret evidence. Do not rely on the current Docker context, working directory, implicit Compose files or an ambient `.env`.
+Put the local Compose identity in `environment.setup`. Record `docker_context` and its inspected `docker_endpoint`, `compose_project` and `compose_project_directory`, ordered absolute `compose_files` and `compose_env_files`, and non-secret `compose_settings` that affect resolution, including ports, auth, profiles and image overrides. Use the same explicit flags and settings for every Compose call, including config, logs, ps, exec, down and up. Preserve any needed secret inputs in the local environment and record only non-secret evidence. Do not rely on the current Docker context, working directory, implicit Compose files or an ambient `.env`.
 
-Example Bash invocation for a new isolated stack. Replace the example settings with the recorded values, and append a flag for every recorded Compose file or environment file in order.
+The UC server image tag is shared across projects on an engine. Build on a dedicated local engine, or on a shared engine append an explicit Compose override assigning the same unique image tag to `unitycatalog`, `upgrade-schema`, and `storage-init`. Verify those services resolve to that tag before building. For example, set `BUG_BASH_UC_IMAGE` to an unused tag for the project and record the setting and override:
+
+```yaml
+services:
+  unitycatalog:
+    image: "${BUG_BASH_UC_IMAGE:?set a unique image tag}"
+  upgrade-schema:
+    image: "${BUG_BASH_UC_IMAGE:?set a unique image tag}"
+  storage-init:
+    image: "${BUG_BASH_UC_IMAGE:?set a unique image tag}"
+```
+
+Example Bash invocation for a new project on a dedicated engine. On a shared engine, append the image override before running these commands. Replace the example settings with the recorded values, and append a flag for every recorded Compose file or environment file in order.
 
 ```bash
 uc_compose=(docker --context "$uc_context" compose
@@ -52,11 +40,11 @@ export BIND_ADDRESS=127.0.0.1 UI_AUTH_ENABLED=false
 export UI_PORT=13000 UC_PORT=18080 POSTGRES_PORT=15432
 export RUSTFS_API_PORT=19000 RUSTFS_CONSOLE_PORT=19001
 "${uc_compose[@]}" config --quiet
-"${uc_compose[@]}" up --detach --build  # new, isolated project only
+"${uc_compose[@]}" up --detach --build  # new project with the build isolation above only
 "${uc_compose[@]}" ps --all
 ```
 
-Verify the context endpoint, project and service container labels, loopback mappings for the Console and Java, and the intended volumes before using the stack. Record the resolved service image references and the image IDs of the project containers, including completed init services. Record the named volumes and mounts. Confirm `config-init`, `upgrade-schema` and `storage-init` exited `0` and services with health checks are healthy. Check Console `/healthz`, Console `/config` with `authEnabled: false`, Java's effective runtime setting `server.authorization=disable`, and a direct Java catalog list. Save only the relevant auth flags.
+Verify the context endpoint, project and service container labels, loopback mappings for the Console and Java, and the intended volumes before using the stack. In `environment.setup`, record `service_images` with the resolved references and project container image IDs, including completed init services. Record `named_volumes` and their mounts. Confirm `config-init`, `upgrade-schema` and `storage-init` exited `0` and services with health checks are healthy. Check Console `/healthz`, Console `/config` with `authEnabled: false`, Java's effective runtime setting `server.authorization=disable`, and a direct Java catalog list. Save only the relevant auth flags.
 
 Use the real browser against the recorded Console origin. Capture Connect requests with browser network tools or timestamped `web` access logs through the same explicit Compose invocation. Label method/status evidence separately from payload evidence. Use independent REST reads at the recorded Java origin under `/api/2.1/unity-catalog`. Follow `next_page_token` via `page_token` before concluding list membership or absence.
 

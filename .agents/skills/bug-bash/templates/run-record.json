@@ -1,5 +1,5 @@
 {
-  "version": 2,
+  "version": 3,
   "run_id": "",
   "plan": {
     "milestone": null,
@@ -14,20 +14,15 @@
     "target": "",
     "backend": "",
     "browser": "",
-    "docker_context": "",
-    "docker_endpoint": "",
-    "compose_project": "",
-    "compose_project_directory": "",
-    "compose_files": [],
-    "compose_env_files": [],
-    "compose_settings": {},
-    "service_images": {},
-    "named_volumes": [],
-    "auth_mode": ""
+    "auth_mode": "",
+    "setup": {}
   },
   "authorizations": {
-    "restart": false,
-    "cleanup": false
+    "restart": [],
+    "cleanup": [],
+    "fixture_setup": [],
+    "fixture_removal": [],
+    "checkpoints": []
   },
   "scenarios": {},
   "fixtures": [],
