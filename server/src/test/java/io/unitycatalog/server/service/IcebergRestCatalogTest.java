@@ -608,17 +608,22 @@ public class IcebergRestCatalogTest extends BaseServerTest {
           400,
           BadRequestException.class,
           "Table " + fullName + " was not created through the Iceberg REST catalog; drop it");
-      TestUtils.assertIcebergApiException(
-          () ->
-              icebergClient.renameTable(
-                  TestUtils.CATALOG_NAME,
-                  TestUtils.SCHEMA_NAME,
-                  TestUtils.TABLE_NAME,
-                  TestUtils.SCHEMA_NAME,
-                  "renamed"),
-          400,
-          BadRequestException.class,
-          "Table " + fullName + " was not created through the Iceberg REST catalog; rename it");
+      // The format check runs before the no-op and the name-conflict branches, so renaming to the
+      // table's own name and to an existing table's name are rejected the same way.
+      createTable("taken");
+      for (String newName : List.of("renamed", TestUtils.TABLE_NAME, "taken")) {
+        TestUtils.assertIcebergApiException(
+            () ->
+                icebergClient.renameTable(
+                    TestUtils.CATALOG_NAME,
+                    TestUtils.SCHEMA_NAME,
+                    TestUtils.TABLE_NAME,
+                    TestUtils.SCHEMA_NAME,
+                    newName),
+            400,
+            BadRequestException.class,
+            "Table " + fullName + " was not created through the Iceberg REST catalog; rename it");
+      }
       assertThat(tableOperations.getTable(fullName).getTableId()).isEqualTo(tableInfo.getTableId());
     }
 
