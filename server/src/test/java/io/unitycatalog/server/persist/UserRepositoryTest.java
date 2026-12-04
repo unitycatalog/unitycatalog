@@ -96,6 +96,20 @@ class UserRepositoryTest {
                 assertThat(((BaseException) e).getErrorCode()).isEqualTo(ErrorCode.ALREADY_EXISTS));
   }
 
+  @Test
+  void updateUserWithNoChangesLeavesUserUnchanged() {
+    var user =
+        userRepository.createUser(
+            CreateUser.builder().name("Before").email("empty-update@example.com").build());
+
+    userRepository.updateUser(user.getId(), UpdateUser.builder().build());
+
+    var after = userRepository.getUser(user.getId());
+    assertThat(after.getName()).isEqualTo("Before");
+    assertThat(after.getState()).isEqualTo(user.getState());
+    assertThat(after.getExternalId()).isEqualTo(user.getExternalId());
+  }
+
   /** A disable that waits for a concurrent rename of the user keeps that rename. */
   @Test
   void updateUserKeepsAConcurrentNameEdit() throws Exception {
