@@ -3,6 +3,8 @@
   "run_id": "",
   "plan": {
     "milestone": null,
+    "checkout": "",
+    "revision": "",
     "charters": [],
     "selected_scenarios": []
   },
