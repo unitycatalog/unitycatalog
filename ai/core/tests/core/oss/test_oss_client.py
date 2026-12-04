@@ -1340,6 +1340,54 @@ async def test_function_is_reexecuted_instead_of_memoized(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("execution_mode", ["local", "sandbox"])
+@pytest.mark.parametrize("use_async", [False, True])
+@pytest.mark.parametrize(
+    ("data_type", "returned", "expected"),
+    [
+        ("DATE", "datetime.date(2024, 1, 2)", "2024-01-02"),
+        ("TIMESTAMP_NTZ", "datetime.datetime(2024, 1, 2, 3, 4)", "2024-01-02T03:04:00"),
+        (
+            "TIMESTAMP",
+            "datetime.datetime(2024, 1, 2, 3, 4, tzinfo=datetime.timezone.utc)",
+            "2024-01-02T03:04:00+00:00",
+        ),
+        ("DECIMAL", 'decimal.Decimal("12345678901234567890.25")', "12345678901234567890.25"),
+        ("BINARY", 'b"\\xff\\x00"', "/wA="),
+        (
+            "INTERVAL",
+            "datetime.timedelta(days=1, hours=2, microseconds=5)",
+            "INTERVAL '1 2:0:0.000005' DAY TO SECOND",
+        ),
+        ("ARRAY", "[datetime.date(2024, 1, 2), None]", ["2024-01-02", None]),
+        (
+            "STRUCT",
+            '{"day": datetime.date(2024, 1, 2), "amounts": (decimal.Decimal("1.50"),)}',
+            {"day": "2024-01-02", "amounts": ["1.50"]},
+        ),
+        ("MAP", '{datetime.date(2024, 1, 2): b"hi"}', {"2024-01-02": "aGk="}),
+        ("INT", "3", 3),
+    ],
+)
+async def test_execute_function_returns_json_serializable_value(
+    mocked_store_client, use_async, execution_mode, data_type, returned, expected
+):
+    mocked_store_client.execution_mode = execution_mode
+    function_name = f"{CATALOG}.{SCHEMA}.typed_result"
+    serve_functions(
+        mocked_store_client,
+        stored_python_function(
+            function_name, f"import datetime, decimal\nreturn {returned}", data_type
+        ),
+    )
+
+    result = await execute(mocked_store_client, use_async, function_name, {})
+
+    assert (result.error, result.value) == (None, expected)
+    assert json.loads(result.to_json()) == {"format": "SCALAR", "value": expected}
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("use_async", [False, True])
 @pytest.mark.parametrize(
     ("new_definition", "new_param_names", "arguments", "expected"),

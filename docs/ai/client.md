@@ -612,6 +612,8 @@ result = client.execute_function(
 print(result.value)  # Outputs: HELLO WORLD
 ```
 
+The `UnitycatalogFunctionClient` returns a value that can be serialized as JSON, so that a tool call can send it to the model. A `DATE` or `TIMESTAMP` value is returned as an ISO 8601 string such as `"2024-01-02T03:04:05"`, a `DECIMAL` value as a string, a `BINARY` value as base64 text, and a day-time `INTERVAL` value as an `INTERVAL '...' DAY TO SECOND` string, including values inside an `ARRAY`, a `MAP` or a `STRUCT`.
+
 ### Client Execution Modes
 
 Functions are executed by specifying a fully qualified function name to the `execute_function` or `execute_function_async` APIs. Integration packages
