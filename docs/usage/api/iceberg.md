@@ -144,6 +144,10 @@ destination schema. Ownership satisfies the corresponding catalog or schema tier
 location, the caller must also own the location or hold all three privileges: `CREATE_MANAGED_STORAGE`,
 `READ_FILES`, and `WRITE_FILES`. UC checks these privileges before reading the metadata file.
 
+UC resolves the storage boundary before it can check external-location privileges. A caller with
+the destination namespace privileges can receive an occupancy or boundary error for the requested
+path before that external-location check. These resolution errors do not name other locations.
+
 Registration rejects directory overlaps with tables, volumes, models, uncommitted staging tables,
 pending storage cleanup, and retired registered directories. It also rejects shared storage roots
 and directories that contain them. The discovered table root is checked before manifest traversal
@@ -239,7 +243,9 @@ and any writers outside UC, before registration. Dropping a committed external t
 files and permits later registration after other writers stop.
 
 Malformed metadata or manifests return HTTP 400. Wrapped transport I/O failures return HTTP 503 so
-clients can retry. The default partition spec and sort order must resolve to entries in the metadata;
+clients can retry. A captured namespace, storage boundary, or credential that changes during
+registration also returns HTTP 503; retry the request to authorize and read the current binding.
+The default partition spec and sort order must resolve to entries in the metadata;
 an unknown ID returns HTTP 400 before insertion. Legacy format-v1 metadata with embedded manifest paths
 remains supported.
 Registration obtains the response credentials before it saves the table. A credential-vending error

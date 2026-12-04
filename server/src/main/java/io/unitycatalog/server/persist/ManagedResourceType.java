@@ -1,6 +1,5 @@
 package io.unitycatalog.server.persist;
 
-import io.unitycatalog.server.model.DataSourceFormat;
 import io.unitycatalog.server.persist.dao.TableInfoDAO;
 
 /** Managed entity types. Registered tables retain an existing directory instead of an ID path. */
@@ -25,9 +24,6 @@ public enum ManagedResourceType {
 
   /** Cleanup kind for a managed table, whose in-place Iceberg directory may not carry its UC id. */
   public static ManagedResourceType forTable(TableInfoDAO table) {
-    return DataSourceFormat.ICEBERG.getValue().equals(table.getDataSourceFormat())
-            && !table.getUrl().endsWith("/" + TABLE.pathSegment() + "/" + table.getId())
-        ? REGISTERED_TABLE
-        : TABLE;
+    return table.getRegistrationStorageRoot() != null ? REGISTERED_TABLE : TABLE;
   }
 }

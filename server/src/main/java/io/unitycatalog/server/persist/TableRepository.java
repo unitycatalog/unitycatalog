@@ -849,6 +849,12 @@ public class TableRepository {
         Optional.of(TRANSACTION_READ_COMMITTED));
   }
 
+  private static void requireRegistrationBinding(boolean condition, String message) {
+    if (!condition) {
+      throw new BaseException(ErrorCode.UNAVAILABLE, message);
+    }
+  }
+
   private static Optional<LocationCredential> lockRegistrationCredential(
       Session session, RegistrationStorage storage) {
     return storage
@@ -858,7 +864,7 @@ public class TableRepository {
               ExternalLocationDAO location =
                   RepositoryUtils.getForUpdate(
                       session, ExternalLocationDAO.class, expected.locationId());
-              ValidationUtils.checkArgument(
+              requireRegistrationBinding(
                   location != null
                       && expected.location().equals(NormalizedURL.from(location.getUrl()))
                       && expected.credentialId().equals(location.getCredentialId())
@@ -869,7 +875,7 @@ public class TableRepository {
               CredentialDAO credential =
                   RepositoryUtils.getForUpdate(
                       session, CredentialDAO.class, expected.credentialId());
-              ValidationUtils.checkArgument(
+              requireRegistrationBinding(
                   credential != null
                       && expected.fingerprint().equals(credential.getCredentialFingerprint()),
                   "The registration storage credential changed; retry the request.");
@@ -883,7 +889,7 @@ public class TableRepository {
         RepositoryUtils.getForUpdate(session, CatalogInfoDAO.class, storage.catalogId());
     SchemaInfoDAO schema =
         RepositoryUtils.getForUpdate(session, SchemaInfoDAO.class, storage.schemaId());
-    ValidationUtils.checkArgument(
+    requireRegistrationBinding(
         catalog != null
             && schema != null
             && catalogName.equals(catalog.getName())
@@ -1055,7 +1061,7 @@ public class TableRepository {
                       id -> RepositoryUtils.getForUpdate(session, ExternalLocationDAO.class, id));
               RegistrationStorage current =
                   resolveRegistrationStorage(session, catalogName, schemaName, storageLocation);
-              ValidationUtils.checkArgument(
+              requireRegistrationBinding(
                   current.equals(registrationStorage.get()),
                   "The registration storage boundary changed; retry the request.");
               tableUUID = UUID.randomUUID();

@@ -48,6 +48,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
+import org.junit.jupiter.params.provider.EnumSource;
 import org.junit.jupiter.params.provider.MethodSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
@@ -146,6 +147,7 @@ public class ExternalLocationUtilsTest {
             .name("orders")
             .type("MANAGED")
             .dataSourceFormat("ICEBERG")
+            .registrationStorageRoot(stored.substring(0, stored.lastIndexOf('/')))
             .url(stored)
             .build();
     session.persist(table);
@@ -346,6 +348,7 @@ public class ExternalLocationUtilsTest {
             .name("orders")
             .type("MANAGED")
             .dataSourceFormat("ICEBERG")
+            .registrationStorageRoot(NormalizedURL.from(parent.toUri()).toString())
             .url(NormalizedURL.from(directory.toUri()).toString())
             .build();
     session.persist(table);
@@ -776,10 +779,11 @@ public class ExternalLocationUtilsTest {
   }
 
   @ParameterizedTest
-  @ValueSource(booleans = {false, true})
-  public void azureStoredSpellingCannotSkipManagedStorageOrRetiredReservations(boolean retired) {
+  @CsvSource({"false,false", "false,true", "true,false", "true,true"})
+  public void azureStoredSpellingCannotSkipManagedStorageOrRetiredReservations(
+      boolean retired, boolean escapedResource) {
     String root = "abfss://container@account.dfs.core.windows.net/warehouse";
-    String table = root + "/orders-current";
+    String table = root + (escapedResource ? "/orders%2Dcurrent" : "/orders-current");
     UUID id = UUID.randomUUID();
     session.beginTransaction();
     UUID credentialId = createCredential();
@@ -812,13 +816,16 @@ public class ExternalLocationUtilsTest {
               .name("orders")
               .type("MANAGED")
               .dataSourceFormat("ICEBERG")
+              .registrationStorageRoot(root)
               .url(table)
               .createdAt(new Date())
               .build());
     }
     session.getTransaction().commit();
 
-    NormalizedURL storedSpelling = NormalizedURL.from(root + "/orders%2Dcurrent/data");
+    NormalizedURL storedSpelling =
+        NormalizedURL.from(
+            root + (escapedResource ? "/orders-current/data" : "/orders%2Dcurrent/data"));
     storedSpelling.validateCloudStoragePath();
     assertThatThrownBy(() -> externalLocationUtils.validatePathAccess(storedSpelling))
         .isInstanceOfSatisfying(
@@ -838,6 +845,7 @@ public class ExternalLocationUtilsTest {
             .name("orders")
             .type("MANAGED")
             .dataSourceFormat("ICEBERG")
+            .registrationStorageRoot(storage + "/warehouse")
             .url(root)
             .build();
     session.persist(table);
@@ -932,6 +940,75 @@ public class ExternalLocationUtilsTest {
               externalLocationUtils.getMapResourceIdsForPath(session, NormalizedURL.from(location)))
           .isEmpty();
     }
+  }
+
+  @ParameterizedTest
+  @EnumSource(ManagedResourceType.class)
+  public void azureCleanupUsesDecodedPathsForEveryPendingResource(ManagedResourceType type) {
+    String root = "abfss://container@account.dfs.core.windows.net";
+    session.beginTransaction();
+    StorageCleanupTaskDAO task =
+        new StorageCleanupTaskRepository(sessionFactory)
+            .create(session, type, UUID.randomUUID(), "orders", root + "/ware%2Dhouse/retired");
+    session.getTransaction().commit();
+
+    for (String scheme : List.of("abfs", "abfss")) {
+      String parent = root.replace("abfss:", scheme + ":") + "/ware-house";
+      for (String path : List.of(parent, parent + "/retired", parent + "/retired/data")) {
+        NormalizedURL location = NormalizedURL.from(path);
+        assertPendingCleanupDenied(() -> externalLocationUtils.validatePathAccess(location));
+        session.beginTransaction();
+        assertThat(ExternalLocationUtils.hasPendingCleanupOverlap(session, location)).isTrue();
+        session.getTransaction().commit();
+        if (!path.equals(parent)) {
+          assertPendingCleanupDenied(
+              () -> externalLocationUtils.getMapResourceIdsForPath(location, true));
+        }
+      }
+      assertThat(externalLocationUtils.getMapResourceIdsForPath(NormalizedURL.from(parent), true))
+          .isEmpty();
+      assertThat(
+              externalLocationUtils.getMapResourceIdsForPath(
+                  NormalizedURL.from(parent + "-sibling")))
+          .isEmpty();
+    }
+    session.beginTransaction();
+    if (type == ManagedResourceType.REGISTERED_TABLE) {
+      task.setCompletedAt(new Date());
+      session.merge(task);
+    } else {
+      session.remove(task);
+    }
+    session.getTransaction().commit();
+    NormalizedURL location = NormalizedURL.from(root + "/ware-house");
+    if (type == ManagedResourceType.REGISTERED_TABLE) {
+      assertPendingCleanupDenied(() -> externalLocationUtils.validatePathAccess(location));
+    } else {
+      externalLocationUtils.validatePathAccess(location);
+    }
+    session.beginTransaction();
+    assertThat(ExternalLocationUtils.hasPendingCleanupOverlap(session, location)).isFalse();
+    session.getTransaction().commit();
+  }
+
+  @Test
+  public void azureRegisteredTableAliasesBlockLaterAllocations() {
+    String root = "abfss://container@account.dfs.core.windows.net";
+    session.beginTransaction();
+    session.persist(
+        TableInfoDAO.builder()
+            .id(UUID.randomUUID())
+            .name("adopted")
+            .type("MANAGED")
+            .dataSourceFormat("ICEBERG")
+            .registrationStorageRoot(root)
+            .url(root + "/ware%2Dhouse/retired")
+            .build());
+    for (String path : List.of("/ware-house", "/ware-house/retired", "/ware-house/retired/data")) {
+      assertInvalidRegistrationOverlap(NormalizedURL.from(root + path));
+    }
+    ExternalLocationUtils.validateNotOverlapWithRegisteredTables(
+        session, NormalizedURL.from(root + "/ware-house-sibling"));
   }
 
   @Test

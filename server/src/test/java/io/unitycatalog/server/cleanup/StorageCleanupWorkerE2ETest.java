@@ -189,8 +189,7 @@ class StorageCleanupWorkerE2ETest {
                     .type(TableType.MANAGED.getValue())
                     .dataSourceFormat(DataSourceFormat.ICEBERG.getValue())
                     .url(NormalizedURL.from(directory.toUri()).toString())
-                    .registrationStorageRoot(
-                        hasBoundary ? NormalizedURL.from(root.toUri()).toString() : null)
+                    .registrationStorageRoot(NormalizedURL.from(root.toUri()).toString())
                     .createdAt(new Date())
                     .build()));
     Path outside = Files.createDirectories(tempDir.resolve("outside/table"));
@@ -205,6 +204,11 @@ class StorageCleanupWorkerE2ETest {
       Files.move(root, unavailable);
     }
     repositories.getTableRepository().deleteTable(CATALOG, SCHEMA, "registered");
+    if (!hasBoundary) {
+      sessionFactory.inTransaction(
+          session -> session.get(StorageCleanupTaskDAO.class, tableId).setStorageRoot(null));
+    }
+    assertThat(findTask(tableId).getResourceType()).isEqualTo(ManagedResourceType.REGISTERED_TABLE);
     assertThat(findTask(tableId).getStorageRoot())
         .isEqualTo(hasBoundary ? NormalizedURL.from(root.toUri()).toString() : null);
     assertThat(localWorker().runOnce()).isTrue();

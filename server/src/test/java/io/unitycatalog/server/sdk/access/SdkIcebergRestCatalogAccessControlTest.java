@@ -476,7 +476,7 @@ public class SdkIcebergRestCatalogAccessControlTest extends SdkAccessControlBase
                         .name("orders")
                         .metadataLocation(file.toString())
                         .build()),
-        400,
+        change.equals("overlap") ? 400 : 503,
         change.equals("overlap")
             ? "The path overlaps an existing table, volume"
             : "The registration storage boundary changed; retry the request.");

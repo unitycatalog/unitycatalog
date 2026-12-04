@@ -85,7 +85,7 @@ import org.apache.iceberg.UpdateRequirement;
 import org.apache.iceberg.avro.Avro;
 import org.apache.iceberg.catalog.TableIdentifier;
 import org.apache.iceberg.data.GenericRecord;
-import org.apache.iceberg.data.avro.DataReader;
+import org.apache.iceberg.data.avro.PlannedDataReader;
 import org.apache.iceberg.io.FileIO;
 import org.apache.iceberg.rest.RESTCatalog;
 import org.apache.iceberg.rest.RESTClient;
@@ -352,7 +352,7 @@ public class IcebergRegisterTableTest extends BaseServerTest {
         try (var rows =
             Avro.read(table.io().newInputFile(task.file().location()))
                 .project(table.schema())
-                .createReaderFunc(DataReader::create)
+                .createResolvingReader(PlannedDataReader::create)
                 .<GenericRecord>build()) {
           assertThat(rows).extracting(row -> row.getField("id")).containsExactly(42L);
         }
@@ -579,7 +579,7 @@ public class IcebergRegisterTableTest extends BaseServerTest {
 
     assertIcebergApiException(
         () -> client.registerTable(CATALOG, NAMESPACE, request("orders", metadata.toString())),
-        400,
+        503,
         phase.equals("metadata")
             ? "registration storage boundary changed"
             : "registration namespace changed");
@@ -1163,6 +1163,8 @@ public class IcebergRegisterTableTest extends BaseServerTest {
     }
     var task = StorageCleanupTestSupport.findTask(hibernateConfigurator.getSessionFactory(), id);
     assertThat(task.getResourceType()).isEqualTo(ManagedResourceType.REGISTERED_TABLE);
+    assertThat(task.getStorageRoot())
+        .isEqualTo(NormalizedURL.from(externalRoot.toUri()).toString());
     assertThat(task.getStorageLocation())
         .isEqualTo(NormalizedURL.from(directory.toUri()).toString());
     assertThat(file).exists();

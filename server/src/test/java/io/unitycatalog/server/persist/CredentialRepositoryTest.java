@@ -43,6 +43,7 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.Properties;
 import java.util.UUID;
+import java.util.concurrent.CancellationException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
@@ -195,8 +196,8 @@ class CredentialRepositoryTest {
   }
 
   @ParameterizedTest
-  @ValueSource(strings = {"credential", "endpoint", "pathStyle"})
-  void registrationRejectsChangedCredentialBeforeBindingAndBeforeInsert(String changedField) {
+  @ValueSource(strings = {"credential", "endpoint", "pathStyle", "cancel"})
+  void registrationValidatesCapturedCredentialAndCancellation(String changedField) {
     repositories.getMetastoreRepository().initMetastoreIfNeeded();
     repositories.getCatalogRepository().addCatalog(new CreateCatalog().name("cat"));
     repositories
@@ -217,6 +218,15 @@ class CredentialRepositoryTest {
     var snapshot = tables.getRegistrationLocationCredential(storage).orElseThrow();
     assertThat(snapshot.credential().getCredentialFingerprint())
         .isEqualTo(storage.credential().orElseThrow().fingerprint());
+    if (changedField.equals("cancel")) {
+      ServiceRequestContext context = ServiceRequestContext.current();
+      context.cancel();
+      context.whenRequestCancelled().join();
+      assertThatThrownBy(() -> tables.getRegistrationLocationCredential(storage))
+          .isInstanceOf(BaseException.class)
+          .hasCauseInstanceOf(CancellationException.class);
+      return;
+    }
     switch (changedField) {
       case "credential" ->
           credentialRepository.updateCredential(
@@ -241,7 +251,8 @@ class CredentialRepositoryTest {
     assertThat(snapshot.location().getEndpoint()).isEqualTo("http://storage.example.com:9000");
     assertThat(snapshot.location().getS3PathStyleAccess()).isFalse();
     assertThatThrownBy(() -> tables.getRegistrationLocationCredential(storage))
-        .isInstanceOf(BaseException.class)
+        .isInstanceOfSatisfying(
+            BaseException.class, e -> assertThat(e.getErrorCode()).isEqualTo(ErrorCode.UNAVAILABLE))
         .hasMessageContaining("storage credential changed");
     assertThatThrownBy(
             () ->
@@ -257,7 +268,8 @@ class CredentialRepositoryTest {
                         .properties(Map.of()),
                     metadata,
                     storage))
-        .isInstanceOf(BaseException.class)
+        .isInstanceOfSatisfying(
+            BaseException.class, e -> assertThat(e.getErrorCode()).isEqualTo(ErrorCode.UNAVAILABLE))
         .hasMessageContaining("storage credential changed");
     try (Session session = testDatabase.sessionFactory().openSession()) {
       assertThat(

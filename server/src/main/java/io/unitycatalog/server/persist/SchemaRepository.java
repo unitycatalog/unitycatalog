@@ -352,7 +352,8 @@ public class SchemaRepository {
               session, catalog.getId(), names.catalogName(), names.schemaName(), force);
         },
         "Failed to delete schema",
-        /* readOnly= */ false);
+        /* readOnly= */ false,
+        Optional.of(Connection.TRANSACTION_READ_COMMITTED));
   }
 
   private List<DeletedResource> deleteChildTables(
@@ -524,9 +525,31 @@ public class SchemaRepository {
     return deleted;
   }
 
+  /**
+   * Deletes a schema in the caller's READ COMMITTED transaction. Locks the catalog and then the
+   * schema so the child checks see registrations that commit while deletion waits.
+   */
   public List<DeletedResource> deleteSchema(
       Session session, UUID catalogId, String catalogName, String schemaName, boolean force) {
+    RepositoryUtils.lockByKey(
+        session,
+        CatalogInfoDAO.class,
+        catalogId,
+        Map.of("name", catalogName),
+        "catalog '" + catalogName + "'",
+        () -> new BaseException(ErrorCode.CATALOG_NOT_FOUND, "Catalog not found: " + catalogName));
     SchemaInfoDAO schemaInfo = getSchemaDaoOrThrow(session, catalogId, catalogName, schemaName);
+    schemaInfo =
+        RepositoryUtils.lockByKey(
+            session,
+            SchemaInfoDAO.class,
+            schemaInfo.getId(),
+            Map.of("catalogId", catalogId, "name", schemaName),
+            "schema '" + catalogName + "." + schemaName + "'",
+            () ->
+                new BaseException(
+                    ErrorCode.SCHEMA_NOT_FOUND,
+                    "Schema not found: " + catalogName + "." + schemaName));
     UUID schemaId = schemaInfo.getId();
     List<DeletedResource> deleted = new ArrayList<>();
     deleted.addAll(deleteChildTables(session, schemaId, catalogName, schemaName, force));

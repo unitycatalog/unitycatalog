@@ -94,6 +94,12 @@ The server config file is at the location `etc/conf/server.properties` (relative
     namespace and table changes through the Iceberg REST catalog. Tables that were already created stay readable.
 - `server.managed-table.enabled`: Enables managed table operations. Defaults to `true`. Iceberg table
     registration requires this setting and `server.iceberg-table.enabled` to be `true`.
+
+    Storage allocations share a lock on the metastore row across namespaces and server instances,
+    including when registration is disabled on an instance. Local filesystem identity checks run
+    while this lock is held. A slow check can delay unrelated allocations; an unreadable stored
+    path can block local allocations until its access is restored. See the
+    [storage allocation guidance](../usage/api/iceberg.md#register-an-existing-table).
 - `server.shutdown-timeout`: How long the server waits for in-flight requests when it stops, for example on SIGTERM.
     Defaults to `PT5S`. Stopping takes longer than this: up to 5 seconds more if a storage cleanup attempt is
     running, plus about 2 seconds to stop the HTTP server. With the default, give `docker stop` 15 seconds or more

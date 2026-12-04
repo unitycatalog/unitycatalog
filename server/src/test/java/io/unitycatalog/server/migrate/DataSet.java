@@ -309,7 +309,10 @@ final class DataSet {
         .columns(columns);
   }
 
-  /** A column of every type that Delta has: the server refuses the others in a Delta table. */
+  /**
+   * A column of every type accepted in a Delta table across the releases tested by {@link
+   * RealUpgradeTest}: older releases also refuse {@code NULL} ("void") in a Delta table.
+   */
   private static List<ColumnInfo> managedColumns() {
     Set<ColumnTypeName> notDelta =
         EnumSet.of(

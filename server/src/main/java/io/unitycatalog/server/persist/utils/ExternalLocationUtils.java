@@ -6,9 +6,7 @@ import static io.unitycatalog.server.utils.Constants.MANAGED_STORAGE_SCHEMA_PREF
 import com.google.common.annotations.VisibleForTesting;
 import io.unitycatalog.server.exception.BaseException;
 import io.unitycatalog.server.exception.ErrorCode;
-import io.unitycatalog.server.model.DataSourceFormat;
 import io.unitycatalog.server.model.SecurableType;
-import io.unitycatalog.server.model.TableType;
 import io.unitycatalog.server.persist.ManagedResourceType;
 import io.unitycatalog.server.persist.dao.CatalogInfoDAO;
 import io.unitycatalog.server.persist.dao.CredentialDAO;
@@ -148,9 +146,8 @@ public class ExternalLocationUtils {
           "storageLocation",
           "resourceType='%s'".formatted(ManagedResourceType.REGISTERED_TABLE.name()));
 
-  private static final String MANAGED_ICEBERG_TABLE_FILTER =
-      "type='%s' AND dataSourceFormat='%s'"
-          .formatted(TableType.MANAGED.getValue(), DataSourceFormat.ICEBERG.getValue());
+  private static final DaoClassInfo REGISTERED_TABLE_DAO_INFO =
+      new DaoClassInfo(TableInfoDAO.class, "url", "registrationStorageRoot IS NOT NULL");
 
   /**
    * List of securable types that represent data objects (tables, volumes, registered models). Used
@@ -226,6 +223,15 @@ public class ExternalLocationUtils {
     UriScheme scheme = UriScheme.fromURI(uri);
     if (scheme != UriScheme.ABFS && scheme != UriScheme.ABFSS) {
       return;
+    }
+    if (hasStorageAlias(
+        session,
+        url,
+        DATA_SECURABLE_TYPES.stream().map(SECURABLE_TYPE_TO_DAO_MAP::get).toList(),
+        true)) {
+      throw new BaseException(
+          ErrorCode.PERMISSION_DENIED,
+          "Azure path spelling resolves to a different storage resource.");
     }
     NormalizedURL canonical;
     try {
@@ -905,19 +911,29 @@ public class ExternalLocationUtils {
    * @return whether unfinished cleanup overlaps the path
    */
   public static boolean hasPendingCleanupOverlap(Session session, NormalizedURL url) {
-    return hasOverlap(session, url, PENDING_CLEANUP_TASK_DAO_INFO, true);
+    return hasOverlap(session, url, PENDING_CLEANUP_TASK_DAO_INFO, true)
+        || hasAzureStorageAlias(session, url, PENDING_CLEANUP_TASK_DAO_INFO, true);
   }
 
   private static boolean hasCleanupReservationOverlap(
       Session session, NormalizedURL url, boolean includeSubdir) {
-    return hasOverlap(session, url, STORAGE_CLEANUP_TASK_DAO_INFO, includeSubdir);
+    return hasOverlap(session, url, STORAGE_CLEANUP_TASK_DAO_INFO, includeSubdir)
+        || hasAzureStorageAlias(session, url, STORAGE_CLEANUP_TASK_DAO_INFO, includeSubdir);
+  }
+
+  private static boolean hasAzureStorageAlias(
+      Session session, NormalizedURL url, DaoClassInfo type, boolean includeSubdir) {
+    UriScheme scheme = UriScheme.fromURI(url.toUri());
+    return (scheme == UriScheme.ABFS || scheme == UriScheme.ABFSS)
+        && hasStorageAlias(session, url, List.of(type), includeSubdir);
   }
 
   private static void validateNoCleanupReservation(
       Session session, NormalizedURL url, boolean includeSubdir) {
     if (hasCleanupReservationOverlap(session, url, includeSubdir)
         || (includeSubdir
-            && hasStorageAlias(session, url, List.of(REGISTERED_TABLE_RESERVATION_DAO_INFO)))) {
+            && hasStorageAlias(
+                session, url, List.of(REGISTERED_TABLE_RESERVATION_DAO_INFO), true))) {
       throw new BaseException(
           ErrorCode.PERMISSION_DENIED,
           "Input path overlaps pending storage cleanup or a retired registered directory.");
@@ -926,7 +942,7 @@ public class ExternalLocationUtils {
 
   private static boolean hasRegisteredTableReservationOverlap(Session session, NormalizedURL url) {
     return hasOverlap(session, url, REGISTERED_TABLE_RESERVATION_DAO_INFO, true)
-        || hasStorageAlias(session, url, List.of(REGISTERED_TABLE_RESERVATION_DAO_INFO));
+        || hasStorageAlias(session, url, List.of(REGISTERED_TABLE_RESERVATION_DAO_INFO), true);
   }
 
   private static boolean hasOverlap(
@@ -1008,7 +1024,8 @@ public class ExternalLocationUtils {
     // cleanup.
     if (Stream.concat(defaultRoot.stream(), defaultModelRoot.stream())
         .map(root -> NormalizedURL.from(root + "/" + Constants.MANAGED_STORAGE_PREFIX))
-        .anyMatch(root -> stillCovers(path, root) || hasStorageAlias(path, root.toString()))) {
+        .anyMatch(
+            root -> stillCovers(path, root) || hasStorageAlias(path, root.toString(), true))) {
       throw new BaseException(
           ErrorCode.INVALID_ARGUMENT,
           "The table path must not contain or equal a shared managed storage directory.");
@@ -1056,7 +1073,8 @@ public class ExternalLocationUtils {
                   Constants.MANAGED_STORAGE_CATALOG_SEGMENT,
                   Constants.MANAGED_STORAGE_SCHEMA_SEGMENT))
           .map(segment -> NormalizedURL.from(managedRoot.get() + "/" + segment))
-          .anyMatch(root -> stillCovers(root, path) || hasStorageAlias(path, root.toString()))) {
+          .anyMatch(
+              root -> stillCovers(root, path) || hasStorageAlias(path, root.toString(), true))) {
         throw new BaseException(
             ErrorCode.INVALID_ARGUMENT,
             "The table path must not use a shared managed storage directory.");
@@ -1091,7 +1109,7 @@ public class ExternalLocationUtils {
                 SECURABLE_TYPE_TO_DAO_MAP.values().stream(),
                 Stream.of(UNCOMMITTED_STAGING_TABLE_DAO_INFO, STORAGE_CLEANUP_TASK_DAO_INFO))
             .toList();
-    if (hasStorageAlias(session, path, types)) {
+    if (hasStorageAlias(session, path, types, true)) {
       throw new BaseException(
           ErrorCode.INVALID_ARGUMENT,
           "Registration path overlaps a stored URL through a storage alias."
@@ -1100,7 +1118,7 @@ public class ExternalLocationUtils {
   }
 
   private static boolean hasStorageAlias(
-      Session session, NormalizedURL path, List<DaoClassInfo> types) {
+      Session session, NormalizedURL path, List<DaoClassInfo> types, boolean includeSubdir) {
     UriScheme scheme = UriScheme.fromURI(path.toUri());
     String schemeFilter =
         switch (scheme) {
@@ -1126,7 +1144,7 @@ public class ExternalLocationUtils {
                       + schemeFilter,
                   String.class)
               .getResultStream()) {
-        if (locations.anyMatch(stored -> hasStorageAlias(path, stored))) {
+        if (locations.anyMatch(stored -> hasStorageAlias(path, stored, includeSubdir))) {
           return true;
         }
       }
@@ -1134,7 +1152,7 @@ public class ExternalLocationUtils {
     return false;
   }
 
-  private static boolean hasStorageAlias(NormalizedURL path, String stored) {
+  private static boolean hasStorageAlias(NormalizedURL path, String stored, boolean includeSubdir) {
     NormalizedURL storedUrl = NormalizedURL.from(stored);
     // The SQL overlap checks already handle these spellings, including authorized containers.
     if (stillCovers(path, storedUrl) || stillCovers(storedUrl, path)) {
@@ -1143,14 +1161,16 @@ public class ExternalLocationUtils {
     UriScheme scheme = UriScheme.fromURI(path.toUri());
     UriScheme storedScheme = UriScheme.fromURI(storedUrl.toUri());
     if (scheme == UriScheme.FILE && storedScheme == UriScheme.FILE) {
-      return LocalStorageLocationValidator.storagePathsOverlap(
-          Paths.get(path.toUri()), Paths.get(storedUrl.toUri()));
+      return includeSubdir
+          && LocalStorageLocationValidator.storagePathsOverlap(
+              Paths.get(path.toUri()), Paths.get(storedUrl.toUri()));
     }
     if ((scheme == UriScheme.ABFS || scheme == UriScheme.ABFSS)
         && (storedScheme == UriScheme.ABFS || storedScheme == UriScheme.ABFSS)) {
       NormalizedURL identity = azureStorageIdentity(path);
       NormalizedURL storedIdentity = azureStorageIdentity(storedUrl);
-      return stillCovers(identity, storedIdentity) || stillCovers(storedIdentity, identity);
+      return stillCovers(storedIdentity, identity)
+          || (includeSubdir && stillCovers(identity, storedIdentity));
     }
     return false;
   }
@@ -1233,39 +1253,9 @@ public class ExternalLocationUtils {
   public static void validateNotOverlapWithRegisteredTables(Session session, NormalizedURL path) {
     LocalStorageLocationValidator.validateCanonicalLocalLocation(path);
     path.validateNewCloudStoragePath();
-    List<TableInfoDAO> overlaps =
-        ExternalLocationUtils.<TableInfoDAO>generateEntitiesDAOsWithURLOverlapQuery(
-                session,
-                path,
-                new DaoClassInfo(TableInfoDAO.class, "url", MANAGED_ICEBERG_TABLE_FILTER),
-                Integer.MAX_VALUE,
-                /* includeParent= */ true,
-                /* includeSelf= */ true,
-                /* includeSubdir= */ true)
-            .getResultList();
-    boolean hasLocalAlias = false;
-    if (UriScheme.fromURI(path.toUri()) == UriScheme.FILE) {
-      try (Stream<TableInfoDAO> localTables =
-          session
-              .createSelectionQuery(
-                  "FROM TableInfoDAO WHERE "
-                      + MANAGED_ICEBERG_TABLE_FILTER
-                      + " AND url LIKE 'file:%'",
-                  TableInfoDAO.class)
-              .getResultStream()) {
-        hasLocalAlias =
-            localTables.anyMatch(
-                table ->
-                    ManagedResourceType.forTable(table) == ManagedResourceType.REGISTERED_TABLE
-                        && hasStorageAlias(path, table.getUrl()));
-      }
-    }
-    if (hasRegisteredTableReservationOverlap(session, path)
-        || hasLocalAlias
-        || overlaps.stream()
-            .anyMatch(
-                table ->
-                    ManagedResourceType.forTable(table) == ManagedResourceType.REGISTERED_TABLE)) {
+    if (hasOverlap(session, path, REGISTERED_TABLE_DAO_INFO, true)
+        || hasStorageAlias(session, path, List.of(REGISTERED_TABLE_DAO_INFO), true)
+        || hasRegisteredTableReservationOverlap(session, path)) {
       throw new BaseException(
           ErrorCode.INVALID_ARGUMENT,
           "The path overlaps a registered managed table, its pending storage cleanup,"
