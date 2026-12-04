@@ -3896,14 +3896,14 @@ requires-dist = [
     { name = "ruff", marker = "extra == 'databricks-dev'", specifier = "==0.9.3" },
     { name = "ruff", marker = "extra == 'dev'", specifier = "==0.9.3" },
     { name = "typing-extensions", specifier = ">=4.0.0,<=4.15.0" },
-    { name = "unitycatalog-client", specifier = ">=0.4.0,<0.5.0" },
+    { name = "unitycatalog-client", directory = "../../../clients/python/target" },
 ]
 provides-extras = ["databricks", "databricks-dev", "dev"]
 
 [[package]]
 name = "unitycatalog-client"
-version = "0.4.0"
-source = { registry = "https://pypi.org/simple" }
+version = "0.9.0.dev0"
+source = { directory = "../../../clients/python/target" }
 dependencies = [
     { name = "aiohttp" },
     { name = "aiohttp-retry" },
@@ -3912,9 +3912,15 @@ dependencies = [
     { name = "typing-extensions" },
     { name = "urllib3" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/8b/df/977d5d9c791d0772b1018bd3d94bd627d5275f8394e27c4ebd8f0331f65a/unitycatalog_client-0.4.0.tar.gz", hash = "sha256:540daf084b89eb623193a0ee26a143f6bbec91d763ca86c727911ff698867420", size = 67516, upload-time = "2026-02-12T18:38:41.777Z" }
-wheels = [
-    { url = "https://files.pythonhosted.org/packages/66/8d/6f9117d777fd48c10abab0137e791b6776b83376d3bbe8e680d94949b52b/unitycatalog_client-0.4.0-py3-none-any.whl", hash = "sha256:ef79d70b7b7533fdd7700abbcf32da2e297ea9b86a47b795f1d5336afe70e1bd", size = 180314, upload-time = "2026-02-12T18:38:40.607Z" },
+
+[package.metadata]
+requires-dist = [
+    { name = "aiohttp", specifier = ">=3.8.4,<=3.13.3" },
+    { name = "aiohttp-retry", specifier = ">=2.8.3,<=2.9.1" },
+    { name = "pydantic", specifier = ">=2,<=2.12.5" },
+    { name = "python-dateutil", specifier = ">=2.8.2,<=2.9.0.post0" },
+    { name = "typing-extensions", specifier = ">=4.7.1,<=4.15.0" },
+    { name = "urllib3", specifier = ">=1.25.3,<=2.6.3" },
 ]
 
 [[package]]
