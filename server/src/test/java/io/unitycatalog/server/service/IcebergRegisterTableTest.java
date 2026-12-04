@@ -799,7 +799,7 @@ public class IcebergRegisterTableTest extends BaseServerTest {
     assertIcebergApiException(
         () -> client.registerTable(CATALOG, NAMESPACE, request("imported", file.toString())),
         400,
-        "stored local URL");
+        "storage alias");
     Path sibling = writeMetadata(externalRoot.resolve("legacy-sibling"));
     client.registerTable(CATALOG, NAMESPACE, request("sibling", sibling.toString()));
     assertThat(file).exists();
@@ -849,7 +849,7 @@ public class IcebergRegisterTableTest extends BaseServerTest {
                 NAMESPACE,
                 request("imported", alias.resolve("metadata/v1.metadata.json").toString())),
         400,
-        "stored local URL");
+        "storage alias");
     assertThat(Files.readAllBytes(file)).isEqualTo(original);
     assertThat(client.listTables(CATALOG, NAMESPACE).identifiers())
         .doesNotContain(TableIdentifier.of(NAMESPACE, "imported"));
@@ -970,9 +970,10 @@ public class IcebergRegisterTableTest extends BaseServerTest {
   }
 
   @ParameterizedTest
-  @ValueSource(ints = {1, 2, 3})
-  public void registrationRejectsUnknownDefaultSpecBeforePersisting(int version) throws Exception {
-    Path directory = externalRoot.resolve("invalid_spec");
+  @CsvSource({"1,spec", "2,spec", "3,spec", "1,sort-order", "2,sort-order", "3,sort-order"})
+  public void registrationRejectsUnknownDefaultIdBeforePersisting(int version, String kind)
+      throws Exception {
+    Path directory = externalRoot.resolve("invalid_default");
     Path file = directory.resolve("metadata/v1.metadata.json");
     Files.createDirectories(file.getParent());
     TableMetadata metadata =
@@ -984,14 +985,14 @@ public class IcebergRegisterTableTest extends BaseServerTest {
             .build();
     ObjectNode json =
         (ObjectNode) new ObjectMapper().readTree(TableMetadataParser.toJson(metadata));
-    json.put("default-spec-id", 7);
+    json.put("default-" + kind + "-id", 7);
     Files.writeString(file, json.toString());
     byte[] original = Files.readAllBytes(file);
 
     assertIcebergApiException(
-        () -> client.registerTable(CATALOG, NAMESPACE, request("invalid_spec", file.toString())),
+        () -> client.registerTable(CATALOG, NAMESPACE, request("invalid_default", file.toString())),
         400,
-        "unknown default partition spec 7");
+        "unknown default " + (kind.equals("spec") ? "partition spec" : "sort order") + " 7");
     try (Session session = hibernateConfigurator.getSessionFactory().openSession()) {
       assertThat(session.createSelectionQuery("FROM TableInfoDAO", TableInfoDAO.class).list())
           .isEmpty();
@@ -1072,11 +1073,7 @@ public class IcebergRegisterTableTest extends BaseServerTest {
         .when(fileOperations)
         .getFileIOConfig(any(), any(), any());
     String bucketRoot = "must include a non-empty path prefix";
-    // Direct creates validate the derived metadata URL before the allocation guard.
-    String suffix =
-        stage
-            ? "must not contain a query or a fragment"
-            : "must be a subpath of the persisted table";
+    String suffix = "must not contain a query or a fragment";
     String percent = "must not contain percent escapes";
     for (var invalid :
         Map.of(

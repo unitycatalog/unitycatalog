@@ -122,6 +122,8 @@ storage boundary are reserved for UC allocation. Registration cannot adopt them 
 including directories of resources whose cleanup has completed.
 These local directories are reserved by filesystem identity, including case aliases, even when no
 table, volume, model, or cleanup task remains at the path.
+Legacy Azure percent escapes are compared by their decoded storage identity when checking occupied
+resources and cleanup reservations. A conflicting spelling must be reconciled before registration.
 Registration also rejects a table directory that contains the default managed table or model
 allocation directory, even when a covering external location grants access to it.
 
@@ -165,20 +167,23 @@ names a key containing `%20`, not a space. Existing S3/GCS namespace roots with 
 continue to support child allocation and do not need a migration.
 Cloud storage allocation and path-credential requests reject queries and fragments, including when
 registration or authorization is disabled. New Azure storage paths reject percent escapes because
-Azure credential and cleanup paths decode them. These rules apply when external-location URLs,
+Azure credential and cleanup paths decode them. Raw non-ASCII characters, such as `café`, are also
+rejected. These rules apply when external-location URLs,
 namespace roots, external table and volume locations, managed model and staging locations, and the
 deprecated `storage-root.*` properties are written. Azure registration rejects percent escapes in
-all embedded paths too. Lookups and path credentials retain stored Azure spellings such as `%20` or
+all embedded paths and rejects raw non-ASCII characters there too. Lookups and path credentials
+retain stored Azure spellings such as `%20` or
 `%2D`. Credential requests reject escapes that change path segments or resolve to a different
 storage resource, and also check the decoded identity for cleanup reservations. Stored roots with a
 query or fragment still resolve for resource lookups; those suffixes remain invalid in path-credential
 requests.
 
 Before upgrading, check existing cloud storage roots for query/fragment suffixes and Azure roots for
-percent escapes. If either deprecated `storage-root.tables` or `storage-root.models` has one of these
+percent escapes or raw non-ASCII characters, such as `abfss://c@a.dfs.core.windows.net/café`.
+If either deprecated `storage-root.tables` or `storage-root.models` has one of these
 values, the server refuses to start with `INVALID_ARGUMENT`; change the setting to a supported root
 before upgrading, including any environment override. See [server configuration](../../server/configuration.md#configuration).
-For roots stored on catalog/schema or external-location rows, the Azure percent restriction applies
+For roots stored on catalog/schema or external-location rows, the Azure spelling restrictions apply
 to new allocation and registration. Stored roots keep their spelling for resource lookup and path
 credentials, subject to the request restrictions above. Before upgrading, reconcile external locations
 that overlap through the `abfs`/`abfss` scheme alias; startup refuses ambiguous pairs and names both locations. Keep one covering location
@@ -234,7 +239,9 @@ and any writers outside UC, before registration. Dropping a committed external t
 files and permits later registration after other writers stop.
 
 Malformed metadata or manifests return HTTP 400. Wrapped transport I/O failures return HTTP 503 so
-clients can retry. Legacy format-v1 metadata with embedded manifest paths remains supported.
+clients can retry. The default partition spec and sort order must resolve to entries in the metadata;
+an unknown ID returns HTTP 400 before insertion. Legacy format-v1 metadata with embedded manifest paths
+remains supported.
 Registration obtains the response credentials before it saves the table. A credential-vending error
 therefore leaves no registered row. An authorization refresh or response can still fail after the save;
 check whether the table

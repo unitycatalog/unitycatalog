@@ -17,10 +17,14 @@ import io.unitycatalog.server.persist.StorageCleanupTaskRepository;
 import io.unitycatalog.server.persist.dao.CatalogInfoDAO;
 import io.unitycatalog.server.persist.dao.CredentialDAO;
 import io.unitycatalog.server.persist.dao.ExternalLocationDAO;
+import io.unitycatalog.server.persist.dao.IdentifiableDAO;
 import io.unitycatalog.server.persist.dao.MetastoreDAO;
+import io.unitycatalog.server.persist.dao.RegisteredModelInfoDAO;
 import io.unitycatalog.server.persist.dao.SchemaInfoDAO;
+import io.unitycatalog.server.persist.dao.StagingTableDAO;
 import io.unitycatalog.server.persist.dao.StorageCleanupTaskDAO;
 import io.unitycatalog.server.persist.dao.TableInfoDAO;
+import io.unitycatalog.server.persist.dao.VolumeInfoDAO;
 import io.unitycatalog.server.testdatabase.TempDatabase;
 import io.unitycatalog.server.testdatabase.TestDatabase;
 import io.unitycatalog.server.utils.NormalizedURL;
@@ -43,6 +47,7 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.MethodSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
@@ -196,6 +201,129 @@ public class ExternalLocationUtilsTest {
               assertThat(failure.getErrorCode()).isEqualTo(ErrorCode.INVALID_ARGUMENT);
               assertThat(failure).hasMessageContaining("overlaps a registered managed table");
             });
+  }
+
+  @ParameterizedTest
+  @CsvSource({
+    "table,abfs,orders%2Dcurrent",
+    "table,abfss,%6frders-current",
+    "volume,abfss,orders%2dcurrent",
+    "model,abfs,orders-current%2Fdata",
+    "staging,abfss,orders%2Dcurrent",
+    "catalog,abfs,orders%2Dcurrent",
+    "schema,abfss,orders%2Dcurrent",
+    "location,abfs,orders%2Dcurrent",
+    "pending,abfss,orders%2Dcurrent",
+    "completed,abfs,orders%2Dcurrent"
+  })
+  public void registrationRejectsLegacyAzureStorageAliases(
+      String kind, String scheme, String leaf) {
+    session.beginTransaction();
+    String root = "abfss://container@account.dfs.core.windows.net/warehouse";
+    session.persist(
+        ExternalLocationDAO.builder()
+            .id(UUID.randomUUID())
+            .name("warehouse")
+            .url(root)
+            .credentialId(createCredential())
+            .build());
+    UUID id = UUID.randomUUID();
+    String stored = root.replace("abfss:", scheme + ":") + "/" + leaf;
+    IdentifiableDAO occupied =
+        switch (kind) {
+          case "table" -> TableInfoDAO.builder().id(id).name("occupied").url(stored).build();
+          case "volume" ->
+              VolumeInfoDAO.builder()
+                  .id(id)
+                  .name("occupied")
+                  .storageLocation(stored)
+                  .createdAt(new Date())
+                  .build();
+          case "model" ->
+              RegisteredModelInfoDAO.builder()
+                  .id(id)
+                  .name("occupied")
+                  .url(stored)
+                  .createdAt(new Date())
+                  .build();
+          case "staging" -> {
+            StagingTableDAO staging =
+                StagingTableDAO.builder().id(id).name("occupied").stagingLocation(stored).build();
+            staging.setDefaultFields();
+            yield staging;
+          }
+          case "catalog" ->
+              CatalogInfoDAO.builder()
+                  .id(id)
+                  .name("occupied")
+                  .storageLocation(stored)
+                  .createdAt(new Date())
+                  .build();
+          case "schema" ->
+              SchemaInfoDAO.builder()
+                  .id(id)
+                  .name("occupied")
+                  .storageLocation(stored)
+                  .createdAt(new Date())
+                  .build();
+          case "location" ->
+              ExternalLocationDAO.builder()
+                  .id(id)
+                  .name("occupied")
+                  .url(stored)
+                  .credentialId(createCredential())
+                  .build();
+          default -> {
+            StorageCleanupTaskDAO task =
+                new StorageCleanupTaskRepository(sessionFactory)
+                    .create(session, ManagedResourceType.REGISTERED_TABLE, id, "occupied", stored);
+            if (kind.equals("completed")) {
+              task.setCompletedAt(new Date());
+            }
+            yield task;
+          }
+        };
+    session.persist(occupied);
+    var parents =
+        new RepositoryUtils.CatalogAndSchemaDao(
+            CatalogInfoDAO.builder().id(UUID.randomUUID()).build(),
+            SchemaInfoDAO.builder().id(UUID.randomUUID()).build());
+    for (String path :
+        List.of(
+            root + "/orders-current",
+            root + "/orders-current/data",
+            root + "/orders-current/data/metadata/v1.metadata.json")) {
+      assertThatThrownBy(
+              () ->
+                  ExternalLocationUtils.resolveRegistrationStorage(
+                      session,
+                      parents,
+                      NormalizedURL.from(path),
+                      Optional.empty(),
+                      Optional.empty()))
+          .isInstanceOfSatisfying(
+              BaseException.class,
+              failure -> assertThat(failure.getErrorCode()).isEqualTo(ErrorCode.INVALID_ARGUMENT))
+          .hasMessageContaining("storage alias");
+    }
+    assertThat(
+            ExternalLocationUtils.resolveRegistrationStorage(
+                    session,
+                    parents,
+                    NormalizedURL.from(root + "/orders-current-sibling"),
+                    Optional.empty(),
+                    Optional.empty())
+                .location())
+        .isEqualTo(NormalizedURL.from(root));
+    assertThat(
+            ExternalLocationUtils.resolveRegistrationStorage(
+                    session,
+                    parents,
+                    NormalizedURL.from(root + "/orders%252Dcurrent"),
+                    Optional.empty(),
+                    Optional.empty())
+                .location())
+        .isEqualTo(NormalizedURL.from(root));
   }
 
   @ParameterizedTest

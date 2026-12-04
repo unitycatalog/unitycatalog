@@ -81,27 +81,15 @@ public class MetadataService {
   }
 
   /**
-   * Reads existing metadata within an authorized storage boundary. The table directory must be a
-   * child of that boundary and contain retained manifests and their live files. Registration never
-   * rewrites them.
-   */
-  public TableMetadata readRegistrationMetadata(
-      NormalizedURL metadataLocation, NormalizedURL storageRoot) {
-    return readRegistrationMetadata(metadataLocation, storageRoot, ignored -> {});
-  }
-
-  /** Checks the discovered directory before reading retained manifests; persistence rechecks it. */
-  public TableMetadata readRegistrationMetadata(
-      NormalizedURL metadataLocation,
-      NormalizedURL storageRoot,
-      Consumer<NormalizedURL> validateTableLocation) {
-    return readRegistrationMetadata(
-        metadataLocation, storageRoot, validateTableLocation, fileOperations::getFileIO);
-  }
-
-  /**
-   * Reads metadata and manifests through one FileIO so a credential update cannot switch the
-   * backing store between reads. The factory binds that FileIO to the checked credential.
+   * Reads existing metadata inside an authorized storage boundary without rewriting it. Checks the
+   * discovered directory before traversing retained manifests and their live files; persistence
+   * rechecks it. One FileIO uses the checked credential for every read.
+   *
+   * @param metadataLocation the current metadata file
+   * @param storageRoot the authorized storage boundary
+   * @param validateTableLocation checks the discovered table directory before manifest reads
+   * @param openFileIO opens storage with the checked credential snapshot
+   * @return metadata whose retained manifests and live files are inside its table directory
    */
   public TableMetadata readRegistrationMetadata(
       NormalizedURL metadataLocation,
@@ -205,6 +193,10 @@ public class MetadataService {
         metadata.spec() != null,
         "Iceberg metadata references unknown default partition spec %s.",
         metadata.defaultSpecId());
+    ValidationUtils.checkArgument(
+        metadata.sortOrder() != null,
+        "Iceberg metadata references unknown default sort order %s.",
+        metadata.defaultSortOrderId());
     if (metadata.snapshots().isEmpty()) {
       return metadata;
     }
@@ -523,7 +515,8 @@ public class MetadataService {
   /**
    * The storage object a spelling of a location names: the decoded path for a local file, which is
    * what {@link io.unitycatalog.server.persist.utils.SimpleLocalFileIO} opens, and otherwise the
-   * spelling up to any query or fragment, where Iceberg's S3 location parsing ends the key.
+   * spelling up to any query or fragment, where Iceberg's S3 location parsing ends the key. Azure
+   * scheme aliases name the same object.
    *
    * @param location the location the spelling reads as, or empty if the server can't read it
    */
@@ -538,7 +531,7 @@ public class MetadataService {
     } catch (BaseException | IllegalArgumentException e) {
       // Not a location the server can read, so compare it as an object store key.
     }
-    return spelling.split("\\?", -1)[0].split("#", -1)[0];
+    return spelling.split("\\?", -1)[0].split("#", -1)[0].replaceFirst("^abfss:", "abfs:");
   }
 
   /** Builds the location of the next metadata file, following Iceberg's naming scheme. */
@@ -586,9 +579,7 @@ public class MetadataService {
   public static void validateMetadataLocation(
       NormalizedURL metadataLocation, NormalizedURL persistedTableLocation) {
     ValidationUtils.checkArgument(
-        metadataLocation.toUri().getRawQuery() == null
-            && metadataLocation.toUri().getRawFragment() == null
-            && ExternalLocationUtils.isStrictSubpath(metadataLocation, persistedTableLocation),
+        ExternalLocationUtils.isStrictSubpath(metadataLocation, persistedTableLocation),
         "Iceberg metadata location ('%s') must be a subpath of the persisted table location"
             + " ('%s').",
         metadataLocation,

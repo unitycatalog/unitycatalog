@@ -67,6 +67,7 @@ class RegistrationMetadataTest {
   @TempDir Path directory;
   private BaseTable table;
   private MetadataService service;
+  private FileOperations operations;
 
   @BeforeEach
   void setUp() {
@@ -74,7 +75,7 @@ class RegistrationMetadataTest {
         IcebergTestUtils.createTable(
             directory.resolve("table"),
             new Schema(Types.NestedField.required(1, "id", Types.LongType.get())));
-    FileOperations operations = mock();
+    operations = mock();
     when(operations.getFileIO(any()))
         .thenAnswer(
             invocation ->
@@ -125,7 +126,9 @@ class RegistrationMetadataTest {
         new MetadataService(operations)
             .readRegistrationMetadata(
                 NormalizedURL.from(metadataLocation),
-                NormalizedURL.from(storageScheme + storagePath));
+                NormalizedURL.from(storageScheme + storagePath),
+                discoveredLocation -> {},
+                operations::getFileIO);
 
     assertThat(registered.uuid()).isEqualTo(table.operations().current().uuid());
     assertThat(registered.location()).isEqualTo(tableLocation);
@@ -192,7 +195,9 @@ class RegistrationMetadataTest {
         new MetadataService(operations)
             .readRegistrationMetadata(
                 NormalizedURL.from(root + "/metadata/azure.metadata.json"),
-                NormalizedURL.from(root.substring(0, root.lastIndexOf('/'))));
+                NormalizedURL.from(root.substring(0, root.lastIndexOf('/'))),
+                discoveredLocation -> {},
+                operations::getFileIO);
     assertThat(metadata.properties()).containsEntry(TableProperties.WRITE_DATA_LOCATION, alias);
     assertThat(metadata.snapshots()).hasSize(1);
     assertThat(
@@ -333,7 +338,9 @@ class RegistrationMetadataTest {
             service
                 .readRegistrationMetadata(
                     NormalizedURL.from(metadata.metadataFileLocation()),
-                    NormalizedURL.from(directory.toUri()))
+                    NormalizedURL.from(directory.toUri()),
+                    discoveredLocation -> {},
+                    operations::getFileIO)
                 .snapshots())
         .hasSize(2);
     Path manifest =
@@ -409,7 +416,9 @@ class RegistrationMetadataTest {
           new MetadataService(operations)
               .readRegistrationMetadata(
                   MetadataService.registrationMetadataLocation(metadataLocation),
-                  NormalizedURL.from(storage + "/warehouse"));
+                  NormalizedURL.from(storage + "/warehouse"),
+                  discoveredLocation -> {},
+                  operations::getFileIO);
       assertThat(registered.location()).isEqualTo(root);
       assertThat(registered.metadataFileLocation()).isEqualTo(metadataLocation);
       assertThat(registered.snapshots()).hasSize(2);
@@ -429,7 +438,10 @@ class RegistrationMetadataTest {
       assertThatThrownBy(
               () ->
                   metadataService.readRegistrationMetadata(
-                      NormalizedURL.from(metadata), NormalizedURL.from(storage + "/warehouse")))
+                      NormalizedURL.from(metadata),
+                      NormalizedURL.from(storage + "/warehouse"),
+                      discoveredLocation -> {},
+                      operations::getFileIO))
           .isInstanceOfSatisfying(
               BaseException.class,
               e -> assertThat(e.getErrorCode()).isEqualTo(ErrorCode.INVALID_ARGUMENT))
@@ -465,7 +477,10 @@ class RegistrationMetadataTest {
       assertThatThrownBy(
               () ->
                   service.readRegistrationMetadata(
-                      NormalizedURL.from(metadata.toUri()), NormalizedURL.from(directory.toUri())))
+                      NormalizedURL.from(metadata.toUri()),
+                      NormalizedURL.from(directory.toUri()),
+                      discoveredLocation -> {},
+                      operations::getFileIO))
           .isInstanceOfSatisfying(
               BaseException.class,
               e -> assertThat(e.getErrorCode()).isEqualTo(ErrorCode.INVALID_ARGUMENT));
@@ -522,7 +537,10 @@ class RegistrationMetadataTest {
     assertThat(
             service
                 .readRegistrationMetadata(
-                    NormalizedURL.from(metadata.toUri()), NormalizedURL.from(directory.toUri()))
+                    NormalizedURL.from(metadata.toUri()),
+                    NormalizedURL.from(directory.toUri()),
+                    discoveredLocation -> {},
+                    operations::getFileIO)
                 .uuid())
         .isEqualTo(table.operations().current().uuid());
   }
@@ -542,7 +560,9 @@ class RegistrationMetadataTest {
                   new MetadataService(operations)
                       .readRegistrationMetadata(
                           NormalizedURL.from(table.operations().current().metadataFileLocation()),
-                          NormalizedURL.from(directory.toUri())))
+                          NormalizedURL.from(directory.toUri()),
+                          discoveredLocation -> {},
+                          operations::getFileIO))
           .isInstanceOfSatisfying(
               BaseException.class,
               e -> assertThat(e.getErrorCode()).isEqualTo(ErrorCode.INVALID_ARGUMENT));
@@ -563,7 +583,9 @@ class RegistrationMetadataTest {
                 new MetadataService(operations)
                     .readRegistrationMetadata(
                         NormalizedURL.from(table.operations().current().metadataFileLocation()),
-                        NormalizedURL.from(directory.toUri())))
+                        NormalizedURL.from(directory.toUri()),
+                        discoveredLocation -> {},
+                        operations::getFileIO))
         .isInstanceOfSatisfying(
             BaseException.class,
             e -> {
@@ -598,7 +620,8 @@ class RegistrationMetadataTest {
                         NormalizedURL.from(directory.toUri()),
                         root -> {
                           throw overlap;
-                        }))
+                        },
+                        operations::getFileIO))
         .isSameAs(overlap);
     assertThat(openedInputs).containsOnly(metadataLocation);
   }
@@ -637,7 +660,10 @@ class RegistrationMetadataTest {
     TableMetadata metadata =
         new MetadataService(operations)
             .readRegistrationMetadata(
-                NormalizedURL.from(metadataFile.toUri()), NormalizedURL.from(directory.toUri()));
+                NormalizedURL.from(metadataFile.toUri()),
+                NormalizedURL.from(directory.toUri()),
+                discoveredLocation -> {},
+                operations::getFileIO);
     String response =
         IcebergObjectMapper.mapper()
             .writeValueAsString(LoadTableResponse.builder().withTableMetadata(metadata).build());
@@ -707,7 +733,9 @@ class RegistrationMetadataTest {
                   new MetadataService(operations)
                       .readRegistrationMetadata(
                           NormalizedURL.from(table.operations().current().metadataFileLocation()),
-                          NormalizedURL.from(directory.toUri())))
+                          NormalizedURL.from(directory.toUri()),
+                          discoveredLocation -> {},
+                          operations::getFileIO))
           .isInstanceOf(CancellationException.class);
       assertThat(manifestReads).hasValue(1);
       assertThat(closed).isTrue();
@@ -739,7 +767,10 @@ class RegistrationMetadataTest {
     assertThatThrownBy(
             () ->
                 service.readRegistrationMetadata(
-                    NormalizedURL.from(metadata.toUri()), NormalizedURL.from(directory.toUri())))
+                    NormalizedURL.from(metadata.toUri()),
+                    NormalizedURL.from(directory.toUri()),
+                    discoveredLocation -> {},
+                    operations::getFileIO))
         .isInstanceOfSatisfying(
             BaseException.class,
             failure -> {

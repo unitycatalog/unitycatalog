@@ -158,7 +158,9 @@ public class MetadataServiceTest {
     TableMetadata registered =
         metadataService.readRegistrationMetadata(
             MetadataService.registrationMetadataLocation(original.metadataFileLocation()),
-            storageRoot);
+            storageRoot,
+            discoveredLocation -> {},
+            mockFileOperations::getFileIO);
     assertThat(registered.uuid()).isEqualTo(original.uuid());
     assertThat(registered.snapshots()).hasSize(1);
     verify(mockFileOperations).getFileIO(NormalizedURL.from(tableLocation));
@@ -223,7 +225,10 @@ public class MetadataServiceTest {
     assertThatThrownBy(
             () ->
                 metadataService.readRegistrationMetadata(
-                    NormalizedURL.from(metadataPath), NormalizedURL.from("s3://" + bucket)))
+                    NormalizedURL.from(metadataPath),
+                    NormalizedURL.from("s3://" + bucket),
+                    discoveredLocation -> {},
+                    mockFileOperations::getFileIO))
         .isInstanceOfSatisfying(
             BaseException.class,
             failure -> {
@@ -231,8 +236,8 @@ public class MetadataServiceTest {
               assertThat(failure)
                   .hasMessageContaining(
                       switch (kind) {
-                        case "write.metadata.path" -> "must be a subpath";
-                        case "write.data.path" -> "must not contain a query or a fragment";
+                        case "write.metadata.path", "write.data.path" ->
+                            "must not contain a query or a fragment";
                         default -> "canonical cloud object path";
                       },
                       path);
@@ -290,7 +295,9 @@ public class MetadataServiceTest {
             () ->
                 metadataService.readRegistrationMetadata(
                     NormalizedURL.from(metadata.metadataFileLocation()),
-                    NormalizedURL.from("s3://" + bucket)))
+                    NormalizedURL.from("s3://" + bucket),
+                    discoveredLocation -> {},
+                    mockFileOperations::getFileIO))
         .isInstanceOfSatisfying(
             BaseException.class,
             failure -> {
@@ -479,17 +486,48 @@ public class MetadataServiceTest {
   }
 
   @Test
-  public void rejectsMetadataQueriesAndFragmentsOnSharedPaths() {
-    NormalizedURL root = NormalizedURL.from("s3://bucket/table");
+  public void readsStoredUniformPointersWithQueriesAndFragments() throws Exception {
+    String bucket = "uniform-stored-pointer";
+    mockS3Client.createBucket(builder -> builder.bucket(bucket));
+    String table = "s3://" + bucket + "/orders";
+    String file = table + "/metadata/00000-a.metadata.json";
+    TableMetadata original =
+        TableMetadata.newTableMetadata(
+            new Schema(Types.NestedField.required(1, "id", Types.LongType.get())),
+            PartitionSpec.unpartitioned(),
+            table,
+            Map.of());
+    when(mockFileOperations.getFileIO(any()))
+        .thenAnswer(ignored -> new S3FileIO(S3_MOCK::createS3ClientV2));
+    when(mockFileOperations.getFileIO(any(), any()))
+        .thenAnswer(ignored -> new S3FileIO(S3_MOCK::createS3ClientV2));
+    metadataService.writeTableMetadata(
+        original, NormalizedURL.from(file), NormalizedURL.from(table));
     for (String suffix : List.of("?version=one", "#fragment", "?redirect=/metadata/file.json")) {
-      assertThatThrownBy(
-              () ->
-                  MetadataService.validateMetadataLocation(
-                      NormalizedURL.from(root + "/metadata/file.json" + suffix), root))
-          .isInstanceOfSatisfying(
-              BaseException.class,
-              e -> assertThat(e.getErrorCode()).isEqualTo(ErrorCode.INVALID_ARGUMENT));
+      NormalizedURL pointer = NormalizedURL.from(file + suffix);
+      io.unitycatalog.server.service.delta.DeltaUniformUtils.requireMetadataLocationSubpath(
+          pointer, NormalizedURL.from(table));
+      assertThat(metadataService.readTableMetadata(pointer, NormalizedURL.from(table)).uuid())
+          .isEqualTo(original.uuid());
+      assertThatThrownBy(() -> MetadataService.registrationMetadataLocation(pointer.toString()))
+          .isInstanceOf(BaseException.class)
+          .hasMessageContaining("must not contain a query or a fragment");
     }
+  }
+
+  @ParameterizedTest
+  @ValueSource(strings = {"abfs", "abfss"})
+  public void planMetadataCleanupKeepsAzureEntryRetainedUnderOtherScheme(String scheme) {
+    String root = scheme + "://container@account.dfs.core.windows.net/t";
+    String file = root + "/metadata/00000-a.metadata.json";
+    String alias = file.replace(scheme + ":", scheme.equals("abfs") ? "abfss:" : "abfs:");
+    assertThat(
+            MetadataService.planMetadataCleanup(
+                List.of(file, alias), List.of(alias), NormalizedURL.from(root)))
+        .isEqualTo(new MetadataCleanupPlan(List.of(), List.of()));
+    assertThat(
+            MetadataService.planMetadataCleanup(List.of(file), List.of(), NormalizedURL.from(root)))
+        .isEqualTo(new MetadataCleanupPlan(List.of(file), List.of()));
   }
 
   @Test

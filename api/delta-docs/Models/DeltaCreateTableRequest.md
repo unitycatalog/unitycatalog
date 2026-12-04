@@ -4,7 +4,7 @@
 | Name | Type | Description | Notes |
 |------------ | ------------- | ------------- | -------------|
 | **name** | **String** | The table name | [default to null] |
-| **location** | **String** | Storage location. For external tables, local file URLs must use canonical path escapes. Cloud URLs must not contain a query or fragment. Azure abfs/abfss URLs must not contain percent escapes. Unsupported paths return HTTP 400 with InvalidParameterValueException.  | [default to null] |
+| **location** | **String** | Storage location. For external tables, local file URLs must use canonical path escapes. Cloud URLs must not contain a query or fragment. Azure abfs/abfss URLs must not contain percent escapes or raw non-ASCII characters (for example, café). Unsupported paths return HTTP 400 with InvalidParameterValueException.  | [default to null] |
 | **table-type** | [**DeltaTableType**](DeltaTableType.md) |  | [default to null] |
 | **comment** | **String** | Table comment | [optional] [default to null] |
 | **columns** | [**DeltaStructType**](DeltaStructType.md) |  | [default to null] |

@@ -113,7 +113,8 @@ The server config file is at the location `etc/conf/server.properties` (relative
 
 !!! note "Cloud storage locations"
     Cloud allocation roots and path-credential requests cannot contain a query or fragment. New Azure storage
-    paths cannot contain percent escapes. These checks apply when external-location URLs, catalog/schema roots,
+    paths cannot contain percent escapes or raw non-ASCII characters (for example, `café`).
+    These checks apply when external-location URLs, catalog/schema roots,
     external table and volume storage locations, managed model locations, staging locations, and deprecated
     `storage-root.*` properties are set. Lookups and path credentials retain stored Azure escapes such as
     `%20` or `%2D`. Credential requests reject encoded separators, dot segments, and conflicting decoded
@@ -131,7 +132,8 @@ The server config file is at the location `etc/conf/server.properties` (relative
 
 !!! warning "Check deprecated storage roots before upgrading"
     The server validates `storage-root.tables` and `storage-root.models` at startup. If either value
-    contains a cloud query or fragment, or an Azure percent escape, the server refuses to start with
+    contains a cloud query or fragment, or an Azure path with percent escapes or raw non-ASCII
+    characters (for example, `abfss://c@a.dfs.core.windows.net/café`), the server refuses to start with
     `INVALID_ARGUMENT`. This also applies to values accepted by an earlier release and to environment
     overrides. Before upgrading, replace the affected setting with a supported storage root. Do not
     decode or remove a suffix to guess the intended location: that can name different cloud objects.
