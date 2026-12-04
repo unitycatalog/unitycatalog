@@ -9,6 +9,7 @@ from unitycatalog.ai.core.utils.client_utils import validate_or_set_default_clie
 from unitycatalog.ai.core.utils.function_processing_utils import (
     construct_original_function_name,
 )
+from unitycatalog.ai.core.utils.type_utils import convert_to_json_value
 
 
 class ConversationMessage(BaseModel):
@@ -63,7 +64,11 @@ class ToolCallData:
             including the error, if the function failed.
         """
         result = client.execute_function(self.function_name, self.arguments)
-        return result.to_json() if result.error is not None else str(result.value)
+        return (
+            result.to_json()
+            if result.error is not None
+            else str(convert_to_json_value(result.value))
+        )
 
     def to_tool_result_message(self, result: str) -> dict[str, Any]:
         """

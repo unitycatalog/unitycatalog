@@ -1,4 +1,5 @@
 import copy
+import datetime
 import json
 from unittest.mock import Mock
 
@@ -252,6 +253,19 @@ def test_tool_call_data_execute(mock_client):
         {"location": "San Francisco, CA", "unit": "celsius"},
     )
     assert result == "65 degrees"
+
+
+def test_tool_call_data_execute_sends_json_forms_of_result_values(mock_client):
+    mock_client.execute_function.return_value = FunctionExecutionResult(
+        format="SCALAR", value=[datetime.date(2024, 1, 2), b"hi"]
+    )
+    tool_call = ToolCallData(
+        function_name="catalog__schema__get_days",
+        arguments={},
+        tool_call_id="toolu_01A09q90qw90lq917835lq9",
+    )
+
+    assert tool_call.execute(mock_client) == "['2024-01-02', 'aGk=']"
 
 
 def test_generate_tool_call_messages_single_tool(

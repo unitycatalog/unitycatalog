@@ -10,6 +10,7 @@ from unitycatalog.ai.core.paged_list import PagedList
 from unitycatalog.ai.core.utils.function_processing_utils import (
     _execute_uc_function_with_retriever_tracing,
 )
+from unitycatalog.ai.core.utils.type_utils import convert_to_json_value
 from unitycatalog.ai.core.utils.validation_utils import has_retriever_signature
 
 _logger = logging.getLogger(__name__)
@@ -31,7 +32,7 @@ class FunctionExecutionResult:
 
     def to_json(self) -> str:
         data = {k: v for (k, v) in self.__dict__.items() if v is not None}
-        return json.dumps(data)
+        return json.dumps(convert_to_json_value(data))
 
 
 class BaseFunctionClient(ABC):

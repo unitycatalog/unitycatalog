@@ -1,3 +1,4 @@
+import base64
 import datetime
 import decimal
 from typing import Any, Dict, get_args, get_origin
@@ -144,6 +145,62 @@ def convert_timedelta_to_interval_str(time_val: datetime.timedelta) -> str:
     minutes, seconds = divmod(remainder, 60)
     microseconds = time_val.microseconds
     return f"INTERVAL '{sign}{days} {hours}:{minutes}:{seconds}.{microseconds:06d}' DAY TO SECOND"
+
+
+def convert_to_json_value(value: Any) -> Any:
+    """
+    Convert a function's return value to the form that is sent to an LLM as JSON. DATE and
+    TIMESTAMP values become ISO 8601 strings, DECIMAL values become strings so that no precision
+    is lost, BINARY values become base64 strings and day-time INTERVAL values become
+    `INTERVAL '...' DAY TO SECOND` strings. Values inside lists, tuples and dicts, and dict keys
+    that are such values, are converted too, and tuples become lists. Other values, including dict
+    keys of other types such as tuples, are returned unchanged.
+
+    Raises:
+        ValueError: If the value contains itself, or if two keys of a dict convert to the same key.
+    """
+    return _convert_to_json_value(value, frozenset())
+
+
+def _convert_to_json_value(value: Any, ancestor_ids: frozenset[int]) -> Any:
+    if not isinstance(value, (list, tuple, dict)):
+        return _convert_scalar_to_json_value(value)
+    if id(value) in ancestor_ids:
+        raise ValueError("Circular reference detected")
+    ancestor_ids = ancestor_ids | {id(value)}
+    if isinstance(value, dict):
+        converted = {
+            _convert_scalar_to_json_value(k): _convert_to_json_value(v, ancestor_ids)
+            for k, v in value.items()
+        }
+        if len(converted) < len(value):
+            _raise_key_collision(value)
+        return converted
+    return [_convert_to_json_value(item, ancestor_ids) for item in value]
+
+
+def _raise_key_collision(value: dict) -> None:
+    keys_by_converted_key = {}
+    for key in value:
+        converted_key = _convert_scalar_to_json_value(key)
+        if converted_key in keys_by_converted_key:
+            raise ValueError(
+                f"The dict keys {keys_by_converted_key[converted_key]!r} and {key!r} both convert "
+                f"to the key {converted_key!r}, so the dict can't be converted to JSON"
+            )
+        keys_by_converted_key[converted_key] = key
+
+
+def _convert_scalar_to_json_value(value: Any) -> Any:
+    if isinstance(value, datetime.date):
+        return value.isoformat()
+    if isinstance(value, datetime.timedelta):
+        return convert_timedelta_to_interval_str(value)
+    if isinstance(value, decimal.Decimal):
+        return str(value)
+    if isinstance(value, (bytes, bytearray)):
+        return base64.b64encode(value).decode("ascii")
+    return value
 
 
 def python_type_to_sql_type(py_type: Any) -> str:
