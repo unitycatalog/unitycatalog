@@ -38,7 +38,7 @@
 - Declare Gemini tools by their tool name so same-named functions can be used together by @maharanay22 in #2349
 - Keep struct definitions in Anthropic tool input schemas by @maharanay22 in #2345
 - Mark parameters without a default as required in tool schemas by @maharanay22 in #2321
-- Convert DATE, TIMESTAMP, DECIMAL and BINARY values inside ARRAY, MAP and STRUCT arguments in the OSS function client by @maharanay22 in #NNNN
+- Convert DATE, TIMESTAMP, DECIMAL and BINARY values inside ARRAY, MAP and STRUCT arguments in the OSS function client by @maharanay22 in #2445
 
 ## Unity Catalog AI 0.4.0
 
