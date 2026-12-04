@@ -21,6 +21,8 @@ import io.delta.kernel.engine.Engine;
 import io.delta.kernel.types.ByteType;
 import io.delta.kernel.types.DoubleType;
 import io.delta.kernel.types.FloatType;
+import io.delta.kernel.types.GeographyType;
+import io.delta.kernel.types.GeometryType;
 import io.delta.kernel.types.IntegerType;
 import io.delta.kernel.types.LongType;
 import io.delta.kernel.types.ShortType;
@@ -197,6 +199,55 @@ public class CliTableCreationTest extends BaseServerTest {
 
     assertThat(tableInfo.getDataSourceFormat()).isEqualTo(DataSourceFormat.DELTA);
     assertThat(tableDir.resolve("_delta_log").resolve("00000000000000000000.json")).isRegularFile();
+  }
+
+  @Test
+  public void testCreateExternalGeoDeltaTableWritesDeltaLogAndIsReadable()
+      throws IOException, ApiException {
+    Path tableDir = testDirectoryRoot.resolve("geo_table");
+
+    io.unitycatalog.cli.TestUtils.executeCliCommandForOutput(
+        serverConfig,
+        List.of(
+            "table",
+            "create",
+            "--full_name",
+            TABLE_FULL_NAME,
+            "--columns",
+            "id INT, bare_geom GEOMETRY, location GEOMETRY(EPSG:4326), bare_geog GEOGRAPHY,"
+                + " algo_geog GEOGRAPHY(vincenty), area GEOGRAPHY(OGC:CRS84, SPHERICAL)",
+            "--storage_location",
+            tableDir.toUri().toString()));
+
+    TableInfo tableInfo = tableOperations.getTable(TABLE_FULL_NAME);
+    assertThat(tableInfo.getDataSourceFormat()).isEqualTo(DataSourceFormat.DELTA);
+    assertThat(tableInfo.getColumns())
+        .extracting(ColumnInfo::getName, ColumnInfo::getTypeName, ColumnInfo::getTypeText)
+        .containsExactly(
+            tuple("id", ColumnTypeName.INT, "int"),
+            tuple("bare_geom", ColumnTypeName.GEOMETRY, "geometry"),
+            tuple("location", ColumnTypeName.GEOMETRY, "geometry(EPSG:4326)"),
+            tuple("bare_geog", ColumnTypeName.GEOGRAPHY, "geography"),
+            tuple("algo_geog", ColumnTypeName.GEOGRAPHY, "geography(vincenty)"),
+            tuple("area", ColumnTypeName.GEOGRAPHY, "geography(OGC:CRS84, spherical)"));
+    assertThat(tableDir.resolve("_delta_log").resolve("00000000000000000000.json")).isRegularFile();
+    Engine engine = DeltaKernelUtils.getEngine(tableDir.toUri(), null);
+    Snapshot snapshot =
+        Table.forPath(engine, tableDir.toUri().toString()).getLatestSnapshot(engine);
+    assertThat(snapshot.getSchema())
+        .isEqualTo(
+            new StructType()
+                .add("id", IntegerType.INTEGER)
+                .add("bare_geom", GeometryType.ofDefault())
+                .add("location", GeometryType.ofCRS("EPSG:4326"))
+                .add("bare_geog", GeographyType.ofDefault())
+                .add("algo_geog", GeographyType.ofAlgorithm("vincenty"))
+                .add("area", new GeographyType("OGC:CRS84", "spherical")));
+    assertThatCode(
+            () ->
+                DeltaKernelUtils.readDeltaTable(
+                    tableInfo, null, 100, serverConfig.getServerUrl(), serverConfig.getAuthToken()))
+        .doesNotThrowAnyException();
   }
 
   @Test
