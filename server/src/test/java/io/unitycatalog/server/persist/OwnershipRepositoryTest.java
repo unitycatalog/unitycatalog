@@ -979,6 +979,33 @@ public class OwnershipRepositoryTest {
         new CatalogRepository(repositories, sessionFactory)
             .updateCatalog("owned", new UpdateCatalog().owner(owner).comment(comment));
       }
+    },
+    SCHEMA(SchemaInfoDAO.class) {
+      @Override
+      UUID create(SessionFactory sessionFactory, UUID catalogId) {
+        UUID id = UUID.randomUUID();
+        sessionFactory.inTransaction(
+            session ->
+                session.persist(
+                    SchemaInfoDAO.builder()
+                        .id(id)
+                        .name("owned")
+                        .catalogId(catalogId)
+                        .owner(FIRST_OWNER)
+                        .comment("original")
+                        .createdAt(new Date())
+                        .build()));
+        return id;
+      }
+
+      @Override
+      void update(
+          Repositories repositories, SessionFactory sessionFactory, String owner, String comment) {
+        new SchemaRepository(repositories, sessionFactory)
+            .updateSchema(
+                OwnershipRepositoryTest.CATALOG + ".owned",
+                new UpdateSchema().owner(owner).comment(comment));
+      }
     };
 
     final Class<? extends IdentifiableDAO> type;

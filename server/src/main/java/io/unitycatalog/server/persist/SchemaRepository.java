@@ -301,12 +301,6 @@ public class SchemaRepository {
         sessionFactory,
         session -> {
           SchemaInfoDAO schemaInfoDAO = getSchemaDaoOrThrow(session, fullName);
-          if (updateSchema.getOwner() != null) {
-            schemaInfoDAO.setOwner(
-                repositories
-                    .getOwnershipRepository()
-                    .updateOwner(session, schemaInfoDAO, updateSchema.getOwner(), beforeCommit));
-          }
           if (updateSchema.getComment() == null
               && updateSchema.getOwner() == null
               && updateSchema.getNewName() == null
@@ -315,6 +309,14 @@ public class SchemaRepository {
           }
           Map<String, Object> nameKey = Map.of("name", splitSchemaFullName(fullName).schemaName());
           lockSchema(session, schemaInfoDAO, nameKey, fullName);
+          Map<String, Object> changes = new HashMap<>();
+          if (updateSchema.getOwner() != null) {
+            changes.put(
+                "owner",
+                repositories
+                    .getOwnershipRepository()
+                    .updateOwner(session, schemaInfoDAO, updateSchema.getOwner(), beforeCommit));
+          }
           if (updateSchema.getNewName() != null) {
             // Check under the schema's own catalog id, after the source is locked: the catalog
             // name may have changed since the schema was read.
@@ -322,7 +324,6 @@ public class SchemaRepository {
                 session, schemaInfoDAO.getCatalogId(), updateSchema.getNewName());
           }
           // Update the schema with new values
-          Map<String, Object> changes = new HashMap<>();
           if (updateSchema.getComment() != null) {
             changes.put("comment", updateSchema.getComment());
           }
