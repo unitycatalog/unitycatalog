@@ -199,9 +199,12 @@ public class RepositoryUtils {
    * itself would leave this refresh a plain read. An entity already locked was re-read here under
    * the same lock earlier in the transaction, so it is current. That holds only while every path
    * that locks an entity at PESSIMISTIC_WRITE re-reads it through this method; a new one must too.
+   * An entity this transaction changed is at WRITE, which ranks above PESSIMISTIC_WRITE, once the
+   * lock query's auto-flush writes it, and is re-read too: with {@code @DynamicUpdate} the columns
+   * it did not change can predate the lock. The flush leaves no pending change to discard.
    */
   private static void refreshUnderLock(Session session, Object entity) {
-    if (session.getCurrentLockMode(entity).lessThan(LockMode.PESSIMISTIC_WRITE)) {
+    if (session.getCurrentLockMode(entity) != LockMode.PESSIMISTIC_WRITE) {
       session.refresh(entity, LockMode.PESSIMISTIC_WRITE);
     }
   }

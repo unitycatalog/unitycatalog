@@ -33,6 +33,7 @@ import org.hibernate.query.SelectionQuery;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.MethodSource;
+import org.junit.jupiter.params.provider.ValueSource;
 
 public class RepositoryUtilsTest {
 
@@ -155,6 +156,20 @@ public class RepositoryUtilsTest {
         session, dao, TABLE_ID, Optional.empty(), ErrorCode.COMMIT_STATE_UNKNOWN);
 
     verify(session, never()).refresh(any(), any(LockMode.class));
+  }
+
+  /** WRITE, a change this transaction flushed, ranks above PESSIMISTIC_WRITE but is re-read. */
+  @Test
+  public void tableThisTransactionChangedIsReRead() {
+    Session session = mock();
+    TableInfoDAO dao = mock();
+    when(lockQuery(session).getSingleResultOrNull()).thenReturn(TABLE_ID);
+    when(session.getCurrentLockMode(dao)).thenReturn(LockMode.WRITE);
+
+    RepositoryUtils.lockTableForCommit(
+        session, dao, TABLE_ID, Optional.empty(), ErrorCode.COMMIT_STATE_UNKNOWN);
+
+    verify(session).refresh(dao, LockMode.PESSIMISTIC_WRITE);
   }
 
   /**
@@ -334,6 +349,40 @@ public class RepositoryUtilsTest {
                   RepositoryUtils.lockByKey(
                       session, CatalogInfoDAO.class, id, key, "catalog", NOT_FOUND))
               .isSameAs(first);
+          return null;
+        });
+  }
+
+  /**
+   * The entity returned reflects a change another transaction committed after this one first read
+   * it: on MySQL's REPEATABLE READ only a locking re-read sees it, and when this transaction
+   * changed another column first, the flushed entity keeps its old value unless it is re-read.
+   */
+  @ParameterizedTest
+  @ValueSource(booleans = {false, true})
+  public void lockByKeyReadsAChangeCommittedAfterTheFirstRead(boolean changedHere) {
+    UUID id = persistCatalog("lock_reread", "c");
+    inTransaction(
+        session -> {
+          CatalogInfoDAO entity = session.get(CatalogInfoDAO.class, id);
+          inTransaction(
+              other -> {
+                other.get(CatalogInfoDAO.class, id).setOwner("other");
+                return null;
+              });
+          if (changedHere) {
+            entity.setComment("changed");
+          }
+          CatalogInfoDAO locked =
+              RepositoryUtils.lockByKey(
+                  session,
+                  CatalogInfoDAO.class,
+                  id,
+                  Map.of("name", "lock_reread"),
+                  "catalog",
+                  NOT_FOUND);
+          assertThat(locked.getOwner()).isEqualTo("other");
+          assertThat(locked.getComment()).isEqualTo(changedHere ? "changed" : "c");
           return null;
         });
   }
