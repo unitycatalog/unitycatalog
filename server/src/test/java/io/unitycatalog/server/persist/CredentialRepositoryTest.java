@@ -78,6 +78,7 @@ class CredentialRepositoryTest {
     requestContext = ServiceRequestContext.of(HttpRequest.of(HttpMethod.POST, "/")).push();
     repositories =
         new Repositories(testDatabase.sessionFactory(), new ServerProperties(new Properties()));
+    repositories.getMetastoreRepository().initMetastoreIfNeeded();
     credentialRepository =
         new CredentialRepository(
             repositories,
