@@ -7,7 +7,7 @@ description: Run or resume a bug-bash charter or milestone suite in an authorize
 
 ## Select the work
 
-- For an explicit charter path, read that charter and its linked setup. Otherwise use the repository's [suite indexes](../../../ui-new/tests/conformance-tests/README.md) to resolve a charter by ID or name, or to select a milestone suite. Read only the selected charters and their prerequisites.
+- For an explicit charter path, read that charter and its linked setup. Otherwise use the repository's [suite indexes](../../../ui-new/tests/conformance-tests/README.md) to resolve a charter by its descriptive ID or name, or to select a milestone suite. Read only the selected charters and their prerequisites.
 - Resolve ambiguity and verify the target before making changes. Confirm any restart and destructive cleanup are explicitly authorized for the run.
 
 ## Run or resume
@@ -20,5 +20,5 @@ description: Run or resume a bug-bash charter or milestone suite in an authorize
 ## Report
 
 - **PASS** requires evidence for every required outcome. **FAIL** requires an observed contradiction. **BLOCKED** identifies a missing prerequisite, permission or required observation.
-- Report each selected scenario by qualified ID with expected and actual behavior and evidence links. A toast alone cannot establish persisted state. Report suite totals, exploration findings and cleanup outcomes. Distinguish prior evidence from this session and redact credentials and unrelated data.
+- Report each selected scenario by its qualified `<charter-id>/<scenario-id>` with expected and actual behavior and evidence links. A toast alone cannot establish persisted state. Report suite totals, exploration findings and cleanup outcomes. Distinguish prior evidence from this session and redact credentials and unrelated data.
 - Do not modify product code, rewrite acceptance criteria, or publish issues or pull requests as part of a run.

@@ -2,7 +2,7 @@
 
 - **Title**
 - **Kind** — Conformance failure, exploratory finding, or simulation
-- **Context** — Charter/scenario, run ID, checkout and product revision, environment, browser, fixture
+- **Context** — Charter ID or qualified scenario ID, run ID, checkout and product revision, environment, browser, fixture
 - **Steps and inputs**
 - **Expected behavior** — Link the charter or contract
 - **Actual behavior and user impact**

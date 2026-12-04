@@ -6,6 +6,36 @@ Run selected charters serially in index order in one isolated Compose project. F
 
 For individually selected scenarios, use the charter's prerequisite table and verify fixture identities before use. Run only expressly allowed fixture setup. If a prerequisite is missing, record BLOCKED and explain what is needed. Do not run an unselected scenario as implicit setup or cleanup. Independently authorized housekeeping of run-owned fixtures is recorded as cleanup activity and does not add a scenario verdict.
 
+## Charter and scenario IDs
+
+Use concise, descriptive lowercase words separated by hyphens. Each charter has one ID across all milestones. Different charters have different IDs. A scenario ID is unique within its charter. Use the qualified form `<charter-id>/<scenario-id>` in requests, run records and reports, for example `catalog-lifecycle/create` or `schema-lifecycle/rename`. Use a short action or outcome for the scenario ID.
+
+Keep IDs stable when a charter or scenario moves to another milestone, changes order, or receives wording edits. Assign a new ID when introducing a distinct charter or check. Retired IDs stay reserved. Keep the milestone and revision as separate fields.
+
+### Historical ID mapping
+
+Historical evidence and checkpoints retain their original IDs. Use this mapping to compare records and cite the original evidence under its recorded ID. Keep an older run on its recorded revision and plan when resuming.
+
+| Historical ID | Current ID |
+| --- | --- |
+| `UC-001` | `catalog-lifecycle` |
+| `UC-002` | `schema-lifecycle` |
+| `UC-001/T01` | `catalog-lifecycle/open-list` |
+| `UC-001/T02` | `catalog-lifecycle/create` |
+| `UC-001/T03` | `catalog-lifecycle/reject-duplicate` |
+| `UC-001/T04` | `catalog-lifecycle/reject-empty-name` |
+| `UC-001/T05` | `catalog-lifecycle/reject-invalid-name` |
+| `UC-001/T06` | `catalog-lifecycle/revisit` |
+| `UC-001/T07` | `catalog-lifecycle/restart-persistence` |
+| `UC-001/T08` | `catalog-lifecycle/delete` |
+| `UC-002/S01` | `schema-lifecycle/create` |
+| `UC-002/S02` | `schema-lifecycle/reject-duplicate` |
+| `UC-002/S03` | `schema-lifecycle/rename` |
+| `UC-002/S04` | `schema-lifecycle/revisit` |
+| `UC-002/S05` | `schema-lifecycle/delete` |
+
+Setup and exploratory activities are separate from conformance scenarios. For historical auxiliary activities, associate the charter prefix using the mapping and retain the activity ID recorded by that run.
+
 ## Local Compose setup
 
 Read [ui-new/AGENTS.md](../../AGENTS.md) and the [Containers instructions](../../README.md#containers) in the product checkout. Use Docker Compose v2 with BuildKit and network access to the Buf Schema Registry for builds. Use a local engine, a unique project with its own volumes, and unused loopback ports. The `storage-init` job updates fixed names on its target server.
