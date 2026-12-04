@@ -274,9 +274,7 @@ public class SchemaRepository {
               });
           properties.putAll(updates);
 
-          PropertyRepository.findProperties(session, schemaInfoDAO.getId(), Constants.SCHEMA)
-              .forEach(session::remove);
-          session.flush();
+          removePropertyRows(session, schemaInfoDAO.getId(), fullName);
           PropertyDAO.from(properties, schemaInfoDAO.getId(), Constants.SCHEMA)
               .forEach(session::persist);
           Map<String, Object> changes = new HashMap<>();
@@ -289,6 +287,21 @@ public class SchemaRepository {
         "Failed to update schema properties",
         /* readOnly= */ false,
         Optional.of(TRANSACTION_READ_COMMITTED));
+  }
+
+  /**
+   * Removes the schema's property rows and flushes. The rows can be locked by a concurrent delete
+   * of the schema, so a deadlock or lock timeout here is reported as a retryable 503.
+   */
+  private void removePropertyRows(Session session, UUID schemaId, String fullName) {
+    RepositoryUtils.unavailableOnLockFailure(
+        "schema " + fullName,
+        () -> {
+          PropertyRepository.findProperties(session, schemaId, Constants.SCHEMA)
+              .forEach(session::remove);
+          session.flush();
+          return null;
+        });
   }
 
   public SchemaInfo updateSchema(String fullName, UpdateSchema updateSchema) {
@@ -336,9 +349,7 @@ public class SchemaRepository {
             changes.put("name", updateSchema.getNewName());
           }
           if (updateSchema.getProperties() != null && !updateSchema.getProperties().isEmpty()) {
-            PropertyRepository.findProperties(session, schemaInfoDAO.getId(), Constants.SCHEMA)
-                .forEach(session::remove);
-            session.flush();
+            removePropertyRows(session, schemaInfoDAO.getId(), fullName);
             PropertyDAO.from(updateSchema.getProperties(), schemaInfoDAO.getId(), Constants.SCHEMA)
                 .forEach(session::persist);
           }

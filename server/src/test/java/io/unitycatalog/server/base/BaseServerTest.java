@@ -1,5 +1,7 @@
 package io.unitycatalog.server.base;
 
+import static org.assertj.core.api.Assertions.assertThat;
+
 import com.linecorp.armeria.server.ServerPortBindException;
 import io.unitycatalog.server.UnityCatalogServer;
 import io.unitycatalog.server.persist.utils.FileOperations;
@@ -19,10 +21,16 @@ import java.util.Properties;
 import java.util.UUID;
 import java.util.concurrent.Callable;
 import java.util.concurrent.CompletionException;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
 import java.util.function.Consumer;
 import java.util.stream.Stream;
 import lombok.SneakyThrows;
 import org.hibernate.Session;
+import org.hibernate.Transaction;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.io.TempDir;
@@ -233,5 +241,43 @@ public abstract class BaseServerTest {
   protected static void setColumn(
       Session session, Class<?> entity, UUID id, String attribute, Object value) {
     TestDatabase.setColumn(session, entity, id, attribute, value);
+  }
+
+  /**
+   * Runs {@code operation} against a delete of the {@code parentEntity} row {@code id} that removes
+   * the property rows before the parent row, as the repositories' deletes do. The operation locks
+   * the parent first, so the two deadlock; the delete is the one that is rolled back if the
+   * database picks it, and the operation's own failure is thrown.
+   */
+  protected void runDeadlockedWithHeldDelete(Class<?> parentEntity, UUID id, Callable<?> operation)
+      throws Exception {
+    ExecutorService executor = Executors.newSingleThreadExecutor();
+    try (Session held = testDatabase.sessionFactory().openSession()) {
+      Transaction transaction = held.beginTransaction();
+      held.createMutationQuery("delete from PropertyDAO where entityId = :id")
+          .setParameter("id", id)
+          .executeUpdate();
+      Future<?> running = executor.submit(operation);
+      long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(30);
+      while (!testDatabase.hasLockWaiter() && !running.isDone()) {
+        assertThat(System.nanoTime()).isLessThan(deadline);
+        Thread.sleep(100);
+      }
+      try {
+        held.createMutationQuery("delete from " + parentEntity.getSimpleName() + " where id = :id")
+            .setParameter("id", id)
+            .executeUpdate();
+        transaction.commit();
+      } catch (RuntimeException e) {
+        transaction.rollback();
+      }
+      try {
+        running.get(30, TimeUnit.SECONDS);
+      } catch (ExecutionException e) {
+        throw (Exception) e.getCause();
+      }
+    } finally {
+      executor.shutdownNow();
+    }
   }
 }

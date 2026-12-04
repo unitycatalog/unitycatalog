@@ -290,4 +290,24 @@ public abstract class BaseSchemaCRUDTest extends BaseSchemaCRUDTestEnv {
     assertThat(schemaOperations.getSchema(TestUtils.SCHEMA_FULL_NAME).getProperties())
         .isEqualTo(Map.of("c", "3"));
   }
+
+  /** A properties update that loses a deadlock against a schema delete is retryable (503). */
+  @Test
+  public void propertiesUpdateDeadlockingWithADeleteIsUnavailable() throws Exception {
+    UUID id = UUID.fromString(createCatalogAndSchema(Optional.empty()).getSchemaId());
+    schemaOperations.updateSchema(
+        TestUtils.SCHEMA_FULL_NAME, new UpdateSchema().properties(Map.of("a", "1")));
+
+    TestUtils.assertApiException(
+        () ->
+            runDeadlockedWithHeldDelete(
+                SchemaInfoDAO.class,
+                id,
+                () ->
+                    schemaOperations.updateSchema(
+                        TestUtils.SCHEMA_FULL_NAME,
+                        new UpdateSchema().properties(Map.of("b", "2")))),
+        ErrorCode.UNAVAILABLE,
+        "retry");
+  }
 }

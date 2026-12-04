@@ -2599,4 +2599,62 @@ public class IcebergRestCatalogTest extends BaseServerTest {
         .containsEntry("a", "1")
         .doesNotContainKey("c");
   }
+
+  /**
+   * A namespace property update that loses a deadlock against a schema delete, which removes the
+   * property rows before the schema row, is retryable (503), not an internal error.
+   */
+  @Test
+  public void namespacePropertyUpdateDeadlockingWithASchemaDeleteIsUnavailable() throws Exception {
+    catalogOperations.createCatalog(new CreateCatalog().name(TestUtils.CATALOG_NAME));
+    UUID schemaId =
+        UUID.fromString(
+            schemaOperations
+                .createSchema(
+                    new CreateSchema()
+                        .catalogName(TestUtils.CATALOG_NAME)
+                        .name(TestUtils.SCHEMA_NAME)
+                        .properties(Map.of("a", "1")))
+                .getSchemaId());
+
+    ExecutorService executor = Executors.newSingleThreadExecutor();
+    try (Session held = testDatabase.sessionFactory().openSession()) {
+      Transaction transaction = held.beginTransaction();
+      held.createMutationQuery("delete from PropertyDAO where entityId = :id")
+          .setParameter("id", schemaId)
+          .executeUpdate();
+      Future<?> update =
+          executor.submit(
+              () ->
+                  icebergClient.updateNamespaceProperties(
+                      TestUtils.CATALOG_NAME,
+                      TestUtils.SCHEMA_NAME,
+                      UpdateNamespacePropertiesRequest.builder().update("c", "3").build()));
+      long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(30);
+      while (!testDatabase.hasLockWaiter() && !update.isDone()) {
+        assertThat(System.nanoTime()).isLessThan(deadline);
+        Thread.sleep(100);
+      }
+      try {
+        held.createMutationQuery("delete from SchemaInfoDAO where id = :id")
+            .setParameter("id", schemaId)
+            .executeUpdate();
+        transaction.commit();
+      } catch (RuntimeException e) {
+        transaction.rollback();
+      }
+      TestUtils.assertIcebergApiException(
+          () -> {
+            try {
+              update.get(30, TimeUnit.SECONDS);
+            } catch (ExecutionException e) {
+              throw (Exception) e.getCause();
+            }
+          },
+          503,
+          "retry");
+    } finally {
+      executor.shutdownNow();
+    }
+  }
 }

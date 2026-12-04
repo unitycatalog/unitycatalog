@@ -216,9 +216,15 @@ public class CatalogRepository {
             changes.put("comment", updateCatalog.getComment());
           }
           if (updateCatalog.getProperties() != null && !updateCatalog.getProperties().isEmpty()) {
-            PropertyRepository.findProperties(session, catalogInfoDAO.getId(), Constants.CATALOG)
-                .forEach(session::remove);
-            session.flush();
+            RepositoryUtils.unavailableOnLockFailure(
+                "catalog " + name,
+                () -> {
+                  PropertyRepository.findProperties(
+                          session, catalogInfoDAO.getId(), Constants.CATALOG)
+                      .forEach(session::remove);
+                  session.flush();
+                  return null;
+                });
             PropertyDAO.from(
                     updateCatalog.getProperties(), catalogInfoDAO.getId(), Constants.CATALOG)
                 .forEach(session::persist);
