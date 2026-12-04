@@ -5,6 +5,7 @@ import static org.assertj.core.api.Assertions.assertThatCode;
 import static org.assertj.core.api.Assertions.assertThatExceptionOfType;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.assertj.core.api.Assertions.catchThrowable;
+import static org.assertj.core.api.Assertions.catchThrowableOfType;
 import static org.assertj.core.api.Assertions.fail;
 import static org.assertj.core.api.Assertions.tuple;
 import static org.mockito.AdditionalAnswers.delegatesTo;
@@ -732,6 +733,70 @@ public class OwnershipRepositoryTest {
     authorizer.reloadAuthorizations();
     assertThat(authorizer.listAuthorizations(firstId, targetId)).containsExactly(Privileges.OWNER);
     assertThat(authorizer.listAuthorizations(secondId, targetId)).isEmpty();
+  }
+
+  @Test
+  void volumeTransferLosingToRenameKeepsOwnerAndPolicy() throws Exception {
+    UUID schemaId = UUID.randomUUID();
+    UUID volumeId = UUID.randomUUID();
+    sessionFactory.inTransaction(
+        session -> {
+          session.persist(
+              SchemaInfoDAO.builder()
+                  .id(schemaId)
+                  .name("schema")
+                  .catalogId(resourceId)
+                  .owner(FIRST_OWNER)
+                  .createdAt(new Date())
+                  .build());
+          session.persist(
+              VolumeInfoDAO.builder()
+                  .id(volumeId)
+                  .name("target")
+                  .schemaId(schemaId)
+                  .owner(FIRST_OWNER)
+                  .createdAt(new Date())
+                  .storageLocation("s3://test-bucket/volume")
+                  .volumeType("EXTERNAL")
+                  .build());
+        });
+    authorizer.grantAuthorization(firstId, volumeId, Privileges.OWNER);
+
+    // The transfer takes the row lock by ID, so it waits behind the rename and then finds the
+    // volume gone under its old name; the whole transaction, policy change included, rolls back.
+    BaseException e =
+        catchThrowableOfType(
+            BaseException.class,
+            () ->
+                database.runBlockedByHeldWrite(
+                    held ->
+                        TestDatabase.setColumn(
+                            held, VolumeInfoDAO.class, volumeId, "name", "renamed"),
+                    () -> {
+                      try (SafeCloseable ignored =
+                          ServiceRequestContext.of(HttpRequest.of(HttpMethod.PATCH, "/")).push()) {
+                        return repositories
+                            .getVolumeRepository()
+                            .updateVolume(
+                                CATALOG + ".schema.target",
+                                new UpdateVolumeRequestContent().owner(SECOND_OWNER));
+                      }
+                    }));
+
+    assertThat(e).isNotNull();
+    assertThat(e.getErrorCode()).isEqualTo(ErrorCode.NOT_FOUND);
+    String storedOwner =
+        sessionFactory.fromSession(
+            session ->
+                session
+                    .createSelectionQuery(
+                        "select owner from VolumeInfoDAO where id = :id", String.class)
+                    .setParameter("id", volumeId)
+                    .getSingleResult());
+    assertThat(storedOwner).isEqualTo(FIRST_OWNER);
+    authorizer.reloadAuthorizations();
+    assertThat(authorizer.listAuthorizations(firstId, volumeId)).containsExactly(Privileges.OWNER);
+    assertThat(authorizer.listAuthorizations(secondId, volumeId)).isEmpty();
   }
 
   @Test
