@@ -41,9 +41,9 @@ final class S3CredPropsBuilder extends CredPropsBuilder {
 
   @Override
   protected void setS3EndpointKeys(List<GenericCredential> credentials) {
-    // S3A takes one endpoint and region per bucket, so all credentials for a bucket must agree,
-    // including AWS S3 ones (no endpoint): an endpoint set for the bucket would also take their
-    // paths to the other storage.
+    // S3A takes one endpoint, region and path style per bucket, so all credentials for a bucket
+    // must agree, including AWS S3 ones (no endpoint): an endpoint set for the bucket would also
+    // take their paths to the other storage.
     Map<String, AwsCredential> byBucket = new HashMap<>();
     // Without renewal only a single credential's keys are set, so several with keys for
     // S3-compatible storage would reach it with the engine's own keys; and only a
@@ -86,7 +86,7 @@ final class S3CredPropsBuilder extends CredPropsBuilder {
       // At bucket scope too, since a bucket option in the engine's configuration overrides the
       // global one; the engine's own keys stay in use when no keys are vended.
       String bucketScope = "fs.s3a.bucket." + bucket;
-      set(bucketScope + ".path.style.access", "true");
+      set(bucketScope + ".path.style.access", String.valueOf(aws.isS3PathStyle()));
       // As the global keys: the vended provider with renewal, otherwise a single credential's keys.
       if (aws.hasKeys()) {
         if (isRenewCredEnabled()) {
@@ -126,7 +126,8 @@ final class S3CredPropsBuilder extends CredPropsBuilder {
     Preconditions.checkArgument(
         other == null
             || (Objects.equals(other.s3Endpoint(), aws.s3Endpoint())
-                && Objects.equals(other.s3Region(), aws.s3Region())),
+                && Objects.equals(other.s3Region(), aws.s3Region())
+                && other.isS3PathStyle() == aws.isS3PathStyle()),
         "Paths %s and %s of bucket %s are on different storage (%s and %s); one session can"
             + " reach a bucket name on only one storage",
         other == null ? null : other.prefix(),
@@ -147,6 +148,7 @@ final class S3CredPropsBuilder extends CredPropsBuilder {
     set(
         UCHadoopConfConstants.UC_VENDED_S3_REGION_PREFIX + bucket,
         Objects.toString(aws.s3Region(), ""));
+    set(UCHadoopConfConstants.UC_VENDED_S3_PATH_STYLE_PREFIX + bucket, aws.s3PathStyleRecord());
     set(
         UCHadoopConfConstants.UC_VENDED_S3_KEYS_PREFIX + bucket,
         String.valueOf(vendedKeysSign(bucket, aws, credentialCount)));
@@ -199,19 +201,6 @@ final class S3CredPropsBuilder extends CredPropsBuilder {
   }
 
   /**
-   * Whether the engine's configuration sets {@code key} itself: a value only from Hadoop's
-   * defaults, such as S3A's default provider list, which reads the keys set here, is not the
-   * engine's own.
-   */
-  private boolean engineSets(String key) {
-    if (hadoopConf().get(key) == null) {
-      return false;
-    }
-    String[] sources = hadoopConf().getPropertySources(key);
-    return sources == null || !Arrays.stream(sources).allMatch("core-default.xml"::equals);
-  }
-
-  /**
    * @return the S3A provider that reads a fixed key pair, with its session token if it has one
    */
   static String fixedKeysProvider(String sessionToken) {
@@ -224,7 +213,9 @@ final class S3CredPropsBuilder extends CredPropsBuilder {
     if (aws.s3Endpoint() == null) {
       return "AWS S3";
     }
-    return aws.s3Region() == null ? aws.s3Endpoint() : aws.s3Endpoint() + " in " + aws.s3Region();
+    String name =
+        aws.s3Region() == null ? aws.s3Endpoint() : aws.s3Endpoint() + " in " + aws.s3Region();
+    return aws.isS3PathStyle() ? name : name + ", virtual-hosted";
   }
 
   @Override
@@ -250,6 +241,7 @@ final class S3CredPropsBuilder extends CredPropsBuilder {
     // Empty when absent, so that a value already configured is not used.
     set(UCHadoopConfConstants.S3A_INIT_S3_ENDPOINT, Objects.toString(aws.s3Endpoint(), ""));
     set(UCHadoopConfConstants.S3A_INIT_S3_REGION, Objects.toString(aws.s3Region(), ""));
+    set(UCHadoopConfConstants.S3A_INIT_S3_PATH_STYLE, aws.s3PathStyleRecord());
     // Expiration may be absent (e.g. a static token provider), so write the key only when set.
     if (aws.expirationTimeMillis() != null) {
       set(
@@ -259,21 +251,26 @@ final class S3CredPropsBuilder extends CredPropsBuilder {
   }
 
   @Override
-  protected void setInitFixedCredKeys(GenericCredential cred) {
+  protected Map<String, String> initFixedCredKeys(GenericCredential cred) {
     Preconditions.checkArgument(
         cred instanceof AwsCredential,
         "Expected AwsCredential, but got %s",
         cred.getClass().getSimpleName());
     AwsCredential aws = (AwsCredential) cred;
     if (!aws.hasKeys() || aws.s3Endpoint() != null) {
-      // Only the S3 endpoint is vended, so the engine's own keys stay in place; or the keys are
-      // for S3-compatible storage, set at the scope of its bucket only.
-      return;
+      // Only the location's settings (endpoint, region, path style) are vended, so the engine's
+      // own keys stay in place; or the keys are for S3-compatible storage, set at the scope of its
+      // bucket only.
+      return Map.of();
     }
-    set(S3A_ACCESS_KEY, aws.accessKeyId());
-    set(S3A_SECRET_KEY, aws.secretAccessKey());
-    // Empty for a key pair, so that a session token already in the configuration is not paired
-    // with the vended keys.
-    set(S3A_SESSION_TOKEN, aws.sessionToken() != null ? aws.sessionToken() : "");
+    return Map.of(
+        S3A_ACCESS_KEY,
+        aws.accessKeyId(),
+        S3A_SECRET_KEY,
+        aws.secretAccessKey(),
+        // Empty for a key pair, so that a session token already in the configuration is not
+        // paired with the vended keys.
+        S3A_SESSION_TOKEN,
+        aws.sessionToken() != null ? aws.sessionToken() : "");
   }
 }

@@ -106,6 +106,17 @@ public class ExternalLocationUtils {
   private static final List<SecurableType> MANAGED_SECURABLE_TYPE_CONTAINERS =
       List.of(SecurableType.CATALOG, SecurableType.SCHEMA);
 
+  private static final String FORCE_HINT = "Set force to true to skip this check.";
+
+  /**
+   * Securables that store data under an external location and get credentials from it. Uncommitted
+   * staging tables are left out, unlike in the create-time overlap check, because orphaned staging
+   * rows are never removed and would keep the location in use forever.
+   */
+  private static final List<SecurableType> STORAGE_USER_TYPES =
+      Stream.concat(DATA_SECURABLE_TYPES.stream(), MANAGED_SECURABLE_TYPE_CONTAINERS.stream())
+          .toList();
+
   /**
    * For a input URL, find out the actual owner securables of the URL.
    *
@@ -280,28 +291,47 @@ public class ExternalLocationUtils {
         /* readOnly= */ true);
   }
 
+  /** The external location covering a path, and its storage credential. */
+  public record LocationCredential(ExternalLocationDAO location, CredentialDAO credential) {}
+
   /**
-   * Finds the storage credential associated with the external location that covers the given path.
+   * Finds the external location that covers the given path, and its storage credential.
    *
    * <p>This method looks up external locations whose URL is a parent of or equals the given path,
-   * then returns the storage credential associated with that external location. The credential can
-   * be used to vend a temporary credential for data access.
+   * then returns that external location with its storage credential. The credential can be used to
+   * vend a temporary credential for data access; the location holds the storage's S3 endpoint for
+   * S3-compatible storage.
+   *
+   * <p>Both are read from one snapshot ({@link TransactionManager#snapshotIsolation}), so a
+   * concurrent update can never pair the location with a credential from another committed state,
+   * such as a credential of another type after the location moved to a new one.
    *
    * @param url the storage path to find credentials for (e.g., s3://bucket/path/to/data)
-   * @return the storage credential if an external location covers this path, empty otherwise
+   * @return the location and its credential if an external location covers this path, empty
+   *     otherwise
    * @throws BaseException with INTERNAL if multiple external locations cover the path (invalid
    *     state), or if the credential referenced by the external location was deleted
    */
-  public Optional<CredentialDAO> getExternalLocationCredentialDaoForPath(NormalizedURL url) {
-    return TransactionManager.executeWithTransaction(
-        sessionFactory,
-        session -> getExternalLocationCredentialDaoForPath(session, url),
-        "Failed to get storage credential by URL",
-        /* readOnly= */ true);
+  public Optional<LocationCredential> getExternalLocationCredentialForPath(NormalizedURL url) {
+    return getExternalLocationCredentialForPath(url, () -> {});
   }
 
-  private Optional<CredentialDAO> getExternalLocationCredentialDaoForPath(
-      Session session, NormalizedURL url) {
+  /**
+   * Like {@link #getExternalLocationCredentialForPath(NormalizedURL)}, running {@code
+   * afterLocationRead} between reading the location and reading its credential.
+   */
+  Optional<LocationCredential> getExternalLocationCredentialForPath(
+      NormalizedURL url, Runnable afterLocationRead) {
+    return TransactionManager.executeWithTransaction(
+        sessionFactory,
+        session -> getExternalLocationCredentialForPath(session, url, afterLocationRead),
+        "Failed to get storage credential by URL",
+        /* readOnly= */ true,
+        Optional.of(TransactionManager.snapshotIsolation(sessionFactory)));
+  }
+
+  private Optional<LocationCredential> getExternalLocationCredentialForPath(
+      Session session, NormalizedURL url, Runnable afterLocationRead) {
     // Get the external location
     // Find out the external location that covers the input URL. Either the external location is
     // a parent path of input URL, or is the same URL.
@@ -329,8 +359,9 @@ public class ExternalLocationUtils {
     }
 
     // Get the credential that is assigned to the external location
-    UUID credentialId = externalLocationDAOs.get(0).getCredentialId();
-    CredentialDAO credentialDAO = session.get(CredentialDAO.class, credentialId);
+    ExternalLocationDAO location = externalLocationDAOs.get(0);
+    afterLocationRead.run();
+    CredentialDAO credentialDAO = session.get(CredentialDAO.class, location.getCredentialId());
     if (credentialDAO == null) {
       throw new BaseException(
           ErrorCode.INTERNAL,
@@ -339,7 +370,7 @@ public class ExternalLocationUtils {
                   + "that covers this path with a new credential.",
               url));
     }
-    return Optional.of(credentialDAO);
+    return Optional.of(new LocationCredential(location, credentialDAO));
   }
 
   /**
@@ -610,6 +641,102 @@ public class ExternalLocationUtils {
   public static void validateNotOverlapWithManagedStorage(Session session, NormalizedURL url) {
     validateNotSameOrUnderManagedStoragePrefix(url);
     validateNotAboveManagedStorage(session, url);
+  }
+
+  /**
+   * Validates that an external location at the given URL is not in use, so that removing the URL
+   * from it does not leave anything without credentials. It is in use when:
+   *
+   * <ul>
+   *   <li>a storage cleanup is pending above, at, or under the URL
+   *   <li>a table, volume, or registered model is stored at or under the URL
+   *   <li>a catalog or schema keeps its managed storage under the URL
+   * </ul>
+   *
+   * @param session the caller's Hibernate session
+   * @param url the URL of the external location
+   * @throws BaseException with FAILED_PRECONDITION for a pending cleanup, INVALID_ARGUMENT
+   *     otherwise
+   */
+  public static void validateExternalLocationNotInUse(Session session, NormalizedURL url) {
+    LocationUse use = findLocationUse(session, url);
+    if (use.pendingCleanup()) {
+      throw new BaseException(
+          ErrorCode.FAILED_PRECONDITION,
+          "Input path overlaps pending storage cleanup. " + FORCE_HINT);
+    }
+    use.storageUser()
+        .ifPresent(
+            user -> {
+              throw new BaseException(
+                  ErrorCode.INVALID_ARGUMENT,
+                  "External location still used by " + user + ". " + FORCE_HINT);
+            });
+  }
+
+  /**
+   * What keeps an external location at a URL in use, as checked by {@link
+   * #validateExternalLocationNotInUse}.
+   *
+   * @param pendingCleanup whether a storage cleanup is pending above, at, or under the URL
+   * @param storageUser the first securable found that stores data at or under the URL, such as
+   *     {@code volume '<id>'} or {@code a catalog}
+   */
+  public record LocationUse(boolean pendingCleanup, Optional<String> storageUser) {
+    public boolean inUse() {
+      return pendingCleanup || storageUser.isPresent();
+    }
+  }
+
+  /**
+   * Finds what keeps an external location at the URL in use, without throwing merely because the
+   * location is in use.
+   */
+  public static LocationUse findLocationUse(Session session, NormalizedURL url) {
+    return new LocationUse(hasPendingCleanupOverlap(session, url), findStorageUser(session, url));
+  }
+
+  private static Optional<String> findStorageUser(Session session, NormalizedURL url) {
+    return getAllEntityDAOsWithURLOverlap(
+            session,
+            url,
+            STORAGE_USER_TYPES,
+            /* limit= */ 1,
+            /* includeParent= */ false,
+            /* includeSelf= */ true,
+            /* includeSubdir= */ true)
+        .stream()
+        .findAny()
+        .map(pair -> describeStorageUser(pair.getLeft(), pair.getRight().getId()));
+  }
+
+  /**
+   * Catalogs and schemas are named by type only, so a caller who can manage the location but not
+   * see the catalog or schema doesn't learn its ID.
+   */
+  private static String describeStorageUser(SecurableType type, UUID id) {
+    return MANAGED_SECURABLE_TYPE_CONTAINERS.contains(type)
+        ? "a " + type
+        : String.format("%s '%s'", type, id);
+  }
+
+  /**
+   * Returns whether an external location moved from {@code currentUrl} to {@code newUrl} still
+   * covers everything under {@code currentUrl}, which holds when the new URL is the same or a
+   * parent. A narrowed or unrelated URL does not, so the in-use check applies to it.
+   */
+  public static boolean stillCovers(NormalizedURL newUrl, NormalizedURL currentUrl) {
+    return currentUrl.equals(newUrl) || getParentPathsList(currentUrl).contains(newUrl);
+  }
+
+  /** Returns whether the parent paths of {@code url} can be built, which fails for s3:///. */
+  public static boolean canBuildParentPaths(NormalizedURL url) {
+    try {
+      getParentPathsList(url);
+      return true;
+    } catch (IllegalArgumentException e) {
+      return false;
+    }
   }
 
   /**

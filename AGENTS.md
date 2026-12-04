@@ -86,6 +86,7 @@ Key points: HTTP verb annotations (`@Post`, `@Get`, `@Patch`, `@Delete`) with `@
 | `connectors/spark/` | The Apache Spark connector (Scala). |
 | `connectors/hadoop/` | The Hadoop connector. |
 | `examples/cli/` | The `uc` command-line client. |
+| `examples/sample-database/` | Builds the sample H2 database (`etc/db/h2db.mv.db`) that the quickstart examples use. |
 | `integration-tests/` | Cross-module and end-to-end tests. |
 | `ui/` | The web UI (React, built with Yarn / Node). |
 | `docs/` | User documentation, published with MkDocs (`mkdocs.yml`). |
@@ -94,7 +95,7 @@ Key points: HTTP verb annotations (`@Post`, `@Get`, `@Patch`, `@Delete`) with `@
 
 Server internal packages (`server/src/main/java/io/unitycatalog/server/`): `service/` (request handlers), `persist/` (repositories, DAOs, transactions), `auth/` (authorization), `security/` (authentication: JWT and security context), `delta/` (Delta integration), `exception/` (error types and handlers), `utils/` (config and shared helpers). Tests mirror this under `server/src/test/...`, with `base/` holding the shared test base classes (`BaseServerTest`, `BaseCRUDTest`) and per-domain extensions.
 
-sbt projects: `server`, `serverShaded`, `client`, `pythonClient`, `controlApi`, generated model projects (`serverModels`, `controlModels`), `apiDocs`, `cli`, `spark`, `hadoop`, `integrationTests`, and the aggregate `root`.
+sbt projects: `server`, `serverShaded`, `client`, `pythonClient`, `controlApi`, generated model projects (`serverModels`, `controlModels`), `apiDocs`, `cli`, `sampleDatabase`, `spark`, `hadoop`, `integrationTests`, and the aggregate `root`.
 
 ## Domain and authorization model
 
@@ -191,6 +192,15 @@ Server configuration is read through `ServerProperties` (`server/src/main/java/i
 - **Spark connector** (`connectors/spark`, Scala): entry point `io.unitycatalog.spark.UCSingleCatalog` (extends Spark's `StagingTableCatalog`), which talks to the server through the Java client. Connector changes must hold up across the supported Spark and Delta versions (see the CI matrix); do not rely on a single-version assumption.
 - **CLI** (`examples/cli`): the `uc` command, built on the Java client.
 
+## Adding a new data type
+
+Adding a column or function type touches the following layers, in dependency order:
+
+- **OpenAPI & migrations:** append to the end of `ColumnTypeName` in `api/all.yaml` (never insert in the middle—`uc_functions` and `uc_function_params` persist it as JPA ordinals) and run `build/sbt generate`. Widen the ordinal `CHECK` constraints across H2, PostgreSQL, and MySQL in new Flyway steps (add wider before dropping narrower), then run `build/sbt updateSchemaDumps` (see "Persistence and transactions").
+- **Server APIs:** map the type in `utils/ColumnUtils.java` (and `service/delta/DeltaSchemaEvolutionValidator.java` if wire normalization matters) for the UC Delta API, and in `service/iceberg/IcebergSchemaConverter.java` for Iceberg REST (rejecting unsupported type parameters explicitly).
+- **Spark connector (`connectors/spark/`):** update `UCColumnConversions.java` and `UCSingleCatalog.scala`. Put types that only exist in newer Spark versions behind `src/main/scala-shims/` (`project/spark-versions.json`) and test across all supported Spark versions.
+- **CLI, UI, and docs:** update `examples/cli/` (`CliUtils`, `DeltaKernelUtils`, `DeltaKernelReadUtils`), `ui-new/` (`proto/uc/v1/common.proto`, `server/src/mapping.rs`), `ui/src/types/api/catalog.gen.ts` (`bun run generate:catalog`), and `docs/usage/`.
+
 ## Coding conventions
 
 Concrete review expectations for this repository:
@@ -214,6 +224,7 @@ Concrete review expectations for this repository:
 - **Cover the branches.** Every new branch, error path, and boundary (empty, zero, negative, invalid, concurrent) needs a case. For combinations of boolean conditions, cover the combinations, not just one. Test both the enabled and disabled paths of any flag or capability that guards behavior.
 - **Do not generate test bloat; reuse setup.** Do not add heavy tests for trivial data-holder classes with no logic. Do not repeat identical setup in every method: hoist shared setup into `@BeforeEach` and extend the shared base test classes (`BaseServerTest`, `BaseCRUDTest`) rather than re-creating their scaffolding, and reserve `@BeforeAll` for a genuinely immutable, expensive fixture. Collapse several near-identical cases that do not mutate state into one parameterized test, or one method that walks a list of input/expected pairs, instead of copy-pasting a method per input. Object, client, and server setup is expensive, and slow or bloated suites get flagged in review.
 - **Stack:** JUnit 5 (`@BeforeEach`/`@AfterEach`/`@TempDir`), servers bound to a random port per test, schema reset between tests. Integration tests spanning server plus a client or connector go in `integration-tests/`.
+- **Leave the checkout clean.** A test writes files under `@TempDir` or `target/`, never elsewhere in the repository; the unit test CI action fails when the tests leave a new or changed file that git does not ignore. Under any `etc/conf` it is stricter: it also fails on a new file that git ignores, such as the signing keys and `token.txt` a server writes, and on an edited or deleted tracked file; give a test server its own `configurationFolder` under `@TempDir`, as `BaseServerTest` and `TestServer.start` do. A test that starts a child JVM with the test classpath passes on `-Djacoco-agent.destfile` when it is set, or the child writes `jacoco.exec` to the working directory.
 - **S3-compatible storage:** `s3://` paths in tests use emulated storage by default. `build/sbt testMinIO` (also `testSeaweedFS`, `testRustFS`, `testCeph`, `testGarage`, `testCephStaticKey` and `testGarageStaticKey`, or `UC_TEST_STORAGE=<storage>`, one of `SupportedStorage`) runs every project's tests on that storage in Docker; tests that need real storage skip without it, and `S3CompatibleCredentialScopeTest` also skips on storage without STS, whose keys carry no session policy.
 
 ## Contribution workflow

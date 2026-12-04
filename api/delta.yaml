@@ -47,7 +47,7 @@ tags:
   - name: DeltaTemporaryCredentials
     description: |
       Temporary credential vending for accessing table data in cloud storage.
-      Credentials are scoped by operation level (READ or READ_WRITE). EXPERIMENTAL: a key pair
+      Credentials are scoped by operation level (READ or READ_WRITE). A key pair
       without `s3.session-token`, for S3-compatible storage, is not narrowed to it (see
       `s3.endpoint`).
 
@@ -361,7 +361,7 @@ paths:
           in: query
           description: |
             The operation the request is authorized for. Session credentials are narrowed to it;
-            EXPERIMENTAL: a key pair without `s3.session-token` is not (see `s3.endpoint`).
+            a key pair without `s3.session-token` is not (see `s3.endpoint`).
           required: true
           schema:
             $ref: '#/components/schemas/DeltaCredentialOperation'
@@ -614,19 +614,25 @@ components:
             s3.endpoint:
               type: string
               description: |
-                EXPERIMENTAL. S3 API endpoint of the S3-compatible storage holding the prefix, for
-                example `https://minio.example.com:9000`: the `s3_endpoint` of the storage credential
-                of the external location covering the prefix. Requests to it always use path-style
-                addressing. Absent for AWS S3. When that credential does not vend keys, this and
-                `client.region` are the only S3 keys set, and the client brings its own. A key pair
-                without `s3.session-token`, and the client's own keys, are not narrowed to the
-                requested operation or prefix; only session credentials are. A client that does not
-                support this key must not use the credential, and must not send its requests to AWS
-                S3.
+                S3 API endpoint of the S3-compatible storage holding the prefix, for example
+                `https://minio.example.com:9000`: the `endpoint` of the external location covering
+                the prefix, addressed as `s3.path-style-access` says. Absent for AWS S3. When the
+                credential vends no keys, this, `client.region` and `s3.path-style-access` are
+                the only S3 keys set, and the client brings its own. A key pair without
+                `s3.session-token`, and the client's own keys, are not narrowed to the requested
+                operation or prefix; only session credentials are. A client that does not support
+                this key must not use the credential, and must not send its requests to AWS S3.
             client.region:
               type: string
               description: |
-                EXPERIMENTAL. Region to sign S3 requests with, set together with `s3.endpoint`.
+                Region to sign S3 requests with, set together with `s3.endpoint`.
+            s3.path-style-access:
+              type: boolean
+              description: |
+                Whether requests to `s3.endpoint` name the bucket in the path
+                (`<endpoint>/<bucket>/<key>`), rather than in the host name
+                (`<bucket>.<endpoint host>/<key>`), as the external location covering the prefix
+                says. Set together with `s3.endpoint`.
             azure.sas-token:
               type: string
               description: Azure SAS (Shared Access Signature) token
@@ -634,13 +640,15 @@ components:
               type: string
               description: GCP OAuth token
         expiration-time-ms:
-          type: integer
+          type: [integer, "null"]
           format: int64
           description: |
-            Credential expiration time in epoch milliseconds.
+            Credential expiration time in epoch milliseconds, or null when the credential has no
+            expiration time, for example for a local file system path or static credentials
+            configured on the server.
             This standardized field avoids the need for provider-specific expiration keys
             (e.g., s3.session-token-expires-at-ms, adls.sas-token-expires-at-ms, etc.)
-            EXPERIMENTAL: when the config has `s3.endpoint` but no `s3.session-token`, it is a
+            When the config has `s3.endpoint` but no `s3.session-token`, it is a
             refetch time an hour ahead, not when the keys expire: a key pair without a session token
             stays valid until the storage rotates or revokes it, and a config without keys has none
             to expire. A running client need not fetch again then; the UC Hadoop connector picks up

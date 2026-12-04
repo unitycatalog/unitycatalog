@@ -14,6 +14,7 @@ import io.delta.kernel.data.FilteredColumnarBatch;
 import io.delta.kernel.data.Row;
 import io.delta.kernel.defaults.internal.data.DefaultColumnarBatch;
 import io.delta.kernel.engine.Engine;
+import io.delta.kernel.exceptions.TableNotFoundException;
 import io.delta.kernel.types.ByteType;
 import io.delta.kernel.types.DataType;
 import io.delta.kernel.types.DoubleType;
@@ -28,10 +29,8 @@ import io.delta.kernel.utils.CloseableIterable;
 import io.delta.kernel.utils.CloseableIterator;
 import io.delta.kernel.utils.DataFileStatus;
 import io.unitycatalog.cli.UnityCatalogCli;
-import io.unitycatalog.cli.utils.Constants;
-import io.unitycatalog.client.model.ColumnInfo;
+import io.unitycatalog.client.model.TableInfo;
 import io.unitycatalog.client.model.TemporaryCredentials;
-import java.io.File;
 import java.io.IOException;
 import java.net.URI;
 import java.util.ArrayList;
@@ -55,44 +54,75 @@ public class DeltaKernelWriteUtils {
   static String sessionToken = "";
   private static final Random random = new Random();
 
+  /**
+   * Appends sample data to a Delta table. A catalog-managed table's commit goes through Unity
+   * Catalog; any other table's commit goes to its storage path.
+   *
+   * @param table the table, as Unity Catalog returns it
+   * @param temporaryCredentials the credentials for the table's storage, or null for local paths
+   * @param serverUrl the Unity Catalog server URL, used for a catalog-managed table
+   * @param authToken the bearer token for the server, or null for none
+   * @return a message naming the table written to
+   */
   public static String writeSampleDataToDeltaTable(
-      String tablePath, List<ColumnInfo> columns, TemporaryCredentials temporaryCredentials) {
+      TableInfo table,
+      TemporaryCredentials temporaryCredentials,
+      String serverUrl,
+      String authToken) {
+    String tablePath = table.getStorageLocation();
     try {
-      StructType schema = DeltaKernelUtils.getSchema(columns);
-      URI tablePathUri = URI.create(tablePath);
-      Engine engine = DeltaKernelUtils.getEngine(tablePathUri, temporaryCredentials);
-      boolean createVsUpdate = true;
-      if (tablePathUri.getScheme().equals(Constants.URI_SCHEME_FILE)) {
-        createVsUpdate = !(new File(tablePathUri).isDirectory());
+      Engine engine = DeltaKernelUtils.getEngine(URI.create(tablePath), temporaryCredentials);
+      String kernelPath = DeltaKernelUtils.substituteSchemeForS3(tablePath);
+      if (DeltaKernelUtils.isCatalogManaged(table)) {
+        // Unity Catalog keeps a limited number of unpublished commits and refuses more, so publish
+        // them to _delta_log first.
+        Transaction txn =
+            DeltaKernelUtils.loadLatestSnapshot(engine, table, serverUrl, authToken)
+                .publish(engine)
+                .buildUpdateTableTransaction(UnityCatalogCli.class.toString(), Operation.WRITE)
+                .build(engine);
+        appendSampleData(engine, txn, kernelPath);
+      } else {
+        writeSampleDataToExistingDeltaTable(
+            engine, kernelPath, DeltaKernelUtils.getSchema(table.getColumns()));
       }
-      writeSampleDataToExistingDeltaTable(
-          engine, DeltaKernelUtils.substituteSchemeForS3(tablePath), schema, createVsUpdate);
       return "Table written to successfully at: " + tablePath;
     } catch (Exception e) {
-      throw new IllegalArgumentException("Failed to create delta table", e);
+      throw new IllegalArgumentException("Failed to write to delta table", e);
     }
   }
 
+  /**
+   * Appends sample data to the Delta table at the given path. If the path has no Delta log yet, the
+   * table is created with the given schema in the same commit; otherwise the rows follow the
+   * table's own schema.
+   */
   public static void writeSampleDataToExistingDeltaTable(
-      Engine engine, String tablePath, StructType tableSchema, boolean createVsUpdate)
-      throws IOException {
+      Engine engine, String tablePath, StructType tableSchema) throws IOException {
     // Create a `Table` object with the given destination table path
     Table table = Table.forPath(engine, tablePath);
+    boolean isNewTable = isNewTable(engine, table);
     // Create a transaction builder to build the transaction
     TransactionBuilder txnBuilder =
         table.createTransactionBuilder(
             engine,
             UnityCatalogCli.class.toString(), /* engineInfo */
-            createVsUpdate ? Operation.CREATE_TABLE : Operation.WRITE);
+            isNewTable ? Operation.CREATE_TABLE : Operation.WRITE);
     // Set the schema of the new table on the transaction builder
-    // txnBuilder = txnBuilder.withSchema(engine, tableSchema);
-
-    // Set the schema of the new table on the transaction builder
-    if (createVsUpdate) {
+    if (isNewTable) {
       txnBuilder = txnBuilder.withSchema(engine, tableSchema);
     }
-    // Build the transaction
-    Transaction txn = txnBuilder.build(engine);
+    appendSampleData(engine, txnBuilder.build(engine), tablePath);
+  }
+
+  /**
+   * Writes 15 rows of sample data with {@code txn} and commits it. The rows follow the schema of
+   * the transaction, since the columns registered in Unity Catalog can differ from the Delta
+   * schema.
+   */
+  private static void appendSampleData(Engine engine, Transaction txn, String tablePath)
+      throws IOException {
+    StructType tableSchema = txn.getSchema(engine);
     // Get the transaction state
     Row txnState = txn.getTransactionState(engine);
     // Generate the sample data for the table that confirms to the table schema
@@ -140,6 +170,15 @@ public class DeltaKernelWriteUtils {
       System.out.println("Table written to successfully at: " + tablePath);
     } else {
       throw new RuntimeException("Table writing failed");
+    }
+  }
+
+  private static boolean isNewTable(Engine engine, Table table) {
+    try {
+      table.getLatestSnapshot(engine);
+      return false;
+    } catch (TableNotFoundException e) {
+      return true;
     }
   }
 

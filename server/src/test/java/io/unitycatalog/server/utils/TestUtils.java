@@ -36,6 +36,8 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.concurrent.Flow;
 import java.util.function.Supplier;
+import org.apache.iceberg.Snapshot;
+import org.apache.iceberg.SnapshotParser;
 import org.apache.iceberg.rest.responses.ErrorResponse;
 import org.apache.iceberg.rest.responses.ErrorResponseParser;
 import org.junit.jupiter.api.function.Executable;
@@ -67,6 +69,10 @@ public class TestUtils {
       CATALOG_NAME + "." + SCHEMA_NAME + "." + MODEL_NEW_NAME;
   public static final String COMMENT = "test comment";
   public static final String COMMENT2 = "test comment 2";
+  // Longer than the 255 characters of a default string column
+  public static final String LONG_COMMENT = "c".repeat(300);
+  // 65536 characters of two UTF-8 bytes each, more than the 65535 bytes of a MySQL text column
+  public static final String MULTI_BYTE_LONG_COMMENT = String.valueOf((char) 0xE9).repeat(65536);
   public static final String CATALOG_NEW_NAME = "uc_newtestcatalog";
   public static final String CATALOG_NEW_COMMENT = "new test comment";
   public static final String MODEL_NEW_COMMENT = "new test model comment";
@@ -558,5 +564,26 @@ public class TestUtils {
   public static HttpResponse<String> sendRawGet(
       ServerConfig config, String path, Optional<String> jsonBody) throws Exception {
     return sendRaw(config, "GET", path, jsonBody);
+  }
+
+  /**
+   * An Iceberg append snapshot of schema 0, as a writer commits it to a table at {@code
+   * tableLocation}. Its manifest list is never read, so it need not exist.
+   *
+   * @param tableLocation the location of the table the snapshot belongs to
+   * @param id the snapshot id
+   * @param parentId the id of the parent snapshot, or null for a table's first snapshot
+   * @param sequenceNumber the sequence number the writer assigned
+   * @return the snapshot
+   */
+  public static Snapshot icebergAppendSnapshot(
+      String tableLocation, long id, Long parentId, long sequenceNumber) {
+    String parent = parentId == null ? "" : "\"parent-snapshot-id\": " + parentId + ", ";
+    return SnapshotParser.fromJson(
+        """
+        {"snapshot-id": %d, %s"sequence-number": %d, "timestamp-ms": %d, "schema-id": 0,
+         "summary": {"operation": "append"}, "manifest-list": "%s/metadata/snap-%d.avro"}\
+        """
+            .formatted(id, parent, sequenceNumber, id * 1000, tableLocation, id));
   }
 }

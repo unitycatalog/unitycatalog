@@ -65,6 +65,30 @@ storage access role trust in `unity_catalog_iam_arn`, additionally with an `exte
 trust relationship must check. Please refer to [Deploy for AWS](../server/aws.md) on how to properly
 configure both roles to make it working.
 
+Here's how to create a Credential for S3-compatible storage, such as MinIO, Ceph or Garage. The server
+stores the secret encrypted, so it needs `server.credential-encryption-key` set (see
+[Secrets](../server/configuration.md#secrets)). The endpoint of the storage is set on the external
+location that uses the credential (see [Create an External Location](#create-an-external-location)).
+
+```sh
+bin/uc credential create \
+  --name <name> # (1) \
+  --s3_access_key_id <access_key_id> # (2) \
+  --s3_secret_access_key <secret_access_key> # (3) \
+  [--s3_role_arn arn:aws:iam:::role/uc-tables] # (4) \
+  [--s3_sts_endpoint https://sts.example.com] # (5)
+```
+
+1. `name`: The name of the Credential.
+2. `s3_access_key_id`: The access key id of the storage user.
+3. `s3_secret_access_key`: The secret access key paired with `s3_access_key_id`. Responses never return it.
+4. `s3_role_arn`: _\[Optional\]_ The ARN of the role to assume with STS, which makes the server vend
+   short-lived sessions scoped to the requested path. Storage that ignores the role, such as MinIO, still needs an
+   ARN-shaped value. Without it, clients get only the endpoint unless the server sets
+   `server.s3-compatible-storage.static-key-vending` to `static-key`.
+5. `s3_sts_endpoint`: _\[Optional\]_ The STS endpoint to assume `s3_role_arn` at, allowed only with
+   `s3_role_arn`. Defaults to the endpoint of the external location.
+
 ### List Credentials
 
 Here's how to list Credentials contained in a Unity Catalog instance.
@@ -106,12 +130,20 @@ Here's how to create an external location, after having the credential created.
 bin/uc external_location create \
   --name <name> # (1) \
   --url <URL> # (2) \
-  --credential_name <credential_name> # (3)
+  --credential_name <credential_name> # (3) \
+  [--endpoint <endpoint>] # (4) \
+  [--path_style_access true] # (5)
 ```
 
 1. `name`: The name of the credential.
 2. `url`: The URL of the storage location. Example: s3://my-bucket/path
 3. `credential_name`: The name of the credential to be associated with.
+4. `endpoint`: _\[Optional\]_ The S3 API endpoint of the S3-compatible storage the location is on, as
+   `http[s]://host[:port]` without a path, for example `https://minio.example.com:9000`. Required with an
+   `s3_compatible_access_key` credential, and refused with any other.
+5. `path_style_access`: _\[Optional\]_ Whether requests to the endpoint name the bucket in the path (`true`) rather
+   than in the host name (`false`, the default). Allowed only with `endpoint`. Virtual-hosted requests need a bucket
+   name that is a host name label: 3 to 63 lowercase letters, digits and hyphens, with no dots.
 
 ### List External Location
 
@@ -134,6 +166,54 @@ bin/uc external_location get \
 ```
 
 1. `name`: The name of the External Location.
+
+### Update an External Location
+
+You can update an existing external location using:
+
+```sh
+bin/uc external_location update \
+--name <name> \ # (1)
+[--new_name <new_name>] \ # (2)
+[--url <url>] \ # (3)
+[--credential_name <credential_name>] \ # (4)
+[--endpoint <endpoint>] \ # (5)
+[--path_style_access <true|false>] \ # (6)
+[--comment <comment>] \ # (7)
+[--force true] # (8)
+```
+
+1. `name`: The name of the existing external location.
+2. `new_name`: _\[Optional\]_ The new name of the external location.
+3. `url`: _\[Optional\]_ The new URL of the external location. Changing it fails while the external location is in
+   use, unless the new URL covers the old one. It is in use while a table, volume or registered model is stored under
+   it, a catalog or schema keeps its managed storage under it, or a storage cleanup is pending there.
+4. `credential_name`: _\[Optional\]_ The name of the credential to be associated with. A location with an endpoint
+   can only get another `s3_compatible_access_key` credential, and one without cannot get one: to move a location to
+   other storage, delete it and create a new one.
+5. `endpoint`: _\[Optional\]_ The new S3 API endpoint, allowed only on a location that has one. Changing it fails
+   while the external location is in use, as for `url`.
+6. `path_style_access`: _\[Optional\]_ The new addressing style, allowed only on a location that has an endpoint.
+   Changing it fails while the external location is in use, as for `url`.
+7. `comment`: _\[Optional\]_ The new description of the external location.
+8. `force`: _\[Optional\]_ Change the URL, the endpoint or the addressing style even if the external location is in
+   use. Whatever is stored under the old URL can no longer get credentials from this external location, and a new
+   endpoint or addressing style moves where the data under it is read from.
+
+!!! note "At least one of the optional parameters other than `force` must be specified."
+
+### Delete an External Location
+
+You can delete an existing external location using:
+
+```sh
+bin/uc external_location delete \
+  --name <name> \ # (1)
+  [--force true] # (2)
+```
+
+1. `name`: The name of the external location. Deleting it fails while it is in use, as described for `url` above.
+2. `force`: _\[Optional\]_ Delete the external location even if it is in use.
 
 ## Catalog Management CLI Usage
 
@@ -423,10 +503,12 @@ bin/uc table create \
 1. `full_name`: The full name of the table, which is a concatenation of the catalog name,
    schema name, and table name separated by dots (e.g., `catalog_name.schema_name.table_name`).
 2. `columns`: The columns of the table in SQL-like format `"column_name column_data_type"`.
-   Supported data types include `BOOLEAN`, `BYTE`, `SHORT`, `INT`, `LONG`, `FLOAT`, `DOUBLE`, `DATE`, `TIMESTAMP`, `TIMESTAMP_NTZ`, `STRING`, `BINARY`, `DECIMAL(p,s)`. A bare `DECIMAL` means `DECIMAL(10,0)`. Separate multiple columns with a comma
+   Supported data types include `BOOLEAN`, `BYTE`, `SHORT`, `INT`, `LONG`, `FLOAT`, `DOUBLE`, `DATE`, `TIMESTAMP`, `TIMESTAMP_NTZ`, `STRING`, `BINARY`, `DECIMAL(p,s)`, `GEOMETRY`, `GEOGRAPHY`. A bare `DECIMAL` means `DECIMAL(10,0)`. See [Geospatial types](#geospatial-types) for `GEOMETRY` and `GEOGRAPHY`. Separate multiple columns with a comma
    (e.g., `"id INT, price DECIMAL(10,2)"`).
 3. `storage_location`: The storage location associated with the table. It is a mandatory field for `EXTERNAL` tables.
 4. `format`: _\[Optional\]_ The format of the data source. Supported values are `DELTA`, `PARQUET`, `ORC`, `JSON`,`CSV`, `AVRO`, and `TEXT`. If not specified the default format is `DELTA`.
+   For `DELTA`, the CLI creates a Delta table at the storage location unless one is already there. For any other
+   format, it only registers the table, and it neither writes to nor creates the storage location.
 5. `properties`: _\[Optional\]_ The properties of the table in JSON format
    (e.g., `'{"key1": "value1", "key2": "value2"}'`). Make sure to either escape the double quotes(`\"`) inside the properties string or just use single quotes(`''`) around the same.
    For non-Delta tables read or written through the Unity Catalog Spark connector, only keys prefixed with `option.`
@@ -445,8 +527,37 @@ bin/uc table create \
   --storage_location "/path/to/storage"
 ```
 
-When running against UC server, the storage location can be a local path(absolute path) or an S3 path.
-When S3 path is provided, the [server configuration](../server/configuration.md) will vend temporary credentials to access the S3 bucket and server properties must be set up accordingly.
+When running against UC server, the storage location can be a local path(absolute path) or a cloud storage path,
+such as an S3 path. For a `DELTA` table, the CLI writes the Delta log itself, which it supports only on S3 (`s3://`,
+including S3-compatible storage) and local paths; other cloud schemes, such as `gs://` or `abfss://`, fail. For a
+`DELTA` table on S3, the CLI asks the server for temporary credentials for the path before it writes the Delta log
+there, so the server must be able to vend them, from the storage credential of an
+external location covering the path or from the [server configuration](../server/configuration.md). With
+authorization enabled, an external location must cover the path, and the caller needs `CREATE_EXTERNAL_TABLE` (or
+ownership) on it. Other formats only register files already at the location, so they need no credentials.
+
+### Geospatial types
+
+`GEOMETRY` and `GEOGRAPHY` columns hold spatial values. Both take an optional coordinate reference system (CRS) of the form `<authority>:<code>`, and `GEOGRAPHY` also takes an optional case-insensitive edge interpolation algorithm
+(`spherical`, `vincenty`, `thomas`, `andoyer` or `karney`), either after the CRS (`GEOGRAPHY(EPSG:4326, vincenty)`) or on its own (`GEOGRAPHY(vincenty)`). The defaults are `OGC:CRS84` and `spherical`.
+
+```sh
+bin/uc table create \
+  --full_name my_catalog.my_schema.places \
+  --columns "id INT, location GEOMETRY(OGC:CRS84), area GEOGRAPHY(OGC:CRS84, spherical)" \
+  --storage_location "/path/to/storage"
+```
+
+The CRS and algorithm are kept in the column's `type_text` and `type_json`. Using these columns from Spark and Delta has these requirements:
+
+- Spark 4.1 or later. Spark 4.0 has no geometry or geography type.
+- Delta Lake support for geospatial types is a preview feature that is off by default. Enable it in the Spark session with `spark.databricks.delta.geo.preview.enabled=true`.
+- Writing geo values to Parquet files needs Spark 4.2 or later. On Spark 4.1 a geo table can be created and read as a schema, but inserting rows fails.
+
+Additional CLI and server behavior:
+
+- `bin/uc table read` shows a geo value as its well-known binary (WKB) in hex.
+- The server accepts Delta's `geometry(<crs>)` and `geography(<crs>, <algorithm>)` type strings, keeps the user-supplied type in `type_json`, and stores `type_text` in canonical form (whitespace trimmed and geography algorithm lowercased).
 
 ### Read a Delta Table
 
@@ -783,6 +894,11 @@ The CLI can be configured to talk to Databricks Unity Catalog by one of the foll
 - Set the following properties in the CLI configuration file located at `examples/cli/src/main/resources/application.properties`:
   - `server`: The URL of the Unity Catalog server.
   - `auth_token`: The PAT(Personal Authorization Token) token obtained from Databricks' Workspace.
+
+The server URL may include a path, for example `https://gateway.example.com/uc` for a server behind a reverse proxy.
+The CLI then sends its requests under that path, such as `https://gateway.example.com/uc/api/2.1/unity-catalog/catalogs`.
+The URL may also end in `/api/2.1/unity-catalog` or `/api/1.0/unity-control`, as in `http://localhost:8080/api/2.1/unity-catalog`.
+The CLI drops that ending and adds the right API path for each command.
 
 Each parameter can be configured either from the CLI or the configuration file, independently of each other.
 The CLI will prioritize the values provided from the CLI over the configuration file.

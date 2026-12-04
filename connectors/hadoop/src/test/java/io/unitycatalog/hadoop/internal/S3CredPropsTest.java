@@ -61,6 +61,8 @@ class S3CredPropsTest extends CredPropsBaseTest {
         "",
         UCHadoopConfConstants.UC_VENDED_S3_REGION_PREFIX + "bucket",
         "",
+        UCHadoopConfConstants.UC_VENDED_S3_PATH_STYLE_PREFIX + "bucket",
+        "",
         UCHadoopConfConstants.UC_VENDED_S3_KEYS_PREFIX + "bucket",
         String.valueOf(vendedKeysSign));
   }
@@ -82,7 +84,8 @@ class S3CredPropsTest extends CredPropsBaseTest {
             UCHadoopConfConstants.S3A_INIT_SECRET_KEY, "sk",
             UCHadoopConfConstants.S3A_INIT_SESSION_TOKEN, "st",
             UCHadoopConfConstants.S3A_INIT_S3_ENDPOINT, "",
-            UCHadoopConfConstants.S3A_INIT_S3_REGION, "");
+            UCHadoopConfConstants.S3A_INIT_S3_REGION, "",
+            UCHadoopConfConstants.S3A_INIT_S3_PATH_STYLE, "");
     if (expiration != null) {
       keys.put(UCHadoopConfConstants.S3A_INIT_CRED_EXPIRED_TIME, String.valueOf(expiration));
     }
@@ -114,23 +117,41 @@ class S3CredPropsTest extends CredPropsBaseTest {
   }
 
   @Test
-  void endpointAndRegionAreSetPerBucketOfEachCredential() {
+  void endpointRegionAndAddressingStyleAreSetPerBucketOfEachCredential() {
     Map<String, String> conf =
         CredPropsBuilder.forCloud(CloudType.S3, new Configuration())
             .initialCredentials(
                 // Endpoint-only: several keyed ones would need renewal.
                 List.of(
+                    // Path-style.
                     new AwsCredential(
-                        null, null, null, null, "s3://bucket-a/t", "http://a:9000", "eu-test-1"),
+                        null,
+                        null,
+                        null,
+                        null,
+                        "s3://bucket-a/t",
+                        "http://a:9000",
+                        "eu-test-1",
+                        /* isS3PathStyle= */ true),
                     // No region known: S3A applies its own default.
                     new AwsCredential(null, null, null, null, "s3://bucket-b/t", "http://b:9000"),
                     // A bucket name that is not a valid URI host.
                     new AwsCredential(null, null, null, null, "s3://bucket_d/t", "http://d:9000"),
                     // AWS S3: no endpoint, so the SDK resolves it.
-                    new AwsCredential("ak", "sk", "st", null, "s3://bucket-c/t")))
+                    new AwsCredential("ak", "sk", "st", null, "s3://bucket-c/t"),
+                    // Virtual-hosted, as without the flag.
+                    new AwsCredential(
+                        null, null, null, null, "s3://bucket-e/t", "http://e:9000", null)))
             .build();
 
     assertThat(conf)
+        // As the credential says, recorded for renewal to check.
+        .containsEntry("fs.s3a.bucket.bucket-a.path.style.access", "true")
+        .containsEntry("fs.s3a.bucket.bucket-e.path.style.access", "false")
+        .containsEntry(UCHadoopConfConstants.UC_VENDED_S3_PATH_STYLE_PREFIX + "bucket-a", "true")
+        .containsEntry(UCHadoopConfConstants.UC_VENDED_S3_PATH_STYLE_PREFIX + "bucket-e", "false")
+        .containsEntry(UCHadoopConfConstants.UC_VENDED_S3_PATH_STYLE_PREFIX + "bucket-c", "")
+        .containsEntry("fs.s3a.bucket.bucket-e.endpoint", "http://e:9000")
         .containsEntry("fs.s3a.bucket.bucket-a.endpoint", "http://a:9000")
         .containsEntry("fs.s3a.bucket.bucket-a.endpoint.region", "eu-test-1")
         .containsEntry("fs.s3a.bucket.bucket-b.endpoint", "http://b:9000")
@@ -239,6 +260,18 @@ class S3CredPropsTest extends CredPropsBaseTest {
                         "ak2", "sk2", "st2", 1L, "s3://bucket/b", "http://other.example.com")))
         .isInstanceOf(IllegalArgumentException.class)
         .hasMessageContaining("of bucket bucket are on different storage");
+    // So does S3A take one addressing style per bucket, on the same endpoint and region too.
+    assertThatThrownBy(
+            () ->
+                tableCredProps(
+                    true,
+                    /* credScopedFs= */ true,
+                    new AwsCredential(
+                        "ak1", "sk1", "st1", 1L, "s3://bucket/a", endpoint, "r1", true),
+                    new AwsCredential(
+                        "ak2", "sk2", "st2", 1L, "s3://bucket/b", endpoint, "r1", false)))
+        .isInstanceOf(IllegalArgumentException.class)
+        .hasMessageContaining("of bucket bucket are on different storage");
     // AWS S3 counts as storage too: the bucket's endpoint would take the AWS path elsewhere.
     AwsCredential onAws = new AwsCredential("ak1", "sk1", "st1", 1L, "s3://bucket/a");
     AwsCredential onCompat = new AwsCredential("ak2", "sk2", "st2", 1L, "s3://bucket/b", endpoint);
@@ -306,7 +339,8 @@ class S3CredPropsTest extends CredPropsBaseTest {
     }
 
     // Hadoop's own defaults, such as S3A's default provider list, read the keys set here, so the
-    // vended keys sign: the id is the same for every user, and for the next load's keys too.
+    // vended keys sign: the id is the same for every user. Nothing renews these keys, so the next
+    // load's keys get their own id.
     Map<String, String> firstLoad =
         tableCredProps(false, /* credScopedFs= */ true, new Configuration(), awsA);
     assertThat(firstLoad)
@@ -324,7 +358,7 @@ class S3CredPropsTest extends CredPropsBaseTest {
     URI table = URI.create("s3://bucket/a");
     assertThat(idAs("alice", first, table))
         .isEqualTo(idAs("bob", first, table))
-        .isEqualTo(idAs("alice", next, table));
+        .isNotEqualTo(idAs("alice", next, table));
     // The vended keys sign: one credential without renewal, or several with it.
     assertThat(tableCredProps(false, awsA))
         .containsEntry(UCHadoopConfConstants.UC_VENDED_S3_KEYS_PREFIX + "bucket", "true");
@@ -376,7 +410,8 @@ class S3CredPropsTest extends CredPropsBaseTest {
     // bucket's scope too; the empty init token keeps a configured one from being paired.
     Map<String, String> renewed =
         tableCredProps(
-            true, new AwsCredential("ak", "sk", null, 1L, "s3://bucket/t", COMPAT_ENDPOINT));
+            true,
+            new AwsCredential("ak", "sk", null, 1L, "s3://bucket/t", COMPAT_ENDPOINT, null, true));
     assertThat(renewed)
         .containsEntry("fs.s3a.init.session.token", "")
         .containsEntry("fs.s3a.bucket.bucket.path.style.access", "true")
@@ -441,7 +476,7 @@ class S3CredPropsTest extends CredPropsBaseTest {
     assertThat(
             tableCredProps(
                 true, new AwsCredential(null, null, null, null, "s3://bucket/t", COMPAT_ENDPOINT)))
-        .containsEntry("fs.s3a.bucket.bucket.path.style.access", "true")
+        .containsEntry("fs.s3a.bucket.bucket.path.style.access", "false")
         .doesNotContainKey("fs.s3a.bucket.bucket.session.token")
         .doesNotContainKey("fs.s3a.bucket.bucket.access.key")
         .doesNotContainKey("fs.s3a.bucket.bucket.aws.credentials.provider");

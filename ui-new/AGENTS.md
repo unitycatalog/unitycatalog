@@ -11,7 +11,8 @@ the legacy `ui/` (CRA + Ant Design) at the repo root; do not conflate the two.
   (file-based) + TanStack Query, connect-web + connect-query.
 - `server/` — Rust axum bridge. Typed domain Connect services translate to UC
   REST; `UnityProxyService/Call` remains for control-plane endpoints. It also
-  serves `/config`, `/healthz`, and the built SPA.
+  serves `/config` and `/healthz`; Vite (development) or Nginx (containers)
+  serves the SPA.
 - `proto/` — typed catalog-domain RPCs plus the generic control-plane proxy.
   `buf.gen.yaml` generates TS clients into `web/src/gen` (`bun run generate`
   from `web/`).
@@ -51,8 +52,9 @@ settings can differ, so UC may still reject the operation.
 ## Common tasks
 
 - Change the bridge contract: edit `proto/uc/v1/proxy.proto`, run
-  `bun run generate` in `web/`, and update the Rust `CallRequest`/`CallResponse`
-  in `server/src/proxy.rs` to match (fields use proto3 JSON camelCase).
+  `bun run generate` in `web/`, and update the `UnityProxyService`
+  implementation in `server/src/proxy.rs`. Connect's JSON encoding uses proto3
+  JSON camelCase field names, as in the request bodies in `server/tests/proxy.rs`.
 - Change a typed domain contract: edit the matching file under
   `proto/uc/v1/`, keep its `buf.validate` rules aligned with the UC API, then
   run `bun run proto:check` and `bun run generate` from `web/`. Update the translation in
@@ -60,6 +62,12 @@ settings can differ, so UC may still reject the operation.
   Connect and `protovalidate-buffa` code at compile time.
 - Add a page: add a typed hook in `web/src/hooks`, a page in `web/src/pages`, and
   a file route in `web/src/routes/_authed/**` that reads params and renders it.
+- Run the full local container stack (PostgreSQL, RustFS, UC, bridge, and web)
+  with `cd ui-new && docker compose up --build`. To run only the bridge and web
+  against a remote UC deployment, use
+  `cd ui-new && UC_SERVER=<url> docker compose -f docker-compose-remote.yaml up --build`.
+  Local UC configuration is copied from the `.properties` files of the
+  repository's `etc/conf`; do not create a second config tree under `ui-new`.
 
 ## Testing
 
@@ -67,8 +75,9 @@ The SPA uses Vitest + React Testing Library (config in `web/vitest.config.ts`,
 env `happy-dom`). Shared harness lives in `web/src/test/`:
 - `providers.tsx` — `renderWithProviders` / `renderHookWithProviders` wrap a
   QueryClient and in-memory implementations of the generic proxy and typed
-  domain services, so hooks/pages run their real query paths against canned UC
-  replies (pass a `UcHandler` keyed by method + path).
+  domain services, so hooks/pages run their real query paths. Pass `rpc`
+  (`RpcHandlers`) to answer typed service methods, and `handler` (a
+  `UcHandler` keyed by method + path) to answer `UnityProxyService/Call`.
 - `tanstack-router-mock.tsx` — a Link/useParams/useNavigate/Navigate stand-in;
   opt in per file with `vi.mock("@tanstack/react-router", () => import("@/test/tanstack-router-mock"))`.
 - `localstorage-polyfill.ts` — the test DOM has no Web Storage; the polyfill is
@@ -76,8 +85,8 @@ env `happy-dom`). Shared harness lives in `web/src/test/`:
 
 Tests co-locate as `*.test.ts(x)` next to the code. Coverage is gated at 80%
 (generated code, vendored `components/ui`, routes, and the entry are excluded).
-When testing components that read UC data, prefer a `UcHandler` over mocking the
-hooks, so the hook + query-key wiring is exercised too.
+When testing components that read UC data, prefer these handlers over mocking
+the hooks, so the hook + query-key wiring is exercised too.
 
 ## Checks before pushing
 

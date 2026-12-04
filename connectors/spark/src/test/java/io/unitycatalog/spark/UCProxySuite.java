@@ -3,43 +3,71 @@ package io.unitycatalog.spark;
 import static io.unitycatalog.spark.UCProxyTestFixture.CATALOG_NAME;
 import static io.unitycatalog.spark.UCProxyTestFixture.NAMESPACE;
 import static io.unitycatalog.spark.UCProxyTestFixture.SCHEMA_NAME;
+import static io.unitycatalog.spark.UCProxyTestFixture.routeToProxy;
+import static io.unitycatalog.spark.UCProxyTestFixture.sessionWithCatalog;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyBoolean;
+import static org.mockito.ArgumentMatchers.anyInt;
+import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.ArgumentMatchers.isNull;
+import static org.mockito.Mockito.doThrow;
+import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
+import io.unitycatalog.client.ApiException;
 import io.unitycatalog.client.api.SchemasApi;
 import io.unitycatalog.client.api.TablesApi;
 import io.unitycatalog.client.model.ColumnInfo;
 import io.unitycatalog.client.model.ColumnTypeName;
+import io.unitycatalog.client.model.CreateTable;
 import io.unitycatalog.client.model.DataSourceFormat;
 import io.unitycatalog.client.model.ListSchemasResponse;
 import io.unitycatalog.client.model.ListTablesResponse;
 import io.unitycatalog.client.model.SchemaInfo;
 import io.unitycatalog.client.model.TableInfo;
 import io.unitycatalog.client.model.TableType;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.stream.Collectors;
+import org.apache.spark.sql.AnalysisException;
+import org.apache.spark.sql.Encoders;
+import org.apache.spark.sql.RowFactory;
+import org.apache.spark.sql.SparkSession;
+import org.apache.spark.sql.catalyst.analysis.NoSuchNamespaceException;
 import org.apache.spark.sql.catalyst.analysis.NoSuchTableException;
+import org.apache.spark.sql.catalyst.analysis.TableAlreadyExistsException;
 import org.apache.spark.sql.catalyst.catalog.CatalogTable;
+import org.apache.spark.sql.connector.catalog.Column;
 import org.apache.spark.sql.connector.catalog.Identifier;
 import org.apache.spark.sql.connector.catalog.SupportsNamespaces;
 import org.apache.spark.sql.connector.catalog.Table;
 import org.apache.spark.sql.connector.catalog.TableCatalog;
 import org.apache.spark.sql.connector.catalog.V1Table;
+import org.apache.spark.sql.connector.expressions.Transform;
 import org.apache.spark.sql.types.DataTypes;
 import org.apache.spark.sql.types.Metadata;
 import org.apache.spark.sql.types.MetadataBuilder;
 import org.apache.spark.sql.types.StructField;
 import org.apache.spark.sql.types.StructType;
+import org.assertj.core.api.ThrowableAssert.ThrowingCallable;
+import org.junit.jupiter.api.Assumptions;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.EnumSource;
+import org.junit.jupiter.params.provider.ValueSource;
 import scala.Option;
 import scala.jdk.javaapi.CollectionConverters;
 
@@ -56,6 +84,9 @@ import scala.jdk.javaapi.CollectionConverters;
  * SchemaOperationsTest#testListSchemasPagination}.
  */
 public class UCProxySuite {
+
+  private static final Map<String, String> PARQUET_AT_LOCATION =
+      Map.of(TableCatalog.PROP_PROVIDER, "parquet", TableCatalog.PROP_LOCATION, "/tmp/uc-proxy/t1");
 
   private TablesApi mockTablesApi;
   private SchemasApi mockSchemasApi;
@@ -436,6 +467,137 @@ public class UCProxySuite {
     assertThat(field.metadata().getString("k")).isEqualTo("v");
   }
 
+  private static boolean isSparkAtLeast(int major, int minor) {
+    String[] parts = org.apache.spark.package$.MODULE$.SPARK_VERSION().split("\\.");
+    int runMajor = Integer.parseInt(parts[0]);
+    int runMinor = Integer.parseInt(parts[1]);
+    return runMajor > major || (runMajor == major && runMinor >= minor);
+  }
+
+  /**
+   * Delta's UC Delta API stores geo columns as geometry(OGC:CRS84), which Spark's DDL parser
+   * rejects, so the column must be read from its type_json. Spark 4.0 has no geo types.
+   */
+  @ParameterizedTest
+  @CsvSource(
+      delimiter = '|',
+      value = {
+        "geometry(OGC:CRS84)|geometry(OGC:CRS84)|geometry(4326)",
+        "geometry|geometry|geometry(4326)",
+        "geometry(SRID:ANY)|geometry(SRID:ANY)|geometry(any)",
+        "geography(OGC:CRS84, spherical)|geography(OGC:CRS84, spherical)|geography(4326)",
+        "geography|geography|geography(4326)",
+        "geometry(4326)|geometry(OGC:CRS84)|geometry(4326)",
+        "geography(any)|geography(SRID:ANY, SPHERICAL)|geography(any)"
+      })
+  public void testToStructFieldReadsGeoTypeFromTypeJson(
+      String typeText, String jsonType, String expectedCatalogString) {
+    Assumptions.assumeTrue(isSparkAtLeast(4, 1), "Spark 4.0 has no geo types");
+    ColumnInfo column =
+        new ColumnInfo()
+            .name("g")
+            .typeText(typeText)
+            .nullable(true)
+            .typeJson(
+                "{\"name\":\"g\",\"type\":\"" + jsonType + "\",\"nullable\":true,\"metadata\":{}}");
+
+    StructField field = ((UCProxy) proxy).toStructField(column);
+
+    assertThat(field.dataType().catalogString()).isEqualTo(expectedCatalogString);
+  }
+
+  @Test
+  public void testToStructFieldReadsNestedGeoTypeFromTypeJson() {
+    Assumptions.assumeTrue(isSparkAtLeast(4, 1), "Spark 4.0 has no geo types");
+    ColumnInfo column =
+        new ColumnInfo()
+            .name("s")
+            .typeText(
+                "struct<g:geometry(OGC:CRS84),a:array<geography(OGC:CRS84, spherical)>,"
+                    + "m:map<string,struct<label:string>>>")
+            .nullable(true)
+            .typeJson(
+                "{\"name\":\"s\",\"type\":{\"type\":\"struct\",\"fields\":["
+                    + "{\"name\":\"g\",\"type\":\"geometry(OGC:CRS84)\",\"nullable\":true,"
+                    + "\"metadata\":{\"delta.columnMapping.id\":2,"
+                    + "\"delta.columnMapping.physicalName\":\"col-g\","
+                    + "\"comment\":\"nested note\"}},"
+                    + "{\"name\":\"a\",\"type\":{\"type\":\"array\","
+                    + "\"elementType\":\"geography(OGC:CRS84, spherical)\",\"containsNull\":true},"
+                    + "\"nullable\":true,\"metadata\":{\"delta.columnMapping.id\":3}},"
+                    + "{\"name\":\"m\",\"type\":{\"type\":\"map\",\"keyType\":\"string\","
+                    + "\"valueType\":{\"type\":\"struct\",\"fields\":[{\"name\":\"label\","
+                    + "\"type\":\"string\",\"nullable\":true,"
+                    + "\"metadata\":{\"delta.columnMapping.id\":4,"
+                    + "\"__COLLATIONS\":{\"label\":\"SPARK.UTF8_LCASE\"}}}]},"
+                    + "\"valueContainsNull\":true},"
+                    + "\"nullable\":true,\"metadata\":{\"delta.columnMapping.id\":5}}"
+                    + "]},\"nullable\":true,\"metadata\":{\"delta.columnMapping.id\":1}}");
+
+    StructField field = ((UCProxy) proxy).toStructField(column);
+
+    assertThat(field.dataType().catalogString())
+        .isEqualTo(
+            "struct<g:geometry(4326),a:array<geography(4326)>,"
+                + "m:map<string,struct<label:string collate UTF8_LCASE>>>");
+    assertThat(field.metadata().contains("delta.columnMapping.id")).isFalse();
+    StructType outer = (StructType) field.dataType();
+    assertThat(outer.apply("g").metadata().contains("delta.columnMapping.id")).isFalse();
+    assertThat(outer.apply("g").metadata().contains("delta.columnMapping.physicalName")).isFalse();
+    assertThat(outer.apply("g").getComment().get()).isEqualTo("nested note");
+    assertThat(outer.apply("a").metadata().contains("delta.columnMapping.id")).isFalse();
+    assertThat(outer.apply("m").metadata().contains("delta.columnMapping.id")).isFalse();
+    StructField labelField =
+        ((StructType)
+                ((org.apache.spark.sql.types.MapType) outer.apply("m").dataType()).valueType())
+            .apply("label");
+    assertThat(labelField.metadata().contains("delta.columnMapping.id")).isFalse();
+  }
+
+  @Test
+  public void testToStructFieldPrefersDdlAndRethrowsDdlErrorWhenJsonFallbackFails() {
+    ColumnInfo structNamedGeometry =
+        new ColumnInfo()
+            .name("s")
+            .typeName(ColumnTypeName.STRUCT)
+            .typeText("struct<geometry:int>")
+            .typeJson("{not json")
+            .nullable(true);
+    assertThat(((UCProxy) proxy).toStructField(structNamedGeometry).dataType().catalogString())
+        .isEqualTo("struct<geometry:int>");
+
+    ColumnInfo badBoth =
+        new ColumnInfo()
+            .name("bad")
+            .typeName(ColumnTypeName.GEOMETRY)
+            .typeText("geometry(OGC:CRS84)")
+            .typeJson("{not json")
+            .nullable(true);
+    assertThatThrownBy(() -> ((UCProxy) proxy).toStructField(badBoth))
+        .isInstanceOf(org.apache.spark.sql.catalyst.parser.ParseException.class)
+        .satisfies(
+            e ->
+                assertThat(e.getSuppressed())
+                    .anyMatch(
+                        s -> !(s instanceof org.apache.spark.sql.catalyst.parser.ParseException)));
+  }
+
+  /** The type name sent to UC for a Spark geo type, and that other types are unaffected. */
+  @ParameterizedTest
+  @CsvSource({
+    "geometry(4326),GEOMETRY",
+    "geometry(any),GEOMETRY",
+    "geography(4326),GEOGRAPHY",
+    "geography(any),GEOGRAPHY"
+  })
+  public void testConvertGeoDataTypeToTypeName(String ddl, ColumnTypeName expected) {
+    Assumptions.assumeTrue(isSparkAtLeast(4, 1), "Spark 4.0 has no geo types");
+    assertThat(
+            ((UCProxy) proxy)
+                .convertDataTypeToTypeName(org.apache.spark.sql.types.DataType.fromDDL(ddl)))
+        .isEqualTo(expected);
+  }
+
   private static ColumnInfo intColumn(String name, int position, String typeJson) {
     return new ColumnInfo()
         .name(name)
@@ -553,5 +715,443 @@ public class UCProxySuite {
             Map.of("header", "true", "sep", "|", "Mode", "FAILFAST"));
     assertThat(CollectionConverters.asJava(table.properties()))
         .containsExactlyInAnyOrderEntriesOf(Map.of("sep", ",", "mode", "FAILFAST"));
+  }
+
+  // -- create conflict tests --
+
+  /**
+   * UC REST rejects a taken table name with 400 TABLE_ALREADY_EXISTS, for example when another
+   * writer creates the table after Spark's existence check, or when a view holds the name. CREATE
+   * TABLE IF NOT EXISTS must then do nothing, and a plain CREATE TABLE must fail as already exists.
+   */
+  @Test
+  public void testCreateTableOnTakenNameHonorsIfNotExists(@TempDir Path dir) throws Exception {
+    when(mockTablesApi.getTable(anyString(), anyBoolean(), anyBoolean(), anyBoolean()))
+        .thenThrow(new ApiException(404, "not found"));
+    when(mockTablesApi.createTable(any()))
+        .thenThrow(
+            badRequest(
+                "{\"error_code\":\"TABLE_ALREADY_EXISTS\",\"message\":\"Table already exists:"
+                    + " test_catalog.test_schema.t1\"}"));
+    SparkSession spark = sessionWithCatalog(CATALOG_NAME);
+    try {
+      routeToProxy(spark, CATALOG_NAME, (UCProxy) proxy);
+      String createSql =
+          "CREATE TABLE %s test_catalog.test_schema.t1 (c STRING) USING PARQUET LOCATION '"
+              + dir.toUri()
+              + "'";
+
+      spark.sql(String.format(createSql, "IF NOT EXISTS"));
+      assertThatThrownBy(() -> spark.sql(String.format(createSql, "")))
+          .isInstanceOf(TableAlreadyExistsException.class);
+      verify(mockTablesApi, times(2)).createTable(any());
+    } finally {
+      spark.stop();
+    }
+  }
+
+  @Test
+  public void testCreateTableKeepsOtherBadRequestErrors() throws Exception {
+    Identifier ident = Identifier.of(NAMESPACE, "t1");
+    Column[] columns = {Column.create("c", DataTypes.StringType)};
+    for (String body :
+        Arrays.asList(
+            null,
+            "",
+            "Bad Request",
+            "{\"error_code\":\"INVALID_ARGUMENT\",\"message\":\"Invalid name:"
+                + " TABLE_ALREADY_EXISTS\"}")) {
+      ApiException error = badRequest(body);
+      doThrow(error).when(mockTablesApi).createTable(any());
+
+      assertThatThrownBy(
+              () -> proxy.createTable(ident, columns, new Transform[0], PARQUET_AT_LOCATION))
+          .isSameAs(error);
+    }
+  }
+
+  @Test
+  public void testCreateTableMapsConflictStatusToTableAlreadyExists() throws Exception {
+    when(mockTablesApi.createTable(any())).thenThrow(new ApiException(409, "conflict"));
+
+    assertThatThrownBy(
+            () ->
+                proxy.createTable(
+                    Identifier.of(NAMESPACE, "t1"),
+                    new Column[] {Column.create("c", DataTypes.StringType)},
+                    new Transform[0],
+                    PARQUET_AT_LOCATION))
+        .isInstanceOf(TableAlreadyExistsException.class);
+  }
+
+  /**
+   * A namespace without a schema must fail before any RPC, with an error that names the problem.
+   */
+  @Test
+  public void testEmptyNamespaceIsRejectedBeforeAnyRpc() {
+    String[] empty = new String[0];
+    Identifier unqualified = Identifier.of(empty, "t1");
+    Column[] columns = {Column.create("c", DataTypes.StringType)};
+    List<ThrowingCallable> namespaceCalls =
+        List.of(
+            () -> proxy.listTables(empty),
+            () -> proxyNs.loadNamespaceMetadata(empty),
+            () -> proxyNs.createNamespace(empty, Map.of()),
+            () -> proxyNs.dropNamespace(empty, false));
+
+    for (ThrowingCallable call : namespaceCalls) {
+      assertThatThrownBy(call)
+          .isInstanceOf(ApiException.class)
+          .hasMessage("Empty namespaces are not supported: name a schema, as in catalog.schema");
+    }
+    assertThatThrownBy(
+            () -> proxy.createTable(unqualified, columns, new Transform[0], PARQUET_AT_LOCATION))
+        .isInstanceOf(ApiException.class)
+        .hasMessage(
+            "Empty namespaces are not supported: name a schema for t1, as in catalog.schema.t1");
+    verifyNoInteractions(mockTablesApi, mockSchemasApi);
+  }
+
+  /**
+   * A catalog or schema missing on the server, such as a dropped default, is reported as a missing
+   * schema. Another 404, such as a missing staging table, stays an ApiException.
+   */
+  @ParameterizedTest
+  @CsvSource({
+    "SCHEMA_NOT_FOUND, true",
+    "CATALOG_NOT_FOUND, true",
+    "TABLE_NOT_FOUND, false",
+    ", false"
+  })
+  public void testMissingSchemaIsReportedAsNoSuchNamespace(
+      String errorCode, boolean namespaceMissing) throws Exception {
+    ApiException notFound = notFound(errorCode);
+    when(mockTablesApi.listTables(eq(CATALOG_NAME), eq("default"), anyInt(), any(), anyBoolean()))
+        .thenThrow(notFound);
+    when(mockTablesApi.createTable(any())).thenThrow(notFound);
+    Identifier ident = Identifier.of(new String[] {"default"}, "t1");
+    Column[] columns = {Column.create("c", DataTypes.StringType)};
+    List<ThrowingCallable> calls =
+        List.of(
+            () -> proxy.listTables(new String[] {"default"}),
+            () -> proxy.createTable(ident, columns, new Transform[0], PARQUET_AT_LOCATION));
+
+    for (ThrowingCallable call : calls) {
+      if (namespaceMissing) {
+        assertThatThrownBy(call)
+            .isInstanceOf(NoSuchNamespaceException.class)
+            .hasMessageContaining("`" + CATALOG_NAME + "`.`default`");
+      } else {
+        assertThatThrownBy(call).isSameAs(notFound);
+      }
+    }
+  }
+
+  static ApiException notFound(String errorCode) {
+    String body =
+        errorCode == null
+            ? null
+            : "{\"error_code\":\"" + errorCode + "\",\"message\":\"Not found\"}";
+    return new ApiException(404, "Not Found", null, body);
+  }
+
+  private static ApiException badRequest(String body) {
+    return new ApiException(400, "Bad Request", null, body);
+  }
+
+  // -- relation cache tests --
+
+  /**
+   * Spark caches the relation it resolves for a non-Delta table under the table's name, so DROP and
+   * CREATE in this session, and REFRESH TABLE after another client moved the table, must clear that
+   * entry, or the session keeps reading the files at the table's previous location. UC is faked by
+   * a map that the test edits directly to stand for another client. The mixed-case name checks the
+   * entry is found under the name as UC spells it, not a lowercased one.
+   */
+  @ParameterizedTest
+  @CsvSource({
+    "spark_catalog, t",
+    "spark_catalog, MixedCase_T",
+    CATALOG_NAME + ", t",
+    CATALOG_NAME + ", MixedCase_T"
+  })
+  public void testReadFollowsTableRecreatedAtAnotherLocation(
+      String catalogName, String table, @TempDir Path dir) throws Exception {
+    UCProxyTestFixture fixture = new UCProxyTestFixture().build(catalogName);
+    Map<String, TableInfo> tables = new HashMap<>();
+    fakeTableStore(fixture.mockTablesApi, tables);
+    String tableName = String.join(".", catalogName, SCHEMA_NAME, table);
+    SparkSession spark = sessionWithCatalog(catalogName);
+    try {
+      routeToProxy(spark, catalogName, (UCProxy) fixture.proxy);
+      String createSql = "CREATE TABLE " + tableName + " (id INT) USING PARQUET LOCATION '%s'";
+
+      spark.sql(String.format(createSql, writeId(spark, dir, 0)));
+      assertThat(readId(spark, tableName)).isEqualTo(0);
+
+      spark.sql("DROP TABLE " + tableName);
+      tables.put(tableName, parquetTable(catalogName, SCHEMA_NAME, table, writeId(spark, dir, 1)));
+      assertThat(readId(spark, tableName)).isEqualTo(1);
+
+      tables.remove(tableName);
+      spark.sql(String.format(createSql, writeId(spark, dir, 2)));
+      assertThat(readId(spark, tableName)).isEqualTo(2);
+
+      tables.put(tableName, parquetTable(catalogName, SCHEMA_NAME, table, writeId(spark, dir, 3)));
+      spark.sql("REFRESH TABLE " + tableName);
+      assertThat(readId(spark, tableName)).isEqualTo(3);
+    } finally {
+      spark.stop();
+    }
+  }
+
+  /**
+   * Spark hands each {@code OPTIONS} entry to the catalog as {@code option.<key>}, so the CSV
+   * {@code comment} option must reach the reader even though {@code comment} is also the reserved
+   * table comment key. All three tables read the same file. Only the second one has a table
+   * comment, set by {@code COMMENT}. The third sets {@code COMMENT} to the same value as the
+   * option, which Spark passes exactly like the option alone, so it gets no table comment either.
+   */
+  @Test
+  public void testCsvCommentOptionSkipsCommentLines(@TempDir Path dir) throws Exception {
+    Files.writeString(dir.resolve("data.csv"), "# exported by tool\nx,1\ny,2\n");
+    fakeTableStore(mockTablesApi, new HashMap<>());
+    String optionOnly = String.join(".", CATALOG_NAME, SCHEMA_NAME, "option_only");
+    String withComment = String.join(".", CATALOG_NAME, SCHEMA_NAME, "with_comment");
+    String withEqualComment = String.join(".", CATALOG_NAME, SCHEMA_NAME, "with_equal_comment");
+    SparkSession spark = sessionWithCatalog(CATALOG_NAME);
+    try {
+      routeToProxy(spark, CATALOG_NAME, (UCProxy) proxy);
+      spark.sql(
+          String.format(
+              "CREATE TABLE %s (s STRING, i INT) USING CSV OPTIONS (comment '#') LOCATION '%s'",
+              optionOnly, dir.toUri()));
+      spark.sql(
+          String.format(
+              "CREATE TABLE %s (s STRING, i INT) USING CSV COMMENT 'Exported rows'"
+                  + " OPTIONS (comment '#') LOCATION '%s'",
+              withComment, dir.toUri()));
+      spark.sql(
+          String.format(
+              "CREATE TABLE %s (s STRING, i INT) USING CSV COMMENT '#'"
+                  + " OPTIONS (comment '#') LOCATION '%s'",
+              withEqualComment, dir.toUri()));
+
+      for (String tableName : List.of(optionOnly, withComment, withEqualComment)) {
+        assertThat(spark.sql("SELECT s, i FROM " + tableName + " ORDER BY s").collectAsList())
+            .containsExactly(RowFactory.create("x", 1), RowFactory.create("y", 2));
+      }
+      assertThat(spark.catalog().getTable(optionOnly).description()).isNull();
+      assertThat(spark.catalog().getTable(withComment).description()).isEqualTo("Exported rows");
+      assertThat(spark.catalog().getTable(withEqualComment).description()).isNull();
+    } finally {
+      spark.stop();
+    }
+  }
+
+  // -- unqualified names --
+
+  /**
+   * With a UC catalog as the current catalog, chosen at startup or by SET CATALOG, a name without a
+   * schema resolves against schema default, as in Spark's session catalog. USE still picks another
+   * schema. A name with a catalog but no schema still resolves to no table.
+   */
+  @ParameterizedTest
+  @ValueSource(booleans = {true, false})
+  public void testUnqualifiedNamesUseDefaultSchema(boolean defaultCatalogConf, @TempDir Path dir)
+      throws Exception {
+    Map<String, TableInfo> tables = new HashMap<>();
+    fakeTableStore(mockTablesApi, tables);
+    when(mockTablesApi.listTables(eq(CATALOG_NAME), anyString(), anyInt(), any(), anyBoolean()))
+        .thenAnswer(
+            invocation -> {
+              String prefix = CATALOG_NAME + "." + invocation.getArgument(1) + ".";
+              return new ListTablesResponse()
+                  .tables(
+                      tables.entrySet().stream()
+                          .filter(entry -> entry.getKey().startsWith(prefix))
+                          .map(Map.Entry::getValue)
+                          .collect(Collectors.toList()));
+            });
+    when(mockSchemasApi.getSchema(CATALOG_NAME + ".other", false))
+        .thenReturn(new SchemaInfo().catalogName(CATALOG_NAME).name("other").properties(Map.of()));
+    SparkSession spark = sessionWithCatalog(CATALOG_NAME);
+    try {
+      routeToProxy(spark, CATALOG_NAME, (UCProxy) proxy);
+      String createSql = "CREATE TABLE t (id INT) USING PARQUET LOCATION '%s'";
+      String location0 = writeId(spark, dir, 0);
+      String location1 = writeId(spark, dir, 1);
+      if (defaultCatalogConf) {
+        spark.conf().set("spark.sql.defaultCatalog", CATALOG_NAME);
+      } else {
+        spark.sql("SET CATALOG " + CATALOG_NAME);
+      }
+
+      assertThat(spark.sql("SELECT current_schema()").head().getString(0)).isEqualTo("default");
+      spark.sql(String.format(createSql, location0));
+      assertThat(tables).containsOnlyKeys(CATALOG_NAME + ".default.t");
+      assertThat(readId(spark, "t")).isEqualTo(0);
+      assertThat(spark.sql("SHOW TABLES").select("tableName").as(Encoders.STRING()).collectAsList())
+          .containsExactly("t");
+      assertThat(
+              spark
+                  .catalog()
+                  .listTables(CATALOG_NAME + ".default")
+                  .select("name")
+                  .as(Encoders.STRING())
+                  .collectAsList())
+          .containsExactly("t");
+
+      String noSchema = CATALOG_NAME + ".t";
+      spark.sql("DROP TABLE IF EXISTS " + noSchema);
+      assertTableOrViewNotFound(() -> spark.sql("DROP TABLE " + noSchema));
+      assertTableOrViewNotFound(() -> spark.sql("SELECT * FROM " + noSchema));
+      assertThatThrownBy(
+              () ->
+                  spark.sql(
+                      "CREATE TABLE IF NOT EXISTS "
+                          + noSchema
+                          + String.format(" (id INT) USING PARQUET LOCATION '%s'", location1)))
+          .isInstanceOf(ApiException.class)
+          .hasMessage(
+              "Empty namespaces are not supported: name a schema for t, as in catalog.schema.t");
+      assertThat(tables).containsOnlyKeys(CATALOG_NAME + ".default.t");
+
+      spark.sql("USE other");
+      spark.sql(String.format(createSql, location1));
+      assertThat(tables).containsOnlyKeys(CATALOG_NAME + ".default.t", CATALOG_NAME + ".other.t");
+      assertThat(readId(spark, "t")).isEqualTo(1);
+
+      spark.sql("DROP TABLE t");
+      spark.sql("DROP TABLE IF EXISTS t");
+      assertThat(tables).containsOnlyKeys(CATALOG_NAME + ".default.t");
+    } finally {
+      spark.stop();
+    }
+  }
+
+  /**
+   * Spark passes {@code OPTIONS (comment '#')} to the catalog both as {@code option.comment} and as
+   * the bare table comment key. A non-Delta table does not take that copy as its comment, while a
+   * Delta table, external or managed, keeps the comment it was given. Every table keeps the option.
+   */
+  @ParameterizedTest
+  @CsvSource({"csv,false,", "delta,false,#", "delta,true,#"})
+  public void testCreateTableCommentEqualToCommentOption(
+      String provider, boolean managed, String expectedComment) throws Exception {
+    Map<String, TableInfo> tables = new HashMap<>();
+    fakeTableStore(mockTablesApi, tables);
+    String name = "t_" + provider + "_" + managed;
+    Map<String, String> properties = new HashMap<>();
+    properties.put("provider", provider);
+    properties.put("location", "file:/tmp/uc/" + name);
+    properties.put("comment", "#");
+    properties.put("option.comment", "#");
+    if (managed) {
+      properties.put(TableCatalog.PROP_IS_MANAGED_LOCATION, "true");
+    }
+
+    proxy.createTable(
+        Identifier.of(NAMESPACE, name),
+        new StructType().add("i", DataTypes.IntegerType),
+        new Transform[0],
+        properties);
+
+    TableInfo stored = tables.get("test_catalog.test_schema." + name);
+    assertThat(stored.getTableType()).isEqualTo(managed ? TableType.MANAGED : TableType.EXTERNAL);
+    assertThat(stored.getComment()).isEqualTo(expectedComment);
+    assertThat(stored.getProperties())
+        .containsEntry("option.comment", "#")
+        .doesNotContainKey("comment");
+  }
+
+  /** With the Delta API on, a name without a schema must not reach Delta's own UC client either. */
+  @Test
+  public void testNameWithoutASchemaWithTheDeltaApiEnabled(@TempDir Path dir) {
+    SparkSession spark = sessionWithCatalog(CATALOG_NAME, /* deltaApiEnabled= */ true);
+    try {
+      routeToProxy(spark, CATALOG_NAME, (UCProxy) proxy);
+      String noSchema = CATALOG_NAME + ".t";
+      spark.sql("DROP TABLE IF EXISTS " + noSchema);
+      assertThatThrownBy(
+              () ->
+                  spark.sql(
+                      "CREATE TABLE IF NOT EXISTS "
+                          + noSchema
+                          + String.format(" (id INT) USING PARQUET LOCATION '%s'", dir.toUri())))
+          .isInstanceOf(ApiException.class)
+          .hasMessage(
+              "Empty namespaces are not supported: name a schema for t, as in catalog.schema.t");
+    } finally {
+      spark.stop();
+    }
+  }
+
+  private static void assertTableOrViewNotFound(ThrowingCallable sql) {
+    assertThatThrownBy(sql)
+        .isInstanceOfSatisfying(
+            AnalysisException.class,
+            e -> assertThat(e.getCondition()).isEqualTo("TABLE_OR_VIEW_NOT_FOUND"));
+  }
+
+  private static void fakeTableStore(TablesApi tablesApi, Map<String, TableInfo> tables)
+      throws ApiException {
+    when(tablesApi.getTable(anyString(), anyBoolean(), anyBoolean(), anyBoolean()))
+        .thenAnswer(
+            invocation -> {
+              TableInfo table = tables.get(invocation.<String>getArgument(0));
+              if (table == null) {
+                throw new ApiException(404, "not found");
+              }
+              return table;
+            });
+    when(tablesApi.createTable(any()))
+        .thenAnswer(
+            invocation -> {
+              CreateTable create = invocation.getArgument(0);
+              TableInfo table =
+                  new TableInfo()
+                      .catalogName(create.getCatalogName())
+                      .schemaName(create.getSchemaName())
+                      .name(create.getName())
+                      .tableId("table-id-" + create.getName())
+                      .tableType(create.getTableType())
+                      .dataSourceFormat(create.getDataSourceFormat())
+                      .storageLocation(create.getStorageLocation())
+                      .comment(create.getComment())
+                      .properties(create.getProperties())
+                      .columns(create.getColumns());
+              tables.put(
+                  String.join(
+                      ".", create.getCatalogName(), create.getSchemaName(), create.getName()),
+                  table);
+              return table;
+            });
+    when(tablesApi.deleteTable(anyString()))
+        .thenAnswer(invocation -> tables.remove(invocation.<String>getArgument(0)));
+  }
+
+  private static TableInfo parquetTable(
+      String catalogName, String schemaName, String table, String location) {
+    return new TableInfo()
+        .catalogName(catalogName)
+        .schemaName(schemaName)
+        .name(table)
+        .tableId("table-id-" + table)
+        .tableType(TableType.EXTERNAL)
+        .dataSourceFormat(DataSourceFormat.PARQUET)
+        .storageLocation(location)
+        .columns(List.of(intColumn("id", 0, null)));
+  }
+
+  /** Writes a Parquet file holding only {@code id} to a new directory and returns its URI. */
+  private static String writeId(SparkSession spark, Path dir, int id) {
+    String location = dir.resolve("id" + id).toUri().toString();
+    spark.sql("SELECT " + id + " AS id").write().parquet(location);
+    return location;
+  }
+
+  private static int readId(SparkSession spark, String tableName) {
+    return spark.sql("SELECT id FROM " + tableName).head().getInt(0);
   }
 }

@@ -329,6 +329,8 @@ public class ServerProperties {
     AUDIENCES("server.audiences"),
     COOKIE_TIMEOUT("server.cookie-timeout", "P5D", DURATION_VALIDATOR),
     ACCESS_TOKEN_TIMEOUT("server.access-token-timeout", "PT24H", DURATION_VALIDATOR),
+    // The operator's token signing private key; see SecurityConfiguration.
+    TOKEN_SIGNING_PRIVATE_KEY_FILE("server.token-signing-private-key-file"),
     READINESS_PROBE_INTERVAL(
         "server.readiness.probe-interval", "PT5S", POSITIVE_DURATION_VALIDATOR),
     READINESS_DB_TIMEOUT("server.readiness.db-timeout", "PT2S", POSITIVE_DURATION_VALIDATOR),
@@ -352,12 +354,9 @@ public class ServerProperties {
     AWS_SECRET_KEY("aws.secretKey"),
     AWS_SESSION_TOKEN("aws.sessionToken"),
     AWS_REGION("aws.region"),
-    // Experimental: s3_compatible storage credentials for S3-compatible storage.
-    S3_COMPATIBLE_STORAGE_ENABLED(
-        "server.s3-compatible-storage.enabled", "false", BOOLEAN_VALIDATOR),
     // Base64-encoded 256-bit key that storage credential values are encrypted with in the database.
     CREDENTIAL_ENCRYPTION_KEY("server.credential-encryption-key"),
-    // What clients receive for an s3_compatible storage credential without assume_role; see
+    // What clients receive for an s3_compatible_access_key storage credential without role_arn; see
     // S3CompatibleStaticKeyVending. The server's own storage access always uses the key pair.
     S3_COMPATIBLE_STATIC_KEY_VENDING(
         "server.s3-compatible-storage.static-key-vending",
@@ -648,9 +647,14 @@ public class ServerProperties {
     return adlsConfigMap;
   }
 
-  /** What clients receive for an {@code s3_compatible} storage credential without assume_role. */
+  /**
+   * What clients receive for an {@code s3_compatible_access_key} storage credential without
+   * role_arn.
+   */
   public enum S3CompatibleStaticKeyVending {
-    /** The S3 endpoint and region, but no keys; engines bring their own. */
+    /**
+     * The location's settings (endpoint, region, path style), but no keys; engines bring their own.
+     */
     ENDPOINT_ONLY("endpoint-only"),
     /** The key pair itself, with a one-hour lifetime; it is not narrowed to the requested path. */
     STATIC_KEY("static-key");
@@ -893,25 +897,6 @@ public class ServerProperties {
           "Iceberg table writes are currently disabled. To enable them, set "
               + "'server.iceberg-table.enabled=true' in server.properties");
     }
-  }
-
-  /**
-   * Check if experimental S3-compatible storage is enabled. This method throws BaseException with
-   * ErrorCode.INVALID_ARGUMENT if it's disabled.
-   */
-  public void checkS3CompatibleStorageEnabled() {
-    if (!isS3CompatibleStorageEnabled()) {
-      throw new BaseException(
-          ErrorCode.INVALID_ARGUMENT,
-          "S3-compatible storage (s3_compatible credentials) is experimental and currently"
-              + " disabled. To enable it, set '"
-              + Property.S3_COMPATIBLE_STORAGE_ENABLED.getKey()
-              + "=true' in server.properties");
-    }
-  }
-
-  public boolean isS3CompatibleStorageEnabled() {
-    return isTrueOrEnable(get(Property.S3_COMPATIBLE_STORAGE_ENABLED));
   }
 
   public boolean isIcebergTableEnabled() {
