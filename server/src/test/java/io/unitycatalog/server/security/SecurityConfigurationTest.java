@@ -9,7 +9,6 @@ import com.auth0.jwt.algorithms.Algorithm;
 import com.auth0.jwt.interfaces.DecodedJWT;
 import io.unitycatalog.server.utils.ServerProperties;
 import java.io.ByteArrayOutputStream;
-import java.io.IOException;
 import java.io.OutputStream;
 import java.io.PrintStream;
 import java.nio.charset.StandardCharsets;
@@ -140,15 +139,31 @@ class SecurityConfigurationTest {
     }
   }
 
-  @Test
-  void reportsTheFilesystemErrorWhenTheParentIsNotADirectory() throws Exception {
+  @ParameterizedTest
+  @ValueSource(strings = {"signing.key", "sub/signing.key"})
+  void reportsAParentThatIsNotADirectory(String keyPath) throws Exception {
     Path parent = keyDirectory.resolve("not-a-directory");
     Files.writeString(parent, "regular file");
-    Path privateKey = parent.resolve("signing.key");
+    Path privateKey = parent.resolve(keyPath);
 
     assertThatThrownBy(() -> SecurityConfiguration.load(settings(privateKey), configurationFolder))
-        .isInstanceOf(IOException.class)
-        .hasMessageContaining("not-a-directory");
+        .isInstanceOf(IllegalStateException.class)
+        .hasMessage(
+            "A parent of the token signing key path is not a directory: "
+                + parent.toAbsolutePath());
+    try (var files = Files.list(configurationFolder)) {
+      assertThat(files).isEmpty();
+    }
+  }
+
+  // A missing parent directory is a missing key file, not a parent that is not a directory.
+  @Test
+  void reportsAKeyUnderAMissingDirectoryAsMissing() throws Exception {
+    Path privateKey = keyDirectory.resolve("missing/signing.key");
+
+    assertThatThrownBy(() -> SecurityConfiguration.load(settings(privateKey), configurationFolder))
+        .isInstanceOf(IllegalStateException.class)
+        .hasMessage("No token signing key file at " + privateKey.toAbsolutePath());
     try (var files = Files.list(configurationFolder)) {
       assertThat(files).isEmpty();
     }
