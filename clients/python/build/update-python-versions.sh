@@ -60,4 +60,5 @@ echo "SBT version: $sbt_version"
 python_version="$(convert_version_for_python "$sbt_version")"
 echo "Python version: $python_version"
 
+python3 "$script_dir/update-ai-versions.py" "$python_version"
 update_version_in_pyproject "$script_dir/pyproject.toml" "$python_version"
