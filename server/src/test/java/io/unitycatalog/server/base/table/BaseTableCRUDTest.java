@@ -92,6 +92,28 @@ public abstract class BaseTableCRUDTest extends BaseTableCRUDTestEnv {
     assertThat(countChildren(TableInfoDAO.class, "schemaId", id)).isZero();
   }
 
+  /** A table create that waits for a rename of its schema finds no schema and leaves no orphan. */
+  @Test
+  public void createRacingASchemaRenameFindsNoSchema() throws Exception {
+    UUID id = UUID.fromString(schemaId);
+
+    TestUtils.assertApiException(
+        () ->
+            runBlockedByHeldWrite(
+                held -> setColumn(held, SchemaInfoDAO.class, id, "name", "renamed_schema"),
+                () ->
+                    createTestingTable(
+                        TestUtils.TABLE_NAME,
+                        TableType.EXTERNAL,
+                        Optional.of(
+                            Files.createTempDirectory(testDirectoryRoot, "table").toString()),
+                        tableOperations)),
+        ErrorCode.SCHEMA_NOT_FOUND,
+        "Schema not found");
+
+    assertThat(countChildren(TableInfoDAO.class, "schemaId", id)).isZero();
+  }
+
   /**
    * Creates in one schema share its lock: on PostgreSQL and MySQL a create does not wait for the
    * lock another create holds. H2 has no shared row lock, so there the second create waits for the

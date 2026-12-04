@@ -463,6 +463,28 @@ public abstract class BaseSchemaCRUDTest extends BaseSchemaCRUDTestEnv {
     assertThat(countChildren(SchemaInfoDAO.class, "catalogId", catalogId)).isZero();
   }
 
+  /** A schema create that waits for a rename of its catalog finds no catalog, leaving no orphan. */
+  @Test
+  public void createRacingACatalogRenameFindsNoCatalog() throws Exception {
+    catalogOperations.createCatalog(
+        new CreateCatalog().name(TestUtils.CATALOG_NAME).comment(TestUtils.COMMENT));
+    UUID catalogId = UUID.fromString(catalogOperations.getCatalog(TestUtils.CATALOG_NAME).getId());
+
+    TestUtils.assertApiException(
+        () ->
+            runBlockedByHeldWrite(
+                held -> setColumn(held, CatalogInfoDAO.class, catalogId, "name", "renamed_cat"),
+                () ->
+                    schemaOperations.createSchema(
+                        new CreateSchema()
+                            .name(TestUtils.SCHEMA_NAME)
+                            .catalogName(TestUtils.CATALOG_NAME))),
+        ErrorCode.CATALOG_NOT_FOUND,
+        "Catalog not found");
+
+    assertThat(countChildren(SchemaInfoDAO.class, "catalogId", catalogId)).isZero();
+  }
+
   /** A force delete that waits for a table create deletes the new table with the schema. */
   @Test
   public void forceDeleteWaitsForATableCreateAndDeletesTheTable() throws Exception {
