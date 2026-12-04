@@ -1,0 +1,95 @@
+import shutil
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+
+
+class VersionSyncTest(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name)
+        self.build = self.root / "clients/python/build"
+        self.build.mkdir(parents=True)
+        source = Path(__file__).parent
+        for name in ("update-python-versions.sh", "update-ai-versions.py"):
+            shutil.copy(source / name, self.build / name)
+        (self.build / "pyproject.toml").write_text('[project]\nversion = "0.4.0"\n')
+        self.packages = [self.root / "ai/core", self.root / "ai/integrations/openai"]
+        for package in self.packages:
+            package.mkdir(parents=True)
+            name = "unitycatalog-ai" if package.name == "core" else "unitycatalog-openai"
+            dependency = (
+                '"unitycatalog-client>=0.4.0, <0.5.0"'
+                if package.name == "core"
+                else '"unitycatalog-ai>=0.4.1,<0.5.0", "unitycatalog-ai[dev]>=0.4.1,<0.5.0"'
+            )
+            (package / "pyproject.toml").write_text(
+                f'[project]\nname = "{name}"\nversion = "0.4.1"\ndependencies = [{dependency}]\n'
+            )
+            version_file = package / "src/unitycatalog/ai" / package.name / "version.py"
+            version_file.parent.mkdir(parents=True)
+            version_file.write_text('VERSION = "0.4.1"\n')
+            lock = '[[package]]\nname = "unitycatalog-ai"\nversion = "0.4.1"\n'
+            if package.name != "core":
+                lock += f'[[package]]\nname = "{name}"\nversion = "0.4.1"\n'
+            lock += '[[package]]\nname = "other"\nversion = "1.2.3"\n'
+            (package / "uv.lock").write_text(lock)
+
+    def run_sync(self, sbt_version):
+        (self.root / "version.sbt").write_text(f'ThisBuild / version := "{sbt_version}"\n')
+        return subprocess.run(
+            ["bash", str(self.build / "update-python-versions.sh")],
+            cwd=self.root,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            universal_newlines=True,
+        )
+
+    def test_snapshot_final_and_next_minor(self):
+        for sbt_version, version, upper in [
+            ("0.8.0-SNAPSHOT", "0.8.0.dev0", "0.9.0"),
+            ("0.8.0", "0.8.0", "0.9.0"),
+            ("1.9.2-SNAPSHOT", "1.9.2.dev0", "1.10.0"),
+        ]:
+            with self.subTest(sbt_version=sbt_version):
+                result = self.run_sync(sbt_version)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIn(f'version = "{version}"', (self.build / "pyproject.toml").read_text())
+                for package in self.packages:
+                    self.assertIn(
+                        f'version = "{version}"', (package / "pyproject.toml").read_text()
+                    )
+                    version_file = package / "src/unitycatalog/ai" / package.name / "version.py"
+                    self.assertEqual(version_file.read_text(), f'VERSION = "{version}"\n')
+                    lock = (package / "uv.lock").read_text()
+                    self.assertEqual(
+                        lock.count(f'version = "{version}"'), 1 if package.name == "core" else 2
+                    )
+                    self.assertIn('name = "other"\nversion = "1.2.3"', lock)
+                self.assertIn(
+                    "unitycatalog-client>=0.4.0, <0.5.0",
+                    (self.packages[0] / "pyproject.toml").read_text(),
+                )
+                integration = (self.packages[1] / "pyproject.toml").read_text()
+                self.assertIn(f"unitycatalog-ai>={version},<{upper}", integration)
+                self.assertIn(f"unitycatalog-ai[dev]>={version},<{upper}", integration)
+                before = [(p / "uv.lock").read_text() for p in self.packages]
+                self.assertEqual(self.run_sync(sbt_version).returncode, 0)
+                self.assertEqual(before, [(p / "uv.lock").read_text() for p in self.packages])
+
+    def test_invalid_version_fails(self):
+        result = self.run_sync("invalid")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("Unsupported Python version: invalid", result.stderr)
+
+    def test_missing_lock_entry_fails(self):
+        (self.packages[1] / "uv.lock").write_text('[[package]]\nname = "other"\nversion = "1.0"\n')
+        result = self.run_sync("0.8.0")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("Expected one match", result.stderr)
+
+
+if __name__ == "__main__":
+    unittest.main()

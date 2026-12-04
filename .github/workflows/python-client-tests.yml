@@ -27,5 +27,8 @@ jobs:
     - name: Install Python 3.9 via uv
       run: uv python install 3.9
 
+    - name: Test Python version synchronization
+      run: python3 -m unittest discover -s clients/python/build -p 'test_version_sync.py'
+
     - name: Generate the client library, install it, and run the tests
       run: ./clients/python/run-tests.sh
