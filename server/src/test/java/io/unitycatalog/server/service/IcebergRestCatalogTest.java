@@ -2617,44 +2617,17 @@ public class IcebergRestCatalogTest extends BaseServerTest {
                         .properties(Map.of("a", "1")))
                 .getSchemaId());
 
-    ExecutorService executor = Executors.newSingleThreadExecutor();
-    try (Session held = testDatabase.sessionFactory().openSession()) {
-      Transaction transaction = held.beginTransaction();
-      held.createMutationQuery("delete from PropertyDAO where entityId = :id")
-          .setParameter("id", schemaId)
-          .executeUpdate();
-      Future<?> update =
-          executor.submit(
-              () ->
-                  icebergClient.updateNamespaceProperties(
-                      TestUtils.CATALOG_NAME,
-                      TestUtils.SCHEMA_NAME,
-                      UpdateNamespacePropertiesRequest.builder().update("c", "3").build()));
-      long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(30);
-      while (!testDatabase.hasLockWaiter() && !update.isDone()) {
-        assertThat(System.nanoTime()).isLessThan(deadline);
-        Thread.sleep(100);
-      }
-      try {
-        held.createMutationQuery("delete from SchemaInfoDAO where id = :id")
-            .setParameter("id", schemaId)
-            .executeUpdate();
-        transaction.commit();
-      } catch (RuntimeException e) {
-        transaction.rollback();
-      }
-      TestUtils.assertIcebergApiException(
-          () -> {
-            try {
-              update.get(30, TimeUnit.SECONDS);
-            } catch (ExecutionException e) {
-              throw (Exception) e.getCause();
-            }
-          },
-          503,
-          "retry");
-    } finally {
-      executor.shutdownNow();
-    }
+    TestUtils.assertIcebergApiException(
+        () ->
+            runDeadlockedWithHeldDelete(
+                SchemaInfoDAO.class,
+                schemaId,
+                () ->
+                    icebergClient.updateNamespaceProperties(
+                        TestUtils.CATALOG_NAME,
+                        TestUtils.SCHEMA_NAME,
+                        UpdateNamespacePropertiesRequest.builder().update("c", "3").build())),
+        503,
+        "retry");
   }
 }
