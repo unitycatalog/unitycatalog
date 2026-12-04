@@ -47,10 +47,15 @@ class VersionSyncTest(unittest.TestCase):
             universal_newlines=True,
         )
 
-    def test_snapshot_final_and_next_minor(self):
+    def test_release_versions(self):
         for sbt_version, version, upper in [
             ("0.8.0-SNAPSHOT", "0.8.0.dev0", "0.9.0"),
+            ("0.8.0.dev7", "0.8.0.dev7", "0.9.0"),
             ("0.8.0", "0.8.0", "0.9.0"),
+            ("0.8.0-rc1-SNAPSHOT", "0.8.0-rc1.dev0", "0.9.0"),
+            ("0.8.0-rc1", "0.8.0-rc1", "0.9.0"),
+            ("0.8.0rc1", "0.8.0rc1", "0.9.0"),
+            ("0.8.0rc1.dev7", "0.8.0rc1.dev7", "0.9.0"),
             ("1.9.2-SNAPSHOT", "1.9.2.dev0", "1.10.0"),
         ]:
             with self.subTest(sbt_version=sbt_version):
@@ -79,10 +84,18 @@ class VersionSyncTest(unittest.TestCase):
                 self.assertEqual(self.run_sync(sbt_version).returncode, 0)
                 self.assertEqual(before, [(p / "uv.lock").read_text() for p in self.packages])
 
-    def test_invalid_version_fails(self):
-        result = self.run_sync("invalid")
-        self.assertNotEqual(result.returncode, 0)
-        self.assertIn("Unsupported Python version: invalid", result.stderr)
+    def test_invalid_version_fails_without_writing(self):
+        files = [self.build / "pyproject.toml"]
+        for package in self.packages:
+            files.extend([package / "pyproject.toml", package / "uv.lock"])
+            files.append(package / "src/unitycatalog/ai" / package.name / "version.py")
+        before = {path: path.read_bytes() for path in files}
+        for version in ("invalid", "0.8.0-rc", "0.8.0+unexpected"):
+            with self.subTest(version=version):
+                result = self.run_sync(version)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(f"Unsupported Python version: {version}", result.stderr)
+                self.assertEqual(before, {path: path.read_bytes() for path in files})
 
     def test_missing_lock_entry_fails(self):
         (self.packages[1] / "uv.lock").write_text('[[package]]\nname = "other"\nversion = "1.0"\n')

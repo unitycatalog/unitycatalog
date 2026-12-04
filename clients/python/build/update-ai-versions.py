@@ -14,9 +14,9 @@ def replace_once(path, pattern, replacement):
 
 
 def main(version):
-    match = re.fullmatch(r"(\d+)\.(\d+)\.\d+(?:\.dev\d+)?", version)
+    match = re.fullmatch(r"(\d+)\.(\d+)\.\d+(?:-?rc\d+)?(?:\.dev\d+)?", version)
     if not match:
-        raise ValueError(f"Unsupported Python version: {version}")
+        raise SystemExit(f"Unsupported Python version: {version}")
     upper_bound = f"{match[1]}.{int(match[2]) + 1}.0"
     ai_dir = Path(__file__).resolve().parents[3] / "ai"
     packages = [
