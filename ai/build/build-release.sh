@@ -252,6 +252,10 @@ REPO_ROOT="$(pwd)"
 AI_DIR="$REPO_ROOT/ai"
 INTEGRATIONS_DIR="$AI_DIR/integrations"
 
+# Synchronize all package versions before building, and reject a mismatched release version.
+bash "$REPO_ROOT/clients/python/build/update-python-versions.sh"
+validate_version_in_file "$AI_DIR/core/pyproject.toml" '^version[[:space:]]*=' "$RELEASE_VERSION"
+
 # --------------------------------------------------
 # Function: validate_package
 # Description:
