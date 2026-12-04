@@ -8,6 +8,10 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 
+import com.linecorp.armeria.common.HttpMethod;
+import com.linecorp.armeria.common.HttpRequest;
+import com.linecorp.armeria.common.util.SafeCloseable;
+import com.linecorp.armeria.server.ServiceRequestContext;
 import io.unitycatalog.client.ApiException;
 import io.unitycatalog.client.model.AwsIamRoleRequest;
 import io.unitycatalog.client.model.CreateCredentialRequest;
@@ -21,12 +25,25 @@ import io.unitycatalog.client.model.UpdateCredentialRequest;
 import io.unitycatalog.server.base.BaseCRUDTest;
 import io.unitycatalog.server.base.ServerConfig;
 import io.unitycatalog.server.base.externallocation.ExternalLocationOperations;
+import io.unitycatalog.server.cleanup.StorageCleanupTestSupport;
+import io.unitycatalog.server.exception.BaseException;
 import io.unitycatalog.server.exception.ErrorCode;
+import io.unitycatalog.server.persist.CredentialRepository;
+import io.unitycatalog.server.persist.Repositories;
+import io.unitycatalog.server.persist.dao.CredentialDAO;
+import io.unitycatalog.server.testdatabase.SupportedDatabase;
+import io.unitycatalog.server.testdatabase.TestDatabase;
 import io.unitycatalog.server.utils.ServerProperties;
+import io.unitycatalog.server.utils.TestUtils;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Optional;
+import java.util.Properties;
 import java.util.UUID;
+import java.util.function.Consumer;
+import org.hibernate.Session;
+import org.hibernate.Transaction;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
@@ -308,5 +325,136 @@ public abstract class BaseCredentialCRUDTest extends BaseCRUDTest {
 
     // Delete without force should succeed
     credentialOperations.deleteCredential(credentialWithoutExternalLocationName, Optional.empty());
+  }
+
+  /** A drop that waits for a concurrent rename must not delete the renamed credential. */
+  @Test
+  public void dropRacingARenameDoesNotDeleteTheRenamedCredential() throws Exception {
+    UUID id = UUID.fromString(createCredential("drop_race").getId());
+
+    TestUtils.assertApiException(
+        () ->
+            runBlockedByHeldWrite(
+                held ->
+                    TestDatabase.setColumn(
+                        held, CredentialDAO.class, id, "name", "drop_race_renamed"),
+                () -> {
+                  credentialOperations.deleteCredential("drop_race", Optional.empty());
+                  return null;
+                }),
+        ErrorCode.NOT_FOUND,
+        "Credential not found");
+
+    assertThat(credentialOperations.getCredential("drop_race_renamed").getId())
+        .isEqualTo(id.toString());
+  }
+
+  /** A rename that waits for a concurrent edit of another column keeps that edit. */
+  @Test
+  public void renameKeepsAConcurrentCommentEdit() throws Exception {
+    UUID id = UUID.fromString(createCredential("edit_race").getId());
+
+    runBlockedByHeldWrite(
+        held -> TestDatabase.setColumn(held, CredentialDAO.class, id, "comment", "held comment"),
+        () ->
+            credentialOperations.updateCredential(
+                "edit_race", new UpdateCredentialRequest().newName("edited")));
+
+    CredentialInfo renamed = credentialOperations.getCredential("edited");
+    assertThat(renamed.getId()).isEqualTo(id.toString());
+    assertThat(renamed.getComment()).isEqualTo("held comment");
+  }
+
+  private CredentialInfo createCredential(String name) throws ApiException {
+    return credentialOperations.createCredential(
+        new CreateCredentialRequest()
+            .name(name)
+            .comment(COMMENT)
+            .purpose(CredentialPurpose.STORAGE)
+            .awsIamRole(new AwsIamRoleRequest().roleArn(DUMMY_ROLE_ARN)));
+  }
+
+  /** An update that waits for a concurrent rename of the credential misses it, changing nothing. */
+  @Test
+  public void updateRacingARenameIsNotFound() throws Exception {
+    UUID id = UUID.fromString(createCredential("update_race").getId());
+
+    TestUtils.assertApiException(
+        () ->
+            runBlockedByHeldWrite(
+                held ->
+                    TestDatabase.setColumn(
+                        held, CredentialDAO.class, id, "name", "update_race_renamed"),
+                () ->
+                    credentialOperations.updateCredential(
+                        "update_race", new UpdateCredentialRequest().comment("lost"))),
+        ErrorCode.NOT_FOUND,
+        "Storage credential not found");
+
+    CredentialInfo renamed = credentialOperations.getCredential("update_race_renamed");
+    assertThat(renamed.getId()).isEqualTo(id.toString());
+    assertThat(renamed.getComment()).isEqualTo(COMMENT);
+  }
+
+  /**
+   * A drop or update that cannot get the credential row lock before the lock timeout fails as
+   * UNAVAILABLE (503, retryable), not INTERNAL.
+   */
+  @Test
+  public void dropAndUpdateBlockedPastTheLockTimeoutAreUnavailable() throws Exception {
+    UUID id = UUID.fromString(createCredential("lock_timeout").getId());
+    CredentialRepository impatient =
+        repositoriesWith(
+                properties ->
+                    properties.setProperty(
+                        "hibernate.connection.url",
+                        testDatabase.jdbcUrl()
+                            + switch (SupportedDatabase.selected()) {
+                              case H2 -> ";LOCK_TIMEOUT=50";
+                              case POSTGRES_18 -> "?options=-c%20lock_timeout%3D50";
+                              case MYSQL_8 -> "?sessionVariables=innodb_lock_wait_timeout=1";
+                            }))
+            .getCredentialRepository();
+    List<String> codes = new ArrayList<>();
+    try (Session held = testDatabase.sessionFactory().openSession()) {
+      Transaction transaction = held.beginTransaction();
+      TestDatabase.setColumn(held, CredentialDAO.class, id, "comment", "held comment");
+      held.flush();
+      try (SafeCloseable ignored = requestContext()) {
+        codes.add("drop=" + errorCode(() -> impatient.deleteCredential("lock_timeout", false)));
+        codes.add(
+            "update="
+                + errorCode(
+                    () ->
+                        impatient.updateCredential(
+                            "lock_timeout",
+                            new io.unitycatalog.server.model.UpdateCredentialRequest()
+                                .comment("lost"))));
+      }
+      transaction.rollback();
+    }
+    assertThat(codes).containsExactly("drop=UNAVAILABLE", "update=UNAVAILABLE");
+  }
+
+  private Repositories repositoriesWith(Consumer<Properties> settings) {
+    Properties properties = testDatabase.hibernateProperties();
+    properties.setProperty("hibernate.hbm2ddl.auto", "none");
+    settings.accept(properties);
+    return StorageCleanupTestSupport.auditedRepositories(
+        testDatabase.openHibernateConfigurator(properties).getSessionFactory(),
+        new ServerProperties(serverProperties));
+  }
+
+  private static SafeCloseable requestContext() {
+    return ServiceRequestContext.of(HttpRequest.of(HttpMethod.GET, "/")).push();
+  }
+
+  private static String errorCode(Runnable operation) {
+    try {
+      operation.run();
+      return "none";
+    } catch (BaseException e) {
+      return e.getErrorCode().name();
+    }
   }
 }
