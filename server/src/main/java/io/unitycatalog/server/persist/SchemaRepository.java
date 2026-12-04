@@ -161,15 +161,12 @@ public class SchemaRepository {
   }
 
   private void validateSchemaNotExistInCatalog(
-      Session session, String catalogName, String schemaName) {
-    CatalogInfoDAO catalogDAO =
-        repositories.getCatalogRepository().getCatalogDaoOrThrow(session, catalogName);
-    validateSchemaNotExistInCatalog(session, catalogDAO, schemaName);
+      Session session, CatalogInfoDAO catalogDao, String schemaName) {
+    validateSchemaNotExistInCatalog(session, catalogDao.getId(), schemaName);
   }
 
-  private void validateSchemaNotExistInCatalog(
-      Session session, CatalogInfoDAO catalogDao, String schemaName) {
-    RepositoryUtils.getSchemaDaoOpt(session, catalogDao.getId(), schemaName)
+  private void validateSchemaNotExistInCatalog(Session session, UUID catalogId, String schemaName) {
+    RepositoryUtils.getSchemaDaoOpt(session, catalogId, schemaName)
         .ifPresent(
             schemaInfoDAO -> {
               throw new BaseException(
@@ -311,8 +308,10 @@ public class SchemaRepository {
                     .updateOwner(session, schemaInfoDAO, updateSchema.getOwner(), beforeCommit));
           }
           if (updateSchema.getNewName() != null) {
-            String catalogName = splitSchemaFullName(fullName).catalogName();
-            validateSchemaNotExistInCatalog(session, catalogName, updateSchema.getNewName());
+            // Check under the schema's own catalog id: the catalog name may have changed since
+            // the schema was read.
+            validateSchemaNotExistInCatalog(
+                session, schemaInfoDAO.getCatalogId(), updateSchema.getNewName());
           }
           if (updateSchema.getComment() == null
               && updateSchema.getOwner() == null

@@ -10,10 +10,13 @@ import io.unitycatalog.client.model.SchemaInfo;
 import io.unitycatalog.client.model.UpdateCatalog;
 import io.unitycatalog.client.model.UpdateSchema;
 import io.unitycatalog.server.exception.ErrorCode;
+import io.unitycatalog.server.persist.dao.CatalogInfoDAO;
 import io.unitycatalog.server.persist.dao.PropertyDAO;
 import io.unitycatalog.server.persist.dao.SchemaInfoDAO;
+import io.unitycatalog.server.persist.dao.UserDAO;
 import io.unitycatalog.server.utils.Constants;
 import io.unitycatalog.server.utils.TestUtils;
+import java.util.Date;
 import java.util.Map;
 import java.util.Optional;
 import java.util.UUID;
@@ -182,6 +185,39 @@ public abstract class BaseSchemaCRUDTest extends BaseSchemaCRUDTestEnv {
     SchemaInfo renamed = schemaOperations.getSchema(TestUtils.CATALOG_NAME + ".renamed_schema");
     assertThat(renamed.getSchemaId()).isEqualTo(id.toString());
     assertThat(renamed.getComment()).isEqualTo("held comment");
+  }
+
+  /** A schema rename that waits behind a parent catalog rename still checks its own catalog. */
+  @Test
+  public void renameRacingAParentCatalogRenameSucceeds() throws Exception {
+    UUID schemaId = UUID.fromString(createCatalogAndSchema(Optional.empty()).getSchemaId());
+    UUID catalogId = UUID.fromString(catalogOperations.getCatalog(TestUtils.CATALOG_NAME).getId());
+    String owner = "race-owner@example.com";
+    testDatabase
+        .sessionFactory()
+        .inTransaction(
+            session ->
+                session.persist(
+                    UserDAO.builder()
+                        .id(UUID.randomUUID())
+                        .name(owner)
+                        .email(owner)
+                        .state("ENABLED")
+                        .createdAt(new Date())
+                        .build()));
+
+    runBlockedByHeldWrite(
+        held -> {
+          setColumn(held, CatalogInfoDAO.class, catalogId, "name", "renamed_catalog");
+          setColumn(held, SchemaInfoDAO.class, schemaId, "updatedBy", "held");
+        },
+        () ->
+            schemaOperations.updateSchema(
+                TestUtils.SCHEMA_FULL_NAME,
+                new UpdateSchema().newName("renamed_schema").owner(owner)));
+
+    assertThat(schemaOperations.getSchema("renamed_catalog.renamed_schema").getSchemaId())
+        .isEqualTo(schemaId.toString());
   }
 
   /** An update that waits for a concurrent rename of the schema misses it and changes nothing. */
