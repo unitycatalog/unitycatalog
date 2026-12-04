@@ -66,6 +66,8 @@ Before using the UC functions client, ensure that your environment meets the fol
     pip install unitycatalog-client unitycatalog-ai
     ```
 
+  When developing from a source checkout, run `build/sbt pythonClient/generate` from the repository root before `uv lock` or `uv sync` in an AI package. The AI packages use that generated client locally; published packages depend on the matching client release from PyPI.
+
 - **Unity Catalog Server**: Ensure that you have access to a running instance of the open-source Unity Catalog server. Follow the [Unity Catalog Installation Guide](https://docs.unitycatalog.io/quickstart/) to set up your server if you haven't already.
 
 #### Client Initialization
