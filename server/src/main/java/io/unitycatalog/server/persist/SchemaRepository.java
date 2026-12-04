@@ -307,12 +307,6 @@ public class SchemaRepository {
                     .getOwnershipRepository()
                     .updateOwner(session, schemaInfoDAO, updateSchema.getOwner(), beforeCommit));
           }
-          if (updateSchema.getNewName() != null) {
-            // Check under the schema's own catalog id: the catalog name may have changed since
-            // the schema was read.
-            validateSchemaNotExistInCatalog(
-                session, schemaInfoDAO.getCatalogId(), updateSchema.getNewName());
-          }
           if (updateSchema.getComment() == null
               && updateSchema.getOwner() == null
               && updateSchema.getNewName() == null
@@ -321,6 +315,12 @@ public class SchemaRepository {
           }
           Map<String, Object> nameKey = Map.of("name", splitSchemaFullName(fullName).schemaName());
           lockSchema(session, schemaInfoDAO, nameKey, fullName);
+          if (updateSchema.getNewName() != null) {
+            // Check under the schema's own catalog id, after the source is locked: the catalog
+            // name may have changed since the schema was read.
+            validateSchemaNotExistInCatalog(
+                session, schemaInfoDAO.getCatalogId(), updateSchema.getNewName());
+          }
           // Update the schema with new values
           Map<String, Object> changes = new HashMap<>();
           if (updateSchema.getComment() != null) {
@@ -340,7 +340,15 @@ public class SchemaRepository {
           changes.put("updatedBy", callerId);
           RepositoryUtils.updateByKey(
               session, schemaInfoDAO, nameKey, changes, () -> schemaNotFound(fullName));
-          return convertFromDAO(session, schemaInfoDAO, fullName);
+          // Name the parent as it is now, not as the request did: it may have been renamed.
+          String catalogName =
+              session
+                  .createSelectionQuery(
+                      "select name from CatalogInfoDAO where id = :id", String.class)
+                  .setParameter("id", schemaInfoDAO.getCatalogId())
+                  .getSingleResult();
+          return convertFromDAO(
+              session, schemaInfoDAO, catalogName + "." + schemaInfoDAO.getName());
         },
         "Failed to update schema",
         /* readOnly= */ false,

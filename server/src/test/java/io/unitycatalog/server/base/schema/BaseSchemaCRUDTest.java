@@ -206,18 +206,40 @@ public abstract class BaseSchemaCRUDTest extends BaseSchemaCRUDTestEnv {
                         .createdAt(new Date())
                         .build()));
 
-    runBlockedByHeldWrite(
-        held -> {
-          setColumn(held, CatalogInfoDAO.class, catalogId, "name", "renamed_catalog");
-          setColumn(held, SchemaInfoDAO.class, schemaId, "updatedBy", "held");
-        },
-        () ->
-            schemaOperations.updateSchema(
-                TestUtils.SCHEMA_FULL_NAME,
-                new UpdateSchema().newName("renamed_schema").owner(owner)));
+    SchemaInfo updated =
+        runBlockedByHeldWrite(
+            held -> {
+              setColumn(held, CatalogInfoDAO.class, catalogId, "name", "renamed_catalog");
+              setColumn(held, SchemaInfoDAO.class, schemaId, "updatedBy", "held");
+            },
+            () ->
+                schemaOperations.updateSchema(
+                    TestUtils.SCHEMA_FULL_NAME,
+                    new UpdateSchema().newName("renamed_schema").owner(owner)));
 
+    assertThat(updated.getCatalogName()).isEqualTo("renamed_catalog");
+    assertThat(updated.getFullName()).isEqualTo("renamed_catalog.renamed_schema");
     assertThat(schemaOperations.getSchema("renamed_catalog.renamed_schema").getSchemaId())
         .isEqualTo(schemaId.toString());
+  }
+
+  /** A rename onto the name of a sibling schema fails and leaves both schemas as they were. */
+  @Test
+  public void renameToAnExistingSiblingNameFails() throws Exception {
+    createCatalogAndSchema(Optional.empty());
+    schemaOperations.createSchema(
+        new CreateSchema().name("other").catalogName(TestUtils.CATALOG_NAME));
+
+    TestUtils.assertApiException(
+        () ->
+            schemaOperations.updateSchema(
+                TestUtils.CATALOG_NAME + ".other",
+                new UpdateSchema().newName(TestUtils.SCHEMA_NAME)),
+        ErrorCode.SCHEMA_ALREADY_EXISTS,
+        "Schema already exists");
+
+    assertThat(schemaOperations.getSchema(TestUtils.CATALOG_NAME + ".other")).isNotNull();
+    assertThat(schemaOperations.getSchema(TestUtils.SCHEMA_FULL_NAME)).isNotNull();
   }
 
   /** An update that waits for a concurrent rename of the schema misses it and changes nothing. */
