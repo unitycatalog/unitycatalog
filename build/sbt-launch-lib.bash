@@ -43,7 +43,7 @@ dlog () {
 # every build/sbt invocation fails closed instead of running an unverified launcher.
 sbt_launch_sha256 () {
   case "$1" in
-    1.9.9) echo "99fd0509060b9655ece7c5a34ecd7ecb471986d4191922966100057f6b6f373c" ;;
+    1.13.1) echo "b73aabc037a4b6e06b5d07d36edd026a97c3ac11c2f7e0d6f581d8efa47472e8" ;;
     *) echo "" ;;
   esac
 }
