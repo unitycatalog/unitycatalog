@@ -44,6 +44,7 @@ import java.nio.file.Path;
 import java.util.List;
 import java.util.Optional;
 import java.util.UUID;
+import java.util.concurrent.Callable;
 import java.util.concurrent.TimeUnit;
 import java.util.stream.Collectors;
 import java.util.stream.StreamSupport;
@@ -668,9 +669,8 @@ public abstract class BaseModelCRUDTest extends BaseCRUDTest {
                           .schemaName(SCHEMA_NAME))
                   .getId());
       UUID versionId = UUID.randomUUID();
-      Runnable drop =
-          () -> {
-            try {
+      Callable<Void> drop =
+          () ->
               runBlockedByHeldWrite(
                   held -> {
                     setColumn(held, RegisteredModelInfoDAO.class, id, "maxVersionNumber", 1L);
@@ -687,18 +687,25 @@ public abstract class BaseModelCRUDTest extends BaseCRUDTest {
                     modelOperations.deleteRegisteredModel(modelFullName(name), Optional.of(force));
                     return null;
                   });
-            } catch (RuntimeException e) {
-              throw e;
-            } catch (Exception e) {
-              throw new RuntimeException(e);
-            }
-          };
       if (!force) {
-        assertThatThrownBy(drop::run).hasMessageContaining("existing model versions");
+        TestUtils.assertApiException(
+            drop::call,
+            ErrorCode.ABORTED,
+            "Unable to delete a registered model with existing model versions");
+        assertThat(modelOperations.getRegisteredModel(modelFullName(name)).getId())
+            .isEqualTo(id.toString());
       } else {
-        drop.run();
+        drop.call();
       }
       try (Session session = hibernateConfigurator.getSessionFactory().openSession()) {
+        assertThat(
+                session
+                    .createSelectionQuery(
+                        "select count(*) from RegisteredModelInfoDAO where id = :id", Long.class)
+                    .setParameter("id", id)
+                    .getSingleResult())
+            .as("model rows left for force=%s", force)
+            .isEqualTo(force ? 0L : 1L);
         assertThat(
                 session
                     .createSelectionQuery(
