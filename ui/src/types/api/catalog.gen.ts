@@ -3786,6 +3786,8 @@ export enum ColumnTypeName {
   NULL = 'NULL',
   USER_DEFINED_TYPE = 'USER_DEFINED_TYPE',
   TABLE_TYPE = 'TABLE_TYPE',
+  GEOMETRY = 'GEOMETRY',
+  GEOGRAPHY = 'GEOGRAPHY',
 }
 export enum TableType {
   MANAGED = 'MANAGED',
