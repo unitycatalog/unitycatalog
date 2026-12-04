@@ -9,9 +9,13 @@ Use the [local no-auth Compose setup](../README.md#local-compose-setup).
 ## Run inputs and evidence
 
 - Use a unique run ID containing only letters, digits and underscores. For T02, use `bugbash_<run_id>_catalog` and the comment `UC-001 <run_id>`. Leave **Storage root** blank. Record the environment, fixture name, comment and evidence location before creation, then record the backend ID as soon as it is independently verified.
-- Read Connect requests at the Console origin under `POST /uc.v1.CatalogService/`. Capture browser network evidence or use `docker compose -p "$uc_project" logs --no-color --timestamps web` for the actual project and files. Use scenario time windows to distinguish repeated calls.
+- Read Connect requests at the Console origin under `POST /uc.v1.CatalogService/`. Capture browser network evidence or use `"${uc_compose[@]}" logs --no-color --timestamps web` with the shared invocation. Use scenario time windows to distinguish repeated calls.
 - At the Java origin (for example `http://127.0.0.1:18080`), use `GET /api/2.1/unity-catalog/catalogs` for the independent list and append the URL-encoded name for detail. Record status and relevant fields. Follow `next_page_token` via `page_token` before concluding that a catalog is absent or unique.
 - Count cards in the main Catalogs list. The sidebar also links to catalogs. On resume, match the fixture against the recorded name and ID before any further mutation. Save evidence outside the checkout in a location available to the next session.
+
+## Scenario prerequisites
+
+T01, T02, T04 and T05 need a ready environment. Verify the intended input names are absent before create attempts, except the duplicate in T03. T03 and T06–T08 require a verified run-owned Catalog with its recorded ID and comment. If T02 is unselected, recover that fixture from an authorized checkpoint or mark the affected scenarios BLOCKED. T07 additionally requires restart authorization and T08 requires cleanup authorization.
 
 ## Deterministic scenarios
 
@@ -29,7 +33,7 @@ Before submitting, verify the fixture name is absent in Java and record the inte
 | T04 | Click **Create** with **Name** blank using the normal form. Verify rejection and absence of an empty-name catalog in Java. Record the rejecting layer. For the current native `required` field, capture browser validity and verify the attempt added no `CreateCatalog` RPC. If a request is sent, capture its actual result. |
 | T05 | Submit separate names containing a space and exactly 256 ASCII characters. Use the run prefix for both and pad the second to the specified length. Capture each rejection and the actual RPC result, normally `400 invalid_argument` at the bridge. Confirm the UI remains usable and neither name exists in Java. |
 | T06 | Reload the detail URL and verify the original name and comment. Then use the **Catalog** breadcrumb and reopen the card. Verify the same name and comment and compare with Java GET. Record the reload document and read RPCs. Keep the stack running for this scenario. The in-app revisit can use cached data. |
-| T07 | With restart authorized, record the full Java detail, container start information, image IDs, and volume identities and mounts. Use the ordered restart below and repeat preflight. Reopen the Console, verify fresh read RPCs and the original name and comment, and check the **Catalog ID** under **Details**. Compare the full Java detail and volume evidence before and after. Report BLOCKED if restart prerequisites are missing. |
+| T07 | With restart authorized, record the full Java detail, container start information, image IDs, and volume identities and mounts. Use the shared ordered restart and repeat preflight. Reopen the Console, verify fresh read RPCs and the original name and comment, and check the **Catalog ID** under **Details**. Compare the full Java detail and volume evidence before and after. Report BLOCKED if restart prerequisites are missing. |
 | T08 | With cleanup authorized, verify the fixture ID in Java and open **Delete catalog** on its detail page. Type the exact fixture name in the confirmation and click **Delete permanently**. Verify successful `DeleteCatalog` and list reads, no matching main-list card, Java detail `404 CATALOG_NOT_FOUND`, and absence from the complete Java list. Record any leftover fixture. |
 
 For T07, use the shared [ordered restart](../README.md#ordered-restart) with the same checkout, images, Compose project, files and settings. Preserve all volumes, including the configuration and PostgreSQL volumes.

@@ -1,5 +1,5 @@
 {
-  "version": 1,
+  "version": 2,
   "run_id": "",
   "plan": {
     "milestone": null,
@@ -14,9 +14,15 @@
     "target": "",
     "backend": "",
     "browser": "",
+    "docker_context": "",
+    "docker_endpoint": "",
     "compose_project": "",
+    "compose_project_directory": "",
     "compose_files": [],
+    "compose_env_files": [],
     "compose_settings": {},
+    "service_images": {},
+    "named_volumes": [],
     "auth_mode": ""
   },
   "authorizations": {

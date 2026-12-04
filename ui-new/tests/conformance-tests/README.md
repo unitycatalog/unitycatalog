@@ -2,39 +2,45 @@
 
 Milestone indexes are the `README.md` files in this directory's version subdirectories. If only one milestone exists, it can be used for an unqualified charter name or ID. If a selection still matches several charters or suites, resolve the intended milestone before acting. An explicit charter path can be used directly.
 
-A suite runs selected rows serially in index order in one isolated Compose project. Check IDs for uniqueness and verify each declared dependency occurs earlier. Only require the declared fixture or prerequisite from a dependency. If it is missing, block the dependent checks and continue independent work. Do not add unselected prerequisite charters without clarifying scope. Report selected PASS, FAIL and BLOCKED totals by charter and across the suite, with unselected scenarios, exploratory findings, and cleanup accounted for separately.
+Run selected charters serially in index order in one isolated Compose project. For each independent charter, finish selected non-cleanup checks, bounded exploration when requested, any investigation, and authorized cleanup before starting the next charter. Check IDs for uniqueness and verify each declared dependency occurs earlier. If a prerequisite is missing, block dependent checks and continue independent work where safe. If a later selected charter declares a shared fixture, retain it and defer its authorized cleanup scenario until its last consumer finishes. Report PASS, FAIL and BLOCKED totals by charter and suite, with unselected scenarios, exploratory findings and cleanup accounted for separately.
+
+For individually selected scenarios, use the charter's prerequisite table and verify fixture identities before use. Run only expressly allowed fixture setup. If a prerequisite is missing, record BLOCKED and explain what is needed. Do not run an unselected scenario as implicit setup or cleanup. Independently authorized housekeeping of run-owned fixtures is recorded as cleanup activity and does not add a scenario verdict.
 
 ## Local Compose setup
 
-Read [ui-new/AGENTS.md](../../AGENTS.md) and the [Containers instructions](../../README.md#containers) in the checkout being tested. Use Docker Compose v2 with BuildKit and network access to the Buf Schema Registry for builds. Use the local Compose file, a unique project with its own volumes, and unused loopback ports. The `storage-init` job updates fixed resource names in its target server.
+Read [ui-new/AGENTS.md](../../AGENTS.md) and the [Containers instructions](../../README.md#containers) in the product checkout. Use Docker Compose v2 with BuildKit and network access to the Buf Schema Registry for builds. Use a local engine, a unique project with its own volumes, and unused loopback ports. The `storage-init` job updates fixed names on its target server.
 
-Set `uc_checkout` to the checkout path and `uc_project` to the chosen project name. These ports are examples. On resume use the same recorded files, project, settings and services. Only start an existing stack when needed.
+Record the Docker context and inspected endpoint, project name and directory, absolute Compose files and env files in order, and non-secret settings that affect resolution, including ports, auth, profiles and image overrides. Use the same explicit flags and settings for every Compose call, including config, logs, ps, exec, down and up. Preserve any needed secret inputs in the local environment and record only non-secret evidence. Do not rely on the current Docker context, working directory, implicit Compose files or an ambient `.env`.
+
+Example Bash invocation for a new isolated stack. Replace the example settings with the recorded values, and append a flag for every recorded Compose file or environment file in order.
 
 ```bash
-cd "$uc_checkout/ui-new"
-git rev-parse HEAD
-test -f docker-compose.yaml
+uc_compose=(docker --context "$uc_context" compose
+  --project-name "$uc_project" --project-directory "$uc_checkout/ui-new"
+  --env-file /dev/null --file "$uc_checkout/ui-new/docker-compose.yaml")
 export BIND_ADDRESS=127.0.0.1 UI_AUTH_ENABLED=false
 export UI_PORT=13000 UC_PORT=18080 POSTGRES_PORT=15432
 export RUSTFS_API_PORT=19000 RUSTFS_CONSOLE_PORT=19001
-docker compose -p "$uc_project" up --detach --build  # fresh environment only
-docker compose -p "$uc_project" ps --all
+"${uc_compose[@]}" config --quiet
+"${uc_compose[@]}" up --detach --build  # new, isolated project only
+"${uc_compose[@]}" ps --all
 ```
 
-Confirm `config-init`, `upgrade-schema` and `storage-init` exited `0`, and services with health checks are healthy. Check Console `/healthz`, Console `/config` with `authEnabled: false`, and the Java runtime setting `server.authorization=disable`. Verify a direct Java catalog list succeeds. Collect the relevant auth flags without dumping configuration or storage credentials.
+Verify the context endpoint, project and service container labels, loopback mappings for the Console and Java, and the intended volumes before using the stack. Record the resolved service image references and the image IDs of the project containers, including completed init services. Record the named volumes and mounts. Confirm `config-init`, `upgrade-schema` and `storage-init` exited `0` and services with health checks are healthy. Check Console `/healthz`, Console `/config` with `authEnabled: false`, Java's effective runtime setting `server.authorization=disable`, and a direct Java catalog list. Save only the relevant auth flags.
 
-Use the real browser against the Console origin. Capture Connect RPCs with browser network tools or timestamped `web` access logs for the recorded Compose project. Use the Java origin for independent REST reads under `/api/2.1/unity-catalog`. Follow `next_page_token` via `page_token` before concluding list membership or absence. Read both origins after a restart.
+Use the real browser against the recorded Console origin. Capture Connect requests with browser network tools or timestamped `web` access logs through the same explicit Compose invocation. Label method/status evidence separately from payload evidence. Use independent REST reads at the recorded Java origin under `/api/2.1/unity-catalog`. Follow `next_page_token` via `page_token` before concluding list membership or absence.
 
 ## Ordered restart
 
-Only restart the recorded isolated stack with explicit authorization. Keep the same project, Compose files, settings, images and named volumes. Use the [documented restart order](../../README.md#containers).
+Before any disruptive operation or destructive cleanup, verify the recorded environment still matches the live target. Before restart, compare the resolved service references against the baseline and inspect each local image reference in the recorded Docker context. The reference must resolve to the same image ID as the corresponding recorded and current project container. Verify project labels, mounts, named volumes and loopback ports before taking anything down. If the target, resolution, image IDs or ownership drift, or identity cannot be verified, report BLOCKED before acting.
+
+Only restart with explicit authorization. Use the [documented order](../../README.md#containers) with the exact recorded invocation and settings. Preserve every named volume. If down fails, stop and inspect state before proceeding.
 
 ```bash
-docker compose -p "$uc_project" down
-docker compose -p "$uc_project" up --detach --no-build --pull never
+"${uc_compose[@]}" down && "${uc_compose[@]}" up --detach --no-build --pull never
 ```
 
-Record container start information, image IDs and volume identities and mounts before and after. Repeat preflight and any charter-specific independent metadata comparisons.
+Afterward, repeat preflight, including a fresh Java runtime authorization read. Compare the container starts, image IDs, named volumes and mounts with the recorded baseline, then make the charter's independent metadata comparisons.
 
 ## Investigation
 

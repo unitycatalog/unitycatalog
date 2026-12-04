@@ -12,10 +12,10 @@ description: Run or resume a bug-bash charter or milestone suite in an authorize
 
 ## Run or resume
 
-1. **Preflight.** Record the resolved plan and environment in a [run record](templates/run-record.json) outside the checkout. Follow the [run-state contract](references/run-state.md). Prove readiness with a functional read. On resume, recheck the recorded target and fixture identities, reconcile any pending write, and continue at the first incomplete check.
-2. **Conformance.** Follow the planned charter order in a real browser. Record intent before each mutation. Use the charter's normal UI path and gather the required UI, RPC and independent backend evidence.
+1. **Preflight.** Record the resolved plan and environment in a [run record](templates/run-record.json) outside the checkout. Follow the [run-state contract](references/run-state.md). Confirm fixture prerequisites for the selected checks and prove readiness with a functional read. On resume, recheck the recorded target and fixture identities, reconcile any pending write, and continue at the first incomplete check.
+2. **Conformance.** For each charter in order, run its selected non-cleanup scenarios in a real browser, then exploration, investigation and authorized cleanup before starting the next charter. Record intent before each mutation. Use the charter's normal UI path and gather the required UI, RPC and independent backend evidence.
 3. **Exploration and investigation.** When in scope, read the [exploration guide](references/exploration-guide.md). Preserve a suspicious result and load the [investigation guide](references/investigation-guide.md) when there is a discrepancy to investigate. Reconcile uncertain writes before doing dependent work.
-4. **Cleanup.** After investigation, execute authorized cleanup scenarios and remove only verified run-owned fixtures, children before parents and shared fixtures after their last consumer. Verify absence independently and record any leftovers.
+4. **Cleanup.** After investigation, run selected, authorized cleanup scenarios and any separately authorized fixture removal. Remove only verified run-owned fixtures, children before parents. Defer cleanup of shared fixtures and any corresponding scenario until the last declared consumer finishes. Verify absence independently and record any leftovers.
 
 ## Report
 
