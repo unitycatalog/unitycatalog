@@ -263,35 +263,20 @@ process_args () {
 }
 
 run() {
-  # -sbt-jar names an explicit launcher the caller supplies and is responsible for, so it must
-  # never go through the default launcher's acquisition/checksum checks below. process_args also
-  # assigns sbt_jar from -sbt-jar, but not until after those checks already ran, so an explicit
-  # jar has to be detected here first, before acquire_sbt_jar runs.
-  local explicit_sbt_jar=""
-  local run_args=("$@")
-  local run_arg_i
-  for ((run_arg_i = 0; run_arg_i < ${#run_args[@]}; run_arg_i++)); do
-    if [[ "${run_args[$run_arg_i]}" == "-sbt-jar" ]]; then
-      explicit_sbt_jar="${run_args[$((run_arg_i + 1))]}"
-      break
-    fi
-  done
-
-  if [[ -n "$explicit_sbt_jar" ]]; then
-    sbt_jar="$explicit_sbt_jar"
-  else
-    # no jar? download it.
-    [[ -f "$sbt_jar" ]] || acquire_sbt_jar "$sbt_version" || {
-      # still no jar? uh-oh.
-      echo "Download failed. Obtain the sbt-launch.jar manually and place it at $sbt_jar"
-      exit 1
-    }
-  fi
+  [[ -f "${sbt_jar:-}" ]] || sbt_jar=""
 
   # process the combined args, then reset "$@" to the residuals
   process_args "$@"
   set -- "${residual_args[@]}"
   argumentCount=$#
+
+  # Parse args first so an explicit -sbt-jar skips the default launcher's download and checksum
+  # checks, and -help or a malformed flag fails before any download.
+  [[ -n "$sbt_jar" ]] || acquire_sbt_jar "$sbt_version" || {
+    # still no jar? uh-oh.
+    echo "Download failed. Obtain the sbt-launch.jar manually and place it at $sbt_jar"
+    exit 1
+  }
 
   # run sbt
   execRunner "$java_cmd" \
