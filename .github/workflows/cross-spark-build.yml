@@ -31,6 +31,9 @@ jobs:
       - name: Verify sbt Maven local opt-in
         run: python3 project/tests/test_sbt_resolvers.py
 
+      - name: Verify Coursier license check
+        run: python3 project/tests/test_coursier_license_report.py
+
       - name: Verify dev/run-tests.py
         run: python3 project/tests/test_run_tests.py
 
