@@ -1071,6 +1071,45 @@ public class OwnershipRepositoryTest {
                 OwnershipRepositoryTest.CATALOG + ".owned",
                 new UpdateSchema().owner(owner).comment(comment));
       }
+    },
+    VOLUME(VolumeInfoDAO.class) {
+      @Override
+      UUID create(SessionFactory sessionFactory, UUID catalogId) {
+        UUID schemaId = UUID.randomUUID();
+        UUID id = UUID.randomUUID();
+        sessionFactory.inTransaction(
+            session -> {
+              session.persist(
+                  SchemaInfoDAO.builder()
+                      .id(schemaId)
+                      .name("volume_parent")
+                      .catalogId(catalogId)
+                      .owner(FIRST_OWNER)
+                      .createdAt(new Date())
+                      .build());
+              session.persist(
+                  VolumeInfoDAO.builder()
+                      .id(id)
+                      .name("owned")
+                      .schemaId(schemaId)
+                      .owner(FIRST_OWNER)
+                      .comment("original")
+                      .createdAt(new Date())
+                      .storageLocation("s3://test-bucket/volume")
+                      .volumeType("EXTERNAL")
+                      .build());
+            });
+        return id;
+      }
+
+      @Override
+      void update(
+          Repositories repositories, SessionFactory sessionFactory, String owner, String comment) {
+        new VolumeRepository(repositories, sessionFactory)
+            .updateVolume(
+                OwnershipRepositoryTest.CATALOG + ".volume_parent.owned",
+                new UpdateVolumeRequestContent().owner(owner).comment(comment));
+      }
     };
 
     final Class<? extends IdentifiableDAO> type;

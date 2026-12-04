@@ -234,22 +234,6 @@ public class VolumeRepository {
           if (volumeInfo == null) {
             throw volumeNotFound(name);
           }
-          if (updateVolumeRequest.getOwner() != null) {
-            volumeInfo.setOwner(
-                repositories
-                    .getOwnershipRepository()
-                    .updateOwner(
-                        session, volumeInfo, updateVolumeRequest.getOwner(), beforeCommit));
-          }
-          if (updateVolumeRequest.getNewName() != null) {
-            VolumeInfoDAO existingVolume =
-                getVolumeDAO(session, catalog, schema, updateVolumeRequest.getNewName());
-            if (existingVolume != null) {
-              throw new BaseException(
-                  ErrorCode.RESOURCE_ALREADY_EXISTS,
-                  "Volume already exists: " + updateVolumeRequest.getNewName());
-            }
-          }
           if (updateVolumeRequest.getNewName() == null
               && updateVolumeRequest.getOwner() == null
               && updateVolumeRequest.getComment() == null) {
@@ -265,6 +249,22 @@ public class VolumeRepository {
                   "volume " + name,
                   () -> volumeNotFound(name));
           Map<String, Object> changes = new HashMap<>();
+          if (updateVolumeRequest.getOwner() != null) {
+            changes.put(
+                "owner",
+                repositories
+                    .getOwnershipRepository()
+                    .updateOwner(session, locked, updateVolumeRequest.getOwner(), beforeCommit));
+          }
+          if (updateVolumeRequest.getNewName() != null) {
+            VolumeInfoDAO existingVolume =
+                getVolumeDAO(session, catalog, schema, updateVolumeRequest.getNewName());
+            if (existingVolume != null) {
+              throw new BaseException(
+                  ErrorCode.RESOURCE_ALREADY_EXISTS,
+                  "Volume already exists: " + updateVolumeRequest.getNewName());
+            }
+          }
           if (updateVolumeRequest.getNewName() != null) {
             changes.put("name", updateVolumeRequest.getNewName());
           }
