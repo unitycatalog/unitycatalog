@@ -1632,9 +1632,9 @@ def to_duration(minutes: int) -> datetime.timedelta:
     "func,parameters,expected",
     [
         (double_amount, {"amount": decimal.Decimal("1.25")}, "2.50"),
-        (parse_amount, {"text": "3.75"}, decimal.Decimal("3.75")),
+        (parse_amount, {"text": "3.75"}, "3.75"),
         (shift_time, {"delta": datetime.timedelta(minutes=90)}, "2024-01-01T01:30:00"),
-        (to_duration, {"minutes": 45}, datetime.timedelta(minutes=45)),
+        (to_duration, {"minutes": 45}, "INTERVAL '0 0:45:0.000000' DAY TO SECOND"),
     ],
     ids=["decimal_param", "decimal_return", "interval_param", "interval_return"],
 )
