@@ -342,8 +342,8 @@ public class UserRepository {
 
   /**
    * As {@link #linkUser(String, UserLink, Instant)}; with {@code requiresPin}, links only a row
-   * that is pinned to the issuer of {@code link} (see {@link UpdateUser#getIssuer}), as a block
-   * with an issuer pattern must. Without it, a row that is not pinned to another issuer links.
+   * that is pinned to the issuer of {@code link} (see {@code UpdateUser.issuer}), as a block with
+   * an issuer pattern must. Without it, a row that is not pinned to another issuer links.
    */
   public User linkUser(String email, UserLink link, Instant issuedAt, boolean requiresPin) {
     return linkUnlinkedRow(
