@@ -141,11 +141,12 @@ container from its Kubernetes Secret, in `UC_S3_ACCESSKEY_<n>` and `UC_S3_SECRET
 `UC_ADLS_CLIENTID_<n>` and `UC_ADLS_CLIENTSECRET_<n>`. With `server.db.type: postgresql` or `mysql`, it also passes
 `UC_HIBERNATE_CONNECTION_PASSWORD` if that database's `passwordSecretName` is set. With any database, if
 `server.credentialEncryptionKeySecret.name` is set, it passes `UC_SERVER_CREDENTIAL_ENCRYPTION_KEY` from that Secret's
-`server.credentialEncryptionKeySecret.key` (by default `encryptionKey`). Only `s3_compatible_access_key` credentials
-need it: without a key the server cannot create them or read their secret, so it cannot use them for its own storage
-access or vend their keys; an `endpoint-only` client vend, which reads no secret, still works. Whenever a key is set,
-the server refuses to start with a malformed one. See the chart's
-[README](https://github.com/unitycatalog/unitycatalog/blob/main/helm/README.md#s3-compatible-storage-credentials) for a
+`server.credentialEncryptionKeySecret.key` (by default `encryptionKey`). `gcp_service_account_key` and
+`s3_compatible_access_key` credentials need it: without a key the server cannot create them or read their secret, so it
+cannot use them for its own storage access or vend their keys; an `endpoint-only` client vend of an
+`s3_compatible_access_key` credential, which reads no secret, still works. Whenever a key is set, the server refuses to
+start with a malformed one. See the chart's
+[README](https://github.com/unitycatalog/unitycatalog/blob/main/helm/README.md#storage-credentials-that-need-an-encryption-key) for a
 complete example.
 
 !!! warning "Deprecated: secrets in properties files"
