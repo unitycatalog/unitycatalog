@@ -12,6 +12,7 @@ import lombok.Getter;
 import lombok.NoArgsConstructor;
 import lombok.Setter;
 import lombok.experimental.SuperBuilder;
+import org.hibernate.annotations.ColumnDefault;
 
 /** A SCIM group; {@code name} is its SCIM displayName, unique across the server. */
 @Entity
@@ -34,6 +35,7 @@ public class GroupDAO extends IdentifiableDAO {
 
   // "admin", or the IdP that created the group.
   @Column(name = "owner", nullable = false)
+  @ColumnDefault("'admin'")
   private String owner;
 
   @Column(name = "created_at")
