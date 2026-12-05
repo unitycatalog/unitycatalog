@@ -48,24 +48,20 @@ server:
 ```
 
 ## S3-compatible storage credentials
-The experimental `s3_compatible` storage credentials need both the server flag and a key that the
-server encrypts their secret values with in its database. Create the key once and keep it for as
-long as such credentials exist:
+`s3_compatible_access_key` storage credentials need a key that the server encrypts their secret
+values with in its database. Create the key once and keep it for as long as such credentials exist:
 
 ```sh
 kubectl create secret generic uc-credential-encryption \
   --from-literal=encryptionKey="$(openssl rand -base64 32)"
 ```
 
-Then set both values:
+Then name the Secret:
 
 ```yaml
 server:
   credentialEncryptionKeySecret:
     name: uc-credential-encryption
-  config:
-    extraProperties:
-      server.s3-compatible-storage.enabled: "true"
 ```
 
 ## Configuration
@@ -233,7 +229,7 @@ Example: `https://oauth2.googleapis.com/token`
 not set
 </pre>
 </td>
-			<td>List of users to be created in the system
+			<td>List of users to be created in the system. When auth.enabled is true, each entry requires a nonempty email string with no leading or trailing spaces, an optional name must be a string, and an optional canCreateCatalogs must be true or false.
 
 TODO: It is not possible to create proper admin account. This is a workaround.
 
@@ -488,12 +484,12 @@ not set
 </td>
 			<td>Name of a Secret with the key that the server encrypts the secret values of storage credentials with in its database
 
-Only the experimental `s3_compatible` storage credentials need it, and only when
-`server.s3-compatible-storage.enabled` is `"true"`: setting the Secret alone leaves them
-disabled. With the flag set, the server refuses to start with a malformed key. Keep the same
-key for as long as such credentials exist: values stored with a key cannot be read with
-another. The chart passes the key to the server container as
-`UC_SERVER_CREDENTIAL_ENCRYPTION_KEY`. See
+Only `s3_compatible_access_key` storage credentials need it: without it, the server cannot
+create them or read their secret, so it cannot use them for its own storage access or vend
+their keys; an `endpoint-only` client vend, which reads no secret, still works. The server
+refuses to start with a malformed key. Keep the same key for as long as such credentials
+exist: values stored with a key cannot be read with another. The chart passes the key to the
+server container as `UC_SERVER_CREDENTIAL_ENCRYPTION_KEY`. See
 [S3-compatible storage credentials](#s3-compatible-storage-credentials) for a complete example.
 </td>
 		</tr>
@@ -704,11 +700,19 @@ ucdb
 not set
 </pre>
 </td>
-			<td>Postgres params
+			<td>PostgreSQL JDBC URL params
+
+With `ssl.enabled`, the chart sets `sslmode` and `sslrootcert`, and the render fails when a parameter here
+repeats one of them. A name with `&`, `=`, `$`, a backslash or a control character also fails the render, since
+it could add a parameter of its own. So does `dbname`, `host` or `port` in any case, or `PGDBNAME`, `PGHOST`
+or `PGPORT`, since the driver would connect to it instead of `host`, `port` and `dbName`.
+Each value must be a string, number or boolean, not a map or list. Quote numbers, for
+example `socketTimeout: "1000000"`, or pass them with `--set-string`, since Helm reads an unquoted number
+from a values file as a float and renders 1000000 as `1e+06`.
 
 Example:
 ```yaml
-params:
+extraParams:
   sslfactory: my.custom.SSLFactory
 ```
 </td>
@@ -780,7 +784,7 @@ verify-full
 			<td>server.db.postgresqlConfig.ssl.rootCert</td>
 			<td>string</td>
 			<td><pre lang="">
-public root CAs
+not set, and rootCert or rootCertConfigMapName is required when ssl is enabled
 </pre>
 </td>
 			<td>PostgreSQL SSL root certificate
@@ -1260,6 +1264,7 @@ The default `Recreate` stops every old server pod before the new ones start. An 
 schema steps needs this: the old pods must not run on the new schema, and the new release's
 servers refuse an old schema. `RollingUpdate` keeps the old pods serving during the upgrade,
 so use it only for an upgrade without schema steps, at your own risk.
+The chart fails to render when `rollingUpdate` is set and `type` is not `RollingUpdate`.
 
 [Kubernetes docs](https://kubernetes.io/docs/concepts/workloads/controllers/deployment/#updating-a-deployment)
 </td>

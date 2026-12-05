@@ -10,6 +10,7 @@ import de.vandermeer.asciitable.AsciiTable;
 import de.vandermeer.asciitable.CWC_FixedWidth;
 import de.vandermeer.asciitable.CWC_LongestLine;
 import de.vandermeer.skb.interfaces.transformers.textformat.TextAlignment;
+import io.delta.kernel.types.GeographyType;
 import io.unitycatalog.client.VersionUtils;
 import io.unitycatalog.client.model.ColumnInfo;
 import io.unitycatalog.client.model.ColumnTypeName;
@@ -104,6 +105,8 @@ public class CliUtils {
     }
   }
 
+  // ui-new/docker/unitycatalog/storage-init-test.sh parses this table and commonOptions, so a
+  // change to how they are declared needs a change to its parser.
   public static final Map<String, Map<String, CliOptions>> cliOptions =
       new HashMap<String, Map<String, CliOptions>>() {
         {
@@ -401,11 +404,9 @@ public class CliUtils {
                               CliParams.COMMENT,
                               CliParams.AWS_IAM_ROLE_ARN,
                               CliParams.S3_ACCESS_KEY_ID,
-                              CliParams.S3_ENDPOINT,
                               CliParams.S3_SECRET_ACCESS_KEY,
                               CliParams.S3_STS_ENDPOINT,
-                              CliParams.S3_ROLE_ARN,
-                              CliParams.S3_STS_REGION)));
+                              CliParams.S3_ROLE_ARN)));
                   put(
                       LIST,
                       new CliOptions(
@@ -420,11 +421,9 @@ public class CliUtils {
                               CliParams.COMMENT,
                               CliParams.AWS_IAM_ROLE_ARN,
                               CliParams.S3_ACCESS_KEY_ID,
-                              CliParams.S3_ENDPOINT,
                               CliParams.S3_SECRET_ACCESS_KEY,
                               CliParams.S3_STS_ENDPOINT,
-                              CliParams.S3_ROLE_ARN,
-                              CliParams.S3_STS_REGION)));
+                              CliParams.S3_ROLE_ARN)));
                   put(DELETE, new CliOptions(List.of(CliParams.NAME), List.of(CliParams.FORCE)));
                 }
               });
@@ -436,7 +435,8 @@ public class CliUtils {
                       CREATE,
                       new CliOptions(
                           List.of(CliParams.NAME, CliParams.URL, CliParams.CREDENTIAL_NAME),
-                          List.of(CliParams.COMMENT)));
+                          List.of(
+                              CliParams.ENDPOINT, CliParams.PATH_STYLE_ACCESS, CliParams.COMMENT)));
                   put(
                       LIST,
                       new CliOptions(
@@ -450,6 +450,8 @@ public class CliUtils {
                               CliParams.NEW_NAME,
                               CliParams.URL,
                               CliParams.CREDENTIAL_NAME,
+                              CliParams.ENDPOINT,
+                              CliParams.PATH_STYLE_ACCESS,
                               CliParams.COMMENT,
                               CliParams.FORCE)));
                   put(DELETE, new CliOptions(List.of(CliParams.NAME), List.of(CliParams.FORCE)));
@@ -793,6 +795,57 @@ public class CliUtils {
     return null;
   }
 
+  // Matches the server CRS grammar (ColumnUtils.java): <authority>:<code> with optional leading
+  // '-'.
+  private static final Pattern GEO_CRS_PATTERN = Pattern.compile("[A-Za-z0-9_]+:-?[A-Za-z0-9_]+");
+
+  private static boolean isGeoType(String typeName) {
+    return typeName.equals("GEOMETRY") || typeName.equals("GEOGRAPHY");
+  }
+
+  private static String formatGeoParams(String typeName, String params) {
+    String trimmed = params.trim();
+    if (trimmed.isEmpty()) {
+      throw new IllegalArgumentException(typeName + " parameters must not be empty");
+    }
+    String[] parts = trimmed.split(",", -1);
+    if (typeName.equals("GEOMETRY")) {
+      if (parts.length != 1 || !GEO_CRS_PATTERN.matcher(parts[0].trim()).matches()) {
+        throw new IllegalArgumentException(
+            "Invalid GEOMETRY parameters: (" + params + "), expected GEOMETRY(<authority>:<code>)");
+      }
+      return "(" + parts[0].trim() + ")";
+    }
+    if (parts.length == 1) {
+      String token = parts[0].trim();
+      if (GEO_CRS_PATTERN.matcher(token).matches()) {
+        return "(" + token + ")";
+      }
+      String lower = token.toLowerCase(Locale.ROOT);
+      if (GeographyType.VALID_ALGORITHMS.contains(lower)) {
+        return "(" + lower + ")";
+      }
+      throw new IllegalArgumentException(
+          "Invalid GEOGRAPHY parameter: ("
+              + params
+              + "), expected <authority>:<code> or one of "
+              + GeographyType.VALID_ALGORITHMS);
+    }
+    if (parts.length == 2) {
+      String crs = parts[0].trim();
+      String algo = parts[1].trim().toLowerCase(Locale.ROOT);
+      if (!GEO_CRS_PATTERN.matcher(crs).matches()
+          || !GeographyType.VALID_ALGORITHMS.contains(algo)) {
+        throw new IllegalArgumentException(
+            "Invalid GEOGRAPHY parameters: ("
+                + params
+                + "), expected GEOGRAPHY(<authority>:<code>, <algorithm>)");
+      }
+      return "(" + crs + ", " + algo + ")";
+    }
+    throw new IllegalArgumentException("GEOGRAPHY takes at most 2 parameters: (" + params + ")");
+  }
+
   private static String setPrecisionAndScale(
       ColumnInfo columnInfo, String typeText, String params) {
     if (typeText.equals("DECIMAL")) {
@@ -814,6 +867,11 @@ public class CliUtils {
       columnInfo.setTypeScale(scale);
       return "(" + precision + "," + scale + ")";
     }
+    if (isGeoType(typeText)) {
+      columnInfo.setTypePrecision(0);
+      columnInfo.setTypeScale(0);
+      return params == null ? "" : formatGeoParams(typeText, params);
+    }
     if (params == null) {
       columnInfo.setTypePrecision(0);
       columnInfo.setTypeScale(0);
@@ -830,7 +888,8 @@ public class CliUtils {
   }
 
   private static final Pattern COLUMN_PATTERN =
-      Pattern.compile("(\\w+)\\s+(\\w+)(?:\\(([^)]+)\\)|(?<=(?i:decimal))\\s*\\(([^)]*)\\))?");
+      Pattern.compile(
+          "(\\w+)\\s+(\\w+)(?:\\(([^)]+)\\)|(?<=(?i:decimal|geometry|geography))\\s*\\(([^)]*)\\))?");
 
   private static final Pattern UNPARSED_PARAMS = Pattern.compile("\\s*[(\\[\\d]");
 
@@ -860,6 +919,11 @@ public class CliUtils {
             && unparsedParams.region(matcher.end(), columnsString.length()).lookingAt()) {
           throw new IllegalArgumentException(
               "Malformed DECIMAL parameters, expected DECIMAL(p) or DECIMAL(p,s)");
+        }
+        if (isGeoType(typeName)
+            && params == null
+            && unparsedParams.region(matcher.end(), columnsString.length()).lookingAt()) {
+          throw new IllegalArgumentException("Malformed " + typeName + " parameters");
         }
 
         String precisionAndScale = setPrecisionAndScale(columnInfo, typeName, params);

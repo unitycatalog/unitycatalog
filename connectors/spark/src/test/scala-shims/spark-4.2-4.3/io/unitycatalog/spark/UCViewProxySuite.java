@@ -816,6 +816,33 @@ public class UCViewProxySuite {
         .isEqualTo(TableSummary.VIEW_TABLE_TYPE);
   }
 
+  /** A view keeps an {@code option.} key named like a reserved one, and not the reserved key. */
+  @Test
+  public void testCreateViewKeepsOptionKeyNamedLikeReservedKey() throws Exception {
+    View view =
+        plainViewBuilder()
+            .withProperties(
+                Map.of(
+                    TableCatalog.PROP_TABLE_TYPE,
+                    TableSummary.VIEW_TABLE_TYPE,
+                    TableCatalog.PROP_COMMENT,
+                    "Daily rows",
+                    "option.comment",
+                    "#"))
+            .build();
+    TableInfo ucView = stubPlainView();
+    when(mockTablesApi.createTable(any(CreateTable.class))).thenReturn(ucView);
+
+    proxyViews.createView(Identifier.of(NAMESPACE, "v1"), view);
+
+    ArgumentCaptor<CreateTable> captor = ArgumentCaptor.forClass(CreateTable.class);
+    verify(mockTablesApi).createTable(captor.capture());
+    assertThat(captor.getValue().getComment()).isEqualTo("Daily rows");
+    assertThat(captor.getValue().getProperties())
+        .containsEntry("option.comment", "#")
+        .doesNotContainKeys(TableCatalog.PROP_COMMENT, TableCatalog.PROP_TABLE_TYPE);
+  }
+
   @Test
   public void testLoadRelationForPlainViewReturnsView() throws Exception {
     stubPlainView();

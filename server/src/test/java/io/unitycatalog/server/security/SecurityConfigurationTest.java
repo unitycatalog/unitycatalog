@@ -1,9 +1,17 @@
 package io.unitycatalog.server.security;
 
+import static io.unitycatalog.server.security.SecurityContext.Issuers.INTERNAL;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
+import com.auth0.jwt.JWT;
+import com.auth0.jwt.algorithms.Algorithm;
+import com.auth0.jwt.interfaces.DecodedJWT;
 import io.unitycatalog.server.utils.ServerProperties;
+import java.io.ByteArrayOutputStream;
+import java.io.OutputStream;
+import java.io.PrintStream;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.attribute.PosixFilePermissions;
@@ -11,6 +19,7 @@ import java.security.KeyPair;
 import java.security.KeyPairGenerator;
 import java.util.Arrays;
 import java.util.Base64;
+import java.util.List;
 import java.util.Properties;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
@@ -50,9 +59,29 @@ class SecurityConfigurationTest {
     assertThat(configuration.rsaPrivateKey()).isEqualTo(keyPair.getPrivate());
     // The public key is derived from the private key.
     assertThat(configuration.rsaPublicKey()).isEqualTo(keyPair.getPublic());
+    // bin/uc-admin-token reads the same settings.
+    assertThat(
+            SecurityConfiguration.loadExisting(settings(privateKey), configurationFolder)
+                .rsaPrivateKey())
+        .isEqualTo(keyPair.getPrivate());
     try (var files = Files.list(configurationFolder)) {
       assertThat(files).isEmpty();
     }
+  }
+
+  // Keys under 2048 bits that can still sign with RS512 must keep loading.
+  @Test
+  void signsWithA1024BitPrivateKey() throws Exception {
+    KeyPairGenerator generator = KeyPairGenerator.getInstance("RSA");
+    generator.initialize(1024);
+    Path privateKey = keyDirectory.resolve("signing.key");
+    Files.write(privateKey, generator.generateKeyPair().getPrivate().getEncoded());
+
+    Algorithm algorithm =
+        SecurityConfiguration.load(settings(privateKey), configurationFolder).algorithmRSA();
+
+    String token = JWT.create().sign(algorithm);
+    assertThat(JWT.require(algorithm).build().verify(token).getAlgorithm()).isEqualTo("RS512");
   }
 
   // Each row hits a different way a key file is unusable; the error names the file and nothing is
@@ -63,7 +92,10 @@ class SecurityConfigurationTest {
     "encrypted PKCS #1, is encrypted",
     "certificate only, No PRIVATE KEY PEM block",
     "garbage bytes, Cannot read the RSA private key",
-    "EC key, expected an unencrypted RSA private key"
+    "EC key, expected an unencrypted RSA private key",
+    "512-bit key, is 512 bits",
+    "512-bit key in PEM, is 512 bits",
+    "directory, is not a regular file"
   })
   void rejectsAnUnusablePrivateKey(String problem, String message) throws Exception {
     byte[] der = newKeyPair().getPrivate().getEncoded();
@@ -83,6 +115,19 @@ class SecurityConfigurationTest {
         Files.writeString(
             privateKey, pem("PRIVATE" + " KEY", ec.generateKeyPair().getPrivate().getEncoded()));
       }
+      case "512-bit key" -> {
+        // RS512 cannot sign with a key this small, so loading it must fail, not the first token.
+        KeyPairGenerator small = KeyPairGenerator.getInstance("RSA");
+        small.initialize(512);
+        Files.write(privateKey, small.generateKeyPair().getPrivate().getEncoded());
+      }
+      case "512-bit key in PEM" -> {
+        KeyPairGenerator small = KeyPairGenerator.getInstance("RSA");
+        small.initialize(512);
+        Files.writeString(
+            privateKey, pem("PRIVATE" + " KEY", small.generateKeyPair().getPrivate().getEncoded()));
+      }
+      case "directory" -> Files.createDirectory(privateKey);
       default -> Files.write(privateKey, new byte[] {1, 2, 3});
     }
 
@@ -92,6 +137,62 @@ class SecurityConfigurationTest {
     try (var files = Files.list(configurationFolder)) {
       assertThat(files).isEmpty();
     }
+  }
+
+  @ParameterizedTest
+  @ValueSource(strings = {"signing.key", "sub/signing.key"})
+  void reportsAParentThatIsNotADirectory(String keyPath) throws Exception {
+    Path parent = keyDirectory.resolve("not-a-directory");
+    Files.writeString(parent, "regular file");
+    Path privateKey = parent.resolve(keyPath);
+
+    assertThatThrownBy(() -> SecurityConfiguration.load(settings(privateKey), configurationFolder))
+        .isInstanceOf(IllegalStateException.class)
+        .hasMessage(
+            "A parent of the token signing key path is not a directory: "
+                + parent.toAbsolutePath());
+    try (var files = Files.list(configurationFolder)) {
+      assertThat(files).isEmpty();
+    }
+  }
+
+  // A missing parent directory is a missing key file, not a parent that is not a directory.
+  @Test
+  void reportsAKeyUnderAMissingDirectoryAsMissing() throws Exception {
+    Path privateKey = keyDirectory.resolve("missing/signing.key");
+
+    assertThatThrownBy(() -> SecurityConfiguration.load(settings(privateKey), configurationFolder))
+        .isInstanceOf(IllegalStateException.class)
+        .hasMessage("No token signing key file at " + privateKey.toAbsolutePath());
+    try (var files = Files.list(configurationFolder)) {
+      assertThat(files).isEmpty();
+    }
+  }
+
+  @Test
+  void loadsAnExistingKeyWithoutGeneratingOne() throws Exception {
+    ServerProperties noSettings = new ServerProperties(new Properties());
+    PrintStream discard = new PrintStream(OutputStream.nullOutputStream());
+    assertThatThrownBy(() -> AdminTokenCommand.run(noSettings, configurationFolder, discard))
+        .hasMessageContaining("No token signing key file at");
+    try (var files = Files.list(configurationFolder)) {
+      assertThat(files).isEmpty();
+    }
+
+    // bin/uc-admin-token uses the key the server generated.
+    SecurityConfiguration generated = new SecurityConfiguration(configurationFolder);
+    assertThat(SecurityConfiguration.loadExisting(noSettings, configurationFolder).rsaPrivateKey())
+        .isEqualTo(generated.rsaPrivateKey());
+
+    // The command prints only the token, and the server's key verifies it.
+    ByteArrayOutputStream out = new ByteArrayOutputStream();
+    AdminTokenCommand.run(
+        noSettings, configurationFolder, new PrintStream(out, true, StandardCharsets.UTF_8));
+    List<String> lines = out.toString(StandardCharsets.UTF_8).lines().toList();
+    assertThat(lines).hasSize(1);
+    DecodedJWT token =
+        JWT.require(generated.algorithmRSA()).withIssuer(INTERNAL).build().verify(lines.get(0));
+    assertThat(token.getClaim(JwtClaim.SUBJECT.key()).asString()).isEqualTo("admin");
   }
 
   @Test
