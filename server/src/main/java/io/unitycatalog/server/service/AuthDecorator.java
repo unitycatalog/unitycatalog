@@ -20,14 +20,18 @@ import io.unitycatalog.server.exception.AuthorizationException;
 import io.unitycatalog.server.exception.BaseException;
 import io.unitycatalog.server.exception.ErrorCode;
 import io.unitycatalog.server.persist.Repositories;
+import io.unitycatalog.server.persist.TokenRevocationRepository;
 import io.unitycatalog.server.persist.UserRepository;
+import io.unitycatalog.server.persist.dao.UserDAO;
+import io.unitycatalog.server.persist.utils.TransactionManager;
 import io.unitycatalog.server.security.JwtClaim;
 import io.unitycatalog.server.security.JwtTokenType;
 import io.unitycatalog.server.security.SecurityContext;
 import io.unitycatalog.server.utils.JwksOperations;
 import java.util.Set;
-import java.util.function.Supplier;
+import java.util.UUID;
 import org.apache.commons.lang3.EnumUtils;
+import org.hibernate.SessionFactory;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -51,6 +55,8 @@ public class AuthDecorator implements DecoratingHttpServiceFunction {
 
   private static final Logger LOGGER = LoggerFactory.getLogger(AuthDecorator.class);
   private final UserRepository userRepository;
+  private final TokenRevocationRepository tokenRevocationRepository;
+  private final SessionFactory sessionFactory;
 
   public static final String UC_TOKEN_KEY = "UC_TOKEN";
 
@@ -70,6 +76,8 @@ public class AuthDecorator implements DecoratingHttpServiceFunction {
   public AuthDecorator(SecurityContext securityContext, Repositories repositories) {
     this.jwksOperations = new JwksOperations(securityContext);
     this.userRepository = repositories.getUserRepository();
+    this.tokenRevocationRepository = repositories.getTokenRevocationRepository();
+    this.sessionFactory = repositories.getSessionFactory();
   }
 
   @Override
@@ -102,51 +110,89 @@ public class AuthDecorator implements DecoratingHttpServiceFunction {
 
     // Internal tokens don't need audience validation
     JWTVerifier jwtVerifier = jwksOperations.verifierForIssuerAndKey(issuer, keyId, alg);
-    decodedJWT = jwtVerifier.verify(decodedJWT);
-    boolean isScimToken = validateTypeAndExpiry(decodedJWT) == JwtTokenType.SCIM;
+    DecodedJWT verifiedJWT = jwtVerifier.verify(decodedJWT);
+    boolean isScimToken = validateTypeAndExpiry(verifiedJWT) == JwtTokenType.SCIM;
     if (isScimToken && !ctx.path().startsWith(SCIM_PATH_PREFIX)) {
       throw new AuthorizationException(
           ErrorCode.PERMISSION_DENIED,
           "A SCIM token is accepted only under " + SCIM_PATH_PREFIX + ".");
     }
 
-    String subject = decodedJWT.getSubject();
+    String subject = verifiedJWT.getSubject();
+    UUID jti = parseJti(verifiedJWT);
 
     // A SCIM token names its principal by the user's id, other tokens by email.
-    User user =
-        findUser(
-            subject,
-            () ->
-                isScimToken
-                    ? userRepository.getUser(subject)
-                    : userRepository.getUserByEmail(subject));
-    if (user == null
-        || user.getState() != User.StateEnum.ENABLED
+    UserDAO userDAO = findUserUnlessRevoked(jti, subject, isScimToken);
+    // The token may have expired, and its revocation row been purged, during the lookup above, so
+    // check the expiry again. A purged row has expired, so this rejects it.
+    jwtVerifier.verify(verifiedJWT);
+    if (userDAO == null
+        || userDAO.toUser().getState() != User.StateEnum.ENABLED
         // Only a SCIM token acts as an IdP principal, and a SCIM token only as one.
-        || isScimToken != (user.getIdpName() != null)) {
+        || isScimToken != (userDAO.getIdpName() != null)) {
       throw new AuthorizationException(ErrorCode.PERMISSION_DENIED, "User not allowed: " + subject);
     }
 
     LOGGER.debug("Access allowed for subject: {}", subject);
 
-    ctx.setAttr(DECODED_JWT_ATTR, decodedJWT);
+    ctx.setAttr(DECODED_JWT_ATTR, verifiedJWT);
 
     return delegate.serve(ctx, req);
   }
 
-  /** Returns the user, or null when there is none; a failed lookup propagates. */
-  private static User findUser(String subject, Supplier<User> lookup) {
+  /**
+   * Checks token revocation and looks up the user in one transaction. This runs on every
+   * authenticated request, so sharing one session keeps the auth path to a single connection
+   * checkout.
+   *
+   * @param jti the token's JWT ID
+   * @param subject the token's subject: the user's email, or for a SCIM token the user's id
+   * @param isScimToken whether {@code subject} is a user id
+   * @return the user, or {@code null} if there is none
+   * @throws AuthorizationException with {@code UNAUTHENTICATED} if the token has been revoked
+   * @throws BaseException if the database fails, without the database's message, which the error
+   *     handler logs with the cause
+   */
+  private UserDAO findUserUnlessRevoked(UUID jti, String subject, boolean isScimToken) {
     try {
-      return lookup.get();
-    } catch (BaseException failure) {
-      // A missing user is a denial. Anything other than NOT_FOUND is a server failure, not a
-      // denial; let it propagate.
-      if (failure.getErrorCode() != ErrorCode.NOT_FOUND) {
-        throw failure;
-      }
-      LOGGER.debug("User not found: {}", subject);
-      return null;
+      return TransactionManager.executeWithTransaction(
+          sessionFactory,
+          session -> {
+            if (tokenRevocationRepository.isRevoked(session, jti)) {
+              throw new AuthorizationException(
+                  ErrorCode.UNAUTHENTICATED, "Access token has been revoked.");
+            }
+            return isScimToken
+                ? userRepository.getUserById(session, subject)
+                : userRepository.getUserByEmail(session, subject);
+          },
+          "Failed to authorize request",
+          /* readOnly= */ true);
+    } catch (AuthorizationException e) {
+      throw e;
+    } catch (BaseException e) {
+      throw TokenRevocationRepository.withoutDatabaseMessage(e, "Failed to authorize request");
     }
+  }
+
+  /**
+   * Returns the token's jti as a UUID. Tokens this server issues always carry a UUID jti, so a
+   * missing or malformed one means the token is not one we issued.
+   *
+   * @param verifiedJWT a token whose signature has already been verified
+   * @return the token's jti
+   * @throws AuthorizationException with {@code UNAUTHENTICATED} if the jti is missing or not a UUID
+   */
+  static UUID parseJti(DecodedJWT verifiedJWT) {
+    String jti = verifiedJWT.getId();
+    if (jti != null) {
+      try {
+        return UUID.fromString(jti);
+      } catch (IllegalArgumentException e) {
+        LOGGER.debug("Access token has a non-UUID jti: {}", jti);
+      }
+    }
+    throw new AuthorizationException(ErrorCode.UNAUTHENTICATED, "Invalid access token.");
   }
 
   private static JwtTokenType validateTypeAndExpiry(DecodedJWT jwt) {

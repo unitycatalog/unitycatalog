@@ -43,6 +43,7 @@ import org.junit.jupiter.api.Test;
 public class SdkScim2GroupTest extends SdkAccessControlBaseCRUDTest {
   private static final ObjectMapper MAPPER = new ObjectMapper();
   private static final String GROUPS_PATH = "/api/1.0/unity-control/scim2/Groups";
+  private static final String SCIM_PATH = "/api/1.0/unity-control/scim2";
   private static final String USERS_PATH = "/api/1.0/unity-control/scim2/Users";
   private static final String PATCH_OP = "urn:ietf:params:scim:api:messages:2.0:PatchOp";
   private static final String REGULAR_USER = "group-regular@localhost";
@@ -192,7 +193,10 @@ public class SdkScim2GroupTest extends SdkAccessControlBaseCRUDTest {
             send(regular, "GET", path, null),
             send(regular, "PUT", path, groupBody("nope")),
             send(regular, "PATCH", path, patchBody(op("replace", "displayName", "\"nope\""))),
-            send(regular, "DELETE", path, null));
+            send(regular, "DELETE", path, null),
+            send(regular, "GET", SCIM_PATH + "/ServiceProviderConfig", null),
+            send(regular, "GET", SCIM_PATH + "/ResourceTypes", null),
+            send(regular, "GET", SCIM_PATH + "/Schemas", null));
 
     for (HttpResponse<String> response : denied) {
       assertThat(response.statusCode()).isEqualTo(403);
@@ -232,6 +236,14 @@ public class SdkScim2GroupTest extends SdkAccessControlBaseCRUDTest {
         send(adminConfig, "GET", GROUPS_PATH + "?filter=" + encode("displayName eq"), null);
     assertThat(badFilter.statusCode()).isEqualTo(400);
     assertThat(MAPPER.readTree(badFilter.body()).get("status").asText()).isEqualTo("400");
+
+    // A page never holds more than the advertised maximum, however large the requested count.
+    for (int i = 0; i < 100; i++) {
+      createGroup("h" + i, alice.getId());
+    }
+    JsonNode capped = list("?count=200");
+    assertThat(capped.get("totalResults").asInt()).isEqualTo(105);
+    assertThat(capped.get("Resources")).hasSize(100);
   }
 
   @Test
@@ -290,6 +302,19 @@ public class SdkScim2GroupTest extends SdkAccessControlBaseCRUDTest {
                 op("REMOVE", "members[value eq \\\"" + bob.getId() + "\\\"]", null),
                 "patched",
                 Set.of(alice.getId(), carol.getId())),
+            // Entra remove (flag off): path members and the ids to remove as the value. A listed
+            // non-member changes nothing.
+            new Step(
+                op(
+                    "Remove",
+                    "members",
+                    "[{\"$ref\":null,\"value\":\""
+                        + carol.getId()
+                        + "\"},{\"$ref\":null,\"value\":\""
+                        + UUID.randomUUID()
+                        + "\"}]"),
+                "patched",
+                Set.of(alice.getId())),
             new Step(
                 op("replace", "members", memberValues(carol.getId())),
                 "patched",
@@ -341,13 +366,9 @@ public class SdkScim2GroupTest extends SdkAccessControlBaseCRUDTest {
     assertThat(MAPPER.readTree(response.body()).get("status").asText()).isEqualTo("501");
     assertThat(get(id).get("displayName").asText()).isEqualTo("stable");
 
-    // A remove without a filter is refused too: it would otherwise remove every member.
+    // A remove with neither a filter nor a value is refused too: it would remove every member.
     HttpResponse<String> removeAll =
-        send(
-            adminConfig,
-            "PATCH",
-            path,
-            patchBody(op("remove", "members", memberValues(alice.getId()))));
+        send(adminConfig, "PATCH", path, patchBody(op("remove", "members", null)));
     assertThat(removeAll.statusCode()).isEqualTo(501);
     assertThat(memberIds(get(id))).containsExactly(alice.getId());
 
@@ -364,6 +385,10 @@ public class SdkScim2GroupTest extends SdkAccessControlBaseCRUDTest {
             List.of(
                 op("add", "members", "[\"" + bob.getId() + "\"]"), 400, "Invalid PATCH value: "),
             List.of(op("add", "members", "[null]"), 400, "Member is not an existing user: null"),
+            // A remove value that is not a list of members is not a list of ids to remove.
+            List.of(op("remove", "members", "\"x\""), 501, "PATCH is not supported for: "),
+            List.of(
+                op("remove", "members", "[{\"value\":{\"a\":1}}]"), 400, "Invalid PATCH value: "),
             List.of(
                 op("add", bobFilter, memberValues(bob.getId())),
                 501,
@@ -387,6 +412,101 @@ public class SdkScim2GroupTest extends SdkAccessControlBaseCRUDTest {
       assertThat(group.has("externalId")).as(operation).isFalse();
       assertThat(memberIds(group)).as(operation).containsExactly(alice.getId());
     }
+  }
+
+  @Test
+  @SneakyThrows
+  public void testExcludedAttributesMembers() {
+    String id = createGroup("with-members", alice.getId(), bob.getId()).get("id").asText();
+
+    // Entra asks for excludedAttributes=members; the name is not case-sensitive and a list works.
+    for (String excluded : List.of("members", "MEMBERS", "displayName,Members", " members ")) {
+      String query = "excludedAttributes=" + encode(excluded);
+      JsonNode listed = list("?" + query);
+      assertThat(groupNames(listed)).as(excluded).containsExactly("with-members");
+      assertThat(listed.get("Resources").get(0).has("members")).as(excluded).isFalse();
+      assertThat(listed.get("totalResults").asInt()).isEqualTo(1);
+
+      HttpResponse<String> fetched =
+          send(adminConfig, "GET", GROUPS_PATH + "/" + id + "?" + query, null);
+      assertThat(fetched.statusCode()).isEqualTo(200);
+      JsonNode group = MAPPER.readTree(fetched.body());
+      assertThat(group.has("members")).as(excluded).isFalse();
+      assertThat(group.get("displayName").asText()).isEqualTo("with-members");
+    }
+
+    // Unknown attribute names are ignored, and without the parameter members are returned.
+    for (String query : List.of("", "?excludedAttributes=nickName", "?excludedAttributes=")) {
+      assertThat(memberIds(list(query).get("Resources").get(0)))
+          .as(query)
+          .containsExactlyInAnyOrder(alice.getId(), bob.getId());
+      assertThat(memberIds(get(id))).containsExactlyInAnyOrder(alice.getId(), bob.getId());
+    }
+    HttpResponse<String> ignored =
+        send(adminConfig, "GET", GROUPS_PATH + "/" + id + "?excludedAttributes=nickName", null);
+    assertThat(memberIds(MAPPER.readTree(ignored.body())))
+        .containsExactlyInAnyOrder(alice.getId(), bob.getId());
+  }
+
+  @Test
+  @SneakyThrows
+  public void testServiceProviderConfig() {
+    JsonNode config = discovery("/ServiceProviderConfig");
+
+    assertThat(config.get("schemas").get(0).asText())
+        .isEqualTo("urn:ietf:params:scim:schemas:core:2.0:ServiceProviderConfig");
+    assertThat(config.get("patch").get("supported").asBoolean()).isTrue();
+    assertThat(config.get("bulk").get("supported").asBoolean()).isFalse();
+    assertThat(config.get("filter").get("supported").asBoolean()).isTrue();
+    assertThat(config.get("filter").get("maxResults").asInt()).isEqualTo(100);
+    assertThat(config.get("changePassword").get("supported").asBoolean()).isFalse();
+    assertThat(config.get("sort").get("supported").asBoolean()).isFalse();
+    assertThat(config.get("etag").get("supported").asBoolean()).isFalse();
+    assertThat(config.get("authenticationSchemes").get(0).get("type").asText())
+        .isEqualTo("oauthbearertoken");
+  }
+
+  @Test
+  @SneakyThrows
+  public void testResourceTypes() {
+    JsonNode types = discovery("/ResourceTypes");
+
+    assertThat(types.get("totalResults").asInt()).isEqualTo(2);
+    Map<String, String> endpoints = new java.util.TreeMap<>();
+    for (JsonNode type : types.get("Resources")) {
+      endpoints.put(type.get("name").asText(), type.get("endpoint").asText());
+      assertThat(type.get("schema").asText())
+          .isEqualTo("urn:ietf:params:scim:schemas:core:2.0:" + type.get("name").asText());
+    }
+    assertThat(endpoints)
+        .containsExactly(Map.entry("Group", "/Groups"), Map.entry("User", "/Users"));
+    assertThat(discovery("/ResourceTypes/Group").get("endpoint").asText()).isEqualTo("/Groups");
+  }
+
+  @Test
+  @SneakyThrows
+  public void testSchemas() {
+    JsonNode schemas = discovery("/Schemas");
+
+    assertThat(schemas.get("totalResults").asInt()).isEqualTo(2);
+    Map<String, Set<String>> attributes = new java.util.TreeMap<>();
+    for (JsonNode schema : schemas.get("Resources")) {
+      Set<String> names = new java.util.TreeSet<>();
+      schema.get("attributes").forEach(attribute -> names.add(attribute.get("name").asText()));
+      attributes.put(schema.get("id").asText(), names);
+    }
+    assertThat(attributes)
+        .containsOnlyKeys(
+            "urn:ietf:params:scim:schemas:core:2.0:User",
+            "urn:ietf:params:scim:schemas:core:2.0:Group");
+    assertThat(attributes.get("urn:ietf:params:scim:schemas:core:2.0:User"))
+        .containsExactlyInAnyOrder(
+            "userName", "name", "displayName", "emails", "active", "externalId");
+    assertThat(attributes.get("urn:ietf:params:scim:schemas:core:2.0:Group"))
+        .containsExactlyInAnyOrder("displayName", "members", "externalId");
+    assertThat(
+            discovery("/Schemas/urn:ietf:params:scim:schemas:core:2.0:Group").get("name").asText())
+        .isEqualTo("Group");
   }
 
   @Test
@@ -1151,6 +1271,12 @@ public class SdkScim2GroupTest extends SdkAccessControlBaseCRUDTest {
 
   private JsonNode get(String id) throws Exception {
     HttpResponse<String> response = send(adminConfig, "GET", GROUPS_PATH + "/" + id, null);
+    assertThat(response.statusCode()).as(response.body()).isEqualTo(200);
+    return MAPPER.readTree(response.body());
+  }
+
+  private JsonNode discovery(String endpoint) throws Exception {
+    HttpResponse<String> response = send(adminConfig, "GET", SCIM_PATH + endpoint, null);
     assertThat(response.statusCode()).as(response.body()).isEqualTo(200);
     return MAPPER.readTree(response.body());
   }

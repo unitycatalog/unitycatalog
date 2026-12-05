@@ -51,7 +51,7 @@ public class ServerProperties {
   // Secrets, which log a deprecation warning when they are read from server.properties.
   private static final Pattern SECRET_KEY =
       Pattern.compile(
-          "server\\.client-secret|aws\\.secretKey"
+          "server\\.client-secret|server\\.credential-encryption-key|aws\\.secretKey"
               + "|(s3\\.secretKey|s3\\.sessionToken|adls\\.clientSecret)\\.\\d+");
 
   private final Properties properties = new Properties(generateDefaults());
@@ -354,6 +354,17 @@ public class ServerProperties {
     AWS_SECRET_KEY("aws.secretKey"),
     AWS_SESSION_TOKEN("aws.sessionToken"),
     AWS_REGION("aws.region"),
+    // Base64-encoded 256-bit key that storage credential values are encrypted with in the database.
+    CREDENTIAL_ENCRYPTION_KEY("server.credential-encryption-key"),
+    // What clients receive for an s3_compatible_access_key storage credential without role_arn; see
+    // S3CompatibleStaticKeyVending. The server's own storage access always uses the key pair.
+    S3_COMPATIBLE_STATIC_KEY_VENDING(
+        "server.s3-compatible-storage.static-key-vending",
+        S3CompatibleStaticKeyVending.ENDPOINT_ONLY.value(),
+        new EnumValidator(
+            false,
+            S3CompatibleStaticKeyVending.ENDPOINT_ONLY.value(),
+            S3CompatibleStaticKeyVending.STATIC_KEY.value())),
     INCLUDE_STACK_TRACE_IN_ERROR("server.include-stacktrace-in-error", "false", BOOLEAN_VALIDATOR);
     // The is not an exhaustive list. Some property keys like s3.bucketPath.0 with a numbering
     // suffix is not included. They are only accessed internally from functions like
@@ -634,6 +645,38 @@ public class ServerProperties {
     }
 
     return adlsConfigMap;
+  }
+
+  /**
+   * What clients receive for an {@code s3_compatible_access_key} storage credential without
+   * role_arn.
+   */
+  public enum S3CompatibleStaticKeyVending {
+    /**
+     * The location's settings (endpoint, region, path style), but no keys; engines bring their own.
+     */
+    ENDPOINT_ONLY("endpoint-only"),
+    /** The key pair itself, with a one-hour lifetime; it is not narrowed to the requested path. */
+    STATIC_KEY("static-key");
+
+    private final String value;
+
+    S3CompatibleStaticKeyVending(String value) {
+      this.value = value;
+    }
+
+    /** The property value that selects this mode. */
+    public String value() {
+      return value;
+    }
+  }
+
+  /** The mode set by {@code server.s3-compatible-storage.static-key-vending}. */
+  public S3CompatibleStaticKeyVending getS3CompatibleStaticKeyVending() {
+    String value = get(Property.S3_COMPATIBLE_STATIC_KEY_VENDING);
+    return value.equals(S3CompatibleStaticKeyVending.STATIC_KEY.value())
+        ? S3CompatibleStaticKeyVending.STATIC_KEY
+        : S3CompatibleStaticKeyVending.ENDPOINT_ONLY;
   }
 
   /**
