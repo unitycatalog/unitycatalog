@@ -10,27 +10,35 @@ import io.delta.kernel.data.Row;
 import io.delta.kernel.defaults.engine.DefaultEngine;
 import io.delta.kernel.engine.Engine;
 import io.delta.kernel.internal.SnapshotImpl;
+// Kernel has no public JSON type deserializer for GeometryType/GeographyType yet.
+import io.delta.kernel.internal.types.DataTypeJsonSerDe;
 import io.delta.kernel.types.BasePrimitiveType;
 import io.delta.kernel.types.DataType;
 import io.delta.kernel.types.DecimalType;
+import io.delta.kernel.types.GeographyType;
+import io.delta.kernel.types.GeometryType;
 import io.delta.kernel.types.IntegerType;
 import io.delta.kernel.types.StructType;
 import io.delta.kernel.types.VariantType;
 import io.delta.kernel.unitycatalog.UCCatalogManagedClient;
+import io.delta.kernel.unitycatalog.UCTableIdentifier;
 import io.delta.kernel.unitycatalog.UnityCatalogUtils;
 import io.delta.kernel.utils.CloseableIterable;
-import io.delta.storage.commit.uccommitcoordinator.UCTokenBasedRestClient;
+import io.delta.storage.commit.uccommitcoordinator.UCDeltaTokenBasedRestClient;
 import io.unitycatalog.cli.utils.Constants;
-import io.unitycatalog.client.auth.TokenProvider;
 import io.unitycatalog.client.model.AwsCredentials;
 import io.unitycatalog.client.model.ColumnInfo;
 import io.unitycatalog.client.model.ColumnTypeName;
+import io.unitycatalog.client.model.S3CompatibleSettings;
+import io.unitycatalog.client.model.TableInfo;
+import io.unitycatalog.client.model.TableType;
 import io.unitycatalog.client.model.TemporaryCredentials;
 import java.net.URI;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Optional;
 import java.util.stream.IntStream;
 import org.apache.hadoop.conf.Configuration;
 import org.apache.hadoop.fs.FileSystem;
@@ -66,17 +74,10 @@ public class DeltaKernelUtils {
       TransactionCommitResult commitResult;
       if (tableId != null) {
         // Catalog-managed table: use UCCatalogManagedClient for coordinated commits.
-        // "type"="static" means a pre-configured bearer token; see TokenProvider.create() javadoc.
-        TokenProvider tokenProvider =
-            TokenProvider.create(
-                Map.of("type", "static", "token", authToken != null ? authToken : ""));
-        UCTokenBasedRestClient ucClient =
-            new UCTokenBasedRestClient(serverUrl, tokenProvider, Map.of());
-        UCCatalogManagedClient ucCatalogManagedClient = new UCCatalogManagedClient(ucClient);
         commitResult =
-            ucCatalogManagedClient
-                .buildCreateTableTransaction(
-                    tableId, substituteSchemeForS3(tablePath), tableSchema, ENGINE_INFO)
+            catalogManagedClient(serverUrl, authToken)
+                // Unity Catalog takes the table's own s3:// URI; fs.s3.impl serves it.
+                .buildCreateTableTransaction(tableId, tablePath, tableSchema, ENGINE_INFO)
                 // TODO: temporary workaround — Delta Kernel should auto-enable all features
                 // required by catalogManaged. Remove once that is fixed in the kernel.
                 // User-specified properties are also passed here so the kernel writes them into
@@ -124,6 +125,28 @@ public class DeltaKernelUtils {
     }
   }
 
+  /**
+   * A client that commits to and loads catalog-managed tables through the Unity Catalog server.
+   *
+   * @param serverUrl the Unity Catalog server URL
+   * @param authToken the bearer token for the server, or null for none
+   * @return the client
+   */
+  public static UCCatalogManagedClient catalogManagedClient(String serverUrl, String authToken) {
+    // The UC Delta API client, whose commits keep the table's properties in Unity Catalog in sync
+    // with its Delta metadata. "static" means a pre-configured bearer token.
+    return new UCCatalogManagedClient(
+        new UCDeltaTokenBasedRestClient(
+            Map.of(
+                "uri",
+                serverUrl,
+                "auth.type",
+                "static",
+                "auth.token",
+                authToken != null ? authToken : ""),
+            Configuration::new));
+  }
+
   /** Merges two property maps, with the second map taking precedence on key conflicts. */
   private static Map<String, String> mergeProperties(
       Map<String, String> base, Map<String, String> overrides) {
@@ -161,15 +184,70 @@ public class DeltaKernelUtils {
       throw new IllegalArgumentException("URI scheme is missing");
     }
     if (scheme.equals(Constants.URI_SCHEME_S3)) {
+      // The settings of the location on S3-compatible storage; absent for AWS S3.
+      S3CompatibleSettings s3Compatible =
+          temporaryCredentials.getExternalLocationSettings() == null
+              ? null
+              : temporaryCredentials.getExternalLocationSettings().getS3Compatible();
       AwsCredentials awsTempCredentials = temporaryCredentials.getAwsTempCredentials();
-      if (awsTempCredentials == null) {
+      // S3-compatible storage may vend only its settings, leaving the keys to the environment.
+      boolean isEndpointOnly = s3Compatible != null && awsTempCredentials == null;
+      if (awsTempCredentials == null && !isEndpointOnly) {
         throw new IllegalArgumentException("AWS temporary credentials are missing");
       }
-      conf.set("fs.s3a.access.key", awsTempCredentials.getAccessKeyId());
-      conf.set("fs.s3a.secret.key", awsTempCredentials.getSecretAccessKey());
-      conf.set("fs.s3a.session.token", awsTempCredentials.getSessionToken());
+      if (!isEndpointOnly) {
+        requireValue(awsTempCredentials.getAccessKeyId(), "AWS access key is missing");
+        requireValue(awsTempCredentials.getSecretAccessKey(), "AWS secret key is missing");
+        // Only S3-compatible storage vends a key pair without a session token; one that is set
+        // must not be empty.
+        if (s3Compatible == null || awsTempCredentials.getSessionToken() != null) {
+          requireValue(awsTempCredentials.getSessionToken(), "AWS session token is missing");
+        }
+        // Keys for S3-compatible storage go only to its bucket, below, so that a file of the table
+        // in another bucket, on AWS S3 by default, does not get them.
+        if (s3Compatible == null) {
+          conf.set("fs.s3a.access.key", awsTempCredentials.getAccessKeyId());
+          conf.set("fs.s3a.secret.key", awsTempCredentials.getSecretAccessKey());
+          conf.set("fs.s3a.session.token", awsTempCredentials.getSessionToken());
+        }
+      }
       conf.set("fs.s3a.impl", "org.apache.hadoop.fs.s3a.S3AFileSystem");
+      // Catalog-managed tables keep their s3:// URI, which Unity Catalog checks on each commit.
+      conf.set("fs.s3.impl", "org.apache.hadoop.fs.s3a.S3AFileSystem");
+      // Hadoop caches a file system by scheme, bucket and user, not by endpoint or keys, so a
+      // cached one could keep the endpoint and keys of an earlier table in the same bucket name.
+      // The setting is per scheme, so both schemes need it.
+      conf.set("fs.s3a.impl.disable.cache", "true");
+      conf.set("fs.s3.impl.disable.cache", "true");
       conf.set("fs.s3a.path.style.access", "true");
+      if (s3Compatible != null) {
+        // At the table's bucket scope, since a bucket option in core-site.xml overrides the global
+        // one.
+        String bucketPrefix = "fs.s3a.bucket." + tablePathUri.getAuthority();
+        conf.set(bucketPrefix + ".endpoint", s3Compatible.getEndpoint());
+        if (s3Compatible.getRegion() != null) {
+          conf.set(bucketPrefix + ".endpoint.region", s3Compatible.getRegion());
+        }
+        // Virtual-hosted when the setting is missing.
+        conf.set(
+            bucketPrefix + ".path.style.access",
+            String.valueOf(Boolean.TRUE.equals(s3Compatible.getPathStyleAccess())));
+        if (!isEndpointOnly) {
+          conf.set(bucketPrefix + ".access.key", awsTempCredentials.getAccessKeyId());
+          conf.set(bucketPrefix + ".secret.key", awsTempCredentials.getSecretAccessKey());
+          conf.set(
+              bucketPrefix + ".session.token",
+              awsTempCredentials.getSessionToken() != null
+                  ? awsTempCredentials.getSessionToken()
+                  : "");
+          // A provider that reads these keys, rather than one configured for other credentials.
+          conf.set(
+              bucketPrefix + ".aws.credentials.provider",
+              awsTempCredentials.getSessionToken() != null
+                  ? "org.apache.hadoop.fs.s3a.TemporaryAWSCredentialsProvider"
+                  : "org.apache.hadoop.fs.s3a.SimpleAWSCredentialsProvider");
+        }
+      }
     } else if (scheme.equals(Constants.URI_SCHEME_FILE)) {
       conf.set("fs.file.impl", "org.apache.hadoop.fs.LocalFileSystem");
     } else {
@@ -178,12 +256,73 @@ public class DeltaKernelUtils {
     return conf;
   }
 
+  private static void requireValue(String value, String message) {
+    if (value == null || value.isEmpty()) {
+      throw new IllegalArgumentException(message);
+    }
+  }
+
+  /**
+   * Whether a table's commits go through Unity Catalog: a managed table with the {@code
+   * catalogManaged} table feature. A managed table from before that feature, such as the sample
+   * {@code marksheet} table, is committed to by path, as an external table is.
+   *
+   * @param table the table, as Unity Catalog returns it
+   * @return whether the table is catalog-managed
+   */
+  static boolean isCatalogManaged(TableInfo table) {
+    return table.getTableType() == TableType.MANAGED
+        && table.getProperties() != null
+        && "supported".equals(table.getProperties().get("delta.feature.catalogManaged"));
+  }
+
+  /**
+   * The latest snapshot of a Delta table. A catalog-managed table's snapshot comes through Unity
+   * Catalog, which knows the commits not yet published to the table's {@code _delta_log}; any other
+   * table's snapshot is read from its storage path.
+   *
+   * @param engine the engine for the table's storage
+   * @param table the table, as Unity Catalog returns it
+   * @param serverUrl the Unity Catalog server URL, used for a catalog-managed table
+   * @param authToken the bearer token for the server, or null for none
+   * @return the latest snapshot
+   */
+  public static Snapshot loadLatestSnapshot(
+      Engine engine, TableInfo table, String serverUrl, String authToken) {
+    if (!isCatalogManaged(table)) {
+      return Table.forPath(engine, substituteSchemeForS3(table.getStorageLocation()))
+          .getLatestSnapshot(engine);
+    }
+    // Unity Catalog takes the table's own s3:// URI; fs.s3.impl serves it.
+    return catalogManagedClient(serverUrl, authToken)
+        .loadSnapshot(
+            engine,
+            table.getTableId(),
+            table.getStorageLocation(),
+            new UCTableIdentifier(table.getCatalogName(), table.getSchemaName(), table.getName()),
+            Optional.empty() /* versionOpt */,
+            Optional.empty() /* timestampOpt */);
+  }
+
+  /**
+   * Reads up to {@code maxResults} rows of a Delta table, rendered as a text table.
+   *
+   * @param table the table, as Unity Catalog returns it
+   * @param temporaryCredentials the credentials for the table's storage, or null for local paths
+   * @param maxResults the most rows to read
+   * @param serverUrl the Unity Catalog server URL, used for a catalog-managed table
+   * @param authToken the bearer token for the server, or null for none
+   * @return the rows, with a header of column names and types
+   */
   public static String readDeltaTable(
-      String tablePath, TemporaryCredentials temporaryCredentials, int maxResults) {
-    Engine engine = getEngine(URI.create(tablePath), temporaryCredentials);
+      TableInfo table,
+      TemporaryCredentials temporaryCredentials,
+      int maxResults,
+      String serverUrl,
+      String authToken) {
+    Engine engine = getEngine(URI.create(table.getStorageLocation()), temporaryCredentials);
     try {
-      Table table = Table.forPath(engine, substituteSchemeForS3(tablePath));
-      Snapshot snapshot = table.getLatestSnapshot(engine);
+      Snapshot snapshot = loadLatestSnapshot(engine, table, serverUrl, authToken);
       StructType readSchema = snapshot.getSchema();
       Object[] schema =
           readSchema.fields().stream()
@@ -232,7 +371,41 @@ public class DeltaKernelUtils {
       }
       return new DecimalType(column.getTypePrecision(), column.getTypeScale());
     }
+    if (column.getTypeName() == ColumnTypeName.GEOMETRY
+        || column.getTypeName() == ColumnTypeName.GEOGRAPHY) {
+      return parseGeoType(column);
+    }
     return findBasicTypeFromString(column.getTypeName().toString());
+  }
+
+  /** Reads a geo type, with its CRS and algorithm, from the column's {@code type_json}. */
+  private static DataType parseGeoType(ColumnInfo column) {
+    if (column.getTypeJson() == null) {
+      throw new IllegalArgumentException("Column type JSON is missing: " + column.getName());
+    }
+    DataType parsed;
+    try {
+      parsed =
+          DataTypeJsonSerDe.deserializeStructType(
+                  "{\"type\":\"struct\",\"fields\":[" + column.getTypeJson() + "]}")
+              .at(0)
+              .getDataType();
+    } catch (Exception e) {
+      throw new IllegalArgumentException(
+          "Failed to parse " + column.getTypeName() + " column type JSON: " + column.getName(), e);
+    }
+    if ((column.getTypeName() == ColumnTypeName.GEOMETRY && !(parsed instanceof GeometryType))
+        || (column.getTypeName() == ColumnTypeName.GEOGRAPHY
+            && !(parsed instanceof GeographyType))) {
+      throw new IllegalArgumentException(
+          "Column "
+              + column.getName()
+              + " type_json does not match type_name "
+              + column.getTypeName()
+              + ": "
+              + parsed);
+    }
+    return parsed;
   }
 
   public static DataType findBasicTypeFromString(String typeText) {
