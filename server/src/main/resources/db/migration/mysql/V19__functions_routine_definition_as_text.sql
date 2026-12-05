@@ -1,0 +1,1 @@
+-- MySQL stores uc_functions.routine_definition as mediumtext, which this step leaves as it is.

@@ -52,6 +52,9 @@ public class UserDAO extends IdentifiableDAO {
   @Column(name = "idp_name")
   private String idpName;
 
+  @Column(name = "owner", nullable = false)
+  private String owner;
+
   // The identity provider identity this row is linked to in external mode; see UserLink.
   @Column(name = "link_issuer")
   private String linkIssuer;
@@ -61,6 +64,11 @@ public class UserDAO extends IdentifiableDAO {
 
   @Column(name = "link_value")
   private String linkValue;
+
+  // The issuer this row is pinned to: a block with an issuer pattern links only the rows pinned to
+  // the token's issuer. Unlike the link, it survives a reactivation.
+  @Column(name = "pinned_issuer")
+  private String pinnedIssuer;
 
   // When SCIM last reactivated the row, in epoch seconds: an instant, unlike a wall-clock
   // timestamp, so it compares with a token's iat in any JVM zone. A token issued before it can't
@@ -77,6 +85,8 @@ public class UserDAO extends IdentifiableDAO {
         .state(user.getState().name())
         .pictureUrl(user.getPictureUrl())
         .idpName(user.getIdpName())
+        .owner(user.getOwner())
+        .pinnedIssuer(user.getIssuer())
         .createdAt(new Date(user.getCreatedAt()))
         .updatedAt(user.getUpdatedAt() == null ? null : new Date(user.getUpdatedAt()))
         .build();
@@ -91,6 +101,8 @@ public class UserDAO extends IdentifiableDAO {
         .state(User.StateEnum.fromValue(getState()))
         .pictureUrl(getPictureUrl())
         .idpName(getIdpName())
+        .owner(getOwner())
+        .issuer(getPinnedIssuer())
         .createdAt(getCreatedAt().getTime())
         .updatedAt(getUpdatedAt() == null ? null : getUpdatedAt().getTime());
   }

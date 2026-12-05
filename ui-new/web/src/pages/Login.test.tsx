@@ -4,24 +4,30 @@ import userEvent from "@testing-library/user-event";
 
 vi.mock("@tanstack/react-router", () => import("@/test/tanstack-router-mock"));
 
-const { signInWithAccessToken, loginWithToken, signInWithOkta } = vi.hoisted(() => ({
+const { authState, signInWithAccessToken, loginWithToken, signInWithOkta } = vi.hoisted(() => ({
+  authState: {
+    current: {
+      authenticating: false,
+      currentUser: null as { displayName: string } | null,
+    },
+  },
   signInWithAccessToken: vi.fn(),
   loginWithToken: vi.fn().mockResolvedValue(undefined),
   signInWithOkta: vi.fn().mockResolvedValue(undefined),
 }));
-const { auth } = vi.hoisted(() => ({ auth: { current: {} as Record<string, unknown> } }));
 vi.mock("@/context/auth-context", () => ({
   useAuth: () => ({
+    authenticating: authState.current.authenticating,
+    currentUser: authState.current.currentUser,
     loginWithToken,
     signInWithAccessToken,
     signInWithOkta,
-    loading: false,
-    currentUser: null,
-    ...auth.current,
   }),
 }));
 
-const { appConfig } = vi.hoisted(() => ({ appConfig: { current: {} as Record<string, unknown> } }));
+const { appConfig } = vi.hoisted(() => ({
+  appConfig: { current: {} as Record<string, unknown> },
+}));
 vi.mock("@/lib/appConfig", () => ({
   useAppConfig: () => ({ data: appConfig.current }),
 }));
@@ -32,7 +38,7 @@ import { navigateMock } from "@/test/tanstack-router-mock";
 import { beginOktaLogin, markOktaToken, type OktaConfig } from "@/lib/okta";
 import { getToken, setToken } from "@/lib/session";
 import { CURRENT_USER_QUERY_KEY } from "@/hooks/user";
-import { makeQueryClient, renderWithProviders } from "@/test/providers";
+import { makeQueryClient, Providers } from "@/test/providers";
 
 const oktaAppConfig = {
   oktaEnabled: true,
@@ -47,14 +53,23 @@ const oktaCfg: OktaConfig = {
 };
 const assignMock = vi.fn();
 let client = makeQueryClient();
-const renderLogin = () => renderWithProviders(<Login />, { client });
+// Login reads the current user through React Query, so it needs the providers; the
+// wrapper also keeps them on rerender.
+const renderLogin = () =>
+  render(<Login />, {
+    wrapper: ({ children }) => <Providers client={client}>{children}</Providers>,
+  });
 
 beforeEach(() => {
   client = makeQueryClient();
-  auth.current = {};
   sessionStorage.clear(); // the Okta retry guard lives there
   navigateMock.mockReset();
+  loginWithToken.mockReset();
+  loginWithToken.mockResolvedValue(undefined);
   signInWithAccessToken.mockReset();
+  signInWithAccessToken.mockResolvedValue(undefined);
+  authState.current.authenticating = false;
+  authState.current.currentUser = null;
   signInWithOkta.mockReset().mockResolvedValue(undefined);
   assignMock.mockReset();
   vi.spyOn(window.location, "assign").mockImplementation(assignMock);
@@ -69,7 +84,9 @@ afterEach(() => {
 describe("Login", () => {
   it("shows a no-providers message when nothing is enabled", () => {
     renderLogin();
-    expect(screen.getByText(/No auth providers are enabled/)).toBeInTheDocument();
+    expect(
+      screen.getByText(/No auth providers are enabled/),
+    ).toBeInTheDocument();
   });
 
   it("advertises Okta and Keycloak when enabled", () => {
@@ -81,6 +98,16 @@ describe("Login", () => {
     expect(screen.queryByRole("button", { name: /Sign in with Okta/ })).not.toBeInTheDocument();
   });
 
+  it("shows progress while the authenticated session is refreshed", () => {
+    authState.current.authenticating = true;
+    renderLogin();
+
+    expect(screen.getByText("Authenticating")).toBeInTheDocument();
+    expect(screen.getByRole("status")).toHaveTextContent(
+      "Refreshing your session",
+    );
+  });
+
   it("validates an empty pasted token", async () => {
     renderLogin();
     await userEvent.click(screen.getByRole("button", { name: /Use token/ }));
@@ -88,12 +115,57 @@ describe("Login", () => {
     expect(signInWithAccessToken).not.toHaveBeenCalled();
   });
 
-  it("signs in with a pasted token and navigates home", async () => {
-    renderLogin();
+  it("waits for the authenticated user before navigating home", async () => {
+    const { rerender } = renderLogin();
     await userEvent.type(screen.getByLabelText("JWT access token"), "jwt-abc");
     await userEvent.click(screen.getByRole("button", { name: /Use token/ }));
     expect(signInWithAccessToken).toHaveBeenCalledWith("jwt-abc");
-    expect(navigateMock).toHaveBeenCalledWith({ to: "/" });
+    expect(navigateMock).not.toHaveBeenCalled();
+
+    authState.current.currentUser = { displayName: "Ada" };
+    rerender(<Login />);
+    await waitFor(() => expect(navigateMock).toHaveBeenCalledWith({ to: "/" }));
+  });
+
+  it("shows pasted-token verification failures without navigating", async () => {
+    signInWithAccessToken.mockRejectedValueOnce(
+      new Error("Unity Catalog server is unavailable"),
+    );
+    renderLogin();
+
+    await userEvent.type(screen.getByLabelText("JWT access token"), "jwt-abc");
+    await userEvent.click(screen.getByRole("button", { name: /Use token/ }));
+
+    expect(
+      await screen.findByText(/Unity Catalog server is unavailable/),
+    ).toBeInTheDocument();
+    expect(navigateMock).not.toHaveBeenCalled();
+  });
+
+  it("ignores Enter while a pasted token is being verified", async () => {
+    signInWithAccessToken.mockReturnValue(new Promise(() => {}));
+    renderLogin();
+
+    const input = screen.getByLabelText("JWT access token");
+    await userEvent.type(input, "jwt-abc{Enter}");
+    expect(
+      await screen.findByRole("button", { name: "Verifying token…" }),
+    ).toBeDisabled();
+    await userEvent.type(input, "{Enter}");
+
+    expect(signInWithAccessToken).toHaveBeenCalledTimes(1);
+  });
+
+  it("trims a pasted token once and signs in with the trimmed value", async () => {
+    renderLogin();
+
+    await userEvent.type(
+      screen.getByLabelText("JWT access token"),
+      "  jwt-abc  ",
+    );
+    await userEvent.click(screen.getByRole("button", { name: /Use token/ }));
+
+    expect(signInWithAccessToken).toHaveBeenCalledWith("jwt-abc");
   });
 
   it("sends the browser to the Okta authorize URL with a PKCE challenge", async () => {
@@ -172,9 +244,9 @@ describe("Login", () => {
   });
 
   it("goes home as soon as a user is known", () => {
-    auth.current = { currentUser: { displayName: "Ada" } };
+    authState.current.currentUser = { displayName: "Ada" };
     renderLogin();
-    expect(navigateMock).toHaveBeenCalledWith({ to: "/", replace: true });
+    expect(navigateMock).toHaveBeenCalledWith({ to: "/" });
   });
 
   it("shows no Okta button or message when OKTA_AUTH_ENABLED is false", () => {

@@ -16,6 +16,8 @@ import static org.mockito.Mockito.when;
 
 import com.google.auth.oauth2.AccessToken;
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
+import io.unitycatalog.server.exception.BaseException;
+import io.unitycatalog.server.exception.ErrorCode;
 import io.unitycatalog.server.model.AwsCredentials;
 import io.unitycatalog.server.model.AwsIamRoleResponse;
 import io.unitycatalog.server.model.AzureUserDelegationSAS;
@@ -41,6 +43,7 @@ import java.util.List;
 import java.util.Optional;
 import java.util.Properties;
 import java.util.Set;
+import java.util.UUID;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -62,6 +65,7 @@ import software.amazon.awssdk.services.sts.model.Credentials;
 public class CachingCloudCredentialVendorTest {
 
   private static final NormalizedURL LOC = NormalizedURL.from("s3://bucket/tableA");
+  private static final UUID S3_ACCESS_KEY_ID = UUID.randomUUID();
   private static final long T0 = 1_000_000_000_000L;
   private static final long ONE_HOUR_MS = 3_600_000L;
 
@@ -158,9 +162,38 @@ public class CachingCloudCredentialVendorTest {
   private static CredentialContext ctx(
       String roleArn, String externalId, Set<CredentialContext.Privilege> privileges) {
     CredentialDAO dao = mock(CredentialDAO.class);
+    when(dao.getCredentialType()).thenReturn(CredentialDAO.CredentialType.AWS_IAM_ROLE);
     when(dao.getAwsIamRoleResponse())
         .thenReturn(new AwsIamRoleResponse().roleArn(roleArn).externalId(externalId));
     return CredentialContext.create(LOC, privileges, Optional.of(dao));
+  }
+
+  /** A context on S3-compatible storage with an {@code s3_compatible_access_key} credential. */
+  private static CredentialContext s3CompatibleCtx(String fingerprint) {
+    return s3CompatibleCtx(fingerprint, "http://storage.example.com:9000", "us-east-1");
+  }
+
+  private static CredentialContext s3CompatibleCtx(
+      String fingerprint, String s3Endpoint, String s3Region) {
+    return s3CompatibleCtx(fingerprint, s3Endpoint, s3Region, /* isPathStyleAccess= */ true);
+  }
+
+  private static CredentialContext s3CompatibleCtx(
+      String fingerprint, String s3Endpoint, String s3Region, boolean isPathStyleAccess) {
+    CredentialDAO dao = mock(CredentialDAO.class);
+    when(dao.getCredentialType()).thenReturn(CredentialDAO.CredentialType.S3_COMPATIBLE);
+    when(dao.getId()).thenReturn(S3_ACCESS_KEY_ID);
+    when(dao.getCredentialFingerprint()).thenReturn(fingerprint);
+    // As the real DAO does for a credential of another type.
+    when(dao.getAwsIamRoleResponse())
+        .thenThrow(new BaseException(ErrorCode.FAILED_PRECONDITION, "not AWS_IAM_ROLE"));
+    return CredentialContext.create(
+        LOC,
+        READ_ONLY,
+        Optional.of(dao),
+        Optional.of(s3Endpoint),
+        Optional.of(s3Region),
+        Optional.of(isPathStyleAccess));
   }
 
   private static String accessKey(TemporaryCredentials credentials) {
@@ -204,7 +237,32 @@ public class CachingCloudCredentialVendorTest {
             perBucket("s3://bucket/data"),
             perBucket("s3://bucket/data", "s3://bucket/other")),
         Arguments.of(
-            "per-bucket config instead of a credential", original, perBucket(LOC.toString())));
+            "per-bucket config instead of a credential", original, perBucket(LOC.toString())),
+        // An s3_compatible_access_key credential: its stored value, its location's endpoint and
+        // addressing style, and the region the storage reports, which can follow the fallback
+        // region at the same endpoint.
+        Arguments.of(
+            "s3_compatible_access_key value", s3CompatibleCtx("fp-1"), s3CompatibleCtx("fp-2")),
+        Arguments.of(
+            "s3 endpoint",
+            s3CompatibleCtx("fp-1", "http://storage-a.example.com:9000", "us-east-1"),
+            s3CompatibleCtx("fp-1", "http://storage-b.example.com:9000", "us-east-1")),
+        Arguments.of(
+            "reported region",
+            s3CompatibleCtx("fp-1", "http://storage.example.com:9000", "us-east-1"),
+            s3CompatibleCtx("fp-1", "http://storage.example.com:9000", "garage")),
+        Arguments.of(
+            "path-style access",
+            s3CompatibleCtx(
+                "fp-1",
+                "http://storage.example.com:9000",
+                "us-east-1",
+                /* isPathStyleAccess= */ true),
+            s3CompatibleCtx(
+                "fp-1",
+                "http://storage.example.com:9000",
+                "us-east-1",
+                /* isPathStyleAccess= */ false)));
   }
 
   /** A READ_ONLY context for {@code location} with no credential DAO (per-bucket config). */

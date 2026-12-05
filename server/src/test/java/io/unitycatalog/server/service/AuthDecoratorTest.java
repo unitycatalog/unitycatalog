@@ -5,6 +5,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatCode;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
@@ -13,7 +14,9 @@ import static org.mockito.Mockito.when;
 import com.auth0.jwt.JWT;
 import com.auth0.jwt.JWTCreator;
 import com.auth0.jwt.algorithms.Algorithm;
+import com.auth0.jwt.exceptions.AlgorithmMismatchException;
 import com.auth0.jwt.exceptions.SignatureVerificationException;
+import com.auth0.jwt.exceptions.TokenExpiredException;
 import com.linecorp.armeria.common.HttpHeaderNames;
 import com.linecorp.armeria.common.HttpMethod;
 import com.linecorp.armeria.common.HttpRequest;
@@ -26,7 +29,9 @@ import io.unitycatalog.server.exception.AuthorizationException;
 import io.unitycatalog.server.exception.BaseException;
 import io.unitycatalog.server.exception.ErrorCode;
 import io.unitycatalog.server.persist.Repositories;
+import io.unitycatalog.server.persist.TokenRevocationRepository;
 import io.unitycatalog.server.persist.UserRepository;
+import io.unitycatalog.server.persist.dao.UserDAO;
 import io.unitycatalog.server.security.JwtClaim;
 import io.unitycatalog.server.security.JwtTokenType;
 import io.unitycatalog.server.security.SecurityConfiguration;
@@ -39,10 +44,15 @@ import java.security.interfaces.RSAPrivateKey;
 import java.security.interfaces.RSAPublicKey;
 import java.time.Duration;
 import java.time.Instant;
+import java.util.Date;
 import java.util.Properties;
+import java.util.UUID;
 import java.util.function.UnaryOperator;
 import java.util.stream.Stream;
 import lombok.SneakyThrows;
+import org.hibernate.Session;
+import org.hibernate.SessionFactory;
+import org.hibernate.Transaction;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
@@ -53,10 +63,10 @@ import org.junit.jupiter.params.provider.MethodSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
 /**
- * How {@link AuthDecorator} answers a valid internal token whose user lookup fails or finds no
- * enabled user, an internal token signed with another key, and where and for whom a SCIM token is
- * accepted. The token is real, signed with keys generated in a temp folder; only the user
- * repository is mocked.
+ * How {@link AuthDecorator} answers a valid internal token whose revocation check or user lookup
+ * fails, or finds no enabled user, an internal token signed with another key, and where and for
+ * whom a SCIM token is accepted. The token is real, signed with keys generated in a temp folder;
+ * only the database is mocked.
  */
 class AuthDecoratorTest {
 
@@ -65,9 +75,10 @@ class AuthDecoratorTest {
   private static final String SCIM_USERS_PATH = "/api/1.0/unity-control/scim2/Users";
 
   private final UserRepository userRepository = mock();
+  private final TokenRevocationRepository tokenRevocationRepository = mock();
   private final HttpService delegate = mock();
-  private SecurityContext securityContext;
   private AuthDecorator decorator;
+  private SecurityContext securityContext;
   private String token;
   // Shared by all tests, so the signing keys are generated once.
   @TempDir static Path configurationFolder;
@@ -80,51 +91,72 @@ class AuthDecoratorTest {
             new SecurityConfiguration(configurationFolder),
             "server",
             INTERNAL);
+    SessionFactory sessionFactory = mock();
+    Session session = mock();
+    when(sessionFactory.openSession()).thenReturn(session);
+    when(session.beginTransaction()).thenReturn(mock(Transaction.class));
     Repositories repositories = mock();
     when(repositories.getUserRepository()).thenReturn(userRepository);
+    when(repositories.getTokenRevocationRepository()).thenReturn(tokenRevocationRepository);
+    when(repositories.getSessionFactory()).thenReturn(sessionFactory);
     decorator =
         new AuthDecorator(securityContext, repositories, new ServerProperties(new Properties()));
     token = securityContext.createAccessToken(EMAIL, Duration.ofMinutes(5));
   }
 
-  static Stream<Arguments> lookupFailures() {
-    BaseException notFound = new BaseException(ErrorCode.NOT_FOUND, "User not found: " + EMAIL);
-    BaseException internal = new BaseException(ErrorCode.INTERNAL, "Failed to get user by email");
-    IllegalStateException unexpected = new IllegalStateException("unexpected");
-    return Stream.of(
-        // A missing user is a denial.
-        Arguments.of(notFound, AuthorizationException.class, ErrorCode.PERMISSION_DENIED),
-        // A database failure is not the caller's fault: it keeps its error code, not a 403.
-        Arguments.of(internal, BaseException.class, ErrorCode.INTERNAL),
-        // Anything else is not a lookup result at all and propagates as is.
-        Arguments.of(unexpected, IllegalStateException.class, null));
+  @Test
+  void missingUserIsDenied() {
+    assertDenied(ErrorCode.PERMISSION_DENIED, "User not allowed: " + EMAIL);
   }
 
-  @ParameterizedTest
-  @MethodSource("lookupFailures")
-  void lookupFailureIsDeniedOnlyWhenTheUserIsMissing(
-      RuntimeException failure, Class<? extends Throwable> expectedType, ErrorCode expectedCode) {
-    when(userRepository.getUserByEmail(EMAIL)).thenThrow(failure);
+  @Test
+  void revokedTokenIsUnauthenticated() {
+    when(tokenRevocationRepository.isRevoked(any(), any())).thenReturn(true);
 
-    var thrown = assertThatThrownBy(this::serve).isInstanceOf(expectedType);
-    if (expectedCode == null) {
-      thrown.isSameAs(failure);
-    } else {
-      thrown.extracting(e -> ((BaseException) e).getErrorCode()).isEqualTo(expectedCode);
-    }
+    assertDenied(ErrorCode.UNAUTHENTICATED, "Access token has been revoked.");
+    verify(userRepository, never()).getUserByEmail(any(), any());
+  }
+
+  @Test
+  void databaseFailureKeepsItsMessageOutOfTheResponse() {
+    // A database failure is not the caller's fault: it is a 500, not a 403, and its message stays
+    // in the server log (the cause) rather than in the response.
+    RuntimeException failure = new RuntimeException("database detail");
+    when(userRepository.getUserByEmail(any(), eq(EMAIL))).thenThrow(failure);
+
+    assertThatThrownBy(this::serve)
+        .isExactlyInstanceOf(BaseException.class)
+        .hasMessage("Failed to authorize request")
+        .hasRootCause(failure)
+        .extracting(e -> ((BaseException) e).getErrorCode())
+        .isEqualTo(ErrorCode.INTERNAL);
+    verifyNotDelegated();
+  }
+
+  @Test
+  void tokenExpiringDuringTheLookupIsRejected() {
+    // The cleanup may purge an expired token's revocation row while the lookup runs, so a token
+    // that expires by then must be rejected even though no row was found.
+    token = securityContext.createAccessToken(EMAIL, Duration.ofSeconds(2));
+    Instant expiresAt = JWT.decode(token).getExpiresAtAsInstant();
+    when(userRepository.getUserByEmail(any(), eq(EMAIL)))
+        .thenAnswer(
+            invocation -> {
+              Thread.sleep(Duration.between(Instant.now(), expiresAt).plusMillis(100).toMillis());
+              return user(User.StateEnum.ENABLED);
+            });
+
+    assertThatThrownBy(this::serve).isInstanceOf(TokenExpiredException.class);
+    // The lookup ran, so the check after it rejected the token, not the first verify.
+    verify(userRepository).getUserByEmail(any(), eq(EMAIL));
     verifyNotDelegated();
   }
 
   @Test
   void disabledUserIsDenied() {
-    when(userRepository.getUserByEmail(EMAIL))
-        .thenReturn(new User().email(EMAIL).state(User.StateEnum.DISABLED));
+    when(userRepository.getUserByEmail(any(), eq(EMAIL))).thenReturn(user(User.StateEnum.DISABLED));
 
-    assertThatThrownBy(this::serve)
-        .isInstanceOf(AuthorizationException.class)
-        .extracting(e -> ((BaseException) e).getErrorCode())
-        .isEqualTo(ErrorCode.PERMISSION_DENIED);
-    verifyNotDelegated();
+    assertDenied(ErrorCode.PERMISSION_DENIED, "User not allowed: " + EMAIL);
   }
 
   static Stream<Arguments> tokensWithoutKnownTypeOrExpiry() {
@@ -167,8 +199,8 @@ class AuthDecoratorTest {
         .hasMessage(message)
         .extracting(e -> ((BaseException) e).getErrorCode())
         .isEqualTo(ErrorCode.UNAUTHENTICATED);
-    verify(userRepository, never()).getUserByEmail(any());
-    verify(userRepository, never()).getUser(any());
+    verify(userRepository, never()).getUserByEmail(any(), any());
+    verify(userRepository, never()).getUserById(any(), any());
     verifyNotDelegated();
   }
 
@@ -176,8 +208,8 @@ class AuthDecoratorTest {
   void serviceTokenWithoutExpiryIsServed() throws Exception {
     // The bootstrap admin token has no expiry; it is valid while the signing key is.
     token = securityContext.createServiceToken();
-    when(userRepository.getUserByEmail("admin"))
-        .thenReturn(new User().email("admin").state(User.StateEnum.ENABLED));
+    when(userRepository.getUserByEmail(any(), eq("admin")))
+        .thenReturn(user("admin", User.StateEnum.ENABLED));
     HttpResponse response = HttpResponse.of(200);
     when(delegate.serve(any(), any())).thenReturn(response);
 
@@ -186,15 +218,15 @@ class AuthDecoratorTest {
 
   /** A token signed with the server's key, with the given type and expiry claims. */
   private String signedToken(UnaryOperator<JWTCreator.Builder> claims) {
+    SecurityConfiguration keys = new SecurityConfiguration(configurationFolder);
     JWTCreator.Builder builder =
         JWT.create().withIssuer(INTERNAL).withClaim(JwtClaim.SUBJECT.key(), EMAIL);
-    return claims.apply(builder).sign(securityContext.getAlgorithm());
+    return claims.apply(builder).sign(Algorithm.RSA512(keys.rsaPublicKey(), keys.rsaPrivateKey()));
   }
 
   @Test
   void enabledUserIsServed() throws Exception {
-    when(userRepository.getUserByEmail(EMAIL))
-        .thenReturn(new User().email(EMAIL).state(User.StateEnum.ENABLED));
+    when(userRepository.getUserByEmail(any(), eq(EMAIL))).thenReturn(user(User.StateEnum.ENABLED));
     HttpResponse response = HttpResponse.of(200);
     when(delegate.serve(any(), any())).thenReturn(response);
 
@@ -203,8 +235,7 @@ class AuthDecoratorTest {
 
   @Test
   void tokenSignedWithAnotherKeyIsRejected() throws Exception {
-    when(userRepository.getUserByEmail(EMAIL))
-        .thenReturn(new User().email(EMAIL).state(User.StateEnum.ENABLED));
+    when(userRepository.getUserByEmail(any(), eq(EMAIL))).thenReturn(user(User.StateEnum.ENABLED));
     KeyPairGenerator generator = KeyPairGenerator.getInstance("RSA");
     generator.initialize(2048);
     KeyPair otherKey = generator.generateKeyPair();
@@ -212,7 +243,7 @@ class AuthDecoratorTest {
         JWT.create()
             .withSubject("server")
             .withIssuer(INTERNAL)
-            // A key ID the server never had: earlier versions failed the lookup with a 500.
+            // The key ID is ignored: the token is checked against the server's own key.
             .withKeyId("another-key-id")
             .withClaim(JwtClaim.TOKEN_TYPE.key(), JwtTokenType.ACCESS.name())
             .withClaim(JwtClaim.SUBJECT.key(), EMAIL)
@@ -224,11 +255,58 @@ class AuthDecoratorTest {
     verifyNotDelegated();
   }
 
+  // The server's own key, but another algorithm: only RS512 is accepted.
+  @ParameterizedTest
+  @ValueSource(strings = {"RS256", "RS384", "HS512", "none"})
+  void tokenSignedWithAnotherAlgorithmIsRejected(String algorithm) throws Exception {
+    when(userRepository.getUserByEmail(any(), eq(EMAIL))).thenReturn(user(User.StateEnum.ENABLED));
+    SecurityConfiguration keys = new SecurityConfiguration(configurationFolder);
+    Algorithm signer =
+        switch (algorithm) {
+          case "RS256" -> Algorithm.RSA256(keys.rsaPublicKey(), keys.rsaPrivateKey());
+          case "RS384" -> Algorithm.RSA384(keys.rsaPublicKey(), keys.rsaPrivateKey());
+          case "HS512" -> Algorithm.HMAC512(keys.rsaPublicKey().getEncoded());
+          default -> Algorithm.none();
+        };
+    token =
+        JWT.create()
+            .withSubject("server")
+            .withIssuer(INTERNAL)
+            .withClaim(JwtClaim.TOKEN_TYPE.key(), JwtTokenType.ACCESS.name())
+            .withClaim(JwtClaim.SUBJECT.key(), EMAIL)
+            .sign(signer);
+
+    assertThatThrownBy(this::serve).isInstanceOf(AlgorithmMismatchException.class);
+    verifyNotDelegated();
+  }
+
+  private static UserDAO user(User.StateEnum state) {
+    return user(EMAIL, state);
+  }
+
+  private static UserDAO user(String email, User.StateEnum state) {
+    return UserDAO.builder()
+        .id(UUID.randomUUID())
+        .email(email)
+        .state(state.name())
+        .createdAt(new Date())
+        .build();
+  }
+
+  private void assertDenied(ErrorCode errorCode, String message) {
+    assertThatThrownBy(this::serve)
+        .isInstanceOf(AuthorizationException.class)
+        .hasMessage(message)
+        .extracting(e -> ((BaseException) e).getErrorCode())
+        .isEqualTo(errorCode);
+    verifyNotDelegated();
+  }
+
   @Test
   void accessTokenOfAnIdpPrincipalIsDenied() {
     // An ACCESS token issued before the user was marked as an IdP principal stops working.
-    when(userRepository.getUserByEmail(EMAIL))
-        .thenReturn(new User().email(EMAIL).state(User.StateEnum.ENABLED).idpName("okta"));
+    when(userRepository.getUserByEmail(any(), eq(EMAIL)))
+        .thenReturn(scimPrincipal(EMAIL, User.StateEnum.ENABLED, "okta"));
 
     assertThatThrownBy(this::serve)
         .isInstanceOf(AuthorizationException.class)
@@ -241,13 +319,13 @@ class AuthDecoratorTest {
   @Test
   void scimTokenOfAnEnabledIdpPrincipalIsServedOnTheScimApi() throws Exception {
     token = scimToken();
-    when(userRepository.getUser(SCIM_PRINCIPAL_ID))
+    when(userRepository.getUserById(any(), eq(SCIM_PRINCIPAL_ID)))
         .thenReturn(scimPrincipal(User.StateEnum.ENABLED, "okta"));
     HttpResponse response = HttpResponse.of(200);
     when(delegate.serve(any(), any())).thenReturn(response);
 
     assertThat(serve(SCIM_USERS_PATH)).isSameAs(response);
-    verify(userRepository, never()).getUserByEmail(any());
+    verify(userRepository, never()).getUserByEmail(any(), any());
   }
 
   @ParameterizedTest
@@ -259,7 +337,7 @@ class AuthDecoratorTest {
       })
   void scimTokenIsRefusedOutsideTheScimApi(String path) {
     token = scimToken();
-    when(userRepository.getUser(SCIM_PRINCIPAL_ID))
+    when(userRepository.getUserById(any(), eq(SCIM_PRINCIPAL_ID)))
         .thenReturn(scimPrincipal(User.StateEnum.ENABLED, "okta"));
 
     assertThatThrownBy(() -> serve(path))
@@ -279,14 +357,9 @@ class AuthDecoratorTest {
 
   @ParameterizedTest(name = "{0}")
   @MethodSource("scimPrincipalsNotAllowed")
-  void scimTokenIsRefusedUnlessItsPrincipalIsAnEnabledIdpPrincipal(String name, User principal) {
+  void scimTokenIsRefusedUnlessItsPrincipalIsAnEnabledIdpPrincipal(String name, UserDAO principal) {
     token = scimToken();
-    if (principal == null) {
-      when(userRepository.getUser(SCIM_PRINCIPAL_ID))
-          .thenThrow(new BaseException(ErrorCode.NOT_FOUND, "User not found"));
-    } else {
-      when(userRepository.getUser(SCIM_PRINCIPAL_ID)).thenReturn(principal);
-    }
+    when(userRepository.getUserById(any(), eq(SCIM_PRINCIPAL_ID))).thenReturn(principal);
 
     assertThatThrownBy(() -> serve(SCIM_USERS_PATH))
         .isInstanceOf(AuthorizationException.class)
@@ -294,7 +367,7 @@ class AuthDecoratorTest {
         .extracting(e -> ((BaseException) e).getErrorCode())
         .isEqualTo(ErrorCode.PERMISSION_DENIED);
     // Looked up by id: the SCIM token names its principal by the row's UUID.
-    verify(userRepository).getUser(SCIM_PRINCIPAL_ID);
+    verify(userRepository).getUserById(any(), eq(SCIM_PRINCIPAL_ID));
     verifyNotDelegated();
   }
 
@@ -303,6 +376,7 @@ class AuthDecoratorTest {
     return signedToken(
         b ->
             scimClaims(b)
+                .withJWTId(UUID.randomUUID().toString())
                 .withClaim(JwtClaim.TOKEN_TYPE.key(), JwtTokenType.SCIM.name())
                 .withExpiresAt(Instant.now().plus(Duration.ofMinutes(5))));
   }
@@ -313,8 +387,18 @@ class AuthDecoratorTest {
         .withClaim(JwtClaim.IDP.key(), "okta");
   }
 
-  private static User scimPrincipal(User.StateEnum state, String idpName) {
-    return new User().id(SCIM_PRINCIPAL_ID).email("okta-scim").state(state).idpName(idpName);
+  private static UserDAO scimPrincipal(User.StateEnum state, String idpName) {
+    return scimPrincipal("okta-scim", state, idpName);
+  }
+
+  private static UserDAO scimPrincipal(String email, User.StateEnum state, String idpName) {
+    return UserDAO.builder()
+        .id(UUID.fromString(SCIM_PRINCIPAL_ID))
+        .email(email)
+        .state(state.name())
+        .idpName(idpName)
+        .createdAt(new Date())
+        .build();
   }
 
   private HttpResponse serve() throws Exception {

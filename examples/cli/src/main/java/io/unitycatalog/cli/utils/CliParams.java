@@ -22,8 +22,13 @@ public enum CliParams {
       "storage_location",
       "The storage location associated with the table. Need to be specified for external tables.",
       "storage_location"),
-  MAX_RESULTS("max_results", "The maximum number of results to return.", "max_results"),
-  PAGE_TOKEN("page_token", "Opaque token to retrieve the next page of results.", "page_token"),
+  MAX_RESULTS(
+      "max_results",
+      "The maximum number of results to return. For a list command, this is the total across all"
+          + " pages, and 0 means no limit. For table read, this is the number of rows (default"
+          + " 100).",
+      "max_results"),
+  PAGE_TOKEN("page_token", "Opaque token of the page to start listing from.", "page_token"),
   TABLE_TYPE(
       "table_type",
       "The type of the table. Supported values are MANAGED and EXTERNAL. For create table only"
@@ -32,15 +37,17 @@ public enum CliParams {
   DATA_SOURCE_FORMAT(
       "format",
       "The format of the data source. Supported values are DELTA, PARQUET, ORC, JSON, CSV, AVRO and"
-          + " TEXT.",
+          + " TEXT. For DELTA, table create writes a Delta log at the storage location unless one"
+          + " is already there. For other formats, it only registers the table.",
       "data_source_format"),
   COLUMNS(
       "columns",
       "The columns of the table. Each column spec should be in the sql-like format  \"column_name"
           + " column_data_type\".Supported data types are BOOLEAN, BYTE, SHORT, INT, LONG, FLOAT,"
-          + " DOUBLE, DATE, TIMESTAMP, TIMESTAMP_NTZ, STRING, BINARY, DECIMAL(p,s). A bare DECIMAL"
-          + " means DECIMAL(10,0). Multiple columns should be separated by a comma. For example:"
-          + " \"id INT, price DECIMAL(10,2)\".",
+          + " DOUBLE, DATE, TIMESTAMP, TIMESTAMP_NTZ, STRING, BINARY, DECIMAL(p,s),"
+          + " GEOMETRY[(crs)], GEOGRAPHY[(crs[, algorithm])]. A bare DECIMAL means DECIMAL(10,0)."
+          + " Multiple columns should be separated by a comma. For example: \"id INT, price"
+          + " DECIMAL(10,2)\".",
       "columns"),
   VOLUME_TYPE(
       "volume_type",
@@ -60,12 +67,13 @@ public enum CliParams {
       "To indicate CLI output format preference. Supported values are json and jsonPretty.",
       "output"),
   VERSION("version", "Version number of a registered model entity.", "version"),
-  FORCE("force", "To force delete the entity", "force"),
+  FORCE("force", "To force the operation even if it would otherwise be refused", "force"),
   SECURABLE_TYPE("securable_type", "The type of the securable", "securable_type"),
   PRINCIPAL("principal", "The target principal of the permission change", "principal"),
   PRIVILEGE("privilege", "The privilege to grant or revoke", "privilege"),
   ID("id", "The unique id of the user", "id"),
   EXTERNAL_ID("external_id", "The identity provider's id for the user", "externalId"),
+  ISSUER("issuer", "The issuer to pin the user to", "issuer"),
   EMAIL("email", "The email address for the user", "email"),
   FILTER("filter", "Query by which the results have to be filtered", "filter"),
   START_INDEX(
@@ -75,6 +83,32 @@ public enum CliParams {
   CREDENTIAL_NAME("credential_name", "The name of the storage credential", "credential_name"),
   AWS_IAM_ROLE_ARN(
       "aws_iam_role_arn", "The ARN of the AWS IAM role for credential", "aws_iam_role_arn"),
+  ENDPOINT(
+      "endpoint",
+      "The S3 API endpoint of the S3-compatible storage of the external location; a location with"
+          + " an s3_compatible_access_key credential has one, and other locations have none",
+      "endpoint"),
+  PATH_STYLE_ACCESS(
+      "path_style_access",
+      "Whether requests to the endpoint of the external location are path-style (true) rather than"
+          + " virtual-hosted (false, the default)",
+      "path_style_access"),
+  S3_ACCESS_KEY_ID(
+      "s3_access_key_id", "The access key id for S3-compatible storage", "s3_access_key_id"),
+  S3_SECRET_ACCESS_KEY(
+      "s3_secret_access_key",
+      "The secret access key paired with s3_access_key_id",
+      "s3_secret_access_key"),
+  S3_STS_ENDPOINT(
+      "s3_sts_endpoint",
+      "The STS endpoint to assume s3_role_arn at; defaults to the endpoint of the external"
+          + " location",
+      "s3_sts_endpoint"),
+  S3_ROLE_ARN(
+      "s3_role_arn",
+      "The ARN of the role to assume, for example arn:aws:iam:::role/uc-tables; storage that"
+          + " ignores the role, such as MinIO, still needs an ARN-shaped value",
+      "s3_role_arn"),
   STORAGE_ROOT(
       "storage_root",
       "The storage root URL for managed tables/volumes within the catalog or schema.",

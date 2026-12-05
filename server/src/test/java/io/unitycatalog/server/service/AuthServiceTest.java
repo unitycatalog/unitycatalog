@@ -24,8 +24,10 @@ import com.linecorp.armeria.common.RequestHeaders;
 import com.linecorp.armeria.common.RequestHeadersBuilder;
 import io.unitycatalog.control.model.User;
 import io.unitycatalog.server.base.auth.BaseAuthCRUDTest;
+import io.unitycatalog.server.exception.BaseException;
 import io.unitycatalog.server.exception.BaseExceptionHandler;
 import io.unitycatalog.server.persist.UserRepository;
+import io.unitycatalog.server.persist.model.CreateUser;
 import io.unitycatalog.server.security.AdminTokenCommand;
 import io.unitycatalog.server.security.JwtClaim;
 import io.unitycatalog.server.security.JwtTokenType;
@@ -40,6 +42,7 @@ import java.security.interfaces.RSAPublicKey;
 import java.time.Duration;
 import java.time.Instant;
 import java.time.temporal.ChronoUnit;
+import java.util.Arrays;
 import java.util.Date;
 import java.util.List;
 import java.util.Map;
@@ -58,9 +61,11 @@ public class AuthServiceTest extends BaseAuthCRUDTest {
 
   private static final String LOGOUT_ENDPOINT = "/api/1.0/unity-control/auth/logout";
   private static final String TOKEN_ENDPOINT = "/api/1.0/unity-control/auth/tokens";
+  private static final String CATALOGS_ENDPOINT = "/api/2.1/unity-catalog/catalogs";
   private static final String ENABLED_USER_EMAIL = "test-user@example.com";
   private static final String EMPTY_RESPONSE = "{}";
   private static final ObjectMapper MAPPER = new ObjectMapper();
+  private static final String OWNER_SCHEMA = "urn:unitycatalog:scim:schemas:extension:2.0:Owner";
   // Okta's SCIM 2.0 requests, from developer.okta.com/docs/api/openapi/okta-scim/guides/scim-20/.
   private static final String OKTA_CREATE_USER =
       """
@@ -84,6 +89,11 @@ public class AuthServiceTest extends BaseAuthCRUDTest {
     observabilityEnabled = true;
     // BaseServerTest turns stack traces on; use the default (off) to check none leak to callers.
     serverProperties.remove(Property.INCLUDE_STACK_TRACE_IN_ERROR.getKey());
+    // Also accept this server's own tokens for exchange, so a test can check that a logged-out
+    // token cannot be exchanged for a fresh one.
+    serverProperties.setProperty(
+        "server.allowed-issuers",
+        serverProperties.getProperty("server.allowed-issuers") + "," + INTERNAL);
   }
 
   @BeforeEach
@@ -159,19 +169,135 @@ public class AuthServiceTest extends BaseAuthCRUDTest {
   }
 
   @Test
-  public void testExpiredAccessTokenIsRejected() throws Exception {
-    // Request with expired access token should return 401
-    RequestHeaders headers = buildLogoutRequestHeaderWithToken(createExpiredAccessToken());
-
-    AggregatedHttpResponse response = client.execute(headers).aggregate().join();
-    assertThat(response.status()).isEqualTo(HttpStatus.UNAUTHORIZED);
+  public void testInvalidAccessTokenIsRejected() throws Exception {
+    // A correctly signed access token is still rejected with 401 when it is expired, or when it
+    // lacks the UUID jti that every token this server issues carries.
+    Date inOneHour = Date.from(Instant.now().plus(Duration.ofHours(1)));
+    String validJti = UUID.randomUUID().toString();
+    List<String> tokens =
+        List.of(
+            signedAccessToken(
+                "admin", Date.from(Instant.now().minus(Duration.ofHours(1))), validJti),
+            signedAccessToken("admin", inOneHour, null),
+            signedAccessToken("admin", inOneHour, "not-a-uuid"));
+    for (String token : tokens) {
+      assertThat(logout(token).status()).isEqualTo(HttpStatus.UNAUTHORIZED);
+    }
     TestUtils.assertHttpRequestMetric(
         serverConfig,
         observabilityServerConfig,
         "io.unitycatalog.server.service.AuthService",
         "logout",
         HttpStatus.UNAUTHORIZED.code(),
-        1.0);
+        3.0);
+  }
+
+  @Test
+  public void testLogoutRevokesAccessTokenButNotServiceToken() throws IOException {
+    // Logout (sent as a cookie) revokes the presented ACCESS token. Afterwards the token is
+    // rejected both on an ordinary endpoint (sent as a bearer header) and by token exchange, which
+    // is not behind the auth decorator and accepts this server's tokens (see setUpProperties).
+    createEnabledUser(ENABLED_USER_EMAIL);
+    String accessToken =
+        signedAccessToken(
+            ENABLED_USER_EMAIL,
+            Date.from(Instant.now().plus(Duration.ofHours(1))),
+            UUID.randomUUID().toString());
+    assertThat(listCatalogs(accessToken).status()).as("list before").isEqualTo(HttpStatus.OK);
+    assertThat(exchangeToken(accessToken).status()).as("exchange before").isEqualTo(HttpStatus.OK);
+    assertThat(logout(accessToken).status()).as("logout").isEqualTo(HttpStatus.OK);
+    assertThat(listCatalogs(accessToken).status())
+        .as("list after")
+        .isEqualTo(HttpStatus.UNAUTHORIZED);
+    assertThat(exchangeToken(accessToken).status())
+        .as("exchange after")
+        .isEqualTo(HttpStatus.UNAUTHORIZED);
+
+    // SERVICE tokens are long-lived machine credentials, not login sessions: logout must leave them
+    // usable so it cannot brick the shipped admin credential.
+    String serviceToken = securityContext.createServiceToken();
+    assertThat(logout(serviceToken).status()).as("service logout").isEqualTo(HttpStatus.OK);
+    assertThat(listCatalogs(serviceToken).status())
+        .as("service list after")
+        .isEqualTo(HttpStatus.OK);
+  }
+
+  @Test
+  public void testTokenExchangeChecksTheJtiOfInternalTokensOnly() {
+    // Only this server's tokens carry the UUID jti that logout records. An internal token without
+    // one is rejected; an external identity provider's jti is never parsed, so a missing or opaque
+    // one still exchanges.
+    createEnabledUser(ENABLED_USER_EMAIL);
+    Date inOneHour = Date.from(Instant.now().plus(Duration.ofHours(1)));
+    for (String jti : Arrays.asList(null, "opaque-id")) {
+      assertThat(exchangeToken(signedAccessToken(ENABLED_USER_EMAIL, inOneHour, jti)).status())
+          .as("internal token, jti=" + jti)
+          .isEqualTo(HttpStatus.UNAUTHORIZED);
+      String externalToken =
+          JWT.create()
+              .withSubject(ENABLED_USER_EMAIL)
+              .withIssuer(testIssuer)
+              .withAudience(TEST_AUDIENCE)
+              .withIssuedAt(new Date())
+              .withKeyId(testIssuerKeyId)
+              .withJWTId(jti)
+              .sign(testIssuerAlgorithm);
+      assertThat(exchangeToken(externalToken).status())
+          .as("external token, jti=" + jti)
+          .isEqualTo(HttpStatus.OK);
+    }
+  }
+
+  @Test
+  public void testRevocationDatabaseFailuresLeaveOutTheDatabaseMessage() throws IOException {
+    createEnabledUser(ENABLED_USER_EMAIL);
+    String accessToken =
+        signedAccessToken(
+            ENABLED_USER_EMAIL,
+            Date.from(Instant.now().plus(Duration.ofHours(1))),
+            UUID.randomUUID().toString());
+
+    // Logout: the database rejects every revocation that has an expiry.
+    runSql(
+        "ALTER TABLE uc_token_revocations ADD CONSTRAINT logout_db_failure"
+            + " CHECK (expires_at IS NULL)");
+    try {
+      assertServerErrorWithMessage(logout(accessToken), "Failed to revoke token");
+    } finally {
+      runSql("ALTER TABLE uc_token_revocations DROP CONSTRAINT logout_db_failure");
+    }
+
+    // Token exchange: the revocation table is gone, so the revocation check fails.
+    runSql("ALTER TABLE uc_token_revocations RENAME TO uc_token_revocations_moved");
+    try {
+      assertServerErrorWithMessage(exchangeToken(accessToken), "Failed to check token revocation");
+    } finally {
+      runSql("ALTER TABLE uc_token_revocations_moved RENAME TO uc_token_revocations");
+    }
+  }
+
+  /** The response is a 500 whose message is exactly {@code message}, without the database's. */
+  private static void assertServerErrorWithMessage(AggregatedHttpResponse response, String message)
+      throws IOException {
+    assertThat(response.status()).isEqualTo(HttpStatus.INTERNAL_SERVER_ERROR);
+    JsonNode error = MAPPER.readTree(response.contentUtf8());
+    assertThat(error.get("error_code").asText()).isEqualTo("INTERNAL");
+    assertThat(error.get("message").asText()).isEqualTo(message);
+    assertThat(error.has("stack_trace")).isFalse();
+  }
+
+  private AggregatedHttpResponse logout(String token) {
+    return client.execute(buildLogoutRequestHeaderWithToken(token)).aggregate().join();
+  }
+
+  private AggregatedHttpResponse listCatalogs(String token) {
+    RequestHeaders headers =
+        RequestHeaders.builder()
+            .method(HttpMethod.GET)
+            .path(CATALOGS_ENDPOINT)
+            .add(HttpHeaderNames.AUTHORIZATION, "Bearer " + token)
+            .build();
+    return client.execute(headers).aggregate().join();
   }
 
   private RequestHeaders buildLogoutRequestHeader(boolean includeCookie) {
@@ -199,18 +325,24 @@ public class AuthServiceTest extends BaseAuthCRUDTest {
         .build();
   }
 
-  private String createExpiredAccessToken() {
-    Date issuedAt = new Date(System.currentTimeMillis() - Duration.ofHours(2).toMillis());
-    Date expiresAt = new Date(System.currentTimeMillis() - Duration.ofHours(1).toMillis());
-
+  /**
+   * Creates an ACCESS token signed with this server's key. It carries the test audience so it can
+   * also be used as a token-exchange subject.
+   *
+   * @param subject the {@code sub} claim
+   * @param expiresAt the {@code exp} claim
+   * @param jti the {@code jti} claim, or {@code null} to omit it
+   * @return signed JWT string
+   */
+  private String signedAccessToken(String subject, Date expiresAt, String jti) {
     return JWT.create()
-        .withSubject(securityContext.getServiceName())
+        .withSubject(subject)
         .withIssuer(INTERNAL)
-        .withIssuedAt(issuedAt)
+        .withAudience(TEST_AUDIENCE)
+        .withIssuedAt(new Date())
         .withExpiresAt(expiresAt)
-        .withJWTId(UUID.randomUUID().toString())
+        .withJWTId(jti)
         .withClaim(JwtClaim.TOKEN_TYPE.key(), JwtTokenType.ACCESS.name())
-        .withClaim(JwtClaim.SUBJECT.key(), "admin")
         .sign(securityContext.getAlgorithm());
   }
 
@@ -385,9 +517,10 @@ public class AuthServiceTest extends BaseAuthCRUDTest {
   }
 
   /**
-   * An unknown key id on an exchanged IdP token is the caller's error: 401, with no per-request
-   * ERROR log and no WARN from the key lookup. It is sent twice so it also hits the rate-limited
-   * key refresh. (The server ignores the key id of its own tokens.)
+   * An unknown key id is the caller's error: an exchanged IdP token gets 401, with no per-request
+   * ERROR log and no WARN from the key lookup. It is sent twice so the path also hits the
+   * rate-limited key refresh. A UC token's key id is ignored: the token is checked against the
+   * server's own key.
    */
   @Test
   public void testUnknownSigningKeyIdIsUnauthenticated() throws Exception {
@@ -440,16 +573,6 @@ public class AuthServiceTest extends BaseAuthCRUDTest {
       builder.withClaim(JwtClaim.TOKEN_TYPE.key(), type);
     }
     return builder.sign(securityContext.getAlgorithm());
-  }
-
-  private AggregatedHttpResponse listCatalogs(String token) {
-    return client
-        .execute(
-            RequestHeaders.builder(HttpMethod.GET, "/api/2.1/unity-catalog/catalogs")
-                .add(HttpHeaderNames.AUTHORIZATION, "Bearer " + token)
-                .build())
-        .aggregate()
-        .join();
   }
 
   /**
@@ -517,6 +640,17 @@ public class AuthServiceTest extends BaseAuthCRUDTest {
     assertThat(scimAs(scimToken, HttpMethod.DELETE, "/" + userId, null).status())
         .isEqualTo(HttpStatus.OK);
 
+    // 3c. The SCIM token reads the discovery documents Okta checks, which a plain user can't.
+    createEnabledUser(ENABLED_USER_EMAIL);
+    String plainUserToken =
+        securityContext.createAccessToken(ENABLED_USER_EMAIL, Duration.ofDays(1));
+    for (String path : List.of("/ServiceProviderConfig", "/ResourceTypes", "/Schemas")) {
+      assertThat(discoveryAs(scimToken, path).status()).as(path).isEqualTo(HttpStatus.OK);
+      assertThat(discoveryAs(plainUserToken, path).status())
+          .as(path)
+          .isEqualTo(HttpStatus.FORBIDDEN);
+    }
+
     // 4. The token is refused off the SCIM API.
     AggregatedHttpResponse catalogs = listCatalogs(scimToken);
     assertThat(catalogs.status()).isEqualTo(HttpStatus.FORBIDDEN);
@@ -571,6 +705,45 @@ public class AuthServiceTest extends BaseAuthCRUDTest {
                 .isInstanceOf(RuntimeException.class)
                 .hasMessage(message));
 
+    // An IdP principal must be a user the admin owns, so that only the admin manages it.
+    users.createUser(
+        CreateUser.builder()
+            .name("Okta user")
+            .email("okta-owned@okta.local")
+            .owner("okta")
+            .build());
+    assertThatThrownBy(
+            () ->
+                AdminTokenCommand.createScimToken(
+                    new String[] {
+                      "--scim-principal",
+                      "okta-owned@okta.local",
+                      "--idp",
+                      "entra",
+                      "--lifetime",
+                      "P90D"
+                    },
+                    securityContext.getAlgorithm(),
+                    users))
+        .isInstanceOf(BaseException.class)
+        .hasMessage(
+            "okta-owned@okta.local is managed by identity provider okta; the SCIM principal must be"
+                + " a user the admin owns");
+    assertThat(users.getUserByEmail("okta-owned@okta.local").getIdpName()).isNull();
+
+    // "admin" names the admin as a row owner, so it can't be an IdP.
+    assertThatThrownBy(
+            () ->
+                AdminTokenCommand.createScimToken(
+                    new String[] {
+                      "--scim-principal", "entra-scim", "--idp", "admin", "--lifetime", "P90D"
+                    },
+                    securityContext.getAlgorithm(),
+                    users))
+        .isInstanceOf(IllegalArgumentException.class)
+        .hasMessage(
+            "--idp can't be admin: that name is the owner of the admin's users and groups.");
+
     // The lifetime is checked before the user is marked: empty, zero, too short, or an expiry out
     // of range.
     createEnabledUser("okta-scim");
@@ -608,7 +781,8 @@ public class AuthServiceTest extends BaseAuthCRUDTest {
 
   /**
    * A SCIM token can't PUT, PATCH or DELETE an IdP principal, its own or another IdP's, so one IdP
-   * can't lock out or revive another; the admin still can.
+   * can't lock out or revive another; the admin still can. A principal the admin created is not
+   * found for the token.
    */
   @Test
   public void testScimTokenCannotChangeIdpPrincipals() throws Exception {
@@ -619,24 +793,16 @@ public class AuthServiceTest extends BaseAuthCRUDTest {
     String entra = mintScimToken(users, "entra-scim", "entra");
     String oktaId = JWT.decode(okta).getSubject();
     String entraId = JWT.decode(entra).getSubject();
-    String put =
-        "{\"schemas\":[\"urn:ietf:params:scim:schemas:core:2.0:User\"],\"id\":\"%s\","
-            + "\"userName\":\"%s\",\"emails\":[{\"primary\":true,\"value\":\"%s\"}],"
-            + "\"displayName\":\"Renamed\",\"active\":false}";
     String reactivate = OKTA_DEACTIVATE_USER.replace("false", "true");
     Map<String, String> principalIds = Map.of("okta-scim", oktaId, "entra-scim", entraId);
     for (String token : List.of(okta, entra)) {
       for (Map.Entry<String, String> principal : principalIds.entrySet()) {
         String email = principal.getKey();
         String id = principal.getValue();
-        for (AggregatedHttpResponse response :
-            List.of(
-                scimAs(token, HttpMethod.PUT, "/" + id, String.format(put, id, email, email)),
-                scimAs(token, HttpMethod.PATCH, "/" + id, OKTA_DEACTIVATE_USER),
-                scimAs(token, HttpMethod.DELETE, "/" + id, null))) {
-          assertThat(response.status()).as(email).isEqualTo(HttpStatus.FORBIDDEN);
+        for (AggregatedHttpResponse response : principalChanges(token, id, email)) {
+          assertThat(response.status()).as(email).isEqualTo(HttpStatus.NOT_FOUND);
           assertThat(MAPPER.readTree(response.contentUtf8()).get("message").asText())
-              .isEqualTo("An IdP principal can't be changed with a SCIM token: " + email);
+              .isEqualTo("User not found: " + id);
         }
       }
     }
@@ -647,18 +813,18 @@ public class AuthServiceTest extends BaseAuthCRUDTest {
     assertThat(scim(HttpMethod.PATCH, "/" + oktaId, OKTA_DEACTIVATE_USER).status())
         .isEqualTo(HttpStatus.OK);
     assertThat(scimAs(entra, HttpMethod.PATCH, "/" + oktaId, reactivate).status())
-        .isEqualTo(HttpStatus.FORBIDDEN);
+        .isEqualTo(HttpStatus.NOT_FOUND);
     assertThat(scimAs(okta, HttpMethod.GET, "", null).status()).isEqualTo(HttpStatus.FORBIDDEN);
     assertThat(scimAs(entra, HttpMethod.GET, "", null).status()).isEqualTo(HttpStatus.OK);
   }
 
   /**
-   * A SCIM token can't relink an existing user: it can't change the external id that token exchange
-   * resolves an OAuth client to, so it can't take over the user. Okta's own PUT, which resends the
-   * external id it set, still works.
+   * A SCIM token relinks only the users its IdP owns: it can change the external id that token
+   * exchange resolves an OAuth client to, and the email, of its own user, but the admin's user is
+   * not found for it, so it can't take that user over.
    */
   @Test
-  public void testScimTokenCannotRelinkAnExistingUser() throws Exception {
+  public void testScimTokenRelinksOnlyItsOwnUsers() throws Exception {
     UserRepository users = new UserRepository(null, hibernateConfigurator.getSessionFactory());
     createEnabledUser("victim@example.com");
     String victimId = users.getUserByEmail("victim@example.com").getId();
@@ -673,71 +839,345 @@ public class AuthServiceTest extends BaseAuthCRUDTest {
     assertThat(scimAs(okta, HttpMethod.PUT, "/" + oktaUserId, oktaPut).status())
         .isEqualTo(HttpStatus.OK);
 
-    // A PUT that changes the external id is refused, on any existing user.
+    // Okta changes the external id, then the email, of its own user: 200.
+    AggregatedHttpResponse relink =
+        scimAs(
+            okta,
+            HttpMethod.PUT,
+            "/" + oktaUserId,
+            oktaPut.replace("00ujl29u0le5T6Aj10h7", "00ujl29u0le5T6Aj10h8"));
+    assertThat(relink.status()).isEqualTo(HttpStatus.OK);
+    assertThat(users.getUser(oktaUserId).getExternalId()).isEqualTo("00ujl29u0le5T6Aj10h8");
+    assertThat(
+            scimAs(
+                    okta,
+                    HttpMethod.PUT,
+                    "/" + oktaUserId,
+                    oktaPut.replace(
+                        "\"value\":\"test.user@okta.local\"", "\"value\":\"renamed@okta.local\""))
+                .status())
+        .isEqualTo(HttpStatus.OK);
+    // A PUT doesn't store a new email.
+    // TODO(#2207): #2207 lets a PUT change the email; flip this assertion when it merges.
+    assertThat(users.getUser(oktaUserId).getEmail()).isEqualTo("test.user@okta.local");
+
+    // A PUT or a PATCH on the admin's user is not found for Okta, whatever the body.
     String put =
-        "{\"schemas\":[\"urn:ietf:params:scim:schemas:core:2.0:User\"],\"id\":\"%s\","
-            + "\"userName\":\"%s\",\"emails\":[{\"primary\":true,\"value\":\"%s\"}],"
-            + "\"displayName\":\"Test User\",\"active\":true,\"externalId\":\"attacker-client\"}";
-    for (String email : List.of("victim@example.com", "test.user@okta.local")) {
-      String id = users.getUserByEmail(email).getId();
-      AggregatedHttpResponse response =
-          scimAs(okta, HttpMethod.PUT, "/" + id, String.format(put, id, email, email));
-      assertThat(response.status()).as(email).isEqualTo(HttpStatus.FORBIDDEN);
+        "{\"schemas\":[\"urn:ietf:params:scim:schemas:core:2.0:User\"],\"id\":\""
+            + victimId
+            + "\",\"userName\":\"victim@example.com\",\"externalId\":\"attacker-client\","
+            + "\"emails\":[{\"primary\":true,\"value\":\"victim@example.com\"}],"
+            + "\"displayName\":\"Test User\",\"active\":true}";
+    String patch =
+        "{\"schemas\":[\"urn:ietf:params:scim:api:messages:2.0:PatchOp\"],\"Operations\":["
+            + "{\"op\":\"replace\",\"value\":{\"externalId\":\"attacker-client\"}}]}";
+    for (AggregatedHttpResponse response :
+        List.of(
+            scimAs(okta, HttpMethod.PUT, "/" + victimId, put),
+            scimAs(okta, HttpMethod.PATCH, "/" + victimId, patch))) {
+      assertThat(response.status()).isEqualTo(HttpStatus.NOT_FOUND);
       assertThat(MAPPER.readTree(response.contentUtf8()).get("message").asText())
-          .isEqualTo("A SCIM token can't change the external id of a user: " + email);
-    }
-    // A PUT that changes the primary email is refused, a case variant included: token exchange
-    // signs in a user by email. So is one with no primary email, or a primary with no value.
-    String emailPut = put.replace(",\"externalId\":\"attacker-client\"", "");
-    String storedEmails = "[{\"primary\":true,\"value\":\"victim@example.com\"}]";
-    for (String emails :
-        List.of(
-            "[{\"primary\":true,\"value\":\"attacker@example.com\"}]",
-            "[{\"primary\":true,\"value\":\"Victim@example.com\"}]",
-            "[{\"primary\":false,\"value\":\"victim@example.com\"},{\"value\":\"x@example.com\"}]",
-            "[{\"primary\":true}]",
-            "[null]",
-            "[null,{\"primary\":true,\"value\":\"attacker@example.com\"}]")) {
-      String body =
-          String.format(emailPut, victimId, "victim@example.com", "victim@example.com")
-              .replace(storedEmails, emails);
-      AggregatedHttpResponse response = scimAs(okta, HttpMethod.PUT, "/" + victimId, body);
-      assertThat(response.status()).as(emails).isEqualTo(HttpStatus.FORBIDDEN);
-      assertThat(MAPPER.readTree(response.contentUtf8()).get("message").asText())
-          .isEqualTo("A SCIM token can't change the email of a user: victim@example.com");
-    }
-    // A PUT that resends the stored email as the primary email, or sends no emails, is accepted.
-    for (String body :
-        List.of(
-            String.format(emailPut, victimId, "victim@example.com", "victim@example.com"),
-            String.format(emailPut, victimId, "victim@example.com", "victim@example.com")
-                .replace(storedEmails, "[null," + storedEmails.substring(1)),
-            String.format(emailPut, victimId, "victim@example.com", "victim@example.com")
-                .replace(
-                    "\"emails\":[{\"primary\":true,\"value\":\"victim@example.com\"}],", ""))) {
-      assertThat(scimAs(okta, HttpMethod.PUT, "/" + victimId, body).status())
-          .as(body)
-          .isEqualTo(HttpStatus.OK);
-    }
-    // PATCH changes only active.
-    for (String patch :
-        List.of(
-            "{\"op\":\"replace\",\"value\":{\"externalId\":\"attacker-client\"}}",
-            "{\"op\":\"replace\",\"path\":\"externalId\",\"value\":\"attacker-client\"}",
-            "{\"op\":\"replace\",\"path\":\"emails\",\"value\":[{\"primary\":true,"
-                + "\"value\":\"attacker@example.com\"}]}")) {
-      scimAs(
-          okta,
-          HttpMethod.PATCH,
-          "/" + victimId,
-          "{\"schemas\":[\"urn:ietf:params:scim:api:messages:2.0:PatchOp\"],\"Operations\":["
-              + patch
-              + "]}");
+          .isEqualTo("User not found: " + victimId);
     }
     User victim = users.getUser(victimId);
     assertThat(victim.getExternalId()).isNull();
     assertThat(victim.getEmail()).isEqualTo("victim@example.com");
-    assertThat(users.getUser(oktaUserId).getExternalId()).isEqualTo("00ujl29u0le5T6Aj10h7");
+  }
+
+  /** A PUT that renames and deactivates the user, a deactivating PATCH, and a DELETE. */
+  private List<AggregatedHttpResponse> principalChanges(String token, String id, String email) {
+    String put =
+        "{\"schemas\":[\"urn:ietf:params:scim:schemas:core:2.0:User\"],\"id\":\"%s\","
+            + "\"userName\":\"%s\",\"emails\":[{\"primary\":true,\"value\":\"%s\"}],"
+            + "\"displayName\":\"Renamed\",\"active\":false}";
+    return List.of(
+        scimAs(token, HttpMethod.PUT, "/" + id, String.format(put, id, email, email)),
+        scimAs(token, HttpMethod.PATCH, "/" + id, OKTA_DEACTIVATE_USER),
+        scimAs(token, HttpMethod.DELETE, "/" + id, null));
+  }
+
+  /**
+   * Each IdP sees and changes only the users it created; the admin sees every user with its owner
+   * and can't change an IdP's user. An email taken on the other side is a conflict.
+   */
+  @Test
+  public void testScimUsersAreChangedOnlyByTheirOwner() throws Exception {
+    UserRepository users = new UserRepository(null, hibernateConfigurator.getSessionFactory());
+    createEnabledUser("okta-scim");
+    createEnabledUser("entra-scim");
+    String okta = mintScimToken(users, "okta-scim", "okta");
+    String entra = mintScimToken(users, "entra-scim", "entra");
+    createEnabledUser(ENABLED_USER_EMAIL);
+
+    AggregatedHttpResponse created = scimAs(okta, HttpMethod.POST, "", OKTA_CREATE_USER);
+    assertThat(created.status()).isEqualTo(HttpStatus.CREATED);
+    JsonNode oktaUser = MAPPER.readTree(created.contentUtf8());
+    String id = oktaUser.get("id").asText();
+    assertThat(oktaUser.get(OWNER_SCHEMA).get("owner").asText()).isEqualTo("okta");
+
+    // Okta sees only its user; Entra sees none; the admin sees all, with their owners.
+    assertThat(userEmails(scimAs(okta, HttpMethod.GET, "", null)))
+        .containsExactly("test.user@okta.local");
+    assertThat(userEmails(scimAs(entra, HttpMethod.GET, "", null))).isEmpty();
+    JsonNode adminList = MAPPER.readTree(scim(HttpMethod.GET, "", null).contentUtf8());
+    Map<String, String> owners = new java.util.HashMap<>();
+    adminList
+        .get("Resources")
+        .forEach(
+            user ->
+                owners.put(
+                    user.get("userName").asText(), user.get(OWNER_SCHEMA).get("owner").asText()));
+    assertThat(owners)
+        .containsEntry("test.user@okta.local", "okta")
+        .containsEntry(ENABLED_USER_EMAIL, "admin")
+        .containsEntry("okta-scim", "admin");
+
+    // Another IdP's user, or the admin's, is not found for an IdP.
+    for (AggregatedHttpResponse response :
+        List.of(
+            scimAs(entra, HttpMethod.GET, "/" + id, null),
+            scimAs(
+                okta,
+                HttpMethod.GET,
+                "/" + users.getUserByEmail(ENABLED_USER_EMAIL).getId(),
+                null))) {
+      assertThat(response.status()).isEqualTo(HttpStatus.NOT_FOUND);
+    }
+    for (AggregatedHttpResponse response : principalChanges(entra, id, "test.user@okta.local")) {
+      assertThat(response.status()).isEqualTo(HttpStatus.NOT_FOUND);
+      assertThat(MAPPER.readTree(response.contentUtf8()).get("message").asText())
+          .isEqualTo("User not found: " + id);
+    }
+    // The admin can't change Okta's user.
+    for (AggregatedHttpResponse response :
+        principalChanges(securityContext.createServiceToken(), id, "test.user@okta.local")) {
+      assertThat(response.status()).isEqualTo(HttpStatus.FORBIDDEN);
+      assertThat(MAPPER.readTree(response.contentUtf8()).get("message").asText())
+          .isEqualTo("User test.user@okta.local is managed by identity provider okta");
+    }
+    User unchanged = users.getUserByEmail("test.user@okta.local");
+    assertThat(unchanged.getState()).isEqualTo(User.StateEnum.ENABLED);
+    assertThat(unchanged.getName()).isEqualTo("Test User");
+
+    // Emails stay unique across the admin and every IdP.
+    assertThat(
+            scimAs(
+                    okta,
+                    HttpMethod.POST,
+                    "",
+                    OKTA_CREATE_USER
+                        .replace("test.user@okta.local", ENABLED_USER_EMAIL)
+                        .replace("00ujl29u0le5T6Aj10h7", "00ujl29u0le5T6Aj10h8"))
+                .status())
+        .isEqualTo(HttpStatus.CONFLICT);
+
+    // A SCIM token that names no IdP, or "admin", is refused rather than taken for the admin.
+    String principalId = JWT.decode(okta).getSubject();
+    for (String idp : java.util.Arrays.asList(null, "admin")) {
+      String token =
+          JWT.create()
+              .withIssuer(INTERNAL)
+              .withExpiresAt(Date.from(Instant.now().plus(Duration.ofMinutes(5))))
+              .withJWTId(UUID.randomUUID().toString())
+              .withClaim(JwtClaim.TOKEN_TYPE.key(), JwtTokenType.SCIM.name())
+              .withClaim(JwtClaim.SUBJECT.key(), principalId)
+              .withClaim(JwtClaim.IDP.key(), idp)
+              .sign(securityContext.getAlgorithm());
+      for (AggregatedHttpResponse response :
+          List.of(
+              scimAs(token, HttpMethod.GET, "", null),
+              scimAs(
+                  token,
+                  HttpMethod.POST,
+                  "",
+                  OKTA_CREATE_USER
+                      .replace("test.user@okta.local", "no-idp@okta.local")
+                      .replace("00ujl29u0le5T6Aj10h7", "00ujl29u0le5T6Aj10h9")))) {
+        assertThat(response.status()).as(idp).isEqualTo(HttpStatus.FORBIDDEN);
+        assertThat(MAPPER.readTree(response.contentUtf8()).get("message").asText())
+            .isEqualTo("The SCIM token does not name a valid IdP.");
+      }
+    }
+    assertThatThrownBy(() -> users.getUserByEmail("no-idp@okta.local"))
+        .isInstanceOf(BaseException.class);
+  }
+
+  private static List<String> userEmails(AggregatedHttpResponse list) throws IOException {
+    assertThat(list.status()).isEqualTo(HttpStatus.OK);
+    List<String> emails = new java.util.ArrayList<>();
+    JsonNode resources = MAPPER.readTree(list.contentUtf8()).get("Resources");
+    if (resources != null) {
+      resources.forEach(user -> emails.add(user.get("userName").asText()));
+    }
+    return emails;
+  }
+
+  /**
+   * Journey for two IdPs, Okta and Entra, each with its own SCIM token: each provisions a user and
+   * pushes a group, and sees only its own. The admin adds a member to Okta's group, and Okta's next
+   * push keeps it. The admin can't change Okta's user, and a name the other IdP took is a conflict.
+   * Okta's requests are from developer.okta.com/docs/api/openapi/okta-scim/guides/scim-20/.
+   */
+  @Test
+  public void testTwoIdpOwnershipJourney() throws Exception {
+    // 1. The admin creates each IdP's principal and mints its SCIM token.
+    UserRepository users = new UserRepository(null, hibernateConfigurator.getSessionFactory());
+    createEnabledUser("okta-scim");
+    createEnabledUser("entra-scim");
+    String okta = mintScimToken(users, "okta-scim", "okta");
+    String entra = mintScimToken(users, "entra-scim", "entra");
+    createEnabledUser(ENABLED_USER_EMAIL);
+    String adminMemberId = users.getUserByEmail(ENABLED_USER_EMAIL).getId();
+
+    // 2. Each IdP provisions its user.
+    AggregatedHttpResponse lookup =
+        scimAs(
+            okta,
+            HttpMethod.GET,
+            "?filter=userName%20eq%20%22test.user%40okta.local%22&startIndex=1&count=100",
+            null);
+    assertThat(MAPPER.readTree(lookup.contentUtf8()).get("totalResults").asInt()).isZero();
+    AggregatedHttpResponse oktaUser = scimAs(okta, HttpMethod.POST, "", OKTA_CREATE_USER);
+    assertThat(oktaUser.status()).isEqualTo(HttpStatus.CREATED);
+    String oktaUserId = MAPPER.readTree(oktaUser.contentUtf8()).get("id").asText();
+    AggregatedHttpResponse entraUser =
+        scimAs(
+            entra,
+            HttpMethod.POST,
+            "",
+            "{\"schemas\":[\"urn:ietf:params:scim:schemas:core:2.0:User\"],"
+                + "\"userName\":\"entra.user@entra.local\",\"displayName\":\"Entra User\","
+                + "\"emails\":[{\"primary\":true,\"value\":\"entra.user@entra.local\"}],"
+                + "\"active\":true}");
+    assertThat(entraUser.status()).isEqualTo(HttpStatus.CREATED);
+    String entraUserId = MAPPER.readTree(entraUser.contentUtf8()).get("id").asText();
+
+    // 3. Each IdP pushes a group: Okta creates it, then adds its user.
+    AggregatedHttpResponse oktaGroup =
+        groupsAs(
+            okta,
+            HttpMethod.POST,
+            "",
+            "{\"schemas\":[\"urn:ietf:params:scim:schemas:core:2.0:Group\"],"
+                + "\"displayName\":\"Test SCIMv2\",\"members\":[]}");
+    assertThat(oktaGroup.status()).isEqualTo(HttpStatus.CREATED);
+    String groupId = MAPPER.readTree(oktaGroup.contentUtf8()).get("id").asText();
+    assertThat(
+            groupsAs(
+                    okta,
+                    HttpMethod.PATCH,
+                    "/" + groupId,
+                    "{\"schemas\":[\"urn:ietf:params:scim:api:messages:2.0:PatchOp\"],"
+                        + "\"Operations\":[{\"op\":\"add\",\"path\":\"members\",\"value\":"
+                        + "[{\"value\":\""
+                        + oktaUserId
+                        + "\",\"display\":\"test.user@okta.local\"}]}]}")
+                .status())
+        .isEqualTo(HttpStatus.OK);
+    assertThat(
+            groupsAs(
+                    entra,
+                    HttpMethod.POST,
+                    "",
+                    "{\"displayName\":\"Entra Group\",\"members\":[{\"value\":\""
+                        + entraUserId
+                        + "\"}]}")
+                .status())
+        .isEqualTo(HttpStatus.CREATED);
+
+    // 4. Each IdP sees only its own users and groups.
+    assertThat(userEmails(scimAs(okta, HttpMethod.GET, "", null)))
+        .containsExactly("test.user@okta.local");
+    assertThat(userEmails(scimAs(entra, HttpMethod.GET, "", null)))
+        .containsExactly("entra.user@entra.local");
+    assertThat(groupNames(groupsAs(okta, HttpMethod.GET, "", null))).containsExactly("Test SCIMv2");
+    assertThat(groupNames(groupsAs(entra, HttpMethod.GET, "", null)))
+        .containsExactly("Entra Group");
+    assertThat(groupsAs(entra, HttpMethod.GET, "/" + groupId, null).status())
+        .isEqualTo(HttpStatus.NOT_FOUND);
+
+    // 5. The admin adds its own member to Okta's group.
+    assertThat(
+            groupsAs(
+                    securityContext.createServiceToken(),
+                    HttpMethod.PATCH,
+                    "/" + groupId,
+                    "{\"schemas\":[\"urn:ietf:params:scim:api:messages:2.0:PatchOp\"],"
+                        + "\"Operations\":[{\"op\":\"add\",\"path\":\"members\",\"value\":"
+                        + "[{\"value\":\""
+                        + adminMemberId
+                        + "\"}]}]}")
+                .status())
+        .isEqualTo(HttpStatus.OK);
+
+    // 6. Okta pushes the group again, replacing its members (a custom app's PUT): the admin's
+    // member stays, and Okta still sees only its own.
+    assertThat(
+            groupsAs(
+                    okta,
+                    HttpMethod.PUT,
+                    "/" + groupId,
+                    "{\"schemas\":[\"urn:ietf:params:scim:schemas:core:2.0:Group\"],\"id\":\""
+                        + groupId
+                        + "\",\"displayName\":\"Test SCIMv2\",\"members\":[{\"value\":\""
+                        + oktaUserId
+                        + "\",\"display\":\"test.user@okta.local\"}]}")
+                .status())
+        .isEqualTo(HttpStatus.OK);
+    JsonNode adminView =
+        MAPPER.readTree(
+            groupsAs(securityContext.createServiceToken(), HttpMethod.GET, "/" + groupId, null)
+                .contentUtf8());
+    assertThat(memberValues(adminView.get("members")))
+        .containsExactlyInAnyOrder(oktaUserId, adminMemberId);
+    assertThat(adminView.get(OWNER_SCHEMA).get("owner").asText()).isEqualTo("okta");
+    assertThat(memberValues(adminView.get(OWNER_SCHEMA).get("adminMembers")))
+        .containsExactly(adminMemberId);
+    assertThat(memberValues(adminView.get(OWNER_SCHEMA).get("idpMembers")))
+        .containsExactly(oktaUserId);
+    JsonNode oktaView =
+        MAPPER.readTree(groupsAs(okta, HttpMethod.GET, "/" + groupId, null).contentUtf8());
+    assertThat(memberValues(oktaView.get("members"))).containsExactly(oktaUserId);
+
+    // 7. The admin can't change Okta's user.
+    AggregatedHttpResponse adminPut =
+        scim(
+            HttpMethod.PUT,
+            "/" + oktaUserId,
+            OKTA_CREATE_USER
+                .replace("\"userName\"", "\"id\":\"" + oktaUserId + "\",\"userName\"")
+                .replace("Test User", "Renamed User"));
+    assertThat(adminPut.status()).isEqualTo(HttpStatus.FORBIDDEN);
+    assertThat(MAPPER.readTree(adminPut.contentUtf8()).get("message").asText())
+        .isEqualTo("User test.user@okta.local is managed by identity provider okta");
+
+    // 8. A name the other IdP took is a conflict.
+    assertThat(groupsAs(entra, HttpMethod.POST, "", "{\"displayName\":\"Test SCIMv2\"}").status())
+        .isEqualTo(HttpStatus.CONFLICT);
+    assertThat(scimAs(entra, HttpMethod.POST, "", OKTA_CREATE_USER).status())
+        .isEqualTo(HttpStatus.CONFLICT);
+  }
+
+  private static List<String> groupNames(AggregatedHttpResponse list) throws IOException {
+    assertThat(list.status()).isEqualTo(HttpStatus.OK);
+    List<String> names = new java.util.ArrayList<>();
+    JsonNode resources = MAPPER.readTree(list.contentUtf8()).get("Resources");
+    if (resources != null) {
+      resources.forEach(group -> names.add(group.get("displayName").asText()));
+    }
+    return names;
+  }
+
+  private static List<String> memberValues(JsonNode members) {
+    List<String> values = new java.util.ArrayList<>();
+    members.forEach(member -> values.add(member.get("value").asText()));
+    return values;
+  }
+
+  /** Calls the SCIM groups endpoint with {@code token}. */
+  private AggregatedHttpResponse groupsAs(
+      String token, HttpMethod method, String path, String body) {
+    return scimCall(token, method, "/api/1.0/unity-control/scim2/Groups" + path, body);
   }
 
   private String mintScimToken(UserRepository users, String email, String idp) {
@@ -752,10 +1192,26 @@ public class AuthServiceTest extends BaseAuthCRUDTest {
     return scimAs(securityContext.createServiceToken(), method, path, body);
   }
 
+  /** Reads a SCIM discovery document with {@code token}. */
+  private AggregatedHttpResponse discoveryAs(String token, String path) {
+    return client
+        .execute(
+            RequestHeaders.builder(HttpMethod.GET, "/api/1.0/unity-control/scim2" + path)
+                .add(HttpHeaderNames.AUTHORIZATION, "Bearer " + token)
+                .build())
+        .aggregate()
+        .join();
+  }
+
   /** Calls the SCIM users endpoint with {@code token}, as Okta does. */
   private AggregatedHttpResponse scimAs(String token, HttpMethod method, String path, String body) {
+    return scimCall(token, method, "/api/1.0/unity-control/scim2/Users" + path, body);
+  }
+
+  private AggregatedHttpResponse scimCall(
+      String token, HttpMethod method, String path, String body) {
     RequestHeaders headers =
-        RequestHeaders.builder(method, "/api/1.0/unity-control/scim2/Users" + path)
+        RequestHeaders.builder(method, path)
             .contentType(MediaType.parse("application/scim+json"))
             .add(HttpHeaderNames.AUTHORIZATION, "Bearer " + token)
             .build();
