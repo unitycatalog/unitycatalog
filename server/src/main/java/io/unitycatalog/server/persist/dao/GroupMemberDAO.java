@@ -13,18 +13,16 @@ import lombok.EqualsAndHashCode;
 import lombok.Getter;
 import lombok.NoArgsConstructor;
 import lombok.Setter;
+import org.hibernate.annotations.ColumnDefault;
 
 /**
- * One user in one of a group's two member lists: the admin's ({@code adminAdded}) or the IdP's. A
- * user in both lists has two rows.
+ * One user in a group's member lists: the admin's ({@code adminAdded}), the IdP's ({@code
+ * idpAdded}), or both. The row is deleted when the user is in neither.
  */
 @Entity
 @Table(
     name = "uc_group_members",
-    indexes = {
-      @Index(name = "uc_group_members_user_idx", columnList = "user_id"),
-      @Index(name = "uc_group_members_group_idx", columnList = "group_id")
-    })
+    indexes = {@Index(name = "uc_group_members_user_idx", columnList = "user_id")})
 @IdClass(GroupMemberDAO.Key.class)
 // Lombok annotations
 @Getter
@@ -41,9 +39,13 @@ public class GroupMemberDAO {
   @Column(name = "user_id")
   private UUID userId;
 
-  @Id
-  @Column(name = "admin_added")
+  @Column(name = "admin_added", nullable = false)
+  @ColumnDefault("true")
   private boolean adminAdded;
+
+  @Column(name = "idp_added", nullable = false)
+  @ColumnDefault("false")
+  private boolean idpAdded;
 
   @NoArgsConstructor
   @AllArgsConstructor
@@ -51,6 +53,5 @@ public class GroupMemberDAO {
   public static class Key implements Serializable {
     private UUID groupId;
     private UUID userId;
-    private boolean adminAdded;
   }
 }

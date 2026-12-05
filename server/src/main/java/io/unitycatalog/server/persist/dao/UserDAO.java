@@ -13,6 +13,7 @@ import lombok.Getter;
 import lombok.NoArgsConstructor;
 import lombok.Setter;
 import lombok.experimental.SuperBuilder;
+import org.hibernate.annotations.ColumnDefault;
 
 @Entity
 @Table(
@@ -53,6 +54,7 @@ public class UserDAO extends IdentifiableDAO {
   private String idpName;
 
   @Column(name = "owner", nullable = false)
+  @ColumnDefault("'admin'")
   private String owner;
 
   // The identity provider identity this row is linked to in external mode; see UserLink.
