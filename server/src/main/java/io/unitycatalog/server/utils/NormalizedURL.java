@@ -100,7 +100,7 @@ public final class NormalizedURL {
   }
 
   /**
-   * Validates a cloud credential request. Azure escapes retain their stored spelling, except when
+   * Validates a cloud registration path. Azure escapes retain their stored spelling, except when
    * decoding them would change path segments. Resource lookups do not apply request validation.
    *
    * @throws BaseException with INVALID_ARGUMENT for a query, fragment, or ambiguous Azure path
@@ -124,8 +124,8 @@ public final class NormalizedURL {
   }
 
   /**
-   * Validates a new allocation or registration root. Azure percent escapes are rejected because
-   * credential and cleanup operations decode them; other noncanonical spellings are rejected too.
+   * Validates a registration root. Azure percent escapes are rejected because credential and
+   * cleanup operations decode them; other noncanonical spellings are rejected too.
    *
    * @throws BaseException with INVALID_ARGUMENT for an unsupported cloud path
    */

@@ -113,7 +113,6 @@ public class TemporaryPathCredentialsService implements UnityCatalogRestService 
           GenerateTemporaryPathCredential generateTemporaryPathCredential) {
     NormalizedURL location = NormalizedURL.from(generateTemporaryPathCredential.getUrl());
     ValidationUtils.checkArgument(location != null, "Storage location is null.");
-    location.validateCloudStoragePath();
     externalLocationUtils.validatePathAccess(location);
     return HttpResponse.ofJson(
         storageCredentialVendor.vendCredential(

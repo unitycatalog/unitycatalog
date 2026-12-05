@@ -113,40 +113,24 @@ The server config file is at the location `etc/conf/server.properties` (relative
     (`file:///../etc`), since the file system would read it as a different path, and a location with a query or
     fragment, which a local path does not have.
     A host is read as the first directory (`file://tmp/x` is `/tmp/x`) and is checked the same way. Other escapes
-    are kept as sent. New local allocations and registration must also use only the escapes a path needs
+    are kept as sent. External Iceberg creates and registration must also use only the escapes a path needs
     (`my%20table`, `a%25b`, `caf%C3%A9`); a location with an escape it does not need (`table%41` for `tableA`,
     lowercase hex, raw non-ASCII) is rejected with `400`, and an external location whose URL has such an escape
     cannot hold one.
 
-!!! note "Cloud storage locations"
-    Cloud allocation roots and path-credential requests cannot contain a query or fragment. New Azure storage
-    paths cannot contain percent escapes or raw non-ASCII characters (for example, `café`).
-    These checks apply when external-location URLs, catalog/schema roots,
-    external table and volume storage locations, managed model locations, staging locations, and deprecated
-    `storage-root.*` properties are set. Lookups and path credentials retain stored Azure escapes such as
-    `%20` or `%2D`. Credential requests reject encoded separators, dot segments, and conflicting decoded
-    resource identities; cleanup reservations are checked for the decoded identity too. Resource lookups also
-    retain query/fragment suffixes on stored roots; those suffixes remain invalid in path-credential requests.
-    S3 and GCS retain literal percent sequences in object keys: keep existing roots unchanged.
-    See the [registration and upgrade guidance](../usage/api/iceberg.md#register-an-existing-table)
-    before upgrading a server with unsupported stored roots.
+!!! note "Registration storage and Azure upgrade checks"
+    Iceberg registration requires canonical local URLs and cloud paths without queries or fragments.
+    It rejects cloud percent escapes and noncanonical Azure paths, including raw non-ASCII characters.
+    These restrictions apply to registration, including embedded metadata paths. Existing create APIs,
+    path-credential syntax, credential policy decoding, and `storage-root.*` startup validation keep
+    their previous behavior. See the [registration contract](../usage/api/iceberg.md#register-an-existing-table).
 
-    Before upgrading, check for external locations that overlap through the `abfs`/`abfss` scheme alias.
-    The server refuses to start with `FAILED_PRECONDITION` if it finds a pair, and names both locations.
-    Stop affected clients and use the earlier server to select one covering location with the intended
-    credential and grants, then remove the duplicate. Do not merge grants without checking their scope.
-    After the upgrade, both scheme spellings resolve through the retained location.
-
-!!! warning "Check deprecated storage roots before upgrading"
-    The server validates `storage-root.tables` and `storage-root.models` at startup. If either value
-    contains a cloud query or fragment, or an Azure path with percent escapes or raw non-ASCII
-    characters (for example, `abfss://c@a.dfs.core.windows.net/café`), the server refuses to start with
-    `INVALID_ARGUMENT`. This also applies to values accepted by an earlier release and to environment
-    overrides. Before upgrading, replace the affected setting with a supported storage root. Do not
-    decode or remove a suffix to guess the intended location: that can name different cloud objects.
-    Changing the setting does not move files or update stored table, model, catalog, or schema locations.
-    If existing data needs to move, use its engine's supported copy/export workflow and verify reads
-    before retiring the old location. S3/GCS literal percent roots remain supported.
+    Before upgrading, check all stored Azure external locations for equal or nested paths. This includes
+    same-scheme pairs and pairs that overlap through the `abfs`/`abfss` scheme alias. The server refuses
+    to start with `FAILED_PRECONDITION` if it finds a pair, and names both locations. Stop affected
+    clients and use the earlier server to retain one covering location with the intended credential
+    and grants. Remove the other location. Do not merge grants without checking their scope.
+    Changing a storage setting or external location does not move files or rewrite stored resource locations.
 
 ### Secrets
 

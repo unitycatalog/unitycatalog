@@ -66,7 +66,7 @@ public class ExternalLocationUtils {
     this.sessionFactory = sessionFactory;
   }
 
-  /** Refuses legacy Azure aliases whose credentials or grants cannot be selected safely. */
+  /** Refuses equal or nested stored Azure locations, including same-scheme and alias pairs. */
   public void validateStoredAzureLocations() {
     TransactionManager.executeWithTransaction(
         sessionFactory,
@@ -210,6 +210,13 @@ public class ExternalLocationUtils {
         sessionFactory,
         session -> {
           validateNoCleanupReservation(session, url, /* includeSubdir= */ true);
+          UriScheme scheme = UriScheme.fromURI(url.toUri());
+          if ((scheme == UriScheme.S3 || scheme == UriScheme.GS)
+              && hasStorageAlias(session, url, List.of(REGISTERED_TABLE_DAO_INFO), true)) {
+            throw new BaseException(
+                ErrorCode.PERMISSION_DENIED,
+                "Path spelling resolves to a different storage resource.");
+          }
           validateAzurePathIdentity(session, url);
           return null;
         },
@@ -912,19 +919,22 @@ public class ExternalLocationUtils {
    */
   public static boolean hasPendingCleanupOverlap(Session session, NormalizedURL url) {
     return hasOverlap(session, url, PENDING_CLEANUP_TASK_DAO_INFO, true)
-        || hasAzureStorageAlias(session, url, PENDING_CLEANUP_TASK_DAO_INFO, true);
+        || hasCloudStorageAlias(session, url, PENDING_CLEANUP_TASK_DAO_INFO, true);
   }
 
   private static boolean hasCleanupReservationOverlap(
       Session session, NormalizedURL url, boolean includeSubdir) {
     return hasOverlap(session, url, STORAGE_CLEANUP_TASK_DAO_INFO, includeSubdir)
-        || hasAzureStorageAlias(session, url, STORAGE_CLEANUP_TASK_DAO_INFO, includeSubdir);
+        || hasCloudStorageAlias(session, url, STORAGE_CLEANUP_TASK_DAO_INFO, includeSubdir);
   }
 
-  private static boolean hasAzureStorageAlias(
+  private static boolean hasCloudStorageAlias(
       Session session, NormalizedURL url, DaoClassInfo type, boolean includeSubdir) {
     UriScheme scheme = UriScheme.fromURI(url.toUri());
-    return (scheme == UriScheme.ABFS || scheme == UriScheme.ABFSS)
+    return (scheme == UriScheme.ABFS
+            || scheme == UriScheme.ABFSS
+            || scheme == UriScheme.S3
+            || scheme == UriScheme.GS)
         && hasStorageAlias(session, url, List.of(type), includeSubdir);
   }
 
@@ -1124,6 +1134,8 @@ public class ExternalLocationUtils {
         switch (scheme) {
           case FILE -> " LIKE 'file:%'";
           case ABFS, ABFSS -> " LIKE 'abfs%'";
+          case S3 -> " LIKE 's3:%'";
+          case GS -> " LIKE 'gs:%'";
           default -> null;
         };
     if (schemeFilter == null) {
@@ -1165,24 +1177,31 @@ public class ExternalLocationUtils {
           && LocalStorageLocationValidator.storagePathsOverlap(
               Paths.get(path.toUri()), Paths.get(storedUrl.toUri()));
     }
-    if ((scheme == UriScheme.ABFS || scheme == UriScheme.ABFSS)
-        && (storedScheme == UriScheme.ABFS || storedScheme == UriScheme.ABFSS)) {
-      NormalizedURL identity = azureStorageIdentity(path);
-      NormalizedURL storedIdentity = azureStorageIdentity(storedUrl);
+    if (((scheme == UriScheme.ABFS || scheme == UriScheme.ABFSS)
+            && (storedScheme == UriScheme.ABFS || storedScheme == UriScheme.ABFSS))
+        || ((scheme == UriScheme.S3 || scheme == UriScheme.GS) && scheme == storedScheme)) {
+      NormalizedURL identity = cloudStorageIdentity(path);
+      NormalizedURL storedIdentity = cloudStorageIdentity(storedUrl);
       return stillCovers(storedIdentity, identity)
           || (includeSubdir && stillCovers(identity, storedIdentity));
     }
     return false;
   }
 
-  /** Credential and prefix-cleanup operations decode Azure paths once. */
-  private static NormalizedURL azureStorageIdentity(NormalizedURL location) {
+  /** Credential policies and Azure prefix cleanup use the decoded path. */
+  private static NormalizedURL cloudStorageIdentity(NormalizedURL location) {
     URI uri = location.toUri();
     try {
       return NormalizedURL.from(
-          new URI("abfs", uri.getAuthority(), uri.getPath(), null, null).normalize());
+          new URI(
+                  uri.getScheme().startsWith("abfs") ? "abfs" : uri.getScheme(),
+                  uri.getAuthority(),
+                  uri.getPath(),
+                  null,
+                  null)
+              .normalize());
     } catch (URISyntaxException e) {
-      throw new BaseException(ErrorCode.INVALID_ARGUMENT, "Invalid Azure storage path.", e);
+      throw new BaseException(ErrorCode.INVALID_ARGUMENT, "Invalid cloud storage path.", e);
     }
   }
 
@@ -1251,8 +1270,6 @@ public class ExternalLocationUtils {
 
   /** Prevents later creates from claiming an adopted directory, including after a drop. */
   public static void validateNotOverlapWithRegisteredTables(Session session, NormalizedURL path) {
-    LocalStorageLocationValidator.validateCanonicalLocalLocation(path);
-    path.validateNewCloudStoragePath();
     if (hasOverlap(session, path, REGISTERED_TABLE_DAO_INFO, true)
         || hasStorageAlias(session, path, List.of(REGISTERED_TABLE_DAO_INFO), true)
         || hasRegisteredTableReservationOverlap(session, path)) {

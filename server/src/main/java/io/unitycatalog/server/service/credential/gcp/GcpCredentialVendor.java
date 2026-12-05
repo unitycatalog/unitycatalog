@@ -137,8 +137,7 @@ public class GcpCredentialVendor {
         .forEach(
             location -> {
               URI locationUri = location.toUri();
-              // Decoding percent sequences would scope a different object key.
-              String path = CharMatcher.is('/').trimLeadingFrom(locationUri.getRawPath());
+              String path = CharMatcher.is('/').trimLeadingFrom(locationUri.getPath());
 
               String resource =
                   format("//storage.googleapis.com/projects/_/buckets/%s", locationUri.getHost());

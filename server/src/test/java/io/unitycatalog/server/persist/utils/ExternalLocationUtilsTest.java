@@ -665,8 +665,9 @@ public class ExternalLocationUtilsTest {
   }
 
   @ParameterizedTest
-  @ValueSource(strings = {"", "/nested"})
-  public void storedAzureAliasPairsRequireReconciliationBeforeStartup(String nested) {
+  @CsvSource({"abfs,abfss,", "abfs,abfss,/nested", "abfs,abfs,/nested", "abfss,abfss,/nested"})
+  public void storedAzureOverlapsRequireReconciliationBeforeStartup(
+      String firstScheme, String secondScheme, String nested) {
     UUID credentialId = UUID.randomUUID();
     UUID duplicateId = UUID.randomUUID();
     String suffix = "://container@account.dfs.core.windows.net/root";
@@ -684,14 +685,14 @@ public class ExternalLocationUtilsTest {
         ExternalLocationDAO.builder()
             .id(UUID.randomUUID())
             .name("azure_plain")
-            .url("abfs" + suffix)
+            .url(firstScheme + suffix)
             .credentialId(credentialId)
             .build());
     session.persist(
         ExternalLocationDAO.builder()
             .id(duplicateId)
             .name("azure_tls")
-            .url("abfss" + suffix + nested)
+            .url(secondScheme + suffix + (nested == null ? "" : nested))
             .credentialId(credentialId)
             .build());
     session.getTransaction().commit();
@@ -725,13 +726,10 @@ public class ExternalLocationUtilsTest {
         "abfs://c@a.dfs.core.windows.net",
         "abfss://c@a.dfs.core.windows.net"
       })
-  public void cloudAllocationAndCredentialRequestsRejectAmbiguousUris(String storage) {
+  public void registrationRejectsAmbiguousCloudUris(String storage) {
     for (String suffix : List.of("/orders?query=1", "/orders#fragment")) {
       NormalizedURL path = NormalizedURL.from(storage + "/root" + suffix);
-      for (Runnable operation :
-          List.<Runnable>of(
-              path::validateCloudStoragePath,
-              () -> ExternalLocationUtils.validateNotOverlapWithRegisteredTables(session, path))) {
+      for (Runnable operation : List.<Runnable>of(path::validateNewCloudStoragePath)) {
         assertThatThrownBy(operation::run)
             .isInstanceOfSatisfying(
                 BaseException.class,
@@ -779,10 +777,26 @@ public class ExternalLocationUtilsTest {
   }
 
   @ParameterizedTest
-  @CsvSource({"false,false", "false,true", "true,false", "true,true"})
-  public void azureStoredSpellingCannotSkipManagedStorageOrRetiredReservations(
-      boolean retired, boolean escapedResource) {
-    String root = "abfss://container@account.dfs.core.windows.net/warehouse";
+  @CsvSource({
+    "abfss,false,false",
+    "abfss,false,true",
+    "abfss,true,false",
+    "abfss,true,true",
+    "s3,false,false",
+    "s3,false,true",
+    "s3,true,false",
+    "s3,true,true",
+    "gs,false,false",
+    "gs,false,true",
+    "gs,true,false",
+    "gs,true,true"
+  })
+  public void decodedCloudSpellingCannotSkipRegisteredStorageOrRetiredReservations(
+      String scheme, boolean retired, boolean escapedResource) {
+    String root =
+        scheme.equals("abfss")
+            ? "abfss://container@account.dfs.core.windows.net/warehouse"
+            : scheme + "://bucket/warehouse";
     String table = root + (escapedResource ? "/orders%2Dcurrent" : "/orders-current");
     UUID id = UUID.randomUUID();
     session.beginTransaction();
@@ -836,7 +850,7 @@ public class ExternalLocationUtilsTest {
 
   @ParameterizedTest
   @ValueSource(strings = {"s3://bucket", "gs://bucket"})
-  public void percentObjectKeysKeepDistinctReservations(String storage) {
+  public void percentObjectKeysUseDecodedPolicyIdentityForReservations(String storage) {
     session.beginTransaction();
     String root = storage + "/warehouse/sales%20data/value=%2F%25";
     TableInfoDAO table =
@@ -849,11 +863,10 @@ public class ExternalLocationUtilsTest {
             .url(root)
             .build();
     session.persist(table);
-    for (String path : List.of(root, root + "/data")) {
+    for (String path : List.of(root, root + "/data", root.replace("%2F", "/"))) {
       assertInvalidRegistrationOverlap(NormalizedURL.from(path));
     }
-    for (String path :
-        List.of(root.replace("%20", "%2520"), root.replace("%2F", "/"), root + "-sibling")) {
+    for (String path : List.of(root.replace("%20", "%2520"), root + "-sibling")) {
       ExternalLocationUtils.validateNotOverlapWithRegisteredTables(
           session, NormalizedURL.from(path));
     }

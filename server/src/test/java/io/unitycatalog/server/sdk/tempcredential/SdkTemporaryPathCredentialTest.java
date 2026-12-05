@@ -71,21 +71,14 @@ public class SdkTemporaryPathCredentialTest extends BaseCRUDTestWithMockCredenti
 
   @ParameterizedTest
   @ValueSource(strings = {"s3", "gs", "abfs"})
-  public void testPathCredentialsRejectAmbiguousCloudRoots(String scheme) {
+  public void testPathCredentialsKeepCloudSuffixContract(String scheme) throws ApiException {
     for (String suffix : List.of("?query=1", "#fragment")) {
       String url = getTestCloudPath(scheme, true) + suffix;
-      for (PathOperation operation :
-          List.of(
-              PathOperation.PATH_READ,
-              PathOperation.PATH_READ_WRITE,
-              PathOperation.PATH_CREATE_TABLE)) {
-        TestUtils.assertApiException(
-            () ->
-                temporaryCredentialsApi.generateTemporaryPathCredentials(
-                    new GenerateTemporaryPathCredential().url(url).operation(operation)),
-            ErrorCode.INVALID_ARGUMENT,
-            "Cloud storage path ('" + url + "') must not contain a query or a fragment.");
-      }
+      assertTemporaryCredentials(
+          temporaryCredentialsApi.generateTemporaryPathCredentials(
+              new GenerateTemporaryPathCredential().url(url).operation(PathOperation.PATH_READ)),
+          scheme,
+          url);
     }
   }
 
@@ -122,16 +115,11 @@ public class SdkTemporaryPathCredentialTest extends BaseCRUDTestWithMockCredenti
     }
     for (String suffix : List.of("/a%2Fb", "/%2e%2e/other")) {
       String url = root + suffix;
-      TestUtils.assertApiException(
-          () ->
-              temporaryCredentialsApi.generateTemporaryPathCredentials(
-                  new GenerateTemporaryPathCredential()
-                      .url(url)
-                      .operation(PathOperation.PATH_READ)),
-          ErrorCode.INVALID_ARGUMENT,
-          "Azure storage path ('"
-              + url
-              + "') must have a hierarchical path without encoded separators or dot segments.");
+      assertTemporaryCredentials(
+          temporaryCredentialsApi.generateTemporaryPathCredentials(
+              new GenerateTemporaryPathCredential().url(url).operation(PathOperation.PATH_READ)),
+          scheme,
+          url);
     }
   }
 

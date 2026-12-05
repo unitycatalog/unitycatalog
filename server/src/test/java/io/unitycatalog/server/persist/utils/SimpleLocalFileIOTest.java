@@ -90,6 +90,18 @@ public class SimpleLocalFileIOTest {
     assertThat(read(location)).isEqualTo("hello");
   }
 
+  @ParameterizedTest
+  @ValueSource(strings = {"sales data", "sales#data", "sales?data", "sales%data", "salesé"})
+  public void decodedLocalPathsKeepTheirFilesystemIdentity(String name) {
+    Path file = tempDir.resolve(name).resolve("data.txt");
+    write(file.toString(), "data");
+    assertThat(read(file.toString())).isEqualTo("data");
+    assertThat(read(file.toUri().toString())).isEqualTo("data");
+    assertThat(file).hasContent("data");
+    assertThatThrownBy(() -> fileIO.newOutputFile(outside.resolve(name).toString()))
+        .isInstanceOf(BaseException.class);
+  }
+
   @Test
   public void readsFileUrisWithEncodedCharacters() throws IOException {
     Path file = tempDir.resolve("uc warehouse/data.txt");

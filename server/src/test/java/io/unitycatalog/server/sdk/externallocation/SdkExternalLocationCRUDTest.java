@@ -8,7 +8,6 @@ import com.linecorp.armeria.common.HttpStatus;
 import com.linecorp.armeria.common.MediaType;
 import io.unitycatalog.client.ApiException;
 import io.unitycatalog.client.api.TemporaryCredentialsApi;
-import io.unitycatalog.client.model.CreateExternalLocation;
 import io.unitycatalog.client.model.GenerateTemporaryPathCredential;
 import io.unitycatalog.client.model.PathOperation;
 import io.unitycatalog.client.model.S3CompatibleSettings;
@@ -30,7 +29,6 @@ import io.unitycatalog.server.sdk.tables.SdkTableOperations;
 import io.unitycatalog.server.sdk.volume.SdkVolumeOperations;
 import io.unitycatalog.server.service.credential.aws.S3BucketRegions;
 import io.unitycatalog.server.utils.TestUtils;
-import java.util.ArrayList;
 import java.util.List;
 import java.util.Optional;
 import org.junit.jupiter.api.Test;
@@ -52,47 +50,14 @@ public class SdkExternalLocationCRUDTest extends BaseExternalLocationCRUDTest {
   }
 
   @ParameterizedTest
-  @ValueSource(
-      strings = {
-        "s3://bucket/data",
-        "gs://bucket/data",
-        "abfs://c@a.dfs.core.windows.net/data",
-        "abfss://c@a.dfs.core.windows.net/data"
-      })
-  public void testExternalLocationWritesRejectInvalidCloudRoots(String root) throws ApiException {
-    String name = "cloud_root";
-    create(name, root);
-    List<String> suffixes = new ArrayList<>(List.of("?query=1", "#fragment"));
-    if (root.startsWith("abfs")) {
-      suffixes.add("%20lake");
-    }
-    for (String suffix : suffixes) {
-      String invalidRoot = root + suffix;
-      String message =
-          suffix.startsWith("%")
-              ? "must not contain percent escapes"
-              : "must not contain a query or a fragment";
-      TestUtils.assertApiException(
-          () ->
-              externalLocationOperations.createExternalLocation(
-                  new CreateExternalLocation()
-                      .name("invalid_root")
-                      .url(invalidRoot)
-                      .credentialName(credentialInfo.getName())),
-          ErrorCode.INVALID_ARGUMENT,
-          message);
-      TestUtils.assertApiException(
-          () ->
-              externalLocationOperations.updateExternalLocation(
-                  name, new UpdateExternalLocation().url(invalidRoot)),
-          ErrorCode.INVALID_ARGUMENT,
-          message);
-      assertThat(externalLocationOperations.getExternalLocation(name).getUrl()).isEqualTo(root);
-    }
-    TestUtils.assertApiException(
-        () -> externalLocationOperations.getExternalLocation("invalid_root"),
-        ErrorCode.NOT_FOUND,
-        "External location not found");
+  @ValueSource(strings = {"abfs", "abfss"})
+  public void testExternalLocationWritesRetainAzureEscapes(String scheme) throws ApiException {
+    String root = scheme + "://c@a.dfs.core.windows.net/data%20lake";
+    create("legacy_spelling", root);
+    externalLocationOperations.updateExternalLocation(
+        "legacy_spelling", new UpdateExternalLocation().url(root + "/child%2Dpath"));
+    assertThat(externalLocationOperations.getExternalLocation("legacy_spelling").getUrl())
+        .isEqualTo(root + "/child%2Dpath");
   }
 
   @Override

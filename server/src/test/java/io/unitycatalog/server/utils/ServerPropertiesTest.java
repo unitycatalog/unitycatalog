@@ -132,54 +132,22 @@ public class ServerPropertiesTest {
   }
 
   @Test
-  public void testCloudStorageRootsMatchAllocationValidation() {
-    for (Property property : List.of(Property.TABLE_STORAGE_ROOT, Property.MODEL_STORAGE_ROOT)) {
-      for (String root :
-          List.of("s3://bucket/data%20lake/value=%2F%25", "gs://bucket/data%20lake/value=%2F%25")) {
-        testValidProperty(property, root);
-      }
-      for (String root :
-          List.of(
-              "s3://bucket/data",
-              "gs://bucket/data",
-              "abfs://c@a.dfs.core.windows.net/data",
-              "abfss://c@a.dfs.core.windows.net/data")) {
-        for (String suffix : List.of("?query=1", "#fragment")) {
-          testInvalidProperty(property, root + suffix, "must not contain a query or a fragment");
-        }
-        if (root.startsWith("abfs")) {
-          testInvalidProperty(property, root + "%20lake", "must not contain percent escapes");
-        }
-      }
-    }
-  }
-
-  @Test
-  public void testUnsupportedStorageRootFromFileOrEnvFailsStartup() {
+  public void testStoredCloudRootValidationKeepsExistingContract() {
     for (Property property : List.of(Property.TABLE_STORAGE_ROOT, Property.MODEL_STORAGE_ROOT)) {
       for (String root :
           List.of(
               "s3://bucket/data?query=1",
               "gs://bucket/data#fragment",
-              "abfss://container@account.dfs.core.windows.net/data%20lake")) {
+              "abfss://c@a.dfs.core.windows.net/data%20lake",
+              "abfss://c@a.dfs.core.windows.net/café")) {
         Properties values = new Properties();
         values.setProperty(property.getKey(), root);
-        assertThatThrownBy(() -> new ServerProperties(values, Map.of()))
-            .isInstanceOfSatisfying(
-                BaseException.class,
-                e ->
-                    assertThat(e.getErrorCode())
-                        .isEqualTo(io.unitycatalog.server.exception.ErrorCode.INVALID_ARGUMENT));
-        assertThatThrownBy(
-                () ->
-                    new ServerProperties(
-                        new Properties(),
-                        Map.of(ServerProperties.envName(property.getKey()), root)))
-            .isInstanceOfSatisfying(
-                BaseException.class,
-                e ->
-                    assertThat(e.getErrorCode())
-                        .isEqualTo(io.unitycatalog.server.exception.ErrorCode.INVALID_ARGUMENT));
+        assertThat(new ServerProperties(values, Map.of()).get(property)).isEqualTo(root);
+        assertThat(
+                new ServerProperties(
+                        new Properties(), Map.of(ServerProperties.envName(property.getKey()), root))
+                    .get(property))
+            .isEqualTo(root);
       }
     }
   }

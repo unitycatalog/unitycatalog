@@ -345,7 +345,8 @@ class ADLSPrefixOperationsTest {
         .thenAnswer(ignored -> paths.remove(DIRECTORY + "/data") != null);
     StorageCleanupTaskRepository repository = mock(StorageCleanupTaskRepository.class);
     UUID token = UUID.randomUUID();
-    Claim claim = new Claim(ManagedResourceType.TABLE, RESOURCE_ID, CONTAINER + DIRECTORY, token);
+    Claim claim =
+        new Claim(ManagedResourceType.TABLE, RESOURCE_ID, CONTAINER + DIRECTORY, token, null);
     when(repository.claim(any(), any()))
         .thenReturn(Optional.of(claim), Optional.of(claim), Optional.empty());
     CountDownLatch reported = new CountDownLatch(1);

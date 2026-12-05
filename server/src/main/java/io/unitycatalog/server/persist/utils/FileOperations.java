@@ -121,12 +121,12 @@ public interface FileOperations {
       NormalizedURL storageRoot,
       UUID resourceId,
       CooperativeDeadline deadline) {
+    if (storageRoot == null || !ExternalLocationUtils.isStrictSubpath(rootPath, storageRoot)) {
+      throw new BaseException(
+          ErrorCode.FAILED_PRECONDITION,
+          "Registered cleanup requires its original storage boundary.");
+    }
     if (UriScheme.fromURI(rootPath.toUri()) == UriScheme.FILE) {
-      if (storageRoot == null || !ExternalLocationUtils.isStrictSubpath(rootPath, storageRoot)) {
-        throw new BaseException(
-            ErrorCode.FAILED_PRECONDITION,
-            "Registered local cleanup requires its original storage boundary.");
-      }
       return new SimpleLocalFileIO(Paths.get(storageRoot.toUri()), deadline);
     }
     return getCleanupFileIO(rootPath, resourceId, deadline);

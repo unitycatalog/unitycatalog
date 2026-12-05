@@ -10,20 +10,16 @@ import org.hibernate.Session;
 
 /** Stores storage cleanup tasks; {@link StorageCleanupTaskRepository} is the database one. */
 public interface CleanupTaskRepository {
+  /**
+   * A leased task. {@code storageRoot} is the original adoption boundary for REGISTERED_TABLE;
+   * other resource types leave it null.
+   */
   record Claim(
       ManagedResourceType resourceType,
       UUID resourceId,
       String storageLocation,
       UUID leaseToken,
-      String storageRoot) {
-    public Claim(
-        ManagedResourceType resourceType,
-        UUID resourceId,
-        String storageLocation,
-        UUID leaseToken) {
-      this(resourceType, resourceId, storageLocation, leaseToken, null);
-    }
-  }
+      String storageRoot) {}
 
   record CleanupFailureReport(String sanitizedError, Duration retryBackoff) {
     public CleanupFailureReport {

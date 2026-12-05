@@ -117,12 +117,15 @@ public class MetadataService {
     try (FileIO fileIO = openFileIO.apply(readLocation)) {
       TableMetadata metadata = readRegistrationMetadataFile(metadataLocation, fileIO);
       validateRegistrationUuid(metadata, metadataLocation);
+      ValidationUtils.checkArgument(
+          metadata.location() != null,
+          "Iceberg metadata at '%s' needs an explicit table location before registration.",
+          metadataLocation);
       NormalizedURL tableLocation =
           registrationLocation(metadata.location(), /* isDirectory= */ true);
       tableLocation.validateNewCloudStoragePath();
       validateMetadataLocation(tableLocation, storageRoot);
       validateMetadataLocation(metadataLocation, tableLocation);
-      validateTableMetadataLocation(metadata, tableLocation);
       validateTableLocation.accept(tableLocation);
       TableMetadata validated = validateRegistrationFiles(metadata, tableLocation, fileIO);
       CooperativeDeadline.checkRequestCancelled();
@@ -171,7 +174,10 @@ public class MetadataService {
             TableProperties.OBJECT_STORE_PATH)) {
       String location = metadata.properties().get(property);
       if (location != null) {
-        validateRegistrationLocation(location, tableLocation, /* isDirectory= */ true);
+        validateRegistrationLocation(
+            location,
+            tableLocation,
+            /* isDirectory= */ !property.equals(TableProperties.WRITE_METADATA_LOCATION));
       }
     }
     metadata
@@ -296,11 +302,17 @@ public class MetadataService {
 
   /** Cloud object keys must retain the spelling that FileIO reads and cleanup deletes. */
   private static NormalizedURL registrationLocation(String path, boolean isDirectory) {
-    NormalizedURL location = NormalizedURL.from(path);
-    LocalStorageLocationValidator.validateCanonicalLocalLocation(location);
+    NormalizedURL location = requireReadableLocation(path);
+    if (URI_SCHEME.matcher(path).find()) {
+      LocalStorageLocationValidator.validateCanonicalLocalLocation(location);
+    }
     UriScheme scheme = UriScheme.fromURI(location.toUri());
     if (scheme != UriScheme.FILE) {
       location.validateNewCloudStoragePath();
+      ValidationUtils.checkArgument(
+          !location.toUri().getRawPath().contains("%"),
+          "Iceberg registration paths must not contain percent escapes: %s",
+          path);
       ValidationUtils.checkArgument(
           path.equals(location.toString()) || (isDirectory && path.equals(location + "/")),
           "Iceberg registration location ('%s') must use its canonical cloud object path.",
@@ -498,6 +510,9 @@ public class MetadataService {
    * @return the location, or empty if the entry is not one the server can read
    */
   private static Optional<NormalizedURL> readLocation(String file) {
+    if (file == null) {
+      return Optional.empty();
+    }
     try {
       return Optional.of(
           URI_SCHEME.matcher(file).find()
@@ -541,7 +556,7 @@ public class MetadataService {
             .properties()
             .getOrDefault(
                 TableProperties.WRITE_METADATA_LOCATION, tableMetadata.location() + "/metadata");
-    return NormalizedURL.from(
+    return requireReadableLocation(
         String.format("%s/%05d-%s.metadata.json", metadataDirectory, version, UUID.randomUUID()));
   }
 
@@ -560,7 +575,7 @@ public class MetadataService {
    */
   public static void validateTableMetadataLocation(
       TableMetadata tableMetadata, NormalizedURL persistedTableLocation) {
-    NormalizedURL metadataTableLocation = NormalizedURL.from(tableMetadata.location());
+    NormalizedURL metadataTableLocation = requireReadableLocation(tableMetadata.location());
     ValidationUtils.checkArgument(
         metadataTableLocation.equals(persistedTableLocation),
         "Iceberg table location ('%s') must match the persisted table location ('%s').",
@@ -571,7 +586,7 @@ public class MetadataService {
         tableMetadata.properties().get(TableProperties.WRITE_METADATA_LOCATION);
     if (configuredMetadataLocation != null) {
       validateMetadataLocation(
-          NormalizedURL.from(configuredMetadataLocation), persistedTableLocation);
+          requireReadableLocation(configuredMetadataLocation), persistedTableLocation);
     }
   }
 
@@ -584,6 +599,12 @@ public class MetadataService {
             + " ('%s').",
         metadataLocation,
         persistedTableLocation);
+  }
+
+  private static NormalizedURL requireReadableLocation(String path) {
+    return readLocation(path)
+        .orElseThrow(
+            () -> new BaseException(ErrorCode.INVALID_ARGUMENT, "Unsupported path: " + path));
   }
 
   public static int parseMetadataVersion(NormalizedURL metadataLocation) {

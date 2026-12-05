@@ -18,9 +18,7 @@ import io.unitycatalog.server.exception.BaseException;
 import io.unitycatalog.server.exception.ErrorCode;
 import io.unitycatalog.server.persist.utils.FileOperations;
 import io.unitycatalog.server.persist.utils.SimpleLocalFileIO;
-import io.unitycatalog.server.service.credential.CredentialContext;
 import io.unitycatalog.server.utils.IcebergTestUtils;
-import io.unitycatalog.server.utils.LocalMappingFileIO;
 import io.unitycatalog.server.utils.NormalizedURL;
 import java.io.EOFException;
 import java.io.FileNotFoundException;
@@ -47,10 +45,8 @@ import org.apache.iceberg.TableMetadataParser;
 import org.apache.iceberg.TableProperties;
 import org.apache.iceberg.avro.Avro;
 import org.apache.iceberg.avro.GenericAvroWriter;
-import org.apache.iceberg.aws.s3.S3FileIOProperties;
 import org.apache.iceberg.data.GenericRecord;
 import org.apache.iceberg.exceptions.RuntimeIOException;
-import org.apache.iceberg.gcp.GCPProperties;
 import org.apache.iceberg.io.FileAppender;
 import org.apache.iceberg.io.FileIO;
 import org.apache.iceberg.io.InputFile;
@@ -101,6 +97,54 @@ class RegistrationMetadataTest {
         (ObjectNode) new ObjectMapper().readTree(TableMetadataParser.toJson(metadata));
     json.remove("table-uuid");
     assertRejected(json, "must contain table-uuid");
+  }
+
+  @Test
+  void rejectsFormatV4MetadataWithoutLocation() throws Exception {
+    TableMetadata metadata =
+        TableMetadata.newTableMetadata(
+            table.schema(),
+            table.spec(),
+            table.location(),
+            Map.of(TableProperties.FORMAT_VERSION, "4"));
+    ObjectNode json =
+        (ObjectNode) new ObjectMapper().readTree(TableMetadataParser.toJson(metadata));
+    json.remove("location");
+    assertRejected(json, "needs an explicit table location");
+  }
+
+  @ParameterizedTest
+  @ValueSource(strings = {"sales data", "sales#data", "sales?data", "sales%data", "salesé"})
+  void acceptsDecodedLocalPathInMetadataLog(String name) throws Exception {
+    Path root = Files.createDirectories(directory.resolve(name));
+    Path metadataDir = Files.createDirectories(root.resolve("metadata"));
+    TableMetadata metadata =
+        TableMetadata.newTableMetadata(
+            table.schema(), table.spec(), NormalizedURL.from(root.toUri()).toString(), Map.of());
+    ObjectNode json =
+        (ObjectNode) new ObjectMapper().readTree(TableMetadataParser.toJson(metadata));
+    String decoded = metadataDir.resolve("00000-a.metadata.json").toString();
+    json.put("location", root.toString());
+    json.putObject("properties")
+        .put(TableProperties.WRITE_METADATA_LOCATION, metadataDir.toString());
+    json.putArray("metadata-log").addObject().put("timestamp-ms", 1L).put("metadata-file", decoded);
+    Path pointer = metadataDir.resolve("00001-b.metadata.json");
+    Files.writeString(pointer, json.toString());
+
+    TableMetadata registered =
+        service.readRegistrationMetadata(
+            MetadataService.registrationMetadataLocation(pointer.toString()),
+            NormalizedURL.from(directory.toUri()),
+            discoveredLocation -> {},
+            operations::getFileIO);
+
+    assertThat(registered.previousFiles().get(0).file()).isEqualTo(decoded);
+    assertThat(Files.readString(pointer)).isEqualTo(json.toString());
+    NormalizedURL canonicalRoot = NormalizedURL.from(root.toUri());
+    NormalizedURL next = MetadataService.newMetadataLocation(registered, 2, canonicalRoot);
+    service.writeTableMetadata(registered, next, canonicalRoot);
+    assertThat(service.readTableMetadata(next, canonicalRoot).location())
+        .isEqualTo(root.toString());
   }
 
   @ParameterizedTest
@@ -366,64 +410,13 @@ class RegistrationMetadataTest {
 
   @ParameterizedTest
   @ValueSource(strings = {"s3://bucket", "gs://bucket"})
-  void acceptsPercentKeysInObjectStorage(String storage) throws Exception {
-    String root = storage + "/warehouse/a%20b/value=%2F%2e%25";
-    String metadataLocation = root + "/metadata/v1%25.metadata.json";
-    FileIO fileIO =
-        new LocalMappingFileIO(
-            NormalizedURL.from(root),
-            directory.resolve("cloud"),
-            Map.of(
-                S3FileIOProperties.ACCESS_KEY_ID, "test-key",
-                S3FileIOProperties.SECRET_ACCESS_KEY, "test-secret",
-                S3FileIOProperties.SESSION_TOKEN, "test-token",
-                GCPProperties.GCS_OAUTH2_TOKEN, "test-token"),
-            Map.of(),
-            CredentialContext.READ_WRITE);
-    var cloudTable = IcebergTestUtils.createTable(root, table.schema(), Map.of(), fileIO);
-    try (var ignored = cloudTable.io()) {
-      cloudTable
-          .newFastAppend()
-          .appendFile(
-              DataFiles.builder(cloudTable.spec())
-                  .withPath(root + "/data/ts=2024-01-01T10%3A00%3A00/file.avro")
-                  .withFormat("avro")
-                  .withFileSizeInBytes(1)
-                  .withRecordCount(1)
-                  .build())
-          .commit();
-      cloudTable
-          .newRowDelta()
-          .addDeletes(
-              FileMetadata.deleteFileBuilder(cloudTable.spec())
-                  .ofPositionDeletes()
-                  .withPath(root + "/data/value=%2F%2e%25/delete.avro")
-                  .withFormat("avro")
-                  .withFileSizeInBytes(1)
-                  .withRecordCount(1)
-                  .build())
-          .commit();
-      cloudTable
-          .updateProperties()
-          .set(TableProperties.WRITE_METADATA_LOCATION, root + "/metadata")
-          .set(TableProperties.WRITE_DATA_LOCATION, root + "/data/value=%25")
-          .commit();
-      TableMetadata original = cloudTable.operations().current();
-      TableMetadataParser.write(original, fileIO.newOutputFile(metadataLocation));
-      FileOperations operations = mock();
-      when(operations.getFileIO(any())).thenReturn(fileIO);
-      TableMetadata registered =
-          new MetadataService(operations)
-              .readRegistrationMetadata(
-                  MetadataService.registrationMetadataLocation(metadataLocation),
-                  NormalizedURL.from(storage + "/warehouse"),
-                  discoveredLocation -> {},
-                  operations::getFileIO);
-      assertThat(registered.location()).isEqualTo(root);
-      assertThat(registered.metadataFileLocation()).isEqualTo(metadataLocation);
-      assertThat(registered.snapshots()).hasSize(2);
-      assertThat(registered.properties())
-          .containsEntry(TableProperties.WRITE_DATA_LOCATION, root + "/data/value=%25");
+  void rejectsPercentKeysInObjectStorage(String storage) {
+    for (String path : List.of("/a%20b", "/value=%2F%2e%25", "/metadata/v1%25.metadata.json")) {
+      assertThatThrownBy(() -> MetadataService.registrationMetadataLocation(storage + path))
+          .isInstanceOfSatisfying(
+              BaseException.class,
+              e -> assertThat(e.getErrorCode()).isEqualTo(ErrorCode.INVALID_ARGUMENT))
+          .hasMessageContaining("must not contain percent escapes");
     }
   }
 

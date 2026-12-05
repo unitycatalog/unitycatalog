@@ -175,7 +175,6 @@ public class ExternalLocationRepository {
           String endpoint = normalizeEndpoint(createExternalLocation.getEndpoint());
           validateForCredential(
               url.toString(), endpoint, createExternalLocation.getPathStyleAccess(), credentialDAO);
-          url.validateNewCloudStoragePath();
           UUID externalLocationId = UUID.randomUUID();
           ExternalLocationDAO externalLocationDAO =
               ExternalLocationDAO.builder()
@@ -348,7 +347,6 @@ public class ExternalLocationRepository {
           }
           if (updateExternalLocation.getUrl() != null) {
             NormalizedURL url = NormalizedURL.from(updateExternalLocation.getUrl());
-            url.validateNewCloudStoragePath();
             ExternalLocationUtils.validateNotSameOrUnderManagedStoragePrefix(url);
             validateUrlNotUsedByAnyExternalLocation(
                 session, url, Optional.of(existingLocation.getId()));

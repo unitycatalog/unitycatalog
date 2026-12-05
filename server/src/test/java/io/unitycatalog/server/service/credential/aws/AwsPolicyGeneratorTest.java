@@ -34,6 +34,19 @@ public class AwsPolicyGeneratorTest {
   private static final ObjectMapper YAML_MAPPER = new ObjectMapper(new YAMLFactory());
 
   @Test
+  public void testVolumePolicyCoversKeyReadByCli() throws Exception {
+    java.net.URI root = java.net.URI.create("s3://bucket/sales%20data/");
+    org.apache.hadoop.fs.Path path =
+        new org.apache.hadoop.fs.Path(
+            java.net.URI.create(root.resolve("record.json").toString().replace("s3:", "s3a:")));
+    assertThat(path.toUri().getPath()).isEqualTo("/sales data/record.json");
+    String policy =
+        AwsPolicyGenerator.generatePolicy(Set.of(SELECT), List.of(NormalizedURL.from(root)));
+    JsonNode resources = JSON_MAPPER.readTree(policy).get("Statement").get(0).get("Resource");
+    assertThat(resources).map(JsonNode::asText).contains("arn:aws:s3:::bucket/sales data/*");
+  }
+
+  @Test
   public void testPoliciesTemplatesYaml() {
     assertThatNoException().isThrownBy(() -> YAML_MAPPER.readTree(POLICY_STATEMENT));
 
@@ -82,16 +95,14 @@ public class AwsPolicyGeneratorTest {
 
   @ParameterizedTest(name = "{index}: {0} becomes {1}")
   @CsvSource({
-    "%2A, %2A",
-    "%2a, %2a",
-    "%3F, %3F",
-    "%3f, %3f",
-    "sales%20data, sales%20data",
-    "value=%2F%2e%25, value=%2F%2e%25",
+    "%2A, ${*}",
+    "%2a, ${*}",
+    "%3F, ${?}",
+    "%3f, ${?}",
     "prefix*middle, prefix${*}middle",
-    "prefix%3Fmiddle, prefix%3Fmiddle",
-    "%24%7Baws:username%7D, %24%7Baws:username%7D",
-    "$%7B*%7D, ${$}%7B${*}%7D"
+    "prefix%3Fmiddle, prefix${?}middle",
+    "%24%7Baws:username%7D, ${$}{aws:username}",
+    "$%7B*%7D, ${$}{${*}}"
   })
   public void testPolicyEscapesIamSpecialCharacters(String encodedPath, String expectedPath)
       throws Exception {

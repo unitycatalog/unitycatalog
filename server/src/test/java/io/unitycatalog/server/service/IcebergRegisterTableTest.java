@@ -185,7 +185,7 @@ public class IcebergRegisterTableTest extends BaseServerTest {
     } else if (storage.equals("default")) {
       root = testDirectoryRoot.resolve("__unitystorage");
     }
-    Path directory = root.resolve("orders");
+    Path directory = root.resolve(storage.equals("external") ? "orders data" : "orders");
     var source = IcebergTestUtils.createTable(directory, SCHEMA);
     TableMetadata original;
     try (var ignored = source.io()) {
@@ -553,8 +553,18 @@ public class IcebergRegisterTableTest extends BaseServerTest {
   }
 
   @ParameterizedTest
-  @CsvSource({"catalog,metadata", "catalog,credentials", "schema,metadata", "schema,credentials"})
-  public void registrationRejectsNamespaceNameReuse(String kind, String phase) throws Exception {
+  @CsvSource({
+    "catalog,metadata,true",
+    "catalog,credentials,true",
+    "schema,metadata,true",
+    "schema,credentials,true",
+    "catalog,metadata,false",
+    "catalog,credentials,false",
+    "schema,metadata,false",
+    "schema,credentials,false"
+  })
+  public void registrationRejectsNamespaceNameReuse(String kind, String phase, boolean recreate)
+      throws Exception {
     Path metadata = writeMetadata(externalRoot.resolve("orders"));
     byte[] original = Files.readAllBytes(metadata);
     AtomicInteger opens = new AtomicInteger();
@@ -563,11 +573,15 @@ public class IcebergRegisterTableTest extends BaseServerTest {
           if (opens.incrementAndGet() == 1) {
             if (kind.equals("catalog")) {
               catalogs.updateCatalog(CATALOG, new UpdateCatalog().newName("moved"));
-              catalogs.createCatalog(new CreateCatalog().name(CATALOG));
+              if (recreate) {
+                catalogs.createCatalog(new CreateCatalog().name(CATALOG));
+              }
             } else {
               schemas.updateSchema(CATALOG + "." + NAMESPACE, new UpdateSchema().newName("moved"));
             }
-            schemas.createSchema(new CreateSchema().catalogName(CATALOG).name(NAMESPACE));
+            if (recreate) {
+              schemas.createSchema(new CreateSchema().catalogName(CATALOG).name(NAMESPACE));
+            }
           }
           return invocation.callRealMethod();
         };
@@ -588,6 +602,35 @@ public class IcebergRegisterTableTest extends BaseServerTest {
           .isEmpty();
     }
     assertThat(Files.readAllBytes(metadata)).isEqualTo(original);
+  }
+
+  @ParameterizedTest
+  @ValueSource(ints = {255, 256})
+  public void registrationChecksPropertyKeyLength(int keyLength) throws Exception {
+    Path root = externalRoot.resolve("properties");
+    Path file = writeMetadata(root);
+    var json =
+        (com.fasterxml.jackson.databind.node.ObjectNode)
+            new com.fasterxml.jackson.databind.ObjectMapper().readTree(Files.readString(file));
+    String key = "k".repeat(keyLength);
+    json.putObject("properties").put(key, "value");
+    Files.writeString(file, json.toString());
+    byte[] original = Files.readAllBytes(file);
+    if (keyLength == 255) {
+      client.registerTable(CATALOG, NAMESPACE, request("properties", file.toString()));
+      assertThat(
+              tables
+                  .getTable(CATALOG + "." + NAMESPACE + ".properties", null, null, null)
+                  .getProperties())
+          .containsEntry(key, "value");
+    } else {
+      assertIcebergApiException(
+          () -> client.registerTable(CATALOG, NAMESPACE, request("properties", file.toString())),
+          400,
+          "property keys");
+      assertThat(client.listTables(CATALOG, NAMESPACE).identifiers()).isEmpty();
+    }
+    assertThat(Files.readAllBytes(file)).isEqualTo(original);
   }
 
   @ParameterizedTest
@@ -765,16 +808,16 @@ public class IcebergRegisterTableTest extends BaseServerTest {
 
   @ParameterizedTest
   @ValueSource(strings = {"table", "volume"})
-  public void nativeAllocationRejectsNoncanonicalLocalUrls(String kind) throws Exception {
+  public void nativeAllocationRetainsLocalUrlContract(String kind) throws Exception {
     String alias = externalRoot.resolve("alias").toUri().toString().replace("alias", "%61lias");
-    assertThatThrownBy(() -> createNativeExternal(kind, alias))
-        .isInstanceOfSatisfying(
-            ApiException.class,
-            e -> {
-              assertThat(e.getCode()).isEqualTo(400);
-              assertThat(e.getResponseBody()).contains("INVALID_ARGUMENT", "unneeded escapes");
-            });
-    assertThat(client.listTables(CATALOG, NAMESPACE).identifiers()).isEmpty();
+    UUID id = createNativeExternal(kind, alias);
+    try (Session session = hibernateConfigurator.getSessionFactory().openSession()) {
+      String stored =
+          kind.equals("table")
+              ? session.get(TableInfoDAO.class, id).getUrl()
+              : session.get(VolumeInfoDAO.class, id).getStorageLocation();
+      assertThat(stored).isEqualTo(NormalizedURL.from(alias).toString());
+    }
   }
 
   @ParameterizedTest
@@ -783,7 +826,7 @@ public class IcebergRegisterTableTest extends BaseServerTest {
     Path directory = externalRoot.resolve("legacy");
     String canonical = NormalizedURL.from(directory.toUri()).toString();
     UUID id = createNativeExternal(kind, canonical);
-    // Model a URL accepted by an earlier server; new allocations reject this spelling.
+    // Registration must also detect an occupied directory stored with another URL spelling.
     String stored = canonical.replace("legacy", "l%65gacy");
     hibernateConfigurator
         .getSessionFactory()
@@ -1052,8 +1095,7 @@ public class IcebergRegisterTableTest extends BaseServerTest {
 
   @ParameterizedTest
   @ValueSource(booleans = {false, true})
-  public void externalCreatesRejectInvalidCloudLocationsBeforeWriting(boolean stage)
-      throws Exception {
+  public void externalCreatesRejectBucketRootsBeforeWriting(boolean stage) throws Exception {
     AtomicInteger outputOpens = new AtomicInteger();
     FileIO storage = mock(FileIO.class);
     doAnswer(
@@ -1073,18 +1115,12 @@ public class IcebergRegisterTableTest extends BaseServerTest {
         .when(fileOperations)
         .getFileIOConfig(any(), any(), any());
     String bucketRoot = "must include a non-empty path prefix";
-    String suffix = "must not contain a query or a fragment";
-    String percent = "must not contain percent escapes";
     for (var invalid :
         Map.of(
                 "s3://bucket", bucketRoot,
                 "gs://bucket", bucketRoot,
                 "abfs://c@a.dfs.core.windows.net", bucketRoot,
-                "abfss://c@a.dfs.core.windows.net", bucketRoot,
-                "s3://bucket/orders?query=1", suffix,
-                "gs://bucket/orders#fragment", suffix,
-                "abfs://c@a.dfs.core.windows.net/orders%20data", percent,
-                "abfss://c@a.dfs.core.windows.net/orders%20data", percent)
+                "abfss://c@a.dfs.core.windows.net", bucketRoot)
             .entrySet()) {
       var builder =
           CreateTableRequest.builder()

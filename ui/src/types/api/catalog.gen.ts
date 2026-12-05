@@ -861,12 +861,7 @@ export interface components {
       volume_type: components['schemas']['VolumeType'];
       /** @description The comment attached to the volume */
       comment?: string;
-      /**
-       * @description Storage location for an external volume. Local file URLs must use canonical path escapes.
-       *     Cloud URLs must not contain a query or fragment.
-       *     Azure abfs/abfss URLs must not contain percent escapes or raw non-ASCII characters
-       *     (for example, café). Unsupported paths fail with INVALID_ARGUMENT.
-       */
+      /** @description The storage location of the volume */
       storage_location?: string;
     };
     ListVolumesResponseContent: {
@@ -1021,12 +1016,7 @@ export interface components {
       data_source_format?: components['schemas']['DataSourceFormat'];
       /** @description The array of __ColumnInfo__ definitions of the table's columns. */
       columns: components['schemas']['ColumnInfo'][];
-      /**
-       * @description Storage root URL for external table. Local file URLs must use canonical path escapes.
-       *     Cloud URLs must not contain a query or fragment.
-       *     Azure abfs/abfss URLs must not contain percent escapes or raw non-ASCII characters
-       *     (for example, café). Unsupported paths fail with INVALID_ARGUMENT.
-       */
+      /** @description Storage root URL for external table */
       storage_location?: string;
       /** @description User-provided free-form text description. */
       comment?: string;
@@ -1118,10 +1108,7 @@ export interface components {
       /**
        * @description Storage root URL for managed storage location of schema. If not set, managed securables
        *     under this schema will try to use the storage_location of the parent catalog instead.
-       *     Example: s3://bucket/ucroot. Local file URLs must use canonical path escapes.
-       *     Cloud URLs must not contain a query or fragment.
-       *     Azure abfs/abfss URLs must not contain percent escapes or raw non-ASCII characters
-       *     (for example, café). Unsupported paths fail with INVALID_ARGUMENT.
+       *     Example: s3://bucket/ucroot
        */
       storage_root?: string;
     };
@@ -1187,12 +1174,7 @@ export interface components {
       /** @description User-provided free-form text description. */
       comment?: string;
       properties?: components['schemas']['SecurablePropertiesMap'];
-      /**
-       * @description Storage root URL for managed storage location of catalog. Example: s3://bucket/ucroot.
-       *     Local file URLs must use canonical path escapes. Cloud URLs must not contain a query or fragment.
-       *     Azure abfs/abfss URLs must not contain percent escapes or raw non-ASCII characters
-       *     (for example, café). Unsupported paths fail with INVALID_ARGUMENT.
-       */
+      /** @description Storage root URL for managed storage location of catalog. Example: s3://bucket/ucroot */
       storage_root?: string;
     };
     UpdateCatalog: {
@@ -1639,10 +1621,9 @@ export interface components {
     };
     GenerateTemporaryPathCredential: {
       /**
-       * @description URL of the storage path for which temporary credentials are generated. Cloud URLs must
-       *     not contain a query or fragment. Azure abfs/abfss paths retain stored percent escapes,
-       *     such as %20 or %2D, but encoded separators and dot segments are rejected.
-       *     Unsupported paths fail with INVALID_ARGUMENT, including when authorization is disabled.
+       * @description URL of the storage path for which temporary credentials are generated. Paths above, at,
+       *     or below pending storage cleanup or a retired registered directory are denied, including
+       *     when authorization is disabled.
        */
       url: string;
       operation: components['schemas']['PathOperation'];
@@ -1935,11 +1916,7 @@ export interface components {
     CreateExternalLocation: {
       /** @description Name of the external location. */
       name: string;
-      /**
-       * @description Path URL of the external location. Cloud URLs must not contain a query or fragment.
-       *     Azure abfs/abfss URLs must not contain percent escapes or raw non-ASCII characters
-       *     (for example, café). Unsupported paths fail with INVALID_ARGUMENT.
-       */
+      /** @description Path URL of the external location. */
       url: string;
       /** @description Name of the storage credential used with this location. */
       credential_name: string;
@@ -1949,11 +1926,7 @@ export interface components {
       comment?: string;
     };
     UpdateExternalLocation: {
-      /**
-       * @description Path URL of the external location. Cloud URLs must not contain a query or fragment.
-       *     Azure abfs/abfss URLs must not contain percent escapes or raw non-ASCII characters
-       *     (for example, café). Unsupported paths fail with INVALID_ARGUMENT.
-       */
+      /** @description Path URL of the external location. */
       url?: string;
       /** @description Name of the storage credential used with this location. Setting it on an external location whose credential was force-deleted repairs the location. */
       credential_name?: string;

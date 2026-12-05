@@ -811,6 +811,40 @@ public class TableRepository {
         /* readOnly= */ true);
   }
 
+  /** Rechecks a captured boundary; a removed namespace or location requires a new attempt. */
+  public void validateIcebergRegistrationStorage(
+      String catalog, String schema, NormalizedURL path, RegistrationStorage expected) {
+    TransactionManager.executeWithTransaction(
+        sessionFactory,
+        session -> {
+          validateRegistrationStorage(session, catalog, schema, path, expected);
+          return null;
+        },
+        "Failed to recheck Iceberg registration storage",
+        /* readOnly= */ true);
+  }
+
+  private void validateRegistrationStorage(
+      Session session,
+      String catalog,
+      String schema,
+      NormalizedURL path,
+      RegistrationStorage expected) {
+    String message = "The registration storage boundary changed; retry the request.";
+    try {
+      requireRegistrationBinding(
+          expected.equals(resolveRegistrationStorage(session, catalog, schema, path)), message);
+    } catch (BaseException e) {
+      if (e.getErrorCode() == ErrorCode.CATALOG_NOT_FOUND
+          || e.getErrorCode() == ErrorCode.SCHEMA_NOT_FOUND
+          || e.getErrorCode() == ErrorCode.PERMISSION_DENIED
+          || e.getErrorCode() == ErrorCode.NOT_FOUND) {
+        throw new BaseException(ErrorCode.UNAVAILABLE, message, e);
+      }
+      throw e;
+    }
+  }
+
   private RegistrationStorage resolveRegistrationStorage(
       Session session, String catalog, String schema, NormalizedURL path) {
     return ExternalLocationUtils.resolveRegistrationStorage(
@@ -909,6 +943,12 @@ public class TableRepository {
         createTable.getTableType() == TableType.MANAGED
             && createTable.getDataSourceFormat() == DataSourceFormat.ICEBERG,
         "Registration requires a managed Iceberg table.");
+    for (String key : createTable.getProperties().keySet()) {
+      ValidationUtils.checkArgument(
+          key.codePointCount(0, key.length()) <= PropertyDAO.MAX_KEY_LENGTH,
+          "Iceberg property keys cannot be longer than %s characters.",
+          PropertyDAO.MAX_KEY_LENGTH);
+    }
     TableInfo result =
         persistTable(
             createTable,
@@ -1058,12 +1098,13 @@ public class TableRepository {
                   .get()
                   .externalLocationId()
                   .ifPresent(
-                      id -> RepositoryUtils.getForUpdate(session, ExternalLocationDAO.class, id));
-              RegistrationStorage current =
-                  resolveRegistrationStorage(session, catalogName, schemaName, storageLocation);
-              requireRegistrationBinding(
-                  current.equals(registrationStorage.get()),
-                  "The registration storage boundary changed; retry the request.");
+                      id ->
+                          requireRegistrationBinding(
+                              RepositoryUtils.getForUpdate(session, ExternalLocationDAO.class, id)
+                                  != null,
+                              "The registration storage boundary changed; retry the request."));
+              validateRegistrationStorage(
+                  session, catalogName, schemaName, storageLocation, registrationStorage.get());
               tableUUID = UUID.randomUUID();
             } else {
               // Commit the caller's staging table in the same transaction to prevent reuse.

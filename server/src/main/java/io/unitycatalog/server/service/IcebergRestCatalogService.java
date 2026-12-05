@@ -651,20 +651,15 @@ public class IcebergRestCatalogService extends AuthorizedService implements Regi
         metadataService.readRegistrationMetadata(
             metadataLocation,
             storage.location(),
-            location -> {
-              if (!storage.equals(
-                  tableRepository.getIcebergRegistrationStorage(catalog, namespace, location))) {
-                throw new BaseException(
-                    ErrorCode.UNAVAILABLE,
-                    "The registration storage boundary changed; retry the request.");
-              }
-            },
+            location ->
+                tableRepository.validateIcebergRegistrationStorage(
+                    catalog, namespace, location, storage),
             root ->
                 fileOperations.getFileIO(
                     root, READ_ONLY, tableRepository.getRegistrationLocationCredential(storage)));
     Map<String, String> config =
         tableConfigService.getTableConfig(
-            NormalizedURL.from(metadata.location()),
+            MetadataService.registrationMetadataLocation(metadata.location()),
             READ_WRITE,
             credentialsEndpoint(catalog, namespace, request.name()),
             tableRepository.getRegistrationLocationCredential(storage));
@@ -678,7 +673,8 @@ public class IcebergRestCatalogService extends AuthorizedService implements Regi
                 .tableType(TableType.MANAGED)
                 .dataSourceFormat(DataSourceFormat.ICEBERG)
                 .columns(IcebergSchemaConverter.toColumnInfos(metadata.schema()))
-                .storageLocation(metadata.location())
+                .storageLocation(
+                    MetadataService.registrationMetadataLocation(metadata.location()).toString())
                 .properties(metadata.properties()),
             metadataLocation,
             storage);

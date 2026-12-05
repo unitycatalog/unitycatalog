@@ -188,34 +188,6 @@ public class TemporaryPathCredentialAccessControlTest extends SdkAccessControlBa
   }
 
   @ParameterizedTest
-  @ValueSource(strings = {"?query=1", "#fragment"})
-  public void storedRootSuffixDoesNotAuthorizeAnAmbiguousCredentialRequest(String suffix) {
-    String url = TEST_EXTERNAL_LOCATION_URL + suffix;
-    hibernateConfigurator
-        .getSessionFactory()
-        .inTransaction(
-            session -> {
-              ExternalLocationDAO location =
-                  session
-                      .createSelectionQuery(
-                          "FROM ExternalLocationDAO WHERE name = :name", ExternalLocationDAO.class)
-                      .setParameter("name", TEST_EXTERNAL_LOCATION_NAME)
-                      .getSingleResult();
-              location.setUrl(url);
-            });
-    clearInvocations(mockCloudCredentialVendor);
-    for (PathOperation operation : List.of(PATH_READ, PATH_READ_WRITE, PATH_CREATE_TABLE)) {
-      TestUtils.assertApiException(
-          () ->
-              locationOwnerTempCredsApi.generateTemporaryPathCredentials(
-                  new GenerateTemporaryPathCredential().url(url).operation(operation)),
-          ErrorCode.INVALID_ARGUMENT,
-          "Cloud storage path ('" + url + "') must not contain a query or a fragment.");
-    }
-    verify(mockCloudCredentialVendor, never()).vendCredential(any());
-  }
-
-  @ParameterizedTest
   @ValueSource(strings = {"abfs", "abfss"})
   @SneakyThrows
   public void storedAzureRootEscapesKeepTheirAuthorizedIdentity(String scheme) {

@@ -324,16 +324,33 @@ public class S3CompatibleCredentialScopeTest extends BaseCRUDTest {
   }
 
   @Test
-  public void testPathCredentialsReadLiteralPercentKeys() throws ApiException {
-    for (String name : List.of("sales%20data", "value=%2F%2e%25")) {
-      createDirectoryWithFile(name);
-      try (S3Client client = sessionClient(vend(Securable.PATH, name, /* isWrite= */ false))) {
-        assertThat(
-                client
-                    .getObjectAsBytes(b -> b.bucket(BUCKET).key(keyOf(name, FILE)))
-                    .asUtf8String())
-            .isEqualTo("x");
-      }
+  public void testVolumeCredentialsReadCliEscapedRoot() throws ApiException {
+    createDirectoryWithFile("sales data");
+    createDirectoryWithFile("sales%20data");
+    VolumeInfo volume =
+        new VolumesApi(TestUtils.createApiClient(serverConfig))
+            .createVolume(
+                new CreateVolumeRequestContent()
+                    .catalogName(CATALOG_NAME)
+                    .schemaName(SCHEMA_NAME)
+                    .name("escaped_volume")
+                    .volumeType(VolumeType.EXTERNAL)
+                    .storageLocation(urlOf("sales%20data")));
+    TemporaryCredentials credentials =
+        temporaryCredentialsApi.generateTemporaryVolumeCredentials(
+            new GenerateTemporaryVolumeCredential()
+                .volumeId(volume.getVolumeId())
+                .operation(VolumeOperation.READ_VOLUME));
+    URI file = URI.create(volume.getStorageLocation() + "/").resolve(FILE);
+    org.apache.hadoop.fs.Path path =
+        new org.apache.hadoop.fs.Path(URI.create(file.toString().replace("s3:", "s3a:")));
+    String key = path.toUri().getPath().substring(1);
+    assertThat(key).isEqualTo(keyOf("sales data", FILE));
+    try (S3Client client = sessionClient(credentials)) {
+      assertThat(client.getObjectAsBytes(b -> b.bucket(BUCKET).key(key)).asUtf8String())
+          .isEqualTo("x");
+      assertDenied(
+          c -> c.getObjectAsBytes(b -> b.bucket(BUCKET).key(keyOf("sales%20data", FILE))), client);
     }
   }
 }

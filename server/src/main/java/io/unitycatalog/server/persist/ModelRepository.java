@@ -264,7 +264,7 @@ public class ModelRepository {
               .getOwnershipRepository()
               .initializeOwner(
                   session, registeredModelInfoDAO.getId(), callerId, schemaInfoDAO.getId());
-          // The first version creates its directory and parents without the allocation lock.
+          FileOperations.createStorageLocationDir(storageLocation);
           return registeredModelInfo;
         },
         "Error creating registered model: " + fullName,

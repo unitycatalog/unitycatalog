@@ -96,6 +96,8 @@ All paths below are relative to `/api/2.1/unity-catalog/iceberg`. The Operation 
 
 ## Register an existing table
 
+Enable both `server.iceberg-table.enabled` and `server.managed-table.enabled` before registration.
+
 Send the table name and the path of its current Iceberg metadata file:
 
 ```json
@@ -111,6 +113,7 @@ Use `POST /v1/catalogs/{catalog}/namespaces/{namespace}/register`. Local absolut
 The metadata file must contain a valid `table-uuid` in standard UUID form, including for format-v1 tables. A file without it
 returns HTTP 400 before the table is registered. Registration does not add a UUID or rewrite the file.
 
+The metadata must declare an explicit table location, including for format v4.
 The metadata file must be inside the table directory declared by the metadata. That directory must
 be below an external location, the destination catalog or schema's assigned `storage_location`, or
 the server's default managed table directory under `storage-root.tables/__unitystorage`. Paths under
@@ -165,49 +168,22 @@ including URLs stored before registration was supported.
 This also applies to external-location create/update, path authorization, credential lookup, and
 external table and volume overlap checks.
 Registration accepts these Azure scheme aliases in embedded file paths and directory properties too.
-S3 and GCS paths retain literal percent sequences in table roots, metadata directories, file names,
-and partition keys. Credential policies use the same literal object keys as Iceberg: `sales%20data`
-names a key containing `%20`, not a space. Existing S3/GCS namespace roots with percent sequences
-continue to support child allocation and do not need a migration.
-Cloud storage allocation and path-credential requests reject queries and fragments, including when
-registration or authorization is disabled. New Azure storage paths reject percent escapes because
-Azure credential and cleanup paths decode them. Raw non-ASCII characters, such as `café`, are also
-rejected. These rules apply when external-location URLs,
-namespace roots, external table and volume locations, managed model and staging locations, and the
-deprecated `storage-root.*` properties are written. Azure registration rejects percent escapes in
-all embedded paths and rejects raw non-ASCII characters there too. Lookups and path credentials
-retain stored Azure spellings such as `%20` or
-`%2D`. Credential requests reject escapes that change path segments or resolve to a different
-storage resource, and also check the decoded identity for cleanup reservations. Stored roots with a
-query or fragment still resolve for resource lookups; those suffixes remain invalid in path-credential
-requests.
+Registration rejects percent escapes in S3 and GCS paths. Iceberg FileIO reads literal percent
+sequences, while the existing shared credential policies decode them. Registration cannot safely
+adopt those layouts until these interpretations agree. Other APIs retain their existing behavior.
+Azure registration also rejects percent escapes and raw non-ASCII characters in all embedded paths.
+Use canonical local `file:` URLs, or absolute filesystem paths. Decoded local paths in retained
+metadata logs, including paths with spaces, are accepted and checked against the table directory.
 
-Before upgrading, check existing cloud storage roots for query/fragment suffixes and Azure roots for
-percent escapes or raw non-ASCII characters, such as `abfss://c@a.dfs.core.windows.net/café`.
-If either deprecated `storage-root.tables` or `storage-root.models` has one of these
-values, the server refuses to start with `INVALID_ARGUMENT`; change the setting to a supported root
-before upgrading, including any environment override. See [server configuration](../../server/configuration.md#configuration).
-For roots stored on catalog/schema or external-location rows, the Azure spelling restrictions apply
-to new allocation and registration. Stored roots keep their spelling for resource lookup and path
-credentials, subject to the request restrictions above. Before upgrading, reconcile external locations
-that overlap through the `abfs`/`abfss` scheme alias; startup refuses ambiguous pairs and names both locations. Keep one covering location
-with the intended credential and grants, using the earlier server while affected clients are stopped.
-Changing a deprecated default root does not
-move files or rewrite stored resource locations. Do not decode a percent escape or remove a suffix
-to guess a replacement, because that can name different cloud objects. If affected data
-must move, use its engine's supported copy/export workflow to a namespace with a supported storage
-root, and verify reads before retiring the old namespace. UC cannot change a catalog or schema's
-managed location in place. Updating a covering external location does not move files or rewrite the
-stored namespace locations or table metadata. Keep S3/GCS percent sequences unchanged.
-Local allocation URLs must use their canonical spelling. Registration and later allocation also
-check filesystem aliases, including case aliases on case-insensitive filesystems and existing
-ancestors of new directories. Registration rejects an overlap with a legacy local URL whose spelling
-differs from the filesystem path. Recreate affected storage entries with canonical URLs where needed;
-occupied directories still cannot be adopted. Missing paths below the same resolved ancestor are
-reserved without distinguishing case, including after cleanup removes a registered directory.
+Registration and later allocation check filesystem aliases, including case aliases and existing
+ancestors of new directories. An occupied directory cannot be adopted through another spelling.
+Missing paths below the same resolved ancestor are reserved without distinguishing case, including
+after cleanup removes a registered directory.
+See [server configuration](../../server/configuration.md#configuration) for the allocation-lock cost
+and upgrade checks for all overlapping Azure external locations, including same-scheme nested pairs.
 
 The current schema must use types supported by UC's Iceberg schema conversion. For example, a
-`TIME` column returns HTTP 400 before insertion. Registration does not rewrite unsupported types.
+`TIME` column returns HTTP 400 before insertion. Registration does not rewrite unsupported types. Property keys must fit UC's 255-character limit.
 
 Registration keeps the metadata file, table UUID, snapshots, schema, and properties. UC assigns a
 separate catalog table ID. The table becomes `MANAGED`: dropping it schedules deletion of its original

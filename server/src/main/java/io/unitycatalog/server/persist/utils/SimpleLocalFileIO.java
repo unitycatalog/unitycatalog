@@ -400,6 +400,9 @@ public class SimpleLocalFileIO implements DelegateFileIO {
    * @throws BaseException with {@code INVALID_ARGUMENT} if the location is not one plain path
    */
   private static Path toPath(String path) {
+    if (path.startsWith("/")) {
+      return Paths.get(path).normalize();
+    }
     return Paths.get(NormalizedURL.from(path).toUri());
   }
 }

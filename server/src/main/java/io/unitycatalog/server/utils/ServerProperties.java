@@ -152,7 +152,7 @@ public class ServerProperties {
     @Override
     public void validate(String key, String value) {
       try {
-        NormalizedURL.from(value).validateNewCloudStoragePath();
+        NormalizedURL.from(value);
       } catch (Exception e) {
         throw new BaseException(
             ErrorCode.INVALID_ARGUMENT,
