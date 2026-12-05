@@ -57,6 +57,7 @@ import io.unitycatalog.server.testdatabase.SupportedDatabase;
 import io.unitycatalog.server.testdatabase.TestDatabase;
 import io.unitycatalog.server.testdatabase.TestDatabases;
 import io.unitycatalog.server.utils.Constants;
+import io.unitycatalog.server.utils.IdentityUtils;
 import io.unitycatalog.server.utils.ServerProperties;
 import io.unitycatalog.server.utils.ServerProperties.Property;
 import java.time.Duration;
@@ -133,6 +134,7 @@ public class OwnershipRepositoryTest {
                     .id(ids.get(i))
                     .name(emails.get(i))
                     .email(emails.get(i))
+                    .owner(IdentityUtils.ADMIN_OWNER)
                     .state("ENABLED")
                     .createdAt(new Date())
                     .build());
