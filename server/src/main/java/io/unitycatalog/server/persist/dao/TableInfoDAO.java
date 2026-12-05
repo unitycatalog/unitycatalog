@@ -1,5 +1,7 @@
 package io.unitycatalog.server.persist.dao;
 
+import static io.unitycatalog.server.utils.Constants.MAX_STORAGE_LOCATION_LENGTH;
+
 import io.unitycatalog.server.model.DataSourceFormat;
 import io.unitycatalog.server.model.TableInfo;
 import io.unitycatalog.server.model.TableType;
@@ -9,7 +11,6 @@ import jakarta.persistence.Column;
 import jakarta.persistence.Entity;
 import jakarta.persistence.FetchType;
 import jakarta.persistence.Index;
-import jakarta.persistence.Lob;
 import jakarta.persistence.OneToMany;
 import jakarta.persistence.OrderBy;
 import jakarta.persistence.Table;
@@ -23,9 +24,11 @@ import lombok.NoArgsConstructor;
 import lombok.Setter;
 import lombok.experimental.SuperBuilder;
 import org.hibernate.annotations.BatchSize;
+import org.hibernate.annotations.DynamicUpdate;
 
 // Hibernate annotations
 @Entity
+@DynamicUpdate
 @Table(
     name = "uc_tables",
     indexes = {
@@ -66,7 +69,7 @@ public class TableInfoDAO extends IdentifiableDAO {
   @Column(name = "comment", length = 65535)
   private String comment;
 
-  @Column(name = "url", length = 2048)
+  @Column(name = "url", length = MAX_STORAGE_LOCATION_LENGTH)
   private String url;
 
   @Column(name = "column_count")
@@ -87,7 +90,7 @@ public class TableInfoDAO extends IdentifiableDAO {
   @OrderBy("ordinalPosition ASC")
   private List<ColumnInfoDAO> columns;
 
-  @Lob
+  // Text, not a large object, so PostgreSQL returns it with the row.
   @Column(name = "view_definition", length = 16777215)
   private String viewDefinition;
 
@@ -170,5 +173,15 @@ public class TableInfoDAO extends IdentifiableDAO {
     setIcebergMetadataLocation(metadataLocation.toString());
     setUniformIcebergConvertedDeltaVersion(convertedDeltaVersion);
     setUniformIcebergConvertedDeltaTimestamp(new Date(convertedDeltaTimestampMs));
+  }
+
+  /**
+   * Clear all three UniForm Iceberg fields together. Delta tables only; see {@link
+   * io.unitycatalog.server.service.delta.DeltaUniformUtils#clearUnlessIcebergEnabled}.
+   */
+  public void clearUniformIcebergMetadata() {
+    setIcebergMetadataLocation(null);
+    setUniformIcebergConvertedDeltaVersion(null);
+    setUniformIcebergConvertedDeltaTimestamp(null);
   }
 }

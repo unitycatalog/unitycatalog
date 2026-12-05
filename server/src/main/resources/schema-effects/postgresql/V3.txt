@@ -1,1 +1,2 @@
-+ column uc_users.idp_name type=varchar size=255 nullable=YES default=null
+- check uc_credentials (((credential_type)::text = 'AWS_IAM_ROLE'::text))
++ check uc_credentials (((credential_type)::text = ANY ((ARRAY['AWS_IAM_ROLE'::character varying, 'S3_COMPATIBLE'::character varying])::text[])))

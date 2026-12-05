@@ -209,6 +209,13 @@ Clients that use `Authorization: Bearer <token>` do not need this header.
 Cross-origin browser requests with this header need CORS preflight approval.
 The server does not enable cross-origin access.
 
+#### Logout
+
+`POST /auth/logout` revokes the access token it is called with, sent as a Bearer token or the `UC_TOKEN` cookie, and clears the cookie if present.
+A revoked token is rejected with HTTP 401 `UNAUTHENTICATED`, both on API requests and when exchanged on `POST /auth/tokens`.
+The revocation is stored in the database, so it holds across server restarts and all servers that share the database.
+Logout does not revoke the server's admin token in `etc/conf/token.txt`, which is a service token rather than a login session.
+
 #### Multiple Identity Providers
 
 You can configure multiple issuers and audiences by separating them with commas:
@@ -286,11 +293,12 @@ working, point it at the key the server already has, `etc/conf/private_key.der`,
 those tokens fail with 401. A server without the setting keeps signing with the key it generated in `etc/conf`, which
 is deprecated (see [Configuration](configuration.md#configuration)).
 
-The server no longer writes the admin token to `etc/conf/token.txt`, and deletes that file at startup. Use
-`bin/uc-admin-token` instead (see [Testing User and Admin Authentication](#testing-user-and-admin-authentication)).
-Copies of the old token stay valid until the signing key changes, so change the key to revoke them: point the token
-signing key file setting at a new key, or, with the generated key, delete `etc/conf/private_key.der` and
-`etc/conf/public_key.der` and restart the server. Every token signed with the old key stops working.
+The server no longer writes the admin token to `etc/conf/token.txt`, and deletes that file at startup; if it cannot, it
+logs a warning, so delete the file yourself. Use `bin/uc-admin-token` instead (see [Testing User and Admin
+Authentication](#testing-user-and-admin-authentication)). Copies of the old token stay valid until the signing key
+changes, so change the key to revoke them: point the token signing key file setting at a new key, or, with the generated
+key, delete `etc/conf/private_key.der` and `etc/conf/public_key.der`. A server reads its key only at startup, so restart
+every server instance that uses the old key. Every token signed with the old key stops working once it is restarted.
 
 Other changes to the server's own tokens:
 
@@ -355,6 +363,20 @@ and grants. Set it back to `true` when the migration is complete.
 
 Use the same value on every server instance. Restart each instance after changing it.
 
+### Native policy storage
+
+Casbin stores grants in `casbin_rule`. The server tries to add the index below at startup if it is
+missing. The index limits the rows scanned by permission changes. Creating it requires the `INDEX`
+privilege on MySQL and ownership of `casbin_rule` on PostgreSQL. If setup fails, the server logs a
+warning and continues to start. On MySQL, ownership transfers can still block unrelated grants and
+revokes until the index exists. Ask a database administrator to run:
+
+```sql
+CREATE INDEX idx_casbin_rule_resource ON casbin_rule (ptype, v1, v2);
+```
+
+Use this exact index name and column order. The server checks the name alone.
+
 ### Multiple server instances
 
 This section applies to Casbin. With OPA, `server.authorization.policy-refresh` does not change
@@ -378,9 +400,11 @@ Optional tuning:
 | `server.authorization.policy-refresh-interval` | `PT1M` | How often each instance polls `casbin_rule` |
 | `server.authorization.policy-refresh-min-probe-interval` | `PT1S` | Minimum gap between deny-path `max(id)` probes. Quiet traffic is unlikely to wait. Lower toward `PT0S` under heavy 403 load for faster grant visibility; that increases `casbin_rule` queries. |
 
-Revocations propagate on the poll interval. A stale deny can trigger one `max(id)` probe
-before returning 403. Concurrent denials and list-filter items share a probe that started after the
-request.
+Each poll compares the policy row count and maximum row ID. Concurrent commits can leave both
+values unchanged, so a poll can miss an ownership transfer until another detectable policy change
+or a restart. The poll interval is not a guaranteed revocation deadline. A stale deny can trigger
+one `max(id)` probe before returning 403. Concurrent denials and list-filter items share a probe
+that started after the request.
 
 ### Valid privilege grants
 
@@ -421,7 +445,8 @@ to use the correct object types before adding or reapplying grants.
 ### MANAGE
 
 `MANAGE` permits full metadata and grant inspection, grant changes, supported metadata updates,
-and deletion. Managers can grant themselves other privileges, including data access.
+deletion, and ownership transfer. Managers can grant themselves other privileges, including data
+access.
 
 Catalog and schema grants also cover their children. Usage grants are required only above the
 scope where `MANAGE` is granted. A schema grant needs `USE CATALOG`. A grant on an object inside
@@ -448,6 +473,35 @@ BROWSE does not permit data access, credentials, changes, or engine table loads.
 Lists can mix full and browse-only objects. A filtered page can be empty and still have a
 `next_page_token`; continue until the token is absent.
 
+### Ownership transfer
+
+Set `owner` in an object's PATCH request to transfer ownership to an existing user. Table and
+function PATCH requests support only ownership changes. For views, functions, and models, a user
+can transfer ownership to themselves; a metastore admin can transfer to another user.
+
+Omit `owner` when updating other fields. In v0.3.0, credential and external location PATCH
+requests accepted `owner` but ignored it. These requests now transfer ownership when `owner`
+is set. Update clients that copy an object's old owner into PATCH requests. No database
+migration is required.
+
+Catalog, schema, volume, and registered model PATCH requests also accept `owner` for ownership
+transfer.
+
+The object owner and its `OWNER` grant are saved in one database transaction. After commit,
+the server reloads its local permission cache. Enable [policy refresh](#multiple-server-instances)
+on every instance to detect changes from other servers, subject to its concurrent-commit limitation.
+
+If the local reload fails, the request returns `UNAVAILABLE` even though the transfer may have
+committed. With native authorization, permission checks on this instance deny every user,
+including metastore admins, until a reload succeeds. A denied request retries the reload even
+when policy refresh is disabled. Native grant changes and permission listings also retry the
+reload. Read the owner after recovery before retrying a transfer.
+
+Creation also saves its `OWNER` grant and any parent permission link in the resource transaction.
+A failed cache load returns `UNAVAILABLE` after creation commits. Later denied requests and native
+grant operations retry the load, even when policy refresh is disabled. Read the object after
+recovery before retrying creation.
+
 ### Restart the UC Server
 
 Now that the Google Authentication is configured, restart the UC Server with the following command.
@@ -463,6 +517,19 @@ Behind the scenes, on startup, the UC server will configure itself with the foll
 * Creation of an admin account in the user database
 * Granting the admin account as the metastore admin for the server
 
+## SCIM provisioning
+
+Identity providers provision groups through `/api/1.0/unity-control/scim2/Groups`. Only the
+metastore owner can call it.
+
+* `PATCH` removes members either with a filter (`members[value eq "<id>"]`) or with a `value` list
+  of members (`{"op":"Remove","path":"members","value":[{"value":"<id>"}]}`), which is what
+  Microsoft Entra ID sends.
+* `excludedAttributes=members` on `GET /Groups` and `GET /Groups/{id}` leaves `members` out of the
+  response. Other attribute names are ignored.
+* `/scim2/ServiceProviderConfig`, `/scim2/ResourceTypes` and `/scim2/Schemas` describe the
+  supported SCIM features, resource types and attributes.
+
 ## Testing User and Admin Authentication
 
 The following steps allow you to test user and admin authentication to your local Unity Catalog.
@@ -471,7 +538,8 @@ The following steps allow you to test user and admin authentication to your loca
 
 `bin/uc-admin-token` prints an admin token signed with the server's key. Like the server, it reads `etc/conf` in
 the current directory and the `UC_` environment variables, so run it from the directory you start the server in, with
-the same environment; the server does not write the token to a file. The token does not expire, so treat it like the key itself. The following command uses it to view the user list.
+the same environment; the server does not write the token to a file. The token does not expire, so treat it like the
+key itself. The following command uses it to view the user list.
 
 ```sh
 bin/uc --auth_token "$(bin/uc-admin-token)" user list
@@ -890,6 +958,23 @@ Map<String, String> configs = Map.of(
     "oauth.clientSecret", "<client secret>",
     "oauth.exchangeForUcToken", "true");
 ```
+
+### Sharing OAuth tokens across clients
+
+The Java client shares one OAuth token provider JVM-wide for each auth configuration, so callers
+that build a new client for every operation, such as Delta's commit coordinator for catalog-managed
+tables, reuse its cached token instead of requesting a new one each time. This keeps the number of
+active tokens low for Identity Providers that limit them per client.
+
+Configurations that differ in any entry, such as the client secret, get separate providers, so
+different clients never share a token and a rotated secret gets a new provider. Up to 100 providers
+are kept, and the least recently used one is dropped beyond that; set the JVM system property
+`unitycatalog.oauth.tokenProviders.cache.maxSize` to change the limit.
+
+Only one caller renews a provider's token at a time. While the current token is still valid, other
+callers keep using it instead of waiting. If renewing fails, the provider keeps using the current
+token, logs a warning, and tries again after 5 seconds. Callers only wait for a renewal, and only
+see its failure, once the token has expired.
 
 ## Using Google Identity with Unity Catalog UI
 
