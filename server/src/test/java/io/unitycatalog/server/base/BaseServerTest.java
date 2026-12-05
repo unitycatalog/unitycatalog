@@ -1,7 +1,5 @@
 package io.unitycatalog.server.base;
 
-import static java.nio.file.StandardCopyOption.REPLACE_EXISTING;
-
 import com.linecorp.armeria.server.ServerPortBindException;
 import io.unitycatalog.server.UnityCatalogServer;
 import io.unitycatalog.server.persist.utils.FileOperations;
@@ -12,14 +10,18 @@ import io.unitycatalog.server.testdatabase.TempDatabase;
 import io.unitycatalog.server.testdatabase.TestDatabase;
 import io.unitycatalog.server.utils.ServerProperties;
 import io.unitycatalog.server.utils.ServerProperties.Property;
+import io.unitycatalog.server.utils.TestUtils;
 import java.io.IOException;
 import java.net.ServerSocket;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.Properties;
+import java.util.concurrent.Callable;
 import java.util.concurrent.CompletionException;
+import java.util.function.Consumer;
 import java.util.stream.Stream;
 import lombok.SneakyThrows;
+import org.hibernate.Session;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.io.TempDir;
@@ -48,7 +50,7 @@ public abstract class BaseServerTest {
 
   /**
    * The server's configuration folder for this test, used instead of the shared {@code etc/conf}
-   * because the server writes {@code certs.json} and {@code token.txt} there on every start.
+   * because the server reads, and may generate, its signing keys there.
    */
   @TempDir protected Path configurationFolder;
 
@@ -87,6 +89,16 @@ public abstract class BaseServerTest {
         Property.EXTERNAL_LOCAL_ROOTS.getKey(), testDirectoryRoot.toString());
   }
 
+  /**
+   * Sets the key that encrypts the secrets of {@code s3_compatible_access_key} credentials, which a
+   * server needs to create them. Unset by default, as on a server; call it from {@link
+   * #setUpProperties()} in tests that need it.
+   */
+  protected void setCredentialEncryptionKey() {
+    serverProperties.setProperty(
+        Property.CREDENTIAL_ENCRYPTION_KEY.getKey(), TestUtils.CREDENTIAL_ENCRYPTION_KEY);
+  }
+
   protected void setUpCredentialOperations(ServerProperties serverProperties) {}
 
   /**
@@ -100,6 +112,11 @@ public abstract class BaseServerTest {
   @SneakyThrows
   @BeforeEach
   public void setUp() {
+    if (unityCatalogServer != null) {
+      throw new IllegalStateException(
+          "setUp() ran twice in one test, starting a second server: override setUp() instead of "
+              + "calling it from another @BeforeEach method");
+    }
     if (serverConfig == null) {
       throw new IllegalArgumentException("Server config is required");
     }
@@ -136,11 +153,9 @@ public abstract class BaseServerTest {
       }
       signingKeysFolder = folder;
     }
-    // Replace: setUp() runs twice in one test when a subclass declares another @BeforeEach method
-    // that calls super.setUp(), instead of overriding setUp().
     try (Stream<Path> keys = Files.list(signingKeysFolder)) {
       for (Path key : keys.toList()) {
-        Files.copy(key, target.resolve(key.getFileName()), REPLACE_EXISTING);
+        Files.copy(key, target.resolve(key.getFileName()));
       }
     }
   }
@@ -205,5 +220,11 @@ public abstract class BaseServerTest {
       // Null out so tearDown is idempotent if a subclass @AfterEach also invokes it.
       unityCatalogServer = null;
     }
+  }
+
+  /** Races {@code operation} against an uncommitted write; see {@link TestDatabase}. */
+  protected <T> T runBlockedByHeldWrite(Consumer<Session> heldWrite, Callable<T> operation)
+      throws Exception {
+    return testDatabase.runBlockedByHeldWrite(heldWrite, operation);
   }
 }

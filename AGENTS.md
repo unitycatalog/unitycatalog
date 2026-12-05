@@ -18,7 +18,7 @@ These are the non-negotiables. The rest of this file makes them concrete.
 
 ## Build, test, format, generate
 
-Unity Catalog is a JVM project, and mostly Java: the server, the Java client, the Hadoop connector, and the CLI are Java, while Scala 2.13 is used only for the sbt build and part of the Spark connector. (The Python client and the `ai/` library are Python; the UI is TypeScript.) A single JDK 17 toolchain compiles and runs all the JVM code, so install JDK 17 and point `JAVA_HOME` at it. Always use the bundled launcher `build/sbt`, not a system `sbt`. Scope a task to one module with `module/task` (for example `server/test`).
+Unity Catalog is a JVM project, and mostly Java: the server, the Java client, the Hadoop connector, and the CLI are Java, while Scala 2.13 is used only for the sbt build and part of the Spark connector. (The Python client and the `ai/` library are Python; the UI is TypeScript.) A single JDK toolchain compiles and runs all the JVM code. JDK 17 is the baseline, and CI also runs the tests on JDK 21 and 25, so install one of them (17 matches most CI rows) and point `JAVA_HOME` at it. Always use the bundled launcher `build/sbt`, not a system `sbt`. Scope a task to one module with `module/task` (for example `server/test`).
 
 ```bash
 build/sbt clean compile                 # compile everything, no tests
@@ -44,7 +44,7 @@ cd ui && yarn install && yarn start
 
 Java follows the Google Java Format (a format check runs in CI; run `build/sbt javafmtAll` before pushing). Scala follows the Apache Spark Scala Style Guide. The UI has its own format check (`yarn test:format` in `ui/`).
 
-**CI checks a pull request must satisfy:** unit tests across an engine/format matrix (currently Spark 4.0/4.1/4.2 with the pinned Delta release, plus informational non-blocking runs against a Delta development snapshot; the primary combination also runs license and connector tests), the Java and UI format checks, the cross-Spark build, and the Python client generation and tests. The development-snapshot runs do not block, but a failure there signals an upcoming incompatibility worth understanding.
+**CI checks a pull request must satisfy:** unit tests across an engine/format matrix (currently Spark 4.0/4.1/4.2 with the pinned Delta release, plus informational non-blocking runs against a Delta development snapshot; the primary combination also runs license and connector tests; rows run on JDK 17, except the MySQL row on JDK 21 and the PostgreSQL row on JDK 25 (Spark 4.2)), the Java and UI format checks, the cross-Spark build, and the Python client generation and tests. The development-snapshot runs do not block, but a failure there signals an upcoming incompatibility worth understanding.
 
 CI does not always start automatically. A pull request from a fork (the usual path for contributors who are not project members with push access) needs a maintainer or reviewer to approve and trigger the workflow runs, especially for a contributor's first PR; do not be surprised if checks stay unstarted until someone kicks them off during review. All required checks must still pass before a PR can be merged.
 
@@ -86,6 +86,7 @@ Key points: HTTP verb annotations (`@Post`, `@Get`, `@Patch`, `@Delete`) with `@
 | `connectors/spark/` | The Apache Spark connector (Scala). |
 | `connectors/hadoop/` | The Hadoop connector. |
 | `examples/cli/` | The `uc` command-line client. |
+| `examples/sample-database/` | Builds the sample H2 database (`etc/db/h2db.mv.db`) that the quickstart examples use. |
 | `integration-tests/` | Cross-module and end-to-end tests. |
 | `ui/` | The web UI (React, built with Yarn / Node). |
 | `docs/` | User documentation, published with MkDocs (`mkdocs.yml`). |
@@ -94,7 +95,7 @@ Key points: HTTP verb annotations (`@Post`, `@Get`, `@Patch`, `@Delete`) with `@
 
 Server internal packages (`server/src/main/java/io/unitycatalog/server/`): `service/` (request handlers), `persist/` (repositories, DAOs, transactions), `auth/` (authorization), `security/` (authentication: JWT and security context), `delta/` (Delta integration), `exception/` (error types and handlers), `utils/` (config and shared helpers). Tests mirror this under `server/src/test/...`, with `base/` holding the shared test base classes (`BaseServerTest`, `BaseCRUDTest`) and per-domain extensions.
 
-sbt projects: `server`, `serverShaded`, `client`, `pythonClient`, `controlApi`, generated model projects (`serverModels`, `controlModels`), `apiDocs`, `cli`, `spark`, `hadoop`, `integrationTests`, and the aggregate `root`.
+sbt projects: `server`, `serverShaded`, `client`, `pythonClient`, `controlApi`, generated model projects (`serverModels`, `controlModels`), `apiDocs`, `cli`, `sampleDatabase`, `spark`, `hadoop`, `integrationTests`, and the aggregate `root`.
 
 ## Domain and authorization model
 
@@ -147,7 +148,12 @@ Conventions:
 
 - **Read paths pass `readOnly = true`; write paths pass `false`.** A path that needs a specific isolation level passes it explicitly; it applies to that transaction only, and Hikari resets it when the connection returns to the pool.
 - **DAOs extend `IdentifiableDAO`** (UUID id plus name), are annotated `@Entity @Table(name = "uc_...")`, use Lombok (`@Getter @Setter @SuperBuilder @NoArgsConstructor @AllArgsConstructor`), and expose static `from(XInfo)` and instance `toXInfo()` converters. Keep business logic out of DAOs.
-- **Backends:** H2 by default (embedded, file-based). MySQL and PostgreSQL are supported for a persistent deployment, configured in `etc/conf/hibernate.properties` (point at your database and add the JDBC driver); see `docs/server/deployment.md`. Hibernate is configured in `persist/utils/HibernateConfigurator`. Tests run on H2 by default; `build/sbt -J-Xmx6G testPostgres18` or `testMySQL8` (or `UC_TEST_DATABASE=POSTGRES_18` / `MYSQL_8`) runs them on PostgreSQL 18 or MySQL 8.4 in Docker, each test on its own database, and fails rather than skips when Docker is not available. When adding schema, keep any index or column change safe across a server restart on an existing database, and portable across all three backends.
+- **Backends:** H2 by default (embedded, file-based). MySQL and PostgreSQL are supported for a persistent deployment, configured in `etc/conf/hibernate.properties` (point at your database and add the JDBC driver); see `docs/server/deployment.md`. Hibernate is configured in `persist/utils/HibernateConfigurator`. Tests run on H2 by default; `build/sbt -J-Xmx6G testPostgres18` or `testMySQL8` (or `UC_TEST_DATABASE=POSTGRES_18` / `MYSQL_8`) runs them on PostgreSQL 18 or MySQL 8.4 in Docker, each test on its own database, and fails rather than skips when Docker is not available. When adding schema, keep any index or column change safe across a server restart on an existing database, and portable across H2, MySQL and PostgreSQL. A schema change:
+  - is a new Flyway step for each database under `server/src/main/resources/db/migration/{h2,postgresql,mysql}/`, numbered after the last one; never edit a merged step or its effect file;
+  - is checked for step order against the PR's base by `dev/check-migration-steps.sh`, so two open PRs can each pass with steps out of order: just before a PR that adds a step merges, rebase it or merge main into it so its step is numbered above every merged one (or turn on the branch protection "Require branches to be up to date before merging"); a release branch (`branch-*`) takes no new steps, so add them on main;
+  - holds one SQL statement per step; `MigrationStepRulesTest` (run with `UC_TEST_MIGRATION_CHECKS=true`) holds the rules for what a step may change (adding a Java enum constant on PostgreSQL replaces the column's CHECK constraint, in one `ALTER TABLE ... DROP CONSTRAINT k, ADD CONSTRAINT k CHECK (c IN (...))` that keeps every value);
+  - comes with an effect file per database, `server/src/main/resources/schema-effects/{h2,postgresql,mysql}/V<n>.txt`, written by `build/sbt updateSchemaDumps` (PostgreSQL and MySQL need Docker), which only writes them: run the tests with `UC_TEST_MIGRATION_CHECKS=true` afterwards to check them; check it in with the step;
+  - matches the entities: `BaselineMatchesEntitiesTest` (also run with `UC_TEST_MIGRATION_CHECKS=true`) compares the schema the steps build with the one Hibernate builds from the entities.
 - **Enforce invariants at the database level** (unique constraints) rather than only in code, where duplicate creation or races are possible.
 
 ## Error handling
@@ -186,6 +192,15 @@ Server configuration is read through `ServerProperties` (`server/src/main/java/i
 - **Spark connector** (`connectors/spark`, Scala): entry point `io.unitycatalog.spark.UCSingleCatalog` (extends Spark's `StagingTableCatalog`), which talks to the server through the Java client. Connector changes must hold up across the supported Spark and Delta versions (see the CI matrix); do not rely on a single-version assumption.
 - **CLI** (`examples/cli`): the `uc` command, built on the Java client.
 
+## Adding a new data type
+
+Adding a column or function type touches the following layers, in dependency order:
+
+- **OpenAPI & migrations:** append to the end of `ColumnTypeName` in `api/all.yaml` (never insert in the middle—`uc_functions` and `uc_function_params` persist it as JPA ordinals) and run `build/sbt generate`. Widen the ordinal `CHECK` constraints across H2, PostgreSQL, and MySQL in new Flyway steps (add wider before dropping narrower), then run `build/sbt updateSchemaDumps` (see "Persistence and transactions").
+- **Server APIs:** map the type in `utils/ColumnUtils.java` (and `service/delta/DeltaSchemaEvolutionValidator.java` if wire normalization matters) for the UC Delta API, and in `service/iceberg/IcebergSchemaConverter.java` for Iceberg REST (rejecting unsupported type parameters explicitly).
+- **Spark connector (`connectors/spark/`):** update `UCColumnConversions.java` and `UCSingleCatalog.scala`. Put types that only exist in newer Spark versions behind `src/main/scala-shims/` (`project/spark-versions.json`) and test across all supported Spark versions.
+- **CLI, UI, and docs:** update `examples/cli/` (`CliUtils`, `DeltaKernelUtils`, `DeltaKernelReadUtils`), `ui-new/` (`proto/uc/v1/common.proto`, `server/src/mapping.rs`), `ui/src/types/api/catalog.gen.ts` (`bun run generate:catalog`), and `docs/usage/`.
+
 ## Coding conventions
 
 Concrete review expectations for this repository:
@@ -209,6 +224,8 @@ Concrete review expectations for this repository:
 - **Cover the branches.** Every new branch, error path, and boundary (empty, zero, negative, invalid, concurrent) needs a case. For combinations of boolean conditions, cover the combinations, not just one. Test both the enabled and disabled paths of any flag or capability that guards behavior.
 - **Do not generate test bloat; reuse setup.** Do not add heavy tests for trivial data-holder classes with no logic. Do not repeat identical setup in every method: hoist shared setup into `@BeforeEach` and extend the shared base test classes (`BaseServerTest`, `BaseCRUDTest`) rather than re-creating their scaffolding, and reserve `@BeforeAll` for a genuinely immutable, expensive fixture. Collapse several near-identical cases that do not mutate state into one parameterized test, or one method that walks a list of input/expected pairs, instead of copy-pasting a method per input. Object, client, and server setup is expensive, and slow or bloated suites get flagged in review.
 - **Stack:** JUnit 5 (`@BeforeEach`/`@AfterEach`/`@TempDir`), servers bound to a random port per test, schema reset between tests. Integration tests spanning server plus a client or connector go in `integration-tests/`.
+- **Leave the checkout clean.** A test writes files under `@TempDir` or `target/`, never elsewhere in the repository; the unit test CI action fails when the tests leave a new or changed file that git does not ignore. Under any `etc/conf` it is stricter: it also fails on a new file that git ignores, such as the signing keys and `token.txt` a server writes, and on an edited or deleted tracked file; give a test server its own `configurationFolder` under `@TempDir`, as `BaseServerTest` and `TestServer.start` do. A test that starts a child JVM with the test classpath passes on `-Djacoco-agent.destfile` when it is set, or the child writes `jacoco.exec` to the working directory.
+- **S3-compatible storage:** `s3://` paths in tests use emulated storage by default. `build/sbt testMinIO` (also `testSeaweedFS`, `testRustFS`, `testCeph`, `testGarage`, `testCephStaticKey` and `testGarageStaticKey`, or `UC_TEST_STORAGE=<storage>`, one of `SupportedStorage`) runs every project's tests on that storage in Docker; tests that need real storage skip without it, and `S3CompatibleCredentialScopeTest` also skips on storage without STS, whose keys carry no session policy.
 
 ## Contribution workflow
 

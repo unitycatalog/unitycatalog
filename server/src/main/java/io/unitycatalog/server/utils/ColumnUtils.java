@@ -4,6 +4,7 @@ import com.fasterxml.jackson.annotation.JsonProperty;
 import com.fasterxml.jackson.annotation.JsonSetter;
 import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import io.delta.kernel.types.GeographyType;
 import io.unitycatalog.server.delta.model.DeltaArrayType;
 import io.unitycatalog.server.delta.model.DeltaDataType;
 import io.unitycatalog.server.delta.model.DeltaDecimalType;
@@ -26,7 +27,10 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
+import java.util.TreeSet;
 import java.util.function.Function;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 import java.util.stream.Collectors;
 
 public class ColumnUtils {
@@ -37,6 +41,7 @@ public class ColumnUtils {
           put("LONG", "bigint");
           put("SHORT", "smallint");
           put("BYTE", "tinyint");
+          put("NULL", "void");
         }
       };
 
@@ -44,6 +49,7 @@ public class ColumnUtils {
       new HashMap<String, String>() {
         {
           put("INT", "integer");
+          put("NULL", "void");
         }
       };
 
@@ -51,6 +57,14 @@ public class ColumnUtils {
     return typeNameVsTypeText.getOrDefault(
         typeName.getValue(), typeName.getValue().toLowerCase(Locale.ROOT));
   }
+
+  // Geo type strings as Delta Kernel parses them: geometry[(<crs>)] and
+  // geography[(<crs>[, <algorithm>]) | (<algorithm>)]. A CRS is <authority>:<code>.
+  private static final Pattern GEOMETRY_TYPE =
+      Pattern.compile("geometry(?:\\(\\s*(\\w+:-?\\w+)\\s*\\))?");
+  private static final Pattern GEOGRAPHY_TYPE =
+      Pattern.compile("geography(?:\\(\\s*(?:(\\w+:-?\\w+)(?:\\s*,\\s*(\\w+))?|(\\w+))\\s*\\))?");
+  private static final Set<String> GEOGRAPHY_ALGORITHMS = GeographyType.VALID_ALGORITHMS;
 
   static String getTypeJson(
       ColumnTypeName typeName, String columnName, boolean isNullable, String precisionAndScale) {
@@ -195,6 +209,24 @@ public class ColumnUtils {
           String.format(
               "field nullable %s does not match column nullable %s",
               field.getNullable(), column.getNullable()));
+    }
+  }
+
+  /**
+   * Rejects a column that lacks {@code type_text}, {@code type_name} or {@code position}, which
+   * {@link ColumnInfoDAO#from} needs to store it. Call it after {@link #validateTypeJson}, which
+   * rejects a null column; this method does not check for one.
+   */
+  public static void validateRequiredFields(ColumnInfo column) {
+    requireColumnField(column, column.getTypeText(), "type_text");
+    requireColumnField(column, column.getTypeName(), "type_name");
+    requireColumnField(column, column.getPosition(), "position");
+  }
+
+  private static void requireColumnField(ColumnInfo column, Object value, String field) {
+    if (value == null) {
+      throw new BaseException(
+          ErrorCode.INVALID_ARGUMENT, field + " is required for column " + column.getName() + ".");
     }
   }
 
@@ -387,10 +419,12 @@ public class ColumnUtils {
   }
 
   /**
-   * Render a {@link DeltaDataType} as a Spark-style catalog string -- the same format produced by
-   * {@code org.apache.spark.sql.types.DataType#catalogString}. Primitives go through the shared
-   * {@link #typeNameVsTypeText} override map (so {@code long}→{@code bigint}, {@code
-   * integer}→{@code int}, etc.); decimals include precision/scale; array/map/struct recurse.
+   * Render a {@link DeltaDataType} as a catalog string -- matching {@code
+   * org.apache.spark.sql.types.DataType#catalogString} for standard types, and canonical Delta form
+   * for geo types (e.g. {@code geometry(OGC:CRS84)}, {@code geography(OGC:CRS84, spherical)}).
+   * Primitives go through the shared {@link #typeNameVsTypeText} override map (so {@code
+   * long}→{@code bigint}, {@code integer}→{@code int}, etc.); decimals include precision/scale;
+   * array/map/struct recurse.
    *
    * @throws BaseException with {@code INVALID_ARGUMENT} if {@code type} (or any nested element /
    *     key / value / field type) is an unsupported Delta primitive -- this method delegates the
@@ -420,7 +454,9 @@ public class ColumnUtils {
       }
       return sb.append(">").toString();
     }
-    return getTypeText(resolveColumnTypeName(type));
+    ColumnTypeName typeName = resolveColumnTypeName(type);
+    boolean isGeo = typeName == ColumnTypeName.GEOMETRY || typeName == ColumnTypeName.GEOGRAPHY;
+    return isGeo ? canonicalGeoTypeText(type.getType()) : getTypeText(typeName);
   }
 
   private static String extractComment(DeltaStructField field) {
@@ -438,23 +474,20 @@ public class ColumnUtils {
     if (type instanceof DeltaMapType) return ColumnTypeName.MAP;
     if (type instanceof DeltaStructType) return ColumnTypeName.STRUCT;
     // DeltaPrimitiveType: the discriminator string IS the primitive name. The accepted set is the
-    // closed list of Delta-protocol primitives -- Kernel's BasePrimitiveType registry. Reject
-    // with INVALID_ARGUMENT for anything else; the server-side ColumnTypeName enum has no
+    // closed list of Delta-protocol primitives plus Spark's "void" (stored as ColumnTypeName.NULL).
+    // Reject with INVALID_ARGUMENT for anything else; the server-side ColumnTypeName enum has no
     // UNKNOWN_DEFAULT_OPEN_API sentinel (OpenAPI generator adds it only for clients).
     //
     // Not handled, and why:
     //   - INTERVAL: not a Delta primitive.
-    //   - NULL ("void" in Spark JSON): UCSingleCatalog has a NullType branch because it runs
-    //     upstream of Delta's NullType-drop -- a user's CREATE TABLE can carry NullType and UC
-    //     stores it before Delta strips it on write (SchemaUtils.dropNullTypeColumns). Delta runs
-    //     downstream: Spark-Delta clients have already dropped NullType before sending, and
-    //     Kernel rejects "void" on read (DataTypeJsonSerDe.voidTypeEncountered). No conforming
-    //     Delta wire payload contains it.
     //   - CHAR / UDT: Spark's Delta writer normalizes CHAR/VARCHAR to STRING (via
     //     CharVarcharUtils) and unwraps UDTs to their underlying sqlType before persisting, so
     //     Delta clients never send "char(n)" or {"type":"udt",...}.
     //   - TABLE_TYPE: UC-internal (foreign tables); doesn't flow over the Delta wire.
     String primitive = type.getType();
+    // Geo type strings carry CRS/algorithm parameters, so match them before the literal switch.
+    ColumnTypeName geoType = resolveGeoTypeName(primitive);
+    if (geoType != null) return geoType;
     return switch (primitive) {
       case "boolean" -> ColumnTypeName.BOOLEAN;
       case "byte" -> ColumnTypeName.BYTE;
@@ -469,10 +502,59 @@ public class ColumnUtils {
       case "string" -> ColumnTypeName.STRING;
       case "binary" -> ColumnTypeName.BINARY;
       case "variant" -> ColumnTypeName.VARIANT;
+      case "void" -> ColumnTypeName.NULL;
       default ->
           throw new BaseException(
               ErrorCode.INVALID_ARGUMENT, "Unsupported Delta primitive type: " + primitive);
     };
+  }
+
+  /**
+   * Returns {@code GEOMETRY} or {@code GEOGRAPHY} if {@code primitive} is a geo type string, null
+   * if it is not one.
+   *
+   * @throws BaseException with {@code INVALID_ARGUMENT} for a geography algorithm Delta does not
+   *     define.
+   */
+  public static ColumnTypeName resolveGeoTypeName(String primitive) {
+    if (GEOMETRY_TYPE.matcher(primitive).matches()) return ColumnTypeName.GEOMETRY;
+    Matcher geography = GEOGRAPHY_TYPE.matcher(primitive);
+    if (!geography.matches()) return null;
+    String algorithm = geography.group(2) != null ? geography.group(2) : geography.group(3);
+    if (algorithm != null && !GEOGRAPHY_ALGORITHMS.contains(algorithm.toLowerCase(Locale.ROOT))) {
+      throw new BaseException(
+          ErrorCode.INVALID_ARGUMENT,
+          "Unsupported geography algorithm: "
+              + algorithm
+              + ". Expected one of "
+              + new TreeSet<>(GEOGRAPHY_ALGORITHMS));
+    }
+    return ColumnTypeName.GEOGRAPHY;
+  }
+
+  private static String canonicalGeoTypeText(String primitive) {
+    Matcher geometry = GEOMETRY_TYPE.matcher(primitive);
+    if (geometry.matches()) {
+      String crs = geometry.group(1);
+      return crs == null ? "geometry" : "geometry(" + crs + ")";
+    }
+    Matcher geography = GEOGRAPHY_TYPE.matcher(primitive);
+    if (geography.matches()) {
+      String crs = geography.group(1);
+      String algorithm = geography.group(2) != null ? geography.group(2) : geography.group(3);
+      String lowerAlg = algorithm == null ? null : algorithm.toLowerCase(Locale.ROOT);
+      if (crs != null && lowerAlg != null) {
+        return "geography(" + crs + ", " + lowerAlg + ")";
+      }
+      if (crs != null) {
+        return "geography(" + crs + ")";
+      }
+      if (lowerAlg != null) {
+        return "geography(" + lowerAlg + ")";
+      }
+      return "geography";
+    }
+    throw new IllegalArgumentException("Not a valid geo type string: " + primitive);
   }
 
   /**
