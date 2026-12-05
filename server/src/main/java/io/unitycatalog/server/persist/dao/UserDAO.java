@@ -13,12 +13,16 @@ import lombok.Getter;
 import lombok.NoArgsConstructor;
 import lombok.Setter;
 import lombok.experimental.SuperBuilder;
+import org.hibernate.annotations.ColumnDefault;
 
 @Entity
 @Table(
     name = "uc_users",
     uniqueConstraints = {
-      @UniqueConstraint(name = "uc_users_external_id_key", columnNames = "external_id")
+      @UniqueConstraint(name = "uc_users_external_id_key", columnNames = "external_id"),
+      @UniqueConstraint(
+          name = "uc_users_link_key",
+          columnNames = {"link_issuer", "link_claim", "link_value"})
     })
 // Lombok annotations
 @Getter
@@ -46,6 +50,34 @@ public class UserDAO extends IdentifiableDAO {
   @Column(name = "picture_url")
   private String pictureUrl;
 
+  @Column(name = "idp_name")
+  private String idpName;
+
+  @Column(name = "owner", nullable = false)
+  @ColumnDefault("'admin'")
+  private String owner;
+
+  // The identity provider identity this row is linked to in external mode; see UserLink.
+  @Column(name = "link_issuer")
+  private String linkIssuer;
+
+  @Column(name = "link_claim", length = 16)
+  private String linkClaim;
+
+  @Column(name = "link_value")
+  private String linkValue;
+
+  // The issuer this row is pinned to: a block with an issuer pattern links only the rows pinned to
+  // the token's issuer. Unlike the link, it survives a reactivation.
+  @Column(name = "pinned_issuer")
+  private String pinnedIssuer;
+
+  // When SCIM last reactivated the row, in epoch seconds: an instant, unlike a wall-clock
+  // timestamp, so it compares with a token's iat in any JVM zone. A token issued before it can't
+  // use the row.
+  @Column(name = "reactivated_epoch_second")
+  private Long reactivatedEpochSecond;
+
   public static UserDAO from(User user) {
     return UserDAO.builder()
         .id(UUID.fromString(user.getId()))
@@ -54,6 +86,9 @@ public class UserDAO extends IdentifiableDAO {
         .externalId(user.getExternalId())
         .state(user.getState().name())
         .pictureUrl(user.getPictureUrl())
+        .idpName(user.getIdpName())
+        .owner(user.getOwner())
+        .pinnedIssuer(user.getIssuer())
         .createdAt(new Date(user.getCreatedAt()))
         .updatedAt(user.getUpdatedAt() == null ? null : new Date(user.getUpdatedAt()))
         .build();
@@ -67,6 +102,9 @@ public class UserDAO extends IdentifiableDAO {
         .externalId(getExternalId())
         .state(User.StateEnum.fromValue(getState()))
         .pictureUrl(getPictureUrl())
+        .idpName(getIdpName())
+        .owner(getOwner())
+        .issuer(getPinnedIssuer())
         .createdAt(getCreatedAt().getTime())
         .updatedAt(getUpdatedAt() == null ? null : getUpdatedAt().getTime());
   }

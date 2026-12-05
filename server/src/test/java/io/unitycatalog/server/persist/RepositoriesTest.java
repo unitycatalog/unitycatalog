@@ -39,6 +39,7 @@ import io.unitycatalog.server.testdatabase.TempDatabase;
 import io.unitycatalog.server.testdatabase.TestDatabase;
 import io.unitycatalog.server.utils.Constants;
 import io.unitycatalog.server.utils.CooperativeDeadline;
+import io.unitycatalog.server.utils.IdentityUtils;
 import io.unitycatalog.server.utils.NormalizedURL;
 import io.unitycatalog.server.utils.ServerProperties;
 import io.unitycatalog.server.utils.ServerProperties.Property;
@@ -217,6 +218,7 @@ class RepositoriesTest {
                   .id(UUID.randomUUID())
                   .name("owner@localhost")
                   .email("owner@localhost")
+                  .owner(IdentityUtils.ADMIN_OWNER)
                   .state("ENABLED")
                   .createdAt(new Date())
                   .build());
