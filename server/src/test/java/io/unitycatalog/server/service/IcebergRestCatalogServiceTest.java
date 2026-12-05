@@ -60,6 +60,7 @@ import org.apache.iceberg.PartitionSpec;
 import org.apache.iceberg.Schema;
 import org.apache.iceberg.SnapshotRefType;
 import org.apache.iceberg.TableMetadata;
+import org.apache.iceberg.TableMetadataParser;
 import org.apache.iceberg.TableProperties;
 import org.apache.iceberg.UpdateRequirement;
 import org.apache.iceberg.aws.s3.S3FileIOProperties;
@@ -947,6 +948,52 @@ public class IcebergRestCatalogServiceTest {
 
     assertThat(error.code()).isEqualTo(500);
     verifyNothingWritten();
+  }
+
+  @Test
+  public void updateTableOfStoredMetadataIcebergCannotUpdateIsAServerError() {
+    // Iceberg reads a file that lists an encryption key twice, but cannot start an update from it.
+    String key = "{\"key-id\":\"k\",\"encrypted-key-metadata\":\"AA==\"}";
+    String json =
+        TableMetadataParser.toJson(
+                TableMetadata.newTableMetadata(
+                    SCHEMA, PartitionSpec.unpartitioned(), TABLE_LOCATION, Map.of()))
+            .replaceFirst("\\{", "{\"encryption-keys\":[" + key + "," + key + "],");
+    givenTable(TableMetadataParser.fromJson(json));
+    UpdateTableRequest request =
+        new UpdateTableRequest(
+            List.of(), List.of(new MetadataUpdate.SetProperties(Map.of("k", "v"))));
+
+    ErrorResponse error =
+        icebergErrorResponse(
+            catchThrowable(() -> service.updateTable("cat", "ns", "tbl", request)));
+
+    assertThat(error.code()).isEqualTo(500);
+    assertThat(error.type()).isEqualTo("ServiceFailureException");
+    assertThat(error.message()).isEqualTo("Could not update this table");
+    verifyNothingWritten();
+  }
+
+  @Test
+  public void stagedCreateCommitOfAnUnsupportedFormatVersionIsABadRequest() {
+    UpdateTableRequest staged = stagedCreateCommit();
+    UpdateTableRequest request =
+        new UpdateTableRequest(
+            staged.requirements(),
+            Stream.concat(
+                    Stream.of(new MetadataUpdate.UpgradeFormatVersion(Integer.MAX_VALUE)),
+                    staged.updates().stream())
+                .toList());
+
+    ErrorResponse error =
+        icebergErrorResponse(
+            catchThrowable(() -> service.updateTable("cat", "ns", "tbl", request)));
+
+    assertThat(error.code()).isEqualTo(400);
+    assertThat(error.type()).isEqualTo("BadRequestException");
+    assertThat(error.message()).contains("unsupported format version");
+    verify(metadataService, never()).writeTableMetadata(any(), any(), any());
+    verify(tableRepository, never()).createTableForIceberg(any(), any());
   }
 
   @Test
