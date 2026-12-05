@@ -393,9 +393,9 @@ public class SimpleLocalFileIO implements DelegateFileIO {
   }
 
   /**
-   * Returns the local path the file system opens for a location. The location is normalized first,
-   * which rejects an escape that would change the path when decoded (e.g. {@code ..%2F}), so the
-   * path checked is the path opened.
+   * Returns the path the filesystem opens. Absolute filesystem paths keep their literal characters.
+   * URLs are normalized first, which rejects an escape that changes path segments when decoded
+   * (e.g. {@code ..%2F}), so the path checked is the path opened.
    *
    * @throws BaseException with {@code INVALID_ARGUMENT} if the location is not one plain path
    */

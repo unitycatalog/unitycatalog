@@ -210,6 +210,7 @@ schema can use a parent raw storage root if its generated storage directory is d
 applies when cleanup below the raw root is still pending; the root itself grants no path access. Path
 credentials remain blocked for the retired directory and its ancestors and descendants, because
 credentials for an ancestor could allow writes into the retired directory.
+Credential and allocation checks compare decoded cloud identities for registered storage and cleanup reservations.
 Path credentials also reject ancestors and descendants of pending cleanup for every resource type,
 including volumes. These checks apply with authorization enabled or disabled.
 

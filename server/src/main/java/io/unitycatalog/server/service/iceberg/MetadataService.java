@@ -126,6 +126,7 @@ public class MetadataService {
       tableLocation.validateNewCloudStoragePath();
       validateMetadataLocation(tableLocation, storageRoot);
       validateMetadataLocation(metadataLocation, tableLocation);
+      validateTableMetadataLocation(metadata, tableLocation);
       validateTableLocation.accept(tableLocation);
       TableMetadata validated = validateRegistrationFiles(metadata, tableLocation, fileIO);
       CooperativeDeadline.checkRequestCancelled();
@@ -174,10 +175,7 @@ public class MetadataService {
             TableProperties.OBJECT_STORE_PATH)) {
       String location = metadata.properties().get(property);
       if (location != null) {
-        validateRegistrationLocation(
-            location,
-            tableLocation,
-            /* isDirectory= */ !property.equals(TableProperties.WRITE_METADATA_LOCATION));
+        validateRegistrationLocation(location, tableLocation, /* isDirectory= */ true);
       }
     }
     metadata

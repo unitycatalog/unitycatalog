@@ -200,10 +200,10 @@ public class ExternalLocationUtils {
   }
 
   /**
-   * Rejects cleanup reservations and conflicting Azure identities before credentials are vended, in
-   * either authorization mode.
+   * Rejects cleanup reservations, registered-storage aliases, and conflicting Azure identities
+   * before credentials are vended, in either authorization mode.
    *
-   * @param url the path after cloud credential-request syntax validation
+   * @param url the normalized request path
    */
   public void validatePathAccess(NormalizedURL url) {
     TransactionManager.executeWithTransaction(
@@ -1112,7 +1112,7 @@ public class ExternalLocationUtils {
         session, parents, NormalizedURL.from(location.getUrl()), Optional.of(location.getId()));
   }
 
-  /** Filesystem aliases and legacy Azure escapes can hide an occupied storage directory. */
+  /** Filesystem aliases and decoded cloud escapes can hide an occupied storage directory. */
   private static void validateNoRegistrationAliases(Session session, NormalizedURL path) {
     List<DaoClassInfo> types =
         Stream.concat(

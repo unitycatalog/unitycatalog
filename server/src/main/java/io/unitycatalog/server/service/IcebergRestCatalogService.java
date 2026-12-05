@@ -659,9 +659,10 @@ public class IcebergRestCatalogService extends AuthorizedService implements Regi
             root ->
                 fileOperations.getFileIO(
                     root, READ_ONLY, tableRepository.getRegistrationLocationCredential(storage)));
+    NormalizedURL tableLocation = MetadataService.registrationMetadataLocation(metadata.location());
     Map<String, String> config =
         tableConfigService.getTableConfig(
-            MetadataService.registrationMetadataLocation(metadata.location()),
+            tableLocation,
             READ_WRITE,
             credentialsEndpoint(catalog, namespace, request.name()),
             tableRepository.getRegistrationLocationCredential(storage));
@@ -675,8 +676,7 @@ public class IcebergRestCatalogService extends AuthorizedService implements Regi
                 .tableType(TableType.MANAGED)
                 .dataSourceFormat(DataSourceFormat.ICEBERG)
                 .columns(IcebergSchemaConverter.toColumnInfos(metadata.schema()))
-                .storageLocation(
-                    MetadataService.registrationMetadataLocation(metadata.location()).toString())
+                .storageLocation(tableLocation.toString())
                 .properties(metadata.properties()),
             metadataLocation,
             storage);

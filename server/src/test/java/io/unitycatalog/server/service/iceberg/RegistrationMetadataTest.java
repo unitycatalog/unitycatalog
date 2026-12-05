@@ -125,8 +125,7 @@ class RegistrationMetadataTest {
         (ObjectNode) new ObjectMapper().readTree(TableMetadataParser.toJson(metadata));
     String decoded = metadataDir.resolve("00000-a.metadata.json").toString();
     json.put("location", root.toString());
-    json.putObject("properties")
-        .put(TableProperties.WRITE_METADATA_LOCATION, metadataDir.toString());
+    json.putObject("properties").put(TableProperties.WRITE_METADATA_LOCATION, metadataDir + "/");
     json.putArray("metadata-log").addObject().put("timestamp-ms", 1L).put("metadata-file", decoded);
     Path pointer = metadataDir.resolve("00001-b.metadata.json");
     Files.writeString(pointer, json.toString());
@@ -142,6 +141,8 @@ class RegistrationMetadataTest {
     assertThat(Files.readString(pointer)).isEqualTo(json.toString());
     NormalizedURL canonicalRoot = NormalizedURL.from(root.toUri());
     NormalizedURL next = MetadataService.newMetadataLocation(registered, 2, canonicalRoot);
+    when(operations.getFileIO(any(), any()))
+        .thenAnswer(invocation -> operations.getFileIO(invocation.getArgument(0)));
     service.writeTableMetadata(registered, next, canonicalRoot);
     assertThat(service.readTableMetadata(next, canonicalRoot).location())
         .isEqualTo(root.toString());

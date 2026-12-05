@@ -642,8 +642,10 @@ public class ExternalLocationUtilsTest {
             root + "/retired");
     session.getTransaction().commit();
     assertThat(externalLocationUtils.getMapResourceIdsForPath(root, true)).isEmpty();
+    session.beginTransaction();
     ExternalLocationUtils.validateNotOverlapWithRegisteredTables(
         session, NormalizedURL.from(root + "/__unitystorage/catalogs/" + UUID.randomUUID()));
+    session.getTransaction().commit();
     assertPendingCleanupDenied(() -> externalLocationUtils.validatePathAccess(root));
   }
 

@@ -199,7 +199,11 @@ public class IcebergRegisterTableTest extends BaseServerTest {
       }
       original = source.operations().current();
     }
-    Path file = Path.of(NormalizedURL.from(original.metadataFileLocation()).toUri());
+    Path file =
+        Path.of(
+            io.unitycatalog.server.service.iceberg.MetadataService.registrationMetadataLocation(
+                    original.metadataFileLocation())
+                .toUri());
     String json = Files.readString(file);
     List<Path> originalFiles;
     try (var files = Files.list(file.getParent())) {
@@ -550,6 +554,33 @@ public class IcebergRegisterTableTest extends BaseServerTest {
           .isEmpty();
     }
     assertThat(Files.readAllBytes(file)).isEqualTo(contents);
+  }
+
+  @ParameterizedTest
+  @ValueSource(strings = {"metadata", "credentials"})
+  public void registrationRejectsRemovedStorageLocation(String phase) throws Exception {
+    Path metadata = writeMetadata(externalRoot.resolve("orders"));
+    byte[] original = Files.readAllBytes(metadata);
+    AtomicInteger opens = new AtomicInteger();
+    Answer<Object> removeLocation =
+        invocation -> {
+          if (opens.incrementAndGet() == 1) {
+            new ExternalLocationsApi(TestUtils.createApiClient(serverConfig))
+                .deleteExternalLocation("warehouse", false);
+          }
+          return invocation.callRealMethod();
+        };
+    if (phase.equals("metadata")) {
+      doAnswer(removeLocation).when(fileOperations).getFileIO(any(), any(), any());
+    } else {
+      doAnswer(removeLocation).when(fileOperations).getFileIOConfig(any(), any(), any(), any());
+    }
+    assertIcebergApiException(
+        () -> client.registerTable(CATALOG, NAMESPACE, request("orders", metadata.toString())),
+        503,
+        "registration storage boundary changed");
+    assertThat(client.listTables(CATALOG, NAMESPACE).identifiers()).isEmpty();
+    assertThat(Files.readAllBytes(metadata)).isEqualTo(original);
   }
 
   @ParameterizedTest

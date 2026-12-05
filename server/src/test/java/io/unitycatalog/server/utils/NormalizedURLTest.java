@@ -17,7 +17,7 @@ public class NormalizedURLTest {
 
   @ParameterizedTest
   @ValueSource(strings = {"abfs", "abfss"})
-  void azureCredentialRequestsPreserveStoredEscapesWithoutChangingSegments(String scheme) {
+  void azureRegistrationRejectsUnsupportedStoredSpellings(String scheme) {
     String root = scheme + "://container@account.dfs.core.windows.net/root/";
     for (String path :
         List.of("a%20b", "a%25b", "a%2Db", "a%2db", "%2520", "a%41", "caf%C3%A9", "caf%c3%a9")) {
@@ -238,8 +238,7 @@ public class NormalizedURLTest {
         "s3://bucket///",
         "s3://bucket/.",
         "s3://bucket/a/..",
-        "abfs://container@account.dfs.core.windows.net/%2F",
-        "abfss://container@account.dfs.core.windows.net/%2F",
+        "s3://bucket/%2F",
         "s3://bucket?query",
         "s3://bucket#fragment",
         "gs://bucket/",
@@ -255,10 +254,6 @@ public class NormalizedURLTest {
       strings = {
         "s3://bucket/path",
         "gs://bucket/path",
-        "s3://bucket/%2F",
-        "s3://bucket/%2f%2F",
-        "gs://bucket/%2F",
-        "gs://bucket/%2f%2F",
         "abfs://container@account.dfs.core.windows.net/path",
         "abfss://container@account.dfs.core.windows.net/path",
         "file:///"
