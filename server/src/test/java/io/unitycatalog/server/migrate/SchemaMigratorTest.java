@@ -991,12 +991,12 @@ public class SchemaMigratorTest {
   }
 
   /**
-   * Step 30 makes the users, groups and memberships that exist before it the admin's: owner {@code
-   * admin}, and every membership in the admin's list.
+   * Steps 32 to 35 make the users, groups and memberships that exist before it the admin's: owner
+   * {@code admin}, and every membership in the admin's list.
    */
   @Test
   void ownershipStepGivesExistingRowsToTheAdmin() throws SQLException {
-    UpgradeTestUtils.migrateTo(db, "29");
+    UpgradeTestUtils.migrateTo(db, "31");
     String user = idLiteral("00000000-0000-0000-0000-000000000001");
     String group = idLiteral("00000000-0000-0000-0000-000000000002");
     UpgradeTestUtils.execute(
@@ -1010,11 +1010,13 @@ public class SchemaMigratorTest {
         db,
         "INSERT INTO uc_group_members (group_id, user_id) VALUES (" + group + ", " + user + ")");
 
-    UpgradeTestUtils.migrateTo(db, "30");
+    UpgradeTestUtils.migrateTo(db, "35");
 
     assertThat(queryOne("SELECT owner FROM uc_users")).isEqualTo("admin");
     assertThat(queryOne("SELECT owner FROM uc_groups")).isEqualTo("admin");
     assertThat(queryOne("SELECT COUNT(*) FROM uc_group_members WHERE admin_added = TRUE"))
+        .isEqualTo("1");
+    assertThat(queryOne("SELECT COUNT(*) FROM uc_group_members WHERE idp_added = FALSE"))
         .isEqualTo("1");
     assertThat(queryOne("SELECT COUNT(*) FROM uc_group_members")).isEqualTo("1");
   }
@@ -1064,7 +1066,7 @@ public class SchemaMigratorTest {
     assertThatThrownBy(() -> AdminTokenCommand.createScimToken(args, algorithm, properties))
         .isInstanceOf(IllegalStateException.class)
         .hasMessage(
-            "The schema is newer than this release (version 1000, this release ends at 31). Run"
+            "The schema is newer than this release (version 1000, this release ends at 41). Run"
                 + " the newer release.");
 
     // An in-memory database lives only in the server's process.
