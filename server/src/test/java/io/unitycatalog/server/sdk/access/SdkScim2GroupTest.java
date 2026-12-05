@@ -9,6 +9,7 @@ import io.unitycatalog.control.model.User;
 import io.unitycatalog.control.model.UserResource;
 import io.unitycatalog.server.auth.JCasbinAuthorizer;
 import io.unitycatalog.server.base.ServerConfig;
+import io.unitycatalog.server.persist.GroupRepository;
 import io.unitycatalog.server.persist.Repositories;
 import io.unitycatalog.server.persist.UserRepository;
 import io.unitycatalog.server.persist.dao.GroupMemberDAO;
@@ -1327,6 +1328,50 @@ public class SdkScim2GroupTest extends SdkAccessControlBaseCRUDTest {
     return List.of(memberIds).stream()
         .map(memberId -> "{\"value\":\"" + memberId + "\"}")
         .collect(Collectors.joining(",", "[", "]"));
+  }
+
+  /**
+   * A user in both lists has one row: removing it from one list keeps it a member and in the other
+   * list, and removing it from both deletes the row.
+   */
+  @Test
+  public void testUserInBothListsLeavesOneListAtATime() {
+    GroupRepository groups = new GroupRepository(null, hibernateConfigurator.getSessionFactory());
+    UUID user = UUID.fromString(alice.getId());
+    String id = groups.createGroup("both-lists", null, "admin", Set.of(user)).getId().toString();
+    groups.updateGroup(id, group -> group.withMemberIds(false, Set.of(user)));
+    assertThat(groups.getGroup(id).getMemberIds(true)).containsExactly(user);
+    assertThat(groups.getGroup(id).getMemberIds(false)).containsExactly(user);
+
+    groups.updateGroup(id, group -> group.withMemberIds(true, Set.of()));
+    assertThat(groups.getGroup(id).getMemberIds(true)).isEmpty();
+    assertThat(groups.getGroup(id).getMemberIds(false)).containsExactly(user);
+
+    groups.updateGroup(id, group -> group.withMemberIds(false, Set.of()));
+    assertThat(groups.getGroup(id).getMemberIds(true)).isEmpty();
+    assertThat(groups.getGroup(id).getMemberIds(false)).isEmpty();
+    try (Session session = hibernateConfigurator.getSessionFactory().openSession()) {
+      assertThat(session.createQuery("FROM GroupMemberDAO", GroupMemberDAO.class).list()).isEmpty();
+    }
+
+    // Leaving the IdP list first keeps the user in the admin list.
+    groups.updateGroup(id, group -> group.withMemberIds(true, Set.of(user)));
+    groups.updateGroup(id, group -> group.withMemberIds(false, Set.of(user)));
+    groups.updateGroup(id, group -> group.withMemberIds(false, Set.of()));
+    assertThat(groups.getGroup(id).getMemberIds(true)).containsExactly(user);
+    assertThat(groups.getGroup(id).getMemberIds(false)).isEmpty();
+
+    // Moving from one list to the other in one update leaves the user in the new list only.
+    groups.updateGroup(
+        id, group -> group.withMemberIds(true, Set.of()).withMemberIds(false, Set.of(user)));
+    assertThat(groups.getGroup(id).getMemberIds(true)).isEmpty();
+    assertThat(groups.getGroup(id).getMemberIds(false)).containsExactly(user);
+
+    // A user in both lists that is deleted is in neither.
+    groups.updateGroup(id, group -> group.withMemberIds(true, Set.of(user)));
+    new UserRepository(null, hibernateConfigurator.getSessionFactory()).deleteUser(alice.getId());
+    assertThat(groups.getGroup(id).getMemberIds(true)).isEmpty();
+    assertThat(groups.getGroup(id).getMemberIds(false)).isEmpty();
   }
 
   private static String op(String op, String path, String value) {

@@ -65,7 +65,12 @@ public class GroupRepository {
           flushOrNameTaken(session, name);
           memberIds.forEach(
               memberId ->
-                  session.persist(new GroupMemberDAO(groupDAO.getId(), memberId, adminAdded)));
+                  session.persist(
+                      new GroupMemberDAO(
+                          groupDAO.getId(),
+                          memberId,
+                          /* adminAdded= */ adminAdded,
+                          /* idpAdded= */ !adminAdded)));
           return toGroup(groupDAO, memberships(session, groupDAO.getId()));
         },
         "Failed to create group",
@@ -181,42 +186,88 @@ public class GroupRepository {
     return groupDAO;
   }
 
-  /** Writes the changes from {@code current} to {@code updated} in one of the member lists. */
+  /**
+   * Writes the changes from {@code current} to {@code updated} in one of the member lists. Bulk
+   * statements, so a row that a concurrent user delete removed is skipped, not an error.
+   */
   private static void replaceList(
       Session session, UUID groupId, boolean adminAdded, Set<UUID> current, Set<UUID> updated) {
     Set<UUID> removed = new HashSet<>(current);
     removed.removeAll(updated);
+    Set<UUID> added = new HashSet<>(updated);
+    added.removeAll(current);
+    String flag = adminAdded ? "adminAdded" : "idpAdded";
     if (!removed.isEmpty()) {
-      session
-          .createMutationQuery(
-              "DELETE FROM GroupMemberDAO WHERE groupId = :groupId AND adminAdded = :adminAdded"
-                  + " AND userId IN :userIds")
-          .setParameter("groupId", groupId)
-          .setParameter("adminAdded", adminAdded)
-          .setParameterList("userIds", removed)
-          .executeUpdate();
+      setFlag(session, flag, false, groupId, removed);
     }
-    updated.stream()
-        .filter(userId -> !current.contains(userId))
-        .forEach(userId -> session.persist(new GroupMemberDAO(groupId, userId, adminAdded)));
+    if (!added.isEmpty()) {
+      setFlag(session, flag, true, groupId, added);
+      Set<UUID> hasRow =
+          new HashSet<>(
+              session
+                  .createSelectionQuery(
+                      "SELECT userId FROM GroupMemberDAO WHERE groupId = :groupId AND userId IN"
+                          + " :userIds",
+                      UUID.class)
+                  .setParameter("groupId", groupId)
+                  .setParameterList("userIds", added)
+                  .list());
+      added.stream()
+          .filter(userId -> !hasRow.contains(userId))
+          .forEach(
+              userId ->
+                  session.persist(
+                      new GroupMemberDAO(
+                          groupId,
+                          userId,
+                          /* adminAdded= */ adminAdded,
+                          /* idpAdded= */ !adminAdded)));
+    }
+    session
+        .createMutationQuery(
+            "DELETE FROM GroupMemberDAO WHERE groupId = :groupId AND adminAdded = false AND"
+                + " idpAdded = false")
+        .setParameter("groupId", groupId)
+        .executeUpdate();
+  }
+
+  private static void setFlag(
+      Session session, String flag, boolean value, UUID groupId, Set<UUID> userIds) {
+    session
+        .createMutationQuery(
+            "UPDATE GroupMemberDAO SET "
+                + flag
+                + " = :value WHERE groupId = :groupId AND userId IN :userIds")
+        .setParameter("value", value)
+        .setParameter("groupId", groupId)
+        .setParameterList("userIds", userIds)
+        .executeUpdate();
   }
 
   /** One membership row, with its user's email. */
-  private record Membership(UUID groupId, UUID userId, boolean adminAdded, String email) {}
+  private record Membership(
+      UUID groupId, UUID userId, boolean adminAdded, boolean idpAdded, String email) {}
 
   /** The membership rows of the group {@code groupId}, or of every group when it is null. */
   private static List<Membership> memberships(Session session, UUID groupId) {
     var query =
         session.createQuery(
-            "SELECT m.groupId, m.userId, m.adminAdded, u.email FROM GroupMemberDAO m, UserDAO u"
-                + " WHERE u.id = m.userId"
+            "SELECT m.groupId, m.userId, m.adminAdded, m.idpAdded, u.email FROM GroupMemberDAO m,"
+                + " UserDAO u WHERE u.id = m.userId"
                 + (groupId == null ? "" : " AND m.groupId = :groupId"),
             Object[].class);
     if (groupId != null) {
       query.setParameter("groupId", groupId);
     }
     return query.list().stream()
-        .map(row -> new Membership((UUID) row[0], (UUID) row[1], (Boolean) row[2], (String) row[3]))
+        .map(
+            row ->
+                new Membership(
+                    (UUID) row[0],
+                    (UUID) row[1],
+                    (Boolean) row[2],
+                    (Boolean) row[3],
+                    (String) row[4]))
         .toList();
   }
 
@@ -283,7 +334,12 @@ public class GroupRepository {
     Set<UUID> adminMemberIds = new LinkedHashSet<>();
     Map<UUID, String> memberEmails = new HashMap<>();
     for (Membership member : members) {
-      (member.adminAdded() ? adminMemberIds : idpMemberIds).add(member.userId());
+      if (member.adminAdded()) {
+        adminMemberIds.add(member.userId());
+      }
+      if (member.idpAdded()) {
+        idpMemberIds.add(member.userId());
+      }
       memberEmails.put(member.userId(), member.email());
     }
     return Group.builder()
