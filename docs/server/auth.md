@@ -209,6 +209,13 @@ Clients that use `Authorization: Bearer <token>` do not need this header.
 Cross-origin browser requests with this header need CORS preflight approval.
 The server does not enable cross-origin access.
 
+#### Logout
+
+`POST /auth/logout` revokes the access token it is called with, sent as a Bearer token or the `UC_TOKEN` cookie, and clears the cookie if present.
+A revoked token is rejected with HTTP 401 `UNAUTHENTICATED`, both on API requests and when exchanged on `POST /auth/tokens`.
+The revocation is stored in the database, so it holds across server restarts and all servers that share the database.
+Logout does not revoke the server's admin token in `etc/conf/token.txt`, which is a service token rather than a login session.
+
 #### Multiple Identity Providers
 
 You can configure multiple issuers and audiences by separating them with commas:
@@ -286,11 +293,12 @@ working, point it at the key the server already has, `etc/conf/private_key.der`,
 those tokens fail with 401. A server without the setting keeps signing with the key it generated in `etc/conf`, which
 is deprecated (see [Configuration](configuration.md#configuration)).
 
-The server no longer writes the admin token to `etc/conf/token.txt`, and deletes that file at startup. Use
-`bin/uc-admin-token` instead (see [Testing User and Admin Authentication](#testing-user-and-admin-authentication)).
-Copies of the old token stay valid until the signing key changes, so change the key to revoke them: point the token
-signing key file setting at a new key, or, with the generated key, delete `etc/conf/private_key.der` and
-`etc/conf/public_key.der` and restart the server. Every token signed with the old key stops working.
+The server no longer writes the admin token to `etc/conf/token.txt`, and deletes that file at startup; if it cannot, it
+logs a warning, so delete the file yourself. Use `bin/uc-admin-token` instead (see [Testing User and Admin
+Authentication](#testing-user-and-admin-authentication)). Copies of the old token stay valid until the signing key
+changes, so change the key to revoke them: point the token signing key file setting at a new key, or, with the generated
+key, delete `etc/conf/private_key.der` and `etc/conf/public_key.der`. A server reads its key only at startup, so restart
+every server instance that uses the old key. Every token signed with the old key stops working once it is restarted.
 
 Other changes to the server's own tokens:
 
@@ -336,15 +344,47 @@ server.authentication.idp.okta.subject-claim=OKTA
 ```
 
 - Add one `server.authentication.idp.<name>.*` block per identity provider. `<name>` is the name you give its SCIM
-  token with `bin/uc-admin-token --idp <name>`. Set these keys in `server.properties`; a block set only through
-  environment variables is not found.
-- `issuer` must equal the token's `iss` exactly; wildcards are not supported. `audience` must be one of the token's
-  `aud` values. Two blocks can't share an issuer. Signing keys are read from the issuer's discovery document, with the
+  token with `bin/uc-admin-token --idp <name>`. Set these keys in `server.properties`, or only in environment
+  variables, such as in a Helm chart: `UC_SERVER_AUTHENTICATION_IDP_<NAME>_<ATTRIBUTE>`, where the attribute is
+  `ISSUER`, `AUDIENCE`, `SUBJECT_CLAIM`, `TOKEN_TYPE` or `REQUIRED_SCOPE`. A block set only in the environment is
+  named `<NAME>` in lower case, so `UC_SERVER_AUTHENTICATION_IDP_OKTA_PROD_ISSUER` sets the block `okta_prod`, the
+  name for `--idp`. An environment variable also overrides the key of a block in `server.properties` whose name gives the same
+  variable, so `UC_SERVER_AUTHENTICATION_IDP_OKTA_PROD_ISSUER` overrides the issuer of a block `okta-prod` in the file
+  instead of adding a block `okta_prod`. The server refuses to start when two blocks in `server.properties` would share
+  such variables (`okta-prod` and `okta_prod`), and logs a warning for a `UC_SERVER_AUTHENTICATION_IDP_*` variable it
+  can't parse.
+- `issuer` must equal the token's `iss`, or be a pattern with `*`, where each `*` matches one DNS label, as in
+  `server.allowed-issuers` (for example `https://*.realm.example.com`, one realm for each tenant). A block with an exact
+  issuer is matched first; a token whose issuer matches more than one pattern block gets 401. The server refuses to
+  start with a bare `*`, a pattern that matches `internal`, or two blocks with the same issuer. A user is linked to the
+  token's own `iss`, not to the pattern, and each tenant's keys are loaded and cached for its own issuer (see
+  `server.authentication.jwks-cache-size`). Use patterns only for domains you control: whoever can create a tenant name
+  under the pattern can run an identity provider that the server trusts. A block with a pattern links only users that
+  are pinned to the token's `iss`: the first call of a user that is not pinned, or is pinned to another issuer, gets
+  403 `User <email> isn't pinned to issuer <iss>`, so the same email in another tenant can't take the user. Pin a user
+  before its first call, as the admin or as the identity provider's SCIM token, with the `issuer` attribute of the SCIM
+  extension `urn:unitycatalog:scim:schemas:extension:2.0:User`: in the body of a `POST` or `PUT` to
+  `/scim2/Users`, or with a `PATCH` operation on the path `urn:unitycatalog:scim:schemas:extension:2.0:User:issuer`
+  (a `remove` clears it), or with `bin/uc user create --issuer <iss>` and `bin/uc user update --id <id> --issuer <iss>`.
+  The admin may pin any issuer; a SCIM token may pin only its own users, and only to an issuer that its block matches
+  (else 400). A pin can't be changed or cleared once the user is linked (else 400; sending the same issuer is accepted), and a `GET` returns it. A block with an exact
+  issuer links a user that is not pinned, or is pinned to that issuer. `audience` must be one of the token's
+  `aud` values. Signing keys are read from the issuer's discovery document, with the
   same rules and caching as the token exchange (see [Signing-key requests](#signing-key-requests)): when the keys
   can't be fetched, the identity provider's tokens are refused until they can.
 - `subject-claim` names the claim that identifies the person or machine. `SUB` (the default) reads `sub`, the OIDC
   standard, for example with Keycloak. `OKTA` reads `uid` for a person and, in a token without `uid`, `cid` for a
-  machine; it never reads Okta's `sub`, which an Okta admin can map to any value.
+  machine, only when the token's `sub` equals `cid` (as in Okta's default client-credentials tokens); it never uses
+  Okta's `sub` as the identity, which an Okta admin can map to any value. `ENTRA` reads `oid`, the immutable object
+  id of a user or service principal; Entra's `sub` is different for each application and is never read.
+- `token-type` (optional) is the header `typ` that tokens must have, such as `at+jwt` (RFC 9068). When set, a token
+  with another or no `typ` gets 401 `Access token type is <typ>, not <token-type>`. Not every identity provider
+  sets it (Entra uses `JWT` for access and ID tokens alike), so it is off by default. Set the block's `audience` to
+  the API, not to a client id, which is the audience of an ID token.
+- `required-scope` (optional) is a scope that tokens must carry: as a value in `scp` (an array or a space-separated
+  string), in `scope` (a space-separated string), or in `roles` (an array; Entra's app-only tokens carry application
+  permissions there). A token without it gets 401 `Access token lacks scope <scope>`. ID tokens carry no scope, so
+  this also refuses them.
 - The token must be a JWT access token with an expiry. It is refused with 401 when its signature, expiry or audience
   is wrong, and with 403 when its issuer is not configured. Its `iat` and `nbf` may be up to 60 seconds ahead of
   the server's clock, for an identity provider whose clock runs ahead; the expiry has no such leeway.
@@ -358,21 +398,44 @@ claim from `subject-claim` counts, so a later email change in the identity provi
 
 - The token needs an `email` claim for the first call. Okta access tokens have none by default: add a claim `email`
   with the value `user.email` to the access tokens of your custom authorization server. For a machine, add one to its
-  application's tokens. A token without one is refused until its user is linked.
+  application's tokens. A token without one is refused with 401 `Access token has no email claim` unless the next rule
+  links it.
+- A machine's token with no `email` links the enabled, unlinked user whose SCIM `externalId` equals the claim named
+  by `subject-claim` (the token's id, not its `azp`, so a person's token never links a machine). Set the machine's
+  `externalId` to `cid` with `OKTA` (the client id), to the service-account user's id with `SUB` on Keycloak (its
+  token's `sub`), and to the service principal's object id with `ENTRA`. The same rules apply as for an email link:
+  never `admin`, an IdP principal or a disabled user, and only once.
 - Only an enabled user that is not yet linked is linked, never the `admin` user or a user marked as an identity
   provider's SCIM principal; a linked user's tokens get 403 once it is marked as one. A user linked to another
   identity gets 403 `User not allowed: <email>`, as does a token whose email has no user: create the user first (SCIM
   or `bin/uc user create`).
-- When SCIM reactivates a user (`active` from false to true), the link is cleared and the next call links again, so an
+- The first link refuses a token whose `email_verified` claim is present and is neither `true` nor `"true"`, with 401
+  `Access token's email is not verified`. A token without the claim still links, since Entra has no such claim and
+  Okta omits it from access tokens by default. Once a user is linked, the email is not read again.
+- When SCIM reactivates a user (`active` from false to true), the link is cleared (the pin stays) and the next call links again, so an
   Okta rehire (which reuses the deactivated user) does not inherit the old person's identity. From then on, only a token
   issued at or after the reactivation (its `iat`, compared in whole seconds) is accepted for the user, on the first call
   and on every later one, even when Okta keeps the same `uid`; the old person's unexpired token, or any token without
-  `iat`, gets 403 `User not allowed: <email>`. If the identity provider's clock is behind the server's, a token issued
-  just after the reactivation can carry an earlier `iat` and is refused; a token issued later links.
+  `iat`, gets 401 `Access token was issued before this user was reactivated; get a new token.` while the user is
+  unlinked, and 403 `User not allowed: <email>` once another identity is linked. If the identity provider's clock is
+  behind the server's, a token issued just after the reactivation can carry an earlier `iat` and is refused; a token
+  issued later links. `server.authentication.reactivation-skew-seconds` (0 to 60, default 0) accepts a token issued up
+  to that many seconds before the reactivation. The trade-off: when the identity provider reuses an email for a new
+  person, the previous holder's token issued within that window can link the row again.
 
 In `external` mode the server's own tokens work only for the bootstrap admin (`bin/uc-admin-token`) and for identity
 providers' SCIM tokens. Its access tokens get 401, and `POST /auth/tokens` returns 501 `Token exchange is disabled in
 external mode`.
+
+To move engines to the identity provider's token one at a time, set
+`server.authentication.external.accept-internal-tokens=true` (default `false`). While it is on, `POST /auth/tokens`
+works as in `internal` mode (with `server.allowed-issuers` and `server.audiences`) and this server's access tokens are
+accepted, next to the identity providers' tokens. The server logs a warning at startup while it is on. Turn it off
+when every client sends the identity provider's token.
+
+The signing keys of up to 100 issuers are cached (each issuer when blocks use patterns). A deployment with more active
+issuers, for example one realm for each of many tenants, sets `server.authentication.jwks-cache-size` to at least that
+number; an evicted issuer loads its discovery document and keys again on its next token.
 
 ### Permission-check migration
 
@@ -408,6 +471,20 @@ and grants. Set it back to `true` when the migration is complete.
 
 Use the same value on every server instance. Restart each instance after changing it.
 
+### Native policy storage
+
+Casbin stores grants in `casbin_rule`. The server tries to add the index below at startup if it is
+missing. The index limits the rows scanned by permission changes. Creating it requires the `INDEX`
+privilege on MySQL and ownership of `casbin_rule` on PostgreSQL. If setup fails, the server logs a
+warning and continues to start. On MySQL, ownership transfers can still block unrelated grants and
+revokes until the index exists. Ask a database administrator to run:
+
+```sql
+CREATE INDEX idx_casbin_rule_resource ON casbin_rule (ptype, v1, v2);
+```
+
+Use this exact index name and column order. The server checks the name alone.
+
 ### Multiple server instances
 
 This section applies to Casbin. With OPA, `server.authorization.policy-refresh` does not change
@@ -431,9 +508,11 @@ Optional tuning:
 | `server.authorization.policy-refresh-interval` | `PT1M` | How often each instance polls `casbin_rule` |
 | `server.authorization.policy-refresh-min-probe-interval` | `PT1S` | Minimum gap between deny-path `max(id)` probes. Quiet traffic is unlikely to wait. Lower toward `PT0S` under heavy 403 load for faster grant visibility; that increases `casbin_rule` queries. |
 
-Revocations propagate on the poll interval. A stale deny can trigger one `max(id)` probe
-before returning 403. Concurrent denials and list-filter items share a probe that started after the
-request.
+Each poll compares the policy row count and maximum row ID. Concurrent commits can leave both
+values unchanged, so a poll can miss an ownership transfer until another detectable policy change
+or a restart. The poll interval is not a guaranteed revocation deadline. A stale deny can trigger
+one `max(id)` probe before returning 403. Concurrent denials and list-filter items share a probe
+that started after the request.
 
 ### Valid privilege grants
 
@@ -474,7 +553,8 @@ to use the correct object types before adding or reapplying grants.
 ### MANAGE
 
 `MANAGE` permits full metadata and grant inspection, grant changes, supported metadata updates,
-and deletion. Managers can grant themselves other privileges, including data access.
+deletion, and ownership transfer. Managers can grant themselves other privileges, including data
+access.
 
 Catalog and schema grants also cover their children. Usage grants are required only above the
 scope where `MANAGE` is granted. A schema grant needs `USE CATALOG`. A grant on an object inside
@@ -501,6 +581,35 @@ BROWSE does not permit data access, credentials, changes, or engine table loads.
 Lists can mix full and browse-only objects. A filtered page can be empty and still have a
 `next_page_token`; continue until the token is absent.
 
+### Ownership transfer
+
+Set `owner` in an object's PATCH request to transfer ownership to an existing user. Table and
+function PATCH requests support only ownership changes. For views, functions, and models, a user
+can transfer ownership to themselves; a metastore admin can transfer to another user.
+
+Omit `owner` when updating other fields. In v0.3.0, credential and external location PATCH
+requests accepted `owner` but ignored it. These requests now transfer ownership when `owner`
+is set. Update clients that copy an object's old owner into PATCH requests. No database
+migration is required.
+
+Catalog, schema, volume, and registered model PATCH requests also accept `owner` for ownership
+transfer.
+
+The object owner and its `OWNER` grant are saved in one database transaction. After commit,
+the server reloads its local permission cache. Enable [policy refresh](#multiple-server-instances)
+on every instance to detect changes from other servers, subject to its concurrent-commit limitation.
+
+If the local reload fails, the request returns `UNAVAILABLE` even though the transfer may have
+committed. With native authorization, permission checks on this instance deny every user,
+including metastore admins, until a reload succeeds. A denied request retries the reload even
+when policy refresh is disabled. Native grant changes and permission listings also retry the
+reload. Read the owner after recovery before retrying a transfer.
+
+Creation also saves its `OWNER` grant and any parent permission link in the resource transaction.
+A failed cache load returns `UNAVAILABLE` after creation commits. Later denied requests and native
+grant operations retry the load, even when policy refresh is disabled. Read the object after
+recovery before retrying creation.
+
 ### Restart the UC Server
 
 Now that the Google Authentication is configured, restart the UC Server with the following command.
@@ -516,6 +625,19 @@ Behind the scenes, on startup, the UC server will configure itself with the foll
 * Creation of an admin account in the user database
 * Granting the admin account as the metastore admin for the server
 
+## SCIM provisioning
+
+Identity providers provision groups through `/api/1.0/unity-control/scim2/Groups`. Only the
+metastore owner can call it.
+
+* `PATCH` removes members either with a filter (`members[value eq "<id>"]`) or with a `value` list
+  of members (`{"op":"Remove","path":"members","value":[{"value":"<id>"}]}`), which is what
+  Microsoft Entra ID sends.
+* `excludedAttributes=members` on `GET /Groups` and `GET /Groups/{id}` leaves `members` out of the
+  response. Other attribute names are ignored.
+* `/scim2/ServiceProviderConfig`, `/scim2/ResourceTypes` and `/scim2/Schemas` describe the
+  supported SCIM features, resource types and attributes.
+
 ## Testing User and Admin Authentication
 
 The following steps allow you to test user and admin authentication to your local Unity Catalog.
@@ -524,7 +646,8 @@ The following steps allow you to test user and admin authentication to your loca
 
 `bin/uc-admin-token` prints an admin token signed with the server's key. Like the server, it reads `etc/conf` in
 the current directory and the `UC_` environment variables, so run it from the directory you start the server in, with
-the same environment; the server does not write the token to a file. The token does not expire, so treat it like the key itself. The following command uses it to view the user list.
+the same environment; the server does not write the token to a file. The token does not expire, so treat it like the
+key itself. The following command uses it to view the user list.
 
 ```sh
 bin/uc --auth_token "$(bin/uc-admin-token)" user list
@@ -551,15 +674,19 @@ bin/uc --auth_token "$(bin/uc-admin-token)" user create --name "Okta SCIM" --ema
 bin/uc-admin-token --scim-principal okta-scim --idp okta --lifetime P90D
 ```
 
-- The token is accepted only under `/api/1.0/unity-control/scim2/`, where it can manage users as the metastore owner
-  can, except identity provider principals: it gets 403 when it updates, deactivates or deletes one, its own included.
-  Only the admin manages those. Elsewhere it gets 403.
-- It also gets 403 when it changes the `externalId` or email of an existing user, since token exchange signs in by both.
-  An update that sends the stored values again, or omits them, is accepted. The email match is exact, so a change of
-  case is refused too.
+- The token is accepted only under `/api/1.0/unity-control/scim2/`, and only for the users and groups that identity
+  provider created (see "Users and groups an identity provider owns" below). Identity provider principals are users
+  the admin created, so the token can't see or change them (404), its own included. Only the admin manages those.
+  Elsewhere it gets 403.
+- A PUT that changes `externalId` or email is accepted only on users it owns (a PUT stores the new `externalId`; the
+  stored email stays); any other user is not found (404). Token exchange signs in a user by email, and an OAuth client
+  as the user with that `externalId`, so the token can't take over a user the admin or another identity provider
+  created.
+- `--idp admin` is refused: `admin` is the owner name of the users and groups the admin creates.
 - `bin/uc-admin-token` opens the server's database from `etc/conf/hibernate.properties`, as
   `bin/start-uc-server --upgrade-schema` does, and marks the user as the identity provider's principal. That user can no
-  longer sign in, and can't be marked for another identity provider. It refuses the `admin` user.
+  longer sign in, and can't be marked for another identity provider. It refuses the `admin` user, and a user an
+  identity provider created: the principal must be a user the admin owns.
 - With the default H2 file database, stop the server before you run it: H2 lets one process open the file.
 - Mint after `bin/start-uc-server --upgrade-schema`: `bin/uc-admin-token` refuses a database with schema steps not
   applied yet, one of a newer release, or an in-memory one, and does not change the schema itself.
@@ -571,6 +698,25 @@ bin/uc-admin-token --scim-principal okta-scim --idp okta --lifetime P90D
   user created again with the same email then gets a new id, so the old tokens never work again. Today a delete only
   disables the user, so creating it again gets 409.
   <!-- TODO(#2207): a user delete removes the row, so a user created again gets a new id. -->
+
+### Users and groups an identity provider owns
+
+Every user and group has an owner: `admin`, or the name of the identity provider whose SCIM token created it. SCIM
+responses show it in the extension `urn:unitycatalog:scim:schemas:extension:2.0:Owner` as `owner`. Users and groups
+that existed before the upgrade are owned by `admin`.
+
+- An identity provider sees and changes only its own users and groups. Any other is not found (404) for it, so when it
+  looks for a user or group the admin created it finds none, and its create gets 409: emails and group names are
+  unique across the admin and every identity provider.
+- The admin sees every user and group, but can't update, deactivate or delete one an identity provider owns, or
+  replace (PUT), rename or delete its group (403). To move a user under an identity provider, delete it in Unity Catalog,
+  let the identity provider create it again, and grant its privileges again. This works once a delete removes the user;
+  today a delete only disables it, so the identity provider's create gets 409.
+  <!-- TODO(#2207): a user delete removes the row, so the re-create works. -->
+- A group has two member lists: the identity provider's and the admin's. A user is a member if it is in either. Each
+  side adds, removes and replaces members only in its own list, so the identity provider's push never removes a
+  member the admin added. The admin sees both lists in the owner extension (`idpMembers`, `adminMembers`); the
+  identity provider's `members` shows only its own list.
 
 ### Try to log in with no user in the local database
 
@@ -886,8 +1032,8 @@ fetches a new token; the provider logs a warning the first time.
 ### Exchanging the OAuth token for a Unity Catalog token
 
 By default the OAuth token provider sends the Identity Provider's token to Unity Catalog as is.
-The Unity Catalog server only accepts tokens it issued itself on API calls, so against a Unity
-Catalog server with authorization enabled, set `oauth.exchangeForUcToken=true`. The provider then
+The Unity Catalog server only accepts tokens it issued itself on API calls in internal mode (the default), so
+against a Unity Catalog server with authorization enabled, set `oauth.exchangeForUcToken=true`. The provider then
 exchanges the Identity Provider's token at the server's token exchange endpoint
 (`<catalogUri>/api/1.0/unity-control/auth/tokens`, see
 [Programmatic exchange](#programmatic-exchange-service-principals)) and caches and renews the
@@ -943,6 +1089,23 @@ Map<String, String> configs = Map.of(
     "oauth.clientSecret", "<client secret>",
     "oauth.exchangeForUcToken", "true");
 ```
+
+### Sharing OAuth tokens across clients
+
+The Java client shares one OAuth token provider JVM-wide for each auth configuration, so callers
+that build a new client for every operation, such as Delta's commit coordinator for catalog-managed
+tables, reuse its cached token instead of requesting a new one each time. This keeps the number of
+active tokens low for Identity Providers that limit them per client.
+
+Configurations that differ in any entry, such as the client secret, get separate providers, so
+different clients never share a token and a rotated secret gets a new provider. Up to 100 providers
+are kept, and the least recently used one is dropped beyond that; set the JVM system property
+`unitycatalog.oauth.tokenProviders.cache.maxSize` to change the limit.
+
+Only one caller renews a provider's token at a time. While the current token is still valid, other
+callers keep using it instead of waiting. If renewing fails, the provider keeps using the current
+token, logs a warning, and tries again after 5 seconds. Callers only wait for a renewal, and only
+see its failure, once the token has expired.
 
 ## Using Google Identity with Unity Catalog UI
 

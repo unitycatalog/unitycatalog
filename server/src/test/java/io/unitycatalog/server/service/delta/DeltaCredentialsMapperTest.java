@@ -9,9 +9,16 @@ import io.unitycatalog.server.delta.model.DeltaStorageCredential;
 import io.unitycatalog.server.delta.model.DeltaStorageCredentialConfig;
 import io.unitycatalog.server.model.AwsCredentials;
 import io.unitycatalog.server.model.AzureUserDelegationSAS;
+import io.unitycatalog.server.model.ExternalLocationSettings;
 import io.unitycatalog.server.model.GcpOauthToken;
+import io.unitycatalog.server.model.S3CompatibleSettings;
 import io.unitycatalog.server.model.TemporaryCredentials;
+import java.util.Arrays;
+import java.util.stream.Stream;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.MethodSource;
+import org.junit.jupiter.params.provider.ValueSource;
 
 public class DeltaCredentialsMapperTest {
 
@@ -39,8 +46,98 @@ public class DeltaCredentialsMapperTest {
     assertThat(config.getS3AccessKeyId()).isEqualTo("AKIA123");
     assertThat(config.getS3SecretAccessKey()).isEqualTo("secret");
     assertThat(config.getS3SessionToken()).isEqualTo("token");
+    // AWS S3: no endpoint or region.
+    assertThat(config.getS3Endpoint()).isNull();
+    assertThat(config.getS3PathStyleAccess()).isNull();
+    assertThat(config.getClientRegion()).isNull();
     assertThat(config.getAzureSasToken()).isNull();
     assertThat(config.getGcsOauthToken()).isNull();
+  }
+
+  @ParameterizedTest
+  @ValueSource(booleans = {true, false})
+  public void testS3CompatibleCredentialsCarryTheLocationSettings(boolean isPathStyleAccess) {
+    // An endpoint-only vend and a key vend both carry the location's settings.
+    for (AwsCredentials aws :
+        Arrays.asList(
+            null,
+            new AwsCredentials()
+                .accessKeyId("key-id-1")
+                .secretAccessKey("key-value-1")
+                .sessionToken("session-1"))) {
+      DeltaStorageCredentialConfig config =
+          DeltaCredentialsMapper.toCredentialsResponse(
+                  new TemporaryCredentials()
+                      .url("s3://bucket/path")
+                      .awsTempCredentials(aws)
+                      .externalLocationSettings(settings(isPathStyleAccess)),
+                  DeltaCredentialOperation.READ)
+              .getStorageCredentials()
+              .get(0)
+              .getConfig();
+
+      assertThat(config.getS3Endpoint()).isEqualTo("http://storage.example.com:9000");
+      assertThat(config.getClientRegion()).isEqualTo("eu-test-1");
+      assertThat(config.getS3PathStyleAccess()).isEqualTo(isPathStyleAccess);
+      assertThat(config.getS3AccessKeyId()).isEqualTo(aws == null ? null : aws.getAccessKeyId());
+    }
+  }
+
+  private static ExternalLocationSettings settings(boolean isPathStyleAccess) {
+    return new ExternalLocationSettings()
+        .s3Compatible(
+            new S3CompatibleSettings()
+                .endpoint("http://storage.example.com:9000")
+                .region("eu-test-1")
+                .pathStyleAccess(isPathStyleAccess));
+  }
+
+  @Test
+  public void testEndpointOnlyVendCarriesItsRefetchTime() throws Exception {
+    // An endpoint-only vend carries no keys, and the time to fetch again as its expiration.
+    String json =
+        DeltaApiMappers.MAPPER.writeValueAsString(
+            DeltaCredentialsMapper.toCredentialsResponse(
+                    new TemporaryCredentials()
+                        .url("s3://bucket/path")
+                        .externalLocationSettings(settings(/* isPathStyleAccess= */ true))
+                        .expirationTime(1700000000000L),
+                    DeltaCredentialOperation.READ)
+                .getStorageCredentials()
+                .get(0));
+    assertThat(json)
+        .contains("\"s3.endpoint\":\"http://storage.example.com:9000\"")
+        .contains("\"expiration-time-ms\":1700000000000")
+        .doesNotContain("s3.access-key-id");
+  }
+
+  static Stream<TemporaryCredentials> credentialsWithoutExpiration() {
+    return Stream.of(
+        new TemporaryCredentials().url("file:///tmp/uc/tbl"),
+        new TemporaryCredentials()
+            .url("s3://bucket/path")
+            .awsTempCredentials(
+                new AwsCredentials().accessKeyId("key-id-1").secretAccessKey("key-value-1")),
+        new TemporaryCredentials()
+            .url("s3://bucket/path")
+            .awsTempCredentials(
+                new AwsCredentials()
+                    .accessKeyId("key-id-1")
+                    .secretAccessKey("key-value-1")
+                    .sessionToken("session-1")));
+  }
+
+  @ParameterizedTest
+  @MethodSource("credentialsWithoutExpiration")
+  public void testCredentialWithoutExpirationSendsNull(TemporaryCredentials uc) throws Exception {
+    String json =
+        DeltaApiMappers.MAPPER.writeValueAsString(
+            DeltaCredentialsMapper.toCredentialsResponse(uc, DeltaCredentialOperation.READ));
+
+    assertThat(json)
+        .contains("\"prefix\":\"" + uc.getUrl() + "\"")
+        .contains("\"config\":{")
+        .contains("\"expiration-time-ms\":null");
   }
 
   @Test

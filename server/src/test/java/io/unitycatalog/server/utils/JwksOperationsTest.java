@@ -364,6 +364,32 @@ class JwksOperationsTest {
   }
 
   @Test
+  void loadJwkProvider_keepsOnlyAsManyIssuersAsTheCacheSize() {
+    // Both names reach the test server, so each is an issuer of its own.
+    List<String> issuers = List.of(issuer, issuer.replace("127.0.0.1", "localhost"));
+    JwksOperations small =
+        new JwksOperations(null, List.of(), elapsedNanos::get, Duration.ofSeconds(1), 1);
+    int smallDiscoveries = discoveriesLoadingTwiceEach(small, issuers);
+    // The default size holds both: one discovery each.
+    assertThat(discoveriesLoadingTwiceEach(jwksOperations, issuers)).isEqualTo(2);
+    assertThat(smallDiscoveries).isGreaterThan(2);
+  }
+
+  private int discoveriesLoadingTwiceEach(JwksOperations operations, List<String> issuers) {
+    discoveryRequests.set(0);
+    for (int round = 0; round < 2; round++) {
+      for (String tenant : issuers) {
+        respondWith(
+            200,
+            "application/json",
+            String.format("{\"issuer\":\"%s\",\"jwks_uri\":\"%s/jwks\"}", tenant, tenant));
+        operations.loadJwkProvider(tenant);
+      }
+    }
+    return discoveryRequests.get();
+  }
+
+  @Test
   void jwksUriForIssuer_checksOriginAndExactAllowlistWithoutHttpsDowngrade() {
     var operations =
         new JwksOperations(

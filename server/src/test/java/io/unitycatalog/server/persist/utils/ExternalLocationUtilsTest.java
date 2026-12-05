@@ -5,15 +5,18 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import io.unitycatalog.server.exception.BaseException;
 import io.unitycatalog.server.exception.ErrorCode;
+import io.unitycatalog.server.model.CredentialPurpose;
 import io.unitycatalog.server.model.SecurableType;
 import io.unitycatalog.server.persist.ManagedResourceType;
 import io.unitycatalog.server.persist.StorageCleanupTaskRepository;
+import io.unitycatalog.server.persist.dao.CredentialDAO;
 import io.unitycatalog.server.persist.dao.ExternalLocationDAO;
 import io.unitycatalog.server.persist.dao.StorageCleanupTaskDAO;
 import io.unitycatalog.server.testdatabase.TempDatabase;
 import io.unitycatalog.server.testdatabase.TestDatabase;
 import io.unitycatalog.server.utils.NormalizedURL;
 import java.nio.file.Path;
+import java.util.Date;
 import java.util.List;
 import java.util.Properties;
 import java.util.UUID;
@@ -70,6 +73,26 @@ public class ExternalLocationUtilsTest {
               .toList();
       assertThat(parentPathsList).containsExactlyElementsOf(expectedResult);
     }
+  }
+
+  @Test
+  public void testStillCovers() {
+    NormalizedURL current = NormalizedURL.from("s3://b/a");
+    for (String covering : List.of("s3://b/a", "s3://b", "s3://b/")) {
+      assertThat(ExternalLocationUtils.stillCovers(NormalizedURL.from(covering), current))
+          .as(covering)
+          .isTrue();
+    }
+    for (String notCovering :
+        List.of("s3://b/a/c", "s3://b/ab", "s3://b/a-b", "s3://c/a", "s3://c", "gs://b/a")) {
+      assertThat(ExternalLocationUtils.stillCovers(NormalizedURL.from(notCovering), current))
+          .as(notCovering)
+          .isFalse();
+    }
+    assertThat(
+            ExternalLocationUtils.stillCovers(
+                NormalizedURL.from("s3://b/a"), NormalizedURL.from("s3://b/ab")))
+        .isFalse();
   }
 
   @Test
@@ -231,6 +254,68 @@ public class ExternalLocationUtilsTest {
       assertPendingCleanupDenied(
           () -> externalLocationUtils.getMapResourceIdsForPath(session, NormalizedURL.from(path)));
     }
+  }
+
+  /**
+   * The location and its credential come from one snapshot: a credential change committed between
+   * the two reads is not seen, so the pair is one that existed together.
+   */
+  @Test
+  public void testLocationAndCredentialAreReadFromOneSnapshot() {
+    UUID credentialId = UUID.randomUUID();
+    session.beginTransaction();
+    session.persist(
+        CredentialDAO.builder()
+            .id(credentialId)
+            .name("before")
+            .credentialType(CredentialDAO.CredentialType.AWS_IAM_ROLE)
+            .credential("{}")
+            .purpose(CredentialPurpose.STORAGE)
+            .createdAt(new Date())
+            .build());
+    session.persist(
+        ExternalLocationDAO.builder()
+            .id(UUID.randomUUID())
+            .name("external")
+            .url("s3://bucket/external")
+            .credentialId(credentialId)
+            .build());
+    session.getTransaction().commit();
+
+    // The pool has one connection, which the lookup holds, so the change uses its own.
+    Properties properties = testDatabase.hibernateProperties();
+    try (SessionFactory writerFactory =
+        testDatabase.openHibernateConfigurator(properties).getSessionFactory()) {
+      Runnable renameCredential =
+          () ->
+              TransactionManager.executeWithTransaction(
+                  writerFactory,
+                  writer ->
+                      writer
+                          .createMutationQuery(
+                              "UPDATE CredentialDAO SET name = :name WHERE id = :id")
+                          .setParameter("name", "after")
+                          .setParameter("id", credentialId)
+                          .executeUpdate(),
+                  "Failed to rename the credential",
+                  /* readOnly= */ false);
+      assertThat(
+              externalLocationUtils
+                  .getExternalLocationCredentialForPath(
+                      NormalizedURL.from("s3://bucket/external/t"), renameCredential)
+                  .orElseThrow()
+                  .credential()
+                  .getName())
+          .isEqualTo("before");
+    }
+    // A later lookup sees the change.
+    assertThat(
+            externalLocationUtils
+                .getExternalLocationCredentialForPath(NormalizedURL.from("s3://bucket/external/t"))
+                .orElseThrow()
+                .credential()
+                .getName())
+        .isEqualTo("after");
   }
 
   private StorageCleanupTaskDAO createCleanupTask(String location) {

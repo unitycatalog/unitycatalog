@@ -30,6 +30,7 @@ import org.testcontainers.utility.DockerImageName;
  *         <li>{@value #PERSON_CLIENT}: public, password grant, for a person's token
  *         <li>{@value #MACHINE_CLIENT}: client credentials, with an {@code email} claim of {@value
  *             #MACHINE_EMAIL}
+ *         <li>{@value #NO_EMAIL_CLIENT}: client credentials, with no {@code email} claim
  *         <li>{@value #OTHER_AUDIENCE_CLIENT}: client credentials, without the audience
  *         <li>{@value #SHORT_LIVED_CLIENT}: client credentials, tokens valid for one second
  *       </ul>
@@ -51,6 +52,7 @@ public final class KeycloakIdentityProvider {
   public static final String PERSON_EMAIL = "alice@example.com";
   public static final String MACHINE_CLIENT = "uc-etl";
   public static final String MACHINE_EMAIL = "etl-bot@example.com";
+  public static final String NO_EMAIL_CLIENT = "uc-no-email";
   public static final String OTHER_AUDIENCE_CLIENT = "uc-other-audience";
   public static final String SHORT_LIVED_CLIENT = "uc-short-lived";
   private static final String PERSON_USERNAME = "alice";
@@ -142,19 +144,44 @@ public final class KeycloakIdentityProvider {
     return MAPPER.readTree(response.contentUtf8()).get("access_token").asText();
   }
 
+  private String adminToken() {
+    return token(
+        "master",
+        Map.of(
+            "grant_type",
+            "password",
+            "client_id",
+            "admin-cli",
+            "username",
+            ADMIN,
+            "password",
+            ADMIN));
+  }
+
+  /**
+   * The id of {@code clientId}'s service-account user, which is the {@code sub} of its
+   * client-credentials tokens.
+   */
+  @SneakyThrows
+  public String serviceAccountUserId(String realm, String clientId) {
+    String adminToken = adminToken();
+    String clientUuid =
+        MAPPER
+            .readTree(get("/admin/realms/" + realm + "/clients?clientId=" + clientId, adminToken))
+            .get(0)
+            .get("id")
+            .asText();
+    return MAPPER
+        .readTree(
+            get(
+                "/admin/realms/" + realm + "/clients/" + clientUuid + "/service-account-user",
+                adminToken))
+        .get("id")
+        .asText();
+  }
+
   private void createRealms() {
-    String adminToken =
-        token(
-            "master",
-            Map.of(
-                "grant_type",
-                "password",
-                "client_id",
-                "admin-cli",
-                "username",
-                ADMIN,
-                "password",
-                ADMIN));
+    String adminToken = adminToken();
     String person =
         """
         {"clientId":"%s","publicClient":true,"directAccessGrantsEnabled":true,
@@ -175,6 +202,7 @@ public final class KeycloakIdentityProvider {
             ",",
             person,
             serviceAccountClient(MACHINE_CLIENT, "{}", AUDIENCE_MAPPER, MACHINE_EMAIL_MAPPER),
+            serviceAccountClient(NO_EMAIL_CLIENT, "{}", AUDIENCE_MAPPER),
             serviceAccountClient(OTHER_AUDIENCE_CLIENT, "{}", MACHINE_EMAIL_MAPPER),
             serviceAccountClient(
                 SHORT_LIVED_CLIENT,
@@ -182,6 +210,12 @@ public final class KeycloakIdentityProvider {
                 AUDIENCE_MAPPER,
                 MACHINE_EMAIL_MAPPER)),
         user);
+    // A service account's email is not verified unless the admin verifies it.
+    String machineUser = serviceAccountUserId(REALM, MACHINE_CLIENT);
+    put(
+        "/admin/realms/" + REALM + "/users/" + machineUser,
+        adminToken,
+        "{\"email\":\"%s\",\"emailVerified\":true}".formatted(MACHINE_EMAIL));
     createRealm(
         adminToken,
         OTHER_REALM,
@@ -205,6 +239,39 @@ public final class KeycloakIdentityProvider {
         """
             .formatted(realm, clients, users);
     post("/admin/realms", adminToken, MediaType.JSON, body);
+  }
+
+  private String get(String path, String bearerToken) {
+    AggregatedHttpResponse response =
+        client
+            .execute(
+                RequestHeaders.builder(HttpMethod.GET, path)
+                    .add(HttpHeaderNames.AUTHORIZATION, "Bearer " + bearerToken)
+                    .build())
+            .aggregate()
+            .join();
+    if (!response.status().isSuccess()) {
+      throw new IllegalStateException(
+          "Keycloak " + path + " returned " + response.status() + ": " + response.contentUtf8());
+    }
+    return response.contentUtf8();
+  }
+
+  private void put(String path, String bearerToken, String body) {
+    AggregatedHttpResponse response =
+        client
+            .execute(
+                RequestHeaders.builder(HttpMethod.PUT, path)
+                    .contentType(MediaType.JSON)
+                    .add(HttpHeaderNames.AUTHORIZATION, "Bearer " + bearerToken)
+                    .build(),
+                HttpData.ofUtf8(body))
+            .aggregate()
+            .join();
+    if (!response.status().isSuccess()) {
+      throw new IllegalStateException(
+          "Keycloak " + path + " returned " + response.status() + ": " + response.contentUtf8());
+    }
   }
 
   private AggregatedHttpResponse post(

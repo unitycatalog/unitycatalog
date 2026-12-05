@@ -22,6 +22,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.function.Executable;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.MethodSource;
+import org.junit.jupiter.params.provider.ValueSource;
 
 public class SdkTemporaryPathCredentialTest extends BaseCRUDTestWithMockCredentials {
   private TemporaryCredentialsApi temporaryCredentialsApi;
@@ -97,5 +98,32 @@ public class SdkTemporaryPathCredentialTest extends BaseCRUDTestWithMockCredenti
         .isInstanceOfSatisfying(
             ApiException.class,
             e -> assertThat(e.getResponseBody()).doesNotContain(AWS_EXTERNAL_LOCATION_NAME));
+  }
+
+  @ParameterizedTest
+  @ValueSource(
+      strings = {"{\"url\":\"file:/tmp/q\",\"operation\":null}", "{\"url\":\"file:/tmp/q\"}"})
+  public void testMissingOperationIsRejectedRaw(String body) throws Exception {
+    var response =
+        TestUtils.sendRawJsonPost(
+            serverConfig,
+            "/api/2.1/unity-catalog/temporary-path-credentials",
+            body,
+            "application/json");
+    TestUtils.assertHttpApiException(response, ErrorCode.INVALID_ARGUMENT, "operation");
+  }
+
+  @ParameterizedTest
+  @ValueSource(
+      strings = {"{\"operation\":\"PATH_READ\"}", "{\"url\":null,\"operation\":\"PATH_READ\"}"})
+  public void testMissingUrlIsRejectedRaw(String body) throws Exception {
+    var response =
+        TestUtils.sendRawJsonPost(
+            serverConfig,
+            "/api/2.1/unity-catalog/temporary-path-credentials",
+            body,
+            "application/json");
+    TestUtils.assertHttpApiException(
+        response, ErrorCode.INVALID_ARGUMENT, "Storage location is null.");
   }
 }

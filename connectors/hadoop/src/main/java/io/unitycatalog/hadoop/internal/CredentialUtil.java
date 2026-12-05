@@ -4,6 +4,8 @@ import io.unitycatalog.client.delta.model.DeltaStorageCredential;
 import io.unitycatalog.client.delta.model.DeltaStorageCredentialConfig;
 import io.unitycatalog.client.internal.Preconditions;
 import io.unitycatalog.client.model.AwsCredentials;
+import io.unitycatalog.client.model.ExternalLocationSettings;
+import io.unitycatalog.client.model.S3CompatibleSettings;
 import io.unitycatalog.client.model.TemporaryCredentials;
 import io.unitycatalog.hadoop.internal.auth.AwsCredential;
 import io.unitycatalog.hadoop.internal.auth.AzureCredential;
@@ -14,6 +16,7 @@ import java.nio.charset.StandardCharsets;
 import java.util.Arrays;
 import java.util.Base64;
 import java.util.List;
+import java.util.Optional;
 import java.util.function.Function;
 import java.util.stream.Collectors;
 
@@ -41,14 +44,25 @@ public final class CredentialUtil {
   public static GenericCredential toGenericCredential(TemporaryCredentials tempCred) {
     long expiry =
         tempCred.getExpirationTime() == null ? Long.MAX_VALUE : tempCred.getExpirationTime();
-    if (tempCred.getAwsTempCredentials() != null) {
-      AwsCredentials aws = tempCred.getAwsTempCredentials();
+    // The settings of the location on S3-compatible storage; absent for AWS S3.
+    S3CompatibleSettings s3Compatible =
+        Optional.ofNullable(tempCred.getExternalLocationSettings())
+            .map(ExternalLocationSettings::getS3Compatible)
+            .orElse(null);
+    if (tempCred.getAwsTempCredentials() != null || s3Compatible != null) {
+      // A vend without keys carries only the location's settings.
+      AwsCredentials aws =
+          Optional.ofNullable(tempCred.getAwsTempCredentials()).orElseGet(AwsCredentials::new);
       return new AwsCredential(
           aws.getAccessKeyId(),
           aws.getSecretAccessKey(),
           aws.getSessionToken(),
           expiry,
-          tempCred.getUrl());
+          tempCred.getUrl(),
+          s3Compatible == null ? null : s3Compatible.getEndpoint(),
+          s3Compatible == null ? null : s3Compatible.getRegion(),
+          // Virtual-hosted when the setting is missing.
+          s3Compatible != null && Boolean.TRUE.equals(s3Compatible.getPathStyleAccess()));
     } else if (tempCred.getAzureUserDelegationSas() != null) {
       return new AzureCredential(
           tempCred.getAzureUserDelegationSas().getSasToken(), expiry, tempCred.getUrl());
@@ -70,7 +84,11 @@ public final class CredentialUtil {
           config.getS3SecretAccessKey(),
           config.getS3SessionToken(),
           expiry,
-          cred.getPrefix());
+          cred.getPrefix(),
+          config.getS3Endpoint(),
+          config.getClientRegion(),
+          // Virtual-hosted when the key is missing.
+          Boolean.TRUE.equals(config.getS3PathStyleAccess()));
     } else if (isAzureConfig(config)) {
       return new AzureCredential(config.getAzureSasToken(), expiry, cred.getPrefix());
     } else {
@@ -155,9 +173,12 @@ public final class CredentialUtil {
   }
 
   private static boolean isS3Config(DeltaStorageCredentialConfig c) {
+    // An S3 endpoint alone is an S3 config: UC vends only the location's settings (endpoint,
+    // region, path style) when it does not vend keys.
     return c.getS3AccessKeyId() != null
         || c.getS3SecretAccessKey() != null
-        || c.getS3SessionToken() != null;
+        || c.getS3SessionToken() != null
+        || c.getS3Endpoint() != null;
   }
 
   private static boolean isAzureConfig(DeltaStorageCredentialConfig c) {
