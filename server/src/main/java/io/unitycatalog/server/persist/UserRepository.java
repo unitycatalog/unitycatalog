@@ -344,7 +344,7 @@ public class UserRepository {
 
   /**
    * As {@link #linkUser(String, String, UserLink, Instant)}; with {@code requiresPin}, links only a
-   * row that is pinned to the issuer of {@code link} (see {@link UpdateUser#getIssuer}), as a block
+   * row that is pinned to the issuer of {@code link} (see {@code UpdateUser.issuer}), as a block
    * with an issuer pattern must. Without it, a row that is not pinned to another issuer links.
    */
   public User linkUser(
