@@ -23,6 +23,9 @@ public class Scim2Utils {
   /** The UC extension schema with a user's or group's owner (RFC 7643 section 3.3). */
   public static final String OWNER_SCHEMA = "urn:unitycatalog:scim:schemas:extension:2.0:Owner";
 
+  /** The UC extension schema with the issuer a user is pinned to. */
+  public static final String USER_SCHEMA = "urn:unitycatalog:scim:schemas:extension:2.0:User";
+
   public static UserResource asUserResource(User user) {
     Meta meta = new Meta();
     Calendar created = Calendar.getInstance();
@@ -52,8 +55,16 @@ public class Scim2Utils {
     userResource.setMeta(meta);
     userResource.setActive(user.getState() == User.StateEnum.ENABLED);
     userResource.setExternalId(user.getExternalId());
-    setOwnerExtension(
-        userResource, JsonNodeFactory.instance.objectNode().put("owner", user.getOwner()));
+    setExtension(
+        userResource,
+        OWNER_SCHEMA,
+        JsonNodeFactory.instance.objectNode().put("owner", user.getOwner()));
+    if (user.getIssuer() != null) {
+      setExtension(
+          userResource,
+          USER_SCHEMA,
+          JsonNodeFactory.instance.objectNode().put("issuer", user.getIssuer()));
+    }
 
     return userResource;
   }
@@ -94,7 +105,7 @@ public class Scim2Utils {
       owner.set("idpMembers", sourceMembers(group.getIdpMemberIds(), group));
       owner.set("adminMembers", sourceMembers(group.getAdminMemberIds(), group));
     }
-    setOwnerExtension(groupResource, owner);
+    setExtension(groupResource, OWNER_SCHEMA, owner);
     return groupResource;
   }
 
@@ -109,10 +120,10 @@ public class Scim2Utils {
     return members;
   }
 
-  private static void setOwnerExtension(BaseScimResource resource, ObjectNode owner) {
+  private static void setExtension(BaseScimResource resource, String schema, ObjectNode value) {
     Set<String> schemaUrns = new LinkedHashSet<>(resource.getSchemaUrns());
-    schemaUrns.add(OWNER_SCHEMA);
+    schemaUrns.add(schema);
     resource.setSchemaUrns(schemaUrns);
-    resource.getExtensionObjectNode().set(OWNER_SCHEMA, owner);
+    resource.getExtensionObjectNode().set(schema, value);
   }
 }

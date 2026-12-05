@@ -70,6 +70,8 @@ import java.util.UUID;
  * changes or deletes it. An IdP sees only its own users; any other is not found for it.
  */
 public class Scim2UserService implements ScimService {
+  private static final String ISSUER_PATH = Scim2Utils.USER_SCHEMA + ":issuer";
+
   private final UserRepository userRepository;
   private final UnityCatalogAuthorizer authorizer;
   private final MetastoreRepository metastoreRepository;
@@ -147,6 +149,7 @@ public class Scim2UserService implements ScimService {
     }
     // Outside the try: a refused SCIM token is a 403, not a bad request.
     String owner = IdentityUtils.callerOwner();
+    String issuer = pinnedIssuer(userResource);
     try {
       User user =
           userRepository.createUser(
@@ -157,6 +160,7 @@ public class Scim2UserService implements ScimService {
                   .externalId(userResource.getExternalId())
                   .pictureUrl(pictureUrl)
                   .owner(owner)
+                  .issuer(issuer == null || issuer.isEmpty() ? null : issuer)
                   .build());
       return asUserResource(user);
     } catch (BaseException e) {
@@ -199,6 +203,7 @@ public class Scim2UserService implements ScimService {
             .name(userResource.getDisplayName())
             .active(userResource.getActive())
             .externalId(userResource.getExternalId())
+            .issuer(pinnedIssuer(userResource))
             .build();
 
     return asUserResource(userRepository.updateUser(id, updateUser));
@@ -220,28 +225,98 @@ public class Scim2UserService implements ScimService {
   @AuthorizeExpression(SCIM_PROVISIONING)
   @AuthorizeResourceKey(METASTORE)
   public HttpResponse patchUser(@Param("id") String id, PatchRequest patchRequest) {
-    return patchRequest.getOperations().stream()
-        .filter(
-            op ->
-                op.getOpType() == PatchOpType.REPLACE
-                    && op.getPath() == null) // Only support patch for okta
-        .findFirst()
-        .map(op -> handleUserUpdate(id, op))
-        .orElse(HttpResponse.of(HttpStatus.NOT_IMPLEMENTED));
+    List<PatchOperation> operations = patchRequest.getOperations();
+    List<PatchOperation> issuerOperations = operations.stream().filter(this::isIssuer).toList();
+    List<PatchOperation> activeOperations = operations.stream().filter(this::isActive).toList();
+    // Only one operation of each shape is supported, and none of any other shape: refuse the whole
+    // request rather than silently apply part of it.
+    if (operations.isEmpty()
+        || issuerOperations.size() > 1
+        || activeOperations.size() > 1
+        || issuerOperations.size() + activeOperations.size() < operations.size()) {
+      return HttpResponse.of(HttpStatus.NOT_IMPLEMENTED);
+    }
+    Optional<PatchOperation> issuerOperation = issuerOperations.stream().findFirst();
+    Optional<PatchOperation> activeOperation = activeOperations.stream().findFirst();
+    return handleUserUpdate(id, issuerOperation, activeOperation);
   }
 
-  private HttpResponse handleUserUpdate(String id, PatchOperation operation) {
+  private boolean isIssuer(PatchOperation op) {
+    return op.getPath() != null && ISSUER_PATH.equals(op.getPath().toString());
+  }
+
+  /** The path-less replace carrying the user's attributes; only Okta's PATCH is supported. */
+  private boolean isActive(PatchOperation op) {
+    return op.getOpType() == PatchOpType.REPLACE && op.getPath() == null;
+  }
+
+  /**
+   * Applies the operations in one update, after checking all of them: either all apply or none. An
+   * issuer operation pins the user to the issuer of its value, or, for a remove, clears the pin.
+   */
+  private HttpResponse handleUserUpdate(
+      String id,
+      Optional<PatchOperation> issuerOperation,
+      Optional<PatchOperation> activeOperation) {
     try {
       User user = changeableUser(id);
-      Boolean value = operation.getValues(Boolean.class).get(0);
-      if (Boolean.FALSE.equals(value)) {
-        checkNotMetastoreOwner(user);
+      UpdateUser.UpdateUserBuilder updateUser = UpdateUser.builder();
+      if (activeOperation.isPresent()) {
+        Boolean value = activeOperation.get().getValues(Boolean.class).get(0);
+        if (Boolean.FALSE.equals(value)) {
+          checkNotMetastoreOwner(user);
+        }
+        updateUser.active(value);
       }
-      UpdateUser updateUser = UpdateUser.builder().active(value).build();
-      userRepository.updateUser(id, updateUser);
+      if (issuerOperation.isPresent()) {
+        PatchOperation operation = issuerOperation.get();
+        String issuer =
+            operation.getOpType() == PatchOpType.REMOVE ? "" : operation.getValue(String.class);
+        checkMayPin(issuer);
+        updateUser.issuer(issuer);
+      }
+      userRepository.updateUser(id, updateUser.build());
       return HttpResponse.of(HttpStatus.OK);
     } catch (ScimException | JsonProcessingException e) {
       return handleExceptionDuringPatch(e);
+    }
+  }
+
+  /** The issuer the resource pins the user to, or null; the caller must be allowed to pin it. */
+  private String pinnedIssuer(UserResource userResource) {
+    String issuer =
+        userResource
+            .getExtensionObjectNode()
+            .path(Scim2Utils.USER_SCHEMA)
+            .path("issuer")
+            .asText(null);
+    if (issuer != null) {
+      checkMayPin(issuer);
+    }
+    return issuer;
+  }
+
+  /**
+   * The admin may pin a user to any issuer. An identity provider may pin its users, which only it
+   * changes, to an issuer its block matches. An empty issuer clears the pin.
+   */
+  private void checkMayPin(String issuer) {
+    String caller = IdentityUtils.callerOwner();
+    if (issuer.isEmpty() || IdentityUtils.ADMIN_OWNER.equals(caller)) {
+      return;
+    }
+    boolean isMatched =
+        serverProperties.getIdentityProviders().stream()
+            .anyMatch(
+                identityProvider ->
+                    identityProvider.name().equals(caller)
+                        && identityProvider.matchesIssuer(issuer));
+    if (!isMatched) {
+      throw new Scim2RuntimeException(
+          new BadRequestException(
+              String.format(
+                  "Issuer %s isn't matched by the issuer of identity provider %s",
+                  issuer, caller)));
     }
   }
 

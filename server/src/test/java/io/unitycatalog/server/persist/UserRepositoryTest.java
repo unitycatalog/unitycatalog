@@ -3,6 +3,7 @@ package io.unitycatalog.server.persist;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyBoolean;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doThrow;
@@ -26,7 +27,6 @@ import io.unitycatalog.server.testdatabase.TestDatabase;
 import java.time.Instant;
 import java.time.temporal.ChronoUnit;
 import java.util.UUID;
-import org.hibernate.Session;
 import org.hibernate.SessionFactory;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
@@ -192,6 +192,193 @@ class UserRepositoryTest {
   }
 
   @Test
+  void linkUserByExternalIdLinksOnlyAnEnabledUnlinkedRowOfThatExternalId() {
+    var machine =
+        userRepository.createUser(
+            CreateUser.builder()
+                .name("Machine")
+                .email("machine-link@example.com")
+                .externalId("ext-machine")
+                .build());
+    UserLink link = new UserLink(ISSUER, "sub", "ext-machine");
+
+    // Another external id, and no row at all, link nothing.
+    assertThat(
+            userRepository.linkUserByExternalId(
+                IDP, "ext-other", new UserLink(ISSUER, "sub", "ext-other"), null))
+        .isNull();
+    assertThat(userRepository.findLinkedUser(link, null)).isNull();
+    assertThat(userRepository.linkUserByExternalId(IDP, "ext-machine", link, null).getId())
+        .isEqualTo(machine.getId());
+    assertThat(userRepository.findLinkedUser(link, null).getId()).isEqualTo(machine.getId());
+    // A linked row is never linked again.
+    assertThat(
+            userRepository.linkUserByExternalId(
+                IDP, "ext-machine", new UserLink(ISSUER, "sub", "other"), null))
+        .isNull();
+
+    // Disabled and IdP principal rows are refused.
+    var disabled =
+        userRepository.createUser(
+            CreateUser.builder()
+                .name("Disabled")
+                .email("disabled-machine@example.com")
+                .externalId("ext-disabled")
+                .build());
+    userRepository.updateUser(disabled.getId(), UpdateUser.builder().active(false).build());
+    userRepository.createUser(
+        CreateUser.builder().name("Okta").email("okta-machine").externalId("ext-okta").build());
+    userRepository.setIdpName("okta-machine", "okta");
+    // An IdP's row isn't linked through another IdP; the admin's is (ext-machine above).
+    userRepository.createUser(
+        CreateUser.builder()
+            .name("Okta owned")
+            .email("okta-owned-machine@example.com")
+            .externalId("ext-okta-owned")
+            .owner(IDP)
+            .build());
+    UserLink entraLink = new UserLink("https://entra.example.com", "oid", "ext-okta-owned");
+    assertThat(userRepository.linkUserByExternalId("entra", "ext-okta-owned", entraLink, null))
+        .isNull();
+    assertThat(userRepository.findLinkedUser(entraLink, null)).isNull();
+    var adminOwned =
+        userRepository.createUser(
+            CreateUser.builder()
+                .name("Admin owned")
+                .email("admin-owned-machine@example.com")
+                .externalId("ext-admin-owned")
+                .build());
+    assertThat(
+            userRepository
+                .linkUserByExternalId(
+                    "entra",
+                    "ext-admin-owned",
+                    new UserLink("https://entra.example.com", "oid", "ext-admin-owned"),
+                    null)
+                .getId())
+        .isEqualTo(adminOwned.getId());
+    for (String externalId : new String[] {"ext-disabled", "ext-okta"}) {
+      UserLink refused = new UserLink(ISSUER, "sub", externalId);
+      assertThat(userRepository.linkUserByExternalId(IDP, externalId, refused, null))
+          .as(externalId)
+          .isNull();
+      assertThat(userRepository.findLinkedUser(refused, null)).as(externalId).isNull();
+    }
+  }
+
+  @Test
+  void linkUserByExternalIdMatchesTheExternalIdExactlyOnAnyCollation() {
+    // MySQL's default collation ignores case and accents; the test database's doesn't.
+    boolean isMySql = testDatabase.jdbcUrl().startsWith("jdbc:mysql");
+    if (isMySql) {
+      alterExternalIdCollation("utf8mb4_0900_ai_ci");
+    }
+    try {
+      var user =
+          userRepository.createUser(
+              CreateUser.builder()
+                  .name("Spark")
+                  .email("collation-machine@example.com")
+                  .externalId("spark-b")
+                  .build());
+      for (String value : new String[] {"Spark-B", "spärk-b"}) {
+        assertThat(
+                userRepository.linkUserByExternalId(
+                    IDP, value, new UserLink(ISSUER, "sub", value), null))
+            .as(value)
+            .isNull();
+        assertThat(userRepository.findLinkedUser(new UserLink(ISSUER, "sub", value), null))
+            .as(value)
+            .isNull();
+      }
+      UserLink exact = new UserLink(ISSUER, "sub", "spark-b");
+      assertThat(userRepository.linkUserByExternalId(IDP, "spark-b", exact, null).getId())
+          .isEqualTo(user.getId());
+    } finally {
+      if (isMySql) {
+        alterExternalIdCollation("utf8mb4_0900_bin");
+      }
+    }
+  }
+
+  private static void alterExternalIdCollation(String collation) {
+    try (var session = sessionFactory.openSession()) {
+      var transaction = session.beginTransaction();
+      session
+          .createNativeMutationQuery(
+              "ALTER TABLE uc_users MODIFY external_id varchar(255) COLLATE " + collation)
+          .executeUpdate();
+      transaction.commit();
+    }
+  }
+
+  @Test
+  void linkUserByExternalIdRefusesATokenIssuedBeforeTheReactivation() {
+    var user =
+        userRepository.createUser(
+            CreateUser.builder()
+                .name("Rehired machine")
+                .email("rehired-machine@example.com")
+                .externalId("ext-rehired")
+                .build());
+    UserLink link = new UserLink(ISSUER, "sub", "ext-rehired");
+    userRepository.updateUser(user.getId(), UpdateUser.builder().active(false).build());
+    userRepository.updateUser(user.getId(), UpdateUser.builder().active(true).build());
+
+    assertThat(
+            userRepository.linkUserByExternalId(
+                IDP, "ext-rehired", link, Instant.now().minusSeconds(60)))
+        .isNull();
+    assertThat(userRepository.linkUserByExternalId(IDP, "ext-rehired", link, null)).isNull();
+    assertThat(
+            userRepository
+                .linkUserByExternalId(
+                    IDP, "ext-rehired", link, Instant.now().truncatedTo(ChronoUnit.SECONDS))
+                .getId())
+        .isEqualTo(user.getId());
+  }
+
+  @Test
+  void reactivationSkewAcceptsATokenIssuedJustBeforeTheReactivation() {
+    UserRepository withSkew = new UserRepository(null, sessionFactory, 30);
+    Instant reactivatedAt = Instant.parse("2026-12-01T10:00:00Z");
+    Instant tenSecondsBefore = reactivatedAt.minusSeconds(10);
+    Instant fortySecondsBefore = reactivatedAt.minusSeconds(40);
+    UserLink link = new UserLink(ISSUER, "uid", "00u-skew");
+    userRepository.createUser(CreateUser.builder().name("Skew").email("skew@example.com").build());
+    setReactivatedEpochSecond("skew@example.com", reactivatedAt);
+
+    // The default is strict, and says why it refuses.
+    assertThat(userRepository.linkUser(IDP, "skew@example.com", link, tenSecondsBefore)).isNull();
+    assertThat(userRepository.isIssuedBeforeReactivation(IDP, "skew@example.com", tenSecondsBefore))
+        .isTrue();
+    // Skew 30 accepts 10 seconds before, not 40.
+    assertThat(withSkew.linkUser(IDP, "skew@example.com", link, fortySecondsBefore)).isNull();
+    assertThat(withSkew.isIssuedBeforeReactivation(IDP, "skew@example.com", fortySecondsBefore))
+        .isTrue();
+    assertThat(withSkew.isIssuedBeforeReactivation(IDP, "skew@example.com", tenSecondsBefore))
+        .isFalse();
+    assertThat(withSkew.linkUser(IDP, "skew@example.com", link, tenSecondsBefore)).isNotNull();
+    assertThat(withSkew.findLinkedUser(link, tenSecondsBefore)).isNotNull();
+    // A linked row is not refused for its reactivation by the first link's check.
+    assertThat(withSkew.isIssuedBeforeReactivation(IDP, "skew@example.com", fortySecondsBefore))
+        .isFalse();
+
+    // Another IdP's token isn't refused for the reactivation of a row it can't link (403).
+    userRepository.createUser(
+        CreateUser.builder().name("Owned").email("skew-owned@example.com").owner(IDP).build());
+    setReactivatedEpochSecond("skew-owned@example.com", reactivatedAt);
+    assertThat(
+            userRepository.isIssuedBeforeReactivation(
+                IDP, "skew-owned@example.com", tenSecondsBefore))
+        .isTrue();
+    assertThat(
+            userRepository.isIssuedBeforeReactivation(
+                "entra", "skew-owned@example.com", tenSecondsBefore))
+        .isFalse();
+  }
+
+  @Test
   void findLinkedUserMatchesTheLinkExactlyOnAnyCollation() {
     // MySQL's default collation ignores case and accents; the test database's doesn't.
     boolean isMySql = testDatabase.jdbcUrl().startsWith("jdbc:mysql");
@@ -215,6 +402,204 @@ class UserRepositoryTest {
       if (isMySql) {
         alterLinkValueCollation("utf8mb4_0900_bin");
       }
+    }
+  }
+
+  @Test
+  void linkUserMatchesTheEmailExactlyOnAnyCollation() {
+    // MySQL's default collation ignores case and accents; the test database's doesn't.
+    boolean isMySql = testDatabase.jdbcUrl().startsWith("jdbc:mysql");
+    if (isMySql) {
+      alterEmailCollation("utf8mb4_0900_ai_ci");
+    }
+    try {
+      var user =
+          userRepository.createUser(
+              CreateUser.builder().name("Alice").email("collation-email@example.com").build());
+      UserLink link = new UserLink(ISSUER, "sub", "collation-email-sub");
+      for (String email :
+          new String[] {"Collation-Email@example.com", "collatïon-email@example.com"}) {
+        assertThat(userRepository.linkUser(IDP, email, link, null)).as(email).isNull();
+        assertThat(userRepository.isIssuedBeforeReactivation(IDP, email, null)).as(email).isFalse();
+      }
+      assertThat(userRepository.linkUser(IDP, "collation-email@example.com", link, null).getId())
+          .isEqualTo(user.getId());
+
+      var reactivated =
+          userRepository.createUser(
+              CreateUser.builder().name("Bob").email("collation-react@example.com").build());
+      userRepository.updateUser(reactivated.getId(), UpdateUser.builder().active(false).build());
+      userRepository.updateUser(reactivated.getId(), UpdateUser.builder().active(true).build());
+      Instant old = Instant.now().minus(1, ChronoUnit.HOURS);
+      assertThat(userRepository.isIssuedBeforeReactivation(IDP, "Collation-React@example.com", old))
+          .isFalse();
+      assertThat(userRepository.isIssuedBeforeReactivation(IDP, "collation-react@example.com", old))
+          .isTrue();
+    } finally {
+      if (isMySql) {
+        alterEmailCollation("utf8mb4_0900_bin");
+      }
+    }
+  }
+
+  @Test
+  void pinnedUserIsLinkedOnlyByItsIssuerAndKeepsThePinOnTheLink() {
+    // MySQL's default collation ignores case and accents; the test database's doesn't.
+    boolean isMySql = testDatabase.jdbcUrl().startsWith("jdbc:mysql");
+    if (isMySql) {
+      alterPinnedIssuerCollation("utf8mb4_0900_ai_ci");
+    }
+    try {
+      String pin = "https://tenant-a.example.com";
+      var pinned =
+          userRepository.createUser(
+              CreateUser.builder().name("Pin").email("pinned@example.com").issuer(pin).build());
+      var unpinned =
+          userRepository.createUser(
+              CreateUser.builder().name("Open").email("unpinned@example.com").build());
+      assertThat(pinned.getIssuer()).isEqualTo(pin);
+      assertThat(unpinned.getIssuer()).isNull();
+
+      // A block with an issuer pattern links only a row pinned to the token's issuer, exactly.
+      for (String issuer :
+          new String[] {"https://tenant-b.example.com", "https://TENANT-A.example.com"}) {
+        UserLink other = new UserLink(issuer, "sub", "pinned-sub");
+        assertThat(userRepository.linkUser(IDP, "pinned@example.com", other, null, true))
+            .as(issuer)
+            .isNull();
+        assertThat(userRepository.isNotPinnedTo(IDP, "pinned@example.com", issuer))
+            .as(issuer)
+            .isTrue();
+        // Nor does an exact block link a row that is pinned to another issuer.
+        assertThat(userRepository.linkUser(IDP, "pinned@example.com", other, null, false))
+            .as(issuer)
+            .isNull();
+      }
+      UserLink unpinnedLink = new UserLink(pin, "sub", "unpinned-sub");
+      assertThat(userRepository.linkUser(IDP, "unpinned@example.com", unpinnedLink, null, true))
+          .isNull();
+      assertThat(userRepository.isNotPinnedTo(IDP, "unpinned@example.com", pin)).isTrue();
+      assertThat(userRepository.getUser(pinned.getId()).getIssuer()).isEqualTo(pin);
+
+      // A row that another IdP owns is not this IdP's to report: the plain 403, not the pin one.
+      userRepository.createUser(
+          CreateUser.builder()
+              .name("Entras")
+              .email("pin-entra-owned@example.com")
+              .externalId("pin-entra-owned-ext")
+              .owner("entra")
+              .build());
+      assertThat(userRepository.isNotPinnedTo(IDP, "pin-entra-owned@example.com", pin)).isFalse();
+      assertThat(userRepository.isNotPinnedToByExternalId(IDP, "pin-entra-owned-ext", pin))
+          .isFalse();
+      UserLink link = new UserLink(pin, "sub", "pinned-sub");
+      assertThat(userRepository.isNotPinnedTo(IDP, "pinned@example.com", pin)).isFalse();
+      assertThat(userRepository.linkUser(IDP, "pinned@example.com", link, null, true).getId())
+          .isEqualTo(pinned.getId());
+      assertThat(userRepository.findLinkedUser(link, null).getId()).isEqualTo(pinned.getId());
+      // Linked: the pin stays, and can't be changed or cleared; sending the same pin is a no-op.
+      assertThat(userRepository.getUser(pinned.getId()).getIssuer()).isEqualTo(pin);
+      for (String issuer : new String[] {"https://tenant-b.example.com", ""}) {
+        assertThatThrownBy(
+                () ->
+                    userRepository.updateUser(
+                        pinned.getId(), UpdateUser.builder().issuer(issuer).build()))
+            .as(issuer)
+            .isInstanceOf(BaseException.class)
+            .hasMessage(
+                "The issuer of pinned@example.com can't be changed: the user is already linked to"
+                    + " an identity.");
+      }
+      assertThat(
+              userRepository
+                  .updateUser(pinned.getId(), UpdateUser.builder().issuer(pin).build())
+                  .getIssuer())
+          .isEqualTo(pin);
+      assertThat(userRepository.findLinkedUser(link, null).getId()).isEqualTo(pinned.getId());
+
+      // An exact block links an unpinned row, as before.
+      assertThat(userRepository.linkUser(IDP, "unpinned@example.com", unpinnedLink, null, false))
+          .isNotNull();
+
+      // Reactivation unlinks the person but keeps the pin: a new token of the tenant links again.
+      userRepository.updateUser(pinned.getId(), UpdateUser.builder().active(false).build());
+      userRepository.updateUser(pinned.getId(), UpdateUser.builder().active(true).build());
+      assertThat(userRepository.getUser(pinned.getId()).getIssuer()).isEqualTo(pin);
+      assertThat(userRepository.findLinkedUser(link, null)).isNull();
+      Instant later = Instant.now().plusSeconds(5);
+      assertThat(
+              userRepository.linkUser(
+                  IDP, "pinned@example.com", new UserLink(pin, "sub", "rehired-sub"), later, true))
+          .isNotNull();
+
+      // A never pinned row that an exact block linked is free for another exact block after
+      // its reactivation: only a pin keeps the tenant.
+      var never =
+          userRepository.createUser(
+              CreateUser.builder().name("Never").email("never@example.com").build());
+      String blockB = "https://tenant-b.example.com";
+      assertThat(
+              userRepository.linkUser(
+                  IDP, "never@example.com", new UserLink(pin, "sub", "never-sub"), null, false))
+          .isNotNull();
+      userRepository.updateUser(never.getId(), UpdateUser.builder().active(false).build());
+      userRepository.updateUser(never.getId(), UpdateUser.builder().active(true).build());
+      assertThat(userRepository.getUser(never.getId()).getIssuer()).isNull();
+      assertThat(
+              userRepository.linkUser(
+                  IDP,
+                  "never@example.com",
+                  new UserLink(blockB, "sub", "never-b-sub"),
+                  later,
+                  false))
+          .isNotNull();
+
+      // An unlinked row's pin is set and cleared.
+      var open =
+          userRepository.createUser(
+              CreateUser.builder().name("Late").email("late@example.com").build());
+      assertThat(
+              userRepository
+                  .updateUser(open.getId(), UpdateUser.builder().issuer(pin).build())
+                  .getIssuer())
+          .isEqualTo(pin);
+      assertThat(
+              userRepository
+                  .updateUser(open.getId(), UpdateUser.builder().issuer("").build())
+                  .getIssuer())
+          .isNull();
+      // An exact block links a row pinned to its own issuer too.
+      userRepository.updateUser(open.getId(), UpdateUser.builder().issuer(pin).build());
+      assertThat(
+              userRepository.linkUser(
+                  IDP, "late@example.com", new UserLink(pin, "sub", "late-sub"), null, false))
+          .isNotNull();
+    } finally {
+      if (isMySql) {
+        alterPinnedIssuerCollation("utf8mb4_0900_bin");
+      }
+    }
+  }
+
+  private static void alterPinnedIssuerCollation(String collation) {
+    try (var session = sessionFactory.openSession()) {
+      var transaction = session.beginTransaction();
+      session
+          .createNativeMutationQuery(
+              "ALTER TABLE uc_users MODIFY pinned_issuer varchar(255) COLLATE " + collation)
+          .executeUpdate();
+      transaction.commit();
+    }
+  }
+
+  private static void alterEmailCollation(String collation) {
+    try (var session = sessionFactory.openSession()) {
+      var transaction = session.beginTransaction();
+      session
+          .createNativeMutationQuery(
+              "ALTER TABLE uc_users MODIFY email varchar(255) COLLATE " + collation)
+          .executeUpdate();
+      transaction.commit();
     }
   }
 
@@ -403,7 +788,7 @@ class UserRepositoryTest {
               return read;
             })
         .when(racing)
-        .getUserByEmail(any(Session.class), eq(email));
+        .findIdExactly(any(), eq("email"), eq(email), any(), any(), anyBoolean(), any());
     Instant issuedLater = Instant.now().plusSeconds(60);
 
     User linked =
@@ -433,6 +818,9 @@ class UserRepositoryTest {
     assertThat(created.getOwner()).isEqualTo(IDP);
     assertThat(created.getState()).isEqualTo(User.StateEnum.ENABLED);
     assertThat(created.getIdpName()).isNull();
+    assertThat(created.getIssuer()).isNull();
+    assertThat(userRepository.hasUserWithEmail("new-person@example.com")).isTrue();
+    assertThat(userRepository.hasUserWithEmail("nobody@example.com")).isFalse();
     assertThat(userRepository.getUserByEmail("new-person@example.com").getId())
         .isEqualTo(created.getId());
     assertThat(userRepository.findLinkedUser(link, null).getId()).isEqualTo(created.getId());

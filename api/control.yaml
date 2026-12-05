@@ -358,9 +358,11 @@ paths:
             type: string
             example: XMLHttpRequest
       operationId: logout
-      summary: Revoke access token cookie
+      summary: Log out and revoke the access token
       description: |
-        Revokes the access token cookie.
+        Revokes the presented access token and clears the UC_TOKEN cookie if present.
+        Revoked access tokens are rejected by authentication and token exchange.
+        The server's SERVICE token is not revoked.
       # NOTE:
       # OAS 3.0 allows empty request bodies. In other words:
       #```
@@ -418,6 +420,9 @@ components:
           description: >-
             Who manages the user: "admin", or the name of the identity provider that created it
             with its SCIM token.
+          type: string
+        issuer:
+          description: The issuer the user is pinned to.
           type: string
         created_at:
           description: The time the user was created.
@@ -509,6 +514,8 @@ components:
                 type: string
         urn:unitycatalog:scim:schemas:extension:2.0:Owner:
           $ref: '#/components/schemas/UserOwnerExtension'
+        urn:unitycatalog:scim:schemas:extension:2.0:User:
+          $ref: '#/components/schemas/UserIssuerExtension'
     GroupResourceList:
       description: List of SCIM Group resources.
       type: object
@@ -570,6 +577,18 @@ components:
           description: >-
             "admin", or the name of the identity provider that created the user with its SCIM
             token. Only the owner can change or delete the user.
+          type: string
+    UserIssuerExtension:
+      description: >-
+        The issuer a user is pinned to. In external authentication mode, a block whose issuer is a
+        pattern links only users pinned to the issuer of the token.
+      type: object
+      properties:
+        issuer:
+          description: >-
+            The issuer of the identity provider tenant the user belongs to. An identity provider
+            can pin only its own users, and only to an issuer its block matches. A pin can't be
+            changed or cleared once the user is linked; sending the same issuer is accepted.
           type: string
     GroupOwnerExtension:
       description: >-

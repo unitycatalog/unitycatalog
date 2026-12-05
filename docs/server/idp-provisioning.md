@@ -26,7 +26,7 @@ Each IdP has its own block, named `server.authentication.idp.<name>.*`, set in `
 | --- | --- |
 | `issuer` | The exact issuer (`iss`) of the IdP's access tokens. For Okta, use the issuer of a custom authorization server. |
 | `audience` | The `aud` value the IdP puts in access tokens for Unity Catalog. |
-| `subject-claim` | The token claim that identifies a person after the first sign-in. `SUB` (the default) uses the standard `sub` claim. `OKTA` uses the user id (`uid`) claim for people and the client id (`cid`) claim for machines, because an Okta admin can map the Okta `sub` claim to any value. |
+| `subject-claim` | The token claim that identifies a person after the first sign-in. `SUB` (the default) uses the standard `sub` claim. `OKTA` uses the user id (`uid`) claim for people, and for machines the client id (`cid`) claim only when `sub` equals `cid` (Okta's default for client credentials), because an Okta admin can map the Okta `sub` claim to any value. `ENTRA` uses the `oid` claim (see [Microsoft Entra ID](#microsoft-entra-id)). |
 
 In external mode only these per-IdP blocks decide which issuers and audiences are accepted. `server.allowed-issuers` and
 `server.audiences` apply only to internal mode (the default). The server logs a warning at startup if you set them in
@@ -187,8 +187,11 @@ and send the Okta access token when the token exchange is disabled. -->
 - **Existing token.** You can also pass an IdP access token yourself with `bin/uc --auth_token <token>`, or paste it
   into the UI.
 
-In external mode `POST /auth/tokens` is not implemented and returns `501`: token exchange is disabled. The server's own
-tokens work only for the bootstrap admin token and the SCIM principal's token.
+In external mode `POST /auth/tokens` is not implemented and returns `501` unless
+`server.authentication.external.accept-internal-tokens` is on: token exchange is disabled. The server's own
+tokens work only for the bootstrap admin token and the SCIM principal's token, unless you turn on that setting
+while you migrate engines (see [Settings
+reference](#settings-reference)).
 
 ## Deactivating a person
 
@@ -197,3 +200,85 @@ tokens work only for the bootstrap admin token and the SCIM principal's token.
 Deactivate the person in Okta, or unassign them from the app. Okta sends `active: false` in `PUT /Users/{id}` (`PATCH`
 for an Okta Integration Network app), and the server disables the user. From the next request it refuses every token
 for that user, including IdP access tokens that have not expired yet.
+
+## Microsoft Entra ID
+
+The Unity Catalog side is the same as for Okta: an IdP block, a SCIM principal and the SCIM app. These are the
+Entra-specific settings.
+
+**App registration.** Register an application for the Unity Catalog API and set `api.requestedAccessTokenVersion` to
+`2` in its manifest, so that Entra issues v2 tokens. A v1 token has the issuer `https://sts.windows.net/{tid}/`, and its keys
+live at another origin than that issuer, so the server refuses them unless you list the keys' URL in
+`server.allowed-jwks-uris`.
+
+```properties
+server.authorization=enable
+server.authentication.type=external
+
+server.authentication.idp.entra.issuer=https://login.microsoftonline.com/<tenant-id>/v2.0
+server.authentication.idp.entra.audience=<application ID URI or client id of the API, as it appears in aud>
+server.authentication.idp.entra.subject-claim=ENTRA
+```
+
+`subject-claim=ENTRA` reads the `oid` claim, the object id of a user or a service principal. Entra's `sub` differs for
+each application, so the server never reads it.
+
+**People.** On a person's first call the server finds their user by the token's `email` claim, so add `email` as an
+optional claim to the API's access tokens (the app registration's **Token configuration**). After that the server
+recognizes the person by `oid`.
+
+**Machines.** A token from the client-credentials flow (app-only) has no `email`. Create the machine's user with
+`externalId` set to the service principal's object id (the `oid` of its tokens); its first call links that user. For
+example `bin/uc --auth_token "$(bin/uc-admin-token)" user create --name "Reports job" --email reports-job
+--external_id <object-id>`.
+
+**Scopes.** To require a permission, set `server.authentication.idp.entra.required-scope`. The server accepts it as a
+value of `scp` (delegated permissions), `scope`, or `roles` (application roles, which app-only tokens carry).
+
+**SCIM.** Provision users with Entra's SCIM app and the tenant URL `https://<your-uc-host>/api/1.0/unity-control/scim2`.
+Unity Catalog identifies a user by email, so:
+
+- Map `userName` to `mail` in the attribute mappings.
+<!-- TODO(#2206): Entra's user lookups (a filter on externalId or on the work email) and its profile updates by PATCH
+(displayName, name.givenName, name.familyName, externalId) must work; then state them here. -->
+- Removing a group member works with Entra's default request.
+<!-- TODO(#2207): PATCH of emails[type eq "work"].value, once a user's email can change. -->
+- Changing a user's email by `PATCH` is not yet supported.
+
+## Machines
+
+A machine sends the IdP's client-credentials token. Its first call links an enabled user that is not linked yet:
+
+- With an `email` claim in the token, the user with that email, as for a person.
+- Without one, the user whose `externalId` equals the claim that `subject-claim` reads. The server never links through
+  `azp`, so a person's token that was issued to the same client does not link a machine's user.
+
+Set `externalId` as follows:
+
+| IdP | `subject-claim` | `externalId` of the machine's user |
+| --- | --- | --- |
+| Okta | `OKTA` | The client id (`cid`). The server uses `cid` only when `sub` equals `cid`, which is Okta's default for client credentials. |
+| Keycloak | `SUB` | The `id` of the client's service-account user: call `GET /admin/realms/{realm}/clients/{client-uuid}/service-account-user` on the Keycloak admin REST API, or open the client's service account user in the admin console. Or link by email, only if that service-account user has a verified email. |
+| Entra | `ENTRA` | The service principal's object id. |
+
+## Settings reference
+
+| Setting | Meaning |
+| --- | --- |
+| `server.authentication.idp.<name>.token-type` | Optional. The `typ` header that tokens must have, such as `at+jwt`. A token with another or no `typ` gets 401. Entra uses `JWT` for every token, so leave it unset there. |
+| `server.authentication.idp.<name>.required-scope` | Optional. A scope that tokens must carry, in `scp`, `scope` or `roles`. A token without it gets 401. |
+| `server.authentication.idp.<name>.issuer` with `*` | A pattern issuer, where each `*` matches one DNS label, for example `https://*.realm.example.com`. A block with an exact issuer wins. A token whose issuer matches more than one pattern gets 401, and the server refuses to start with two blocks that have the same issuer. |
+| `server.authentication.jwks-cache-size` | How many issuers' signing keys are cached (default 100). Raise it when more issuers are active, for example one realm for each tenant. |
+| `server.authentication.reactivation-skew-seconds` | 0 to 60, default 0. How many seconds before a user's reactivation a token's `iat` may be and still link the row, for an IdP whose clock is behind the server's. The trade-off: when the IdP reuses an email for a new person, the previous holder's token issued within that window can link the row again. |
+| `server.authentication.external.accept-internal-tokens` | Default `false`. While `true`, `POST /auth/tokens` works as in `internal` mode and this server's access tokens are accepted next to the IdP's. To migrate: turn it on, move each engine to the IdP's token, then turn it off. The server logs a warning at startup while it is on. |
+
+Under a pattern issuer, pin each user row to its tenant's exact issuer: set the `issuer` attribute of the SCIM
+extension `urn:unitycatalog:scim:schemas:extension:2.0:User`, or pass `--issuer` to `bin/uc user create` or
+`bin/uc user update`. A block with a pattern links only the rows pinned to the token's `iss`; a block with an exact
+issuer links a row that is not pinned or is pinned to that issuer. Reactivating a user clears its link and keeps the
+pin. Once the user is linked, its pin can't be changed or cleared, but sending the same pin again is accepted. See
+[External authentication mode](auth.md#external-authentication-mode).
+
+An IdP block can also come from environment variables, as `UC_SERVER_AUTHENTICATION_IDP_<NAME>_<ATTRIBUTE>`, where the
+attribute is `ISSUER`, `AUDIENCE`, `SUBJECT_CLAIM`, `TOKEN_TYPE` or `REQUIRED_SCOPE`. The block's name is `<NAME>` in
+lower case, which is the name to pass to `--idp`. See [External authentication mode](auth.md#external-authentication-mode).

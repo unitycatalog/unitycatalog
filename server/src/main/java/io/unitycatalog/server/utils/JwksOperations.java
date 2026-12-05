@@ -45,7 +45,7 @@ public class JwksOperations {
 
   private static final Duration RESPONSE_TIMEOUT = Duration.ofSeconds(5);
   private static final int MAX_RESPONSE_LENGTH = 1024 * 1024;
-  private static final int MAX_PROVIDERS = 100;
+  private static final int MAX_PROVIDERS = 100; // The default of jwks-cache-size.
   private static final int MAX_CACHED_KEYS = 100;
   private static final Duration CACHE_TTL = Duration.ofHours(1);
   private static final Duration DISCOVERY_FAILURE_TTL = Duration.ofSeconds(30);
@@ -69,12 +69,18 @@ public class JwksOperations {
     this(securityContext, List.of());
   }
 
+  public JwksOperations(SecurityContext securityContext, List<String> allowedJwksUris) {
+    this(securityContext, allowedJwksUris, MAX_PROVIDERS);
+  }
+
   /**
    * @param securityContext internal signing-key configuration
    * @param allowedJwksUris exact URLs permitted in addition to the issuer's own origin
+   * @param maxProviders how many issuers' signing keys, and discovery failures, are cached
    */
-  public JwksOperations(SecurityContext securityContext, List<String> allowedJwksUris) {
-    this(securityContext, allowedJwksUris, Ticker.systemTicker(), RESPONSE_TIMEOUT);
+  public JwksOperations(
+      SecurityContext securityContext, List<String> allowedJwksUris, int maxProviders) {
+    this(securityContext, allowedJwksUris, Ticker.systemTicker(), RESPONSE_TIMEOUT, maxProviders);
   }
 
   JwksOperations(
@@ -82,6 +88,15 @@ public class JwksOperations {
       List<String> allowedJwksUris,
       Ticker ticker,
       Duration responseTimeout) {
+    this(securityContext, allowedJwksUris, ticker, responseTimeout, MAX_PROVIDERS);
+  }
+
+  JwksOperations(
+      SecurityContext securityContext,
+      List<String> allowedJwksUris,
+      Ticker ticker,
+      Duration responseTimeout,
+      int maxProviders) {
     this.internalVerifier =
         securityContext == null
             ? null
@@ -100,14 +115,14 @@ public class JwksOperations {
     // Run cache maintenance inline so these small caches do not use the common pool.
     this.providers =
         Caffeine.newBuilder()
-            .maximumSize(MAX_PROVIDERS)
+            .maximumSize(maxProviders)
             .expireAfterWrite(CACHE_TTL)
             .ticker(ticker)
             .executor(Runnable::run)
             .build();
     this.discoveryFailures =
         Caffeine.newBuilder()
-            .maximumSize(MAX_PROVIDERS)
+            .maximumSize(maxProviders)
             .expireAfterWrite(DISCOVERY_FAILURE_TTL)
             .ticker(ticker)
             .executor(Runnable::run)

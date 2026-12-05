@@ -13,8 +13,10 @@ import io.unitycatalog.server.utils.IdentityUtils;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Objects;
 import java.util.Optional;
 import java.util.UUID;
+import java.util.function.Function;
 import java.util.function.Predicate;
 import java.util.stream.Collectors;
 import org.apache.commons.lang3.exception.ExceptionUtils;
@@ -32,8 +34,17 @@ public class UserRepository {
   private static final PagedListingHelper<UserDAO> LISTING_HELPER =
       new PagedListingHelper<>(UserDAO.class);
 
+  // How many seconds a token's iat may precede a user's reactivation and still link the row.
+  private final int reactivationSkewSeconds;
+
   public UserRepository(Repositories repositories, SessionFactory sessionFactory) {
+    this(repositories, sessionFactory, 0);
+  }
+
+  public UserRepository(
+      Repositories repositories, SessionFactory sessionFactory, int reactivationSkewSeconds) {
     this.sessionFactory = sessionFactory;
+    this.reactivationSkewSeconds = reactivationSkewSeconds;
   }
 
   public User createUser(CreateUser createUser) {
@@ -44,6 +55,7 @@ public class UserRepository {
             .email(createUser.getEmail())
             .externalId(createUser.getExternalId())
             .owner(createUser.getOwner())
+            .issuer(createUser.getIssuer())
             .state(User.StateEnum.ENABLED)
             .createdAt(System.currentTimeMillis());
 
@@ -189,7 +201,7 @@ public class UserRepository {
           if (updateUser.getActive() != null) {
             // Reactivation clears the link: the IdP may reuse the row for a new person (a rehire),
             // so the next first call links whoever the IdP now names by this email, with a token
-            // issued since (see linkUser).
+            // issued since (see linkUser). The pin stays: the tenant is the same.
             if (updateUser.getActive()
                 && User.StateEnum.DISABLED.toString().equals(userDAO.getState())) {
               userDAO.setLinkIssuer(null);
@@ -212,6 +224,17 @@ public class UserRepository {
                   "User already exists with external id: " + updateUser.getExternalId());
             }
             userDAO.setExternalId(updateUser.getExternalId());
+          }
+          if (updateUser.getIssuer() != null) {
+            String pin = updateUser.getIssuer().isEmpty() ? null : updateUser.getIssuer();
+            if (userDAO.getLinkClaim() != null && !Objects.equals(pin, userDAO.getPinnedIssuer())) {
+              throw new BaseException(
+                  ErrorCode.INVALID_ARGUMENT,
+                  "The issuer of "
+                      + userDAO.getEmail()
+                      + " can't be changed: the user is already linked to an identity.");
+            }
+            userDAO.setPinnedIssuer(pin);
           }
           session.merge(userDAO);
           return userDAO.toUser();
@@ -281,7 +304,7 @@ public class UserRepository {
           query.setParameter("claim", link.claim());
           query.setParameter("value", link.value());
           if (issuedAt != null) {
-            query.setParameter("issuedAt", issuedAt.getEpochSecond());
+            query.setParameter("issuedAt", issuedAtWithSkew(issuedAt));
           }
           // A MySQL database at its default collation compares case- and accent-insensitively, so
           // the query can return a row for another identity; only an exact match is the link.
@@ -306,9 +329,9 @@ public class UserRepository {
    * first calls link the row at most once. Only an ENABLED, unlinked row that is neither the
    * bootstrap admin nor an IdP principal is linked, and only if the admin or the identity provider
    * {@code idpName} owns it: another IdP's row is never linked through this one. A reactivated row
-   * is linked only by a token issued at or after its reactivation, so a token issued before it (or
-   * without {@code iat}) can't link the row first. Both times are compared in epoch seconds, so a
-   * token issued in the second of the reactivation links it.
+   * is linked only by a token issued at or after its reactivation (less the reactivation skew), so
+   * a token issued before it (or without {@code iat}) can't link the row first. Both times are
+   * compared in epoch seconds, so a token issued in the second of the reactivation links it.
    *
    * @param idpName the name of the identity provider that issued the token
    * @param issuedAt the token's {@code iat}, or null if it has none
@@ -316,41 +339,183 @@ public class UserRepository {
    *     row
    */
   public User linkUser(String idpName, String email, UserLink link, Instant issuedAt) {
+    return linkUser(idpName, email, link, issuedAt, /* requiresPin= */ false);
+  }
+
+  /**
+   * As {@link #linkUser(String, String, UserLink, Instant)}; with {@code requiresPin}, links only a
+   * row that is pinned to the issuer of {@code link} (see {@link UpdateUser#getIssuer}), as a block
+   * with an issuer pattern must. Without it, a row that is not pinned to another issuer links.
+   */
+  public User linkUser(
+      String idpName, String email, UserLink link, Instant issuedAt, boolean requiresPin) {
+    return linkUnlinkedRow(
+        session ->
+            findIdExactly(idpName, "email", email, UserDAO::getEmail, link, requiresPin, session),
+        requiresPin,
+        link,
+        issuedAt);
+  }
+
+  /**
+   * As {@link #linkUser}, for the row whose external id is {@code externalId}: a machine's token
+   * has no email, and its subject is the id that SCIM stored as the machine's external id.
+   */
+  public User linkUserByExternalId(
+      String idpName, String externalId, UserLink link, Instant issuedAt) {
+    return linkUserByExternalId(idpName, externalId, link, issuedAt, /* requiresPin= */ false);
+  }
+
+  /**
+   * As {@link #linkUser(String, String, UserLink, Instant, boolean)}, for the row with {@code
+   * externalId}.
+   */
+  public User linkUserByExternalId(
+      String idpName, String externalId, UserLink link, Instant issuedAt, boolean requiresPin) {
+    return linkUnlinkedRow(
+        session ->
+            findIdExactly(
+                idpName,
+                "externalId",
+                externalId,
+                UserDAO::getExternalId,
+                link,
+                requiresPin,
+                session),
+        requiresPin,
+        link,
+        issuedAt);
+  }
+
+  /**
+   * The id of the row whose {@code field} is exactly {@code value} and that {@code link} may link,
+   * or null. A MySQL database at its default collation compares case- and accents-insensitively, so
+   * the query can return rows of other identities; only an exact match counts, and the update is
+   * keyed by its id. Package-private so that a test can change the row after this read.
+   */
+  UUID findIdExactly(
+      String idpName,
+      String field,
+      String value,
+      Function<UserDAO, String> getter,
+      UserLink link,
+      boolean requiresPin,
+      Session session) {
+    return session
+        .createQuery("FROM UserDAO WHERE " + field + " = :value", UserDAO.class)
+        .setParameter("value", value)
+        .list()
+        .stream()
+        .filter(userDAO -> value.equals(getter.apply(userDAO)))
+        .filter(userDAO -> isOwnedByAdminOr(userDAO, idpName))
+        .filter(userDAO -> isLinkableBy(userDAO, link, requiresPin))
+        .map(UserDAO::getId)
+        .findFirst()
+        .orElse(null);
+  }
+
+  /**
+   * Whether the admin or the identity provider {@code idpName} owns the row. The owner is compared
+   * here, exactly: a MySQL database at its default collation would match okta to Okta, and admin to
+   * Admin, in a query.
+   */
+  private static boolean isOwnedByAdminOr(UserDAO userDAO, String idpName) {
+    return IdentityUtils.ADMIN_OWNER.equals(userDAO.getOwner())
+        || idpName.equals(userDAO.getOwner());
+  }
+
+  /**
+   * Whether the row is unlinked and either not pinned to another issuer, or, with {@code
+   * requiresPin}, pinned to the issuer of {@code link}.
+   */
+  private static boolean isLinkableBy(UserDAO userDAO, UserLink link, boolean requiresPin) {
+    boolean isPinnedToIssuer = link.issuer().equals(userDAO.getPinnedIssuer());
+    return userDAO.getLinkValue() == null
+        && (isPinnedToIssuer || (!requiresPin && userDAO.getPinnedIssuer() == null));
+  }
+
+  /**
+   * Whether an enabled row with {@code email} that the admin or the identity provider {@code
+   * idpName} owns is unlinked but not pinned to {@code issuer}, so that a block with an issuer
+   * pattern can't link it.
+   */
+  public boolean isNotPinnedTo(String idpName, String email, String issuer) {
+    return isNotPinnedTo(idpName, "email", email, UserDAO::getEmail, issuer);
+  }
+
+  /** Whether a row with {@code email} exists, whatever its owner or state. */
+  public boolean hasUserWithEmail(String email) {
+    return TransactionManager.executeWithTransaction(
+        sessionFactory,
+        session -> getUserByEmail(session, email) != null,
+        "Failed to check for the user",
+        /* readOnly= */ true);
+  }
+
+  /** As {@link #isNotPinnedTo(String, String, String)}, for the row with {@code externalId}. */
+  public boolean isNotPinnedToByExternalId(String idpName, String externalId, String issuer) {
+    return isNotPinnedTo(idpName, "externalId", externalId, UserDAO::getExternalId, issuer);
+  }
+
+  private boolean isNotPinnedTo(
+      String idpName, String field, String value, Function<UserDAO, String> getter, String issuer) {
+    return TransactionManager.executeWithTransaction(
+        sessionFactory,
+        session ->
+            session
+                .createQuery(
+                    "FROM UserDAO WHERE "
+                        + field
+                        + " = :value AND linkValue IS NULL AND state = :enabled"
+                        + " AND email <> 'admin' AND idpName IS NULL",
+                    UserDAO.class)
+                .setParameter("value", value)
+                .setParameter("enabled", User.StateEnum.ENABLED.toString())
+                .list()
+                .stream()
+                .filter(userDAO -> value.equals(getter.apply(userDAO)))
+                .filter(userDAO -> isOwnedByAdminOr(userDAO, idpName))
+                .anyMatch(userDAO -> !issuer.equals(userDAO.getPinnedIssuer())),
+        "Failed to check the pin of the user",
+        /* readOnly= */ true);
+  }
+
+  /** Links the row that {@code findId} returns the id of, if there is one. */
+  private User linkUnlinkedRow(
+      Function<Session, UUID> findId, boolean requiresPin, UserLink link, Instant issuedAt) {
     try {
       return TransactionManager.executeWithTransaction(
           sessionFactory,
           session -> {
-            // The owner is compared here, exactly: a MySQL database at its default collation
-            // would match okta to Okta, and admin to Admin, in the query.
-            // TODO(#2207): with two rows of this email, the read may pick another owner's row, and
-            // this IdP's own row is then not linked (403). uc_users_email_key removes this.
-            UserDAO userDAO = getUserByEmail(session, email);
-            if (userDAO == null
-                || !(IdentityUtils.ADMIN_OWNER.equals(userDAO.getOwner())
-                    || idpName.equals(userDAO.getOwner()))) {
+            UUID id = findId.apply(session);
+            if (id == null) {
               return null;
             }
             MutationQuery update =
                 session
                     .createMutationQuery(
                         "UPDATE UserDAO SET linkIssuer = :issuer, linkClaim = :claim,"
-                            + " linkValue = :value WHERE id = :id AND linkIssuer IS NULL"
+                            + " linkValue = :value WHERE id = :match AND linkValue IS NULL"
+                            + (requiresPin
+                                ? " AND pinnedIssuer = :issuer"
+                                : " AND (pinnedIssuer IS NULL OR pinnedIssuer = :issuer)")
                             + " AND state = :enabled AND email <> 'admin' AND idpName IS NULL"
                             + issuedSinceReactivation(issuedAt))
                     .setParameter("issuer", link.issuer())
                     .setParameter("claim", link.claim())
                     .setParameter("value", link.value())
-                    .setParameter("id", userDAO.getId())
+                    .setParameter("match", id)
                     .setParameter("enabled", User.StateEnum.ENABLED.toString());
             if (issuedAt != null) {
-              update.setParameter("issuedAt", issuedAt.getEpochSecond());
+              update.setParameter("issuedAt", issuedAtWithSkew(issuedAt));
             }
             if (update.executeUpdate() == 0) {
               return null;
             }
-            // The row as updated: another transaction may have changed it since the read.
-            session.refresh(userDAO);
-            return userDAO.toUser();
+            // The row as updated: the read above, or another transaction, may have left it stale.
+            UserDAO linkedUser = getUserById(session, id.toString());
+            session.refresh(linkedUser);
+            return linkedUser.toUser();
           },
           "Failed to link user",
           /* readOnly= */ false);
@@ -413,14 +578,76 @@ public class UserRepository {
   }
 
   /**
-   * The HQL condition that a token issued at {@code issuedAt} (bound as {@code :issuedAt} when not
-   * null) was issued at or after the row's last reactivation; without {@code iat}, only a row that
-   * was never reactivated passes.
+   * Whether {@link #linkUser} refuses a token of the identity provider {@code idpName} issued at
+   * {@code issuedAt} only for the reactivation: the row with {@code email} is ENABLED and unlinked,
+   * the admin or {@code idpName} owns it, and it was reactivated after the token was issued (less
+   * the reactivation skew). A row another IdP owns is not this token's to learn about.
    */
-  private static String issuedSinceReactivation(Instant issuedAt) {
+  public boolean isIssuedBeforeReactivation(String idpName, String email, Instant issuedAt) {
+    return isIssuedBeforeReactivation(idpName, "email", email, UserDAO::getEmail, issuedAt);
+  }
+
+  /**
+   * As {@link #isIssuedBeforeReactivation(String, String, Instant)}, for {@link
+   * #linkUserByExternalId}.
+   */
+  public boolean isIssuedBeforeReactivationByExternalId(
+      String idpName, String externalId, Instant issuedAt) {
+    return isIssuedBeforeReactivation(
+        idpName, "externalId", externalId, UserDAO::getExternalId, issuedAt);
+  }
+
+  private boolean isIssuedBeforeReactivation(
+      String idpName,
+      String field,
+      String value,
+      Function<UserDAO, String> getter,
+      Instant issuedAt) {
+    return TransactionManager.executeWithTransaction(
+        sessionFactory,
+        session -> {
+          Query<UserDAO> query =
+              session.createQuery(
+                  "FROM UserDAO WHERE "
+                      + field
+                      + " = :value AND linkValue IS NULL"
+                      + " AND state = :enabled AND email <> 'admin' AND idpName IS NULL"
+                      + " AND reactivatedEpochSecond IS NOT NULL AND NOT ("
+                      + issuedSinceReactivationCondition(issuedAt)
+                      + ")",
+                  UserDAO.class);
+          query.setParameter("value", value);
+          query.setParameter("enabled", User.StateEnum.ENABLED.toString());
+          if (issuedAt != null) {
+            query.setParameter("issuedAt", issuedAtWithSkew(issuedAt));
+          }
+          // Only an exact match (see findIdExactly), and only a row this IdP's token could link.
+          return query.list().stream()
+              .filter(userDAO -> value.equals(getter.apply(userDAO)))
+              .anyMatch(userDAO -> isOwnedByAdminOr(userDAO, idpName));
+        },
+        "Failed to check the reactivation of the user",
+        /* readOnly= */ true);
+  }
+
+  /**
+   * The HQL condition that a token issued at {@code issuedAt} (bound as {@code :issuedAt}, from
+   * {@link #issuedAtWithSkew}, when not null) was issued at or after the row's last reactivation;
+   * without {@code iat}, only a row that was never reactivated passes.
+   */
+  private static String issuedSinceReactivationCondition(Instant issuedAt) {
     return issuedAt == null
-        ? " AND reactivatedEpochSecond IS NULL"
-        : " AND (reactivatedEpochSecond IS NULL OR reactivatedEpochSecond <= :issuedAt)";
+        ? "reactivatedEpochSecond IS NULL"
+        : "(reactivatedEpochSecond IS NULL OR reactivatedEpochSecond <= :issuedAt)";
+  }
+
+  private static String issuedSinceReactivation(Instant issuedAt) {
+    return " AND " + issuedSinceReactivationCondition(issuedAt);
+  }
+
+  /** The token's {@code iat} in epoch seconds, moved later by the reactivation skew. */
+  private long issuedAtWithSkew(Instant issuedAt) {
+    return issuedAt.getEpochSecond() + reactivationSkewSeconds;
   }
 
   public void deleteUser(String id) {

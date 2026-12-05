@@ -2,6 +2,7 @@ package io.unitycatalog.server.utils;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.assertj.core.api.Assertions.tuple;
 
 import io.unitycatalog.server.exception.BaseException;
 import io.unitycatalog.server.model.TableType;
@@ -9,6 +10,7 @@ import io.unitycatalog.server.security.IdentityProvider;
 import io.unitycatalog.server.security.SubjectClaim;
 import io.unitycatalog.server.service.credential.aws.S3StorageConfig;
 import io.unitycatalog.server.utils.ServerProperties.Property;
+import io.unitycatalog.server.utils.ServerProperties.S3CompatibleStaticKeyVending;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -292,6 +294,24 @@ public class ServerPropertiesTest {
     testInvalidProperty(Property.SERVER_ENV, "staging", "Invalid value 'staging'", "server.env");
     testInvalidProperty(
         Property.AUTHORIZATION_ENABLED, "yes", "Invalid value 'yes'", "server.authorization");
+
+    // S3_COMPATIBLE_STATIC_KEY_VENDING decides whether stored keys leave the server, so only the
+    // exact values are taken, and unset means keys stay.
+    assertThat(new ServerProperties(new Properties()).getS3CompatibleStaticKeyVending())
+        .isEqualTo(S3CompatibleStaticKeyVending.ENDPOINT_ONLY);
+    for (S3CompatibleStaticKeyVending mode : S3CompatibleStaticKeyVending.values()) {
+      testValidProperty(Property.S3_COMPATIBLE_STATIC_KEY_VENDING, mode.value());
+      Properties props = new Properties();
+      props.setProperty(Property.S3_COMPATIBLE_STATIC_KEY_VENDING.getKey(), mode.value());
+      assertThat(new ServerProperties(props).getS3CompatibleStaticKeyVending()).isEqualTo(mode);
+    }
+    for (String value : List.of("STATIC-KEY", "static_key", "true")) {
+      testInvalidProperty(
+          Property.S3_COMPATIBLE_STATIC_KEY_VENDING,
+          value,
+          "Invalid value '" + value + "'",
+          "server.s3-compatible-storage.static-key-vending");
+    }
   }
 
   @Test
@@ -646,18 +666,30 @@ public class ServerPropertiesTest {
     props.setProperty("server.authentication.idp.okta.issuer", "https://acme.okta.com/oauth2/aus1");
     props.setProperty("server.authentication.idp.okta.audience", "unitycatalog");
     props.setProperty("server.authentication.idp.okta.subject-claim", "OKTA");
+    props.setProperty("server.authentication.idp.okta.token-type", " at+jwt ");
+    props.setProperty("server.authentication.idp.okta.required-scope", "uc.read");
     props.setProperty(
         "server.authentication.idp.keycloak.issuer", "https://kc.example.com/realms/uc");
     props.setProperty("server.authentication.idp.keycloak.audience", "uc");
+    props.setProperty("server.authentication.idp.tenants.issuer", "https://*.realm.example.com");
+    props.setProperty("server.authentication.idp.tenants.audience", "uc");
     ServerProperties serverProperties = new ServerProperties(props);
     assertThat(serverProperties.isExternalAuthentication()).isTrue();
     assertThat(serverProperties.getIdentityProviders())
         .containsExactlyInAnyOrder(
             new IdentityProvider(
-                "okta", "https://acme.okta.com/oauth2/aus1", "unitycatalog", SubjectClaim.OKTA),
-            // SUB is the default.
+                "okta",
+                "https://acme.okta.com/oauth2/aus1",
+                "unitycatalog",
+                SubjectClaim.OKTA,
+                "at+jwt",
+                "uc.read"),
+            // SUB is the default, and token-type and required-scope are unset.
             new IdentityProvider(
-                "keycloak", "https://kc.example.com/realms/uc", "uc", SubjectClaim.SUB));
+                "keycloak", "https://kc.example.com/realms/uc", "uc", SubjectClaim.SUB, null, null),
+            // A pattern is a valid issuer.
+            new IdentityProvider(
+                "tenants", "https://*.realm.example.com", "uc", SubjectClaim.SUB, null, null));
 
     String okta = "server.authentication.idp.okta.";
     Map<Map<String, String>, String> invalid =
@@ -669,9 +701,9 @@ public class ServerPropertiesTest {
             Map.of(
                 okta + "issuer", "https://a.example.com",
                 okta + "audience", "uc",
-                okta + "subject-claim", "ENTRA"),
-            "Invalid value 'ENTRA' for property 'server.authentication.idp.okta.subject-claim'."
-                + " Allowed values: [SUB, OKTA]",
+                okta + "subject-claim", "AZP"),
+            "Invalid value 'AZP' for property 'server.authentication.idp.okta.subject-claim'."
+                + " Allowed values: [SUB, OKTA, ENTRA]",
             Map.of(
                 okta + "issuer",
                 "https://a.example.com",
@@ -686,6 +718,25 @@ public class ServerPropertiesTest {
             Map.of(okta + "issuer", "internal", okta + "audience", "uc"),
             "Identity provider okta can't use issuer internal, the issuer of this server's own"
                 + " tokens",
+            // A bare * would match every issuer.
+            Map.of(okta + "issuer", "*", okta + "audience", "uc"),
+            "Identity provider okta issuer cannot be '*'; use an exact issuer or a pattern such as"
+                + " https://*.realm.example.com",
+            // This pattern matches internal as well.
+            Map.of(okta + "issuer", "inter*", okta + "audience", "uc"),
+            "Identity provider okta can't use issuer inter*, which matches internal, the issuer of"
+                + " this server's own tokens",
+            // The same pattern twice.
+            Map.of(
+                okta + "issuer",
+                "https://*.example.com",
+                okta + "audience",
+                "uc",
+                "server.authentication.idp.other.issuer",
+                "https://*.example.com",
+                "server.authentication.idp.other.audience",
+                "uc"),
+            "Identity providers okta and other have the same issuer https://*.example.com",
             // admin is the owner name of the admin's users; a first sign-in would create those.
             Map.of(
                 "server.authentication.idp.admin.issuer",
@@ -696,7 +747,8 @@ public class ServerPropertiesTest {
                 + " and groups",
             Map.of(okta + "scim-principal", "okta-scim"),
             "Unknown property server.authentication.idp.okta.scim-principal; expected"
-                + " server.authentication.idp.<name>.issuer, .audience or .subject-claim");
+                + " server.authentication.idp.<name>.issuer, .audience, .subject-claim,"
+                + " .token-type or .required-scope");
     invalid.forEach(
         (entries, message) -> {
           Properties block = new Properties();
@@ -709,45 +761,97 @@ public class ServerPropertiesTest {
   }
 
   @Test
-  public void testWarnsAboutExternalModeConfiguration() {
-    Logger logger = (Logger) LogManager.getLogger(ServerProperties.class);
-    Level previousLevel = logger.getLevel();
-    CapturingAppender appender = new CapturingAppender();
-    appender.start();
-    logger.addAppender(appender);
-    Configurator.setLevel(logger.getName(), Level.INFO);
-    try {
-      Properties props = new Properties();
-      props.setProperty("server.allowed-issuers", "https://a.example.com");
-      props.setProperty("server.audiences", "uc");
-      // Internal mode uses them: no warning.
-      new ServerProperties(props);
-      assertThat(appender.messages).isEmpty();
+  public void testIdentityProvidersFromTheEnvironment() {
+    String prefix = "UC_SERVER_AUTHENTICATION_IDP_";
+    Properties props = new Properties();
+    props.setProperty("server.authentication.type", "external");
 
-      props.setProperty("server.authentication.type", "external");
-      props.setProperty("server.authentication.idp.okta.issuer", "https://acme.okta.com");
-      props.setProperty("server.authentication.idp.okta.audience", "uc");
-      new ServerProperties(props);
-      assertThat(appender.messages)
-          .containsExactly(
-              "WARN server.allowed-issuers and server.audiences are not used in external"
-                  + " authentication mode; set server.authentication.idp.<name>.issuer and"
-                  + " .audience instead");
+    // A block set only in the environment: the name is the lower-cased <NAME>, and the attribute
+    // is the longest known suffix.
+    Map<String, String> okta =
+        Map.of(
+            prefix + "OKTA_PROD_ISSUER", "https://acme.okta.com/oauth2/aus1",
+            prefix + "OKTA_PROD_AUDIENCE", "uc",
+            prefix + "OKTA_PROD_SUBJECT_CLAIM", "OKTA",
+            prefix + "OKTA_PROD_TOKEN_TYPE", "at+jwt",
+            prefix + "OKTA_PROD_REQUIRED_SCOPE", "uc.read");
+    assertThat(new ServerProperties(props, okta).getIdentityProviders())
+        .containsExactly(
+            new IdentityProvider(
+                "okta_prod",
+                "https://acme.okta.com/oauth2/aus1",
+                "uc",
+                SubjectClaim.OKTA,
+                "at+jwt",
+                "uc.read"));
 
-      // External mode with no identity provider block starts, with a warning.
-      appender.messages.clear();
-      Properties noIdentityProvider = new Properties();
-      noIdentityProvider.setProperty("server.authentication.type", "external");
-      new ServerProperties(noIdentityProvider);
-      assertThat(appender.messages)
-          .containsExactly(
-              "WARN No identity provider is configured; only the bootstrap admin's service token"
-                  + " and SCIM tokens are accepted."
-                  + " Set server.authentication.idp.<name>.issuer and .audience.");
-    } finally {
-      logger.removeAppender(appender);
-      Configurator.setLevel(logger.getName(), previousLevel);
-      appender.stop();
+    // A file block and an environment block side by side; the environment overrides a key of a
+    // file block with the same name.
+    props.setProperty("server.authentication.idp.keycloak.issuer", "https://kc.example.com/r/uc");
+    props.setProperty("server.authentication.idp.keycloak.audience", "file-audience");
+    Map<String, String> mixed =
+        Map.of(
+            prefix + "KEYCLOAK_AUDIENCE", "env-audience",
+            prefix + "OKTA_ISSUER", "https://acme.okta.com",
+            prefix + "OKTA_AUDIENCE", "uc",
+            // Not a block: no attribute, an unknown attribute, and no name.
+            prefix + "OKTA", "x",
+            prefix + "OKTA_SCOPE", "x",
+            prefix + "_ISSUER", "x");
+    assertThat(new ServerProperties(props, mixed).getIdentityProviders())
+        .extracting(IdentityProvider::name, IdentityProvider::audience)
+        .containsExactlyInAnyOrder(tuple("keycloak", "env-audience"), tuple("okta", "uc"));
+
+    // The variables of okta_prod are the ones of the file block okta-prod, so they override it.
+    props.setProperty("server.authentication.idp.okta-prod.issuer", "https://a.example.com");
+    props.setProperty("server.authentication.idp.okta-prod.audience", "file-audience");
+    assertThat(new ServerProperties(props, okta).getIdentityProviders())
+        .extracting(IdentityProvider::name, IdentityProvider::issuer, IdentityProvider::audience)
+        .containsExactlyInAnyOrder(
+            tuple("keycloak", "https://kc.example.com/r/uc", "file-audience"),
+            tuple("okta-prod", "https://acme.okta.com/oauth2/aus1", "uc"));
+
+    // Two blocks of the file would share the variables of okta_prod.
+    props.setProperty("server.authentication.idp.okta_prod.issuer", "https://b.example.com");
+    props.setProperty("server.authentication.idp.okta_prod.audience", "uc");
+    assertThatThrownBy(() -> new ServerProperties(props, okta))
+        .isInstanceOf(BaseException.class)
+        .hasMessage(
+            "Identity providers okta-prod and okta_prod in server.properties share the"
+                + " environment variables UC_SERVER_AUTHENTICATION_IDP_OKTA_PROD_*; rename one");
+  }
+
+  @Test
+  public void testExternalModeSettings() {
+    assertThat(new ServerProperties(new Properties()).getReactivationSkewSeconds()).isZero();
+    testValidProperty(Property.REACTIVATION_SKEW_SECONDS, "0");
+    testValidProperty(Property.REACTIVATION_SKEW_SECONDS, "60");
+    // Off by default; a boolean.
+    assertThat(new ServerProperties(new Properties()).isAcceptingInternalTokens()).isFalse();
+    testValidProperty(Property.ACCEPT_INTERNAL_TOKENS, "true");
+    testInvalidProperty(
+        Property.ACCEPT_INTERNAL_TOKENS,
+        "yes",
+        "Invalid value 'yes'",
+        "server.authentication.external.accept-internal-tokens");
+
+    // The JWKS cache holds 100 issuers unless set, and needs at least one.
+    assertThat(new ServerProperties(new Properties()).getJwksCacheSize()).isEqualTo(100);
+    testValidProperty(Property.JWKS_CACHE_SIZE, "5000");
+    for (String invalid : new String[] {"0", "-1", "1.5", "abc"}) {
+      testInvalidProperty(
+          Property.JWKS_CACHE_SIZE,
+          invalid,
+          "Invalid value '" + invalid + "'",
+          "server.authentication.jwks-cache-size");
+    }
+
+    for (String invalid : new String[] {"-1", "61", "1.5", "abc"}) {
+      testInvalidProperty(
+          Property.REACTIVATION_SKEW_SECONDS,
+          invalid,
+          "Invalid value '" + invalid + "'",
+          "server.authentication.reactivation-skew-seconds");
     }
   }
 
