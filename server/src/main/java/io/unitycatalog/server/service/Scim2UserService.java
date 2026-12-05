@@ -16,7 +16,6 @@ import com.linecorp.armeria.server.annotation.Put;
 import com.linecorp.armeria.server.annotation.StatusCode;
 import com.unboundid.scim2.common.Path;
 import com.unboundid.scim2.common.exceptions.BadRequestException;
-import com.unboundid.scim2.common.exceptions.PreconditionFailedException;
 import com.unboundid.scim2.common.exceptions.ResourceConflictException;
 import com.unboundid.scim2.common.exceptions.ScimException;
 import com.unboundid.scim2.common.exceptions.ServerErrorException;
@@ -48,11 +47,16 @@ import io.unitycatalog.server.persist.model.UpdateUser;
 import io.unitycatalog.server.utils.Scim2Utils;
 import io.unitycatalog.server.utils.ServerProperties;
 import java.util.Calendar;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Locale;
+import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.UUID;
+import java.util.regex.Pattern;
 import java.util.stream.Collectors;
+import java.util.stream.IntStream;
 import java.util.stream.Stream;
 
 /**
@@ -71,6 +75,25 @@ import java.util.stream.Stream;
  */
 public class Scim2UserService implements ScimService {
   private static final String ACTIVE = "active";
+  private static final String DISPLAY_NAME = "displayName";
+  private static final String EXTERNAL_ID = "externalId";
+  private static final String GIVEN_NAME = "name.givenName";
+  private static final String FAMILY_NAME = "name.familyName";
+  private static final int DEFAULT_COUNT = 50;
+  private static final int MAX_COUNT = 100;
+  // TODO(#2207): also replace emails[type eq "work"].value, once a user's email can change under
+  // #2207's unique-email rule. Until then, and for userName, a PATCH of it is a 501.
+  // A single literal (quoted string, number, true, false or null), then the end or and/or.
+  private static final Pattern SUB_ATTRIBUTE_FILTER =
+      Pattern.compile(
+          "^\\s*(\\w+)\\[([^\\]]*)\\]\\.(\\w+)\\s+(eq|ne|co|sw|ew|gt|ge|lt|le)\\s+"
+              + "(\"(?:[^\"\\\\]|\\\\.)*\"|-?\\d+(?:\\.\\d+)?|true|false|null)"
+              + "((?:\\s+(?:and|or)\\s.*)?)\\s*$",
+          Pattern.CASE_INSENSITIVE);
+  // The attributes a PATCH replaces, by lower-case name (SCIM attribute names ignore case).
+  private static final Map<String, String> SUPPORTED_ATTRIBUTES =
+      Stream.of(ACTIVE, DISPLAY_NAME, EXTERNAL_ID, GIVEN_NAME, FAMILY_NAME)
+          .collect(Collectors.toMap(a -> a.toLowerCase(Locale.ROOT), a -> a));
   private static final String CORE_USER_SCHEMA = "urn:ietf:params:scim:schemas:core:2.0:User";
   // The uc_users.name column is varchar(255).
   private static final int MAX_NAME_LENGTH = 255;
@@ -108,7 +131,7 @@ public class Scim2UserService implements ScimService {
         userRepository.listUsers(
             m -> match(filterEvaluator, userFilter, asUserResource(m)),
             firstIndex - 1,
-            Math.max(count.orElse(50), 0));
+            Math.min(Math.max(count.orElse(DEFAULT_COUNT), 0), MAX_COUNT));
     List<UserResource> userResourcesList =
         matches.users().stream().map(Scim2Utils::asUserResource).toList();
 
@@ -131,15 +154,7 @@ public class Scim2UserService implements ScimService {
   @AuthorizeExpression("#authorize(#principal, #metastore, OWNER)")
   @AuthorizeResourceKey(METASTORE)
   public UserResource createScimUser(UserResource userResource) {
-    // Get primary email address
-    Email primaryEmail =
-        userResource.getEmails().stream()
-            .filter(Email::getPrimary)
-            .findFirst()
-            .orElseThrow(
-                () ->
-                    new Scim2RuntimeException(
-                        new PreconditionFailedException("User does not have a primary email.")));
+    Email primaryEmail = chooseEmail(userResource.getEmails());
 
     String name =
         userName(userResource)
@@ -224,21 +239,54 @@ public class Scim2UserService implements ScimService {
   @AuthorizeExpression("#authorize(#principal, #metastore, OWNER)")
   @AuthorizeResourceKey(METASTORE)
   public HttpResponse patchUser(@Param("id") String id, PatchRequest patchRequest) {
-    // Only a replace of "active" is supported. Any other operation, path or attribute is refused
-    // as a whole, so no part of the request is applied.
+    // Only a replace of a supported attribute is accepted. Any other operation, path or attribute
+    // is refused as a whole, so no part of the request is applied.
     List<PatchOperation> operations = patchRequest.getOperations();
-    if (operations.isEmpty() || !operations.stream().allMatch(Scim2UserService::isActiveReplace)) {
+    List<Map<String, JsonNode>> changes =
+        operations.stream().map(Scim2UserService::changes).toList();
+    if (changes.isEmpty() || changes.contains(null)) {
       // TODO(#2205): throw the SCIM NotImplementedException so the 501 carries a SCIM Error body.
       return HttpResponse.of(HttpStatus.NOT_IMPLEMENTED);
     }
     // Every value is validated before anything is applied; the last operation wins.
-    List<Boolean> values = operations.stream().map(op -> parseActive(activeValue(op))).toList();
-    boolean active = values.get(values.size() - 1);
-    if (!active) {
+    List<Map<String, Object>> parsed = changes.stream().map(this::parse).toList();
+    Map<String, Object> latest = new HashMap<>();
+    parsed.forEach(latest::putAll);
+    Boolean active = (Boolean) latest.get(ACTIVE);
+    String externalId = (String) latest.get(EXTERNAL_ID);
+    UserResource nameParts = new UserResource().setDisplayName((String) latest.get(DISPLAY_NAME));
+    nameParts.setName(
+        new Name()
+            .setGivenName((String) latest.get(GIVEN_NAME))
+            .setFamilyName((String) latest.get(FAMILY_NAME)));
+    // One name part alone cannot rebuild the stored name, so the name is kept.
+    boolean isPartialName =
+        !isNotBlank(nameParts.getDisplayName())
+            && (nameParts.getName().getGivenName() == null)
+                != (nameParts.getName().getFamilyName() == null);
+    String name = isPartialName ? null : userName(nameParts).orElse(null);
+    if (Boolean.FALSE.equals(active)) {
       checkNotMetastoreOwner(userRepository.getUser(id));
     }
-    userRepository.updateUser(id, UpdateUser.builder().active(active).build());
+    userRepository.updateUser(
+        id, UpdateUser.builder().name(name).active(active).externalId(externalId).build());
     return HttpResponse.of(HttpStatus.OK);
+  }
+
+  /** The primary email, else the work email, else the first one. */
+  private static Email chooseEmail(List<Email> emails) {
+    List<Email> candidates =
+        emails == null ? List.of() : emails.stream().filter(e -> isNotBlank(e.getValue())).toList();
+    return candidates.stream()
+        .filter(email -> Boolean.TRUE.equals(email.getPrimary()))
+        .findFirst()
+        .or(() -> candidates.stream().filter(e -> "work".equalsIgnoreCase(e.getType())).findFirst())
+        .or(() -> candidates.stream().findFirst())
+        .orElseThrow(
+            () ->
+                new Scim2RuntimeException(
+                    BadRequestException.invalidValue(
+                        "A user needs at least one entry in emails.")));
   }
 
   /** The single name UC stores for a SCIM user; empty if the request carries none. */
@@ -271,30 +319,74 @@ public class Scim2UserService implements ScimService {
     return value != null && !value.isBlank();
   }
 
-  private static boolean isActiveReplace(PatchOperation operation) {
-    return operation.getOpType() == PatchOpType.REPLACE && activeValue(operation) != null;
-  }
-
-  /** The value a replace sets "active" to, or null if the operation touches anything else. */
-  private static JsonNode activeValue(PatchOperation operation) {
+  /**
+   * The supported attributes a replace sets, by canonical name, or null if the operation is not a
+   * replace or touches anything else. The attribute comes from the path, or from the keys of the
+   * value when there is no path; the value may hold dotted keys or nested objects.
+   */
+  private static Map<String, JsonNode> changes(PatchOperation operation) {
+    if (operation.getOpType() != PatchOpType.REPLACE) {
+      return null;
+    }
     JsonNode value = operation.getJsonNode();
     Path path = operation.getPath();
-    if (path != null) {
-      return isActivePath(path) ? unwrapSingleValue(value) : null;
-    }
-    boolean isOnlyActive =
-        value.isObject() && value.size() == 1 && ACTIVE.equalsIgnoreCase(value.fieldNames().next());
-    return isOnlyActive ? unwrapSingleValue(value.elements().next()) : null;
+    Map<String, JsonNode> changes = new HashMap<>();
+    boolean isSupported =
+        path == null
+            ? collect(changes, "", value)
+            : isUserAttributePath(path) && collect(changes, attributeName(path), value);
+    return isSupported && !changes.isEmpty() ? changes : null;
   }
 
-  /** The attribute "active", with no filter, optionally under the core User schema URN. */
-  private static boolean isActivePath(Path path) {
+  /** Adds the leaf attributes of value under prefix; false if one is not supported. */
+  private static boolean collect(Map<String, JsonNode> changes, String prefix, JsonNode value) {
+    if (!value.isObject()) {
+      String attribute = SUPPORTED_ATTRIBUTES.get(prefix.toLowerCase(Locale.ROOT));
+      if (attribute != null) {
+        changes.put(attribute, unwrapSingleValue(value));
+      }
+      return attribute != null;
+    }
+    return value.properties().stream()
+        .allMatch(
+            field ->
+                collect(
+                    changes,
+                    prefix.isEmpty() ? field.getKey() : prefix + "." + field.getKey(),
+                    field.getValue()));
+  }
+
+  /** A path without a filter, optionally under the core User schema URN. */
+  private static boolean isUserAttributePath(Path path) {
     boolean isCoreSchema =
         path.getSchemaUrn() == null || CORE_USER_SCHEMA.equalsIgnoreCase(path.getSchemaUrn());
     return isCoreSchema
-        && path.size() == 1
-        && ACTIVE.equalsIgnoreCase(path.getElement(0).getAttribute())
-        && path.getElement(0).getValueFilter() == null;
+        && path.size() > 0
+        && IntStream.range(0, path.size())
+            .allMatch(i -> path.getElement(i).getValueFilter() == null);
+  }
+
+  private static String attributeName(Path path) {
+    return IntStream.range(0, path.size())
+        .mapToObj(i -> path.getElement(i).getAttribute())
+        .collect(Collectors.joining("."));
+  }
+
+  /** The typed values of one operation: a Boolean for active, else a String. */
+  private Map<String, Object> parse(Map<String, JsonNode> change) {
+    Map<String, Object> values = new HashMap<>();
+    change.forEach(
+        (attribute, value) -> {
+          if (ACTIVE.equals(attribute)) {
+            values.put(attribute, parseActive(value));
+          } else if (value.isTextual()) {
+            values.put(attribute, value.textValue());
+          } else {
+            throw new Scim2RuntimeException(
+                BadRequestException.invalidValue(attribute + " must be a string."));
+          }
+        });
+    return values;
   }
 
   private static JsonNode unwrapSingleValue(JsonNode value) {
@@ -331,10 +423,19 @@ public class Scim2UserService implements ScimService {
 
   private Filter parseFilter(String filter) {
     try {
-      return Parser.parseFilter(filter);
+      return Parser.parseFilter(inlineSubAttribute(filter));
     } catch (BadRequestException e) {
       throw new Scim2RuntimeException(e);
     }
+  }
+
+  /**
+   * Rewrites {@code attr[inner].sub op value}, the form Entra sends for {@code emails[type eq
+   * "work"].value eq "x"}, to {@code attr[inner and sub op value]}, which the scim2-sdk parser
+   * accepts. Any other filter is returned unchanged.
+   */
+  private static String inlineSubAttribute(String filter) {
+    return SUB_ATTRIBUTE_FILTER.matcher(filter).replaceFirst("$1[$2 and $3 $4 $5]$6");
   }
 
   private boolean match(FilterEvaluator filterEvaluator, Filter userFilter, UserResource user) {

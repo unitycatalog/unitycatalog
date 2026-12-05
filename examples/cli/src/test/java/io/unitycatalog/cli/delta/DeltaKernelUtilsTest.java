@@ -30,6 +30,7 @@ public class DeltaKernelUtilsTest {
     assertThat(withKeys.get("fs.s3a.bucket.bucket.endpoint")).isEqualTo(endpoint);
     // Hadoop's file system cache, keyed by bucket and user, would ignore the endpoint and keys.
     assertThat(withKeys.get("fs.s3a.impl.disable.cache")).isEqualTo("true");
+    assertThat(withKeys.get("fs.s3.impl.disable.cache")).isEqualTo("true");
     assertThat(withKeys.get("fs.s3a.bucket.bucket.endpoint.region")).isEqualTo("eu-test-1");
     assertThat(withKeys.get("fs.s3a.bucket.bucket.path.style.access")).isEqualTo("true");
     // Virtual-hosted when the location says so, or does not say.

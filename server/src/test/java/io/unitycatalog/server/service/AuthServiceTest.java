@@ -102,7 +102,7 @@ public class AuthServiceTest extends BaseAuthCRUDTest {
     for (String requestedWith : List.of("", "fetch")) {
       RequestHeadersBuilder headers =
           RequestHeaders.builder(HttpMethod.POST, "/api/1.0/unity-control/scim2/Users")
-              .add(HttpHeaderNames.COOKIE, "UC_TOKEN=" + securityContext.getServiceToken());
+              .add(HttpHeaderNames.COOKIE, "UC_TOKEN=" + securityContext.createServiceToken());
       if (!requestedWith.isEmpty()) {
         headers.add(HttpHeaderNames.X_REQUESTED_WITH, requestedWith);
       }
@@ -117,14 +117,14 @@ public class AuthServiceTest extends BaseAuthCRUDTest {
 
     RequestHeaders read =
         RequestHeaders.builder(HttpMethod.GET, "/api/1.0/unity-control/scim2/Me")
-            .add(HttpHeaderNames.COOKIE, "UC_TOKEN=" + securityContext.getServiceToken())
+            .add(HttpHeaderNames.COOKIE, "UC_TOKEN=" + securityContext.createServiceToken())
             .build();
     assertThat(client.execute(read).aggregate().join().status()).isEqualTo(HttpStatus.OK);
 
     // An explicit bearer token takes precedence over cookies and needs no AJAX header.
     RequestHeaders bearer =
         RequestHeaders.builder(HttpMethod.POST, LOGOUT_ENDPOINT)
-            .add(HttpHeaderNames.AUTHORIZATION, "Bearer " + securityContext.getServiceToken())
+            .add(HttpHeaderNames.AUTHORIZATION, "Bearer " + securityContext.createServiceToken())
             .add(HttpHeaderNames.COOKIE, "UC_TOKEN=invalid")
             .build();
     assertThat(client.execute(bearer).aggregate().join().status()).isEqualTo(HttpStatus.OK);
@@ -187,7 +187,7 @@ public class AuthServiceTest extends BaseAuthCRUDTest {
 
     // SERVICE tokens are long-lived machine credentials, not login sessions: logout must leave them
     // usable so it cannot brick the shipped admin credential.
-    String serviceToken = securityContext.getServiceToken();
+    String serviceToken = securityContext.createServiceToken();
     assertThat(logout(serviceToken).status()).as("service logout").isEqualTo(HttpStatus.OK);
     assertThat(listCatalogs(serviceToken).status())
         .as("service list after")
@@ -281,7 +281,7 @@ public class AuthServiceTest extends BaseAuthCRUDTest {
             .add(HttpHeaderNames.X_REQUESTED_WITH, "XMLHttpRequest");
 
     if (includeCookie) {
-      builder.add(HttpHeaderNames.COOKIE, "UC_TOKEN=" + securityContext.getServiceToken());
+      builder.add(HttpHeaderNames.COOKIE, "UC_TOKEN=" + securityContext.createServiceToken());
     }
 
     return builder.build();
@@ -528,7 +528,7 @@ public class AuthServiceTest extends BaseAuthCRUDTest {
             .path(scimUsersPath)
             .contentType(MediaType.JSON)
             .add(HttpHeaderNames.X_REQUESTED_WITH, "XMLHttpRequest")
-            .add(HttpHeaderNames.COOKIE, "UC_TOKEN=" + securityContext.getServiceToken())
+            .add(HttpHeaderNames.COOKIE, "UC_TOKEN=" + securityContext.createServiceToken())
             .build();
 
     // First create succeeds
@@ -566,12 +566,10 @@ public class AuthServiceTest extends BaseAuthCRUDTest {
     assertThat(json.get("detail").asText()).contains("already exists");
 
     // A different SCIM error keeps its own status rather than collapsing to 409
-    String noPrimaryEmailJson =
-        "{\"displayName\":\"test\",\"emails\":[{\"value\":\"scim-np@test.com\",\"primary\":false}]}";
-    AggregatedHttpResponse noPrimary =
-        client.execute(headers, HttpData.ofUtf8(noPrimaryEmailJson)).aggregate().join();
-    assertThat(noPrimary.status()).isEqualTo(HttpStatus.PRECONDITION_FAILED);
-    assertThat(MAPPER.readTree(noPrimary.contentUtf8()).get("status").asText()).isEqualTo("412");
+    AggregatedHttpResponse noEmail =
+        client.execute(headers, HttpData.ofUtf8("{\"displayName\":\"test\"}")).aggregate().join();
+    assertThat(noEmail.status()).isEqualTo(HttpStatus.BAD_REQUEST);
+    assertThat(MAPPER.readTree(noEmail.contentUtf8()).get("status").asText()).isEqualTo("400");
   }
 
   @Test
@@ -588,7 +586,7 @@ public class AuthServiceTest extends BaseAuthCRUDTest {
               .method(HttpMethod.POST)
               .path("/api/1.0/unity-control/scim2/Users")
               .contentType(MediaType.JSON)
-              .add(HttpHeaderNames.COOKIE, "UC_TOKEN=" + securityContext.getServiceToken())
+              .add(HttpHeaderNames.COOKIE, "UC_TOKEN=" + securityContext.createServiceToken())
               .add(HttpHeaderNames.X_REQUESTED_WITH, "XMLHttpRequest")
               .build();
       String userJson =
@@ -703,7 +701,7 @@ public class AuthServiceTest extends BaseAuthCRUDTest {
     RequestHeaders headers =
         RequestHeaders.builder(method, path)
             .contentType(MediaType.JSON)
-            .add(HttpHeaderNames.AUTHORIZATION, "Bearer " + securityContext.getServiceToken())
+            .add(HttpHeaderNames.AUTHORIZATION, "Bearer " + securityContext.createServiceToken())
             .build();
     AggregatedHttpResponse response =
         (body == null ? client.execute(headers) : client.execute(headers, HttpData.ofUtf8(body)))

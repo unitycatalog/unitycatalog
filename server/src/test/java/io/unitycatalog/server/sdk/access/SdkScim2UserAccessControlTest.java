@@ -64,6 +64,24 @@ public class SdkScim2UserAccessControlTest extends SdkAccessControlBaseCRUDTest 
     assertThat(fetchedUser.getId()).isEqualTo(otherUser.getId());
     assertThat(fetchedUser.getEmails().get(0).getValue()).isEqualTo(OTHER_USER);
 
+    // The email carries type "work", so Entra's filter on it finds the user, and only that user.
+    // {filter, expected matches}; a compound filter keeps its tail outside the brackets.
+    String[][] filters = {
+      {"emails[type eq \"work\"].value eq \"" + OTHER_USER + "\"", "1"},
+      {"emails[type eq \"work\"].value eq \"nobody@localhost\"", "0"},
+      {"emails[type eq \"work\"].value eq \"" + OTHER_USER + "\" and active eq true", "1"},
+      {"emails[type eq \"work\"].value eq \"" + OTHER_USER + "\" and active eq false", "0"},
+    };
+    for (String[] c : filters) {
+      String filter = URLEncoder.encode(c[0], StandardCharsets.UTF_8);
+      JsonNode found =
+          MAPPER.readTree(
+              TestUtils.sendRaw(
+                      adminConfig, "GET", SCIM_USERS_PATH + "?filter=" + filter, Optional.empty())
+                  .body());
+      assertThat(found.get("totalResults").asInt()).as(c[0]).isEqualTo(Integer.parseInt(c[1]));
+    }
+
     assertScimPermissionDenied(() -> regularUsersApi.listUsers(null, null, null));
     assertScimPermissionDenied(() -> regularUsersApi.getUser(otherUser.getId()));
 
@@ -203,10 +221,9 @@ public class SdkScim2UserAccessControlTest extends SdkAccessControlBaseCRUDTest 
   @Test
   @SneakyThrows
   public void testListPagesPastTheRepositoryPageSize() {
-    // More users than one repository page (PagedListingHelper.DEFAULT_PAGE_SIZE = 100). Display
-    // names are distinct because the repository pages on the display name.
+    // More users than one page (100) that all share a display name, so none may be skipped.
     for (int i = 0; i < 105; i++) {
-      createTestUser(String.format("scim-page-%03d@localhost", i), String.format("Page %03d", i));
+      createTestUser(String.format("scim-page-%03d@localhost", i), "Page User");
     }
     String filter = URLEncoder.encode("userName sw \"scim-page-\"", StandardCharsets.UTF_8);
     HttpResponse<String> response =
@@ -219,8 +236,6 @@ public class SdkScim2UserAccessControlTest extends SdkAccessControlBaseCRUDTest 
     JsonNode body = MAPPER.readTree(response.body());
     assertThat(body.get("totalResults").asInt()).isEqualTo(105);
     assertThat(body.get("Resources")).hasSize(5);
-    assertThat(body.get("Resources").get(0).get("userName").asText())
-        .isEqualTo("scim-page-100@localhost");
 
     // Without count a page holds 50.
     JsonNode defaultPage =
@@ -234,6 +249,18 @@ public class SdkScim2UserAccessControlTest extends SdkAccessControlBaseCRUDTest 
     assertThat(defaultPage.get("totalResults").asInt()).isEqualTo(105);
     assertThat(defaultPage.get("Resources")).hasSize(50);
     assertThat(defaultPage.get("itemsPerPage").asInt()).isEqualTo(50);
+
+    // A count above 100 is capped at 100.
+    JsonNode cappedPage =
+        MAPPER.readTree(
+            TestUtils.sendRaw(
+                    adminConfig,
+                    "GET",
+                    SCIM_USERS_PATH + "?filter=" + filter + "&startIndex=1&count=500",
+                    Optional.empty())
+                .body());
+    assertThat(cappedPage.get("Resources")).hasSize(100);
+    assertThat(cappedPage.get("itemsPerPage").asInt()).isEqualTo(100);
   }
 
   @Test
@@ -275,17 +302,24 @@ public class SdkScim2UserAccessControlTest extends SdkAccessControlBaseCRUDTest 
           .isEqualTo(Boolean.parseBoolean(c[1]));
     }
 
-    // Anything but a change of active is not implemented, and applies nothing, even next to an
-    // active change. Each case starts from an active user, so an applied deactivation shows.
+    // Anything but a replace of a supported attribute is not implemented, and applies nothing, even
+    // next to an active change. Each case starts from an active user, so an applied deactivation
+    // shows.
     String[] notImplemented = {
-      "{\"op\":\"replace\",\"value\":{\"displayName\":\"false\"}}",
-      "{\"op\":\"replace\",\"path\":\"displayName\",\"value\":\"false\"}",
-      "{\"op\":\"replace\",\"value\":{\"active\":false,\"displayName\":\"x\"}}",
+      "{\"op\":\"replace\",\"value\":{\"title\":\"false\"}}",
+      "{\"op\":\"replace\",\"path\":\"title\",\"value\":\"false\"}",
+      "{\"op\":\"replace\",\"value\":{\"active\":false,\"title\":\"x\"}}",
+      "{\"op\":\"replace\",\"path\":\"userName\",\"value\":\"x@y\"}",
+      "{\"op\":\"replace\",\"path\":\"emails[type eq \\\"work\\\"].value\",\"value\":\"x@y\"}",
+      "{\"op\":\"replace\",\"path\":\"name.middleName\",\"value\":\"x\"}",
+      "{\"op\":\"replace\",\"path\":\"urn:ietf:params:scim:schemas:extension:enterprise:2.0:User:"
+          + "employeeNumber\",\"value\":\"1\"}",
       "{\"op\":\"add\",\"path\":\"active\",\"value\":false}",
+      "{\"op\":\"add\",\"path\":\"displayName\",\"value\":\"x\"}",
       "{\"op\":\"replace\",\"path\":\"urn:ietf:params:scim:schemas:extension:enterprise:2.0:User:active\","
           + "\"value\":false}",
       "{\"op\":\"remove\",\"path\":\"active\"}",
-      deactivate + ",{\"op\":\"replace\",\"path\":\"displayName\",\"value\":\"x\"}",
+      deactivate + ",{\"op\":\"replace\",\"path\":\"title\",\"value\":\"x\"}",
       "",
     };
     for (String operations : notImplemented) {
@@ -293,6 +327,161 @@ public class SdkScim2UserAccessControlTest extends SdkAccessControlBaseCRUDTest 
       assertThat(usersApi.getUser(otherUser.getId()).getActive()).isTrue();
       assertThat(patchOtherUser(operations).statusCode()).as(operations).isEqualTo(501);
       assertThat(usersApi.getUser(otherUser.getId()).getActive()).as(operations).isTrue();
+    }
+  }
+
+  @Test
+  @SneakyThrows
+  public void testPatchReplacesProfileFieldsInEveryFormEntraSends() {
+    String path = SCIM_USERS_PATH + "/" + otherUser.getId();
+    String op = "{\"op\":\"%s\",\"path\":\"%s\",\"value\":\"%s\"}";
+    // {Operations, expected name, expected externalId, expected active}; null keeps the value.
+    String[][] cases = {
+      {String.format(op, "replace", "displayName", "Shown"), "Shown", null, null},
+      {String.format(op, "Replace", "DisplayName", "Shown 2"), "Shown 2", null, null},
+      {
+        String.format(op, "Replace", "name.givenName", "Tess")
+            + ","
+            + String.format(op, "Replace", "name.familyName", "Renamed"),
+        "Tess Renamed",
+        null,
+        null
+      },
+      {String.format(op, "replace", "externalId", "ext-1"), null, "ext-1", null},
+      // Path-less, with dotted keys inside the value (Entra's aadOptscim062020 form).
+      {
+        "{\"op\":\"replace\",\"value\":{\"name.givenName\":\"A\",\"name.familyName\":\"B\","
+            + "\"externalId\":\"ext-2\",\"active\":false}}",
+        "A B",
+        "ext-2",
+        "false"
+      },
+      // One name part alone keeps the stored name, however it is sent.
+      {"{\"op\":\"replace\",\"value\":{\"name\":{\"givenName\":\"C\"}}}", null, null, null},
+      {String.format(op, "replace", "name.familyName", "OnlyFamily"), null, null, null},
+      // displayName wins over the name parts, and the last operation wins.
+      {
+        String.format(op, "replace", "name.givenName", "Ignored")
+            + ","
+            + String.format(op, "replace", "displayName", "Wins")
+            + ","
+            + String.format(op, "replace", "displayName", "Wins last")
+            + ",{\"op\":\"Replace\",\"path\":\"active\",\"value\":\"True\"}",
+        "Wins last",
+        null,
+        "true"
+      },
+    };
+    String name = "Other User";
+    String externalId = null;
+    boolean active = true;
+    for (String[] c : cases) {
+      assertThat(patchOtherUser(c[0]).statusCode()).as(c[0]).isEqualTo(200);
+      name = c[1] == null ? name : c[1];
+      externalId = c[2] == null ? externalId : c[2];
+      active = c[3] == null ? active : Boolean.parseBoolean(c[3]);
+      UserResource user = usersApi.getUser(otherUser.getId());
+      assertThat(user.getDisplayName()).as(c[0]).isEqualTo(name);
+      assertThat(user.getExternalId()).as(c[0]).isEqualTo(externalId);
+      assertThat(user.getActive()).as(c[0]).isEqualTo(active);
+    }
+
+    // Every operation is validated before any is applied: a bad value, a name over 255
+    // characters or an unsupported attribute leaves the user untouched.
+    String[] refused = {
+      String.format(op, "replace", "displayName", "Half")
+          + ",{\"op\":\"replace\","
+          + "\"path\":\"active\",\"value\":\"maybe\"}",
+      "{\"op\":\"replace\",\"path\":\"displayName\",\"value\":5}",
+      "{\"op\":\"replace\",\"path\":\"externalId\",\"value\":null}",
+      String.format(op, "replace", "displayName", "a".repeat(256)),
+    };
+    for (String operations : refused) {
+      HttpResponse<String> response = patchOtherUser(operations);
+      assertThat(response.statusCode()).as(operations).isEqualTo(400);
+      UserResource user = usersApi.getUser(otherUser.getId());
+      assertThat(user.getDisplayName()).as(operations).isEqualTo(name);
+      assertThat(user.getExternalId()).as(operations).isEqualTo(externalId);
+    }
+
+    // An external id another user holds is refused as a PUT of it is, and nothing is applied.
+    createTestUser("scim-holder@localhost", "Holder");
+    String holderId =
+        MAPPER
+            .readTree(
+                TestUtils.sendRaw(
+                        adminConfig,
+                        "GET",
+                        SCIM_USERS_PATH
+                            + "?filter="
+                            + URLEncoder.encode(
+                                "userName eq \"scim-holder@localhost\"", StandardCharsets.UTF_8),
+                        Optional.empty())
+                    .body())
+            .get("Resources")
+            .get(0)
+            .get("id")
+            .asText();
+    TestUtils.sendRaw(
+        adminConfig,
+        "PUT",
+        SCIM_USERS_PATH + "/" + holderId,
+        Optional.of("{\"id\":\"" + holderId + "\",\"externalId\":\"held\"}"));
+    HttpResponse<String> put =
+        TestUtils.sendRaw(
+            adminConfig,
+            "PUT",
+            path,
+            Optional.of("{\"id\":\"" + otherUser.getId() + "\",\"externalId\":\"held\"}"));
+    HttpResponse<String> patched =
+        patchOtherUser(
+            String.format(op, "replace", "displayName", "Dup")
+                + ","
+                + String.format(op, "replace", "externalId", "held"));
+    assertThat(put.statusCode()).isGreaterThanOrEqualTo(400);
+    assertThat(patched.statusCode()).isEqualTo(put.statusCode());
+    UserResource user = usersApi.getUser(otherUser.getId());
+    assertThat(user.getDisplayName()).isEqualTo(name);
+    assertThat(user.getExternalId()).isEqualTo(externalId);
+  }
+
+  @Test
+  @SneakyThrows
+  public void testPostPicksTheEmailTheUserIsStoredUnder() {
+    // {"emails" member of the body, expected userName}; a null expectation is refused with a 400.
+    String[][] cases = {
+      {"", null},
+      {"\"emails\":[],", null},
+      // An entry without a value is ignored, even a primary one.
+      {"\"emails\":[{\"primary\":true}],", null},
+      {"\"emails\":[{\"primary\":true},{\"type\":\"work\",\"value\":\"a@e.test\"}],", "a@e.test"},
+      // No primary flag: the work email.
+      {
+        "\"emails\":[{\"value\":\"home@e.test\",\"type\":\"home\"},"
+            + "{\"value\":\"work@e.test\",\"type\":\"Work\"}],",
+        "work@e.test"
+      },
+      // A primary email wins over a work one.
+      {
+        "\"emails\":[{\"value\":\"w2@e.test\",\"type\":\"work\"},"
+            + "{\"value\":\"primary@e.test\",\"primary\":true}],",
+        "primary@e.test"
+      },
+      {
+        "\"emails\":[{\"value\":\"first@e.test\"},{\"value\":\"x@e.test\",\"type\":\"home\"}],",
+        "first@e.test"
+      },
+    };
+    for (String[] c : cases) {
+      String body = "{" + c[0] + "\"displayName\":\"Mail User\"}";
+      HttpResponse<String> post =
+          TestUtils.sendRaw(adminConfig, "POST", SCIM_USERS_PATH, Optional.of(body));
+      if (c[1] == null) {
+        assertScimBadRequest(post, "A user needs at least one entry in emails.");
+      } else {
+        assertThat(post.statusCode()).as(c[0]).isEqualTo(201);
+        assertThat(MAPPER.readTree(post.body()).get("userName").asText()).as(c[0]).isEqualTo(c[1]);
+      }
     }
   }
 

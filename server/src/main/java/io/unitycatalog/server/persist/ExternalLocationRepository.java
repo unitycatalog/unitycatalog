@@ -143,7 +143,7 @@ public class ExternalLocationRepository {
 
   /** Checks, for virtual-hosted addressing, the bucket name of an s3:// path. */
   private static void validateS3CompatibleSettings(String url, Boolean pathStyleAccess) {
-    String bucket = NormalizedURL.from(url).toUri().getRawAuthority();
+    String bucket = NormalizedURL.from(url).getS3Bucket();
     // Virtual-hosted unless path_style_access is true.
     ValidationUtils.checkArgument(
         Boolean.TRUE.equals(pathStyleAccess) || VIRTUAL_HOSTED_BUCKET.matcher(bucket).matches(),
@@ -152,13 +152,29 @@ public class ExternalLocationRepository {
         bucket);
   }
 
+  /**
+   * Creates an external location. The create waits for other creates and URL changes of external
+   * locations, so its overlap check sees the locations they committed.
+   *
+   * @param createExternalLocation The external location to create
+   * @return The created external location
+   * @throws BaseException with EXTERNAL_LOCATION_ALREADY_EXISTS if the name is taken
+   * @throws BaseException with NOT_FOUND if the credential doesn't exist
+   * @throws BaseException with INVALID_ARGUMENT if the name, URL or settings are invalid, or the
+   *     URL overlaps another external location or managed storage
+   * @throws BaseException with UNAVAILABLE, to retry, if a lock is not acquired within the
+   *     database's lock timeout
+   * @throws BaseException with INTERNAL if the server has not initialized the metastore
+   */
   public ExternalLocationInfo addExternalLocation(CreateExternalLocation createExternalLocation) {
     ValidationUtils.validateSqlObjectName(createExternalLocation.getName());
+    ValidationUtils.checkArgument(createExternalLocation.getUrl() != null, "url is required.");
     String callerId = IdentityUtils.findPrincipalEmailAddress();
 
     return TransactionManager.executeWithTransaction(
         sessionFactory,
         session -> {
+          lockExternalLocationUrls(session);
           if (getExternalLocationDAO(session, createExternalLocation.getName()) != null) {
             throw new BaseException(
                 ErrorCode.EXTERNAL_LOCATION_ALREADY_EXISTS,
@@ -293,6 +309,10 @@ public class ExternalLocationRepository {
    *     change the location's storage kind
    * @throws BaseException with FAILED_PRECONDITION if the change is refused because a storage
    *     cleanup is pending at, above, or under the current URL
+   * @throws BaseException with UNAVAILABLE, to retry, if a lock is not acquired within the
+   *     database's lock timeout
+   * @throws BaseException with INTERNAL if the update includes a URL and the server has not
+   *     initialized the metastore
    */
   public ExternalLocationInfo updateExternalLocation(
       String name, UpdateExternalLocation updateExternalLocation) {
@@ -306,6 +326,9 @@ public class ExternalLocationRepository {
     return TransactionManager.executeWithTransaction(
         sessionFactory,
         session -> {
+          if (updateExternalLocation.getUrl() != null) {
+            lockExternalLocationUrls(session);
+          }
           // The location, then its credential, are locked on their first read in this session.
           ExternalLocationDAO existingLocation = getExternalLocationDAOForUpdate(session, name);
           if (existingLocation == null) {
@@ -508,6 +531,22 @@ public class ExternalLocationRepository {
         },
         "Failed to delete external location",
         /* readOnly= */ false);
+  }
+
+  /**
+   * Locks the metastore row until the transaction ends. Every change that checks a URL against the
+   * other external locations takes it first, before any other lock, so the checks take turns and
+   * each sees the locations the others committed. No unique constraint can keep one URL from being
+   * under another, and two unlocked checks would each miss the other's uncommitted location.
+   *
+   * @throws BaseException with INTERNAL if the server has not initialized the metastore
+   */
+  private void lockExternalLocationUrls(Session session) {
+    if (repositories.getMetastoreRepository().getMetastoreDAOForUpdate(session) == null) {
+      throw new BaseException(
+          ErrorCode.INTERNAL,
+          "No metastore found. Please check if the server is initialized properly.");
+    }
   }
 
   /**

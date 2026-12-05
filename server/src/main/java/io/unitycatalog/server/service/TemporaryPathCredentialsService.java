@@ -16,6 +16,7 @@ import io.unitycatalog.server.service.credential.CredentialContext;
 import io.unitycatalog.server.service.credential.CredentialUse;
 import io.unitycatalog.server.service.credential.StorageCredentialVendor;
 import io.unitycatalog.server.utils.NormalizedURL;
+import io.unitycatalog.server.utils.ValidationUtils;
 import java.util.Collections;
 import java.util.Set;
 
@@ -108,7 +109,9 @@ public class TemporaryPathCredentialsService implements UnityCatalogRestService 
     return HttpResponse.ofJson(
         storageCredentialVendor.vendCredential(
             NormalizedURL.from(generateTemporaryPathCredential.getUrl()),
-            pathOperationToPrivileges(generateTemporaryPathCredential.getOperation()),
+            pathOperationToPrivileges(
+                ValidationUtils.checkNotNull(
+                    generateTemporaryPathCredential.getOperation(), "operation is required.")),
             CredentialUse.CLIENT));
   }
 }

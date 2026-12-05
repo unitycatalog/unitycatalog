@@ -44,9 +44,10 @@ public enum CliParams {
       "columns",
       "The columns of the table. Each column spec should be in the sql-like format  \"column_name"
           + " column_data_type\".Supported data types are BOOLEAN, BYTE, SHORT, INT, LONG, FLOAT,"
-          + " DOUBLE, DATE, TIMESTAMP, TIMESTAMP_NTZ, STRING, BINARY, DECIMAL(p,s). A bare DECIMAL"
-          + " means DECIMAL(10,0). Multiple columns should be separated by a comma. For example:"
-          + " \"id INT, price DECIMAL(10,2)\".",
+          + " DOUBLE, DATE, TIMESTAMP, TIMESTAMP_NTZ, STRING, BINARY, DECIMAL(p,s),"
+          + " GEOMETRY[(crs)], GEOGRAPHY[(crs[, algorithm])]. A bare DECIMAL means DECIMAL(10,0)."
+          + " Multiple columns should be separated by a comma. For example: \"id INT, price"
+          + " DECIMAL(10,2)\".",
       "columns"),
   VOLUME_TYPE(
       "volume_type",
@@ -83,8 +84,8 @@ public enum CliParams {
       "aws_iam_role_arn", "The ARN of the AWS IAM role for credential", "aws_iam_role_arn"),
   ENDPOINT(
       "endpoint",
-      "The S3 API endpoint of the S3-compatible storage of the external location; required with an"
-          + " s3_compatible_access_key credential",
+      "The S3 API endpoint of the S3-compatible storage of the external location; a location with"
+          + " an s3_compatible_access_key credential has one, and other locations have none",
       "endpoint"),
   PATH_STYLE_ACCESS(
       "path_style_access",

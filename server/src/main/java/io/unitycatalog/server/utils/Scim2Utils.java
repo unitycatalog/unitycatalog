@@ -35,7 +35,7 @@ public class Scim2Utils {
         .setUserName(user.getEmail())
         .setDisplayName(user.getName())
         .setName(new Name().setFormatted(user.getName()))
-        .setEmails(List.of(new Email().setValue(user.getEmail()).setPrimary(true)))
+        .setEmails(List.of(new Email().setValue(user.getEmail()).setType("work").setPrimary(true)))
         .setPhotos(List.of(new Photo().setValue(URI.create(pictureUrl))));
     userResource.setId(user.getId());
     userResource.setMeta(meta);
