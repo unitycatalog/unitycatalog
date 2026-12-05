@@ -1,0 +1,3 @@
++ index uc_users.uc_users_link_key_index_* unique=true column=link_claim#2
++ index uc_users.uc_users_link_key_index_* unique=true column=link_issuer#1
++ index uc_users.uc_users_link_key_index_* unique=true column=link_value#3
