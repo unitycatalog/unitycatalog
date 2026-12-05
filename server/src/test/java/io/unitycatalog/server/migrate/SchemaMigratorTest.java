@@ -1018,7 +1018,7 @@ public class SchemaMigratorTest {
     assertThatThrownBy(() -> AdminTokenCommand.createScimToken(args, algorithm, properties))
         .isInstanceOf(IllegalStateException.class)
         .hasMessage(
-            "The schema is newer than this release (version 1000, this release ends at 29). Run"
+            "The schema is newer than this release (version 1000, this release ends at 31). Run"
                 + " the newer release.");
 
     // An in-memory database lives only in the server's process.
