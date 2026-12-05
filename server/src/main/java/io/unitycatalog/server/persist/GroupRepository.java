@@ -99,13 +99,17 @@ public class GroupRepository {
   public Optional<UUID> findGroupIdByName(String name) {
     return TransactionManager.executeWithTransaction(
         sessionFactory,
-        session ->
-            session
-                .createSelectionQuery("SELECT id FROM GroupDAO WHERE name = :name", UUID.class)
-                .setParameter("name", name)
-                .uniqueResultOptional(),
+        session -> findGroupIdByName(session, name),
         "Failed to find group",
         /* readOnly= */ true);
+  }
+
+  /** The id of the group with this name, if there is one, read in the caller's transaction. */
+  public Optional<UUID> findGroupIdByName(Session session, String name) {
+    return session
+        .createSelectionQuery("SELECT id FROM GroupDAO WHERE name = :name", UUID.class)
+        .setParameter("name", name)
+        .uniqueResultOptional();
   }
 
   /** The name of the group with this id, if there is one. */

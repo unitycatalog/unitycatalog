@@ -10,6 +10,7 @@ import io.unitycatalog.server.exception.BaseException;
 import io.unitycatalog.server.exception.ErrorCode;
 import io.unitycatalog.server.model.SecurableType;
 import io.unitycatalog.server.persist.MetastoreRepository;
+import io.unitycatalog.server.persist.OwnershipRepository;
 import io.unitycatalog.server.persist.Repositories;
 import io.unitycatalog.server.persist.UserRepository;
 import io.unitycatalog.server.persist.model.DeletedResource;
@@ -33,6 +34,7 @@ public abstract class AuthorizedService {
   protected final KeyMapper keyMapper;
   protected final ServerProperties serverProperties;
   private final MetastoreRepository metastoreRepository;
+  private final OwnershipRepository ownershipRepository;
   private final UnityAccessEvaluator accessEvaluator;
 
   @SneakyThrows
@@ -45,6 +47,7 @@ public abstract class AuthorizedService {
     this.keyMapper = repositories.getKeyMapper();
     this.serverProperties = serverProperties;
     this.metastoreRepository = repositories.getMetastoreRepository();
+    this.ownershipRepository = repositories.getOwnershipRepository();
     this.accessEvaluator =
         new UnityAccessEvaluator(authorizer, serverProperties.isStrictPrivilegeChecksEnabled());
   }
@@ -78,7 +81,7 @@ public abstract class AuthorizedService {
       throw new BaseException(ErrorCode.INVALID_ARGUMENT, "New owner must be specified.");
     }
     // Reject invalid recipients before entering the reload-on-cleanup-failure path.
-    userRepository.getUserByEmail(newOwner);
+    ownershipRepository.requireOwner(newOwner);
     AtomicBoolean commitAttempted = new AtomicBoolean();
     Throwable updateError = null;
     try {

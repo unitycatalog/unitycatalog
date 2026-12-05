@@ -10,6 +10,8 @@ import static io.unitycatalog.server.model.SecurableType.REGISTERED_MODEL;
 import static io.unitycatalog.server.model.SecurableType.SCHEMA;
 import static io.unitycatalog.server.model.SecurableType.TABLE;
 import static io.unitycatalog.server.model.SecurableType.VOLUME;
+import static io.unitycatalog.server.utils.ValidationUtils.checkArgument;
+import static io.unitycatalog.server.utils.ValidationUtils.checkNotNull;
 
 import com.linecorp.armeria.common.HttpResponse;
 import com.linecorp.armeria.server.annotation.Get;
@@ -348,12 +350,19 @@ public class PermissionService implements UnityCatalogRestService {
   private HttpResponse updateAuthorization(
       SecurableType securableType, String name, UpdatePermissions request) {
     UUID resourceId = getResourceId(securableType, name);
-    List<PermissionsChange> changes = request.getChanges();
+    List<PermissionsChange> changes = validateChanges(request);
     validateAddedPrivileges(securableType, changes, strictPrivilegeChecks);
+    // Every principal is resolved before the first grant is written, so a rejected request changes
+    // nothing.
+    Map<String, UUID> principalIdsByName =
+        changes.stream()
+            .map(PermissionsChange::getPrincipal)
+            .distinct()
+            .collect(Collectors.toMap(principal -> principal, this::principalId));
     Set<UUID> principalIds = new HashSet<>();
     changes.forEach(
         change -> {
-          UUID principalId = principalId(change.getPrincipal());
+          UUID principalId = principalIdsByName.get(change.getPrincipal());
           principalIds.add(principalId);
           change
               .getAdd()
@@ -398,12 +407,35 @@ public class PermissionService implements UnityCatalogRestService {
   }
 
   /**
+   * Rejects a null in a required field of the request, which a JSON null or, for a principal, a
+   * missing field leaves there.
+   *
+   * @param request the request body
+   * @return the request's changes
+   * @throws BaseException with INVALID_ARGUMENT if the changes, a change, a principal, an add or
+   *     remove list, or a privilege in one is null
+   */
+  private static List<PermissionsChange> validateChanges(UpdatePermissions request) {
+    List<PermissionsChange> changes = checkNotNull(request.getChanges(), "changes is required.");
+    for (PermissionsChange change : changes) {
+      checkArgument(change != null, "changes must not contain null.");
+      checkArgument(change.getPrincipal() != null, "principal is required in each change.");
+      checkArgument(
+          change.getAdd() != null && change.getAdd().stream().noneMatch(Objects::isNull),
+          "add must be a list of privileges, without null.");
+      checkArgument(
+          change.getRemove() != null && change.getRemove().stream().noneMatch(Objects::isNull),
+          "remove must be a list of privileges, without null.");
+    }
+    return changes;
+  }
+
+  /**
    * Resolves a grant's principal: a user's email first, then a group's name, so a group named like
    * a user's email never takes that user's grants. A name that is neither fails as before, with the
    * user lookup's NOT_FOUND.
    */
   private UUID principalId(String name) {
-    // TODO(#2149): let ownership transfer take a group as the new owner, resolved as here.
     try {
       return UUID.fromString(Objects.requireNonNull(userRepository.getUserByEmail(name).getId()));
     } catch (BaseException e) {

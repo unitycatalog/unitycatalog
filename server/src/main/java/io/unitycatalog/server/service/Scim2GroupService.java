@@ -44,6 +44,7 @@ import io.unitycatalog.server.persist.Repositories;
 import io.unitycatalog.server.persist.model.Group;
 import io.unitycatalog.server.persist.model.Privileges;
 import io.unitycatalog.server.utils.Scim2Utils;
+import java.util.ArrayList;
 import java.util.Calendar;
 import java.util.Iterator;
 import java.util.LinkedHashSet;
@@ -54,6 +55,8 @@ import java.util.Set;
 import java.util.UUID;
 import java.util.function.Supplier;
 import java.util.function.UnaryOperator;
+import java.util.stream.IntStream;
+import java.util.stream.Stream;
 
 /**
  * SCIM2 group management: {@code /scim2/Groups}.
@@ -63,8 +66,9 @@ import java.util.function.UnaryOperator;
  * Every request that changes a group is applied whole or not at all.
  *
  * <p>PATCH supports {@code add}, {@code remove} and {@code replace} on {@code members}, and {@code
- * replace} of {@code displayName}, by path or, for {@code replace}, as a value without a path.
- * Anything else is answered 501.
+ * replace} of {@code displayName}, by path or, for {@code replace}, as a value without a path. A
+ * {@code remove} of {@code members} names the members either in a filter or, as Microsoft Entra ID
+ * sends it, in a {@code value} list. Anything else is answered 501.
  */
 public class Scim2GroupService implements ScimService {
   private static final String MEMBERS = "members";
@@ -85,7 +89,7 @@ public class Scim2GroupService implements ScimService {
 
   /**
    * Lists the groups that match {@code filter}, ordered by name. {@code totalResults} counts every
-   * match; {@code startIndex} (from 1) and {@code count} pick the page.
+   * match; {@code startIndex} (from 1) and {@code count}, at most 100, pick the page.
    */
   @Get("")
   @Produces("application/scim+json")
@@ -95,7 +99,8 @@ public class Scim2GroupService implements ScimService {
   public ListResponse<GroupResource> getScimGroups(
       @Param("filter") Optional<String> filter,
       @Param("startIndex") Optional<Integer> startIndex,
-      @Param("count") Optional<Integer> count) {
+      @Param("count") Optional<Integer> count,
+      @Param("excludedAttributes") Optional<String> excludedAttributes) {
     final Filter groupFilter =
         filter.filter(f -> !f.isEmpty()).<Filter>map(this::parseFilter).orElse(null);
     FilterEvaluator filterEvaluator = new FilterEvaluator();
@@ -104,10 +109,15 @@ public class Scim2GroupService implements ScimService {
         scim(groupRepository::listGroups).stream()
             .map(Scim2Utils::asGroupResource)
             .filter(group -> match(filterEvaluator, groupFilter, group))
+            .map(group -> withoutExcluded(group, excludedAttributes))
             .toList();
     int start = Math.max(startIndex.orElse(1), 1);
     int from = Math.min(start - 1, matches.size());
-    int to = (int) Math.min((long) from + Math.max(count.orElse(50), 0), matches.size());
+    int size =
+        Math.min(
+            Math.max(count.orElse(Scim2DiscoveryService.DEFAULT_PAGE_SIZE), 0),
+            Scim2DiscoveryService.MAX_PAGE_SIZE);
+    int to = (int) Math.min((long) from + size, matches.size());
     List<GroupResource> page = matches.subList(from, to);
 
     Meta meta = new Meta();
@@ -137,8 +147,10 @@ public class Scim2GroupService implements ScimService {
   @StatusCode(200)
   @AuthorizeExpression("#authorize(#principal, #metastore, OWNER)")
   @AuthorizeResourceKey(METASTORE)
-  public GroupResource getGroup(@Param("id") String id) {
-    return asGroupResource(scim(() -> groupRepository.getGroup(id)));
+  public GroupResource getGroup(
+      @Param("id") String id, @Param("excludedAttributes") Optional<String> excludedAttributes) {
+    return withoutExcluded(
+        asGroupResource(scim(() -> groupRepository.getGroup(id))), excludedAttributes);
   }
 
   /** Replaces the group's name, external id and members; what the body leaves out is cleared. */
@@ -161,13 +173,19 @@ public class Scim2GroupService implements ScimService {
   @StatusCode(200)
   @AuthorizeExpression("#authorize(#principal, #metastore, OWNER)")
   @AuthorizeResourceKey(METASTORE)
-  public GroupResource patchGroup(@Param("id") String id, PatchRequest patchRequest) {
-    if (patchRequest.getOperations().isEmpty()) {
+  public GroupResource patchGroup(
+      @Param("id") String id, PatchRequest patchRequest, JsonNode requestBody) {
+    List<PatchOperation> operations = patchRequest.getOperations();
+    if (operations.isEmpty()) {
       throw new Scim2RuntimeException(new BadRequestException("PATCH has no operations."));
     }
-    // Every operation is checked before any is applied.
+    // Every operation is checked before any is applied. The SCIM library drops the value of a
+    // remove, so the request is read again for it; operations keep their order in both.
+    JsonNode rawOperations = requestBody.path("Operations");
     List<UnaryOperator<Group>> changes =
-        patchRequest.getOperations().stream().map(this::toChange).toList();
+        IntStream.range(0, operations.size())
+            .mapToObj(i -> toChange(operations.get(i), rawOperations.path(i)))
+            .toList();
     return update(
         id,
         group -> {
@@ -203,11 +221,23 @@ public class Scim2GroupService implements ScimService {
     return HttpResponse.of(HttpStatus.NO_CONTENT);
   }
 
+  /**
+   * Drops {@code members} from {@code group} if {@code excludedAttributes}, a comma-separated list
+   * of attribute names, names it. Other names are ignored, as SCIM says of unknown attributes.
+   */
+  private static GroupResource withoutExcluded(
+      GroupResource group, Optional<String> excludedAttributes) {
+    boolean excludesMembers =
+        Stream.of(excludedAttributes.orElse("").split(","))
+            .anyMatch(attribute -> MEMBERS.equalsIgnoreCase(attribute.trim()));
+    return excludesMembers ? group.setMembers(null) : group;
+  }
+
   private GroupResource update(String id, UnaryOperator<Group> change) {
     return asGroupResource(scim(() -> groupRepository.updateGroup(id, change)));
   }
 
-  private UnaryOperator<Group> toChange(PatchOperation operation) {
+  private UnaryOperator<Group> toChange(PatchOperation operation, JsonNode rawOperation) {
     Path path = operation.getPath();
     boolean replace = operation.getOpType() == PatchOpType.REPLACE;
     try {
@@ -224,7 +254,7 @@ public class Scim2GroupService implements ScimService {
         }
         if (MEMBERS.equalsIgnoreCase(element.getAttribute())) {
           Optional<UnaryOperator<Group>> change =
-              membersChange(operation, element.getValueFilter());
+              membersChange(operation, element.getValueFilter(), rawOperation.path("value"));
           if (change.isPresent()) {
             return change.get();
           }
@@ -264,9 +294,11 @@ public class Scim2GroupService implements ScimService {
   /**
    * The change a {@code members} operation makes, or empty if the operation is not supported: a
    * filter is only supported on {@code remove}, in the form {@code members[value eq "<id>"]}, and
-   * {@code remove} needs it.
+   * {@code remove} needs it or a {@code value} list of members; {@code rawValue} is that value as
+   * sent.
    */
-  private Optional<UnaryOperator<Group>> membersChange(PatchOperation operation, Filter filter)
+  private Optional<UnaryOperator<Group>> membersChange(
+      PatchOperation operation, Filter filter, JsonNode rawValue)
       throws ScimException, JsonProcessingException {
     if (filter != null) {
       if (operation.getOpType() != PatchOpType.REMOVE
@@ -296,9 +328,27 @@ public class Scim2GroupService implements ScimService {
         Set<UUID> replacement = memberIds(operation.getValues(Member.class));
         yield Optional.of(group -> group.toBuilder().memberIds(replacement).build());
       }
-      // The SCIM library drops the value of a remove, so a remove without a filter would read as
-      // "remove every member" whatever the caller listed. Refuse it rather than guess.
-      case REMOVE -> Optional.empty();
+      // A remove with neither a filter nor a value list would read as "remove every member".
+      // Refuse it rather than guess.
+      case REMOVE -> rawValue.isArray() ? Optional.of(withoutMembers(rawValue)) : Optional.empty();
+    };
+  }
+
+  /** The change that removes the {@code value} of each member in {@code members}. */
+  private static UnaryOperator<Group> withoutMembers(JsonNode members) {
+    List<String> userIds = new ArrayList<>();
+    for (JsonNode member : members) {
+      if (!member.path("value").isTextual()) {
+        throw new Scim2RuntimeException(new BadRequestException("Invalid PATCH value: " + members));
+      }
+      userIds.add(member.get("value").asText());
+    }
+    return group -> {
+      Group changed = group;
+      for (String userId : userIds) {
+        changed = withoutMember(changed, userId);
+      }
+      return changed;
     };
   }
 
