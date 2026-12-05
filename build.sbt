@@ -34,7 +34,7 @@ lazy val hadoopVersion = sys.props.getOrElse("hadoopVersion", "3.4.3")
 // Library versions
 // When bumping Iceberg, re-check the Failsafe pin in the server dependencyOverrides: iceberg-aws
 // must not need a Failsafe API that the pinned version lacks.
-lazy val icebergVersion = "1.11.0"
+lazy val icebergVersion = "1.12.0"
 lazy val jacksonVersion = "2.18.10"
 lazy val openApiToolsJacksonBindNullableVersion = "0.2.11"
 lazy val log4jVersion = "2.26.1"
@@ -47,8 +47,8 @@ lazy val nettyVersion = "4.2.18.Final"
 lazy val nettyTcnativeVersion = "2.0.84.Final"
 lazy val postgresqlVersion = "42.7.14"
 lazy val flywayVersion = "13.10.3"
-// Keep in step with the Caffeine version iceberg-core depends on (2.9.3 in Iceberg 1.11.0).
-lazy val caffeineVersion = "2.9.3"
+// Keep in step with the Caffeine version iceberg-core depends on (3.2.4 in Iceberg 1.12.0).
+lazy val caffeineVersion = "3.2.4"
 lazy val junitJupiterVersion = "5.13.4"
 // Declared in each test module: the jupiter-interface bridge pulls launcher 1.9, which must match.
 lazy val junitPlatformVersion = "1.13.4"
@@ -519,7 +519,7 @@ lazy val server = (project in file("server"))
       "commons-cli" % "commons-cli" % "1.7.0"
     ),
     libraryDependencies ++= testDatabaseDependencies,
-    // Iceberg 1.11.0 brings its own Jackson version that conflicts with the project's pinned jackson version.
+    // Iceberg 1.12.0 brings its own Jackson version that conflicts with the project's pinned jackson version.
     // Force AWS SDK v2 onto a single release as well (Iceberg and Hadoop otherwise mix 2.24 / 2.27).
     dependencyOverrides ++= Seq(
       // One PostgreSQL driver: jdbc-adapter brings 42.7.2. Keep in step with the direct dependency.
@@ -926,6 +926,11 @@ lazy val integrationTests = (project in file("integration-tests"))
     javafmtCheckSettings(),
     javaCheckstyleSettings("dev/checkstyle-config.xml"),
     skipReleaseSettings,
+    // JDK 23 and later do not run annotation processors found only on the classpath.
+    Test / compile / javacOptions ++= Seq(
+      "-processor",
+      "lombok.launch.AnnotationProcessorHider$AnnotationProcessor"
+    ),
     libraryDependencies ++= Seq(
       "org.junit.jupiter" % "junit-jupiter" % junitJupiterVersion % Test,
       "org.junit.platform" % "junit-platform-launcher" % junitPlatformVersion % Test,
