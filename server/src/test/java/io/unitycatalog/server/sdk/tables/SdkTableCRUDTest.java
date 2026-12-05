@@ -207,6 +207,75 @@ public class SdkTableCRUDTest extends BaseTableCRUDTest {
   }
 
   @Test
+  public void testCreateTableRejectsColumnMissingRequiredField() throws Exception {
+    assertCreateTableRejectsColumns(
+        "missing_type_text",
+        List.of(validColumn("id", 0).typeText(null)),
+        "type_text is required for column id");
+    assertCreateTableRejectsColumns(
+        "missing_type_name",
+        List.of(validColumn("id", 0).typeName(null)),
+        "type_name is required for column id");
+    assertCreateTableRejectsColumns(
+        "missing_position",
+        List.of(validColumn("id", 0).position(null)),
+        "position is required for column id");
+    assertCreateTableRejectsColumns(
+        "second_column_missing_position",
+        List.of(validColumn("id", 0), validColumn("id2", 1).position(null)),
+        "position is required for column id2");
+  }
+
+  @Test
+  public void testCreateTableChecksColumnsBeforeTableExists() throws Exception {
+    // The column check runs before the existence check, so this is a 400, not a 409.
+    localTablesApi.createTable(createTableRequest("existing_table", List.of(validColumn("id", 0))));
+    CreateTable duplicateRequest =
+        createTableRequest("existing_table", List.of(validColumn("id", 0).position(null)));
+    TestUtils.assertApiException(
+        () -> localTablesApi.createTable(duplicateRequest),
+        ErrorCode.INVALID_ARGUMENT,
+        "position is required for column id");
+  }
+
+  private static ColumnInfo validColumn(String name, int position) {
+    return new ColumnInfo()
+        .name(name)
+        .typeText("int")
+        .typeJson(
+            "{\"name\":\"" + name + "\",\"type\":\"integer\",\"nullable\":true,\"metadata\":{}}")
+        .typeName(ColumnTypeName.INT)
+        .position(position)
+        .nullable(true);
+  }
+
+  private CreateTable createTableRequest(String tableName, List<ColumnInfo> columns)
+      throws Exception {
+    return new CreateTable()
+        .name(tableName)
+        .catalogName(TestUtils.CATALOG_NAME)
+        .schemaName(TestUtils.SCHEMA_NAME)
+        .columns(columns)
+        .tableType(TableType.EXTERNAL)
+        .dataSourceFormat(DataSourceFormat.DELTA)
+        .storageLocation(Files.createTempDirectory(testDirectoryRoot, "table").toString());
+  }
+
+  private void assertCreateTableRejectsColumns(
+      String tableName, List<ColumnInfo> columns, String expectedMessage) throws Exception {
+    CreateTable createTableRequest = createTableRequest(tableName, columns);
+    TestUtils.assertApiException(
+        () -> localTablesApi.createTable(createTableRequest),
+        ErrorCode.INVALID_ARGUMENT,
+        expectedMessage);
+    assertThat(
+            tableOperations.listTables(
+                TestUtils.CATALOG_NAME, TestUtils.SCHEMA_NAME, Optional.empty()))
+        .extracting(TableInfo::getName)
+        .doesNotContain(tableName);
+  }
+
+  @Test
   public void testCreateTableKeepsColumnTypeTextCase() throws Exception {
     String typeText = "STRUCT<UserId:INT,Tags:ARRAY<STRING>>";
     ColumnInfo structColumn =

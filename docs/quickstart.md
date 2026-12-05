@@ -13,9 +13,10 @@ git clone git@github.com:unitycatalog/unitycatalog.git
 > To start Unity Catalog in Docker, refer to the [Docker
 > Compose docs](docker_compose.md).
 
-To run Unity Catalog, you need **Java 17** installed on your machine.  You can
-always run the `java --version` command to verify that you have the right
-version of Java installed such as the following example output.
+To run Unity Catalog, you need **Java 17 or later** installed on your machine;
+Java 17, 21 and 25 are tested. You can always run the `java --version` command
+to verify that you have the right version of Java installed such as the
+following example output.
 
 ```sh
 % java --version

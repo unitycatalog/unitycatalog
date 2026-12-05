@@ -10,7 +10,10 @@ import com.zaxxer.hikari.HikariConfig;
 import com.zaxxer.hikari.HikariDataSource;
 import io.unitycatalog.server.migrate.SchemaMigrator.DatabaseKind;
 import io.unitycatalog.server.migrate.SchemaMigrator.SchemaState;
+import io.unitycatalog.server.persist.dao.ColumnInfoDAO;
 import io.unitycatalog.server.persist.dao.CredentialDAO;
+import io.unitycatalog.server.persist.dao.FunctionInfoDAO;
+import io.unitycatalog.server.persist.dao.TableInfoDAO;
 import io.unitycatalog.server.persist.utils.HibernateConfigurator;
 import io.unitycatalog.server.testdatabase.TempDatabase;
 import io.unitycatalog.server.testdatabase.TestDatabase;
@@ -177,21 +180,80 @@ public class SchemaMigratorTest {
     assertThat(storedCredential("missing")).isEqualTo("999999999");
   }
 
+  @Test
+  void upgradeKeepsStoredDefinitionsAndTypeTexts() throws SQLException {
+    // Steps 17 to 19 store a view's definition, a column's type text and a function's definition
+    // as text instead of large objects on PostgreSQL; the text stored before them reads back.
+    assumeTrue(
+        DatabaseKind.of(db.dataSource()) == DatabaseKind.POSTGRESQL,
+        "only PostgreSQL stores them as large objects");
+    UpgradeTestUtils.migrateTo(db, "16");
+    // Two-, three- and four-byte characters in UTF-8.
+    String viewDefinition = "SELECT 'réle-日-𝄞' AS c";
+    String typeText = "struct<`réle-日-𝄞`:string>";
+    String routineDefinition = "RETURN 'réle-日-𝄞'";
+    UUID tableId = UUID.randomUUID();
+    UUID functionId = UUID.randomUUID();
+    insertWithLargeObject(
+        "INSERT INTO uc_tables (id, name, view_definition) VALUES (?, 'v', ?)",
+        tableId,
+        viewDefinition);
+    insertWithLargeObject(
+        "INSERT INTO uc_columns (id, table_id, name, nullable, ordinal_position, type_name,"
+            + " type_json, type_text) VALUES (gen_random_uuid(), ?, 'c', true, 0, 'STRING', '{}',"
+            + " ?)",
+        tableId,
+        typeText);
+    insertWithLargeObject(
+        "INSERT INTO uc_functions (id, name, routine_definition) VALUES (?, 'f', ?)",
+        functionId,
+        routineDefinition);
+    // A table that is not a view, and a function, without a definition: NULL stays NULL.
+    UUID plainTableId = UUID.randomUUID();
+    UUID plainFunctionId = UUID.randomUUID();
+    UpgradeTestUtils.execute(
+        db, "INSERT INTO uc_tables (id, name) VALUES ('" + plainTableId + "', 't')");
+    UpgradeTestUtils.execute(
+        db, "INSERT INTO uc_functions (id, name) VALUES ('" + plainFunctionId + "', 'g')");
+
+    new SchemaMigrator(db.dataSource()).upgradeSchema();
+
+    // Through the entities' mapping, as the server reads them.
+    try (Session session = db.sessionFactory().openSession()) {
+      TableInfoDAO table = session.get(TableInfoDAO.class, tableId);
+      assertThat(table.getViewDefinition()).isEqualTo(viewDefinition);
+      assertThat(table.getColumns()).singleElement().returns(typeText, ColumnInfoDAO::getTypeText);
+      assertThat(session.get(FunctionInfoDAO.class, functionId).getRoutineDefinition())
+          .isEqualTo(routineDefinition);
+      assertThat(session.get(TableInfoDAO.class, plainTableId).getViewDefinition()).isNull();
+      assertThat(session.get(FunctionInfoDAO.class, plainFunctionId).getRoutineDefinition())
+          .isNull();
+    }
+  }
+
   /**
    * Stores a credential on PostgreSQL as the release before step 4 did, through pgjdbc's large
    * object path for a {@code @Lob String}, rather than encoding the text in SQL.
    */
   private void insertLargeObjectCredential(String name, String credential) throws SQLException {
+    insertWithLargeObject(
+        "INSERT INTO uc_credentials (id, name, purpose, created_at, credential, credential_type)"
+            + " VALUES (gen_random_uuid(), ?, 0, CURRENT_TIMESTAMP, ?, 'AWS_IAM_ROLE')",
+        name,
+        credential);
+  }
+
+  /**
+   * Runs {@code insert} on PostgreSQL with {@code key} as its first parameter and {@code text} as
+   * its second, a large object written as pgjdbc writes a {@code @Lob String}.
+   */
+  private void insertWithLargeObject(String insert, Object key, String text) throws SQLException {
     try (Connection connection = db.dataSource().getConnection()) {
       // A large object is written within a transaction.
       connection.setAutoCommit(false);
-      try (PreparedStatement statement =
-          connection.prepareStatement(
-              "INSERT INTO uc_credentials (id, name, purpose, created_at, credential,"
-                  + " credential_type) VALUES (?, ?, 0, CURRENT_TIMESTAMP, ?, 'AWS_IAM_ROLE')")) {
-        statement.setObject(1, UUID.randomUUID());
-        statement.setString(2, name);
-        statement.setClob(3, new SerialClob(credential.toCharArray()));
+      try (PreparedStatement statement = connection.prepareStatement(insert)) {
+        statement.setObject(1, key);
+        statement.setClob(2, new SerialClob(text.toCharArray()));
         statement.executeUpdate();
       }
       connection.commit();
@@ -1089,6 +1151,344 @@ public class SchemaMigratorTest {
         .hasMessageContaining("Schema step 1000 creates a table, index or constraint named");
     // Nothing ran, not even the steps before the one that clashes.
     assertThat(migrator.recordedVersion()).isNull();
+  }
+
+  @Test
+  void refusesWhenAnotherApplicationsCheckTookV24Name() {
+    UpgradeTestUtils.execute(db, "CREATE TABLE other_app (x INT)");
+    UpgradeTestUtils.execute(
+        db, "ALTER TABLE other_app ADD CONSTRAINT uc_functions_data_type_range CHECK (x > 0)");
+    SchemaMigrator migrator = new SchemaMigrator(db.dataSource());
+    ByteArrayOutputStream out = new ByteArrayOutputStream();
+    int check = migrator.checkSchema(new PrintStream(out, true, StandardCharsets.UTF_8));
+
+    if (db.jdbcUrl().startsWith("jdbc:postgresql:")) {
+      // PostgreSQL CHECK constraint names are per table, so another table's CHECK does not clash.
+      assertThat(check).isZero();
+      assertThat(migrator.upgradeSchema()).isEqualTo(releaseSteps(migrator));
+      return;
+    }
+    assertThat(check).isOne();
+    assertThat(out.toString(StandardCharsets.UTF_8))
+        .contains(
+            "Schema step 24 creates a table, index or constraint named"
+                + " uc_functions_data_type_range")
+        .contains("which is not Unity Catalog's");
+    assertThatThrownBy(migrator::upgradeSchema)
+        .hasMessageContaining(
+            "Schema step 24 creates a table, index or constraint named"
+                + " uc_functions_data_type_range");
+    assertThat(migrator.state()).isEqualTo(SchemaState.EMPTY);
+  }
+
+  @Test
+  void dropRangeCheckHandlesRenamedCheckConstraint() throws SQLException {
+    UpgradeTestUtils.migrateTo(db, "23");
+    DropRangeCheckMigration v25 = new V25__drop_old_function_data_type_check();
+    try (Connection conn = db.dataSource().getConnection()) {
+      v25.migrate(
+          new org.flywaydb.core.api.migration.Context() {
+            @Override
+            public org.flywaydb.core.api.configuration.Configuration getConfiguration() {
+              return null;
+            }
+
+            @Override
+            public Connection getConnection() {
+              return conn;
+            }
+          });
+    }
+    UpgradeTestUtils.execute(
+        db,
+        "ALTER TABLE uc_functions ADD CONSTRAINT custom_renamed_old_check"
+            + " CHECK (data_type BETWEEN 0 AND 21)");
+
+    SchemaMigrator migrator = new SchemaMigrator(db.dataSource());
+    assertThat(migrator.upgradeSchema()).isEqualTo(releaseSteps(migrator) - 23);
+    assertThat(SchemaSnapshot.of(db.dataSource()))
+        .isEqualTo(UpgradeTestUtils.freshInstallSnapshot());
+  }
+
+  @Test
+  void dropRangeCheckRefusesZeroMatches() throws SQLException {
+    new SchemaMigrator(db.dataSource()).upgradeSchema();
+    DatabaseKind kind = DatabaseKind.of(db.dataSource());
+    DropRangeCheckMigration v25 = new V25__drop_old_function_data_type_check();
+    assertThatThrownBy(() -> v25.verifySingleMatch(db.dataSource(), kind))
+        .isInstanceOf(IllegalStateException.class)
+        .hasMessageContaining("Expected exactly one CHECK constraint matching ")
+        .hasMessageContaining(" on uc_functions, found []")
+        .hasMessageNotContaining("%s");
+    try (Connection conn = db.dataSource().getConnection()) {
+      assertThatThrownBy(
+              () ->
+                  v25.migrate(
+                      new org.flywaydb.core.api.migration.Context() {
+                        @Override
+                        public org.flywaydb.core.api.configuration.Configuration
+                            getConfiguration() {
+                          return null;
+                        }
+
+                        @Override
+                        public Connection getConnection() {
+                          return conn;
+                        }
+                      }))
+          .isInstanceOf(IllegalStateException.class)
+          .hasMessageContaining("Expected exactly one CHECK constraint matching ")
+          .hasMessageContaining(" on uc_functions, found []")
+          .hasMessageNotContaining("%s");
+    }
+  }
+
+  @ParameterizedTest
+  @CsvSource({
+    "23, uc_functions, data_type",
+    "23, uc_function_params, type_name",
+    "25, uc_function_params, type_name",
+  })
+  void dropRangeCheckRefusesDuplicateChecksBeforeRunningPriorAddStep(
+      String baseVersion, String table, String column) {
+    UpgradeTestUtils.migrateTo(db, baseVersion);
+    UpgradeTestUtils.execute(
+        db,
+        "ALTER TABLE %s ADD CONSTRAINT dup_old_check CHECK (%s BETWEEN 0 AND 21)"
+            .formatted(table, column));
+
+    SchemaMigrator migrator = new SchemaMigrator(db.dataSource());
+    ByteArrayOutputStream out = new ByteArrayOutputStream();
+    assertThat(migrator.checkSchema(new PrintStream(out, true, StandardCharsets.UTF_8))).isOne();
+    assertThat(out.toString(StandardCharsets.UTF_8))
+        .contains("Expected exactly one CHECK constraint matching ")
+        .contains(" on " + table + ", found [")
+        .containsIgnoringCase("dup_old_check")
+        .doesNotContain("%s");
+    assertThatThrownBy(migrator::upgradeSchema)
+        .isInstanceOf(IllegalStateException.class)
+        .hasMessageContaining("Expected exactly one CHECK constraint matching ")
+        .hasMessageContaining(" on " + table + ", found [")
+        .hasMessageNotContaining("%s");
+    // Preflight refused before the add step ran, so the database stays at baseVersion untouched.
+    assertThat(migrator.recordedVersion()).isEqualTo(baseVersion);
+    assertThat(SchemaSnapshot.of(db.dataSource())).isEqualTo(migrator.expected(baseVersion));
+  }
+
+  @ParameterizedTest
+  @CsvSource({
+    "uc_functions, data_type, uc_functions_data_type_range",
+    "uc_function_params, type_name, uc_function_params_type_name_range",
+  })
+  void refusesWhenUcTableAlreadyUsesReplacementCheckName(
+      String table, String column, String replacementName) throws SQLException {
+    UpgradeTestUtils.migrateTo(db, "23");
+    DropRangeCheckMigration dropOld =
+        table.equals("uc_functions")
+            ? new V25__drop_old_function_data_type_check()
+            : new V27__drop_old_function_param_type_name_check();
+    try (Connection conn = db.dataSource().getConnection()) {
+      dropOld.migrate(
+          new org.flywaydb.core.api.migration.Context() {
+            @Override
+            public org.flywaydb.core.api.configuration.Configuration getConfiguration() {
+              return null;
+            }
+
+            @Override
+            public Connection getConnection() {
+              return conn;
+            }
+          });
+    }
+    UpgradeTestUtils.execute(
+        db,
+        "ALTER TABLE %s ADD CONSTRAINT %s CHECK (%s BETWEEN 0 AND 21)"
+            .formatted(table, replacementName, column));
+
+    SchemaMigrator migrator = new SchemaMigrator(db.dataSource());
+    ByteArrayOutputStream out = new ByteArrayOutputStream();
+    assertThat(migrator.checkSchema(new PrintStream(out, true, StandardCharsets.UTF_8))).isOne();
+    assertThat(out.toString(StandardCharsets.UTF_8))
+        .contains("creates the constraint " + replacementName + " on table " + table);
+    assertThatThrownBy(migrator::upgradeSchema)
+        .isInstanceOf(IllegalStateException.class)
+        .hasMessageContaining("creates the constraint " + replacementName + " on table " + table);
+    assertThat(migrator.recordedVersion()).isEqualTo("23");
+    assertThat(SchemaSnapshot.of(db.dataSource())).isEqualTo(migrator.expected("23"));
+  }
+
+  @Test
+  void refusesWhenAnotherUcTableAlreadyUsesReplacementCheckName() throws SQLException {
+    UpgradeTestUtils.migrateTo(db, "23");
+    String targetName = "uc_function_params_type_name_range";
+    boolean isMysql = db.jdbcUrl().startsWith("jdbc:mysql:");
+    boolean isPostgres = db.jdbcUrl().startsWith("jdbc:postgresql:");
+    if (isMysql) {
+      String oldName;
+      String clause;
+      try (Connection conn = db.dataSource().getConnection();
+          java.sql.Statement st = conn.createStatement();
+          java.sql.ResultSet rs =
+              st.executeQuery(
+                  "SELECT tc.CONSTRAINT_NAME, cc.CHECK_CLAUSE"
+                      + " FROM information_schema.TABLE_CONSTRAINTS tc"
+                      + " JOIN information_schema.CHECK_CONSTRAINTS cc"
+                      + " ON cc.CONSTRAINT_SCHEMA = tc.CONSTRAINT_SCHEMA"
+                      + " AND cc.CONSTRAINT_NAME = tc.CONSTRAINT_NAME"
+                      + " WHERE tc.CONSTRAINT_SCHEMA = DATABASE()"
+                      + " AND tc.TABLE_NAME = 'uc_credentials'"
+                      + " AND tc.CONSTRAINT_TYPE = 'CHECK'")) {
+        assertThat(rs.next()).isTrue();
+        oldName = rs.getString(1);
+        clause = rs.getString(2);
+      }
+      UpgradeTestUtils.execute(db, "ALTER TABLE uc_credentials DROP CHECK `" + oldName + "`");
+      UpgradeTestUtils.execute(
+          db,
+          "ALTER TABLE uc_credentials ADD CONSTRAINT " + targetName + " CHECK (" + clause + ")");
+    } else {
+      String oldName;
+      String query =
+          isPostgres
+              ? "SELECT conname FROM pg_constraint c JOIN pg_class t ON t.oid = c.conrelid"
+                  + " JOIN pg_namespace n ON n.oid = c.connamespace"
+                  + " WHERE n.nspname = current_schema() AND t.relname = 'uc_credentials'"
+                  + " AND c.contype = 'c'"
+              : "SELECT CONSTRAINT_NAME FROM INFORMATION_SCHEMA.TABLE_CONSTRAINTS"
+                  + " WHERE CONSTRAINT_SCHEMA = SCHEMA() AND TABLE_NAME = 'UC_CREDENTIALS'"
+                  + " AND CONSTRAINT_TYPE = 'CHECK'";
+      try (Connection conn = db.dataSource().getConnection();
+          java.sql.Statement st = conn.createStatement();
+          java.sql.ResultSet rs = st.executeQuery(query)) {
+        assertThat(rs.next()).isTrue();
+        oldName = rs.getString(1);
+      }
+      UpgradeTestUtils.execute(
+          db, "ALTER TABLE uc_credentials RENAME CONSTRAINT \"" + oldName + "\" TO " + targetName);
+    }
+
+    SchemaMigrator migrator = new SchemaMigrator(db.dataSource());
+    ByteArrayOutputStream out = new ByteArrayOutputStream();
+    if (isPostgres) {
+      // PostgreSQL scopes constraint names per table, so another table's name does not collide.
+      assertThat(migrator.checkSchema(new PrintStream(out, true, StandardCharsets.UTF_8))).isZero();
+      assertThat(migrator.upgradeSchema()).isEqualTo(releaseSteps(migrator) - 23);
+    } else {
+      assertThat(migrator.checkSchema(new PrintStream(out, true, StandardCharsets.UTF_8))).isOne();
+      assertThat(out.toString(StandardCharsets.UTF_8))
+          .contains("creates the constraint " + targetName + " on table uc_function_params")
+          .contains("table uc_credentials already has a constraint of that name");
+      assertThatThrownBy(migrator::upgradeSchema)
+          .isInstanceOf(IllegalStateException.class)
+          .hasMessageContaining(
+              "creates the constraint " + targetName + " on table uc_function_params")
+          .hasMessageContaining("table uc_credentials already has a constraint of that name");
+      assertThat(migrator.recordedVersion()).isEqualTo("23");
+      assertThat(SchemaSnapshot.of(db.dataSource())).isEqualTo(migrator.expected("23"));
+    }
+  }
+
+  @Test
+  void allowsUpgradeWhenRenamedOldCheckIsDroppedBeforeLaterStepReusesItsName() throws SQLException {
+    UpgradeTestUtils.migrateTo(db, "23");
+    try (Connection conn = db.dataSource().getConnection()) {
+      new V25__drop_old_function_data_type_check()
+          .migrate(
+              new org.flywaydb.core.api.migration.Context() {
+                @Override
+                public org.flywaydb.core.api.configuration.Configuration getConfiguration() {
+                  return null;
+                }
+
+                @Override
+                public Connection getConnection() {
+                  return conn;
+                }
+              });
+    }
+    // V25 drops this CHECK on uc_functions before V26 creates the same name on uc_function_params.
+    UpgradeTestUtils.execute(
+        db,
+        "ALTER TABLE uc_functions ADD CONSTRAINT uc_function_params_type_name_range"
+            + " CHECK (data_type BETWEEN 0 AND 21)");
+
+    SchemaMigrator migrator = new SchemaMigrator(db.dataSource());
+    ByteArrayOutputStream out = new ByteArrayOutputStream();
+    assertThat(migrator.checkSchema(new PrintStream(out, true, StandardCharsets.UTF_8))).isZero();
+    assertThat(migrator.upgradeSchema()).isEqualTo(releaseSteps(migrator) - 23);
+    assertThat(SchemaSnapshot.of(db.dataSource()))
+        .isEqualTo(UpgradeTestUtils.freshInstallSnapshot());
+  }
+
+  @Test
+  void allowsMysqlCheckWhenAnotherTableHasForeignKeyOfSameName() {
+    assumeTrue(
+        db.jdbcUrl().startsWith("jdbc:mysql:"),
+        "only MySQL has separate schema-wide namespaces for FOREIGN KEY and CHECK constraints");
+    UpgradeTestUtils.migrateTo(db, "23");
+    UpgradeTestUtils.execute(db, "CREATE TABLE other_parent (id INT PRIMARY KEY)");
+    UpgradeTestUtils.execute(
+        db,
+        "CREATE TABLE other_child (id INT PRIMARY KEY, pid INT,"
+            + " CONSTRAINT uc_functions_data_type_range FOREIGN KEY (pid)"
+            + " REFERENCES other_parent (id))");
+
+    SchemaMigrator migrator = new SchemaMigrator(db.dataSource());
+    ByteArrayOutputStream out = new ByteArrayOutputStream();
+    assertThat(migrator.checkSchema(new PrintStream(out, true, StandardCharsets.UTF_8))).isZero();
+    assertThat(migrator.upgradeSchema()).isEqualTo(releaseSteps(migrator) - 23);
+    assertThat(SchemaSnapshot.of(db.dataSource()))
+        .isEqualTo(UpgradeTestUtils.freshInstallSnapshot());
+  }
+
+  @Test
+  void dropRangeCheckDropsOldCheckSharingAForeignKeyName() throws SQLException {
+    assumeTrue(
+        db.jdbcUrl().startsWith("jdbc:mysql:"),
+        "only MySQL allows a CHECK to share a foreign key's name");
+    UpgradeTestUtils.migrateTo(db, "25");
+    try (Connection conn = db.dataSource().getConnection()) {
+      new V27__drop_old_function_param_type_name_check()
+          .migrate(
+              new org.flywaydb.core.api.migration.Context() {
+                @Override
+                public org.flywaydb.core.api.configuration.Configuration getConfiguration() {
+                  return null;
+                }
+
+                @Override
+                public Connection getConnection() {
+                  return conn;
+                }
+              });
+    }
+    UpgradeTestUtils.execute(
+        db,
+        "ALTER TABLE uc_function_params ADD CONSTRAINT FKegal88myrpa6m0jle9iv4p37t"
+            + " CHECK (type_name BETWEEN 0 AND 21)");
+
+    SchemaMigrator migrator = new SchemaMigrator(db.dataSource());
+    assertThat(migrator.upgradeSchema()).isEqualTo(releaseSteps(migrator) - 25);
+    assertThat(SchemaSnapshot.of(db.dataSource()))
+        .isEqualTo(UpgradeTestUtils.freshInstallSnapshot());
+  }
+
+  @Test
+  void refusesRepairedMySqlWhoseWidenedDataTypeCheckIsNotEnforced() {
+    assumeTrue(db.jdbcUrl().startsWith("jdbc:mysql:"), "NOT ENFORCED checks are a MySQL feature");
+    UpgradeTestUtils.migrateTo(db, "23");
+    UpgradeTestUtils.execute(
+        db,
+        "ALTER TABLE uc_functions ADD CONSTRAINT uc_functions_data_type_range"
+            + " CHECK (data_type BETWEEN 0 AND 23) NOT ENFORCED");
+
+    SchemaMigrator migrator = new SchemaMigrator(db.dataSource());
+    ByteArrayOutputStream out = new ByteArrayOutputStream();
+    assertThat(migrator.checkSchema(new PrintStream(out, true, StandardCharsets.UTF_8))).isOne();
+    assertThat(out.toString(StandardCharsets.UTF_8)).contains("not enforced");
+    assertThatThrownBy(migrator::upgradeSchema).isInstanceOf(IllegalStateException.class);
+    assertThat(migrator.recordedVersion()).isEqualTo("23");
   }
 
   @Test

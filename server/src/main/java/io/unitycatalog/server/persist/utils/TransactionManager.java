@@ -4,10 +4,14 @@ import io.unitycatalog.server.exception.BaseException;
 import io.unitycatalog.server.exception.ErrorCode;
 import io.unitycatalog.server.exception.StorageExceptions;
 import io.unitycatalog.server.exception.TransactionRollbackException;
+import java.sql.Connection;
 import java.util.Optional;
 import org.hibernate.Session;
 import org.hibernate.SessionFactory;
 import org.hibernate.Transaction;
+import org.hibernate.dialect.Dialect;
+import org.hibernate.dialect.H2Dialect;
+import org.hibernate.engine.spi.SessionFactoryImplementor;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -42,6 +46,22 @@ public class TransactionManager {
       boolean readOnly) {
     return executeWithTransaction(
         sessionFactory, operation, errorMessage, readOnly, Optional.empty());
+  }
+
+  /**
+   * The isolation level at which every read of a transaction comes from one snapshot, including
+   * rows first read after another transaction changed them: REPEATABLE READ on PostgreSQL and
+   * MySQL, and SERIALIZABLE on H2, whose REPEATABLE READ keeps only the rows already read.
+   *
+   * @param sessionFactory the session factory of the database
+   * @return the isolation level, a {@link Connection} constant
+   */
+  public static int snapshotIsolation(SessionFactory sessionFactory) {
+    Dialect dialect =
+        sessionFactory.unwrap(SessionFactoryImplementor.class).getJdbcServices().getDialect();
+    return dialect instanceof H2Dialect
+        ? Connection.TRANSACTION_SERIALIZABLE
+        : Connection.TRANSACTION_REPEATABLE_READ;
   }
 
   /**
