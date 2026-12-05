@@ -1,11 +1,16 @@
+import inspect
+import numbers
 import re
+import sys
 import textwrap
+from typing import Callable, List, Optional
 
 import pydantic
 import pytest
 from packaging.version import parse
 
 from unitycatalog.ai.core.utils.callable_utils import (
+    _quote_annotations,
     extract_wrapped_functions,
     generate_wrapped_sql_function_body,
 )
@@ -13,6 +18,7 @@ from unitycatalog.ai.core.utils.callable_utils_oss import generate_wrapped_funct
 from unitycatalog.ai.core.utils.execution_utils import load_function_from_string
 from unitycatalog.ai.test_utils.function_utils import (
     ASYNC_FUNCTION_ERROR,
+    TYPED_HELPERS,
     async_int_func,
     int_func_no_doc,
     int_func_with_doc,
@@ -20,6 +26,7 @@ from unitycatalog.ai.test_utils.function_utils import (
     str_func_with_doc,
     wrap_func_no_doc,
     wrap_func_with_doc,
+    wrap_typed_helpers,
 )
 
 skip_pydantic_v1 = pytest.mark.skipif(
@@ -56,6 +63,172 @@ Thanks.
     assert extract_wrapped_functions([render_letter]) == (
         'def render_letter(name):\n    template = """Dear {name},\nThanks.\n"""\n'
         "    return template.format(name=name)\n"
+    )
+
+
+def test_quote_annotations_quotes_names_that_are_not_bound_where_the_annotation_runs():
+    source = textwrap.dedent("""\
+        class Shape:
+            sides: List[int]
+            label: "Later" = ""
+            Size = int
+            import typing as t
+            from typing import Any as A
+            width: Size
+            meta: t.Any
+            extra: A
+            if sides:
+                area: Later
+            try:
+                pass
+            except ValueError:
+                def grow(self, by: Later, *more: Later, **options: Later) -> Shape:
+                    scale: Later = 1
+                    return self
+            class Side:
+                length: Size
+                def shape(self) -> Shape:
+                    return self
+            match label:
+                case "":
+                    side: Side
+                case _:
+                    depth: Later
+        """)
+
+    assert _quote_annotations(source, {"List", "int"}) == (
+        textwrap.dedent("""\
+            class Shape:
+                sides: List[int]
+                label: "Later" = ""
+                Size = int
+                import typing as t
+                from typing import Any as A
+                width: Size
+                meta: t.Any
+                extra: A
+                if sides:
+                    area: 'Later'
+                try:
+                    pass
+                except ValueError:
+                    def grow(self, by: 'Later', *more: 'Later', **options: 'Later') -> 'Shape':
+                        scale: Later = 1
+                        return self
+                class Side:
+                    length: 'Size'
+                    def shape(self) -> 'Shape':
+                        return self
+                match label:
+                    case "":
+                        side: Side
+                    case _:
+                        depth: 'Later'
+            """),
+        {"Shape"},
+    )
+
+
+@pytest.mark.skipif(sys.version_info < (3, 12), reason="Type parameters need Python 3.12")
+def test_quote_annotations_keeps_type_parameters():
+    source = textwrap.dedent("""\
+        class Box[T]:
+            item: T
+            class Lid:
+                cover: T
+            def first[U](self, items: list[U], default: T) -> U | T | Later:
+                return items[0]
+        """)
+
+    assert _quote_annotations(source, {"list"}) == (
+        textwrap.dedent("""\
+            class Box[T]:
+                item: T
+                class Lid:
+                    cover: T
+                def first[U](self, items: list[U], default: T) -> 'U | T | Later':
+                    return items[0]
+            """),
+        {"Box"},
+    )
+
+
+def test_quote_annotations_keeps_names_bound_by_block_headers():
+    source = textwrap.dedent("""\
+        class Converters:
+            for result_type, _ in [(int, 0)]:
+                def convert(self, value) -> result_type:
+                    return value
+            else:
+                def fallback(self) -> result_type:
+                    return 0
+            with open(path) as (handle, mode):
+                def read(self) -> handle | mode:
+                    return handle
+            try:
+                pass
+            except ValueError as error:
+                def report(self) -> error:
+                    return error
+            finally:
+                def done(self) -> error:
+                    return None
+            match point:
+                case [first, *rest]:
+                    def head(self) -> first | rest:
+                        return first
+                case {"x": first, **rest} as whole:
+                    def key(self) -> first | rest | whole:
+                        return first
+        """)
+
+    # Python unbinds an `except` clause's name when the handler ends.
+    assert _quote_annotations(source, set()) == (
+        source.replace("def done(self) -> error:", "def done(self) -> 'error':"),
+        {"Converters"},
+    )
+
+
+@pytest.mark.skipif(sys.version_info < (3, 12), reason="Type aliases need Python 3.12")
+def test_quote_annotations_keeps_type_alias_names():
+    source = textwrap.dedent("""\
+        class AliasHelper:
+            type Value = int
+            def identity(self, value: Value) -> Value:
+                return value
+        """)
+
+    assert _quote_annotations(source, {"int"}) == (source, {"AliasHelper"})
+
+
+def test_quote_annotations_keeps_source_that_does_not_parse():
+    assert _quote_annotations("[lambda x: x], key=id\n", set()) == (
+        "[lambda x: x], key=id\n",
+        set(),
+    )
+
+
+square: Callable[[int], int] = lambda x: x * x
+
+
+def test_extract_wrapped_functions_keeps_annotation_of_lambda_assignment():
+    assert extract_wrapped_functions([square]) == "square: Callable[[int], int] = lambda x: x * x\n"
+
+
+def test_extract_wrapped_functions_keeps_names_of_earlier_helpers_and_given_names():
+    class Point:
+        x: int
+
+    def norm(p: Point, scale: Optional[float] = None) -> float:
+        return p.x
+
+    assert extract_wrapped_functions([Point, norm], {"Optional"}) == (
+        "class Point:\n    x: int\n\n"
+        "def norm(p: Point, scale: Optional[float] = None) -> float:\n    return p.x\n"
+    )
+    assert extract_wrapped_functions([norm, Point]) == (
+        "def norm(p: 'Point', scale: 'Optional[float]' = None) -> float:\n    return p.x\n\n"
+        "class Point:\n    x: int\n"
     )
 
 
@@ -258,19 +431,194 @@ def run_async_helper(a: int) -> int:
     return asyncio.run(async_int_func(a))
 
 
-def _load_stored_function(body: str):
-    return load_function_from_string(
-        "def run_async_helper(a: int) -> int:\n" + textwrap.indent(body, "    "),
-        register_function=False,
+def _run_stored_bodies(primary, helpers, *args):
+    oss_body = generate_wrapped_function_info(primary, helpers).routine_definition
+    sql_statement = generate_wrapped_sql_function_body(
+        primary, helpers, "test_catalog", "test_schema"
     )
+    sql_body = textwrap.dedent(sql_statement.split("AS $$\n", 1)[1].rsplit("\n$$", 1)[0])
+    header = f"def {primary.__name__}({', '.join(inspect.signature(primary).parameters)}):\n"
+    return [
+        load_function_from_string(header + textwrap.indent(body, "    "), register_function=False)(
+            *args
+        )
+        for body in (oss_body, sql_body)
+    ]
 
 
 def test_async_helper_run_by_regular_primary_is_stored_and_runs():
-    oss_body = generate_wrapped_function_info(run_async_helper, [async_int_func]).routine_definition
-    sql_statement = generate_wrapped_sql_function_body(
-        run_async_helper, [async_int_func], "test_catalog", "test_schema"
-    )
-    sql_body = sql_statement.split("AS $$\n", 1)[1].rsplit("\n$$", 1)[0]
+    assert _run_stored_bodies(run_async_helper, [async_int_func], 1) == [11, 11]
 
-    assert _load_stored_function(oss_body)(1) == 11
-    assert _load_stored_function(textwrap.dedent(sql_body))(1) == 11
+
+def test_helpers_with_annotations_are_stored_after_leading_imports():
+    assert generate_wrapped_function_info(
+        wrap_typed_helpers, TYPED_HELPERS
+    ).routine_definition == textwrap.dedent("""\
+            import asyncio
+            import collections.abc  # noqa: F401
+            import datetime  # noqa: F401
+            import decimal  # noqa: F401
+            from typing import Dict, List, Optional  # noqa: F401
+
+            def as_return_type(func):
+                convert = func.__annotations__["return"]
+
+                def run(*args, **kwargs):
+                    return convert(func(*args, **kwargs))
+
+                run.__wrapped__ = func
+                return run
+
+            @as_return_type
+            def typed_sum(
+                values: List[int],  # values: List[int]
+                /,
+                start: int = len("ab"),
+                *dates: datetime.date,
+                scale: decimal.Decimal = decimal.Decimal(2),
+                **weights: Dict[
+                    str,
+                    int,
+                ],
+            ) -> decimal.Decimal:
+                def total(xs: List[int]) -> int:
+                    return sum(xs)
+
+                return (total(values) + start) * scale
+
+            async def async_typed_sum(values: List[int], label: "str" = "é", tally: 'Counter' = None) -> int:
+                return sum(values)
+
+            class TypedCounter:
+                seen: List[int]
+                start: int = 0
+
+                class Settings:
+                    scale: Optional[int] = 2
+
+                    def factor(self) -> Optional[int]:
+                        return self.scale
+
+                if Settings.scale:
+                    tally: 'Counter'
+
+                    def count(self, xs: List[int]) -> 'Counter':
+                        def is_positive(x: int) -> bool:
+                            return x > 0
+
+                        return Counter(filter(is_positive, xs))
+
+                def total(self, xs: collections.abc.Iterable[int]) -> int:
+                    return self.start + sum(self.count(xs).elements()) * self.Settings().factor()
+
+            sums = int(typed_sum(values)) + asyncio.run(async_typed_sum(values))
+            from collections import Counter  # noqa: F401
+
+            return sums + TypedCounter().total(values)""")
+
+
+def test_helpers_with_annotations_are_stored_and_run():
+    assert _run_stored_bodies(wrap_typed_helpers, TYPED_HELPERS, [1, 2, 3]) == [34, 34]
+
+
+precision = int
+
+
+def halve(x: numbers.Real, digits: precision) -> float:
+    return round(x / 2, digits)
+
+
+def halve_after_import(a: float, precision: int) -> float:
+    """
+    Halves a number after importing the module its helper's annotation uses.
+
+    Args:
+        a: The number.
+        precision: The number of digits to round to.
+    """
+    import numbers  # noqa: F401
+
+    return halve(a, precision)
+
+
+# fmt: off
+def halve_after_statement(a: float, precision: int) -> float:
+    """
+    Halves a number with an import that shares its line with another statement.
+
+    Args:
+        a: The number.
+        precision: The number of digits to round to.
+    """
+    import numbers; real = isinstance(a, numbers.Real)  # noqa: I001
+    return halve(a, precision) if real else 0.0
+
+
+def halve_after_semicolon(a: float, precision: int) -> float:
+    """
+    Halves a number after an import that ends with a semicolon.
+
+    Args:
+        a: The number.
+        precision: The number of digits to round to.
+    """
+    import numbers;  # noqa: E703, F401, I001
+
+    return halve(a, precision)
+# fmt: on
+
+
+@pytest.mark.parametrize(
+    ("primary", "expected_body"),
+    [
+        (
+            halve_after_import,
+            "import numbers  # noqa: F401\n\n"
+            "def halve(x: numbers.Real, digits: precision) -> float:\n"
+            "    return round(x / 2, digits)\n\n"
+            "return halve(a, precision)",
+        ),
+        (
+            halve_after_statement,
+            "def halve(x: 'numbers.Real', digits: precision) -> float:\n"
+            "    return round(x / 2, digits)\n\n"
+            "import numbers; real = isinstance(a, numbers.Real)  # noqa: I001\n"
+            "return halve(a, precision) if real else 0.0",
+        ),
+        (
+            halve_after_semicolon,
+            "import numbers;  # noqa: E703, F401, I001\n\n"
+            "def halve(x: numbers.Real, digits: precision) -> float:\n"
+            "    return round(x / 2, digits)\n\n"
+            "return halve(a, precision)",
+        ),
+    ],
+)
+def test_helpers_are_stored_after_imports_that_end_their_line(primary, expected_body):
+    body = generate_wrapped_function_info(primary, [halve]).routine_definition
+
+    assert body == expected_body
+    assert _run_stored_bodies(primary, [halve], 5, 1) == [2.5, 2.5]
+
+
+def total(xs: List[int]) -> int:
+    return sum(xs)
+
+
+def hints_of_helper(a: int) -> str:
+    """
+    Returns the type hints of a helper annotated with a type this function imports.
+
+    Args:
+        a: An unused integer.
+    """
+    import typing
+    from typing import List  # noqa: F401
+
+    return str(typing.get_type_hints(total))
+
+
+def test_get_type_hints_of_helper_returns_types_imported_at_start_of_primary():
+    expected = "{'xs': typing.List[int], 'return': <class 'int'>}"
+
+    assert _run_stored_bodies(hints_of_helper, [total], 0) == [expected, expected]
