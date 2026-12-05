@@ -20,6 +20,14 @@ public final class AuthorizeExpressions {
 
   private AuthorizeExpressions() {}
 
+  /** Metastore admins can transfer ownership without permission to change other metadata. */
+  public static final String UPDATE_OWNER =
+      """
+      #owner != null && #new_name == null && #comment == null &&
+      (#properties == null || #properties.isEmpty()) &&
+      #authorize(#principal, #metastore, OWNER)
+      """;
+
   /**
    * SCIM provisioning: metastore OWNER, or an IdP's SCIM token from {@code bin/uc-admin-token}
    * ({@code #scim_token}), which is accepted only on the SCIM API.
@@ -203,7 +211,8 @@ public final class AuthorizeExpressions {
    * Authorization policy for deleting a table, shared by the UC REST, UC Delta API, and Iceberg
    * REST delete endpoints. Metastore admin alone is intentionally not sufficient -- the caller must
    * hold OWNER/MANAGE in the catalog / schema / table hierarchy, with usage above that scope. Table
-   * grant updates also reuse this policy.
+   * ownership and grant updates also reuse this policy; the ownership PATCH adds a separate
+   * metastore-admin alternative.
    */
   public static final String DELETE_TABLE =
       """

@@ -3,7 +3,9 @@ package io.unitycatalog.server.service.credential;
 import com.google.auth.oauth2.AccessToken;
 import io.unitycatalog.server.model.AwsCredentials;
 import io.unitycatalog.server.model.AzureUserDelegationSAS;
+import io.unitycatalog.server.model.ExternalLocationSettings;
 import io.unitycatalog.server.model.GcpOauthToken;
+import io.unitycatalog.server.model.S3CompatibleSettings;
 import io.unitycatalog.server.model.TemporaryCredentials;
 import io.unitycatalog.server.service.credential.aws.AwsCredentialVendor;
 import io.unitycatalog.server.service.credential.azure.AzureCredential;
@@ -12,7 +14,7 @@ import io.unitycatalog.server.service.credential.gcp.GcpCredentialVendor;
 import io.unitycatalog.server.utils.ServerProperties;
 import software.amazon.awssdk.services.sts.model.Credentials;
 
-public class CloudCredentialVendor {
+public class CloudCredentialVendor implements AutoCloseable {
 
   private final AwsCredentialVendor awsCredentialVendor;
   private final AzureCredentialVendor azureCredentialVendor;
@@ -31,6 +33,12 @@ public class CloudCredentialVendor {
     this.awsCredentialVendor = awsCredentialVendor;
     this.azureCredentialVendor = azureCredentialVendor;
     this.gcpCredentialVendor = gcpCredentialVendor;
+  }
+
+  /** Closes the STS clients of the AWS vendor. */
+  @Override
+  public void close() {
+    awsCredentialVendor.close();
   }
 
   public TemporaryCredentials vendCredential(CredentialContext context) {
@@ -59,20 +67,37 @@ public class CloudCredentialVendor {
   }
 
   private TemporaryCredentials vendAwsCredential(CredentialContext context) {
-    Credentials awsSessionCredentials = awsCredentialVendor.vendAwsCredentials(context);
     TemporaryCredentials temporaryCredentials =
-        new TemporaryCredentials()
-            .awsTempCredentials(
-                new AwsCredentials()
-                    .accessKeyId(awsSessionCredentials.accessKeyId())
-                    .secretAccessKey(awsSessionCredentials.secretAccessKey())
-                    .sessionToken(awsSessionCredentials.sessionToken()));
-
+        new TemporaryCredentials().externalLocationSettings(s3CompatibleSettings(context));
+    Credentials credentials = awsCredentialVendor.vendAwsCredentials(context);
+    temporaryCredentials.awsTempCredentials(
+        new AwsCredentials()
+            .accessKeyId(credentials.accessKeyId())
+            .secretAccessKey(credentials.secretAccessKey())
+            .sessionToken(credentials.sessionToken()));
     // Explicitly set the expiration time for the temporary credentials if it's a non-static
     // credential. For static credential, the expiration time can be nullable.
-    if (awsSessionCredentials.expiration() != null) {
-      temporaryCredentials.expirationTime(awsSessionCredentials.expiration().toEpochMilli());
+    if (credentials.expiration() != null) {
+      temporaryCredentials.expirationTime(credentials.expiration().toEpochMilli());
     }
     return temporaryCredentials;
+  }
+
+  /**
+   * @return the settings of the external location covering the path, which a client needs beside
+   *     the keys to reach S3-compatible storage, or null for AWS S3
+   */
+  static ExternalLocationSettings s3CompatibleSettings(CredentialContext context) {
+    return context
+        .getS3Endpoint()
+        .map(
+            endpoint ->
+                new ExternalLocationSettings()
+                    .s3Compatible(
+                        new S3CompatibleSettings()
+                            .endpoint(endpoint)
+                            .region(context.getS3Region().orElse(null))
+                            .pathStyleAccess(context.getS3PathStyleAccess().orElse(false))))
+        .orElse(null);
   }
 }

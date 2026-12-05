@@ -10,6 +10,7 @@ import io.unitycatalog.server.persist.utils.HibernateConfigurator;
 import io.unitycatalog.server.security.SecurityContext.Issuers;
 import io.unitycatalog.server.utils.IdentityUtils;
 import io.unitycatalog.server.utils.ServerProperties;
+import java.io.PrintStream;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.DateTimeException;
@@ -56,16 +57,13 @@ public final class AdminTokenCommand {
     } else {
       Configurator.setRootLevel(Level.OFF);
     }
-    ServerProperties serverProperties =
-        new ServerProperties(UnityCatalogServer.SERVER_PROPERTIES_FILE);
-    // Only reads the key: a missing key is an error here, not a reason to generate one.
-    Algorithm algorithm =
-        SecurityConfiguration.loadExisting(serverProperties, CONFIGURATION_FOLDER).algorithmRSA();
-    if (args.length == 0) {
-      System.out.println(SecurityContext.createServiceToken(algorithm, "server", Issuers.INTERNAL));
-      return;
-    }
     try {
+      ServerProperties serverProperties =
+          new ServerProperties(UnityCatalogServer.SERVER_PROPERTIES_FILE);
+      if (args.length == 0) {
+        run(serverProperties, CONFIGURATION_FOLDER, System.out);
+        return;
+      }
       // Checks the options before it opens the database.
       ScimTokenOptions.parse(args);
       Path hibernateFile = CONFIGURATION_FOLDER.resolve("hibernate.properties");
@@ -76,13 +74,17 @@ public final class AdminTokenCommand {
                 + " is not found: run bin/uc-admin-token in the Unity Catalog folder, the one that"
                 + " holds etc/conf.");
       }
+      // Only reads the key: a missing key is an error here, not a reason to generate one.
+      Algorithm algorithm =
+          SecurityConfiguration.loadExisting(serverProperties, CONFIGURATION_FOLDER).algorithmRSA();
       System.out.println(
           createScimToken(
               args,
               algorithm,
               HibernateConfigurator.setupHibernateProperties(serverProperties, hibernateFile)));
     } catch (IllegalArgumentException | IllegalStateException | BaseException e) {
-      System.err.println(e.getMessage());
+      // One line, not a stack trace: a missing key, one this user cannot read, or bad options.
+      System.err.println("uc-admin-token: " + e.getMessage());
       System.exit(1);
     } catch (RuntimeException e) {
       // The connection pool's or Hibernate's, whose message can be generic, as for a failed
@@ -91,6 +93,16 @@ public final class AdminTokenCommand {
       System.err.println("bin/uc-admin-token failed: " + messageWithRootCause(e));
       System.exit(1);
     }
+  }
+
+  // Prints one admin token, signed with the key the server uses, to out.
+  static void run(ServerProperties serverProperties, Path configurationFolder, PrintStream out) {
+    // Only reads the key: a missing key is an error here, not a reason to generate one.
+    SecurityConfiguration securityConfiguration =
+        SecurityConfiguration.loadExisting(serverProperties, configurationFolder);
+    out.println(
+        SecurityContext.createServiceToken(
+            securityConfiguration.algorithmRSA(), "server", Issuers.INTERNAL));
   }
 
   /** {@code e}'s message, followed by that of its deepest cause with a different message. */

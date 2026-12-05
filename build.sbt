@@ -19,7 +19,7 @@ val artifactNamePrefix = "unitycatalog"
 lazy val javacRelease11 = Seq("--release", "11")
 lazy val javacRelease17 = Seq("--release", "17")
 
-lazy val scala213 = "2.13.17"
+lazy val scala213 = "2.13.18"
 
 lazy val deltaVersion = sys.props.getOrElse("deltaVersion", "4.4.1")
 // Intentionally shadows CrossSparkVersions.autoImport.sparkVersion (SettingKey).
@@ -29,12 +29,12 @@ lazy val sparkVersion = CrossSparkVersions.getSparkArtifactVersion()
 
 // Apache Snapshots resolver is in build/sbt-config/repositories (global).
 // No per-module sparkResolvers needed.
-lazy val hadoopVersion = sys.props.getOrElse("hadoopVersion", "3.4.2")
+lazy val hadoopVersion = sys.props.getOrElse("hadoopVersion", "3.4.3")
 
 // Library versions
 // When bumping Iceberg, re-check the Failsafe pin in the server dependencyOverrides: iceberg-aws
 // must not need a Failsafe API that the pinned version lacks.
-lazy val icebergVersion = "1.11.0"
+lazy val icebergVersion = "1.12.0"
 lazy val jacksonVersion = "2.18.10"
 lazy val openApiToolsJacksonBindNullableVersion = "0.2.11"
 lazy val log4jVersion = "2.26.1"
@@ -47,12 +47,14 @@ lazy val nettyVersion = "4.2.18.Final"
 lazy val nettyTcnativeVersion = "2.0.84.Final"
 lazy val postgresqlVersion = "42.7.14"
 lazy val flywayVersion = "13.10.3"
-// Keep in step with the Caffeine version iceberg-core depends on (2.9.3 in Iceberg 1.11.0).
-lazy val caffeineVersion = "2.9.3"
+// Keep in step with the Caffeine version iceberg-core depends on (3.2.4 in Iceberg 1.12.0).
+lazy val caffeineVersion = "3.2.4"
 lazy val junitJupiterVersion = "5.13.4"
 // Declared in each test module: the jupiter-interface bridge pulls launcher 1.9, which must match.
 lazy val junitPlatformVersion = "1.13.4"
 lazy val testcontainersVersion = "1.21.4"
+lazy val mockitoVersion = "5.20.0"
+lazy val lombokVersion = "1.18.42"
 val orgApacheHttpVersion = "4.5.14"
 
 // Latest patch on the Jackson line each Spark version ships, used to compile and test the
@@ -230,7 +232,7 @@ lazy val client = (project in file("clients/java"))
     Compile / compile / javacOptions ++= javacRelease11,
     javaCheckstyleTestOnlySettings("dev/checkstyle-config.xml"),
     // Include generated OpenAPI sources (from both all.yaml and delta.yaml, same output dir)
-    Compile / unmanagedSourceDirectories += (file(".") / "clients" / "java" / "target" / "src" / "main" / "java"),
+    Compile / unmanagedSourceDirectories += baseDirectory.value / "target" / "src" / "main" / "java",
     libraryDependencies ++= Seq(
       "com.fasterxml.jackson.core" % "jackson-annotations" % jacksonVersion,
       "com.fasterxml.jackson.core" % "jackson-core" % jacksonVersion,
@@ -241,9 +243,8 @@ lazy val client = (project in file("clients/java"))
       "jakarta.annotation" % "jakarta.annotation-api" % "3.0.0" % Provided,
 
       // Test dependencies
-      "org.mockito" % "mockito-core" % "5.11.0" % Test,
-      "org.mockito" % "mockito-inline" % "5.2.0" % Test,
-      "org.mockito" % "mockito-junit-jupiter" % "5.12.0" % Test,
+      "org.mockito" % "mockito-core" % mockitoVersion % Test,
+      "org.mockito" % "mockito-junit-jupiter" % mockitoVersion % Test,
       "org.junit.jupiter" % "junit-jupiter" % junitJupiterVersion % Test,
       "org.junit.platform" % "junit-platform-launcher" % junitPlatformVersion % Test,
       "net.aichler" % "jupiter-interface" % JupiterKeys.jupiterVersion.value % Test,
@@ -252,9 +253,8 @@ lazy val client = (project in file("clients/java"))
     (Compile / compile) := ((Compile / compile) dependsOn generate).value,
     (Compile / doc) := ((Compile / doc) dependsOn generate).value,
 
-    // Add custom test sources and shared test resources from clients/java directory
-    Test / unmanagedSourceDirectories += (file(".") / "clients" / "java" / "src" / "test" / "java"),
-    Test / unmanagedResourceDirectories += (file(".") / "server" / "src" / "test" / "resources"),
+    // Share the server's test resources
+    Test / unmanagedResourceDirectories += (ThisBuild / baseDirectory).value / "server" / "src" / "test" / "resources",
 
     // Generate from both all.yaml and delta.yaml into the same output directory
     generate := {
@@ -328,19 +328,25 @@ lazy val pythonClient = (project in file("clients/python"))
           outputDir = outputDir,
           generatorName = "python",
           specs = Seq(
+            // The delta.yaml run goes first because its "__init__.py" filter matches by file name: besides the
+            // delta api/ and models/ inits (patchDeltaDataTypeModule needs the models one), it also writes
+            // unitycatalog/client/__init__.py, which the all.yaml run below must overwrite (checked in
+            // processGeneratedFiles by PythonClientPostBuild.clientPackageInitProblem).
+            OpenApiSpec(
+              inputSpec = (baseDirectory.value.getParentFile.getParentFile / "api" / "delta.yaml").getAbsolutePath,
+              packageName = s"$artifactNamePrefix.client",
+              apiPackage = "delta.api",
+              modelPackage = "delta.models",
+              additionalProperties = commonProps,
+              globalProperties = Map("apis" -> "", "models" -> "", "supportingFiles" -> "__init__.py")
+            ),
             OpenApiSpec(
               inputSpec = (baseDirectory.value.getParentFile.getParentFile / "api" / "all.yaml").getAbsolutePath,
               packageName = s"$artifactNamePrefix.client",
               additionalProperties = commonProps,
-              // Overrides python/asyncio/rest.mustache with the v7.11.0 version. See the header of
-              // build/templates/asyncio/rest.mustache for when to remove it.
+              // Overrides python/asyncio/rest.mustache with the v7.11.0 version (see its header for when to
+              // remove it) and python/api_client.mustache so the shared ApiClient also resolves Delta models.
               templateDir = (baseDirectory.value / "build" / "templates").getAbsolutePath
-            ),
-            OpenApiSpec(
-              inputSpec = (baseDirectory.value.getParentFile.getParentFile / "api" / "delta.yaml").getAbsolutePath,
-              packageName = s"$artifactNamePrefix.delta",
-              additionalProperties = commonProps,
-              globalProperties = Map("apis" -> "", "models" -> "")
             )
           )
         )
@@ -384,8 +390,9 @@ lazy val apiDocs = (project in file("api"))
     }
   )
 
-// Define the custom task key
-lazy val populateTestDB = taskKey[Unit]("Run PopulateTestDatabase main class from the test folder")
+// Builds the quickstart's sample database etc/db/h2db.mv.db (SampleDatabase, in the sampleDatabase
+// project), keeping a file that exists.
+lazy val buildSampleDatabase = taskKey[Unit]("Build the sample database etc/db/h2db.mv.db")
 
 lazy val server = (project in file("server"))
   .dependsOn(client % "test->test")
@@ -439,8 +446,10 @@ lazy val server = (project in file("server"))
       "org.flywaydb" % "flyway-mysql" % flywayVersion,
 
       "jakarta.activation" % "jakarta.activation-api" % "2.1.3",
-      "net.bytebuddy" % "byte-buddy" % "1.14.15",
-      "org.projectlombok" % "lombok" % "1.18.32" % Provided,
+      // Hibernate 6 generates its proxies with byte-buddy at runtime; 1.14.x cannot define classes on JDK 25.
+      // Matches the version mockito-core depends on. Hibernate 7.x would make this pin unnecessary (#2404).
+      "net.bytebuddy" % "byte-buddy" % "1.17.7",
+      "org.projectlombok" % "lombok" % lombokVersion % Provided,
 
       // For ALDS access
       "com.azure" % "azure-identity" % "1.18.6",
@@ -491,9 +500,8 @@ lazy val server = (project in file("server"))
       // Test dependencies
       "org.junit.jupiter" % "junit-jupiter" % junitJupiterVersion % Test,
       "org.junit.platform" % "junit-platform-launcher" % junitPlatformVersion % Test,
-      "org.mockito" % "mockito-core" % "5.11.0" % Test,
-      "org.mockito" % "mockito-inline" % "5.2.0" % Test,
-      "org.mockito" % "mockito-junit-jupiter" % "5.12.0" % Test,
+      "org.mockito" % "mockito-core" % mockitoVersion % Test,
+      "org.mockito" % "mockito-junit-jupiter" % mockitoVersion % Test,
       "net.aichler" % "jupiter-interface" % JupiterKeys.jupiterVersion.value % Test,
       "com.adobe.testing" % "s3mock-junit5" % "3.9.1" % Test
         exclude("ch.qos.logback", "logback-classic")
@@ -501,6 +509,8 @@ lazy val server = (project in file("server"))
       "javax.xml.bind" % "jaxb-api" % "2.3.1" % Test,
       // The upgrade tests run older releases, whose servers read Vert.x's version file at start.
       "io.vertx" % "vertx-core" % "4.5.34" % Test,
+      // Reads the schema steps' SQL in MigrationStepRulesTest (Apache-2.0 or LGPL-2.1; tests only).
+      "com.github.jsqlparser" % "jsqlparser" % "5.4" % Test,
 
       // Integration testing
       "org.testcontainers" % "junit-jupiter" % testcontainersVersion % Test,
@@ -509,7 +519,7 @@ lazy val server = (project in file("server"))
       "commons-cli" % "commons-cli" % "1.7.0"
     ),
     libraryDependencies ++= testDatabaseDependencies,
-    // Iceberg 1.11.0 brings its own Jackson version that conflicts with the project's pinned jackson version.
+    // Iceberg 1.12.0 brings its own Jackson version that conflicts with the project's pinned jackson version.
     // Force AWS SDK v2 onto a single release as well (Iceberg and Hadoop otherwise mix 2.24 / 2.27).
     dependencyOverrides ++= Seq(
       // One PostgreSQL driver: jdbc-adapter brings 42.7.2. Keep in step with the direct dependency.
@@ -549,10 +559,6 @@ lazy val server = (project in file("server"))
            |}
            |""".stripMargin)
       Seq(file)
-    },
-    populateTestDB := {
-      val log = streams.value.log
-      (Test / runMain).toTask(s" io.unitycatalog.server.utils.PopulateTestDatabase").value
     },
     Test / javaOptions += s"-Duser.dir=${(ThisBuild / baseDirectory).value.getAbsolutePath}",
     // Include server and control models in the bin package for server
@@ -681,7 +687,38 @@ lazy val cli = (project in file("examples") / "cli")
       "org.junit.platform" % "junit-platform-launcher" % junitPlatformVersion % Test,
       "net.aichler" % "jupiter-interface" % JupiterKeys.jupiterVersion.value % Test,
     ),
-    Test / javaOptions += s"-Duser.dir=${(ThisBuild / baseDirectory).value.getAbsolutePath}",
+    Test / forkOptions := (Test / forkOptions).value.withWorkingDirectory((ThisBuild / baseDirectory).value),
+  )
+
+// Builds the quickstart's sample database with the server's schema steps and repositories. A
+// project of its own, so that neither the server jar nor the server's test classes hold it.
+lazy val sampleDatabase = (project in file("examples") / "sample-database")
+  .dependsOn(server)
+  .dependsOn(serverModels)
+  .dependsOn(controlModels)
+  .enablePlugins(CheckstylePlugin)
+  .settings(
+    name := s"$artifactNamePrefix-sample-database",
+    commonSettings,
+    log4jProcessSettings,
+    skipReleaseSettings,
+    javafmtCheckSettings(),
+    javaCheckstyleSettings("dev/checkstyle-config.xml"),
+    Compile / compile / javacOptions ++= javacRelease17,
+    libraryDependencies ++= Seq(
+      "org.junit.jupiter" % "junit-jupiter" % junitJupiterVersion % Test,
+      "org.junit.platform" % "junit-platform-launcher" % junitPlatformVersion % Test,
+      "net.aichler" % "jupiter-interface" % JupiterKeys.jupiterVersion.value % Test,
+      "org.assertj" % "assertj-core" % "3.26.3" % Test,
+    ),
+    buildSampleDatabase := Def.taskDyn {
+      val file = (ThisBuild / baseDirectory).value / "etc" / "db" / "h2db.mv.db"
+      if (file.exists) {
+        Def.task { streams.value.log.info(s"$file already exists; keeping it") }
+      } else {
+        (Compile / runMain).toTask(" io.unitycatalog.server.utils.SampleDatabase \"" + file + "\"")
+      }
+    }.value,
   )
 
 // What the test-database harness needs to run on PostgreSQL: server, and spark and hadoop, which take
@@ -798,13 +835,12 @@ lazy val spark = (project in file("connectors/spark"))
       "org.junit.jupiter" % "junit-jupiter" % junitJupiterVersion % Test,
       "org.junit.platform" % "junit-platform-launcher" % junitPlatformVersion % Test,
       "org.assertj" % "assertj-core" % "3.26.3" % Test,
-      "org.mockito" % "mockito-core" % "5.11.0" % Test,
-      "org.mockito" % "mockito-inline" % "5.2.0" % Test,
-      "org.mockito" % "mockito-junit-jupiter" % "5.12.0" % Test,
+      "org.mockito" % "mockito-core" % mockitoVersion % Test,
+      "org.mockito" % "mockito-junit-jupiter" % mockitoVersion % Test,
       "net.aichler" % "jupiter-interface" % JupiterKeys.jupiterVersion.value % Test,
-      "org.apache.hadoop" % "hadoop-client-runtime" % hadoopVersion,
+      "org.apache.hadoop" % "hadoop-client-runtime" % hadoopVersion % Test,
       "org.apache.hadoop" % "hadoop-aws" % hadoopVersion % Test,
-      "org.projectlombok" % "lombok" % "1.18.32" % Test,
+      "org.projectlombok" % "lombok" % lombokVersion % Test,
       "com.google.cloud.bigdataoss" % "gcs-connector" % "3.0.2" % Test classifier "shaded",
     ) ++ CrossSparkVersions.deltaSparkTestDeps(deltaVersion)
       ++ CrossSparkVersions.icebergSparkTestDeps(icebergVersion),
@@ -866,9 +902,8 @@ lazy val hadoop = (project in file("connectors/hadoop"))
       "org.junit.jupiter" % "junit-jupiter" % junitJupiterVersion % Test,
       "org.junit.platform" % "junit-platform-launcher" % junitPlatformVersion % Test,
       "org.assertj" % "assertj-core" % "3.26.3" % Test,
-      "org.mockito" % "mockito-core" % "5.11.0" % Test,
-      "org.mockito" % "mockito-inline" % "5.2.0" % Test,
-      "org.mockito" % "mockito-junit-jupiter" % "5.12.0" % Test,
+      "org.mockito" % "mockito-core" % mockitoVersion % Test,
+      "org.mockito" % "mockito-junit-jupiter" % mockitoVersion % Test,
       "net.aichler" % "jupiter-interface" % JupiterKeys.jupiterVersion.value % Test,
       "org.apache.hadoop" % "hadoop-client-runtime" % hadoopVersion % Test,
       "org.apache.hadoop" % "hadoop-aws" % hadoopVersion % Test,
@@ -891,13 +926,19 @@ lazy val integrationTests = (project in file("integration-tests"))
     javafmtCheckSettings(),
     javaCheckstyleSettings("dev/checkstyle-config.xml"),
     skipReleaseSettings,
+    // JDK 23 and later do not run annotation processors found only on the classpath.
+    Test / compile / javacOptions ++= Seq(
+      "-processor",
+      "lombok.launch.AnnotationProcessorHider$AnnotationProcessor"
+    ),
     libraryDependencies ++= Seq(
       "org.junit.jupiter" % "junit-jupiter" % junitJupiterVersion % Test,
       "org.junit.platform" % "junit-platform-launcher" % junitPlatformVersion % Test,
       "net.aichler" % "jupiter-interface" % JupiterKeys.jupiterVersion.value % Test,
       "org.assertj" % "assertj-core" % "3.26.3" % Test,
-      "org.projectlombok" % "lombok" % "1.18.32" % Provided,
+      "org.projectlombok" % "lombok" % lombokVersion % Provided,
       "org.apache.spark" %% "spark-sql" % sparkVersion % Test,
+      "org.apache.hadoop" % "hadoop-client-runtime" % hadoopVersion % Test,
       "org.apache.hadoop" % "hadoop-aws" % hadoopVersion % Test,
       "org.apache.hadoop" % "hadoop-azure" % hadoopVersion % Test,
       "com.google.cloud.bigdataoss" % "gcs-connector" % "3.0.2" % Test classifier "shaded",
@@ -916,7 +957,7 @@ lazy val integrationTests = (project in file("integration-tests"))
   )
 
 lazy val root = (project in file("."))
-  .aggregate(serverModels, client, pythonClient, server, cli, spark, hadoop, controlApi, controlModels, apiDocs)
+  .aggregate(serverModels, client, pythonClient, server, cli, sampleDatabase, spark, hadoop, controlApi, controlModels, apiDocs)
   .settings(
     name := s"$artifactNamePrefix",
     createTarballSettings(),
@@ -953,3 +994,16 @@ addCommandAlias(
     s"""; set every Test / envVars := Map("UC_TEST_DATABASE" -> "$database", "UC_TEST_MIGRATION_CHECKS" -> "true", "UC_UPDATE_SCHEMA_EFFECTS" -> "true")""" +
       " ; server/testOnly io.unitycatalog.server.migrate.MigrationStepRulesTest"
   }.mkString)
+
+// Runs every project's tests with s3:// paths on one S3-compatible storage. One alias per
+// SupportedStorage constant except EMULATED (the default). Forked tests also inherit the shell's
+// environment, so UC_TEST_DATABASE set there selects the database as well.
+def testOnStorage(storage: String): String =
+  s"""; set every Test / envVars := Map("UC_TEST_STORAGE" -> "$storage") ; test"""
+addCommandAlias("testMinIO", testOnStorage("MINIO"))
+addCommandAlias("testCeph", testOnStorage("CEPH"))
+addCommandAlias("testCephStaticKey", testOnStorage("CEPH_STATIC_KEY"))
+addCommandAlias("testRustFS", testOnStorage("RUSTFS"))
+addCommandAlias("testSeaweedFS", testOnStorage("SEAWEEDFS"))
+addCommandAlias("testGarage", testOnStorage("GARAGE"))
+addCommandAlias("testGarageStaticKey", testOnStorage("GARAGE_STATIC_KEY"))
