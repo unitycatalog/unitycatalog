@@ -36,6 +36,7 @@ import java.security.interfaces.RSAPublicKey;
 import java.time.Duration;
 import java.time.Instant;
 import java.time.temporal.ChronoUnit;
+import java.util.Arrays;
 import java.util.Date;
 import java.util.List;
 import java.util.Map;
@@ -54,6 +55,7 @@ public class AuthServiceTest extends BaseAuthCRUDTest {
 
   private static final String LOGOUT_ENDPOINT = "/api/1.0/unity-control/auth/logout";
   private static final String TOKEN_ENDPOINT = "/api/1.0/unity-control/auth/tokens";
+  private static final String CATALOGS_ENDPOINT = "/api/2.1/unity-catalog/catalogs";
   private static final String ENABLED_USER_EMAIL = "test-user@example.com";
   private static final String EMPTY_RESPONSE = "{}";
   private static final ObjectMapper MAPPER = new ObjectMapper();
@@ -66,6 +68,11 @@ public class AuthServiceTest extends BaseAuthCRUDTest {
     observabilityEnabled = true;
     // BaseServerTest turns stack traces on; use the default (off) to check none leak to callers.
     serverProperties.remove(Property.INCLUDE_STACK_TRACE_IN_ERROR.getKey());
+    // Also accept this server's own tokens for exchange, so a test can check that a logged-out
+    // token cannot be exchanged for a fresh one.
+    serverProperties.setProperty(
+        "server.allowed-issuers",
+        serverProperties.getProperty("server.allowed-issuers") + "," + INTERNAL);
   }
 
   @BeforeEach
@@ -102,7 +109,7 @@ public class AuthServiceTest extends BaseAuthCRUDTest {
     for (String requestedWith : List.of("", "fetch")) {
       RequestHeadersBuilder headers =
           RequestHeaders.builder(HttpMethod.POST, "/api/1.0/unity-control/scim2/Users")
-              .add(HttpHeaderNames.COOKIE, "UC_TOKEN=" + securityContext.getServiceToken());
+              .add(HttpHeaderNames.COOKIE, "UC_TOKEN=" + securityContext.createServiceToken());
       if (!requestedWith.isEmpty()) {
         headers.add(HttpHeaderNames.X_REQUESTED_WITH, requestedWith);
       }
@@ -117,14 +124,14 @@ public class AuthServiceTest extends BaseAuthCRUDTest {
 
     RequestHeaders read =
         RequestHeaders.builder(HttpMethod.GET, "/api/1.0/unity-control/scim2/Me")
-            .add(HttpHeaderNames.COOKIE, "UC_TOKEN=" + securityContext.getServiceToken())
+            .add(HttpHeaderNames.COOKIE, "UC_TOKEN=" + securityContext.createServiceToken())
             .build();
     assertThat(client.execute(read).aggregate().join().status()).isEqualTo(HttpStatus.OK);
 
     // An explicit bearer token takes precedence over cookies and needs no AJAX header.
     RequestHeaders bearer =
         RequestHeaders.builder(HttpMethod.POST, LOGOUT_ENDPOINT)
-            .add(HttpHeaderNames.AUTHORIZATION, "Bearer " + securityContext.getServiceToken())
+            .add(HttpHeaderNames.AUTHORIZATION, "Bearer " + securityContext.createServiceToken())
             .add(HttpHeaderNames.COOKIE, "UC_TOKEN=invalid")
             .build();
     assertThat(client.execute(bearer).aggregate().join().status()).isEqualTo(HttpStatus.OK);
@@ -141,19 +148,135 @@ public class AuthServiceTest extends BaseAuthCRUDTest {
   }
 
   @Test
-  public void testExpiredAccessTokenIsRejected() throws Exception {
-    // Request with expired access token should return 401
-    RequestHeaders headers = buildLogoutRequestHeaderWithToken(createExpiredAccessToken());
-
-    AggregatedHttpResponse response = client.execute(headers).aggregate().join();
-    assertThat(response.status()).isEqualTo(HttpStatus.UNAUTHORIZED);
+  public void testInvalidAccessTokenIsRejected() throws Exception {
+    // A correctly signed access token is still rejected with 401 when it is expired, or when it
+    // lacks the UUID jti that every token this server issues carries.
+    Date inOneHour = Date.from(Instant.now().plus(Duration.ofHours(1)));
+    String validJti = UUID.randomUUID().toString();
+    List<String> tokens =
+        List.of(
+            signedAccessToken(
+                "admin", Date.from(Instant.now().minus(Duration.ofHours(1))), validJti),
+            signedAccessToken("admin", inOneHour, null),
+            signedAccessToken("admin", inOneHour, "not-a-uuid"));
+    for (String token : tokens) {
+      assertThat(logout(token).status()).isEqualTo(HttpStatus.UNAUTHORIZED);
+    }
     TestUtils.assertHttpRequestMetric(
         serverConfig,
         observabilityServerConfig,
         "io.unitycatalog.server.service.AuthService",
         "logout",
         HttpStatus.UNAUTHORIZED.code(),
-        1.0);
+        3.0);
+  }
+
+  @Test
+  public void testLogoutRevokesAccessTokenButNotServiceToken() throws IOException {
+    // Logout (sent as a cookie) revokes the presented ACCESS token. Afterwards the token is
+    // rejected both on an ordinary endpoint (sent as a bearer header) and by token exchange, which
+    // is not behind the auth decorator and accepts this server's tokens (see setUpProperties).
+    createEnabledUser(ENABLED_USER_EMAIL);
+    String accessToken =
+        signedAccessToken(
+            ENABLED_USER_EMAIL,
+            Date.from(Instant.now().plus(Duration.ofHours(1))),
+            UUID.randomUUID().toString());
+    assertThat(listCatalogs(accessToken).status()).as("list before").isEqualTo(HttpStatus.OK);
+    assertThat(exchangeToken(accessToken).status()).as("exchange before").isEqualTo(HttpStatus.OK);
+    assertThat(logout(accessToken).status()).as("logout").isEqualTo(HttpStatus.OK);
+    assertThat(listCatalogs(accessToken).status())
+        .as("list after")
+        .isEqualTo(HttpStatus.UNAUTHORIZED);
+    assertThat(exchangeToken(accessToken).status())
+        .as("exchange after")
+        .isEqualTo(HttpStatus.UNAUTHORIZED);
+
+    // SERVICE tokens are long-lived machine credentials, not login sessions: logout must leave them
+    // usable so it cannot brick the shipped admin credential.
+    String serviceToken = securityContext.createServiceToken();
+    assertThat(logout(serviceToken).status()).as("service logout").isEqualTo(HttpStatus.OK);
+    assertThat(listCatalogs(serviceToken).status())
+        .as("service list after")
+        .isEqualTo(HttpStatus.OK);
+  }
+
+  @Test
+  public void testTokenExchangeChecksTheJtiOfInternalTokensOnly() {
+    // Only this server's tokens carry the UUID jti that logout records. An internal token without
+    // one is rejected; an external identity provider's jti is never parsed, so a missing or opaque
+    // one still exchanges.
+    createEnabledUser(ENABLED_USER_EMAIL);
+    Date inOneHour = Date.from(Instant.now().plus(Duration.ofHours(1)));
+    for (String jti : Arrays.asList(null, "opaque-id")) {
+      assertThat(exchangeToken(signedAccessToken(ENABLED_USER_EMAIL, inOneHour, jti)).status())
+          .as("internal token, jti=" + jti)
+          .isEqualTo(HttpStatus.UNAUTHORIZED);
+      String externalToken =
+          JWT.create()
+              .withSubject(ENABLED_USER_EMAIL)
+              .withIssuer(testIssuer)
+              .withAudience(TEST_AUDIENCE)
+              .withIssuedAt(new Date())
+              .withKeyId(testIssuerKeyId)
+              .withJWTId(jti)
+              .sign(testIssuerAlgorithm);
+      assertThat(exchangeToken(externalToken).status())
+          .as("external token, jti=" + jti)
+          .isEqualTo(HttpStatus.OK);
+    }
+  }
+
+  @Test
+  public void testRevocationDatabaseFailuresLeaveOutTheDatabaseMessage() throws IOException {
+    createEnabledUser(ENABLED_USER_EMAIL);
+    String accessToken =
+        signedAccessToken(
+            ENABLED_USER_EMAIL,
+            Date.from(Instant.now().plus(Duration.ofHours(1))),
+            UUID.randomUUID().toString());
+
+    // Logout: the database rejects every revocation that has an expiry.
+    runSql(
+        "ALTER TABLE uc_token_revocations ADD CONSTRAINT logout_db_failure"
+            + " CHECK (expires_at IS NULL)");
+    try {
+      assertServerErrorWithMessage(logout(accessToken), "Failed to revoke token");
+    } finally {
+      runSql("ALTER TABLE uc_token_revocations DROP CONSTRAINT logout_db_failure");
+    }
+
+    // Token exchange: the revocation table is gone, so the revocation check fails.
+    runSql("ALTER TABLE uc_token_revocations RENAME TO uc_token_revocations_moved");
+    try {
+      assertServerErrorWithMessage(exchangeToken(accessToken), "Failed to check token revocation");
+    } finally {
+      runSql("ALTER TABLE uc_token_revocations_moved RENAME TO uc_token_revocations");
+    }
+  }
+
+  /** The response is a 500 whose message is exactly {@code message}, without the database's. */
+  private static void assertServerErrorWithMessage(AggregatedHttpResponse response, String message)
+      throws IOException {
+    assertThat(response.status()).isEqualTo(HttpStatus.INTERNAL_SERVER_ERROR);
+    JsonNode error = MAPPER.readTree(response.contentUtf8());
+    assertThat(error.get("error_code").asText()).isEqualTo("INTERNAL");
+    assertThat(error.get("message").asText()).isEqualTo(message);
+    assertThat(error.has("stack_trace")).isFalse();
+  }
+
+  private AggregatedHttpResponse logout(String token) {
+    return client.execute(buildLogoutRequestHeaderWithToken(token)).aggregate().join();
+  }
+
+  private AggregatedHttpResponse listCatalogs(String token) {
+    RequestHeaders headers =
+        RequestHeaders.builder()
+            .method(HttpMethod.GET)
+            .path(CATALOGS_ENDPOINT)
+            .add(HttpHeaderNames.AUTHORIZATION, "Bearer " + token)
+            .build();
+    return client.execute(headers).aggregate().join();
   }
 
   private RequestHeaders buildLogoutRequestHeader(boolean includeCookie) {
@@ -165,7 +288,7 @@ public class AuthServiceTest extends BaseAuthCRUDTest {
             .add(HttpHeaderNames.X_REQUESTED_WITH, "XMLHttpRequest");
 
     if (includeCookie) {
-      builder.add(HttpHeaderNames.COOKIE, "UC_TOKEN=" + securityContext.getServiceToken());
+      builder.add(HttpHeaderNames.COOKIE, "UC_TOKEN=" + securityContext.createServiceToken());
     }
 
     return builder.build();
@@ -181,19 +304,24 @@ public class AuthServiceTest extends BaseAuthCRUDTest {
         .build();
   }
 
-  private String createExpiredAccessToken() {
-    Date issuedAt = new Date(System.currentTimeMillis() - Duration.ofHours(2).toMillis());
-    Date expiresAt = new Date(System.currentTimeMillis() - Duration.ofHours(1).toMillis());
-
+  /**
+   * Creates an ACCESS token signed with this server's key. It carries the test audience so it can
+   * also be used as a token-exchange subject.
+   *
+   * @param subject the {@code sub} claim
+   * @param expiresAt the {@code exp} claim
+   * @param jti the {@code jti} claim, or {@code null} to omit it
+   * @return signed JWT string
+   */
+  private String signedAccessToken(String subject, Date expiresAt, String jti) {
     return JWT.create()
-        .withSubject(securityContext.getServiceName())
+        .withSubject(subject)
         .withIssuer(INTERNAL)
-        .withIssuedAt(issuedAt)
+        .withAudience(TEST_AUDIENCE)
+        .withIssuedAt(new Date())
         .withExpiresAt(expiresAt)
-        .withKeyId(securityContext.getKeyId())
-        .withJWTId(UUID.randomUUID().toString())
+        .withJWTId(jti)
         .withClaim(JwtClaim.TOKEN_TYPE.key(), JwtTokenType.ACCESS.name())
-        .withClaim(JwtClaim.SUBJECT.key(), "admin")
         .sign(securityContext.getAlgorithm());
   }
 
@@ -328,7 +456,7 @@ public class AuthServiceTest extends BaseAuthCRUDTest {
     String accessToken =
         MAPPER.readTree(exchangeToken(identityToken).contentUtf8()).get("access_token").asText();
     assertThat(listCatalogs(accessToken).status()).isEqualTo(HttpStatus.OK);
-    String serviceToken = securityContext.getServiceToken();
+    String serviceToken = securityContext.createServiceToken();
     assertThat(JWT.decode(serviceToken).getExpiresAt()).isNull();
     assertThat(listCatalogs(serviceToken).status()).isEqualTo(HttpStatus.OK);
 
@@ -368,9 +496,10 @@ public class AuthServiceTest extends BaseAuthCRUDTest {
   }
 
   /**
-   * An unknown key id is the caller's error: a UC token and an exchanged IdP token both get 401,
-   * with no per-request ERROR log and no WARN from the key lookup. Each is sent twice so the IdP
-   * path also hits the rate-limited key refresh.
+   * An unknown key id is the caller's error: an exchanged IdP token gets 401, with no per-request
+   * ERROR log and no WARN from the key lookup. It is sent twice so the path also hits the
+   * rate-limited key refresh. A UC token's key id is ignored: the token is checked against the
+   * server's own key.
    */
   @Test
   public void testUnknownSigningKeyIdIsUnauthenticated() throws Exception {
@@ -387,14 +516,6 @@ public class AuthServiceTest extends BaseAuthCRUDTest {
     Configurator.setLevel(jwksLogger.getName(), Level.DEBUG);
     try {
       for (int i = 0; i < 2; i++) {
-        String ucToken =
-            JWT.create()
-                .withIssuer(INTERNAL)
-                .withKeyId("unknown-kid-" + i)
-                .withExpiresAt(Date.from(Instant.now().plus(Duration.ofMinutes(5))))
-                .withClaim(JwtClaim.TOKEN_TYPE.key(), JwtTokenType.ACCESS.name())
-                .withClaim(JwtClaim.SUBJECT.key(), ENABLED_USER_EMAIL)
-                .sign(securityContext.getAlgorithm());
         String identityToken =
             createIdentityToken(
                 ENABLED_USER_EMAIL,
@@ -402,13 +523,11 @@ public class AuthServiceTest extends BaseAuthCRUDTest {
                 TEST_AUDIENCE,
                 testIssuerAlgorithm,
                 "unknown-kid-" + i);
-        for (AggregatedHttpResponse response :
-            List.of(listCatalogs(ucToken), exchangeToken(identityToken))) {
-          assertThat(response.status()).isEqualTo(HttpStatus.UNAUTHORIZED);
-          JsonNode error = MAPPER.readTree(response.contentUtf8());
-          assertThat(error.get("error_code").asText()).isEqualTo("UNAUTHENTICATED");
-          assertThat(error.get("message").asText()).isEqualTo("Unknown signing key");
-        }
+        AggregatedHttpResponse response = exchangeToken(identityToken);
+        assertThat(response.status()).isEqualTo(HttpStatus.UNAUTHORIZED);
+        JsonNode error = MAPPER.readTree(response.contentUtf8());
+        assertThat(error.get("error_code").asText()).isEqualTo("UNAUTHENTICATED");
+        assertThat(error.get("message").asText()).isEqualTo("Unknown signing key");
       }
     } finally {
       logger.removeAppender(appender);
@@ -427,7 +546,6 @@ public class AuthServiceTest extends BaseAuthCRUDTest {
     var builder =
         JWT.create()
             .withIssuer(INTERNAL)
-            .withKeyId(securityContext.getKeyId())
             .withExpiresAt(expiresAt)
             .withClaim(JwtClaim.SUBJECT.key(), ENABLED_USER_EMAIL);
     if (type != null) {
@@ -436,22 +554,12 @@ public class AuthServiceTest extends BaseAuthCRUDTest {
     return builder.sign(securityContext.getAlgorithm());
   }
 
-  private AggregatedHttpResponse listCatalogs(String token) {
-    return client
-        .execute(
-            RequestHeaders.builder(HttpMethod.GET, "/api/2.1/unity-catalog/catalogs")
-                .add(HttpHeaderNames.AUTHORIZATION, "Bearer " + token)
-                .build())
-        .aggregate()
-        .join();
-  }
-
   /** Calls the SCIM users endpoint as the admin. */
   private AggregatedHttpResponse scim(HttpMethod method, String path, String body) {
     RequestHeaders headers =
         RequestHeaders.builder(method, "/api/1.0/unity-control/scim2/Users" + path)
             .contentType(MediaType.JSON)
-            .add(HttpHeaderNames.AUTHORIZATION, "Bearer " + securityContext.getServiceToken())
+            .add(HttpHeaderNames.AUTHORIZATION, "Bearer " + securityContext.createServiceToken())
             .build();
     return client
         .execute(headers, body == null ? HttpData.empty() : HttpData.ofUtf8(body))
@@ -579,7 +687,7 @@ public class AuthServiceTest extends BaseAuthCRUDTest {
             .path(scimUsersPath)
             .contentType(MediaType.JSON)
             .add(HttpHeaderNames.X_REQUESTED_WITH, "XMLHttpRequest")
-            .add(HttpHeaderNames.COOKIE, "UC_TOKEN=" + securityContext.getServiceToken())
+            .add(HttpHeaderNames.COOKIE, "UC_TOKEN=" + securityContext.createServiceToken())
             .build();
 
     // First create succeeds
@@ -639,7 +747,7 @@ public class AuthServiceTest extends BaseAuthCRUDTest {
               .method(HttpMethod.POST)
               .path("/api/1.0/unity-control/scim2/Users")
               .contentType(MediaType.JSON)
-              .add(HttpHeaderNames.COOKIE, "UC_TOKEN=" + securityContext.getServiceToken())
+              .add(HttpHeaderNames.COOKIE, "UC_TOKEN=" + securityContext.createServiceToken())
               .add(HttpHeaderNames.X_REQUESTED_WITH, "XMLHttpRequest")
               .build();
       String userJson =

@@ -47,6 +47,23 @@ server:
       server.audit.sink: io.unitycatalog.server.audit.FileAuditSink
 ```
 
+## S3-compatible storage credentials
+`s3_compatible_access_key` storage credentials need a key that the server encrypts their secret
+values with in its database. Create the key once and keep it for as long as such credentials exist:
+
+```sh
+kubectl create secret generic uc-credential-encryption \
+  --from-literal=encryptionKey="$(openssl rand -base64 32)"
+```
+
+Then name the Secret:
+
+```yaml
+server:
+  credentialEncryptionKeySecret:
+    name: uc-credential-encryption
+```
+
 ## Configuration
 The following table lists the configurable parameters of the Unity Catalog chart and their default values.
 
@@ -212,7 +229,7 @@ Example: `https://oauth2.googleapis.com/token`
 not set
 </pre>
 </td>
-			<td>List of users to be created in the system
+			<td>List of users to be created in the system. When auth.enabled is true, each entry requires a nonempty email string with no leading or trailing spaces, an optional name must be a string, and an optional canCreateCatalogs must be true or false.
 
 TODO: It is not possible to create proper admin account. This is a workaround.
 
@@ -252,7 +269,7 @@ false
 </td>
 			<td>Enable httpRoute for the server
 
-[Kubernetes docs](https://gateway-api.sigs.k8s.io/api-types/httproute/)
+[Kubernetes docs](https://gateway-api.sigs.k8s.io/reference/api-types/httproute/)
 </td>
 		</tr>
 		<tr>
@@ -378,10 +395,12 @@ server.port=8080
 ...other config properties...
 ```
 
-Do not put secrets here: the chart passes the S3 and ADLS secrets to the server as environment
-variables, and a secret in `server.properties` is deprecated. A template that uses `${OAUTH_CLIENT_SECRET}`,
-`${S3_SECRET_KEY_<n>}` or `${ADLS_CLIENT_SECRET_<n>}` still gets them, but that is deprecated
-too: the server reads `UC_S3_SECRETKEY_<n>` and `UC_ADLS_CLIENTSECRET_<n>` from its environment.
+Do not put secrets here: the chart passes the S3 and ADLS secrets, and the credential
+encryption key, to the server as environment variables, and a secret in `server.properties`
+is deprecated. A template that uses `${OAUTH_CLIENT_SECRET}`, `${S3_SECRET_KEY_<n>}` or
+`${ADLS_CLIENT_SECRET_<n>}` still gets them, but that is deprecated too: the server reads
+`UC_S3_SECRETKEY_<n>` and `UC_ADLS_CLIENTSECRET_<n>` from its environment. For the
+encryption key, see [S3-compatible storage credentials](#s3-compatible-storage-credentials).
 </td>
 		</tr>
 		<tr>
@@ -445,6 +464,33 @@ not set
 			<td>TTL for the create users job (in seconds)
 
 [Kubernetes docs](https://kubernetes.io/docs/concepts/workloads/controllers/ttlafterfinished/)
+</td>
+		</tr>
+		<tr>
+			<td>server.credentialEncryptionKeySecret.key</td>
+			<td>string</td>
+			<td><pre lang="json">
+"encryptionKey"
+</pre>
+</td>
+			<td>Key in the Secret that holds the encryption key: 32 random bytes in base64, such as the output of `openssl rand -base64 32`</td>
+		</tr>
+		<tr>
+			<td>server.credentialEncryptionKeySecret.name</td>
+			<td>string</td>
+			<td><pre lang="">
+not set
+</pre>
+</td>
+			<td>Name of a Secret with the key that the server encrypts the secret values of storage credentials with in its database
+
+Only `s3_compatible_access_key` storage credentials need it: without it, the server cannot
+create them or read their secret, so it cannot use them for its own storage access or vend
+their keys; an `endpoint-only` client vend, which reads no secret, still works. The server
+refuses to start with a malformed key. Keep the same key for as long as such credentials
+exist: values stored with a key cannot be read with another. The chart passes the key to the
+server container as `UC_SERVER_CREDENTIAL_ENCRYPTION_KEY`. See
+[S3-compatible storage credentials](#s3-compatible-storage-credentials) for a complete example.
 </td>
 		</tr>
 		<tr>
@@ -654,11 +700,19 @@ ucdb
 not set
 </pre>
 </td>
-			<td>Postgres params
+			<td>PostgreSQL JDBC URL params
+
+With `ssl.enabled`, the chart sets `sslmode` and `sslrootcert`, and the render fails when a parameter here
+repeats one of them. A name with `&`, `=`, `$`, a backslash or a control character also fails the render, since
+it could add a parameter of its own. So does `dbname`, `host` or `port` in any case, or `PGDBNAME`, `PGHOST`
+or `PGPORT`, since the driver would connect to it instead of `host`, `port` and `dbName`.
+Each value must be a string, number or boolean, not a map or list. Quote numbers, for
+example `socketTimeout: "1000000"`, or pass them with `--set-string`, since Helm reads an unquoted number
+from a values file as a float and renders 1000000 as `1e+06`.
 
 Example:
 ```yaml
-params:
+extraParams:
   sslfactory: my.custom.SSLFactory
 ```
 </td>
@@ -730,7 +784,7 @@ verify-full
 			<td>server.db.postgresqlConfig.ssl.rootCert</td>
 			<td>string</td>
 			<td><pre lang="">
-public root CAs
+not set, and rootCert or rootCertConfigMapName is required when ssl is enabled
 </pre>
 </td>
 			<td>PostgreSQL SSL root certificate
@@ -807,6 +861,8 @@ not set
 			<td>Command that starts the server
 
 The chart passes `--port`, and `--obs-port` when `obsPort` is set, as the container's `args`.
+The `upgrade-schema` init container runs the same command with the single argument
+`--upgrade-schema`.
 Kubernetes runs this command instead of the image's `ENTRYPOINT`, so an image that starts
 through its own wrapper can set it here; the wrapper must pass the arguments on to
 `./bin/start-uc-server`.
@@ -876,6 +932,10 @@ not set
 </pre>
 </td>
 			<td>List of additional init containers to be added to the server pod
+
+They run before the init container that upgrades the schema. Run a database proxy that the
+server needs here as a native sidecar (`restartPolicy: Always`), so that the upgrade can reach
+the database.
 
 [Kubernetes docs](https://kubernetes.io/docs/concepts/workloads/pods/#pod)
 </td>
@@ -956,7 +1016,8 @@ not set
 			<td>Tag for the server image
 
 Use the server image from the same release as the chart. The chart passes secrets to
-the server as environment variables that older server images don't read.
+the server as environment variables that older server images don't read. The chart also
+sets the token signing key file, which older server images ignore.
 </td>
 		</tr>
 		<tr>
@@ -1122,7 +1183,8 @@ with obsPort: httpGet `/readyz` on port obs, failureThreshold: 3; otherwise tcpS
 </td>
 			<td>Number of replicas
 
-For replica count higher than 1 - use an external database
+For replica count higher than 1 - use an external database: the chart fails to render above 1
+with the file database.
 </td>
 		</tr>
 		<tr>
@@ -1193,10 +1255,16 @@ not set
 			<td>server.deployment.updateStrategy</td>
 			<td>object</td>
 			<td><pre lang="">
-# If replicaCount: 1 and db type "file"<br>type: Recreate<br># Else<br>type: RollingUpdate
+type: Recreate
 </pre>
 </td>
 			<td>Update strategy for the deployment
+
+The default `Recreate` stops every old server pod before the new ones start. An upgrade with
+schema steps needs this: the old pods must not run on the new schema, and the new release's
+servers refuse an old schema. `RollingUpdate` keeps the old pods serving during the upgrade,
+so use it only for an upgrade without schema steps, at your own risk.
+The chart fails to render when `rollingUpdate` is set and `type` is not `RollingUpdate`.
 
 [Kubernetes docs](https://kubernetes.io/docs/concepts/workloads/controllers/deployment/#updating-a-deployment)
 </td>
@@ -1236,7 +1304,10 @@ true
 </td>
 			<td>Create keypair secret
 
-If set to true, the secret will be created with a random keypair
+If set to true, the chart creates the secret with a random private key on install and keeps
+it on upgrade. **Deprecated:** a later release will stop generating the key. Set `create` to
+false and `name` to the secret the chart generated (`<server full name>-jwt-key`), which
+keeps the current key, or to a secret you created; a new key makes existing tokens fail.
 </td>
 		</tr>
 		<tr>
@@ -1248,11 +1319,16 @@ derived from the chart parameters and metadata
 </td>
 			<td>Name of the keypair secret for JWT signing
 
-The secret must contain the following keys:
-- `private_key.der` or `private_key.pem`: Private key in DER or PEM format
-- `key_id.txt`: Key ID
+The secret must contain `private_key.pem` or `private_key.der`: the RSA private key the
+server signs its tokens with, in PEM, or in PKCS #8 DER. A `key_id.txt` key is
+ignored; keep it while you may still roll back to an earlier chart, which requires it.
 
-[Kubernetes docs](https://github.com/unitycatalog/unitycatalog/blob/main/server/src/main/java/io/unitycatalog/server/security/SecurityConfiguration.java)
+Create one with:
+
+```sh
+openssl genrsa -out private_key.pem 2048
+kubectl create secret generic <name> --from-file=private_key.pem
+```
 </td>
 		</tr>
 		<tr>

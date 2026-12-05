@@ -43,6 +43,8 @@ from unitycatalog.ai.core.utils.retry_utils import (
 from unitycatalog.ai.test_utils.client_utils import client  # noqa: F401
 from unitycatalog.ai.test_utils.function_utils import (
     CATALOG,
+    async_int_func,
+    generate_function_info_with_params,
     random_func_name,
 )
 
@@ -495,6 +497,26 @@ def test_create_python_function_not_callable(client: DatabricksFunctionClient):
 
     with pytest.raises(ValueError, match="The provided function is not callable"):
         client.create_python_function(func=scalar, catalog=CATALOG, schema=SCHEMA)
+
+
+def test_create_python_function_rejects_async_function(client: DatabricksFunctionClient):
+    client.create_function = MagicMock()
+
+    with pytest.raises(ValueError, match="is an async function"):
+        client.create_python_function(func=async_int_func, catalog=CATALOG, schema=SCHEMA)
+
+    client.create_function.assert_not_called()
+
+
+def test_create_wrapped_function_rejects_async_function(client: DatabricksFunctionClient):
+    client.create_function = MagicMock()
+
+    with pytest.raises(ValueError, match="is an async function"):
+        client.create_wrapped_function(
+            primary_func=async_int_func, functions=[], catalog=CATALOG, schema=SCHEMA
+        )
+
+    client.create_function.assert_not_called()
 
 
 def test_function_with_invalid_list_return_type(client: DatabricksFunctionClient):
@@ -1738,6 +1760,68 @@ def test_reconstruct_callable_complex_function(complex_function_info):
     assert "return str(a+b+_internal(4.5))" in reconstructed
 
 
+@pytest.mark.parametrize(
+    ("type_text", "routine_definition", "value", "annotation", "expected"),
+    [
+        ("date", "return x.strftime('%A')", datetime.date(2024, 1, 15), datetime.date, "Monday"),
+        (
+            "timestamp",
+            "return x.isoformat()",
+            datetime.datetime(2024, 1, 15, 10, 30, tzinfo=datetime.timezone.utc),
+            datetime.datetime,
+            "2024-01-15T10:30:00+00:00",
+        ),
+        (
+            "timestamp_ntz",
+            "return x.isoformat()",
+            datetime.datetime(2024, 1, 15, 10, 30),
+            datetime.datetime,
+            "2024-01-15T10:30:00",
+        ),
+        ("decimal(10,2)", "return str(x * 2)", Decimal("1.25"), Decimal, "2.50"),
+        (
+            "interval day to second",
+            "return str(x.total_seconds())",
+            datetime.timedelta(minutes=2),
+            datetime.timedelta,
+            "120.0",
+        ),
+        (
+            "array<decimal(10,2)>",
+            "return str(sum(x))",
+            [Decimal("1.10"), Decimal("2.25")],
+            list[Decimal],
+            "3.35",
+        ),
+        (
+            "map<string,date>",
+            "return max(x.values()).isoformat()",
+            {"a": datetime.date(2024, 1, 15), "b": datetime.date(2023, 5, 1)},
+            dict[str, datetime.date],
+            "2024-01-15",
+        ),
+    ],
+)
+def test_get_function_as_callable_typed_parameter(
+    type_text, routine_definition, value, annotation, expected
+):
+    client = DatabricksFunctionClient(client=MagicMock(), execution_mode="local")
+    client.get_function = MagicMock(
+        return_value=generate_function_info_with_params(
+            {"x": (type_text, type_text)}, routine_definition=routine_definition
+        )
+    )
+
+    result = client.execute_function("catalog.schema.test", {"x": value})
+    fetched = client.get_function_as_callable("catalog.schema.test", register_function=False)
+    standalone = {}
+    exec(compile(client.get_function_source("catalog.schema.test"), "<source>", "exec"), standalone)
+
+    assert (result.error, result.value) == (None, expected)
+    assert fetched(x=value) == standalone["test"](x=value) == expected
+    assert fetched.__annotations__ == {"x": annotation, "return": str}
+
+
 def test_local_execution_mode_warning(caplog):
     with (
         caplog.at_level(logging.WARNING),
@@ -1939,6 +2023,33 @@ def test_local_execution_rejects_declared_securables(properties, expected_messag
 
     with pytest.raises(ValueError, match=expected_message):
         client._execute_uc_functions_with_local(info, {})
+
+
+def test_local_execution_returns_result_of_function_that_prints():
+    client = DatabricksFunctionClient(client=MagicMock(), execution_mode="local")
+    info = FunctionInfo(
+        catalog_name="catalog",
+        schema_name="schema",
+        name="fn",
+        full_name="catalog.schema.fn",
+        data_type=ColumnTypeName.INT,
+        routine_body=CreateFunctionRoutineBody.EXTERNAL,
+        routine_definition="print('debug')\nreturn a + b",
+        input_params=FunctionParameterInfos(
+            parameters=[
+                FunctionParameterInfo(
+                    "a", type_name=ColumnTypeName.INT, type_text="int", position=0
+                ),
+                FunctionParameterInfo(
+                    "b", type_name=ColumnTypeName.INT, type_text="int", position=1
+                ),
+            ]
+        ),
+    )
+
+    result = client._execute_uc_functions_with_local(info, {"a": 1, "b": 2})
+
+    assert (result.value, result.error) == (3, None)
 
 
 def test_get_function_secrets_ignores_non_dict_entries():

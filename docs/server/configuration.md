@@ -10,8 +10,9 @@ To run against the latest main branch, start by cloning the open source Unity Ca
 git clone git@github.com:unitycatalog/unitycatalog.git
 ```
 
-To run Unity Catalog, you need **Java 17** installed on your machine. You can always run the `java --version` command
-to verify that you have the right version of Java installed such as the following example output.
+To run Unity Catalog, you need **Java 17 or later** installed on your machine; Java 17, 21 and 25 are tested. You can
+always run the `java --version` command to verify that you have the right version of Java installed such as the
+following example output.
 
 ```sh
 % java --version
@@ -74,6 +75,24 @@ The server config file is at the location `etc/conf/server.properties` (relative
     any principal who can create a table can use it. Each entry must be a local path; an entry such as an `s3://` URL
     fails server startup. As with `storage-root.*`, a relative path containing `/` (for example `./uc-external`) is
     resolved against the server's working directory, and a directory that does not exist yet is accepted.
+- `server.token-signing-private-key-file`: The RSA private key the server signs and checks its own tokens with: an
+    unencrypted PKCS #8 key in PEM or DER, or a PKCS #1 one in PEM. The server derives the public key from it once,
+    at startup. A file that is set must exist. Use the same key on every server instance. The server only reads the
+    file, so it can be a read-only mount of a Kubernetes Secret. Create a key with:
+
+    ```sh
+    openssl genrsa -out private_key.pem 2048
+    ```
+
+    !!! warning "Deprecated: the generated signing key"
+        When the key file is not set, the server signs with a key it keeps in `etc/conf`
+        (`private_key.der`, `public_key.der`), generating it on first start; with authorization enabled it logs a
+        warning at each start. This still works, but is deprecated; set the key file setting instead. A newly
+        generated private key is readable by its owner only. Before rolling back to an earlier version, see
+        [Upgrading](auth.md#upgrading) in the authentication docs.
+- `server.iceberg-table.enabled`: Turns on the write endpoints of the [Iceberg REST catalog](../usage/api/iceberg.md),
+    such as creating, committing to, renaming and dropping tables. Defaults to `true`. Set it to `false` to reject
+    namespace and table changes through the Iceberg REST catalog. Tables that were already created stay readable.
 - `server.shutdown-timeout`: How long the server waits for in-flight requests when it stops, for example on SIGTERM.
     Defaults to `PT5S`. Stopping takes longer than this: up to 5 seconds more if a storage cleanup attempt is
     running, plus about 2 seconds to stop the HTTP server. With the default, give `docker stop` 15 seconds or more
@@ -104,6 +123,7 @@ environment):
 | `aws.secretKey` | `UC_AWS_SECRETKEY` |
 | `s3.secretKey.<n>`, `s3.sessionToken.<n>` | `UC_S3_SECRETKEY_<n>`, `UC_S3_SESSIONTOKEN_<n>` |
 | `adls.clientSecret.<n>` | `UC_ADLS_CLIENTSECRET_<n>` |
+| `server.credential-encryption-key` | `UC_SERVER_CREDENTIAL_ENCRYPTION_KEY` |
 | `hibernate.connection.password` (in `hibernate.properties`) | `UC_HIBERNATE_CONNECTION_PASSWORD` |
 
 ```sh
@@ -119,7 +139,14 @@ server logs the name of each environment variable it uses for a setting, never i
 read by `bin/uc auth login`, not by the server. The Helm chart passes each S3 and ADLS credential to the server
 container from its Kubernetes Secret, in `UC_S3_ACCESSKEY_<n>` and `UC_S3_SECRETKEY_<n>`, or `UC_ADLS_TENANTID_<n>`,
 `UC_ADLS_CLIENTID_<n>` and `UC_ADLS_CLIENTSECRET_<n>`. With `server.db.type: postgresql` or `mysql`, it also passes
-`UC_HIBERNATE_CONNECTION_PASSWORD` if that database's `passwordSecretName` is set.
+`UC_HIBERNATE_CONNECTION_PASSWORD` if that database's `passwordSecretName` is set. With any database, if
+`server.credentialEncryptionKeySecret.name` is set, it passes `UC_SERVER_CREDENTIAL_ENCRYPTION_KEY` from that Secret's
+`server.credentialEncryptionKeySecret.key` (by default `encryptionKey`). Only `s3_compatible_access_key` credentials
+need it: without a key the server cannot create them or read their secret, so it cannot use them for its own storage
+access or vend their keys; an `endpoint-only` client vend, which reads no secret, still works. Whenever a key is set,
+the server refuses to start with a malformed one. See the chart's
+[README](https://github.com/unitycatalog/unitycatalog/blob/main/helm/README.md#s3-compatible-storage-credentials) for a
+complete example.
 
 !!! warning "Deprecated: secrets in properties files"
     Secrets in `server.properties` and the password in `hibernate.properties` still work, but this is deprecated. The
@@ -232,8 +259,8 @@ Each record is one JSON line. Fields that don't apply to a record are left out:
   local `file:` storage vends no credential, so it has no `CLEANUP` record.
 - `principal_id`: on `GRANT`, `REVOKE` and `CLEAR_PRINCIPAL_GRANTS`, the ID of the user whose grants
   changed.
-- `privilege`: on `GRANT` and `REVOKE`, the privilege name, for example `USE CATALOG`, or `OWNER` for the
-  ownership grant made when an object is created.
+- `privilege`: on `GRANT` and `REVOKE`, the privilege name, for example `USE CATALOG` or `OWNER`.
+  Creation records an `OWNER` grant. Ownership transfer records `OWNER` revokes and the new grant.
 - `request_id`: the ID of the request being served, the same as `request_id` in the `server.log` lines of
   that request. It is absent on records not made while serving a request: `CLEANUP` records and
   `system:server` records.
@@ -243,7 +270,11 @@ Each record is one JSON line. Fields that don't apply to a record are left out:
   replaced by `[REDACTED]` otherwise.
 - `access` is `READ` or `READ_WRITE`: the access the request asked for. A static credential, such as
   configured S3 keys, is returned as configured and can allow more. `expires_at` is when the
-  credential expires. Records never contain credential values.
+  credential expires. An `s3_compatible_access_key` key pair does not expire: its `expires_at`, an
+  hour after the vend, tells clients that renew when to fetch it again. Like any expiry, it also caps
+  reuse from the credential cache, which `server.storage-credential-cache.max-age` and the one-minute
+  expiry margin usually end sooner. An `endpoint-only` response carries the same time and is built without
+  the cache. Records never contain credential values.
 
 A record is written for every credential issued, including ones served from the credential cache.
 For local `file:` storage there is no credential to issue. A request for credentials, through the

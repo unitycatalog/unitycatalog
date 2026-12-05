@@ -19,10 +19,12 @@ import io.unitycatalog.server.persist.utils.ExternalLocationUtils;
 import io.unitycatalog.server.persist.utils.FileOperations;
 import io.unitycatalog.server.persist.utils.PagedListingHelper;
 import io.unitycatalog.server.persist.utils.RepositoryUtils;
+import io.unitycatalog.server.persist.utils.TransactionManager;
 import io.unitycatalog.server.utils.IdentityUtils;
 import io.unitycatalog.server.utils.NormalizedURL;
 import io.unitycatalog.server.utils.ServerProperties;
 import io.unitycatalog.server.utils.ValidationUtils;
+import java.sql.Connection;
 import java.util.ArrayList;
 import java.util.Date;
 import java.util.List;
@@ -258,6 +260,10 @@ public class ModelRepository {
         registeredModelInfoDAO.setSchemaId(schemaInfoDAO.getId());
         registeredModelInfoDAO.setMaxVersionNumber(0L);
         session.persist(registeredModelInfoDAO);
+        repositories
+            .getOwnershipRepository()
+            .initializeOwner(
+                session, registeredModelInfoDAO.getId(), callerId, schemaInfoDAO.getId());
         FileOperations.createStorageLocationDir(storageLocation);
         tx.commit();
       } catch (RuntimeException e) {
@@ -375,13 +381,20 @@ public class ModelRepository {
 
   public RegisteredModelInfo updateRegisteredModel(
       String fullName, UpdateRegisteredModel updateRegisteredModel) {
+    return updateRegisteredModel(fullName, updateRegisteredModel, () -> {});
+  }
+
+  public RegisteredModelInfo updateRegisteredModel(
+      String fullName, UpdateRegisteredModel updateRegisteredModel, Runnable beforeCommit) {
     if (updateRegisteredModel.getNewName() != null) {
       ValidationUtils.validateSqlObjectName(updateRegisteredModel.getNewName());
     }
     if (fullName == null) {
       throw new BaseException(ErrorCode.INVALID_ARGUMENT, "No three tier full name specified.");
     }
-    if (updateRegisteredModel.getNewName() == null && updateRegisteredModel.getComment() == null) {
+    if (updateRegisteredModel.getNewName() == null
+        && updateRegisteredModel.getComment() == null
+        && updateRegisteredModel.getOwner() == null) {
       throw new BaseException(ErrorCode.INVALID_ARGUMENT, "No updated fields defined.");
     }
 
@@ -391,6 +404,9 @@ public class ModelRepository {
 
     Transaction tx;
     try (Session session = sessionFactory.openSession()) {
+      if (updateRegisteredModel.getOwner() != null) {
+        TransactionManager.setIsolationLevel(session, Connection.TRANSACTION_READ_COMMITTED);
+      }
       String[] parts = RepositoryUtils.parseRegisteredModelFullName(fullName);
       String catalogName = parts[0];
       String schemaName = parts[1];
@@ -415,6 +431,16 @@ public class ModelRepository {
             findRegisteredModel(session, catalogName, schemaName, registeredModelName);
         if (origRegisteredModelInfoDAO == null) {
           throw new BaseException(ErrorCode.NOT_FOUND, "Registered model not found: " + fullName);
+        }
+        if (updateRegisteredModel.getOwner() != null) {
+          origRegisteredModelInfoDAO.setOwner(
+              repositories
+                  .getOwnershipRepository()
+                  .updateOwner(
+                      session,
+                      origRegisteredModelInfoDAO,
+                      updateRegisteredModel.getOwner(),
+                      beforeCommit));
         }
         if (updateRegisteredModel.getNewName() != null) {
           origRegisteredModelInfoDAO.setName(updateRegisteredModel.getNewName());

@@ -1,16 +1,26 @@
 package io.unitycatalog.server.service.credential.aws;
 
+import com.github.benmanes.caffeine.cache.Cache;
+import com.github.benmanes.caffeine.cache.Caffeine;
 import io.unitycatalog.server.exception.BaseException;
 import io.unitycatalog.server.exception.ErrorCode;
 import io.unitycatalog.server.model.AwsIamRoleRequest;
 import io.unitycatalog.server.model.AwsIamRoleResponse;
+import io.unitycatalog.server.model.S3CompatibleAccessKeyResponse;
+import io.unitycatalog.server.persist.dao.CredentialDAO;
+import io.unitycatalog.server.persist.secret.CredentialSecretStore;
 import io.unitycatalog.server.service.credential.CredentialContext;
 import io.unitycatalog.server.utils.NormalizedURL;
 import io.unitycatalog.server.utils.ServerProperties;
+import java.time.Duration;
+import java.time.Instant;
 import java.util.Map;
+import java.util.Optional;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.function.Supplier;
-import lombok.Getter;
+import software.amazon.awssdk.auth.credentials.AwsBasicCredentials;
+import software.amazon.awssdk.auth.credentials.AwsCredentialsProvider;
+import software.amazon.awssdk.auth.credentials.StaticCredentialsProvider;
 import software.amazon.awssdk.services.sts.StsClient;
 import software.amazon.awssdk.services.sts.StsClientBuilder;
 import software.amazon.awssdk.services.sts.model.AssumeRoleRequest;
@@ -19,12 +29,12 @@ import software.amazon.awssdk.services.sts.model.Credentials;
 /**
  * Vends AWS credentials for accessing S3 storage.
  *
- * <p>This class supports two modes of credential vending:
+ * <p>This class supports three modes of credential vending:
  *
  * <ol>
- *   <li><b>External Location Credentials:</b> When a storage credential (CredentialDAO) is
- *       associated with an external location, the master role STS client assumes the storage role
- *       specified in the {@link AwsIamRoleResponse}:
+ *   <li><b>External Location Credentials:</b> When an {@code aws_iam_role} storage credential
+ *       (CredentialDAO) is associated with an external location, the master role STS client assumes
+ *       the storage role specified in the {@link AwsIamRoleResponse}:
  *       <ul>
  *         <li>{@code role_arn} - Customer-provided data IAM role ARN that has permissions to access
  *             storage. Populated from {@link AwsIamRoleRequest}. Will be assumed by the master IAM
@@ -53,9 +63,15 @@ import software.amazon.awssdk.services.sts.model.Credentials;
  *             uses the master role and storage role defined in this config and doesn't have support
  *             for externalId.
  *       </ul>
+ *   <li><b>S3-Compatible Credentials:</b> An {@code s3_compatible_access_key} storage credential of
+ *       an external location on S3-compatible storage. With {@code role_arn}, its own keys assume
+ *       the role at its {@code sts_endpoint}, or the location's {@code endpoint} when none is set,
+ *       as above. Without it, its key pair, with the lifetime of an STS session; {@link
+ *       ServerProperties.Property#S3_COMPATIBLE_STATIC_KEY_VENDING} decides, at the storage vendor,
+ *       what clients receive of it.
  * </ol>
  */
-public class AwsCredentialVendor {
+public class AwsCredentialVendor implements AutoCloseable {
 
   private final Map<NormalizedURL, S3StorageConfig> perBucketS3Configs;
   private final Map<NormalizedURL, AwsCredentialGenerator> perBucketCredGenerators =
@@ -78,9 +94,79 @@ public class AwsCredentialVendor {
   // 1. Some tests do not provide a proper ServerProperties so that it can be initialized
   // 2. In real production, the server may be running on other clouds and doesn't care about AWS at
   //  all. So this generator and perBucketCredGenerators can remain empty until they are needed.
-  @Getter(lazy = true)
-  private final AwsCredentialGenerator awsS3MasterRoleStsGenerator =
-      createStsCredentialGenerator(awsS3MasterRoleConfig); // Lazy initialized
+  private volatile AwsCredentialGenerator.StsAwsCredentialGenerator awsS3MasterRoleStsGenerator;
+
+  private AwsCredentialGenerator getAwsS3MasterRoleStsGenerator() {
+    AwsCredentialGenerator.StsAwsCredentialGenerator generator = awsS3MasterRoleStsGenerator;
+    if (generator == null) {
+      synchronized (this) {
+        checkOpen();
+        if (awsS3MasterRoleStsGenerator == null) {
+          awsS3MasterRoleStsGenerator = createStsCredentialGenerator(awsS3MasterRoleConfig);
+        }
+        generator = awsS3MasterRoleStsGenerator;
+      }
+    }
+    return generator;
+  }
+
+  // STS clients for s3_compatible_access_key credentials with role_arn, one per STS endpoint and
+  // signing region. They hold no keys: each AssumeRole is signed with the key pair of the
+  // credential version the request read, so a credential update needs no new client. Endpoints and
+  // regions come from the credential API, so the cache is bounded; a client it evicts closes once
+  // the requests using it are done.
+  private static final int MAX_S3_COMPATIBLE_STS_CLIENTS = 100;
+  private static final Duration S3_COMPATIBLE_STS_CLIENT_IDLE_TIME = Duration.ofHours(1);
+  private final Cache<StsClientKey, SharedStsGenerator> s3CompatibleStsGenerators =
+      Caffeine.newBuilder()
+          .maximumSize(MAX_S3_COMPATIBLE_STS_CLIENTS)
+          .expireAfterAccess(S3_COMPATIBLE_STS_CLIENT_IDLE_TIME)
+          .<StsClientKey, SharedStsGenerator>removalListener(
+              (key, shared, cause) -> {
+                if (shared != null) {
+                  shared.retire();
+                }
+              })
+          // Run Caffeine's small eviction work on the calling thread, not the common pool.
+          .executor(Runnable::run)
+          .build();
+
+  private record StsClientKey(String stsEndpoint, String region) {}
+
+  // Set under the lock that creates the master role's and each bucket's generator, so none is
+  // created after close() has looked for them.
+  private volatile boolean isClosed;
+
+  private void checkOpen() {
+    if (isClosed) {
+      throw new BaseException(ErrorCode.UNAVAILABLE, "The server is shutting down.");
+    }
+  }
+
+  /**
+   * Closes the STS clients this vendor built: the master role's, if built, and each bucket's. Those
+   * of S3-compatible storage close once the calls using them are done. A failed close is logged.
+   * Afterwards, a vend that needs a new master role or bucket client fails with {@code
+   * UNAVAILABLE}.
+   */
+  @Override
+  public void close() {
+    synchronized (this) {
+      isClosed = true;
+    }
+    s3CompatibleStsGenerators.invalidateAll();
+    s3CompatibleStsGenerators.cleanUp();
+    if (awsS3MasterRoleStsGenerator != null) {
+      SharedStsGenerator.closeLogged(awsS3MasterRoleStsGenerator);
+    }
+    for (AwsCredentialGenerator generator : perBucketCredGenerators.values()) {
+      if (generator instanceof AwsCredentialGenerator.StsAwsCredentialGenerator sts) {
+        SharedStsGenerator.closeLogged(sts);
+      }
+    }
+  }
+
+  private final CredentialSecretStore secretStore;
 
   public AwsCredentialVendor(ServerProperties serverProperties) {
     this(serverProperties, StsClient::builder);
@@ -98,6 +184,7 @@ public class AwsCredentialVendor {
     this.perBucketS3Configs = serverProperties.getS3Configurations();
     // awsS3MasterRoleConfig.awsRoleArn is null. The ARN to assume comes from credential securable.
     this.awsS3MasterRoleConfig = serverProperties.getS3MasterRoleConfiguration();
+    this.secretStore = CredentialSecretStore.from(serverProperties);
   }
 
   private AwsCredentialGenerator createPerBucketCredentialGenerator(S3StorageConfig config) {
@@ -119,14 +206,120 @@ public class AwsCredentialVendor {
     return createStsCredentialGenerator(config);
   }
 
-  private AwsCredentialGenerator createStsCredentialGenerator(S3StorageConfig config) {
+  /**
+   * Vends for an {@code s3_compatible_access_key} credential: scoped short-lived credentials from
+   * its STS with {@code role_arn}, and otherwise its key pair, with the lifetime of an STS session.
+   *
+   * @return the credentials
+   */
+  private Credentials vendS3Compatible(CredentialDAO credentialDAO, CredentialContext context) {
+    S3CompatibleAccessKeyResponse s3Compatible = credentialDAO.getS3CompatibleAccessKeyResponse();
+    if (s3Compatible.getRoleArn() != null) {
+      // STS is commonly served at the storage's S3 endpoint: the endpoint of the path's external
+      // location, the default when none is set. STS usually runs on that storage, so AssumeRole is
+      // signed with the region of the bucket holding the path.
+      String stsEndpoint =
+          s3Compatible.getStsEndpoint() != null
+              ? s3Compatible.getStsEndpoint()
+              : context.getS3Endpoint().orElseThrow();
+      StsClientKey key =
+          new StsClientKey(
+              stsEndpoint,
+              context.getS3Region().orElse(S3BucketRegions.DEFAULT_S3_COMPATIBLE_REGION));
+      AwsCredentialsProvider signer =
+          StaticCredentialsProvider.create(
+              AwsBasicCredentials.create(
+                  s3Compatible.getAccessKeyId(), secretAccessKey(credentialDAO)));
+      // The role's ARN, sent unchanged.
+      return assumeS3CompatibleRole(key, context, s3Compatible.getRoleArn(), signer);
+    }
+    // The key pair itself does not expire. The lifetime tells clients that renew, such as the UC
+    // Hadoop connector, when to fetch it again, so an update of the key pair reaches them; the
+    // Iceberg REST config carries no lifetime for a key pair. Like any expiry, it also caps reuse
+    // from the vend cache, whose max age usually ends it first. What a client may receive of it is
+    // decided by the caller (StorageCredentialVendorImpl).
+    return keyPair(credentialDAO, s3Compatible)
+        .expiration(Instant.now().plus(AwsCredentialGenerator.SESSION_DURATION))
+        .build();
+  }
+
+  /**
+   * Assumes the role with the shared STS client for {@code key}, held for the call. A client
+   * evicted between the lookup and its use is looked up once more; if that one is evicted too, as
+   * when more than MAX_S3_COMPATIBLE_STS_CLIENTS keys are in use, a client of its own serves the
+   * call.
+   */
+  private Credentials assumeS3CompatibleRole(
+      StsClientKey key, CredentialContext context, String roleArn, AwsCredentialsProvider signer) {
+    // After close, a call uses a client of its own, so none is left in the cache.
+    for (int attempt = 0; !isClosed && attempt < 2; attempt++) {
+      SharedStsGenerator shared =
+          s3CompatibleStsGenerators.get(key, k -> new SharedStsGenerator(newStsGenerator(k)));
+      Optional<AwsCredentialGenerator.StsAwsCredentialGenerator> generator = shared.acquire();
+      if (generator.isPresent()) {
+        try {
+          return generator.get().generate(context, roleArn, signer);
+        } finally {
+          shared.release();
+          if (isClosed) {
+            // Added while the vendor closed: retire it too.
+            s3CompatibleStsGenerators.invalidateAll();
+          }
+        }
+      }
+    }
+    AwsCredentialGenerator.StsAwsCredentialGenerator own = newStsGenerator(key);
+    try {
+      return own.generate(context, roleArn, signer);
+    } finally {
+      SharedStsGenerator.closeLogged(own);
+    }
+  }
+
+  private AwsCredentialGenerator.StsAwsCredentialGenerator newStsGenerator(StsClientKey key) {
+    return createStsCredentialGenerator(
+        S3StorageConfig.builder().region(key.region()).stsEndpoint(key.stsEndpoint()).build());
+  }
+
+  private Credentials.Builder keyPair(
+      CredentialDAO credentialDAO, S3CompatibleAccessKeyResponse s3Compatible) {
+    return Credentials.builder()
+        .accessKeyId(s3Compatible.getAccessKeyId())
+        .secretAccessKey(secretAccessKey(credentialDAO));
+  }
+
+  /**
+   * The credential's secret, or a general error for the caller: why it cannot be read names the
+   * server's key, which the server logs with the cause, and warns about at startup.
+   */
+  private String secretAccessKey(CredentialDAO credentialDAO) {
+    try {
+      return credentialDAO.getS3SecretAccessKey(secretStore);
+    } catch (BaseException e) {
+      throw new BaseException(
+          ErrorCode.INTERNAL, "Failed to vend temporary storage credentials.", e);
+    }
+  }
+
+  private AwsCredentialGenerator.StsAwsCredentialGenerator createStsCredentialGenerator(
+      S3StorageConfig config) {
     return new AwsCredentialGenerator.StsAwsCredentialGenerator(
         stsClientBuilderSupplier.get(), config);
   }
 
+  /**
+   * Vends AWS credentials for the context's path.
+   *
+   * @param context the path, privileges, and storage credential to vend for
+   * @return the credentials
+   */
   public Credentials vendAwsCredentials(CredentialContext context) {
     AwsCredentialGenerator generator;
     if (context.getCredentialDAO().isPresent()) {
+      CredentialDAO credentialDAO = context.getCredentialDAO().get();
+      if (credentialDAO.getCredentialType() == CredentialDAO.CredentialType.S3_COMPATIBLE) {
+        return vendS3Compatible(credentialDAO, context);
+      }
       // Use the master role STS generator
       generator = getAwsS3MasterRoleStsGenerator();
     } else {
@@ -136,10 +329,18 @@ public class AwsCredentialVendor {
         throw new BaseException(
             ErrorCode.FAILED_PRECONDITION, "S3 bucket configuration not found.");
       }
-      generator =
-          perBucketCredGenerators.computeIfAbsent(
-              context.getStorageBase(), storageBase -> createPerBucketCredentialGenerator(config));
+      generator = perBucketCredGenerators.get(context.getStorageBase());
+      if (generator == null) {
+        generator = getPerBucketCredGenerator(context.getStorageBase(), config);
+      }
     }
     return generator.generate(context);
+  }
+
+  private synchronized AwsCredentialGenerator getPerBucketCredGenerator(
+      NormalizedURL storageBase, S3StorageConfig config) {
+    checkOpen();
+    return perBucketCredGenerators.computeIfAbsent(
+        storageBase, base -> createPerBucketCredentialGenerator(config));
   }
 }
