@@ -517,6 +517,18 @@ Behind the scenes, on startup, the UC server will configure itself with the foll
 * Creation of an admin account in the user database
 * Granting the admin account as the metastore admin for the server
 
+## SCIM user provisioning
+
+An identity provider can provision users through `/api/1.0/unity-control/scim2/Users`.
+
+- A create takes the primary email, else the `work` email, else the first entry of `emails`. A
+  request with none is refused with a 400.
+- A PATCH can replace `displayName`, `name.givenName`, `name.familyName`, `externalId` and
+  `active`, with a `path` or with the attributes in the `value`. Any other operation or attribute
+  is refused with a 501, and nothing is applied.
+- Microsoft Entra ID: map `userName` to `mail`. UC identifies users by email. The IdP looks a user up
+  with a filter on `externalId` or the work email, and UC answers that filter.
+
 ## Testing User and Admin Authentication
 
 The following steps allow you to test user and admin authentication to your local Unity Catalog.
