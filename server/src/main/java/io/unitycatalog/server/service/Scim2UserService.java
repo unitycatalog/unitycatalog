@@ -222,7 +222,7 @@ public class Scim2UserService implements ScimService {
     authorizer.clearAuthorizationsForPrincipal(
         UUID.fromString(Objects.requireNonNull(user.getId())));
     userRepository.deleteUser(user.getId());
-    return HttpResponse.of(HttpStatus.OK);
+    return HttpResponse.of(HttpStatus.NO_CONTENT);
   }
 
   @Patch("/{id}")

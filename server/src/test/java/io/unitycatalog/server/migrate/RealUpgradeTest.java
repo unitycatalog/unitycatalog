@@ -52,8 +52,12 @@ public class RealUpgradeTest {
     }
 
     new SchemaMigrator(db.dataSource()).upgradeSchema();
-    try (TestServer server = TestServer.start(db, storageRoot)) {
+    try (TestServer server = TestServer.start(db, storageRoot, workDir.resolve("conf"))) {
       copies.forEach(copy -> copy.assertReadBack(server.apiClient()));
+      // The upgraded database also stores what this release writes.
+      DataSet current = new DataSet("HEAD", storageRoot);
+      current.write(server.apiClient());
+      current.assertReadBack(server.apiClient());
     }
   }
 
@@ -81,7 +85,7 @@ public class RealUpgradeTest {
     repair();
     migrator.upgradeSchema();
 
-    try (TestServer server = TestServer.start(db, storageRoot)) {
+    try (TestServer server = TestServer.start(db, storageRoot, workDir.resolve("conf"))) {
       for (String release : List.of("v0.4.0", "v0.7.0")) {
         String name = catalogOf(release);
         assertThat(new CatalogsApi(server.apiClient()).getCatalog(name, false).getName())

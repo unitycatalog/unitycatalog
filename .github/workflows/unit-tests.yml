@@ -46,13 +46,13 @@ jobs:
     # Build a human-readable job name from the matrix entry, e.g.:
     #   "All tests (Spark 4.0.0, Delta 4.4.1)"
     #   "[Non Blocking] Spark tests (Spark 4.2.0, Delta master-SNAPSHOT)"
-    #   "All tests (Spark 4.0.0, Delta 4.4.1, POSTGRES_18)"
-    #   "All tests (Spark 4.0.0, Delta 4.4.1, MYSQL_8)"
+    #   "All tests (Spark 4.0.0, Delta 4.4.1, MYSQL_8, Java 21)"
+    #   "All tests (Spark 4.2.0, Delta 4.4.1, POSTGRES_18, Java 25)"
     # Keep this event list the same as the one in continue-on-error below.
     name: >-
       ${{ matrix.non-blocking && contains(fromJSON('["push", "pull_request"]'), github.event_name) && '[Non Blocking]' || '' }}
       ${{ matrix.validation-mode == 'spark-tests' && 'Spark tests' || 'All tests' }}
-      (Spark ${{ matrix.spark-version }}${{ matrix.delta-version != '' && format(', Delta {0}', matrix.delta-version) || '' }}${{ matrix.test-database && format(', {0}', matrix.test-database) || '' }})
+      (Spark ${{ matrix.spark-version }}${{ matrix.delta-version != '' && format(', Delta {0}', matrix.delta-version) || '' }}${{ matrix.test-database && format(', {0}', matrix.test-database) || '' }}${{ matrix.java-version && format(', Java {0}', matrix.java-version) || '' }})
     # Delta master-SNAPSHOT rows stay informational on push/pull_request; schedule and
     # workflow_dispatch both block, so a maintainer dispatching the workflow by hand sees the
     # same failure a nightly run would surface.
@@ -67,23 +67,32 @@ jobs:
         include:
           - spark-version: "4.0.0"
             delta-version: "4.4.1"
-            # Primary combo: runs ALL tests (unit, spark, license). Other combos run only
-            # spark connector tests since unit/license checks don't depend on Spark/Delta.
+            # Primary combo: runs ALL tests (unit, spark, license). The PostgreSQL and MySQL rows
+            # below also run all tests except the license check; the other combos run only spark
+            # connector tests since unit/license checks don't depend on Spark/Delta.
             validation-mode: "all-tests"
             non-blocking: false
             spark-source-build: false
-          - spark-version: "4.0.0"
+          - spark-version: "4.2.0"
             delta-version: "4.4.1"
-            # Primary combo on PostgreSQL 18: every test project runs on PostgreSQL.
+            # Combo on PostgreSQL 18: every test project runs on PostgreSQL. It also covers JDK 25,
+            # since the database path does not depend on the JDK. It runs Spark 4.2 because Spark 4.0
+            # and 4.1 bundle Hadoop 3.4.1 and 3.4.2, which cannot run on JDK 25, and Spark 4.2.0
+            # upgrades to Hadoop 3.5.0. Spark 4.2 has no Iceberg support, so the Spark connector's
+            # Iceberg suites are not compiled here; they run on the Spark 4.0 and 4.1 rows. The
+            # server's Iceberg REST tests still run on PostgreSQL.
             validation-mode: "all-tests"
             test-database: "POSTGRES_18"
+            java-version: "25"
             non-blocking: false
             spark-source-build: false
           - spark-version: "4.0.0"
             delta-version: "4.4.1"
-            # Primary combo on MySQL 8.4: every test project runs on MySQL.
+            # Combo on MySQL 8.4: every test project runs on MySQL. It also covers JDK 21, since
+            # the database path does not depend on the JDK. Rows without java-version run on JDK 17.
             validation-mode: "all-tests"
             test-database: "MYSQL_8"
+            java-version: "21"
             non-blocking: false
             spark-source-build: false
           - spark-version: "4.1.0"
@@ -122,6 +131,9 @@ jobs:
           # to H2 here; an empty value would skip the license check and fail the database lookup.
           test-database: ${{ matrix.test-database || 'H2' }}
           use-spark-source-cache: ${{ matrix.spark-source-build }}
+          # Rows without java-version pass an empty string, not the action's default, so fall back
+          # to JDK 17 here.
+          java-version: ${{ matrix.java-version || '17' }}
       - name: Check that the schema step checks ran
         if: matrix.validation-mode == 'all-tests'
         # Both classes skip their tests without UC_TEST_MIGRATION_CHECKS, so each class's report must

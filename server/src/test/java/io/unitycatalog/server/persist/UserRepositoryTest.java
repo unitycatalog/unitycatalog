@@ -19,6 +19,7 @@ import io.unitycatalog.server.exception.ErrorCode;
 import io.unitycatalog.server.persist.model.CreateUser;
 import io.unitycatalog.server.persist.model.Privileges;
 import io.unitycatalog.server.persist.model.UpdateUser;
+import io.unitycatalog.server.persist.utils.TransactionManager;
 import io.unitycatalog.server.testdatabase.TempDatabase;
 import io.unitycatalog.server.testdatabase.TestDatabase;
 import java.util.Arrays;
@@ -137,6 +138,50 @@ class UserRepositoryTest {
               assertThat(((BaseException) e).getErrorCode()).isEqualTo(ErrorCode.ALREADY_EXISTS);
               assertThat(e).hasMessageContaining("User already exists: race-b@example.com");
             });
+  }
+
+  private long tokenNotBefore(String email) {
+    return TransactionManager.executeWithTransaction(
+        sessionFactory,
+        session -> userRepository.getUserByEmail(session, email).tokenNotBeforeEpochSecond(),
+        "Failed to get token validity of user",
+        /* readOnly= */ true);
+  }
+
+  @Test
+  void tokenNotBeforeFollowsTheUserRowAndItsEmail() throws InterruptedException {
+    String email = "floor-a@example.com";
+    long beforeCreate = System.currentTimeMillis() / 1000;
+    var user = userRepository.createUser(CreateUser.builder().name("Floor").email(email).build());
+    assertThat(tokenNotBefore(email))
+        .isEqualTo(user.getCreatedAt() / 1000)
+        .isGreaterThanOrEqualTo(beforeCreate);
+
+    // Another field does not move it.
+    Thread.sleep(1100);
+    userRepository.updateUser(user.getId(), UpdateUser.builder().name("Renamed").build());
+    assertThat(tokenNotBefore(email)).isEqualTo(user.getCreatedAt() / 1000);
+
+    // A new email moves it to the change, so a token minted for the old email is stale.
+    UpdateUser newEmail = UpdateUser.builder().email("floor-b@example.com").build();
+    long beforeChange = System.currentTimeMillis() / 1000;
+    userRepository.updateUser(user.getId(), newEmail);
+    assertThat(tokenNotBefore("floor-b@example.com")).isGreaterThanOrEqualTo(beforeChange);
+
+    // The same email set again is no change.
+    long moved = tokenNotBefore("floor-b@example.com");
+    Thread.sleep(1100);
+    userRepository.updateUser(user.getId(), newEmail);
+    assertThat(tokenNotBefore("floor-b@example.com")).isEqualTo(moved);
+
+    // A user created again with a deleted user's email is a new row.
+    userRepository.deleteUser(user.getId());
+    var recreated =
+        userRepository.createUser(
+            CreateUser.builder().name("Floor 2").email("floor-b@example.com").build());
+    assertThat(tokenNotBefore("floor-b@example.com"))
+        .isEqualTo(recreated.getCreatedAt() / 1000)
+        .isGreaterThan(moved);
   }
 
   @Test

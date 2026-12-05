@@ -197,7 +197,7 @@ public class SdkScim2UserAccessControlTest extends SdkAccessControlBaseCRUDTest 
             + "\",\"displayName\":\"Renamed\"}";
 
     assertThat(TestUtils.sendRaw(adminConfig, "DELETE", userPath, Optional.empty()).statusCode())
-        .isEqualTo(200);
+        .isEqualTo(204);
 
     // Every later call on the id is a 404.
     String notFound = "User not found: " + otherUser.getId();

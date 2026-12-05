@@ -386,14 +386,13 @@ public class ColumnUtilsTest {
   }
 
   /**
-   * Both "void" (Spark's NullType wire form, which Spark Delta drops before persisting and Kernel
-   * rejects on read) and any other non-spec primitive must be rejected with a clean 400. The
-   * server-side {@code ColumnTypeName} enum has no {@code UNKNOWN_DEFAULT_OPEN_API} sentinel
-   * (OpenAPI generator adds it client-only), so the only safe answer is to reject.
+   * A non-spec primitive must be rejected with a clean 400. The server-side {@code ColumnTypeName}
+   * enum has no {@code UNKNOWN_DEFAULT_OPEN_API} sentinel (OpenAPI generator adds it client-only),
+   * so the only safe answer is to reject.
    */
   @Test
   public void testToColumnInfoRejectsUnsupportedPrimitives() {
-    for (String unsupported : List.of("void", "hyperdecimal")) {
+    for (String unsupported : List.of("interval", "hyperdecimal")) {
       DeltaStructField field =
           new DeltaStructField()
               .name("x")
@@ -405,6 +404,157 @@ public class ColumnUtilsTest {
           .isInstanceOf(BaseException.class)
           .hasMessageContaining("Unsupported Delta primitive type: " + unsupported);
     }
+  }
+
+  private static DeltaStructField geoField(String type) {
+    return new DeltaStructField()
+        .name("g")
+        .type(new DeltaPrimitiveType().type(type))
+        .nullable(true)
+        .metadata(new DeltaStructFieldMetadata());
+  }
+
+  /**
+   * Every form Delta Kernel parses; type_text is canonicalized and type_json keeps the raw type.
+   */
+  @Test
+  public void testToColumnInfoAcceptsGeoTypes() {
+    List<Object[]> valid =
+        List.of(
+            new Object[] {"geometry", ColumnTypeName.GEOMETRY, "geometry"},
+            new Object[] {"geometry(OGC:CRS84)", ColumnTypeName.GEOMETRY, "geometry(OGC:CRS84)"},
+            new Object[] {"geometry( EPSG:-1 )", ColumnTypeName.GEOMETRY, "geometry(EPSG:-1)"},
+            new Object[] {"geography", ColumnTypeName.GEOGRAPHY, "geography"},
+            new Object[] {"geography(OGC:CRS84)", ColumnTypeName.GEOGRAPHY, "geography(OGC:CRS84)"},
+            new Object[] {
+              "geography(OGC:CRS84, spherical)",
+              ColumnTypeName.GEOGRAPHY,
+              "geography(OGC:CRS84, spherical)"
+            },
+            new Object[] {
+              "geography(EPSG:4326,karney)",
+              ColumnTypeName.GEOGRAPHY,
+              "geography(EPSG:4326, karney)"
+            },
+            new Object[] {"geography(vincenty)", ColumnTypeName.GEOGRAPHY, "geography(vincenty)"},
+            new Object[] {
+              "geography(OGC:CRS84, SPHERICAL)",
+              ColumnTypeName.GEOGRAPHY,
+              "geography(OGC:CRS84, spherical)"
+            });
+    for (Object[] row : valid) {
+      String type = (String) row[0];
+      ColumnTypeName typeName = (ColumnTypeName) row[1];
+      String canonicalText = (String) row[2];
+      ColumnInfo column = ColumnUtils.toColumnInfo(geoField(type), 0);
+      assertThat(column.getTypeName()).as(type).isEqualTo(typeName);
+      assertThat(column.getTypeText()).as(type).isEqualTo(canonicalText);
+      assertThat(column.getTypeJson()).as(type).contains("\"type\":\"" + type + "\"");
+      assertThat(ColumnUtils.toStructField(column).getType())
+          .as(type)
+          .isEqualTo(new DeltaPrimitiveType().type(type));
+    }
+  }
+
+  @Test
+  public void testToColumnInfoRejectsMalformedGeoTypes() {
+    for (String malformed :
+        List.of(
+            "Geometry",
+            "geometry()",
+            "geometry(OGC)",
+            "geometry(OGC:CRS84, spherical)",
+            "geometry(OGC:CRS84",
+            "geography()",
+            "geography(OGC:CRS84,)",
+            "geography(OGC:CRS84, spherical, x)",
+            "geography(spherical, OGC:CRS84)",
+            "geometry(OGC:CRS84) ")) {
+      assertThatThrownBy(() -> ColumnUtils.toColumnInfo(geoField(malformed), 0))
+          .as("malformed geo type: %s", malformed)
+          .isInstanceOf(BaseException.class)
+          .hasMessageContaining("Unsupported Delta primitive type: " + malformed);
+    }
+  }
+
+  @Test
+  public void testToColumnInfoRejectsUnknownGeographyAlgorithm() {
+    for (String type : List.of("geography(OGC:CRS84, planar)", "geography(planar)")) {
+      assertThatThrownBy(() -> ColumnUtils.toColumnInfo(geoField(type), 0))
+          .as(type)
+          .isInstanceOf(BaseException.class)
+          .hasMessageContaining(
+              "Unsupported geography algorithm: planar. Expected one of"
+                  + " [andoyer, karney, spherical, thomas, vincenty]");
+    }
+  }
+
+  @Test
+  public void testGeoTypeParsingMatchesDeltaKernel() {
+    List<String> samples =
+        List.of(
+            "geometry",
+            "geometry(OGC:CRS84)",
+            "geometry( EPSG:-1 )",
+            "geography",
+            "geography(OGC:CRS84)",
+            "geography(OGC:CRS84, spherical)",
+            "geography(EPSG:4326,karney)",
+            "geography(vincenty)",
+            "geography(OGC:CRS84, SPHERICAL)",
+            "Geometry",
+            "geometry()",
+            "geometry(OGC)",
+            "geometry(OGC:CRS84, spherical)",
+            "geometry(OGC:CRS84",
+            "geography()",
+            "geography(OGC:CRS84,)",
+            "geography(OGC:CRS84, spherical, x)",
+            "geography(spherical, OGC:CRS84)",
+            "geography(OGC:CRS84, planar)",
+            "geography(planar)",
+            "geometry(OGC:CRS84) ");
+    for (String sample : samples) {
+      String fieldJson =
+          "{\"type\":\"struct\",\"fields\":[{\"name\":\"g\",\"type\":\""
+              + sample
+              + "\",\"nullable\":true,\"metadata\":{}}]}";
+      boolean kernelAccepted;
+      try {
+        io.delta.kernel.internal.types.DataTypeJsonSerDe.deserializeStructType(fieldJson);
+        kernelAccepted = true;
+      } catch (Exception e) {
+        kernelAccepted = false;
+      }
+      boolean ucAccepted;
+      try {
+        ColumnUtils.toColumnInfo(geoField(sample), 0);
+        ucAccepted = true;
+      } catch (BaseException e) {
+        ucAccepted = false;
+      }
+      assertThat(ucAccepted)
+          .as("UC vs Delta Kernel parity for geo type: %s", sample)
+          .isEqualTo(kernelAccepted);
+    }
+  }
+
+  /** "void" (Spark's NullType wire form) is stored as NULL, rendered as "void" in text and JSON. */
+  @Test
+  public void testToColumnInfoAcceptsVoid() {
+    DeltaStructField field =
+        new DeltaStructField()
+            .name("n")
+            .type(new DeltaPrimitiveType().type("void"))
+            .nullable(true)
+            .metadata(new DeltaStructFieldMetadata());
+    ColumnInfo column = ColumnUtils.toColumnInfo(field, 0);
+    assertThat(column.getTypeName()).isEqualTo(ColumnTypeName.NULL);
+    assertThat(column.getTypeText()).isEqualTo("void");
+    assertThat(column.getTypeJson()).contains("\"type\":\"void\"");
+    assertThat(ColumnUtils.getTypeText(ColumnTypeName.NULL)).isEqualTo("void");
+    assertThat(ColumnUtils.getTypeJson(ColumnTypeName.NULL, "n", true, null))
+        .isEqualTo("{\"name\":\"n\",\"type\":\"void\",\"nullable\":true,\"metadata\":{}}");
   }
 
   // ---------- applyPartitionColumns ----------
@@ -546,12 +696,13 @@ public class ColumnUtilsTest {
                 List.of(
                     new DeltaStructField()
                         .name("x")
-                        .type(new DeltaPrimitiveType().type("void"))
+                        .type(new DeltaPrimitiveType().type("hyperdecimal"))
                         .nullable(true)
                         .metadata(new DeltaStructFieldMetadata())));
     assertThatThrownBy(() -> ColumnUtils.validateStructType(st, "columns"))
         .isInstanceOf(BaseException.class)
-        .hasMessageContaining("columns.fields[0].type: Unsupported Delta primitive type: void");
+        .hasMessageContaining(
+            "columns.fields[0].type: Unsupported Delta primitive type: hyperdecimal");
   }
 
   private static DeltaStructType decimalColumn(int precision, int scale) {

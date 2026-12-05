@@ -117,8 +117,10 @@ export interface paths {
     get?: never;
     put?: never;
     /**
-     * Revoke access token cookie
-     * @description Revokes the access token cookie.
+     * Log out and revoke the access token
+     * @description Revokes the presented access token and clears the UC_TOKEN cookie if present.
+     *     Revoked access tokens are rejected by authentication and token exchange.
+     *     The server's SERVICE token is not revoked.
      *
      */
     post: operations['logout'];
@@ -452,13 +454,11 @@ export interface operations {
     requestBody?: never;
     responses: {
       /** @description The user was successfully deleted. */
-      200: {
+      204: {
         headers: {
           [name: string]: unknown;
         };
-        content: {
-          'application/scim+json': unknown;
-        };
+        content?: never;
       };
     };
   };

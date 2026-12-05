@@ -226,8 +226,9 @@ public class UserRepository {
                     ? User.StateEnum.ENABLED.toString()
                     : User.StateEnum.DISABLED.toString());
           }
-          if (updateUser.getEmail() != null) {
+          if (updateUser.getEmail() != null && !updateUser.getEmail().equals(userDAO.getEmail())) {
             userDAO.setEmail(updateUser.getEmail());
+            userDAO.setEmailChangedEpochSecond(System.currentTimeMillis() / 1000);
           }
           if (updateUser.getExternalId() != null) {
             userDAO.setExternalId(updateUser.getExternalId());
