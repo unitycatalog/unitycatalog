@@ -1381,7 +1381,7 @@ async def test_execute_function_rejects_map_keys_that_convert_to_the_same_key(
 async def test_execute_function_decodes_nested_binary_of_validated_tool_call_arguments(
     local_execution_client, type_name, type_json_type, model_value, native_value, native
 ):
-    # The tool path of the LangChain, DSPy, CrewAI and AutoGen integrations: the arguments are
+    # The tool path of the LangChain, DSPy and CrewAI integrations: the arguments are
     # validated with the tool's pydantic schema, then serialized with to_tool_call_parameters.
     function_info = repr_arg_function_info(type_name, type_name.lower(), type_json_type)
     schema = generate_function_input_params_schema(function_info).pydantic_model
