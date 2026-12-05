@@ -7,22 +7,32 @@ import io.unitycatalog.server.exception.ErrorCode;
 import io.unitycatalog.server.persist.dao.IdentifiableDAO;
 import io.unitycatalog.server.persist.dao.UserDAO;
 import io.unitycatalog.server.persist.utils.RepositoryUtils;
+import io.unitycatalog.server.persist.utils.TransactionManager;
 import jakarta.transaction.Synchronization;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.UUID;
 import org.hibernate.Session;
+import org.hibernate.SessionFactory;
 
 /** Writes ownership policies in the transaction that updates the resource's owner field. */
 public class OwnershipRepository {
+  private final SessionFactory sessionFactory;
   private final UserRepository userRepository;
+  private final GroupRepository groupRepository;
   private final boolean authorizationEnabled;
   private final Optional<Auditor> auditor;
 
   OwnershipRepository(
-      UserRepository userRepository, boolean authorizationEnabled, Optional<Auditor> auditor) {
+      SessionFactory sessionFactory,
+      UserRepository userRepository,
+      GroupRepository groupRepository,
+      boolean authorizationEnabled,
+      Optional<Auditor> auditor) {
+    this.sessionFactory = sessionFactory;
     this.userRepository = userRepository;
+    this.groupRepository = groupRepository;
     this.authorizationEnabled = authorizationEnabled;
     this.auditor = auditor;
   }
@@ -35,7 +45,7 @@ public class OwnershipRepository {
   /** Saves the creator's OWNER grant and optional parent link in the create transaction. */
   public void initializeOwner(Session session, UUID resource, String owner, UUID parent) {
     if (authorizationEnabled) {
-      UUID principal = findOwner(session, owner).getId();
+      UUID principal = findOwner(session, owner).id();
       // New resources have no owner grants to lock or replace.
       JCasbinAuthorizer.addOwner(session, resource, principal);
       auditor.ifPresent(a -> a.recordOwnershipTransfer(session, resource, List.of(), principal));
@@ -45,23 +55,47 @@ public class OwnershipRepository {
     }
   }
 
-  private UserDAO findOwner(Session session, String owner) {
+  /**
+   * Checks that a new owner exists, before an update that transfers ownership starts.
+   *
+   * @throws BaseException NOT_FOUND if the name is neither a user's email nor a group's name
+   */
+  public void requireOwner(String owner) {
+    TransactionManager.executeWithTransaction(
+        sessionFactory,
+        session -> findOwner(session, owner),
+        "Failed to find owner",
+        /* readOnly= */ true);
+  }
+
+  /** An owner: a user, found by email, or a group, found by name. */
+  private record Owner(UUID id, String name) {}
+
+  /**
+   * Resolves the new owner as {@code PermissionService.principalId} resolves a grant's principal: a
+   * user's email first, then a group's name, so a group named like a user's email never takes that
+   * user's objects. A name that is neither fails with the user lookup's NOT_FOUND.
+   */
+  private Owner findOwner(Session session, String owner) {
     if (owner == null || owner.isBlank()) {
       throw new BaseException(ErrorCode.INVALID_ARGUMENT, "New owner must be specified.");
     }
     UserDAO user = userRepository.getUserByEmail(session, owner);
-    if (user == null) {
-      throw new BaseException(ErrorCode.NOT_FOUND, "User not found: " + owner);
+    if (user != null) {
+      return new Owner(user.getId(), user.getEmail());
     }
-    return user;
+    return groupRepository
+        .findGroupIdByName(session, owner)
+        .map(groupId -> new Owner(groupId, owner))
+        .orElseThrow(() -> new BaseException(ErrorCode.NOT_FOUND, "User not found: " + owner));
   }
 
-  private void replaceOwner(Session session, UUID resource, UserDAO user) {
+  private void replaceOwner(Session session, UUID resource, Owner owner) {
     List<UUID> oldOwners =
         RepositoryUtils.unavailableOnLockFailure(
             "permissions for resource " + resource,
-            () -> JCasbinAuthorizer.replaceOwner(session, resource, user.getId()));
-    auditor.ifPresent(a -> a.recordOwnershipTransfer(session, resource, oldOwners, user.getId()));
+            () -> JCasbinAuthorizer.replaceOwner(session, resource, owner.id()));
+    auditor.ifPresent(a -> a.recordOwnershipTransfer(session, resource, oldOwners, owner.id()));
   }
 
   /**
@@ -82,7 +116,7 @@ public class OwnershipRepository {
   /** Calls {@code beforeCommit} when the transaction reaches commit, after metadata validation. */
   public String updateOwner(
       Session session, IdentifiableDAO resource, String owner, Runnable beforeCommit) {
-    UserDAO user = findOwner(session, owner);
+    Owner newOwner = findOwner(session, owner);
     RepositoryUtils.lockByKey(
         session,
         resource.getClass(),
@@ -91,7 +125,7 @@ public class OwnershipRepository {
         "resource " + resource.getId(),
         () -> new BaseException(ErrorCode.NOT_FOUND, "Resource not found: " + resource.getId()));
     if (authorizationEnabled) {
-      replaceOwner(session, resource.getId(), user);
+      replaceOwner(session, resource.getId(), newOwner);
     }
     session
         .getTransaction()
@@ -105,6 +139,6 @@ public class OwnershipRepository {
               @Override
               public void afterCompletion(int status) {}
             });
-    return user.getEmail();
+    return newOwner.name();
   }
 }
