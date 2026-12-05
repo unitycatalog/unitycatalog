@@ -112,11 +112,8 @@ paths:
       description: |
         Deletes the user that matches the supplied id.
       responses:
-        '200':
+        '204':
           description: The user was successfully deleted.
-          content:
-            application/scim+json:
-              schema: {}
   /scim2/Me:
     get:
       tags:

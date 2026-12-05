@@ -44,6 +44,7 @@ import java.time.Duration;
 import java.time.Instant;
 import java.util.Date;
 import java.util.UUID;
+import java.util.stream.Stream;
 import lombok.SneakyThrows;
 import org.hibernate.Session;
 import org.hibernate.SessionFactory;
@@ -52,7 +53,9 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.EnumSource;
+import org.junit.jupiter.params.provider.MethodSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
 /**
@@ -157,6 +160,54 @@ class AuthDecoratorTest {
     assertThat(serve()).isSameAs(response);
   }
 
+  @ParameterizedTest
+  @MethodSource("tokenNotBeforeCases")
+  void tokenIssuedBeforeTheUsersEmailWasTakenIsRefused(
+      boolean serviceToken,
+      long createdOffsetSeconds,
+      Long emailChangedOffsetSeconds,
+      boolean served)
+      throws Exception {
+    // The bootstrap admin's service token is minted before the admin row is created.
+    String email = serviceToken ? "admin" : EMAIL;
+    if (serviceToken) {
+      token = securityContext.createServiceToken();
+    }
+    long now = Instant.now().getEpochSecond();
+    UserDAO userDAO = user(email, User.StateEnum.ENABLED);
+    userDAO.setCreatedAt(new Date((now + createdOffsetSeconds) * 1000));
+    userDAO.setEmailChangedEpochSecond(
+        emailChangedOffsetSeconds == null ? null : now + emailChangedOffsetSeconds);
+    when(userRepository.getUserByEmail(any(), eq(email))).thenReturn(userDAO);
+    HttpResponse response = HttpResponse.of(200);
+    when(delegate.serve(any(), any())).thenReturn(response);
+
+    if (served) {
+      assertThat(serve()).isSameAs(response);
+    } else {
+      assertThatThrownBy(this::serve)
+          .isInstanceOf(AuthorizationException.class)
+          .hasMessage("Access token was issued before user was created or changed email: " + EMAIL)
+          .extracting(e -> ((BaseException) e).getErrorCode())
+          .isEqualTo(ErrorCode.UNAUTHENTICATED);
+      verifyNotDelegated();
+    }
+  }
+
+  static Stream<Arguments> tokenNotBeforeCases() {
+    return Stream.of(
+        // The user row is older than the token.
+        Arguments.of(false, -60L, null, true),
+        // The user was created after the token was issued.
+        Arguments.of(false, 60L, null, false),
+        // The email changed after the token was issued, though the row is older.
+        Arguments.of(false, -60L, 60L, false),
+        // The email changed before the token was issued.
+        Arguments.of(false, -120L, -60L, true),
+        // A service token is the bootstrap admin's and is never reissued to someone else.
+        Arguments.of(true, 60L, null, true));
+  }
+
   @Test
   void tokenSignedWithAnotherKeyIsRejected() throws Exception {
     when(userRepository.getUserByEmail(any(), eq(EMAIL))).thenReturn(user(User.StateEnum.ENABLED));
@@ -205,11 +256,15 @@ class AuthDecoratorTest {
   }
 
   private static UserDAO user(User.StateEnum state) {
+    return user(EMAIL, state);
+  }
+
+  private static UserDAO user(String email, User.StateEnum state) {
     return UserDAO.builder()
         .id(UUID.randomUUID())
-        .email(EMAIL)
+        .email(email)
         .state(state.name())
-        .createdAt(new Date())
+        .createdAt(new Date(Instant.now().minusSeconds(3600).toEpochMilli()))
         .build();
   }
 
