@@ -39,6 +39,10 @@ from unitycatalog.ai.core.executor.common import SANDBOX_UNSUPPORTED_MESSAGE
 from unitycatalog.ai.core.executor.local import run_in_sandbox, run_in_sandbox_async
 from unitycatalog.ai.core.types import Variant
 from unitycatalog.ai.core.utils.execution_utils import load_function_from_string
+from unitycatalog.ai.core.utils.function_processing_utils import (
+    generate_function_input_params_schema,
+    to_tool_call_parameters,
+)
 from unitycatalog.ai.test_utils.function_utils import (
     CATALOG,
     async_int_func,
@@ -1121,6 +1125,12 @@ def struct_type(**field_types):
             [None, ["2026-01-11"]],
             [None, [datetime.date(2026, 1, 11)]],
         ),
+        ("ARRAY", array_type("date"), [5, "2026-01-11"], [5, datetime.date(2026, 1, 11)]),
+        ("MAP", map_type("long", "string"), {"1": "a", "-20": "b"}, {1: "a", -20: "b"}),
+        ("MAP", map_type("integer", "date"), {"7": "2026-01-11"}, {7: datetime.date(2026, 1, 11)}),
+        ("MAP", map_type("double", "string"), {"1.5": "a", "2": "b"}, {1.5: "a", 2.0: "b"}),
+        ("MAP", map_type("boolean", "long"), {"true": 1, "False": 0}, {True: 1, False: 0}),
+        ("MAP", map_type("boolean", "long"), {True: 1}, {True: 1}),
         (
             "MAP",
             map_type("string", map_type("string", "date")),
@@ -1210,19 +1220,183 @@ async def test_execute_function_rejects_invalid_nested_json_arguments(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("type_json", ["not json", '{"name": "x"}', '"array<date>"'])
+@pytest.mark.parametrize(
+    ("type_name", "type_json", "param_value"),
+    [
+        ("ARRAY", "not json", ["2026-01-11"]),
+        ("ARRAY", '{"name": "x"}', ["2026-01-11"]),
+        ("ARRAY", '"array<date>"', ["2026-01-11"]),
+        ("ARRAY", '{"type": 5}', ["2026-01-11"]),
+        ("ARRAY", '{"type": {"type": "array"}}', ["2026-01-11"]),
+        ("ARRAY", '{"type": {"type": "array", "elementType": {"type": 5}}}', ["2026-01-11"]),
+        ("MAP", '{"type": {"type": "map", "valueType": "date"}}', {"k": "2026-01-11"}),
+        ("MAP", '{"type": {"type": "map", "keyType": "date"}}', {"2026-01-11": "v"}),
+        ("STRUCT", '{"type": {"type": "struct", "fields": null}}', {"d": "2026-01-11"}),
+        ("STRUCT", '{"type": {"type": "struct", "fields": [{"type": "date"}]}}', {"d": "x"}),
+        ("STRUCT", '{"type": {"type": "struct", "fields": [{"name": "d"}]}}', {"d": "x"}),
+    ],
+)
 async def test_execute_function_passes_nested_arguments_unchanged_without_a_usable_type_json(
-    local_execution_client, type_json
+    local_execution_client, type_name, type_json, param_value
 ):
-    function_info = repr_arg_function_info("ARRAY", "array<date>")
+    function_info = repr_arg_function_info(type_name, type_name.lower())
     function_info.input_params.parameters[0].type_json = type_json
     with mock.patch.object(local_execution_client, "get_function", return_value=function_info):
         result = local_execution_client.execute_function(
-            function_info.full_name, {"x": ["2026-01-11"]}
+            function_info.full_name, {"x": param_value}
+        )
+        async_result = await local_execution_client.execute_function_async(
+            function_info.full_name, {"x": param_value}
         )
 
     assert result.error is None
-    assert result.value == repr(["2026-01-11"])
+    assert result.value == repr(param_value)
+    assert async_result.value == repr(param_value)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("type_name", "type_json_type", "param_value", "message"),
+    [
+        (
+            "DECIMAL",
+            "decimal(10,2)",
+            "abc",
+            "Parameter x should be of type DECIMAL, but got invalid value 'abc': "
+            "expected a decimal number",
+        ),
+        (
+            "ARRAY",
+            array_type("decimal(10,2)"),
+            ["abc"],
+            "Parameter x[0] should be of type DECIMAL(10,2), but got invalid value 'abc': "
+            "expected a decimal number",
+        ),
+        (
+            "MAP",
+            map_type("long", "string"),
+            {"1.5": "v"},
+            "Parameter x key '1.5' should be of type LONG, but got invalid value '1.5': "
+            "expected an integer",
+        ),
+        (
+            "MAP",
+            map_type("double", "string"),
+            {"one": "v"},
+            "Parameter x key 'one' should be of type DOUBLE, but got invalid value 'one': "
+            "expected a number",
+        ),
+        (
+            "MAP",
+            map_type("boolean", "string"),
+            {"yes": "v"},
+            "Parameter x key 'yes' should be of type BOOLEAN, but got invalid value 'yes': "
+            "expected true or false",
+        ),
+    ],
+)
+async def test_execute_function_explains_unparseable_json_arguments(
+    local_execution_client, type_name, type_json_type, param_value, message
+):
+    function_info = repr_arg_function_info(type_name, type_name.lower(), type_json_type)
+    with mock.patch.object(local_execution_client, "get_function", return_value=function_info):
+        with pytest.raises(ValueError, match=f"^{re.escape(message)}$"):
+            local_execution_client.execute_function(function_info.full_name, {"x": param_value})
+        with pytest.raises(ValueError, match=f"^{re.escape(message)}$"):
+            await local_execution_client.execute_function_async(
+                function_info.full_name, {"x": param_value}
+            )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("type_json_type", "param_value", "message"),
+    [
+        (
+            map_type("decimal(10,2)", "long"),
+            {"1.0": 10, "1.00": 20},
+            "Parameter x has keys '1.0' and '1.00'",
+        ),
+        pytest.param(
+            map_type("date", "long"),
+            {"2024-01-02": 10, "20240102": 20},
+            "Parameter x has keys '2024-01-02' and '20240102'",
+            marks=pytest.mark.skipif(
+                sys.version_info < (3, 11),
+                reason="date.fromisoformat accepts only YYYY-MM-DD before Python 3.11",
+            ),
+        ),
+        (
+            map_type("timestamp", "long"),
+            {"2024-01-02": 10, "2024-01-02T00:00:00": 20},
+            "Parameter x has keys '2024-01-02' and '2024-01-02T00:00:00'",
+        ),
+        (
+            map_type("timestamp", "long"),
+            {"2024-01-02T00:00:00Z": 10, "2024-01-02T01:00:00+01:00": 20},
+            "Parameter x has keys '2024-01-02T00:00:00Z' and '2024-01-02T01:00:00+01:00'",
+        ),
+        (map_type("long", "long"), {"1": 10, "01": 20}, "Parameter x has keys '1' and '01'"),
+        (
+            map_type("boolean", "long"),
+            {"true": 10, "TRUE": 20},
+            "Parameter x has keys 'true' and 'TRUE'",
+        ),
+        (
+            array_type(map_type("decimal(10,2)", "long")),
+            [{"2": 10, "2.00": 20}],
+            "Parameter x[0] has keys '2' and '2.00'",
+        ),
+    ],
+)
+async def test_execute_function_rejects_map_keys_that_convert_to_the_same_key(
+    local_execution_client, type_json_type, param_value, message
+):
+    type_name = type_json_type["type"].upper()
+    function_info = repr_arg_function_info(type_name, type_name.lower(), type_json_type)
+    with mock.patch.object(local_execution_client, "get_function", return_value=function_info):
+        with pytest.raises(ValueError, match=rf"^{re.escape(message)}, which convert to the same"):
+            local_execution_client.execute_function(function_info.full_name, {"x": param_value})
+        with pytest.raises(ValueError, match=rf"^{re.escape(message)}, which convert to the same"):
+            await local_execution_client.execute_function_async(
+                function_info.full_name, {"x": param_value}
+            )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("native", [False, True], ids=["model_json", "native_bytes"])
+@pytest.mark.parametrize(
+    ("type_name", "type_json_type", "model_value", "native_value"),
+    [
+        ("ARRAY", array_type("binary"), ["aGk=", None, "/wA="], [b"hi", None, b"\xff\x00"]),
+        ("MAP", map_type("string", "binary"), {"k": "/wA="}, {"k": b"\xff\x00"}),
+        (
+            "STRUCT",
+            struct_type(b="binary", blobs=array_type("binary")),
+            {"b": "aGk=", "blobs": ["/wA="]},
+            {"b": b"hi", "blobs": [b"\xff\x00"]},
+        ),
+    ],
+)
+async def test_execute_function_decodes_nested_binary_of_validated_tool_call_arguments(
+    local_execution_client, type_name, type_json_type, model_value, native_value, native
+):
+    # The tool path of the LangChain, DSPy, CrewAI and AutoGen integrations: the arguments are
+    # validated with the tool's pydantic schema, then serialized with to_tool_call_parameters.
+    function_info = repr_arg_function_info(type_name, type_name.lower(), type_json_type)
+    schema = generate_function_input_params_schema(function_info).pydantic_model
+    validated = schema(x=native_value if native else model_value)
+    parameters = to_tool_call_parameters({"x": validated.x})
+    with mock.patch.object(local_execution_client, "get_function", return_value=function_info):
+        result = local_execution_client.execute_function(function_info.full_name, parameters)
+        async_result = await local_execution_client.execute_function_async(
+            function_info.full_name, parameters
+        )
+
+    assert parameters == {"x": model_value}
+    assert result.error is None
+    assert result.value == repr(native_value)
+    assert async_result.value == repr(native_value)
 
 
 @pytest.mark.asyncio
