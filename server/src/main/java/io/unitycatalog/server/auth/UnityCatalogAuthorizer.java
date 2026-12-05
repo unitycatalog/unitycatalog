@@ -4,6 +4,7 @@ import io.unitycatalog.server.model.SecurableType;
 import io.unitycatalog.server.persist.model.Privileges;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.UUID;
 
 /**
@@ -40,6 +41,25 @@ public interface UnityCatalogAuthorizer {
 
   boolean authorizeAll(
       UUID principal, SecurableType resourceType, UUID resource, Privileges... actions);
+
+  /**
+   * Optionally evaluates privileges using the table and ancestor names captured by the lookup.
+   * Wrappers that delegate authorization should forward this method to preserve the captured names.
+   *
+   * @param resource the ID of the table, schema or catalog in the supplied hierarchy for the
+   *     requested type, or the separately bound metastore ID for a METASTORE check
+   * @return the decision for this lookup, or {@link Optional#empty()} to invoke the ordinary
+   *     ID-based method for this check. Provider failures propagate to the caller.
+   */
+  default Optional<Boolean> authorizeResolvedTable(
+      UUID principal,
+      SecurableType type,
+      UUID resource,
+      TableHierarchy table,
+      boolean requireAll,
+      Privileges... privileges) {
+    return Optional.empty();
+  }
 
   List<Privileges> listAuthorizations(UUID principal, UUID resource);
 

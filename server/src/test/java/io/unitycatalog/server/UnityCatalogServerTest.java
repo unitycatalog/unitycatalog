@@ -1,5 +1,8 @@
 package io.unitycatalog.server;
 
+import static io.unitycatalog.server.auth.annotation.ResponseAuthorizeFilter.Mode.DEFERRED_SINGLE;
+import static io.unitycatalog.server.auth.annotation.ResponseAuthorizeFilter.Mode.LIST;
+import static io.unitycatalog.server.auth.annotation.ResponseAuthorizeFilter.Mode.SINGLE;
 import static io.unitycatalog.server.utils.TestUtils.sendRawGet;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatCode;
@@ -28,6 +31,7 @@ import io.unitycatalog.server.exception.BaseException;
 import io.unitycatalog.server.exception.ErrorCode;
 import io.unitycatalog.server.logging.RequestContextDataProvider;
 import io.unitycatalog.server.migrate.SchemaMigrator;
+import io.unitycatalog.server.model.SecurableType;
 import io.unitycatalog.server.observability.MetricsRegistries;
 import io.unitycatalog.server.persist.Repositories;
 import io.unitycatalog.server.security.SecurityConfiguration;
@@ -494,19 +498,107 @@ public class UnityCatalogServerTest extends BaseServerTest {
           assertThat(denied.statusCode()).isEqualTo(403);
           TestUtils.assertHttpApiException(denied, ErrorCode.PERMISSION_DENIED, "Access denied.");
         }
+        TestUtils.assertHttpApiException(
+            sendRawGet(serverConfig, "/api/unfiltered/legacy-single"),
+            ErrorCode.PERMISSION_DENIED,
+            "Access denied.");
         assertThat(service.deniedCalls.get()).isZero();
+        var list = sendRawGet(serverConfig, "/api/unfiltered/default-list");
+        assertThat(list.statusCode()).isEqualTo(200);
+        assertThat(list.body()).isEqualTo("[]");
+        TestUtils.assertHttpApiException(
+            sendRawGet(serverConfig, "/api/unfiltered/deferred-unchecked"),
+            ErrorCode.PERMISSION_DENIED,
+            UnityAccessDecorator.ERR_AUTH_NOT_EXECUTED);
+        var absent = sendRawGet(serverConfig, "/api/unfiltered/deferred-absent");
+        assertThat(absent.statusCode()).isEqualTo(200);
+        assertThat(absent.body()).isEqualTo("{\"table_exists\":false}");
+        assertThat(service.deferredCalls.get()).isEqualTo(2);
       }
     } finally {
       blockingTaskExecutor.shutdown();
     }
   }
 
+  @Test
+  public void conflictingResponseAuthorizationPreventsServerStartup() {
+    int port = URI.create(serverConfig.getServerUrl()).getPort();
+    BlockingTaskExecutor executor = BlockingTaskExecutor.builder().numThreads(1).build();
+    try {
+      assertThatThrownBy(
+              () ->
+                  new ArmeriaServerBuilder(
+                          port,
+                          "/api/",
+                          "/control/",
+                          new ServerProperties(serverProperties),
+                          executor)
+                      .annotate("conflicting", new ConflictingResponseService())
+                      .build())
+          .isInstanceOf(IllegalArgumentException.class)
+          .hasMessageContaining("ConflictingResponseService#conflictingModes")
+          .hasMessageContaining("remove the deprecated isList setting");
+    } finally {
+      executor.shutdown();
+    }
+  }
+
+  @SuppressWarnings("deprecation")
+  public static class ConflictingResponseService implements UnityCatalogRestService {
+    @Get("")
+    @AuthorizeExpression("true")
+    @ResponseAuthorizeFilter(isList = false, mode = LIST)
+    public HttpResponse conflictingModes() {
+      return HttpResponse.ofJson(List.of());
+    }
+  }
+
+  @SuppressWarnings("deprecation") // Exercise the annotation used by existing handlers.
   public static class UnfilteredResponseService implements UnityCatalogRestService {
     private final AtomicInteger deniedCalls = new AtomicInteger();
+    private final AtomicInteger deferredCalls = new AtomicInteger();
+
+    @Get("/legacy-single")
+    @AuthorizeExpression("false")
+    @ResponseAuthorizeFilter(isList = false)
+    public HttpResponse legacySingleResponse() {
+      deniedCalls.incrementAndGet();
+      return HttpResponse.ofJson(List.of());
+    }
+
+    @Get("/default-list")
+    @AuthorizeExpression("false")
+    @ResponseAuthorizeFilter
+    public HttpResponse defaultList() {
+      var items = List.of();
+      ServiceRequestContext.current()
+          .attr(UnityAccessDecorator.RESULT_FILTER_ATTR)
+          .filter(SecurableType.TABLE, items);
+      return HttpResponse.ofJson(items);
+    }
+
+    @Get("/deferred-unchecked")
+    @AuthorizeExpression("false")
+    @ResponseAuthorizeFilter(mode = DEFERRED_SINGLE)
+    public HttpResponse uncheckedDeferredResponse() {
+      deferredCalls.incrementAndGet();
+      return HttpResponse.ofJson(Map.of("sensitive_data", "must-not-leak"));
+    }
+
+    @Get("/deferred-absent")
+    @AuthorizeExpression("false")
+    @ResponseAuthorizeFilter(mode = DEFERRED_SINGLE)
+    public HttpResponse absentDeferredResponse() {
+      deferredCalls.incrementAndGet();
+      ServiceRequestContext.current()
+          .attr(UnityAccessDecorator.RESULT_FILTER_ATTR)
+          .completeAbsentResult();
+      return HttpResponse.ofJson(Map.of("table_exists", false));
+    }
 
     @Get("/denied")
     @AuthorizeExpression("false")
-    @ResponseAuthorizeFilter(isList = false, browse = "true")
+    @ResponseAuthorizeFilter(mode = SINGLE, browse = "true")
     public HttpResponse deniedResponse(@Param("include_browse") Optional<Boolean> includeBrowse) {
       deniedCalls.incrementAndGet();
       return HttpResponse.ofJson(Map.of("sensitive_data", "must-not-leak"));
@@ -514,7 +606,7 @@ public class UnityCatalogServerTest extends BaseServerTest {
 
     @Get("")
     @AuthorizeExpression("true")
-    @ResponseAuthorizeFilter(isList = false)
+    @ResponseAuthorizeFilter(mode = SINGLE)
     public HttpResponse unfilteredResponse() {
       return HttpResponse.ofJson(Map.of("sensitive_data", "must-not-leak"));
     }

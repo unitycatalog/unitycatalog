@@ -30,6 +30,7 @@ import com.linecorp.armeria.server.docs.DocService;
 import com.linecorp.armeria.server.metric.MetricCollectingService;
 import io.micrometer.core.instrument.MeterRegistry;
 import io.unitycatalog.server.auth.decorator.AuthorizationGateConverter;
+import io.unitycatalog.server.auth.decorator.UnityAccessDecorator;
 import io.unitycatalog.server.exception.BaseException;
 import io.unitycatalog.server.exception.ErrorCode;
 import io.unitycatalog.server.exception.GlobalExceptionHandlingDecorator;
@@ -395,7 +396,11 @@ public class ArmeriaServerBuilder {
         .requestConverters(requestConverter)
         .responseConverters(responseConverters)
         .exceptionHandlers(handler)
-        .decorator(delegate -> new ServiceExceptionHandlingDecorator(delegate, handler))
+        .decorator(
+            delegate -> {
+              UnityAccessDecorator.validateResponseFilter(delegate);
+              return new ServiceExceptionHandlingDecorator(delegate, handler);
+            })
         .build(service);
   }
 

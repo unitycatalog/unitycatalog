@@ -11,6 +11,7 @@ import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.clearInvocations;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
@@ -31,6 +32,7 @@ import com.linecorp.armeria.server.RequestCancellationException;
 import com.linecorp.armeria.server.RequestTimeoutException;
 import com.linecorp.armeria.server.ServiceRequestContext;
 import com.sun.net.httpserver.HttpServer;
+import io.unitycatalog.server.auth.annotation.ResponseAuthorizeFilter.Mode;
 import io.unitycatalog.server.auth.decorator.KeyMapper;
 import io.unitycatalog.server.auth.decorator.ResultFilter;
 import io.unitycatalog.server.auth.decorator.UnityAccessEvaluator;
@@ -178,6 +180,41 @@ class OpaAuthorizerTest {
     assertThat(authorizer.authorize(principal, TABLE, table, SELECT)).isFalse();
     assertThat(requests).hasSize(2);
     verifyNoInteractions(nativeAuthorizer);
+  }
+
+  @Test
+  void tableExistenceSendsCapturedCanonicalNamesForEveryHierarchyLevel() throws Exception {
+    TableHierarchy hierarchy =
+        new TableHierarchy(catalog, "Analytics", schema, "Reports", table, "Orders");
+    ResultFilter filter =
+        new ResultFilter(
+            new UnityAccessEvaluator(authorizer, true),
+            principal,
+            "#authorize(#principal, #catalog, USE_CATALOG) && #authorizeAny(#principal, #schema,"
+                + " USE_SCHEMA) && #authorizeAll(#principal, #table, SELECT)",
+            "",
+            Map.of(),
+            Map.of(),
+            mock(KeyMapper.class),
+            Mode.DEFERRED_SINGLE);
+
+    filter.authorizeResolved(hierarchy);
+
+    assertThat(requests)
+        .extracting(r -> r.body().at("/input/resource/name").textValue())
+        .containsExactly("Analytics", "Reports", "Orders");
+    assertThat(requests.get(0).body().at("/input/resource/parents").size()).isZero();
+    assertThat(requests.get(1).body().at("/input/resource/parents/0/name").textValue())
+        .isEqualTo("Analytics");
+    JsonNode tableResource = requests.get(2).body().at("/input/resource");
+    assertThat(tableResource.path("id").textValue()).isEqualTo(table.toString());
+    assertThat(tableResource.at("/parents/0/name").textValue()).isEqualTo("Reports");
+    assertThat(tableResource.at("/parents/0/id").textValue()).isEqualTo(schema.toString());
+    assertThat(tableResource.at("/parents/1/name").textValue()).isEqualTo("Analytics");
+    assertThat(tableResource.at("/parents/1/id").textValue()).isEqualTo(catalog.toString());
+    verify(session, never()).get(CatalogInfoDAO.class, catalog);
+    verify(session, never()).get(SchemaInfoDAO.class, schema);
+    verify(session, never()).get(TableInfoDAO.class, table);
   }
 
   @Test

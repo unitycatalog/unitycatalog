@@ -22,11 +22,14 @@ import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
 import io.unitycatalog.server.auth.AuthorizeExpressions;
+import io.unitycatalog.server.auth.TableHierarchy;
 import io.unitycatalog.server.auth.UnityCatalogAuthorizer;
+import io.unitycatalog.server.auth.annotation.ResponseAuthorizeFilter.Mode;
 import io.unitycatalog.server.exception.BaseException;
 import io.unitycatalog.server.exception.ErrorCode;
 import io.unitycatalog.server.model.CatalogInfo;
 import io.unitycatalog.server.model.RegisteredModelInfo;
+import io.unitycatalog.server.model.SecurableType;
 import io.unitycatalog.server.model.TableInfo;
 import io.unitycatalog.server.persist.model.Privileges;
 import java.util.ArrayList;
@@ -38,14 +41,55 @@ import java.util.function.UnaryOperator;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
+import org.junit.jupiter.params.provider.EnumSource;
 
 class ResultFilterTest {
+  @ParameterizedTest
+  @EnumSource(
+      value = Mode.class,
+      names = {"LIST", "SINGLE"})
+  void onlyDeferredLookupsMayAuthorizeResolvedOrCompleteAbsent(Mode mode) {
+    UnityAccessEvaluator evaluator = mock(UnityAccessEvaluator.class);
+    ResultFilter filter =
+        new ResultFilter(
+            evaluator,
+            UUID.randomUUID(),
+            "true",
+            "",
+            Map.of(),
+            Map.of(),
+            mock(KeyMapper.class),
+            mode);
+
+    TableHierarchy hierarchy =
+        new TableHierarchy(
+            UUID.randomUUID(),
+            "analytics",
+            UUID.randomUUID(),
+            "reports",
+            UUID.randomUUID(),
+            "orders");
+    assertThatThrownBy(() -> filter.authorizeResolved(hierarchy))
+        .isInstanceOfSatisfying(
+            BaseException.class,
+            error -> assertThat(error.getErrorCode()).isEqualTo(ErrorCode.PERMISSION_DENIED))
+        .hasMessage(UnityAccessDecorator.ERR_AUTH_NOT_EXECUTED);
+    assertThat(filter.wasCalled()).isFalse();
+    assertThatThrownBy(filter::completeAbsentResult)
+        .isInstanceOfSatisfying(
+            BaseException.class,
+            error -> assertThat(error.getErrorCode()).isEqualTo(ErrorCode.PERMISSION_DENIED))
+        .hasMessage(UnityAccessDecorator.ERR_AUTH_NOT_EXECUTED);
+    assertThat(filter.wasCalled()).isFalse();
+    verifyNoInteractions(evaluator);
+  }
 
   @ParameterizedTest
   @CsvSource({"false,true", "true,false", "true,true"})
   void listFilteringKeepsEachItemsOwnDecision(boolean includeBrowse, boolean browseGranted)
       throws Exception {
     UnityCatalogAuthorizer authorizer = mock(UnityCatalogAuthorizer.class);
+    KeyMapper keyMapper = mock(KeyMapper.class);
     UUID principal = UUID.randomUUID();
     UUID metastore = UUID.randomUUID();
     UUID catalog = UUID.randomUUID();
@@ -75,7 +119,7 @@ class ResultFilterTest {
             includeBrowse ? AuthorizeExpressions.BROWSE_CATALOG : "",
             new HashMap<>(Map.of(METASTORE, metastore, CATALOG, catalog, SCHEMA, schema)),
             Map.of(),
-            mock(KeyMapper.class))
+            keyMapper)
         .filter(TABLE, items, BrowseOnlyConverter::toBrowseOnly);
 
     // Decisions are shared across items only for the same resource: alternating table grants must
@@ -90,6 +134,141 @@ class ResultFilterTest {
     verify(authorizer, times(1)).authorize(principal, CATALOG, catalog, USE_CATALOG);
     verify(authorizer, times(1)).authorize(principal, SCHEMA, schema, USE_SCHEMA);
     verify(authorizer, times(includeBrowse ? 1 : 0)).authorize(principal, CATALOG, catalog, BROWSE);
+    verifyNoInteractions(keyMapper);
+  }
+
+  @ParameterizedTest
+  @CsvSource({"true,true", "false,true", "true,false"})
+  void resolvedAuthorizationUsesCapturedParents(boolean catalogGranted, boolean schemaGranted)
+      throws Exception {
+    UnityCatalogAuthorizer authorizer = mock(UnityCatalogAuthorizer.class);
+    KeyMapper keyMapper = mock(KeyMapper.class);
+    UUID principal = UUID.randomUUID();
+    UUID table = UUID.randomUUID();
+    UUID catalog = UUID.randomUUID();
+    UUID schema = UUID.randomUUID();
+    when(authorizer.authorize(principal, CATALOG, catalog, USE_CATALOG)).thenReturn(catalogGranted);
+    when(authorizer.authorize(principal, SCHEMA, schema, USE_SCHEMA)).thenReturn(schemaGranted);
+    when(authorizer.authorize(principal, TABLE, table, OWNER)).thenReturn(true);
+    ResultFilter filter =
+        new ResultFilter(
+            new UnityAccessEvaluator(authorizer, true),
+            principal,
+            "#authorize(#principal, #catalog, USE_CATALOG) && "
+                + "#authorize(#principal, #schema, USE_SCHEMA) && "
+                + "#authorize(#principal, #table, OWNER)",
+            "",
+            Map.of(METASTORE, UUID.randomUUID()),
+            Map.of(),
+            keyMapper,
+            Mode.DEFERRED_SINGLE);
+    TableHierarchy hierarchy =
+        new TableHierarchy(catalog, "analytics", schema, "reports", table, "orders");
+    if (catalogGranted && schemaGranted) {
+      filter.authorizeResolved(hierarchy);
+    } else {
+      assertThatThrownBy(() -> filter.authorizeResolved(hierarchy))
+          .isInstanceOfSatisfying(
+              BaseException.class,
+              error -> assertThat(error.getErrorCode()).isEqualTo(ErrorCode.PERMISSION_DENIED));
+    }
+    assertThat(filter.wasCalled()).isEqualTo(catalogGranted && schemaGranted);
+    verifyNoInteractions(keyMapper);
+  }
+
+  @Test
+  void deferredAuthorizationCompletesOnlyAfterTheLatestSuccessfulAttempt() throws Exception {
+    UnityCatalogAuthorizer authorizer = mock(UnityCatalogAuthorizer.class);
+    UUID principal = UUID.randomUUID();
+    UUID table = UUID.randomUUID();
+    when(authorizer.authorize(principal, TABLE, table, OWNER)).thenReturn(true, false);
+    ResultFilter filter =
+        new ResultFilter(
+            new UnityAccessEvaluator(authorizer, true),
+            principal,
+            "#authorize(#principal, #table, OWNER)",
+            "",
+            Map.of(),
+            Map.of(),
+            mock(KeyMapper.class),
+            Mode.DEFERRED_SINGLE);
+    TableHierarchy hierarchy =
+        new TableHierarchy(
+            UUID.randomUUID(), "analytics", UUID.randomUUID(), "reports", table, "orders");
+
+    filter.authorizeResolved(hierarchy);
+    assertThat(filter.wasCalled()).isTrue();
+    assertThatThrownBy(() -> filter.authorizeResolved(hierarchy)).isInstanceOf(BaseException.class);
+    assertThat(filter.wasCalled()).isFalse();
+
+    filter.completeAbsentResult();
+    assertThat(filter.wasCalled()).isTrue();
+  }
+
+  @Test
+  void resolvedAuthorizationPreservesMatchingRequestBindings() throws Exception {
+    UnityCatalogAuthorizer authorizer = mock(UnityCatalogAuthorizer.class);
+    KeyMapper keyMapper = mock(KeyMapper.class);
+    UUID principal = UUID.randomUUID();
+    UUID metastore = UUID.randomUUID();
+    UUID catalog = UUID.randomUUID();
+    UUID schema = UUID.randomUUID();
+    UUID table = UUID.randomUUID();
+    when(authorizer.authorize(principal, METASTORE, metastore, OWNER)).thenReturn(true);
+    when(authorizer.authorize(principal, CATALOG, catalog, BROWSE)).thenReturn(true);
+    ResultFilter filter =
+        new ResultFilter(
+            new UnityAccessEvaluator(authorizer, true),
+            principal,
+            "#expected && #authorize(#principal, #metastore, OWNER) && #authorize(#principal,"
+                + " #catalog, BROWSE)",
+            "",
+            Map.of(METASTORE, metastore, CATALOG, catalog, SCHEMA, schema, TABLE, table),
+            Map.of("expected", true),
+            keyMapper,
+            Mode.DEFERRED_SINGLE);
+
+    filter.authorizeResolved(
+        new TableHierarchy(catalog, "analytics", schema, "reports", table, "orders"));
+
+    assertThat(filter.wasCalled()).isTrue();
+    verify(authorizer).authorize(principal, METASTORE, metastore, OWNER);
+    verify(authorizer).authorize(principal, CATALOG, catalog, BROWSE);
+    verifyNoInteractions(keyMapper);
+  }
+
+  @ParameterizedTest
+  @EnumSource(
+      value = SecurableType.class,
+      names = {"TABLE", "SCHEMA", "CATALOG"})
+  void resolvedAuthorizationRejectsConflictingRequestBindings(SecurableType type) {
+    UnityAccessEvaluator evaluator = mock(UnityAccessEvaluator.class);
+    ResultFilter filter =
+        new ResultFilter(
+            evaluator,
+            UUID.randomUUID(),
+            "true",
+            "",
+            Map.of(type, UUID.randomUUID()),
+            Map.of(),
+            mock(KeyMapper.class),
+            Mode.DEFERRED_SINGLE);
+    TableHierarchy hierarchy =
+        new TableHierarchy(
+            UUID.randomUUID(),
+            "analytics",
+            UUID.randomUUID(),
+            "reports",
+            UUID.randomUUID(),
+            "orders");
+
+    assertThatThrownBy(() -> filter.authorizeResolved(hierarchy))
+        .isInstanceOfSatisfying(
+            BaseException.class,
+            error -> assertThat(error.getErrorCode()).isEqualTo(ErrorCode.INTERNAL))
+        .hasMessage("Conflicting resource bindings for authorization.");
+    assertThat(filter.wasCalled()).isFalse();
+    verifyNoInteractions(evaluator);
   }
 
   @Test
@@ -269,5 +448,39 @@ class ResultFilterTest {
         .extracting(error -> ((BaseException) error).getErrorCode())
         .isEqualTo(ErrorCode.INTERNAL);
     verifyNoInteractions(authorizer);
+  }
+
+  @Test
+  void resolvedAuthorizationPropagatesFailures() throws Exception {
+    UnityCatalogAuthorizer authorizer = mock(UnityCatalogAuthorizer.class);
+    KeyMapper keyMapper = mock(KeyMapper.class);
+    UUID principal = UUID.randomUUID();
+    UUID table = UUID.randomUUID();
+    UUID catalog = UUID.randomUUID();
+    TableHierarchy hierarchy =
+        new TableHierarchy(catalog, "analytics", UUID.randomUUID(), "reports", table, "orders");
+    BaseException failure = new BaseException(ErrorCode.INTERNAL, "Authorization unavailable");
+    RuntimeException unexpectedFailure = new IllegalStateException("Authorization failed");
+    when(authorizer.authorize(principal, CATALOG, catalog, USE_CATALOG))
+        .thenThrow(failure, unexpectedFailure);
+    ResultFilter filter =
+        new ResultFilter(
+            new UnityAccessEvaluator(authorizer, true),
+            principal,
+            "#authorize(#principal, #catalog, USE_CATALOG)",
+            "",
+            Map.of(METASTORE, UUID.randomUUID()),
+            Map.of(),
+            keyMapper,
+            Mode.DEFERRED_SINGLE);
+
+    assertThatThrownBy(() -> filter.authorizeResolved(hierarchy)).isSameAs(failure);
+    assertThatThrownBy(() -> filter.authorizeResolved(hierarchy))
+        .isInstanceOfSatisfying(
+            BaseException.class,
+            exception -> assertThat(exception.getErrorCode()).isEqualTo(ErrorCode.INTERNAL))
+        .hasMessage("Failed to authorize resource")
+        .hasRootCauseInstanceOf(IllegalStateException.class)
+        .hasRootCauseMessage("Authorization failed");
   }
 }

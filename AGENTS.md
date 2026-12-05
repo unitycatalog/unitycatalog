@@ -120,9 +120,12 @@ Authorization is declared on the handler with a SpEL expression, not written imp
 public HttpResponse getCatalog(@Param("name") @AuthorizeResourceKey(CATALOG) String name) { ... }
 ```
 
-- `@AuthorizeExpression` holds a SpEL string evaluated before the handler runs. Context variables: `#principal`, `#metastore`, `#catalog`, `#schema`, `#table`, and so on. Functions: `#authorize(...)` (requires the listed privilege) and `#authorizeAny(...)` (any of them), plus related helpers.
+- `@AuthorizeExpression` declares the privileges to check. Its SpEL expression can use `#principal`, `#metastore`, `#catalog`, `#schema` and `#table`. Use `#authorize(...)` for a specific privilege or `#authorizeAny(...)` for any listed privilege.
 - `@AuthorizeResourceKey` binds a parameter (or the method) to a `SecurableType` so the evaluator can resolve which resource is being checked. `@AuthorizeKey` extracts a raw scalar value (for example a `storage_root` path).
-- `@ResponseAuthorizeFilter` marks list/get responses that must be filtered to the entries the principal may see; the handler calls `applyResponseFilter(...)`.
+- `@ResponseAuthorizeFilter` requires the handler to complete authorization before returning success. Choose the mode that matches the handler.
+  - `LIST` (default) filters a page of results with `applyResponseFilter(...)`.
+  - `SINGLE` checks one result with `applyGetResponseFilter(...)`. The decorator also checks ordinary access before the handler runs when the BROWSE fallback is disabled. Existing handlers that declare `isList = false` retain this behavior.
+  - `DEFERRED_SINGLE` lets the handler resolve the object. Call `authorizeResolved(...)` with the captured hierarchy when the object exists, or `completeAbsentResult()` when the lookup finds no object.
 - The authorizer is behind the `UnityCatalogAuthorizer` interface: `JCasbinAuthorizer` in normal operation, `AllowingAuthorizer` (permissive) in tests and simple setups.
 
 **The create-checks-parent, mutate-checks-self rule.** Creating a child checks a privilege on the parent (create a catalog needs `OWNER`/`CREATE_CATALOG` on the metastore). Updating or deleting an object checks a privilege on the object itself (or its parent for delete). Follow this pattern for any new endpoint, and make sure a disabled or default authorization path fails closed (never widen access).

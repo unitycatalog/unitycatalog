@@ -166,6 +166,31 @@ public class OpaInputBuilderTest {
   }
 
   @Test
+  void capturedHierarchyChecksTableIdsAndResolvesMetastoreFromStorage() {
+    TableHierarchy hierarchy =
+        new TableHierarchy(
+            catalog.getId(),
+            catalog.getName(),
+            schema.getId(),
+            schema.getName(),
+            UUID.randomUUID(),
+            "orders");
+    MetastoreDAO metastore = MetastoreDAO.builder().id(UUID.randomUUID()).build();
+
+    assertThatExceptionOfType(BaseException.class)
+        .isThrownBy(() -> inputBuilder.build(user.getId(), TABLE, metastore.getId(), hierarchy))
+        .withCauseInstanceOf(IllegalArgumentException.class)
+        .satisfies(error -> assertThat(error.getErrorCode()).isEqualTo(ErrorCode.INTERNAL));
+    assertThatExceptionOfType(BaseException.class)
+        .isThrownBy(() -> inputBuilder.build(user.getId(), METASTORE, metastore.getId(), hierarchy))
+        .satisfies(error -> assertThat(error.getErrorCode()).isEqualTo(ErrorCode.NOT_FOUND));
+
+    persist(metastore);
+    assertThat(inputBuilder.build(user.getId(), METASTORE, metastore.getId(), hierarchy))
+        .isEqualTo(inputBuilder.build(user.getId(), METASTORE, metastore.getId()));
+  }
+
+  @Test
   void distinguishesNamesByParentsAndIncludesOptionalExternalId() {
     CatalogInfoDAO otherCatalog =
         CatalogInfoDAO.builder().id(UUID.randomUUID()).name("other_catalog").build();
