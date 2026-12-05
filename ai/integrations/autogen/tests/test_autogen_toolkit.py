@@ -439,9 +439,7 @@ async def test_tool_keeps_native_binary_arguments(data):
 
 
 @pytest.mark.asyncio
-async def test_tool_sends_nested_binary_text_as_its_bytes():
-    # Only top-level BINARY values are decoded. Nested ones are still the bytes of their base64
-    # text, tracked in https://github.com/unitycatalog/unitycatalog/issues/2298.
+async def test_tool_decodes_nested_binary_text():
     function_info = generate_function_info_with_params_oss(
         {
             "blobs": (
@@ -458,7 +456,7 @@ async def test_tool_sends_nested_binary_text_as_its_bytes():
 
     await tool.run_json({"blobs": ["aGk="]}, CancellationToken())
 
-    assert client.execute_function.call_args.kwargs["parameters"] == {"blobs": [b"aGk="]}
+    assert client.execute_function.call_args.kwargs["parameters"] == {"blobs": [b"hi"]}
 
 
 @pytest.mark.asyncio
