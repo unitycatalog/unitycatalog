@@ -17,7 +17,6 @@ import io.unitycatalog.server.auth.UnityCatalogAuthorizer;
 import io.unitycatalog.server.exception.BaseException;
 import io.unitycatalog.server.exception.ErrorCode;
 import io.unitycatalog.server.model.CatalogInfo;
-import io.unitycatalog.server.model.CredentialInfo;
 import io.unitycatalog.server.model.ExternalLocationInfo;
 import io.unitycatalog.server.model.FunctionInfo;
 import io.unitycatalog.server.model.PermissionsChange;
@@ -103,7 +102,7 @@ public class PermissionServiceGrantValidationTest {
     when(volumes.getVolume(NAME)).thenReturn(new VolumeInfo().volumeId(id));
     when(models.getRegisteredModel(NAME)).thenReturn(new RegisteredModelInfo().id(id));
     when(externalLocations.getExternalLocation(NAME)).thenReturn(new ExternalLocationInfo().id(id));
-    when(credentials.getCredential(NAME)).thenReturn(new CredentialInfo().id(id));
+    when(credentials.getCredentialId(NAME)).thenReturn(id);
     when(users.getUserByEmail(ALICE)).thenReturn(new User().id(aliceId.toString()));
     when(users.getUserByEmail(BOB)).thenReturn(new User().id(bobId.toString()));
     when(users.getUserByEmail(UNKNOWN))

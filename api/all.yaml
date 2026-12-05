@@ -1247,8 +1247,31 @@ paths:
       summary: Create a credential
       description: |-
         Creates a new credential. The credential type is determined by which credential field is set.
-        Set exactly one of `aws_iam_role` and `s3_compatible_access_key`; otherwise the request
-        fails with `INVALID_ARGUMENT`.
+        Set exactly one of `aws_iam_role`, `s3_compatible_access_key`, `gcp_service_account_key`
+        and `gcp_server_identity`; otherwise the request fails with `INVALID_ARGUMENT`.
+
+        A `gcp_service_account_key` credential holds a Google Cloud service account key: the server
+        encrypts its `private_key` with `server.credential-encryption-key` and never returns it, and
+        its external locations must be `gs://` paths. A request for access under such a location is
+        vended from the stored key. It fails with `FAILED_PRECONDITION` if Google rejects or refuses
+        the key, `INVALID_ARGUMENT` if Google rejects the location, `UNAVAILABLE` if Google cannot be
+        reached, and `INTERNAL` if Google rejects the server's clock.
+
+        A `gcp_server_identity` credential uses the Unity Catalog server's own Google Cloud
+        Application Default Credentials (for example, a GKE Workload Identity or Compute Engine
+        service account) without storing a key or requiring `server.credential-encryption-key`.
+        All `gcp_server_identity` credentials share the server's single Google Cloud identity, so
+        separate credential names do not isolate IAM boundaries. Creating one checks that
+        Application Default Credentials are available on the server and fails with
+        `FAILED_PRECONDITION` if not, or `UNAVAILABLE` if the cloud metadata service fails
+        temporarily. Responses include `unity_catalog_service_account_email` when
+        the server's credentials identify a service account; grant that account access to the GCS
+        buckets covered by its external locations. Its external locations must be `gs://` paths. A
+        request for access under such a location is vended by downscoping the server's Application
+        Default Credentials. It fails with `FAILED_PRECONDITION` if Application Default Credentials
+        are unavailable or Google rejects or refuses them, `INVALID_ARGUMENT` if Google rejects the
+        location, `UNAVAILABLE` if Google cannot be reached, and `INTERNAL` if Google rejects the
+        server's clock.
 
         An `s3_compatible_access_key` credential holds an access key pair of S3-compatible storage.
         The server stores its secret access key encrypted with the server property
@@ -1376,6 +1399,10 @@ paths:
         external location uses it; otherwise the request fails with `INVALID_ARGUMENT`. Updates
         without either, such as of the name or comment, keep the stored credential.
 
+        A `gcp_service_account_key` or `gcp_server_identity` credential cannot change its type
+        through this endpoint, and a `gcp_service_account_key` credential cannot change its private
+        key. Their name, owner and comment can still be updated.
+
         Whoever may update a credential is trusted with how the data under it is
         reached. Changing `sts_endpoint` of an `s3_compatible_access_key` credential
         moves where the credentials for every path under its external locations are issued,
@@ -1423,8 +1450,10 @@ paths:
       description: |
         Creates a new external location entry in the metastore. The caller must be a metastore admin to be able to create external locations.
         A location whose credential is `s3_compatible_access_key` must have an `s3://`
-        URL and an `endpoint`; a location with another credential must not have an `endpoint`.
-        Otherwise the request fails with `INVALID_ARGUMENT`.
+        URL and an `endpoint`; one whose credential is `gcp_service_account_key` or
+        `gcp_server_identity` must have a `gs://` URL; a location with a credential other than
+        `s3_compatible_access_key` must not have an `endpoint`. Otherwise the request fails with
+        `INVALID_ARGUMENT`.
       operationId: createExternalLocation
       requestBody:
         required: true
@@ -1535,12 +1564,14 @@ paths:
         scheme or host is no change. Such a refusal fails with `INVALID_ARGUMENT`, or with
         `FAILED_PRECONDITION` when a storage cleanup is pending at, above or under the url.
         A location whose credential is `s3_compatible_access_key` must have an `s3://`
-        URL and an `endpoint`; a location with another credential must not have an `endpoint`. An
-        update without `endpoint` keeps the stored one. A location keeps its storage kind, even after
-        its credential was force-deleted: one with an `endpoint` can only get an
-        `s3_compatible_access_key` credential, and one without can get neither an `endpoint` nor
-        such a credential. To move a location to other storage, delete it and create a new one. An
-        update that breaks any of these storage rules fails with `INVALID_ARGUMENT`.
+        URL and an `endpoint`; one whose credential is `gcp_service_account_key` or
+        `gcp_server_identity` must have a `gs://` URL; a location with a credential other than
+        `s3_compatible_access_key` must not have an `endpoint`. An update without `endpoint` keeps
+        the stored one. A location keeps its storage kind, even after its credential was
+        force-deleted: one with an `endpoint` can only get an `s3_compatible_access_key`
+        credential, and one without can get neither an `endpoint` nor such a credential. To move a
+        location to other storage, delete it and create a new one. An update that breaks any of
+        these storage rules fails with `INVALID_ARGUMENT`.
         Whoever may update a location is trusted with
         where the data under it lives: changing `endpoint` moves data access for every path under
         the location, including tables and volumes other principals own, to the new host, which the
@@ -3023,6 +3054,10 @@ components:
           $ref: '#/components/schemas/AwsIamRoleResponse'
         s3_compatible_access_key:
           $ref: '#/components/schemas/S3CompatibleAccessKeyResponse'
+        gcp_service_account_key:
+          $ref: '#/components/schemas/GcpServiceAccountKeyResponse'
+        gcp_server_identity:
+          $ref: '#/components/schemas/GcpServerIdentityResponse'
         comment:
           description: Comment associated with the credential.
           type: string
@@ -3067,6 +3102,10 @@ components:
           $ref: '#/components/schemas/AwsIamRoleRequest'
         s3_compatible_access_key:
           $ref: '#/components/schemas/S3CompatibleAccessKeyRequest'
+        gcp_service_account_key:
+          $ref: '#/components/schemas/GcpServiceAccountKeyRequest'
+        gcp_server_identity:
+          $ref: '#/components/schemas/GcpServerIdentityRequest'
         purpose:
           $ref: "#/components/schemas/CredentialPurpose"
     UpdateCredentialRequest:
@@ -3244,6 +3283,70 @@ components:
             as the external location says; always set. A client that finds it missing uses
             virtual-hosted requests.
           type: boolean
+    GcpServiceAccountEmail:
+      description: The email of the Google Cloud service account.
+      type: string
+      maxLength: 1024
+    GcpPrivateKeyId:
+      description: The ID of the service account key.
+      type: string
+      maxLength: 1024
+    GcpServiceAccountKeyRequest:
+      description: |
+        A key of a Google Cloud service account with access to Google Cloud Storage. Set `email`
+        from the key file's `client_email`, and copy `private_key_id` and `private_key`. Its
+        locations must be `gs://` paths. The server stores `private_key` encrypted with
+        `server.credential-encryption-key`, so it cannot create one without that key. It checks the
+        fields and that the private key parses, not that Google accepts the key.
+      type: object
+      required:
+        - email
+        - private_key_id
+        - private_key
+      properties:
+        email:
+          $ref: "#/components/schemas/GcpServiceAccountEmail"
+        private_key_id:
+          $ref: "#/components/schemas/GcpPrivateKeyId"
+        private_key:
+          description: The PEM-encoded PKCS#8 private key of the service account key. Write-only; never returned.
+          type: string
+          maxLength: 4096
+          writeOnly: true
+    GcpServiceAccountKeyResponse:
+      description: The service account key of a `gcp_service_account_key` credential, without its write-only `private_key`.
+      type: object
+      required:
+        - email
+        - private_key_id
+      properties:
+        email:
+          $ref: "#/components/schemas/GcpServiceAccountEmail"
+        private_key_id:
+          $ref: "#/components/schemas/GcpPrivateKeyId"
+    GcpServerIdentityRequest:
+      description: |
+        Configures a storage credential that uses the Unity Catalog server's own Google Cloud
+        Application Default Credentials (for example, a GKE Workload Identity or Compute Engine
+        service account). Pass an empty JSON object (`{}`). No key is sent or stored, and
+        `server.credential-encryption-key` is not required. All `gcp_server_identity` credentials
+        share the server's single Google Cloud identity, so separate credential names do not isolate
+        IAM boundaries. Its external locations must be `gs://` paths. Creating one checks that
+        Application Default Credentials are available on the server and fails with
+        `FAILED_PRECONDITION` if not, or `UNAVAILABLE` if the cloud metadata service fails
+        temporarily.
+      type: object
+    GcpServerIdentityResponse:
+      description: A `gcp_server_identity` storage credential as returned by the server.
+      type: object
+      properties:
+        unity_catalog_service_account_email:
+          description: |
+            The email of the Google Cloud service account the Unity Catalog server runs as, when
+            its Application Default Credentials identify one. Grant this service account access to
+            the Google Cloud Storage buckets covered by external locations using this credential.
+          type: string
+          maxLength: 1024
     ListCredentialsResponse:
       type: object
       properties:

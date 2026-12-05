@@ -108,6 +108,16 @@ public enum CliParams {
       "The ARN of the role to assume, for example arn:aws:iam:::role/uc-tables; storage that"
           + " ignores the role, such as MinIO, still needs an ARN-shaped value",
       "s3_role_arn"),
+  GCP_SERVICE_ACCOUNT_KEY_FILE(
+      "gcp_service_account_key_file",
+      "The JSON key file of the Google Cloud service account of a gcp_service_account_key"
+          + " credential",
+      "gcp_service_account_key_file"),
+  GCP_SERVER_IDENTITY(
+      "gcp_server_identity",
+      "Use the Unity Catalog server's own Google Cloud Application Default Credentials",
+      "gcp_server_identity",
+      /* hasArg= */ false),
   STORAGE_ROOT(
       "storage_root",
       "The storage root URL for managed tables/volumes within the catalog or schema.",
@@ -115,11 +125,17 @@ public enum CliParams {
   private final String value;
   private final String helpMessage;
   private final String serverParam;
+  private final boolean hasArg;
 
   CliParams(String value, String helpMessage, String serverParam) {
+    this(value, helpMessage, serverParam, /* hasArg= */ true);
+  }
+
+  CliParams(String value, String helpMessage, String serverParam, boolean hasArg) {
     this.value = value;
     this.helpMessage = helpMessage;
     this.serverParam = serverParam;
+    this.hasArg = hasArg;
   }
 
   public String val() {
@@ -132,6 +148,10 @@ public enum CliParams {
 
   public String getServerParam() {
     return serverParam;
+  }
+
+  public boolean hasArg() {
+    return hasArg;
   }
 
   public static CliParams fromString(String text) {
