@@ -153,6 +153,54 @@ def test_quote_annotations_keeps_type_parameters():
     )
 
 
+def test_quote_annotations_keeps_names_bound_by_block_headers():
+    source = textwrap.dedent("""\
+        class Converters:
+            for result_type, _ in [(int, 0)]:
+                def convert(self, value) -> result_type:
+                    return value
+            else:
+                def fallback(self) -> result_type:
+                    return 0
+            with open(path) as (handle, mode):
+                def read(self) -> handle | mode:
+                    return handle
+            try:
+                pass
+            except ValueError as error:
+                def report(self) -> error:
+                    return error
+            finally:
+                def done(self) -> error:
+                    return None
+            match point:
+                case [first, *rest]:
+                    def head(self) -> first | rest:
+                        return first
+                case {"x": first, **rest} as whole:
+                    def key(self) -> first | rest | whole:
+                        return first
+        """)
+
+    # Python unbinds an `except` clause's name when the handler ends.
+    assert _quote_annotations(source, set()) == (
+        source.replace("def done(self) -> error:", "def done(self) -> 'error':"),
+        {"Converters"},
+    )
+
+
+@pytest.mark.skipif(sys.version_info < (3, 12), reason="Type aliases need Python 3.12")
+def test_quote_annotations_keeps_type_alias_names():
+    source = textwrap.dedent("""\
+        class AliasHelper:
+            type Value = int
+            def identity(self, value: Value) -> Value:
+                return value
+        """)
+
+    assert _quote_annotations(source, {"int"}) == (source, {"AliasHelper"})
+
+
 def test_quote_annotations_keeps_source_that_does_not_parse():
     assert _quote_annotations("[lambda x: x], key=id\n", set()) == (
         "[lambda x: x], key=id\n",
@@ -504,6 +552,19 @@ def halve_after_statement(a: float, precision: int) -> float:
     """
     import numbers; real = isinstance(a, numbers.Real)  # noqa: I001
     return halve(a, precision) if real else 0.0
+
+
+def halve_after_semicolon(a: float, precision: int) -> float:
+    """
+    Halves a number after an import that ends with a semicolon.
+
+    Args:
+        a: The number.
+        precision: The number of digits to round to.
+    """
+    import numbers;  # noqa: E703, F401, I001
+
+    return halve(a, precision)
 # fmt: on
 
 
@@ -523,6 +584,13 @@ def halve_after_statement(a: float, precision: int) -> float:
             "    return round(x / 2, digits)\n\n"
             "import numbers; real = isinstance(a, numbers.Real)  # noqa: I001\n"
             "return halve(a, precision) if real else 0.0",
+        ),
+        (
+            halve_after_semicolon,
+            "import numbers;  # noqa: E703, F401, I001\n\n"
+            "def halve(x: numbers.Real, digits: precision) -> float:\n"
+            "    return round(x / 2, digits)\n\n"
+            "return halve(a, precision)",
         ),
     ],
 )

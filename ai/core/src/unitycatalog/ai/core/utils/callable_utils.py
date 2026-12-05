@@ -228,6 +228,9 @@ def _bound_names(statement: ast.stmt) -> set[str]:
     """
     if isinstance(statement, (*_FUNCTION_DEFINITIONS, ast.ClassDef)):
         return {statement.name}
+    # `type Value = int`, from Python 3.12 on: earlier versions have no ast.TypeAlias.
+    if isinstance(statement, getattr(ast, "TypeAlias", ())):
+        return {statement.name.id}
     if isinstance(statement, ast.Import):
         return {alias.asname or alias.name.partition(".")[0] for alias in statement.names}
     if isinstance(statement, ast.ImportFrom):
@@ -238,6 +241,38 @@ def _bound_names(statement: ast.stmt) -> set[str]:
     if isinstance(statement, ast.AnnAssign) and statement.value:
         return {statement.target.id} if isinstance(statement.target, ast.Name) else set()
     return set()
+
+
+def _stored_names(target: Optional[ast.expr]) -> set[str]:
+    if target is None:
+        return set()
+    return {
+        node.id
+        for node in ast.walk(target)
+        if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store)
+    }
+
+
+def _header_names(statement: ast.stmt) -> set[str]:
+    """
+    Returns the names that the header of a `for` or `with` statement binds before its body runs.
+    """
+    if isinstance(statement, (ast.For, ast.AsyncFor)):
+        return _stored_names(statement.target)
+    if isinstance(statement, (ast.With, ast.AsyncWith)):
+        return {name for item in statement.items for name in _stored_names(item.optional_vars)}
+    return set()
+
+
+def _capture_names(pattern: ast.pattern) -> set[str]:
+    """
+    Returns the names that a case pattern binds before the case body runs: those of `MatchAs`
+    and `MatchStar` (`name`) and of `MatchMapping` (`rest`), each of which can be None.
+    """
+    fields = (
+        getattr(node, field, None) for node in ast.walk(pattern) for field in ("name", "rest")
+    )
+    return {value for value in fields if isinstance(value, str)}
 
 
 def _type_parameter_names(definition: ast.stmt) -> set[str]:
@@ -282,11 +317,22 @@ def _annotations_to_quote(
             if in_class and _uses_missing_name(statement.annotation, names):
                 found.append(statement.annotation)
         else:
-            blocks = [getattr(statement, field, []) for field in ("body", "orelse", "finalbody")]
-            blocks += [handler.body for handler in getattr(statement, "handlers", [])]
-            blocks += [case.body for case in getattr(statement, "cases", [])]
-            for block in blocks:
-                found += _annotations_to_quote(block, names, function_names, in_class)
+            # Each block with the names bound before it runs besides `names`: a `for` or `with`
+            # target, an `except` clause's name, or a case pattern's captures.
+            header = _header_names(statement)
+            blocks = [
+                (getattr(statement, field, []), header) for field in ("body", "orelse", "finalbody")
+            ]
+            blocks += [
+                (handler.body, {handler.name} if handler.name else set())
+                for handler in getattr(statement, "handlers", [])
+            ]
+            blocks += [
+                (case.body, _capture_names(case.pattern))
+                for case in getattr(statement, "cases", [])
+            ]
+            for block, bound in blocks:
+                found += _annotations_to_quote(block, names | bound, function_names, in_class)
         names = names | _bound_names(statement)
     return found
 
@@ -366,12 +412,14 @@ def _leading_imports(body: str) -> list[ast.stmt]:
         )
     )
     lines = body.encode().split(b"\n")
-    ends_line = [
-        count
-        for count, statement in enumerate(imports, start=1)
-        if lines[statement.end_lineno - 1][statement.end_col_offset :].strip()[:1] in (b"", b"#")
-    ]
-    return imports[: ends_line[-1]] if ends_line else []
+
+    def ends_line(statement: ast.stmt) -> bool:
+        # A semicolon with nothing after it, as in `import decimal;`, still ends the line.
+        rest = lines[statement.end_lineno - 1][statement.end_col_offset :].strip()
+        return rest.removeprefix(b";").strip()[:1] in (b"", b"#")
+
+    ends = [count for count, statement in enumerate(imports, start=1) if ends_line(statement)]
+    return imports[: ends[-1]] if ends else []
 
 
 def inline_wrapped_functions(
