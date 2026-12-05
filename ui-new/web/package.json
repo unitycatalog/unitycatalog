@@ -8,6 +8,7 @@
     "dev": "vite",
     "routes": "tsr generate",
     "generate": "cd .. && buf generate",
+    "proto:check": "cd .. && buf lint && buf build",
     "build": "tsr generate && tsc -b && vite build",
     "preview": "vite preview",
     "test": "vitest run",
@@ -16,7 +17,8 @@
     "typecheck": "tsr generate && tsc -b",
     "format": "prettier --write 'src/**/*.{ts,tsx,css,json}'",
     "test:format": "prettier --check 'src/**/*.{ts,tsx,css,json}'",
-    "clean-bun-lock": "bun run scripts/clean-bun-lock.ts"
+    "clean-bun-lock": "bun run scripts/clean-bun-lock.ts",
+    "postinstall": "bun run clean-bun-lock"
   },
   "dependencies": {
     "@bufbuild/protobuf": "^2.9.0",

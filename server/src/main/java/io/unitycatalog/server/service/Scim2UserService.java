@@ -65,8 +65,13 @@ import java.util.UUID;
  *   <li>externalId - maps to SCIM external id
  *   <li>userName - maps to SCIM primary email
  * </ul>
+ *
+ * <p>A user is owned by the admin, or by the IdP whose SCIM token created it, and only its owner
+ * changes or deletes it. An IdP sees only its own users; any other is not found for it.
  */
 public class Scim2UserService implements ScimService {
+  private static final String ISSUER_PATH = Scim2Utils.USER_SCHEMA + ":issuer";
+
   private final UserRepository userRepository;
   private final UnityCatalogAuthorizer authorizer;
   private final MetastoreRepository metastoreRepository;
@@ -94,13 +99,14 @@ public class Scim2UserService implements ScimService {
     final Filter userFilter =
         filter.filter(f -> !f.isEmpty()).<Filter>map(this::parseFilter).orElse(null);
     FilterEvaluator filterEvaluator = new FilterEvaluator();
+    String caller = IdentityUtils.callerOwner();
 
     List<UserResource> userResourcesList =
         userRepository
             .listUsers(
                 startIndex.orElse(1) - 1,
                 count.orElse(50),
-                m -> match(filterEvaluator, userFilter, asUserResource(m)))
+                m -> isVisible(m, caller) && match(filterEvaluator, userFilter, asUserResource(m)))
             .stream()
             .map(Scim2Utils::asUserResource)
             .toList();
@@ -141,6 +147,9 @@ public class Scim2UserService implements ScimService {
     if (userResource.getPhotos() != null && !userResource.getPhotos().isEmpty()) {
       pictureUrl = userResource.getPhotos().get(0).getValue().toString();
     }
+    // Outside the try: a refused SCIM token is a 403, not a bad request.
+    String owner = IdentityUtils.callerOwner();
+    String issuer = pinnedIssuer(userResource);
     try {
       User user =
           userRepository.createUser(
@@ -150,6 +159,8 @@ public class Scim2UserService implements ScimService {
                   .active(userResource.getActive())
                   .externalId(userResource.getExternalId())
                   .pictureUrl(pictureUrl)
+                  .owner(owner)
+                  .issuer(issuer == null || issuer.isEmpty() ? null : issuer)
                   .build());
       return asUserResource(user);
     } catch (BaseException e) {
@@ -170,7 +181,7 @@ public class Scim2UserService implements ScimService {
   @AuthorizeExpression(SCIM_PROVISIONING)
   @AuthorizeResourceKey(METASTORE)
   public UserResource getUser(@Param("id") String id) {
-    return asUserResource(userRepository.getUser(id));
+    return asUserResource(visibleUser(id, IdentityUtils.callerOwner()));
   }
 
   @Put("/{id}")
@@ -179,22 +190,20 @@ public class Scim2UserService implements ScimService {
   @AuthorizeExpression(SCIM_PROVISIONING)
   @AuthorizeResourceKey(METASTORE)
   public UserResource updateUser(@Param("id") String id, UserResource userResource) {
-    User existing = userRepository.getUser(id);
-    checkNotIdpPrincipalForScimToken(existing);
+    User existing = changeableUser(id);
     if (!id.equals(userResource.getId())) {
       throw new Scim2RuntimeException(new ResourceConflictException("User id mismatch."));
     }
     if (Boolean.FALSE.equals(userResource.getActive())) {
       checkNotMetastoreOwner(existing);
     }
-    checkExternalIdUnchangedForScimToken(existing, userResource.getExternalId());
-    checkEmailUnchangedForScimToken(existing, userResource);
 
     UpdateUser updateUser =
         UpdateUser.builder()
             .name(userResource.getDisplayName())
             .active(userResource.getActive())
             .externalId(userResource.getExternalId())
+            .issuer(pinnedIssuer(userResource))
             .build();
 
     return asUserResource(userRepository.updateUser(id, updateUser));
@@ -204,8 +213,7 @@ public class Scim2UserService implements ScimService {
   @AuthorizeExpression(SCIM_PROVISIONING)
   @AuthorizeResourceKey(METASTORE)
   public HttpResponse deleteUser(@Param("id") String id) {
-    User user = userRepository.getUser(id);
-    checkNotIdpPrincipalForScimToken(user);
+    User user = changeableUser(id);
     checkNotMetastoreOwner(user);
     authorizer.clearAuthorizationsForPrincipal(
         UUID.fromString(Objects.requireNonNull(user.getId())));
@@ -217,30 +225,126 @@ public class Scim2UserService implements ScimService {
   @AuthorizeExpression(SCIM_PROVISIONING)
   @AuthorizeResourceKey(METASTORE)
   public HttpResponse patchUser(@Param("id") String id, PatchRequest patchRequest) {
-    return patchRequest.getOperations().stream()
-        .filter(
-            op ->
-                op.getOpType() == PatchOpType.REPLACE
-                    && op.getPath() == null) // Only support patch for okta
-        .findFirst()
-        .map(op -> handleUserUpdate(id, op))
-        .orElse(HttpResponse.of(HttpStatus.NOT_IMPLEMENTED));
+    List<PatchOperation> operations = patchRequest.getOperations();
+    List<PatchOperation> issuerOperations = operations.stream().filter(this::isIssuer).toList();
+    List<PatchOperation> activeOperations = operations.stream().filter(this::isActive).toList();
+    // Only one operation of each shape is supported, and none of any other shape: refuse the whole
+    // request rather than silently apply part of it.
+    if (operations.isEmpty()
+        || issuerOperations.size() > 1
+        || activeOperations.size() > 1
+        || issuerOperations.size() + activeOperations.size() < operations.size()) {
+      return HttpResponse.of(HttpStatus.NOT_IMPLEMENTED);
+    }
+    Optional<PatchOperation> issuerOperation = issuerOperations.stream().findFirst();
+    Optional<PatchOperation> activeOperation = activeOperations.stream().findFirst();
+    return handleUserUpdate(id, issuerOperation, activeOperation);
   }
 
-  private HttpResponse handleUserUpdate(String id, PatchOperation operation) {
+  private boolean isIssuer(PatchOperation op) {
+    return op.getPath() != null && ISSUER_PATH.equals(op.getPath().toString());
+  }
+
+  /** The path-less replace carrying the user's attributes; only Okta's PATCH is supported. */
+  private boolean isActive(PatchOperation op) {
+    return op.getOpType() == PatchOpType.REPLACE && op.getPath() == null;
+  }
+
+  /**
+   * Applies the operations in one update, after checking all of them: either all apply or none. An
+   * issuer operation pins the user to the issuer of its value, or, for a remove, clears the pin.
+   */
+  private HttpResponse handleUserUpdate(
+      String id,
+      Optional<PatchOperation> issuerOperation,
+      Optional<PatchOperation> activeOperation) {
     try {
-      User user = userRepository.getUser(id);
-      checkNotIdpPrincipalForScimToken(user);
-      Boolean value = operation.getValues(Boolean.class).get(0);
-      if (Boolean.FALSE.equals(value)) {
-        checkNotMetastoreOwner(user);
+      User user = changeableUser(id);
+      UpdateUser.UpdateUserBuilder updateUser = UpdateUser.builder();
+      if (activeOperation.isPresent()) {
+        Boolean value = activeOperation.get().getValues(Boolean.class).get(0);
+        if (Boolean.FALSE.equals(value)) {
+          checkNotMetastoreOwner(user);
+        }
+        updateUser.active(value);
       }
-      UpdateUser updateUser = UpdateUser.builder().active(value).build();
-      userRepository.updateUser(id, updateUser);
+      if (issuerOperation.isPresent()) {
+        PatchOperation operation = issuerOperation.get();
+        String issuer =
+            operation.getOpType() == PatchOpType.REMOVE ? "" : operation.getValue(String.class);
+        checkMayPin(issuer);
+        updateUser.issuer(issuer);
+      }
+      userRepository.updateUser(id, updateUser.build());
       return HttpResponse.of(HttpStatus.OK);
     } catch (ScimException | JsonProcessingException e) {
       return handleExceptionDuringPatch(e);
     }
+  }
+
+  /** The issuer the resource pins the user to, or null; the caller must be allowed to pin it. */
+  private String pinnedIssuer(UserResource userResource) {
+    String issuer =
+        userResource
+            .getExtensionObjectNode()
+            .path(Scim2Utils.USER_SCHEMA)
+            .path("issuer")
+            .asText(null);
+    if (issuer != null) {
+      checkMayPin(issuer);
+    }
+    return issuer;
+  }
+
+  /**
+   * The admin may pin a user to any issuer. An identity provider may pin its users, which only it
+   * changes, to an issuer its block matches. An empty issuer clears the pin.
+   */
+  private void checkMayPin(String issuer) {
+    String caller = IdentityUtils.callerOwner();
+    if (issuer.isEmpty() || IdentityUtils.ADMIN_OWNER.equals(caller)) {
+      return;
+    }
+    boolean isMatched =
+        serverProperties.getIdentityProviders().stream()
+            .anyMatch(
+                identityProvider ->
+                    identityProvider.name().equals(caller)
+                        && identityProvider.matchesIssuer(issuer));
+    if (!isMatched) {
+      throw new Scim2RuntimeException(
+          new BadRequestException(
+              String.format(
+                  "Issuer %s isn't matched by the issuer of identity provider %s",
+                  issuer, caller)));
+    }
+  }
+
+  /** The admin sees every user; an IdP sees only its own. */
+  private static boolean isVisible(User user, String caller) {
+    return IdentityUtils.ADMIN_OWNER.equals(caller) || caller.equals(user.getOwner());
+  }
+
+  /** The user, if {@code caller} may see it; another owner's user is not found for an IdP. */
+  private User visibleUser(String id, String caller) {
+    User user = userRepository.getUser(id);
+    if (!isVisible(user, caller)) {
+      throw new BaseException(ErrorCode.NOT_FOUND, "User not found: " + id);
+    }
+    return user;
+  }
+
+  /** The user, if the caller owns it and may change it. */
+  private User changeableUser(String id) {
+    String caller = IdentityUtils.callerOwner();
+    User user = visibleUser(id, caller);
+    checkNotIdpPrincipalForScimToken(user);
+    if (!caller.equals(user.getOwner())) {
+      throw new BaseException(
+          ErrorCode.PERMISSION_DENIED,
+          "User " + user.getEmail() + " is managed by identity provider " + user.getOwner());
+    }
+    return user;
   }
 
   // With authorization disabled, every authorize() call returns true, so the owner check only
@@ -259,8 +363,9 @@ public class Scim2UserService implements ScimService {
   }
 
   // Only the admin changes an IdP principal: with a SCIM token, one IdP could lock out or revive
-  // another IdP's principal, or its own. SCIM tokens are honored only with authorization
-  // enabled.
+  // another IdP's principal, or its own. A principal is a user the admin owns (bin/uc-admin-token
+  // refuses others), so a SCIM token already gets 404 for it; this keeps the rule for a principal
+  // row an IdP owns. SCIM tokens are honored only with authorization enabled.
   private void checkNotIdpPrincipalForScimToken(User user) {
     if (!serverProperties.isAuthorizationEnabled()) {
       return;
@@ -269,49 +374,6 @@ public class Scim2UserService implements ScimService {
       throw new BaseException(
           ErrorCode.PERMISSION_DENIED,
           "An IdP principal can't be changed with a SCIM token: " + user.getEmail());
-    }
-  }
-
-  // Token exchange resolves an OAuth client to the user with that external id, so a SCIM token
-  // that relinks an existing user could take it over. A null external id leaves it unchanged.
-  // Okta's PUT resends the external id it set.
-  // TODO(#2202): replace with the owner check (an IdP edits only rows it owns).
-  private void checkExternalIdUnchangedForScimToken(User user, String externalId) {
-    if (!serverProperties.isAuthorizationEnabled()) {
-      return;
-    }
-    if (IdentityUtils.isScimToken()
-        && externalId != null
-        && !externalId.equals(user.getExternalId())) {
-      throw new BaseException(
-          ErrorCode.PERMISSION_DENIED,
-          "A SCIM token can't change the external id of a user: " + user.getEmail());
-    }
-  }
-
-  // Token exchange signs in a user by email, so a SCIM token that changes a user's email could
-  // take it over. The match is exact, so a case variant is refused, and so are emails with no
-  // primary value. A PUT that sends the stored email again as the primary email, or sends no
-  // emails, is accepted: Okta's PUT resends the email it set. PATCH changes only active.
-  // TODO(#2202): replace with the owner check (an IdP edits only rows it owns).
-  private void checkEmailUnchangedForScimToken(User user, UserResource userResource) {
-    if (!serverProperties.isAuthorizationEnabled()) {
-      return;
-    }
-    List<Email> emails = userResource.getEmails();
-    if (!IdentityUtils.isScimToken() || emails == null || emails.isEmpty()) {
-      return;
-    }
-    String primaryEmail =
-        emails.stream()
-            .filter(email -> email != null && Boolean.TRUE.equals(email.getPrimary()))
-            .findFirst()
-            .map(Email::getValue)
-            .orElse(null);
-    if (!Objects.equals(primaryEmail, user.getEmail())) {
-      throw new BaseException(
-          ErrorCode.PERMISSION_DENIED,
-          "A SCIM token can't change the email of a user: " + user.getEmail());
     }
   }
 

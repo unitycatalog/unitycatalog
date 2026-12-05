@@ -4,6 +4,7 @@ import static io.unitycatalog.server.security.SecurityContext.Issuers.INTERNAL;
 
 import com.auth0.jwt.JWT;
 import com.auth0.jwt.JWTVerifier;
+import com.auth0.jwt.interfaces.Claim;
 import com.auth0.jwt.interfaces.DecodedJWT;
 import com.linecorp.armeria.common.Cookie;
 import com.linecorp.armeria.common.HttpHeaderNames;
@@ -20,8 +21,11 @@ import io.unitycatalog.server.exception.AuthorizationException;
 import io.unitycatalog.server.exception.BaseException;
 import io.unitycatalog.server.exception.ErrorCode;
 import io.unitycatalog.server.persist.Repositories;
+import io.unitycatalog.server.persist.TokenRevocationRepository;
 import io.unitycatalog.server.persist.UserRepository;
+import io.unitycatalog.server.persist.dao.UserDAO;
 import io.unitycatalog.server.persist.model.UserLink;
+import io.unitycatalog.server.persist.utils.TransactionManager;
 import io.unitycatalog.server.security.IdentityProvider;
 import io.unitycatalog.server.security.JwtClaim;
 import io.unitycatalog.server.security.JwtTokenType;
@@ -29,14 +33,17 @@ import io.unitycatalog.server.security.SecurityContext;
 import io.unitycatalog.server.security.SubjectClaim;
 import io.unitycatalog.server.utils.JwksOperations;
 import io.unitycatalog.server.utils.ServerProperties;
+import io.unitycatalog.server.utils.WildcardAllowlist;
+import java.time.Instant;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
+import java.util.UUID;
 import java.util.function.Function;
-import java.util.function.Supplier;
 import java.util.stream.Collectors;
 import org.apache.commons.lang3.EnumUtils;
+import org.hibernate.SessionFactory;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -54,10 +61,11 @@ import org.slf4j.LoggerFactory;
  * checks pass, the request is allowed to continue.
  *
  * <p>In {@code external} authentication mode the decorator also accepts an access token from a
- * configured identity provider, by its exact issuer: the signature (the issuer's JWKS), expiry and
- * audience are checked, and the token's subject claim finds the user linked to it. The first call
- * links the enabled row with the token's {@code email}; later calls match the link only. The
- * server's own ACCESS tokens are refused; its SERVICE and SCIM tokens still work.
+ * configured identity provider, by its issuer (exact, or a pattern with {@code *}): the signature
+ * (the issuer's JWKS), expiry and audience are checked, and the token's subject claim finds the
+ * user linked to it. The first call links the enabled row with the token's {@code email}; later
+ * calls match the link only. The server's own ACCESS tokens are refused; its SERVICE and SCIM
+ * tokens still work.
  *
  * <p>The decoded token is also added to the request attributes so it can be referenced by the
  * request if needed.
@@ -66,12 +74,15 @@ public class AuthDecorator implements DecoratingHttpServiceFunction {
 
   private static final Logger LOGGER = LoggerFactory.getLogger(AuthDecorator.class);
   private final UserRepository userRepository;
+  private final TokenRevocationRepository tokenRevocationRepository;
+  private final SessionFactory sessionFactory;
 
   public static final String UC_TOKEN_KEY = "UC_TOKEN";
 
   private static final String BEARER_PREFIX = "Bearer ";
 
   private static final String EMAIL_CLAIM = "email";
+  private static final String EMAIL_VERIFIED_CLAIM = "email_verified";
 
   /** The only paths that accept a SCIM token. */
   private static final String SCIM_PATH_PREFIX = "/api/1.0/unity-control/scim2/";
@@ -88,23 +99,39 @@ public class AuthDecorator implements DecoratingHttpServiceFunction {
 
   private final JwksOperations jwksOperations;
   private final boolean isExternalAuthentication;
-  // Empty in internal mode.
+  private final boolean isAcceptingInternalTokens;
+  // Empty in internal mode. The issuers without a * by issuer, the others with their pattern.
   private final Map<String, IdentityProvider> identityProvidersByIssuer;
+  private final Map<IdentityProvider, WildcardAllowlist> identityProvidersByPattern;
 
   public AuthDecorator(
       SecurityContext securityContext,
       Repositories repositories,
       ServerProperties serverProperties) {
     this.jwksOperations =
-        new JwksOperations(securityContext, serverProperties.getAllowedJwksUris());
+        new JwksOperations(
+            securityContext,
+            serverProperties.getAllowedJwksUris(),
+            serverProperties.getJwksCacheSize());
     this.userRepository = repositories.getUserRepository();
+    this.tokenRevocationRepository = repositories.getTokenRevocationRepository();
+    this.sessionFactory = repositories.getSessionFactory();
     this.isExternalAuthentication = serverProperties.isExternalAuthentication();
+    this.isAcceptingInternalTokens = serverProperties.isAcceptingInternalTokens();
     List<IdentityProvider> identityProviders =
         isExternalAuthentication ? serverProperties.getIdentityProviders() : List.of();
     // A HashMap, so a token without an issuer finds none.
     this.identityProvidersByIssuer =
         identityProviders.stream()
+            .filter(provider -> provider.issuer().indexOf('*') < 0)
             .collect(Collectors.toMap(IdentityProvider::issuer, Function.identity()));
+    this.identityProvidersByPattern =
+        identityProviders.stream()
+            .filter(provider -> provider.issuer().indexOf('*') >= 0)
+            .collect(
+                Collectors.toMap(
+                    Function.identity(),
+                    provider -> WildcardAllowlist.forAllowedIssuers(provider.issuer())));
   }
 
   @Override
@@ -131,7 +158,7 @@ public class AuthDecorator implements DecoratingHttpServiceFunction {
 
     LOGGER.debug("Validating access-token for issuer: {} and keyId: {}", issuer, keyId);
 
-    IdentityProvider identityProvider = identityProvidersByIssuer.get(issuer);
+    IdentityProvider identityProvider = identityProviderOf(issuer);
     if (identityProvider != null) {
       decodedJWT = jwksOperations.verifierForIssuerAndKey(issuer, keyId, alg).verify(decodedJWT);
       User user = linkedUser(identityProvider, decodedJWT);
@@ -146,11 +173,11 @@ public class AuthDecorator implements DecoratingHttpServiceFunction {
 
     // Internal tokens don't need audience validation
     JWTVerifier jwtVerifier = jwksOperations.verifierForIssuerAndKey(issuer, keyId, alg);
-    decodedJWT = jwtVerifier.verify(decodedJWT);
-    JwtTokenType type = validateTypeAndExpiry(decodedJWT);
+    DecodedJWT verifiedJWT = jwtVerifier.verify(decodedJWT);
+    JwtTokenType type = validateTypeAndExpiry(verifiedJWT);
     // In external mode people and machines send their IdP's tokens; only the bootstrap admin's
     // SERVICE token and IdP principals' SCIM tokens come from this server.
-    if (isExternalAuthentication && type == JwtTokenType.ACCESS) {
+    if (isExternalAuthentication && !isAcceptingInternalTokens && type == JwtTokenType.ACCESS) {
       throw new AuthorizationException(
           ErrorCode.UNAUTHENTICATED,
           "Access tokens from this server are not accepted in external authentication mode; send"
@@ -163,28 +190,50 @@ public class AuthDecorator implements DecoratingHttpServiceFunction {
           "A SCIM token is accepted only under " + SCIM_PATH_PREFIX + ".");
     }
 
-    String subject = decodedJWT.getSubject();
+    String subject = verifiedJWT.getSubject();
+    UUID jti = parseJti(verifiedJWT);
 
     // A SCIM token names its principal by the user's id, other tokens by email.
-    User user =
-        findUser(
-            subject,
-            () ->
-                isScimToken
-                    ? userRepository.getUser(subject)
-                    : userRepository.getUserByEmail(subject));
-    if (user == null
-        || user.getState() != User.StateEnum.ENABLED
+    UserDAO userDAO = findUserUnlessRevoked(jti, subject, isScimToken);
+    // The token may have expired, and its revocation row been purged, during the lookup above, so
+    // check the expiry again. A purged row has expired, so this rejects it.
+    jwtVerifier.verify(verifiedJWT);
+    if (userDAO == null
+        || userDAO.toUser().getState() != User.StateEnum.ENABLED
         // Only a SCIM token acts as an IdP principal, and a SCIM token only as one.
-        || isScimToken != (user.getIdpName() != null)) {
+        || isScimToken != (userDAO.getIdpName() != null)) {
       throw new AuthorizationException(ErrorCode.PERMISSION_DENIED, "User not allowed: " + subject);
     }
 
     LOGGER.debug("Access allowed for subject: {}", subject);
 
-    ctx.setAttr(DECODED_JWT_ATTR, decodedJWT);
+    ctx.setAttr(DECODED_JWT_ATTR, verifiedJWT);
 
     return delegate.serve(ctx, req);
+  }
+
+  /**
+   * Returns the block whose issuer is {@code issuer}, else the one whose issuer pattern matches it,
+   * or null if there is none.
+   *
+   * @throws AuthorizationException if more than one pattern matches
+   */
+  private IdentityProvider identityProviderOf(String issuer) {
+    IdentityProvider exact = identityProvidersByIssuer.get(issuer);
+    if (exact != null || issuer == null) {
+      return exact;
+    }
+    List<IdentityProvider> matching =
+        identityProvidersByPattern.entrySet().stream()
+            .filter(entry -> entry.getValue().isAllowed(issuer))
+            .map(Map.Entry::getKey)
+            .toList();
+    if (matching.size() > 1) {
+      throw new AuthorizationException(
+          ErrorCode.UNAUTHENTICATED,
+          "Access token's issuer matches more than one identity provider.");
+    }
+    return matching.isEmpty() ? null : matching.get(0);
   }
 
   /**
@@ -196,13 +245,26 @@ public class AuthDecorator implements DecoratingHttpServiceFunction {
     if (jwt.getExpiresAt() == null) {
       throw new AuthorizationException(ErrorCode.UNAUTHENTICATED, "Access token has no expiry.");
     }
+    String tokenType = identityProvider.tokenType();
+    if (tokenType != null && !tokenType.equals(jwt.getType())) {
+      throw new AuthorizationException(
+          ErrorCode.UNAUTHENTICATED,
+          String.format(
+              "Access token type is %s, not %s",
+              jwt.getType() == null ? "none" : jwt.getType(), tokenType));
+    }
     // java-jwt returns null for a missing or empty aud.
     List<String> audience = jwt.getAudience();
     if (audience == null || !audience.contains(identityProvider.audience())) {
       throw new AuthorizationException(ErrorCode.UNAUTHENTICATED, "Invalid audience");
     }
+    String requiredScope = identityProvider.requiredScope();
+    if (requiredScope != null && !hasScope(jwt, requiredScope)) {
+      throw new AuthorizationException(
+          ErrorCode.UNAUTHENTICATED, "Access token lacks scope " + requiredScope);
+    }
     SubjectClaim subjectClaim = identityProvider.subjectClaim();
-    UserLink link = subjectClaim.linkOf(identityProvider.issuer(), jwt);
+    UserLink link = subjectClaim.linkOf(jwt.getIssuer(), jwt);
     if (link == null) {
       throw new AuthorizationException(
           ErrorCode.UNAUTHENTICATED,
@@ -210,22 +272,7 @@ public class AuthDecorator implements DecoratingHttpServiceFunction {
     }
     User user = userRepository.findLinkedUser(link, jwt.getIssuedAtAsInstant());
     if (user == null) {
-      String email = jwt.getClaim(EMAIL_CLAIM).asString();
-      if (email == null) {
-        throw new AuthorizationException(
-            ErrorCode.UNAUTHENTICATED,
-            "Access token has no email claim to link a user; add one in the identity provider. A"
-                + " token issued before the user's last reactivation is never linked.");
-      }
-      // A concurrent first call may have linked the row first; then the link finds it.
-      user =
-          Optional.ofNullable(userRepository.linkUser(email, link, jwt.getIssuedAtAsInstant()))
-              .orElseGet(() -> userRepository.findLinkedUser(link, jwt.getIssuedAtAsInstant()));
-      // TODO(#2203): with no row for this email, create one owned by this identity provider.
-      if (user == null) {
-        throw new AuthorizationException(ErrorCode.PERMISSION_DENIED, "User not allowed: " + email);
-      }
-      LOGGER.debug("Linked user {} to identity provider {}", email, identityProvider.name());
+      user = linkOnFirstCall(identityProvider, jwt, link);
     }
     // An IdP principal acts only through its SCIM token, even if it was linked before it became
     // one.
@@ -236,19 +283,146 @@ public class AuthDecorator implements DecoratingHttpServiceFunction {
     return user;
   }
 
-  /** Returns the user, or null when there is none; a failed lookup propagates. */
-  private static User findUser(String subject, Supplier<User> lookup) {
-    try {
-      return lookup.get();
-    } catch (BaseException failure) {
-      // A missing user is a denial. Anything other than NOT_FOUND is a server failure, not a
-      // denial; let it propagate.
-      if (failure.getErrorCode() != ErrorCode.NOT_FOUND) {
-        throw failure;
+  /**
+   * Links the enabled, unlinked row of a token that has no link yet: the row with the token's
+   * {@code email}, or, for a machine's token with no email, the row whose external id is the link's
+   * value. A concurrent first call may have linked the row first; then the link finds it.
+   */
+  private User linkOnFirstCall(IdentityProvider identityProvider, DecodedJWT jwt, UserLink link) {
+    Instant issuedAt = jwt.getIssuedAtAsInstant();
+    // A block with an issuer pattern covers many tenants, so it links only the users pinned to the
+    // token's issuer.
+    boolean requiresPin = identityProvider.isIssuerPattern();
+    String email = jwt.getClaim(EMAIL_CLAIM).asString();
+    if (email == null) {
+      User machine =
+          Optional.ofNullable(
+                  userRepository.linkUserByExternalId(link.value(), link, issuedAt, requiresPin))
+              .orElseGet(() -> userRepository.findLinkedUser(link, issuedAt));
+      if (machine == null) {
+        if (userRepository.isIssuedBeforeReactivationByExternalId(link.value(), issuedAt)) {
+          throw reactivatedSince();
+        }
+        if (requiresPin && userRepository.isNotPinnedToByExternalId(link.value(), link.issuer())) {
+          throw notPinned(link.value(), link.issuer());
+        }
+        throw new AuthorizationException(
+            ErrorCode.UNAUTHENTICATED,
+            "Access token has no email claim to link a user; add one in the identity provider.");
       }
-      LOGGER.debug("User not found: {}", subject);
-      return null;
+      LOGGER.debug(
+          "Linked machine {} to identity provider {}", link.value(), identityProvider.name());
+      return machine;
     }
+    // Only the first link reads it; an IdP that omits the claim still links.
+    Claim emailVerified = jwt.getClaim(EMAIL_VERIFIED_CLAIM);
+    if (!emailVerified.isMissing()
+        && !Boolean.TRUE.equals(emailVerified.asBoolean())
+        && !"true".equals(emailVerified.asString())) {
+      throw new AuthorizationException(
+          ErrorCode.UNAUTHENTICATED,
+          "Access token's email is not verified; verify it in the identity provider.");
+    }
+    User user =
+        Optional.ofNullable(userRepository.linkUser(email, link, issuedAt, requiresPin))
+            .orElseGet(() -> userRepository.findLinkedUser(link, issuedAt));
+    // TODO(#2203): with no row for this email, create one owned by this identity provider.
+    if (user == null) {
+      if (userRepository.isIssuedBeforeReactivation(email, issuedAt)) {
+        throw reactivatedSince();
+      }
+      if (requiresPin && userRepository.isNotPinnedTo(email, link.issuer())) {
+        throw notPinned(email, link.issuer());
+      }
+      throw new AuthorizationException(ErrorCode.PERMISSION_DENIED, "User not allowed: " + email);
+    }
+    LOGGER.debug("Linked user {} to identity provider {}", email, identityProvider.name());
+    return user;
+  }
+
+  private static AuthorizationException notPinned(String user, String issuer) {
+    return new AuthorizationException(
+        ErrorCode.PERMISSION_DENIED,
+        String.format("User %s isn't pinned to issuer %s", user, issuer));
+  }
+
+  private static AuthorizationException reactivatedSince() {
+    return new AuthorizationException(
+        ErrorCode.UNAUTHENTICATED,
+        "Access token was issued before this user was reactivated; get a new token.");
+  }
+
+  /**
+   * Whether {@code scope} is in {@code scp} (an array or a space-separated string), in {@code
+   * scope} (a space-separated string) or in {@code roles} (an array, where Entra puts application
+   * permissions).
+   */
+  private static boolean hasScope(DecodedJWT jwt, String scope) {
+    List<String> scp = jwt.getClaim("scp").asList(String.class);
+    List<String> roles = jwt.getClaim("roles").asList(String.class);
+    return (scp != null ? scp : spaceSeparated(jwt.getClaim("scp"))).contains(scope)
+        || spaceSeparated(jwt.getClaim("scope")).contains(scope)
+        || (roles != null && roles.contains(scope));
+  }
+
+  private static List<String> spaceSeparated(Claim claim) {
+    String value = claim.asString();
+    return value == null ? List.of() : List.of(value.split("\\s+"));
+  }
+
+  /**
+   * Checks token revocation and looks up the user in one transaction. This runs on every
+   * authenticated request, so sharing one session keeps the auth path to a single connection
+   * checkout.
+   *
+   * @param jti the token's JWT ID
+   * @param subject the token's subject: the user's email, or for a SCIM token the user's id
+   * @param isScimToken whether {@code subject} is a user id
+   * @return the user, or {@code null} if there is none
+   * @throws AuthorizationException with {@code UNAUTHENTICATED} if the token has been revoked
+   * @throws BaseException if the database fails, without the database's message, which the error
+   *     handler logs with the cause
+   */
+  private UserDAO findUserUnlessRevoked(UUID jti, String subject, boolean isScimToken) {
+    try {
+      return TransactionManager.executeWithTransaction(
+          sessionFactory,
+          session -> {
+            if (tokenRevocationRepository.isRevoked(session, jti)) {
+              throw new AuthorizationException(
+                  ErrorCode.UNAUTHENTICATED, "Access token has been revoked.");
+            }
+            return isScimToken
+                ? userRepository.getUserById(session, subject)
+                : userRepository.getUserByEmail(session, subject);
+          },
+          "Failed to authorize request",
+          /* readOnly= */ true);
+    } catch (AuthorizationException e) {
+      throw e;
+    } catch (BaseException e) {
+      throw TokenRevocationRepository.withoutDatabaseMessage(e, "Failed to authorize request");
+    }
+  }
+
+  /**
+   * Returns the token's jti as a UUID. Tokens this server issues always carry a UUID jti, so a
+   * missing or malformed one means the token is not one we issued.
+   *
+   * @param verifiedJWT a token whose signature has already been verified
+   * @return the token's jti
+   * @throws AuthorizationException with {@code UNAUTHENTICATED} if the jti is missing or not a UUID
+   */
+  static UUID parseJti(DecodedJWT verifiedJWT) {
+    String jti = verifiedJWT.getId();
+    if (jti != null) {
+      try {
+        return UUID.fromString(jti);
+      } catch (IllegalArgumentException e) {
+        LOGGER.debug("Access token has a non-UUID jti: {}", jti);
+      }
+    }
+    throw new AuthorizationException(ErrorCode.UNAUTHENTICATED, "Invalid access token.");
   }
 
   private static JwtTokenType validateTypeAndExpiry(DecodedJWT jwt) {
