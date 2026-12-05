@@ -78,9 +78,11 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
+import java.util.function.Supplier;
 import java.util.stream.Stream;
 import org.apache.iceberg.MetadataUpdate;
 import org.apache.iceberg.PartitionSpec;
+import org.apache.iceberg.RetryableValidationException;
 import org.apache.iceberg.SortOrder;
 import org.apache.iceberg.TableMetadata;
 import org.apache.iceberg.UpdateRequirement;
@@ -92,6 +94,7 @@ import org.apache.iceberg.exceptions.CommitFailedException;
 import org.apache.iceberg.exceptions.NamespaceNotEmptyException;
 import org.apache.iceberg.exceptions.NoSuchTableException;
 import org.apache.iceberg.exceptions.NoSuchViewException;
+import org.apache.iceberg.exceptions.ValidationException;
 import org.apache.iceberg.rest.Endpoint;
 import org.apache.iceberg.rest.RESTCatalogProperties;
 import org.apache.iceberg.rest.RESTCatalogProperties.SnapshotMode;
@@ -124,6 +127,9 @@ public class IcebergRestCatalogService extends AuthorizedService implements Regi
 
   /** Query-parameter spellings of a boolean, lowercased; the set Armeria itself converts. */
   private static final Set<String> BOOLEAN_SPELLINGS = Set.of("true", "false", "1", "0");
+
+  /** Stands in for the table location while a create request's metadata is validated. */
+  private static final String VALIDATION_LOCATION = "file:/unitycatalog-create-validation";
 
   private static final List<Endpoint> READ_ENDPOINTS =
       List.of(
@@ -537,6 +543,18 @@ public class IcebergRestCatalogService extends AuthorizedService implements Regi
           CreateTableRequest request) {
     serverProperties.checkIcebergTableEnabled();
     request.validate();
+    Map<String, String> properties = request.properties() == null ? Map.of() : request.properties();
+    PartitionSpec spec = request.spec() == null ? PartitionSpec.unpartitioned() : request.spec();
+    SortOrder writeOrder =
+        request.writeOrder() == null ? SortOrder.unsorted() : request.writeOrder();
+    // Built before the location is known so that metadata Iceberg rejects leaves no staging row.
+    // Iceberg 1.12 requires a location for format v2 metadata, so a placeholder stands in;
+    // setLocation below replaces it before anything is written.
+    TableMetadata withoutLocation =
+        rejectInvalidMetadata(
+            () ->
+                TableMetadata.newTableMetadata(
+                    request.schema(), spec, writeOrder, VALIDATION_LOCATION, properties));
     NormalizedURL location;
     TableType tableType;
     if (request.location() == null || request.location().isEmpty()) {
@@ -557,13 +575,9 @@ public class IcebergRestCatalogService extends AuthorizedService implements Regi
       LocalStorageLocationValidator.validateLocalLocation(
           location, serverProperties, externalLocationUtils);
     }
-    Map<String, String> properties = request.properties() == null ? Map.of() : request.properties();
-    PartitionSpec spec = request.spec() == null ? PartitionSpec.unpartitioned() : request.spec();
-    SortOrder writeOrder =
-        request.writeOrder() == null ? SortOrder.unsorted() : request.writeOrder();
+    // The first build validated everything but the location, which setLocation only records.
     TableMetadata tableMetadata =
-        TableMetadata.newTableMetadata(
-            request.schema(), spec, writeOrder, location.toString(), properties);
+        TableMetadata.buildFrom(withoutLocation).setLocation(location.toString()).build();
 
     if (request.stageCreate()) {
       // The permanent table is not registered and no metadata file is written. Managed creates
@@ -682,11 +696,25 @@ public class IcebergRestCatalogService extends AuthorizedService implements Regi
     NormalizedURL tableLocation = NormalizedURL.from(state.storageLocation());
     NormalizedURL metadataLocation = NormalizedURL.from(state.metadataLocation());
     TableMetadata base = metadataService.readTableMetadata(metadataLocation, tableLocation);
-    request.requirements().forEach(requirement -> requirement.validate(base));
+    try {
+      request.requirements().forEach(requirement -> requirement.validate(base));
+    } catch (ValidationException e) {
+      // A requirement that only applies to a view. A stale requirement throws
+      // CommitFailedException, which stays a 409.
+      throw new BadRequestException(e, "Invalid table requirement: %s", e.getMessage());
+    }
 
-    TableMetadata.Builder builder = TableMetadata.buildFrom(base);
-    request.updates().forEach(update -> update.applyTo(builder));
-    TableMetadata updatedWithoutLocation = builder.build();
+    TableMetadata updatedWithoutLocation;
+    try {
+      updatedWithoutLocation = applyUpdates(TableMetadata.buildFrom(base), request);
+    } catch (RetryableValidationException e) {
+      // The update carries table state, such as a sequence number, that another commit has moved
+      // past since the caller read the table. A CommitFailedException makes an Iceberg client
+      // refresh and retry, as Iceberg's reference catalog answers it.
+      throw new CommitFailedException(e, "Validation failed, please retry: %s", e.getMessage());
+    } catch (ValidationException | IllegalStateException e) {
+      throw invalidMetadata(e);
+    }
     if (updatedWithoutLocation.changes().isEmpty()) {
       // No-op update: requirements were validated, but there is no new metadata file or DAO write.
       return LoadTableResponse.builder()
@@ -724,6 +752,7 @@ public class IcebergRestCatalogService extends AuthorizedService implements Regi
       deleteMetadataIfRejected(e, newMetadataLocation, tableLocation);
       throw e;
     }
+    metadataService.deleteRemovedMetadataFiles(base, updated, tableLocation);
 
     return LoadTableResponse.builder()
         .withTableMetadata(updated)
@@ -757,6 +786,48 @@ public class IcebergRestCatalogService extends AuthorizedService implements Regi
         "Keeping Iceberg metadata file {}: the commit that wrote it may have succeeded ({})",
         metadataLocation,
         failure.toString());
+  }
+
+  /**
+   * Applies a commit's updates to {@code builder} and builds the result.
+   *
+   * @param builder the builder of the table metadata the commit produces
+   * @param request the commit whose updates are applied
+   * @return the table metadata the updates produce
+   * @throws BadRequestException if an update applies only to a view
+   */
+  private static TableMetadata applyUpdates(
+      TableMetadata.Builder builder, UpdateTableRequest request) {
+    for (MetadataUpdate update : request.updates()) {
+      if (update instanceof MetadataUpdate.AddViewVersion
+          || update instanceof MetadataUpdate.SetCurrentViewVersion) {
+        throw new BadRequestException(
+            "Invalid table update: %s applies only to a view", update.getClass().getSimpleName());
+      }
+      update.applyTo(builder);
+    }
+    return builder.build();
+  }
+
+  /**
+   * Builds table metadata from a request, answering metadata Iceberg rejects as a bad request. Only
+   * metadata built from the request goes through this: metadata read from storage that fails
+   * validation is a server error, not the caller's.
+   *
+   * @param build builds the metadata from the request
+   * @return the metadata {@code build} returns
+   * @throws BadRequestException if Iceberg rejects the metadata, with that rejection as its cause
+   */
+  private static TableMetadata rejectInvalidMetadata(Supplier<TableMetadata> build) {
+    try {
+      return build.get();
+    } catch (ValidationException | IllegalStateException e) {
+      throw invalidMetadata(e);
+    }
+  }
+
+  private static BadRequestException invalidMetadata(RuntimeException rejection) {
+    return new BadRequestException(rejection, "Invalid table metadata: %s", rejection.getMessage());
   }
 
   /**
@@ -861,8 +932,7 @@ public class IcebergRestCatalogService extends AuthorizedService implements Regi
     // buildFromEmpty(int) seeds the requested version; the no-arg overload uses the default.
     TableMetadata.Builder builder =
         formatVersion.map(TableMetadata::buildFromEmpty).orElseGet(TableMetadata::buildFromEmpty);
-    request.updates().forEach(update -> update.applyTo(builder));
-    TableMetadata tableMetadata = builder.build();
+    TableMetadata tableMetadata = rejectInvalidMetadata(() -> applyUpdates(builder, request));
     if (tableMetadata.location() == null || tableMetadata.location().isEmpty()) {
       throw new BadRequestException(
           "Create commit for %s must include a set-location update", fullName);

@@ -124,7 +124,7 @@ class ManagedTableCleanupTaskTest {
     Path localData = Path.of(local.getUrl()).resolve("part-00000");
     Files.createDirectories(localData.getParent());
     Files.writeString(localData, "data");
-    Date beforeDrop = new Date();
+    Date beforeDrop = databaseNow();
     repositories.getTableRepository().deleteTable(CATALOG + "." + SCHEMA + ".local_table");
     assertDroppedWithTask(local, beforeDrop);
     assertThat(localData).exists();
@@ -132,13 +132,13 @@ class ManagedTableCleanupTaskTest {
     TableInfoDAO s3 =
         createTable(
             "s3_table", TableType.MANAGED, id -> "s3://bucket/root/unused/../tables/" + id + "///");
-    beforeDrop = new Date();
+    beforeDrop = databaseNow();
     repositories.getTableRepository().deleteTable(CATALOG, SCHEMA, "s3_table");
     assertDroppedWithTask(s3, beforeDrop);
 
     TableInfoDAO gcs =
         createTable("gcs_table", TableType.MANAGED, id -> "gs://bucket/root/tables/" + id);
-    beforeDrop = new Date();
+    beforeDrop = databaseNow();
     repositories.getTableRepository().deleteTable(CATALOG, SCHEMA, "gcs_table");
     assertDroppedWithTask(gcs, beforeDrop);
 
@@ -148,7 +148,7 @@ class ManagedTableCleanupTaskTest {
               scheme + "_table",
               TableType.MANAGED,
               id -> scheme + "://container@account.dfs.core.windows.net/root/tables/" + id);
-      beforeDrop = new Date();
+      beforeDrop = databaseNow();
       repositories.getTableRepository().deleteTable(CATALOG, SCHEMA, adls.getName());
       assertDroppedWithTask(adls, beforeDrop);
     }
@@ -182,7 +182,7 @@ class ManagedTableCleanupTaskTest {
             "external_cascade",
             TableType.EXTERNAL,
             id -> tempDir.resolve("external").resolve(id.toString()).toString());
-    Date beforeDrop = new Date();
+    Date beforeDrop = databaseNow();
 
     // A force schema drop cascades each child through TableRepository.deleteTable(session, ...),
     // the same entry point a direct drop uses, so managed children still queue a cleanup task and
@@ -619,13 +619,17 @@ class ManagedTableCleanupTaskTest {
     assertThat(task.getResourceType()).isEqualTo(ManagedResourceType.TABLE);
     assertThat(task.getStorageLocation()).isEqualTo(NormalizedURL.normalize(table.getUrl()));
     assertThat(task.getDeletedAt().getTime())
-        .isBetween(beforeDrop.getTime(), System.currentTimeMillis());
+        .isBetween(beforeDrop.getTime(), databaseNow().getTime());
   }
 
   private TableInfoDAO findTable(UUID id) {
     try (var session = sessionFactory.openSession()) {
       return session.get(TableInfoDAO.class, id);
     }
+  }
+
+  private Date databaseNow() {
+    return StorageCleanupTestSupport.databaseNow(sessionFactory);
   }
 
   private StorageCleanupTaskDAO findTask(UUID id) {

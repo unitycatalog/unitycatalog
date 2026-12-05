@@ -37,6 +37,7 @@ public class Repositories {
   private final VolumeRepository volumeRepository;
   private final UserRepository userRepository;
   private final OwnershipRepository ownershipRepository;
+  private final GroupRepository groupRepository;
   private final MetastoreRepository metastoreRepository;
   private final FunctionRepository functionRepository;
   private final ModelRepository modelRepository;
@@ -45,6 +46,7 @@ public class Repositories {
   private final DeltaCommitRepository deltaCommitRepository;
   private final DependencyRepository dependencyRepository;
   private final CleanupTaskRepository storageCleanupTaskRepository;
+  private final TokenRevocationRepository tokenRevocationRepository;
 
   private final KeyMapper keyMapper;
 
@@ -136,6 +138,7 @@ public class Repositories {
     this.userRepository = new UserRepository(this, sessionFactory);
     this.ownershipRepository =
         new OwnershipRepository(userRepository, serverProperties.isAuthorizationEnabled(), auditor);
+    this.groupRepository = new GroupRepository(this, sessionFactory);
     this.metastoreRepository = new MetastoreRepository(this, sessionFactory);
     this.functionRepository = new FunctionRepository(this, sessionFactory);
     this.modelRepository = new ModelRepository(this, sessionFactory, serverProperties);
@@ -146,6 +149,7 @@ public class Repositories {
     this.dependencyRepository = new DependencyRepository();
     CleanupTaskRepository cleanupTasks = new StorageCleanupTaskRepository(sessionFactory);
     this.storageCleanupTaskRepository = auditor.map(a -> a.wrap(cleanupTasks)).orElse(cleanupTasks);
+    this.tokenRevocationRepository = new TokenRevocationRepository(sessionFactory);
 
     // KeyMapper uses all the repositories above.
     this.keyMapper = new KeyMapper(this);

@@ -40,6 +40,8 @@ import io.unitycatalog.server.service.MetastoreService;
 import io.unitycatalog.server.service.ModelService;
 import io.unitycatalog.server.service.PermissionService;
 import io.unitycatalog.server.service.SchemaService;
+import io.unitycatalog.server.service.Scim2DiscoveryService;
+import io.unitycatalog.server.service.Scim2GroupService;
 import io.unitycatalog.server.service.Scim2SelfService;
 import io.unitycatalog.server.service.Scim2UserService;
 import io.unitycatalog.server.service.StagingTableService;
@@ -120,6 +122,11 @@ public class UnityCatalogServer implements AutoCloseable {
   static {
     System.setProperty("log4j.configurationFile", "etc/conf/server.log4j2.properties");
     Configurator.initialize(null, "etc/conf/server.log4j2.properties");
+  }
+
+  /** The context that signs and verifies this server's tokens; for tests. */
+  SecurityContext securityContext() {
+    return securityContext;
   }
 
   private UnityCatalogServer(UnityCatalogServer.Builder unityCatalogServerBuilder) {
@@ -342,15 +349,13 @@ public class UnityCatalogServer implements AutoCloseable {
     cloudCredentialVendor = repositories.getOwnedCloudCredentialVendor().orElse(null);
     // Init metastore
     repositories.getMetastoreRepository().initMetastoreIfNeeded();
-    if (unityCatalogServerBuilder.serverProperties.isS3CompatibleStorageEnabled()) {
-      warnAboutUnreadableSecrets(repositories);
-      if (unityCatalogServerBuilder.serverProperties.getS3CompatibleStaticKeyVending()
-          == ServerProperties.S3CompatibleStaticKeyVending.STATIC_KEY) {
-        LOGGER.warn(
-            "{}=static-key: clients get the key pair of s3_compatible credentials without"
-                + " assume_role, which is not scoped to the requested path or privilege",
-            ServerProperties.Property.S3_COMPATIBLE_STATIC_KEY_VENDING.getKey());
-      }
+    warnAboutUnreadableSecrets(repositories);
+    if (unityCatalogServerBuilder.serverProperties.getS3CompatibleStaticKeyVending()
+        == ServerProperties.S3CompatibleStaticKeyVending.STATIC_KEY) {
+      LOGGER.warn(
+          "{}=static-key: clients get the key pair of s3_compatible_access_key credentials"
+              + " without role_arn, which is not scoped to the requested path or privilege",
+          ServerProperties.Property.S3_COMPATIBLE_STATIC_KEY_VENDING.getKey());
     }
     // Init authorizer
     authorizer =
@@ -498,7 +503,9 @@ public class UnityCatalogServer implements AutoCloseable {
     armeriaServerBuilder
         .annotate("auth", new AuthService(securityContext, serverProperties, repositories))
         .annotate("scim2/Users", new Scim2UserService(authorizer, repositories, serverProperties))
+        .annotate("scim2/Groups", new Scim2GroupService(authorizer, repositories))
         .annotate("scim2/Me", new Scim2SelfService(authorizer, repositories))
+        .annotate("scim2", new Scim2DiscoveryService())
         .annotate("permissions", new PermissionService(authorizer, repositories, serverProperties))
         .annotate("catalogs", new CatalogService(authorizer, repositories, serverProperties))
         .annotate("schemas", schemaService)
@@ -752,15 +759,14 @@ public class UnityCatalogServer implements AutoCloseable {
     }
 
     /**
-     * Sets the folder for the {@code token.txt} the server writes when constructed and, unless
-     * {@code server.token-signing-private-key-file} is set, the signing keys, which the server
-     * creates if missing. Defaults to {@code etc/conf}; tests pass their own folder so concurrent
-     * servers do not share these files.
+     * Sets the folder for the signing keys the server keeps, and creates if missing, when {@code
+     * server.token-signing-private-key-file} is not set. Defaults to {@code etc/conf}; tests pass
+     * their own folder so concurrent servers do not share these files.
      *
      * <p>Only these files move: {@code server.properties}, {@code hibernate.properties} and the
      * log4j configuration are still read from {@code etc/conf}.
      *
-     * @param configurationFolder the folder for {@code token.txt} and any server-kept signing keys
+     * @param configurationFolder the folder for the server-kept signing keys
      * @return this builder
      */
     public UnityCatalogServer.Builder configurationFolder(Path configurationFolder) {

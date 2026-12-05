@@ -1,18 +1,20 @@
 package io.unitycatalog.server.migrate;
 
+import static io.unitycatalog.server.security.SecurityContext.Issuers.INTERNAL;
 import static io.unitycatalog.server.utils.TestUtils.createApiClient;
 
 import io.unitycatalog.client.ApiClient;
 import io.unitycatalog.server.UnityCatalogServer;
 import io.unitycatalog.server.base.ServerConfig;
 import io.unitycatalog.server.persist.utils.HibernateConfigurator;
+import io.unitycatalog.server.security.SecurityConfiguration;
+import io.unitycatalog.server.security.SecurityContext;
 import io.unitycatalog.server.testdatabase.TestDatabase;
 import io.unitycatalog.server.utils.ServerProperties;
 import io.unitycatalog.server.utils.ServerProperties.Property;
 import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.net.ServerSocket;
-import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.Properties;
 
@@ -25,23 +27,36 @@ final class TestServer implements AutoCloseable {
 
   private final UnityCatalogServer server;
   private final int port;
+  private final Path configurationFolder;
 
-  private TestServer(UnityCatalogServer server, int port) {
+  private TestServer(UnityCatalogServer server, int port, Path configurationFolder) {
     this.server = server;
     this.port = port;
+    this.configurationFolder = configurationFolder;
   }
 
-  /** Starts the server on {@code db}, with its table storage under {@code storageRoot}. */
-  static TestServer start(TestDatabase db, Path storageRoot) {
-    return start(db, db.hibernateProperties(), storageRoot);
+  /**
+   * Starts the server on {@code db}, with its table storage under {@code storageRoot}.
+   *
+   * @param db the database to run on
+   * @param storageRoot the root of the server's table storage
+   * @param configurationFolder the folder for the server's signing keys and {@code token.txt},
+   *     instead of the shared {@code etc/conf}
+   * @return the started server
+   */
+  static TestServer start(TestDatabase db, Path storageRoot, Path configurationFolder) {
+    return start(db, db.hibernateProperties(), storageRoot, configurationFolder);
   }
 
   /** The same, with the given Hibernate properties for {@code db}. */
-  static TestServer start(TestDatabase db, Properties hibernateProperties, Path storageRoot) {
-    return start(db.openHibernateConfigurator(hibernateProperties), storageRoot);
+  static TestServer start(
+      TestDatabase db, Properties hibernateProperties, Path storageRoot, Path configurationFolder) {
+    return start(
+        db.openHibernateConfigurator(hibernateProperties), storageRoot, configurationFolder);
   }
 
-  private static TestServer start(HibernateConfigurator configurator, Path storageRoot) {
+  private static TestServer start(
+      HibernateConfigurator configurator, Path storageRoot, Path configurationFolder) {
     try {
       int port;
       try (ServerSocket socket = new ServerSocket(0)) {
@@ -57,6 +72,7 @@ final class TestServer implements AutoCloseable {
               .port(port)
               .serverProperties(new ServerProperties(properties))
               .hibernateConfigurator(configurator)
+              .configurationFolder(configurationFolder)
               .build();
       try {
         server.start();
@@ -64,20 +80,22 @@ final class TestServer implements AutoCloseable {
         server.close();
         throw t;
       }
-      return new TestServer(server, port);
+      return new TestServer(server, port, configurationFolder);
     } catch (IOException e) {
       throw new UncheckedIOException(e);
     }
   }
 
-  /** A client for this server, authenticated with the server's own service token. */
+  /** A client for this server, authenticated with an admin token signed with the server's key. */
   ApiClient apiClient() {
-    try {
-      String token = Files.readString(Path.of("etc/conf/token.txt")).trim();
-      return createApiClient(new ServerConfig("http://localhost:" + port, token));
-    } catch (IOException e) {
-      throw new UncheckedIOException(e);
-    }
+    String token =
+        new SecurityContext(
+                configurationFolder,
+                new SecurityConfiguration(configurationFolder),
+                "server",
+                INTERNAL)
+            .createServiceToken();
+    return createApiClient(new ServerConfig("http://localhost:" + port, token));
   }
 
   @Override
