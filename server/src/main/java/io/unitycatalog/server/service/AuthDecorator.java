@@ -24,10 +24,13 @@ import io.unitycatalog.server.persist.TokenRevocationRepository;
 import io.unitycatalog.server.persist.UserRepository;
 import io.unitycatalog.server.persist.dao.UserDAO;
 import io.unitycatalog.server.persist.utils.TransactionManager;
+import io.unitycatalog.server.security.JwtClaim;
+import io.unitycatalog.server.security.JwtTokenType;
 import io.unitycatalog.server.security.SecurityContext;
 import io.unitycatalog.server.utils.JwksOperations;
 import java.util.Set;
 import java.util.UUID;
+import org.apache.commons.lang3.EnumUtils;
 import org.hibernate.SessionFactory;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -38,8 +41,9 @@ import org.slf4j.LoggerFactory;
  * <p>This decorator accepts an Authorization header with a Bearer token, or a UC_TOKEN cookie when
  * no Bearer token is present. Cookie requests other than GET, HEAD, and OPTIONS require
  * X-Requested-With: XMLHttpRequest. The token is verified to be from the "internal" issuer and the
- * token signature is checked against the internal issuer key. If all these checks pass, the request
- * is allowed to continue.
+ * token signature is checked against the internal issuer key. The token must carry a known {@code
+ * type}, and an {@code ACCESS} token must carry an expiry; the bootstrap {@code SERVICE} token has
+ * none. If all these checks pass, the request is allowed to continue.
  *
  * <p>The decoded token is also added to the request attributes so it can be referenced by the
  * request if needed.
@@ -100,6 +104,7 @@ public class AuthDecorator implements DecoratingHttpServiceFunction {
     // Internal tokens don't need audience validation
     JWTVerifier jwtVerifier = jwksOperations.verifierForIssuerAndKey(issuer, keyId, alg);
     DecodedJWT verifiedJWT = jwtVerifier.verify(decodedJWT);
+    validateTypeAndExpiry(verifiedJWT);
 
     String subject = verifiedJWT.getSubject();
     UUID jti = parseJti(verifiedJWT);
@@ -169,6 +174,21 @@ public class AuthDecorator implements DecoratingHttpServiceFunction {
       }
     }
     throw new AuthorizationException(ErrorCode.UNAUTHENTICATED, "Invalid access token.");
+  }
+
+  private static void validateTypeAndExpiry(DecodedJWT jwt) {
+    JwtTokenType type =
+        EnumUtils.getEnum(JwtTokenType.class, jwt.getClaim(JwtClaim.TOKEN_TYPE.key()).asString());
+    if (type == null) {
+      throw new AuthorizationException(
+          ErrorCode.UNAUTHENTICATED,
+          "Access token has a missing or unknown type. Get a new token from this server.");
+    }
+    if (type == JwtTokenType.ACCESS && jwt.getExpiresAt() == null) {
+      throw new AuthorizationException(
+          ErrorCode.UNAUTHENTICATED,
+          "Access token has no expiry. Get a new token from this server.");
+    }
   }
 
   private String getAccessTokenFromCookieOrAuthHeader(
