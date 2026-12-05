@@ -10,10 +10,16 @@ public enum SubjectClaim {
   SUB("sub"),
   /**
    * Okta's reserved {@code uid} for a person, else {@code cid} for a machine. A person's token also
-   * carries {@code cid}, so {@code uid} decides. Okta's {@code sub} is an editable mapping and is
-   * never read.
+   * carries {@code cid}, so {@code uid} decides, and {@code cid} counts only when {@code sub}
+   * equals it, as in Okta's client-credentials tokens. Okta's {@code sub} is an editable mapping
+   * and is never used as the link value.
    */
-  OKTA("uid", "cid");
+  OKTA("uid", "cid"),
+  /**
+   * Entra's {@code oid}, the immutable object id of a user or service principal. Entra's {@code
+   * sub} is pairwise per application and is never read.
+   */
+  ENTRA("oid");
 
   private final List<String> claims;
 
@@ -25,7 +31,10 @@ public enum SubjectClaim {
   public UserLink linkOf(String issuer, DecodedJWT jwt) {
     for (String claim : claims) {
       String value = jwt.getClaim(claim).asString();
-      if (value != null && !value.isEmpty()) {
+      boolean isMachineClientId = this == OKTA && claim.equals("cid");
+      if (value != null
+          && !value.isEmpty()
+          && (!isMachineClientId || value.equals(jwt.getSubject()))) {
         return new UserLink(issuer, claim, value);
       }
     }

@@ -1,4 +1,27 @@
 {{- if and .Values.auth.enabled .Values.auth.users -}}
+{{- $users := list }}
+{{- range .Values.auth.users }}
+{{- if not (and (kindIs "string" .email) .email (eq .email (trim .email))) }}
+{{- fail (printf "auth.users[].email is required: set it to a nonempty string with no leading or trailing spaces, not %s" (toJson .email)) }}
+{{- end }}
+{{- if not (or (kindIs "invalid" .name) (kindIs "string" .name)) }}
+{{- fail (printf "auth.users[].name of %s must be a string, not %s" .email (toJson .name)) }}
+{{- end }}
+{{- if not (or (kindIs "invalid" .canCreateCatalogs) (kindIs "bool" .canCreateCatalogs)) }}
+{{- fail (printf "auth.users[].canCreateCatalogs of %s must be true or false without quotes, not %s" .email (toJson .canCreateCatalogs)) }}
+{{- end }}
+{{- $users = append $users (dict "email" .email "name" (.name | default "") "canCreateCatalogs" (.canCreateCatalogs | default false)) }}
+{{- end -}}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: "{{ include "unitycatalog.server.fullname" . }}-create-users"
+  labels: {{- include "unitycatalog.server.labels" . | nindent 4 }}
+data:
+  create-users.sh: |
+    {{- .Files.Get "files/create-users.sh" | required "files/create-users.sh is missing from the chart" | nindent 4 }}
+  users.json: {{ toJson $users | quote }}
+---
 apiVersion: batch/v1
 kind: Job
 metadata:
@@ -22,75 +45,23 @@ spec:
           imagePullPolicy: {{ .Values.server.createUsersJob.image.pullPolicy | quote }}
           command:
             - /bin/sh
-            - -c
-            - |-
-              set -eo pipefail
-
-              apk add --no-cache curl
-              apk add --no-cache jq
-              apk add --no-cache uuidgen
-              apk add --no-cache openssl
-              apk add --no-cache jwt-cli --repository=https://dl-cdn.alpinelinux.org/alpine/edge/testing/
-
-              if [ -f /key/private_key.pem ]; then
-                KEY="/key/private_key.pem"
-              elif [ -f /key/private_key.der ]; then
-                KEY="/key/private_key.der"
-              else
-                echo "Private key not found in /key directory. Exiting."
-                exit 1
-              fi
-
-              # The server requires a token type, and the token expires; the wait loop mints a new one
-              # on each attempt, so it stays valid however long the server takes to start.
-              mint_token() {
-                jwt encode --jti $(uuidgen | tr '[:upper:]' '[:lower:]') --iss internal --sub admin --exp=+1h -P type=SERVICE --alg RS512 --secret "@${KEY}"
-              }
-              TOKEN=$(mint_token)
-
-              until curl --fail-with-body -H "Authorization: Bearer ${TOKEN}" \
-              -X GET "http://{{ include "unitycatalog.server.fullname" . }}:{{ .Values.server.service.port }}/api/1.0/unity-control/scim2/Users" \
-              -H "Content-Type: application/json"
-              do
-                  echo "Waiting for Unity Catalog server API to be available..."
-                  sleep 1
-                  TOKEN=$(mint_token)
-              done
-
-              METASTORE_ID=$(curl --fail-with-body -H "Authorization: Bearer ${TOKEN}" \
-              -X GET "http://{{ include "unitycatalog.server.fullname" . }}:{{ .Values.server.service.port }}/api/2.1/unity-catalog/metastore_summary" \
-              -H "Content-Type: application/json" | jq -e '.metastore_id')
-
-              USERS_RESPONSE=$(curl --fail-with-body -H "Authorization: Bearer ${TOKEN}" \
-                  -X GET "http://{{ include "unitycatalog.server.fullname" $ }}:{{ $.Values.server.service.port }}/api/1.0/unity-control/scim2/Users" \
-                  -H "Content-Type: application/json")
-
-              {{- range $index, $user := .Values.auth.users }}
-              if echo "${USERS_RESPONSE}" | jq -e '.Resources[] | select(.emails[0].value == "{{ $user.email }}")'
-              then
-                  USER_ID=$(echo "${USERS_RESPONSE}" | jq -r '.Resources[] | select(.emails[0].value == "{{ $user.email }}") | .id')
-                  echo "User {{ $user.email }} already exists"
-              else
-                  echo "User {{ $user.email }} is being created"
-                  USER_ID=$(curl --fail-with-body -H "Authorization: Bearer ${TOKEN}" \
-                  -X POST "http://{{ include "unitycatalog.server.fullname" $ }}:{{ $.Values.server.service.port }}/api/1.0/unity-control/scim2/Users" \
-                  -H "Content-Type: application/json" \
-                  -d '{"displayName": "{{ $user.name }}", "emails": [{"primary": true, "value": "{{ $user.email }}"}]}' | jq -r '.id')
-                  echo "User {{ $user.email }} created"
-              fi
-              {{- if $user.canCreateCatalogs }}
-              echo "Granting CREATE CATALOG permission to {{ $user.email }}"
-
-              curl --fail-with-body -H "Authorization: Bearer ${TOKEN}" \
-              -X PATCH "http://{{ include "unitycatalog.server.fullname" $ }}:{{ $.Values.server.service.port }}/api/2.1/unity-catalog/permissions/metastore/${METASTORE_ID}" \
-              -H "Content-Type: application/json" \
-              -d "{\"changes\": [{\"principal\": \"{{ $user.email }}\", \"add\": [\"CREATE CATALOG\"]}]}"
-              {{- end }}
-              {{- end }}
+            - /scripts/create-users.sh
+          env:
+            - name: KEY_DIR
+              value: /key
+            - name: SERVER_URL
+              value: "http://{{ include "unitycatalog.server.fullname" . }}:{{ .Values.server.service.port }}"
+            - name: USERS_FILE
+              value: /scripts/users.json
           volumeMounts:
             - name: jwt-key-volume
               mountPath: /key
+            - name: create-users
+              mountPath: /scripts
       volumes:
+        - name: create-users
+          configMap:
+            name: "{{ include "unitycatalog.server.fullname" . }}-create-users"
         - name: jwt-key-volume
           secret:
             secretName: {{ include "unitycatalog.server.jwtKeypairSecretName" . | quote }}

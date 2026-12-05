@@ -60,13 +60,23 @@ public class ServerProperties {
   // Secrets, which log a deprecation warning when they are read from server.properties.
   private static final Pattern SECRET_KEY =
       Pattern.compile(
-          "server\\.client-secret|aws\\.secretKey"
+          "server\\.client-secret|server\\.credential-encryption-key|aws\\.secretKey"
               + "|(s3\\.secretKey|s3\\.sessionToken|adls\\.clientSecret)\\.\\d+");
 
   // One block per identity provider in external authentication mode; see getIdentityProviders.
   private static final String IDP_PREFIX = "server.authentication.idp.";
   private static final Pattern IDP_KEY =
-      Pattern.compile(Pattern.quote(IDP_PREFIX) + "([^.]+)\\.(issuer|audience|subject-claim)");
+      Pattern.compile(
+          Pattern.quote(IDP_PREFIX)
+              + "([^.]+)\\.(issuer|audience|subject-claim|token-type|required-scope)");
+
+  // The environment variable of a block's attribute: UC_SERVER_AUTHENTICATION_IDP_<NAME>_<ATTR>.
+  // <NAME> is the block's name in upper case, so a block set only there is named in lower case.
+  private static final String ENV_IDP_PREFIX = envName(IDP_PREFIX);
+  private static final Pattern ENV_IDP_KEY =
+      Pattern.compile(
+          Pattern.quote(ENV_IDP_PREFIX)
+              + "(.+)_(REQUIRED_SCOPE|SUBJECT_CLAIM|TOKEN_TYPE|AUDIENCE|ISSUER)");
 
   private final Properties properties = new Properties(generateDefaults());
   private final Map<String, String> env;
@@ -342,6 +352,18 @@ public class ServerProperties {
     // access tokens directly (see server.authentication.idp.<name>.*).
     AUTHENTICATION_TYPE(
         "server.authentication.type", "internal", new EnumValidator(true, "internal", "external")),
+    // external mode: seconds that a token's iat may precede a user's reactivation (an IdP clock
+    // behind the server's) and still link the row. 0 is strict.
+    REACTIVATION_SKEW_SECONDS(
+        "server.authentication.reactivation-skew-seconds",
+        "0",
+        new IntegerValidator(seconds -> seconds >= 0 && seconds <= 60, "an integer from 0 to 60")),
+    // external mode: keep the token exchange and this server's own ACCESS tokens working, for a
+    // migration one engine at a time.
+    ACCEPT_INTERNAL_TOKENS(
+        "server.authentication.external.accept-internal-tokens", "false", BOOLEAN_VALIDATOR),
+    // How many issuers' signing keys are cached (see JwksOperations).
+    JWKS_CACHE_SIZE("server.authentication.jwks-cache-size", "100", POSITIVE_INTEGER_VALIDATOR),
     ALLOWED_ISSUERS("server.allowed-issuers"),
     ALLOWED_JWKS_URIS("server.allowed-jwks-uris"),
     AUDIENCES("server.audiences"),
@@ -372,6 +394,17 @@ public class ServerProperties {
     AWS_SECRET_KEY("aws.secretKey"),
     AWS_SESSION_TOKEN("aws.sessionToken"),
     AWS_REGION("aws.region"),
+    // Base64-encoded 256-bit key that storage credential values are encrypted with in the database.
+    CREDENTIAL_ENCRYPTION_KEY("server.credential-encryption-key"),
+    // What clients receive for an s3_compatible_access_key storage credential without role_arn; see
+    // S3CompatibleStaticKeyVending. The server's own storage access always uses the key pair.
+    S3_COMPATIBLE_STATIC_KEY_VENDING(
+        "server.s3-compatible-storage.static-key-vending",
+        S3CompatibleStaticKeyVending.ENDPOINT_ONLY.value(),
+        new EnumValidator(
+            false,
+            S3CompatibleStaticKeyVending.ENDPOINT_ONLY.value(),
+            S3CompatibleStaticKeyVending.STATIC_KEY.value())),
     INCLUDE_STACK_TRACE_IN_ERROR("server.include-stacktrace-in-error", "false", BOOLEAN_VALIDATOR);
     // The is not an exhaustive list. Some property keys like s3.bucketPath.0 with a numbering
     // suffix is not included. They are only accessed internally from functions like
@@ -656,6 +689,38 @@ public class ServerProperties {
   }
 
   /**
+   * What clients receive for an {@code s3_compatible_access_key} storage credential without
+   * role_arn.
+   */
+  public enum S3CompatibleStaticKeyVending {
+    /**
+     * The location's settings (endpoint, region, path style), but no keys; engines bring their own.
+     */
+    ENDPOINT_ONLY("endpoint-only"),
+    /** The key pair itself, with a one-hour lifetime; it is not narrowed to the requested path. */
+    STATIC_KEY("static-key");
+
+    private final String value;
+
+    S3CompatibleStaticKeyVending(String value) {
+      this.value = value;
+    }
+
+    /** The property value that selects this mode. */
+    public String value() {
+      return value;
+    }
+  }
+
+  /** The mode set by {@code server.s3-compatible-storage.static-key-vending}. */
+  public S3CompatibleStaticKeyVending getS3CompatibleStaticKeyVending() {
+    String value = get(Property.S3_COMPATIBLE_STATIC_KEY_VENDING);
+    return value.equals(S3CompatibleStaticKeyVending.STATIC_KEY.value())
+        ? S3CompatibleStaticKeyVending.STATIC_KEY
+        : S3CompatibleStaticKeyVending.ENDPOINT_ONLY;
+  }
+
+  /**
    * Get a property value by key.
    *
    * <p>The key can be one of the following (in that order) before looking it up in the server
@@ -734,6 +799,21 @@ public class ServerProperties {
     return value != null && (value.equalsIgnoreCase("true") || value.equalsIgnoreCase("enable"));
   }
 
+  /** Whether external mode also accepts this server's tokens, and the exchange stays on. */
+  public boolean isAcceptingInternalTokens() {
+    return "true".equalsIgnoreCase(get(Property.ACCEPT_INTERNAL_TOKENS));
+  }
+
+  /** How many issuers' signing keys the server caches. */
+  public int getJwksCacheSize() {
+    return Integer.parseInt(get(Property.JWKS_CACHE_SIZE));
+  }
+
+  /** Seconds that a token may be issued before its user's reactivation and still link the row. */
+  public int getReactivationSkewSeconds() {
+    return Integer.parseInt(get(Property.REACTIVATION_SKEW_SECONDS));
+  }
+
   /** Whether IdP access tokens are accepted directly ({@code server.authentication.type}). */
   public boolean isExternalAuthentication() {
     return "external".equalsIgnoreCase(get(Property.AUTHENTICATION_TYPE));
@@ -741,10 +821,12 @@ public class ServerProperties {
 
   /**
    * The identity providers configured as {@code server.authentication.idp.<name>.issuer}, {@code
-   * .audience} and {@code .subject-claim} (default {@code SUB}). Only external mode uses them.
+   * .audience}, {@code .subject-claim} (default {@code SUB}) and the optional {@code .token-type}
+   * and {@code .required-scope}. Only external mode uses them.
    *
    * @throws BaseException if a block misses its issuer or audience, has an unknown key or subject
-   *     claim, or two blocks share an issuer
+   *     claim, or an issuer pattern that is {@code *} or matches {@code internal}, or two blocks
+   *     share an issuer
    */
   public List<IdentityProvider> getIdentityProviders() {
     Set<String> names = new TreeSet<>();
@@ -757,11 +839,13 @@ public class ServerProperties {
         throw new BaseException(
             ErrorCode.INVALID_ARGUMENT,
             String.format(
-                "Unknown property %s; expected %s<name>.issuer, .audience or .subject-claim",
+                "Unknown property %s; expected %s<name>.issuer, .audience, .subject-claim,"
+                    + " .token-type or .required-scope",
                 key, IDP_PREFIX));
       }
       names.add(matcher.group(1));
     }
+    addBlocksFromEnvironment(names);
     List<IdentityProvider> identityProviders = new ArrayList<>();
     Map<String, String> nameByIssuer = new HashMap<>();
     for (String name : names) {
@@ -770,7 +854,9 @@ public class ServerProperties {
               name,
               requiredIdpProperty(name, "issuer"),
               requiredIdpProperty(name, "audience"),
-              subjectClaim(name));
+              subjectClaim(name),
+              optionalIdpProperty(name, "token-type"),
+              optionalIdpProperty(name, "required-scope"));
       // AuthDecorator matches IdP issuers first, so this block would take the server's own tokens.
       if (INTERNAL.equals(identityProvider.issuer())) {
         throw new BaseException(
@@ -779,6 +865,7 @@ public class ServerProperties {
                 "Identity provider %s can't use issuer %s, the issuer of this server's own tokens",
                 name, INTERNAL));
       }
+      validateIssuerPattern(identityProvider);
       String other = nameByIssuer.putIfAbsent(identityProvider.issuer(), name);
       if (other != null) {
         throw new BaseException(
@@ -792,6 +879,64 @@ public class ServerProperties {
     return identityProviders;
   }
 
+  /**
+   * Adds the blocks that environment variables name, as {@code <NAME>} in lower case. The variables
+   * of a block of server.properties override its keys (see {@link #getProperty}), so they add no
+   * block of their own. Two blocks of the file whose names differ only in case or punctuation would
+   * share the variables, so that is refused.
+   */
+  private void addBlocksFromEnvironment(Set<String> names) {
+    Set<String> fileNames = Set.copyOf(names);
+    for (String variable : new TreeSet<>(env.keySet())) {
+      Matcher matcher = ENV_IDP_KEY.matcher(variable);
+      // An empty variable is treated as unset, as in getEnv.
+      if (!matcher.matches() || env.get(variable).isEmpty()) {
+        continue;
+      }
+      String name = matcher.group(1).toLowerCase(Locale.ROOT);
+      List<String> sharing =
+          fileNames.stream()
+              .filter(fileName -> envName(fileName).equals(envName(name)))
+              .sorted()
+              .toList();
+      if (sharing.size() > 1) {
+        throw new BaseException(
+            ErrorCode.INVALID_ARGUMENT,
+            String.format(
+                "Identity providers %s and %s in server.properties share the environment"
+                    + " variables %s%s_*; rename one",
+                sharing.get(0), sharing.get(1), ENV_IDP_PREFIX, matcher.group(1)));
+      }
+      if (sharing.isEmpty()) {
+        names.add(name);
+      }
+    }
+  }
+
+  /** Refuses an issuer pattern that matches every issuer, or the server's own. */
+  private static void validateIssuerPattern(IdentityProvider identityProvider) {
+    String issuer = identityProvider.issuer();
+    if (issuer.indexOf('*') < 0) {
+      return;
+    }
+    if (issuer.equals("*")) {
+      throw new BaseException(
+          ErrorCode.INVALID_ARGUMENT,
+          String.format(
+              "Identity provider %s issuer cannot be '*'; use an exact issuer or a pattern such as"
+                  + " https://*.realm.example.com",
+              identityProvider.name()));
+    }
+    if (WildcardAllowlist.forAllowedIssuers(issuer).isAllowed(INTERNAL)) {
+      throw new BaseException(
+          ErrorCode.INVALID_ARGUMENT,
+          String.format(
+              "Identity provider %s can't use issuer %s, which matches %s, the issuer of this"
+                  + " server's own tokens",
+              identityProvider.name(), issuer, INTERNAL));
+    }
+  }
+
   private String requiredIdpProperty(String name, String attribute) {
     String key = IDP_PREFIX + name + "." + attribute;
     String value = getProperty(key);
@@ -799,6 +944,11 @@ public class ServerProperties {
       throw new BaseException(ErrorCode.INVALID_ARGUMENT, key + " is required");
     }
     return value.trim();
+  }
+
+  private String optionalIdpProperty(String name, String attribute) {
+    String value = getProperty(IDP_PREFIX + name + "." + attribute);
+    return value == null || value.isBlank() ? null : value.trim();
   }
 
   private SubjectClaim subjectClaim(String name) {
@@ -832,9 +982,29 @@ public class ServerProperties {
               + " tokens are accepted. Set {}<name>.issuer and .audience.",
           IDP_PREFIX);
     }
+    env.keySet().stream()
+        .filter(variable -> variable.startsWith(ENV_IDP_PREFIX))
+        .filter(variable -> !ENV_IDP_KEY.matcher(variable).matches())
+        .sorted()
+        .forEach(
+            variable ->
+                LOGGER.warn(
+                    "Ignoring the environment variable {}: expected {}<NAME>_<ATTRIBUTE>, where"
+                        + " the attribute is ISSUER, AUDIENCE, SUBJECT_CLAIM, TOKEN_TYPE or"
+                        + " REQUIRED_SCOPE",
+                    variable,
+                    ENV_IDP_PREFIX));
+    if (isAcceptingInternalTokens()) {
+      LOGGER.warn(
+          "{} is on: this server's own access tokens and the token exchange still work in"
+              + " external authentication mode. Turn it off when every client sends the identity"
+              + " provider's access token.",
+          Property.ACCEPT_INTERNAL_TOKENS.getKey());
+    }
+    // The exchange uses them while it is on.
     List<String> unused =
         Stream.of(Property.ALLOWED_ISSUERS, Property.AUDIENCES)
-            .filter(property -> get(property) != null)
+            .filter(property -> get(property) != null && !isAcceptingInternalTokens())
             .map(Property::getKey)
             .toList();
     if (!unused.isEmpty()) {

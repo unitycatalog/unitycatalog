@@ -240,6 +240,13 @@ public class CliAuthCrudTest extends BaseAuthCRUDTest {
     assertThat(responseJsonInfo.get("name").asText()).isEqualTo("Test User Updated");
     assertThat(responseJsonInfo.get("external_id").asText()).isEqualTo("123");
 
+    // Test pinning a user to an issuer
+    responseJsonInfo =
+        executeCliCommand(
+            serverConfig,
+            List.of("user", "update", "--id", id, "--issuer", "https://tenant.example.com"));
+    assertThat(responseJsonInfo.get("issuer").asText()).isEqualTo("https://tenant.example.com");
+
     // Test getting a user
     List<String> argsGetUser = List.of("user", "get", "--id", id);
     responseJsonInfo = executeCliCommand(serverConfig, argsGetUser);
