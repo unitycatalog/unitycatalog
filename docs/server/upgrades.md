@@ -80,8 +80,9 @@ unexpected check uc_functions "DATA_TYPE" BETWEEN 0 AND 20
 
 To repair the database, stop all servers, back it up, and replace the two checks.
 The database named the checks itself when it created them, so first find their names: each query
-below returns one name. Put it in place of the `<...>` in the statements that follow, run them,
-then run `bin/start-uc-server --upgrade-schema`.
+below returns one name. Put it in place of the `<...>` in the statements that follow and run them.
+On H2, also drop the index described [below](#the-name-columns-and-the-index-of-an-older-h2-database)
+if `--check-schema` lists it. Then run `bin/start-uc-server --upgrade-schema`.
 
 - H2 (open the database file with the H2 shell while no server runs; the sample database's user
   name and password are both empty). The `SET NOT NULL` statements repair the `name` columns
@@ -165,7 +166,7 @@ later releases do not have:
 unexpected index uc_tables.idx_updated_at unique=false column=updated_at#1
 ```
 
-Only if `--check-schema` lists this line, drop the index too, then run
+Only if `--check-schema` lists this line, drop the index too, before you run
 `bin/start-uc-server --upgrade-schema`:
 
 ```sql
