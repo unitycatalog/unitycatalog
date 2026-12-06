@@ -157,6 +157,10 @@ def test_convert_to_json_value_converts_a_value_that_appears_twice():
         ),
         ({decimal.Decimal("1.0"): 1, "1.0": 2}, "Decimal('1.0')", "'1.0'", "'1.0'"),
         ([{"x": [{b"": 1, "": 2}]}], "b''", "''", "''"),
+        ({decimal.Decimal("0.1"): "x", 0.1: "y"}, "Decimal('0.1')", "0.1", "'0.1'"),
+        ({1: "a", "1": "b"}, "1", "'1'", "'1'"),
+        ({None: 1, "null": 2}, "None", "'null'", "'null'"),
+        ({True: 1, "true": 2}, "True", "'true'", "'true'"),
     ],
 )
 def test_convert_to_json_value_rejects_colliding_dict_keys(value, first, second, converted):

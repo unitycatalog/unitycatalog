@@ -1,6 +1,7 @@
 import base64
 import datetime
 import decimal
+import json
 from typing import Any, Dict, get_args, get_origin
 
 from unitycatalog.ai.core.types import Variant
@@ -157,7 +158,8 @@ def convert_to_json_value(value: Any) -> Any:
     keys of other types such as tuples, are returned unchanged.
 
     Raises:
-        ValueError: If the value contains itself, or if two keys of a dict convert to the same key.
+        ValueError: If the value contains itself, or if two keys of a dict would be written as the
+            same JSON key, such as `Decimal("0.1")` and `0.1`, or `1` and `"1"`.
     """
     return _convert_to_json_value(value, frozenset())
 
@@ -169,26 +171,31 @@ def _convert_to_json_value(value: Any, ancestor_ids: frozenset[int]) -> Any:
         raise ValueError("Circular reference detected")
     ancestor_ids = ancestor_ids | {id(value)}
     if isinstance(value, dict):
-        converted = {
+        _raise_key_collision(value)
+        return {
             _convert_scalar_to_json_value(k): _convert_to_json_value(v, ancestor_ids)
             for k, v in value.items()
         }
-        if len(converted) < len(value):
-            _raise_key_collision(value)
-        return converted
     return [_convert_to_json_value(item, ancestor_ids) for item in value]
 
 
 def _raise_key_collision(value: dict) -> None:
-    keys_by_converted_key = {}
+    keys_by_json_key = {}
     for key in value:
-        converted_key = _convert_scalar_to_json_value(key)
-        if converted_key in keys_by_converted_key:
+        json_key = _json_key_text(key)
+        if json_key in keys_by_json_key:
             raise ValueError(
-                f"The dict keys {keys_by_converted_key[converted_key]!r} and {key!r} both convert "
-                f"to the key {converted_key!r}, so the dict can't be converted to JSON"
+                f"The dict keys {keys_by_json_key[json_key]!r} and {key!r} both convert "
+                f"to the key {json_key!r}, so the dict can't be converted to JSON"
             )
-        keys_by_converted_key[converted_key] = key
+        keys_by_json_key[json_key] = key
+
+
+def _json_key_text(key: Any) -> Any:
+    converted = _convert_scalar_to_json_value(key)
+    if converted is None or isinstance(converted, (bool, int, float)):
+        return json.dumps(converted)
+    return converted
 
 
 def _convert_scalar_to_json_value(value: Any) -> Any:

@@ -1411,9 +1411,20 @@ async def test_to_json_serializes_result_while_value_keeps_python_object(
             ValueError,
             "The dict keys datetime.date(2024, 1, 2) and '2024-01-02' both convert",
         ),
+        (
+            'import decimal\nreturn {decimal.Decimal("0.1"): "x", 0.1: "y"}',
+            ValueError,
+            "The dict keys Decimal('0.1') and 0.1 both convert",
+        ),
         ('x = {}\nx["self"] = x\nreturn x', ValueError, "Circular reference detected"),
     ],
-    ids=["tuple_key", "binary_key_collision", "date_key_collision", "circular"],
+    ids=[
+        "tuple_key",
+        "binary_key_collision",
+        "date_key_collision",
+        "decimal_float_key_collision",
+        "circular",
+    ],
 )
 async def test_to_json_rejects_result_that_has_no_json_form(
     mocked_store_client, use_async, body, error, message
