@@ -69,6 +69,8 @@ public class ColumnInfoDAO extends IdentifiableDAO {
   @Column(name = "partition_index")
   private Short partitionIndex;
 
+  // TODO(#2422): the Delta commit callers do not run ColumnUtils.validateRequiredFields first, so a
+  // column missing type_text, type_name or position fails here with a 500.
   public static ColumnInfoDAO from(ColumnInfo column) {
     if (column == null) {
       return null;
