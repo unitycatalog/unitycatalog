@@ -36,10 +36,11 @@ class FunctionExecutionResult:
 
     def to_json_value(self) -> Any:
         """
-        Returns `value` in the form that `to_json()` sends, which `json.dumps` can serialize.
-        DATE and TIMESTAMP values become ISO 8601 strings, DECIMAL values strings, BINARY values
-        base64 text and day-time INTERVAL values `INTERVAL '...' DAY TO SECOND` strings, also
-        inside lists, tuples and dicts.
+        Returns `value` in the form that `to_json()` sends. DATE and TIMESTAMP values become
+        ISO 8601 strings, DECIMAL values strings, BINARY values base64 text and day-time INTERVAL
+        values `INTERVAL '...' DAY TO SECOND` strings, also inside lists, tuples and dicts and as
+        dict keys, and tuples become lists. Other values, including dict keys of other types such
+        as tuples, are returned unchanged.
 
         Raises:
             ValueError: If `value` contains itself, or if two keys of a dict in it would be
