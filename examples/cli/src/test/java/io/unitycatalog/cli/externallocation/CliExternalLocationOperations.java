@@ -31,6 +31,14 @@ public class CliExternalLocationOperations extends BaseCliOperations
                 createExternalLocation.getUrl(),
                 "--credential_name",
                 createExternalLocation.getCredentialName()));
+    if (createExternalLocation.getEndpoint() != null) {
+      argsList.add("--endpoint");
+      argsList.add(createExternalLocation.getEndpoint());
+    }
+    if (createExternalLocation.getPathStyleAccess() != null) {
+      argsList.add("--path_style_access");
+      argsList.add(createExternalLocation.getPathStyleAccess().toString());
+    }
     if (createExternalLocation.getComment() != null) {
       argsList.add("--comment");
       argsList.add(createExternalLocation.getComment());
@@ -69,6 +77,14 @@ public class CliExternalLocationOperations extends BaseCliOperations
     if (updateExternalLocation.getCredentialName() != null) {
       argsList.add("--credential_name");
       argsList.add(updateExternalLocation.getCredentialName());
+    }
+    if (updateExternalLocation.getEndpoint() != null) {
+      argsList.add("--endpoint");
+      argsList.add(updateExternalLocation.getEndpoint());
+    }
+    if (updateExternalLocation.getPathStyleAccess() != null) {
+      argsList.add("--path_style_access");
+      argsList.add(updateExternalLocation.getPathStyleAccess().toString());
     }
     if (updateExternalLocation.getComment() != null) {
       argsList.add("--comment");

@@ -4,9 +4,11 @@ import static io.unitycatalog.server.service.credential.CredentialContext.READ_O
 import static io.unitycatalog.server.service.credential.CredentialContext.READ_WRITE;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.assertj.core.api.Assertions.catchThrowable;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
@@ -14,12 +16,17 @@ import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
+import com.linecorp.armeria.common.HttpMethod;
+import com.linecorp.armeria.common.HttpRequest;
+import com.linecorp.armeria.server.ServiceRequestContext;
 import io.unitycatalog.server.auth.UnityCatalogAuthorizer;
 import io.unitycatalog.server.auth.decorator.KeyMapper;
 import io.unitycatalog.server.exception.BaseException;
 import io.unitycatalog.server.exception.ErrorCode;
+import io.unitycatalog.server.exception.IcebergRestExceptionHandler;
 import io.unitycatalog.server.model.DataSourceFormat;
 import io.unitycatalog.server.model.SecurableType;
+import io.unitycatalog.server.model.StagingTableInfo;
 import io.unitycatalog.server.persist.CatalogRepository;
 import io.unitycatalog.server.persist.Repositories;
 import io.unitycatalog.server.persist.SchemaRepository;
@@ -28,30 +35,51 @@ import io.unitycatalog.server.persist.TableRepository;
 import io.unitycatalog.server.persist.UserRepository;
 import io.unitycatalog.server.persist.dao.TableInfoDAO;
 import io.unitycatalog.server.persist.model.Privileges;
+import io.unitycatalog.server.persist.utils.FileOperations;
 import io.unitycatalog.server.service.iceberg.MetadataService;
 import io.unitycatalog.server.service.iceberg.TableConfigService;
 import io.unitycatalog.server.utils.NormalizedURL;
 import io.unitycatalog.server.utils.ServerProperties;
+import io.unitycatalog.server.utils.TestUtils;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
+import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Supplier;
 import java.util.stream.Stream;
 import org.apache.iceberg.MetadataUpdate;
 import org.apache.iceberg.PartitionSpec;
 import org.apache.iceberg.Schema;
+import org.apache.iceberg.SnapshotRefType;
 import org.apache.iceberg.TableMetadata;
+import org.apache.iceberg.TableMetadataParser;
+import org.apache.iceberg.TableProperties;
 import org.apache.iceberg.UpdateRequirement;
 import org.apache.iceberg.aws.s3.S3FileIOProperties;
 import org.apache.iceberg.exceptions.BadRequestException;
 import org.apache.iceberg.exceptions.CommitFailedException;
 import org.apache.iceberg.exceptions.NoSuchTableException;
+import org.apache.iceberg.exceptions.ValidationException;
+import org.apache.iceberg.inmemory.InMemoryFileIO;
+import org.apache.iceberg.io.FileIO;
+import org.apache.iceberg.io.OutputFile;
+import org.apache.iceberg.io.SupportsBulkOperations;
 import org.apache.iceberg.rest.Endpoint;
 import org.apache.iceberg.rest.requests.CreateTableRequest;
 import org.apache.iceberg.rest.requests.UpdateTableRequest;
 import org.apache.iceberg.rest.responses.ConfigResponse;
+import org.apache.iceberg.rest.responses.ErrorResponse;
+import org.apache.iceberg.rest.responses.ErrorResponseParser;
 import org.apache.iceberg.rest.responses.LoadCredentialsResponse;
 import org.apache.iceberg.types.Types;
 import org.hibernate.SessionFactory;
+import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -63,9 +91,24 @@ import org.mockito.ArgumentCaptor;
 public class IcebergRestCatalogServiceTest {
 
   private static final String TABLE_LOCATION = "s3://bucket/table";
+  private static final String SPELLED_FILE = TABLE_LOCATION + "/metadata/00000-a.metadata.json";
 
   private static final Schema SCHEMA =
       new Schema(Types.NestedField.required(1, "id", Types.LongType.get()));
+  private static final Map<String, String> FORMAT_V2 = Map.of(TableProperties.FORMAT_VERSION, "2");
+  // Iceberg rejects a variant column below format version 3 with an IllegalStateException.
+  private static final Schema VARIANT_SCHEMA =
+      new Schema(
+          Types.NestedField.required(1, "id", Types.LongType.get()),
+          Types.NestedField.optional(2, "v", Types.VariantType.get()));
+
+  private static final Map<String, String> DELETE_AFTER_COMMIT_KEEPING_ONE =
+      Map.of(
+          TableProperties.METADATA_DELETE_AFTER_COMMIT_ENABLED, "true",
+          TableProperties.METADATA_PREVIOUS_VERSIONS_MAX, "1");
+
+  /** Views the one store that every {@link InMemoryFileIO} shares. */
+  private static final InMemoryFileIO IN_MEMORY = new InMemoryFileIO();
 
   private final UnityCatalogAuthorizer authorizer = mock();
   private final Repositories repositories = mock();
@@ -75,6 +118,13 @@ public class IcebergRestCatalogServiceTest {
   private final TableRepository tableRepository = mock();
   private final TableConfigService tableConfigService = mock();
   private final MetadataService metadataService = mock();
+  private final SchemaRepository schemaRepository = mock();
+  private final StagingTableRepository stagingTableRepository = mock();
+  private final FileOperations fileOperations = mock();
+  private final AtomicReference<String> metadataPointer = new AtomicReference<>();
+  private final Set<String> inMemoryFiles = ConcurrentHashMap.newKeySet();
+  private final Set<String> undeletableFiles = ConcurrentHashMap.newKeySet();
+  private final List<List<String>> bulkDeletes = new CopyOnWriteArrayList<>();
   private IcebergRestCatalogService service;
 
   @BeforeEach
@@ -82,13 +132,18 @@ public class IcebergRestCatalogServiceTest {
     when(repositories.getUserRepository()).thenReturn(userRepository);
     when(repositories.getKeyMapper()).thenReturn(keyMapper);
     when(repositories.getCatalogRepository()).thenReturn(mock(CatalogRepository.class));
-    when(repositories.getSchemaRepository()).thenReturn(mock(SchemaRepository.class));
-    when(repositories.getStagingTableRepository()).thenReturn(mock(StagingTableRepository.class));
+    when(repositories.getSchemaRepository()).thenReturn(schemaRepository);
+    when(repositories.getStagingTableRepository()).thenReturn(stagingTableRepository);
     when(repositories.getTableRepository()).thenReturn(tableRepository);
     when(repositories.getSessionFactory()).thenReturn(mock(SessionFactory.class));
     service =
         new IcebergRestCatalogService(
             authorizer, tableConfigService, metadataService, repositories, serverProperties);
+  }
+
+  @AfterEach
+  public void removeInMemoryFiles() {
+    inMemoryFiles.stream().filter(IN_MEMORY::fileExists).forEach(IN_MEMORY::deleteFile);
   }
 
   @Test
@@ -491,11 +546,722 @@ public class IcebergRestCatalogServiceTest {
         .commitIcebergTable(any(), any(), any(), any(), any(), any(), any());
   }
 
-  /** The commit an Iceberg client sends to finish a staged create of an external table. */
-  private static UpdateTableRequest stagedCreateCommit() {
-    TableMetadata staged =
+  @Test
+  public void updateTableAsksAWriterWithAStaleSnapshotToRetry() {
+    // Another writer appended snapshot 2 to main after this writer read the table at snapshot 1,
+    // so the snapshot this writer adds to a new branch reuses sequence number 2.
+    TableMetadata base =
+        TableMetadata.buildFrom(
+                TableMetadata.newTableMetadata(
+                    SCHEMA, PartitionSpec.unpartitioned(), TABLE_LOCATION, Map.of()))
+            .setBranchSnapshot(TestUtils.icebergAppendSnapshot(TABLE_LOCATION, 1, null, 1), "main")
+            .setBranchSnapshot(TestUtils.icebergAppendSnapshot(TABLE_LOCATION, 2, 1L, 2), "main")
+            .build();
+    givenTable(base);
+    UpdateTableRequest request =
+        new UpdateTableRequest(
+            List.of(
+                new UpdateRequirement.AssertTableUUID(base.uuid()),
+                new UpdateRequirement.AssertRefSnapshotID("audit", null)),
+            List.of(
+                new MetadataUpdate.AddSnapshot(
+                    TestUtils.icebergAppendSnapshot(TABLE_LOCATION, 3, 1L, 2)),
+                new MetadataUpdate.SetSnapshotRef(
+                    "audit", 3L, SnapshotRefType.BRANCH, null, null, null)));
+
+    ErrorResponse error =
+        icebergErrorResponse(
+            catchThrowable(() -> service.updateTable("cat", "ns", "tbl", request)));
+
+    assertThat(error.code()).isEqualTo(409);
+    assertThat(error.type()).isEqualTo("CommitFailedException");
+    assertThat(error.message()).startsWith("Validation failed, please retry: ");
+    verifyNothingWritten();
+  }
+
+  /**
+   * Updates of a v2 table that Iceberg rejects for a reason a retry cannot fix, and the message
+   * prefix each gets.
+   */
+  static Stream<Arguments> rejectedUpdates() {
+    return Stream.of(
+        Arguments.of(
+            List.of(
+                new MetadataUpdate.SetSnapshotRef(
+                    "main", 999L, SnapshotRefType.BRANCH, null, null, null)),
+            "Invalid table metadata: "),
+        Arguments.of(
+            List.of(
+                new MetadataUpdate.AddSchema(VARIANT_SCHEMA),
+                new MetadataUpdate.SetCurrentSchema(-1)),
+            "Invalid table metadata: "),
+        Arguments.of(
+            List.of(new MetadataUpdate.SetCurrentViewVersion(1)), "Invalid table update: "),
+        Arguments.of(List.of(new MetadataUpdate.AddViewVersion(null)), "Invalid table update: "));
+  }
+
+  @ParameterizedTest
+  @MethodSource("rejectedUpdates")
+  public void updateTableAnswersAnUpdateIcebergRejectsAsABadRequest(
+      List<MetadataUpdate> updates, String messagePrefix) {
+    TableMetadata base =
+        TableMetadata.newTableMetadata(
+            SCHEMA, PartitionSpec.unpartitioned(), TABLE_LOCATION, FORMAT_V2);
+    givenTable(base);
+    UpdateTableRequest request =
+        new UpdateTableRequest(
+            List.of(new UpdateRequirement.AssertTableUUID(base.uuid())), updates);
+
+    ErrorResponse error =
+        icebergErrorResponse(
+            catchThrowable(() -> service.updateTable("cat", "ns", "tbl", request)));
+
+    assertThat(error.code()).isEqualTo(400);
+    assertThat(error.type()).isEqualTo("BadRequestException");
+    assertThat(error.message()).startsWith(messagePrefix);
+    verifyNothingWritten();
+  }
+
+  /**
+   * The updates of {@link #rejectedUpdates}, plus a snapshot whose sequence number is behind. A
+   * staged create has no table state another commit could have moved, so that snapshot is a bad
+   * request there rather than a reason to retry.
+   */
+  static Stream<Arguments> rejectedCreateUpdates() {
+    return Stream.concat(
+        rejectedUpdates(),
+        Stream.of(
+            Arguments.of(
+                List.of(
+                    new MetadataUpdate.AddSnapshot(
+                        TestUtils.icebergAppendSnapshot(TABLE_LOCATION, 1, 7L, 0))),
+                "Invalid table metadata: ")));
+  }
+
+  @ParameterizedTest
+  @MethodSource("rejectedCreateUpdates")
+  public void stagedCreateCommitAnswersAnUpdateIcebergRejectsAsABadRequest(
+      List<MetadataUpdate> updates, String messagePrefix) {
+    UpdateTableRequest staged = stagedCreateCommit(FORMAT_V2);
+    UpdateTableRequest request =
+        new UpdateTableRequest(
+            staged.requirements(),
+            Stream.concat(staged.updates().stream(), updates.stream()).toList());
+
+    ErrorResponse error =
+        icebergErrorResponse(
+            catchThrowable(() -> service.updateTable("cat", "ns", "tbl", request)));
+
+    assertThat(error.code()).isEqualTo(400);
+    assertThat(error.type()).isEqualTo("BadRequestException");
+    assertThat(error.message()).startsWith(messagePrefix);
+    verify(metadataService, never()).writeTableMetadata(any(), any(), any());
+    verify(tableRepository, never()).createTableForIceberg(any(), any());
+  }
+
+  /**
+   * Creates Iceberg rejects: a metrics mode for a column the schema does not have, and a variant
+   * column in a v2 table. Each is external (with a location) or managed (without one), staged or
+   * not.
+   */
+  static Stream<Arguments> rejectedCreates() {
+    return Stream.of(
+            Arguments.of(SCHEMA, Map.of("write.metadata.metrics.column.missing", "full")),
+            Arguments.of(VARIANT_SCHEMA, FORMAT_V2))
+        .map(Arguments::get)
+        .flatMap(
+            create ->
+                Stream.of(
+                    Arguments.of(create[0], create[1], TABLE_LOCATION, false),
+                    Arguments.of(create[0], create[1], TABLE_LOCATION, true),
+                    Arguments.of(create[0], create[1], null, false),
+                    Arguments.of(create[0], create[1], null, true)));
+  }
+
+  @ParameterizedTest
+  @MethodSource("rejectedCreates")
+  public void createTableAnswersMetadataIcebergRejectsAsABadRequest(
+      Schema schema, Map<String, String> properties, String location, boolean stage) {
+    CreateTableRequest.Builder builder =
+        CreateTableRequest.builder().withName("tbl").withSchema(schema).withLocation(location);
+    properties.forEach(builder::setProperty);
+    CreateTableRequest request = stage ? builder.stageCreate().build() : builder.build();
+
+    ErrorResponse error =
+        icebergErrorResponse(catchThrowable(() -> service.createTable("cat", "ns", request)));
+
+    assertThat(error.code()).isEqualTo(400);
+    assertThat(error.type()).isEqualTo("BadRequestException");
+    assertThat(error.message()).startsWith("Invalid table metadata: ");
+    verify(stagingTableRepository, never()).createStagingTable(any());
+    verify(metadataService, never()).writeTableMetadata(any(), any(), any());
+    verify(tableRepository, never()).createTableForIceberg(any(), any());
+  }
+
+  @Test
+  public void stagedCreateOfAManagedTableIsAtTheStagingLocation() {
+    UUID stagingId = UUID.randomUUID();
+    String stagingLocation = "s3://bucket/__unitystorage/tables/" + stagingId;
+    when(stagingTableRepository.createStagingTable(any()))
+        .thenReturn(
+            new StagingTableInfo().id(stagingId.toString()).stagingLocation(stagingLocation));
+    when(schemaRepository.getSchemaIdOrThrow("cat", "ns")).thenReturn(UUID.randomUUID());
+    CreateTableRequest request =
+        CreateTableRequest.builder()
+            .withName("tbl")
+            .withSchema(SCHEMA)
+            .setProperty("k", "v")
+            .stageCreate()
+            .build();
+
+    TableMetadata staged = service.createTable("cat", "ns", request).tableMetadata();
+
+    assertThat(staged.location()).isEqualTo(stagingLocation);
+    assertThat(staged.properties()).containsEntry("k", "v");
+    assertThat(staged.schema().asStruct()).isEqualTo(SCHEMA.asStruct());
+    verify(metadataService).prepareTableLocation(staged, NormalizedURL.from(stagingLocation));
+  }
+
+  @Test
+  public void loadTableOfStoredMetadataIcebergRejectsIsAServerError() {
+    when(tableRepository.getIcebergTableState("cat", "ns", "tbl"))
+        .thenReturn(
+            new TableRepository.IcebergTableState(
+                UUID.randomUUID(),
+                DataSourceFormat.ICEBERG,
+                TABLE_LOCATION + "/metadata/00001-" + UUID.randomUUID() + ".metadata.json",
+                TABLE_LOCATION));
+    // What Iceberg's metadata parser raises for a stored file whose snapshots are inconsistent.
+    when(metadataService.readTableMetadata(any(), any()))
+        .thenThrow(new ValidationException("Invalid snapshot"));
+
+    ErrorResponse error =
+        icebergErrorResponse(
+            catchThrowable(
+                () -> service.loadTable("cat", "ns", "tbl", Optional.empty(), Optional.empty())));
+
+    assertThat(error.code()).isEqualTo(500);
+  }
+
+  @Test
+  public void updateTableOfStoredMetadataIcebergRejectsIsAServerError() {
+    givenTable(
+        TableMetadata.newTableMetadata(
+            SCHEMA, PartitionSpec.unpartitioned(), TABLE_LOCATION, Map.of()));
+    when(metadataService.readTableMetadata(any(), any()))
+        .thenThrow(new ValidationException("Invalid snapshot"));
+    UpdateTableRequest request =
+        new UpdateTableRequest(
+            List.of(), List.of(new MetadataUpdate.SetProperties(Map.of("k", "v"))));
+
+    ErrorResponse error =
+        icebergErrorResponse(
+            catchThrowable(() -> service.updateTable("cat", "ns", "tbl", request)));
+
+    assertThat(error.code()).isEqualTo(500);
+    verifyNothingWritten();
+  }
+
+  @Test
+  public void updateTableOfStoredMetadataIcebergCannotUpdateIsAServerError() {
+    // Iceberg reads a file that lists an encryption key twice, but cannot start an update from it.
+    String key = "{\"key-id\":\"k\",\"encrypted-key-metadata\":\"AA==\"}";
+    String json =
+        TableMetadataParser.toJson(
+                TableMetadata.newTableMetadata(
+                    SCHEMA, PartitionSpec.unpartitioned(), TABLE_LOCATION, Map.of()))
+            .replaceFirst("\\{", "{\"encryption-keys\":[" + key + "," + key + "],");
+    givenTable(TableMetadataParser.fromJson(json));
+    UpdateTableRequest request =
+        new UpdateTableRequest(
+            List.of(), List.of(new MetadataUpdate.SetProperties(Map.of("k", "v"))));
+
+    ErrorResponse error =
+        icebergErrorResponse(
+            catchThrowable(() -> service.updateTable("cat", "ns", "tbl", request)));
+
+    assertThat(error.code()).isEqualTo(500);
+    assertThat(error.type()).isEqualTo("ServiceFailureException");
+    assertThat(error.message()).isEqualTo("Could not update this table");
+    verifyNothingWritten();
+  }
+
+  @Test
+  public void stagedCreateCommitOfAnUnsupportedFormatVersionIsABadRequest() {
+    UpdateTableRequest staged = stagedCreateCommit();
+    UpdateTableRequest request =
+        new UpdateTableRequest(
+            staged.requirements(),
+            Stream.concat(
+                    Stream.of(new MetadataUpdate.UpgradeFormatVersion(Integer.MAX_VALUE)),
+                    staged.updates().stream())
+                .toList());
+
+    ErrorResponse error =
+        icebergErrorResponse(
+            catchThrowable(() -> service.updateTable("cat", "ns", "tbl", request)));
+
+    assertThat(error.code()).isEqualTo(400);
+    assertThat(error.type()).isEqualTo("BadRequestException");
+    assertThat(error.message()).contains("unsupported format version");
+    verify(metadataService, never()).writeTableMetadata(any(), any(), any());
+    verify(tableRepository, never()).createTableForIceberg(any(), any());
+  }
+
+  @Test
+  public void updateTableAnswersAViewRequirementAsABadRequest() {
+    TableMetadata base =
         TableMetadata.newTableMetadata(
             SCHEMA, PartitionSpec.unpartitioned(), TABLE_LOCATION, Map.of());
+    givenTable(base);
+    UpdateTableRequest request =
+        new UpdateTableRequest(
+            List.of(new UpdateRequirement.AssertViewUUID(base.uuid())),
+            List.of(new MetadataUpdate.SetProperties(Map.of("k", "v"))));
+
+    ErrorResponse error =
+        icebergErrorResponse(
+            catchThrowable(() -> service.updateTable("cat", "ns", "tbl", request)));
+
+    assertThat(error.code()).isEqualTo(400);
+    assertThat(error.type()).isEqualTo("BadRequestException");
+    assertThat(error.message()).startsWith("Invalid table requirement: ");
+    verifyNothingWritten();
+  }
+
+  /** Serves {@code metadata} as the current metadata of table {@code cat.ns.tbl}. */
+  private void givenTable(TableMetadata metadata) {
+    when(tableRepository.getNativeIcebergTableState("cat", "ns", "tbl"))
+        .thenReturn(
+            new TableRepository.IcebergTableState(
+                UUID.randomUUID(),
+                DataSourceFormat.ICEBERG,
+                TABLE_LOCATION + "/metadata/00001-" + UUID.randomUUID() + ".metadata.json",
+                TABLE_LOCATION));
+    when(metadataService.readTableMetadata(any(), any())).thenReturn(metadata);
+  }
+
+  /** Checks that a rejected commit wrote no metadata file and left the metadata pointer alone. */
+  private void verifyNothingWritten() {
+    verify(metadataService, never()).writeTableMetadata(any(), any(), any());
+    verify(metadataService, never()).deleteTableMetadata(any(), any());
+    verify(tableRepository, never())
+        .commitIcebergTable(any(), any(), any(), any(), any(), any(), any());
+  }
+
+  /** The error response the Iceberg REST catalog sends for {@code failure}. */
+  private static ErrorResponse icebergErrorResponse(Throwable failure) {
+    HttpRequest request = HttpRequest.of(HttpMethod.POST, "/");
+    return ErrorResponseParser.fromJson(
+        IcebergRestExceptionHandler.INSTANCE
+            .handleException(ServiceRequestContext.of(request), request, failure)
+            .aggregate()
+            .join()
+            .contentUtf8());
+  }
+
+  /** Table properties, and which of the table's four metadata files exist after three commits. */
+  static Stream<Arguments> metadataCleanupSettings() {
+    return Stream.of(
+        Arguments.of(DELETE_AFTER_COMMIT_KEEPING_ONE, List.of(false, false, true, true)),
+        Arguments.of(
+            Map.of(
+                TableProperties.METADATA_DELETE_AFTER_COMMIT_ENABLED, "true",
+                TableProperties.METADATA_PREVIOUS_VERSIONS_MAX, "2"),
+            List.of(false, true, true, true)),
+        Arguments.of(
+            Map.of(
+                TableProperties.METADATA_DELETE_AFTER_COMMIT_ENABLED, "false",
+                TableProperties.METADATA_PREVIOUS_VERSIONS_MAX, "1"),
+            List.of(true, true, true, true)),
+        Arguments.of(
+            Map.of(TableProperties.METADATA_PREVIOUS_VERSIONS_MAX, "1"),
+            List.of(true, true, true, true)));
+  }
+
+  @ParameterizedTest
+  @MethodSource("metadataCleanupSettings")
+  public void updateTableDeletesMetadataFilesDroppedFromTheLogOnlyWhenEnabled(
+      Map<String, String> properties, List<Boolean> expectedExists) {
+    String first = metadataFile(0);
+    IcebergRestCatalogService inMemory =
+        inMemoryMetadataService(newTable(properties), first, TrackingFileIO::new);
+
+    String second = commitProperty(inMemory, "1");
+    String third = commitProperty(inMemory, "2");
+    String current = commitProperty(inMemory, "3");
+
+    assertThat(Stream.of(first, second, third, current).map(IN_MEMORY::fileExists).toList())
+        .isEqualTo(expectedExists);
+  }
+
+  @Test
+  public void updateTableDeletesSeveralDroppedMetadataFilesInOneBulkCallWhenTheFileIOSupportsIt() {
+    String first = metadataFile(0);
+    IcebergRestCatalogService inMemory =
+        inMemoryMetadataService(
+            newTable(
+                Map.of(
+                    TableProperties.METADATA_DELETE_AFTER_COMMIT_ENABLED, "true",
+                    TableProperties.METADATA_PREVIOUS_VERSIONS_MAX, "3")),
+            first,
+            BulkOnlyFileIO::new);
+    String second = commitProperty(inMemory, "1");
+    String third = commitProperty(inMemory, "2");
+    String current = commitProperty(inMemory, "3");
+
+    commitProperties(inMemory, Map.of(TableProperties.METADATA_PREVIOUS_VERSIONS_MAX, "1"));
+
+    assertThat(bulkDeletes)
+        .singleElement()
+        .asList()
+        .containsExactlyInAnyOrder(first, second, third);
+    assertThat(Stream.of(first, second, third, current).map(IN_MEMORY::fileExists).toList())
+        .containsExactly(false, false, false, true);
+  }
+
+  /** The value of the delete-after-commit property before and after a commit that drops files. */
+  static Stream<Arguments> deleteAfterCommitTransitions() {
+    return Stream.of(Arguments.of("false", "true", false), Arguments.of("true", "false", true));
+  }
+
+  @ParameterizedTest
+  @MethodSource("deleteAfterCommitTransitions")
+  public void updateTableFollowsTheDeleteAfterCommitSettingThatTheCommitStores(
+      String before, String after, boolean droppedFilesRemain) {
+    String first = metadataFile(0);
+    IcebergRestCatalogService inMemory =
+        inMemoryMetadataService(
+            newTable(
+                Map.of(
+                    TableProperties.METADATA_DELETE_AFTER_COMMIT_ENABLED,
+                    before,
+                    TableProperties.METADATA_PREVIOUS_VERSIONS_MAX,
+                    "3")),
+            first,
+            TrackingFileIO::new);
+    String second = commitProperty(inMemory, "1");
+    String third = commitProperty(inMemory, "2");
+    String current = commitProperty(inMemory, "3");
+
+    commitProperties(
+        inMemory,
+        Map.of(
+            TableProperties.METADATA_DELETE_AFTER_COMMIT_ENABLED,
+            after,
+            TableProperties.METADATA_PREVIOUS_VERSIONS_MAX,
+            "1"));
+
+    assertThat(Stream.of(first, second, third).map(IN_MEMORY::fileExists).toList())
+        .containsOnly(droppedFilesRemain);
+    assertThat(IN_MEMORY.fileExists(current)).isTrue();
+  }
+
+  @Test
+  public void updateTableDeletesNothingOnACommitThatChangesNothing() {
+    String first = metadataFile(0);
+    IcebergRestCatalogService inMemory =
+        inMemoryMetadataService(
+            newTable(DELETE_AFTER_COMMIT_KEEPING_ONE), first, TrackingFileIO::new);
+    String current = commitProperty(inMemory, "1");
+
+    inMemory.updateTable("cat", "ns", "tbl", new UpdateTableRequest(List.of(), List.of()));
+
+    assertThat(metadataPointer.get()).isEqualTo(current);
+    assertThat(Stream.of(first, current).map(IN_MEMORY::fileExists).toList())
+        .containsExactly(true, true);
+  }
+
+  /** A commit that the repository rejects, and one whose outcome is unknown. */
+  static Stream<Arguments> failedCommits() {
+    return Stream.of(
+        Arguments.of(new BaseException(ErrorCode.UPDATE_REQUIREMENT_CONFLICT, "conflict")),
+        Arguments.of(new RuntimeException("connection reset")));
+  }
+
+  @ParameterizedTest
+  @MethodSource("failedCommits")
+  public void updateTableKeepsTheMetadataLogWhenTheCommitFails(RuntimeException failure) {
+    String first = metadataFile(0);
+    IcebergRestCatalogService inMemory =
+        inMemoryMetadataService(
+            newTable(DELETE_AFTER_COMMIT_KEEPING_ONE), first, TrackingFileIO::new);
+    String second = commitProperty(inMemory, "1");
+    String current = commitProperty(inMemory, "2");
+    doThrow(failure)
+        .when(tableRepository)
+        .commitIcebergTable(any(), any(), any(), any(), any(), any(), any());
+
+    assertThatThrownBy(() -> commitProperty(inMemory, "3")).isSameAs(failure);
+    assertThat(Stream.of(first, second, current).map(IN_MEMORY::fileExists).toList())
+        .containsExactly(false, true, true);
+  }
+
+  /**
+   * Metadata log entries that are not Iceberg metadata files under {@link #TABLE_LOCATION}, and the
+   * location each one names once normalized.
+   */
+  static Stream<Arguments> logEntriesToKeep() {
+    return Stream.of(
+        Arguments.of(
+            "s3://bucket/table2/metadata/00000-a.metadata.json",
+            "s3://bucket/table2/metadata/00000-a.metadata.json"),
+        Arguments.of(
+            "s3://bucket/table/../x/metadata/00000-a.metadata.json",
+            "s3://bucket/x/metadata/00000-a.metadata.json"),
+        Arguments.of(
+            "s3a://bucket/table/metadata/00000-a.metadata.json",
+            "s3a://bucket/table/metadata/00000-a.metadata.json"),
+        Arguments.of("s3://bucket/table/data/x.parquet", "s3://bucket/table/data/x.parquet"),
+        Arguments.of(
+            "s3://bucket/table/data/x.parquet?/00000-a.metadata.json",
+            "s3://bucket/table/data/x.parquet?/00000-a.metadata.json"),
+        Arguments.of(
+            "s3://bucket/table/data/x.parquet#/00000-a.metadata.json",
+            "s3://bucket/table/data/x.parquet#/00000-a.metadata.json"),
+        Arguments.of(
+            "s3://bucket/table/metadata/00000-a.metadata.json?",
+            "s3://bucket/table/metadata/00000-a.metadata.json?"),
+        Arguments.of(
+            "s3://bucket/table/metadata/00000-a.metadata.json#",
+            "s3://bucket/table/metadata/00000-a.metadata.json#"));
+  }
+
+  @ParameterizedTest
+  @MethodSource("logEntriesToKeep")
+  public void updateTableDeletesOnlyDroppedMetadataFilesInsideTheTableLocation(
+      String logEntry, String namedLocation) {
+    String inside = metadataFile(0);
+    addInMemoryFile(namedLocation);
+    addInMemoryFile(inside);
+    TableMetadata withLogEntry =
+        TableMetadata.buildFrom(
+                newTable(Map.of(TableProperties.METADATA_DELETE_AFTER_COMMIT_ENABLED, "true")))
+            .setPreviousFileLocation(logEntry)
+            .setProperties(Map.of("k", "0"))
+            .build();
+    TableMetadata withBothEntries =
+        TableMetadata.buildFrom(withLogEntry)
+            .setPreviousFileLocation(inside)
+            .setProperties(Map.of("k", "1"))
+            .build();
+    String base = metadataFile(1);
+    IcebergRestCatalogService inMemory =
+        inMemoryMetadataService(withBothEntries, base, TrackingFileIO::new);
+
+    commitProperties(inMemory, Map.of(TableProperties.METADATA_PREVIOUS_VERSIONS_MAX, "1"));
+
+    assertThat(Stream.of(namedLocation, inside, base).map(IN_MEMORY::fileExists).toList())
+        .containsExactly(true, false, true);
+  }
+
+  /** The spelling of {@link #SPELLED_FILE} that a commit drops, and the one it keeps. */
+  static Stream<Arguments> spellingsOfOneFile() {
+    String dotted = SPELLED_FILE.replace("/metadata/", "/metadata/./");
+    return Stream.of(
+        Arguments.of(dotted, SPELLED_FILE),
+        Arguments.of(SPELLED_FILE, dotted),
+        Arguments.of(SPELLED_FILE, SPELLED_FILE + "?"),
+        Arguments.of(SPELLED_FILE, SPELLED_FILE + "#"));
+  }
+
+  @ParameterizedTest
+  @MethodSource("spellingsOfOneFile")
+  public void updateTableKeepsADroppedLogEntryThatTheLogStillNamesWithAnotherSpelling(
+      String dropped, String retained) {
+    // Every object either spelling could name, and a file the commit also drops, which is deleted.
+    List<String> named = List.of(SPELLED_FILE, SPELLED_FILE.replace("/metadata/", "/metadata/./"));
+    String alsoDropped = TABLE_LOCATION + "/metadata/00000-b.metadata.json";
+    Stream.concat(named.stream(), Stream.of(alsoDropped)).forEach(this::addInMemoryFile);
+    TableMetadata withLog =
+        newTable(Map.of(TableProperties.METADATA_DELETE_AFTER_COMMIT_ENABLED, "true"));
+    for (String entry : List.of(alsoDropped, dropped, retained)) {
+      withLog =
+          TableMetadata.buildFrom(withLog)
+              .setPreviousFileLocation(entry)
+              .setProperties(Map.of("k", entry))
+              .build();
+    }
+    IcebergRestCatalogService inMemory =
+        inMemoryMetadataService(withLog, metadataFile(3), TrackingFileIO::new);
+
+    commitProperties(inMemory, Map.of(TableProperties.METADATA_PREVIOUS_VERSIONS_MAX, "2"));
+
+    assertThat(IN_MEMORY.fileExists(alsoDropped)).isFalse();
+    assertThat(named).allMatch(IN_MEMORY::fileExists);
+  }
+
+  @ParameterizedTest
+  @ValueSource(booleans = {true, false})
+  public void updateTableSucceedsWhenTheCleanupFileIOFailsToOpenOrClose(boolean failToOpen) {
+    String first = metadataFile(0);
+    IcebergRestCatalogService inMemory =
+        inMemoryMetadataService(
+            newTable(DELETE_AFTER_COMMIT_KEEPING_ONE), first, TrackingFileIO::new);
+    String second = commitProperty(inMemory, "1");
+    FileIO failingToClose =
+        new TrackingFileIO() {
+          @Override
+          public void close() {
+            throw new IllegalStateException("close failed");
+          }
+        };
+    // Only the cleanup, which runs after the metadata pointer moves, gets the failing FileIO.
+    AtomicBoolean committed = new AtomicBoolean();
+    doAnswer(
+            invocation -> {
+              committed.set(true);
+              return metadataPointer.getAndSet(invocation.getArgument(4).toString());
+            })
+        .when(tableRepository)
+        .commitIcebergTable(eq("cat"), eq("ns"), eq("tbl"), any(), any(), any(), any());
+    when(fileOperations.getFileIO(any(), any()))
+        .thenAnswer(
+            invocation -> {
+              if (!committed.get()) {
+                return new TrackingFileIO();
+              }
+              if (failToOpen) {
+                throw new IllegalStateException("no credentials");
+              }
+              return failingToClose;
+            });
+
+    String current = commitProperty(inMemory, "2");
+
+    assertThat(current).isNotEqualTo(second);
+    assertThat(IN_MEMORY.fileExists(first)).isEqualTo(failToOpen);
+  }
+
+  @Test
+  public void updateTableSucceedsWhenDeletingADroppedMetadataFileFails() {
+    String first = metadataFile(0);
+    IcebergRestCatalogService inMemory =
+        inMemoryMetadataService(
+            newTable(Map.of(TableProperties.METADATA_DELETE_AFTER_COMMIT_ENABLED, "true")),
+            first,
+            TrackingFileIO::new);
+    String second = commitProperty(inMemory, "1");
+    String third = commitProperty(inMemory, "2");
+    undeletableFiles.add(first);
+
+    commitProperties(inMemory, Map.of(TableProperties.METADATA_PREVIOUS_VERSIONS_MAX, "1"));
+
+    String current = metadataPointer.get();
+    assertThat(current).isNotEqualTo(third);
+    assertThat(Stream.of(first, second, third, current).map(IN_MEMORY::fileExists).toList())
+        .containsExactly(true, false, true, true);
+  }
+
+  private static TableMetadata newTable(Map<String, String> properties) {
+    return TableMetadata.newTableMetadata(
+        SCHEMA, PartitionSpec.unpartitioned(), TABLE_LOCATION, properties);
+  }
+
+  private static String metadataFile(int version) {
+    return String.format(
+        "%s/metadata/%05d-%s.metadata.json", TABLE_LOCATION, version, UUID.randomUUID());
+  }
+
+  private void addInMemoryFile(String path) {
+    inMemoryFiles.add(path);
+    IN_MEMORY.addFile(path, new byte[] {1});
+  }
+
+  /**
+   * Returns a service that keeps metadata files in {@link #IN_MEMORY} through the FileIOs that
+   * {@code fileIOs} makes, for a table whose current metadata {@code metadata} is written at {@code
+   * metadataLocation}. The table's metadata pointer is {@link #metadataPointer}, which a successful
+   * commit moves.
+   */
+  private IcebergRestCatalogService inMemoryMetadataService(
+      TableMetadata metadata, String metadataLocation, Supplier<FileIO> fileIOs) {
+    when(fileOperations.getFileIO(any())).thenAnswer(invocation -> fileIOs.get());
+    when(fileOperations.getFileIO(any(), any())).thenAnswer(invocation -> fileIOs.get());
+    MetadataService inMemoryMetadata = new MetadataService(fileOperations);
+    inMemoryMetadata.writeTableMetadata(
+        metadata, NormalizedURL.from(metadataLocation), NormalizedURL.from(TABLE_LOCATION));
+    metadataPointer.set(metadataLocation);
+    when(tableRepository.getNativeIcebergTableState("cat", "ns", "tbl"))
+        .thenAnswer(
+            invocation ->
+                new TableRepository.IcebergTableState(
+                    UUID.randomUUID(),
+                    DataSourceFormat.ICEBERG,
+                    metadataPointer.get(),
+                    TABLE_LOCATION));
+    doAnswer(invocation -> metadataPointer.getAndSet(invocation.getArgument(4).toString()))
+        .when(tableRepository)
+        .commitIcebergTable(eq("cat"), eq("ns"), eq("tbl"), any(), any(), any(), any());
+    return new IcebergRestCatalogService(
+        authorizer, tableConfigService, inMemoryMetadata, repositories, serverProperties);
+  }
+
+  /** Commits a new value of one table property and returns the table's metadata location. */
+  private String commitProperty(IcebergRestCatalogService icebergService, String value) {
+    return commitProperties(icebergService, Map.of("k", value));
+  }
+
+  /** Commits {@code properties} and returns the table's metadata location. */
+  private String commitProperties(
+      IcebergRestCatalogService icebergService, Map<String, String> properties) {
+    icebergService.updateTable(
+        "cat",
+        "ns",
+        "tbl",
+        new UpdateTableRequest(List.of(), List.of(new MetadataUpdate.SetProperties(properties))));
+    return metadataPointer.get();
+  }
+
+  /**
+   * An {@link InMemoryFileIO} that records the files it writes, so they can be removed from the
+   * shared store, and fails to delete {@link #undeletableFiles}.
+   */
+  private class TrackingFileIO extends InMemoryFileIO {
+    @Override
+    public OutputFile newOutputFile(String path) {
+      inMemoryFiles.add(path);
+      return super.newOutputFile(path);
+    }
+
+    @Override
+    public void deleteFile(String path) {
+      if (undeletableFiles.contains(path)) {
+        throw new IllegalStateException("storage unavailable");
+      }
+      super.deleteFile(path);
+    }
+  }
+
+  /**
+   * A {@link TrackingFileIO} that deletes only in bulk, as an object store batch delete does, and
+   * records each bulk call in {@link #bulkDeletes}.
+   */
+  private class BulkOnlyFileIO extends TrackingFileIO implements SupportsBulkOperations {
+    @Override
+    public void deleteFile(String path) {
+      throw new UnsupportedOperationException("bulk deletes only");
+    }
+
+    @Override
+    public void deleteFiles(Iterable<String> paths) {
+      List<String> batch = new ArrayList<>();
+      paths.forEach(batch::add);
+      bulkDeletes.add(batch);
+      batch.forEach(super::deleteFile);
+    }
+  }
+
+  /** The commit an Iceberg client sends to finish a staged create of an external table. */
+  private static UpdateTableRequest stagedCreateCommit() {
+    return stagedCreateCommit(Map.of());
+  }
+
+  /** {@link #stagedCreateCommit()} of a table with {@code properties}. */
+  private static UpdateTableRequest stagedCreateCommit(Map<String, String> properties) {
+    TableMetadata staged =
+        TableMetadata.newTableMetadata(
+            SCHEMA, PartitionSpec.unpartitioned(), TABLE_LOCATION, properties);
     return new UpdateTableRequest(
         List.of(new UpdateRequirement.AssertTableDoesNotExist()), staged.changes());
   }

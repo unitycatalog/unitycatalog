@@ -96,6 +96,14 @@ public class PermissionServiceTest extends SdkAccessControlBaseCRUDTest {
     assertThat(privilegesFor(catalogPermissions, REGULAR_1))
         .containsExactlyInAnyOrder(Privilege.USE_CATALOG, Privilege.CREATE_SCHEMA);
     assertThat(privilegesFor(catalogPermissions, REGULAR_2)).containsExactly(Privilege.USE_CATALOG);
+    assertThat(grantsApi.get(SecurableType.CATALOG, CATALOG_NAME, REGULAR_2))
+        .isEqualTo(
+            new PermissionsList()
+                .privilegeAssignments(
+                    List.of(
+                        new PrivilegeAssignment()
+                            .principal(REGULAR_2)
+                            .privileges(List.of(Privilege.USE_CATALOG)))));
 
     PermissionsList schemaPermissions = grantsApi.get(SecurableType.SCHEMA, SCHEMA_FULL_NAME, null);
     assertThat(privilegesFor(schemaPermissions, REGULAR_1))
@@ -256,6 +264,38 @@ public class PermissionServiceTest extends SdkAccessControlBaseCRUDTest {
     PermissionsList response =
         grantsApiFor(REGULAR_1).get(SecurableType.CATALOG, CATALOG_NAME, null);
     assertThat(privilegesFor(response, REGULAR_1)).isEmpty();
+  }
+
+  @Test
+  @SneakyThrows
+  public void nonOwnerSeesOnlyTheirOwnGrantsWhateverPrincipalTheyName() {
+    grantsApi.update(
+        SecurableType.CATALOG, CATALOG_NAME, addPrivileges(REGULAR_1, Privilege.USE_CATALOG));
+    grantsApi.update(
+        SecurableType.CATALOG, CATALOG_NAME, addPrivileges(REGULAR_2, Privilege.USE_CATALOG));
+    GrantsApi regular1 = grantsApiFor(REGULAR_1);
+    PermissionsList ownGrants =
+        new PermissionsList()
+            .privilegeAssignments(
+                List.of(
+                    new PrivilegeAssignment()
+                        .principal(REGULAR_1)
+                        .privileges(List.of(Privilege.USE_CATALOG))));
+
+    assertThat(regular1.get(SecurableType.CATALOG, CATALOG_NAME, null)).isEqualTo(ownGrants);
+    assertThat(regular1.get(SecurableType.CATALOG, CATALOG_NAME, REGULAR_1)).isEqualTo(ownGrants);
+    assertApiException(
+        () -> regular1.get(SecurableType.CATALOG, CATALOG_NAME, REGULAR_2),
+        ErrorCode.PERMISSION_DENIED,
+        "can see another principal's grants");
+    assertApiException(
+        () -> regular1.get(SecurableType.CATALOG, CATALOG_NAME, "unknown@example.com"),
+        ErrorCode.NOT_FOUND,
+        "User not found: unknown@example.com");
+    assertApiException(
+        () -> regular1.get(SecurableType.CATALOG, CATALOG_NAME, ""),
+        ErrorCode.NOT_FOUND,
+        "principal is empty");
   }
 
   @Test
