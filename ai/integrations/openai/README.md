@@ -171,8 +171,6 @@ Handle the response and execute the function based on response result
 ```python
 import json
 
-from unitycatalog.ai.core.utils.type_utils import convert_to_json_value
-
 # there should only be one tool call
 tool_call = response.choices[0].message.tool_calls[0]
 # extract arguments
@@ -192,7 +190,7 @@ function_call_result_message = {
     "content": (
         result.to_json()
         if result.error is not None
-        else json.dumps({"content": convert_to_json_value(result.value)})
+        else json.dumps({"content": result.to_json_value()})
     ),
     "tool_call_id": tool_call.id,
 }

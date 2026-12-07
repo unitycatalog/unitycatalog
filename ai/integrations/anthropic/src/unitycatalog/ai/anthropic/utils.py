@@ -7,7 +7,6 @@ from anthropic.types import ContentBlock, Message, ToolUseBlock
 from unitycatalog.ai.core.base import BaseFunctionClient
 from unitycatalog.ai.core.utils.client_utils import validate_or_set_default_client
 from unitycatalog.ai.core.utils.function_processing_utils import construct_original_function_name
-from unitycatalog.ai.core.utils.type_utils import convert_to_json_value
 from unitycatalog.ai.core.utils.validation_utils import mlflow_tracing_enabled
 
 _logger = logging.getLogger(__name__)
@@ -69,7 +68,7 @@ class ToolCallData:
         )
         if result.error is not None:
             return result.to_json(), True
-        return str(convert_to_json_value(result.value)), False
+        return result.to_text(), False
 
     def to_tool_result_message(self, result: str) -> Dict[str, Any]:
         """

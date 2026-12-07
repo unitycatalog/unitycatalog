@@ -1393,6 +1393,7 @@ async def test_to_json_serializes_result_while_value_keeps_python_object(
 
     assert (result.error, result.value, type(result.value)) == (None, returned, type(returned))
     assert json.loads(result.to_json()) == {"format": "SCALAR", "value": expected_json}
+    assert result.to_json_value() == expected_json
 
 
 @pytest.mark.asyncio

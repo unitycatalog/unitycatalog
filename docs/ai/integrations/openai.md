@@ -145,8 +145,6 @@ After the response is returned from OpenAI, you will need to invoke the UC funct
 ``` python
 import json
 
-from unitycatalog.ai.core.utils.type_utils import convert_to_json_value
-
 # OpenAI will only send a single request per tool call
 tool_call = response.choices[0].message.tool_calls[0]
 # extract arguments that the UC function will need for its execution
@@ -166,7 +164,7 @@ function_call_result_message = {
     "content": (
         result.to_json()
         if result.error is not None
-        else json.dumps({"content": convert_to_json_value(result.value)})
+        else json.dumps({"content": result.to_json_value()})
     ),
     "tool_call_id": tool_call.id,
 }

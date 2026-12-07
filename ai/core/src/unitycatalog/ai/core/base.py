@@ -34,6 +34,29 @@ class FunctionExecutionResult:
         data = {k: v for (k, v) in self.__dict__.items() if v is not None}
         return json.dumps(convert_to_json_value(data))
 
+    def to_json_value(self) -> Any:
+        """
+        Returns `value` in the form that `to_json()` sends, which `json.dumps` can serialize.
+        DATE and TIMESTAMP values become ISO 8601 strings, DECIMAL values strings, BINARY values
+        base64 text and day-time INTERVAL values `INTERVAL '...' DAY TO SECOND` strings, also
+        inside lists, tuples and dicts.
+
+        Raises:
+            ValueError: If `value` contains itself, or if two keys of a dict in it would be
+                written as the same JSON key.
+        """
+        return convert_to_json_value(self.value)
+
+    def to_text(self) -> str:
+        """
+        Returns the text of `value` that integrations which send plain text use: the text of
+        `to_json_value()`, or `str(value)` when `value` has no JSON form.
+        """
+        try:
+            return str(self.to_json_value())
+        except ValueError:
+            return str(self.value)
+
 
 class BaseFunctionClient(ABC):
     """
