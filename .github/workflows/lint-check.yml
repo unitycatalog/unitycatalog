@@ -29,9 +29,46 @@ jobs:
       - name: Check bun lock
         run: (cd ui && bun run scripts/clean-bun-lock.ts --check)
 
+      - name: Check ui-new bun lock
+        run: (cd ui-new/web && bun run scripts/clean-bun-lock.ts --check)
+
       - name: Run lint check
         run: |
           (cd ui && bun install --frozen-lockfile && bun run test:format)
+
+  ui-new-containers:
+    name: Check ui-new container files
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+
+      - name: Lint the container scripts
+        run: shellcheck -s sh ui-new/docker/unitycatalog/*.sh
+
+      # Each test runs in the image its script runs in: config-init in the AWS
+      # CLI image, and the server's scripts in the Alpine base of its image.
+      - name: Test the container scripts
+        run: |
+          aws_cli="$(cd ui-new && docker compose config --format json | jq -r '.services["config-init"].image // empty')"
+          alpine="$(sed -n 's/^FROM \(alpine:[^ ]*\) AS runtime$/\1/p' Dockerfile)"
+          : "${aws_cli:?no config-init image in ui-new/docker-compose.yaml}"
+          : "${alpine:?no Alpine runtime stage in Dockerfile}"
+          for test in ui-new/docker/unitycatalog/*-test.sh; do
+            case "$test" in
+              */config-init-test.sh) image="$aws_cli" ;;
+              *) image="$alpine" ;;
+            esac
+            docker run --rm -v "$PWD:/repo:ro" -w /repo --entrypoint sh "$image" "$test"
+          done
+
+      - name: Validate the Compose files
+        working-directory: ui-new
+        run: |
+          docker compose config --quiet
+          UC_SERVER=http://uc.invalid docker compose -f docker-compose-remote.yaml config --quiet
 
   java-fmt:
     runs-on: ubuntu-latest
