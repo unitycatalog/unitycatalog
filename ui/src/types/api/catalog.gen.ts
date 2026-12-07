@@ -3271,7 +3271,8 @@ export interface operations {
   get: {
     parameters: {
       query?: {
-        /** @description If provided, only the permissions for the specified principal (user or group) are returned. */
+        /** @description If provided, only the permissions for the specified principal, a user's email, are returned. Grants to groups are not supported yet. A principal that names no user, or an empty one, returns NOT_FOUND, and a caller who can only see their own grants gets PERMISSION_DENIED for another principal.
+         *      */
         principal?: string;
       };
       header?: never;
@@ -3786,6 +3787,8 @@ export enum ColumnTypeName {
   NULL = 'NULL',
   USER_DEFINED_TYPE = 'USER_DEFINED_TYPE',
   TABLE_TYPE = 'TABLE_TYPE',
+  GEOMETRY = 'GEOMETRY',
+  GEOGRAPHY = 'GEOGRAPHY',
 }
 export enum TableType {
   MANAGED = 'MANAGED',

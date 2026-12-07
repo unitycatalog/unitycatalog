@@ -41,6 +41,7 @@ public class ColumnUtils {
           put("LONG", "bigint");
           put("SHORT", "smallint");
           put("BYTE", "tinyint");
+          put("NULL", "void");
         }
       };
 
@@ -48,6 +49,7 @@ public class ColumnUtils {
       new HashMap<String, String>() {
         {
           put("INT", "integer");
+          put("NULL", "void");
         }
       };
 
@@ -207,6 +209,24 @@ public class ColumnUtils {
           String.format(
               "field nullable %s does not match column nullable %s",
               field.getNullable(), column.getNullable()));
+    }
+  }
+
+  /**
+   * Rejects a column that lacks {@code type_text}, {@code type_name} or {@code position}, which
+   * {@link ColumnInfoDAO#from} needs to store it. Call it after {@link #validateTypeJson}, which
+   * rejects a null column; this method does not check for one.
+   */
+  public static void validateRequiredFields(ColumnInfo column) {
+    requireColumnField(column, column.getTypeText(), "type_text");
+    requireColumnField(column, column.getTypeName(), "type_name");
+    requireColumnField(column, column.getPosition(), "position");
+  }
+
+  private static void requireColumnField(ColumnInfo column, Object value, String field) {
+    if (value == null) {
+      throw new BaseException(
+          ErrorCode.INVALID_ARGUMENT, field + " is required for column " + column.getName() + ".");
     }
   }
 
@@ -454,18 +474,12 @@ public class ColumnUtils {
     if (type instanceof DeltaMapType) return ColumnTypeName.MAP;
     if (type instanceof DeltaStructType) return ColumnTypeName.STRUCT;
     // DeltaPrimitiveType: the discriminator string IS the primitive name. The accepted set is the
-    // closed list of Delta-protocol primitives -- Kernel's BasePrimitiveType registry. Reject
-    // with INVALID_ARGUMENT for anything else; the server-side ColumnTypeName enum has no
+    // closed list of Delta-protocol primitives plus Spark's "void" (stored as ColumnTypeName.NULL).
+    // Reject with INVALID_ARGUMENT for anything else; the server-side ColumnTypeName enum has no
     // UNKNOWN_DEFAULT_OPEN_API sentinel (OpenAPI generator adds it only for clients).
     //
     // Not handled, and why:
     //   - INTERVAL: not a Delta primitive.
-    //   - NULL ("void" in Spark JSON): UCSingleCatalog has a NullType branch because it runs
-    //     upstream of Delta's NullType-drop -- a user's CREATE TABLE can carry NullType and UC
-    //     stores it before Delta strips it on write (SchemaUtils.dropNullTypeColumns). Delta runs
-    //     downstream: Spark-Delta clients have already dropped NullType before sending, and
-    //     Kernel rejects "void" on read (DataTypeJsonSerDe.voidTypeEncountered). No conforming
-    //     Delta wire payload contains it.
     //   - CHAR / UDT: Spark's Delta writer normalizes CHAR/VARCHAR to STRING (via
     //     CharVarcharUtils) and unwraps UDTs to their underlying sqlType before persisting, so
     //     Delta clients never send "char(n)" or {"type":"udt",...}.
@@ -488,6 +502,7 @@ public class ColumnUtils {
       case "string" -> ColumnTypeName.STRING;
       case "binary" -> ColumnTypeName.BINARY;
       case "variant" -> ColumnTypeName.VARIANT;
+      case "void" -> ColumnTypeName.NULL;
       default ->
           throw new BaseException(
               ErrorCode.INVALID_ARGUMENT, "Unsupported Delta primitive type: " + primitive);
