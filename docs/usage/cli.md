@@ -928,6 +928,7 @@ _Optional Params:_
     -- server: UC Server to connect to. Default is reference server.
     -- auth_token: PAT token to authorize uc requests.
     -- external_id: The identity provider's id for the user
+    -- issuer: The issuer to pin the user to, until the user is linked
     -- output: To indicate CLI output format preference. Supported values are json and jsonPretty.
 
 ### Delete User
@@ -1001,6 +1002,7 @@ _Optional Params:_
     --name The name of the entity.
     --external_id The identity provider's id for the user
     --email The email address for the user
+    --issuer The issuer to pin the user to, until the user is linked
 
 ## Metastore Management CLI Usage
 

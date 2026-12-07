@@ -18,6 +18,14 @@ pub struct Config {
     /// disables the Google button.
     pub google_client_id: String,
     pub okta_enabled: bool,
+    /// Okta authorization server URL (for example https://dev-1.okta.com/oauth2/default).
+    /// With `okta_client_id` and `okta_enabled` it enables the SPA's authorization code + PKCE sign-in.
+    pub okta_issuer: String,
+    /// Client id of the Okta OIDC app (public client, PKCE) the SPA signs in with.
+    pub okta_client_id: String,
+    pub okta_scopes: String,
+    /// Where Okta returns after sign-in. Empty means `<SPA origin>/login/callback`.
+    pub okta_redirect_uri: String,
     pub keycloak_enabled: bool,
     /// Extra CORS origins to allow. Empty means same-origin proxying only.
     pub allowed_origins: Vec<String>,
@@ -37,6 +45,10 @@ fn env_value(env: Lookup<'_>, key: &str) -> Result<Option<String>, String> {
         Err(VarError::NotPresent) => Ok(None),
         Err(VarError::NotUnicode(_)) => Err(format!("{key} is not valid Unicode")),
     }
+}
+
+fn env_string(env: Lookup<'_>, key: &str, default: &str) -> Result<String, String> {
+    Ok(env_value(env, key)?.unwrap_or_else(|| default.to_string()))
 }
 
 fn env_bool(env: Lookup<'_>, key: &str, default: bool) -> Result<bool, String> {
@@ -155,6 +167,10 @@ impl Config {
             auth_enabled: env_bool(env, "UI_AUTH_ENABLED", false)?,
             google_client_id: env_google_client_id(env, "GOOGLE_CLIENT_ID")?,
             okta_enabled: env_bool(env, "OKTA_AUTH_ENABLED", false)?,
+            okta_issuer: env_string(env, "OKTA_ISSUER", "")?,
+            okta_client_id: env_string(env, "OKTA_CLIENT_ID", "")?,
+            okta_scopes: env_string(env, "OKTA_SCOPES", "openid profile email")?,
+            okta_redirect_uri: env_string(env, "OKTA_REDIRECT_URI", "")?,
             keycloak_enabled: env_bool(env, "KEYCLOAK_AUTH_ENABLED", false)?,
             allowed_origins,
         })
@@ -169,12 +185,16 @@ mod tests {
     use super::{parse_bool, parse_port, Config};
     use crate::test_logs;
 
-    const KEYS: [&str; 7] = [
+    const KEYS: [&str; 11] = [
         "PORT",
         "UC_SERVER",
         "UI_AUTH_ENABLED",
         "GOOGLE_CLIENT_ID",
         "OKTA_AUTH_ENABLED",
+        "OKTA_ISSUER",
+        "OKTA_CLIENT_ID",
+        "OKTA_SCOPES",
+        "OKTA_REDIRECT_URI",
         "KEYCLOAK_AUTH_ENABLED",
         "ALLOWED_ORIGINS",
     ];
@@ -198,6 +218,10 @@ mod tests {
             auth_enabled: false,
             google_client_id: String::new(),
             okta_enabled: false,
+            okta_issuer: String::new(),
+            okta_client_id: String::new(),
+            okta_scopes: "openid profile email".to_string(),
+            okta_redirect_uri: String::new(),
             keycloak_enabled: false,
             allowed_origins: Vec::new(),
         }
@@ -218,6 +242,10 @@ mod tests {
             ("UI_AUTH_ENABLED", "true"),
             ("GOOGLE_CLIENT_ID", GOOGLE_CLIENT_ID),
             ("OKTA_AUTH_ENABLED", "1"),
+            ("OKTA_ISSUER", "https://dev-1.okta.com/oauth2/default"),
+            ("OKTA_CLIENT_ID", "0oa1"),
+            ("OKTA_SCOPES", "openid email"),
+            ("OKTA_REDIRECT_URI", "https://ui.example.com/login/callback"),
             ("KEYCLOAK_AUTH_ENABLED", "on"),
             ("ALLOWED_ORIGINS", "https://a.example, ,https://b.example"),
         ]);
@@ -229,6 +257,10 @@ mod tests {
                 auth_enabled: true,
                 google_client_id: GOOGLE_CLIENT_ID.to_string(),
                 okta_enabled: true,
+                okta_issuer: "https://dev-1.okta.com/oauth2/default".to_string(),
+                okta_client_id: "0oa1".to_string(),
+                okta_scopes: "openid email".to_string(),
+                okta_redirect_uri: "https://ui.example.com/login/callback".to_string(),
                 keycloak_enabled: true,
                 allowed_origins: vec![
                     "https://a.example".to_string(),
