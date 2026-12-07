@@ -278,7 +278,8 @@ public abstract class BaseExternalLocationCRUDTest extends BaseCRUDTest {
             "s3://:/data",
             "s3://@/data",
             "s3://user@shared-bucket/data",
-            "s3://shared-bucket:9000/data")) {
+            "s3://shared-bucket:9000/data",
+            "s3://-bucket/data")) {
       assertApiException(
           () -> createLocation("el_other", url, COMPAT_CREDENTIAL_NAME, endpointA),
           ErrorCode.INVALID_ARGUMENT,
@@ -586,8 +587,7 @@ public abstract class BaseExternalLocationCRUDTest extends BaseCRUDTest {
 
     // Virtual-hosted puts the bucket in the host name, so its name must be a host name label,
     // whether path_style_access is false or left out.
-    for (String bucket :
-        List.of("my_bucket", "data.2024", "ab", "-bucket", "bucket-", "b".repeat(64))) {
+    for (String bucket : List.of("my_bucket", "data.2024", "ab", "bucket-", "b".repeat(64))) {
       for (Boolean pathStyleAccess : Arrays.asList(false, null)) {
         assertApiException(
             () ->

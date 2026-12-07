@@ -65,6 +65,30 @@ storage access role trust in `unity_catalog_iam_arn`, additionally with an `exte
 trust relationship must check. Please refer to [Deploy for AWS](../server/aws.md) on how to properly
 configure both roles to make it working.
 
+Here's how to create a Credential for S3-compatible storage, such as MinIO, Ceph or Garage. The server
+stores the secret encrypted, so it needs `server.credential-encryption-key` set (see
+[Secrets](../server/configuration.md#secrets)). The endpoint of the storage is set on the external
+location that uses the credential (see [Create an External Location](#create-an-external-location)).
+
+```sh
+bin/uc credential create \
+  --name <name> # (1) \
+  --s3_access_key_id <access_key_id> # (2) \
+  --s3_secret_access_key <secret_access_key> # (3) \
+  [--s3_role_arn arn:aws:iam:::role/uc-tables] # (4) \
+  [--s3_sts_endpoint https://sts.example.com] # (5)
+```
+
+1. `name`: The name of the Credential.
+2. `s3_access_key_id`: The access key id of the storage user.
+3. `s3_secret_access_key`: The secret access key paired with `s3_access_key_id`. Responses never return it.
+4. `s3_role_arn`: _\[Optional\]_ The ARN of the role to assume with STS, which makes the server vend
+   short-lived sessions scoped to the requested path. Storage that ignores the role, such as MinIO, still needs an
+   ARN-shaped value. Without it, clients get only the endpoint unless the server sets
+   `server.s3-compatible-storage.static-key-vending` to `static-key`.
+5. `s3_sts_endpoint`: _\[Optional\]_ The STS endpoint to assume `s3_role_arn` at, allowed only with
+   `s3_role_arn`. Defaults to the endpoint of the external location.
+
 ### List Credentials
 
 Here's how to list Credentials contained in a Unity Catalog instance.
@@ -479,7 +503,7 @@ bin/uc table create \
 1. `full_name`: The full name of the table, which is a concatenation of the catalog name,
    schema name, and table name separated by dots (e.g., `catalog_name.schema_name.table_name`).
 2. `columns`: The columns of the table in SQL-like format `"column_name column_data_type"`.
-   Supported data types include `BOOLEAN`, `BYTE`, `SHORT`, `INT`, `LONG`, `FLOAT`, `DOUBLE`, `DATE`, `TIMESTAMP`, `TIMESTAMP_NTZ`, `STRING`, `BINARY`, `DECIMAL(p,s)`. A bare `DECIMAL` means `DECIMAL(10,0)`. Separate multiple columns with a comma
+   Supported data types include `BOOLEAN`, `BYTE`, `SHORT`, `INT`, `LONG`, `FLOAT`, `DOUBLE`, `DATE`, `TIMESTAMP`, `TIMESTAMP_NTZ`, `STRING`, `BINARY`, `DECIMAL(p,s)`, `GEOMETRY`, `GEOGRAPHY`. A bare `DECIMAL` means `DECIMAL(10,0)`. See [Geospatial types](#geospatial-types) for `GEOMETRY` and `GEOGRAPHY`. Separate multiple columns with a comma
    (e.g., `"id INT, price DECIMAL(10,2)"`).
 3. `storage_location`: The storage location associated with the table. It is a mandatory field for `EXTERNAL` tables.
 4. `format`: _\[Optional\]_ The format of the data source. Supported values are `DELTA`, `PARQUET`, `ORC`, `JSON`,`CSV`, `AVRO`, and `TEXT`. If not specified the default format is `DELTA`.
@@ -511,6 +535,29 @@ there, so the server must be able to vend them, from the storage credential of a
 external location covering the path or from the [server configuration](../server/configuration.md). With
 authorization enabled, an external location must cover the path, and the caller needs `CREATE_EXTERNAL_TABLE` (or
 ownership) on it. Other formats only register files already at the location, so they need no credentials.
+
+### Geospatial types
+
+`GEOMETRY` and `GEOGRAPHY` columns hold spatial values. Both take an optional coordinate reference system (CRS) of the form `<authority>:<code>`, and `GEOGRAPHY` also takes an optional case-insensitive edge interpolation algorithm
+(`spherical`, `vincenty`, `thomas`, `andoyer` or `karney`), either after the CRS (`GEOGRAPHY(EPSG:4326, vincenty)`) or on its own (`GEOGRAPHY(vincenty)`). The defaults are `OGC:CRS84` and `spherical`.
+
+```sh
+bin/uc table create \
+  --full_name my_catalog.my_schema.places \
+  --columns "id INT, location GEOMETRY(OGC:CRS84), area GEOGRAPHY(OGC:CRS84, spherical)" \
+  --storage_location "/path/to/storage"
+```
+
+The CRS and algorithm are kept in the column's `type_text` and `type_json`. Using these columns from Spark and Delta has these requirements:
+
+- Spark 4.1 or later. Spark 4.0 has no geometry or geography type.
+- Delta Lake support for geospatial types is a preview feature that is off by default. Enable it in the Spark session with `spark.databricks.delta.geo.preview.enabled=true`.
+- Writing geo values to Parquet files needs Spark 4.2 or later. On Spark 4.1 a geo table can be created and read as a schema, but inserting rows fails.
+
+Additional CLI and server behavior:
+
+- `bin/uc table read` shows a geo value as its well-known binary (WKB) in hex.
+- The server accepts Delta's `geometry(<crs>)` and `geography(<crs>, <algorithm>)` type strings, keeps the user-supplied type in `type_json`, and stores `type_text` in canonical form (whitespace trimmed and geography algorithm lowercased).
 
 ### Read a Delta Table
 

@@ -44,9 +44,10 @@ public enum CliParams {
       "columns",
       "The columns of the table. Each column spec should be in the sql-like format  \"column_name"
           + " column_data_type\".Supported data types are BOOLEAN, BYTE, SHORT, INT, LONG, FLOAT,"
-          + " DOUBLE, DATE, TIMESTAMP, TIMESTAMP_NTZ, STRING, BINARY, DECIMAL(p,s). A bare DECIMAL"
-          + " means DECIMAL(10,0). Multiple columns should be separated by a comma. For example:"
-          + " \"id INT, price DECIMAL(10,2)\".",
+          + " DOUBLE, DATE, TIMESTAMP, TIMESTAMP_NTZ, STRING, BINARY, DECIMAL(p,s),"
+          + " GEOMETRY[(crs)], GEOGRAPHY[(crs[, algorithm])]. A bare DECIMAL means DECIMAL(10,0)."
+          + " Multiple columns should be separated by a comma. For example: \"id INT, price"
+          + " DECIMAL(10,2)\".",
       "columns"),
   VOLUME_TYPE(
       "volume_type",
@@ -68,7 +69,10 @@ public enum CliParams {
   VERSION("version", "Version number of a registered model entity.", "version"),
   FORCE("force", "To force the operation even if it would otherwise be refused", "force"),
   SECURABLE_TYPE("securable_type", "The type of the securable", "securable_type"),
-  PRINCIPAL("principal", "The target principal of the permission change", "principal"),
+  PRINCIPAL(
+      "principal",
+      "The principal (a user's email) whose permissions are changed or listed",
+      "principal"),
   PRIVILEGE("privilege", "The privilege to grant or revoke", "privilege"),
   ID("id", "The unique id of the user", "id"),
   EXTERNAL_ID("external_id", "The identity provider's id for the user", "externalId"),
@@ -83,8 +87,8 @@ public enum CliParams {
       "aws_iam_role_arn", "The ARN of the AWS IAM role for credential", "aws_iam_role_arn"),
   ENDPOINT(
       "endpoint",
-      "The S3 API endpoint of the S3-compatible storage of the external location; required with an"
-          + " s3_compatible_access_key credential",
+      "The S3 API endpoint of the S3-compatible storage of the external location; a location with"
+          + " an s3_compatible_access_key credential has one, and other locations have none",
       "endpoint"),
   PATH_STYLE_ACCESS(
       "path_style_access",

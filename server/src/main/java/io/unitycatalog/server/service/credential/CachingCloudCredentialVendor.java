@@ -35,11 +35,11 @@ import lombok.SneakyThrows;
  *
  * <p>An entry is keyed by {@code (locations, privileges, roleArn, externalId)}, plus, for
  * S3-compatible storage, the storage credential's version and its location's endpoint, region and
- * path style. The server and clients share an entry: what a client receives of it is decided after
- * the cache, in {@link StorageCredentialVendorImpl}. It is served until {@code min(vendTime +
- * maxAge, credentialExpiry - expiryMargin)}, where {@code vendTime} is read before the cloud call;
- * a static credential with no expiry is bounded by the max age alone. Callers always receive a
- * copy, so they cannot change a cached credential.
+ * path style. The server and clients share an entry; {@link StorageCredentialVendorImpl} answers an
+ * endpoint-only client before the cache, so such a client never reads one. It is served until
+ * {@code min(vendTime + maxAge, credentialExpiry - expiryMargin)}, where {@code vendTime} is read
+ * before the cloud call; a static credential with no expiry is bounded by the max age alone.
+ * Callers always receive a copy, so they cannot change a cached credential.
  *
  * <p>Each request is recorded as a hit or a miss in {@link StorageCredentialCacheMetrics}.
  */
@@ -139,7 +139,7 @@ public class CachingCloudCredentialVendor extends CloudCredentialVendor {
    * s3_compatible_access_key} credential is identified by the fingerprint of its stored payload
    * instead, which every change of its key pair or role changes, and the key also has the
    * location's endpoint, region and path style, which a vend returns. Server and client vends share
-   * an entry: what a client may receive of it is decided after the cache, by the storage vendor.
+   * an entry; an endpoint-only client is answered before the cache, by the storage vendor.
    */
   private record Key(
       List<NormalizedURL> locations,

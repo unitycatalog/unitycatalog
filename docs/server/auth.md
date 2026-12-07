@@ -290,8 +290,26 @@ where you run `bin/uc auth login`; the server does not read it. The file still w
 
 Set `server.token-signing-private-key-file` to your own private key. To keep the tokens issued before the upgrade
 working, point it at the key the server already has, `etc/conf/private_key.der`, or a copy of it; a new key makes
-those tokens fail with 401. A server without the setting keeps signing with the key it generated in `etc/conf`, which
-is deprecated (see [Configuration](configuration.md#configuration)).
+those tokens fail with 401. This setting requires a private key with CRT fields. If the existing key lacks CRT
+fields, leave the setting unset and keep its matching `public_key.der` in the configuration folder. A server without
+the setting keeps signing with the key it generated in `etc/conf`, which is deprecated (see
+[Configuration](configuration.md#configuration)).
+
+The server no longer writes the admin token to `etc/conf/token.txt`, and deletes that file at startup; if it cannot, it
+logs a warning, so delete the file yourself. Use `bin/uc-admin-token` instead (see [Testing User and Admin
+Authentication](#testing-user-and-admin-authentication)). Copies of the old token stay valid until the signing key
+changes, so change the key to revoke them: point the token signing key file setting at a new key, or, with the generated
+key, delete `etc/conf/private_key.der` and `etc/conf/public_key.der`. A server reads its key only at startup, so restart
+every server instance that uses the old key. Every token signed with the old key stops working once it is restarted.
+
+When the server uses the deprecated `etc/conf` key folder, it derives the public key from
+`private_key.der` when that key contains the required RSA CRT fields. It creates a matching
+`public_key.der` on a best-effort basis for compatibility with earlier versions; if it generates a
+new private key, it replaces any existing public key file with the matching one. On later starts, an
+existing public key file is left untouched. Older RSA private keys without CRT fields still require a
+matching `public_key.der`; the server verifies the pair when it starts.
+Generating the folder key uses a hard link. A failed hard link fails startup with the underlying
+error; set `server.token-signing-private-key-file` to an operator-provided key instead.
 
 Other changes to the server's own tokens:
 
@@ -301,12 +319,27 @@ Other changes to the server's own tokens:
   also accepted; the server and the Helm chart have always signed with RS512.
 - The server no longer writes `etc/conf/key_id.txt` or `etc/conf/certs.json`, and leaves existing ones in place. An
   earlier version generates a new key when `key_id.txt` is missing, so before rolling back a server that was first
-  started on this version, create `etc/conf/key_id.txt` with any value, for example `uc`. An earlier version also
-  ignores the key file setting, so before rolling back a server that uses it, write its key to `etc/conf` in the
-  formats an earlier version reads:
+  started on this version, create `etc/conf/key_id.txt` with any value, for example `uc`. Before rolling back, check
+  that `etc/conf/public_key.der` exists and contains the public key for `etc/conf/private_key.der`; this release
+  repairs a stale public file when it generates a new private key but leaves existing files untouched on later
+  starts. Restore the matching public key before starting the earlier version if the file is absent or does not
+  match. An earlier version reads `private_key.der` as PKCS #8 DER and `public_key.der` as X.509
+  SubjectPublicKeyInfo DER, and it does not read PEM. If `public_key.der` is PEM text, convert it in
+  place with `openssl pkey -pubin -in etc/conf/public_key.der -outform DER -out etc/conf/public_key.der.tmp`
+  and rename `public_key.der.tmp` over `public_key.der`. If `private_key.der` is already in the DER
+  format, recreate its matching public key before rollback with:
+
+  ```sh
+  openssl rsa -in etc/conf/private_key.der -inform DER -pubout -outform DER -out etc/conf/public_key.der
+  ```
+
+  An earlier version also ignores the key file setting, so before rolling back a server that uses it, write its
+  key to `etc/conf` in the formats an earlier version reads:
   `openssl pkcs8 -topk8 -nocrypt -in private_key.pem -outform DER -out etc/conf/private_key.der` and
   `openssl rsa -in private_key.pem -pubout -outform DER -out etc/conf/public_key.der`.
 - A newly generated `etc/conf/private_key.der` is readable by its owner only, on file systems with POSIX permissions.
+  Run `bin/uc-admin-token` as the user that runs the server, from the directory the server starts in, with the same
+  environment.
 - With authorization enabled and no key file setting, the server logs a warning at each start.
 - Helm: use the server image from the chart's release, which is the default. An older server image ignores the key
   file setting and generates its own key in each pod, so tokens from other pods and from the create-users job are
@@ -505,7 +538,6 @@ Behind the scenes, on startup, the UC server will configure itself with the foll
 
 * Creation of an internal signing key in `etc/conf` on first start, unless the
   [token signing key file](configuration.md#configuration) is set; generating the key is deprecated
-* Creation of an admin access token in `etc/conf/token.txt`
 * Creation of an admin account in the user database
 * Granting the admin account as the metastore admin for the server
 
@@ -515,11 +547,13 @@ The following steps allow you to test user and admin authentication to your loca
 
 ### Use admin token to verify admin user is in local database
 
-As noted earlier, on startup the UC server configured itself and created the admin access token at
-`etc/conf/token.txt`. The following command uses the same admin authentication token to view the user list.
+`bin/uc-admin-token` prints an admin token signed with the server's key. Like the server, it reads `etc/conf` in
+the current directory and the `UC_` environment variables, so run it from the directory you start the server in, with
+the same environment; the server does not write the token to a file. The token does not expire, so treat it like the
+key itself. The following command uses it to view the user list.
 
 ```sh
-bin/uc --auth_token $(cat etc/conf/token.txt) user list
+bin/uc --auth_token "$(bin/uc-admin-token)" user list
 ```
 
 The output should look something like this
@@ -572,7 +606,7 @@ To fix this error, let’s start by adding your user account to the UC local dat
 to add your account to the local database.
 
 ```sh
-bin/uc --auth_token $(cat etc/conf/token.txt) user create --name "Bobbie Draper" --email bobbie@rocinante
+bin/uc --auth_token "$(bin/uc-admin-token)" user create --name "Bobbie Draper" --email bobbie@rocinante
 ```
 
 ### Try to log in with your user account
@@ -622,13 +656,13 @@ bin/uc catalog list
 bin/uc --auth_token $token catalog list
 
 # Succeeds
-bin/uc --auth_token $(cat etc/conf/token.txt) catalog list
+bin/uc --auth_token "$(bin/uc-admin-token)" catalog list
 ```
 
 But if you were to add `USE CATALOG` permission to your user account
 
 ```sh
-bin/uc --auth_token $(cat etc/conf/token.txt) permission create  --securable_type catalog --name unity --privilege 'USE CATALOG' --principal bobbie@rocinante 
+bin/uc --auth_token "$(bin/uc-admin-token)" permission create  --securable_type catalog --name unity --privilege 'USE CATALOG' --principal bobbie@rocinante 
 ```
 
 then the following command would work.
@@ -649,7 +683,7 @@ bin/uc --auth_token $token catalog create --name myfirstcatalog
 Thus, let’s provide your account with the necessary permissions.
 
 ```sh
-bin/uc --auth_token $(cat etc/conf/token.txt) permission create --securable_type metastore --name metastore --privilege "CREATE CATALOG" --principal bobbie@rocinante
+bin/uc --auth_token "$(bin/uc-admin-token)" permission create --securable_type metastore --name metastore --privilege "CREATE CATALOG" --principal bobbie@rocinante
 ```
 
 With the permission set, the preceding command will succeed because your user account has the `CREATE CATALOG`
@@ -662,9 +696,9 @@ Notice how we’re providing access using the three-part naming convention of *c
 each level of permissions, we progress down the three parts.
 
 ```sh
-bin/uc --auth_token $(cat etc/conf/token.txt ) permission create --securable_type catalog --name unity --privilege "USE CATALOG" --principal bobbie@rocinante 
-bin/uc --auth_token $(cat etc/conf/token.txt ) permission create --securable_type schema --name unity.default --privilege "USE SCHEMA" --principal bobbie@rocinante
-bin/uc --auth_token $(cat etc/conf/token.txt ) permission create --securable_type table --name unity.default.numbers --privilege "SELECT" --principal bobbie@rocinante
+bin/uc --auth_token "$(bin/uc-admin-token)" permission create --securable_type catalog --name unity --privilege "USE CATALOG" --principal bobbie@rocinante 
+bin/uc --auth_token "$(bin/uc-admin-token)" permission create --securable_type schema --name unity.default --privilege "USE SCHEMA" --principal bobbie@rocinante
+bin/uc --auth_token "$(bin/uc-admin-token)" permission create --securable_type table --name unity.default.numbers --privilege "SELECT" --principal bobbie@rocinante
 ```
 
 Then start a new DuckDB session.
