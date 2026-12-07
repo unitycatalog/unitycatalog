@@ -569,7 +569,7 @@ lazy val server = (project in file("server"))
       "com.fasterxml.jackson.dataformat" % "jackson-dataformat-xml" % jacksonVersion,
       "com.fasterxml.jackson.dataformat" % "jackson-dataformat-yaml" % jacksonVersion,
       "com.fasterxml.jackson.datatype" % "jackson-datatype-jsr310" % jacksonVersion,
-      // OpenSharing builds against a newer Hadoop. Keep the server on Unity Catalog's own release.
+      // Keep the server on Unity Catalog's Hadoop release, whichever one OpenSharing builds against.
       "org.apache.hadoop" % "hadoop-client-api" % hadoopVersion,
       "org.apache.hadoop" % "hadoop-client-runtime" % hadoopVersion,
       "org.apache.hadoop" % "hadoop-aws" % hadoopVersion,

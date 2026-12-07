@@ -176,8 +176,7 @@ public final class UnityCatalogCatalogConnector implements CatalogConnector {
           credentialVendor.vendCredential(
               tableLocation, CredentialContext.READ_ONLY, CredentialUse.CLIENT);
       // Settings are set exactly when the path is on S3-compatible storage, which OpenSharing
-      // cannot
-      // serve yet. This runs before any key handling, since such a vend may carry no keys at all.
+      // cannot serve yet. Checked before the keys, since such a vend may carry none.
       if (minted.getExternalLocationSettings() != null
           && minted.getExternalLocationSettings().getS3Compatible() != null) {
         throw new CatalogException("OpenSharing does not support S3-compatible storage yet");
