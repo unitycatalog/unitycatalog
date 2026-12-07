@@ -541,6 +541,19 @@ Behind the scenes, on startup, the UC server will configure itself with the foll
 * Creation of an admin account in the user database
 * Granting the admin account as the metastore admin for the server
 
+## SCIM provisioning
+
+Identity providers provision groups through `/api/1.0/unity-control/scim2/Groups`. Only the
+metastore owner can call it.
+
+* `PATCH` removes members either with a filter (`members[value eq "<id>"]`) or with a `value` list
+  of members (`{"op":"Remove","path":"members","value":[{"value":"<id>"}]}`), which is what
+  Microsoft Entra ID sends.
+* `excludedAttributes=members` on `GET /Groups` and `GET /Groups/{id}` leaves `members` out of the
+  response. Other attribute names are ignored.
+* `/scim2/ServiceProviderConfig`, `/scim2/ResourceTypes` and `/scim2/Schemas` describe the
+  supported SCIM features, resource types and attributes.
+
 ## Testing User and Admin Authentication
 
 The following steps allow you to test user and admin authentication to your local Unity Catalog.
