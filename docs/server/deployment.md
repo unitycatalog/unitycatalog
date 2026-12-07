@@ -117,8 +117,9 @@ To deploy on Kubernetes, see [Deploy with Helm](helm.md).
   later. Convert each existing table instead, for example
   `ALTER TABLE <table> CONVERT TO CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_bin;`.
 
-- Run MySQL with `binlog_format=ROW`, the MySQL 8 default. With `binlog_format=STATEMENT`, MySQL
-  rejects dropping a table (error 1665).
+- Do not run MySQL with `binlog_format=STATEMENT` (`ROW` is the MySQL 8 default; `MIXED` also
+  works). Unity Catalog runs several writes at READ COMMITTED, including dropping a table, and
+  MySQL rejects them with error 1665 under `STATEMENT`.
 
 - Modify the `etc/conf/hibernate.properties` file with your MySQL connection details:
 
