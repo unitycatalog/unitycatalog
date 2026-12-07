@@ -116,6 +116,13 @@ final class OldServer {
     }
   }
 
+  /** Writes the sample H2 database that release {@code tag} shipped to the file {@code target}. */
+  static void exportSampleDatabase(String tag, Path target) {
+    run(
+        new ProcessBuilder("git", "show", tag + ":etc/db/h2db.mv.db")
+            .redirectOutput(target.toFile()));
+  }
+
   // Running one.
 
   /**
