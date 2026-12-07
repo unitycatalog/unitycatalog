@@ -1403,6 +1403,9 @@ public class TableRepository {
         },
         "Failed to delete table",
         /* readOnly= */ false,
+        // The property read after the table lock must see the rows a commit that held the lock
+        // wrote; at REPEATABLE READ (the MySQL default) it returns the snapshot from before the
+        // wait.
         Optional.of(TRANSACTION_READ_COMMITTED));
   }
 
