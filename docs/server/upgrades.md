@@ -204,6 +204,18 @@ the same way (see [Credentials as text](#credentials-as-text)). Their large obje
 the database afterwards. Remove them with `vacuumlo` only when the database holds nothing but Unity
 Catalog, and check first with `vacuumlo -n -v ucdb`, as for step V4.
 
+### Unique user emails
+
+Step V28 makes the email of a user unique. Before upgrading, look for users that share an email and
+resolve them (delete or change the email of all but one), or the step fails and the server does not
+start:
+
+```sql
+SELECT email, COUNT(*) FROM uc_users GROUP BY email HAVING COUNT(*) > 1;
+```
+
+Then run `bin/start-uc-server --upgrade-schema` again.
+
 ## Backing up the database
 
 Take the backup with all servers stopped, so that it holds no half-written change. The examples use
