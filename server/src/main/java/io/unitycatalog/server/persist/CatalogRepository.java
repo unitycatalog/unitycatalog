@@ -72,15 +72,15 @@ public class CatalogRepository {
     return TransactionManager.executeWithTransaction(
         sessionFactory,
         session -> {
-          if (storageRoot != null) {
-            repositories
-                .getStorageLocationValidator()
-                .validateCatalogStorageRoot(session, storageRoot);
-          }
           if (RepositoryUtils.getCatalogDaoOpt(session, createCatalog.getName()).isPresent()) {
             throw new BaseException(
                 ErrorCode.CATALOG_ALREADY_EXISTS,
                 "Catalog already exists: " + createCatalog.getName());
+          }
+          if (storageRoot != null) {
+            repositories
+                .getStorageLocationValidator()
+                .validateCatalogStorageRoot(session, storageRoot);
           }
           CatalogInfoDAO catalogInfoDAO = CatalogInfoDAO.from(catalogInfo);
           PropertyDAO.from(catalogInfo.getProperties(), catalogInfoDAO.getId(), Constants.CATALOG)

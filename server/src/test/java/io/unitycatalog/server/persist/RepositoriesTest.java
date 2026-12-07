@@ -16,7 +16,9 @@ import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import io.unitycatalog.server.audit.Auditor;
 import io.unitycatalog.server.audit.CapturingAuditSink;
 import io.unitycatalog.server.exception.BaseException;
+import io.unitycatalog.server.exception.ErrorCode;
 import io.unitycatalog.server.model.CatalogInfo;
+import io.unitycatalog.server.model.CreateCatalog;
 import io.unitycatalog.server.model.CreateStagingTable;
 import io.unitycatalog.server.model.SchemaInfo;
 import io.unitycatalog.server.model.TableInfo;
@@ -337,6 +339,37 @@ class RepositoriesTest {
           .hasMessage(
               "Storage location is too long: the Azure blob names of its temporary Delta"
                   + " checkpoint sidecar files have 1108 characters, and the limit is 1024.");
+    }
+  }
+
+  /** A client that retries a create and takes "already exists" as success keeps seeing it. */
+  @Test
+  void duplicateCatalogIsReportedBeforeItsStorageRootIsChecked() {
+    sessionFactory.inTransaction(
+        session ->
+            session.persist(
+                CatalogInfoDAO.builder()
+                    .id(UUID.randomUUID())
+                    .name("cat")
+                    .createdAt(new Date())
+                    .build()));
+    CatalogRepository catalogs =
+        new Repositories(sessionFactory, serverProperties).getCatalogRepository();
+    CreateCatalog tooLongRoot =
+        new CreateCatalog()
+            .name("cat")
+            .storageRoot("abfss://container@account.dfs.core.windows.net/" + "s".repeat(1990));
+
+    try (SafeCloseable ignored =
+        ServiceRequestContext.of(HttpRequest.of(HttpMethod.POST, "/")).push()) {
+      assertThatThrownBy(() -> catalogs.addCatalog(tooLongRoot))
+          .isInstanceOfSatisfying(
+              BaseException.class,
+              e -> assertThat(e.getErrorCode()).isEqualTo(ErrorCode.CATALOG_ALREADY_EXISTS));
+      assertThatThrownBy(() -> catalogs.addCatalog(tooLongRoot.name("other")))
+          .isInstanceOfSatisfying(
+              BaseException.class,
+              e -> assertThat(e.getErrorCode()).isEqualTo(ErrorCode.INVALID_ARGUMENT));
     }
   }
 
