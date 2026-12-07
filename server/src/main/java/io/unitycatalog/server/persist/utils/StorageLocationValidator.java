@@ -132,12 +132,16 @@ public class StorageLocationValidator {
    * Validates the stored URL of an external location whose storage credential changes and whose URL
    * does not. Only the limits that depend on the credential are checked. The column width and the
    * object name limits depend on the URL alone, so a URL stored before they were checked can still
-   * change its credential.
+   * change its credential. So can an S3 URL without a valid bucket name, which has no session
+   * policy to check.
    *
    * @throws BaseException with {@link ErrorCode#INVALID_ARGUMENT} if a vend for the URL with the
    *     credential would fail on a limit
    */
   public void validateExternalLocationCredential(NormalizedURL url, CredentialDAO credential) {
+    if (UriScheme.fromURI(url.toUri()) == UriScheme.S3 && !NormalizedURL.isS3Path(url.toString())) {
+      return;
+    }
     cloudCredentialVendor
         .credentialLimitViolation(
             CredentialContext.create(url, READ_WRITE, Optional.of(credential)))
