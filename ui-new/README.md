@@ -22,7 +22,8 @@ error toast.
 - `server/` — the bridge: a Rust [axum](https://docs.rs/axum) service exposing
   typed Connect services for each catalog domain, the allowlisted
   `UnityProxyService/Call` used by control-plane and permissions calls,
-  `/config`, and `/healthz`. Vite or Nginx serves the SPA.
+  `/config`, and `/healthz`. In the container image it serves the SPA too;
+  in development Vite does.
 - `proto/` — the typed domain services plus the generic control/permissions proxy;
   `buf.gen.yaml` generates the TypeScript clients.
 
@@ -34,8 +35,8 @@ Browser SPA  --Connect (same-origin)-->  Rust bridge  --REST-->  UC Java server
 ```
 
 The browser reaches the SPA and the bridge through one origin (Vite in
-development, or a web server that proxies to the bridge in production), so no
-CORS is needed by default; `ALLOWED_ORIGINS` enables it for a SPA served from
+development, or the bridge itself in the container image), so no CORS is
+needed by default; `ALLOWED_ORIGINS` enables it for a SPA served from
 another origin. Auth stays cookie-based
 (the current ui's model): the SPA calls `POST /auth/tokens` (token-exchange,
 `ext=cookie`) and `GET /scim2/Me` through the passthrough. The bridge forwards
@@ -110,24 +111,40 @@ cd ../server && cargo build --release    # -> target/release/uc-ui-bridge
 UC_SERVER=http://localhost:8080 ./target/release/uc-ui-bridge
 ```
 
-Serve `web/dist` from a web server that proxies `/uc.v1.*`, `/config`, and
-`/healthz` to the bridge, and falls back to `index.html` for any other path so
-client-side routes load on refresh or from a link. The container setup below
-supplies that Nginx layer.
+Set `WEB_DIST` to the built `web/dist` directory and the bridge serves the SPA
+as well, as the container image does: files from the bundle, `index.html` for
+any other path so client-side routes load on refresh or from a link, and the
+hashed `/assets/` files cached as immutable. A web server in front of the
+bridge works too, if it proxies `/uc.v1.*`, `/config`, and `/healthz` to it
+and falls back to `index.html` the same way.
+
+```bash
+WEB_DIST=../web/dist UC_SERVER=http://localhost:8080 ./target/release/uc-ui-bridge
+```
+
+`uc-ui-bridge healthcheck` exits 0 when the bridge on `PORT` answers
+`/healthz`, and 1 when it doesn't. The container image, which has no shell or
+curl, runs it as its health check.
 
 ## Containers
 
 The Compose files need Docker Compose v2 with BuildKit, the default builder in
-current Docker releases: the bridge Dockerfile mounts build secrets and caches,
-and the repository Dockerfile uses `COPY --parents` and heredocs. Both the
-bridge and web builds fetch the protovalidate module from the Buf Schema
-Registry, so they need to reach `buf.build` even when the registry mirrors
-below are set.
+current Docker releases: the bridge Dockerfile mounts a build secret, and the
+repository Dockerfile uses `COPY --parents` and heredocs. The bridge image's
+build fetches the protovalidate module from the Buf Schema Registry, so it
+needs to reach `buf.build` even when the registry mirrors below are set.
+
+The bridge image builds the SPA and serves it from the bridge, so one container
+hosts the whole UI. It runs as a non-root user on a distroless base, with no
+shell or package manager. Both Compose files extend the bridge service in
+`docker-compose-bridge.yaml`, so change it there. A stack started before the
+bridge served the SPA has a separate `web` container that holds `UI_PORT`;
+remove it once with `docker compose down --remove-orphans`.
 
 The default Compose file builds this checkout's Java server and starts the full
-local stack: PostgreSQL metadata, RustFS object storage, the Rust bridge, and
-the Nginx-hosted SPA. Unity Catalog runs with authorization off, since the stack
-sets up no identity provider; to try sign-in, run the remote Compose file
+local stack: PostgreSQL metadata, RustFS object storage, and the Rust bridge,
+which serves the SPA. Unity Catalog runs with authorization off, since the
+stack sets up no identity provider; to try sign-in, run the remote Compose file
 against a server that has it on.
 
 The repository's `etc/conf` remains the configuration source: `config-init`
@@ -211,7 +228,7 @@ container itself. For a server on the host, use an address the container can
 reach, such as `http://host.docker.internal:8080` on Docker Desktop.
 
 Both files use the Compose project `unitycatalog-ui-new`, so starting one
-replaces the other's bridge and web containers. Stop a stack with the file
+replaces the other's bridge container. Stop a stack with the file
 that started it: `docker compose -f docker-compose-remote.yaml down` leaves the
 full stack's Unity Catalog, PostgreSQL, and RustFS running. Every
 `docker compose` command against the remote file, including `ps` and `down`,
@@ -236,9 +253,9 @@ build stage as a BuildKit secret. When unset, Compose uses a checked-in inert
 placeholder and Cargo uses its public registry. To use a mirror instead, set
 `CARGO_REGISTRY_URL` to its sparse index URL, ending in `/` and without the
 `sparse+` prefix, which the build adds; it takes precedence over
-`CARGO_CONFIG_FILE`. `NPM_REGISTRY_URL` sets the npm registry for the web build,
-and `MAVEN_PROXY_URL` is forwarded to the repository Dockerfile for the Java
-build.
+`CARGO_CONFIG_FILE`. `NPM_REGISTRY_URL` sets the npm registry for the SPA's
+build in the bridge image, and `MAVEN_PROXY_URL` is forwarded to the repository
+Dockerfile for the Java build.
 
 ## Bridge configuration (env)
 
@@ -250,6 +267,7 @@ build.
 | `GOOGLE_CLIENT_ID` | _(empty)_ | Google OAuth client ID, ending in `.apps.googleusercontent.com`; enables the Google sign-in button. Blank (empty or whitespace only) leaves it off. An ID not in the usual `<number>-<id>.apps.googleusercontent.com` shape is used with a startup warning |
 | `OKTA_AUTH_ENABLED` | `false` | Advertise Okta as enabled |
 | `KEYCLOAK_AUTH_ENABLED` | `false` | Advertise Keycloak as enabled |
+| `WEB_DIST` | _(empty)_ | The built SPA (`web/dist`) to serve; the container image sets it. Empty serves only the bridge's routes, as in development, where Vite serves the SPA |
 | `ALLOWED_ORIGINS` | _(empty)_ | Extra CORS origins (comma-separated, each must exactly match the browser's serialized `Origin`—no trailing slash or explicit default port; other entries are logged and skipped); empty = same-origin only |
 
 The `*_ENABLED` variables accept `true`/`false`, `1`/`0`, `yes`/`no`, or
@@ -257,8 +275,9 @@ The `*_ENABLED` variables accept `true`/`false`, `1`/`0`, `yes`/`no`, or
 non-empty invalid boolean or `PORT` (including whitespace only), a `UC_SERVER`
 that is whitespace only or not an `http` or `https` base URL without a query
 or fragment, a non-blank `GOOGLE_CLIENT_ID` that does not end in
-`.apps.googleusercontent.com`, or a value that is not valid Unicode, stops the
-bridge at startup with an error naming the variable.
+`.apps.googleusercontent.com`, a `WEB_DIST` without an `index.html`, or a value
+that is not valid Unicode, stops the bridge at startup with an error naming the
+variable.
 
 ## Test
 

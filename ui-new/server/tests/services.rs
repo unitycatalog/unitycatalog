@@ -22,6 +22,7 @@ fn test_state(uc_server: String) -> AppState {
             okta_enabled: false,
             keycloak_enabled: false,
             allowed_origins: vec![],
+            web_dist: None,
         }),
         upstream_timeout: UPSTREAM_TIMEOUT,
     }

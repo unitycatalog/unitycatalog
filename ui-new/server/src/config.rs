@@ -1,4 +1,5 @@
 use std::env::VarError;
+use std::path::PathBuf;
 use std::sync::LazyLock;
 
 use regex::Regex;
@@ -21,7 +22,12 @@ pub struct Config {
     pub keycloak_enabled: bool,
     /// Extra CORS origins to allow. Empty means same-origin proxying only.
     pub allowed_origins: Vec<String>,
+    /// The built SPA (`web/dist`) to serve, as the container image does. Unset
+    /// in development, where Vite serves the SPA and proxies to the bridge.
+    pub web_dist: Option<PathBuf>,
 }
+
+const DEFAULT_PORT: u16 = 8081;
 
 /// Reads one variable the way `std::env::var` does, so tests can supply their own.
 type Lookup<'a> = &'a dyn Fn(&str) -> Result<String, VarError>;
@@ -114,6 +120,23 @@ fn env_google_client_id(env: Lookup<'_>, key: &str) -> Result<String, String> {
     Ok(value.to_string())
 }
 
+/// Reads the SPA bundle directory. A set value must hold an `index.html`, so a
+/// wrong path stops the bridge instead of answering every page with 404.
+fn env_web_dist(env: Lookup<'_>, key: &str) -> Result<Option<PathBuf>, String> {
+    let Some(value) = env_value(env, key)? else {
+        return Ok(None);
+    };
+    let dir = PathBuf::from(value);
+    if dir.join("index.html").is_file() {
+        Ok(Some(dir))
+    } else {
+        Err(format!(
+            "{key} must name a directory containing index.html, such as web/dist; {} has none",
+            dir.display()
+        ))
+    }
+}
+
 fn parse_port(key: &str, value: &str) -> Result<u16, String> {
     match value.trim().parse::<u16>() {
         Ok(port) if port > 0 => Ok(port),
@@ -133,11 +156,17 @@ fn parse_bool(key: &str, value: &str) -> Result<bool, String> {
 
 impl Config {
     /// Load configuration from the process environment. An unset or empty
-    /// variable takes its default. An invalid `PORT`, boolean, `UC_SERVER`, or
-    /// `GOOGLE_CLIENT_ID`, or a value that is not valid Unicode, is an `Err`
-    /// naming the variable.
+    /// variable takes its default. An invalid `PORT`, boolean, `UC_SERVER`,
+    /// `GOOGLE_CLIENT_ID`, or `WEB_DIST`, or a value that is not valid Unicode,
+    /// is an `Err` naming the variable.
     pub fn from_env() -> Result<Self, String> {
         Self::from_lookup(&|key: &str| std::env::var(key))
+    }
+
+    /// Reads only `PORT`, for the health check, which runs every few seconds and
+    /// should neither re-check nor re-log the rest of the configuration.
+    pub fn port_from_env() -> Result<u16, String> {
+        env_port(&|key: &str| std::env::var(key), "PORT", DEFAULT_PORT)
     }
 
     fn from_lookup(env: Lookup<'_>) -> Result<Self, String> {
@@ -150,13 +179,14 @@ impl Config {
             })
             .unwrap_or_default();
         Ok(Config {
-            port: env_port(env, "PORT", 8081)?,
+            port: env_port(env, "PORT", DEFAULT_PORT)?,
             uc_server: env_server_url(env, "UC_SERVER", "http://localhost:8080")?,
             auth_enabled: env_bool(env, "UI_AUTH_ENABLED", false)?,
             google_client_id: env_google_client_id(env, "GOOGLE_CLIENT_ID")?,
             okta_enabled: env_bool(env, "OKTA_AUTH_ENABLED", false)?,
             keycloak_enabled: env_bool(env, "KEYCLOAK_AUTH_ENABLED", false)?,
             allowed_origins,
+            web_dist: env_web_dist(env, "WEB_DIST")?,
         })
     }
 }
@@ -165,11 +195,13 @@ impl Config {
 mod tests {
     use std::env::VarError;
     use std::ffi::OsString;
+    use std::fs;
+    use std::path::PathBuf;
 
     use super::{parse_bool, parse_port, Config};
     use crate::test_logs;
 
-    const KEYS: [&str; 7] = [
+    const KEYS: [&str; 8] = [
         "PORT",
         "UC_SERVER",
         "UI_AUTH_ENABLED",
@@ -177,6 +209,7 @@ mod tests {
         "OKTA_AUTH_ENABLED",
         "KEYCLOAK_AUTH_ENABLED",
         "ALLOWED_ORIGINS",
+        "WEB_DIST",
     ];
 
     const GOOGLE_CLIENT_ID: &str = "1234567890-abc123def456.apps.googleusercontent.com";
@@ -191,6 +224,18 @@ mod tests {
         })
     }
 
+    /// A fresh directory under the system temporary directory, holding
+    /// `index.html` when `with_index` is set.
+    fn bundle(name: &str, with_index: bool) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("uc-ui-bridge-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        if with_index {
+            fs::write(dir.join("index.html"), "<!doctype html>").unwrap();
+        }
+        dir
+    }
+
     fn defaults() -> Config {
         Config {
             port: 8081,
@@ -200,6 +245,7 @@ mod tests {
             okta_enabled: false,
             keycloak_enabled: false,
             allowed_origins: Vec::new(),
+            web_dist: None,
         }
     }
 
@@ -212,6 +258,7 @@ mod tests {
 
     #[test]
     fn reads_every_variable() {
+        let dist = bundle("every-variable", true);
         let config = config(&[
             ("PORT", "9000"),
             ("UC_SERVER", "https://uc.example.com"),
@@ -220,6 +267,7 @@ mod tests {
             ("OKTA_AUTH_ENABLED", "1"),
             ("KEYCLOAK_AUTH_ENABLED", "on"),
             ("ALLOWED_ORIGINS", "https://a.example, ,https://b.example"),
+            ("WEB_DIST", dist.to_str().unwrap()),
         ]);
         assert_eq!(
             config,
@@ -234,8 +282,27 @@ mod tests {
                     "https://a.example".to_string(),
                     "https://b.example".to_string()
                 ],
+                web_dist: Some(dist.clone()),
             })
         );
+        fs::remove_dir_all(dist).unwrap();
+    }
+
+    #[test]
+    fn web_dist_must_hold_index_html() {
+        let empty = bundle("no-index", false);
+        let missing = empty.join("missing");
+        for dir in [&empty, &missing] {
+            assert_eq!(
+                config(&[("WEB_DIST", dir.to_str().unwrap())]),
+                Err(format!(
+                    "WEB_DIST must name a directory containing index.html, such as web/dist; {} has none",
+                    dir.display()
+                )),
+                "{dir:?}"
+            );
+        }
+        fs::remove_dir_all(empty).unwrap();
     }
 
     #[test]
