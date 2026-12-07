@@ -896,6 +896,57 @@ public class StorageLocationValidatorTest {
         .isPresent();
   }
 
+  /** The GCS object name limit holds for any credential, so a deleted one doesn't skip it. */
+  @Test
+  public void testDeletedCredentialStillChecksTheGcsObjectName() {
+    StorageLocationValidator validator =
+        new StorageLocationValidator(
+            cloudCredentialVendor,
+            (session, location) -> new CoveringCredential.Deleted(),
+            () -> Unit.UTF16_CODE_UNITS);
+    NormalizedURL longest = NormalizedURL.from(GCS_BUCKET + "/" + "g".repeat(1022));
+    NormalizedURL tooLong = NormalizedURL.from(GCS_BUCKET + "/" + "g".repeat(1023));
+    String rejection =
+        "Storage location is too long: GCS object names under it have at least 1025 bytes, and"
+            + " the limit is 1024.";
+
+    assertThatCode(() -> validator.validateLocation(null, longest, 2048, Extent.PREFIX))
+        .doesNotThrowAnyException();
+    assertThatThrownBy(() -> validator.validateLocation(null, tooLong, 2048, Extent.PREFIX))
+        .isInstanceOf(BaseException.class)
+        .hasMessage(rejection);
+    assertThatCode(() -> validator.validateExternalLocationUrl(longest, 2048, Optional.empty()))
+        .doesNotThrowAnyException();
+    assertThatThrownBy(() -> validator.validateExternalLocationUrl(tooLong, 2048, Optional.empty()))
+        .isInstanceOf(BaseException.class)
+        .hasMessage(rejection);
+    assertThat(
+            rootRejection(
+                validator,
+                NormalizedURL.from(GCS_BUCKET + "/" + "g".repeat(900)),
+                MANAGED_STORAGE_CATALOG_PREFIX))
+        .get()
+        .extracting(Throwable::getMessage)
+        .asString()
+        .contains("GCS object names");
+    // The access boundary condition depends on the credential, so it is left to the vend.
+    assertThat(
+            rootRejection(
+                validatorFor(Optional.empty()),
+                NormalizedURL.from(GCS_BUCKET + "/" + "g".repeat(600)),
+                MANAGED_STORAGE_CATALOG_PREFIX))
+        .get()
+        .extracting(Throwable::getMessage)
+        .asString()
+        .contains("GCS access boundary condition");
+    assertThat(
+            rootRejection(
+                validator,
+                NormalizedURL.from(GCS_BUCKET + "/" + "g".repeat(600)),
+                MANAGED_STORAGE_CATALOG_PREFIX))
+        .isEmpty();
+  }
+
   @ParameterizedTest
   @ValueSource(strings = {"s3:///", "gs:///"})
   public void testRootWithoutABucketIsRejected(String root) {

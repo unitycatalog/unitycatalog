@@ -212,9 +212,10 @@ The server rejects a location with `INVALID_ARGUMENT` when its database column o
   external locations, external tables and external volumes are all checked with the read and write policy. On a GCS
   bucket the server is configured for without a custom credential generator,
   the access boundary it builds has to fit its limit.
-- When an S3 or GCS location is covered by an external location whose storage credential was force-deleted, only the
-  column width is checked. This also skips the GCS object name check. A location that no external location covers
-  still gets the applicable cloud checks.
+- When an S3 or GCS location is covered by an external location whose storage credential was force-deleted, the checks
+  that depend on the credential are skipped, since a vend then fails on the missing credential: the S3 object key and
+  session policy limits, and the GCS access boundary. The column width and the GCS object name limit are still
+  checked. A location that no external location covers still gets the applicable cloud checks.
 - Changing only the storage credential of an external location checks only the limits that depend on the credential,
   the AWS STS session policy of an S3 location on AWS. The column width and object name limits depend on the URL
   alone, so they aren't checked again.

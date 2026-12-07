@@ -70,6 +70,23 @@ public class CloudCredentialVendor implements AutoCloseable {
   }
 
   /**
+   * Checks only the cloud limits of {@link #limitViolation} that hold whatever the storage
+   * credential is, for a location whose credential can't be resolved: the GCS object name limit and
+   * the Azure limits. Whether S3 limits apply at all depends on the credential, since S3-compatible
+   * storage is not checked.
+   *
+   * @return why the locations can't be used with any credential, or empty
+   */
+  public Optional<String> credentialIndependentLimitViolation(
+      CredentialContext context, StorageLimits.Extent extent) {
+    return switch (context.getStorageScheme()) {
+      case ABFS, ABFSS -> azureCredentialVendor.limitViolation(context, extent);
+      case GS -> gcpCredentialVendor.objectNameViolation(context, extent);
+      case S3, FILE, NULL -> Optional.empty();
+    };
+  }
+
+  /**
    * Checks only the cloud limits of {@link #limitViolation} that depend on the storage credential
    * of the context: the AWS STS session policy and the GCS access boundary.
    *

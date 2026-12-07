@@ -64,7 +64,10 @@ public class StorageLocationValidator {
   /** The storage credential a vend for a location would use. */
   private sealed interface VendCredential {}
 
-  /** The covering credential can't be resolved, so the vend fails and reports that instead. */
+  /**
+   * The covering credential can't be resolved, so the vend fails and reports that instead. Only the
+   * limits that hold for any credential are checked.
+   */
   private record Unresolvable() implements VendCredential {}
 
   /** The credential, or empty when the vend uses none, such as with no covering location. */
@@ -109,8 +112,8 @@ public class StorageLocationValidator {
    *
    * @param maxLength the width of the column the URL is stored in, in characters
    * @param credential the location's storage credential, or empty if it was force-deleted. A vend
-   *     for an S3 or GCS URL then fails on the missing credential, so only the column width is
-   *     checked for it.
+   *     for an S3 or GCS URL then fails on the missing credential, so only the column width and the
+   *     limits that hold for any credential, such as the GCS object name limit, are checked.
    * @throws BaseException with {@link ErrorCode#INVALID_ARGUMENT} if the URL is too long
    */
   public void validateExternalLocationUrl(
@@ -310,7 +313,9 @@ public class StorageLocationValidator {
     }
     if (covering instanceof CoveringCredential.Deleted) {
       LOGGER.warn(
-          "Skipping cloud limit checks for {}: its storage credential was deleted", location);
+          "Skipping the cloud limit checks that depend on the storage credential for {}: it was"
+              + " deleted",
+          location);
       return new Unresolvable();
     }
     return new Resolved(Optional.empty());
@@ -362,10 +367,11 @@ public class StorageLocationValidator {
 
   private Optional<String> cloudLimitViolation(
       NormalizedURL location, Extent extent, VendCredential credential) {
-    if (!(credential instanceof Resolved resolved)) {
-      return Optional.empty();
+    if (credential instanceof Resolved resolved) {
+      return cloudCredentialVendor.limitViolation(
+          CredentialContext.create(location, READ_WRITE, resolved.credential()), extent);
     }
-    return cloudCredentialVendor.limitViolation(
-        CredentialContext.create(location, READ_WRITE, resolved.credential()), extent);
+    return cloudCredentialVendor.credentialIndependentLimitViolation(
+        CredentialContext.create(location, READ_WRITE, Optional.empty()), extent);
   }
 }

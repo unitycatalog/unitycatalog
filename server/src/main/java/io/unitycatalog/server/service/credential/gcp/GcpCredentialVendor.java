@@ -177,9 +177,19 @@ public class GcpCredentialVendor {
    * @return why the locations can't be used on GCS, or empty
    */
   public Optional<String> limitViolation(CredentialContext context, StorageLimits.Extent extent) {
+    return objectNameViolation(context, extent).or(() -> accessBoundaryViolation(context));
+  }
+
+  /**
+   * Checks the GCS object name limit of 1,024 bytes, which does not depend on the storage
+   * credential.
+   *
+   * @return why no object fits at one of the locations, or empty
+   */
+  public Optional<String> objectNameViolation(
+      CredentialContext context, StorageLimits.Extent extent) {
     return StorageLimits.objectNameViolation(
-            context.getLocations(), "GCS object", StorageLimits.Unit.UTF8_BYTES, extent)
-        .or(() -> accessBoundaryViolation(context));
+        context.getLocations(), "GCS object", StorageLimits.Unit.UTF8_BYTES, extent);
   }
 
   /**
