@@ -76,7 +76,10 @@ public class AuthService implements RegisteredService {
       Repositories repositories) {
     this.securityContext = securityContext;
     this.jwksOperations =
-        new JwksOperations(securityContext, serverProperties.getAllowedJwksUris());
+        new JwksOperations(
+            securityContext,
+            serverProperties.getAllowedJwksUris(),
+            serverProperties.getJwksCacheSize());
     this.serverProperties = serverProperties;
     this.tokenExchangeSubjectTokenHandler =
         new TokenExchangeSubjectTokenHandler(repositories.getUserRepository());
@@ -129,7 +132,18 @@ public class AuthService implements RegisteredService {
       @Param("ext") Optional<TokenEndpointExtensionType> ext,
       @RequestConverter(ToOAuthTokenExchangeFormConverter.class) OAuthTokenExchangeForm form,
       HttpRequest request) {
-    LOGGER.debug("Got token: {}", form);
+    // Clients send the identity provider's access token directly instead.
+    if (serverProperties.isExternalAuthentication()
+        && !serverProperties.isAcceptingInternalTokens()) {
+      throw new OAuthInvalidRequestException(
+          ErrorCode.UNIMPLEMENTED, "Token exchange is disabled in external mode");
+    }
+    // Never the form itself: its toString() includes the subject token.
+    LOGGER.debug(
+        "Token exchange request: grant_type={}, requested_token_type={}, subject_token_type={}",
+        form.getGrantType(),
+        form.getRequestedTokenType(),
+        form.getSubjectTokenType());
 
     boolean isCookie = ext.orElse(null) == TokenEndpointExtensionType.COOKIE;
     if (isCookie) {
