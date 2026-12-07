@@ -1,9 +1,13 @@
 package io.unitycatalog.server.utils;
 
+import static io.unitycatalog.server.security.SecurityContext.Issuers.INTERNAL;
+
 import com.linecorp.armeria.client.Endpoint;
 import io.unitycatalog.server.exception.BaseException;
 import io.unitycatalog.server.exception.ErrorCode;
 import io.unitycatalog.server.model.TableType;
+import io.unitycatalog.server.security.IdentityProvider;
+import io.unitycatalog.server.security.SubjectClaim;
 import io.unitycatalog.server.service.credential.aws.S3StorageConfig;
 import io.unitycatalog.server.service.credential.azure.ADLSStorageConfig;
 import io.unitycatalog.server.service.credential.gcp.GcsStorageConfig;
@@ -18,6 +22,7 @@ import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.time.Duration;
 import java.time.format.DateTimeParseException;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -26,10 +31,14 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Properties;
 import java.util.Set;
+import java.util.TreeSet;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.function.IntPredicate;
+import java.util.regex.Matcher;
 import java.util.regex.Pattern;
+import java.util.stream.Stream;
 import lombok.Getter;
+import org.apache.commons.lang3.EnumUtils;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -53,6 +62,21 @@ public class ServerProperties {
       Pattern.compile(
           "server\\.client-secret|server\\.credential-encryption-key|aws\\.secretKey"
               + "|(s3\\.secretKey|s3\\.sessionToken|adls\\.clientSecret)\\.\\d+");
+
+  // One block per identity provider in external authentication mode; see getIdentityProviders.
+  private static final String IDP_PREFIX = "server.authentication.idp.";
+  private static final Pattern IDP_KEY =
+      Pattern.compile(
+          Pattern.quote(IDP_PREFIX)
+              + "([^.]+)\\.(issuer|audience|subject-claim|token-type|required-scope)");
+
+  // The environment variable of a block's attribute: UC_SERVER_AUTHENTICATION_IDP_<NAME>_<ATTR>.
+  // <NAME> is the block's name in upper case, so a block set only there is named in lower case.
+  private static final String ENV_IDP_PREFIX = envName(IDP_PREFIX);
+  private static final Pattern ENV_IDP_KEY =
+      Pattern.compile(
+          Pattern.quote(ENV_IDP_PREFIX)
+              + "(.+)_(REQUIRED_SCOPE|SUBJECT_CLAIM|TOKEN_TYPE|AUDIENCE|ISSUER)");
 
   private final Properties properties = new Properties(generateDefaults());
   private final Map<String, String> env;
@@ -324,6 +348,22 @@ public class ServerProperties {
     CLIENT_ID("server.client-id"),
     CLIENT_SECRET("server.client-secret"),
     REDIRECT_PORT("server.redirect-port", POSITIVE_INTEGER_VALIDATOR),
+    // internal: the server's own tokens, IdP tokens only through the token exchange. external: IdP
+    // access tokens directly (see server.authentication.idp.<name>.*).
+    AUTHENTICATION_TYPE(
+        "server.authentication.type", "internal", new EnumValidator(true, "internal", "external")),
+    // external mode: seconds that a token's iat may precede a user's reactivation (an IdP clock
+    // behind the server's) and still link the row. 0 is strict.
+    REACTIVATION_SKEW_SECONDS(
+        "server.authentication.reactivation-skew-seconds",
+        "0",
+        new IntegerValidator(seconds -> seconds >= 0 && seconds <= 60, "an integer from 0 to 60")),
+    // external mode: keep the token exchange and this server's own ACCESS tokens working, for a
+    // migration one engine at a time.
+    ACCEPT_INTERNAL_TOKENS(
+        "server.authentication.external.accept-internal-tokens", "false", BOOLEAN_VALIDATOR),
+    // How many issuers' signing keys are cached (see JwksOperations).
+    JWKS_CACHE_SIZE("server.authentication.jwks-cache-size", "100", POSITIVE_INTEGER_VALIDATOR),
     ALLOWED_ISSUERS("server.allowed-issuers"),
     ALLOWED_JWKS_URIS("server.allowed-jwks-uris"),
     AUDIENCES("server.audiences"),
@@ -439,6 +479,7 @@ public class ServerProperties {
     }
     validateAuthAllowlistConfiguration();
     validateStorageCleanupConfiguration();
+    warnAboutExternalModeConfiguration(getIdentityProviders());
     validateOpaConfiguration();
   }
 
@@ -756,6 +797,224 @@ public class ServerProperties {
 
   private boolean isTrueOrEnable(String value) {
     return value != null && (value.equalsIgnoreCase("true") || value.equalsIgnoreCase("enable"));
+  }
+
+  /** Whether external mode also accepts this server's tokens, and the exchange stays on. */
+  public boolean isAcceptingInternalTokens() {
+    return "true".equalsIgnoreCase(get(Property.ACCEPT_INTERNAL_TOKENS));
+  }
+
+  /** How many issuers' signing keys the server caches. */
+  public int getJwksCacheSize() {
+    return Integer.parseInt(get(Property.JWKS_CACHE_SIZE));
+  }
+
+  /** Seconds that a token may be issued before its user's reactivation and still link the row. */
+  public int getReactivationSkewSeconds() {
+    return Integer.parseInt(get(Property.REACTIVATION_SKEW_SECONDS));
+  }
+
+  /** Whether IdP access tokens are accepted directly ({@code server.authentication.type}). */
+  public boolean isExternalAuthentication() {
+    return "external".equalsIgnoreCase(get(Property.AUTHENTICATION_TYPE));
+  }
+
+  /**
+   * The identity providers configured as {@code server.authentication.idp.<name>.issuer}, {@code
+   * .audience}, {@code .subject-claim} (default {@code SUB}) and the optional {@code .token-type}
+   * and {@code .required-scope}. Only external mode uses them.
+   *
+   * @throws BaseException if a block misses its issuer or audience, has an unknown key or subject
+   *     claim, or an issuer pattern that is {@code *} or matches {@code internal}, or two blocks
+   *     share an issuer
+   */
+  public List<IdentityProvider> getIdentityProviders() {
+    Set<String> names = new TreeSet<>();
+    for (String key : properties.stringPropertyNames()) {
+      if (!key.startsWith(IDP_PREFIX)) {
+        continue;
+      }
+      Matcher matcher = IDP_KEY.matcher(key);
+      if (!matcher.matches()) {
+        throw new BaseException(
+            ErrorCode.INVALID_ARGUMENT,
+            String.format(
+                "Unknown property %s; expected %s<name>.issuer, .audience, .subject-claim,"
+                    + " .token-type or .required-scope",
+                key, IDP_PREFIX));
+      }
+      names.add(matcher.group(1));
+    }
+    addBlocksFromEnvironment(names);
+    List<IdentityProvider> identityProviders = new ArrayList<>();
+    Map<String, String> nameByIssuer = new HashMap<>();
+    for (String name : names) {
+      IdentityProvider identityProvider =
+          new IdentityProvider(
+              name,
+              requiredIdpProperty(name, "issuer"),
+              requiredIdpProperty(name, "audience"),
+              subjectClaim(name),
+              optionalIdpProperty(name, "token-type"),
+              optionalIdpProperty(name, "required-scope"));
+      // AuthDecorator matches IdP issuers first, so this block would take the server's own tokens.
+      if (INTERNAL.equals(identityProvider.issuer())) {
+        throw new BaseException(
+            ErrorCode.INVALID_ARGUMENT,
+            String.format(
+                "Identity provider %s can't use issuer %s, the issuer of this server's own tokens",
+                name, INTERNAL));
+      }
+      validateIssuerPattern(identityProvider);
+      String other = nameByIssuer.putIfAbsent(identityProvider.issuer(), name);
+      if (other != null) {
+        throw new BaseException(
+            ErrorCode.INVALID_ARGUMENT,
+            String.format(
+                "Identity providers %s and %s have the same issuer %s",
+                other, name, identityProvider.issuer()));
+      }
+      identityProviders.add(identityProvider);
+    }
+    return identityProviders;
+  }
+
+  /**
+   * Adds the blocks that environment variables name, as {@code <NAME>} in lower case. The variables
+   * of a block of server.properties override its keys (see {@link #getProperty}), so they add no
+   * block of their own. Two blocks of the file whose names differ only in case or punctuation would
+   * share the variables, so that is refused.
+   */
+  private void addBlocksFromEnvironment(Set<String> names) {
+    Set<String> fileNames = Set.copyOf(names);
+    for (String variable : new TreeSet<>(env.keySet())) {
+      Matcher matcher = ENV_IDP_KEY.matcher(variable);
+      // An empty variable is treated as unset, as in getEnv.
+      if (!matcher.matches() || env.get(variable).isEmpty()) {
+        continue;
+      }
+      String name = matcher.group(1).toLowerCase(Locale.ROOT);
+      List<String> sharing =
+          fileNames.stream()
+              .filter(fileName -> envName(fileName).equals(envName(name)))
+              .sorted()
+              .toList();
+      if (sharing.size() > 1) {
+        throw new BaseException(
+            ErrorCode.INVALID_ARGUMENT,
+            String.format(
+                "Identity providers %s and %s in server.properties share the environment"
+                    + " variables %s%s_*; rename one",
+                sharing.get(0), sharing.get(1), ENV_IDP_PREFIX, matcher.group(1)));
+      }
+      if (sharing.isEmpty()) {
+        names.add(name);
+      }
+    }
+  }
+
+  /** Refuses an issuer pattern that matches every issuer, or the server's own. */
+  private static void validateIssuerPattern(IdentityProvider identityProvider) {
+    String issuer = identityProvider.issuer();
+    if (issuer.indexOf('*') < 0) {
+      return;
+    }
+    if (issuer.equals("*")) {
+      throw new BaseException(
+          ErrorCode.INVALID_ARGUMENT,
+          String.format(
+              "Identity provider %s issuer cannot be '*'; use an exact issuer or a pattern such as"
+                  + " https://*.realm.example.com",
+              identityProvider.name()));
+    }
+    if (WildcardAllowlist.forAllowedIssuers(issuer).isAllowed(INTERNAL)) {
+      throw new BaseException(
+          ErrorCode.INVALID_ARGUMENT,
+          String.format(
+              "Identity provider %s can't use issuer %s, which matches %s, the issuer of this"
+                  + " server's own tokens",
+              identityProvider.name(), issuer, INTERNAL));
+    }
+  }
+
+  private String requiredIdpProperty(String name, String attribute) {
+    String key = IDP_PREFIX + name + "." + attribute;
+    String value = getProperty(key);
+    if (value == null || value.isBlank()) {
+      throw new BaseException(ErrorCode.INVALID_ARGUMENT, key + " is required");
+    }
+    return value.trim();
+  }
+
+  private String optionalIdpProperty(String name, String attribute) {
+    String value = getProperty(IDP_PREFIX + name + "." + attribute);
+    return value == null || value.isBlank() ? null : value.trim();
+  }
+
+  private SubjectClaim subjectClaim(String name) {
+    String key = IDP_PREFIX + name + ".subject-claim";
+    String value = getProperty(key);
+    if (value == null) {
+      return SubjectClaim.SUB;
+    }
+    SubjectClaim subjectClaim = EnumUtils.getEnumIgnoreCase(SubjectClaim.class, value.trim());
+    if (subjectClaim == null) {
+      throw new BaseException(
+          ErrorCode.INVALID_ARGUMENT,
+          String.format(
+              "Invalid value '%s' for property '%s'. Allowed values: %s",
+              value, key, Arrays.toString(SubjectClaim.values())));
+    }
+    return subjectClaim;
+  }
+
+  /**
+   * The exchange's allowlists don't apply to IdP tokens sent directly; without an IdP block only
+   * the bootstrap admin's SERVICE token and SCIM tokens work.
+   */
+  private void warnAboutExternalModeConfiguration(List<IdentityProvider> identityProviders) {
+    if (!isExternalAuthentication()) {
+      return;
+    }
+    if (identityProviders.isEmpty()) {
+      LOGGER.warn(
+          "No identity provider is configured; only the bootstrap admin's service token and SCIM"
+              + " tokens are accepted. Set {}<name>.issuer and .audience.",
+          IDP_PREFIX);
+    }
+    env.keySet().stream()
+        .filter(variable -> variable.startsWith(ENV_IDP_PREFIX))
+        .filter(variable -> !ENV_IDP_KEY.matcher(variable).matches())
+        .sorted()
+        .forEach(
+            variable ->
+                LOGGER.warn(
+                    "Ignoring the environment variable {}: expected {}<NAME>_<ATTRIBUTE>, where"
+                        + " the attribute is ISSUER, AUDIENCE, SUBJECT_CLAIM, TOKEN_TYPE or"
+                        + " REQUIRED_SCOPE",
+                    variable,
+                    ENV_IDP_PREFIX));
+    if (isAcceptingInternalTokens()) {
+      LOGGER.warn(
+          "{} is on: this server's own access tokens and the token exchange still work in"
+              + " external authentication mode. Turn it off when every client sends the identity"
+              + " provider's access token.",
+          Property.ACCEPT_INTERNAL_TOKENS.getKey());
+    }
+    // The exchange uses them while it is on.
+    List<String> unused =
+        Stream.of(Property.ALLOWED_ISSUERS, Property.AUDIENCES)
+            .filter(property -> get(property) != null && !isAcceptingInternalTokens())
+            .map(Property::getKey)
+            .toList();
+    if (!unused.isEmpty()) {
+      LOGGER.warn(
+          "{} {} not used in external authentication mode; set {}<name>.issuer and .audience"
+              + " instead",
+          String.join(" and ", unused),
+          unused.size() == 1 ? "is" : "are",
+          IDP_PREFIX);
+    }
   }
 
   public boolean isAuthorizationEnabled() {
