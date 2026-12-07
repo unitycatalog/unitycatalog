@@ -59,8 +59,10 @@ The first baseline release is 0.7.0: schema version 1 is its schema. A database 
 history is adopted at the version whose schema it matches exactly: version 1, the latest version,
 or a version between them; `--check-schema` lists every difference. A database from an earlier
 release must be upgraded to 0.7.0 first: start a 0.7.0 server on it once, stop it, then upgrade it
-to this release. Such a database still differs from version 1 in two checks, so repair it first (see
-[Repairing a database from before 0.7.0](#repairing-a-database-from-before-070)).
+to this release. Such a database still differs from version 1 in two checks. An H2 database that
+release 0.1.0 set up, and the quickstart's sample database of any release up to 0.7.0, also differ
+in four columns; a database that 0.1.0 set up also has an extra index. Repair the database first
+(see [Repairing a database from before 0.7.0](#repairing-a-database-from-before-070)).
 
 ### Repairing a database from before 0.7.0
 
@@ -76,12 +78,16 @@ missing check uc_functions "DATA_TYPE" BETWEEN 0 AND 21
 unexpected check uc_functions "DATA_TYPE" BETWEEN 0 AND 20
 ```
 
-To repair the database, stop all servers, back it up, and replace the two checks. The database
-named the checks itself when it created them, so first find their names: each query below returns
-one name. Put it in place of the `<...>` in the statements that follow, run them, then run
-`bin/start-uc-server --upgrade-schema`.
+To repair the database, stop all servers, back it up, and replace the two checks.
+The database named the checks itself when it created them, so first find their names: each query
+below returns one name. Put it in place of the `<...>` in the statements that follow and run them.
+On H2, also drop the index described [below](#the-name-columns-and-the-index-of-an-older-h2-database)
+if `--check-schema` lists it. Then run `bin/start-uc-server --upgrade-schema`.
 
-- H2 (open the database file with the H2 shell while no server runs):
+- H2 (open the database file with the H2 shell while no server runs; the sample database's user
+  name and password are both empty). The `SET NOT NULL` statements repair the `name` columns
+  described [below](#the-name-columns-and-the-index-of-an-older-h2-database); before you run
+  them, check that no row lacks a name, as described there:
 
     ```sql
     -- <check of uc_functions.data_type>
@@ -93,6 +99,10 @@ one name. Put it in place of the `<...>` in the statements that follow, run them
     ALTER TABLE uc_functions ADD CHECK (data_type BETWEEN 0 AND 21);
     ALTER TABLE uc_function_params DROP CONSTRAINT "<check of uc_function_params.type_name>";
     ALTER TABLE uc_function_params ADD CHECK (type_name BETWEEN 0 AND 21);
+    ALTER TABLE uc_catalogs ALTER COLUMN name SET NOT NULL;
+    ALTER TABLE uc_schemas ALTER COLUMN name SET NOT NULL;
+    ALTER TABLE uc_tables ALTER COLUMN name SET NOT NULL;
+    ALTER TABLE uc_volumes ALTER COLUMN name SET NOT NULL;
     ```
 
 - PostgreSQL:
@@ -118,6 +128,54 @@ one name. Put it in place of the `<...>` in the statements that follow, run them
     ALTER TABLE uc_functions DROP CHECK `<check of uc_functions.data_type>`, ADD CHECK (data_type BETWEEN 0 AND 21);
     ALTER TABLE uc_function_params DROP CHECK `<check of uc_function_params.type_name>`, ADD CHECK (type_name BETWEEN 0 AND 21);
     ```
+
+#### The name columns and the index of an older H2 database
+
+An H2 database that release 0.1.0 set up, and the quickstart's sample database (`etc/db/h2db.mv.db`)
+of every release up to 0.7.0, let the `name` columns of `uc_catalogs`, `uc_schemas`, `uc_tables`
+and `uc_volumes` hold NULL, while version 1 does not. Hibernate's update never changed that, so
+these differences are listed too, for each of the four tables:
+
+```console
+missing column uc_catalogs.name type=character varying size=255 nullable=NO default=null
+unexpected column uc_catalogs.name type=character varying size=255 nullable=YES default=null
+```
+
+The `SET NOT NULL` statements of the H2 repair make these columns NOT NULL; they change nothing
+where a column already is NOT NULL. A statement fails if a row of its table has no name, so before
+the repair, list such rows:
+
+```sql
+SELECT 'uc_catalogs', id FROM uc_catalogs WHERE name IS NULL
+UNION ALL SELECT 'uc_schemas', id FROM uc_schemas WHERE name IS NULL
+UNION ALL SELECT 'uc_tables', id FROM uc_tables WHERE name IS NULL
+UNION ALL SELECT 'uc_volumes', id FROM uc_volumes WHERE name IS NULL;
+```
+
+Unity Catalog does not create such a row, so this normally returns nothing. For each row it returns,
+give the row a name that no other row under the same parent has, for example
+`UPDATE uc_tables SET name = 'restored_1' WHERE id = '<id>';`. H2 commits each statement of the
+repair on its own, so if a `SET NOT NULL` statement failed anyway, the statements before it have
+already run: name the rows, then run the failed statement and the ones after it again, not the
+whole block.
+
+A database that release 0.1.0 set up, such as that release's sample database, also has an index that
+later releases do not have:
+
+```console
+unexpected index uc_tables.idx_updated_at unique=false column=updated_at#1
+```
+
+Only if `--check-schema` lists this line, drop the index too, before you run
+`bin/start-uc-server --upgrade-schema`:
+
+```sql
+DROP INDEX idx_updated_at;
+```
+
+H2 gives each index of a schema its own name, so the line above means that `idx_updated_at` is this
+index of `uc_tables`. Where the line is not listed, an index of that name may belong to another
+application's table, so leave it.
 
 ## Upgrading to a new release
 
@@ -188,6 +246,22 @@ run it only when the database holds nothing but Unity Catalog, and check first w
 `vacuumlo -n -v ucdb`. On PostgreSQL a release from before schema step V4 cannot read the converted
 column, so going back to it needs the backup.
 
+### View definitions, column type texts and function definitions as text
+
+On PostgreSQL, schema steps V17 to V19 store `uc_tables.view_definition`, `uc_columns.type_text`
+and `uc_functions.routine_definition` as text instead of large objects, the way step V4 stores
+credentials. A server then reads them with the rows instead of fetching each large object, which
+made listing tables with many columns slow. The steps change nothing on H2 and MySQL. Afterwards,
+as for credentials after step V4, a database user with `SELECT` on these tables can read the
+values: large object privileges no longer apply to them.
+
+Each step rewrites its whole table and holds an `ACCESS EXCLUSIVE` lock on it until the step
+commits. The steps read the large objects as step V4 does, so `--upgrade-schema` must connect as a
+user that can read every large object these three columns reference, and the steps fail and recover
+the same way (see [Credentials as text](#credentials-as-text)). Their large objects also stay in
+the database afterwards. Remove them with `vacuumlo` only when the database holds nothing but Unity
+Catalog, and check first with `vacuumlo -n -v ucdb`, as for step V4.
+
 ## Backing up the database
 
 Take the backup with all servers stopped, so that it holds no half-written change. The examples use
@@ -208,7 +282,9 @@ To go back, stop the new release's servers and restore the backup you took befor
 Do not start the baseline release on the upgraded database as it is: its Hibernate setting
 `hibernate.hbm2ddl.auto=update` changes column types back (it narrows the column that step 2
 widened) while the schema history still records the steps. On PostgreSQL it also cannot read the
-credentials that schema step V4 stored as text (see [Credentials as text](#credentials-as-text)),
+columns that schema steps V4 and V17 to V19 stored as text (see
+[Credentials as text](#credentials-as-text) and
+[View definitions, column type texts and function definitions as text](#view-definitions-column-type-texts-and-function-definitions-as-text)),
 so restore the backup.
 
 ## Messages
@@ -240,16 +316,34 @@ Messages that the server prints when it refuses to start, and that `--check-sche
 : An object that is not Unity Catalog's holds a name that the step needs, in a namespace that the
   database shares between tables: on H2 the index names and the constraint names of a schema, and
   the names of its tables, views and synonyms; on PostgreSQL the names of a schema's tables
-  (also partitioned ones), views, sequences and indexes, and its types (for a table's name); on MySQL the foreign key names of a database, and the names of its tables
+  (also partitioned ones), views, sequences and indexes, and its types (for a table's name); on MySQL
+  the foreign key and `CHECK` constraint names of a database, and the names of its tables
   and views.
   A view, a sequence or an index on another application's table never counts as Unity Catalog's,
   even when its name starts with `uc_`. The step did not run. Rename that object, or give Unity
   Catalog a schema of its own, then run the command again.
 
+`Schema step <n> creates the constraint <name> on table <table>, which already has a constraint of that name`
+: A `uc_*` table already has a constraint with the name that step `<n>` creates (for example, after
+  a manual repair reused that name). The step did not run. Rename the existing constraint, or
+  restore the backup, then run the command again.
+
 `Schema step <n> drops the constraint <name>, but the database has no constraint of that name`
 : The step drops a constraint by name, and the name is gone, for instance because it was renamed
   although the constraint's definition is unchanged. The step did not run. Restore the name, or
   restore the backup, then run the command again.
+
+`Expected exactly one CHECK constraint matching <clause> on <table>, found <names>`
+: A step that drops a replaced range `CHECK` constraint found either none or more than one matching
+  constraint on `<table>`. The step did not run. If none was found, restore the missing `CHECK`
+  constraint; if several were found, drop the duplicate(s) so only one remains (or restore the
+  backup), then run `--upgrade-schema` again.
+
+`unexpected check <table> <clause> not enforced`
+: On MySQL, a `CHECK` constraint on `<table>` is marked `NOT ENFORCED`. Unity Catalog requires its
+  `CHECK` constraints to be enforced so an upgrade cannot drop an enforced constraint while leaving
+  only a disabled one. Re-enable it with `ALTER TABLE <table> ALTER CHECK <name> ENFORCED` (or drop
+  the disabled duplicate and restore the enforced constraint), then run `--upgrade-schema` again.
 
 `The database schema differs from the schema of version <m>:`
 : Followed by the differences, as above. The schema history records this release's last version,
