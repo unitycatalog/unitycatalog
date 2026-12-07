@@ -197,7 +197,10 @@ public class GcpCredentialVendorTest {
       return true;
     } catch (BaseException e) {
       assertThat(e.getErrorCode()).isEqualTo(ErrorCode.INVALID_ARGUMENT);
-      assertThat(e.getMessage()).contains("its GCS access boundary condition is");
+      // An escaped root character is three bytes of an object name, so far above the boundary the
+      // object names of a managed table can be the first limit the root breaks.
+      assertThat(e.getMessage())
+          .containsAnyOf("its GCS access boundary condition is", "the GCS object names of");
       return false;
     }
   }

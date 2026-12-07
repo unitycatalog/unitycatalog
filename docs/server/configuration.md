@@ -204,7 +204,9 @@ The server rejects a location with `INVALID_ARGUMENT` when its database column o
   snapshot id on the first attempt). A table in another format, such as CSV, may be a single file. On Azure an object
   name is at most 1,024 characters and 254 path segments, and on GCS at most 1,024 bytes, whatever the server is
   configured with. On S3 it is at most 1,024 bytes for a location whose storage credential is an `aws_iam_role`, or on a
-  bucket the server is configured for without a custom credential generator. S3-compatible storage is not checked.
+  bucket the server is configured for without a custom credential generator. S3-compatible storage is not checked. A
+  client may write a path as given or decode its percent escapes, so an escape counts as the three characters it is
+  written with, and an escaped slash (`%2F`) starts a new path segment.
 - Vended credentials: for those same S3 locations, the AWS STS session policy the server sends has to fit 2,048
   characters when it assumes a role. The server writes under the locations it builds, so they are checked with the
   read and write policy. An external location, an external table and an external volume are checked with the read

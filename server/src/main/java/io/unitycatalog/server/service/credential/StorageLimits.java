@@ -130,9 +130,17 @@ public final class StorageLimits {
   private StorageLimits() {}
 
   /**
-   * The object name of a location in its bucket or container: its path without the leading slash.
+   * The object name of a location in its bucket or container, without the leading slash. A client
+   * may write the path as given, as Iceberg's FileIO and Hadoop's file systems do for a location
+   * string, or decode its percent escapes, as Hadoop does for a {@link java.net.URI}. So a name is
+   * as long as its raw path, which is never shorter than the decoded one, and has as many segments
+   * as its decoded path, where an escaped slash splits one.
    */
   public static String objectName(NormalizedURL location) {
+    return CharMatcher.is('/').trimLeadingFrom(location.toUri().getRawPath());
+  }
+
+  private static String decodedObjectName(NormalizedURL location) {
     return CharMatcher.is('/').trimLeadingFrom(location.toUri().getPath());
   }
 
@@ -170,7 +178,7 @@ public final class StorageLimits {
     return locations.stream()
         .mapToInt(
             location ->
-                Splitter.on('/').omitEmptyStrings().splitToList(objectName(location)).size()
+                Splitter.on('/').omitEmptyStrings().splitToList(decodedObjectName(location)).size()
                     + extent.extraSegments)
         .max()
         .stream()
