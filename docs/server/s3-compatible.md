@@ -1,0 +1,110 @@
+# S3-compatible storage
+
+This page explains how to set up S3-compatible object storage, such as MinIO, Ceph, Garage, SeaweedFS or
+RustFS, with the Unity Catalog server. AWS S3 itself is configured separately: see [Deploy for AWS](aws.md).
+Here's a quick overview:
+
+* The server stores the secret of an `s3_compatible_access_key` storage credential encrypted, so it needs a
+  credential encryption key.
+* An external location points at an `s3://` path and carries the S3 API endpoint of the storage.
+* Engines ask the server for temporary credentials for a path, and receive short-lived STS sessions, the
+  location's settings, or the credential's key pair, depending on how the credential and the server are
+  configured.
+
+# Prerequisites
+
+* Unity Catalog server version \>= 0.8.0
+* An S3-compatible storage reachable at its S3 API endpoint, with an access key pair for the server
+* `CREATE STORAGE CREDENTIAL` and `CREATE EXTERNAL LOCATION` privileges, or metastore ownership, for the user
+  who creates them:
+
+  ```sh
+  bin/uc permission create --securable_type metastore --name metastore --principal some_user@some-host --privilege "CREATE STORAGE CREDENTIAL"
+  bin/uc permission create --securable_type metastore --name metastore --principal some_user@some-host --privilege "CREATE EXTERNAL LOCATION"
+  ```
+
+# Set the credential encryption key
+
+The server encrypts the secret access key of every `s3_compatible_access_key` credential with AES-256-GCM before
+it stores it in its database. The key comes from `server.credential-encryption-key`, preferably through the
+`UC_SERVER_CREDENTIAL_ENCRYPTION_KEY` environment variable (see [Secrets](configuration.md#secrets)):
+
+```sh
+export UC_SERVER_CREDENTIAL_ENCRYPTION_KEY="$(openssl rand -base64 32)"
+```
+
+The key must be 32 bytes encoded in base64; a malformed one stops the server at startup. Create it once and keep
+it for as long as such credentials exist. Without a key the server refuses to create an
+`s3_compatible_access_key` credential, and it cannot read the secret of an existing one, so it can neither use
+the credential for its own storage access nor vend its keys; an `endpoint-only` vend, which reads no secret,
+still works.
+
+# Create a storage credential
+
+Create an `s3_compatible_access_key` credential with the access key pair:
+
+```sh
+bin/uc credential create \
+  --name my_s3compat_cred \
+  --s3_access_key_id <access_key_id> \
+  --s3_secret_access_key <secret_access_key>
+```
+
+Responses never return the secret access key.
+
+Optionally, add `--s3_role_arn <arn>` to make the server vend short-lived STS sessions instead of using the key
+pair: it assumes the role at the storage's STS, signing each request with the credential's own key pair, and
+narrows each session by a session policy to the requested path, when the storage enforces session policies. Some
+storage, such as MinIO and RustFS, ignores the role: its STS gives the session the key's own permissions, still
+narrowed by the session policy, but it needs an ARN-shaped value all the same. Storage without an STS service,
+such as Garage, is used without a role. Add `--s3_sts_endpoint <url>` only if the storage serves STS somewhere
+other than the endpoint of the external location covering the path.
+
+# Create an external location
+
+Create an external location on the storage, with its S3 API endpoint:
+
+```sh
+bin/uc external_location create \
+  --name my_s3compat_loc \
+  --url s3://my-bucket/path \
+  --credential_name my_s3compat_cred \
+  --endpoint https://minio.example.com:9000 \
+  --path_style_access true
+```
+
+* The URL must be an `s3://` path, and the endpoint is required with an `s3_compatible_access_key` credential
+  (and refused with any other). It takes the form `http[s]://host[:port]` without a path.
+* `path_style_access` says whether requests name the bucket in the path (`true`) rather than in the host name
+  (`false`, the default). Virtual-hosted requests put the bucket in the host, so the bucket name must be a host
+  name label: 3 to 63 lowercase letters, digits and hyphens, starting and ending with a letter or digit. For any
+  other bucket name, set `path_style_access` to `true`.
+
+The location can then back external tables, volumes, and managed storage of catalogs and schemas, just like an
+S3 location (see [Deploy for AWS](aws.md#create-catalog-or-schema-with-storage-location)).
+
+# What clients receive
+
+When an engine, such as Spark, reads or writes a path covered by the location, it asks the server for temporary
+credentials for that path. What the server vends depends on the credential and the server configuration:
+
+* **With a role on the credential:** a short-lived STS session from the storage's STS, one hour by default. The
+  session gets the role's permissions, or, on storage that ignores the role, such as MinIO and RustFS, the key's
+  own, narrowed to the requested path by a session policy. Storage that does not enforce session policies does
+  not narrow the session.
+* **Without a role, by default (`endpoint-only`):** no keys, only the location's settings: the endpoint, the
+  bucket's region, and the addressing style. The engine uses its own keys. The server asks the storage for the
+  bucket's region, and uses `us-east-1` if the storage does not report one.
+* **Without a role, with `server.s3-compatible-storage.static-key-vending=static-key`:** the credential's key
+  pair itself, with a one-hour lifetime so that clients fetch it again when it changes. It is not scoped to the
+  requested path.
+
+In every mode the vended credentials carry the endpoint, region and addressing style of the location, so engines
+send their requests to the storage instead of AWS S3. The server's own access to the storage, for example for
+managed storage cleanup, always uses the key pair.
+
+# Kubernetes
+
+With the [Helm chart](helm.md), the encryption key is passed to the server from a Kubernetes Secret: see the
+chart's [S3-compatible storage credentials](https://github.com/unitycatalog/unitycatalog/blob/main/helm/README.md#s3-compatible-storage-credentials)
+section.

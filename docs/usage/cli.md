@@ -68,7 +68,8 @@ configure both roles to make it working.
 Here's how to create a Credential for S3-compatible storage, such as MinIO, Ceph or Garage. The server
 stores the secret encrypted, so it needs `server.credential-encryption-key` set (see
 [Secrets](../server/configuration.md#secrets)). The endpoint of the storage is set on the external
-location that uses the credential (see [Create an External Location](#create-an-external-location)).
+location that uses the credential (see [Create an External Location](#create-an-external-location)). For the
+full setup, see [S3-compatible storage](../server/s3-compatible.md).
 
 ```sh
 bin/uc credential create \
