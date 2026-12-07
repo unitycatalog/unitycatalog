@@ -47,6 +47,7 @@ import io.unitycatalog.server.persist.model.Privileges;
 import io.unitycatalog.server.service.credential.CredentialContext;
 import io.unitycatalog.server.service.credential.CredentialUse;
 import io.unitycatalog.server.service.credential.StorageCredentialVendor;
+import io.unitycatalog.server.service.credential.aws.S3BucketRegions;
 import io.unitycatalog.server.service.credential.aws.S3StorageConfig;
 import io.unitycatalog.server.utils.NormalizedURL;
 import io.unitycatalog.server.utils.ServerProperties;
@@ -78,6 +79,8 @@ public class UnityCatalogCatalogConnectorTest {
   private final UnityCatalogAuthorizer authorizer = mock(UnityCatalogAuthorizer.class);
   // Mocked because the real vendor would call cloud STS, SAS and OAuth endpoints.
   private final StorageCredentialVendor vendor = mock(StorageCredentialVendor.class);
+  // Mocked because discovery calls S3 HeadBucket, which a unit test must not reach.
+  private final S3BucketRegions regions = mock(S3BucketRegions.class);
   private final Map<NormalizedURL, S3StorageConfig> s3Buckets = new HashMap<>();
   private final UnityCatalogCatalogConnector connector;
 
@@ -88,6 +91,7 @@ public class UnityCatalogCatalogConnectorTest {
     when(repositories.getMetastoreRepository()).thenReturn(metastore);
     when(repositories.getKeyMapper()).thenReturn(keyMapper);
     when(repositories.getStorageCredentialVendor()).thenReturn(vendor);
+    when(repositories.getS3BucketRegions()).thenReturn(regions);
     ServerProperties properties = mock(ServerProperties.class);
     when(properties.getS3Configurations()).thenReturn(s3Buckets);
     connector = new UnityCatalogCatalogConnector(repositories, authorizer, properties);
@@ -229,7 +233,7 @@ public class UnityCatalogCatalogConnectorTest {
   }
 
   @Test
-  public void awsCredentialsWithoutSessionTokenOrRegionOmitThem() {
+  public void awsCredentialsWithoutSessionTokenOmitIt() {
     ordersTable(/* maySelect= */ true, ORDERS_LOCATION);
     vend(
         new TemporaryCredentials()
@@ -243,8 +247,52 @@ public class UnityCatalogCatalogConnectorTest {
         .containsExactlyInAnyOrderEntriesOf(
             Map.of(
                 StorageCredentials.ACCESS_KEY_ID, "AKIA123",
-                StorageCredentials.SECRET_ACCESS_KEY, "secret"));
+                StorageCredentials.SECRET_ACCESS_KEY, "secret",
+                StorageCredentials.REGION, "us-east-1"));
     assertThat(vended.expiration()).isEqualTo(EXPIRATION);
+  }
+
+  @Test
+  public void configuredRegionWinsOverDiscovery() {
+    ordersTable(/* maySelect= */ true, ORDERS_LOCATION);
+    s3Buckets.put(
+        NormalizedURL.from("s3://bucket"), S3StorageConfig.builder().region("us-west-2").build());
+    when(regions.getAwsRegion("bucket")).thenReturn("eu-west-1");
+    vend(awsCredentialsValidFor(EXPIRATION));
+
+    assertThat(readCredentials(ORDERS_LOCATION).credentials())
+        .containsEntry(StorageCredentials.REGION, "us-west-2");
+    verify(regions, never()).getAwsRegion(any());
+  }
+
+  @Test
+  public void discoveredRegionIsUsedWhenNoneIsConfigured() {
+    ordersTable(/* maySelect= */ true, ORDERS_LOCATION);
+    when(regions.getAwsRegion("bucket")).thenReturn("eu-west-1");
+    vend(awsCredentialsValidFor(EXPIRATION));
+
+    assertThat(readCredentials(ORDERS_LOCATION).credentials())
+        .containsEntry(StorageCredentials.REGION, "eu-west-1");
+  }
+
+  @Test
+  public void failedRegionDiscoveryIsCatalogFailure() {
+    ordersTable(/* maySelect= */ true, ORDERS_LOCATION);
+    when(regions.getAwsRegion("bucket"))
+        .thenThrow(new BaseException(ErrorCode.FAILED_PRECONDITION, "no such bucket"));
+    vend(awsCredentialsValidFor(EXPIRATION));
+
+    // Credentials without a region cannot be used, so none is returned.
+    assertThatThrownBy(() -> readCredentials(ORDERS_LOCATION))
+        .isExactlyInstanceOf(CatalogException.class)
+        .hasMessageContaining("region")
+        .hasCauseInstanceOf(BaseException.class);
+  }
+
+  private static TemporaryCredentials awsCredentialsValidFor(Instant expiration) {
+    return new TemporaryCredentials()
+        .awsTempCredentials(new AwsCredentials().accessKeyId("AKIA123").secretAccessKey("secret"))
+        .expirationTime(expiration.toEpochMilli());
   }
 
   @Test
@@ -469,6 +517,8 @@ public class UnityCatalogCatalogConnectorTest {
     when(keyMapper.mapResourceKeys(Map.of(TABLE, TABLE_ID.toString())))
         .thenReturn(Map.of(CATALOG, CATALOG_ID, SCHEMA, SCHEMA_ID, TABLE, TABLE_ID));
     when(metastore.getMetastoreId()).thenReturn(UUID.randomUUID());
+    // Buckets without a configured region are discovered; the discovery tests override this.
+    when(regions.getAwsRegion("bucket")).thenReturn("us-east-1");
     // The exact privileges of VEND_TABLE_CREDENTIAL for a READ, so a weakened check fails here.
     when(authorizer.authorizeAny(
             PRINCIPAL, CATALOG, CATALOG_ID, Privileges.OWNER, Privileges.USE_CATALOG))

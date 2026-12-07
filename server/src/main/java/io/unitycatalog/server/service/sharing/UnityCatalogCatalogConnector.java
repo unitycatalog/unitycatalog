@@ -43,6 +43,7 @@ import io.unitycatalog.server.persist.UserRepository;
 import io.unitycatalog.server.service.credential.CredentialContext;
 import io.unitycatalog.server.service.credential.CredentialUse;
 import io.unitycatalog.server.service.credential.StorageCredentialVendor;
+import io.unitycatalog.server.service.credential.aws.S3BucketRegions;
 import io.unitycatalog.server.service.credential.aws.S3StorageConfig;
 import io.unitycatalog.server.service.delta.DeltaConsts.TableFeature;
 import io.unitycatalog.server.service.delta.DeltaPropertyMapper;
@@ -73,6 +74,7 @@ public final class UnityCatalogCatalogConnector implements CatalogConnector {
   private final UserRepository users;
   private final StorageCredentialVendor credentialVendor;
   private final Map<NormalizedURL, S3StorageConfig> s3Buckets;
+  private final S3BucketRegions regions;
   private final KeyMapper keyMapper;
   private final UnityAccessEvaluator evaluator;
 
@@ -85,6 +87,7 @@ public final class UnityCatalogCatalogConnector implements CatalogConnector {
     this.users = repositories.getUserRepository();
     this.credentialVendor = repositories.getStorageCredentialVendor();
     this.s3Buckets = serverProperties.getS3Configurations();
+    this.regions = repositories.getS3BucketRegions();
     this.keyMapper = repositories.getKeyMapper();
     try {
       this.evaluator =
@@ -188,7 +191,9 @@ public final class UnityCatalogCatalogConnector implements CatalogConnector {
         throw new CatalogException("Unity Catalog vended no credentials for this table");
       }
       String location = requested != null ? requested : table.getStorageLocation();
-      return List.of(credentials(location, minted, region(tableLocation)));
+      AwsCredentials aws = minted.getAwsTempCredentials();
+      String region = aws == null ? null : awsRegion(tableLocation);
+      return List.of(credentials(location, minted, region));
     } catch (RuntimeException e) {
       throw mapFailure(asset, auth, e);
     }
@@ -236,10 +241,22 @@ public final class UnityCatalogCatalogConnector implements CatalogConnector {
     return user;
   }
 
-  // The region of a bucket configured in server.properties; UC does not know it otherwise.
-  private String region(NormalizedURL location) {
+  /**
+   * The region to sign AWS credentials for: the one configured for the bucket, otherwise the one
+   * the bucket reports. Failing to find one is a failure, since the credentials cannot be used
+   * without it.
+   */
+  private String awsRegion(NormalizedURL location) {
     S3StorageConfig bucket = s3Buckets.get(location.getStorageBase());
-    return bucket == null ? null : bucket.getRegion();
+    if (bucket != null && bucket.getRegion() != null) {
+      return bucket.getRegion();
+    }
+    try {
+      return regions.getAwsRegion(location.getS3Bucket());
+    } catch (BaseException e) {
+      throw new CatalogException(
+          "Unity Catalog could not determine the AWS region of '" + location + "'", e);
+    }
   }
 
   private static Map<String, String> attributes(TableInfo table) {
