@@ -13,6 +13,7 @@ import io.unitycatalog.server.service.credential.CloudCredentialVendor;
 import io.unitycatalog.server.service.credential.StorageCredentialVendor;
 import io.unitycatalog.server.service.credential.StorageCredentialVendorImpl;
 import io.unitycatalog.server.service.credential.StorageLimits;
+import io.unitycatalog.server.service.credential.aws.S3BucketRegions;
 import io.unitycatalog.server.utils.ServerProperties;
 import java.util.Objects;
 import java.util.Optional;
@@ -35,6 +36,8 @@ public class Repositories {
   // The vendor built here rather than injected, which the owner of this object closes.
   private final Optional<CloudCredentialVendor> ownedCloudCredentialVendor;
   private final FileOperations fileOperations;
+  // Shared with the OpenSharing connector, so each bucket's region is looked up once.
+  private final S3BucketRegions s3BucketRegions;
 
   private final CatalogRepository catalogRepository;
   private final SchemaRepository schemaRepository;
@@ -134,9 +137,10 @@ public class Repositories {
             resolvedCloudCredentialVendor,
             externalLocationUtils::findCoveringCredential,
             Suppliers.memoize(() -> columnLengthUnit(sessionFactory)));
+    this.s3BucketRegions = new S3BucketRegions();
     this.fileOperations =
         fileOperationsDecorator.apply(
-            new FileOperationsImpl(storageCredentialVendor, serverProperties));
+            new FileOperationsImpl(storageCredentialVendor, serverProperties, s3BucketRegions));
 
     this.catalogRepository = new CatalogRepository(this, sessionFactory);
     this.schemaRepository = new SchemaRepository(this, sessionFactory);

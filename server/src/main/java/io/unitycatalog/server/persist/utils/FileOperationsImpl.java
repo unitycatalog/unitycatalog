@@ -63,8 +63,16 @@ public class FileOperationsImpl implements FileOperations {
       StorageCredentialVendor storageCredentialVendor,
       ServerProperties serverProperties,
       Supplier<S3ClientBuilder> s3ClientBuilderSupplier) {
+    this(storageCredentialVendor, serverProperties, new S3BucketRegions(s3ClientBuilderSupplier));
+  }
+
+  /** Creates file operations that look up bucket regions through the given, shared, lookup. */
+  public FileOperationsImpl(
+      StorageCredentialVendor storageCredentialVendor,
+      ServerProperties serverProperties,
+      S3BucketRegions s3BucketRegions) {
     this.storageCredentialVendor = storageCredentialVendor;
-    this.s3BucketRegions = new S3BucketRegions(s3ClientBuilderSupplier);
+    this.s3BucketRegions = s3BucketRegions;
     serverProperties
         .getS3Configurations()
         .forEach(
