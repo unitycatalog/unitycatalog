@@ -541,6 +541,19 @@ Behind the scenes, on startup, the UC server will configure itself with the foll
 * Creation of an admin account in the user database
 * Granting the admin account as the metastore admin for the server
 
+## SCIM provisioning
+
+Identity providers provision groups through `/api/1.0/unity-control/scim2/Groups`. Only the
+metastore owner can call it.
+
+* `PATCH` removes members either with a filter (`members[value eq "<id>"]`) or with a `value` list
+  of members (`{"op":"Remove","path":"members","value":[{"value":"<id>"}]}`), which is what
+  Microsoft Entra ID sends.
+* `excludedAttributes=members` on `GET /Groups` and `GET /Groups/{id}` leaves `members` out of the
+  response. Other attribute names are ignored.
+* `/scim2/ServiceProviderConfig`, `/scim2/ResourceTypes` and `/scim2/Schemas` describe the
+  supported SCIM features, resource types and attributes.
+
 ## Testing User and Admin Authentication
 
 The following steps allow you to test user and admin authentication to your local Unity Catalog.
@@ -565,6 +578,61 @@ The output should look something like this
 │c6e354c9-ec27-4815-9212-4bdb4fdbfea4│Admin    │admin                   │null       │ENABLED│null       │1727198813231│1727220886536│
 ├────────────────────────────────────┼─────────┼────────────────────────┼───────────┼───────┼───────────┼─────────────┼─────────────┤
 ```
+
+### Give an identity provider a SCIM token
+
+An identity provider such as Okta provisions users through the SCIM API (`/api/1.0/unity-control/scim2/`) with a token
+of its own, not the admin token. Create a user for it, then mint its token; `--lifetime` is an ISO-8601 duration and
+has no default:
+
+```sh
+bin/uc --auth_token "$(bin/uc-admin-token)" user create --name "Okta SCIM" --email okta-scim
+bin/uc-admin-token --scim-principal okta-scim --idp okta --lifetime P90D
+```
+
+- The token is accepted only under `/api/1.0/unity-control/scim2/`, and only for the users and groups that identity
+  provider created (see "Users and groups an identity provider owns" below). Identity provider principals are users
+  the admin created, so the token can't see or change them (404), its own included. Only the admin manages those.
+  Elsewhere it gets 403.
+- A PUT that changes `externalId` or email is accepted only on users it owns (a PUT stores the new `externalId`; the
+  stored email stays); any other user is not found (404). Token exchange signs in a user by email, and an OAuth client
+  as the user with that `externalId`, so the token can't take over a user the admin or another identity provider
+  created.
+- `--idp admin` is refused: `admin` is the owner name of the users and groups the admin creates.
+- `bin/uc-admin-token` opens the server's database from `etc/conf/hibernate.properties`, as
+  `bin/start-uc-server --upgrade-schema` does, and marks the user as the identity provider's principal. That user can no
+  longer sign in, and can't be marked for another identity provider. It refuses the `admin` user, and a user an
+  identity provider created: the principal must be a user the admin owns.
+- With the default H2 file database, stop the server before you run it: H2 lets one process open the file.
+- Mint after `bin/start-uc-server --upgrade-schema`: `bin/uc-admin-token` refuses a database with schema steps not
+  applied yet, one of a newer release, or an in-memory one, and does not change the schema itself.
+- To rotate the token, mint a new one, give it to the identity provider, and let the old one expire.
+- To pause the token, disable the user: the token is refused on its next request. Enabling the user again restores
+  its tokens that have not expired.
+- To revoke the token for good, delete the user, for example with
+  `bin/uc --auth_token "$(bin/uc-admin-token)" user delete --id <id>`. This works once a delete removes the user: a
+  user created again with the same email then gets a new id, so the old tokens never work again. Today a delete only
+  disables the user, so creating it again gets 409.
+  <!-- TODO(#2207): a user delete removes the row, so a user created again gets a new id. -->
+
+### Users and groups an identity provider owns
+
+Every user and group has an owner: `admin`, or the name of the identity provider whose SCIM token created it. SCIM
+responses show it in the extension `urn:unitycatalog:scim:schemas:extension:2.0:Owner` as `owner`. Users and groups
+that existed before the upgrade are owned by `admin`.
+
+- An identity provider sees and changes only its own users and groups. Any other is not found (404) for it, so when it
+  looks for a user or group the admin created it finds none, and its create gets 409: emails and group names are
+  unique across the admin and every identity provider.
+- The admin sees every user and group, but can't update, deactivate or delete one an identity provider owns, or
+  replace (PUT), rename or delete its group (403). To move a user under an identity provider, delete it in Unity Catalog,
+  let the identity provider create it again, and grant its privileges again. This works once a delete removes the user;
+  today a delete only disables it, so the identity provider's create gets 409.
+  <!-- TODO(#2207): a user delete removes the row, so the re-create works. -->
+- A group has two member lists: the identity provider's and the admin's. A user is a member if it is in either. Each
+  side adds, removes and replaces members only in its own list, so the identity provider's push never removes a
+  member the admin added. The admin sees both lists in the owner extension (`idpMembers`, `adminMembers`); the
+  identity provider's `members` shows only its own list.
 
 ### Try to log in with no user in the local database
 
