@@ -355,8 +355,9 @@ public class RepositoryUtilsTest {
 
   /**
    * The entity returned reflects a change another transaction committed after this one first read
-   * it: on MySQL's REPEATABLE READ only a locking re-read sees it, and when this transaction
-   * changed another column first, the flushed entity keeps its old value unless it is re-read.
+   * it. When this transaction changed nothing, only a locking re-read sees it on MySQL's REPEATABLE
+   * READ. When it changed another column first, its flush wrote over the committed row, so the
+   * re-read returns this transaction's own row version; without it the entity keeps the old owner.
    */
   @ParameterizedTest
   @ValueSource(booleans = {false, true})

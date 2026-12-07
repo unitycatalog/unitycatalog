@@ -82,6 +82,8 @@ public class RepositoryUtils {
       if (locked == null) {
         throw new BaseException(ErrorCode.TABLE_NOT_FOUND, "Table not found: " + tableName);
       }
+      // The caller read dao in this transaction and its row is now locked, so the locking re-read
+      // finds it. lockByKeyOrNull's guard covers an entity it reads first, with a plain read.
       refreshUnderLock(session, dao);
     } catch (RuntimeException e) {
       // The lock query wraps Hibernate's lock exception in a JPA one, so check the cause as well.
@@ -104,8 +106,9 @@ public class RepositoryUtils {
    * constants, never request values. {@code description} (for example {@code "table t"}) names the
    * row in the lock-contention message.
    *
-   * @throws BaseException {@code notFound} if no row matches; {@link ErrorCode#UNAVAILABLE} if the
-   *     lock cannot be acquired (timeout or deadlock victim)
+   * @throws BaseException {@code notFound} if no row matches, or the row is not in this REPEATABLE
+   *     READ transaction's snapshot; {@link ErrorCode#UNAVAILABLE} if the lock cannot be acquired
+   *     (timeout or deadlock victim)
    */
   public static <T extends UuidEntity> T lockByKey(
       Session session,
@@ -133,7 +136,7 @@ public class RepositoryUtils {
    * @param session the session of the transaction
    * @param entityClass the entity's class
    * @param name the entity's name
-   * @return the entity, or null if none has the name
+   * @return the entity, or null if no row with the name is visible to this transaction
    * @throws BaseException with UNAVAILABLE, to retry, if the lock is not acquired
    */
   public static <T extends IdentifiableDAO> T getForUpdateByName(
@@ -157,7 +160,7 @@ public class RepositoryUtils {
    * @param session the session of the transaction
    * @param entityClass the entity's class
    * @param id the entity's id
-   * @return the entity, or null if none has the id
+   * @return the entity, or null if no row with the id is visible to this transaction
    * @throws BaseException with UNAVAILABLE, to retry, if the lock is not acquired
    */
   public static <T extends IdentifiableDAO> T getForUpdate(
@@ -165,7 +168,7 @@ public class RepositoryUtils {
     return lockByKeyOrNull(session, entityClass, id, Map.of(), id.toString());
   }
 
-  /** As {@link #lockByKey}, but null if no row matches. */
+  /** As {@link #lockByKey}, but null where that throws {@code notFound}. */
   private static <T extends UuidEntity> T lockByKeyOrNull(
       Session session, Class<T> type, UUID id, Map<String, Object> key, String description) {
     return unavailableOnLockFailure(
