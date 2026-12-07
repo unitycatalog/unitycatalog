@@ -318,7 +318,10 @@ def _annotations_to_quote(
                 found.append(statement.annotation)
         else:
             # Each block with the names bound before it runs besides `names`: a `for` or `with`
-            # target, an `except` clause's name, or a case pattern's captures.
+            # target, an `except` clause's name, or a case pattern's captures. A `for` target also
+            # counts in the `else` block, as it is bound there once the loop has run; after a loop
+            # that runs no times the helper fails as it would when defined anywhere else, while
+            # quoting it would hand a string to a decorator reading it after a loop that ran.
             header = _header_names(statement)
             blocks = [
                 (getattr(statement, field, []), header) for field in ("body", "orelse", "finalbody")

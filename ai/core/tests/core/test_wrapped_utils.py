@@ -622,3 +622,38 @@ def test_get_type_hints_of_helper_returns_types_imported_at_start_of_primary():
     expected = "{'xs': typing.List[int], 'return': <class 'int'>}"
 
     assert _run_stored_bodies(hints_of_helper, [total], 0) == [expected, expected]
+
+
+def converts_to_return_type(func):
+    func.result_type = func.__annotations__["return"]
+    return func
+
+
+class LoopElseConverter:
+    for result_type in (int,):  # noqa: B007
+        pass
+    else:
+
+        @converts_to_return_type
+        def convert(self, value) -> result_type:
+            return self.convert.result_type(value)
+
+
+def convert_in_loop_else(text: str) -> int:
+    """
+    Converts text with a method defined in a class-level `for` statement's `else` block.
+
+    Args:
+        text: The text to convert.
+    """
+    return LoopElseConverter().convert(text)
+
+
+def test_loop_target_used_in_else_block_stays_a_real_type():
+    helpers = [converts_to_return_type, LoopElseConverter]
+
+    assert (
+        "-> result_type:"
+        in generate_wrapped_function_info(convert_in_loop_else, helpers).routine_definition
+    )
+    assert _run_stored_bodies(convert_in_loop_else, helpers, "7") == [7, 7]
