@@ -34,13 +34,21 @@ import io.unitycatalog.client.model.UpdateRegisteredModel;
 import io.unitycatalog.server.base.BaseCRUDTest;
 import io.unitycatalog.server.base.ServerConfig;
 import io.unitycatalog.server.base.schema.SchemaOperations;
+import io.unitycatalog.server.cleanup.StorageCleanupTestSupport;
+import io.unitycatalog.server.exception.ErrorCode;
+import io.unitycatalog.server.persist.dao.ModelVersionInfoDAO;
+import io.unitycatalog.server.persist.dao.RegisteredModelInfoDAO;
 import io.unitycatalog.server.utils.ServerProperties.Property;
+import io.unitycatalog.server.utils.TestUtils;
 import java.nio.file.Path;
 import java.util.List;
 import java.util.Optional;
+import java.util.UUID;
+import java.util.concurrent.Callable;
 import java.util.concurrent.TimeUnit;
 import java.util.stream.Collectors;
 import java.util.stream.StreamSupport;
+import org.hibernate.Session;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
@@ -393,6 +401,375 @@ public abstract class BaseModelCRUDTest extends BaseCRUDTest {
         fail("The clock did not pass %d within 5 seconds", millis);
       }
       Thread.onSpinWait();
+    }
+  }
+
+  /** A drop that waits for a concurrent rename must not delete the renamed model. */
+  @Test
+  public void dropRacingARenameDoesNotDeleteTheRenamedModel() throws Exception {
+    UUID id = UUID.fromString(createModel("drop_race").getId());
+
+    TestUtils.assertApiException(
+        () ->
+            runBlockedByHeldWrite(
+                held ->
+                    setColumn(held, RegisteredModelInfoDAO.class, id, "name", "drop_race_renamed"),
+                () -> {
+                  modelOperations.deleteRegisteredModel(
+                      modelFullName("drop_race"), Optional.empty());
+                  return null;
+                }),
+        ErrorCode.NOT_FOUND,
+        "Registered model not found");
+
+    assertThat(modelOperations.getRegisteredModel(modelFullName("drop_race_renamed")).getId())
+        .isEqualTo(id.toString());
+    // A refused drop queues no cleanup of the live model's storage.
+    assertThat(StorageCleanupTestSupport.findTask(hibernateConfigurator.getSessionFactory(), id))
+        .isNull();
+  }
+
+  /** A rename that waits for a concurrent edit of another column keeps that edit. */
+  @Test
+  public void renameKeepsAConcurrentCommentEdit() throws Exception {
+    UUID id = UUID.fromString(createModel("edit_race").getId());
+
+    runBlockedByHeldWrite(
+        held -> setColumn(held, RegisteredModelInfoDAO.class, id, "comment", "held comment"),
+        () ->
+            modelOperations.updateRegisteredModel(
+                modelFullName("edit_race"), new UpdateRegisteredModel().newName("edited")));
+
+    RegisteredModelInfo renamed = modelOperations.getRegisteredModel(modelFullName("edited"));
+    assertThat(renamed.getId()).isEqualTo(id.toString());
+    assertThat(renamed.getComment()).isEqualTo("held comment");
+  }
+
+  /**
+   * A version created while waiting for a concurrent model write keeps it and is numbered after.
+   */
+  @Test
+  public void createVersionKeepsAConcurrentModelWrite() throws Exception {
+    UUID id = UUID.fromString(createModel("create_race").getId());
+
+    ModelVersionInfo version =
+        runBlockedByHeldWrite(
+            held -> {
+              setColumn(held, RegisteredModelInfoDAO.class, id, "comment", "held comment");
+              setColumn(held, RegisteredModelInfoDAO.class, id, "maxVersionNumber", 1L);
+            },
+            () ->
+                modelOperations.createModelVersion(
+                    new CreateModelVersion()
+                        .catalogName(CATALOG_NAME)
+                        .schemaName(SCHEMA_NAME)
+                        .modelName("create_race")
+                        .source(MV_SOURCE)));
+
+    assertThat(version.getVersion()).isEqualTo(2L);
+    assertThat(modelOperations.getRegisteredModel(modelFullName("create_race")).getComment())
+        .isEqualTo("held comment");
+  }
+
+  /** Finalizing a version that a concurrent writer already made READY is rejected. */
+  @Test
+  public void finalizeRacingAnAlreadyFinalizedVersionIsRejected() throws Exception {
+    createModel("finalize_race");
+    ModelVersionInfo version =
+        modelOperations.createModelVersion(
+            new CreateModelVersion()
+                .catalogName(CATALOG_NAME)
+                .schemaName(SCHEMA_NAME)
+                .modelName("finalize_race")
+                .source(MV_SOURCE));
+    UUID id = UUID.fromString(version.getId());
+    String fullName = modelFullName("finalize_race");
+
+    TestUtils.assertApiException(
+        () ->
+            runBlockedByHeldWrite(
+                held ->
+                    setColumn(
+                        held,
+                        ModelVersionInfoDAO.class,
+                        id,
+                        "status",
+                        ModelVersionStatus.READY.toString()),
+                () ->
+                    modelOperations.finalizeModelVersion(
+                        fullName,
+                        version.getVersion(),
+                        new FinalizeModelVersion()
+                            .fullName(fullName)
+                            .version(version.getVersion()))),
+        ErrorCode.INVALID_ARGUMENT,
+        "not in a pending registration state");
+  }
+
+  private RegisteredModelInfo createModel(String name) throws ApiException {
+    catalogOperations.createCatalog(new CreateCatalog().name(CATALOG_NAME).comment(COMMENT));
+    schemaOperations.createSchema(new CreateSchema().name(SCHEMA_NAME).catalogName(CATALOG_NAME));
+    return modelOperations.createRegisteredModel(
+        new CreateRegisteredModel()
+            .name(name)
+            .catalogName(CATALOG_NAME)
+            .schemaName(SCHEMA_NAME)
+            .comment(COMMENT));
+  }
+
+  private static String modelFullName(String name) {
+    return CATALOG_NAME + "." + SCHEMA_NAME + "." + name;
+  }
+
+  /** A comment update that waits for a concurrent finalize keeps the version READY. */
+  @Test
+  public void updateVersionKeepsAConcurrentFinalize() throws Exception {
+    createModel("update_race");
+    ModelVersionInfo version =
+        modelOperations.createModelVersion(
+            new CreateModelVersion()
+                .catalogName(CATALOG_NAME)
+                .schemaName(SCHEMA_NAME)
+                .modelName("update_race")
+                .source(MV_SOURCE));
+    UUID id = UUID.fromString(version.getId());
+    String fullName = modelFullName("update_race");
+
+    runBlockedByHeldWrite(
+        held ->
+            setColumn(
+                held, ModelVersionInfoDAO.class, id, "status", ModelVersionStatus.READY.toString()),
+        () ->
+            modelOperations.updateModelVersion(
+                fullName, version.getVersion(), new UpdateModelVersion().comment("updated")));
+
+    ModelVersionInfo updated = modelOperations.getModelVersion(fullName, version.getVersion());
+    assertThat(updated.getComment()).isEqualTo("updated");
+    assertThat(updated.getStatus()).isEqualTo(ModelVersionStatus.READY);
+  }
+
+  /**
+   * A version delete that waits for a concurrent delete of the same version finds no row, and
+   * queues no cleanup of the version's storage.
+   */
+  @Test
+  public void deleteVersionRacingADeleteIsNotFound() throws Exception {
+    createModel("delete_version_race");
+    ModelVersionInfo version =
+        modelOperations.createModelVersion(
+            new CreateModelVersion()
+                .catalogName(CATALOG_NAME)
+                .schemaName(SCHEMA_NAME)
+                .modelName("delete_version_race")
+                .source(MV_SOURCE));
+    UUID id = UUID.fromString(version.getId());
+
+    TestUtils.assertApiException(
+        () ->
+            runBlockedByHeldWrite(
+                held ->
+                    held.createMutationQuery("delete from ModelVersionInfoDAO where id = :id")
+                        .setParameter("id", id)
+                        .executeUpdate(),
+                () -> {
+                  modelOperations.deleteModelVersion(
+                      modelFullName("delete_version_race"), version.getVersion());
+                  return null;
+                }),
+        ErrorCode.NOT_FOUND,
+        "Model version not found");
+
+    assertThat(StorageCleanupTestSupport.findTask(hibernateConfigurator.getSessionFactory(), id))
+        .isNull();
+  }
+
+  /** An update that waits for a concurrent rename of the model misses it and changes nothing. */
+  @Test
+  public void updateRacingARenameIsNotFound() throws Exception {
+    RegisteredModelInfo model = createModel("update_model_race");
+    UUID id = UUID.fromString(model.getId());
+
+    TestUtils.assertApiException(
+        () ->
+            runBlockedByHeldWrite(
+                held ->
+                    setColumn(
+                        held,
+                        RegisteredModelInfoDAO.class,
+                        id,
+                        "name",
+                        "update_model_race_renamed"),
+                () ->
+                    modelOperations.updateRegisteredModel(
+                        modelFullName("update_model_race"),
+                        new UpdateRegisteredModel().comment("lost"))),
+        ErrorCode.NOT_FOUND,
+        "Registered model not found");
+
+    RegisteredModelInfo renamed =
+        modelOperations.getRegisteredModel(modelFullName("update_model_race_renamed"));
+    assertThat(renamed.getId()).isEqualTo(id.toString());
+    assertThat(renamed.getComment()).isEqualTo(model.getComment());
+  }
+
+  /**
+   * A version create that waits for a concurrent rename of its model misses it and adds nothing.
+   */
+  @Test
+  public void createVersionRacingAModelRenameIsNotFound() throws Exception {
+    UUID id = UUID.fromString(createModel("create_version_race").getId());
+
+    TestUtils.assertApiException(
+        () ->
+            runBlockedByHeldWrite(
+                held ->
+                    setColumn(
+                        held,
+                        RegisteredModelInfoDAO.class,
+                        id,
+                        "name",
+                        "create_version_race_renamed"),
+                () ->
+                    modelOperations.createModelVersion(
+                        new CreateModelVersion()
+                            .catalogName(CATALOG_NAME)
+                            .schemaName(SCHEMA_NAME)
+                            .modelName("create_version_race")
+                            .source(MV_SOURCE))),
+        ErrorCode.NOT_FOUND,
+        "Registered model not found");
+
+    try (Session session = hibernateConfigurator.getSessionFactory().openSession()) {
+      assertThat(
+              session
+                  .createSelectionQuery(
+                      "select count(*) from ModelVersionInfoDAO where registeredModelId = :id",
+                      Long.class)
+                  .setParameter("id", id)
+                  .getSingleResult())
+          .isZero();
+    }
+  }
+
+  /**
+   * A drop that waits for the model row lock while a version create commits must see that version.
+   */
+  @Test
+  public void dropRacingAVersionCreateSeesTheVersion() throws Exception {
+    createModel("drop_version_race_first");
+    for (boolean force : new boolean[] {false, true}) {
+      String name = "drop_version_race_" + force;
+      UUID id =
+          UUID.fromString(
+              modelOperations
+                  .createRegisteredModel(
+                      new CreateRegisteredModel()
+                          .name(name)
+                          .catalogName(CATALOG_NAME)
+                          .schemaName(SCHEMA_NAME))
+                  .getId());
+      UUID versionId = UUID.randomUUID();
+      Callable<Void> drop =
+          () ->
+              runBlockedByHeldWrite(
+                  held -> {
+                    setColumn(held, RegisteredModelInfoDAO.class, id, "maxVersionNumber", 1L);
+                    held.persist(
+                        ModelVersionInfoDAO.builder()
+                            .id(versionId)
+                            .registeredModelId(id)
+                            .version(1L)
+                            .source(MV_SOURCE)
+                            .status(ModelVersionStatus.READY.toString())
+                            .build());
+                  },
+                  () -> {
+                    modelOperations.deleteRegisteredModel(modelFullName(name), Optional.of(force));
+                    return null;
+                  });
+      if (!force) {
+        TestUtils.assertApiException(
+            drop::call,
+            ErrorCode.ABORTED,
+            "Unable to delete a registered model with existing model versions");
+        assertThat(modelOperations.getRegisteredModel(modelFullName(name)).getId())
+            .isEqualTo(id.toString());
+      } else {
+        drop.call();
+      }
+      try (Session session = hibernateConfigurator.getSessionFactory().openSession()) {
+        assertThat(
+                session
+                    .createSelectionQuery(
+                        "select count(*) from RegisteredModelInfoDAO where id = :id", Long.class)
+                    .setParameter("id", id)
+                    .getSingleResult())
+            .as("model rows left for force=%s", force)
+            .isEqualTo(force ? 0L : 1L);
+        assertThat(
+                session
+                    .createSelectionQuery(
+                        "select count(*) from ModelVersionInfoDAO where registeredModelId = :id",
+                        Long.class)
+                    .setParameter("id", id)
+                    .getSingleResult())
+            .as("version rows left for force=%s", force)
+            .isEqualTo(force ? 0L : 1L);
+      }
+    }
+  }
+
+  /**
+   * A forced schema or catalog delete that waits for a model's row lock while a version create
+   * commits must see that version, so no version row is left behind.
+   */
+  @Test
+  public void forceCascadeRacingAVersionCreateSeesTheVersion() throws Exception {
+    for (boolean catalogDelete : new boolean[] {false, true}) {
+      String catalog = "cascade_race_catalog_" + catalogDelete;
+      String schema = "cascade_race_schema";
+      catalogOperations.createCatalog(new CreateCatalog().name(catalog).comment(COMMENT));
+      schemaOperations.createSchema(new CreateSchema().name(schema).catalogName(catalog));
+      UUID id =
+          UUID.fromString(
+              modelOperations
+                  .createRegisteredModel(
+                      new CreateRegisteredModel()
+                          .name("cascade_race_model")
+                          .catalogName(catalog)
+                          .schemaName(schema))
+                  .getId());
+      runBlockedByHeldWrite(
+          held -> {
+            setColumn(held, RegisteredModelInfoDAO.class, id, "maxVersionNumber", 1L);
+            held.persist(
+                ModelVersionInfoDAO.builder()
+                    .id(UUID.randomUUID())
+                    .registeredModelId(id)
+                    .version(1L)
+                    .source(MV_SOURCE)
+                    .status(ModelVersionStatus.READY.toString())
+                    .build());
+          },
+          () -> {
+            if (catalogDelete) {
+              catalogOperations.deleteCatalog(catalog, Optional.of(true));
+            } else {
+              schemaOperations.deleteSchema(catalog + "." + schema, Optional.of(true));
+            }
+            return null;
+          });
+      try (Session session = hibernateConfigurator.getSessionFactory().openSession()) {
+        assertThat(
+                session
+                    .createSelectionQuery(
+                        "select count(*) from ModelVersionInfoDAO where registeredModelId = :id",
+                        Long.class)
+                    .setParameter("id", id)
+                    .getSingleResult())
+            .as("version rows left, catalogDelete=%s", catalogDelete)
+            .isEqualTo(0L);
+      }
     }
   }
 }
