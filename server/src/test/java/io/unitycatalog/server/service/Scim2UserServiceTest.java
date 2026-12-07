@@ -60,7 +60,7 @@ class Scim2UserServiceTest {
   }
 
   @Test
-  public void filterFindsEveryUserWhenThereIsMoreThanOnePage() {
+  void filterFindsEveryUserWhenThereIsMoreThanOnePage() {
     // A list without a filter returns one page, so some users are past it.
     assertThat(listEmails(Optional.empty())).hasSizeLessThan(USERS);
 
@@ -71,7 +71,7 @@ class Scim2UserServiceTest {
   }
 
   @Test
-  public void filterMatchesEmailsIgnoringCaseAndFindsNothingForUnknownEmails() {
+  void filterMatchesEmailsIgnoringCaseAndFindsNothingForUnknownEmails() {
     assertThat(listEmails(Optional.of("emails.value eq \"USER-7@EXAMPLE.COM\"")))
         .containsExactly(email(7));
     assertThat(listEmails(Optional.of("emails.value eq \"User-105@Example.com\"")))
@@ -80,7 +80,7 @@ class Scim2UserServiceTest {
   }
 
   @Test
-  public void listingPageByPageReturnsEveryUserOnce() {
+  void listingPageByPageReturnsEveryUserOnce() {
     List<String> firstPage = listEmails(Optional.empty(), Optional.of(1));
     List<String> secondPage = listEmails(Optional.empty(), Optional.of(firstPage.size() + 1));
     assertThat(firstPage).isNotEmpty();
