@@ -44,6 +44,8 @@ import io.unitycatalog.server.service.credential.CredentialContext;
 import io.unitycatalog.server.service.credential.CredentialUse;
 import io.unitycatalog.server.service.credential.StorageCredentialVendor;
 import io.unitycatalog.server.service.credential.aws.S3StorageConfig;
+import io.unitycatalog.server.service.delta.DeltaConsts.TableFeature;
+import io.unitycatalog.server.service.delta.DeltaPropertyMapper;
 import io.unitycatalog.server.utils.NormalizedURL;
 import io.unitycatalog.server.utils.ServerProperties;
 import java.time.Instant;
@@ -123,7 +125,7 @@ public final class UnityCatalogCatalogConnector implements CatalogConnector {
     qualifiedName(asset);
     try {
       TableInfo table = tables.getTable(asset.fullName());
-      requireReadable(asset, auth);
+      requireReadable(asset, table.getTableId(), auth);
       String refused = unshareable(table);
       if (refused != null) {
         throw new UnsupportedAssetTypeException("'" + asset.fullName() + "' " + refused);
@@ -159,7 +161,7 @@ public final class UnityCatalogCatalogConnector implements CatalogConnector {
     }
     try {
       TableInfo table = tables.getTable(asset.fullName());
-      requireReadable(asset, auth);
+      requireReadable(asset, table.getTableId(), auth);
       if (request.catalogAssetId() != null
           && !request.catalogAssetId().equals(table.getTableId())) {
         throw new CatalogException("the recorded table id for '" + asset.fullName() + "' is stale");
@@ -173,6 +175,13 @@ public final class UnityCatalogCatalogConnector implements CatalogConnector {
       TemporaryCredentials minted =
           credentialVendor.vendCredential(
               tableLocation, CredentialContext.READ_ONLY, CredentialUse.CLIENT);
+      // Settings are set exactly when the path is on S3-compatible storage, which OpenSharing
+      // cannot
+      // serve yet. This runs before any key handling, since such a vend may carry no keys at all.
+      if (minted.getExternalLocationSettings() != null
+          && minted.getExternalLocationSettings().getS3Compatible() != null) {
+        throw new CatalogException("OpenSharing does not support S3-compatible storage yet");
+      }
       if (hasNoCredential(minted)) {
         if ("file".equals(tableLocation.toUri().getScheme())) {
           return List.of();
@@ -186,7 +195,9 @@ public final class UnityCatalogCatalogConnector implements CatalogConnector {
     }
   }
 
-  private void requireReadable(Asset asset, AuthContext auth) {
+  // Keyed by the id of the table the caller loaded, not its name: a rename or swap since then would
+  // otherwise authorize a different table than the one whose location is vended.
+  private void requireReadable(Asset asset, String tableId, AuthContext auth) {
     UUID principal;
     try {
       principal = UUID.fromString(user(auth).getId());
@@ -196,10 +207,9 @@ public final class UnityCatalogCatalogConnector implements CatalogConnector {
       throw new AssetAccessDeniedException(asset, auth.user());
     }
     // The expression checks the catalog, the schema and the table, so KeyMapper resolves all three
-    // ids from the full name, and the metastore is added as UC's access decorator does for every
+    // ids from the table id, and the metastore is added as UC's access decorator does for every
     // request.
-    Map<SecurableType, UUID> ids =
-        new HashMap<>(keyMapper.mapResourceKeys(Map.of(TABLE, asset.fullName())));
+    Map<SecurableType, UUID> ids = new HashMap<>(keyMapper.mapResourceKeys(Map.of(TABLE, tableId)));
     ids.put(METASTORE, metastore.getMetastoreId());
     if (!evaluator.evaluate(principal, VEND_TABLE_CREDENTIAL, ids, READ)) {
       throw new AssetAccessDeniedException(asset, auth.user());
@@ -252,15 +262,25 @@ public final class UnityCatalogCatalogConnector implements CatalogConnector {
     if (table.getDataSourceFormat() != DataSourceFormat.DELTA) {
       return "has unsupported format " + table.getDataSourceFormat();
     }
+    // OpenSharing reads a catalog-managed table's commits from the catalog, which it does not
+    // get from this connector yet.
+    Map<String, String> properties =
+        table.getProperties() == null ? Map.of() : table.getProperties();
+    if (DeltaPropertyMapper.extractFeaturesFromProperties(properties)
+        .contains(TableFeature.CATALOG_MANAGED.specName())) {
+      return "is a catalog-managed Delta table, which the connector does not support yet";
+    }
     return null;
   }
 
   private static StorageCredentials credentials(
       String location, TemporaryCredentials minted, String region) {
-    Instant expiration =
-        minted.getExpirationTime() == null || minted.getExpirationTime() == 0
-            ? null
-            : Instant.ofEpochMilli(minted.getExpirationTime());
+    // The URL path signs requests with these credentials, and OpenSharing's directory path rejects
+    // credentials without an expiration, so a bounded expiration is required.
+    if (minted.getExpirationTime() == null || minted.getExpirationTime() == 0) {
+      throw new CatalogException("Unity Catalog vended credentials without an expiration");
+    }
+    Instant expiration = Instant.ofEpochMilli(minted.getExpirationTime());
     String url = minted.getUrl();
     String prefix = url != null && location.startsWith(url) ? url : location;
     if (minted.getAwsTempCredentials() != null) {

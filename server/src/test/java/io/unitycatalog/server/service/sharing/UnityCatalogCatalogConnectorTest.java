@@ -8,6 +8,8 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 import io.opensharing.auth.AuthContext;
@@ -23,6 +25,7 @@ import io.opensharing.catalog.StorageOperation;
 import io.opensharing.exception.AssetAccessDeniedException;
 import io.opensharing.exception.CatalogAuthorizationException;
 import io.opensharing.exception.CatalogException;
+import io.opensharing.exception.UnsupportedAssetTypeException;
 import io.unitycatalog.control.model.User;
 import io.unitycatalog.server.auth.UnityCatalogAuthorizer;
 import io.unitycatalog.server.auth.decorator.KeyMapper;
@@ -31,7 +34,9 @@ import io.unitycatalog.server.exception.ErrorCode;
 import io.unitycatalog.server.model.AwsCredentials;
 import io.unitycatalog.server.model.AzureUserDelegationSAS;
 import io.unitycatalog.server.model.DataSourceFormat;
+import io.unitycatalog.server.model.ExternalLocationSettings;
 import io.unitycatalog.server.model.GcpOauthToken;
+import io.unitycatalog.server.model.S3CompatibleSettings;
 import io.unitycatalog.server.model.TableInfo;
 import io.unitycatalog.server.model.TemporaryCredentials;
 import io.unitycatalog.server.persist.MetastoreRepository;
@@ -58,7 +63,9 @@ import org.junit.jupiter.api.Test;
 public class UnityCatalogCatalogConnectorTest {
 
   private static final String USER_ID = "8c1e5c2a-3b4d-4f5e-9a6b-7c8d9e0f1a2b";
+  private static final UUID PRINCIPAL = UUID.fromString(USER_ID);
   private static final Asset ORDERS = new Asset(AssetType.TABLE, "main.sales.orders");
+  private static final String ORDERS_LOCATION = "s3://bucket/orders";
   private static final UUID CATALOG_ID = UUID.randomUUID();
   private static final UUID SCHEMA_ID = UUID.randomUUID();
   private static final UUID TABLE_ID = UUID.randomUUID();
@@ -121,7 +128,7 @@ public class UnityCatalogCatalogConnectorTest {
     ResolvedAsset resolved = connector.resolveAsset(ORDERS, auth());
     assertThat(resolved.fullName()).isEqualTo(ORDERS.fullName());
     assertThat(resolved.catalogAssetId()).isEqualTo(TABLE_ID.toString());
-    assertThat(resolved.location().storageLocation()).isEqualTo("s3://bucket/orders");
+    assertThat(resolved.location().storageLocation()).isEqualTo(ORDERS_LOCATION);
   }
 
   @Test
@@ -129,6 +136,23 @@ public class UnityCatalogCatalogConnectorTest {
     ordersTable(/* maySelect= */ false);
     assertThatThrownBy(() -> connector.resolveAsset(ORDERS, auth()))
         .isInstanceOf(AssetAccessDeniedException.class);
+  }
+
+  @Test
+  public void authorizationFollowsTheLoadedTableIdNotItsName() {
+    ordersTable(/* maySelect= */ false);
+    // Simulates a swap after the table was loaded: its name now maps to another table, which the
+    // user may read. Authorizing by name would let the request through.
+    UUID swapped = UUID.randomUUID();
+    when(keyMapper.mapResourceKeys(Map.of(TABLE, ORDERS.fullName())))
+        .thenReturn(Map.of(CATALOG, CATALOG_ID, SCHEMA, SCHEMA_ID, TABLE, swapped));
+    when(authorizer.authorizeAny(PRINCIPAL, TABLE, swapped, Privileges.OWNER, Privileges.SELECT))
+        .thenReturn(true);
+
+    assertThatThrownBy(() -> connector.resolveAsset(ORDERS, auth()))
+        .isInstanceOf(AssetAccessDeniedException.class);
+    assertRefused(read(TABLE_ID.toString(), ORDERS_LOCATION), AssetAccessDeniedException.class);
+    verify(keyMapper, never()).mapResourceKeys(Map.of(TABLE, ORDERS.fullName()));
   }
 
   @Test
@@ -148,6 +172,26 @@ public class UnityCatalogCatalogConnectorTest {
   }
 
   @Test
+  public void catalogManagedDeltaTableIsNotShareable() {
+    ordersTable(
+        /* maySelect= */ true,
+        ORDERS_LOCATION,
+        Map.of("delta.feature.catalogManaged", "supported"));
+    assertThatThrownBy(() -> connector.resolveAsset(ORDERS, auth()))
+        .isInstanceOf(UnsupportedAssetTypeException.class)
+        .hasMessageContaining("catalog-managed");
+  }
+
+  @Test
+  public void deltaTableWithOtherFeaturesIsShareable() {
+    ordersTable(
+        /* maySelect= */ true,
+        ORDERS_LOCATION,
+        Map.of("delta.feature.deletionVectors", "supported"));
+    assertThat(connector.resolveAsset(ORDERS, auth()).fullName()).isEqualTo(ORDERS.fullName());
+  }
+
+  @Test
   public void credentialsAreVendedForReadOnly() {
     CredentialRequest notRead =
         new CredentialRequest(AssetType.TABLE, ORDERS.fullName(), null, null, null, null);
@@ -158,7 +202,7 @@ public class UnityCatalogCatalogConnectorTest {
 
   @Test
   public void awsCredentialsCarryTheKeysTokenAndConfiguredRegion() {
-    ordersTable(/* maySelect= */ true, "s3://bucket/orders");
+    ordersTable(/* maySelect= */ true, ORDERS_LOCATION);
     s3Buckets.put(
         NormalizedURL.from("s3://bucket"), S3StorageConfig.builder().region("us-west-2").build());
     vend(
@@ -170,10 +214,10 @@ public class UnityCatalogCatalogConnectorTest {
                     .sessionToken("token"))
             .expirationTime(EXPIRATION.toEpochMilli()));
 
-    StorageCredentials vended = readCredentials();
+    StorageCredentials vended = readCredentials(ORDERS_LOCATION);
 
     assertThat(vended.provider()).isEqualTo(CloudProvider.AWS);
-    assertThat(vended.prefix()).isEqualTo("s3://bucket/orders");
+    assertThat(vended.prefix()).isEqualTo(ORDERS_LOCATION);
     assertThat(vended.credentials())
         .containsExactlyInAnyOrderEntriesOf(
             Map.of(
@@ -186,20 +230,78 @@ public class UnityCatalogCatalogConnectorTest {
 
   @Test
   public void awsCredentialsWithoutSessionTokenOrRegionOmitThem() {
-    ordersTable(/* maySelect= */ true, "s3://bucket/orders");
+    ordersTable(/* maySelect= */ true, ORDERS_LOCATION);
     vend(
         new TemporaryCredentials()
             .awsTempCredentials(
-                new AwsCredentials().accessKeyId("AKIA123").secretAccessKey("secret")));
+                new AwsCredentials().accessKeyId("AKIA123").secretAccessKey("secret"))
+            .expirationTime(EXPIRATION.toEpochMilli()));
 
-    StorageCredentials vended = readCredentials();
+    StorageCredentials vended = readCredentials(ORDERS_LOCATION);
 
     assertThat(vended.credentials())
         .containsExactlyInAnyOrderEntriesOf(
             Map.of(
                 StorageCredentials.ACCESS_KEY_ID, "AKIA123",
                 StorageCredentials.SECRET_ACCESS_KEY, "secret"));
-    assertThat(vended.expiration()).isNull();
+    assertThat(vended.expiration()).isEqualTo(EXPIRATION);
+  }
+
+  @Test
+  public void credentialsWithoutAnExpirationAreRefused() {
+    ordersTable(/* maySelect= */ true, ORDERS_LOCATION);
+    vend(
+        new TemporaryCredentials()
+            .awsTempCredentials(
+                new AwsCredentials().accessKeyId("AKIA123").secretAccessKey("secret")));
+    assertThatThrownBy(() -> readCredentials(ORDERS_LOCATION))
+        .isExactlyInstanceOf(CatalogException.class)
+        .hasMessageContaining("expiration");
+
+    vend(
+        new TemporaryCredentials()
+            .awsTempCredentials(
+                new AwsCredentials().accessKeyId("AKIA123").secretAccessKey("secret"))
+            .expirationTime(0L));
+    assertThatThrownBy(() -> readCredentials(ORDERS_LOCATION))
+        .isExactlyInstanceOf(CatalogException.class)
+        .hasMessageContaining("expiration");
+  }
+
+  @Test
+  public void s3CompatibleCredentialsAreRefused() {
+    ordersTable(/* maySelect= */ true, ORDERS_LOCATION);
+    vend(
+        new TemporaryCredentials()
+            .awsTempCredentials(
+                new AwsCredentials().accessKeyId("AKIA123").secretAccessKey("secret"))
+            .externalLocationSettings(s3CompatibleSettings())
+            .expirationTime(EXPIRATION.toEpochMilli()));
+    assertThatThrownBy(() -> readCredentials(ORDERS_LOCATION))
+        .isExactlyInstanceOf(CatalogException.class)
+        .hasMessageContaining("S3-compatible");
+  }
+
+  /** A vend in endpoint-only mode carries the location's settings and no keys. */
+  @Test
+  public void s3CompatibleSettingsWithoutKeysAreRefused() {
+    ordersTable(/* maySelect= */ true, ORDERS_LOCATION);
+    vend(
+        new TemporaryCredentials()
+            .externalLocationSettings(s3CompatibleSettings())
+            .expirationTime(EXPIRATION.toEpochMilli()));
+    assertThatThrownBy(() -> readCredentials(ORDERS_LOCATION))
+        .isExactlyInstanceOf(CatalogException.class)
+        .hasMessageContaining("S3-compatible");
+  }
+
+  private static ExternalLocationSettings s3CompatibleSettings() {
+    return new ExternalLocationSettings()
+        .s3Compatible(
+            new S3CompatibleSettings()
+                .endpoint("https://storage.example.com")
+                .region("us-east-1")
+                .pathStyleAccess(true));
   }
 
   @Test
@@ -211,7 +313,7 @@ public class UnityCatalogCatalogConnectorTest {
             .azureUserDelegationSas(new AzureUserDelegationSAS().sasToken("sv=2024&sig=abc"))
             .expirationTime(EXPIRATION.toEpochMilli()));
 
-    StorageCredentials vended = readCredentials();
+    StorageCredentials vended = readCredentials(location);
 
     assertThat(vended.provider()).isEqualTo(CloudProvider.AZURE);
     assertThat(vended.prefix()).isEqualTo(location);
@@ -223,16 +325,17 @@ public class UnityCatalogCatalogConnectorTest {
 
   @Test
   public void gcpCredentialsCarryTheOauthToken() {
-    ordersTable(/* maySelect= */ true, "gs://bucket/orders");
+    String location = "gs://bucket/orders";
+    ordersTable(/* maySelect= */ true, location);
     vend(
         new TemporaryCredentials()
             .gcpOauthToken(new GcpOauthToken().oauthToken("ya29.token"))
             .expirationTime(EXPIRATION.toEpochMilli()));
 
-    StorageCredentials vended = readCredentials();
+    StorageCredentials vended = readCredentials(location);
 
     assertThat(vended.provider()).isEqualTo(CloudProvider.GCP);
-    assertThat(vended.prefix()).isEqualTo("gs://bucket/orders");
+    assertThat(vended.prefix()).isEqualTo(location);
     assertThat(vended.credentials())
         .containsExactlyInAnyOrderEntriesOf(Map.of(StorageCredentials.OAUTH_TOKEN, "ya29.token"));
     assertThat(vended.expiration()).isEqualTo(EXPIRATION);
@@ -240,9 +343,81 @@ public class UnityCatalogCatalogConnectorTest {
 
   @Test
   public void credentialsWithOnlyBlankValuesAreCatalogFailure() {
-    ordersTable(/* maySelect= */ true, "gs://bucket/orders");
-    vend(new TemporaryCredentials().gcpOauthToken(new GcpOauthToken().oauthToken(" ")));
-    assertThatThrownBy(this::readCredentials).isExactlyInstanceOf(CatalogException.class);
+    String location = "gs://bucket/orders";
+    ordersTable(/* maySelect= */ true, location);
+    vend(
+        new TemporaryCredentials()
+            .gcpOauthToken(new GcpOauthToken().oauthToken(" "))
+            .expirationTime(EXPIRATION.toEpochMilli()));
+    assertThatThrownBy(() -> readCredentials(location))
+        .isExactlyInstanceOf(CatalogException.class)
+        .hasMessageContaining("empty credential");
+  }
+
+  @Test
+  public void credentialsWithTheLoadedTableIdAndLocationAreVended() {
+    ordersTable(/* maySelect= */ true, ORDERS_LOCATION);
+    vend(
+        new TemporaryCredentials()
+            .awsTempCredentials(
+                new AwsCredentials().accessKeyId("AKIA123").secretAccessKey("secret"))
+            .expirationTime(EXPIRATION.toEpochMilli()));
+    assertThat(readCredentials(ORDERS_LOCATION).expiration()).isEqualTo(EXPIRATION);
+  }
+
+  @Test
+  public void credentialsForADeniedUserAreRefused() {
+    ordersTable(/* maySelect= */ true);
+    when(authorizer.authorizeAny(
+            PRINCIPAL, CATALOG, CATALOG_ID, Privileges.OWNER, Privileges.USE_CATALOG))
+        .thenReturn(false);
+    assertRefused(read(TABLE_ID.toString(), ORDERS_LOCATION), AssetAccessDeniedException.class);
+  }
+
+  @Test
+  public void credentialsWithoutSchemaUsageAreRefused() {
+    ordersTable(/* maySelect= */ true);
+    when(authorizer.authorizeAny(
+            PRINCIPAL, SCHEMA, SCHEMA_ID, Privileges.OWNER, Privileges.USE_SCHEMA))
+        .thenReturn(false);
+    assertRefused(read(TABLE_ID.toString(), ORDERS_LOCATION), AssetAccessDeniedException.class);
+  }
+
+  @Test
+  public void credentialsForAWrongPrivilegeAreRefused() {
+    // MODIFY on the table is not what reading its data needs, which is SELECT.
+    ordersTable(/* maySelect= */ false);
+    when(authorizer.authorizeAny(PRINCIPAL, TABLE, TABLE_ID, Privileges.OWNER, Privileges.MODIFY))
+        .thenReturn(true);
+    assertRefused(read(TABLE_ID.toString(), ORDERS_LOCATION), AssetAccessDeniedException.class);
+  }
+
+  @Test
+  public void credentialsForADisabledUserAreRefused() {
+    ordersTable(/* maySelect= */ true);
+    when(users.getUser(USER_ID))
+        .thenReturn(
+            new User().id(USER_ID).email("alice@example.com").state(User.StateEnum.DISABLED));
+    assertRefused(read(TABLE_ID.toString(), ORDERS_LOCATION), AssetAccessDeniedException.class);
+  }
+
+  @Test
+  public void credentialsForADeletedUserAreRefused() {
+    ordersTable(/* maySelect= */ true);
+    when(users.getUser(USER_ID)).thenThrow(new BaseException(ErrorCode.NOT_FOUND, "not found"));
+    assertRefused(read(TABLE_ID.toString(), ORDERS_LOCATION), AssetAccessDeniedException.class);
+  }
+
+  @Test
+  public void credentialsForAStaleTableIdAreRefused() {
+    ordersTable(/* maySelect= */ true);
+    assertRefused(read(UUID.randomUUID().toString(), ORDERS_LOCATION), CatalogException.class);
+  }
+
+  @Test
+  public void credentialsForAMismatchingLocationAreRefused() {
+    ordersTable(/* maySelect= */ true);
+    assertRefused(read(TABLE_ID.toString(), "s3://bucket/elsewhere"), CatalogException.class);
   }
 
   private void vend(TemporaryCredentials minted) {
@@ -251,19 +426,33 @@ public class UnityCatalogCatalogConnectorTest {
         .thenReturn(minted);
   }
 
-  private StorageCredentials readCredentials() {
-    CredentialRequest read =
-        new CredentialRequest(
-            AssetType.TABLE, ORDERS.fullName(), null, null, StorageOperation.READ, null);
-    return connector.getStorageCredentials(read, auth()).get(0);
+  private StorageCredentials readCredentials(String location) {
+    return connector.getStorageCredentials(read(TABLE_ID.toString(), location), auth()).get(0);
+  }
+
+  private static CredentialRequest read(String catalogAssetId, String location) {
+    return new CredentialRequest(
+        AssetType.TABLE, ORDERS.fullName(), catalogAssetId, location, StorageOperation.READ, null);
+  }
+
+  /** A refused request must not reach the credential vendor, so no credential is minted. */
+  private void assertRefused(CredentialRequest request, Class<? extends Throwable> failure) {
+    assertThatThrownBy(() -> connector.getStorageCredentials(request, auth()))
+        .isInstanceOf(failure);
+    verify(vendor, never()).vendCredential(any(), any(), any());
   }
 
   /** Orders is a Delta table in a catalog and schema the user may use. */
   private void ordersTable(boolean maySelect) {
-    ordersTable(maySelect, "s3://bucket/orders");
+    ordersTable(maySelect, ORDERS_LOCATION, Map.of());
   }
 
   private void ordersTable(boolean maySelect, String storageLocation) {
+    ordersTable(maySelect, storageLocation, Map.of());
+  }
+
+  private void ordersTable(
+      boolean maySelect, String storageLocation, Map<String, String> properties) {
     when(users.getUser(USER_ID))
         .thenReturn(
             new User().id(USER_ID).email("alice@example.com").state(User.StateEnum.ENABLED));
@@ -275,15 +464,19 @@ public class UnityCatalogCatalogConnectorTest {
                 .schemaName("sales")
                 .name("orders")
                 .dataSourceFormat(DataSourceFormat.DELTA)
-                .storageLocation(storageLocation));
-    when(keyMapper.mapResourceKeys(Map.of(TABLE, ORDERS.fullName())))
+                .storageLocation(storageLocation)
+                .properties(properties));
+    when(keyMapper.mapResourceKeys(Map.of(TABLE, TABLE_ID.toString())))
         .thenReturn(Map.of(CATALOG, CATALOG_ID, SCHEMA, SCHEMA_ID, TABLE, TABLE_ID));
     when(metastore.getMetastoreId()).thenReturn(UUID.randomUUID());
-    when(authorizer.authorizeAny(any(), eq(CATALOG), eq(CATALOG_ID), any(Privileges[].class)))
+    // The exact privileges of VEND_TABLE_CREDENTIAL for a READ, so a weakened check fails here.
+    when(authorizer.authorizeAny(
+            PRINCIPAL, CATALOG, CATALOG_ID, Privileges.OWNER, Privileges.USE_CATALOG))
         .thenReturn(true);
-    when(authorizer.authorizeAny(any(), eq(SCHEMA), eq(SCHEMA_ID), any(Privileges[].class)))
+    when(authorizer.authorizeAny(
+            PRINCIPAL, SCHEMA, SCHEMA_ID, Privileges.OWNER, Privileges.USE_SCHEMA))
         .thenReturn(true);
-    when(authorizer.authorizeAny(any(), eq(TABLE), eq(TABLE_ID), any(Privileges[].class)))
+    when(authorizer.authorizeAny(PRINCIPAL, TABLE, TABLE_ID, Privileges.OWNER, Privileges.SELECT))
         .thenReturn(maySelect);
   }
 
