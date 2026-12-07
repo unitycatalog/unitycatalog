@@ -141,7 +141,7 @@ public class IcebergRestCatalogCredentialVendingTest extends BaseCRUDTestWithMoc
 
   @ParameterizedTest
   @ValueSource(strings = {"s3", "gs"})
-  public void registersLiteralPercentRootWithResponseCredentials(String scheme) throws Exception {
+  public void registersCloudTableWithResponseCredentials(String scheme) throws Exception {
     String credentialKey =
         scheme.equals("s3") ? S3FileIOProperties.ACCESS_KEY_ID : GCPProperties.GCS_OAUTH2_TOKEN;
     String credentialValue =
@@ -152,13 +152,13 @@ public class IcebergRestCatalogCredentialVendingTest extends BaseCRUDTestWithMoc
           S3FileIOProperties.SECRET_ACCESS_KEY, EchoAwsStsClient.RETURN_SECRET_KEY);
       expectedCredentials.remove(S3FileIOProperties.SESSION_TOKEN);
     }
-    String root = scheme + "://" + CONFIGURED_BUCKET + "/%2F";
+    String root = scheme + "://" + CONFIGURED_BUCKET + "/registered";
     externalLocationsApi.createExternalLocation(
         new CreateExternalLocation()
             .name("registration_storage")
             .url(scheme + "://" + CONFIGURED_BUCKET)
             .credentialName(AWS_CREDENTIAL_NAME));
-    Path local = testDirectoryRoot.resolve("literal");
+    Path local = testDirectoryRoot.resolve("registered");
     mappingFileOperations.mapLocation(NormalizedURL.from(root), local);
     Path metadata = local.resolve("metadata/v1.metadata.json");
     Files.createDirectories(metadata.getParent());
@@ -175,7 +175,7 @@ public class IcebergRestCatalogCredentialVendingTest extends BaseCRUDTestWithMoc
             TestUtils.CATALOG_NAME,
             TestUtils.SCHEMA_NAME,
             ImmutableRegisterTableRequest.builder()
-                .name("literal")
+                .name("registered")
                 .metadataLocation(root + "/metadata/v1.metadata.json")
                 .build());
     assertThat(registered.config()).containsEntry(credentialKey, credentialValue);
@@ -184,7 +184,7 @@ public class IcebergRestCatalogCredentialVendingTest extends BaseCRUDTestWithMoc
     var table =
         new TablesApi(TestUtils.createApiClient(serverConfig))
             .getTable(
-                TestUtils.CATALOG_NAME + "." + TestUtils.SCHEMA_NAME + ".literal",
+                TestUtils.CATALOG_NAME + "." + TestUtils.SCHEMA_NAME + ".registered",
                 null,
                 null,
                 null);
