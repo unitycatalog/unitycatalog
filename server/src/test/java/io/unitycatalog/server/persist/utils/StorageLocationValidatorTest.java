@@ -248,8 +248,21 @@ public class StorageLocationValidatorTest {
         "s3://external-bucket", MANAGED_STORAGE_CATALOG_PREFIX, Optional.of(awsIamRole));
   }
 
+  /**
+   * External tables, volumes and locations are written to as well as read, so a location given in a
+   * request is accepted exactly when a read/write vend for it succeeds, also where a read vend
+   * alone would.
+   */
   @Test
-  public void testRequestLocationNeedsOnlyItsReadPolicyToFit() {
+  public void testRequestLocationNeedsItsReadWritePolicyToFit() {
+    CredentialDAO awsIamRole =
+        CredentialDAO.from(
+            new CreateCredentialRequest()
+                .name("role-credential")
+                .purpose(CredentialPurpose.STORAGE)
+                .awsIamRole(new AwsIamRoleRequest().roleArn(ROLE_ARN)),
+            "test-user",
+            SECRET_STORE);
     StorageLocationValidator validator = validatorFor(Optional.empty());
     List<Integer> readOnlyLengths =
         IntStream.rangeClosed(1, 600)
@@ -257,39 +270,34 @@ public class StorageLocationValidatorTest {
                 length -> {
                   NormalizedURL location =
                       NormalizedURL.from(STS_BUCKET + "/" + "r".repeat(length));
-                  boolean accepted =
-                      accepts(
-                          () ->
-                              validator.validateLocation(
-                                  null, location, 2048, Extent.OBJECT_OR_PREFIX));
-                  boolean acceptedAsManaged =
-                      accepts(
-                          () ->
-                              validator.validateManagedLocation(
-                                  null, location, 2048, Extent.PREFIX));
-                  assertThat(accepted)
+                  NormalizedURL url =
+                      NormalizedURL.from("s3://external-bucket/" + "r".repeat(length));
+                  boolean writable = canVend(location, READ_WRITE, Optional.empty());
+                  assertThat(
+                          accepts(
+                              () ->
+                                  validator.validateLocation(
+                                      null, location, 2048, Extent.OBJECT_OR_PREFIX)))
                       .as("location path of %d characters", length)
-                      .isEqualTo(canVend(location, READ, Optional.empty()));
-                  assertThat(acceptedAsManaged)
-                      .as("managed location path of %d characters", length)
-                      .isEqualTo(canVend(location, READ_WRITE, Optional.empty()));
-                  return accepted && !acceptedAsManaged;
+                      .isEqualTo(writable);
+                  assertThat(
+                          accepts(
+                              () ->
+                                  validator.validateExternalLocationUrl(
+                                      url, 2048, Optional.of(awsIamRole))))
+                      .as("external location URL path of %d characters", length)
+                      .isEqualTo(canVend(url, READ_WRITE, Optional.of(awsIamRole)));
+                  assertThat(
+                          accepts(
+                              () -> validator.validateExternalLocationCredential(url, awsIamRole)))
+                      .as("credential change for a URL path of %d characters", length)
+                      .isEqualTo(canVend(url, READ_WRITE, Optional.of(awsIamRole)));
+                  return canVend(location, READ, Optional.empty()) && !writable;
                 })
             .boxed()
             .toList();
 
-    // Between the two policy sizes, a location can be registered and read, and a write vend fails
-    // with INVALID_ARGUMENT.
     assertThat(readOnlyLengths).isNotEmpty();
-    assertThat(
-            accepts(
-                () ->
-                    validator.validateLocation(
-                        null,
-                        NormalizedURL.from(STS_BUCKET + "/" + "r".repeat(600)),
-                        2048,
-                        Extent.OBJECT_OR_PREFIX)))
-        .isFalse();
   }
 
   private static boolean accepts(Runnable validation) {

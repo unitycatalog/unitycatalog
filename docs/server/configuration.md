@@ -208,10 +208,9 @@ The server rejects a location with `INVALID_ARGUMENT` when its database column o
   client may write a path as given or decode its percent escapes, so an escape counts as the three characters it is
   written with, and an escaped slash (`%2F`) starts a new path segment.
 - Vended credentials: for those same S3 locations, the AWS STS session policy the server sends has to fit 2,048
-  characters when it assumes a role. The server writes under the locations it builds, so they are checked with the
-  read and write policy. An external location, an external table and an external volume are checked with the read
-  policy, which is shorter. A long S3 location can be accepted and read but not written, and a write vend for it fails
-  with `INVALID_ARGUMENT`. On a GCS bucket the server is configured for without a custom credential generator,
+  characters when it assumes a role. Every location can be vended credentials to write to it, so managed locations,
+  external locations, external tables and external volumes are all checked with the read and write policy. On a GCS
+  bucket the server is configured for without a custom credential generator,
   the access boundary it builds has to fit its limit.
 - When an S3 or GCS location is covered by an external location whose storage credential was force-deleted, only the
   column width is checked. This also skips the GCS object name check. A location that no external location covers

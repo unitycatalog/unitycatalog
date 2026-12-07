@@ -44,22 +44,12 @@ public class StorageLocationValidator {
     CoveringCredential find(Session session, NormalizedURL location);
   }
 
-  /** How the server uses a location, which decides the credentials vended for it. */
-  private enum Use {
-    /**
-     * A location given in a request may only be read. A write vend whose policy is too long fails
-     * with INVALID_ARGUMENT before STS is called.
-     */
-    REQUESTED(Set.of(CredentialContext.Privilege.SELECT)),
-    /** The server reads and writes objects under the managed locations it builds. */
-    MANAGED(Set.of(CredentialContext.Privilege.SELECT, CredentialContext.Privilege.UPDATE));
-
-    private final Set<CredentialContext.Privilege> privileges;
-
-    Use(Set<CredentialContext.Privilege> privileges) {
-      this.privileges = privileges;
-    }
-  }
+  /**
+   * Every location the server stores, managed or given in a request, can be vended credentials to
+   * write to it, so its limits are checked with the read/write policy.
+   */
+  private static final Set<CredentialContext.Privilege> READ_WRITE =
+      Set.of(CredentialContext.Privilege.SELECT, CredentialContext.Privilege.UPDATE);
 
   // A location in cloud storage names its bucket or container.
   private static final Set<UriScheme> CLOUD_SCHEMES =
@@ -109,7 +99,6 @@ public class StorageLocationValidator {
         location,
         maxLength,
         columnUnit.get(),
-        Use.REQUESTED,
         extent,
         vendCredential(location, () -> credentialLookup.find(session, location)));
   }
@@ -133,8 +122,7 @@ public class StorageLocationValidator {
                 credential
                     .<CoveringCredential>map(CoveringCredential.Covered::new)
                     .orElseGet(CoveringCredential.Deleted::new));
-    validateLocation(
-        url, maxLength, columnUnit.get(), Use.REQUESTED, Extent.PREFIX, vendCredential);
+    validateLocation(url, maxLength, columnUnit.get(), Extent.PREFIX, vendCredential);
   }
 
   /**
@@ -149,7 +137,7 @@ public class StorageLocationValidator {
   public void validateExternalLocationCredential(NormalizedURL url, CredentialDAO credential) {
     cloudCredentialVendor
         .credentialLimitViolation(
-            CredentialContext.create(url, Use.REQUESTED.privileges, Optional.of(credential)))
+            CredentialContext.create(url, READ_WRITE, Optional.of(credential)))
         .ifPresent(
             violation -> {
               throw new BaseException(
@@ -168,8 +156,7 @@ public class StorageLocationValidator {
    */
   public void validateManagedLocation(
       Session session, NormalizedURL location, int maxBytes, Extent extent) {
-    validateLocation(
-        location, maxBytes, Unit.UTF8_BYTES, Use.MANAGED, extent, credentialFor(session, location));
+    validateLocation(location, maxBytes, Unit.UTF8_BYTES, extent, credentialFor(session, location));
   }
 
   /**
@@ -210,7 +197,6 @@ public class StorageLocationValidator {
         modelLocation,
         Constants.MAX_MODEL_LOCATION_LENGTH,
         Unit.UTF8_BYTES,
-        Use.MANAGED,
         Extent.PREFIX,
         credential);
     NormalizedURL versionLocation =
@@ -219,7 +205,6 @@ public class StorageLocationValidator {
             versionLocation,
             Constants.MAX_MODEL_LOCATION_LENGTH,
             Unit.UTF8_BYTES,
-            Use.MANAGED,
             Extent.PREFIX,
             credential)
         .ifPresent(
@@ -271,7 +256,7 @@ public class StorageLocationValidator {
     VendCredential credential = credentialFor(session, storageRoot);
     managedLocations.forEach(
         managed ->
-            cloudLimitViolation(managed.location(), Use.MANAGED, managed.extent(), credential)
+            cloudLimitViolation(managed.location(), managed.extent(), credential)
                 .ifPresent(
                     violation -> {
                       throw new BaseException(
@@ -351,13 +336,8 @@ public class StorageLocationValidator {
   }
 
   private void validateLocation(
-      NormalizedURL location,
-      int maxLength,
-      Unit unit,
-      Use use,
-      Extent extent,
-      VendCredential credential) {
-    violation(location, maxLength, unit, use, extent, credential)
+      NormalizedURL location, int maxLength, Unit unit, Extent extent, VendCredential credential) {
+    violation(location, maxLength, unit, extent, credential)
         .ifPresent(
             violation -> {
               throw new BaseException(
@@ -375,22 +355,17 @@ public class StorageLocationValidator {
   }
 
   private Optional<String> violation(
-      NormalizedURL location,
-      int maxLength,
-      Unit unit,
-      Use use,
-      Extent extent,
-      VendCredential credential) {
+      NormalizedURL location, int maxLength, Unit unit, Extent extent, VendCredential credential) {
     return lengthViolation(location.toString(), maxLength, unit)
-        .or(() -> cloudLimitViolation(location, use, extent, credential));
+        .or(() -> cloudLimitViolation(location, extent, credential));
   }
 
   private Optional<String> cloudLimitViolation(
-      NormalizedURL location, Use use, Extent extent, VendCredential credential) {
+      NormalizedURL location, Extent extent, VendCredential credential) {
     if (!(credential instanceof Resolved resolved)) {
       return Optional.empty();
     }
     return cloudCredentialVendor.limitViolation(
-        CredentialContext.create(location, use.privileges, resolved.credential()), extent);
+        CredentialContext.create(location, READ_WRITE, resolved.credential()), extent);
   }
 }
