@@ -26,7 +26,7 @@ from unittest import mock
 
 import pytest
 import pytest_asyncio
-from pydantic import ValidationError
+from pydantic import BaseModel, ValidationError, field_serializer
 
 from unitycatalog.ai.core.client import (
     UnitycatalogClient,
@@ -1234,6 +1234,11 @@ async def test_execute_function_rejects_invalid_nested_json_arguments(
         ("STRUCT", '{"type": {"type": "struct", "fields": null}}', {"d": "2026-01-11"}),
         ("STRUCT", '{"type": {"type": "struct", "fields": [{"type": "date"}]}}', {"d": "x"}),
         ("STRUCT", '{"type": {"type": "struct", "fields": [{"name": "d"}]}}', {"d": "x"}),
+        (
+            "MAP",
+            '{"type": {"type": "map", "keyType": "date", "valueType": "array"}}',
+            {"2026-01-11": ["2026-01-12"]},
+        ),
     ],
 )
 async def test_execute_function_passes_nested_arguments_unchanged_without_a_usable_type_json(
@@ -1281,10 +1286,38 @@ async def test_execute_function_passes_nested_arguments_unchanged_without_a_usab
         ),
         (
             "MAP",
+            map_type("long", "string"),
+            {"1_000": "v"},
+            "Parameter x key '1_000' should be of type LONG, but got invalid value '1_000': "
+            "expected an integer",
+        ),
+        (
+            "MAP",
+            map_type("long", "string"),
+            {" 1 ": "v"},
+            "Parameter x key ' 1 ' should be of type LONG, but got invalid value ' 1 ': "
+            "expected an integer",
+        ),
+        (
+            "MAP",
             map_type("double", "string"),
             {"one": "v"},
             "Parameter x key 'one' should be of type DOUBLE, but got invalid value 'one': "
             "expected a number",
+        ),
+        (
+            "MAP",
+            map_type("double", "long"),
+            {"nan": 1, "NaN": 2},
+            "Parameter x key 'nan' should be of type DOUBLE, but got invalid value 'nan': "
+            "expected a finite number",
+        ),
+        (
+            "MAP",
+            map_type("float", "long"),
+            {"inf": 1},
+            "Parameter x key 'inf' should be of type FLOAT, but got invalid value 'inf': "
+            "expected a finite number",
         ),
         (
             "MAP",
@@ -1397,6 +1430,21 @@ async def test_execute_function_decodes_nested_binary_of_validated_tool_call_arg
     assert result.error is None
     assert result.value == repr(native_value)
     assert async_result.value == repr(native_value)
+
+
+def test_to_tool_call_parameters_keeps_json_serializers_of_models():
+    class Reading(BaseModel):
+        n: int
+
+        @field_serializer("n", when_used="json")
+        def _serialize_n(self, n: int) -> str:
+            return f"json-{n}"
+
+    assert to_tool_call_parameters({"x": Reading(n=1), "y": [Reading(n=2)], "z": b"hi"}) == {
+        "x": {"n": "json-1"},
+        "y": [{"n": "json-2"}],
+        "z": "aGk=",
+    }
 
 
 @pytest.mark.asyncio

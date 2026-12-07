@@ -6,7 +6,9 @@ import datetime
 import decimal
 import json
 import logging
+import math
 import os
+import re
 import threading
 from enum import Enum
 from functools import partial, wraps
@@ -1336,7 +1338,7 @@ def _parameter_type(param: FunctionParameterInfo) -> Union[str, Dict[str, Any]]:
 
 def _is_type_json(type_json: Any) -> bool:
     if isinstance(type_json, str):
-        return True
+        return type_json.lower() not in ("array", "map", "struct")
     if not isinstance(type_json, dict):
         return False
     kind = type_json.get("type")
@@ -1451,15 +1453,17 @@ def _convert_json_map_key_value(key: Any, column_type: str) -> Any:
     if not isinstance(key, str):
         return _convert_json_value(key, column_type)
     if column_type in _INTEGER_TYPE_NAMES:
-        try:
-            return int(key)
-        except ValueError:
-            raise ValueError("expected an integer") from None
+        if not re.fullmatch(r"[+-]?[0-9]+", key):
+            raise ValueError("expected an integer")
+        return int(key)
     if column_type in ("FLOAT", "DOUBLE"):
         try:
-            return float(key)
+            number = float(key)
         except ValueError:
             raise ValueError("expected a number") from None
+        if not math.isfinite(number):
+            raise ValueError("expected a finite number")
+        return number
     if column_type == "BOOLEAN":
         if key.lower() not in ("true", "false"):
             raise ValueError("expected true or false")
