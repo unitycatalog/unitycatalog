@@ -111,6 +111,13 @@ public class IcebergRestClient {
         get(tablePath(catalog, namespace, table) + "/credentials"), LoadCredentialsResponse.class);
   }
 
+  public LoadCredentialsResponse loadStagingTableCredentials(String stagingTableId)
+      throws ApiException {
+    return parse(
+        get("/v1/staging-tables/" + stagingTableId + "/credentials"),
+        LoadCredentialsResponse.class);
+  }
+
   public ListTablesResponse listTables(String catalog, String namespace) throws ApiException {
     return parse(get(tablesPath(catalog, namespace)), ListTablesResponse.class);
   }

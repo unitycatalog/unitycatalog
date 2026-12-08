@@ -468,6 +468,34 @@ public class IcebergRestCatalogService extends AuthorizedService implements Regi
   }
 
   /**
+   * Renews the credentials of a staged managed create, whose table is not registered until the
+   * create commits. Only the staging table's owner may call it, as with the Delta API's staging
+   * credentials, and the credentials are always READ_WRITE so the transaction can write its data.
+   */
+  @Get("/v1/staging-tables/{table_id}/credentials")
+  @ProducesJson
+  @AuthorizeExpression("#authorize(#principal, #table, OWNER)")
+  public LoadCredentialsResponse loadStagingTableCredentials(
+      @Param("table_id") @AuthorizeResourceKey(TABLE) String tableId) {
+    NormalizedURL stagingLocation =
+        tableRepository.getStagingTableStorageLocation(UUID.fromString(tableId));
+    Map<String, String> config =
+        tableConfigService.getTableConfig(
+            stagingLocation, READ_WRITE, stagingTableCredentialsEndpoint(tableId));
+    if (config.isEmpty()) {
+      return ImmutableLoadCredentialsResponse.builder().build();
+    }
+    return ImmutableLoadCredentialsResponse.builder()
+        .addCredentials(
+            ImmutableCredential.builder().prefix(stagingLocation.toString()).config(config).build())
+        .build();
+  }
+
+  private static String stagingTableCredentialsEndpoint(String stagingTableId) {
+    return "v1/staging-tables/%s/credentials".formatted(stagingTableId);
+  }
+
+  /**
    * Path of a table's loadCredentials endpoint, relative to the catalog URI, which is how Iceberg's
    * clients resolve it. Handed to clients in a table's config so they can renew vended credentials
    * before the storage session behind them expires; without it a client holding a table loses
@@ -572,6 +600,7 @@ public class IcebergRestCatalogService extends AuthorizedService implements Regi
             /* retryStale= */ false);
     NormalizedURL location;
     TableType tableType;
+    String stagingTableId = null;
     if (request.location() == null || request.location().isEmpty()) {
       StagingTableInfo stagingTable =
           stagingTableRepository.createStagingTable(
@@ -582,6 +611,7 @@ public class IcebergRestCatalogService extends AuthorizedService implements Regi
       initializeHierarchicalAuthorization(
           stagingTable.getId(), schemaRepository.getSchemaIdOrThrow(catalog, namespace).toString());
       tableType = TableType.MANAGED;
+      stagingTableId = stagingTable.getId();
       location = NormalizedURL.from(stagingTable.getStagingLocation());
     } else {
       tableType = TableType.EXTERNAL;
@@ -605,11 +635,15 @@ public class IcebergRestCatalogService extends AuthorizedService implements Regi
         stagingTableRepository.validateExternalIcebergLocation(location);
       }
       metadataService.prepareTableLocation(tableMetadata, location);
+      // The table is not registered until the commit, so a managed create's credentials renew by
+      // its staging row instead of by name.
+      String endpoint =
+          stagingTableId == null
+              ? credentialsEndpoint(catalog, namespace, request.name())
+              : stagingTableCredentialsEndpoint(stagingTableId);
       return LoadTableResponse.builder()
           .withTableMetadata(tableMetadata)
-          .addAllConfig(
-              tableConfigService.getTableConfig(
-                  location, READ_WRITE, credentialsEndpoint(catalog, namespace, request.name())))
+          .addAllConfig(tableConfigService.getTableConfig(location, READ_WRITE, endpoint))
           .build();
     }
 

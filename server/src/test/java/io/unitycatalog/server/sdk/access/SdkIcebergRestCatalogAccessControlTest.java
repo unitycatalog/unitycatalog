@@ -780,6 +780,10 @@ public class SdkIcebergRestCatalogAccessControlTest extends SdkAccessControlBase
     // finalize a managed staged create owned by principal-1 -- the staging-ownership pre-check
     // rejects it before any metadata is written. principal-1 can still finalize its own afterwards.
     TableMetadata stagedByP1 = stageCreate(p1, SCHEMA, "uc_p1_owned", null);
+    // Only the owner of a staged create may renew its credentials before the commit.
+    String stagingIdOfP1 = stagedByP1.location().replaceAll(".*/", "");
+    assertThat(p1.loadStagingTableCredentials(stagingIdOfP1).credentials()).isEmpty();
+    assertDenied(() -> r1.loadStagingTableCredentials(stagingIdOfP1));
     assertIcebergApiException(
         () -> r1.updateTable(CAT, SCHEMA, "uc_p1_owned", commitCreate(stagedByP1)), 403);
     p1.updateTable(CAT, SCHEMA, "uc_p1_owned", commitCreate(stagedByP1));
