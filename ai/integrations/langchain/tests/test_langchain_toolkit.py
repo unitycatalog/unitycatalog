@@ -499,15 +499,29 @@ async def test_tool_forwards_parameters_named_like_langchain_run_arguments(
     [generate_function_info_with_params, generate_function_info_with_params_oss],
     ids=["databricks", "oss"],
 )
+@pytest.mark.parametrize(
+    ("param_type", "tool_input", "expected"),
+    [
+        (("string", "string"), "Oslo", "Oslo"),
+        (("long", "long"), "5", 5),
+        (("boolean", "boolean"), "false", False),
+        (("double", "double"), "1.5", 1.5),
+    ],
+    ids=["string", "long", "boolean", "double"],
+)
 @pytest.mark.asyncio
-async def test_tool_binds_string_input_to_its_parameter(generate_info, method):
-    client, tool = _mock_client_and_tool(generate_info({"city": ("string", "string")}))
+async def test_tool_binds_string_input_to_its_parameter(
+    generate_info, method, param_type, tool_input, expected
+):
+    client, tool = _mock_client_and_tool(generate_info({"x": param_type}))
 
-    output = getattr(tool, method)("Oslo")
+    output = getattr(tool, method)(tool_input)
     if asyncio.iscoroutine(output):
         await asyncio.wait_for(output, timeout=30)
 
-    assert client.execute_function.call_args.kwargs["parameters"] == {"city": "Oslo"}
+    parameters = client.execute_function.call_args.kwargs["parameters"]
+    assert parameters == {"x": expected}
+    assert type(parameters["x"]) is type(expected)
 
 
 class _ToolEventRecorder(BaseCallbackHandler):

@@ -113,9 +113,11 @@ class UCFunctionToolkit(BaseModel):
         param_names = list(args_schema.model_fields)
 
         def func(*args: Any, **kwargs: Any) -> str:
-            # LangChain passes a string tool input, such as a ReAct agent's action input, as a
-            # single positional argument, which LangChain validates against the first parameter.
+            # LangChain passes a string tool input positionally and without type coercion.
             parameters = {**dict(zip(param_names, args, strict=False)), **kwargs}
+            if args:
+                validated = args_schema.model_validate(parameters)
+                parameters = {name: getattr(validated, name) for name in parameters}
             result = client.execute_function(
                 function_name=function_name,
                 parameters=to_tool_call_parameters(parameters),

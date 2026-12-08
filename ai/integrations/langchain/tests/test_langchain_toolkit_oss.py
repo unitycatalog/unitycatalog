@@ -376,6 +376,26 @@ async def test_tool_runs_local_function_with_string_input(method, default):
     assert json.loads(output)["value"] == "weather in Oslo"
 
 
+@pytest.mark.parametrize("method", ["invoke", "ainvoke", "run", "arun"])
+@pytest.mark.asyncio
+async def test_tool_runs_local_function_with_string_input_for_long_parameter(method):
+    api_client = ApiClient(configuration=Configuration())
+    client = UnitycatalogFunctionClient(api_client=api_client, execution_mode="local")
+    function_info = generate_function_info_with_params_oss(
+        {"x": ("LONG", "long")}, routine_definition="return x + 1", full_data_type="LONG"
+    )
+    try:
+        with mock.patch.object(client, "get_function", return_value=function_info):
+            toolkit = UCFunctionToolkit(function_names=[function_info.full_name], client=client)
+            output = getattr(toolkit.tools[0], method)("5")
+            if asyncio.iscoroutine(output):
+                output = await asyncio.wait_for(output, timeout=30)
+    finally:
+        await client.close_async()
+
+    assert json.loads(output)["value"] == 6
+
+
 @pytest.mark.parametrize("use_async", [False, True])
 @pytest.mark.asyncio
 async def test_langgraph_agent_executes_uc_tool_call(uc_client, use_async):
