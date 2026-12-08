@@ -1,3 +1,9 @@
 # The image builds its own sample database.
 etc/db/h2db.*
 etc/db/building-*
+# What a local server writes: its signing keys, service token and logs.
+etc/conf/certs.json
+etc/conf/*.txt
+etc/conf/*.der
+etc/conf/*.pem
+etc/logs/
