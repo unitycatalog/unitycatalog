@@ -76,9 +76,9 @@ The server config file is at the location `etc/conf/server.properties` (relative
     fails server startup. As with `storage-root.*`, a relative path containing `/` (for example `./uc-external`) is
     resolved against the server's working directory, and a directory that does not exist yet is accepted.
 - `server.token-signing-private-key-file`: The RSA private key the server signs and checks its own tokens with: an
-    unencrypted PKCS #8 key in PEM or DER, or a PKCS #1 one in PEM. The server derives the public key from it once,
-    at startup. A file that is set must exist. Use the same key on every server instance. The server only reads the
-    file, so it can be a read-only mount of a Kubernetes Secret. Create a key with:
+    unencrypted RSA private key with CRT fields in PKCS #8 PEM or DER, or PKCS #1 PEM. The server derives the public
+    key from it once, at startup. A file that is set must exist. Use the same key on every server instance. The
+    server only reads the file, so it can be a read-only mount of a Kubernetes Secret. Create a key with:
 
     ```sh
     openssl genrsa -out private_key.pem 2048
@@ -86,13 +86,28 @@ The server config file is at the location `etc/conf/server.properties` (relative
 
     !!! warning "Deprecated: the generated signing key"
         When the key file is not set, the server signs with a key it keeps in `etc/conf`
-        (`private_key.der`, `public_key.der`), generating it on first start; with authorization enabled it logs a
-        warning at each start. This still works, but is deprecated; set the key file setting instead. A newly
-        generated private key is readable by its owner only. Before rolling back to an earlier version, see
+        (`private_key.der`, `public_key.der`), generating the private key on first start. For CRT keys it derives
+        the public key and creates `public_key.der` only if missing; an existing non-CRT private key requires its
+        matching public key. With authorization enabled it logs a warning at each start. This still works, but is
+        deprecated; set the key file setting instead. A newly generated private key is readable by its owner only.
+        A dangling `private_key.der` symlink fails startup; the message names the path and the missing target. No key is generated in its place.
+        Generating the folder key uses a hard link. A failed hard link fails startup with the underlying error; set
+        `server.token-signing-private-key-file` to an operator-provided key instead.
+        Before rolling back to an earlier version, verify that `public_key.der` contains the public key for
+        `private_key.der`; see
         [Upgrading](auth.md#upgrading) in the authentication docs.
+        The compatibility public_key.der is published without a hard link. If it cannot be written, startup continues with a warning and the file stays absent, so create it before rolling back to an earlier version.
 - `server.iceberg-table.enabled`: Turns on the write endpoints of the [Iceberg REST catalog](../usage/api/iceberg.md),
     such as creating, committing to, renaming and dropping tables. Defaults to `true`. Set it to `false` to reject
     namespace and table changes through the Iceberg REST catalog. Tables that were already created stay readable.
+- `server.managed-table.enabled`: Enables managed table operations. Defaults to `true`. Iceberg table
+    registration requires this setting and `server.iceberg-table.enabled` to be `true`.
+
+    Storage allocations share a lock on the metastore row across namespaces and server instances,
+    including when registration is disabled on an instance. Local filesystem identity checks run
+    while this lock is held. A slow check can delay unrelated allocations; an unreadable stored
+    path can block local allocations until its access is restored. See the
+    [storage allocation guidance](../usage/api/iceberg.md#register-an-existing-table).
 - `server.shutdown-timeout`: How long the server waits for in-flight requests when it stops, for example on SIGTERM.
     Defaults to `PT5S`. Stopping takes longer than this: up to 5 seconds more if a storage cleanup attempt is
     running, plus about 2 seconds to stop the HTTP server. With the default, give `docker stop` 15 seconds or more
@@ -105,10 +120,24 @@ The server config file is at the location `etc/conf/server.properties` (relative
     (`file:///../etc`), since the file system would read it as a different path, and a location with a query or
     fragment, which a local path does not have.
     A host is read as the first directory (`file://tmp/x` is `/tmp/x`) and is checked the same way. Other escapes
-    are kept as sent. For an external Iceberg table, a local location must also use only the escapes a path needs
+    are kept as sent. External Iceberg creates and registration must also use only the escapes a path needs
     (`my%20table`, `a%25b`, `caf%C3%A9`); a location with an escape it does not need (`table%41` for `tableA`,
     lowercase hex, raw non-ASCII) is rejected with `400`, and an external location whose URL has such an escape
     cannot hold one.
+
+!!! note "Registration storage and Azure upgrade checks"
+    Iceberg registration requires canonical local URLs and cloud paths without queries or fragments.
+    It rejects cloud percent escapes and noncanonical Azure paths, including raw non-ASCII characters.
+    These restrictions apply to registration, including embedded metadata paths. Existing create APIs,
+    path-credential syntax, credential policy decoding, and `storage-root.*` startup validation keep
+    their previous behavior. See the [registration contract](../usage/api/iceberg.md#register-an-existing-table).
+
+    Before upgrading, check all stored Azure external locations for equal or nested paths. This includes
+    same-scheme pairs and pairs that overlap through the `abfs`/`abfss` scheme alias. The server refuses
+    to start with `FAILED_PRECONDITION` if it finds a pair, and names both locations. Stop affected
+    clients and use the earlier server to retain one covering location with the intended credential
+    and grants. Remove the other location. Do not merge grants without checking their scope.
+    Changing a storage setting or external location does not move files or rewrite stored resource locations.
 
 ### Secrets
 
@@ -141,11 +170,12 @@ container from its Kubernetes Secret, in `UC_S3_ACCESSKEY_<n>` and `UC_S3_SECRET
 `UC_ADLS_CLIENTID_<n>` and `UC_ADLS_CLIENTSECRET_<n>`. With `server.db.type: postgresql` or `mysql`, it also passes
 `UC_HIBERNATE_CONNECTION_PASSWORD` if that database's `passwordSecretName` is set. With any database, if
 `server.credentialEncryptionKeySecret.name` is set, it passes `UC_SERVER_CREDENTIAL_ENCRYPTION_KEY` from that Secret's
-`server.credentialEncryptionKeySecret.key` (by default `encryptionKey`). Only `s3_compatible_access_key` credentials
-need it: without a key the server cannot create them or read their secret, so it cannot use them for its own storage
-access or vend their keys; an `endpoint-only` client vend, which reads no secret, still works. Whenever a key is set,
-the server refuses to start with a malformed one. See the chart's
-[README](https://github.com/unitycatalog/unitycatalog/blob/main/helm/README.md#s3-compatible-storage-credentials) for a
+`server.credentialEncryptionKeySecret.key` (by default `encryptionKey`). `gcp_service_account_key` and
+`s3_compatible_access_key` credentials need it: without a key the server cannot create them or read their secret, so it
+cannot use them for its own storage access or vend their keys; an `endpoint-only` client vend of an
+`s3_compatible_access_key` credential, which reads no secret, still works. Whenever a key is set, the server refuses to
+start with a malformed one. See the chart's
+[README](https://github.com/unitycatalog/unitycatalog/blob/main/helm/README.md#storage-credentials-that-need-an-encryption-key) for a
 complete example.
 
 !!! warning "Deprecated: secrets in properties files"
@@ -191,10 +221,13 @@ volumes, and models. Clients that share the file system read and write data file
 server acts on behalf of every principal that can write those directories:
 
 - Make local storage directories writable only by principals you trust with the server's file access.
-- The server does not follow a symbolic link at or below a table's location, but it does not check the directories
-    above the location. A principal that can replace one of those with a link can redirect the server's reads,
-    writes, and deletes elsewhere.
-- The check runs when an operation starts, so a link created while an operation runs is not detected.
+- For table reads, writes, and individual file deletion, the server checks for symbolic links at or below
+    the table's location. It does not check directories above that location. Those checks are separate from
+    file access; a link created after a check can redirect access.
+- Recursive cleanup of an adopted table starts at the original storage boundary saved during registration.
+    Below that boundary, cleanup uses secure directory handles where the filesystem supports them. Other
+    filesystems check ancestors before each deletion; those checks are separate from file access. A missing
+    saved boundary leaves cleanup pending. Keep the boundary and its parents trusted.
 
 For a deployment shared by users who should not have each other's file access, use cloud storage, where the server
 vends credentials scoped to each location.

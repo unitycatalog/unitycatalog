@@ -10,8 +10,16 @@ import org.hibernate.Session;
 
 /** Stores storage cleanup tasks; {@link StorageCleanupTaskRepository} is the database one. */
 public interface CleanupTaskRepository {
+  /**
+   * A leased task. {@code storageRoot} is the original adoption boundary for REGISTERED_TABLE;
+   * other resource types leave it null.
+   */
   record Claim(
-      ManagedResourceType resourceType, UUID resourceId, String storageLocation, UUID leaseToken) {}
+      ManagedResourceType resourceType,
+      UUID resourceId,
+      String storageLocation,
+      UUID leaseToken,
+      String storageRoot) {}
 
   record CleanupFailureReport(String sanitizedError, Duration retryBackoff) {
     public CleanupFailureReport {
@@ -46,8 +54,9 @@ public interface CleanupTaskRepository {
   boolean reportFailure(UUID resourceId, UUID leaseToken, CleanupFailureReport report);
 
   /**
-   * Deletes a task only while the matching lease is live. Returns false when ownership expired or
-   * changed.
+   * Completes a task only while the matching lease is live. Registered-table tasks retain a
+   * permanent directory reservation; other tasks are deleted. Returns false when ownership expired
+   * or changed.
    */
   boolean finish(UUID resourceId, UUID leaseToken);
 }
