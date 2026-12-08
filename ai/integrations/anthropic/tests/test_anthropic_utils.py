@@ -1,3 +1,4 @@
+import datetime
 import json
 from contextlib import nullcontext
 from unittest import mock
@@ -124,6 +125,53 @@ def test_tool_call_data_execute(mock_client):
         enable_retriever_tracing=False,
     )
     assert result == "65 degrees"
+
+
+def test_tool_call_data_execute_sends_json_forms_of_result_values(mock_client):
+    mock_client.execute_function.return_value = FunctionExecutionResult(
+        format="SCALAR", value=[datetime.date(2024, 1, 2), b"hi"]
+    )
+    tool_call = ToolCallData(
+        function_name="catalog__schema__get_days",
+        arguments={},
+        tool_use_id="toolu_01A09q90qw90lq917835lq9",
+    )
+
+    assert tool_call.execute(mock_client) == "['2024-01-02', 'aGk=']"
+
+
+def _self_referencing_list():
+    looped = [1]
+    looped.append(looped)
+    return looped
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        {1: "a", "1": "b"},
+        {b"hi": "a", "aGk=": "b"},
+        [{datetime.date(2024, 1, 2): 1, "2024-01-02": 2}],
+        _self_referencing_list(),
+    ],
+    ids=[
+        "int_and_str_key",
+        "binary_key_collision",
+        "nested_date_key_collision",
+        "self_referencing",
+    ],
+)
+def test_tool_call_data_execute_sends_text_of_result_without_json_form(mock_client, value):
+    mock_client.execute_function.return_value = FunctionExecutionResult(
+        format="SCALAR", value=value
+    )
+    tool_call = ToolCallData(
+        function_name="catalog__schema__get_days",
+        arguments={},
+        tool_use_id="toolu_01A09q90qw90lq917835lq9",
+    )
+
+    assert tool_call.execute(mock_client) == str(value)
 
 
 def test_generate_tool_call_messages_single_tool(
