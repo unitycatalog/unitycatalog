@@ -68,7 +68,7 @@ class ToolCallData:
         )
         if result.error is not None:
             return result.to_json(), True
-        return str(result.value), False
+        return result.to_text(), False
 
     def to_tool_result_message(self, result: str) -> Dict[str, Any]:
         """
