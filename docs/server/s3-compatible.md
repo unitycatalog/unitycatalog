@@ -68,7 +68,7 @@ the endpoint of the external location covering the path.
 Omit `--s3_role_arn` only for storage without an STS service, such as Garage. Clients then get the location's
 settings but no keys by default, or the key pair itself, which is not scoped to the path, when the server sets
 `server.s3-compatible-storage.static-key-vending=static-key`: see
-[What clients receive](#what-clients-receive).
+[What clients receive](#what-clients-receive) and its warning on that mode.
 
 # Create an external location
 
@@ -99,16 +99,25 @@ When an engine, such as Spark, reads or writes a path covered by the location, i
 credentials for that path. What the server vends depends on the credential and the server configuration:
 
 * **With a role on the credential, the recommended setup:** a short-lived STS session from the storage's STS, one
-  hour by default. The
-  session gets the role's permissions, or, on storage that ignores the role, such as MinIO and RustFS, the key's
-  own, narrowed to the requested path by a session policy. Storage that does not enforce session policies does
-  not narrow the session.
+  hour by default. The session gets the role's permissions, or, on storage that ignores the role, such as MinIO
+  and RustFS, the key's own, narrowed to the requested path by a session policy. Storage that does not enforce
+  session policies does not narrow the session.
 * **Without a role, by default (`endpoint-only`):** no keys, only the location's settings: the endpoint, the
   bucket's region, and the addressing style. The engine uses its own keys. The server asks the storage for the
   bucket's region, and uses `us-east-1` if the storage does not report one.
 * **Without a role, with `server.s3-compatible-storage.static-key-vending=static-key`:** the credential's key
   pair itself, with a one-hour lifetime so that clients fetch it again when it changes. It is not scoped to the
-  requested path.
+  requested path. The setting applies to the server, so it selects this mode for every
+  `s3_compatible_access_key` credential without a role.
+
+    !!! warning
+        Every client the server vends to, for any path under a location of such a credential, receives the
+        credential's long-lived key pair itself, not a session. The key pair reaches everything the storage user
+        can reach, not only the requested path or table, so Unity Catalog's per-table and per-path privileges no
+        longer limit what those clients can do on the storage. The one-hour `expiration_time` only tells clients
+        when to fetch the key pair again; the keys keep working until they are rotated at the storage. Use this
+        mode only for storage without an STS service where every client may hold those keys. Otherwise prefer a
+        role, or the default `endpoint-only` with clients' own keys.
 
 In every mode the vended credentials carry the endpoint, region and addressing style of the location, so engines
 send their requests to the storage instead of AWS S3. The server's own access to the storage, for example for
