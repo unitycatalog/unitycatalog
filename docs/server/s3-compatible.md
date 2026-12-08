@@ -30,11 +30,15 @@ it stores it in its database. The key comes from `server.credential-encryption-k
 `UC_SERVER_CREDENTIAL_ENCRYPTION_KEY` environment variable (see [Secrets](configuration.md#secrets)):
 
 ```sh
-export UC_SERVER_CREDENTIAL_ENCRYPTION_KEY="$(openssl rand -base64 32)"
+openssl rand -base64 32 > uc-credential-encryption.key   # once; store it like any other secret
+export UC_SERVER_CREDENTIAL_ENCRYPTION_KEY="$(cat uc-credential-encryption.key)"
 ```
 
-The key must be 32 bytes encoded in base64; a malformed one stops the server at startup. Create it once and keep
-it for as long as such credentials exist. Without a key the server refuses to create an
+The key must be 32 bytes encoded in base64; a malformed one stops the server at startup. Keep the same key for as
+long as `s3_compatible_access_key` credentials exist. Each stored secret is checked against the key it was
+encrypted with, so with a different or lost key the server cannot read the secrets it stored and fails with
+`Cannot read the stored value of storage credential ...`. An affected credential can then be updated with its key
+pair again, which stores its secret with the current key. Without a key the server refuses to create an
 `s3_compatible_access_key` credential, and it cannot read the secret of an existing one, so it can neither use
 the credential for its own storage access nor vend its keys; an `endpoint-only` vend, which reads no secret,
 still works.
