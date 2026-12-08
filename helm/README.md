@@ -1196,7 +1196,7 @@ with the file database.
 not set
 </pre>
 </td>
-			<td>Resources for the deployment
+			<td>Resources for the server container and the upgrade-schema init container
 
 [Kubernetes docs](https://kubernetes.io/docs/concepts/configuration/manage-resources-containers/)
 </td>

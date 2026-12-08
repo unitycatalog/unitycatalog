@@ -176,6 +176,9 @@ spec:
           env:
             {{- join "\n" . | nindent 12 }}
           {{- end }}
+          {{- with .Values.server.deployment.resources }}
+          resources: {{- toYaml . | nindent 12 }}
+          {{- end }}
           volumeMounts: {{- include "unitycatalog.server.volumeMounts" . | nindent 12 }}
       {{- $obsPort := .Values.server.deployment.obsPort }}
       {{- if and $obsPort (eq (toString $obsPort) (toString .Values.server.deployment.port)) }}
@@ -275,6 +278,9 @@ spec:
             periodSeconds: 10
             failureThreshold: 30 # 5 minutes
           {{- end }}
+          {{- end }}
+          {{- with .Values.server.deployment.resources }}
+          resources: {{- toYaml . | nindent 12 }}
           {{- end }}
 
           volumeMounts: {{- include "unitycatalog.server.volumeMounts" . | nindent 12 }}

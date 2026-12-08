@@ -574,7 +574,7 @@ server:
     #
     securityContext:
 
-    # -- (object) Resources for the deployment
+    # -- (object) Resources for the server container and the upgrade-schema init container
     # @default -- not set
     # @raw
     #

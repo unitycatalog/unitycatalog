@@ -289,6 +289,15 @@ jobs:
           grep -qF -- '- --upgrade-schema' <<<"$upgrade"
           grep -qF -- 'mountPath: /home/unitycatalog/etc/conf' <<<"$upgrade"
           grep -qF -- 'name: db-volume' <<<"$upgrade"
+          # server.deployment.resources sizes the server and the upgrade-schema container, which runs the same JVM.
+          ! grep -qF 'resources:' <<<"$out" || exit 1
+          out="$(helm template uc helm --show-only templates/server/deployment.yaml \
+            --set server.deployment.resources.requests.cpu=500m --set server.deployment.resources.limits.memory=2Gi)"
+          expected=$'          resources:\n            limits:\n              memory: 2Gi\n            requests:\n              cpu: 500m'
+          server="$(sed -n '/^        - name: server$/,/^          volumeMounts:/p' <<<"$out")"
+          upgrade="$(sed -n '/^        - name: upgrade-schema$/,/^      containers:/p' <<<"$out")"
+          [ "$(grep -A4 '^          resources:$' <<<"$server")" = "$expected" ]
+          [ "$(grep -A4 '^          resources:$' <<<"$upgrade")" = "$expected" ]
           # The init container points the server at the key in the Secret mount, and the server mounts it.
           init="$(sed -n '/^        - name: init$/,/^        - name: upgrade-schema$/p' <<<"$out")"
           grep -qF "printf '\nserver.token-signing-private-key-file=%s\n' \"\$PRIVATE_KEY\" >> /home/unitycatalog/etc/conf/server.properties" \
