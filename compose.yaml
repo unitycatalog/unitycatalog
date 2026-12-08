@@ -7,6 +7,8 @@ services:
     # even when another checkout built the same tag.
     image: unitycatalog-local
     pull_policy: build
+    # Gives the server time to shut down before Compose kills it (see docs/server/configuration.md).
+    stop_grace_period: 20s
     build:
       context: .
       dockerfile: Dockerfile

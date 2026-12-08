@@ -12,11 +12,11 @@ Each `docker compose up` builds the server and UI images from your checkout. The
 first build takes several minutes, and later ones reuse the layers that didn't
 change. If your network reaches Maven only through a mirror, set
 `MAVEN_PROXY_URL` to the mirror's URL in your shell or in a `.env` file next to
-`compose.yaml`, and Compose passes it to the build. This starts the Unity Catalog
-server and UI. You can access the UI at `http://localhost:3000` and the server at
-`http://localhost:8080`. Clients like DuckDB or Spark running on the host machine
-will be able to interact on those ports with the containers running Unity
-Catalog.
+`compose.yaml`, and Compose passes it to the server build only.
+Running `docker compose up` starts the Unity Catalog server and UI. You can access
+the UI at `http://localhost:3000` and the server at `http://localhost:8080`.
+Clients like DuckDB or Spark running on the host machine will be able to interact
+on those ports with the containers running Unity Catalog.
 
 To use the Unity Catalog CLI, attach to a shell in the Unity Catalog server
 container:
@@ -80,9 +80,9 @@ into the server container. The UC server can be configured by editing these file
 on the host. The server reads
 them when it starts, so run `docker compose restart server` to apply a change.
 
-A bind mount keeps the file's owner and mode from the host, and the server runs
-as uid 100 and gid 101, so it can't read a mounted file with mode 0600, or with
-0640 when another group owns it. An unreadable `hibernate.properties` stops the
+On Linux Docker Engine, a bind mount keeps the file's owner and mode from the
+host, and the server runs as uid 100 and gid 101, so it can't read a mounted file
+with mode 0600, or with 0640 when another group owns it. An unreadable `hibernate.properties` stops the
 start with `AccessDeniedException`. An unreadable `server.properties` or
 `server.log4j2.properties` doesn't: the server logs the error, if it can, and
 starts without that file's settings, so with an unreadable `server.properties`
@@ -129,7 +129,9 @@ container is recreated:
   `private_key.der` and `public_key.der`. A recreated container generates a new
   key, and tokens signed with the old one stop working.
 - The server log and the audit log in `etc/logs`. Copy them out first if you need
-  them, with `docker compose cp server:/home/unitycatalog/etc/logs ./logs`.
+  them, with `docker compose cp server:/home/unitycatalog/etc/logs ./logs-backup`.
+  Use a folder that doesn't exist yet, because a copy into an existing folder
+  nests inside it.
 
 To keep tokens valid across recreation, copy the key out of the container, give it
 the permissions above, and mount it:

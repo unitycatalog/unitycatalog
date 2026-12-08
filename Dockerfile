@@ -105,7 +105,7 @@ COPY --from=base --chown=$USER:$USER $HOME/etc/db/h2db.mv.db $HOME/etc/db/h2db.m
 # COPY creates $HOME with mode 755 and gives etc/ the mode of the build context.
 # Set these directories, not their contents, so their modes don't depend on the
 # checkout and no layer stores the artifacts again.
-RUN chmod 550 "$HOME" && chmod 755 "$HOME/etc" && mkdir -m 755 "$HOME/etc/conf"
+RUN chmod 550 "$HOME" && chmod 755 "$HOME/etc" && install -d -m 755 "$HOME/etc/conf"
 
 WORKDIR $HOME
 
