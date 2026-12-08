@@ -10,12 +10,17 @@ import com.linecorp.armeria.server.ServiceRequestContext;
 import io.unitycatalog.server.exception.BaseException;
 import io.unitycatalog.server.exception.ErrorCode;
 import io.unitycatalog.server.model.AwsIamRoleRequest;
+import io.unitycatalog.server.model.CreateCatalog;
 import io.unitycatalog.server.model.CreateCredentialRequest;
 import io.unitycatalog.server.model.CreateExternalLocation;
+import io.unitycatalog.server.model.CreateSchema;
+import io.unitycatalog.server.model.CreateTable;
 import io.unitycatalog.server.model.CredentialInfo;
 import io.unitycatalog.server.model.CredentialPurpose;
+import io.unitycatalog.server.model.DataSourceFormat;
 import io.unitycatalog.server.model.ExternalLocationInfo;
 import io.unitycatalog.server.model.S3CompatibleAccessKeyRequest;
+import io.unitycatalog.server.model.TableType;
 import io.unitycatalog.server.model.UpdateCredentialRequest;
 import io.unitycatalog.server.model.UpdateExternalLocation;
 import io.unitycatalog.server.persist.dao.CredentialDAO;
@@ -25,6 +30,7 @@ import io.unitycatalog.server.persist.secret.EncryptedCredentialSecretStore;
 import io.unitycatalog.server.service.credential.CloudCredentialVendor;
 import io.unitycatalog.server.testdatabase.TempDatabase;
 import io.unitycatalog.server.testdatabase.TestDatabase;
+import io.unitycatalog.server.utils.NormalizedURL;
 import io.unitycatalog.server.utils.ServerProperties;
 import io.unitycatalog.server.utils.TestUtils;
 import jakarta.persistence.LockModeType;
@@ -37,6 +43,7 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.Properties;
 import java.util.UUID;
+import java.util.concurrent.CancellationException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
@@ -47,6 +54,8 @@ import org.hibernate.Session;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 /** Checks when credential changes store secret values in their store. */
 class CredentialRepositoryTest {
@@ -184,6 +193,91 @@ class CredentialRepositoryTest {
   private String loadSecret(String name) {
     try (Session session = testDatabase.sessionFactory().openSession()) {
       return credentialRepository.getCredentialDAO(session, name).getS3SecretAccessKey(secretStore);
+    }
+  }
+
+  @ParameterizedTest
+  @ValueSource(strings = {"credential", "endpoint", "pathStyle", "cancel"})
+  void registrationValidatesCapturedCredentialAndCancellation(String changedField) {
+    repositories.getMetastoreRepository().initMetastoreIfNeeded();
+    repositories.getCatalogRepository().addCatalog(new CreateCatalog().name("cat"));
+    repositories
+        .getSchemaRepository()
+        .createSchema(new CreateSchema().catalogName("cat").name("sch"));
+    createS3Compatible("compat", "value");
+    repositories
+        .getExternalLocationRepository()
+        .addExternalLocation(
+            new CreateExternalLocation()
+                .name("location")
+                .url("s3://bucket/path")
+                .endpoint("http://storage.example.com:9000")
+                .credentialName("compat"));
+    var metadata = NormalizedURL.from("s3://bucket/path/t/metadata/v1.metadata.json");
+    var tables = repositories.getTableRepository();
+    var storage = tables.getIcebergRegistrationStorage("cat", "sch", metadata);
+    var snapshot = tables.getRegistrationLocationCredential(storage).orElseThrow();
+    assertThat(snapshot.credential().getCredentialFingerprint())
+        .isEqualTo(storage.credential().orElseThrow().fingerprint());
+    if (changedField.equals("cancel")) {
+      ServiceRequestContext context = ServiceRequestContext.current();
+      context.cancel();
+      context.whenRequestCancelled().join();
+      assertThatThrownBy(() -> tables.getRegistrationLocationCredential(storage))
+          .isInstanceOf(BaseException.class)
+          .hasCauseInstanceOf(CancellationException.class);
+      return;
+    }
+    switch (changedField) {
+      case "credential" ->
+          credentialRepository.updateCredential(
+              "compat",
+              new UpdateCredentialRequest().s3CompatibleAccessKey(s3Compatible("changed")));
+      case "endpoint" ->
+          repositories
+              .getExternalLocationRepository()
+              .updateExternalLocation(
+                  "location",
+                  new UpdateExternalLocation().endpoint("http://other.example.com:9000"));
+      case "pathStyle" ->
+          repositories
+              .getExternalLocationRepository()
+              .updateExternalLocation(
+                  "location", new UpdateExternalLocation().pathStyleAccess(true));
+      default -> throw new IllegalArgumentException(changedField);
+    }
+
+    assertThat(snapshot.credential().getCredentialFingerprint())
+        .isEqualTo(storage.credential().orElseThrow().fingerprint());
+    assertThat(snapshot.location().getEndpoint()).isEqualTo("http://storage.example.com:9000");
+    assertThat(snapshot.location().getS3PathStyleAccess()).isFalse();
+    assertThatThrownBy(() -> tables.getRegistrationLocationCredential(storage))
+        .isInstanceOfSatisfying(
+            BaseException.class, e -> assertThat(e.getErrorCode()).isEqualTo(ErrorCode.UNAVAILABLE))
+        .hasMessageContaining("storage credential changed");
+    assertThatThrownBy(
+            () ->
+                tables.registerTableForIceberg(
+                    new CreateTable()
+                        .catalogName("cat")
+                        .schemaName("sch")
+                        .name("t")
+                        .tableType(TableType.MANAGED)
+                        .dataSourceFormat(DataSourceFormat.ICEBERG)
+                        .columns(List.of())
+                        .storageLocation("s3://bucket/path/t")
+                        .properties(Map.of()),
+                    metadata,
+                    storage))
+        .isInstanceOfSatisfying(
+            BaseException.class, e -> assertThat(e.getErrorCode()).isEqualTo(ErrorCode.UNAVAILABLE))
+        .hasMessageContaining("storage credential changed");
+    try (Session session = testDatabase.sessionFactory().openSession()) {
+      assertThat(
+              session
+                  .createSelectionQuery("SELECT count(*) FROM TableInfoDAO", Long.class)
+                  .getSingleResult())
+          .isZero();
     }
   }
 

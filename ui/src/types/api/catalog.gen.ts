@@ -1620,7 +1620,11 @@ export interface components {
       version: number;
     };
     GenerateTemporaryPathCredential: {
-      /** @description The URL of the storage path for which temporary credentials need to be generated. */
+      /**
+       * @description URL of the storage path for which temporary credentials are generated. Paths above, at,
+       *     or below pending storage cleanup or a retired registered directory are denied, including
+       *     when authorization is disabled.
+       */
       url: string;
       operation: components['schemas']['PathOperation'];
     };
