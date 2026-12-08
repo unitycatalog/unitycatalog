@@ -1727,28 +1727,27 @@ public final class SchemaMigrator implements AutoCloseable {
       LOGGER.info("Another run is migrating the schema; waiting for it to finish.");
     }
 
-    private static String currentDatabase(Connection connection) throws SQLException {
+    private static byte[] currentDatabase(Connection connection) throws SQLException {
       try (Statement statement = connection.createStatement();
-          ResultSet rs = statement.executeQuery("SELECT DATABASE()")) {
+          ResultSet rs = statement.executeQuery("SELECT HEX(DATABASE())")) {
         String database = rs.next() ? rs.getString(1) : null;
         if (database == null) {
           throw new SQLException("the connection has no current database");
         }
-        return database;
+        return HexFormat.of().parseHex(database);
       }
     }
 
     /**
-     * Builds the MySQL lock name. It must stay identical across releases so servers of different
-     * versions exclude each other.
+     * Builds the MySQL lock name used by earlier builds in SQL. It must stay identical across
+     * releases so servers of different versions exclude each other.
      */
-    static String mysqlLockName(String database) throws SQLException {
+    static String mysqlLockName(byte[] database) throws SQLException {
       try {
-        byte[] digest =
-            MessageDigest.getInstance("SHA-256").digest(database.getBytes(StandardCharsets.UTF_8));
-        return "uc_migrate." + HexFormat.of().formatHex(digest).substring(0, 40);
+        byte[] digest = MessageDigest.getInstance("SHA-1").digest(database);
+        return "uc_migrate." + HexFormat.of().formatHex(digest);
       } catch (NoSuchAlgorithmException e) {
-        throw new SQLException("SHA-256 is unavailable", e);
+        throw new SQLException("SHA-1 is unavailable", e);
       }
     }
 
