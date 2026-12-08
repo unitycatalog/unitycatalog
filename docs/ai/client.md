@@ -612,6 +612,8 @@ result = client.execute_function(
 print(result.value)  # Outputs: HELLO WORLD
 ```
 
+With the `UnitycatalogFunctionClient`, `result.value` is the Python object that the function returned, such as a `datetime.date` or a `decimal.Decimal`, so it can be passed on to another function. `result.to_json()` sends `DATE`, `TIMESTAMP`, `DECIMAL`, `BINARY` and `INTERVAL` values in a JSON form instead. A `DATE` or `TIMESTAMP` value is sent as an ISO 8601 string such as `"2024-01-02T03:04:05"`, a `DECIMAL` value as a string, a `BINARY` value as base64 text, and a day-time `INTERVAL` value as an `INTERVAL '...' DAY TO SECOND` string. This includes values inside an `ARRAY`, a `MAP` or a `STRUCT`, and `MAP` keys of these types. `to_json()` raises a `ValueError` when two keys of a `MAP` would be sent as the same string. `result.to_json_value()` returns the converted value, for building your own tool result message, and the OpenAI integration sends it as JSON. `result.to_text()` returns the text of the converted value, such as `['2024-01-02', 'aGk=']` for a list, or `str(result.value)` when the value has no JSON form. The Anthropic and LiteLLM integrations send that text, and the other integrations send `to_json()`.
+
 ### Client Execution Modes
 
 Functions are executed by specifying a fully qualified function name to the `execute_function` or `execute_function_async` APIs. Integration packages
