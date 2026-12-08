@@ -61,6 +61,10 @@ for configuration, logs, the database, and sample data. The container starts the
 server with `bin/start-uc-server`, and the server reads its configuration from
 `etc/conf/`.
 
+The image that `compose.yaml` builds leaves out your checkout's `etc/conf`, so
+the secrets you put in its files never end up in the image. Its `etc/conf` is
+empty until Compose mounts the configuration files described below.
+
 ## Configurations
 
 Docker Compose is configured in the `./compose.yaml` file. It builds the server
@@ -68,9 +72,10 @@ image from your checkout on every `docker compose up`, so the server matches the
 configuration files it mounts from that checkout. To move to another release,
 follow [Upgrading](#upgrading), which also backs up and upgrades the database.
 
-The configuration will bind mount `server.properties`, `hibernate.properties`
-and `server.log4j2.properties` from `./etc/conf` into the server container. The
-UC server can be configured by editing these files on the host. The server reads
+The configuration will bind mount `server.properties`, `hibernate.properties`,
+`server.log4j2.properties` and the CLI's `cli.log4j2.properties` from `./etc/conf`
+into the server container. The UC server can be configured by editing these files
+on the host. The server reads
 them when it starts, so run `docker compose restart server` to apply a change.
 
 A bind mount keeps the file's owner and mode from the host, and the server runs

@@ -10,6 +10,8 @@ services:
     build:
       context: .
       dockerfile: Dockerfile
+      # Leaves this checkout's etc/conf, and the secrets in it, out of the image.
+      target: runtime-without-config
       args:
         MAVEN_PROXY_URL: ${MAVEN_PROXY_URL:-}
     ports:
@@ -29,6 +31,10 @@ services:
       - type: bind
         source: ./etc/conf/server.log4j2.properties
         target: /home/unitycatalog/etc/conf/server.log4j2.properties
+        read_only: true
+      - type: bind
+        source: ./etc/conf/cli.log4j2.properties
+        target: /home/unitycatalog/etc/conf/cli.log4j2.properties
         read_only: true
       - type: volume
         source: unitycatalog_db

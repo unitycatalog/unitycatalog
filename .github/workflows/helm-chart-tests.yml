@@ -615,6 +615,7 @@ jobs:
             fi
             docker compose down --volumes || true
             rm -rf etc/conf/private_key.der etc/logs db-upgrade-backup
+            git checkout -- etc/conf/server.properties
             exit "$status"
           }
           trap cleanup EXIT
@@ -624,13 +625,23 @@ jobs:
           grep -qF 'docker compose cp' <<<"$upgrade"
           grep -qF 'docker compose cp' <<<"$rollback"
 
-          # Files a local server writes under etc/ must stay out of the image.
+          # Files a local server writes under etc/, and secrets configured in etc/conf, must stay out of the image.
+          secret="ci-dummy-secret-$RANDOM$RANDOM"
+          sed -i "s/^s3\.secretKey\.0=\$/s3.secretKey.0=$secret/" etc/conf/server.properties
+          grep -qxF "s3.secretKey.0=$secret" etc/conf/server.properties
           mkdir -p etc/logs
           echo local > etc/conf/private_key.der
           echo local > etc/logs/server.log
           docker compose build
-          docker compose run --rm --no-deps server sh -ec '! [ -e etc/conf/private_key.der ] && ! [ -e etc/logs/server.log ]'
+          docker run --rm unitycatalog-local sh -ec '
+            [ -z "$(ls -A etc/conf)" ]
+            [ "$(stat -c %a:%u:%g etc/conf)" = 755:100:101 ]
+            [ ! -e etc/logs/server.log ]
+            if grep -rqF "$1" "$HOME"; then exit 1; fi
+          ' sh "$secret"
+          docker compose run --rm --no-deps server grep -qxF "s3.secretKey.0=$secret" etc/conf/server.properties
           rm -rf etc/conf/private_key.der etc/logs
+          git checkout -- etc/conf/server.properties
 
           docker compose up -d server
           wait_for_server
