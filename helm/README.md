@@ -456,6 +456,18 @@ not set
 			<td>Tag for the create users job image, pinned by digest</td>
 		</tr>
 		<tr>
+			<td>server.createUsersJob.resources</td>
+			<td>object</td>
+			<td><pre lang="">
+not set
+</pre>
+</td>
+			<td>Resources for the create users job container
+
+[Kubernetes docs](https://kubernetes.io/docs/concepts/configuration/manage-resources-containers/)
+</td>
+		</tr>
+		<tr>
 			<td>server.createUsersJob.ttlSecondsAfterFinished</td>
 			<td>int</td>
 			<td><pre lang="">
@@ -1060,6 +1072,18 @@ not set
 </pre>
 </td>
 			<td>Tag for the render config container, pinned by digest</td>
+		</tr>
+		<tr>
+			<td>server.deployment.initContainer.resources</td>
+			<td>object</td>
+			<td><pre lang="">
+not set
+</pre>
+</td>
+			<td>Resources for the render config init container
+
+[Kubernetes docs](https://kubernetes.io/docs/concepts/configuration/manage-resources-containers/)
+</td>
 		</tr>
 		<tr>
 			<td>server.deployment.initContainer.securityContext</td>

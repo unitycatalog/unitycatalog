@@ -481,6 +481,14 @@ server:
       #
       securityContext:
 
+      # -- (object) Resources for the render config init container
+      # @default -- not set
+      # @raw
+      #
+      # [Kubernetes docs](https://kubernetes.io/docs/concepts/configuration/manage-resources-containers/)
+      #
+      resources:
+
     image:
       # -- (string) Repository for the server image
       repository: unitycatalog/unitycatalog
@@ -752,6 +760,14 @@ server:
     # [Kubernetes docs](https://kubernetes.io/docs/concepts/workloads/controllers/jobs-run-to-completion/)
     #
     backoffLimit: 5
+
+    # -- (object) Resources for the create users job container
+    # @default -- not set
+    # @raw
+    #
+    # [Kubernetes docs](https://kubernetes.io/docs/concepts/configuration/manage-resources-containers/)
+    #
+    resources:
 
   jwtKeypairSecret:
     # -- (string) Name of the keypair secret for JWT signing

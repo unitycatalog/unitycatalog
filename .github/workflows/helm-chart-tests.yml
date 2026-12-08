@@ -289,15 +289,6 @@ jobs:
           grep -qF -- '- --upgrade-schema' <<<"$upgrade"
           grep -qF -- 'mountPath: /home/unitycatalog/etc/conf' <<<"$upgrade"
           grep -qF -- 'name: db-volume' <<<"$upgrade"
-          # server.deployment.resources sizes the server and the upgrade-schema container, which runs the same JVM.
-          ! grep -qF 'resources:' <<<"$out" || exit 1
-          out="$(helm template uc helm --show-only templates/server/deployment.yaml \
-            --set server.deployment.resources.requests.cpu=500m --set server.deployment.resources.limits.memory=2Gi)"
-          expected=$'          resources:\n            limits:\n              memory: 2Gi\n            requests:\n              cpu: 500m'
-          server="$(sed -n '/^        - name: server$/,/^          volumeMounts:/p' <<<"$out")"
-          upgrade="$(sed -n '/^        - name: upgrade-schema$/,/^      containers:/p' <<<"$out")"
-          [ "$(grep -A4 '^          resources:$' <<<"$server")" = "$expected" ]
-          [ "$(grep -A4 '^          resources:$' <<<"$upgrade")" = "$expected" ]
           # The init container points the server at the key in the Secret mount, and the server mounts it.
           init="$(sed -n '/^        - name: init$/,/^        - name: upgrade-schema$/p' <<<"$out")"
           grep -qF "printf '\nserver.token-signing-private-key-file=%s\n' \"\$PRIVATE_KEY\" >> /home/unitycatalog/etc/conf/server.properties" \
@@ -313,6 +304,28 @@ jobs:
           done
           server="$(sed -n '/^        - name: server$/,/^      volumes:$/p' <<<"$out")"
           grep -A1 -- '- name: jwt-key-volume$' <<<"$server" | grep -qF 'mountPath: /home/unitycatalog/etc/confJwtKey'
+          # Each resources value sizes its own containers. The upgrade-schema container runs the server's JVM.
+          render_resources() {
+            helm template uc helm --show-only templates/server/deployment.yaml --show-only templates/server/create-users-job.yaml \
+              --set auth.enabled=true --set 'auth.users[0].email=admin@example.com' "$@"
+          }
+          container_resources() {
+            yq -o=json --indent 0 "select(.kind == \"$1\") | .spec.template.spec.$2[] | select(.name == \"$3\") | .resources" \
+              <<<"$res_out"
+          }
+          check_resources() {
+            [ "$(container_resources Deployment initContainers init)" = "$1" ]
+            [ "$(container_resources Deployment initContainers upgrade-schema)" = "$2" ]
+            [ "$(container_resources Deployment containers server)" = "$2" ]
+            [ "$(container_resources Job containers create-users)" = "$3" ]
+          }
+          res_out="$(render_resources)"
+          check_resources null null null
+          res_out="$(render_resources --set server.deployment.initContainer.resources.requests.cpu=50m \
+            --set server.deployment.resources.requests.cpu=500m --set server.deployment.resources.limits.memory=2Gi \
+            --set server.createUsersJob.resources.limits.memory=64Mi)"
+          check_resources '{"requests":{"cpu":"50m"}}' '{"limits":{"memory":"2Gi"},"requests":{"cpu":"500m"}}' \
+            '{"limits":{"memory":"64Mi"}}'
           # An in-memory database keeps the init container: --upgrade-schema succeeds on it without doing anything.
           for override in 'server.env=test' 'server.env: prod'$'\n''server.env=test'; do
             out="$(helm template uc helm --show-only templates/server/deployment.yaml --set-string "server.config.override=$override")"
