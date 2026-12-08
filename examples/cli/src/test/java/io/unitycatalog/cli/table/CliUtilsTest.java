@@ -14,7 +14,9 @@ import io.unitycatalog.cli.delta.DeltaKernelWriteUtils;
 import io.unitycatalog.cli.utils.CliUtils;
 import io.unitycatalog.client.model.ColumnInfo;
 import io.unitycatalog.client.model.ColumnTypeName;
+import io.unitycatalog.client.model.FunctionParameterInfo;
 import java.util.List;
+import org.json.JSONObject;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
@@ -91,18 +93,69 @@ public class CliUtilsTest {
   }
 
   @Test
-  public void testParseNonDecimalColumnsStaysLenient() {
-    assertThat(CliUtils.parseColumns("id INT name STRING, "))
-        .extracting(ColumnInfo::getName, ColumnInfo::getTypeText)
-        .containsExactly(tuple("id", "int"), tuple("name", "string"));
-    assertThat(CliUtils.parseColumns("a INT (5), b INT(), c DECIMAL extra"))
-        .extracting(
-            ColumnInfo::getName,
-            ColumnInfo::getTypeText,
-            ColumnInfo::getTypePrecision,
-            ColumnInfo::getTypeScale)
+  public void testParseColumnsKeepsEveryColumnNameExactly() {
+    List<ColumnInfo> columns =
+        CliUtils.parseColumns("café STRING, first-name  STRING,id INT, a INT (5), b INT()");
+    assertThat(columns)
+        .extracting(ColumnInfo::getName, ColumnInfo::getTypeText, ColumnInfo::getPosition)
         .containsExactly(
-            tuple("a", "int", 0, 0), tuple("b", "int", 0, 0), tuple("c", "decimal(10,0)", 10, 0));
+            tuple("café", "string", 0),
+            tuple("first-name", "string", 1),
+            tuple("id", "int", 2),
+            tuple("a", "int", 3),
+            tuple("b", "int", 4));
+    assertThat(DeltaKernelUtils.getSchema(columns.subList(0, 3)).fieldNames())
+        .containsExactly("café", "first-name", "id");
+  }
+
+  @ParameterizedTest
+  @ValueSource(
+      strings = {
+        "id INT NOT NULL, name STRING",
+        "id INT COMMENT 'key', name STRING",
+        "id INT name STRING",
+        "tags ARRAY<STRING>",
+        "tags ARRAY",
+        "attrs MAP",
+        "point STRUCT",
+        "id INT, , name STRING",
+        "id INT, ",
+        "id",
+        "c DECIMAL extra",
+        "full name STRING",
+        "id INT, name$ STRING"
+      })
+  public void testParseColumnsRejectsSpecsItCannotFullyParse(String columns) {
+    assertThatThrownBy(() -> CliUtils.parseColumns(columns))
+        .isInstanceOf(IllegalArgumentException.class)
+        .hasMessageStartingWith("Invalid column definition");
+  }
+
+  @Test
+  public void testParseInputParamsUsesTheColumnSpecParser() {
+    JSONObject json =
+        new JSONObject().put("input_params", "amount DECIMAL(10,2),  first-name STRING");
+    assertThat(CliUtils.parseInputParams(json).getParameters())
+        .extracting(
+            FunctionParameterInfo::getName,
+            FunctionParameterInfo::getTypeName,
+            FunctionParameterInfo::getTypeText,
+            FunctionParameterInfo::getTypePrecision,
+            FunctionParameterInfo::getTypeScale,
+            FunctionParameterInfo::getPosition)
+        .containsExactly(
+            tuple("amount", ColumnTypeName.DECIMAL, "decimal(10,2)", 10, 2, 0),
+            tuple("first-name", ColumnTypeName.STRING, "string", 0, 0, 1));
+    assertThat(json.has("input_params")).isFalse();
+  }
+
+  @ParameterizedTest
+  @ValueSource(strings = {"x INT NOT NULL", "x INT y INT", "x", "x INT,", "x ARRAY<INT>"})
+  public void testParseInputParamsRejectsSpecsItCannotFullyParse(String inputParams) {
+    JSONObject json = new JSONObject().put("input_params", inputParams);
+    assertThatThrownBy(() -> CliUtils.parseInputParams(json))
+        .isInstanceOf(IllegalArgumentException.class)
+        .hasMessageStartingWith("Invalid column definition");
   }
 
   @Test
