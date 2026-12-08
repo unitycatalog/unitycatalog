@@ -45,24 +45,30 @@ still works.
 
 # Create a storage credential
 
-Create an `s3_compatible_access_key` credential with the access key pair:
+Create an `s3_compatible_access_key` credential with the access key pair and a role to assume:
 
 ```sh
 bin/uc credential create \
   --name my_s3compat_cred \
   --s3_access_key_id <access_key_id> \
-  --s3_secret_access_key <secret_access_key>
+  --s3_secret_access_key <secret_access_key> \
+  --s3_role_arn <arn>
 ```
 
 Responses never return the secret access key.
 
-Optionally, add `--s3_role_arn <arn>` to make the server vend short-lived STS sessions instead of using the key
-pair: it assumes the role at the storage's STS, signing each request with the credential's own key pair, and
-narrows each session by a session policy to the requested path, when the storage enforces session policies. Some
-storage, such as MinIO and RustFS, ignores the role: its STS gives the session the key's own permissions, still
-narrowed by the session policy, but it needs an ARN-shaped value all the same. Storage without an STS service,
-such as Garage, is used without a role. Add `--s3_sts_endpoint <url>` only if the storage serves STS somewhere
-other than the endpoint of the external location covering the path.
+With `--s3_role_arn`, the server vends short-lived STS sessions narrowed to the requested path, so engines never
+receive the long-lived key pair: it assumes the role at the storage's STS, signing each request with the
+credential's own key pair, and narrows each session by a session policy, when the storage enforces session
+policies. Use a role whenever the storage has an STS service. Some storage, such as MinIO and RustFS, ignores the
+role: its STS gives the session the key's own permissions, still narrowed by the session policy, but it needs an
+ARN-shaped value all the same. Add `--s3_sts_endpoint <url>` only if the storage serves STS somewhere other than
+the endpoint of the external location covering the path.
+
+Omit `--s3_role_arn` only for storage without an STS service, such as Garage. Clients then get the location's
+settings but no keys by default, or the key pair itself, which is not scoped to the path, when the server sets
+`server.s3-compatible-storage.static-key-vending=static-key`: see
+[What clients receive](#what-clients-receive).
 
 # Create an external location
 
@@ -92,7 +98,8 @@ S3 location (see [Deploy for AWS](aws.md#create-catalog-or-schema-with-storage-l
 When an engine, such as Spark, reads or writes a path covered by the location, it asks the server for temporary
 credentials for that path. What the server vends depends on the credential and the server configuration:
 
-* **With a role on the credential:** a short-lived STS session from the storage's STS, one hour by default. The
+* **With a role on the credential, the recommended setup:** a short-lived STS session from the storage's STS, one
+  hour by default. The
   session gets the role's permissions, or, on storage that ignores the role, such as MinIO and RustFS, the key's
   own, narrowed to the requested path by a session policy. Storage that does not enforce session policies does
   not narrow the session.
@@ -105,7 +112,8 @@ credentials for that path. What the server vends depends on the credential and t
 
 In every mode the vended credentials carry the endpoint, region and addressing style of the location, so engines
 send their requests to the storage instead of AWS S3. The server's own access to the storage, for example for
-managed storage cleanup, always uses the key pair.
+managed storage cleanup, always gets usable credentials: it assumes the role like a client when the credential
+has one, and otherwise uses the key pair, even in `endpoint-only` mode, where clients get no keys.
 
 # Kubernetes
 
