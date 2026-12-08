@@ -38,6 +38,7 @@
 - Declare Gemini tools by their tool name so same-named functions can be used together by @maharanay22 in #2349
 - Keep struct definitions in Anthropic tool input schemas by @maharanay22 in #2345
 - Mark parameters without a default as required in tool schemas by @maharanay22 in #2321
+- Stop concurrent function calls on one event loop from hanging by @maharanay22 in #2468
 
 ## Unity Catalog AI 0.4.0
 
