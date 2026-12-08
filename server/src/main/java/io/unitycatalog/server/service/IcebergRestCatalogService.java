@@ -54,6 +54,8 @@ import io.unitycatalog.server.persist.dao.TableInfoDAO;
 import io.unitycatalog.server.persist.model.DeletedResource;
 import io.unitycatalog.server.persist.model.Privileges;
 import io.unitycatalog.server.persist.utils.ExternalLocationUtils;
+import io.unitycatalog.server.persist.utils.ExternalLocationUtils.RegistrationStorage;
+import io.unitycatalog.server.persist.utils.FileOperations;
 import io.unitycatalog.server.persist.utils.LocalStorageLocationValidator;
 import io.unitycatalog.server.persist.utils.PagedListingHelper;
 import io.unitycatalog.server.service.credential.CredentialContext;
@@ -66,11 +68,13 @@ import io.unitycatalog.server.service.iceberg.IcebergStagedCreateExtractor;
 import io.unitycatalog.server.service.iceberg.MetadataService;
 import io.unitycatalog.server.service.iceberg.TableConfigService;
 import io.unitycatalog.server.utils.Constants;
+import io.unitycatalog.server.utils.CooperativeDeadline;
 import io.unitycatalog.server.utils.NormalizedURL;
 import io.unitycatalog.server.utils.ServerProperties;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.HashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
@@ -94,6 +98,7 @@ import org.apache.iceberg.exceptions.CommitFailedException;
 import org.apache.iceberg.exceptions.NamespaceNotEmptyException;
 import org.apache.iceberg.exceptions.NoSuchTableException;
 import org.apache.iceberg.exceptions.NoSuchViewException;
+import org.apache.iceberg.exceptions.ServiceFailureException;
 import org.apache.iceberg.exceptions.ValidationException;
 import org.apache.iceberg.rest.Endpoint;
 import org.apache.iceberg.rest.RESTCatalogProperties;
@@ -102,6 +107,7 @@ import org.apache.iceberg.rest.RESTUtil;
 import org.apache.iceberg.rest.credentials.ImmutableCredential;
 import org.apache.iceberg.rest.requests.CreateNamespaceRequest;
 import org.apache.iceberg.rest.requests.CreateTableRequest;
+import org.apache.iceberg.rest.requests.RegisterTableRequest;
 import org.apache.iceberg.rest.requests.RenameTableRequest;
 import org.apache.iceberg.rest.requests.ReportMetricsRequest;
 import org.apache.iceberg.rest.requests.UpdateNamespacePropertiesRequest;
@@ -128,6 +134,9 @@ public class IcebergRestCatalogService extends AuthorizedService implements Regi
   /** Query-parameter spellings of a boolean, lowercased; the set Armeria itself converts. */
   private static final Set<String> BOOLEAN_SPELLINGS = Set.of("true", "false", "1", "0");
 
+  /** Stands in for the table location while a create request's metadata is validated. */
+  private static final String VALIDATION_LOCATION = "file:/unitycatalog-create-validation";
+
   private static final List<Endpoint> READ_ENDPOINTS =
       List.of(
           Endpoint.V1_LIST_NAMESPACES,
@@ -146,6 +155,7 @@ public class IcebergRestCatalogService extends AuthorizedService implements Regi
           Endpoint.V1_DELETE_NAMESPACE,
           Endpoint.V1_UPDATE_NAMESPACE,
           Endpoint.V1_CREATE_TABLE,
+          Endpoint.V1_REGISTER_TABLE,
           Endpoint.V1_UPDATE_TABLE,
           Endpoint.V1_DELETE_TABLE,
           Endpoint.create("POST", "/v1/{prefix}/namespaces/{namespace}/tables/{table}/unregister"),
@@ -158,6 +168,7 @@ public class IcebergRestCatalogService extends AuthorizedService implements Regi
   private final StagingTableRepository stagingTableRepository;
   private final TableRepository tableRepository;
   private final ExternalLocationUtils externalLocationUtils;
+  private final FileOperations fileOperations;
 
   @Override
   public ExceptionHandlerFunction exceptionHandler() {
@@ -178,6 +189,7 @@ public class IcebergRestCatalogService extends AuthorizedService implements Regi
     this.stagingTableRepository = repositories.getStagingTableRepository();
     this.tableRepository = repositories.getTableRepository();
     this.externalLocationUtils = repositories.getExternalLocationUtils();
+    this.fileOperations = repositories.getFileOperations();
   }
 
   // Config APIs
@@ -201,7 +213,12 @@ public class IcebergRestCatalogService extends AuthorizedService implements Regi
         .withOverride("prefix", PREFIX_BASE + catalog)
         .withEndpoints(
             serverProperties.isIcebergTableEnabled()
-                ? Stream.concat(READ_ENDPOINTS.stream(), WRITE_ENDPOINTS.stream()).toList()
+                ? Stream.concat(READ_ENDPOINTS.stream(), WRITE_ENDPOINTS.stream())
+                    .filter(
+                        endpoint ->
+                            endpoint != Endpoint.V1_REGISTER_TABLE
+                                || serverProperties.isManagedTableEnabled())
+                    .toList()
                 : READ_ENDPOINTS)
         .build();
   }
@@ -545,11 +562,14 @@ public class IcebergRestCatalogService extends AuthorizedService implements Regi
     SortOrder writeOrder =
         request.writeOrder() == null ? SortOrder.unsorted() : request.writeOrder();
     // Built before the location is known so that metadata Iceberg rejects leaves no staging row.
+    // Iceberg 1.12 requires a location for format v2 metadata, so a placeholder stands in;
+    // setLocation below replaces it before anything is written.
     TableMetadata withoutLocation =
         rejectInvalidMetadata(
             () ->
                 TableMetadata.newTableMetadata(
-                    request.schema(), spec, writeOrder, null, properties));
+                    request.schema(), spec, writeOrder, VALIDATION_LOCATION, properties),
+            /* retryStale= */ false);
     NormalizedURL location;
     TableType tableType;
     if (request.location() == null || request.location().isEmpty()) {
@@ -581,6 +601,9 @@ public class IcebergRestCatalogService extends AuthorizedService implements Regi
       if (tableType == TableType.EXTERNAL && ucTableExists(catalog, namespace, request.name())) {
         throw new AlreadyExistsException("Table already exists: %s.%s", namespace, request.name());
       }
+      if (tableType == TableType.EXTERNAL) {
+        stagingTableRepository.validateExternalIcebergLocation(location);
+      }
       metadataService.prepareTableLocation(tableMetadata, location);
       return LoadTableResponse.builder()
           .withTableMetadata(tableMetadata)
@@ -592,6 +615,73 @@ public class IcebergRestCatalogService extends AuthorizedService implements Regi
 
     return finalizeIcebergTableCreation(
         catalog, namespace, request.name(), tableType, tableMetadata, false);
+  }
+
+  /** Adopts an existing Iceberg table in place, including managed-table deletion semantics. */
+  @Post("/v1/catalogs/{catalog}/namespaces/{namespace}/register")
+  @ProducesJson
+  @AuthorizeExpression(AuthorizeExpressions.CREATE_STAGING_TABLE)
+  @AuthorizeResourceKey(METASTORE)
+  public LoadTableResponse registerTable(
+      @Param("catalog") @AuthorizeResourceKey(CATALOG) String catalog,
+      @Param("namespace") @AuthorizeResourceKey(SCHEMA) String namespace,
+      RegisterTableRequest request) {
+    serverProperties.checkIcebergTableEnabled();
+    serverProperties.checkManagedTableEnabled();
+    request.validate();
+    if (request.overwrite()) {
+      throw new BadRequestException("Registering with overwrite=true is not supported.");
+    }
+    schemaRepository.getSchemaIdOrThrow(catalog, namespace);
+    if (ucTableExists(catalog, namespace, request.name())) {
+      throw new AlreadyExistsException("Table already exists: %s.%s", namespace, request.name());
+    }
+    NormalizedURL metadataLocation =
+        MetadataService.registrationMetadataLocation(request.metadataLocation());
+    RegistrationStorage storage =
+        tableRepository.getIcebergRegistrationStorage(catalog, namespace, metadataLocation);
+    // The file determines the table directory, so authorize its configured boundary before I/O.
+    Map<SecurableType, UUID> resourceIds = new HashMap<>();
+    resourceIds.put(CATALOG, storage.catalogId());
+    resourceIds.put(SCHEMA, storage.schemaId());
+    storage.externalLocationId().ifPresent(id -> resourceIds.put(EXTERNAL_LOCATION, id));
+    authorizeOrThrow(AuthorizeExpressions.CREATE_STAGING_TABLE, resourceIds);
+    if (storage.externalLocationId().isPresent()) {
+      authorizeOrThrow(AuthorizeExpressions.REGISTER_ICEBERG_STORAGE, resourceIds);
+    }
+    TableMetadata metadata =
+        metadataService.readRegistrationMetadata(
+            metadataLocation,
+            storage.location(),
+            location ->
+                tableRepository.validateIcebergRegistrationStorage(
+                    catalog, namespace, location, storage),
+            root ->
+                fileOperations.getFileIO(
+                    root, READ_ONLY, tableRepository.getRegistrationLocationCredential(storage)));
+    NormalizedURL tableLocation = MetadataService.registrationMetadataLocation(metadata.location());
+    Map<String, String> config =
+        tableConfigService.getTableConfig(
+            tableLocation,
+            READ_WRITE,
+            credentialsEndpoint(catalog, namespace, request.name()),
+            tableRepository.getRegistrationLocationCredential(storage));
+    CooperativeDeadline.checkRequestCancelled();
+    TableInfo tableInfo =
+        tableRepository.registerTableForIceberg(
+            new CreateTable()
+                .name(request.name())
+                .catalogName(catalog)
+                .schemaName(namespace)
+                .tableType(TableType.MANAGED)
+                .dataSourceFormat(DataSourceFormat.ICEBERG)
+                .columns(IcebergSchemaConverter.toColumnInfos(metadata.schema()))
+                .storageLocation(tableLocation.toString())
+                .properties(metadata.properties()),
+            metadataLocation,
+            storage);
+    initializeBasicAuthorization(tableInfo.getTableId());
+    return LoadTableResponse.builder().withTableMetadata(metadata).addAllConfig(config).build();
   }
 
   /**
@@ -627,6 +717,9 @@ public class IcebergRestCatalogService extends AuthorizedService implements Regi
             .columns(IcebergSchemaConverter.toColumnInfos(committed.schema()))
             .storageLocation(committed.location())
             .properties(committed.properties());
+    if (tableType == TableType.EXTERNAL) {
+      stagingTableRepository.validateExternalIcebergLocation(tableLocation);
+    }
     metadataService.writeTableMetadata(committed, metadataLocation, tableLocation);
     TableInfo tableInfo;
     try {
@@ -699,17 +792,16 @@ public class IcebergRestCatalogService extends AuthorizedService implements Regi
       throw new BadRequestException(e, "Invalid table requirement: %s", e.getMessage());
     }
 
-    TableMetadata updatedWithoutLocation;
+    // Outside rejectInvalidMetadata: stored metadata Iceberg cannot update is a server error, not
+    // the caller's. Iceberg's message names internal classes, so the response leaves it out.
+    TableMetadata.Builder builder;
     try {
-      updatedWithoutLocation = applyUpdates(TableMetadata.buildFrom(base), request);
-    } catch (RetryableValidationException e) {
-      // The update carries table state, such as a sequence number, that another commit has moved
-      // past since the caller read the table. A CommitFailedException makes an Iceberg client
-      // refresh and retry, as Iceberg's reference catalog answers it.
-      throw new CommitFailedException(e, "Validation failed, please retry: %s", e.getMessage());
-    } catch (ValidationException | IllegalStateException e) {
-      throw invalidMetadata(e);
+      builder = TableMetadata.buildFrom(base);
+    } catch (IllegalStateException e) {
+      throw new ServiceFailureException(e, "Could not update this table");
     }
+    TableMetadata updatedWithoutLocation =
+        rejectInvalidMetadata(() -> applyUpdates(builder, request), /* retryStale= */ true);
     if (updatedWithoutLocation.changes().isEmpty()) {
       // No-op update: requirements were validated, but there is no new metadata file or DAO write.
       return LoadTableResponse.builder()
@@ -805,24 +897,34 @@ public class IcebergRestCatalogService extends AuthorizedService implements Regi
   }
 
   /**
-   * Builds table metadata from a request, answering metadata Iceberg rejects as a bad request. Only
-   * metadata built from the request goes through this: metadata read from storage that fails
-   * validation is a server error, not the caller's.
+   * Builds table metadata from a request, answering metadata Iceberg rejects as a bad request.
+   * Stored metadata Iceberg cannot start an update from is answered as a server error before this
+   * runs. A defect in stored metadata that Iceberg finds only together with the request's updates
+   * is still answered here, as a bad request.
    *
    * @param build builds the metadata from the request
+   * @param retryStale whether a {@link RetryableValidationException} asks the caller to retry: the
+   *     request carries table state, such as a sequence number, that another commit has moved past
+   *     since the caller read the table. A {@link CommitFailedException} makes an Iceberg client
+   *     refresh and retry, as Iceberg's reference catalog answers it.
    * @return the metadata {@code build} returns
-   * @throws BadRequestException if Iceberg rejects the metadata, with that rejection as its cause
+   * @throws CommitFailedException if {@code retryStale} is set and Iceberg rejects the metadata as
+   *     stale
+   * @throws BadRequestException if Iceberg rejects the metadata otherwise, with that rejection as
+   *     its cause
    */
-  private static TableMetadata rejectInvalidMetadata(Supplier<TableMetadata> build) {
+  private static TableMetadata rejectInvalidMetadata(
+      Supplier<TableMetadata> build, boolean retryStale) {
     try {
       return build.get();
     } catch (ValidationException | IllegalStateException e) {
-      throw invalidMetadata(e);
+      // Catching every IllegalStateException is deliberate: Iceberg throws no narrower type for a
+      // column type or default value the format version does not support, such as a v2 variant.
+      if (retryStale && e instanceof RetryableValidationException) {
+        throw new CommitFailedException(e, "Validation failed, please retry: %s", e.getMessage());
+      }
+      throw new BadRequestException(e, "Invalid table metadata: %s", e.getMessage());
     }
-  }
-
-  private static BadRequestException invalidMetadata(RuntimeException rejection) {
-    return new BadRequestException(rejection, "Invalid table metadata: %s", rejection.getMessage());
   }
 
   /**
@@ -927,7 +1029,8 @@ public class IcebergRestCatalogService extends AuthorizedService implements Regi
     // buildFromEmpty(int) seeds the requested version; the no-arg overload uses the default.
     TableMetadata.Builder builder =
         formatVersion.map(TableMetadata::buildFromEmpty).orElseGet(TableMetadata::buildFromEmpty);
-    TableMetadata tableMetadata = rejectInvalidMetadata(() -> applyUpdates(builder, request));
+    TableMetadata tableMetadata =
+        rejectInvalidMetadata(() -> applyUpdates(builder, request), /* retryStale= */ false);
     if (tableMetadata.location() == null || tableMetadata.location().isEmpty()) {
       throw new BadRequestException(
           "Create commit for %s must include a set-location update", fullName);

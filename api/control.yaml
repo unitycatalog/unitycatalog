@@ -22,7 +22,7 @@ paths:
             schema:
               $ref: '#/components/schemas/UserResource'
       responses:
-        '200':
+        '201':
           description: The new user was successfully created.
           content:
             application/scim+json:

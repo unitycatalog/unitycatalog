@@ -24,14 +24,19 @@ import io.unitycatalog.server.model.TableType;
 import io.unitycatalog.server.model.UpdateTable;
 import io.unitycatalog.server.observability.TableMetrics;
 import io.unitycatalog.server.observability.UnityCatalogMetrics;
+import io.unitycatalog.server.persist.dao.CatalogInfoDAO;
 import io.unitycatalog.server.persist.dao.ColumnInfoDAO;
+import io.unitycatalog.server.persist.dao.CredentialDAO;
 import io.unitycatalog.server.persist.dao.DeltaCommitDAO;
 import io.unitycatalog.server.persist.dao.DependencyDAO;
+import io.unitycatalog.server.persist.dao.ExternalLocationDAO;
 import io.unitycatalog.server.persist.dao.PropertyDAO;
 import io.unitycatalog.server.persist.dao.SchemaInfoDAO;
 import io.unitycatalog.server.persist.dao.StagingTableDAO;
 import io.unitycatalog.server.persist.dao.TableInfoDAO;
 import io.unitycatalog.server.persist.utils.ExternalLocationUtils;
+import io.unitycatalog.server.persist.utils.ExternalLocationUtils.LocationCredential;
+import io.unitycatalog.server.persist.utils.ExternalLocationUtils.RegistrationStorage;
 import io.unitycatalog.server.persist.utils.PagedListingHelper;
 import io.unitycatalog.server.persist.utils.RepositoryUtils;
 import io.unitycatalog.server.persist.utils.TransactionManager;
@@ -41,10 +46,12 @@ import io.unitycatalog.server.service.delta.DeltaUpdateTableMapper;
 import io.unitycatalog.server.service.delta.UcManagedDeltaContract;
 import io.unitycatalog.server.utils.ColumnUtils;
 import io.unitycatalog.server.utils.Constants;
+import io.unitycatalog.server.utils.CooperativeDeadline;
 import io.unitycatalog.server.utils.IdentityUtils;
 import io.unitycatalog.server.utils.NormalizedURL;
 import io.unitycatalog.server.utils.ServerProperties;
 import io.unitycatalog.server.utils.ValidationUtils;
+import java.sql.Connection;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.Date;
@@ -794,6 +801,165 @@ public class TableRepository {
         (session, dao, tableInfo) -> tableInfo);
   }
 
+  /** Resolves an unused registration path to configured storage before any file is read. */
+  public RegistrationStorage getIcebergRegistrationStorage(
+      String catalog, String schema, NormalizedURL path) {
+    return TransactionManager.executeWithTransaction(
+        sessionFactory,
+        session -> resolveRegistrationStorage(session, catalog, schema, path),
+        "Failed to resolve Iceberg registration storage",
+        /* readOnly= */ true);
+  }
+
+  /** Rechecks a captured boundary; a removed namespace or location requires a new attempt. */
+  public void validateIcebergRegistrationStorage(
+      String catalog, String schema, NormalizedURL path, RegistrationStorage expected) {
+    TransactionManager.executeWithTransaction(
+        sessionFactory,
+        session -> {
+          validateRegistrationStorage(session, catalog, schema, path, expected);
+          return null;
+        },
+        "Failed to recheck Iceberg registration storage",
+        /* readOnly= */ true);
+  }
+
+  private void validateRegistrationStorage(
+      Session session,
+      String catalog,
+      String schema,
+      NormalizedURL path,
+      RegistrationStorage expected) {
+    String message = "The registration storage boundary changed; retry the request.";
+    try {
+      requireRegistrationBinding(
+          expected.equals(resolveRegistrationStorage(session, catalog, schema, path)), message);
+    } catch (BaseException e) {
+      if (e.getErrorCode() == ErrorCode.CATALOG_NOT_FOUND
+          || e.getErrorCode() == ErrorCode.SCHEMA_NOT_FOUND
+          || e.getErrorCode() == ErrorCode.PERMISSION_DENIED
+          || e.getErrorCode() == ErrorCode.NOT_FOUND) {
+        throw new BaseException(ErrorCode.UNAVAILABLE, message, e);
+      }
+      throw e;
+    }
+  }
+
+  private RegistrationStorage resolveRegistrationStorage(
+      Session session, String catalog, String schema, NormalizedURL path) {
+    return ExternalLocationUtils.resolveRegistrationStorage(
+        session,
+        RepositoryUtils.getCatalogAndSchemaDaoOrThrow(session, catalog, schema),
+        path,
+        Optional.ofNullable(serverProperties.get(ServerProperties.Property.TABLE_STORAGE_ROOT))
+            .map(NormalizedURL::from),
+        Optional.ofNullable(serverProperties.get(ServerProperties.Property.MODEL_STORAGE_ROOT))
+            .map(NormalizedURL::from));
+  }
+
+  /**
+   * Loads the checked credential snapshot in a short transaction. Storage operations use the
+   * detached snapshot after the connection is released; insertion checks the binding again.
+   *
+   * @param storage the boundary and identities captured before registration reads storage
+   * @return the detached location and credential, or empty for local storage or per-bucket
+   *     configuration
+   * @throws BaseException if the captured external location or credential binding changed
+   */
+  public Optional<LocationCredential> getRegistrationLocationCredential(
+      RegistrationStorage storage) {
+    if (storage.credential().isEmpty()) {
+      return Optional.empty();
+    }
+    return TransactionManager.executeWithTransaction(
+        sessionFactory,
+        session -> {
+          Optional<LocationCredential> credential = lockRegistrationCredential(session, storage);
+          CooperativeDeadline.checkRequestCancelled();
+          return credential;
+        },
+        "Failed to bind registration storage",
+        /* readOnly= */ false,
+        Optional.of(TRANSACTION_READ_COMMITTED));
+  }
+
+  private static void requireRegistrationBinding(boolean condition, String message) {
+    if (!condition) {
+      throw new BaseException(ErrorCode.UNAVAILABLE, message);
+    }
+  }
+
+  private static Optional<LocationCredential> lockRegistrationCredential(
+      Session session, RegistrationStorage storage) {
+    return storage
+        .credential()
+        .map(
+            expected -> {
+              ExternalLocationDAO location =
+                  RepositoryUtils.getForUpdate(
+                      session, ExternalLocationDAO.class, expected.locationId());
+              requireRegistrationBinding(
+                  location != null
+                      && expected.location().equals(NormalizedURL.from(location.getUrl()))
+                      && expected.credentialId().equals(location.getCredentialId())
+                      && Objects.equals(expected.endpoint(), location.getEndpoint())
+                      && Objects.equals(
+                          expected.pathStyleAccess(), location.getS3PathStyleAccess()),
+                  "The registration storage credential changed; retry the request.");
+              CredentialDAO credential =
+                  RepositoryUtils.getForUpdate(
+                      session, CredentialDAO.class, expected.credentialId());
+              requireRegistrationBinding(
+                  credential != null
+                      && expected.fingerprint().equals(credential.getCredentialFingerprint()),
+                  "The registration storage credential changed; retry the request.");
+              return new LocationCredential(location, credential);
+            });
+  }
+
+  private static UUID lockRegistrationNamespace(
+      Session session, String catalogName, String schemaName, RegistrationStorage storage) {
+    CatalogInfoDAO catalog =
+        RepositoryUtils.getForUpdate(session, CatalogInfoDAO.class, storage.catalogId());
+    SchemaInfoDAO schema =
+        RepositoryUtils.getForUpdate(session, SchemaInfoDAO.class, storage.schemaId());
+    requireRegistrationBinding(
+        catalog != null
+            && schema != null
+            && catalogName.equals(catalog.getName())
+            && schemaName.equals(schema.getName())
+            && storage.catalogId().equals(schema.getCatalogId()),
+        "The registration namespace changed; retry the request.");
+    return schema.getId();
+  }
+
+  /**
+   * Adopts existing Iceberg storage as a managed table. The transaction rechecks the authorized
+   * boundary and path overlaps while holding the lock shared with table creation.
+   */
+  public TableInfo registerTableForIceberg(
+      CreateTable createTable, NormalizedURL metadataLocation, RegistrationStorage storage) {
+    ValidationUtils.checkArgument(
+        createTable.getTableType() == TableType.MANAGED
+            && createTable.getDataSourceFormat() == DataSourceFormat.ICEBERG,
+        "Registration requires a managed Iceberg table.");
+    for (String key : createTable.getProperties().keySet()) {
+      ValidationUtils.checkArgument(
+          key.codePointCount(0, key.length()) <= PropertyDAO.MAX_KEY_LENGTH,
+          "Iceberg property keys cannot be longer than %s characters.",
+          PropertyDAO.MAX_KEY_LENGTH);
+    }
+    TableInfo result =
+        persistTable(
+            createTable,
+            Optional.empty(),
+            Optional.of(metadataLocation),
+            Optional.of(storage),
+            (session, dao, tableInfo) -> tableInfo);
+    tableMetrics.recordTableCreated();
+    return result;
+  }
+
   /**
    * Create a table and return the UC Delta API {@link DeltaLoadTableResponse} in a single
    * transaction. The DAO persisted during create is the same one used to build the response, so
@@ -845,7 +1011,9 @@ public class TableRepository {
       Optional<DeltaUniformUtils.UniformIcebergFields> uniformFields,
       Optional<NormalizedURL> nativeIcebergMetadataLocation,
       CreateResultMapper<T> mapper) {
-    T result = persistTable(createTable, uniformFields, nativeIcebergMetadataLocation, mapper);
+    T result =
+        persistTable(
+            createTable, uniformFields, nativeIcebergMetadataLocation, Optional.empty(), mapper);
     tableMetrics.recordTableCreated();
     return result;
   }
@@ -854,6 +1022,7 @@ public class TableRepository {
       CreateTable createTable,
       Optional<DeltaUniformUtils.UniformIcebergFields> uniformFields,
       Optional<NormalizedURL> nativeIcebergMetadataLocation,
+      Optional<RegistrationStorage> registrationStorage,
       CreateResultMapper<T> mapper) {
     ValidationUtils.validateSqlObjectName(createTable.getName());
     String callerId = IdentityUtils.findPrincipalEmailAddress();
@@ -863,7 +1032,11 @@ public class TableRepository {
     // rule decided in the create branches below, and those checks must be the ones that reject the
     // request so the caller gets INVALID_ARGUMENT instead of an NPE here.
     List<ColumnInfo> columnInfos = Optional.ofNullable(createTable.getColumns()).orElse(List.of());
-    columnInfos.forEach(c -> ColumnUtils.validateTypeJson(c, format));
+    columnInfos.forEach(
+        c -> {
+          ColumnUtils.validateTypeJson(c, format);
+          ColumnUtils.validateRequiredFields(c);
+        });
     Long createTime = System.currentTimeMillis();
     String fullName = getTableFullName(createTable);
     LOGGER.debug("Creating table: {}", fullName);
@@ -871,12 +1044,21 @@ public class TableRepository {
     return TransactionManager.executeWithTransaction(
         sessionFactory,
         session -> {
+          if (createTable.getStorageLocation() != null) {
+            ExternalLocationUtils.lockStorageAllocation(session);
+          }
+          if (registrationStorage.isPresent()) {
+            CooperativeDeadline.checkRequestCancelled();
+          }
           String catalogName = createTable.getCatalogName();
           String schemaName = createTable.getSchemaName();
           UUID schemaId =
-              repositories
-                  .getSchemaRepository()
-                  .getSchemaIdOrThrow(session, catalogName, schemaName);
+              registrationStorage.isPresent()
+                  ? lockRegistrationNamespace(
+                      session, catalogName, schemaName, registrationStorage.get())
+                  : repositories
+                      .getSchemaRepository()
+                      .getSchemaIdOrThrow(session, catalogName, schemaName);
 
           // Check if table already exists
           TableInfoDAO existingTable =
@@ -888,7 +1070,7 @@ public class TableRepository {
           TableType tableType = Objects.requireNonNull(createTable.getTableType());
           // `tableUUID` is the table's primary key. The shape is uniform across the three
           // creatable branches (external, managed, metric view); the only divergence is the
-          // source of the UUID (random for external/metric-view, staging-table id for managed).
+          // source of the UUID (the staging id for staged creates, otherwise a new UUID).
           // The string form is generated exactly once below at `tableInfo.tableId(...)`.
           UUID tableUUID;
           NormalizedURL storageLocation;
@@ -899,6 +1081,7 @@ public class TableRepository {
                 "External table storage location must include a non-empty path prefix: %s",
                 createTable.getStorageLocation());
             ExternalLocationUtils.validateNotOverlapWithManagedStorage(session, storageLocation);
+            ExternalLocationUtils.validateNotOverlapWithRegisteredTables(session, storageLocation);
             tableUUID = UUID.randomUUID();
           } else if (tableType == TableType.MANAGED) {
             storageLocation = NormalizedURL.from(createTable.getStorageLocation());
@@ -909,13 +1092,28 @@ public class TableRepository {
                   ErrorCode.INVALID_ARGUMENT,
                   "Managed table creation is only supported for Delta and Iceberg formats.");
             }
-            // Find and commit the staging table with the same staging location. This single
-            // transaction validates ownership and prevents a staging location from being reused.
-            StagingTableDAO stagingTableDAO =
-                repositories
-                    .getStagingTableRepository()
-                    .commitStagingTable(session, callerId, storageLocation);
-            tableUUID = stagingTableDAO.getId();
+            if (registrationStorage.isPresent()) {
+              lockRegistrationCredential(session, registrationStorage.get());
+              registrationStorage
+                  .get()
+                  .externalLocationId()
+                  .ifPresent(
+                      id ->
+                          requireRegistrationBinding(
+                              RepositoryUtils.getForUpdate(session, ExternalLocationDAO.class, id)
+                                  != null,
+                              "The registration storage boundary changed; retry the request."));
+              validateRegistrationStorage(
+                  session, catalogName, schemaName, storageLocation, registrationStorage.get());
+              tableUUID = UUID.randomUUID();
+            } else {
+              // Commit the caller's staging table in the same transaction to prevent reuse.
+              StagingTableDAO stagingTableDAO =
+                  repositories
+                      .getStagingTableRepository()
+                      .commitStagingTable(session, callerId, storageLocation);
+              tableUUID = stagingTableDAO.getId();
+            }
             if (createTable.getDataSourceFormat() == DataSourceFormat.DELTA) {
               // MANAGED tables (created via either UC REST or Delta REST) must carry UC_TABLE_ID
               // in their properties, matching the staging UUID. UC has the staging UUID as the
@@ -980,9 +1178,14 @@ public class TableRepository {
           DeltaUniformUtils.applyToDao(tableInfoDAO, uniformFields);
           nativeIcebergMetadataLocation.ifPresent(
               location -> tableInfoDAO.setIcebergMetadataLocation(location.toString()));
+          registrationStorage.ifPresent(
+              storage -> tableInfoDAO.setRegistrationStorageRoot(storage.location().toString()));
+          if (registrationStorage.isPresent()) {
+            CooperativeDeadline.checkRequestCancelled();
+          }
           session.persist(tableInfoDAO);
-          if (tableType != TableType.MANAGED) {
-            // Managed tables retain the owner grant saved when their staging table was created.
+          if (tableType != TableType.MANAGED || registrationStorage.isPresent()) {
+            // Only staged managed creates already have a persisted owner grant.
             repositories
                 .getOwnershipRepository()
                 .initializeOwner(session, tableUUID, callerId, schemaId);
@@ -1006,7 +1209,8 @@ public class TableRepository {
           return mapper.apply(session, tableInfoDAO, tableInfo);
         },
         "Error creating table: " + fullName,
-        /* readOnly= */ false);
+        /* readOnly= */ false,
+        Optional.of(Connection.TRANSACTION_READ_COMMITTED));
   }
 
   @FunctionalInterface
@@ -1432,10 +1636,11 @@ public class TableRepository {
           .getStorageCleanupTaskRepository()
           .create(
               session,
-              ManagedResourceType.TABLE,
+              ManagedResourceType.forTable(tableInfoDAO),
               tableInfoDAO.getId(),
               tableInfoDAO.getName(),
-              tableInfoDAO.getUrl());
+              tableInfoDAO.getUrl())
+          .setStorageRoot(tableInfoDAO.getRegistrationStorageRoot());
       repositories
           .getDeltaCommitRepository()
           .permanentlyDeleteTableCommits(session, tableInfoDAO.getId());
