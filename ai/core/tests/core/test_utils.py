@@ -566,6 +566,86 @@ def test_param_info_to_pydantic_type_with_sql_null():
     assert "Default: NULL" in result.description
 
 
+NULL_DEFAULT_TYPES = [
+    ("STRING", "string", "string", "Ann"),
+    ("INT", "int", "integer", 3),
+    ("DATE", "date", "date", "2024-01-02"),
+    (
+        "ARRAY",
+        "array<int>",
+        {"type": "array", "elementType": "integer", "containsNull": True},
+        [1, 2],
+    ),
+    (
+        "STRUCT",
+        "struct<a:int>",
+        {
+            "type": "struct",
+            "fields": [{"name": "a", "type": "integer", "nullable": True, "metadata": {}}],
+        },
+        {"a": 1},
+    ),
+]
+
+
+def typed_param(type_name, type_text, type_json, nullable, parameter_default):
+    return {
+        "name": "x",
+        "type_text": type_text,
+        "type_json": json.dumps(
+            {"name": "x", "type": type_json, "nullable": nullable, "metadata": {}}
+        ),
+        "type_name": type_name,
+        "position": 0,
+        "parameter_type": "PARAM",
+        "parameter_default": parameter_default,
+    }
+
+
+def schema_allows_null(property_schema):
+    return {"type": "null"} in property_schema.get("anyOf", [property_schema])
+
+
+@pytest.mark.parametrize("strict", [False, True])
+@pytest.mark.parametrize("parameter_default", ["NULL", "null", " Null "])
+@pytest.mark.parametrize(("type_name", "type_text", "type_json", "value"), NULL_DEFAULT_TYPES)
+def test_generate_function_input_params_schema_null_default_accepts_null(
+    type_name, type_text, type_json, value, parameter_default, strict
+):
+    function_info = generate_function_info(
+        [typed_param(type_name, type_text, type_json, True, parameter_default)]
+    )
+    model = generate_function_input_params_schema(function_info, strict=strict).pydantic_model
+
+    assert schema_allows_null(model.model_json_schema()["properties"]["x"])
+    assert model(x=None).x is None
+    assert model().x is None
+    assert model(x=value).x is not None
+
+
+@pytest.mark.parametrize(("type_name", "type_text", "type_json", "value"), NULL_DEFAULT_TYPES)
+def test_generate_function_input_params_schema_non_null_default_rejects_null(
+    type_name, type_text, type_json, value
+):
+    function_info = generate_function_info(
+        [typed_param(type_name, type_text, type_json, True, json.dumps(value))]
+    )
+    model = generate_function_input_params_schema(function_info).pydantic_model
+
+    assert not schema_allows_null(model.model_json_schema()["properties"]["x"])
+    with pytest.raises(ValidationError, match="x"):
+        model(x=None)
+
+
+def test_param_info_to_pydantic_type_binary_null_default_accepts_null_and_base64():
+    param_info = FunctionParameterInfo(**typed_param("BINARY", "binary", "binary", True, "NULL"))
+
+    field_type = param_info_to_pydantic_type(param_info).pydantic_type
+
+    assert TypeAdapter(field_type).validate_python(None) is None
+    assert TypeAdapter(field_type).validate_python("YWJjZA==") == b"abcd"
+
+
 def test_param_info_to_pydantic_type_invalid_json():
     param_info = FunctionParameterInfo(
         name="non_json_param",

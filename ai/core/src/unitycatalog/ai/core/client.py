@@ -32,7 +32,10 @@ from unitycatalog.ai.core.utils.callable_utils_oss import (
     generate_wrapped_function_info,
 )
 from unitycatalog.ai.core.utils.execution_utils import ExecutionMode, load_function_from_string
-from unitycatalog.ai.core.utils.function_processing_utils import process_function_parameter_defaults
+from unitycatalog.ai.core.utils.function_processing_utils import (
+    is_null_default,
+    process_function_parameter_defaults,
+)
 from unitycatalog.ai.core.utils.type_utils import (
     column_type_to_python_type,
     is_value_of_column_type,
@@ -1063,7 +1066,7 @@ class UnitycatalogFunctionClient(BaseFunctionClient):
 
     @override
     def _validate_param_type(self, value: Any, param_info: FunctionParameterInfo) -> None:
-        if value is None and param_info.parameter_default == "NULL":
+        if value is None and is_null_default(param_info.parameter_default):
             return
 
         value_python_type = column_type_to_python_type(

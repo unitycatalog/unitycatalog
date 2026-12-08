@@ -949,6 +949,40 @@ async def test_validate_input_params_rejects_bool_for_floating_point_types(
         )
 
 
+def string_param_infos(parameter_default: Optional[str]) -> FunctionParameterInfos:
+    return FunctionParameterInfos(
+        parameters=[
+            FunctionParameterInfo(
+                name="nick",
+                type_name="STRING",
+                type_text="string",
+                type_json='{"name":"nick","type":"string","nullable":true,"metadata":{}}',
+                position=0,
+                parameter_default=parameter_default,
+            )
+        ]
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("parameter_default", ["NULL", "null", " Null "])
+async def test_validate_input_params_accepts_none_for_null_default(
+    validation_client, parameter_default
+):
+    validation_client.validate_input_params(string_param_infos(parameter_default), {"nick": None})
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("parameter_default", [None, "'NULL'"])
+async def test_validate_input_params_rejects_none_without_null_default(
+    validation_client, parameter_default
+):
+    with pytest.raises(ValueError, match="Parameter nick should be of type .*STRING"):
+        validation_client.validate_input_params(
+            string_param_infos(parameter_default), {"nick": None}
+        )
+
+
 @pytest_asyncio.fixture
 async def local_execution_client():
     uc_api_client = ApiClient(configuration=Configuration())

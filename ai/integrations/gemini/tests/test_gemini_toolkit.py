@@ -232,6 +232,20 @@ def test_convert_to_gemini_schema_with_valid_function_info():
     )
 
 
+@pytest.mark.parametrize(
+    "generate", [generate_function_info_with_params, generate_function_info_with_params_oss]
+)
+def test_convert_to_gemini_schema_marks_null_default_param_nullable(generate):
+    function_info = generate({"name": ("string", "string"), "nick": ("string", "string")})
+    function_info.input_params.parameters[1].parameter_default = "NULL"
+
+    parameters = UCFunctionToolkit.convert_to_gemini_schema(function_info)["parameters"]
+
+    assert parameters["properties"]["nick"].get("nullable") is True
+    assert parameters["properties"]["name"].get("nullable") is not True
+    assert parameters["required"] == ["name"]
+
+
 def test_uc_function_to_gemini_tool(client):
     mock_function_info = generate_function_info()
     with (
