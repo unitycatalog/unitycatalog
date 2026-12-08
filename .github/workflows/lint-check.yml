@@ -69,6 +69,7 @@ jobs:
         run: |
           docker compose config --quiet
           UC_SERVER=http://uc.invalid docker compose -f docker-compose-remote.yaml config --quiet
+          docker compose -f ../compose.yaml config --quiet
 
   java-fmt:
     runs-on: ubuntu-latest

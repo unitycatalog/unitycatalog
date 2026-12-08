@@ -18,6 +18,9 @@ on:
       - "build.sbt"
       - "version.sbt"
       - "Dockerfile"
+      - ".dockerignore"
+      - "compose.yaml"
+      - "docs/docker_compose.md"
       # The chart runs the server's schema upgrade command before the server starts.
       - "server/src/main/java/io/unitycatalog/server/migrate/**"
       - "server/src/main/resources/db/**"
@@ -577,6 +580,82 @@ jobs:
           printf '%s\n' "$output"
           grep -qF 'as_int(integer)' <<<"$output"
           grep -qE '│[0-9]+[[:space:]]+│' <<<"$output"
+
+      - name: Run the root compose.yaml and the upgrade and rollback in docs/docker_compose.md
+        # The named volumes must keep catalogs across a recreate, and the documented backup must restore them.
+        if: matrix.db == 'file'
+        timeout-minutes: 20
+        run: |
+          api=http://localhost:8080/api/2.1/unity-catalog
+          doc_block() {
+            awk -v h="$1" '$0 == h {f = 1; next} f && $0 == "```sh" {p = 1; next} p && $0 == "```" {exit} p' docs/docker_compose.md
+          }
+          wait_for_server() {
+            for _ in $(seq 60); do
+              curl -sf "$api/catalogs" > /dev/null && return
+              sleep 2
+            done
+            return 1
+          }
+          create_catalog() {
+            curl -sf -X POST -H 'Content-Type: application/json' -d "{\"name\": \"$1\"}" "$api/catalogs" > /dev/null
+          }
+          catalog_status() {
+            curl -s -o /dev/null -w '%{http_code}' "$api/catalogs/$1"
+          }
+          cleanup() {
+            status=$?
+            if [ "$status" -ne 0 ]; then
+              docker compose ps -a || true
+              docker compose cp server:/home/unitycatalog/etc/logs/server.log - | tar -xOf - || true
+            fi
+            docker compose down --volumes || true
+            rm -rf etc/conf/private_key.der etc/logs db-upgrade-backup
+            exit "$status"
+          }
+          trap cleanup EXIT
+
+          upgrade="$(doc_block '### Upgrading')"
+          rollback="$(doc_block '#### Going back')"
+          grep -qF 'docker compose cp' <<<"$upgrade"
+          grep -qF 'docker compose cp' <<<"$rollback"
+
+          # Files a local server writes under etc/ must stay out of the image.
+          mkdir -p etc/logs
+          echo local > etc/conf/private_key.der
+          echo local > etc/logs/server.log
+          docker compose build
+          docker compose run --rm --no-deps server sh -ec '! [ -e etc/conf/private_key.der ] && ! [ -e etc/logs/server.log ]'
+          rm -rf etc/conf/private_key.der etc/logs
+
+          docker compose up -d server
+          wait_for_server
+          [ "$(catalog_status unity)" = 200 ]
+          [ "$(docker compose exec -T server stat -c %u:%g etc/db/h2db.mv.db)" = 100:101 ]
+          create_catalog kept
+          docker compose down
+          docker compose up -d server
+          wait_for_server
+          [ "$(catalog_status kept)" = 200 ]
+
+          bash -c "$upgrade"
+          wait_for_server
+          create_catalog backed_up
+          # A second run must not mix its backup with the first one.
+          if bash -c "$upgrade"; then exit 1; fi
+          [ "$(catalog_status backed_up)" = 200 ]
+          rm -rf db-upgrade-backup
+          bash -c "$upgrade"
+          wait_for_server
+          create_catalog not_backed_up
+
+          bash -c "$rollback"
+          docker compose up -d
+          wait_for_server
+          [ "$(catalog_status kept)" = 200 ]
+          [ "$(catalog_status backed_up)" = 200 ]
+          [ "$(catalog_status not_backed_up)" = 404 ]
+          create_catalog after_rollback
 
       - name: Create kind cluster
         uses: helm/kind-action@1544676c07bb3570fcb70166beaa07c4528fd4aa # v1.15.1
