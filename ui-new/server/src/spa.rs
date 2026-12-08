@@ -44,8 +44,11 @@ async fn not_found() -> StatusCode {
     StatusCode::NOT_FOUND
 }
 
+/// A 304 repeats the header, as RFC 9110 asks of the `Cache-Control` a 200
+/// would carry; a 404 for a missing asset gets none.
 async fn cache_found_assets(mut response: Response) -> Response {
-    if response.status().is_success() {
+    let status = response.status();
+    if status.is_success() || status == StatusCode::NOT_MODIFIED {
         response
             .headers_mut()
             .insert(header::CACHE_CONTROL, IMMUTABLE);

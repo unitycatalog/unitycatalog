@@ -124,7 +124,10 @@ WEB_DIST=../web/dist UC_SERVER=http://localhost:8080 ./target/release/uc-ui-brid
 
 `uc-ui-bridge healthcheck` exits 0 when the bridge on `PORT` answers
 `/healthz`, and 1 when it doesn't. The container image, which has no shell or
-curl, runs it as its health check.
+curl, runs it as its health check. Any other argument exits 2.
+
+The bridge rejects an RPC whose request body exceeds 4 MiB, connectrpc's
+default limit.
 
 ## Containers
 
@@ -137,9 +140,9 @@ needs to reach `buf.build` even when the registry mirrors below are set.
 The bridge image builds the SPA and serves it from the bridge, so one container
 hosts the whole UI. It runs as a non-root user on a distroless base, with no
 shell or package manager. Both Compose files extend the bridge service in
-`docker-compose-bridge.yaml`, so change it there. A stack started before the
-bridge served the SPA has a separate `web` container that holds `UI_PORT`;
-remove it once with `docker compose down --remove-orphans`.
+`docker-compose-bridge.yaml`, so change it there. If `docker compose ps` lists
+a `web` container, remove it once with `docker compose down --remove-orphans`;
+it holds `UI_PORT`.
 
 The default Compose file builds this checkout's Java server and starts the full
 local stack: PostgreSQL metadata, RustFS object storage, and the Rust bridge,

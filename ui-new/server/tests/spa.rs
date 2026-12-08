@@ -98,6 +98,8 @@ async fn serves_the_spa_and_falls_back_to_index_html() {
         let answer = send(build_app(Some(dist.clone())), "GET", uri).await;
         assert_eq!(answer.status, StatusCode::OK, "{uri}");
         assert_eq!(answer.body, INDEX, "{uri}");
+        // revalidate_html keys off the type, so a wrong one would drop no-cache.
+        assert_eq!(answer.content_type.as_deref(), Some("text/html"), "{uri}");
         assert_eq!(answer.cache_control.as_deref(), Some("no-cache"), "{uri}");
     }
 
@@ -109,6 +111,7 @@ async fn serves_the_spa_and_falls_back_to_index_html() {
     .await;
     assert_eq!(asset.status, StatusCode::OK);
     assert_eq!(asset.body, "export {};");
+    assert_eq!(asset.content_type.as_deref(), Some("text/javascript"));
     assert_eq!(asset.cache_control.as_deref(), Some(IMMUTABLE));
 
     let favicon = send(build_app(Some(dist.clone())), "GET", "/favicon.svg").await;
@@ -157,7 +160,8 @@ async fn pages_ignore_if_modified_since() {
         assert_eq!(answer.body, INDEX, "{uri}");
         assert_eq!(answer.cache_control.as_deref(), Some("no-cache"), "{uri}");
     }
-    // A hashed asset never changes, so it may still be revalidated.
+    // A hashed asset never changes, so it may still be revalidated, and stays
+    // immutable.
     let asset = send_with(
         build_app(Some(dist.clone())),
         "GET",
@@ -166,6 +170,7 @@ async fn pages_ignore_if_modified_since() {
     )
     .await;
     assert_eq!(asset.status, StatusCode::NOT_MODIFIED);
+    assert_eq!(asset.cache_control.as_deref(), Some(IMMUTABLE));
 }
 
 #[tokio::test]

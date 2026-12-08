@@ -1,8 +1,9 @@
 use std::fs::{self, File};
+use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
-use std::thread::sleep;
+use std::thread::{self, sleep};
 use std::time::Duration;
 
 const BRIDGE: &str = env!("CARGO_BIN_EXE_uc-ui-bridge");
@@ -19,13 +20,12 @@ fn bridge(port: &str, args: &[&str]) -> Command {
     command
 }
 
+fn port_of(listener: &TcpListener) -> String {
+    listener.local_addr().unwrap().port().to_string()
+}
+
 fn free_port() -> String {
-    TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
-        .to_string()
+    port_of(&TcpListener::bind("127.0.0.1:0").unwrap())
 }
 
 fn healthcheck(port: &str, env: &[(&str, &str)]) -> Option<i32> {
@@ -47,15 +47,39 @@ impl Drop for Server {
 }
 
 #[test]
-fn healthcheck_reports_whether_the_bridge_answers() {
+fn healthcheck_fails_unless_the_bridge_answers_ok() {
+    assert_eq!(healthcheck("0", &[]), Some(1), "PORT=0 is invalid");
     let idle = free_port();
     assert_eq!(
         healthcheck(&idle, &[]),
         Some(1),
         "nothing listens on {idle}"
     );
-    assert_eq!(healthcheck("0", &[]), Some(1), "PORT=0 is invalid");
 
+    // The kernel accepts the connection, but nothing answers, so only the
+    // check's timeout ends it.
+    let silent = TcpListener::bind("127.0.0.1:0").unwrap();
+    assert_eq!(
+        healthcheck(&port_of(&silent), &[]),
+        Some(1),
+        "a bridge that never answers"
+    );
+
+    let unhealthy = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = port_of(&unhealthy);
+    thread::spawn(move || {
+        for mut stream in unhealthy.incoming().flatten() {
+            let _ = stream.read(&mut [0; 1024]);
+            let _ = stream.write_all(
+                b"HTTP/1.1 503 Service Unavailable\r\ncontent-length: 0\r\nconnection: close\r\n\r\n",
+            );
+        }
+    });
+    assert_eq!(healthcheck(&port, &[]), Some(1), "a bridge answering 503");
+}
+
+#[test]
+fn healthcheck_passes_when_the_bridge_answers() {
     let port = free_port();
     let log = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("healthcheck-bridge.log");
     let mut server = Server(
@@ -86,6 +110,21 @@ fn healthcheck_reports_whether_the_bridge_answers() {
         healthcheck(
             &port,
             &[("UC_SERVER", "not a url"), ("WEB_DIST", "/nowhere")]
+        ),
+        Some(0)
+    );
+
+    // Nor can a proxy from the environment, here one nothing listens on.
+    let proxy = format!("http://127.0.0.1:{}", free_port());
+    let proxy = proxy.as_str();
+    assert_eq!(
+        healthcheck(
+            &port,
+            &[
+                ("HTTP_PROXY", proxy),
+                ("http_proxy", proxy),
+                ("ALL_PROXY", proxy)
+            ]
         ),
         Some(0)
     );

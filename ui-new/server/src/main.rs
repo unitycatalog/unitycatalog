@@ -9,7 +9,12 @@ use uc_ui_bridge::{app, AppState, Config, UPSTREAM_TIMEOUT};
 async fn main() {
     match std::env::args().nth(1).as_deref() {
         None => serve().await,
-        Some("healthcheck") => std::process::exit(healthcheck().await),
+        Some("healthcheck") => {
+            if let Err(error) = healthcheck().await {
+                eprintln!("{error}");
+                std::process::exit(1);
+            }
+        }
         Some(other) => {
             eprintln!(
                 "unknown command {other:?}: run with no arguments to serve, or with healthcheck"
@@ -57,16 +62,11 @@ async fn serve() {
         .expect("server error");
 }
 
-/// Exits 0 when the bridge on `PORT` answers `/healthz`, for the image's
-/// health check: the runtime image has no shell or curl.
-async fn healthcheck() -> i32 {
-    let port = match Config::port_from_env() {
-        Ok(port) => port,
-        Err(error) => {
-            eprintln!("{error}");
-            return 1;
-        }
-    };
+/// Succeeds when the bridge on `PORT` answers `/healthz`, for the image's
+/// health check: the runtime image has no shell or curl. Every failure is
+/// exit code 1, the only one the check treats as unhealthy.
+async fn healthcheck() -> Result<(), String> {
+    let port = Config::port_from_env()?;
     let url = format!("http://127.0.0.1:{port}/healthz");
     // A proxy from the container's environment would never reach this loopback
     // address.
@@ -74,18 +74,16 @@ async fn healthcheck() -> i32 {
         .no_proxy()
         .timeout(Duration::from_secs(2))
         .build()
-        .expect("failed to build HTTP client");
-    let response = client.get(&url).send().await;
-    match response {
-        Ok(response) if response.status().is_success() => 0,
-        Ok(response) => {
-            eprintln!("{url} answered {}", response.status());
-            1
-        }
-        Err(error) => {
-            eprintln!("{url} failed: {error}");
-            1
-        }
+        .map_err(|error| format!("failed to build HTTP client: {error}"))?;
+    let response = client
+        .get(&url)
+        .send()
+        .await
+        .map_err(|error| format!("{url} failed: {error}"))?;
+    if response.status().is_success() {
+        Ok(())
+    } else {
+        Err(format!("{url} answered {}", response.status()))
     }
 }
 
