@@ -155,11 +155,12 @@ def test_uc_type_json_to_pydantic_type(uc_type_json, expected_type_or_input):
         assert param_type == expected_type_or_input
 
 
-def generate_function_info(parameters: List[Dict], catalog="catalog", schema="schema"):
+def generate_function_info(parameters: List[Dict], catalog="catalog", schema="schema", name="test"):
     return FunctionInfo(
         catalog_name=catalog,
         schema_name=schema,
-        name="test",
+        name=name,
+        full_name=f"{catalog}.{schema}.{name}",
         input_params=FunctionParameterInfos(
             parameters=[FunctionParameterInfo(**param) for param in parameters]
         ),
@@ -729,3 +730,111 @@ def test_process_function_names_wildcard_skips_functions_without_a_tool(inaccess
     )
 
     assert tools_dict == expected
+
+
+@pytest.mark.parametrize(
+    "type_name",
+    [
+        "interval day",
+        "interval hour",
+        "interval day to hour",
+        "interval hour to minute",
+        "interval minute to second",
+        "interval year",
+        "interval month",
+        "interval year to month",
+        "char(1)",
+        "varchar(255)",
+    ],
+)
+def test_function_input_params_schema_accepts_interval_and_char_types(type_name):
+    function_info = generate_function_info(
+        [
+            {
+                "name": "a",
+                "type_name": "STRING",
+                "type_text": type_name,
+                "type_json": json.dumps({"name": "a", "type": type_name, "nullable": False}),
+                "position": 0,
+            },
+            {
+                "name": "b",
+                "type_name": "ARRAY",
+                "type_text": f"array<{type_name}>",
+                "type_json": json.dumps(
+                    {
+                        "name": "b",
+                        "type": {"type": "array", "elementType": type_name, "containsNull": False},
+                        "nullable": False,
+                    }
+                ),
+                "position": 1,
+            },
+        ]
+    )
+
+    model = generate_function_input_params_schema(function_info).pydantic_model
+
+    assert model(a="x", b=["y", "z"]).model_dump() == {"a": "x", "b": ["y", "z"]}
+    with pytest.raises(ValidationError):
+        model(a=1, b=["y"])
+
+
+def test_process_function_names_wildcard_skips_functions_with_unsupported_types():
+    client = PagedFunctionClient(
+        {
+            None: PagedList(
+                [
+                    generate_function_info(
+                        [
+                            {
+                                "name": "a",
+                                "type_name": "STRING",
+                                "type_text": str(type_json),
+                                "type_json": json.dumps(
+                                    {"name": "a", "type": type_json, "nullable": False}
+                                ),
+                                "position": 0,
+                            }
+                        ],
+                        name=name,
+                    )
+                    for name, type_json in [
+                        ("first", "string"),
+                        ("unknown", "some_new_type"),
+                        (
+                            "int_keys",
+                            {
+                                "type": "map",
+                                "keyType": "integer",
+                                "valueType": "string",
+                                "valueContainsNull": False,
+                            },
+                        ),
+                        ("last", "interval day"),
+                    ]
+                ],
+                None,
+            ),
+        }
+    )
+    functions = {f.full_name: f for f in client.pages[None]}
+
+    def to_tool(*, function_name, client):
+        return generate_function_input_params_schema(functions[function_name]).pydantic_model
+
+    tools_dict = process_function_names(
+        function_names=["catalog.schema.*"],
+        tools_dict={},
+        client=client,
+        uc_function_to_tool_func=to_tool,
+    )
+
+    assert set(tools_dict) == {"catalog.schema.first", "catalog.schema.last"}
+    with pytest.raises(TypeError, match="some_new_type is not supported"):
+        process_function_names(
+            function_names=["catalog.schema.unknown"],
+            tools_dict={},
+            client=client,
+            uc_function_to_tool_func=to_tool,
+        )

@@ -1,5 +1,6 @@
 import base64
 import datetime
+import re
 import warnings
 from typing import TYPE_CHECKING, Any, NamedTuple
 
@@ -78,14 +79,19 @@ def validate_param(param: Any, column_type: str, param_type_text: str) -> None:
                 f"Invalid interval type text: {param_type_text}, expecting 'interval day to second', "
                 "python timedelta can only be used for day-time interval."
             )
-        # Only DAY TO SECOND is supported in python udf
-        # rely on the SQL function for checking the interval format
-        elif isinstance(param, str) and not (
-            param.startswith("INTERVAL") and param.endswith("DAY TO SECOND")
-        ):
-            raise ValueError(
-                f"Invalid interval string: {param}, expecting format `INTERVAL '[+|-] d[...] [h]h:[m]m:[s]s.ms[ms][ms][us][us][us]' DAY TO SECOND`."
+        # rely on the SQL function for checking the interval value, only check its units
+        elif isinstance(param, str):
+            units = (
+                param_type_text.upper().removeprefix("INTERVAL").split() or "DAY TO SECOND".split()
             )
+            if not (
+                param.upper().startswith("INTERVAL")
+                and re.split("['\"]", param)[-1].upper().split() == units
+            ):
+                raise ValueError(
+                    f"Invalid interval string: {param}, expecting an interval literal like "
+                    f"`INTERVAL '<value>' {' '.join(units)}`."
+                )
     elif column_type == "BINARY" and isinstance(param, str) and not is_base64_encoded(param):
         # the string value for BINARY column must be base64 encoded
         raise ValueError(
