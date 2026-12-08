@@ -566,8 +566,7 @@ public class SchemaMigratorTest {
                         }
                         throw new SQLException("Test: the restore fails");
                       }
-                      if (mm.getName().equals("prepareStatement")
-                          && aa[0].toString().contains("GET_LOCK")) {
+                      if (mm.getName().equals("prepareStatement") && isTryLock(aa[0].toString())) {
                         lockers.set(c);
                       }
                       Object result = invoke(mm, c, aa);
