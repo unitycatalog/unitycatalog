@@ -847,6 +847,8 @@ scoped_ns.multiply_numbers_with_constant(a=2, b=3)  # returns 252, utilizing the
 
 Defining and executing functions with parameter defaults behave similarly to standard Python function argument defaults. If a parameter is not provided that is marked as having a default value when called via the `execute_function` API, the existing default parameter value will be mapped to the function invocation call.
 
+With `DatabricksFunctionClient`, a default can also be a SQL expression such as `current_date()` or `concat('v', '2')`. In the `serverless` and SQL warehouse execution modes, Databricks evaluates the expression when the argument is left out. The `local` execution mode runs only the Python body and cannot evaluate it, so it raises a `ValueError` that names the parameter. Pass a value for that parameter or use the `serverless` mode.
+
 If using defaults in your function signatures, ensure that the descriptions are accurate and declare what the default value is to ensure that Agentic use of your function is accurate.
 
 ---

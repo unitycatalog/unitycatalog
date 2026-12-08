@@ -475,7 +475,7 @@ class NativeArgs(BaseModel):
     at: datetime.datetime
     amount: decimal.Decimal
     data: bytes
-    default_data: bytes = b"\xff\x00"
+    raw_data: bytes
 
 
 @pytest.mark.asyncio
@@ -494,6 +494,7 @@ async def test_tool_keeps_native_argument_values():
         at=datetime.datetime(2024, 1, 2, 3, 4, 5, tzinfo=datetime.timezone.utc),
         amount=decimal.Decimal("12.50"),
         data=b"aGk=",
+        raw_data=b"\xff\x00",
     )
 
     await tool.run(args, CancellationToken())
@@ -504,6 +505,24 @@ async def test_tool_keeps_native_argument_values():
         "at": datetime.datetime(2024, 1, 2, 3, 4, 5, tzinfo=datetime.timezone.utc),
         "amount": decimal.Decimal("12.50"),
         "data": b"aGk=",
-        "default_data": b"\xff\x00",
+        "raw_data": b"\xff\x00",
     }
     assert str(parameters["amount"]) == "12.50"
+
+
+@pytest.mark.parametrize("default", ["current_date()", "concat('a', 'b')", "'lit'", "42"])
+@pytest.mark.asyncio
+async def test_tool_leaves_omitted_defaulted_arguments_to_the_function(default):
+    function_info = generate_function_info_with_params(
+        {"q": ("string", "string"), "x": ("string", "string")}
+    )
+    function_info.input_params.parameters[1].parameter_default = default
+    client = mock.create_autospec(BaseFunctionClient, instance=True)
+    client.get_function.return_value = function_info
+    client.to_dict.return_value = {}
+    client.execute_function.return_value = FunctionExecutionResult(format="SCALAR", value="ok")
+    tool = UCFunctionToolkit(function_names=[function_info.full_name], client=client).tools[0]
+
+    await tool.run_json({"q": "hello"}, CancellationToken())
+
+    assert client.execute_function.call_args.kwargs["parameters"] == {"q": "hello"}

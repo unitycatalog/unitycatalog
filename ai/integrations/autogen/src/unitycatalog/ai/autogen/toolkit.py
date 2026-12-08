@@ -54,7 +54,7 @@ class UCFunctionTool(BaseTool):
         """
         result = self._client.execute_function(
             function_name=self._function_full_name,
-            parameters=args.model_dump(),
+            parameters=args.model_dump(exclude_unset=True),
         )
         return result.to_json()
 
