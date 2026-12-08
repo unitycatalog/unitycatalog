@@ -1,3 +1,4 @@
+import copy
 import hashlib
 import itertools
 import json
@@ -123,6 +124,72 @@ def _restore_integers(value: Any, uc_type_json: Union[str, Dict[str, Any]]) -> A
     return value
 
 
+_GEMINI_STRING_TYPE_NAMES = frozenset(
+    {"DATE", "TIMESTAMP", "TIMESTAMP_NTZ", "INTERVAL", "INTERVAL DAY TO SECOND"}
+)
+
+
+def _gemini_type_json(uc_type_json: Union[str, Dict[str, Any]]) -> Union[str, Dict[str, Any]]:
+    """
+    Returns the UC type json with DATE, TIMESTAMP and INTERVAL types replaced by STRING and DECIMAL
+    types replaced by DOUBLE, including in STRUCT fields and ARRAY elements.
+
+    The core maps these types to a union of a python type and its JSON form, and a Gemini function
+    schema accepts no union type. The function clients convert the JSON form of these values. MAP
+    values are left as they are, since the Gemini SDK leaves them out of the schema.
+    """
+    if isinstance(uc_type_json, str):
+        type_name = uc_type_json.upper()
+        if type_name in _GEMINI_STRING_TYPE_NAMES:
+            return "string"
+        if type_name.startswith("DECIMAL"):
+            return "double"
+        return uc_type_json
+    type_ = uc_type_json["type"]
+    if type_ == "array":
+        return {**uc_type_json, "elementType": _gemini_type_json(uc_type_json["elementType"])}
+    if type_ == "struct":
+        return {
+            **uc_type_json,
+            "fields": [
+                {**field, "type": _gemini_type_json(field["type"])}
+                for field in uc_type_json["fields"]
+            ],
+        }
+    return uc_type_json
+
+
+def _gemini_param_info(param_info: Any) -> Any:
+    """
+    Returns a copy of the parameter info whose type json declares the parameter by the Gemini
+    compatible types of `_gemini_type_json`, with the UC type text appended to the comment when
+    the type changes so that the model knows which value to send.
+    """
+    type_json = json.loads(param_info.type_json)
+    gemini_type = _gemini_type_json(type_json["type"])
+    if gemini_type == type_json["type"]:
+        return param_info
+    gemini_param_info = copy.copy(param_info)
+    gemini_param_info.type_json = json.dumps({**type_json, "type": gemini_type})
+    gemini_param_info.comment = f"{param_info.comment or ''} (type: {param_info.type_text})".strip()
+    return gemini_param_info
+
+
+def _without_defaults(schema: Dict[str, Any]) -> Dict[str, Any]:
+    """
+    Returns the schema without the `default` of nullable STRUCT fields, including in nested
+    properties and array items, since a Gemini function schema has no default.
+    """
+    result = {key: value for key, value in schema.items() if key != "default"}
+    if "properties" in schema:
+        result["properties"] = {
+            name: _without_defaults(value) for name, value in schema["properties"].items()
+        }
+    if "items" in schema:
+        result["items"] = _without_defaults(schema["items"])
+    return result
+
+
 class GeminiTool(BaseModel):
     """
     Model representing an Autogen tool.
@@ -240,13 +307,15 @@ class UCFunctionToolkit(BaseModel):
             raise ValueError("Function input parameters are None.")
 
         for param_info in param_infos:
-            pydantic_field = param_info_to_pydantic_type(param_info, strict=strict)
+            pydantic_field = param_info_to_pydantic_type(
+                _gemini_param_info(param_info), strict=strict
+            )
             fields_dict[param_info.name] = (
                 pydantic_field.pydantic_type,
                 Field(description=pydantic_field.description),
             )
 
-        parameters = content_types._build_schema(function_info.name, fields_dict)
+        parameters = _without_defaults(content_types._build_schema(function_info.name, fields_dict))
 
         parameters["required"] = [
             k.name
