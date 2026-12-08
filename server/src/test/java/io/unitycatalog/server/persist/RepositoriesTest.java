@@ -15,6 +15,7 @@ import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import io.unitycatalog.server.audit.Auditor;
 import io.unitycatalog.server.audit.CapturingAuditSink;
 import io.unitycatalog.server.model.CatalogInfo;
+import io.unitycatalog.server.model.CreateCatalog;
 import io.unitycatalog.server.model.SchemaInfo;
 import io.unitycatalog.server.model.TableInfo;
 import io.unitycatalog.server.model.TemporaryCredentials;
@@ -281,6 +282,26 @@ class RepositoriesTest {
                       () -> {})))
           .extracting(TableInfo::getProperties)
           .containsOnly(tableProperties);
+    }
+  }
+
+  @Test
+  void catalogLongCommentsAreStored() {
+    Repositories repositories = new Repositories(sessionFactory, serverProperties);
+    repositories.getMetastoreRepository().initMetastoreIfNeeded();
+    CatalogRepository catalogs = repositories.getCatalogRepository();
+
+    try (SafeCloseable ignored =
+        ServiceRequestContext.of(HttpRequest.of(HttpMethod.POST, "/")).push()) {
+      assertThat(
+              catalogs
+                  .addCatalog(new CreateCatalog().name("cat").comment(TestUtils.LONG_COMMENT))
+                  .getComment())
+          .isEqualTo(TestUtils.LONG_COMMENT);
+      assertThat(catalogs.getCatalog("cat").getComment()).isEqualTo(TestUtils.LONG_COMMENT);
+      catalogs.updateCatalog("cat", new UpdateCatalog().comment(TestUtils.MULTI_BYTE_LONG_COMMENT));
+      assertThat(catalogs.getCatalog("cat").getComment())
+          .isEqualTo(TestUtils.MULTI_BYTE_LONG_COMMENT);
     }
   }
 

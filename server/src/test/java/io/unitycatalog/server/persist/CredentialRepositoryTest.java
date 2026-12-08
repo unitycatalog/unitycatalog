@@ -179,6 +179,25 @@ class CredentialRepositoryTest {
         .isEmpty();
   }
 
+  @Test
+  void testLongCommentsAreStored() {
+    AwsIamRoleRequest role = new AwsIamRoleRequest().roleArn("arn:aws:iam::123456789012:role/r");
+    assertThat(
+            credentialRepository
+                .addCredential(
+                    new CreateCredentialRequest()
+                        .name("commented")
+                        .purpose(CredentialPurpose.STORAGE)
+                        .awsIamRole(role)
+                        .comment(TestUtils.LONG_COMMENT))
+                .getComment())
+        .isEqualTo(TestUtils.LONG_COMMENT);
+    credentialRepository.updateCredential(
+        "commented", new UpdateCredentialRequest().comment(TestUtils.MULTI_BYTE_LONG_COMMENT));
+    assertThat(credentialRepository.getCredential("commented").getComment())
+        .isEqualTo(TestUtils.MULTI_BYTE_LONG_COMMENT);
+  }
+
   private static S3CompatibleAccessKeyRequest s3Compatible(String secret) {
     return new S3CompatibleAccessKeyRequest().accessKeyId("key-id").secretAccessKey(secret);
   }
