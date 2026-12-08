@@ -3,6 +3,7 @@ package io.unitycatalog.cli.delta;
 import static org.assertj.core.api.Assertions.assertThat;
 
 import io.delta.kernel.data.ColumnVector;
+import io.delta.kernel.data.ColumnarBatch;
 import io.delta.kernel.data.Row;
 import io.delta.kernel.defaults.internal.data.DefaultColumnarBatch;
 import io.delta.kernel.defaults.internal.data.vector.DefaultArrayVector;
@@ -170,5 +171,70 @@ public class DeltaKernelReadUtilsTest {
             2, new ArrayType(structType, true), Optional.empty(), new int[] {0, 2, 3}, structs);
     assertThat(readColumn(vector))
         .containsExactly("[{id: 1, tags: [a, b]}, null]", "[{id: 3, tags: [c]}]");
+  }
+
+  @Test
+  public void testNestedFieldNamesOnColumnMappedTables() throws IOException {
+    StructType physicalInner = new StructType().add("col-2", IntegerType.INTEGER);
+    StructType physicalOuter = new StructType().add("col-1", physicalInner);
+    ColumnVector structs =
+        new DefaultStructVector(
+            1,
+            physicalOuter,
+            Optional.empty(),
+            new ColumnVector[] {
+              new DefaultStructVector(
+                  1,
+                  physicalInner,
+                  Optional.empty(),
+                  new ColumnVector[] {ints(IntegerType.INTEGER, 7)})
+            });
+    StructType physicalElement = new StructType().add("col-4", IntegerType.INTEGER);
+    ColumnVector arrays =
+        new DefaultArrayVector(
+            1,
+            new ArrayType(physicalElement, true),
+            Optional.empty(),
+            new int[] {0, 1},
+            new DefaultStructVector(
+                1,
+                physicalElement,
+                Optional.empty(),
+                new ColumnVector[] {ints(IntegerType.INTEGER, 1)}));
+    StructType physicalValue = new StructType().add("col-6", IntegerType.INTEGER);
+    ColumnVector maps =
+        new DefaultMapVector(
+            1,
+            new MapType(StringType.STRING, physicalValue, true),
+            Optional.empty(),
+            new int[] {0, 1},
+            strings("k"),
+            new DefaultStructVector(
+                1,
+                physicalValue,
+                Optional.empty(),
+                new ColumnVector[] {ints(IntegerType.INTEGER, 2)}));
+    StructType physicalSchema =
+        new StructType()
+            .add("col-0", physicalOuter)
+            .add("col-3", arrays.getDataType())
+            .add("col-5", maps.getDataType());
+    StructType logicalSchema =
+        new StructType()
+            .add("s", new StructType().add("a", new StructType().add("b", IntegerType.INTEGER)))
+            .add("arr", new ArrayType(new StructType().add("c", IntegerType.INTEGER), true))
+            .add(
+                "m",
+                new MapType(
+                    StringType.STRING, new StructType().add("d", IntegerType.INTEGER), true));
+    ColumnarBatch batch =
+        new DefaultColumnarBatch(1, physicalSchema, new ColumnVector[] {structs, arrays, maps})
+            .withNewSchema(logicalSchema);
+    try (CloseableIterator<Row> rows = batch.getRows()) {
+      Row row = rows.next();
+      assertThat(DeltaKernelReadUtils.getValue(row, 0)).isEqualTo("{a: {b: 7}}");
+      assertThat(DeltaKernelReadUtils.getValue(row, 1)).isEqualTo("[{c: 1}]");
+      assertThat(DeltaKernelReadUtils.getValue(row, 2)).isEqualTo("{k -> {d: 2}}");
+    }
   }
 }
