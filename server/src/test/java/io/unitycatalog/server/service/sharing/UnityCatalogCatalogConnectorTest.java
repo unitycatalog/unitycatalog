@@ -23,6 +23,7 @@ import io.opensharing.catalog.ResolvedAsset;
 import io.opensharing.catalog.StorageCredentials;
 import io.opensharing.catalog.StorageOperation;
 import io.opensharing.exception.AssetAccessDeniedException;
+import io.opensharing.exception.AssetNotFoundException;
 import io.opensharing.exception.CatalogAuthorizationException;
 import io.opensharing.exception.CatalogException;
 import io.opensharing.exception.UnsupportedAssetTypeException;
@@ -55,6 +56,8 @@ import java.util.HashMap;
 import java.util.Map;
 import java.util.UUID;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.EnumSource;
 
 /**
  * How the connector reports UC's failures, which a running server can't easily be made to hit, and
@@ -160,6 +163,22 @@ public class UnityCatalogCatalogConnectorTest {
     assertThatThrownBy(
             () -> connector.resolveAsset(new Asset(AssetType.TABLE, "sales.orders"), auth()))
         .isInstanceOf(IllegalArgumentException.class);
+  }
+
+  @ParameterizedTest
+  @EnumSource(
+      value = ErrorCode.class,
+      names = {"NOT_FOUND", "TABLE_NOT_FOUND", "CATALOG_NOT_FOUND", "SCHEMA_NOT_FOUND"})
+  public void missingTableOrParentIsAssetNotFound(ErrorCode errorCode) {
+    when(tables.getTable(ORDERS.fullName())).thenThrow(new BaseException(errorCode, "not found"));
+
+    assertThatThrownBy(() -> connector.resolveAsset(ORDERS, auth()))
+        .isExactlyInstanceOf(AssetNotFoundException.class);
+    assertThatThrownBy(
+            () ->
+                connector.getStorageCredentials(read(TABLE_ID.toString(), ORDERS_LOCATION), auth()))
+        .isExactlyInstanceOf(AssetNotFoundException.class);
+    verify(vendor, never()).vendCredential(any(), any(), any());
   }
 
   @Test

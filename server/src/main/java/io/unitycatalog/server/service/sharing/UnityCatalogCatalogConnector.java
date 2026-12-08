@@ -349,7 +349,9 @@ public final class UnityCatalogCatalogConnector implements CatalogConnector {
     }
     if (failure instanceof BaseException ucFailure) {
       if (ucFailure.getErrorCode() == ErrorCode.NOT_FOUND
-          || ucFailure.getErrorCode() == ErrorCode.TABLE_NOT_FOUND) {
+          || ucFailure.getErrorCode() == ErrorCode.TABLE_NOT_FOUND
+          || ucFailure.getErrorCode() == ErrorCode.CATALOG_NOT_FOUND
+          || ucFailure.getErrorCode() == ErrorCode.SCHEMA_NOT_FOUND) {
         return new AssetNotFoundException(asset);
       }
       if (ucFailure.getErrorCode() == ErrorCode.PERMISSION_DENIED

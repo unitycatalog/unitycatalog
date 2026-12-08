@@ -491,7 +491,8 @@ lazy val server = (project in file("server"))
       // Hadoop dependencies for ExternalLocationUtils and OpenSharing's published runtime.
       "org.apache.hadoop" % "hadoop-client-api" % hadoopVersion,
       "org.apache.hadoop" % "hadoop-client-runtime" % hadoopVersion % Runtime,
-      "org.apache.hadoop" % "hadoop-aws" % hadoopVersion % Runtime,
+      "org.apache.hadoop" % "hadoop-aws" % hadoopVersion % Runtime
+        exclude("software.amazon.awssdk", "bundle"),
       "org.apache.hadoop" % "hadoop-azure" % hadoopVersion % Runtime
         exclude("com.microsoft.azure", "azure-storage")
         exclude("com.microsoft.azure", "azure-keyvault-core")
