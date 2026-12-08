@@ -1,8 +1,10 @@
+import datetime
 import inspect
 import json
 import logging
 import sys
 import tempfile
+from decimal import Decimal
 from pathlib import Path
 
 import pytest
@@ -142,6 +144,16 @@ def non_object_result_function():
     os._exit(0)
 
 
+def unpicklable_result_record_function():
+    import base64
+    import os
+    import sys
+
+    with open(sys.argv[2], "w") as f:
+        f.write('{"success": true, "result": "' + base64.b64encode(b"junk").decode() + '"}')
+    os._exit(0)
+
+
 def deleted_result_function():
     import os
     import sys
@@ -169,8 +181,8 @@ def self_killing_function():
     os.kill(os.getpid(), signal.SIGKILL)
 
 
-def set_returning_function():
-    return {1}
+def generator_returning_function():
+    return (i for i in range(1))
 
 
 @pytest.mark.parametrize(
@@ -319,6 +331,7 @@ def test_function_killed_by_a_signal_reports_the_signal():
         (corrupt_result_function, "JSONDecodeError: "),
         (non_object_result_function, "expected a JSON object, got int"),
         (deleted_result_function, "FileNotFoundError: "),
+        (unpicklable_result_record_function, "UnpicklingError: "),
     ],
 )
 def test_unreadable_result_is_reported_as_an_error(function, error):
@@ -351,11 +364,43 @@ def test_deeply_nested_result_is_reported_as_an_error(monkeypatch, tmp_path):
     assert list(tmp_path.iterdir()) == []
 
 
-def test_unserializable_result_is_reported_as_an_error():
-    src = inspect.getsource(set_returning_function)
+@pytest.mark.parametrize(
+    ("expression", "expected"),
+    [
+        ("datetime.date(2024, 1, 15)", datetime.date(2024, 1, 15)),
+        (
+            "datetime.datetime(2024, 1, 15, 8, 30, 5, 123)",
+            datetime.datetime(2024, 1, 15, 8, 30, 5, 123),
+        ),
+        (
+            "datetime.datetime(2024, 1, 15, 8, 30, tzinfo=datetime.timezone.utc)",
+            datetime.datetime(2024, 1, 15, 8, 30, tzinfo=datetime.timezone.utc),
+        ),
+        (
+            "decimal.Decimal('12345678901234567890.123456789012345678')",
+            Decimal("12345678901234567890.123456789012345678"),
+        ),
+        ("bytes([0, 255, 97])", bytes([0, 255, 97])),
+        ("datetime.timedelta(days=1, seconds=5)", datetime.timedelta(days=1, seconds=5)),
+        ("[datetime.date(2024, 1, 15), None]", [datetime.date(2024, 1, 15), None]),
+        ("{'a': decimal.Decimal('1.50')}", {"a": Decimal("1.50")}),
+        ("{1: 'a'}", {1: "a"}),
+        ("{'s': (1, b'x')}", {"s": (1, b"x")}),
+        ("{1}", {1}),
+        ("'text'", "text"),
+    ],
+)
+def test_result_keeps_its_python_type(expression, expected):
+    src = f"def f():\n    import datetime, decimal\n    return {expression}\n"
+    succeeded, result = run_in_sandbox_subprocess(src, {})
+    assert (succeeded, repr(result)) == (True, repr(expected))
+
+
+def test_unpicklable_result_is_reported_as_an_error():
+    src = inspect.getsource(generator_returning_function)
     succeeded, result = run_in_sandbox_subprocess(src, {})
     assert not succeeded
-    assert "TypeError: Object of type set is not JSON serializable" in result
+    assert "cannot pickle 'generator' object" in result
 
 
 def _run_and_report_temporary_files(monkeypatch, tmp_path_factory, seconds, timeout):

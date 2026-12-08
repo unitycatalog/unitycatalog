@@ -770,6 +770,8 @@ than the wall clock execution time.
 
 Output that the callable writes to stdout, for example with `print()`, is not part of its result. It is logged at debug level by the `unitycatalog.ai.core.executor.local_subprocess` logger when the run finishes. A run that times out logs nothing.
 
+The value that the callable returns keeps its Python type, so a `DATE` function returns a `datetime.date`, a `DECIMAL` function a `Decimal` and a `BINARY` function `bytes`, also inside an `ARRAY` or a `MAP`. The `"serverless"` mode returns the value as text instead. A return value that `cloudpickle` cannot pickle, such as a generator, is reported as an error.
+
 ## Execute a UC Python function locally
 
 A utility `load_function_from_string` is available in `unitycatalog.ai.core.utils.execution_utils.py`. This utility allows you to couple the functionality

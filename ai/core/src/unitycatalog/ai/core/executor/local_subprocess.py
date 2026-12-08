@@ -96,7 +96,8 @@ def main():
             result = asyncio.run(result)
         if result is None:
             result = "{NO_OUTPUT_MESSAGE}"
-        output = json.dumps({{"success": True, "result": result}})
+        pickled_result = base64.b64encode(cloudpickle.dumps(result)).decode("ascii")
+        output = json.dumps({{"success": True, "result": pickled_result}})
     except Exception:
         output = json.dumps({{"success": False, "error": traceback.format_exc()}})
     with open(result_path, "w", encoding="utf-8") as f:
@@ -112,8 +113,8 @@ def _read_result(result_path: str) -> tuple[dict[str, Any] | None, str | None]:
     """
     Reads the record that the runner script wrote to the result file.
 
-    Returns the record, or None with the reason it could not be read. Both are None
-    when the runner wrote nothing.
+    Returns the record with the function's return value unpickled, or None with the reason
+    it could not be read. Both are None when the runner wrote nothing.
     """
     try:
         with open(result_path, encoding="utf-8") as f:
@@ -125,6 +126,12 @@ def _read_result(result_path: str) -> tuple[dict[str, Any] | None, str | None]:
         return None, f"{type(e).__name__}: {e}"
     if not isinstance(result_data, dict):
         return None, f"expected a JSON object, got {type(result_data).__name__}"
+    if result_data.get("success"):
+        try:
+            result = cloudpickle.loads(base64.b64decode(result_data.get("result"), validate=True))
+        except Exception as e:
+            return None, f"{type(e).__name__}: {e}"
+        return {"success": True, "result": result}, None
     return result_data, None
 
 
@@ -174,7 +181,9 @@ def run_in_sandbox_subprocess(function_source: str, params: dict[str, Any]) -> t
     The parameters are serialized via cloudpickle and passed to a temporary runner
     script that applies resource limits and executes the function.
     The runner writes a JSON message indicating success or error to a temporary result file,
-    so output that the function writes to stdout does not change the result.
+    so output that the function writes to stdout does not change the result. The return value
+    travels in that message pickled with cloudpickle, so it keeps its Python type, such as
+    `datetime.date`, `decimal.Decimal` or `bytes`.
 
     Args:
         function_source: The source code of the function to execute.

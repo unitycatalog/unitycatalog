@@ -2052,6 +2052,74 @@ def test_local_execution_returns_result_of_function_that_prints():
     assert (result.value, result.error) == (3, None)
 
 
+@pytest.mark.parametrize(
+    ("data_type", "type_text", "routine_definition", "expected"),
+    [
+        (
+            ColumnTypeName.DATE,
+            "date",
+            "import datetime\nreturn datetime.date(2024, 1, 15)",
+            datetime.date(2024, 1, 15),
+        ),
+        (
+            ColumnTypeName.TIMESTAMP,
+            "timestamp",
+            "import datetime\nreturn datetime.datetime(2024, 1, 15, 8, 30, tzinfo=datetime.timezone.utc)",
+            datetime.datetime(2024, 1, 15, 8, 30, tzinfo=datetime.timezone.utc),
+        ),
+        (
+            ColumnTypeName.TIMESTAMP_NTZ,
+            "timestamp_ntz",
+            "import datetime\nreturn datetime.datetime(2024, 1, 15, 8, 30)",
+            datetime.datetime(2024, 1, 15, 8, 30),
+        ),
+        (
+            ColumnTypeName.DECIMAL,
+            "decimal(38,18)",
+            "from decimal import Decimal\nreturn Decimal('12345678901234567890.123456789012345678')",
+            Decimal("12345678901234567890.123456789012345678"),
+        ),
+        (ColumnTypeName.BINARY, "binary", "return b'\\x00\\xff'", b"\x00\xff"),
+        (
+            ColumnTypeName.INTERVAL,
+            "interval day to second",
+            "import datetime\nreturn datetime.timedelta(days=1, seconds=5)",
+            datetime.timedelta(days=1, seconds=5),
+        ),
+        (
+            ColumnTypeName.ARRAY,
+            "array<date>",
+            "import datetime\nreturn [datetime.date(2024, 1, 15)]",
+            [datetime.date(2024, 1, 15)],
+        ),
+        (
+            ColumnTypeName.MAP,
+            "map<string,decimal(10,2)>",
+            "from decimal import Decimal\nreturn {'a': Decimal('1.50')}",
+            {"a": Decimal("1.50")},
+        ),
+        (ColumnTypeName.MAP, "map<int,string>", "return {1: 'a'}", {1: "a"}),
+    ],
+)
+def test_local_execution_returns_typed_result(data_type, type_text, routine_definition, expected):
+    client = DatabricksFunctionClient(client=MagicMock(), execution_mode="local")
+    info = FunctionInfo(
+        catalog_name="catalog",
+        schema_name="schema",
+        name="fn",
+        full_name="catalog.schema.fn",
+        data_type=data_type,
+        full_data_type=type_text,
+        routine_body=CreateFunctionRoutineBody.EXTERNAL,
+        routine_definition=routine_definition,
+        input_params=FunctionParameterInfos(parameters=[]),
+    )
+
+    result = client._execute_uc_functions_with_local(info, {})
+
+    assert (repr(result.value), result.error) == (repr(expected), None)
+
+
 def test_get_function_secrets_ignores_non_dict_entries():
     info = _function_info_with_properties(
         {"routine_secrets.secrets": '{"secrets":["oops",{"catalog":"c","schema":"s","key":"k"}]}'}
