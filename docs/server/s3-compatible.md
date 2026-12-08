@@ -30,15 +30,31 @@ it stores it in its database. The key comes from `server.credential-encryption-k
 `UC_SERVER_CREDENTIAL_ENCRYPTION_KEY` environment variable (see [Secrets](configuration.md#secrets)):
 
 ```sh
-openssl rand -base64 32 > uc-credential-encryption.key   # once; store it like any other secret
+(umask 077; openssl rand -base64 32 > uc-credential-encryption.key)   # once; store it like any other secret
 export UC_SERVER_CREDENTIAL_ENCRYPTION_KEY="$(cat uc-credential-encryption.key)"
 ```
+
+The subshell's `umask 077` creates the file readable only by its owner; make a key file created before it was
+protected the same way with `chmod 600 uc-credential-encryption.key`. The server reads the key when it starts, so
+start or restart it with the variable set, and every server instance that shares the database needs the same key.
 
 The key must be 32 bytes encoded in base64; a malformed one stops the server at startup. Keep the same key for as
 long as `s3_compatible_access_key` credentials exist. Each stored secret is checked against the key it was
 encrypted with, so with a different or lost key the server cannot read the secrets it stored and fails with
 `Cannot read the stored value of storage credential ...`. An affected credential can then be updated with its key
-pair again, which stores its secret with the current key. Without a key the server refuses to create an
+pair again, which stores its secret with the current key. The update replaces the credential's whole
+`s3_compatible_access_key` object rather than merging into it, so repeat `--s3_role_arn`, and `--s3_sts_endpoint`
+if the credential has one:
+
+```sh
+bin/uc credential update \
+  --name my_s3compat_cred \
+  --s3_access_key_id <access_key_id> \
+  --s3_secret_access_key <secret_access_key> \
+  --s3_role_arn <arn>
+```
+
+Without a key the server refuses to create an
 `s3_compatible_access_key` credential, and it cannot read the secret of an existing one, so it can neither use
 the credential for its own storage access nor vend its keys; an `endpoint-only` vend, which reads no secret,
 still works.
@@ -127,5 +143,6 @@ has one, and otherwise uses the key pair, even in `endpoint-only` mode, where cl
 # Kubernetes
 
 With the [Helm chart](helm.md), the encryption key is passed to the server from a Kubernetes Secret: see the
-chart's [S3-compatible storage credentials](https://github.com/unitycatalog/unitycatalog/blob/main/helm/README.md#s3-compatible-storage-credentials)
+chart's
+[Storage credentials that need an encryption key](https://github.com/unitycatalog/unitycatalog/blob/main/helm/README.md#storage-credentials-that-need-an-encryption-key)
 section.
