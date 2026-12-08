@@ -88,6 +88,10 @@ Tests co-locate as `*.test.ts(x)` next to the code. Coverage is gated at 80%
 When testing components that read UC data, prefer these handlers over mocking
 the hooks, so the hook + query-key wiring is exercised too.
 
+Use the [Console Bug Bash Skill](../.agents/skills/bug-bash/SKILL.md) and
+[conformance suite index](tests/conformance-tests/README.md) for local browser
+testing with auth disabled.
+
 ## Checks before pushing
 
 ```bash
