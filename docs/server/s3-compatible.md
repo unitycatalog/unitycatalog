@@ -43,15 +43,16 @@ long as `s3_compatible_access_key` credentials exist. Each stored secret is chec
 encrypted with, so with a different or lost key the server cannot read the secrets it stored and fails with
 `Cannot read the stored value of storage credential ...`. An affected credential can then be updated with its key
 pair again, which stores its secret with the current key. The update replaces the credential's whole
-`s3_compatible_access_key` object rather than merging into it, so repeat `--s3_role_arn`, and `--s3_sts_endpoint`
-if the credential has one:
+`s3_compatible_access_key` object rather than merging into it, so repeat `--s3_role_arn` if the credential has
+one, and `--s3_sts_endpoint` if it has one; a credential without a role must be updated without `--s3_role_arn`,
+or it starts using STS:
 
 ```sh
 bin/uc credential update \
   --name my_s3compat_cred \
   --s3_access_key_id <access_key_id> \
   --s3_secret_access_key <secret_access_key> \
-  --s3_role_arn <arn>
+  [--s3_role_arn <arn>] # repeat it only if the credential has one
 ```
 
 Without a key the server refuses to create an
