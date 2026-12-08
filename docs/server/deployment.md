@@ -6,7 +6,7 @@ To deploy on Kubernetes, see [Deploy with Helm](helm.md).
 
 ## Supported databases
 
-The server is tested in CI against the following databases:
+The server supports the following databases:
 
 | Database | Supported versions | Tested in CI | Notes |
 | --- | --- | --- | --- |
