@@ -4,13 +4,18 @@ import static io.delta.kernel.internal.util.Utils.singletonCloseableIterator;
 
 import de.vandermeer.asciitable.AsciiTable;
 import io.delta.kernel.Scan;
+import io.delta.kernel.data.ArrayValue;
+import io.delta.kernel.data.ColumnVector;
 import io.delta.kernel.data.ColumnarBatch;
 import io.delta.kernel.data.FilteredColumnarBatch;
+import io.delta.kernel.data.MapValue;
 import io.delta.kernel.data.Row;
 import io.delta.kernel.engine.Engine;
 import io.delta.kernel.engine.FileReadResult;
 import io.delta.kernel.internal.InternalScanFileUtils;
+import io.delta.kernel.internal.data.ChildVectorBasedRow;
 import io.delta.kernel.internal.data.ScanStateRow;
+import io.delta.kernel.types.ArrayType;
 import io.delta.kernel.types.BinaryType;
 import io.delta.kernel.types.BooleanType;
 import io.delta.kernel.types.ByteType;
@@ -23,6 +28,7 @@ import io.delta.kernel.types.GeographyType;
 import io.delta.kernel.types.GeometryType;
 import io.delta.kernel.types.IntegerType;
 import io.delta.kernel.types.LongType;
+import io.delta.kernel.types.MapType;
 import io.delta.kernel.types.ShortType;
 import io.delta.kernel.types.StringType;
 import io.delta.kernel.types.StructType;
@@ -40,6 +46,8 @@ import java.util.ArrayList;
 import java.util.HexFormat;
 import java.util.List;
 import java.util.Optional;
+import java.util.stream.Collectors;
+import java.util.stream.IntStream;
 
 /**
  * Utility class to read data from a Delta table. It helps read data from delta file existing at the
@@ -101,9 +109,44 @@ public class DeltaKernelReadUtils {
     } else if (dataType instanceof GeometryType || dataType instanceof GeographyType) {
       // The value is well-known binary (WKB); show it as hex.
       return "0x" + HexFormat.of().formatHex(row.getBinary(columnOrdinal));
+    } else if (dataType instanceof StructType) {
+      Row struct = row.getStruct(columnOrdinal);
+      StructType structType = (StructType) dataType;
+      return IntStream.range(0, structType.length())
+          .mapToObj(i -> structType.at(i).getName() + ": " + getNestedValue(struct, i))
+          .collect(Collectors.joining(", ", "{", "}"));
+    } else if (dataType instanceof ArrayType) {
+      ArrayValue array = row.getArray(columnOrdinal);
+      ColumnVector elements = array.getElements();
+      return IntStream.range(0, array.getSize())
+          .mapToObj(i -> getNestedValue(elements, i))
+          .collect(Collectors.joining(", ", "[", "]"));
+    } else if (dataType instanceof MapType) {
+      MapValue map = row.getMap(columnOrdinal);
+      ColumnVector keys = map.getKeys();
+      ColumnVector values = map.getValues();
+      return IntStream.range(0, map.getSize())
+          .mapToObj(i -> getNestedValue(keys, i) + " -> " + getNestedValue(values, i))
+          .collect(Collectors.joining(", ", "{", "}"));
     } else {
       throw new UnsupportedOperationException("unsupported data type: " + dataType);
     }
+  }
+
+  private static String getNestedValue(Row row, int columnOrdinal) {
+    return String.valueOf(getValue(row, columnOrdinal));
+  }
+
+  private static String getNestedValue(ColumnVector vector, int rowId) {
+    StructType schema = new StructType().add("value", vector.getDataType());
+    Row row =
+        new ChildVectorBasedRow(rowId, schema) {
+          @Override
+          protected ColumnVector getChild(int ordinal) {
+            return vector;
+          }
+        };
+    return getNestedValue(row, 0);
   }
 
   public static List<Row> readData(Engine engine, StructType readSchema, Scan scan, int maxRowCount)
