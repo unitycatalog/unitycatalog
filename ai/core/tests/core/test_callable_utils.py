@@ -1675,6 +1675,7 @@ $$;
         ("a'b'c", "'a\\'b\\'c'"),
         ("'", "'\\''"),
         ("C:\\path", "'C:\\\\path'"),
+        ("a\r\nb\t\x00", "'a\\r\\nb\\t\\u0000'"),
         (None, "NULL"),
         (42, "42"),
         (datetime.date(2024, 1, 15), "'2024-01-15'"),
@@ -1716,6 +1717,66 @@ AS $$
 $$;
     """
     assert sql_body.strip() == expected_sql.strip()
+
+
+CONTROL_CHARACTER_STRING_DEFAULTS = [
+    "\n",
+    "\r\n",
+    "a\tb",
+    "\\n",
+    "it's\n",
+    "\x00",
+    "\x001",
+    "\x1b[0m",
+    "café ✓\n",
+]
+
+
+def _unescape_spark_sql_string(literal: str) -> str:
+    # Mirrors Spark's ParserUtils.unescapeSQLString for a single-quoted literal.
+    body = literal[1:-1]
+    simple = {"0": "\x00", "b": "\b", "n": "\n", "r": "\r", "t": "\t", "Z": "\x1a"}
+    out = []
+    i = 0
+    while i < len(body):
+        char = body[i]
+        if char != "\\":
+            out.append(char)
+            i += 1
+        elif body[i + 1] == "u" and re.fullmatch(r"[0-9a-fA-F]{4}", body[i + 2 : i + 6]):
+            out.append(chr(int(body[i + 2 : i + 6], 16)))
+            i += 6
+        elif re.fullmatch(r"[0-3][0-7][0-7]", body[i + 1 : i + 4]):
+            out.append(chr(int(body[i + 1 : i + 4], 8)))
+            i += 4
+        else:
+            out.append(simple.get(body[i + 1], body[i + 1]))
+            i += 2
+    return "".join(out)
+
+
+@pytest.mark.parametrize("default", CONTROL_CHARACTER_STRING_DEFAULTS)
+def test_string_default_in_sql_body_is_read_back_by_spark(default):
+    def make_func(value: str):
+        def func_with_default(a: str = value) -> str:
+            """
+            A function with an optional string parameter.
+
+            Args:
+                a: Optional string parameter.
+
+            Returns:
+                str: The input value.
+            """
+            return a
+
+        return func_with_default
+
+    sql_body = generate_sql_function_body(make_func(default), "test_catalog", "test_schema")
+    header = sql_body.strip().split(" COMMENT ", 1)[0]
+    literal = re.search(r"DEFAULT ('(?:[^'\\]|\\.)*')$", header).group(1)
+
+    assert _unescape_spark_sql_string(literal) == default
 
 
 def test_function_with_default_date_and_datetime_values():
@@ -1819,7 +1880,7 @@ def test_bytes_default_round_trip(default, stored):
     assert isinstance(result["a"], bytes)
 
 
-@pytest.mark.parametrize("default", ["don't", "'", "C:\\path"])
+@pytest.mark.parametrize("default", ["don't", "'", "C:\\path", *CONTROL_CHARACTER_STRING_DEFAULTS])
 def test_string_default_round_trip(default):
     # The formatted default stored as parameter metadata must parse back to
     # the original value when the function is executed with defaults.
