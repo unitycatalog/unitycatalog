@@ -601,8 +601,12 @@ def test_function_built_from_source_can_import_library(monkeypatch):
 
 @pytest.mark.parametrize(
     "body",
-    ["import sys\n    return sys.version", "return open('test.txt').read()"],
-    ids=["import", "open"],
+    [
+        "import sys\n    return sys.version",
+        "return open('test.txt').read()",
+        "exec(\"__name__ = 'json'\\nimport sys\", {})",
+    ],
+    ids=["import", "open", "spoofed_module_name"],
 )
 def test_function_built_from_source_is_still_restricted(body):
     func = build_function_like_the_client(f"def restricted():\n    {body}\n", "restricted")
