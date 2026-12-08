@@ -614,6 +614,7 @@ bin/uc table write \
 
 This is an experimental feature and only `BYTE`, `SHORT`, `INT`, `LONG`, `FLOAT`, `DOUBLE` and `STRING` columns are
 supported for writing sample data. Writing to a table with any other column type fails.
+On a partitioned table, the sample rows are spread over a few generated partition values.
 
 ### Delete a Table
 

@@ -5,9 +5,13 @@ import static org.assertj.core.api.Assertions.assertThat;
 import io.delta.kernel.Snapshot;
 import io.delta.kernel.Table;
 import io.delta.kernel.TableManager;
+import io.delta.kernel.data.Row;
 import io.delta.kernel.defaults.engine.DefaultEngine;
 import io.delta.kernel.engine.Engine;
+import io.delta.kernel.expressions.Column;
+import io.delta.kernel.transaction.DataLayoutSpec;
 import io.delta.kernel.types.IntegerType;
+import io.delta.kernel.types.StringType;
 import io.delta.kernel.types.StructType;
 import io.delta.kernel.utils.CloseableIterable;
 import java.io.File;
@@ -15,6 +19,7 @@ import java.io.IOException;
 import java.net.URI;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.List;
 import java.util.stream.IntStream;
 import org.apache.hadoop.conf.Configuration;
 import org.apache.hadoop.fs.RawLocalFileSystem;
@@ -72,6 +77,32 @@ public class DeltaKernelWriteUtilsTest {
     DeltaKernelWriteUtils.writeSampleDataToExistingDeltaTable(engine, tablePath, SCHEMA);
 
     assertSampleRowsAtVersion(tablePath, 0);
+  }
+
+  @Test
+  public void testWriteAppendsToPartitionedTable() throws IOException {
+    String tablePath = s3aPath("partitioned");
+    StructType schema =
+        new StructType()
+            .add("id", IntegerType.INTEGER)
+            .add("region", StringType.STRING)
+            .add("bucket", IntegerType.INTEGER);
+    TableManager.buildCreateTableTransaction(tablePath, schema, "test")
+        .withDataLayoutSpec(
+            DataLayoutSpec.partitioned(List.of(new Column("region"), new Column("bucket"))))
+        .build(engine)
+        .commit(engine, CloseableIterable.emptyIterable());
+
+    DeltaKernelWriteUtils.writeSampleDataToExistingDeltaTable(engine, tablePath, schema);
+
+    Snapshot snapshot = Table.forPath(engine, tablePath).getLatestSnapshot(engine);
+    assertThat(snapshot.getVersion()).isEqualTo(1);
+    List<Row> rows =
+        DeltaKernelReadUtils.readData(
+            engine, schema, snapshot.getScanBuilder().withReadSchema(schema).build(), 100);
+    assertThat(rows.stream().map(row -> row.getInt(0)))
+        .containsExactlyInAnyOrderElementsOf(IntStream.rangeClosed(1, 15).boxed().toList());
+    assertThat(rows).noneMatch(row -> row.isNullAt(1) || row.isNullAt(2));
   }
 
   private String s3aPath(String name) {
