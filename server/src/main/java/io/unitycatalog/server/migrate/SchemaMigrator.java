@@ -1587,10 +1587,11 @@ public final class SchemaMigrator implements AutoCloseable {
     private static final long POSTGRES_KEY = 0x75635f6d69677261L; // "uc_migra"
 
     /**
-     * The lock name, as SQL. MySQL's locks are per server, so the name includes the database; SHA1
-     * keeps it within MySQL's 64-character limit.
+     * The lock name, as SQL. MySQL's locks are per server, so the name includes the database; the
+     * truncated hash keeps it within MySQL's 64-character limit.
      */
-    private static final String MYSQL_NAME = "CONCAT('uc_migrate.', SHA1(DATABASE()))";
+    private static final String MYSQL_NAME =
+        "CONCAT('uc_migrate.', LEFT(SHA2(DATABASE(), 256), 40))";
 
     /**
      * The lock calls of one database: the try that returns at once, the blocking one, the unlock.

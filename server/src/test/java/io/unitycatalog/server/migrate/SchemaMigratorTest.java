@@ -25,6 +25,7 @@ import java.lang.reflect.Method;
 import java.lang.reflect.Proxy;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
+import java.security.MessageDigest;
 import java.sql.Connection;
 import java.sql.Driver;
 import java.sql.DriverManager;
@@ -36,6 +37,7 @@ import java.sql.SQLFeatureNotSupportedException;
 import java.sql.Statement;
 import java.time.Duration;
 import java.util.ArrayList;
+import java.util.HexFormat;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -1720,6 +1722,45 @@ public class SchemaMigratorTest {
     SchemaMigrator migrator = new SchemaMigrator(db.dataSource());
     assertThat(migrator.upgradeSchema()).isZero();
     assertThat(migrator.state()).isEqualTo(SchemaState.CURRENT);
+  }
+
+  @Test
+  void mysqlRunLocksAreScopedToTheDatabaseAndReleased() throws Exception {
+    assumeTrue(DatabaseKind.of(db.dataSource()) == DatabaseKind.MYSQL, "only MySQL");
+    try (TestDatabase other = TestDatabases.newEmptyDatabase();
+        Connection connection = db.dataSource().getConnection();
+        Connection otherConnection = other.dataSource().getConnection();
+        PreparedStatement free = connection.prepareStatement("SELECT IS_FREE_LOCK(?)")) {
+      String name = mysqlLockName(connection.getCatalog());
+      String otherName = mysqlLockName(otherConnection.getCatalog());
+      assertThat(name).hasSize(51).isNotEqualTo(otherName);
+      free.setString(1, name);
+      try (ResultSet result = free.executeQuery()) {
+        assertThat(result.next()).isTrue();
+        assertThat(result.getInt(1)).isEqualTo(1);
+      }
+      for (TestDatabase database : List.of(db, other)) {
+        String lockName = database == db ? name : otherName;
+        free.setString(1, lockName);
+        try (SchemaMigrator.RunLock held =
+            SchemaMigrator.RunLock.acquire(database.dataSource(), DatabaseKind.MYSQL)) {
+          try (ResultSet result = free.executeQuery()) {
+            assertThat(result.next()).isTrue();
+            assertThat(result.getInt(1)).isZero();
+          }
+        }
+        try (ResultSet result = free.executeQuery()) {
+          assertThat(result.next()).isTrue();
+          assertThat(result.getInt(1)).isEqualTo(1);
+        }
+      }
+    }
+  }
+
+  private static String mysqlLockName(String database) throws Exception {
+    byte[] hash =
+        MessageDigest.getInstance("SHA-256").digest(database.getBytes(StandardCharsets.UTF_8));
+    return "uc_migrate." + HexFormat.of().formatHex(hash).substring(0, 40);
   }
 
   @Test
