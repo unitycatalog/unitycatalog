@@ -432,8 +432,13 @@ paths:
       tags:
         - Tables
       operationId: updateTable
-      summary: Update a table owner
-      description: Transfers ownership of a table or view to an existing user.
+      summary: Update a table
+      description: |-
+        Partially updates a table or view. Omitted fields remain unchanged. Renames stay within
+        the same schema. Comment, properties, and columns apply to views and non-Delta tables;
+        Delta tables change them through the UC Delta API. View definition and dependencies apply
+        only to views. The server currently supports only owner updates and rejects requests that
+        set other fields.
       requestBody:
         required: true
         content:
@@ -442,7 +447,7 @@ paths:
               $ref: '#/components/schemas/UpdateTable'
       responses:
         '200':
-          description: The table owner was successfully updated.
+          description: The table was successfully updated.
           content:
             application/json:
               schema:
@@ -2279,11 +2284,30 @@ components:
     UpdateTable:
       type: object
       properties:
+        new_name:
+          description: New name for the table or view.
+          type: string
+        comment:
+          description: User-provided free-form text description.
+          type: string
+        properties:
+          description: A map of key-value properties attached to the securable.
+          type: object
+          additionalProperties:
+            type: string
+        columns:
+          description: The array of __ColumnInfo__ definitions of the table's columns.
+          type: array
+          items:
+            $ref: '#/components/schemas/ColumnInfo'
+        view_definition:
+          description: Definition text for the view.
+          type: string
+        view_dependencies:
+          $ref: '#/components/schemas/DependencyList'
         owner:
           description: Username of the new owner. Only a metastore admin can transfer a view to another user.
           type: string
-      required:
-        - owner
     FunctionDependency:
       description: A function that is dependent on a SQL object.
       type: object
@@ -2839,7 +2863,10 @@ components:
       type: object
       properties:
         url:
-          description: The URL of the storage path for which temporary credentials need to be generated.
+          description: |
+            URL of the storage path for which temporary credentials are generated. Paths above, at,
+            or below pending storage cleanup or a retired registered directory are denied, including
+            when authorization is disabled.
           type: string
         operation:
           $ref: '#/components/schemas/PathOperation'
