@@ -1,3 +1,4 @@
+import datetime
 import json
 from unittest import mock
 from unittest.mock import Mock
@@ -152,6 +153,31 @@ def test_generate_tool_call_messages_multiple_choices(client: DatabricksFunction
             "content": json.dumps({"content": "value2"}),
             "tool_call_id": "call_mock",
         }
+
+
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [
+        (datetime.date(2024, 1, 2), "2024-01-02"),
+        (datetime.datetime(2024, 1, 2, 3, 4), "2024-01-02T03:04:00"),
+    ],
+)
+def test_generate_tool_call_messages_sends_date_result_as_json(
+    client: DatabricksFunctionClient, value, expected
+):
+    response = mock_chat_completion_response(
+        function=Function(name="ml__test__next_day", arguments="{}"),
+    )
+    result = FunctionExecutionResult(format="SCALAR", value=value)
+
+    with mock.patch.object(client, "execute_function", return_value=result):
+        messages = generate_tool_call_messages(response=response, client=client)
+
+    assert messages[1] == {
+        "role": "tool",
+        "content": json.dumps({"content": expected}),
+        "tool_call_id": "call_mock",
+    }
 
 
 @pytest.mark.parametrize("error", ["date is in the past", ""])

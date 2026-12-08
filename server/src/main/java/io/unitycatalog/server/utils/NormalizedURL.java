@@ -169,6 +169,32 @@ public final class NormalizedURL {
   }
 
   /**
+   * Returns whether {@code url} is a {@code gs://} path with a bucket name, without user info or a
+   * port; see {@link #isS3Path}.
+   *
+   * @param url a location URL, as given or as stored
+   * @return whether {@code url} is a {@code gs://} path with a bucket
+   */
+  public static boolean isGsPath(String url) {
+    String prefix = UriScheme.GS + "://";
+    if (!url.regionMatches(/* ignoreCase= */ true, 0, prefix, 0, prefix.length())) {
+      return false;
+    }
+    URI uri;
+    try {
+      uri = from(url).toUri();
+    } catch (BaseException | IllegalArgumentException e) {
+      return false;
+    }
+    String bucket = uri.getRawAuthority();
+    return UriScheme.fromURI(uri) == UriScheme.GS
+        && bucket != null
+        && !bucket.isEmpty()
+        && bucket.indexOf('@') < 0
+        && bucket.indexOf(':') < 0;
+  }
+
+  /**
    * Returns the bucket name of this {@code s3://} URL, as written: a valid bucket name, such as
    * {@code data.2024} or one with an underscore, is not always a valid host name, so it is not read
    * with {@link URI#getHost()}. Only bucket-name characters are taken, so a {@code *}, an escape,
