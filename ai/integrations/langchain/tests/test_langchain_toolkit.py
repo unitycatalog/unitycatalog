@@ -493,6 +493,23 @@ async def test_tool_forwards_parameters_named_like_langchain_run_arguments(
     }
 
 
+@pytest.mark.parametrize("method", ["invoke", "ainvoke", "run", "arun"])
+@pytest.mark.parametrize(
+    "generate_info",
+    [generate_function_info_with_params, generate_function_info_with_params_oss],
+    ids=["databricks", "oss"],
+)
+@pytest.mark.asyncio
+async def test_tool_binds_string_input_to_its_parameter(generate_info, method):
+    client, tool = _mock_client_and_tool(generate_info({"city": ("string", "string")}))
+
+    output = getattr(tool, method)("Oslo")
+    if asyncio.iscoroutine(output):
+        await asyncio.wait_for(output, timeout=30)
+
+    assert client.execute_function.call_args.kwargs["parameters"] == {"city": "Oslo"}
+
+
 class _ToolEventRecorder(BaseCallbackHandler):
     def __init__(self):
         self.events = []

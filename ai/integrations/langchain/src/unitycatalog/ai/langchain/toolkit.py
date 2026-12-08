@@ -109,10 +109,16 @@ class UCFunctionToolkit(BaseModel):
                 return None
             raise e
 
+        args_schema = generate_function_input_params_schema(function_info).pydantic_model
+        param_names = list(args_schema.model_fields)
+
         def func(*args: Any, **kwargs: Any) -> str:
+            # LangChain passes a string tool input, such as a ReAct agent's action input, as a
+            # single positional argument, which LangChain validates against the first parameter.
+            parameters = {**dict(zip(param_names, args, strict=False)), **kwargs}
             result = client.execute_function(
                 function_name=function_name,
-                parameters=to_tool_call_parameters(kwargs),
+                parameters=to_tool_call_parameters(parameters),
                 enable_retriever_tracing=mlflow_tracing_enabled("langchain"),
             )
             return result.to_json()
@@ -121,7 +127,7 @@ class UCFunctionToolkit(BaseModel):
             name=get_tool_name(function_name),
             description=function_info.comment or "",
             func=func,
-            args_schema=generate_function_input_params_schema(function_info).pydantic_model,
+            args_schema=args_schema,
             uc_function_name=function_name,
             client_config=client.to_dict(),
         )
