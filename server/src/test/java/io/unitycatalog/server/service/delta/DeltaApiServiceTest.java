@@ -31,6 +31,9 @@ public class DeltaApiServiceTest {
     Repositories repositories = mock();
     CatalogRepository catalogs = mock();
     when(repositories.getCatalogRepository()).thenReturn(catalogs);
+    when(repositories.getSchemaRepository()).thenReturn(mock());
+    when(repositories.getTableRepository()).thenReturn(mock());
+    when(repositories.getStagingTableRepository()).thenReturn(mock());
     when(catalogs.getCatalog(CATALOG)).thenReturn(new CatalogInfo().name(CATALOG));
     DeltaApiService service =
         new DeltaApiService(
