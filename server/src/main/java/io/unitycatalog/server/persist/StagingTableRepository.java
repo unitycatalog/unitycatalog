@@ -84,6 +84,7 @@ public class StagingTableRepository {
           ExternalLocationUtils.lockStorageAllocation(session);
           ExternalLocationUtils.validateNotOverlapWithManagedStorage(session, location);
           ExternalLocationUtils.validateNotOverlapWithRegisteredTables(session, location);
+          ExternalLocationUtils.validateNotOverlapWithDataSecurables(session, location);
           return null;
         },
         "Failed to validate external Iceberg storage",

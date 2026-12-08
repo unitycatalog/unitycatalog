@@ -89,6 +89,7 @@ public class SchemaRepository {
             NormalizedURL storageLocation =
                 ExternalLocationUtils.getManagedLocationForSchema(storageRoot, schemaId);
             ExternalLocationUtils.validateNotOverlapWithRegisteredTables(session, storageLocation);
+            ExternalLocationUtils.validateStorageRootNotInDataSecurable(session, storageRoot);
             schemaInfo.setStorageRoot(storageRoot.toString());
             schemaInfo.setStorageLocation(storageLocation.toString());
           }

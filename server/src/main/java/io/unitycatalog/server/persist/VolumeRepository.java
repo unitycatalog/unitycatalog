@@ -83,6 +83,7 @@ public class VolumeRepository {
                 "External volume storage location must include a non-empty path prefix: %s",
                 createVolumeRequest.getStorageLocation());
             ExternalLocationUtils.validateNotOverlapWithManagedStorage(session, storageLocation);
+            ExternalLocationUtils.validateNotOverlapWithDataSecurables(session, storageLocation);
           }
           ExternalLocationUtils.validateNotOverlapWithRegisteredTables(session, storageLocation);
           Date now = new Date();

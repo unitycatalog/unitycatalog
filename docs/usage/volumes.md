@@ -58,6 +58,9 @@ bin/uc volume create --full_name unity.default.my_volume \
 --storage_location /tmp/my_volume
 ```
 
+The storage location of an external volume must not be the same as, inside, or above the storage location of
+another table, volume, or registered model. UC rejects such a location with `INVALID_ARGUMENT`.
+
 Add a file to the volume:
 
 ```sh
