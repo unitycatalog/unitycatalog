@@ -1152,7 +1152,7 @@ class UnitycatalogFunctionClient(BaseFunctionClient):
             parameters: Optional dictionary of parameters to pass to the function.
             **kwargs: Additional keyword arguments.
         """
-        function_info = self.get_function(function_name, **kwargs)
+        function_info = await self.get_function_async(function_name, **kwargs)
         parameters = self._prepare_parameters(function_info, parameters or {})
         self.validate_input_params(function_info.input_params, parameters)
 

@@ -40,7 +40,7 @@ class BaseFunctionClient(ABC):
     """
 
     def __init__(self, client: Any = None, **kwargs: Any) -> None:  # noqa: ARG002
-        self._lock = threading.Lock()
+        self._lock = threading.RLock()
 
     @abstractmethod
     def create_function(self, *args: Any, **kwargs: Any) -> Any:
