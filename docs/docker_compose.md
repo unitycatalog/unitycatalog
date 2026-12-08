@@ -63,7 +63,9 @@ server with `bin/start-uc-server`, and the server reads its configuration from
 
 The image that `compose.yaml` builds leaves out your checkout's `etc/conf`, so
 the secrets you put in its files never end up in the image. Its `etc/conf` is
-empty until Compose mounts the configuration files described below.
+empty until Compose mounts the configuration files described below. A plain
+`docker build .` still copies `etc/conf` into the image, so run it from a checkout
+whose configuration files hold no secrets.
 
 ## Configurations
 
