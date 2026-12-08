@@ -9,7 +9,7 @@ from collections.abc import Mapping, Sequence
 from typing import Any, Callable, Dict, List, Optional, Union
 
 from google.generativeai.types import CallableFunctionDeclaration, content_types
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, create_model, model_validator
 from pydantic_core import to_jsonable_python
 
 from unitycatalog.ai.core.client import BaseFunctionClient
@@ -171,8 +171,42 @@ def _gemini_param_info(param_info: Any) -> Any:
         return param_info
     gemini_param_info = copy.copy(param_info)
     gemini_param_info.type_json = json.dumps({**type_json, "type": gemini_type})
-    gemini_param_info.comment = f"{param_info.comment or ''} (type: {param_info.type_text})".strip()
+    type_hint = param_info.type_text
+    if "INTERVAL" in type_hint.upper():
+        type_hint += ", for example INTERVAL '1 02:03:04.5' DAY TO SECOND"
+    gemini_param_info.comment = f"{param_info.comment or ''} (type: {type_hint})".strip()
     return gemini_param_info
+
+
+def _inline_refs(schema: Any, defs: Dict[str, Any]) -> Any:
+    """
+    Returns the JSON schema with every `$ref` replaced by a copy of the definition it points to,
+    since a Gemini function schema has no references.
+    """
+    if isinstance(schema, list):
+        return [_inline_refs(value, defs) for value in schema]
+    if not isinstance(schema, dict):
+        return schema
+    resolved = {key: value for key, value in schema.items() if key != "$ref"}
+    if "$ref" in schema:
+        resolved = {**defs[schema["$ref"].split("/")[-1]], **resolved}
+    return {key: _inline_refs(value, defs) for key, value in resolved.items()}
+
+
+def _build_schema(name: str, fields_dict: Dict[str, Any]) -> Dict[str, Any]:
+    """
+    Builds the Gemini parameters schema like `content_types._build_schema`, except that every
+    `$ref` is inlined. The SDK inlines only some references and leaves the reference of a
+    nullable STRUCT array element, which Gemini rejects with "Unknown field for Schema: $ref".
+    """
+    schema = create_model(name, **fields_dict).model_json_schema()
+    defs = schema.pop("$defs", {})
+    parameters = _inline_refs(schema, defs)
+    content_types.convert_to_nullable(parameters)
+    content_types.add_object_type(parameters)
+    content_types.strip_titles(parameters)
+    content_types.strip_additional_properties(parameters)
+    return _without_defaults(parameters)
 
 
 def _without_defaults(schema: Dict[str, Any]) -> Dict[str, Any]:
@@ -315,7 +349,7 @@ class UCFunctionToolkit(BaseModel):
                 Field(description=pydantic_field.description),
             )
 
-        parameters = _without_defaults(content_types._build_schema(function_info.name, fields_dict))
+        parameters = _build_schema(function_info.name, fields_dict)
 
         parameters["required"] = [
             k.name

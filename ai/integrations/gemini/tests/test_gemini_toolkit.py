@@ -737,11 +737,20 @@ def test_temporal_and_decimal_parameters_are_declared_as_json_types(
 
 
 @pytest.mark.parametrize(
-    ("comment", "description"),
-    [("The day.", "The day. (type: date)"), (None, "(type: date)")],
+    ("type_text", "comment", "description"),
+    [
+        ("date", "The day.", "The day. (type: date)"),
+        ("date", None, "(type: date)"),
+        (
+            "interval day to second",
+            "The wait.",
+            "The wait. (type: interval day to second, "
+            "for example INTERVAL '1 02:03:04.5' DAY TO SECOND)",
+        ),
+    ],
 )
-def test_temporal_parameter_description_names_its_type(comment, description):
-    function_info = generate_function_info_with_params({"x": ("date", "date")})
+def test_temporal_parameter_description_names_its_type(type_text, comment, description):
+    function_info = generate_function_info_with_params({"x": (type_text, type_text)})
     function_info.input_params.parameters[0].comment = comment
     client = mock_client_for({"catalog.schema.test": function_info})
 
@@ -770,6 +779,94 @@ def test_wildcard_toolkit_includes_functions_with_temporal_and_decimal_parameter
         "catalog__schema__day",
         "catalog__schema__price",
     ]
+
+
+DAY_STRUCT_TYPE_JSON = {
+    "type": "struct",
+    "fields": [
+        {"name": "day", "type": "date", "nullable": True, "metadata": {}},
+        {"name": "n", "type": "integer", "nullable": True, "metadata": {}},
+    ],
+}
+DAY_STRUCT_SCHEMA = {
+    "type": "object",
+    "nullable": True,
+    "properties": {
+        "day": {"type": "string", "nullable": True},
+        "n": {"type": "integer", "nullable": True},
+    },
+}
+
+
+@pytest.mark.parametrize(
+    "generate",
+    [generate_function_info_with_params, generate_function_info_with_params_oss],
+    ids=["databricks", "oss"],
+)
+@pytest.mark.parametrize(
+    ("type_text", "type_json", "declared", "argument"),
+    [
+        (
+            "array<struct<day:date,n:int>>",
+            {"type": "array", "elementType": DAY_STRUCT_TYPE_JSON, "containsNull": True},
+            {"type": "array", "items": DAY_STRUCT_SCHEMA},
+            [{"day": "2024-02-03", "n": 1}, None],
+        ),
+        (
+            "array<array<struct<day:date,n:int>>>",
+            {
+                "type": "array",
+                "elementType": {
+                    "type": "array",
+                    "elementType": DAY_STRUCT_TYPE_JSON,
+                    "containsNull": True,
+                },
+                "containsNull": False,
+            },
+            {"type": "array", "items": {"type": "array", "items": DAY_STRUCT_SCHEMA}},
+            [[{"day": None, "n": 2}, None]],
+        ),
+        (
+            "struct<items:array<struct<day:date,n:int>>>",
+            {
+                "type": "struct",
+                "fields": [
+                    {
+                        "name": "items",
+                        "type": {
+                            "type": "array",
+                            "elementType": DAY_STRUCT_TYPE_JSON,
+                            "containsNull": True,
+                        },
+                        "nullable": False,
+                        "metadata": {},
+                    }
+                ],
+            },
+            {
+                "type": "object",
+                "properties": {"items": {"type": "array", "items": DAY_STRUCT_SCHEMA}},
+            },
+            {"items": [{"day": "2024-02-03", "n": None}]},
+        ),
+    ],
+    ids=["array", "array-of-array", "struct-field"],
+)
+def test_nullable_struct_elements_are_declared_with_their_fields(
+    generate, type_text, type_json, declared, argument
+):
+    function_info = generate({"x": (type_text, type_json)})
+    client = mock_client_for({"catalog.schema.test": function_info})
+    toolkit = UCFunctionToolkit(function_names=["catalog.schema.test"], client=client)
+    declaration = toolkit.generate_callable_tool_list()[0]
+
+    declaration.to_proto()
+    parameter = toolkit.tools[0].schema["parameters"]["properties"]["x"]
+    assert {key: value for key, value in parameter.items() if key != "description"} == declared
+
+    declaration(protos.FunctionCall(name=declaration.name, args={"x": argument}))
+
+    assert client.execute_function.call_args.kwargs["parameters"] == {"x": argument}
 
 
 POINT_TYPE_JSON = {
