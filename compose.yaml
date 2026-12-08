@@ -3,13 +3,15 @@ name: unitycatalog
 services:
 
   server:
-    # Built from this checkout, so the server matches the configuration files mounted below.
-    # `docker compose up --build` rebuilds it after the checkout changes.
+    # Built from this checkout on every `up`, so the server matches the configuration files mounted below
+    # even when another checkout built the same tag.
     image: unitycatalog-local
-    pull_policy: never
+    pull_policy: build
     build:
       context: .
       dockerfile: Dockerfile
+      args:
+        MAVEN_PROXY_URL: ${MAVEN_PROXY_URL:-}
     ports:
       - "8080:8080"
     # The configuration files are mounted one by one: the server writes its signing keys to etc/conf,
@@ -35,6 +37,7 @@ services:
         source: unitycatalog_data
         target: /home/unitycatalog/etc/data
   ui:
+    pull_policy: build
     build:
       context: ui/
       dockerfile: Dockerfile

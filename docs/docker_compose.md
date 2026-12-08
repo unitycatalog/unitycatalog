@@ -8,11 +8,15 @@ run the following from the project's root directory:
 docker compose up -d
 ```
 
-The first run builds the server image from your checkout, which takes several
-minutes. This starts the Unity Catalog server and UI. You can access the UI at
-`http://localhost:3000` and the server at `http://localhost:8080`. Clients like
-DuckDB or Spark running on the host machine will be able to interact on those
-ports with the containers running Unity Catalog.
+Each `docker compose up` builds the server and UI images from your checkout. The
+first build takes several minutes, and later ones reuse the layers that didn't
+change. If your network reaches Maven only through a mirror, set
+`MAVEN_PROXY_URL` to the mirror's URL in your shell or in a `.env` file next to
+`compose.yaml`, and Compose passes it to the build. This starts the Unity Catalog
+server and UI. You can access the UI at `http://localhost:3000` and the server at
+`http://localhost:8080`. Clients like DuckDB or Spark running on the host machine
+will be able to interact on those ports with the containers running Unity
+Catalog.
 
 To use the Unity Catalog CLI, attach to a shell in the Unity Catalog server
 container:
@@ -60,10 +64,9 @@ server with `bin/start-uc-server`, and the server reads its configuration from
 ## Configurations
 
 Docker Compose is configured in the `./compose.yaml` file. It builds the server
-image from your checkout, so the server matches the configuration files it
-mounts from that checkout. After you change the checkout, for example to another
-release, run `docker compose up -d --build` to rebuild the image and recreate the
-container.
+image from your checkout on every `docker compose up`, so the server matches the
+configuration files it mounts from that checkout. To move to another release,
+follow [Upgrading](#upgrading), which also backs up and upgrades the database.
 
 The configuration will bind mount `server.properties`, `hibernate.properties`
 and `server.log4j2.properties` from `./etc/conf` into the server container. The
@@ -71,10 +74,13 @@ UC server can be configured by editing these files on the host. The server reads
 them when it starts, so run `docker compose restart server` to apply a change.
 
 A bind mount keeps the file's owner and mode from the host, and the server runs
-as uid 100 and gid 101. It fails to start with `AccessDeniedException` if it can't
-read a mounted file, for example one with mode 0600 or 0640 owned by another
-user. Give configuration files mode 0644. Give a file that holds a secret, such as
-a private key, group 101 and mode 0640:
+as uid 100 and gid 101, so it can't read a mounted file with mode 0600, or with
+0640 when another group owns it. An unreadable `hibernate.properties` stops the
+start with `AccessDeniedException`. An unreadable `server.properties` or
+`server.log4j2.properties` doesn't: the server logs the error, if it can, and
+starts without that file's settings, so with an unreadable `server.properties`
+authorization stays disabled. Give configuration files mode 0644. Give a file
+that holds a secret, such as a private key, group 101 and mode 0640:
 
 ```sh
 sudo chgrp 101 private_key.der && chmod 0640 private_key.der
@@ -147,14 +153,15 @@ recreated container. To keep them, run these commands from the project's root
 directory before anything recreates the container. They stop the old server
 before copying its files, so the copy of the H2 database is consistent, and they
 restore the files before the new server starts, so it never runs on the sample
-database:
+database. They stop at once if `./db-backup` or `./data-backup` already exists, so
+an older backup is never mixed with this one; move it away first:
 
 ```sh
+test ! -e ./db-backup && test ! -e ./data-backup &&
 docker compose stop server &&
-docker compose cp server:/home/unitycatalog/etc/db ./db-backup &&
-docker compose cp server:/home/unitycatalog/etc/data ./data-backup &&
+docker compose cp server:/home/unitycatalog/etc/db/. ./db-backup &&
+docker compose cp server:/home/unitycatalog/etc/data/. ./data-backup &&
 docker compose cp server:/home/unitycatalog/etc/conf/private_key.der ./private_key.der &&
-docker compose build server &&
 docker compose create server &&
 docker compose cp ./db-backup/. server:/home/unitycatalog/etc/db &&
 docker compose cp ./data-backup/. server:/home/unitycatalog/etc/data &&
@@ -162,8 +169,13 @@ docker compose run --rm --user root server chown -R 100:101 etc/db etc/data
 ```
 
 Skip the `private_key.der` copy if you don't keep the key as described above.
-The database comes from release 0.7.0 or earlier, so upgrade its schema before you
-start the server:
+The database comes from release 0.7.0 or earlier, and the sample database of
+every release up to 0.7.0 differs from the schema this release expects, so
+`--check-schema` below stops until you repair it. Follow
+[The baseline release](./server/upgrades.md#the-baseline-release) first: a
+database from before 0.7.0 needs a 0.7.0 server to run on it once, and then the
+repair in [Repairing a database from before 0.7.0](./server/upgrades.md#repairing-a-database-from-before-070).
+Then upgrade the schema and start the server:
 
 ```sh
 docker compose run --rm server ./bin/start-uc-server --check-schema &&
@@ -171,20 +183,19 @@ docker compose run --rm server ./bin/start-uc-server --upgrade-schema &&
 docker compose start server
 ```
 
-If `--check-schema` lists differences, repair them first (see
-[Repairing a database from before 0.7.0](./server/upgrades.md#repairing-a-database-from-before-070)).
-
 ### Upgrading
 
-To move to a newer release, check out that release, then rebuild the image, back
-up the database and upgrade its schema (see
+To move to a newer release, check out that release, then run the following. It
+builds the images, backs up the database and upgrades its schema (see
 [Upgrading the database schema](./server/upgrades.md)). Each command runs only if
-the one before it succeeded:
+the one before it succeeded, and the first one stops if `./db-upgrade-backup`
+already exists, so move an older backup away first:
 
 ```sh
-docker compose build server &&
+test ! -e ./db-upgrade-backup &&
+docker compose build &&
 docker compose stop server &&
-docker compose cp server:/home/unitycatalog/etc/db ./db-upgrade-backup &&
+docker compose cp server:/home/unitycatalog/etc/db/. ./db-upgrade-backup &&
 docker compose run --rm server ./bin/start-uc-server --check-schema &&
 docker compose run --rm server ./bin/start-uc-server --upgrade-schema &&
 docker compose up -d
@@ -194,9 +205,21 @@ docker compose up -d
 `--check-schema` lists differences, fix them before you go on; a database that
 0.7.0 or an earlier release set up needs the repair in
 [Repairing a database from before 0.7.0](./server/upgrades.md#repairing-a-database-from-before-070).
-To go back, stop the server, copy `./db-upgrade-backup/.` into
-`server:/home/unitycatalog/etc/db`, run the `chown` above, check out the earlier
-release and run `docker compose up -d --build`.
+
+#### Going back
+
+To go back to the release you upgraded from, restore the backup into the
+`unitycatalog_db` volume and give it back to the server's user:
+
+```sh
+docker compose stop server &&
+docker compose cp ./db-upgrade-backup/. server:/home/unitycatalog/etc/db &&
+docker compose run --rm --user root server chown -R 100:101 etc/db
+```
+
+Then check out that release and run `docker compose up -d`. This works only when
+that release's `compose.yaml` mounts the `unitycatalog_db` volume, which the
+releases up to 0.7.0 don't.
 
 See the [deployment](./server/deployment.md) page for more details on how to
 configure other databases like Postgres.
