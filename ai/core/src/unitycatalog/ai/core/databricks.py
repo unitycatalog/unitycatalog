@@ -1079,7 +1079,7 @@ def get_execute_function_sql_stmt(
                     if param_info.type_name == ColumnTypeName.DECIMAL and isinstance(
                         param_value, Decimal
                     ):
-                        param_value = str(param_value)
+                        param_value = format(param_value, "f")
                     arg_clause += f":{param_info.name}"
                     output_params.append(
                         StatementParameterListItem(

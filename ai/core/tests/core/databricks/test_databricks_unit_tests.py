@@ -1286,7 +1286,8 @@ def test_execute_function_with_warehouse_sends_exact_decimal(
         "parameters"
     ]
     amount = next(p for p in parameters if p.name == "amount")
-    assert (amount.value, amount.type) == (str(Decimal(value)), type_text)
+    assert (Decimal(amount.value), amount.type) == (Decimal(value), type_text)
+    assert "E" not in amount.value.upper()
 
 
 @pytest.mark.parametrize("use_default", [False, True])

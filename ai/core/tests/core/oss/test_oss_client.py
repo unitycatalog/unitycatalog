@@ -1110,8 +1110,8 @@ async def test_execute_function_converts_default_arguments(local_execution_clien
     ("type_text", "default"),
     [
         ("decimal(38,2)", "12345678901234567.89"),
-        ("decimal(38,18)", "1E-18"),
-        ("decimal(38,18)", "-0.000000000000000001"),
+        ("decimal(38,18)", "0.123456789012345678"),
+        ("decimal(38,18)", "-1.000000000000000001"),
     ],
 )
 async def test_execute_function_keeps_decimal_default_exact(

@@ -760,4 +760,4 @@ To manage the function execution behavior using Databricks client under differen
 
 #### Reminders
 
-- If the function contains a `DECIMAL` type parameter, it is converted to python `float` for execution, and this conversion may lose precision.
+- A `DECIMAL` argument or default is passed to the function as an exact `Decimal`. The default shown in a tool schema is still read as a float, so a `DECIMAL` default with more than 15 significant digits can appear rounded there.
