@@ -136,15 +136,8 @@ lazy val commonSettings = Seq(
   licenseOverrides := {
     case DepModuleInfo("io.unitycatalog", _, _) =>
       LicenseInfo(LicenseCategory.Apache, "Apache 2.0", "http://www.apache.org/licenses")
-    case DepModuleInfo("org.hibernate.common", "hibernate-commons-annotations", _) =>
-      // Apache 2.0: https://mvnrepository.com/artifact/org.hibernate.common/hibernate-commons-annotations
-      LicenseInfo(LicenseCategory.Apache, "Apache 2.0", "http://www.apache.org/licenses")
   },
   licenseDepExclusions := {
-    // LGPL 2.1: https://www.gnu.org/licenses/old-licenses/lgpl-2.1.html
-    // https://en.wikipedia.org/wiki/GNU_Lesser_General_Public_License
-    // We can use and distribute the, but not modify the source code
-    case DepModuleInfo("org.hibernate.orm", _, _) => true
     case DepModuleInfo("com.unboundid.scim2", _, _) => true
     case DepModuleInfo("com.unboundid.product.scim2", _, _) => true
     case DepModuleInfo("com.googlecode.aviator", _, _) => true
@@ -439,16 +432,13 @@ lazy val server = (project in file("server"))
       "com.github.ben-manes.caffeine" % "caffeine" % caffeineVersion,
       "com.h2database" %  "h2" % "2.2.224",
 
-      "org.hibernate.orm" % "hibernate-core" % "6.5.0.Final",
+      "org.hibernate.orm" % "hibernate-core" % "7.4.17.Final",
       "com.zaxxer" % "HikariCP" % "7.1.0",
       "org.flywaydb" % "flyway-core" % flywayVersion,
       "org.flywaydb" % "flyway-database-postgresql" % flywayVersion,
       "org.flywaydb" % "flyway-mysql" % flywayVersion,
 
       "jakarta.activation" % "jakarta.activation-api" % "2.1.3",
-      // Hibernate 6 generates its proxies with byte-buddy at runtime; 1.14.x cannot define classes on JDK 25.
-      // Matches the version mockito-core depends on. Hibernate 7.x would make this pin unnecessary (#2404).
-      "net.bytebuddy" % "byte-buddy" % "1.17.7",
       "org.projectlombok" % "lombok" % lombokVersion % Provided,
 
       // For ALDS access
@@ -859,7 +849,6 @@ lazy val spark = (project in file("connectors/spark"))
     // Exclude it so Ivy never attempts to fetch it; Coursier (used for normal builds) handles it fine.
     excludeDependencies += ExclusionRule("io.netty", "netty-codec-native-quic"),
     licenseDepExclusions := {
-      case DepModuleInfo("org.hibernate.orm", _, _) => true
       case DepModuleInfo("jakarta.annotation", "jakarta.annotation-api", _) => true
       case DepModuleInfo("jakarta.servlet", "jakarta.servlet-api", _) => true
       case DepModuleInfo("jakarta.transaction", "jakarta.transaction-api", _) => true
