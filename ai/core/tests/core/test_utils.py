@@ -664,6 +664,47 @@ def test_process_function_parameter_defaults_with_binary_literal(parameter_defau
     assert isinstance(result["bytes_param"], type(expected))
 
 
+@pytest.mark.parametrize(
+    ("type_name", "type_text", "parameter_default", "expected"),
+    [
+        (
+            "DECIMAL",
+            "decimal(38,2)",
+            "12345678901234567.89",
+            decimal.Decimal("12345678901234567.89"),
+        ),
+        ("DECIMAL", "decimal(38,18)", "1E-18", decimal.Decimal("1E-18")),
+        ("DECIMAL", "decimal(38,18)", "-0.000000000000000001", decimal.Decimal("-1E-18")),
+        ("decimal", "DECIMAL(10, 2)", "0.10", decimal.Decimal("0.10")),
+        ("DOUBLE", "double", "12345678901234567.89", 12345678901234567.89),
+    ],
+)
+def test_process_function_parameter_defaults_keeps_decimal_exact(
+    type_name, type_text, parameter_default, expected
+):
+    func_info = FunctionInfo(
+        catalog_name="catalog",
+        schema_name="schema",
+        name="test_func",
+        input_params=FunctionParameterInfos(
+            parameters=[
+                FunctionParameterInfo(
+                    name="amount",
+                    type_name=type_name,
+                    type_text=type_text,
+                    position=0,
+                    parameter_default=parameter_default,
+                ),
+            ]
+        ),
+    )
+
+    result = process_function_parameter_defaults(func_info, {})
+
+    assert type(result["amount"]) is type(expected)
+    assert str(result["amount"]) == str(expected)
+
+
 @pytest.mark.parametrize("type_name", ["binary", "BINARY"])
 def test_param_info_to_pydantic_type_decodes_base64_binary_in_any_case(type_name):
     param_info = FunctionParameterInfo(

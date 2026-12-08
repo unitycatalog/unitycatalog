@@ -431,6 +431,16 @@ def _execute_uc_function_with_retriever_tracing(
         return _execute_uc_function(function_info, parameters, **kwargs)
 
 
+def _parse_decimal_default(type_text: Optional[str], default_str: str) -> Optional[decimal.Decimal]:
+    # ast.literal_eval would read a DECIMAL default as a float and round away digits.
+    if type_text is None or not type_text.upper().startswith("DECIMAL"):
+        return None
+    try:
+        return decimal.Decimal(default_str)
+    except decimal.InvalidOperation:
+        return None
+
+
 @handle_pydantic_validation_errors
 def process_function_parameter_defaults(
     function_info: "FunctionInfo", parameters: Optional[dict[str, Any]] = None
@@ -476,6 +486,10 @@ def process_function_parameter_defaults(
                         defaults[param.name] = bytes.fromhex(hex_str)
                     except ValueError:
                         defaults[param.name] = default_str
+                elif (
+                    decimal_default := _parse_decimal_default(param.type_text, default_str)
+                ) is not None:
+                    defaults[param.name] = decimal_default
                 else:
                     try:
                         defaults[param.name] = ast.literal_eval(default_str)

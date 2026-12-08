@@ -1106,6 +1106,30 @@ async def test_execute_function_converts_default_arguments(local_execution_clien
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("type_text", "default"),
+    [
+        ("decimal(38,2)", "12345678901234567.89"),
+        ("decimal(38,18)", "1E-18"),
+        ("decimal(38,18)", "-0.000000000000000001"),
+    ],
+)
+async def test_execute_function_keeps_decimal_default_exact(
+    local_execution_client, type_text, default
+):
+    function_info = repr_arg_function_info("DECIMAL", type_text)
+    function_info.input_params.parameters[0].parameter_default = default
+    with mock.patch.object(local_execution_client, "get_function", return_value=function_info):
+        result = local_execution_client.execute_function(function_info.full_name, {})
+        async_result = await local_execution_client.execute_function_async(
+            function_info.full_name, {}
+        )
+
+    assert (result.error, result.value) == (None, repr(decimal.Decimal(default)))
+    assert async_result.value == repr(decimal.Decimal(default))
+
+
+@pytest.mark.asyncio
 async def test_create_function_long_name(uc_client):
     long_function_name = f"{CATALOG}.{SCHEMA}." + "a" * 256  # Function name exceeds typical limits
     routine_definition = "return x"

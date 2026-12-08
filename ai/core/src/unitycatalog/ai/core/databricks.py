@@ -991,10 +991,6 @@ def get_execute_function_sql_command(
                     )
                     arg_clause += interval_str
                 else:
-                    if param_info.type_name == ColumnTypeName.DECIMAL and isinstance(
-                        param_value, Decimal
-                    ):
-                        param_value = float(param_value)
                     arg_clause += f":{param_info.name}"
                     params_dict[param_info.name] = param_value
                 args.append(arg_clause)
@@ -1083,7 +1079,7 @@ def get_execute_function_sql_stmt(
                     if param_info.type_name == ColumnTypeName.DECIMAL and isinstance(
                         param_value, Decimal
                     ):
-                        param_value = float(param_value)
+                        param_value = str(param_value)
                     arg_clause += f":{param_info.name}"
                     output_params.append(
                         StatementParameterListItem(
