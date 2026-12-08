@@ -1339,6 +1339,155 @@ async def test_function_is_reexecuted_instead_of_memoized(
     assert results == ["first", "second", "third"]
 
 
+needs_fork = pytest.mark.skipif(not hasattr(os, "fork"), reason="needs os.fork")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("execution_mode", ["local", pytest.param("sandbox", marks=needs_fork)])
+@pytest.mark.parametrize("use_async", [False, True])
+@pytest.mark.parametrize(
+    ("data_type", "returned", "expected_json"),
+    [
+        ("DATE", datetime.date(2024, 1, 2), "2024-01-02"),
+        ("TIMESTAMP_NTZ", datetime.datetime(2024, 1, 2, 3, 4), "2024-01-02T03:04:00"),
+        (
+            "TIMESTAMP",
+            datetime.datetime(2024, 1, 2, 3, 4, tzinfo=datetime.timezone.utc),
+            "2024-01-02T03:04:00+00:00",
+        ),
+        ("DECIMAL", decimal.Decimal("12345678901234567890.25"), "12345678901234567890.25"),
+        ("BINARY", b"\xff\x00", "/wA="),
+        ("BINARY", bytearray(b"hi"), "aGk="),
+        (
+            "INTERVAL",
+            datetime.timedelta(days=1, hours=2, microseconds=5),
+            "INTERVAL '1 2:0:0.000005' DAY TO SECOND",
+        ),
+        ("INTERVAL", -datetime.timedelta(seconds=1), "INTERVAL '-0 0:0:1.000000' DAY TO SECOND"),
+        ("ARRAY", (datetime.date(2024, 1, 2), "a"), ["2024-01-02", "a"]),
+        ("ARRAY", [datetime.date(2024, 1, 2), None], ["2024-01-02", None]),
+        (
+            "STRUCT",
+            {"day": datetime.date(2024, 1, 2), "amounts": (decimal.Decimal("1.50"),)},
+            {"day": "2024-01-02", "amounts": ["1.50"]},
+        ),
+        ("MAP", {datetime.date(2024, 1, 2): b"hi"}, {"2024-01-02": "aGk="}),
+        ("INT", 3, 3),
+    ],
+)
+async def test_to_json_serializes_result_while_value_keeps_python_object(
+    mocked_store_client, use_async, execution_mode, data_type, returned, expected_json
+):
+    mocked_store_client.execution_mode = execution_mode
+    function_name = f"{CATALOG}.{SCHEMA}.typed_result"
+    serve_functions(
+        mocked_store_client,
+        stored_python_function(
+            function_name,
+            f"import datetime\nfrom decimal import Decimal\nreturn {returned!r}",
+            data_type,
+        ),
+    )
+
+    result = await execute(mocked_store_client, use_async, function_name, {})
+
+    assert (result.error, result.value, type(result.value)) == (None, returned, type(returned))
+    assert json.loads(result.to_json()) == {"format": "SCALAR", "value": expected_json}
+    assert result.to_json_value() == expected_json
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("use_async", [False, True])
+@pytest.mark.parametrize(
+    ("body", "error", "message"),
+    [
+        ("return {(1, 2): datetime.date(2024, 1, 2)}", TypeError, "keys must be str"),
+        (
+            'return {b"hi": "a", "aGk=": "b"}',
+            ValueError,
+            "The dict keys b'hi' and 'aGk=' both convert",
+        ),
+        (
+            'return {datetime.date(2024, 1, 2): 1, "2024-01-02": 2}',
+            ValueError,
+            "The dict keys datetime.date(2024, 1, 2) and '2024-01-02' both convert",
+        ),
+        (
+            'import decimal\nreturn {decimal.Decimal("0.1"): "x", 0.1: "y"}',
+            ValueError,
+            "The dict keys Decimal('0.1') and 0.1 both convert",
+        ),
+        ('x = {}\nx["self"] = x\nreturn x', ValueError, "Circular reference detected"),
+    ],
+    ids=[
+        "tuple_key",
+        "binary_key_collision",
+        "date_key_collision",
+        "decimal_float_key_collision",
+        "circular",
+    ],
+)
+async def test_to_json_rejects_result_that_has_no_json_form(
+    mocked_store_client, use_async, body, error, message
+):
+    function_name = f"{CATALOG}.{SCHEMA}.unserializable"
+    serve_functions(
+        mocked_store_client,
+        stored_python_function(function_name, f"import datetime\n{body}", "MAP"),
+    )
+
+    result = await execute(mocked_store_client, use_async, function_name, {})
+
+    assert (result.error, result.format) == (None, "SCALAR")
+    with pytest.raises(error, match=re.escape(message)):
+        result.to_json()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("use_async", [False, True])
+@pytest.mark.parametrize(
+    ("returned", "data_type", "param_type", "next_body", "expected"),
+    [
+        (
+            "datetime.timedelta(minutes=90)",
+            "INTERVAL",
+            "interval day to second",
+            "return int(x.total_seconds())",
+            5400,
+        ),
+        (
+            "[datetime.date(2024, 1, 2), datetime.date(2024, 1, 5)]",
+            "ARRAY",
+            "array<date>",
+            "return (x[-1] - x[0]).days",
+            3,
+        ),
+    ],
+    ids=["interval", "array_of_dates"],
+)
+async def test_function_result_value_can_be_passed_to_another_function(
+    mocked_store_client, use_async, returned, data_type, param_type, next_body, expected
+):
+    produce, consume = f"{CATALOG}.{SCHEMA}.produce", f"{CATALOG}.{SCHEMA}.consume"
+    x_param = FunctionParameterInfo(
+        name="x",
+        type_name=data_type,
+        type_text=param_type,
+        type_json=f'{{"name":"x","type":"{param_type}","nullable":false,"metadata":{{}}}}',
+        position=0,
+    )
+    serve_functions(
+        mocked_store_client,
+        stored_python_function(produce, f"import datetime\nreturn {returned}", data_type),
+        stored_python_function(consume, next_body, "INT", [x_param]),
+    )
+
+    produced = await execute(mocked_store_client, use_async, produce, {})
+    consumed = await execute(mocked_store_client, use_async, consume, {"x": produced.value})
+
+    assert (consumed.error, consumed.value) == (None, expected)
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("use_async", [False, True])
 @pytest.mark.parametrize(
