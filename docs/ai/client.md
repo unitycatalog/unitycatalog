@@ -222,6 +222,8 @@ This API in-lines the helper functions (`a` and `b`) into the primary function (
 
 The primary function must be a regular `def`. A helper can be an `async def` as long as the primary function runs it, for example with `asyncio.run`.
 
+The helpers are defined in the stored function body after the `import` and `from ... import` statements that start the primary function's body, each on a line of its own, and before the rest of the body. A helper's decorators, default values, base classes, class-level assignments and annotations run when the helper is defined, so they can use built-in names that the primary function does not assign, the names those imports bind, the primary function's parameters and the helpers listed before it. An annotation that runs when the helper is defined and uses any other name, such as a name the primary function imports later in its body, is stored as a string, as with `from __future__ import annotations`, so that the helper can still be defined. A decorator that reads such an annotation when the helper is defined gets the string, and `typing.get_type_hints` needs that name passed in `localns`, on every Python version including 3.14. Import the types a helper uses at the start of the primary function to keep them as real types.
+
 #### Testing a function
 
 Before attempting to use the function within an Agent integration, you can validate that the function is behaving as

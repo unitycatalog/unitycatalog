@@ -38,9 +38,11 @@ from unitycatalog.ai.core.client import (
 from unitycatalog.ai.core.executor.common import SANDBOX_UNSUPPORTED_MESSAGE
 from unitycatalog.ai.core.executor.local import run_in_sandbox, run_in_sandbox_async
 from unitycatalog.ai.core.types import Variant
+from unitycatalog.ai.core.utils.callable_utils_oss import generate_wrapped_function_info
 from unitycatalog.ai.core.utils.execution_utils import load_function_from_string
 from unitycatalog.ai.test_utils.function_utils import (
     CATALOG,
+    TYPED_HELPERS,
     async_int_func,
     int_func_no_doc,
     int_func_with_doc,
@@ -49,6 +51,7 @@ from unitycatalog.ai.test_utils.function_utils import (
     str_func_with_doc,
     wrap_func_no_doc,
     wrap_func_with_doc,
+    wrap_typed_helpers,
 )
 from unitycatalog.client import (
     ApiClient,
@@ -1667,6 +1670,21 @@ async def test_create_wrapped_function_rejects_async_function(mocked_store_clien
             )
 
     mocked_store_client.uc.functions_client.create_function.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("use_async", [False, True])
+async def test_wrapped_function_with_annotated_helpers_executes(mocked_store_client, use_async):
+    full_name = f"{CATALOG}.{SCHEMA}.wrap_typed_helpers"
+    info = generate_wrapped_function_info(wrap_typed_helpers, TYPED_HELPERS)
+    serve_functions(
+        mocked_store_client,
+        stored_python_function(full_name, info.routine_definition, info.data_type, info.parameters),
+    )
+
+    result = await execute(mocked_store_client, use_async, full_name, {"values": [1, 2, 3]})
+
+    assert (result.error, result.value) == (None, 34)
 
 
 @pytest.mark.asyncio
