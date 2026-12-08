@@ -2473,7 +2473,7 @@ public class IcebergRestCatalogTest extends BaseServerTest {
         new CreateCatalog().name(TestUtils.CATALOG_NAME).comment(TestUtils.COMMENT));
     schemaOperations.createSchema(
         new CreateSchema().catalogName(TestUtils.CATALOG_NAME).name(TestUtils.SCHEMA_NAME));
-    setUniformMetadata(createTable(TestUtils.TABLE_NAME), metadataFile);
+    setUniformMetadata(createTable(TestUtils.TABLE_NAME, icebergTableLocation), metadataFile);
   }
 
   /** Makes a table visible to the Iceberg endpoints by giving it uniform Iceberg metadata. */
@@ -2489,8 +2489,15 @@ public class IcebergRestCatalogTest extends BaseServerTest {
     }
   }
 
-  /** Creates a plain UC table, i.e. one without uniform Iceberg metadata. */
+  /**
+   * Creates a plain UC table, i.e. one without uniform Iceberg metadata, in its own directory,
+   * since tables may not share storage.
+   */
   private TableInfo createTable(String tableName) throws ApiException, IOException {
+    return createTable(tableName, testDirectoryRoot.resolve("tables").resolve(tableName));
+  }
+
+  private TableInfo createTable(String tableName, Path location) throws ApiException, IOException {
     return tableOperations.createTable(
         new CreateTable()
             .name(tableName)
@@ -2509,7 +2516,7 @@ public class IcebergRestCatalogTest extends BaseServerTest {
                         .typeScale(0)
                         .position(0)
                         .nullable(true)))
-            .storageLocation(icebergTableLocation.toString())
+            .storageLocation(location.toString())
             .tableType(TableType.EXTERNAL)
             .dataSourceFormat(DataSourceFormat.DELTA));
   }
