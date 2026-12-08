@@ -214,7 +214,7 @@ class TableServiceTest {
   }
 
   @Test
-  void validatesStoredLegacyNameWhenRecheckFindsItAbsent() {
+  void returnsFalseWhenStoredLegacyNameDisappearsDuringAuthorization() {
     String legacyName = "table+archive";
     TableHierarchy original =
         new TableHierarchy(
@@ -230,14 +230,31 @@ class TableServiceTest {
     TableService service = newService(true);
 
     try (SafeCloseable ignored = pushResponseFilter()) {
+      AggregatedHttpResponse response =
+          service.tableExists("catalog.schema." + legacyName).aggregate().join();
+      assertThat(response.status()).isEqualTo(HttpStatus.OK);
+      assertThat(response.contentUtf8()).isEqualTo("{\"table_exists\":false}");
+    }
+    verify(filter).authorizeResolved(original);
+    verify(filter).completeAbsentResult();
+    verify(tables, times(2)).findTableHierarchy("catalog", "schema", legacyName);
+  }
+
+  @Test
+  void rejectsAnInvalidNameWhenTheInitialLookupFindsNoTable() {
+    String legacyName = "table+archive";
+    when(tables.findTableHierarchy("catalog", "schema", legacyName)).thenReturn(Optional.empty());
+    TableService service = newService(true);
+
+    try (SafeCloseable ignored = pushResponseFilter()) {
       assertThatThrownBy(() -> service.tableExists("catalog.schema." + legacyName))
           .isInstanceOfSatisfying(
               BaseException.class,
               error -> assertThat(error.getErrorCode()).isEqualTo(ErrorCode.INVALID_ARGUMENT));
     }
-    verify(filter).authorizeResolved(original);
+    verify(filter, never()).authorizeResolved(any(TableHierarchy.class));
     verify(filter, never()).completeAbsentResult();
-    verify(tables, times(2)).findTableHierarchy("catalog", "schema", legacyName);
+    verify(tables).findTableHierarchy("catalog", "schema", legacyName);
   }
 
   private TableService newService(boolean authorizationEnabled) {

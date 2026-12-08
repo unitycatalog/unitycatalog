@@ -377,6 +377,14 @@ public class UnityAccessDecorator implements DecoratingHttpServiceFunction {
               + method.getName()
               + ": remove the deprecated isList setting when specifying mode.");
     }
+    if (mode == Mode.DEFERRED_SINGLE && !annotation.browse().isEmpty()) {
+      throw new IllegalArgumentException(
+          method.getDeclaringClass().getName()
+              + "#"
+              + method.getName()
+              + ": include any BROWSE condition in the authorization expression for"
+              + " DEFERRED_SINGLE.");
+    }
     return mode;
   }
 

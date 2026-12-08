@@ -77,8 +77,7 @@ public @interface ResponseAuthorizeFilter {
     /**
      * The handler calls {@link AuthorizedService#authorizeResolved} for a match or {@link
      * AuthorizedService#completeAbsentResult} for an absent lookup. Only the handler's
-     * authorization expression applies. The {@link ResponseAuthorizeFilter#browse()} fallback is
-     * unused.
+     * authorization expression applies. Leave {@link ResponseAuthorizeFilter#browse()} empty.
      */
     DEFERRED_SINGLE,
     /** Use the legacy {@link ResponseAuthorizeFilter#isList()} setting to select the mode. */

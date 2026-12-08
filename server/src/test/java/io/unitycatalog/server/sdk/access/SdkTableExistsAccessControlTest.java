@@ -181,6 +181,19 @@ public class SdkTableExistsAccessControlTest extends SdkAccessControlBaseCRUDTes
     assertDenied();
   }
 
+  @ParameterizedTest
+  @EnumSource(
+      value = Privileges.class,
+      names = {"READ_METADATA", "MANAGE"})
+  void catalogMetadataPrivilegesDoNotRequireUsageGrants(Privileges privilege) throws Exception {
+    assertDenied();
+    grantPermissions(REGULAR_1, SecurableType.CATALOG, TestUtils.CATALOG_NAME, privilege);
+    assertExists(regularConfig, TestUtils.TABLE_FULL_NAME, true);
+    revoke(
+        SecurableType.CATALOG, TestUtils.CATALOG_NAME, Privilege.fromValue(privilege.getValue()));
+    assertDenied();
+  }
+
   @Test
   void schemaBrowseDoesNotAuthorizeTableExistence() throws Exception {
     UUID schemaId =
@@ -201,8 +214,10 @@ public class SdkTableExistsAccessControlTest extends SdkAccessControlBaseCRUDTes
   }
 
   @ParameterizedTest
-  @ValueSource(strings = {"absent", "readable", "hidden"})
+  @ValueSource(strings = {"absent", "readable", "hidden", "hidden-after-allow"})
   void deletionDuringAuthorizationRechecksTheCurrentTable(String replacement) throws Exception {
+    boolean hiddenAfterAllow = replacement.equals("hidden-after-allow");
+    boolean hidden = hiddenAfterAllow || replacement.equals("hidden");
     grantPermissions(
         REGULAR_1, SecurableType.CATALOG, TestUtils.CATALOG_NAME, Privileges.USE_CATALOG);
     grantPermissions(
@@ -214,6 +229,9 @@ public class SdkTableExistsAccessControlTest extends SdkAccessControlBaseCRUDTes
     doAnswer(
             invocation -> {
               if (deleted.compareAndSet(false, true)) {
+                if (hiddenAfterAllow) {
+                  assertThat(delegatesTo(real).answer(invocation)).isEqualTo(true);
+                }
                 new TablesApi(adminApiClient).deleteTable(TestUtils.TABLE_FULL_NAME);
                 if (!replacement.equals("absent")) {
                   createExternalTable(
@@ -229,6 +247,9 @@ public class SdkTableExistsAccessControlTest extends SdkAccessControlBaseCRUDTes
                         TestUtils.TABLE_FULL_NAME,
                         Privileges.SELECT);
                   }
+                }
+                if (hiddenAfterAllow) {
+                  return true;
                 }
               }
               return delegatesTo(real).answer(invocation);
@@ -263,7 +284,7 @@ public class SdkTableExistsAccessControlTest extends SdkAccessControlBaseCRUDTes
     context.setAttr(UnityAccessDecorator.RESULT_FILTER_ATTR, filter);
     TableService service = new TableService(racing, repositories, properties);
     try (SafeCloseable ignored = context.push()) {
-      if (replacement.equals("hidden")) {
+      if (hidden) {
         assertThatThrownBy(() -> service.tableExists(TestUtils.TABLE_FULL_NAME))
             .isInstanceOfSatisfying(
                 BaseException.class,
@@ -275,8 +296,8 @@ public class SdkTableExistsAccessControlTest extends SdkAccessControlBaseCRUDTes
       }
     }
     assertThat(deleted).isTrue();
-    assertThat(filter.wasCalled()).isEqualTo(!replacement.equals("hidden"));
-    if (replacement.equals("hidden")) {
+    assertThat(filter.wasCalled()).isEqualTo(!hidden);
+    if (hidden) {
       assertDenied();
     } else {
       assertExists(regularConfig, TestUtils.TABLE_FULL_NAME, replacement.equals("readable"));

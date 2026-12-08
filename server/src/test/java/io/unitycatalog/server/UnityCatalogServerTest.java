@@ -543,6 +543,38 @@ public class UnityCatalogServerTest extends BaseServerTest {
     }
   }
 
+  @Test
+  public void deferredResponseWithBrowseFallbackPreventsServerStartup() {
+    int port = URI.create(serverConfig.getServerUrl()).getPort();
+    BlockingTaskExecutor executor = BlockingTaskExecutor.builder().numThreads(1).build();
+    try {
+      assertThatThrownBy(
+              () ->
+                  new ArmeriaServerBuilder(
+                          port,
+                          "/api/",
+                          "/control/",
+                          new ServerProperties(serverProperties),
+                          executor)
+                      .annotate("deferred-browse", new DeferredBrowseResponseService())
+                      .build())
+          .isInstanceOf(IllegalArgumentException.class)
+          .hasMessageContaining("DeferredBrowseResponseService#deferredBrowse")
+          .hasMessageContaining("include any BROWSE condition in the authorization expression");
+    } finally {
+      executor.shutdown();
+    }
+  }
+
+  public static class DeferredBrowseResponseService implements UnityCatalogRestService {
+    @Get("")
+    @AuthorizeExpression("true")
+    @ResponseAuthorizeFilter(mode = DEFERRED_SINGLE, browse = "true")
+    public HttpResponse deferredBrowse() {
+      return HttpResponse.ofJson(List.of());
+    }
+  }
+
   @SuppressWarnings("deprecation")
   public static class ConflictingResponseService implements UnityCatalogRestService {
     @Get("")

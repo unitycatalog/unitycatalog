@@ -121,7 +121,11 @@ public class TableService extends AuthorizedService implements UnityCatalogRestS
         applyGetResponseFilter(SecurableType.TABLE, tableInfo, BrowseOnlyConverter::toBrowseOnly));
   }
 
-  /** Checks a three-part name and authorizes the hierarchy returned by the lookup. */
+  /**
+   * Checks whether a table exists. See the <a
+   * href="https://docs.unitycatalog.io/usage/api/tables/#how-to-check-whether-a-table-exists">table
+   * REST API usage guide</a>.
+   */
   @Get("/{full_name}/exists")
   @AuthorizeExpression(AuthorizeExpressions.CHECK_TABLE_EXISTS)
   @ResponseAuthorizeFilter(mode = DEFERRED_SINGLE)
@@ -130,6 +134,12 @@ public class TableService extends AuthorizedService implements UnityCatalogRestS
     String[] parts = ValidationUtils.splitFullName(fullName, 3, "Invalid table name: " + fullName);
     Optional<TableHierarchy> table =
         tableRepository.findTableHierarchy(parts[0], parts[1], parts[2]);
+    if (table.isEmpty()) {
+      // Existing metadata may retain names accepted by older releases.
+      for (String part : parts) {
+        ValidationUtils.validateSqlObjectName(part);
+      }
+    }
     if (table.isPresent() && !serverProperties.isAuthorizationEnabled()) {
       return HttpResponse.ofJson(new TableExistsResponse().tableExists(true));
     }
@@ -161,10 +171,6 @@ public class TableService extends AuthorizedService implements UnityCatalogRestS
     if (table.isPresent()) {
       throw new BaseException(
           ErrorCode.UNAVAILABLE, "Table changed while checking existence; retry the request.");
-    }
-    // Existing metadata may retain names accepted by older releases.
-    for (String part : parts) {
-      ValidationUtils.validateSqlObjectName(part);
     }
     completeAbsentResult();
     return HttpResponse.ofJson(new TableExistsResponse().tableExists(false));

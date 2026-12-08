@@ -161,7 +161,7 @@ No authorization required
 
 Check whether a table exists
 
-    Checks a registered table or view, including a metric view, by its three-part name. A missing catalog, schema, or table and a staging-only table return false. With authorization enabled, callers must authenticate with a bearer token in the Authorization header or a valid UC_TOKEN session cookie. They must also have metadata access or BROWSE on the parent catalog. Catalog BROWSE applies without an include_browse parameter. An existing table the caller cannot see returns a permission error. Stored names from older releases remain valid. If no table matches, each name part must satisfy current naming rules. Repeated concurrent changes may return a retryable service-unavailable error.
+    Checks a registered table or view, including a metric view, by its three-part name. See the [table REST API usage guide](https://docs.unitycatalog.io/usage/api/tables/#how-to-check-whether-a-table-exists) for authorization and response behavior.
 
 ### Parameters
 
