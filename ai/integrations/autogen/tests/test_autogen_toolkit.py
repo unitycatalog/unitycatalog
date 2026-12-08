@@ -526,3 +526,35 @@ async def test_tool_leaves_omitted_defaulted_arguments_to_the_function(default):
     await tool.run_json({"q": "hello"}, CancellationToken())
 
     assert client.execute_function.call_args.kwargs["parameters"] == {"q": "hello"}
+
+
+@pytest.mark.asyncio
+async def test_tool_keeps_omitted_nullable_struct_fields_as_none():
+    struct_type = {
+        "type": "struct",
+        "fields": [
+            {"name": "a", "type": "integer", "nullable": False},
+            {"name": "b", "type": "integer", "nullable": True},
+        ],
+    }
+    function_info = generate_function_info_with_params_oss(
+        {
+            "s": ("struct<a:int,b:int>", struct_type),
+            "l": (
+                "array<struct<a:int,b:int>>",
+                {"type": "array", "elementType": struct_type, "containsNull": False},
+            ),
+        }
+    )
+    client = mock.create_autospec(BaseFunctionClient, instance=True)
+    client.get_function.return_value = function_info
+    client.to_dict.return_value = {}
+    client.execute_function.return_value = FunctionExecutionResult(format="SCALAR", value="ok")
+    tool = UCFunctionToolkit(function_names=[function_info.full_name], client=client).tools[0]
+
+    await tool.run_json({"s": {"a": 1}, "l": [{"a": 2}]}, CancellationToken())
+
+    assert client.execute_function.call_args.kwargs["parameters"] == {
+        "s": {"a": 1, "b": None},
+        "l": [{"a": 2, "b": None}],
+    }

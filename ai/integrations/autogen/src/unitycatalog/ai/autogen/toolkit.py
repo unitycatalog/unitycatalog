@@ -52,9 +52,14 @@ class UCFunctionTool(BaseTool):
         """
         Actually call the UC function with the provided parameters, keeping their python values.
         """
+        parameters = {
+            name: value
+            for name, value in args.model_dump().items()
+            if name in args.model_fields_set
+        }
         result = self._client.execute_function(
             function_name=self._function_full_name,
-            parameters=args.model_dump(exclude_unset=True),
+            parameters=parameters,
         )
         return result.to_json()
 
