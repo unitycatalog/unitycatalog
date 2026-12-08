@@ -25,7 +25,6 @@ import java.lang.reflect.Method;
 import java.lang.reflect.Proxy;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
-import java.security.MessageDigest;
 import java.sql.Connection;
 import java.sql.Driver;
 import java.sql.DriverManager;
@@ -37,7 +36,6 @@ import java.sql.SQLFeatureNotSupportedException;
 import java.sql.Statement;
 import java.time.Duration;
 import java.util.ArrayList;
-import java.util.HexFormat;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -567,6 +565,10 @@ public class SchemaMigratorTest {
                           throw new SQLException("Test: connection lost", "08003");
                         }
                         throw new SQLException("Test: the restore fails");
+                      }
+                      if (mm.getName().equals("prepareStatement")
+                          && aa[0].toString().contains("GET_LOCK")) {
+                        lockers.set(c);
                       }
                       Object result = invoke(mm, c, aa);
                       if (mm.getName().equals("createStatement")) {
@@ -1731,8 +1733,8 @@ public class SchemaMigratorTest {
         Connection connection = db.dataSource().getConnection();
         Connection otherConnection = other.dataSource().getConnection();
         PreparedStatement free = connection.prepareStatement("SELECT IS_FREE_LOCK(?)")) {
-      String name = mysqlLockName(connection.getCatalog());
-      String otherName = mysqlLockName(otherConnection.getCatalog());
+      String name = SchemaMigrator.RunLock.mysqlLockName(currentDatabase(connection));
+      String otherName = SchemaMigrator.RunLock.mysqlLockName(currentDatabase(otherConnection));
       assertThat(name).hasSize(51).isNotEqualTo(otherName);
       free.setString(1, name);
       try (ResultSet result = free.executeQuery()) {
@@ -1757,10 +1759,31 @@ public class SchemaMigratorTest {
     }
   }
 
-  private static String mysqlLockName(String database) throws Exception {
-    byte[] hash =
-        MessageDigest.getInstance("SHA-256").digest(database.getBytes(StandardCharsets.UTF_8));
-    return "uc_migrate." + HexFormat.of().formatHex(hash).substring(0, 40);
+  private static String currentDatabase(Connection connection) throws SQLException {
+    try (Statement statement = connection.createStatement();
+        ResultSet result = statement.executeQuery("SELECT DATABASE()")) {
+      assertThat(result.next()).isTrue();
+      return result.getString(1);
+    }
+  }
+
+  @Test
+  void mysqlRunLockRefusesAConnectionWithoutACurrentDatabase() {
+    assumeTrue(DatabaseKind.of(db.dataSource()) == DatabaseKind.MYSQL, "only MySQL");
+    AtomicInteger lockCalls = new AtomicInteger();
+    DataSource noDatabase =
+        UpgradeTestUtils.watched(
+            db.dataSource(),
+            (sql, prepared) -> {
+              if (sql.contains("GET_LOCK(")) {
+                lockCalls.incrementAndGet();
+              }
+              return sql.equals("SELECT DATABASE()") ? "SELECT NULL" : sql;
+            });
+    assertThatThrownBy(() -> SchemaMigrator.RunLock.acquire(noDatabase, DatabaseKind.MYSQL))
+        .hasMessageContaining("Could not take the schema migration lock")
+        .hasMessageContaining("the connection has no current database");
+    assertThat(lockCalls).hasValue(0);
   }
 
   @Test
@@ -1809,7 +1832,10 @@ public class SchemaMigratorTest {
           case NOT_GRANTED ->
               withLockCall(
                   sql -> isTryLock(sql) || isBlockingLock(sql),
-                  sql -> "SELECT " + (isTryLock(sql) ? "false" : "NULL"));
+                  sql ->
+                      "SELECT "
+                          + (isTryLock(sql) ? "false" : "NULL")
+                          + (sql.contains("?") ? " WHERE ? IS NOT NULL" : ""));
         };
 
     AbstractThrowableAssert<?, ? extends Throwable> thrown =
@@ -1914,7 +1940,7 @@ public class SchemaMigratorTest {
     return UpgradeTestUtils.watched(
         db.dataSource(),
         (sql, prepared) -> {
-          if (prepared || !matches.test(sql)) {
+          if (!matches.test(sql)) {
             return sql;
           }
           String rewritten = rewrite.apply(sql);

@@ -12,6 +12,8 @@ import java.io.UncheckedIOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
 import java.sql.Connection;
 import java.sql.DatabaseMetaData;
 import java.sql.PreparedStatement;
@@ -22,6 +24,7 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.HexFormat;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -1587,13 +1590,6 @@ public final class SchemaMigrator implements AutoCloseable {
     private static final long POSTGRES_KEY = 0x75635f6d69677261L; // "uc_migra"
 
     /**
-     * The lock name, as SQL. MySQL's locks are per server, so the name includes the database; the
-     * truncated hash keeps it within MySQL's 64-character limit.
-     */
-    private static final String MYSQL_NAME =
-        "CONCAT('uc_migrate.', LEFT(SHA2(DATABASE(), 256), 40))";
-
-    /**
      * The lock calls of one database: the try that returns at once, the blocking one, the unlock.
      */
     private record LockCalls(String tryLock, String lock, String unlock) {
@@ -1606,9 +1602,7 @@ public final class SchemaMigrator implements AutoCloseable {
 
       static final LockCalls MYSQL =
           new LockCalls(
-              "SELECT GET_LOCK(" + MYSQL_NAME + ", 0)",
-              "SELECT GET_LOCK(" + MYSQL_NAME + ", -1)",
-              "SELECT RELEASE_LOCK(" + MYSQL_NAME + ")");
+              "SELECT GET_LOCK(?, 0)", "SELECT GET_LOCK(?, -1)", "SELECT RELEASE_LOCK(?)");
     }
 
     /**
@@ -1620,6 +1614,7 @@ public final class SchemaMigrator implements AutoCloseable {
     private final DataSource dataSource;
     private final Connection connection; // null on H2
     private final String unlockSql;
+    private final String lockName; // null except on MySQL
     private final ReentrantLock h2Lock; // null except on H2
     private final boolean autoCommit;
 
@@ -1627,11 +1622,13 @@ public final class SchemaMigrator implements AutoCloseable {
         DataSource dataSource,
         Connection connection,
         String unlockSql,
+        String lockName,
         ReentrantLock h2Lock,
         boolean autoCommit) {
       this.dataSource = dataSource;
       this.connection = connection;
       this.unlockSql = unlockSql;
+      this.lockName = lockName;
       this.h2Lock = h2Lock;
       this.autoCommit = autoCommit;
     }
@@ -1651,7 +1648,7 @@ public final class SchemaMigrator implements AutoCloseable {
         }
         ReentrantLock lock = H2_LOCKS.computeIfAbsent(url, u -> new ReentrantLock());
         lock.lock();
-        return new RunLock(dataSource, null, null, lock, true);
+        return new RunLock(dataSource, null, null, null, lock, true);
       }
       LockCalls calls = kind == DatabaseKind.POSTGRESQL ? LockCalls.POSTGRESQL : LockCalls.MYSQL;
       Connection connection = null;
@@ -1661,13 +1658,15 @@ public final class SchemaMigrator implements AutoCloseable {
         autoCommit = connection.getAutoCommit();
         // Outside a transaction, so the run doesn't keep one open while it holds the lock.
         connection.setAutoCommit(true);
-        if (!isTrue(connection, calls.tryLock())) {
+        String lockName =
+            kind == DatabaseKind.MYSQL ? mysqlLockName(currentDatabase(connection)) : null;
+        if (!isTrue(connection, calls.tryLock(), lockName)) {
           logWaiting();
-          if (!isTrue(connection, calls.lock())) {
+          if (!isTrue(connection, calls.lock(), lockName)) {
             throw new SQLException("the database did not grant it");
           }
         }
-        return new RunLock(dataSource, connection, calls.unlock(), null, autoCommit);
+        return new RunLock(dataSource, connection, calls.unlock(), lockName, null, autoCommit);
       } catch (SQLException e) {
         if (connection != null) {
           restoreAutoCommit(dataSource, connection, autoCommit);
@@ -1693,7 +1692,7 @@ public final class SchemaMigrator implements AutoCloseable {
         return;
       }
       try {
-        if (!isTrue(connection, unlockSql)) {
+        if (!isTrue(connection, unlockSql, lockName)) {
           throw new SQLException("the database did not hold it for this run");
         }
         restoreAutoCommit(dataSource, connection, autoCommit);
@@ -1728,21 +1727,57 @@ public final class SchemaMigrator implements AutoCloseable {
       LOGGER.info("Another run is migrating the schema; waiting for it to finish.");
     }
 
+    private static String currentDatabase(Connection connection) throws SQLException {
+      try (Statement statement = connection.createStatement();
+          ResultSet rs = statement.executeQuery("SELECT DATABASE()")) {
+        String database = rs.next() ? rs.getString(1) : null;
+        if (database == null) {
+          throw new SQLException("the connection has no current database");
+        }
+        return database;
+      }
+    }
+
+    /**
+     * Builds the MySQL lock name. It must stay identical across releases so servers of different
+     * versions exclude each other.
+     */
+    static String mysqlLockName(String database) throws SQLException {
+      try {
+        byte[] digest =
+            MessageDigest.getInstance("SHA-256").digest(database.getBytes(StandardCharsets.UTF_8));
+        return "uc_migrate." + HexFormat.of().formatHex(digest).substring(0, 40);
+      } catch (NoSuchAlgorithmException e) {
+        throw new SQLException("SHA-256 is unavailable", e);
+      }
+    }
+
     /**
      * Runs a lock call and returns whether it returned true (MySQL's 1). A NULL result throws
      * (MySQL's error result); a false result returns false.
      */
-    private static boolean isTrue(Connection connection, String sql) throws SQLException {
-      try (Statement statement = connection.createStatement();
-          ResultSet rs = statement.executeQuery(sql)) {
-        if (!rs.next()) {
-          return false;
+    private static boolean isTrue(Connection connection, String sql, String lockName)
+        throws SQLException {
+      try (Statement statement =
+          lockName == null ? connection.createStatement() : connection.prepareStatement(sql)) {
+        ResultSet result;
+        if (lockName == null) {
+          result = statement.executeQuery(sql);
+        } else {
+          PreparedStatement prepared = (PreparedStatement) statement;
+          prepared.setString(1, lockName);
+          result = prepared.executeQuery();
         }
-        boolean value = rs.getBoolean(1);
-        if (rs.wasNull()) {
-          throw new SQLException("the lock call returned NULL");
+        try (ResultSet rs = result) {
+          if (!rs.next()) {
+            return false;
+          }
+          boolean value = rs.getBoolean(1);
+          if (rs.wasNull()) {
+            throw new SQLException("the lock call returned NULL");
+          }
+          return value;
         }
-        return value;
       }
     }
 
