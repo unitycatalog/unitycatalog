@@ -126,12 +126,13 @@ public class DeltaKernelWriteUtils {
     StructType tableSchema = txn.getSchema(engine);
     List<String> partitionColumns = txn.getPartitionColumns(engine);
     Row txnState = txn.getTransactionState(engine);
-    List<Row> dataActions = new ArrayList<>();
+    List<FilteredColumnarBatch> batches = new ArrayList<>();
+    List<Map<String, Literal>> batchPartitionValues = new ArrayList<>();
     for (int offset = 0; offset < 15; offset += 5) {
       ColumnVector[] vectors = createVectorsFromSchema(tableSchema, 5, offset);
       Map<String, Literal> partitionValues = new HashMap<>();
       for (String partitionColumn : partitionColumns) {
-        int index = tableSchema.indexOf(partitionColumn);
+        int index = partitionColumnIndex(tableSchema, partitionColumn);
         Literal value = firstValueAsLiteral(vectors[index]);
         partitionValues.put(partitionColumn, value);
         vectors[index] =
@@ -140,24 +141,19 @@ public class DeltaKernelWriteUtils {
                 value.getDataType(),
                 row -> value.getValue());
       }
-      FilteredColumnarBatch batch =
+      batches.add(
           new FilteredColumnarBatch(
-              new DefaultColumnarBatch(5, tableSchema, vectors), Optional.empty());
-      // Transform the logical data to the physical data that is written to the Parquet files
-      CloseableIterator<FilteredColumnarBatch> physicalData =
-          Transaction.transformLogicalData(
-              engine, txnState, toCloseableIterator(List.of(batch).iterator()), partitionValues);
-      DataWriteContext writeContext =
-          Transaction.getWriteContext(engine, txnState, partitionValues);
-      CloseableIterator<DataFileStatus> dataFiles =
-          engine
-              .getParquetHandler()
-              .writeParquetFiles(
-                  writeContext.getTargetDirectory(),
-                  physicalData,
-                  writeContext.getStatisticsColumns());
-      Transaction.generateAppendActions(engine, txnState, dataFiles, writeContext)
-          .forEachRemaining(dataActions::add);
+              new DefaultColumnarBatch(5, tableSchema, vectors), Optional.empty()));
+      batchPartitionValues.add(partitionValues);
+    }
+    List<Row> dataActions = new ArrayList<>();
+    if (partitionColumns.isEmpty()) {
+      writeBatches(engine, txnState, batches, Collections.emptyMap(), dataActions);
+    } else {
+      for (int i = 0; i < batches.size(); i++) {
+        writeBatches(
+            engine, txnState, List.of(batches.get(i)), batchPartitionValues.get(i), dataActions);
+      }
     }
     TransactionCommitResult commitResult =
         txn.commit(
@@ -169,6 +165,43 @@ public class DeltaKernelWriteUtils {
     } else {
       throw new RuntimeException("Table writing failed");
     }
+  }
+
+  /** Writes the batches to one partition and adds their append actions to {@code dataActions}. */
+  private static void writeBatches(
+      Engine engine,
+      Row txnState,
+      List<FilteredColumnarBatch> batches,
+      Map<String, Literal> partitionValues,
+      List<Row> dataActions)
+      throws IOException {
+    // Transform the logical data to the physical data that is written to the Parquet files
+    CloseableIterator<FilteredColumnarBatch> physicalData =
+        Transaction.transformLogicalData(
+            engine, txnState, toCloseableIterator(batches.iterator()), partitionValues);
+    DataWriteContext writeContext = Transaction.getWriteContext(engine, txnState, partitionValues);
+    CloseableIterator<DataFileStatus> dataFiles =
+        engine
+            .getParquetHandler()
+            .writeParquetFiles(
+                writeContext.getTargetDirectory(),
+                physicalData,
+                writeContext.getStatisticsColumns());
+    Transaction.generateAppendActions(engine, txnState, dataFiles, writeContext)
+        .forEachRemaining(dataActions::add);
+  }
+
+  /**
+   * Delta Kernel looks up partition columns in the schema by their exact name when it writes, so a
+   * column that differs only in case cannot be written either way.
+   */
+  private static int partitionColumnIndex(StructType schema, String column) {
+    int index = schema.indexOf(column);
+    if (index < 0) {
+      throw new IllegalArgumentException(
+          "Partition column " + column + " does not match the name of any column in the schema");
+    }
+    return index;
   }
 
   private static Literal firstValueAsLiteral(ColumnVector vector) {
