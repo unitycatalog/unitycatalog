@@ -1448,18 +1448,15 @@ private[spark] class UCProxy(
 
   override def dropTable(ident: Identifier): Boolean = {
     // Spark's `DROP TABLE` always lands in `TableCatalog.dropTable`, regardless of what kind
-    // of object actually sits at `ident`. `RelationCatalog` puts tables and views in a
-    // shared identifier namespace, and the spec requires `dropTable` to passive-filter
-    // view-like rows -- a `DROP TABLE <view>` must look like "nothing here" and return false
-    // rather than delete the view. (`dropView` is symmetric: returns false for a table.)
-    // We resolve the kind via UC `getTable` first so a view-like row never reaches
-    // `tablesApi.deleteTable`.
+    // of object actually sits at `ident`. We resolve the kind via UC `getTable` first so a
+    // view-like row never reaches `tablesApi.deleteTable`; the version-specific hook decides
+    // whether such a row is passively filtered (returns false) or rejected.
     val t = getUCTableLike(ident) match {
       case Some(t) => t
       case None => return false
     }
     if (UCViewTypes.isViewLikeTableType(t.getTableType)) {
-      return false
+      return dropViewLikeFromTableSurface(t, ident)
     }
     // `deleteTable` returns the (empty) response body, not an HTTP status; a real failure throws
     // ApiException. Issue the delete for its side effect and report success.

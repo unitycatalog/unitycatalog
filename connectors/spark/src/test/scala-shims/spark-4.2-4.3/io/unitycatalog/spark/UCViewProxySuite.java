@@ -427,6 +427,26 @@ public class UCViewProxySuite {
   }
 
   @Test
+  public void testDropTableReturnsFalseForPlainViewAndDoesNotDelete() throws Exception {
+    TableInfo ucView =
+        new TableInfo()
+            .catalogName(CATALOG_NAME)
+            .schemaName(SCHEMA_NAME)
+            .name("v1")
+            .tableType(TableType.VIEW)
+            .viewDefinition("SELECT 1 AS c");
+    when(mockTablesApi.getTable(
+            eq("test_catalog.test_schema.v1"), eq(true), eq(true), /* includeBrowse= */ eq(false)))
+        .thenReturn(ucView);
+
+    boolean dropped = proxy.dropTable(Identifier.of(NAMESPACE, "v1"));
+
+    assertThat(dropped).isFalse();
+    verify(mockTablesApi, org.mockito.Mockito.never())
+        .deleteTable(org.mockito.ArgumentMatchers.anyString());
+  }
+
+  @Test
   public void testDropViewReturnsFalseForRegularTableAndDoesNotDelete() throws Exception {
     TableInfo ucTable =
         new TableInfo()

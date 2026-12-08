@@ -25,6 +25,19 @@ trait UCProxyViewSupport { self: UCProxy =>
   protected[spark] def hideFromTableListing(tableType: TableType): Boolean =
     UCViewTypes.isViewLikeTableType(tableType) && tableType != TableType.VIEW
 
+  // A plain view loads as a table here, so Spark's `DROP TABLE` sees it as existing and ignores
+  // what `dropTable` returns. Returning false would report a drop that did not happen, so refuse.
+  // Other view kinds do not load (`tableExists` is false), so `DROP TABLE` already reports them as
+  // not found.
+  protected[spark] def dropViewLikeFromTableSurface(t: UCTableInfo, ident: Identifier): Boolean =
+    if (t.getTableType == TableType.VIEW) {
+      throw new UnsupportedOperationException(
+        s"Cannot drop view ${t.getCatalogName}.${t.getSchemaName}.${t.getName}: dropping a view " +
+          "is not supported on Spark 4.0 and 4.1")
+    } else {
+      false
+    }
+
   // A UC view has no storage or data source format; Spark resolves it from its SQL text. Returning
   // a VIEW `CatalogTable` routes resolution through Spark's relation resolver, which parses
   // `viewText` against the view's default catalog/namespace.

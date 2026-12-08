@@ -3,6 +3,8 @@ package io.unitycatalog.spark;
 import static io.unitycatalog.spark.UCProxyTestFixture.CATALOG_NAME;
 import static io.unitycatalog.spark.UCProxyTestFixture.NAMESPACE;
 import static io.unitycatalog.spark.UCProxyTestFixture.SCHEMA_NAME;
+import static io.unitycatalog.spark.UCProxyTestFixture.routeToProxy;
+import static io.unitycatalog.spark.UCProxyTestFixture.sessionWithCatalog;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.anyString;
@@ -20,6 +22,8 @@ import io.unitycatalog.client.model.TableInfo;
 import io.unitycatalog.client.model.TableType;
 import java.util.List;
 import java.util.Map;
+import org.apache.spark.sql.RowFactory;
+import org.apache.spark.sql.SparkSession;
 import org.apache.spark.sql.catalyst.analysis.NoSuchTableException;
 import org.apache.spark.sql.catalyst.catalog.CatalogTable;
 import org.apache.spark.sql.connector.catalog.Column;
@@ -165,7 +169,42 @@ public class UCViewReadOnlySuite {
         .containsExactly(Identifier.of(NAMESPACE, "t1"), Identifier.of(NAMESPACE, "v1"));
   }
 
-  // -- dropTable: inert for view-like rows (returns false, no delete) --
+  // -- dropTable: refuses a plain view, which Spark sees as an existing table; inert for others --
+
+  @Test
+  public void testDropTableRejectsPlainView() throws Exception {
+    stubGetTable("v1", TableType.VIEW);
+    assertThatThrownBy(() -> proxy.dropTable(Identifier.of(NAMESPACE, "v1")))
+        .isInstanceOf(UnsupportedOperationException.class)
+        .hasMessageContaining("test_catalog.test_schema.v1");
+    verify(mockTablesApi, never()).deleteTable(anyString());
+  }
+
+  /**
+   * Spark 4.0/4.1 run DROP TABLE only when {@code tableExists} is true, which it is for a plain
+   * view, and then ignore what {@code dropTable} returns. So DROP TABLE must fail rather than
+   * report that a view it did not drop was dropped.
+   */
+  @Test
+  public void testDropTableSqlOnPlainViewFailsAndKeepsView() throws Exception {
+    loadPlainViewCatalogTable(List.of(intColumn("c")), null);
+    SparkSession spark = sessionWithCatalog(CATALOG_NAME);
+    try {
+      routeToProxy(spark, CATALOG_NAME, (UCProxy) proxy);
+      String view = "test_catalog.test_schema.v1";
+      for (String drop : List.of("DROP TABLE ", "DROP TABLE IF EXISTS ")) {
+        assertThatThrownBy(() -> spark.sql(drop + view))
+            .as(drop)
+            .isInstanceOf(UnsupportedOperationException.class)
+            .hasMessageContaining(view);
+      }
+      verify(mockTablesApi, never()).deleteTable(anyString());
+      assertThat(spark.sql("SELECT * FROM " + view).collectAsList())
+          .containsExactly(RowFactory.create(1));
+    } finally {
+      spark.stop();
+    }
+  }
 
   @Test
   public void testDropTableIsInertForMetricView() throws Exception {

@@ -95,6 +95,13 @@ trait UCProxyViewSupport extends RelationCatalog { self: UCProxy =>
   protected[spark] def hideFromTableListing(tableType: TableType): Boolean =
     UCViewTypes.isViewLikeTableType(tableType)
 
+  // `RelationCatalog` puts tables and views in a shared identifier namespace, and its spec requires
+  // `dropTable` to passive-filter view-like rows: a `DROP TABLE <view>` must look like "nothing
+  // here" and return false rather than delete the view. (`dropView` is symmetric: returns false
+  // for a table.)
+  protected[spark] def dropViewLikeFromTableSurface(t: UCTableInfo, ident: Identifier): Boolean =
+    false
+
   override def loadRelation(ident: Identifier): Relation = {
     val t = getUCTableLike(ident).getOrElse(throw new NoSuchTableException(ident))
     if (UCViewTypes.isViewLikeTableType(t.getTableType)) {
