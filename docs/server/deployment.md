@@ -4,6 +4,19 @@ This guide outlines how to deploy the Unity Catalog server.
 
 To deploy on Kubernetes, see [Deploy with Helm](helm.md).
 
+## Supported databases
+
+The server is tested in CI against the following databases:
+
+| Database | Tested version | Tested in | Notes |
+| --- | --- | --- | --- |
+| H2 | 2.2.224 | Unit tests, upgrade tests, Helm chart tests | Embedded default; one server per database file |
+| PostgreSQL | 18 | Unit tests, upgrade tests, Helm chart tests | The JDBC driver ships with the server; see [Example PostgreSQL Connection](#example-postgresql-connection) |
+| MySQL | 8.4 | Unit tests, upgrade tests, Helm chart tests | Add the JDBC driver to `jars/classpath`; see [Example MySQL Connection](#example-mysql-connection) |
+
+Other versions are not tested in CI. Schema upgrades are covered in
+[Upgrading the database schema](upgrades.md).
+
 ## Deploying using tarball
 
 ### Prerequisites
