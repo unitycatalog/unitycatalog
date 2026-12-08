@@ -40,9 +40,12 @@ do
     NAME=$(printf '%s' "${ENTRY}" | jq -r '.name')
     # The list returns one page of users, so look the user up by email.
     FILTER=$(jq -rn --arg email "${EMAIL}" '"emails.value eq \($email | tojson)"')
-    USER_EXISTS=$(curl --fail-with-body -sS -G -H "Authorization: Bearer ${TOKEN}" \
-        --data-urlencode "filter=${FILTER}" "${USERS_URL}" \
-        | jq --arg email "${EMAIL}" 'any(.Resources[]?; .emails[0].value == $email)')
+    LOOKUP=$(curl --fail-with-body -sS -G -H "Authorization: Bearer ${TOKEN}" \
+        --data-urlencode "filter=${FILTER}" "${USERS_URL}") \
+        || { echo "Looking up user ${EMAIL} failed: ${LOOKUP}" >&2; exit 1; }
+    # The server's filter ignores case, but a database may compare emails exactly, so only an exact match
+    # means this user exists.
+    USER_EXISTS=$(printf '%s' "${LOOKUP}" | jq --arg email "${EMAIL}" 'any(.Resources[]?; .emails[0].value == $email)')
     if [ "${USER_EXISTS}" = true ]
     then
         echo "User ${EMAIL} already exists"
