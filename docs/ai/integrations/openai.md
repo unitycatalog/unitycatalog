@@ -162,7 +162,9 @@ Once the answer has been returned, you can construct the response payload for th
 function_call_result_message = {
     "role": "tool",
     "content": (
-        result.to_json() if result.error is not None else json.dumps({"content": result.value})
+        result.to_json()
+        if result.error is not None
+        else json.dumps({"content": result.to_json_value()})
     ),
     "tool_call_id": tool_call.id,
 }
