@@ -16,7 +16,7 @@ import textwrap
 import threading
 import time
 import warnings
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import closing, contextmanager, suppress
 from dataclasses import dataclass
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -1455,6 +1455,68 @@ async def test_replacing_a_function_resets_only_its_cached_callable(mocked_store
     ]
 
     assert after == [1, 3]
+
+
+def run_on_new_loop_thread(make_coroutine, timeout: float = 30):
+    future = Future()
+
+    def run():
+        try:
+            future.set_result(asyncio.run(make_coroutine()))
+        except BaseException as e:
+            future.set_exception(e)
+
+    threading.Thread(target=run, daemon=True).start()
+    return future.result(timeout)
+
+
+@pytest.mark.parametrize(
+    "execution_mode",
+    [
+        "local",
+        pytest.param(
+            "sandbox",
+            marks=pytest.mark.skipif(not hasattr(os, "fork"), reason="sandbox needs os.fork"),
+        ),
+    ],
+)
+@pytest.mark.parametrize("calls", ["async", "sync", "mixed"])
+@pytest.mark.parametrize("count", [2, 10])
+@pytest.mark.parametrize("same_function", [True, False])
+def test_concurrent_executions_on_one_loop_all_return(execution_mode, calls, count, same_function):
+    names = [f"{CATALOG}.{SCHEMA}.add_{0 if same_function else i}" for i in range(count)]
+
+    async def execute_all():
+        client = UnitycatalogFunctionClient(
+            api_client=ApiClient(configuration=Configuration()), execution_mode=execution_mode
+        )
+        client.uc.functions_client = mock.AsyncMock(spec=FunctionsApi)
+        serve_functions(
+            client,
+            *(
+                stored_python_function(
+                    name, "return a + b", "INT", [int_param("a"), int_param("b", 1)]
+                )
+                for name in set(names)
+            ),
+        )
+
+        async def execute_sync(name, params):
+            return client.execute_function(name, params)
+
+        def execute_call(i, name):
+            use_async = calls == "async" or (calls == "mixed" and i % 2 == 0)
+            run = client.execute_function_async if use_async else execute_sync
+            return run(name, {"a": i, "b": 1})
+
+        try:
+            return await asyncio.gather(*(execute_call(i, name) for i, name in enumerate(names)))
+        finally:
+            await client.close_async()
+
+    results = run_on_new_loop_thread(execute_all)
+
+    assert [result.value for result in results] == [i + 1 for i in range(count)]
 
 
 @pytest.mark.asyncio

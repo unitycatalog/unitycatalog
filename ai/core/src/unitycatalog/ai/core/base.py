@@ -185,11 +185,11 @@ class BaseFunctionClient(ABC):
         Returns:
             FunctionExecutionResult: The result of executing the function.
         """
-        with self._lock:
-            function_info = self.get_function(function_name, **kwargs)
-            parameters = self._prepare_parameters(function_info, parameters or {})
-            self.validate_input_params(function_info.input_params, parameters)
+        function_info = self.get_function(function_name, **kwargs)
+        parameters = self._prepare_parameters(function_info, parameters or {})
+        self.validate_input_params(function_info.input_params, parameters)
 
+        with self._lock:
             if kwargs.get("enable_retriever_tracing", False) and has_retriever_signature(
                 function_info
             ):
