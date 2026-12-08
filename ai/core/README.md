@@ -252,13 +252,16 @@ The following imports are not permitted:
 - `socket`
 - `importlib`
 - `pickle`
-- `marshall`
+- `marshal`
 - `shutil`
 
 If you want to customize the allowed package imports, you can override the entire list by submitting a list of standard package names to the
 environment variable `EXECUTOR_DISALLOWED_MODULES` (must be a list[str]).
 
 In addition, callables executed within the sandbox environment do not have access to the built-in file `open` command.
+
+These restrictions apply to the code of your callable only. Libraries that your callable imports, such as `statistics`,
+`gzip`, `numpy` or `pandas`, can still import these modules and read files internally.
 
 If your function requires access to these modules or needs to have access to the local operating system's file store, use the `"local"` mode of
 execution instead.

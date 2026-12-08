@@ -4,6 +4,7 @@ import logging
 import multiprocessing
 import multiprocessing.connection
 import pickle
+import sys
 import traceback
 from typing import Any, Callable, Optional
 
@@ -99,15 +100,36 @@ def _address_space_in_use() -> Optional[int]:
         return None
 
 
-def _disable_unwanted_imports():
+def _is_library_code(
+    caller_globals: dict[str, Any], func_globals: Optional[dict[str, Any]]
+) -> bool:
+    """
+    Returns whether code running with `caller_globals` belongs to an imported module
+    other than the one that defines the sandboxed function.
+    """
+    if func_globals is None or caller_globals is func_globals:
+        return False
+    module = sys.modules.get(caller_globals.get("__name__"))
+    return getattr(module, "__dict__", None) is caller_globals
+
+
+def _disable_unwanted_imports(func: Callable[..., Any]):
     """
     Override the built-in __import__ and open function to block
-    potentially dangerous modules and file access.
+    potentially dangerous modules and file access in the sandboxed function.
+
+    Only the function's own code is restricted. Imported libraries can still import
+    the modules they depend on and read their files, so that a library the function
+    uses works whether or not it was already loaded before the sandbox started.
     """
     original_import = builtins.__import__
+    original_open = builtins.open
+    func_globals = getattr(func, "__globals__", None)
 
     def restricted_import(name, globals=None, locals=None, fromlist=(), level=0):
-        if name in EXECUTOR_DISALLOWED_MODULES.get():
+        if name in EXECUTOR_DISALLOWED_MODULES.get() and not _is_library_code(
+            sys._getframe(1).f_globals, func_globals
+        ):
             error_msg = IMPORT_DISALLOWED_MESSAGE_TEMPLATE.format(
                 module_name=name, import_disallowed_message=IMPORT_DISALLOWED_MESSAGE
             )
@@ -117,6 +139,8 @@ def _disable_unwanted_imports():
     builtins.__import__ = restricted_import
 
     def disabled_open(*args, **kwargs):
+        if _is_library_code(sys._getframe(1).f_globals, func_globals):
+            return original_open(*args, **kwargs)
         raise ImportError(OPEN_DISALLOWED_MESSAGE)
 
     builtins.open = disabled_open
@@ -142,7 +166,7 @@ def _sandboxed_wrapper(
     """
     try:
         _limit_resources(cpu_time_limit, memory_limit)
-        _disable_unwanted_imports()
+        _disable_unwanted_imports(func)
         result = func(**params)
         if asyncio.iscoroutine(result):
             result = asyncio.run(result)
