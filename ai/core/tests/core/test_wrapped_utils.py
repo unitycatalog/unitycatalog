@@ -625,35 +625,97 @@ def test_get_type_hints_of_helper_returns_types_imported_at_start_of_primary():
 
 
 def converts_to_return_type(func):
-    func.result_type = func.__annotations__["return"]
-    return func
+    convert = func.__annotations__["return"]
+    return lambda *args: convert(func(*args))
 
 
-class LoopElseConverter:
-    for result_type in (int,):  # noqa: B007
+class BoundNameConverter:
+    from contextlib import nullcontext
+
+    with nullcontext(int) as with_type:
+        pass
+    if len("a"):
+        if_type = int
+    for loop_type in (int,):  # noqa: B007
         pass
     else:
 
         @converts_to_return_type
-        def convert(self, value) -> result_type:
-            return self.convert.result_type(value)
+        def from_loop_else(self, value) -> loop_type:
+            return value
+
+    try:
+        try_type = int
+    except ValueError:
+        pass
+    else:
+
+        @converts_to_return_type
+        def from_try_else(self, value) -> try_type:
+            return value
+
+    @converts_to_return_type
+    def from_with(self, value) -> with_type:
+        return value
+
+    @converts_to_return_type
+    def from_if(self, value) -> if_type:
+        return value
+
+    @converts_to_return_type
+    def from_loop(self, value) -> loop_type:
+        return value
+
+    @converts_to_return_type
+    def from_lambda(self, value) -> (lambda t: t)(int):
+        return value
+
+    @converts_to_return_type
+    def from_comprehension(self, value) -> [t for t in (int,)][0]:
+        return value
 
 
-def convert_in_loop_else(text: str) -> int:
+def convert_with_bound_names(text: str) -> list:
     """
-    Converts text with a method defined in a class-level `for` statement's `else` block.
+    Converts text with methods whose return annotations use names bound in the class body.
 
     Args:
         text: The text to convert.
     """
-    return LoopElseConverter().convert(text)
+    c = BoundNameConverter()
+    methods = (c.from_loop_else, c.from_try_else, c.from_with, c.from_if, c.from_loop)
+    return [method(text) for method in (*methods, c.from_lambda, c.from_comprehension)]
 
 
-def test_loop_target_used_in_else_block_stays_a_real_type():
-    helpers = [converts_to_return_type, LoopElseConverter]
+def test_annotations_using_names_bound_in_the_class_stay_real_types():
+    helpers = [converts_to_return_type, BoundNameConverter]
 
+    # No annotation is quoted.
     assert (
-        "-> result_type:"
-        in generate_wrapped_function_info(convert_in_loop_else, helpers).routine_definition
+        "'"
+        not in generate_wrapped_function_info(convert_with_bound_names, helpers).routine_definition
     )
-    assert _run_stored_bodies(convert_in_loop_else, helpers, "7") == [7, 7]
+    assert _run_stored_bodies(convert_with_bound_names, helpers, "7") == [[7] * 7] * 2
+
+
+def list_length(values: list[int]) -> int:
+    return len(values)
+
+
+def shadows_list(values: list) -> int:
+    """
+    Calls a helper annotated with `list`, and then assigns `list`.
+
+    Args:
+        values: The values to count.
+    """
+    result = list_length(values)
+    list = [1]  # noqa: A001
+    return result + len(list)
+
+
+def test_built_in_names_that_the_primary_assigns_are_quoted():
+    body = generate_wrapped_function_info(shadows_list, [list_length]).routine_definition
+
+    assert "def list_length(values: 'list[int]') -> int:" in body
+    assert _run_stored_bodies(shadows_list, [list_length], [1, 2]) == [3, 3]
