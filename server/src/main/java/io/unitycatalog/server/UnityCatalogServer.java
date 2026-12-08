@@ -347,6 +347,7 @@ public class UnityCatalogServer implements AutoCloseable {
     cloudCredentialVendor = repositories.getOwnedCloudCredentialVendor().orElse(null);
     // Init metastore
     repositories.getMetastoreRepository().initMetastoreIfNeeded();
+    repositories.getExternalLocationUtils().validateStoredAzureLocations();
     warnAboutUnreadableSecrets(repositories);
     if (unityCatalogServerBuilder.serverProperties.getS3CompatibleStaticKeyVending()
         == ServerProperties.S3CompatibleStaticKeyVending.STATIC_KEY) {
@@ -524,7 +525,8 @@ public class UnityCatalogServer implements AutoCloseable {
             new TemporaryModelVersionCredentialsService(storageCredentialVendor, repositories))
         .annotate(
             "temporary-path-credentials",
-            new TemporaryPathCredentialsService(storageCredentialVendor))
+            new TemporaryPathCredentialsService(
+                storageCredentialVendor, repositories.getExternalLocationUtils()))
         .annotate("credentials", new CredentialService(authorizer, repositories, serverProperties))
         .annotate(
             "delta/preview/commits",

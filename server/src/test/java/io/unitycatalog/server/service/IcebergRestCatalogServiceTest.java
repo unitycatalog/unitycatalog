@@ -27,6 +27,7 @@ import io.unitycatalog.server.exception.IcebergRestExceptionHandler;
 import io.unitycatalog.server.model.DataSourceFormat;
 import io.unitycatalog.server.model.SecurableType;
 import io.unitycatalog.server.model.StagingTableInfo;
+import io.unitycatalog.server.model.TableInfo;
 import io.unitycatalog.server.persist.CatalogRepository;
 import io.unitycatalog.server.persist.Repositories;
 import io.unitycatalog.server.persist.SchemaRepository;
@@ -35,6 +36,7 @@ import io.unitycatalog.server.persist.TableRepository;
 import io.unitycatalog.server.persist.UserRepository;
 import io.unitycatalog.server.persist.dao.TableInfoDAO;
 import io.unitycatalog.server.persist.model.Privileges;
+import io.unitycatalog.server.persist.utils.ExternalLocationUtils.RegistrationStorage;
 import io.unitycatalog.server.persist.utils.FileOperations;
 import io.unitycatalog.server.service.iceberg.MetadataService;
 import io.unitycatalog.server.service.iceberg.TableConfigService;
@@ -71,6 +73,7 @@ import org.apache.iceberg.io.OutputFile;
 import org.apache.iceberg.io.SupportsBulkOperations;
 import org.apache.iceberg.rest.Endpoint;
 import org.apache.iceberg.rest.requests.CreateTableRequest;
+import org.apache.iceberg.rest.requests.ImmutableRegisterTableRequest;
 import org.apache.iceberg.rest.requests.UpdateTableRequest;
 import org.apache.iceberg.rest.responses.ConfigResponse;
 import org.apache.iceberg.rest.responses.ErrorResponse;
@@ -83,6 +86,7 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.MethodSource;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.ArgumentCaptor;
@@ -143,6 +147,179 @@ public class IcebergRestCatalogServiceTest {
   @AfterEach
   public void removeInMemoryFiles() {
     inMemoryFiles.stream().filter(IN_MEMORY::fileExists).forEach(IN_MEMORY::deleteFile);
+  }
+
+  @Test
+  public void registrationChecksStoragePrivilegesBeforeReadingMetadata() {
+    when(serverProperties.isAuthorizationEnabled()).thenReturn(true);
+    when(userRepository.findPrincipalId()).thenReturn(UUID.randomUUID());
+    when(authorizer.authorizeAny(any(), eq(SecurableType.CATALOG), any(), any(Privileges[].class)))
+        .thenReturn(true);
+    when(authorizer.authorize(any(), eq(SecurableType.SCHEMA), any(), eq(Privileges.OWNER)))
+        .thenReturn(true);
+    when(tableRepository.getTable("cat.ns.t"))
+        .thenThrow(new BaseException(ErrorCode.TABLE_NOT_FOUND, "Table not found"));
+    when(tableRepository.getIcebergRegistrationStorage(any(), any(), any()))
+        .thenReturn(
+            new RegistrationStorage(
+                NormalizedURL.from(TABLE_LOCATION),
+                UUID.randomUUID(),
+                UUID.randomUUID(),
+                Optional.of(UUID.randomUUID()),
+                Optional.empty()));
+    assertThatThrownBy(
+            () ->
+                service.registerTable(
+                    "cat",
+                    "ns",
+                    ImmutableRegisterTableRequest.builder()
+                        .name("t")
+                        .metadataLocation(TABLE_LOCATION + "/metadata/v1.metadata.json")
+                        .build()))
+        .isInstanceOf(BaseException.class)
+        .hasMessageContaining("Access denied");
+    verifyNoInteractions(metadataService, tableConfigService);
+    verify(tableRepository, never()).registerTableForIceberg(any(), any(), any());
+  }
+
+  @Test
+  public void registrationRejectsCapturedNamespaceBeforeReadingMetadata() {
+    UUID schemaId = UUID.randomUUID();
+    when(serverProperties.isAuthorizationEnabled()).thenReturn(true);
+    when(userRepository.findPrincipalId()).thenReturn(UUID.randomUUID());
+    when(authorizer.authorizeAny(any(), eq(SecurableType.CATALOG), any(), any(Privileges[].class)))
+        .thenReturn(true);
+    when(tableRepository.getTable("cat.ns.t"))
+        .thenThrow(new BaseException(ErrorCode.TABLE_NOT_FOUND, "Table not found"));
+    when(tableRepository.getIcebergRegistrationStorage(any(), any(), any()))
+        .thenReturn(
+            new RegistrationStorage(
+                NormalizedURL.from(TABLE_LOCATION),
+                UUID.randomUUID(),
+                schemaId,
+                Optional.empty(),
+                Optional.empty()));
+
+    assertThatThrownBy(
+            () ->
+                service.registerTable(
+                    "cat",
+                    "ns",
+                    ImmutableRegisterTableRequest.builder()
+                        .name("t")
+                        .metadataLocation(TABLE_LOCATION + "/metadata/v1.metadata.json")
+                        .build()))
+        .isInstanceOfSatisfying(
+            BaseException.class,
+            e -> {
+              assertThat(e.getErrorCode()).isEqualTo(ErrorCode.PERMISSION_DENIED);
+              assertThat(e).hasMessage("Access denied.");
+            });
+    verify(authorizer)
+        .authorize(any(), eq(SecurableType.SCHEMA), eq(schemaId), eq(Privileges.OWNER));
+    verifyNoInteractions(metadataService, tableConfigService);
+    verify(tableRepository, never()).getRegistrationLocationCredential(any());
+    verify(tableRepository, never()).registerTableForIceberg(any(), any(), any());
+  }
+
+  @Test
+  public void registrationLoadsPersistedAuthorizationWithoutLookingUpNamespaceAfterCommit() {
+    UUID tableId = UUID.randomUUID();
+    UUID schemaId = UUID.randomUUID();
+    when(tableRepository.getTable("cat.ns.t"))
+        .thenThrow(new BaseException(ErrorCode.TABLE_NOT_FOUND, "Table not found"));
+    when(tableRepository.getIcebergRegistrationStorage(any(), any(), any()))
+        .thenReturn(
+            new RegistrationStorage(
+                NormalizedURL.from(TABLE_LOCATION),
+                UUID.randomUUID(),
+                schemaId,
+                Optional.empty(),
+                Optional.empty()));
+    TableMetadata metadata =
+        TableMetadata.newTableMetadata(
+            SCHEMA, PartitionSpec.unpartitioned(), TABLE_LOCATION, Map.of());
+    when(metadataService.readRegistrationMetadata(any(), any(), any(), any())).thenReturn(metadata);
+    when(tableRepository.getRegistrationLocationCredential(any())).thenReturn(Optional.empty());
+    when(tableConfigService.getTableConfig(any(), any(), any(), any())).thenReturn(Map.of());
+    when(tableRepository.registerTableForIceberg(any(), any(), any()))
+        .thenAnswer(
+            invocation -> {
+              when(schemaRepository.getSchemaIdOrThrow("cat", "ns"))
+                  .thenThrow(new BaseException(ErrorCode.SCHEMA_NOT_FOUND, "Schema was renamed"));
+              return new TableInfo().tableId(tableId.toString());
+            });
+
+    assertThat(
+            service
+                .registerTable(
+                    "cat",
+                    "ns",
+                    ImmutableRegisterTableRequest.builder()
+                        .name("t")
+                        .metadataLocation(TABLE_LOCATION + "/metadata/v1.metadata.json")
+                        .build())
+                .tableMetadata()
+                .uuid())
+        .isEqualTo(metadata.uuid());
+    verify(schemaRepository).getSchemaIdOrThrow("cat", "ns");
+    verify(authorizer).loadOwner(tableId);
+    verify(authorizer, never()).addHierarchyChild(any(), any());
+  }
+
+  @Test
+  public void registrationRejectsDisabledManagedTablesBeforeReadingMetadata() {
+    doThrow(new BaseException(ErrorCode.INVALID_ARGUMENT, "Managed tables are disabled"))
+        .when(serverProperties)
+        .checkManagedTableEnabled();
+    assertThatThrownBy(
+            () ->
+                service.registerTable(
+                    "cat",
+                    "ns",
+                    ImmutableRegisterTableRequest.builder()
+                        .name("t")
+                        .metadataLocation(TABLE_LOCATION + "/metadata/v1.metadata.json")
+                        .build()))
+        .isInstanceOf(BaseException.class)
+        .hasMessageContaining("Managed tables are disabled");
+    verifyNoInteractions(metadataService, tableRepository, tableConfigService);
+  }
+
+  @ParameterizedTest
+  @ValueSource(
+      strings = {
+        "metadata/./v1.metadata.json",
+        "metadata/old/../v1.metadata.json",
+        "metadata//v1.metadata.json",
+        "metadata/v1.metadata.json?version=1",
+        "metadata/v1.metadata.json#fragment"
+      })
+  public void registrationRejectsNoncanonicalMetadataPointersBeforeReading(String suffix) {
+    when(tableRepository.getTable("cat.ns.t"))
+        .thenThrow(new BaseException(ErrorCode.TABLE_NOT_FOUND, "Table not found"));
+    assertThatThrownBy(
+            () ->
+                service.registerTable(
+                    "cat",
+                    "ns",
+                    ImmutableRegisterTableRequest.builder()
+                        .name("t")
+                        .metadataLocation(TABLE_LOCATION + "/" + suffix)
+                        .build()))
+        .isInstanceOfSatisfying(
+            BaseException.class,
+            failure -> {
+              assertThat(failure.getErrorCode()).isEqualTo(ErrorCode.INVALID_ARGUMENT);
+              assertThat(failure)
+                  .hasMessageContaining(
+                      suffix.contains("?") || suffix.contains("#")
+                          ? "must not contain a query or a fragment"
+                          : "canonical cloud object path");
+            });
+    verifyNoInteractions(metadataService, tableConfigService);
+    verify(tableRepository, never()).getIcebergRegistrationStorage(any(), any(), any());
+    verify(tableRepository, never()).registerTableForIceberg(any(), any(), any());
   }
 
   @Test
@@ -274,6 +451,17 @@ public class IcebergRestCatalogServiceTest {
     when(serverProperties.isIcebergTableEnabled()).thenReturn(true);
     ConfigResponse writable = service.config(java.util.Optional.of("catalog"));
     assertThat(writable.endpoints()).contains(Endpoint.V1_CREATE_TABLE, Endpoint.V1_UPDATE_TABLE);
+  }
+
+  @ParameterizedTest
+  @CsvSource({"false,false", "false,true", "true,false", "true,true"})
+  public void configAdvertisesRegistrationOnlyWhenBothFlagsAreEnabled(
+      boolean icebergEnabled, boolean managedEnabled) {
+    when(serverProperties.isIcebergTableEnabled()).thenReturn(icebergEnabled);
+    when(serverProperties.isManagedTableEnabled()).thenReturn(managedEnabled);
+    assertThat(
+            service.config(Optional.of("catalog")).endpoints().contains(Endpoint.V1_REGISTER_TABLE))
+        .isEqualTo(icebergEnabled && managedEnabled);
   }
 
   @Test
