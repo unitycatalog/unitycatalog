@@ -61,17 +61,17 @@ The first baseline release is 0.7.0: schema version 1 is its schema. A database 
 history is adopted at the version whose schema it matches exactly: version 1, the latest version,
 or a version between them; `--check-schema` lists every difference. A database from an earlier
 release must be upgraded to 0.7.0 first: start a 0.7.0 server on it once, stop it, then upgrade it
-to this release. Such a database still differs from version 1 in two checks. An H2 database that
-release 0.1.0 set up, and the quickstart's sample database of any release up to 0.7.0, also differ
-in four columns; a database that 0.1.0 set up also has an extra index. Repair the database first
+to this release. Some older databases still differ from version 1 in two checks. An H2 database that
+release 0.1.0 set up, and the quickstart's sample database of any release up to 0.7.0, can also differ
+in four columns; a database that 0.1.0 set up also has an extra index. Repair any differences first
 (see [Repairing a database from before 0.7.0](#repairing-a-database-from-before-070)).
 
 ### Repairing a database from before 0.7.0
 
-A database that a release before 0.7.0 set up keeps that release's checks on the function type
-columns even after a 0.7.0 server ran on it: they allow types 0 to 20, while version 1 allows 0 to
-21. `--check-schema` and `--upgrade-schema` then list these differences (shown here for H2; the
-other databases print the checks in their own syntax):
+Some older databases keep checks on the function type columns that allow types 0 to 20, even after a
+0.7.0 server ran on them. Version 1 allows 0 to 21. For these databases, `--check-schema` and
+`--upgrade-schema` list the differences (shown here for H2; the other databases print the checks in
+their own syntax):
 
 ```console
 missing check uc_function_params "TYPE_NAME" BETWEEN 0 AND 21
@@ -80,11 +80,13 @@ missing check uc_functions "DATA_TYPE" BETWEEN 0 AND 21
 unexpected check uc_functions "DATA_TYPE" BETWEEN 0 AND 20
 ```
 
-To repair the database, stop all servers, back it up, and replace the two checks.
-The database named the checks itself when it created them, so first find their names: each query
-below returns one name. Put it in place of the `<...>` in the statements that follow and run them.
-On H2, also drop the index described [below](#the-name-columns-and-the-index-of-an-older-h2-database)
-if `--check-schema` lists it. Then run `bin/start-uc-server --upgrade-schema`.
+To repair the database, stop all servers and back it up. Replace each function type check that
+`--check-schema` lists as allowing 0 to 20. The database named the checks itself when it created
+them, so first find each listed check's name with the query below, then put it in place of the
+`<...>` in the corresponding statements. Skip the queries and statements for any checks that are
+not listed. On H2, also repair the name columns and drop the index if needed, as described
+[below](#the-name-columns-and-the-index-of-an-older-h2-database). Then run
+`bin/start-uc-server --upgrade-schema`.
 
 - H2 (open the database file with the H2 shell while no server runs; the sample database's user
   name and password are both empty). The `SET NOT NULL` statements repair the `name` columns
@@ -309,10 +311,10 @@ Messages that the server prints when it refuses to start, and that `--check-sche
 `The database schema is neither the schema of version <n-1> nor that of version <n>, so schema step <n> can't run. It differs from version <v> in:`
 : Followed by one line per difference (`missing ...` or `unexpected ...`). Repair the differences or
   restore the backup, then run `bin/start-uc-server --upgrade-schema` again. `--check-schema` prints
-  the same message. A database from before 0.7.0 shows the differences that
-  [Repairing a database from before 0.7.0](#repairing-a-database-from-before-070) repairs; the
-  message then adds that it must be started once on a 0.7.0 server first. Other differences come
-  from changes made outside Unity Catalog's steps: undo them.
+  the same message. Some databases from before 0.7.0 show the differences that
+  [Repairing a database from before 0.7.0](#repairing-a-database-from-before-070) repairs. A database
+  from before 0.7.0 must also be started once on a 0.7.0 server first. Other differences come from
+  changes made outside Unity Catalog's steps: undo them.
 
 `Schema step <n> creates a table, index or constraint named <name>, but the <object> <name> ... already has that name`
 : An object that is not Unity Catalog's holds a name that the step needs, in a namespace that the

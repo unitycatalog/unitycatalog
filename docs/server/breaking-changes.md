@@ -15,12 +15,12 @@ release details, see the [GitHub release notes](https://github.com/unitycatalog/
 - A database from before 0.7.0 must first be started on 0.7.0. Do not run 0.7.0 and 0.8.0 servers together;
   restore the backup to go back. See [schema upgrades](upgrades.md).
 
-**Some older H2 databases need repair before upgrading.**
+**Some older databases need repair before upgrading.**
 
-- Databases with nullable `name` columns, older quickstart databases, and databases first created by 0.1.0 may need
+- H2 databases with nullable `name` columns, older quickstart databases, and databases first created by 0.1.0 may need
   repair. See [repairing older H2 databases](upgrades.md#the-name-columns-and-the-index-of-an-older-h2-database).
-- Databases from before 0.7.0 also need their function type checks repaired, including on PostgreSQL and MySQL.
-  See [repairing a database from before 0.7.0](upgrades.md#repairing-a-database-from-before-070).
+- On H2, PostgreSQL, and MySQL, check whether the function type constraints still allow only values 0 through 20.
+  Repair those constraints before upgrading. See [repairing an older database](upgrades.md#repairing-a-database-from-before-070).
 
 **Permission checks are stricter by default.**
 
@@ -104,6 +104,11 @@ release details, see the [GitHub release notes](https://github.com/unitycatalog/
 - Clients must refresh or re-exchange tokens using `expires_in`. The default lifetime is 24 hours.
 - Set `server.access-token-timeout` or Helm's `auth.accessTokenTimeout` to extend it during migration. Bootstrap
   admin service tokens are unchanged.
+
+**SCIM user listing and lookup require metastore ownership.**
+
+- Regular users receive HTTP 403 from these endpoints. Use `/api/1.0/unity-control/scim2/Me` for the current user's
+  profile; user administration requires a metastore owner.
 
 ## 0.5.0
 
