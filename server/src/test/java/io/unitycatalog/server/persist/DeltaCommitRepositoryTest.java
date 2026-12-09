@@ -1,6 +1,7 @@
 package io.unitycatalog.server.persist;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import com.linecorp.armeria.common.HttpMethod;
 import com.linecorp.armeria.common.HttpRequest;
@@ -14,6 +15,8 @@ import io.unitycatalog.server.delta.model.DeltaProtocol;
 import io.unitycatalog.server.delta.model.DeltaRowTrackingDomainMetadata;
 import io.unitycatalog.server.delta.model.DeltaSetDomainMetadataUpdate;
 import io.unitycatalog.server.delta.model.DeltaUpdateTableRequest;
+import io.unitycatalog.server.exception.BaseException;
+import io.unitycatalog.server.exception.ErrorCode;
 import io.unitycatalog.server.model.DeltaCommit;
 import io.unitycatalog.server.model.DeltaCommitInfo;
 import io.unitycatalog.server.model.DeltaCommitMetadataProperties;
@@ -112,6 +115,41 @@ public class DeltaCommitRepositoryTest {
                   .commitInfo(commitInfo(4L))
                   .metadata(new DeltaMetadata().description("commented")));
       assertThat(properties(tables)).containsEntry(TableProperties.LAST_UPDATE_VERSION, "4");
+    }
+  }
+
+  @Test
+  public void metadataCommitWithNullPropertiesMapIsRejected() {
+    SessionFactory sessionFactory = testDatabase.sessionFactory();
+    Properties serverProperties = new Properties();
+    serverProperties.setProperty("server.env", "test");
+    Repositories repositories =
+        new Repositories(sessionFactory, new ServerProperties(serverProperties));
+    UUID tableId = UUID.randomUUID();
+    String tableUri = NormalizedURL.from(tempDir.resolve("t").toUri()).toString();
+    Map<String, String> configuration =
+        new HashMap<>(UcManagedDeltaContract.REQUIRED_FIXED_PROPERTIES);
+    configuration.put(TableProperties.UC_TABLE_ID, tableId.toString());
+    seedDeltaRestTable(sessionFactory, tableId, tableUri, configuration);
+
+    TableRepository tables = repositories.getTableRepository();
+    try (SafeCloseable ignored =
+        ServiceRequestContext.of(HttpRequest.of(HttpMethod.POST, "/")).push()) {
+      Map<String, String> before = properties(tables);
+      DeltaCommit commit =
+          new DeltaCommit()
+              .tableId(tableId.toString())
+              .tableUri(tableUri)
+              .commitInfo(commitInfo(1L))
+              .metadata(
+                  new DeltaMetadata()
+                      .description("commented")
+                      .properties(new DeltaCommitMetadataProperties().properties(null)));
+
+      assertThatThrownBy(() -> repositories.getDeltaCommitRepository().postCommit(commit))
+          .isInstanceOf(BaseException.class)
+          .hasFieldOrPropertyWithValue("errorCode", ErrorCode.INVALID_ARGUMENT);
+      assertThat(properties(tables)).isEqualTo(before);
     }
   }
 
