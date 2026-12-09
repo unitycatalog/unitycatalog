@@ -27,8 +27,7 @@ public class CliUtilsTest {
   public void testParseDecimalColumns() {
     List<ColumnInfo> columns =
         CliUtils.parseColumns(
-            "price DECIMAL(12, 3), amount DECIMAL, tax decimal (10,2), qty DECIMAL(7), id INT,"
-                + " code CHAR(10)");
+            "price DECIMAL(12, 3), amount DECIMAL, tax decimal (10,2), qty DECIMAL(7), id INT");
     assertThat(columns)
         .extracting(
             ColumnInfo::getName,
@@ -41,8 +40,7 @@ public class CliUtilsTest {
             tuple("amount", "decimal(10,0)", 10, 0, 1),
             tuple("tax", "decimal(10,2)", 10, 2, 2),
             tuple("qty", "decimal(7,0)", 7, 0, 3),
-            tuple("id", "int", 0, 0, 4),
-            tuple("code", "char", null, null, 5));
+            tuple("id", "int", 0, 0, 4));
     assertThat(columns.get(0).getTypeJson()).contains("\"type\":\"decimal(12,3)\"");
     assertThat(columns.get(1).getTypeJson()).contains("\"type\":\"decimal(10,0)\"");
     assertThat(DeltaKernelUtils.getSchema(columns.subList(0, 4)))
@@ -69,7 +67,15 @@ public class CliUtilsTest {
         "price DECIMAL(5,6)    | DECIMAL scale must be between 0 and precision 5: 6",
         "price DECIMAL(12,3    | Malformed DECIMAL parameters, expected DECIMAL(p) or DECIMAL(p,s)",
         "price DECIMAL[10,2]   | Malformed DECIMAL parameters, expected DECIMAL(p) or DECIMAL(p,s)",
-        "price DECIMAL 10      | Malformed DECIMAL parameters, expected DECIMAL(p) or DECIMAL(p,s)"
+        "price DECIMAL 10      | Malformed DECIMAL parameters, expected DECIMAL(p) or DECIMAL(p,s)",
+        "price DECIMAL(10,2) NOT NULL | Expected <name> <type>, got: price DECIMAL(10,2) NOT NULL",
+        "loc GEOMETRY(OGC:CRS84) NOT NULL | Expected <name> <type>, got: loc GEOMETRY(OGC:CRS84)"
+            + " NOT NULL",
+        "a INT (5)             | INT does not accept parameters",
+        "b INT()               | INT does not accept parameters",
+        "rate DOUBLE(10,2)     | DOUBLE does not accept parameters",
+        "code CHAR(10)         | CHAR does not accept parameters",
+        "id INT(name STRING, age INT) | INT does not accept parameters"
       })
   public void testParseInvalidDecimalColumns(String columns, String reason) {
     assertThatThrownBy(() -> CliUtils.parseColumns(columns))
@@ -94,17 +100,12 @@ public class CliUtilsTest {
 
   @Test
   public void testParseColumnsKeepsEveryColumnNameExactly() {
-    List<ColumnInfo> columns =
-        CliUtils.parseColumns("café STRING, first-name  STRING,id INT, a INT (5), b INT()");
+    List<ColumnInfo> columns = CliUtils.parseColumns("café STRING, first-name  STRING,id INT");
     assertThat(columns)
         .extracting(ColumnInfo::getName, ColumnInfo::getTypeText, ColumnInfo::getPosition)
         .containsExactly(
-            tuple("café", "string", 0),
-            tuple("first-name", "string", 1),
-            tuple("id", "int", 2),
-            tuple("a", "int", 3),
-            tuple("b", "int", 4));
-    assertThat(DeltaKernelUtils.getSchema(columns.subList(0, 3)).fieldNames())
+            tuple("café", "string", 0), tuple("first-name", "string", 1), tuple("id", "int", 2));
+    assertThat(DeltaKernelUtils.getSchema(columns).fieldNames())
         .containsExactly("café", "first-name", "id");
   }
 

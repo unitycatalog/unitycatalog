@@ -805,8 +805,10 @@ bin/uc function create \
 1. `full_name`: The full name of the function, which is a concatenation of the catalog name, schema name, and function
    name separated by dots (e.g., `catalog_name.schema_name.function_name`).
 2. `input_params`: The input parameters to the function in SQL-like format `"param_name param_data_type"`.
-   Multiple input parameters should be separated by a comma (e.g., `"param1 INT, param2 STRING"`). They follow the
-   same rules as the `columns` of [table create](#create-a-table), so `DECIMAL(p,s)` is supported.
+   Multiple input parameters should be separated by a comma (e.g., `"param1 INT, param2 STRING"`). They use the
+   same type syntax as the `columns` of [table create](#create-a-table), including `DECIMAL(p,s)`. However, the CLI's
+   `function call` command currently accepts only `INT`, `DOUBLE`, and `STRING` parameters. Python parameter names
+   must be valid Python identifiers, so hyphens are not allowed.
 3. `data_type`: The data type of the function. Either a type_name (for e.g. `INT`,`DOUBLE`, `BOOLEAN`, `DATE`), or
    `TABLE_TYPE` if this is a table valued function.
 4. `def`: The definition of the function. The definition should be a valid SQL statement or a python routine with the

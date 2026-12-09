@@ -845,10 +845,8 @@ public class CliUtils {
       columnInfo.setTypeScale(0);
       return params == null ? "" : formatGeoParams(typeText, params);
     }
-    if (params == null) {
-      columnInfo.setTypePrecision(0);
-      columnInfo.setTypeScale(0);
-    }
+    columnInfo.setTypePrecision(0);
+    columnInfo.setTypeScale(0);
     return "";
   }
 
@@ -914,8 +912,12 @@ public class CliUtils {
   private static ColumnInfo parseColumn(String spec, int position) {
     Matcher matcher = COLUMN_PATTERN.matcher(spec);
     if (!matcher.matches()) {
+      boolean trailingTextAfterParams = matcher.lookingAt() && matcher.group(3) != null;
       Matcher head = COLUMN_HEAD_PATTERN.matcher(spec);
-      String typeName = head.lookingAt() ? head.group(2).toUpperCase(Locale.ROOT) : "";
+      String typeName =
+          !trailingTextAfterParams && head.lookingAt()
+              ? head.group(2).toUpperCase(Locale.ROOT)
+              : "";
       if (typeName.equals("DECIMAL")) {
         throw new IllegalArgumentException(
             "Malformed DECIMAL parameters, expected DECIMAL(p) or DECIMAL(p,s)");
@@ -930,6 +932,9 @@ public class CliUtils {
     String params = matcher.group(3);
     if (NESTED_TYPES.contains(typeName)) {
       throw new IllegalArgumentException(typeName + " columns are not supported");
+    }
+    if (params != null && !typeName.equals("DECIMAL") && !isGeoType(typeName)) {
+      throw new IllegalArgumentException(typeName + " does not accept parameters");
     }
 
     ColumnInfo columnInfo = new ColumnInfo();
