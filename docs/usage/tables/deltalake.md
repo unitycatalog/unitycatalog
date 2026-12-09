@@ -121,7 +121,7 @@ This command has multiple parameters:
 | `properties` | [Optional] The properties of the entity in JSON format (e.g., `'{"key1": "value1", "key2": "value2"}'`). Make sure to either escape the double quotes(") inside the properties string or just use single quotes(`''`) around the same. |
 
 Run the command below to create a new DELTA table with 2 columns: `some_numbers` and `some_letters`.
-You can get the storage location from the `STORAGE_LOCATION` field of your `bin/uc table get ...` call above.
+Use a separate storage directory, such as `/tmp/uc/test` below; do not reuse the existing table's location.
 
 ```sh
 bin/uc table create --full_name unity.default.test \

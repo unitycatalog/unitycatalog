@@ -1216,6 +1216,35 @@ public class IcebergRestCatalogTest extends BaseServerTest {
   }
 
   @Test
+  public void testReplayedExternalStagedCreateCommitIsAConflict() throws Exception {
+    createCatalogAndNamespace();
+    Schema schema = new Schema(Types.NestedField.required(1, "id", Types.LongType.get()));
+    String location = NormalizedURL.from(testDirectoryRoot.resolve("t").toUri()).toString();
+    UpdateTableRequest commit = stagedCreateCommit(schema, location);
+    icebergClient.updateTable(
+        TestUtils.CATALOG_NAME, TestUtils.SCHEMA_NAME, TestUtils.TABLE_NAME, commit);
+
+    // The name conflict is reported before the location check, which the table's own location
+    // would otherwise fail.
+    assertErrorType(
+        () ->
+            icebergClient.updateTable(
+                TestUtils.CATALOG_NAME, TestUtils.SCHEMA_NAME, TestUtils.TABLE_NAME, commit),
+        409,
+        CommitFailedException.class);
+    // Another table at the same location is still rejected.
+    Executable other =
+        () ->
+            icebergClient.updateTable(
+                TestUtils.CATALOG_NAME,
+                TestUtils.SCHEMA_NAME,
+                "other",
+                stagedCreateCommit(schema, location));
+    assertErrorType(other, 400, BadRequestException.class);
+    TestUtils.assertIcebergApiException(other, 400, "overlaps");
+  }
+
+  @Test
   public void testLocalExternalTableNotUnderARootIsRejected() throws ApiException, IOException {
     // testDirectoryRoot is the only local root configured by default.
     createCatalogAndNamespace();

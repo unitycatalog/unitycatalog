@@ -59,7 +59,8 @@ bin/uc volume create --full_name unity.default.my_volume \
 ```
 
 The storage location of an external volume must not be the same as, inside, or above the storage location of
-another table, volume, or registered model. UC rejects such a location with `INVALID_ARGUMENT`.
+another table, volume, or registered model. With authorization disabled, UC returns `INVALID_ARGUMENT`.
+With authorization enabled, the authorization check can reject it first with `PERMISSION_DENIED`.
 
 Add a file to the volume:
 

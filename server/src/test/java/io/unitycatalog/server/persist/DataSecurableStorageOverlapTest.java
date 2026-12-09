@@ -12,6 +12,7 @@ import io.unitycatalog.server.exception.ErrorCode;
 import io.unitycatalog.server.model.ColumnInfo;
 import io.unitycatalog.server.model.ColumnTypeName;
 import io.unitycatalog.server.model.CreateCatalog;
+import io.unitycatalog.server.model.CreateRegisteredModel;
 import io.unitycatalog.server.model.CreateSchema;
 import io.unitycatalog.server.model.CreateTable;
 import io.unitycatalog.server.model.CreateVolumeRequestContent;
@@ -35,13 +36,15 @@ import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
 /**
- * The repositories, not the authorization layer, keep tables, volumes and namespace storage roots
- * from sharing storage, so the rule also holds when authorization is disabled.
+ * The repositories, not the authorization layer, keep tables, volumes, registered models and
+ * namespace storage roots from sharing storage, so the rule also holds when authorization is
+ * disabled.
  */
 class DataSecurableStorageOverlapTest {
   private static final String CATALOG = "catalog";
   private static final String SCHEMA = "schema";
   private static final String LOCATION = "s3://bucket/data/orders";
+  private static final String MODEL_STORAGE_ROOT = "s3://bucket/models";
 
   @TempDatabase private TestDatabase testDatabase;
   private Repositories repositories;
@@ -53,6 +56,8 @@ class DataSecurableStorageOverlapTest {
     requestContext = ServiceRequestContext.of(HttpRequest.of(HttpMethod.POST, "/")).push();
     Properties properties = new Properties();
     properties.setProperty("server.env", "test");
+    properties.setProperty(
+        ServerProperties.Property.MODEL_STORAGE_ROOT.getKey(), MODEL_STORAGE_ROOT);
     SessionFactory sessionFactory = testDatabase.sessionFactory();
     repositories = new Repositories(sessionFactory, new ServerProperties(properties));
     repositories.getMetastoreRepository().initMetastoreIfNeeded();
@@ -122,6 +127,40 @@ class DataSecurableStorageOverlapTest {
                         .storageRoot(storageRoot)));
   }
 
+  @ParameterizedTest
+  @ValueSource(strings = {"s3://bucket/data", "s3://bucket"})
+  void namespaceStorageRootCanBeAboveADataSecurable(String storageRoot) {
+    create("table").accept(LOCATION);
+    createModel();
+
+    repositories
+        .getCatalogRepository()
+        .addCatalog(new CreateCatalog().name("other").storageRoot(storageRoot));
+    repositories
+        .getSchemaRepository()
+        .createSchema(
+            new CreateSchema().catalogName(CATALOG).name("other").storageRoot(storageRoot));
+  }
+
+  // A model is stored under the managed storage prefix, which no external table or volume can
+  // be at or under, so only a location above it reaches the data securable check.
+  @ParameterizedTest
+  @CsvSource({
+    "table, s3://bucket/models",
+    "volume, s3://bucket/models",
+    "delta_table, s3://bucket/models",
+    "iceberg_location, s3://bucket/models"
+  })
+  void externalStorageCannotBeAboveARegisteredModel(String created, String location) {
+    createModel();
+
+    assertThatThrownBy(() -> create(created).accept(location))
+        .isInstanceOfSatisfying(
+            BaseException.class,
+            e -> assertThat(e.getErrorCode()).isEqualTo(ErrorCode.INVALID_ARGUMENT))
+        .hasMessageContaining("overlaps with an existing registered_model");
+  }
+
   @Test
   void droppedTableReleasesItsLocation() {
     create("table").accept(LOCATION);
@@ -160,6 +199,13 @@ class DataSecurableStorageOverlapTest {
                   .validateExternalIcebergLocation(NormalizedURL.from(location));
       default -> throw new IllegalArgumentException(kind);
     };
+  }
+
+  private void createModel() {
+    repositories
+        .getModelRepository()
+        .createRegisteredModel(
+            new CreateRegisteredModel().catalogName(CATALOG).schemaName(SCHEMA).name("model"));
   }
 
   private static CreateTable table(String name, String location) {
