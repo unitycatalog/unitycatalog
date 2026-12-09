@@ -14,7 +14,7 @@ The chart's helper images are pinned by digest in `helm/values.yaml`, so a relea
 for the config init container and the create-users job, and busybox for the UI init container and the `helm test` pod.
 Before each release, update both to their latest stable release in a pull request, and merge it before you create the
 release tag so the tagged chart carries the new digests. Inspect the exact tags you pin, for example
-`docker buildx imagetools inspect alpine:3.24.2` and `docker buildx imagetools inspect busybox:1.37.0`, not floating
+`docker buildx imagetools inspect alpine:3.25.0` and `docker buildx imagetools inspect busybox:1.38.0`, not floating
 tags such as `alpine:3`, which can move to a newer release than the tag you write in `values.yaml`.
 
 ## Publish the images

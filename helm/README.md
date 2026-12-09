@@ -450,7 +450,7 @@ not set
 			<td>server.createUsersJob.image.tag</td>
 			<td>string</td>
 			<td><pre lang="json">
-"3.24.2@sha256:294b683cb724975bec92580e1e685676bd4b50bda910ddb8c51d4cabeaec77e6"
+"3.25.0@sha256:69447917796609cfd4bc55d0e4989e311549510ca3c5ee4eb768e25dce5f78bc"
 </pre>
 </td>
 			<td>Tag for the create users job image, pinned by digest</td>
@@ -1056,7 +1056,7 @@ not set
 			<td>server.deployment.initContainer.image.tag</td>
 			<td>string</td>
 			<td><pre lang="json">
-"3.24.2@sha256:294b683cb724975bec92580e1e685676bd4b50bda910ddb8c51d4cabeaec77e6"
+"3.25.0@sha256:69447917796609cfd4bc55d0e4989e311549510ca3c5ee4eb768e25dce5f78bc"
 </pre>
 </td>
 			<td>Tag for the render config container, pinned by digest</td>
@@ -1495,7 +1495,7 @@ Example: `s3://bucket/path`
 			<td>test.image.tag</td>
 			<td>string</td>
 			<td><pre lang="json">
-"1.37.0@sha256:bdf57e528e45e4433820e045b29b4597825a1c9e38353532d90a01445013f82e"
+"1.38.0@sha256:a46257e06c82ad85242d0d38077d0a52d9896389ca60a1a59d3463db586e5fa4"
 </pre>
 </td>
 			<td>Tag for the `helm test` pod image, pinned by digest</td>
@@ -1699,7 +1699,7 @@ not set
 			<td>ui.deployment.initContainer.image.tag</td>
 			<td>string</td>
 			<td><pre lang="json">
-"1.37.0@sha256:bdf57e528e45e4433820e045b29b4597825a1c9e38353532d90a01445013f82e"
+"1.38.0@sha256:a46257e06c82ad85242d0d38077d0a52d9896389ca60a1a59d3463db586e5fa4"
 </pre>
 </td>
 			<td>Tag for the UI init container, pinned by digest</td>
