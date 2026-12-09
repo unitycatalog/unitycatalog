@@ -1,0 +1,207 @@
+# Breaking changes and upgrade notes
+
+When upgrading across several releases, read every section after your current version through your target version.
+For database preparation and rollback, see [Upgrading the database schema](upgrades.md). For other changes and full
+release details, see the [GitHub release notes](https://github.com/unitycatalog/unitycatalog/releases).
+
+## 0.8.0
+
+### Breaking changes
+
+**Upgrade the database schema before starting the new server.**
+
+- Stop all servers, back up the database, and run `bin/start-uc-server --check-schema` followed by
+  `bin/start-uc-server --upgrade-schema`. Helm runs the upgrade in an init container.
+- A database from before 0.7.0 must first be started on 0.7.0. Do not run 0.7.0 and 0.8.0 servers together;
+  restore the backup to go back. See [schema upgrades](upgrades.md).
+
+**Some older H2 databases need repair before upgrading.**
+
+- Databases with nullable `name` columns, older quickstart databases, and databases first created by 0.1.0 may need
+  repair. See [repairing older H2 databases](upgrades.md#the-name-columns-and-the-index-of-an-older-h2-database).
+- Databases from before 0.7.0 also need their function type checks repaired, including on PostgreSQL and MySQL.
+  See [repairing a database from before 0.7.0](upgrades.md#repairing-a-database-from-before-070).
+
+**Permission checks are stricter by default.**
+
+- Review grants and clients, including Iceberg credential access, table metadata reads, and volume and model renames.
+- As a temporary migration measure, set `server.authorization.strict-privilege-checks=false`.
+  See [permission-check migration](auth.md#permission-check-migration).
+
+**Column-mapping updates are validated more strictly.**
+
+- `set-columns` on column-mapped tables must include the mapping identity of retained columns. Missing, malformed, or
+  duplicate identities now return HTTP 400.
+
+**Authentication clients may need configuration changes.**
+
+- Set `server.allowed-jwks-uris` for identity providers whose keys use another origin. Cookie login and
+  cookie-authenticated writes when authorization is enabled require `X-Requested-With: XMLHttpRequest`.
+- The server no longer writes `etc/conf/token.txt`; use `bin/uc-admin-token`. See
+  [authentication upgrades](auth.md#upgrading) for key and rollback guidance.
+
+**Credential creation requires a purpose.**
+
+- Set `purpose` to `STORAGE` when creating storage credentials. The generated Python client also requires it.
+
+### Behavior changes
+
+**GCS tokens no longer allow listing sibling paths.**
+
+- Listing is allowed only under the granted `path/` prefix. Update clients that list a broader prefix.
+
+**Secrets in properties files produce deprecation warnings.**
+
+- Move them to the corresponding `UC_` environment variables. See [secrets](configuration.md#secrets).
+
+**Credential and external location updates can transfer ownership.**
+
+- An update that includes `owner` now transfers ownership. Review clients that previously sent this field.
+  See [ownership transfer](auth.md#ownership-transfer).
+
+**The AI sandbox memory limit counts only additional memory.**
+
+- `EXECUTOR_MAX_MEMORY_LIMIT` limits virtual memory beyond what the child process inherits. Review existing limits
+  if total process memory matters.
+
+## 0.7.0
+
+### Breaking changes
+
+**Client and connector libraries no longer include a logging binding.**
+
+- Applications using `unitycatalog-client`, `unitycatalog-hadoop`, or `unitycatalog-spark_*` that relied on the
+  bundled Log4j binding must add their own. The server and CLI are unchanged.
+
+**Token exchange rejects the bootstrap `admin` subject.**
+
+- Exchange external tokens for a real enabled user instead. The bootstrap admin token is unchanged.
+
+**Local paths used by external Iceberg tables must be explicitly allowed.**
+
+- Create them under an external location or under a configured `server.external-local-roots` directory, and use
+  canonical local paths. Some malformed local URLs are now rejected on all APIs. See
+  [server configuration](configuration.md#configuration).
+
+### Behavior changes
+
+**Native Iceberg tables are enabled by default.**
+
+- To retain the previous behavior, set `server.iceberg-table.enabled=false`.
+
+**Files of dropped managed tables, volumes, and models are deleted.**
+
+- Cleanup starts after `server.storage-cleanup.initial-delay`, which defaults to seven days. The delay is not a
+  recovery window; check that nothing outside Unity Catalog still reads those paths.
+- To effectively disable cleanup, set a very long delay such as `P36500D`.
+
+## 0.6.0
+
+### Breaking changes
+
+**Access tokens issued by token exchange now expire.**
+
+- Clients must refresh or re-exchange tokens using `expires_in`. The default lifetime is 24 hours.
+- Set `server.access-token-timeout` or Helm's `auth.accessTokenTimeout` to extend it during migration. Bootstrap
+  admin service tokens are unchanged.
+
+## 0.5.0
+
+### Breaking changes
+
+**The Spark connector uses separate artifacts for each Spark version.**
+
+- Switch to the artifact for Spark 4.0 or 4.1 and use Delta 4.3.0 with this release. See the
+  [Spark integration guide](../integrations/unity-catalog-spark.md) for current version compatibility.
+
+**Iceberg REST requests require metastore ownership.**
+
+- When authorization is enabled, clients that previously accessed Iceberg REST without this grant must use a
+  metastore owner for this release.
+
+### Behavior changes
+
+**The credential-scoped file system is enabled by default for Spark.**
+
+- To opt out, set `spark.sql.catalog.<catalog-name>.credScopedFs.enabled=false`.
+
+## 0.4.1
+
+### Breaking changes
+
+**Identity tokens require issuer and audience validation.**
+
+- With authorization enabled, configure both `server.allowed-issuers` and `server.audiences` before upgrading.
+  See [issuer and audience validation](auth.md#issuer-and-audience-validation).
+
+## 0.4.0
+
+### Breaking changes
+
+**Some Spark table operations now fail rather than run on a best-effort basis.**
+
+- Delta table replacement, create-or-replace, and dynamic partition overwrite now fail; Delta create-table-as-select
+  is atomic. For non-Delta tables, these operations and create-table-as-select fail.
+- Review affected jobs before upgrading. Later releases may support additional operations.
+
+**External table and volume creation checks storage locations and permissions.**
+
+- With authorization enabled, locations cannot overlap existing tables, volumes, or models. Where a registered
+  external location covers the path, the caller needs ownership or the appropriate create privilege on it.
+
+### Behavior changes
+
+**Spark credential renewal is enabled by default.**
+
+- To opt out, set `spark.sql.catalog.<catalog-name>.renewCredential.enabled=false`.
+
+## 0.3.1
+
+### Breaking changes
+
+**Server configuration is validated at startup.**
+
+- Invalid property values can now prevent startup even if the setting is not used. Correct the reported values
+  before restarting.
+
+## 0.3.0
+
+### Breaking changes
+
+**The Spark connector moves to Spark 4.0, Delta 4.0, and Scala 2.13.**
+
+- Applications using the older Scala 2.12 connector must update their Spark, Delta, and Scala dependencies.
+
+**The current-user endpoint has changed.**
+
+- Replace calls to `/api/1.0/unity-control/scim2/Users/self` with `/api/1.0/unity-control/scim2/Me`.
+
+## 0.2.1
+
+### Breaking changes
+
+**Iceberg REST clients must bind their catalog to a Unity Catalog catalog.**
+
+- Set the Iceberg catalog's `warehouse` to the Unity Catalog catalog name, then address tables as
+  `<spark-catalog>.<namespace>.<table>` without repeating the Unity Catalog catalog name.
+
+**Creating a model version requires `source`.**
+
+- Include `source` in model version creation requests.
+
+## 0.2.0
+
+### Breaking changes
+
+**The server requires Java 17.**
+
+- Upgrade the server's Java runtime before upgrading Unity Catalog.
+
+**Object names accept a narrower set of characters.**
+
+- New names may contain only ASCII letters, digits, underscores, hyphens, and `@`. Update clients that create
+  objects with other characters.
+
+## 0.1.0
+
+This was the first Unity Catalog release; there are no earlier versions to upgrade from.

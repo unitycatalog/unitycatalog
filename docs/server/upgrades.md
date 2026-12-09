@@ -1,5 +1,7 @@
 # Upgrading the database schema
 
+For other upgrade impacts across releases, see [Breaking changes and upgrade notes](breaking-changes.md).
+
 Unity Catalog uses [Flyway](https://flywaydb.org/) to manage the schema of its database. Each
 release ships the schema steps it needs, and each step is applied once and recorded in the
 `uc_schema_history` table.

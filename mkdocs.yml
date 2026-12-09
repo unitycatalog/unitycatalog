@@ -40,6 +40,7 @@ nav:
       - Deploy with Helm: server/helm.md
       - Deploy for AWS: server/aws.md
       - Upgrades: server/upgrades.md
+      - Breaking changes: server/breaking-changes.md
       - Observability: server/observability.md
   - Integrations:
       - Overview: integrations/index.md
