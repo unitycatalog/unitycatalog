@@ -260,8 +260,9 @@ environment variable `EXECUTOR_DISALLOWED_MODULES` (must be a list[str]).
 
 In addition, callables executed within the sandbox environment do not have access to the built-in file `open` command.
 
-These restrictions apply to the code of your callable only. Libraries that your callable imports, such as `statistics`,
-`gzip`, `numpy` or `pandas`, can still import these modules and read files internally.
+These restrictions block direct imports and direct calls to the built-in `open` in your callable's own code only. Libraries that
+your callable imports, such as `statistics`, `gzip`, `numpy` or `pandas`, can still import these modules and open files, also on
+your callable's behalf. These Python-level checks are not a security boundary for untrusted code.
 
 If your function requires access to these modules or needs to have access to the local operating system's file store, use the `"local"` mode of
 execution instead.

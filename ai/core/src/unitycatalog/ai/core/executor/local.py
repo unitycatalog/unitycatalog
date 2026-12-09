@@ -106,8 +106,19 @@ def _is_library_code(
     """
     Returns whether code running with `caller_globals` belongs to an imported module
     other than the one that defines the sandboxed function.
+
+    The function's own namespace, the `builtins` namespace and the `__main__`
+    namespace are never treated as library code, so `exec` or `eval` with one of
+    them stays restricted. Any other loaded module's namespace counts as library
+    code, which means these checks are not a security boundary.
     """
-    if func_globals is None or caller_globals is func_globals:
+    main_module = sys.modules.get("__main__")
+    restricted_namespaces = (
+        func_globals,
+        builtins.__dict__,
+        getattr(main_module, "__dict__", None),
+    )
+    if func_globals is None or any(caller_globals is ns for ns in restricted_namespaces):
         return False
     module = sys.modules.get(caller_globals.get("__name__"))
     return getattr(module, "__dict__", None) is caller_globals

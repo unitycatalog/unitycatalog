@@ -114,6 +114,24 @@ def exec_import_function():
     return "imported"
 
 
+def builtins_namespace_import_function():
+    import builtins
+
+    exec("import sys", builtins.__dict__)
+    return "imported"
+
+
+def builtins_namespace_open_function():
+    import builtins
+
+    return eval("open('test.txt')", builtins.__dict__)
+
+
+def main_namespace_import_function():
+    exec("import sys", __import__("__main__").__dict__)
+    return "imported"
+
+
 def test_invalid_import():
     succeeded, result = run_in_sandbox(invalid_import_function, {})
     assert not succeeded
@@ -574,6 +592,9 @@ def test_library_called_by_function_can_open_files(tmp_path, library_loaded_in_p
         (from_import_function, "The import of module 'subprocess' is restricted"),
         (nested_import_function, "The import of module 'sys' is restricted"),
         (exec_import_function, "The import of module 'sys' is restricted"),
+        (builtins_namespace_import_function, "The import of module 'sys' is restricted"),
+        (builtins_namespace_open_function, "is restricted"),
+        (main_namespace_import_function, "The import of module 'sys' is restricted"),
     ],
 )
 def test_restricted_import_by_function_is_blocked(func, message):
