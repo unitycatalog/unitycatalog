@@ -48,9 +48,10 @@ server:
       server.audit.sink: io.unitycatalog.server.audit.FileAuditSink
 ```
 
-## S3-compatible storage credentials
-`s3_compatible_access_key` storage credentials need a key that the server encrypts their secret
-values with in its database. Create the key once and keep it for as long as such credentials exist:
+## Storage credentials that need an encryption key
+`gcp_service_account_key` and `s3_compatible_access_key` storage credentials need a key that the
+server encrypts their secret values with in its database. Create the key once and keep it for as
+long as such credentials exist:
 
 ```sh
 kubectl create secret generic uc-credential-encryption \

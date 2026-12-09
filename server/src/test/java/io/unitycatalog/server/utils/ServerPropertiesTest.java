@@ -132,6 +132,27 @@ public class ServerPropertiesTest {
   }
 
   @Test
+  public void testStoredCloudRootValidationKeepsExistingContract() {
+    for (Property property : List.of(Property.TABLE_STORAGE_ROOT, Property.MODEL_STORAGE_ROOT)) {
+      for (String root :
+          List.of(
+              "s3://bucket/data?query=1",
+              "gs://bucket/data#fragment",
+              "abfss://c@a.dfs.core.windows.net/data%20lake",
+              "abfss://c@a.dfs.core.windows.net/café")) {
+        Properties values = new Properties();
+        values.setProperty(property.getKey(), root);
+        assertThat(new ServerProperties(values, Map.of()).get(property)).isEqualTo(root);
+        assertThat(
+                new ServerProperties(
+                        new Properties(), Map.of(ServerProperties.envName(property.getKey()), root))
+                    .get(property))
+            .isEqualTo(root);
+      }
+    }
+  }
+
+  @Test
   public void testStoragePathValidator() {
     // Valid paths - local absolute and relative
     testValidProperty(Property.MODEL_STORAGE_ROOT, "/tmp/my-storage_123");

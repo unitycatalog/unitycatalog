@@ -448,7 +448,7 @@ jobs:
                   if self.command == "POST":
                       email = body["emails"][0]["value"]
                       if email.startswith("fail"):
-                          return self.reply(500, {"detail": "failed"})
+                          return self.reply(500, {"detail": "create failed"})
                       if email in users:
                           return self.reply(409, {"detail": "exists"})
                       users.append(email)
@@ -460,7 +460,7 @@ jobs:
                       return self.reply(400, {"detail": "bad filter"})
                   email = json.loads(m[1])
                   if email.startswith("lookupfail"):
-                      return self.reply(500, {"detail": "failed"})
+                      return self.reply(500, {"detail": "lookup failed"})
                   found = [u for u in users if u.lower() == email.lower() and u != "raced@example.com"]
                   self.reply(200, {"Resources": [{"emails": [{"value": u}]} for u in found]})
               do_GET = do_POST = do_PATCH = handle_one
@@ -524,14 +524,18 @@ jobs:
             | diff - "$dir/grants"
           jq -r 'select(.method == "PATCH") | .path' "$dir/requests.jsonl" | sort -u \
             | diff - <(echo /api/2.1/unity-catalog/permissions/metastore/m)
-          # A failed lookup or create stops the job at that request, before any grant.
-          for case in GET:lookupfail@example.com POST:fail@example.com; do
-            printf 'auth:\n  users:\n    - {name: f, email: %s, canCreateCatalogs: true}\n' "${case#*:}" > "$dir/users.yaml"
-            if run_job "$dir/users.yaml"; then exit 1; fi
-            jq -se --arg method "${case%%:*}" --arg email "${case#*:}" \
+          # A failed lookup or create stops the job at that request, before any grant, and logs the server's response.
+          while IFS='|' read -r method email response; do
+            printf 'auth:\n  users:\n    - {name: f, email: %s, canCreateCatalogs: true}\n' "$email" > "$dir/users.yaml"
+            if output="$(run_job "$dir/users.yaml" 2>&1)"; then exit 1; fi
+            grep -qF "$response" <<<"$output"
+            jq -se --arg method "$method" --arg email "$email" \
               'all(.[]; .method != "PATCH") and (last | .method == $method and (tostring | contains($email)))' \
               "$dir/requests.jsonl" > /dev/null
-          done
+          done <<'CASES'
+          GET|lookupfail@example.com|lookup failed
+          POST|fail@example.com|create failed
+          CASES
 
       - name: Build the server and UI images
         run: |
