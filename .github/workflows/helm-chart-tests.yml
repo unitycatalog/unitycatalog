@@ -614,7 +614,7 @@ jobs:
               docker compose cp server:/home/unitycatalog/etc/logs/server.log - | tar -xOf - || true
             fi
             docker compose down --volumes || true
-            rm -rf etc/conf/private_key.der etc/logs db-upgrade-backup
+            rm -rf etc/conf/private_key.der etc/conf/token.txt etc/conf/configured_key.pem etc/logs db-upgrade-backup
             git checkout -- etc/conf/server.properties
             exit "$status"
           }
@@ -631,6 +631,8 @@ jobs:
           grep -qxF "s3.secretKey.0=$secret" etc/conf/server.properties
           mkdir -p etc/logs
           echo local > etc/conf/private_key.der
+          echo local > etc/conf/token.txt
+          echo configured > etc/conf/configured_key.pem
           echo local > etc/logs/server.log
           docker compose build
           docker run --rm unitycatalog-local sh -ec '
@@ -640,7 +642,17 @@ jobs:
             if grep -rqF "$1" "$HOME"; then exit 1; fi
           ' sh "$secret"
           docker compose run --rm --no-deps server grep -qxF "s3.secretKey.0=$secret" etc/conf/server.properties
-          rm -rf etc/conf/private_key.der etc/logs
+          # The default image copies etc/conf, and only .dockerignore keeps the generated files out of it.
+          docker build -t uc-default-check .
+          docker run --rm uc-default-check sh -ec '
+            [ ! -e etc/conf/private_key.der ]
+            [ ! -e etc/conf/token.txt ]
+            [ ! -e etc/logs/server.log ]
+            [ -e etc/conf/configured_key.pem ]
+            [ -e etc/conf/server.properties ]
+          '
+          docker rmi uc-default-check
+          rm -rf etc/conf/private_key.der etc/conf/token.txt etc/conf/configured_key.pem etc/logs
           git checkout -- etc/conf/server.properties
 
           docker compose up -d server
