@@ -41,6 +41,7 @@ nav:
       - Deploy for AWS: server/aws.md
       - S3-compatible Storage: server/s3-compatible.md
       - Upgrades: server/upgrades.md
+      - Breaking changes: server/breaking-changes.md
       - Observability: server/observability.md
   - Integrations:
       - Overview: integrations/index.md
