@@ -11,7 +11,11 @@ from databricks.sdk.service.catalog import (
 )
 from google.generativeai import GenerativeModel, protos
 from google.generativeai import client as generativeai_client
-from google.generativeai.types import CallableFunctionDeclaration, GenerateContentResponse
+from google.generativeai.types import (
+    CallableFunctionDeclaration,
+    GenerateContentResponse,
+    content_types,
+)
 from pydantic import ValidationError
 
 from unitycatalog.ai.core.base import BaseFunctionClient
@@ -737,20 +741,38 @@ def test_temporal_and_decimal_parameters_are_declared_as_json_types(
 
 
 @pytest.mark.parametrize(
-    ("type_text", "comment", "description"),
+    ("type_text", "type_json", "comment", "description"),
     [
-        ("date", "The day.", "The day. (type: date)"),
-        ("date", None, "(type: date)"),
+        ("date", "date", "The day.", "The day. (type: date)"),
+        ("date", "date", None, "(type: date)"),
         (
+            "interval day to second",
             "interval day to second",
             "The wait.",
             "The wait. (type: interval day to second, "
             "for example INTERVAL '1 02:03:04.5' DAY TO SECOND)",
         ),
+        (
+            "struct<interval_start:date>",
+            {
+                "type": "struct",
+                "fields": [
+                    {"name": "interval_start", "type": "date", "nullable": False, "metadata": {}}
+                ],
+            },
+            None,
+            "(type: struct<interval_start:date>)",
+        ),
+        (
+            "array<interval day to second>",
+            {"type": "array", "elementType": "interval day to second", "containsNull": False},
+            None,
+            "(type: array<interval day to second>)",
+        ),
     ],
 )
-def test_temporal_parameter_description_names_its_type(type_text, comment, description):
-    function_info = generate_function_info_with_params({"x": (type_text, type_text)})
+def test_temporal_parameter_description_names_its_type(type_text, type_json, comment, description):
+    function_info = generate_function_info_with_params({"x": (type_text, type_json)})
     function_info.input_params.parameters[0].comment = comment
     client = mock_client_for({"catalog.schema.test": function_info})
 
@@ -758,6 +780,24 @@ def test_temporal_parameter_description_names_its_type(type_text, comment, descr
 
     parameter = toolkit.tools[0].schema["parameters"]["properties"]["x"]
     assert parameter["description"] == description
+
+
+def test_toolkit_strips_additional_properties_without_the_sdk_helper(monkeypatch):
+    # google-generativeai before 0.8.5 has no content_types.strip_additional_properties.
+    monkeypatch.delattr(content_types, "strip_additional_properties", raising=False)
+    type_json = {
+        "type": "map",
+        "keyType": "string",
+        "valueType": "timestamp",
+        "valueContainsNull": False,
+    }
+    function_info = generate_function_info_with_params({"x": ("map<string,timestamp>", type_json)})
+    client = mock_client_for({"catalog.schema.test": function_info})
+
+    toolkit = UCFunctionToolkit(function_names=["catalog.schema.test"], client=client)
+
+    toolkit.generate_callable_tool_list()[0].to_proto()
+    assert "additionalProperties" not in toolkit.tools[0].schema["parameters"]["properties"]["x"]
 
 
 def test_wildcard_toolkit_includes_functions_with_temporal_and_decimal_parameters():

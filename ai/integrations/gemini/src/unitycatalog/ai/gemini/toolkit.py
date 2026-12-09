@@ -172,7 +172,10 @@ def _gemini_param_info(param_info: Any) -> Any:
     gemini_param_info = copy.copy(param_info)
     gemini_param_info.type_json = json.dumps({**type_json, "type": gemini_type})
     type_hint = param_info.type_text
-    if "INTERVAL" in type_hint.upper():
+    if isinstance(type_json["type"], str) and type_json["type"].upper() in (
+        "INTERVAL",
+        "INTERVAL DAY TO SECOND",
+    ):
         type_hint += ", for example INTERVAL '1 02:03:04.5' DAY TO SECOND"
     gemini_param_info.comment = f"{param_info.comment or ''} (type: {type_hint})".strip()
     return gemini_param_info
@@ -205,16 +208,20 @@ def _build_schema(name: str, fields_dict: Dict[str, Any]) -> Dict[str, Any]:
     content_types.convert_to_nullable(parameters)
     content_types.add_object_type(parameters)
     content_types.strip_titles(parameters)
-    content_types.strip_additional_properties(parameters)
     return _without_defaults(parameters)
 
 
 def _without_defaults(schema: Dict[str, Any]) -> Dict[str, Any]:
     """
-    Returns the schema without the `default` of nullable STRUCT fields, including in nested
-    properties and array items, since a Gemini function schema has no default.
+    Returns the schema without `default` and `additionalProperties`, including in nested
+    properties and array items, since a Gemini function schema has neither. The SDK strips
+    `additionalProperties` only from google-generativeai 0.8.5 on.
     """
-    result = {key: value for key, value in schema.items() if key != "default"}
+    result = {
+        key: value
+        for key, value in schema.items()
+        if key not in ("default", "additionalProperties")
+    }
     if "properties" in schema:
         result["properties"] = {
             name: _without_defaults(value) for name, value in schema["properties"].items()
