@@ -12,7 +12,7 @@ The server supports the following databases:
 | --- | --- | --- | --- |
 | H2 | 2.2.224 (bundled) | 2.2.224 | Embedded default; one server per database file |
 | PostgreSQL | 14 to 18 | 18 (unit, upgrade and Helm chart tests) | The JDBC driver ships with the server; see [Example PostgreSQL Connection](#example-postgresql-connection) |
-| MySQL | 8.0 and 8.4 | 8.4 (unit, upgrade and Helm chart tests) | MySQL 8.0 is past its upstream end of life. Add the JDBC driver to `jars/classpath`; see [Example MySQL Connection](#example-mysql-connection) |
+| MySQL | 8.0, 8.4 and 9.7 | 8.4 (unit, upgrade and Helm chart tests) | MySQL 8.0 is past its upstream end of life. Add the JDBC driver to `jars/classpath`; see [Example MySQL Connection](#example-mysql-connection) |
 
 The supported versions pass the server's test suite and schema upgrade tests, and CI runs the
 versions in the "Tested in CI" column; other versions are not tested. Schema upgrades are covered
