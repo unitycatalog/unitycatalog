@@ -68,6 +68,8 @@
 # Docker
 /Dockerfile @tdas @yili-db @TimothyW553
 /.dockerignore @tdas @yili-db @TimothyW553
+/compose.yaml @tdas @yili-db @TimothyW553
+/docker/ @tdas @yili-db @TimothyW553
 
 # Helper scripts
 /bin/ @tdas @openinx @yili-db @TimothyW553
