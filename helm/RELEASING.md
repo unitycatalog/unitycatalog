@@ -43,14 +43,14 @@ release.
 
 ## Verify
 
-Check that every image the published chart runs with default values exists, including the UI. The check, written for
-bash or zsh, runs Helm with empty credential files, so it fetches the chart logged out and also confirms that the chart
-is public. Helm also uses the credentials from `docker login`, so `helm registry logout` alone isn't enough. The images
-are inspected with your usual Docker setup, so `docker buildx` is found wherever it is installed.
+Check that every image the published chart runs exists, including the UI, which is off by default. The check, written
+for bash or zsh, runs Helm with empty credential files, so it fetches the chart logged out and also confirms that the
+chart is public. Helm also uses the credentials from `docker login`, so `helm registry logout` alone isn't enough. The
+images are inspected with your usual Docker setup, so `docker buildx` is found wherever it is installed.
 
 ```bash
 images=$(HELM_REGISTRY_CONFIG="$(mktemp -d)/config.json" DOCKER_CONFIG="$(mktemp -d)" \
-  helm template uc oci://registry-1.docker.io/unitycatalog/unitycatalog-chart --version X.Y.Z \
+  helm template uc oci://registry-1.docker.io/unitycatalog/unitycatalog-chart --version X.Y.Z --set ui.enabled=true \
   | sed -n 's/^ *image: "\{0,1\}\([^"]*\)"\{0,1\}$/\1/p' | sort -u)
 missing=0
 while read -r image; do
