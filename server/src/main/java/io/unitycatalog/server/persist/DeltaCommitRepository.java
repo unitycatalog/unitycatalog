@@ -1413,8 +1413,9 @@ public class DeltaCommitRepository {
               ErrorCode.INVALID_ARGUMENT,
               "At least one of description, properties, or schema must be set in commit.metadata");
         }
-        if (propertiesOpt.isPresent()) {
-          UcManagedDeltaContract.validateTableIdProperty(propertiesOpt.get(), commit.getTableId());
+        if (metadata.getProperties() != null) {
+          UcManagedDeltaContract.validateTableIdProperty(
+              metadata.getProperties().getProperties(), commit.getTableId());
         }
       }
     } else {
