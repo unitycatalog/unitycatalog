@@ -1119,12 +1119,22 @@ def _split_generic_types(s: str) -> list[str]:
 def _python_type_annotation(python_type: type) -> str:
     """
     Returns the annotation of a Python type in a reconstructed function. Types of the `datetime`
-    module are qualified and `Decimal` is not, the same as in the `repr` of their values, so the
-    definition needs only `import datetime` and `from decimal import Decimal`.
+    module are qualified while `Decimal` and `Variant` are not, so the definition needs only
+    `import datetime`, `from decimal import Decimal` and `from unitycatalog.ai.core.types import Variant`.
     """
     if python_type.__module__ == "datetime":
         return f"datetime.{python_type.__name__}"
     return python_type.__name__
+
+
+# SQL type-text aliases whose canonical key is in SQL_TYPE_TO_PYTHON_TYPE_MAPPING.
+_SQL_TYPE_ALIASES = {
+    "INTEGER": "INT",
+    "SMALLINT": "SHORT",
+    "TINYINT": "BYTE",
+    "TIMESTAMP_LTZ": "TIMESTAMP",
+    "VARCHAR": "STRING",
+}
 
 
 def _parse_sql_data_type(type_str: str) -> str:
@@ -1135,14 +1145,15 @@ def _parse_sql_data_type(type_str: str) -> str:
     type_str = type_str.strip()
 
     if "<" not in type_str:
-        base_type = _base_type_name(type_str.upper())
+        upper_type = type_str.upper()
+        base_type = _base_type_name(upper_type)
+        base_type = _SQL_TYPE_ALIASES.get(base_type, base_type)
+        # Year-month intervals have no Python stdlib type; annotate them as `str` rather than
+        # `datetime.timedelta`, which only represents day-time intervals.
+        if base_type == "INTERVAL" and re.search(r"\b(YEAR|MONTH)\b", upper_type):
+            return "str"
         mapped = SQL_TYPE_TO_PYTHON_TYPE_MAPPING.get(base_type)
-        # Only a day-time interval is a `datetime.timedelta`, not a year-month interval.
-        if mapped is None or (
-            base_type == "INTERVAL" and re.search(r"\b(YEAR|MONTH)\b", type_str.upper())
-        ):
-            # TODO(#2335): year-month INTERVAL, SMALLINT, TINYINT, VARCHAR(n) and TIMESTAMP_LTZ
-            # fall back to SQL text that cannot be loaded, as does the unimported `Variant`.
+        if mapped is None:
             return type_str.lower()
         return _python_type_annotation(mapped[0] if isinstance(mapped, tuple) else mapped)
 
@@ -1296,12 +1307,16 @@ def _signature_imports(annotations: list[str]) -> str:
     Returns the import statements that the annotations of a signature need.
     """
     annotation_text = " ".join(annotations)
-    imports = ""
+    stdlib_imports = []
     if "datetime." in annotation_text:
-        imports += "import datetime\n"
+        stdlib_imports.append("import datetime")
     if "Decimal" in annotation_text:
-        imports += "from decimal import Decimal\n"
-    return imports
+        stdlib_imports.append("from decimal import Decimal")
+    package_imports = []
+    if re.search(r"\bVariant\b", annotation_text):
+        package_imports.append("from unitycatalog.ai.core.types import Variant")
+    groups = ["\n".join(group) for group in (stdlib_imports, package_imports) if group]
+    return "\n\n".join(groups) + "\n" if groups else ""
 
 
 def dynamically_construct_python_function(

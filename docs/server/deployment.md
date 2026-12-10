@@ -4,6 +4,20 @@ This guide outlines how to deploy the Unity Catalog server.
 
 To deploy on Kubernetes, see [Deploy with Helm](helm.md).
 
+## Supported databases
+
+The server supports the following databases:
+
+| Database | Supported versions | Tested in CI | Notes |
+| --- | --- | --- | --- |
+| H2 | 2.2.224 (bundled) | 2.2.224 | Embedded default; one server per database file |
+| PostgreSQL | 14 to 18 | 18 (unit, upgrade and Helm chart tests) | The JDBC driver ships with the server; see [Example PostgreSQL Connection](#example-postgresql-connection) |
+| MySQL | 8.0, and the 8.4 and 9.7 LTS releases | 8.4 (unit, upgrade and Helm chart tests) | MySQL 8.0 is past its upstream end of life. Innovation releases are not tested. Add the JDBC driver to `jars/classpath`; see [Example MySQL Connection](#example-mysql-connection) |
+
+The supported versions pass the server's test suite and schema upgrade tests, and CI runs the
+versions in the "Tested in CI" column; other versions are not tested. Schema upgrades are covered
+in [Upgrading the database schema](upgrades.md).
+
 ## Deploying using tarball
 
 ### Prerequisites
@@ -116,6 +130,10 @@ To deploy on Kubernetes, see [Deploy with Helm](helm.md).
   For an existing database, `ALTER DATABASE ... COLLATE` changes only the default for tables created
   later. Convert each existing table instead, for example
   `ALTER TABLE <table> CONVERT TO CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_bin;`.
+
+- Do not run MySQL with `binlog_format=STATEMENT` (`ROW` is the MySQL 8 default; `MIXED` also
+  works). Unity Catalog runs several writes at READ COMMITTED, including dropping a table, and
+  MySQL rejects them with error 1665 under `STATEMENT`.
 
 - Modify the `etc/conf/hibernate.properties` file with your MySQL connection details:
 
