@@ -1,5 +1,7 @@
 import asyncio
 import builtins
+import functools
+import inspect
 import logging
 import multiprocessing
 import multiprocessing.connection
@@ -124,6 +126,17 @@ def _is_library_code(
     return getattr(module, "__dict__", None) is caller_globals
 
 
+def _function_globals(func: Callable[..., Any]) -> Optional[dict[str, Any]]:
+    """
+    Returns the globals of the code that `func` runs as its own, looking through
+    decorators that set `__wrapped__` and through `functools.partial`.
+    """
+    target = inspect.unwrap(func)
+    while isinstance(target, functools.partial):
+        target = inspect.unwrap(target.func)
+    return getattr(target, "__globals__", None)
+
+
 def _disable_unwanted_imports(func: Callable[..., Any]):
     """
     Override the built-in __import__ and open function to block
@@ -135,7 +148,7 @@ def _disable_unwanted_imports(func: Callable[..., Any]):
     """
     original_import = builtins.__import__
     original_open = builtins.open
-    func_globals = getattr(func, "__globals__", None)
+    func_globals = _function_globals(func)
 
     def restricted_import(name, globals=None, locals=None, fromlist=(), level=0):
         if name in EXECUTOR_DISALLOWED_MODULES.get() and not _is_library_code(

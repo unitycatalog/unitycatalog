@@ -1,5 +1,6 @@
 import asyncio
 import concurrent.futures
+import functools
 import importlib
 import logging
 import mmap
@@ -13,6 +14,7 @@ import time
 import pytest
 
 import unitycatalog.ai.core.executor.local as local_executor
+from tests.core.sandbox_decorators import passthrough
 from unitycatalog.ai.core.executor.common import SANDBOX_UNSUPPORTED_MESSAGE
 from unitycatalog.ai.core.executor.local import run_in_sandbox, run_in_sandbox_async
 
@@ -130,6 +132,24 @@ def builtins_namespace_open_function():
 def main_namespace_import_function():
     exec("import sys", __import__("__main__").__dict__)
     return "imported"
+
+
+@passthrough
+def decorated_import_function():
+    import subprocess
+
+    return subprocess.__name__
+
+
+@passthrough
+def decorated_mean_of(values: list[float]) -> float:
+    import statistics
+
+    return statistics.mean(values)
+
+
+def restricted_import_with_argument(name: str):
+    return __import__(name).__name__
 
 
 def test_invalid_import():
@@ -551,6 +571,10 @@ def library_loaded_in_parent(request, monkeypatch):
 
 LIBRARY_CASES = [
     pytest.param(mean_of, {"values": [1, 2, 3, 4]}, "statistics", 2.5, id="statistics"),
+    pytest.param(decorated_mean_of, {"values": [1, 2, 3, 4]}, "statistics", 2.5, id="decorated"),
+    pytest.param(
+        functools.partial(mean_of, values=[1, 2, 3, 4]), {}, "statistics", 2.5, id="partial"
+    ),
     pytest.param(gzip_round_trip, {"text": "uc"}, "gzip", "uc", id="gzip"),
 ]
 
@@ -595,6 +619,11 @@ def test_library_called_by_function_can_open_files(tmp_path, library_loaded_in_p
         (builtins_namespace_import_function, "The import of module 'sys' is restricted"),
         (builtins_namespace_open_function, "is restricted"),
         (main_namespace_import_function, "The import of module 'sys' is restricted"),
+        (decorated_import_function, "The import of module 'subprocess' is restricted"),
+        (
+            functools.partial(restricted_import_with_argument, name="sys"),
+            "The import of module 'sys' is restricted",
+        ),
     ],
 )
 def test_restricted_import_by_function_is_blocked(func, message):

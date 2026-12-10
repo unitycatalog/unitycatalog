@@ -274,7 +274,7 @@ process in which you are calling the `execute_function` API.
 
 Local execution mode has no restrictions regarding allowable imports or the ability to access local file system directories and files, unlike the
 `"sandbox"` option. However, the sandbox mode is recommended in order to gain the stability benefits of isolated process execution, CPU and memory
-limits for callable execution, and the inability to use potentially dangerous libraries within function calls (i.e., `sys`, `shutil`, `marshal`, `subprocess`)
+limits for callable execution, and a best-effort check on direct imports of the restricted modules (i.e., `sys`, `shutil`, `marshal`, `subprocess`)
 
 Read the notes above about security considerations for unknown code execution before calling this API.
 
