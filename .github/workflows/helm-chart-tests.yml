@@ -614,7 +614,7 @@ jobs:
               docker compose cp server:/home/unitycatalog/etc/logs/server.log - | tar -xOf - || true
             fi
             docker compose down --volumes || true
-            rm -rf etc/conf/private_key.der etc/conf/token.txt etc/conf/configured_key.pem etc/logs db-upgrade-backup
+            rm -rf etc/conf/private_key.der etc/conf/private_key.der123.der etc/conf/public_key.der etc/conf/token.txt etc/conf/key_id.txt etc/conf/certs.json etc/conf/private_key.pem etc/conf/private_key.der.v2 etc/logs db-upgrade-backup
             git checkout -- etc/conf/server.properties
             exit "$status"
           }
@@ -630,9 +630,11 @@ jobs:
           sed -i "s/^s3\.secretKey\.0=\$/s3.secretKey.0=$secret/" etc/conf/server.properties
           grep -qxF "s3.secretKey.0=$secret" etc/conf/server.properties
           mkdir -p etc/logs
-          echo local > etc/conf/private_key.der
-          echo local > etc/conf/token.txt
-          echo configured > etc/conf/configured_key.pem
+          for generated in private_key.der private_key.der123.der public_key.der token.txt key_id.txt certs.json; do
+            echo local > "etc/conf/$generated"
+          done
+          echo configured > etc/conf/private_key.pem
+          echo configured > etc/conf/private_key.der.v2
           echo local > etc/logs/server.log
           docker compose build
           docker run --rm unitycatalog-local sh -ec '
@@ -645,14 +647,16 @@ jobs:
           # The default image copies etc/conf, and only .dockerignore keeps the generated files out of it.
           docker build -t uc-default-check .
           docker run --rm uc-default-check sh -ec '
-            [ ! -e etc/conf/private_key.der ]
-            [ ! -e etc/conf/token.txt ]
+            for generated in private_key.der private_key.der123.der public_key.der token.txt key_id.txt certs.json; do
+              [ ! -e "etc/conf/$generated" ]
+            done
             [ ! -e etc/logs/server.log ]
-            [ -e etc/conf/configured_key.pem ]
+            [ -e etc/conf/private_key.pem ]
+            [ -e etc/conf/private_key.der.v2 ]
             [ -e etc/conf/server.properties ]
           '
           docker rmi uc-default-check
-          rm -rf etc/conf/private_key.der etc/conf/token.txt etc/conf/configured_key.pem etc/logs
+          rm -rf etc/conf/private_key.der etc/conf/private_key.der123.der etc/conf/public_key.der etc/conf/token.txt etc/conf/key_id.txt etc/conf/certs.json etc/conf/private_key.pem etc/conf/private_key.der.v2 etc/logs
           git checkout -- etc/conf/server.properties
 
           docker compose up -d server

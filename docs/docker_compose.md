@@ -66,9 +66,10 @@ the secrets you put in its files never end up in the image. Its `etc/conf` is
 empty until Compose mounts the configuration files described below. A plain
 `docker build .` still copies `etc/conf` into the image, so run it from a checkout
 whose configuration files hold no secrets. It leaves out only the files a local
-server writes there, `private_key.der`, `public_key.der`, `token.txt`,
-`key_id.txt` and `certs.json`. A signing key you configured under another name,
-such as `etc/conf/private_key.pem`, is still copied.
+server writes there, `private_key.der`, `public_key.der`, the temporary files it
+writes them through, `token.txt`, `key_id.txt` and `certs.json`. A signing key
+you configured under another name, such as `etc/conf/private_key.pem` or
+`etc/conf/private_key.der.v2`, is still copied.
 
 ## Configurations
 
