@@ -24,7 +24,9 @@ import org.hibernate.annotations.UuidGenerator;
 @Table(
     name = "uc_properties",
     uniqueConstraints = {
-      @UniqueConstraint(columnNames = {"entity_id", "entity_type", "property_key"})
+      @UniqueConstraint(
+          name = "UKknh5y40jwdrv7qixutbl6c96r",
+          columnNames = {"entity_id", "entity_type", "property_key"})
     })
 // Lombok annotations
 @Getter

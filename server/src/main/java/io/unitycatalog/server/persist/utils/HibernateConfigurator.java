@@ -280,6 +280,33 @@ public class HibernateConfigurator implements AutoCloseable {
     return username != null ? username : properties.getProperty("hibernate.connection.user");
   }
 
+  /**
+   * The mapped entities. Every unique key, foreign key and index among them names itself: Hibernate
+   * derives an implicit name from an MD5 hash, and a JVM restricted by cryptographic requirements
+   * such as FIPS compliance may offer no MD5.
+   */
+  public static final List<Class<?>> ENTITY_CLASSES =
+      List.of(
+          CatalogInfoDAO.class,
+          SchemaInfoDAO.class,
+          TableInfoDAO.class,
+          StagingTableDAO.class,
+          ColumnInfoDAO.class,
+          PropertyDAO.class,
+          FunctionInfoDAO.class,
+          RegisteredModelInfoDAO.class,
+          ModelVersionInfoDAO.class,
+          FunctionParameterInfoDAO.class,
+          VolumeInfoDAO.class,
+          UserDAO.class,
+          MetastoreDAO.class,
+          CredentialDAO.class,
+          ExternalLocationDAO.class,
+          DeltaCommitDAO.class,
+          DependencyDAO.class,
+          StorageCleanupTaskDAO.class,
+          TokenRevocationDAO.class);
+
   private static SessionFactory createSessionFactory(
       Properties hibernateProperties, HikariDataSource dataSource) {
     try {
@@ -298,26 +325,7 @@ public class HibernateConfigurator implements AutoCloseable {
 
       Configuration configuration = new Configuration().setProperties(sessionFactoryProperties);
 
-      // Add annotated classes
-      configuration.addAnnotatedClass(CatalogInfoDAO.class);
-      configuration.addAnnotatedClass(SchemaInfoDAO.class);
-      configuration.addAnnotatedClass(TableInfoDAO.class);
-      configuration.addAnnotatedClass(StagingTableDAO.class);
-      configuration.addAnnotatedClass(ColumnInfoDAO.class);
-      configuration.addAnnotatedClass(PropertyDAO.class);
-      configuration.addAnnotatedClass(FunctionInfoDAO.class);
-      configuration.addAnnotatedClass(RegisteredModelInfoDAO.class);
-      configuration.addAnnotatedClass(ModelVersionInfoDAO.class);
-      configuration.addAnnotatedClass(FunctionParameterInfoDAO.class);
-      configuration.addAnnotatedClass(VolumeInfoDAO.class);
-      configuration.addAnnotatedClass(UserDAO.class);
-      configuration.addAnnotatedClass(MetastoreDAO.class);
-      configuration.addAnnotatedClass(CredentialDAO.class);
-      configuration.addAnnotatedClass(ExternalLocationDAO.class);
-      configuration.addAnnotatedClass(DeltaCommitDAO.class);
-      configuration.addAnnotatedClass(DependencyDAO.class);
-      configuration.addAnnotatedClass(StorageCleanupTaskDAO.class);
-      configuration.addAnnotatedClass(TokenRevocationDAO.class);
+      ENTITY_CLASSES.forEach(configuration::addAnnotatedClass);
 
       ServiceRegistry serviceRegistry =
           new StandardServiceRegistryBuilder().applySettings(configuration.getProperties()).build();
