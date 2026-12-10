@@ -21,6 +21,11 @@ concurrency:
 env:
   TAG: ${{ inputs.tag }}
 
+# bash with pipefail, so a failing command at the start of a pipeline fails the step.
+defaults:
+  run:
+    shell: bash
+
 jobs:
   build:
     name: Build ${{ matrix.image }}
@@ -71,10 +76,15 @@ jobs:
           archive="$RUNNER_TEMP/$IMAGE.oci.tar"
           docker buildx build --platform linux/amd64,linux/arm64 --output "type=oci,dest=$archive" "$CONTEXT"
           digest="$(tar -xOf "$archive" index.json | jq -r '.manifests[0].digest')"
+          [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "::error::Unexpected index digest: $digest"; exit 1; }
           (cd "$RUNNER_TEMP" && sha256sum "$IMAGE.oci.tar" > "$IMAGE.oci.tar.sha256")
           printf '%s\n' "$digest" > "$RUNNER_TEMP/$IMAGE.digest"
           git rev-parse HEAD > "$RUNNER_TEMP/$IMAGE.commit"
-          echo "| \`unitycatalog/$IMAGE:$TAG\` | \`$digest\` | \`$(cat "$RUNNER_TEMP/$IMAGE.commit")\` |" >> "$GITHUB_STEP_SUMMARY"
+          {
+            echo "| Image | Digest | Commit |"
+            echo "|---|---|---|"
+            echo "| \`unitycatalog/$IMAGE:$TAG\` | \`$digest\` | \`$(cat "$RUNNER_TEMP/$IMAGE.commit")\` |"
+          } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Upload the archive
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
@@ -108,6 +118,13 @@ jobs:
         ports:
           - 5000:5000
     steps:
+      - name: Check out the tag
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: refs/tags/${{ inputs.tag }}
+          persist-credentials: false
+          sparse-checkout: build/sbt-config
+
       - name: Download the archives
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
@@ -139,16 +156,23 @@ jobs:
                   'any(.manifests[]; .platform.os == $os and .platform.architecture == $arch)' > /dev/null \
               || { echo "::error::$image has no $PLATFORM image"; exit 1; }
             docker pull -q --platform "$PLATFORM" "$ref"
-            # A mirror or proxy passed as a build arg would show in the layer history.
-            if docker history --no-trunc --format '{{.CreatedBy}}' "$ref" | grep -E '(MAVEN|NPM)_PROXY_URL=[^[:space:]]'; then
-              echo "::error::$image records a proxy in its history"
+            # The history records the build args each RUN saw (|N NAME=value ... /bin/sh -c). A URL
+            # there, such as a mirror, would be published with the image.
+            history="$(docker history --no-trunc --format '{{.CreatedBy}}' "$ref")"
+            if grep -oE '\|[0-9]+ .* /bin/sh -c' <<< "$history" | grep -E '=[a-z]+://'; then
+              echo "::error::$image records a URL build arg in its history"
               exit 1
             fi
           done
-          # The server keeps its jars under the cache path of the host it fetched them from.
+          # The server keeps its jars under the cache path of the host it fetched them from. Without a
+          # mirror, build/sbt uses the repositories in build/sbt-config/repositories, where maven-central
+          # is repo1.maven.org.
+          allowed="$(grep -oE 'https://[^/]+' build/sbt-config/repositories | cut -d/ -f3; echo repo1.maven.org)"
           hosts="$(docker run --rm --entrypoint sh "localhost:5000/unitycatalog/unitycatalog:$TAG" -c 'ls "$HOME/.cache/coursier/v1/https"')"
           echo "Jar hosts: $hosts"
-          [ "$hosts" = repo1.maven.org ] || { echo "::error::The server image fetched jars from: $hosts"; exit 1; }
+          while read -r host; do
+            grep -qxF "$host" <<< "$allowed" || { echo "::error::The server image fetched jars from $host"; exit 1; }
+          done <<< "$hosts"
           jar="$(docker run --rm --entrypoint sh "localhost:5000/unitycatalog/unitycatalog:$TAG" -c 'ls server/target/unitycatalog-server-*.jar')"
           [ "$jar" = "server/target/unitycatalog-server-${TAG#v}.jar" ] || { echo "::error::Unexpected server jar: $jar"; exit 1; }
 
@@ -210,11 +234,16 @@ jobs:
           cd "$RUNNER_TEMP/images"
           sha256sum -c ./*.sha256
           command -v skopeo > /dev/null || { sudo apt-get update -q && sudo apt-get install -y -q skopeo; }
+          # kind imports all platforms of an index, so it gets the amd64 manifest alone.
           for image in unitycatalog unitycatalog-ui; do
-            skopeo copy --all --preserve-digests --dest-tls-verify=false \
-              "oci-archive:$image.oci.tar" "docker://localhost:5000/unitycatalog/$image:$TAG"
-            docker pull -q --platform linux/amd64 "localhost:5000/unitycatalog/$image:$TAG"
-            docker tag "localhost:5000/unitycatalog/$image:$TAG" "unitycatalog/$image:$TAG"
+            ref="localhost:5000/unitycatalog/$image"
+            skopeo copy --all --preserve-digests --dest-tls-verify=false "oci-archive:$image.oci.tar" "docker://$ref:$TAG"
+            index="$(skopeo inspect --raw --tls-verify=false "docker://$ref:$TAG")"
+            [ "sha256:$(printf '%s' "$index" | sha256sum | cut -d' ' -f1)" = "$(cat "$image.digest")" ] \
+              || { echo "::error::$image digest changed on load"; exit 1; }
+            amd64="$(jq -r '.manifests[] | select(.platform.os == "linux" and .platform.architecture == "amd64") | .digest' <<< "$index")"
+            docker pull -q "$ref@$amd64"
+            docker tag "$ref@$amd64" "unitycatalog/$image:$TAG"
             kind load docker-image "unitycatalog/$image:$TAG" --name chart-testing
           done
 
@@ -233,7 +262,8 @@ jobs:
           kubectl port-forward --namespace uc svc/uc-unitycatalog-ui 3000:3000 > /dev/null &
           api=http://localhost:8080/api/2.1/unity-catalog
           for _ in $(seq 30); do curl -sf "$api/catalogs" > /dev/null && break; sleep 1; done
-          post() { curl -sf -X POST -H 'Content-Type: application/json' -d "$2" "$api/$1" > /dev/null; }
+          for _ in $(seq 30); do curl -sf http://localhost:3000/ > /dev/null && break; sleep 1; done
+          post() { curl -sS --fail-with-body -X POST -H 'Content-Type: application/json' -d "$2" "$api/$1" > /dev/null; }
           post catalogs '{"name": "release_check"}'
           post schemas '{"name": "s1", "catalog_name": "release_check"}'
           post tables '{"name": "t1", "catalog_name": "release_check", "schema_name": "s1",

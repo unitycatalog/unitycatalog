@@ -25,7 +25,8 @@ image with every release, even when `ui/` didn't change.
 
 Build and test both images with the [Release images](../.github/workflows/release-images.yml) workflow. It runs only
 by hand, builds the images from the release tag with no build args, runs them on both platforms, installs the chart
-with them, and uploads them as OCI archives. It pushes nothing.
+with them on `linux/amd64`, and uploads them as OCI archives, kept for 7 days. It pushes nothing. A new run builds new
+images with new digests, so publish from the run you checked.
 
 ```sh
 gh workflow run release-images.yml --repo unitycatalog/unitycatalog -f tag=vX.Y.Z
@@ -36,9 +37,11 @@ When the run passes, download the archives and push them unchanged, so Docker Hu
 
 ```sh
 gh run download <run-id> --repo unitycatalog/unitycatalog --dir release-images
-cd release-images && sha256sum -c ./*.sha256
+cd release-images
 for image in unitycatalog unitycatalog-ui; do
-  skopeo copy --all --preserve-digests "oci-archive:$image.oci.tar" "docker://docker.io/unitycatalog/$image:vX.Y.Z"
+  (cd "$image-oci" && shasum -a 256 -c "$image.oci.tar.sha256")
+  skopeo copy --all --preserve-digests "oci-archive:$image-oci/$image.oci.tar" \
+    "docker://docker.io/unitycatalog/$image:vX.Y.Z"
 done
 ```
 
