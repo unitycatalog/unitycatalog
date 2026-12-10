@@ -459,6 +459,37 @@ def test_function_definition_generation():
         }
 
 
+def test_function_definition_lets_strict_null_default_param_be_null():
+    client = get_client()
+    with set_default_client(client):
+        function_info = generate_function_info(
+            [
+                {
+                    "name": "nick",
+                    "type_text": "string",
+                    "type_json": '{"name":"nick","type":"string","nullable":true,"metadata":{}}',
+                    "type_name": "STRING",
+                    "position": 0,
+                    "parameter_type": "PARAM",
+                    "parameter_default": "NULL",
+                }
+            ]
+        )
+
+        with mock.patch(
+            "unitycatalog.ai.core.databricks.DatabricksFunctionClient.get_function",
+            return_value=function_info,
+        ):
+            function_definition = UCFunctionToolkit.uc_function_to_openai_function_definition(
+                function_name=function_info.full_name
+            )
+
+    function = function_definition["function"]
+    assert function["strict"] is True
+    assert function["parameters"]["required"] == ["nick"]
+    assert {"type": "null"} in function["parameters"]["properties"]["nick"]["anyOf"]
+
+
 @pytest.mark.parametrize(
     "filter_accessible_functions",
     [True, False],

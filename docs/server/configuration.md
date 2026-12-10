@@ -174,7 +174,8 @@ container from its Kubernetes Secret, in `UC_S3_ACCESSKEY_<n>` and `UC_S3_SECRET
 `s3_compatible_access_key` credentials need it: without a key the server cannot create them or read their secret, so it
 cannot use them for its own storage access or vend their keys; an `endpoint-only` client vend of an
 `s3_compatible_access_key` credential, which reads no secret, still works. Whenever a key is set, the server refuses to
-start with a malformed one. See the chart's
+start with a malformed one. For the S3-compatible setup, see
+[S3-compatible storage](s3-compatible.md). See the chart's
 [README](https://github.com/unitycatalog/unitycatalog/blob/main/helm/README.md#storage-credentials-that-need-an-encryption-key) for a
 complete example.
 
