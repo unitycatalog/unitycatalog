@@ -419,6 +419,39 @@ def test_validate_param_type_errors(client: DatabricksFunctionClient):
         )
 
 
+@pytest.mark.parametrize("parameter_default", ["NULL", "null", " Null "])
+def test_validate_param_type_accepts_none_for_null_default(
+    client: DatabricksFunctionClient, parameter_default
+):
+    client._validate_param_type(
+        None,
+        FunctionParameterInfo(
+            "nick",
+            type_name=ColumnTypeName.STRING,
+            type_text="string",
+            position=0,
+            parameter_default=parameter_default,
+        ),
+    )
+
+
+@pytest.mark.parametrize("parameter_default", [None, "'NULL'"])
+def test_validate_param_type_rejects_none_without_null_default(
+    client: DatabricksFunctionClient, parameter_default
+):
+    with pytest.raises(ValueError, match=r"Parameter nick should be of type STRING"):
+        client._validate_param_type(
+            None,
+            FunctionParameterInfo(
+                "nick",
+                type_name=ColumnTypeName.STRING,
+                type_text="string",
+                position=0,
+                parameter_default=parameter_default,
+            ),
+        )
+
+
 @pytest.fixture
 def good_function_info():
     func_name = random_func_name(schema=SCHEMA).split(".")[-1]
