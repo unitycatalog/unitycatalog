@@ -1058,7 +1058,7 @@ public class TableRepository {
                       session, catalogName, schemaName, registrationStorage.get())
                   : repositories
                       .getSchemaRepository()
-                      .getSchemaIdOrThrow(session, catalogName, schemaName);
+                      .lockSchemaIdOrThrow(session, catalogName, schemaName);
 
           // Check if table already exists
           TableInfoDAO existingTable =
@@ -1475,8 +1475,11 @@ public class TableRepository {
     return TransactionManager.executeWithTransaction(
         sessionFactory,
         session -> {
+          SchemaRepository schemas = repositories.getSchemaRepository();
           UUID schemaId =
-              repositories.getSchemaRepository().getSchemaIdOrThrow(session, parts[0], parts[1]);
+              isRename
+                  ? schemas.lockSchemaIdOrThrow(session, parts[0], parts[1])
+                  : schemas.getSchemaIdOrThrow(session, parts[0], parts[1]);
           TableInfoDAO dao = findBySchemaIdAndName(session, schemaId, parts[2]);
           if (dao == null) {
             throw new BaseException(ErrorCode.TABLE_NOT_FOUND, "Table not found: " + fullName);
@@ -1510,7 +1513,7 @@ public class TableRepository {
         },
         "Failed to update table " + fullName,
         /* readOnly= */ false,
-        updateTable.getOwner() == null
+        updateTable.getOwner() == null && !isRename
             ? Optional.empty()
             : Optional.of(TRANSACTION_READ_COMMITTED));
   }
@@ -1720,7 +1723,7 @@ public class TableRepository {
         sessionFactory,
         session -> {
           UUID schemaId =
-              repositories.getSchemaRepository().getSchemaIdOrThrow(session, catalog, schema);
+              repositories.getSchemaRepository().lockSchemaIdOrThrow(session, catalog, schema);
           TableInfoDAO tableInfoDAO = findBySchemaIdAndName(session, schemaId, table);
           if (tableInfoDAO == null) {
             throw new BaseException(ErrorCode.TABLE_NOT_FOUND, "Table not found: " + table);
@@ -1739,7 +1742,8 @@ public class TableRepository {
           return null;
         },
         "Failed to rename table " + catalog + "." + schema + "." + table,
-        /* readOnly= */ false);
+        /* readOnly= */ false,
+        Optional.of(TRANSACTION_READ_COMMITTED));
   }
 
   private void requireTableNameAvailable(Session session, UUID schemaId, String name) {

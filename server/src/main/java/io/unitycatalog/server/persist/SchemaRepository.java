@@ -142,6 +142,29 @@ public class SchemaRepository {
   }
 
   /**
+   * Returns the named schema's id with a write lock on its row until the transaction ends. Taken
+   * before a table name check, it makes concurrent table creates and renames in the schema check
+   * and claim names one at a time; the table has no unique constraint on its name. Call it in a
+   * READ COMMITTED transaction, so the check sees tables committed while the lock was waited for.
+   * Lock order: the metastore row, if needed, before this lock.
+   */
+  public UUID lockSchemaIdOrThrow(Session session, String catalogName, String schemaName) {
+    RepositoryUtils.CatalogAndSchemaDao names =
+        RepositoryUtils.getCatalogAndSchemaDaoOrThrow(session, catalogName, schemaName);
+    return RepositoryUtils.lockByKey(
+            session,
+            SchemaInfoDAO.class,
+            names.schemaInfoDAO().getId(),
+            Map.of("catalogId", names.catalogInfoDAO().getId(), "name", schemaName),
+            "schema '" + catalogName + "." + schemaName + "'",
+            () ->
+                new BaseException(
+                    ErrorCode.SCHEMA_NOT_FOUND,
+                    "Schema not found: " + catalogName + "." + schemaName))
+        .getId();
+  }
+
+  /**
    * Returns the UUID of the named schema. Opens its own transaction, so callers that already have a
    * {@code Session} should use {@link #getSchemaIdOrThrow(Session, String, String)} directly.
    */
