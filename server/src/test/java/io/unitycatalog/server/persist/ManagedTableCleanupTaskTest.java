@@ -9,6 +9,7 @@ import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.spy;
+import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
@@ -20,6 +21,11 @@ import io.unitycatalog.server.auth.AllowingAuthorizer;
 import io.unitycatalog.server.cleanup.StorageCleanupTestSupport;
 import io.unitycatalog.server.exception.BaseException;
 import io.unitycatalog.server.exception.ErrorCode;
+import io.unitycatalog.server.model.AwsIamRoleRequest;
+import io.unitycatalog.server.model.CreateCredentialRequest;
+import io.unitycatalog.server.model.CreateExternalLocation;
+import io.unitycatalog.server.model.CreateTable;
+import io.unitycatalog.server.model.CredentialPurpose;
 import io.unitycatalog.server.model.DataSourceFormat;
 import io.unitycatalog.server.model.GcpOauthToken;
 import io.unitycatalog.server.model.TableType;
@@ -29,6 +35,7 @@ import io.unitycatalog.server.persist.dao.ColumnInfoDAO;
 import io.unitycatalog.server.persist.dao.SchemaInfoDAO;
 import io.unitycatalog.server.persist.dao.StorageCleanupTaskDAO;
 import io.unitycatalog.server.persist.dao.TableInfoDAO;
+import io.unitycatalog.server.persist.utils.ExternalLocationUtils;
 import io.unitycatalog.server.persist.utils.FileOperations;
 import io.unitycatalog.server.persist.utils.RepositoryUtils;
 import io.unitycatalog.server.persist.utils.TransactionManager;
@@ -50,6 +57,8 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.Properties;
 import java.util.UUID;
+import java.util.concurrent.CancellationException;
+import java.util.function.Consumer;
 import java.util.function.Function;
 import org.apache.iceberg.PartitionSpec;
 import org.apache.iceberg.Schema;
@@ -57,6 +66,7 @@ import org.apache.iceberg.TableMetadata;
 import org.apache.iceberg.TableMetadataParser;
 import org.apache.iceberg.io.FileIO;
 import org.apache.iceberg.io.InputFile;
+import org.apache.iceberg.rest.requests.ImmutableRegisterTableRequest;
 import org.apache.iceberg.rest.responses.LoadTableResponse;
 import org.apache.iceberg.types.Types;
 import org.hibernate.Session;
@@ -66,6 +76,9 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
+import org.mockito.ArgumentCaptor;
 
 class ManagedTableCleanupTaskTest {
   private static final String CATALOG = "catalog";
@@ -114,6 +127,99 @@ class ManagedTableCleanupTaskTest {
     StorageCleanupTestSupport.assertQueueCleanupRecordsMatchTasks(sessionFactory);
   }
 
+  @ParameterizedTest
+  @ValueSource(strings = {"schema", "catalog"})
+  void namespaceDeletionWaitsForRegisteredTableInsertion(String kind) throws Exception {
+    UUID id = UUID.randomUUID();
+    String boundary = NormalizedURL.from(tempDir.toUri()).toString();
+    TableInfoDAO table =
+        TableInfoDAO.builder()
+            .id(id)
+            .schemaId(schemaId)
+            .name("registering")
+            .type("MANAGED")
+            .dataSourceFormat("ICEBERG")
+            .url(boundary + "/adopted")
+            .registrationStorageRoot(boundary)
+            .createdAt(new Date())
+            .build();
+    Consumer<Session> insert =
+        session -> {
+          UUID catalogId = session.get(SchemaInfoDAO.class, schemaId).getCatalogId();
+          RepositoryUtils.getForUpdate(session, CatalogInfoDAO.class, catalogId);
+          RepositoryUtils.getForUpdate(session, SchemaInfoDAO.class, schemaId);
+          session.persist(table);
+        };
+    if (kind.equals("schema")) {
+      assertThatThrownBy(
+              () ->
+                  testDatabase.runBlockedByHeldWrite(
+                      insert,
+                      () ->
+                          repositories
+                              .getSchemaRepository()
+                              .deleteSchema(CATALOG + "." + SCHEMA, false)))
+          .isInstanceOfSatisfying(
+              BaseException.class,
+              e -> assertThat(e.getErrorCode()).isEqualTo(ErrorCode.FAILED_PRECONDITION));
+      assertThat(findTable(id)).isNotNull();
+      assertThat(findTask(id)).isNull();
+    } else {
+      testDatabase.runBlockedByHeldWrite(
+          insert, () -> repositories.getCatalogRepository().deleteCatalog(CATALOG, true));
+      assertThat(findTable(id)).isNull();
+      StorageCleanupTaskDAO task = findTask(id);
+      assertThat(task).isNotNull();
+      assertThat(task.getResourceType()).isEqualTo(ManagedResourceType.REGISTERED_TABLE);
+      assertThat(task.getStorageRoot()).isEqualTo(boundary);
+    }
+  }
+
+  @Test
+  void cancelledRegistrationRollsBackAfterWaitingForAllocationLock() {
+    repositories.getMetastoreRepository().initMetastoreIfNeeded();
+    UUID catalogId;
+    try (Session session = sessionFactory.openSession()) {
+      catalogId = session.get(SchemaInfoDAO.class, schemaId).getCatalogId();
+    }
+    NormalizedURL boundary = NormalizedURL.from(tempDir.toUri());
+    var storage =
+        new ExternalLocationUtils.RegistrationStorage(
+            boundary, catalogId, schemaId, Optional.empty(), Optional.empty());
+    ServiceRequestContext context = ServiceRequestContext.of(HttpRequest.of(HttpMethod.POST, "/"));
+    assertThatThrownBy(
+            () ->
+                testDatabase.runBlockedByHeldWrite(
+                    ExternalLocationUtils::lockStorageAllocation,
+                    () -> {
+                      context.cancel();
+                      context.whenRequestCancelled().join();
+                    },
+                    () -> {
+                      try (SafeCloseable ignored = context.push()) {
+                        return repositories
+                            .getTableRepository()
+                            .registerTableForIceberg(
+                                new CreateTable()
+                                    .catalogName(CATALOG)
+                                    .schemaName(SCHEMA)
+                                    .name("cancelled")
+                                    .tableType(TableType.MANAGED)
+                                    .dataSourceFormat(DataSourceFormat.ICEBERG)
+                                    .columns(List.of())
+                                    .storageLocation(boundary + "/adopted"),
+                                NormalizedURL.from(boundary + "/adopted/metadata/v1.metadata.json"),
+                                storage);
+                      }
+                    }))
+        .isInstanceOf(BaseException.class)
+        .hasCauseInstanceOf(CancellationException.class);
+    try (Session session = sessionFactory.openSession()) {
+      assertThat(session.createSelectionQuery("FROM TableInfoDAO", TableInfoDAO.class).list())
+          .isEmpty();
+    }
+  }
+
   @Test
   void localAndCloudManagedDropsCreateTasksThroughBothRepositoryEntryPoints() throws Exception {
     TableInfoDAO local =
@@ -124,7 +230,7 @@ class ManagedTableCleanupTaskTest {
     Path localData = Path.of(local.getUrl()).resolve("part-00000");
     Files.createDirectories(localData.getParent());
     Files.writeString(localData, "data");
-    Date beforeDrop = new Date();
+    Date beforeDrop = databaseNow();
     repositories.getTableRepository().deleteTable(CATALOG + "." + SCHEMA + ".local_table");
     assertDroppedWithTask(local, beforeDrop);
     assertThat(localData).exists();
@@ -132,13 +238,13 @@ class ManagedTableCleanupTaskTest {
     TableInfoDAO s3 =
         createTable(
             "s3_table", TableType.MANAGED, id -> "s3://bucket/root/unused/../tables/" + id + "///");
-    beforeDrop = new Date();
+    beforeDrop = databaseNow();
     repositories.getTableRepository().deleteTable(CATALOG, SCHEMA, "s3_table");
     assertDroppedWithTask(s3, beforeDrop);
 
     TableInfoDAO gcs =
         createTable("gcs_table", TableType.MANAGED, id -> "gs://bucket/root/tables/" + id);
-    beforeDrop = new Date();
+    beforeDrop = databaseNow();
     repositories.getTableRepository().deleteTable(CATALOG, SCHEMA, "gcs_table");
     assertDroppedWithTask(gcs, beforeDrop);
 
@@ -148,7 +254,7 @@ class ManagedTableCleanupTaskTest {
               scheme + "_table",
               TableType.MANAGED,
               id -> scheme + "://container@account.dfs.core.windows.net/root/tables/" + id);
-      beforeDrop = new Date();
+      beforeDrop = databaseNow();
       repositories.getTableRepository().deleteTable(CATALOG, SCHEMA, adls.getName());
       assertDroppedWithTask(adls, beforeDrop);
     }
@@ -182,7 +288,7 @@ class ManagedTableCleanupTaskTest {
             "external_cascade",
             TableType.EXTERNAL,
             id -> tempDir.resolve("external").resolve(id.toString()).toString());
-    Date beforeDrop = new Date();
+    Date beforeDrop = databaseNow();
 
     // A force schema drop cascades each child through TableRepository.deleteTable(session, ...),
     // the same entry point a direct drop uses, so managed children still queue a cleanup task and
@@ -333,6 +439,115 @@ class ManagedTableCleanupTaskTest {
     assertThat(findTable(table.getId())).isNull();
     assertThat(allTasks()).isEmpty();
     verify(cloudVendor, atLeastOnce()).vendCredential(any());
+  }
+
+  @ParameterizedTest
+  @ValueSource(booleans = {false, true})
+  void registrationBuildsCloudFileIOAndResponseWithOneConnection(boolean externalLocation)
+      throws Exception {
+    String root =
+        externalLocation
+            ? "gs://bucket/warehouse/orders"
+            : "gs://bucket/warehouse/__unitystorage/orders";
+    String metadataLocation = root + "/metadata/00000.metadata.json";
+    Path metadataFile = tempDir.resolve("00000.metadata.json");
+    TableMetadata metadata =
+        TableMetadata.newTableMetadata(
+            new Schema(Types.NestedField.required(1, "id", Types.LongType.get())),
+            PartitionSpec.unpartitioned(),
+            root,
+            Map.of());
+    TableMetadataParser.write(
+        metadata, org.apache.iceberg.Files.localOutput(metadataFile.toFile()));
+    InputFile input = spy(org.apache.iceberg.Files.localInput(metadataFile.toFile()));
+    doReturn(metadataLocation).when(input).location();
+    byte[] original = Files.readAllBytes(metadataFile);
+    Properties poolProperties = testDatabase.hibernateProperties();
+    poolProperties.setProperty("hibernate.hikari.maximumPoolSize", "1");
+    poolProperties.setProperty("hibernate.hikari.minimumIdle", "1");
+    poolProperties.setProperty("hibernate.hikari.connectionTimeout", "500");
+    SessionFactory singleConnection =
+        testDatabase.openHibernateConfigurator(poolProperties).getSessionFactory();
+    CloudCredentialVendor cloudVendor = mock();
+    when(cloudVendor.vendCredential(any()))
+        .thenReturn(
+            new TemporaryCredentials().gcpOauthToken(new GcpOauthToken().oauthToken("test-token")));
+    Properties properties = new Properties();
+    properties.setProperty("server.env", "test");
+    properties.setProperty("storage-root.tables", "gs://bucket/warehouse");
+    ServerProperties cloudProperties = new ServerProperties(properties);
+    Repositories cloudRepositories =
+        new Repositories(
+            singleConnection,
+            cloudProperties,
+            cloudVendor,
+            operations -> {
+              FileOperations decorated = spy(operations);
+              doAnswer(
+                      invocation -> {
+                        FileIO fileIO = spy((FileIO) invocation.callRealMethod());
+                        doReturn(input).when(fileIO).newInputFile(metadataLocation);
+                        return fileIO;
+                      })
+                  .when(decorated)
+                  .getFileIO(any(), any(), any());
+              return decorated;
+            });
+    try (SafeCloseable ignored =
+        ServiceRequestContext.of(HttpRequest.of(HttpMethod.POST, "/")).push()) {
+      cloudRepositories.getMetastoreRepository().initMetastoreIfNeeded();
+      if (externalLocation) {
+        cloudRepositories
+            .getCredentialRepository()
+            .addCredential(
+                new CreateCredentialRequest()
+                    .name("storage")
+                    .purpose(CredentialPurpose.STORAGE)
+                    .awsIamRole(
+                        new AwsIamRoleRequest().roleArn("arn:aws:iam::123456789012:role/storage")));
+        cloudRepositories
+            .getExternalLocationRepository()
+            .addExternalLocation(
+                new CreateExternalLocation()
+                    .name("warehouse")
+                    .url("gs://bucket/warehouse")
+                    .credentialName("storage"));
+      }
+      FileOperations operations = cloudRepositories.getFileOperations();
+      IcebergRestCatalogService service =
+          new IcebergRestCatalogService(
+              new AllowingAuthorizer(),
+              new TableConfigService(operations),
+              new MetadataService(operations),
+              cloudRepositories,
+              cloudProperties);
+      LoadTableResponse response =
+          service.registerTable(
+              CATALOG,
+              SCHEMA,
+              ImmutableRegisterTableRequest.builder()
+                  .name("registered")
+                  .metadataLocation(metadataLocation)
+                  .build());
+      assertThat(response.tableMetadata().uuid()).isEqualTo(metadata.uuid());
+      assertThat(response.config()).containsEntry("gcs.oauth2.token", "test-token");
+      assertThat(
+              cloudRepositories
+                  .getTableRepository()
+                  .getTable(CATALOG + "." + SCHEMA + ".registered")
+                  .getStorageLocation())
+          .isEqualTo(root);
+    }
+    ArgumentCaptor<CredentialContext> contexts = ArgumentCaptor.forClass(CredentialContext.class);
+    verify(cloudVendor, times(2)).vendCredential(contexts.capture());
+    assertThat(contexts.getAllValues())
+        .allSatisfy(
+            context -> {
+              assertThat(context.getCredentialDAO().isPresent()).isEqualTo(externalLocation);
+              assertThat(context.getLocations())
+                  .containsExactly(NormalizedURL.from(metadata.location()));
+            });
+    assertThat(Files.readAllBytes(metadataFile)).isEqualTo(original);
   }
 
   @Test
@@ -619,13 +834,17 @@ class ManagedTableCleanupTaskTest {
     assertThat(task.getResourceType()).isEqualTo(ManagedResourceType.TABLE);
     assertThat(task.getStorageLocation()).isEqualTo(NormalizedURL.normalize(table.getUrl()));
     assertThat(task.getDeletedAt().getTime())
-        .isBetween(beforeDrop.getTime(), System.currentTimeMillis());
+        .isBetween(beforeDrop.getTime(), databaseNow().getTime());
   }
 
   private TableInfoDAO findTable(UUID id) {
     try (var session = sessionFactory.openSession()) {
       return session.get(TableInfoDAO.class, id);
     }
+  }
+
+  private Date databaseNow() {
+    return StorageCleanupTestSupport.databaseNow(sessionFactory);
   }
 
   private StorageCleanupTaskDAO findTask(UUID id) {

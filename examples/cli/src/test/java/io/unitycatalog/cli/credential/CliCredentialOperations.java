@@ -1,15 +1,21 @@
 package io.unitycatalog.cli.credential;
 
 import com.fasterxml.jackson.core.type.TypeReference;
+import com.fasterxml.jackson.databind.ObjectMapper;
 import io.unitycatalog.cli.BaseCliOperations;
 import io.unitycatalog.client.ApiException;
 import io.unitycatalog.client.model.CreateCredentialRequest;
 import io.unitycatalog.client.model.CredentialInfo;
 import io.unitycatalog.client.model.CredentialPurpose;
-import io.unitycatalog.client.model.S3CompatibleRequest;
+import io.unitycatalog.client.model.GcpServiceAccountKeyRequest;
+import io.unitycatalog.client.model.S3CompatibleAccessKeyRequest;
 import io.unitycatalog.client.model.UpdateCredentialRequest;
 import io.unitycatalog.server.base.ServerConfig;
 import io.unitycatalog.server.base.credential.CredentialOperations;
+import java.io.IOException;
+import java.io.UncheckedIOException;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -35,8 +41,39 @@ public class CliCredentialOperations extends BaseCliOperations implements Creden
       argsList.add("--aws_iam_role_arn");
       argsList.add(createCredentialRequest.getAwsIamRole().getRoleArn());
     }
-    addS3CompatibleArgs(argsList, createCredentialRequest.getS3Compatible());
-    return execute(CredentialInfo.class, "create", argsList);
+    addS3CompatibleArgs(argsList, createCredentialRequest.getS3CompatibleAccessKey());
+    Path keyFile = null;
+    try {
+      if (createCredentialRequest.getGcpServiceAccountKey() != null) {
+        keyFile = writeKeyFile(createCredentialRequest.getGcpServiceAccountKey());
+        argsList.add("--gcp_service_account_key_file");
+        argsList.add(keyFile.toString());
+      }
+      return execute(CredentialInfo.class, "create", argsList);
+    } finally {
+      if (keyFile != null) {
+        try {
+          Files.deleteIfExists(keyFile);
+        } catch (IOException e) {
+          throw new UncheckedIOException(e);
+        }
+      }
+    }
+  }
+
+  /** Writes the key the way Google Cloud's JSON key file has it. */
+  private static Path writeKeyFile(GcpServiceAccountKeyRequest key) {
+    Map<String, Object> fields = new LinkedHashMap<>();
+    fields.put("client_email", key.getEmail());
+    fields.put("private_key_id", key.getPrivateKeyId());
+    fields.put("private_key", key.getPrivateKey());
+    try {
+      Path file = Files.createTempFile("uc-test-key", ".json");
+      Files.writeString(file, new ObjectMapper().writeValueAsString(fields));
+      return file;
+    } catch (IOException e) {
+      throw new UncheckedIOException(e);
+    }
   }
 
   @Override
@@ -72,7 +109,7 @@ public class CliCredentialOperations extends BaseCliOperations implements Creden
       argsList.add("--aws_iam_role_arn");
       argsList.add(updateCredentialRequest.getAwsIamRole().getRoleArn());
     }
-    addS3CompatibleArgs(argsList, updateCredentialRequest.getS3Compatible());
+    addS3CompatibleArgs(argsList, updateCredentialRequest.getS3CompatibleAccessKey());
     return executeUpdate(
         CredentialInfo.class,
         /* catchEmptyUpdateCliException= */ true,
@@ -90,19 +127,16 @@ public class CliCredentialOperations extends BaseCliOperations implements Creden
     execute(Void.class, "delete", argsList);
   }
 
-  private static void addS3CompatibleArgs(List<String> argsList, S3CompatibleRequest s3Compatible) {
+  private static void addS3CompatibleArgs(
+      List<String> argsList, S3CompatibleAccessKeyRequest s3Compatible) {
     if (s3Compatible == null) {
       return;
     }
     Map<String, Object> args = new LinkedHashMap<>();
     args.put("--s3_access_key_id", s3Compatible.getAccessKeyId());
     args.put("--s3_secret_access_key", s3Compatible.getSecretAccessKey());
-    args.put("--s3_endpoint", s3Compatible.getS3Endpoint());
-    if (s3Compatible.getAssumeRole() != null) {
-      args.put("--s3_sts_endpoint", s3Compatible.getAssumeRole().getStsEndpoint());
-      args.put("--s3_role_arn", s3Compatible.getAssumeRole().getRoleArn());
-      args.put("--s3_sts_region", s3Compatible.getAssumeRole().getStsRegion());
-    }
+    args.put("--s3_sts_endpoint", s3Compatible.getStsEndpoint());
+    args.put("--s3_role_arn", s3Compatible.getRoleArn());
     args.forEach(
         (option, value) -> {
           if (value != null) {

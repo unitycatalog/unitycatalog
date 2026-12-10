@@ -18,6 +18,9 @@ on:
       - "build.sbt"
       - "version.sbt"
       - "Dockerfile"
+      - ".dockerignore"
+      - "compose.yaml"
+      - "docs/docker_compose.md"
       # The chart runs the server's schema upgrade command before the server starts.
       - "server/src/main/java/io/unitycatalog/server/migrate/**"
       - "server/src/main/resources/db/**"
@@ -58,7 +61,27 @@ jobs:
         with:
           version: v3.20.0
 
+      # The action retries its download of chart-testing only on the errors curl counts as transient
+      # (timeouts and a few HTTP codes, such as 503). GitHub's release download can also fail with
+      # other codes, such as 618, so a failed setup runs once more, after removing chart-testing
+      # from the tool cache.
       - name: Set up chart-testing
+        id: chart-testing
+        continue-on-error: true
+        uses: helm/chart-testing-action@720270857a28afd41e2426521a7801db09e9b510 # v2.9.0
+        with:
+          uv_version: 0.13.1
+
+      - name: Clear the chart-testing cache and wait
+        if: steps.chart-testing.outcome == 'failure'
+        # The failed attempt can leave ct in the cache without its Python tools, and the action
+        # then skips installing them.
+        run: |
+          rm -rf "${RUNNER_TOOL_CACHE}/ct"
+          sleep 30
+
+      - name: Set up chart-testing again
+        if: steps.chart-testing.outcome == 'failure'
         uses: helm/chart-testing-action@720270857a28afd41e2426521a7801db09e9b510 # v2.9.0
         with:
           uv_version: 0.13.1
@@ -97,7 +120,7 @@ jobs:
           # The create-users job calls the server through its Service, so it uses the Service port.
           out="$(helm template uc helm --set server.deployment.port=9000 --set server.service.port=8181 \
             --set auth.enabled=true --set 'auth.users[0].name=admin' --set 'auth.users[0].email=admin@example.com')"
-          grep -qF 'uc-unitycatalog-server:8181/api/' <<<"$out"
+          grep -qF 'value: "http://uc-unitycatalog-server:8181"' <<<"$out"
           ! grep -qF 'uc-unitycatalog-server:9000' <<<"$out" || exit 1
           # With obsPort, the flag, the container port and the probes all use it.
           out="$(helm template uc helm --set server.deployment.obsPort=9099 \
@@ -358,6 +381,165 @@ jobs:
             [ "$mount_path" = "$key_file" ]
           done
 
+      - name: Run the create-users job script against a stub server
+        if: matrix.db == 'file'
+        run: |
+          set -euo pipefail
+          dir="$(mktemp -d)"
+          mkdir "$dir/bin" "$dir/key" "$dir/scripts"
+          render_job() {
+            helm template uc helm --set auth.enabled=true -f "$1" --show-only templates/server/create-users-job.yaml
+          }
+          # The users go into the ConfigMap, so the Job and its command stay the same for any number of users.
+          for n in 1 500; do
+            { printf 'auth:\n  users:\n'; seq -f '    - {email: user%g@example.com}' "$n"; } > "$dir/users.yaml"
+            render_job "$dir/users.yaml" | yq 'select(.kind == "Job")' > "$dir/job-$n.yaml"
+          done
+          diff "$dir/job-1.yaml" "$dir/job-500.yaml"
+          # A user without a usable email, or with a name or canCreateCatalogs of the wrong type, fails the render.
+          while IFS='|' read -r user message; do
+            printf 'auth:\n  users:\n    - %s\n' "$user" > "$dir/users.yaml"
+            if err="$(render_job "$dir/users.yaml" 2>&1)"; then exit 1; fi
+            grep -qF "$message" <<<"$err"
+          done <<'CASES'
+          {name: a}|auth.users[].email is required
+          {name: a, email: ""}|auth.users[].email is required
+          {name: a, email: "\n"}|auth.users[].email is required
+          {name: a, email: " a@example.com"}|auth.users[].email is required
+          {name: a, email: []}|auth.users[].email is required
+          {name: a, email: {}}|auth.users[].email is required
+          {name: a, email: [a@example.com]}|auth.users[].email is required
+          {name: [a], email: a@example.com}|auth.users[].name of a@example.com must be a string
+          {email: a@example.com, canCreateCatalogs: "false"}|auth.users[].canCreateCatalogs of a@example.com must be true or false
+          CASES
+          touch "$dir/key/private_key.pem"
+          printf '#!/bin/sh\n' > "$dir/bin/apk"
+          printf '#!/bin/sh\necho token\n' > "$dir/bin/jwt"
+          cp "$dir/bin/jwt" "$dir/bin/uuidgen"
+          chmod +x "$dir/bin/"*
+          # SCIM compares emails ignoring case, so the filter does too. The lookup misses raced@, as when another
+          # client creates it after the lookup.
+          python3 - "$dir" <<'PY' &
+          import json, os, re, sys
+          from http.server import BaseHTTPRequestHandler, HTTPServer
+          from urllib.parse import parse_qs, urlsplit
+          users = ["CaseUser@example.com", 'existing+"quoted"@example.com', "raced@example.com"]
+          log = open(f"{sys.argv[1]}/requests.jsonl", "a")
+          USERS = "/api/1.0/unity-control/scim2/Users"
+          class Stub(BaseHTTPRequestHandler):
+              def log_message(self, *args):
+                  pass
+              def reply(self, status, body):
+                  self.send_response(status)
+                  self.end_headers()
+                  self.wfile.write(json.dumps(body).encode())
+              def handle_one(self):
+                  url = urlsplit(self.path)
+                  length = int(self.headers.get("Content-Length", 0))
+                  body = json.loads(self.rfile.read(length)) if length else None
+                  query = parse_qs(url.query)
+                  log.write(json.dumps({"method": self.command, "path": url.path, "query": query, "body": body}) + "\n")
+                  log.flush()
+                  if self.headers.get("Authorization") != "Bearer token":
+                      return self.reply(401, {"detail": "no token"})
+                  if (self.command, url.path) == ("GET", "/api/2.1/unity-catalog/metastore_summary"):
+                      return self.reply(200, {"metastore_id": "m"})
+                  if (self.command, url.path) == ("PATCH", "/api/2.1/unity-catalog/permissions/metastore/m"):
+                      return self.reply(200, {})
+                  if self.command not in ("GET", "POST") or url.path != USERS:
+                      return self.reply(404, {"detail": "unknown path"})
+                  if self.command == "POST":
+                      email = body["emails"][0]["value"]
+                      if email.startswith("fail"):
+                          return self.reply(500, {"detail": "create failed"})
+                      if email in users:
+                          return self.reply(409, {"detail": "exists"})
+                      users.append(email)
+                      return self.reply(200 if email.startswith("created200") else 201, {"id": email})
+                  if "filter" not in query:
+                      return self.reply(200, {"Resources": []})
+                  m = re.fullmatch(r'emails\.value eq (".*")', query["filter"][0])
+                  if not m:
+                      return self.reply(400, {"detail": "bad filter"})
+                  email = json.loads(m[1])
+                  if email.startswith("lookupfail"):
+                      return self.reply(500, {"detail": "lookup failed"})
+                  found = [u for u in users if u.lower() == email.lower() and u != "raced@example.com"]
+                  self.reply(200, {"Resources": [{"emails": [{"value": u}]} for u in found]})
+              do_GET = do_POST = do_PATCH = handle_one
+          server = HTTPServer(("127.0.0.1", 0), Stub)
+          open(f"{sys.argv[1]}/port.tmp", "w").write(str(server.server_port))
+          os.rename(f"{sys.argv[1]}/port.tmp", f"{sys.argv[1]}/port")
+          server.serve_forever()
+          PY
+          stub=$!
+          trap 'kill "$stub"' EXIT
+          for _ in $(seq 50); do [ -f "$dir/port" ] && break; sleep 0.1; done
+          port="$(cat "$dir/port")"
+          # Renders the chart for the users in $1 and runs the Job's container as rendered, with its image, command,
+          # environment and mounts, but with the stub's URL. The image's shell, curl and jq run the script.
+          service_url="$(helm template uc helm --show-only templates/server/service.yaml \
+            | yq '"http://" + .metadata.name + ":" + (.spec.ports[] | select(.name == "api") | .port | tostring)')"
+          run_job() {
+            render_job "$1" > "$dir/job.yaml"
+            container='select(.kind == "Job") | .spec.template.spec.containers[0]'
+            # The Job mounts the rendered ConfigMap and calls the server's Service.
+            [ "$(yq 'select(.kind == "Job") | .spec.template.spec.volumes[] | select(.name == "create-users")
+              | .configMap.name' "$dir/job.yaml")" = "$(yq 'select(.kind == "ConfigMap") | .metadata.name' "$dir/job.yaml")" ]
+            [ "$(yq "$container | .env[] | select(.name == \"SERVER_URL\") | .value" "$dir/job.yaml")" = "$service_url" ]
+            for file in create-users.sh users.json; do
+              yq "select(.kind == \"ConfigMap\") | .data[\"$file\"]" "$dir/job.yaml" > "$dir/scripts/$file"
+            done
+            mount() { yq "$container | .volumeMounts[] | select(.name == \"$1\") | .mountPath" "$dir/job.yaml"; }
+            mapfile -t env < <(yq "$container | .env[] | select(.name != \"SERVER_URL\") | \"--env=\" + .name + \"=\" + .value" \
+              "$dir/job.yaml")
+            mapfile -t command < <(yq "$container | .command[]" "$dir/job.yaml")
+            : > "$dir/requests.jsonl"
+            # The script waits for the server forever, so a wrong URL would hang the step.
+            timeout 300 docker run --rm --network host -v "$dir:$dir" -v "$dir/key:$(mount jwt-key-volume)" \
+              -v "$dir/scripts:$(mount create-users)" "${env[@]}" --env SERVER_URL="http://127.0.0.1:$port" \
+              "$(yq "$container | .image" "$dir/job.yaml")" /bin/sh -c \
+              'apk add --no-cache curl jq > /dev/null && PATH="$1:$PATH" && shift && exec "$@"' sh "$dir/bin" "${command[@]}"
+          }
+          cat > "$dir/users.yaml" <<'YAML'
+          auth:
+            users:
+              - {name: existing, email: 'existing+"quoted"@example.com', canCreateCatalogs: true}
+              - {name: raced, email: raced@example.com, canCreateCatalogs: true}
+              - {name: "O'Neil \"New\"", email: "o'neil+new@example.com", canCreateCatalogs: true}
+              - {name: created200, email: created200@example.com, canCreateCatalogs: true}
+              - {email: caseuser@example.com}
+          YAML
+          run_job "$dir/users.yaml"
+          # The lookup finds the existing user, and a 409 for the raced user still allows its grant.
+          jq -r 'select(.method == "GET" and .query.filter) | .query.filter[0]' "$dir/requests.jsonl" > "$dir/filters"
+          printf '%s\n' 'emails.value eq "existing+\"quoted\"@example.com"' 'emails.value eq "raced@example.com"' \
+            "emails.value eq \"o'neil+new@example.com\"" 'emails.value eq "created200@example.com"' \
+            'emails.value eq "caseuser@example.com"' | diff - "$dir/filters"
+          jq -c 'select(.method == "POST") | .body' "$dir/requests.jsonl" > "$dir/posts"
+          printf '%s\n' '{"displayName":"raced","emails":[{"primary":true,"value":"raced@example.com"}]}' \
+            "{\"displayName\":\"O'Neil \\\"New\\\"\",\"emails\":[{\"primary\":true,\"value\":\"o'neil+new@example.com\"}]}" \
+            '{"displayName":"created200","emails":[{"primary":true,"value":"created200@example.com"}]}' \
+            '{"displayName":"","emails":[{"primary":true,"value":"caseuser@example.com"}]}' | diff - "$dir/posts"
+          jq -r 'select(.method == "PATCH") | .body.changes[] | "\(.principal) \(.add)"' "$dir/requests.jsonl" > "$dir/grants"
+          printf '%s\n' 'existing+"quoted"@example.com ["CREATE CATALOG"]' 'raced@example.com ["CREATE CATALOG"]' \
+            "o'neil+new@example.com [\"CREATE CATALOG\"]" 'created200@example.com ["CREATE CATALOG"]' \
+            | diff - "$dir/grants"
+          jq -r 'select(.method == "PATCH") | .path' "$dir/requests.jsonl" | sort -u \
+            | diff - <(echo /api/2.1/unity-catalog/permissions/metastore/m)
+          # A failed lookup or create stops the job at that request, before any grant, and logs the server's response.
+          while IFS='|' read -r method email response; do
+            printf 'auth:\n  users:\n    - {name: f, email: %s, canCreateCatalogs: true}\n' "$email" > "$dir/users.yaml"
+            if output="$(run_job "$dir/users.yaml" 2>&1)"; then exit 1; fi
+            grep -qF "$response" <<<"$output"
+            jq -se --arg method "$method" --arg email "$email" \
+              'all(.[]; .method != "PATCH") and (last | .method == $method and (tostring | contains($email)))' \
+              "$dir/requests.jsonl" > /dev/null
+          done <<'CASES'
+          GET|lookupfail@example.com|lookup failed
+          POST|fail@example.com|create failed
+          CASES
+
       - name: Build the server and UI images
         run: |
           docker build -t unitycatalog:ci .
@@ -402,6 +584,109 @@ jobs:
           printf '%s\n' "$output"
           grep -qF 'as_int(integer)' <<<"$output"
           grep -qE '│[0-9]+[[:space:]]+│' <<<"$output"
+
+      - name: Run the root compose.yaml and the upgrade and rollback in docs/docker_compose.md
+        # The named volumes must keep catalogs across a recreate, and the documented backup must restore them.
+        if: matrix.db == 'file'
+        timeout-minutes: 20
+        run: |
+          api=http://localhost:8080/api/2.1/unity-catalog
+          doc_block() {
+            awk -v h="$1" '$0 == h {f = 1; next} f && $0 == "```sh" {p = 1; next} p && $0 == "```" {exit} p' docs/docker_compose.md
+          }
+          wait_for_server() {
+            for _ in $(seq 60); do
+              curl -sf "$api/catalogs" > /dev/null && return
+              sleep 2
+            done
+            return 1
+          }
+          create_catalog() {
+            curl -sf -X POST -H 'Content-Type: application/json' -d "{\"name\": \"$1\"}" "$api/catalogs" > /dev/null
+          }
+          catalog_status() {
+            curl -s -o /dev/null -w '%{http_code}' "$api/catalogs/$1"
+          }
+          cleanup() {
+            status=$?
+            if [ "$status" -ne 0 ]; then
+              docker compose ps -a || true
+              docker compose cp server:/home/unitycatalog/etc/logs/server.log - | tar -xOf - || true
+            fi
+            docker compose down --volumes || true
+            rm -rf etc/conf/private_key.der etc/conf/private_key.der123.der etc/conf/public_key.der etc/conf/token.txt etc/conf/key_id.txt etc/conf/certs.json etc/conf/private_key.pem etc/conf/private_key.der.v2 etc/logs db-upgrade-backup
+            git checkout -- etc/conf/server.properties
+            exit "$status"
+          }
+          trap cleanup EXIT
+
+          upgrade="$(doc_block '### Upgrading')"
+          rollback="$(doc_block '#### Going back')"
+          grep -qF 'docker compose cp' <<<"$upgrade"
+          grep -qF 'docker compose cp' <<<"$rollback"
+
+          # Files a local server writes under etc/, and secrets configured in etc/conf, must stay out of the image.
+          secret="ci-dummy-secret-$RANDOM$RANDOM"
+          sed -i "s/^s3\.secretKey\.0=\$/s3.secretKey.0=$secret/" etc/conf/server.properties
+          grep -qxF "s3.secretKey.0=$secret" etc/conf/server.properties
+          mkdir -p etc/logs
+          for generated in private_key.der private_key.der123.der public_key.der token.txt key_id.txt certs.json; do
+            echo local > "etc/conf/$generated"
+          done
+          echo configured > etc/conf/private_key.pem
+          echo configured > etc/conf/private_key.der.v2
+          echo local > etc/logs/server.log
+          docker compose build
+          docker run --rm unitycatalog-local sh -ec '
+            [ -z "$(ls -A etc/conf)" ]
+            [ "$(stat -c %a:%u:%g etc/conf)" = 755:100:101 ]
+            [ ! -e etc/logs/server.log ]
+            if grep -rqF "$1" "$HOME"; then exit 1; fi
+          ' sh "$secret"
+          docker compose run --rm --no-deps server grep -qxF "s3.secretKey.0=$secret" etc/conf/server.properties
+          # The default image copies etc/conf, and only .dockerignore keeps the generated files out of it.
+          docker build -t uc-default-check .
+          docker run --rm uc-default-check sh -ec '
+            for generated in private_key.der private_key.der123.der public_key.der token.txt key_id.txt certs.json; do
+              [ ! -e "etc/conf/$generated" ]
+            done
+            [ ! -e etc/logs/server.log ]
+            [ -e etc/conf/private_key.pem ]
+            [ -e etc/conf/private_key.der.v2 ]
+            [ -e etc/conf/server.properties ]
+          '
+          docker rmi uc-default-check
+          rm -rf etc/conf/private_key.der etc/conf/private_key.der123.der etc/conf/public_key.der etc/conf/token.txt etc/conf/key_id.txt etc/conf/certs.json etc/conf/private_key.pem etc/conf/private_key.der.v2 etc/logs
+          git checkout -- etc/conf/server.properties
+
+          docker compose up -d server
+          wait_for_server
+          [ "$(catalog_status unity)" = 200 ]
+          [ "$(docker compose exec -T server stat -c %u:%g etc/db/h2db.mv.db)" = 100:101 ]
+          create_catalog kept
+          docker compose down
+          docker compose up -d server
+          wait_for_server
+          [ "$(catalog_status kept)" = 200 ]
+
+          bash -c "$upgrade"
+          wait_for_server
+          create_catalog backed_up
+          # A second run must not mix its backup with the first one.
+          if bash -c "$upgrade"; then exit 1; fi
+          [ "$(catalog_status backed_up)" = 200 ]
+          rm -rf db-upgrade-backup
+          bash -c "$upgrade"
+          wait_for_server
+          create_catalog not_backed_up
+
+          bash -c "$rollback"
+          docker compose up -d
+          wait_for_server
+          [ "$(catalog_status kept)" = 200 ]
+          [ "$(catalog_status backed_up)" = 200 ]
+          [ "$(catalog_status not_backed_up)" = 404 ]
+          create_catalog after_rollback
 
       - name: Create kind cluster
         uses: helm/kind-action@1544676c07bb3570fcb70166beaa07c4528fd4aa # v1.15.1
@@ -457,19 +742,18 @@ jobs:
           helm/package-chart.sh 0.0.0-ci "$RUNNER_TEMP"
           # Upgrades rely on unchanged resource names: the PVC and signing key Secret are pre-install
           # hooks, so nothing recreates them under a new name.
-          helm template unitycatalog "$RUNNER_TEMP/unitycatalog-chart-0.0.0-ci.tgz" > "$RUNNER_TEMP/names.yaml"
+          helm template unitycatalog "$RUNNER_TEMP/unitycatalog-chart-0.0.0-ci.tgz" --set ui.enabled=true > "$RUNNER_TEMP/names.yaml"
           for name in unitycatalog-server unitycatalog-server-db unitycatalog-server-jwt-key unitycatalog-ui; do
             grep -qE "^  name: \"?$name\"?\$" "$RUNNER_TEMP/names.yaml" || { echo "::error::No resource named $name"; exit 1; }
           done
           values=()
           [ "$DB" = file ] || values=(--values "helm/ci/$DB-values.yaml")
-          # The PostgreSQL case also turns on s3_compatible credentials, with an encryption key from a
+          # The PostgreSQL case also passes the key for s3_compatible_access_key credentials from a
           # Secret; the other cases keep the default install.
           if [ "$DB" = postgresql ]; then
             kubectl create secret generic credential-encryption --namespace uc \
               --from-literal=encryptionKey="$(openssl rand -base64 32)"
-            values+=(--set server.credentialEncryptionKeySecret.name=credential-encryption \
-              --set-string 'server.config.extraProperties.server\.s3-compatible-storage\.enabled=true')
+            values+=(--set server.credentialEncryptionKeySecret.name=credential-encryption)
           fi
           helm install uc "$RUNNER_TEMP/unitycatalog-chart-0.0.0-ci.tgz" --namespace uc --create-namespace --wait --timeout 600s \
             "${values[@]}" \
@@ -477,10 +761,11 @@ jobs:
             --set server.deployment.image.pullPolicy=Never \
             --set server.deployment.obsPort=8090 \
             --set server.deployment.enableReadinessProbe=true \
+            --set ui.enabled=true \
             --set ui.deployment.image.repository=unitycatalog-ui \
             --set ui.deployment.image.pullPolicy=Never
           if [ "$DB" = postgresql ]; then
-            # The server read the key, which it checks at startup with the feature on.
+            # The server read the key, which it checks at startup.
             kubectl logs --namespace uc deployment/uc-unitycatalog-server --container server \
               | grep -F 'Using the UC_SERVER_CREDENTIAL_ENCRYPTION_KEY environment variable' > /dev/null \
               || { echo "::error::The server did not read the credential encryption key"; exit 1; }

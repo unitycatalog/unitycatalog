@@ -2,6 +2,7 @@ package io.unitycatalog.server.persist.utils;
 
 import io.unitycatalog.server.exception.BaseException;
 import io.unitycatalog.server.exception.ErrorCode;
+import io.unitycatalog.server.persist.utils.ExternalLocationUtils.LocationCredential;
 import io.unitycatalog.server.service.credential.CredentialContext;
 import io.unitycatalog.server.utils.CooperativeDeadline;
 import io.unitycatalog.server.utils.NormalizedURL;
@@ -85,6 +86,19 @@ public interface FileOperations {
   FileIO getFileIO(NormalizedURL rootPath, Set<CredentialContext.Privilege> privileges);
 
   /**
+   * Builds registration FileIO from the checked credential snapshot without another lookup.
+   *
+   * @param rootPath the checked root directory for storage reads
+   * @param privileges the required storage privileges
+   * @param credential the checked payload, or empty for local storage or per-bucket configuration
+   * @return a FileIO that the caller closes after reading
+   */
+  FileIO getFileIO(
+      NormalizedURL rootPath,
+      Set<CredentialContext.Privilege> privileges,
+      Optional<LocationCredential> credential);
+
+  /**
    * Returns fresh, write-enabled prefix operations sharing the attempt's cancellation checks.
    *
    * <p>Cloud cleanup uses the provider's default request settings. Cancellation is checked between
@@ -97,6 +111,26 @@ public interface FileOperations {
    */
   SupportsPrefixOperations getCleanupFileIO(
       NormalizedURL rootPath, UUID resourceId, CooperativeDeadline deadline);
+
+  /**
+   * Opens cleanup operations for an adopted directory. Local ancestor checks start at the trusted
+   * boundary saved during registration, rather than trusting the directory's current ancestors.
+   */
+  default SupportsPrefixOperations getRegisteredCleanupFileIO(
+      NormalizedURL rootPath,
+      NormalizedURL storageRoot,
+      UUID resourceId,
+      CooperativeDeadline deadline) {
+    if (storageRoot == null || !ExternalLocationUtils.isStrictSubpath(rootPath, storageRoot)) {
+      throw new BaseException(
+          ErrorCode.FAILED_PRECONDITION,
+          "Registered cleanup requires its original storage boundary.");
+    }
+    if (UriScheme.fromURI(rootPath.toUri()) == UriScheme.FILE) {
+      return new SimpleLocalFileIO(Paths.get(storageRoot.toUri()), deadline);
+    }
+    return getCleanupFileIO(rootPath, resourceId, deadline);
+  }
 
   /**
    * Builds the Iceberg FileIO configuration (credentials, region, token expiry) for the given
@@ -129,4 +163,19 @@ public interface FileOperations {
       NormalizedURL path,
       Set<CredentialContext.Privilege> privileges,
       Optional<String> credentialsEndpoint);
+
+  /**
+   * Builds registration response credentials from the checked snapshot without another lookup.
+   *
+   * @param path the table location validated against the authorized registration boundary
+   * @param privileges the required storage privileges
+   * @param credentialsEndpoint the client's credential-renewal endpoint, if supplied
+   * @param credential the checked payload, or empty for local storage or per-bucket configuration
+   * @return the client's FileIO configuration, or an empty map for local storage
+   */
+  Map<String, String> getFileIOConfig(
+      NormalizedURL path,
+      Set<CredentialContext.Privilege> privileges,
+      Optional<String> credentialsEndpoint,
+      Optional<LocationCredential> credential);
 }

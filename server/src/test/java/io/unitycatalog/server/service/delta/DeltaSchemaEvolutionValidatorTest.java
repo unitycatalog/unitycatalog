@@ -557,7 +557,21 @@ public class DeltaSchemaEvolutionValidatorTest {
             NAME,
             false,
             cols(fld("a", "long", 1, "col-1")),
-            cols(fld("A", "long", 1, "col-1"))));
+            cols(fld("A", "long", 1, "col-1"))),
+        // Geography algorithm case differences alone do not fail rename checks
+        ok(
+            "rename geography column with different algorithm casing",
+            NAME,
+            true,
+            cols(fld("g", "geography(OGC:CRS84, SPHERICAL)", 1, "col-1")),
+            cols(fld("g2", "geography(OGC:CRS84, spherical)", 1, "col-1"))),
+        rejected(
+            "rename geography column changing algorithm",
+            "Cannot change the type of existing field",
+            NAME,
+            true,
+            cols(fld("g", "geography(OGC:CRS84, SPHERICAL)", 1, "col-1")),
+            cols(fld("g2", "geography(OGC:CRS84, karney)", 1, "col-1"))));
   }
 
   @ParameterizedTest(name = "{0}")

@@ -24,11 +24,14 @@ import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
+import java.security.KeyPairGenerator;
+import java.security.NoSuchAlgorithmException;
 import java.time.Clock;
 import java.time.Instant;
 import java.time.InstantSource;
 import java.time.ZoneOffset;
 import java.util.Arrays;
+import java.util.Base64;
 import java.util.Collection;
 import java.util.HashMap;
 import java.util.List;
@@ -36,11 +39,31 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.concurrent.Flow;
 import java.util.function.Supplier;
+import org.apache.iceberg.Snapshot;
+import org.apache.iceberg.SnapshotParser;
 import org.apache.iceberg.rest.responses.ErrorResponse;
 import org.apache.iceberg.rest.responses.ErrorResponseParser;
 import org.junit.jupiter.api.function.Executable;
 
 public class TestUtils {
+  /**
+   * A new PEM-encoded PKCS#8 RSA private key, generated at runtime: a committed key, even a test
+   * one, trips secret scanners.
+   */
+  public static String generatePkcs8PrivateKeyPem() {
+    try {
+      KeyPairGenerator generator = KeyPairGenerator.getInstance("RSA");
+      generator.initialize(2048);
+      String body =
+          Base64.getMimeEncoder(64, "\n".getBytes(StandardCharsets.US_ASCII))
+              .encodeToString(generator.generateKeyPair().getPrivate().getEncoded());
+      String label = "PRIVATE" + " KEY";
+      return "-----BEGIN " + label + "-----\n" + body + "\n-----END " + label + "-----\n";
+    } catch (NoSuchAlgorithmException e) {
+      throw new IllegalStateException(e);
+    }
+  }
+
   public static final String CATALOG_NAME = "uc_testcatalog";
   // A fixed 256-bit key, base64-encoded, for server.credential-encryption-key.
   public static final String CREDENTIAL_ENCRYPTION_KEY =
@@ -562,5 +585,26 @@ public class TestUtils {
   public static HttpResponse<String> sendRawGet(
       ServerConfig config, String path, Optional<String> jsonBody) throws Exception {
     return sendRaw(config, "GET", path, jsonBody);
+  }
+
+  /**
+   * An Iceberg append snapshot of schema 0, as a writer commits it to a table at {@code
+   * tableLocation}. Its manifest list is never read, so it need not exist.
+   *
+   * @param tableLocation the location of the table the snapshot belongs to
+   * @param id the snapshot id
+   * @param parentId the id of the parent snapshot, or null for a table's first snapshot
+   * @param sequenceNumber the sequence number the writer assigned
+   * @return the snapshot
+   */
+  public static Snapshot icebergAppendSnapshot(
+      String tableLocation, long id, Long parentId, long sequenceNumber) {
+    String parent = parentId == null ? "" : "\"parent-snapshot-id\": " + parentId + ", ";
+    return SnapshotParser.fromJson(
+        """
+        {"snapshot-id": %d, %s"sequence-number": %d, "timestamp-ms": %d, "schema-id": 0,
+         "summary": {"operation": "append"}, "manifest-list": "%s/metadata/snap-%d.avro"}\
+        """
+            .formatted(id, parent, sequenceNumber, id * 1000, tableLocation, id));
   }
 }

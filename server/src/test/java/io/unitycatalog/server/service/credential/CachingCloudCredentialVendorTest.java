@@ -114,14 +114,13 @@ public class CachingCloudCredentialVendorTest {
   }
 
   /** AWS session credentials as STS returns them; a {@code null} expiry is a static credential. */
-  private static Optional<Credentials> awsCreds(String accessKey, Long expiryEpochMs) {
-    return Optional.of(
-        Credentials.builder()
-            .accessKeyId(accessKey)
-            .secretAccessKey("SK")
-            .sessionToken("TK")
-            .expiration(expiryEpochMs == null ? null : Instant.ofEpochMilli(expiryEpochMs))
-            .build());
+  private static Credentials awsCreds(String accessKey, Long expiryEpochMs) {
+    return Credentials.builder()
+        .accessKeyId(accessKey)
+        .secretAccessKey("SK")
+        .sessionToken("TK")
+        .expiration(expiryEpochMs == null ? null : Instant.ofEpochMilli(expiryEpochMs))
+        .build();
   }
 
   /** Every cloud vends a new, distinct credential on each call, valid for an hour. */
@@ -169,14 +168,18 @@ public class CachingCloudCredentialVendorTest {
     return CredentialContext.create(LOC, privileges, Optional.of(dao));
   }
 
-  /** A context on S3-compatible storage with an {@code s3_compatible} credential. */
-  private static CredentialContext s3CompatibleCtx(String fingerprint, boolean isServerAccess) {
-    return s3CompatibleCtx(
-        fingerprint, isServerAccess, "http://storage.example.com:9000", "us-east-1");
+  /** A context on S3-compatible storage with an {@code s3_compatible_access_key} credential. */
+  private static CredentialContext s3CompatibleCtx(String fingerprint) {
+    return s3CompatibleCtx(fingerprint, "http://storage.example.com:9000", "us-east-1");
   }
 
   private static CredentialContext s3CompatibleCtx(
-      String fingerprint, boolean isServerAccess, String s3Endpoint, String s3Region) {
+      String fingerprint, String s3Endpoint, String s3Region) {
+    return s3CompatibleCtx(fingerprint, s3Endpoint, s3Region, /* isPathStyleAccess= */ true);
+  }
+
+  private static CredentialContext s3CompatibleCtx(
+      String fingerprint, String s3Endpoint, String s3Region, boolean isPathStyleAccess) {
     CredentialDAO dao = mock(CredentialDAO.class);
     when(dao.getCredentialType()).thenReturn(CredentialDAO.CredentialType.S3_COMPATIBLE);
     when(dao.getId()).thenReturn(S3_ACCESS_KEY_ID);
@@ -190,7 +193,22 @@ public class CachingCloudCredentialVendorTest {
         Optional.of(dao),
         Optional.of(s3Endpoint),
         Optional.of(s3Region),
-        isServerAccess);
+        Optional.of(isPathStyleAccess));
+  }
+
+  private static final NormalizedURL GCS_LOC = NormalizedURL.from("gs://bucket/tableG");
+  private static final UUID GCP_KEY_ID = UUID.fromString("00000000-0000-0000-0000-0000000000aa");
+
+  /** A context for a GCP service account key credential. */
+  private static CredentialContext gcpCtx(UUID credentialId, String fingerprint) {
+    CredentialDAO dao = mock(CredentialDAO.class);
+    when(dao.getCredentialType()).thenReturn(CredentialDAO.CredentialType.GCP_SERVICE_ACCOUNT_KEY);
+    when(dao.getId()).thenReturn(credentialId);
+    when(dao.getCredentialFingerprint()).thenReturn(fingerprint);
+    // As the real DAO does for a credential of another type.
+    when(dao.getAwsIamRoleResponse())
+        .thenThrow(new BaseException(ErrorCode.FAILED_PRECONDITION, "not AWS_IAM_ROLE"));
+    return CredentialContext.create(GCS_LOC, READ_ONLY, Optional.of(dao));
   }
 
   private static String accessKey(TemporaryCredentials credentials) {
@@ -223,6 +241,21 @@ public class CachingCloudCredentialVendorTest {
         Arguments.of("no external ID", original, ctx("arn:role/A", null, READ_ONLY)),
         // A READ_ONLY credential must never serve a READ_WRITE request, nor the reverse.
         Arguments.of("privileges", original, ctx("arn:role/A", "external-A", READ_WRITE)),
+        // A replaced key, or another GCP credential, must not be served a token minted for the
+        // previous one.
+        // A token cached for the server's gcs.* settings must not satisfy a stored GCP credential.
+        Arguments.of(
+            "GCP credential instead of gcs.* settings",
+            perBucket("gs://bucket/tableG"),
+            gcpCtx(GCP_KEY_ID, "fingerprint-1")),
+        Arguments.of(
+            "GCP key replaced",
+            gcpCtx(GCP_KEY_ID, "fingerprint-1"),
+            gcpCtx(GCP_KEY_ID, "fingerprint-2")),
+        Arguments.of(
+            "another GCP credential",
+            gcpCtx(GCP_KEY_ID, "fingerprint-1"),
+            gcpCtx(UUID.fromString("00000000-0000-0000-0000-0000000000bb"), "fingerprint-1")),
         Arguments.of(
             "location sharing a prefix",
             perBucket("s3://bucket/data"),
@@ -235,18 +268,31 @@ public class CachingCloudCredentialVendorTest {
             perBucket("s3://bucket/data", "s3://bucket/other")),
         Arguments.of(
             "per-bucket config instead of a credential", original, perBucket(LOC.toString())),
-        // An s3_compatible credential: its stored value, its endpoint, and the region the
-        // storage reports, which can follow the fallback region at the same endpoint.
+        // An s3_compatible_access_key credential: its stored value, its location's endpoint and
+        // addressing style, and the region the storage reports, which can follow the fallback
+        // region at the same endpoint.
         Arguments.of(
-            "s3_compatible value", s3CompatibleCtx("fp-1", false), s3CompatibleCtx("fp-2", false)),
+            "s3_compatible_access_key value", s3CompatibleCtx("fp-1"), s3CompatibleCtx("fp-2")),
         Arguments.of(
             "s3 endpoint",
-            s3CompatibleCtx("fp-1", false, "http://storage-a.example.com:9000", "us-east-1"),
-            s3CompatibleCtx("fp-1", false, "http://storage-b.example.com:9000", "us-east-1")),
+            s3CompatibleCtx("fp-1", "http://storage-a.example.com:9000", "us-east-1"),
+            s3CompatibleCtx("fp-1", "http://storage-b.example.com:9000", "us-east-1")),
         Arguments.of(
             "reported region",
-            s3CompatibleCtx("fp-1", false, "http://storage.example.com:9000", "us-east-1"),
-            s3CompatibleCtx("fp-1", false, "http://storage.example.com:9000", "garage")));
+            s3CompatibleCtx("fp-1", "http://storage.example.com:9000", "us-east-1"),
+            s3CompatibleCtx("fp-1", "http://storage.example.com:9000", "garage")),
+        Arguments.of(
+            "path-style access",
+            s3CompatibleCtx(
+                "fp-1",
+                "http://storage.example.com:9000",
+                "us-east-1",
+                /* isPathStyleAccess= */ true),
+            s3CompatibleCtx(
+                "fp-1",
+                "http://storage.example.com:9000",
+                "us-east-1",
+                /* isPathStyleAccess= */ false)));
   }
 
   /** A READ_ONLY context for {@code location} with no credential DAO (per-bucket config). */
@@ -706,40 +752,5 @@ public class CachingCloudCredentialVendorTest {
   @FunctionalInterface
   private interface ThrowingRunnable {
     void run() throws Exception;
-  }
-
-  @Test
-  public void testS3CompatibleServerAndClientVendsAndVersionsAreCachedApart() {
-    // A server vend of an s3_compatible credential always carries keys, so a client must never be
-    // served it; and any update to the credential can change what is vended.
-    vendDistinctCredentials();
-    CachingCloudCredentialVendor cache = cache();
-    String client = accessKey(cache.vendCredential(s3CompatibleCtx("version-1", false)));
-    String server = accessKey(cache.vendCredential(s3CompatibleCtx("version-1", true)));
-    assertNotEquals(client, server);
-    assertEquals(client, accessKey(cache.vendCredential(s3CompatibleCtx("version-1", false))));
-    assertEquals(server, accessKey(cache.vendCredential(s3CompatibleCtx("version-1", true))));
-
-    String updated = accessKey(cache.vendCredential(s3CompatibleCtx("version-2", false)));
-    assertNotEquals(client, updated);
-    verify(aws, times(3)).vendAwsCredentials(any());
-  }
-
-  @Test
-  public void testAwsIamRoleServerAndClientVendsShareAnEntry() {
-    // Only s3_compatible credentials vend differently to the server, so an IAM role vends once.
-    vendDistinctCredentials();
-    CachingCloudCredentialVendor cache = cache();
-    CredentialContext client = ctx("arn:aws:iam::123456789012:role/r");
-    CredentialContext server =
-        CredentialContext.create(
-            LOC,
-            READ_ONLY,
-            client.getCredentialDAO(),
-            Optional.empty(),
-            Optional.empty(),
-            /* isServerAccess= */ true);
-    assertEquals(accessKey(cache.vendCredential(client)), accessKey(cache.vendCredential(server)));
-    verify(aws, times(1)).vendAwsCredentials(any());
   }
 }

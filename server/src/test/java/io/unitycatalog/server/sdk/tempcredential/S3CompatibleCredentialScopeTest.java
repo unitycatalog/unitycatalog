@@ -23,8 +23,8 @@ import io.unitycatalog.client.model.GenerateTemporaryPathCredential;
 import io.unitycatalog.client.model.GenerateTemporaryTableCredential;
 import io.unitycatalog.client.model.GenerateTemporaryVolumeCredential;
 import io.unitycatalog.client.model.PathOperation;
-import io.unitycatalog.client.model.S3AssumeRole;
-import io.unitycatalog.client.model.S3CompatibleRequest;
+import io.unitycatalog.client.model.S3CompatibleAccessKeyRequest;
+import io.unitycatalog.client.model.S3CompatibleSettings;
 import io.unitycatalog.client.model.TableInfo;
 import io.unitycatalog.client.model.TableOperation;
 import io.unitycatalog.client.model.TableType;
@@ -49,6 +49,7 @@ import java.util.function.Consumer;
 import org.junit.jupiter.api.Assumptions;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.EnumSource;
 import software.amazon.awssdk.auth.credentials.AwsBasicCredentials;
@@ -93,7 +94,7 @@ public class S3CompatibleCredentialScopeTest extends BaseCRUDTest {
   @Override
   protected void setUpProperties() {
     super.setUpProperties();
-    enableS3CompatibleStorage();
+    setCredentialEncryptionKey();
   }
 
   @BeforeEach
@@ -111,19 +112,20 @@ public class S3CompatibleCredentialScopeTest extends BaseCRUDTest {
               new CreateCredentialRequest()
                   .name("scope_credential")
                   .purpose(CredentialPurpose.STORAGE)
-                  .s3Compatible(
-                      new S3CompatibleRequest()
+                  .s3CompatibleAccessKey(
+                      new S3CompatibleAccessKeyRequest()
                           .accessKeyId(storage.accessKeyId())
                           .secretAccessKey(storage.secretAccessKey())
-                          .s3Endpoint(storage.s3Endpoint())
-                          .assumeRole(
-                              new S3AssumeRole().roleArn(storage.roleArn().orElseThrow()))));
+                          .roleArn(storage.roleArn().orElseThrow())));
       new ExternalLocationsApi(apiClient)
           .createExternalLocation(
               new CreateExternalLocation()
                   .name("scope_location")
                   .url("s3://" + BUCKET)
-                  .credentialName("scope_credential"));
+                  .credentialName("scope_credential")
+                  .endpoint(storage.s3Endpoint())
+                  // The harness reaches its storage at 127.0.0.1, so no bucket host name resolves.
+                  .pathStyleAccess(true));
       catalogOperations.createCatalog(new CreateCatalog().name(CATALOG_NAME));
       new SchemasApi(apiClient)
           .createSchema(new CreateSchema().name(SCHEMA_NAME).catalogName(CATALOG_NAME));
@@ -158,7 +160,7 @@ public class S3CompatibleCredentialScopeTest extends BaseCRUDTest {
    * Vends credentials for {@code securable} over the directory {@code name}, creating the table or
    * volume there first.
    */
-  private AwsCredentials vend(Securable securable, String name, boolean isWrite)
+  private TemporaryCredentials vend(Securable securable, String name, boolean isWrite)
       throws ApiException {
     ApiClient apiClient = TestUtils.createApiClient(serverConfig);
     TemporaryCredentials vended =
@@ -202,8 +204,9 @@ public class S3CompatibleCredentialScopeTest extends BaseCRUDTest {
     // A session, not the storage user's own key.
     assertThat(aws.getSessionToken()).isNotBlank();
     assertThat(aws.getAccessKeyId()).isNotEqualTo(storage.accessKeyId());
-    assertThat(aws.getS3Endpoint()).isEqualTo(storage.s3Endpoint());
-    return aws;
+    assertThat(vended.getExternalLocationSettings().getS3Compatible().getEndpoint())
+        .isEqualTo(storage.s3Endpoint());
+    return vended;
   }
 
   private String keyOf(String table, String file) {
@@ -221,12 +224,14 @@ public class S3CompatibleCredentialScopeTest extends BaseCRUDTest {
         .build();
   }
 
-  private static S3Client sessionClient(AwsCredentials vended) {
+  private static S3Client sessionClient(TemporaryCredentials vended) {
+    AwsCredentials aws = vended.getAwsTempCredentials();
+    S3CompatibleSettings s3Compatible = vended.getExternalLocationSettings().getS3Compatible();
     return s3Client(
-        vended.getS3Endpoint(),
-        vended.getS3Region(),
+        s3Compatible.getEndpoint(),
+        s3Compatible.getRegion(),
         AwsSessionCredentials.create(
-            vended.getAccessKeyId(), vended.getSecretAccessKey(), vended.getSessionToken()));
+            aws.getAccessKeyId(), aws.getSecretAccessKey(), aws.getSessionToken()));
   }
 
   private static void assertDenied(Consumer<S3Client> request, S3Client client) {
@@ -316,5 +321,36 @@ public class S3CompatibleCredentialScopeTest extends BaseCRUDTest {
       assertDenied(c -> c.deleteObject(b -> b.bucket(BUCKET).key(keyOf("events", FILE))), client);
     }
     assertThat(exists(keyOf("events", FILE))).isTrue();
+  }
+
+  @Test
+  public void testVolumeCredentialsReadCliEscapedRoot() throws ApiException {
+    createDirectoryWithFile("sales data");
+    createDirectoryWithFile("sales%20data");
+    VolumeInfo volume =
+        new VolumesApi(TestUtils.createApiClient(serverConfig))
+            .createVolume(
+                new CreateVolumeRequestContent()
+                    .catalogName(CATALOG_NAME)
+                    .schemaName(SCHEMA_NAME)
+                    .name("escaped_volume")
+                    .volumeType(VolumeType.EXTERNAL)
+                    .storageLocation(urlOf("sales%20data")));
+    TemporaryCredentials credentials =
+        temporaryCredentialsApi.generateTemporaryVolumeCredentials(
+            new GenerateTemporaryVolumeCredential()
+                .volumeId(volume.getVolumeId())
+                .operation(VolumeOperation.READ_VOLUME));
+    URI file = URI.create(volume.getStorageLocation() + "/").resolve(FILE);
+    org.apache.hadoop.fs.Path path =
+        new org.apache.hadoop.fs.Path(URI.create(file.toString().replace("s3:", "s3a:")));
+    String key = path.toUri().getPath().substring(1);
+    assertThat(key).isEqualTo(keyOf("sales data", FILE));
+    try (S3Client client = sessionClient(credentials)) {
+      assertThat(client.getObjectAsBytes(b -> b.bucket(BUCKET).key(key)).asUtf8String())
+          .isEqualTo("x");
+      assertDenied(
+          c -> c.getObjectAsBytes(b -> b.bucket(BUCKET).key(keyOf("sales%20data", FILE))), client);
+    }
   }
 }

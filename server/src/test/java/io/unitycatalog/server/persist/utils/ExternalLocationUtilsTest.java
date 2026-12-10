@@ -2,28 +2,55 @@ package io.unitycatalog.server.persist.utils;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.junit.jupiter.api.Assumptions.assumeTrue;
+import static org.mockito.Mockito.RETURNS_SELF;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.when;
 
 import io.unitycatalog.server.exception.BaseException;
 import io.unitycatalog.server.exception.ErrorCode;
+import io.unitycatalog.server.model.AwsIamRoleRequest;
+import io.unitycatalog.server.model.CredentialPurpose;
 import io.unitycatalog.server.model.SecurableType;
 import io.unitycatalog.server.persist.ManagedResourceType;
 import io.unitycatalog.server.persist.StorageCleanupTaskRepository;
+import io.unitycatalog.server.persist.dao.CatalogInfoDAO;
+import io.unitycatalog.server.persist.dao.CredentialDAO;
 import io.unitycatalog.server.persist.dao.ExternalLocationDAO;
+import io.unitycatalog.server.persist.dao.IdentifiableDAO;
+import io.unitycatalog.server.persist.dao.MetastoreDAO;
+import io.unitycatalog.server.persist.dao.RegisteredModelInfoDAO;
+import io.unitycatalog.server.persist.dao.SchemaInfoDAO;
+import io.unitycatalog.server.persist.dao.StagingTableDAO;
 import io.unitycatalog.server.persist.dao.StorageCleanupTaskDAO;
+import io.unitycatalog.server.persist.dao.TableInfoDAO;
+import io.unitycatalog.server.persist.dao.VolumeInfoDAO;
 import io.unitycatalog.server.testdatabase.TempDatabase;
 import io.unitycatalog.server.testdatabase.TestDatabase;
 import io.unitycatalog.server.utils.NormalizedURL;
+import java.io.IOException;
+import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.Date;
 import java.util.List;
+import java.util.Locale;
+import java.util.Map;
+import java.util.Optional;
 import java.util.Properties;
 import java.util.UUID;
 import org.hibernate.Session;
 import org.hibernate.SessionFactory;
 import org.hibernate.query.Query;
+import org.hibernate.query.SelectionQuery;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
+import org.junit.jupiter.params.provider.EnumSource;
+import org.junit.jupiter.params.provider.MethodSource;
+import org.junit.jupiter.params.provider.ValueSource;
 
 /**
  * Tests for ExternalLocationUtils including both unit tests for static helper methods and
@@ -62,6 +89,20 @@ public class ExternalLocationUtilsTest {
    * @param urls List of URLs to test
    * @param expectedResult Expected parent paths list
    */
+  private UUID createCredential() {
+    UUID id = UUID.randomUUID();
+    CredentialDAO credential =
+        CredentialDAO.builder()
+            .id(id)
+            .name("storage_" + id)
+            .purpose(CredentialPurpose.STORAGE)
+            .createdAt(new Date())
+            .build();
+    credential.setAwsIamRole(new AwsIamRoleRequest().roleArn("arn:aws:iam::123456789012:role/r"));
+    session.persist(credential);
+    return id;
+  }
+
   private void validateGetParentPathsList(List<String> urls, List<String> expectedResult) {
     for (String url : urls) {
       List<String> parentPathsList =
@@ -92,6 +133,464 @@ public class ExternalLocationUtilsTest {
         .isFalse();
   }
 
+  @ParameterizedTest
+  @ValueSource(strings = {"abfs", "abfss"})
+  public void azureSchemesShareOverlapAndCleanupReservations(String storedScheme) {
+    session.beginTransaction();
+    String stored = storedScheme + "://container@account.dfs.core.windows.net/warehouse/orders";
+    String alias =
+        (storedScheme.equals("abfs") ? "abfss" : "abfs")
+            + "://container@account.dfs.core.windows.net/warehouse/orders";
+    TableInfoDAO table =
+        TableInfoDAO.builder()
+            .id(UUID.randomUUID())
+            .name("orders")
+            .type("MANAGED")
+            .dataSourceFormat("ICEBERG")
+            .registrationStorageRoot(stored.substring(0, stored.lastIndexOf('/')))
+            .url(stored)
+            .build();
+    session.persist(table);
+    for (String path :
+        List.of(alias, alias + "/data", alias.substring(0, alias.lastIndexOf('/')))) {
+      NormalizedURL location = NormalizedURL.from(path);
+      assertThat(
+              ExternalLocationUtils.<TableInfoDAO>getEntityDAOsWithURLOverlap(
+                  session, location, SecurableType.TABLE, 1, true, true, true))
+          .extracting(TableInfoDAO::getId)
+          .containsExactly(table.getId());
+      assertInvalidRegistrationOverlap(location);
+    }
+    assertThat(
+            ExternalLocationUtils.stillCovers(
+                NormalizedURL.from(stored), NormalizedURL.from(alias)))
+        .isTrue();
+    assertThat(
+            ExternalLocationUtils.stillCovers(
+                NormalizedURL.from(stored), NormalizedURL.from(alias + "/data")))
+        .isTrue();
+    assertThat(
+            ExternalLocationUtils.stillCovers(
+                NormalizedURL.from(stored), NormalizedURL.from(alias + "-sibling")))
+        .isFalse();
+
+    session.remove(table);
+    StorageCleanupTaskDAO task =
+        new StorageCleanupTaskRepository(sessionFactory)
+            .create(session, ManagedResourceType.REGISTERED_TABLE, table.getId(), "orders", stored);
+    for (boolean completed : List.of(false, true)) {
+      if (completed) {
+        task.setCompletedAt(new Date());
+      }
+      NormalizedURL location = NormalizedURL.from(alias);
+      assertThat(ExternalLocationUtils.hasPendingCleanupOverlap(session, location))
+          .isEqualTo(!completed);
+      assertInvalidRegistrationOverlap(location);
+    }
+    for (String path : List.of(alias + "-sibling", alias.replace("container@", "other@"))) {
+      NormalizedURL location = NormalizedURL.from(path);
+      assertThat(ExternalLocationUtils.hasPendingCleanupOverlap(session, location)).isFalse();
+      ExternalLocationUtils.validateNotOverlapWithRegisteredTables(session, location);
+    }
+  }
+
+  private void assertInvalidRegistrationOverlap(NormalizedURL location) {
+    assertThatThrownBy(
+            () -> ExternalLocationUtils.validateNotOverlapWithRegisteredTables(session, location))
+        .isInstanceOfSatisfying(
+            BaseException.class,
+            failure -> {
+              assertThat(failure.getErrorCode()).isEqualTo(ErrorCode.INVALID_ARGUMENT);
+              assertThat(failure).hasMessageContaining("overlaps a registered managed table");
+            });
+  }
+
+  @ParameterizedTest
+  @CsvSource({
+    "table,abfs,orders%2Dcurrent",
+    "table,abfss,%6frders-current",
+    "volume,abfss,orders%2dcurrent",
+    "model,abfs,orders-current%2Fdata",
+    "staging,abfss,orders%2Dcurrent",
+    "catalog,abfs,orders%2Dcurrent",
+    "schema,abfss,orders%2Dcurrent",
+    "location,abfs,orders%2Dcurrent",
+    "pending,abfss,orders%2Dcurrent",
+    "completed,abfs,orders%2Dcurrent"
+  })
+  public void registrationRejectsLegacyAzureStorageAliases(
+      String kind, String scheme, String leaf) {
+    session.beginTransaction();
+    String root = "abfss://container@account.dfs.core.windows.net/warehouse";
+    session.persist(
+        ExternalLocationDAO.builder()
+            .id(UUID.randomUUID())
+            .name("warehouse")
+            .url(root)
+            .credentialId(createCredential())
+            .build());
+    UUID id = UUID.randomUUID();
+    String stored = root.replace("abfss:", scheme + ":") + "/" + leaf;
+    IdentifiableDAO occupied =
+        switch (kind) {
+          case "table" -> TableInfoDAO.builder().id(id).name("occupied").url(stored).build();
+          case "volume" ->
+              VolumeInfoDAO.builder()
+                  .id(id)
+                  .name("occupied")
+                  .storageLocation(stored)
+                  .createdAt(new Date())
+                  .build();
+          case "model" ->
+              RegisteredModelInfoDAO.builder()
+                  .id(id)
+                  .name("occupied")
+                  .url(stored)
+                  .createdAt(new Date())
+                  .build();
+          case "staging" -> {
+            StagingTableDAO staging =
+                StagingTableDAO.builder().id(id).name("occupied").stagingLocation(stored).build();
+            staging.setDefaultFields();
+            yield staging;
+          }
+          case "catalog" ->
+              CatalogInfoDAO.builder()
+                  .id(id)
+                  .name("occupied")
+                  .storageLocation(stored)
+                  .createdAt(new Date())
+                  .build();
+          case "schema" ->
+              SchemaInfoDAO.builder()
+                  .id(id)
+                  .name("occupied")
+                  .storageLocation(stored)
+                  .createdAt(new Date())
+                  .build();
+          case "location" ->
+              ExternalLocationDAO.builder()
+                  .id(id)
+                  .name("occupied")
+                  .url(stored)
+                  .credentialId(createCredential())
+                  .build();
+          default -> {
+            StorageCleanupTaskDAO task =
+                new StorageCleanupTaskRepository(sessionFactory)
+                    .create(session, ManagedResourceType.REGISTERED_TABLE, id, "occupied", stored);
+            if (kind.equals("completed")) {
+              task.setCompletedAt(new Date());
+            }
+            yield task;
+          }
+        };
+    session.persist(occupied);
+    var parents =
+        new RepositoryUtils.CatalogAndSchemaDao(
+            CatalogInfoDAO.builder().id(UUID.randomUUID()).build(),
+            SchemaInfoDAO.builder().id(UUID.randomUUID()).build());
+    for (String path :
+        List.of(
+            root + "/orders-current",
+            root + "/orders-current/data",
+            root + "/orders-current/data/metadata/v1.metadata.json")) {
+      assertThatThrownBy(
+              () ->
+                  ExternalLocationUtils.resolveRegistrationStorage(
+                      session,
+                      parents,
+                      NormalizedURL.from(path),
+                      Optional.empty(),
+                      Optional.empty()))
+          .isInstanceOfSatisfying(
+              BaseException.class,
+              failure -> assertThat(failure.getErrorCode()).isEqualTo(ErrorCode.INVALID_ARGUMENT))
+          .hasMessageContaining("storage alias");
+    }
+    assertThat(
+            ExternalLocationUtils.resolveRegistrationStorage(
+                    session,
+                    parents,
+                    NormalizedURL.from(root + "/orders-current-sibling"),
+                    Optional.empty(),
+                    Optional.empty())
+                .location())
+        .isEqualTo(NormalizedURL.from(root));
+    assertThat(
+            ExternalLocationUtils.resolveRegistrationStorage(
+                    session,
+                    parents,
+                    NormalizedURL.from(root + "/orders%252Dcurrent"),
+                    Optional.empty(),
+                    Optional.empty())
+                .location())
+        .isEqualTo(NormalizedURL.from(root));
+  }
+
+  @ParameterizedTest
+  @ValueSource(strings = {"case", "symlink"})
+  public void localAliasesReserveRegisteredStorageAndCleanup(String kind) throws Exception {
+    Path parent = Files.createDirectory(tempDir.resolve("CaseStorage"));
+    Path directory = Files.createDirectory(parent.resolve("Orders"));
+    Path aliasParent = tempDir.resolve(kind.equals("case") ? "casestorage" : "alias");
+    if (kind.equals("case")) {
+      assumeTrue(
+          Files.exists(aliasParent) && Files.isSameFile(parent, aliasParent),
+          "Requires a case-insensitive filesystem");
+    } else {
+      Files.createSymbolicLink(aliasParent, parent);
+    }
+    session.beginTransaction();
+    TableInfoDAO table =
+        TableInfoDAO.builder()
+            .id(UUID.randomUUID())
+            .name("orders")
+            .type("MANAGED")
+            .dataSourceFormat("ICEBERG")
+            .registrationStorageRoot(NormalizedURL.from(parent.toUri()).toString())
+            .url(NormalizedURL.from(directory.toUri()).toString())
+            .build();
+    session.persist(table);
+    String aliasName = kind.equals("case") ? "orders" : "Orders";
+    List<NormalizedURL> aliases =
+        List.of(
+            NormalizedURL.from(aliasParent.resolve(aliasName).toUri()),
+            NormalizedURL.from(aliasParent.resolve(aliasName + "/not-created/data").toUri()),
+            NormalizedURL.from(aliasParent.toUri()));
+    aliases.forEach(this::assertInvalidRegistrationOverlap);
+    ExternalLocationUtils.validateNotOverlapWithRegisteredTables(
+        session, NormalizedURL.from(aliasParent.resolve("orders-sibling").toUri()));
+    session.remove(table);
+    StorageCleanupTaskDAO task =
+        new StorageCleanupTaskRepository(sessionFactory)
+            .create(
+                session,
+                ManagedResourceType.REGISTERED_TABLE,
+                table.getId(),
+                "orders",
+                table.getUrl());
+    aliases.forEach(this::assertInvalidRegistrationOverlap);
+    aliases.forEach(
+        alias ->
+            assertPendingCleanupDenied(
+                () -> externalLocationUtils.getMapResourceIdsForPath(session, alias)));
+    task.setCompletedAt(new Date());
+    aliases.forEach(this::assertInvalidRegistrationOverlap);
+    aliases.forEach(
+        alias ->
+            assertPendingCleanupDenied(
+                () -> externalLocationUtils.getMapResourceIdsForPath(session, alias)));
+    Files.delete(directory);
+    aliases.forEach(this::assertInvalidRegistrationOverlap);
+  }
+
+  @Test
+  public void localStorageOverlapPreservesDistinctExistingDirectories() throws Exception {
+    Path first = Files.createDirectory(tempDir.resolve("CasePath"));
+    Path second = Files.createDirectories(tempDir.resolve("casepath"));
+    assertThat(LocalStorageLocationValidator.storagePathsOverlap(first, second))
+        .isEqualTo(Files.isSameFile(first, second));
+    assertThat(
+            LocalStorageLocationValidator.storagePathsOverlap(
+                first, tempDir.resolve("unrelated/not-created")))
+        .isFalse();
+    assertThat(
+            LocalStorageLocationValidator.storagePathsOverlap(
+                tempDir.resolve("Missing/child"), tempDir.resolve("missing")))
+        .isTrue();
+  }
+
+  @Test
+  public void localStorageOverlapFailsClosedWhenIdentityCannotBeRead() throws Exception {
+    Path unreadable = mock(Path.class);
+    when(unreadable.toRealPath()).thenThrow(new IOException("Read failed"));
+    assertThatThrownBy(() -> LocalStorageLocationValidator.storagePathsOverlap(unreadable, tempDir))
+        .isInstanceOfSatisfying(
+            BaseException.class,
+            failure -> {
+              assertThat(failure.getErrorCode()).isEqualTo(ErrorCode.INTERNAL);
+              assertThat(failure)
+                  .hasMessageContaining("Cannot resolve local storage path")
+                  .hasCauseInstanceOf(IOException.class);
+            });
+  }
+
+  @ParameterizedTest
+  @ValueSource(strings = {"table", "model"})
+  public void registrationCannotContainDefaultAllocationStorage(String kind) {
+    session.beginTransaction();
+    session.persist(
+        ExternalLocationDAO.builder()
+            .id(UUID.randomUUID())
+            .name("warehouse")
+            .url("s3://bucket")
+            .credentialId(createCredential())
+            .build());
+    var parents =
+        new RepositoryUtils.CatalogAndSchemaDao(
+            CatalogInfoDAO.builder().id(UUID.randomUUID()).build(),
+            SchemaInfoDAO.builder().id(UUID.randomUUID()).build());
+    NormalizedURL root = NormalizedURL.from("s3://bucket/warehouse");
+    Optional<NormalizedURL> tableRoot = kind.equals("table") ? Optional.of(root) : Optional.empty();
+    Optional<NormalizedURL> modelRoot = kind.equals("model") ? Optional.of(root) : Optional.empty();
+    for (String path : List.of("s3://bucket", root.toString(), root + "/__unitystorage")) {
+      assertThatThrownBy(
+              () ->
+                  ExternalLocationUtils.resolveRegistrationStorage(
+                      session, parents, NormalizedURL.from(path), tableRoot, modelRoot))
+          .isInstanceOfSatisfying(
+              BaseException.class,
+              failure -> {
+                assertThat(failure.getErrorCode()).isEqualTo(ErrorCode.INVALID_ARGUMENT);
+                assertThat(failure)
+                    .hasMessageContaining(
+                        "must not contain or equal a shared managed storage directory");
+              });
+    }
+    assertThat(
+            ExternalLocationUtils.resolveRegistrationStorage(
+                    session, parents, NormalizedURL.from(root + "/imported"), tableRoot, modelRoot)
+                .location())
+        .isEqualTo(NormalizedURL.from("s3://bucket"));
+  }
+
+  @ParameterizedTest
+  @ValueSource(strings = {"default", "catalog", "schema"})
+  public void registrationReservesLocalSharedDirectoriesWithoutAllocationRows(String owner)
+      throws Exception {
+    session.beginTransaction();
+    Path managedDirectory = Files.createDirectory(tempDir.resolve("__unitystorage"));
+    NormalizedURL managedRoot = NormalizedURL.from(managedDirectory.toUri());
+    CatalogInfoDAO catalog = CatalogInfoDAO.builder().id(UUID.randomUUID()).build();
+    SchemaInfoDAO schema = SchemaInfoDAO.builder().id(UUID.randomUUID()).build();
+    if (owner.equals("catalog")) {
+      catalog.setStorageLocation(managedRoot.toString());
+    } else if (owner.equals("schema")) {
+      schema.setStorageLocation(managedRoot.toString());
+    }
+    var parents = new RepositoryUtils.CatalogAndSchemaDao(catalog, schema);
+    Optional<NormalizedURL> defaultRoot =
+        owner.equals("default")
+            ? Optional.of(NormalizedURL.from(tempDir.toUri()))
+            : Optional.empty();
+    for (String segment : List.of("tables", "volumes", "models", "catalogs", "schemas")) {
+      Path reserved = Files.createDirectory(managedDirectory.resolve(segment));
+      Path alias =
+          Files.createDirectories(managedDirectory.resolve(segment.toUpperCase(Locale.ROOT)));
+      for (Path spelling : List.of(reserved, alias)) {
+        boolean isReserved = Files.isSameFile(reserved, spelling);
+        for (Path path : List.of(spelling, spelling.resolve("child"))) {
+          if (isReserved) {
+            assertThatThrownBy(
+                    () ->
+                        ExternalLocationUtils.resolveRegistrationStorage(
+                            session,
+                            parents,
+                            NormalizedURL.from(path.toUri()),
+                            defaultRoot,
+                            Optional.empty()))
+                .isInstanceOfSatisfying(
+                    BaseException.class,
+                    failure -> {
+                      assertThat(failure.getErrorCode()).isEqualTo(ErrorCode.INVALID_ARGUMENT);
+                      assertThat(failure).hasMessageContaining("shared managed storage directory");
+                    });
+          } else {
+            assertThat(
+                    ExternalLocationUtils.resolveRegistrationStorage(
+                            session,
+                            parents,
+                            NormalizedURL.from(path.toUri()),
+                            defaultRoot,
+                            Optional.empty())
+                        .location())
+                .isEqualTo(managedRoot);
+          }
+        }
+      }
+    }
+    assertThat(
+            ExternalLocationUtils.resolveRegistrationStorage(
+                    session,
+                    parents,
+                    NormalizedURL.from(managedDirectory.resolve("tables-sibling").toUri()),
+                    defaultRoot,
+                    Optional.empty())
+                .location())
+        .isEqualTo(managedRoot);
+  }
+
+  @ParameterizedTest
+  @ValueSource(strings = {"table", "model"})
+  public void registrationRejectsCaseAliasesOfDefaultAllocationStorage(String kind)
+      throws Exception {
+    Path managedDirectory = Files.createDirectory(tempDir.resolve("__unitystorage"));
+    Path alias = tempDir.resolve("__UNITYSTORAGE");
+    assumeTrue(
+        Files.exists(alias) && Files.isSameFile(managedDirectory, alias),
+        "Requires a case-insensitive filesystem");
+    session.beginTransaction();
+    var parents =
+        new RepositoryUtils.CatalogAndSchemaDao(
+            CatalogInfoDAO.builder().id(UUID.randomUUID()).build(),
+            SchemaInfoDAO.builder().id(UUID.randomUUID()).build());
+    NormalizedURL root = NormalizedURL.from(tempDir.toUri());
+    Optional<NormalizedURL> tableRoot = kind.equals("table") ? Optional.of(root) : Optional.empty();
+    Optional<NormalizedURL> modelRoot = kind.equals("model") ? Optional.of(root) : Optional.empty();
+    for (Path path : List.of(alias, alias.resolve("child"))) {
+      assertThatThrownBy(
+              () ->
+                  ExternalLocationUtils.resolveRegistrationStorage(
+                      session, parents, NormalizedURL.from(path.toUri()), tableRoot, modelRoot))
+          .isInstanceOfSatisfying(
+              BaseException.class,
+              failure -> {
+                assertThat(failure.getErrorCode()).isEqualTo(ErrorCode.INVALID_ARGUMENT);
+                assertThat(failure).hasMessageContaining("shared managed storage directory");
+              });
+    }
+  }
+
+  @ParameterizedTest
+  @MethodSource("io.unitycatalog.server.persist.utils.RepositoryUtilsTest#lockAcquisitionFailures")
+  @SuppressWarnings("unchecked")
+  public void storageLockFailureIsRetryable(RuntimeException lockFailure) {
+    Session lockedSession = mock();
+    SelectionQuery<MetastoreDAO> query = mock(SelectionQuery.class, RETURNS_SELF);
+    when(lockedSession.createSelectionQuery("FROM MetastoreDAO ORDER BY id", MetastoreDAO.class))
+        .thenReturn(query);
+    when(query.getSingleResultOrNull()).thenThrow(lockFailure);
+    assertThatThrownBy(() -> ExternalLocationUtils.lockStorageAllocation(lockedSession))
+        .isInstanceOfSatisfying(
+            BaseException.class,
+            failure -> {
+              assertThat(failure.getErrorCode()).isEqualTo(ErrorCode.UNAVAILABLE);
+              assertThat(failure.getErrorCode().getHttpStatus().code()).isEqualTo(503);
+              assertThat(failure)
+                  .hasCause(lockFailure)
+                  .hasMessage(
+                      "Concurrent modification in progress on managed storage; retry the request.");
+            });
+  }
+
+  @Test
+  public void storageLockUsesOneDeterministicRowAndRequiresInitialization() {
+    session.beginTransaction();
+    assertThatThrownBy(() -> ExternalLocationUtils.lockStorageAllocation(session))
+        .isInstanceOfSatisfying(
+            BaseException.class,
+            e -> {
+              assertThat(e.getErrorCode()).isEqualTo(ErrorCode.FAILED_PRECONDITION);
+              assertThat(e).hasMessageContaining("metastore must be initialized");
+            });
+    session.persist(MetastoreDAO.builder().id(UUID.randomUUID()).build());
+    session.persist(MetastoreDAO.builder().id(UUID.randomUUID()).build());
+    session.flush();
+    ExternalLocationUtils.lockStorageAllocation(session);
+    session.getTransaction().rollback();
+  }
+
   @Test
   public void testPendingCleanupIsRejectedBeforePathFallback() {
     session.beginTransaction();
@@ -100,7 +599,7 @@ public class ExternalLocationUtilsTest {
             .id(UUID.randomUUID())
             .name("external")
             .url("s3://bucket/external")
-            .credentialId(UUID.randomUUID())
+            .credentialId(createCredential())
             .build();
     session.persist(externalLocation);
     StorageCleanupTaskDAO task = createCleanupTask("s3://bucket/external/deleted");
@@ -127,6 +626,295 @@ public class ExternalLocationUtilsTest {
     assertThat(externalLocationUtils.getMapResourceIdsForPath(releasedPath))
         .containsOnlyKeys(SecurableType.EXTERNAL_LOCATION)
         .containsEntry(SecurableType.EXTERNAL_LOCATION, externalLocation.getId());
+  }
+
+  @ParameterizedTest
+  @ValueSource(strings = {"TABLE", "VOLUME", "MODEL_VERSION"})
+  public void pendingCleanupAllowsDisjointRawStorageRoot(String resourceType) {
+    NormalizedURL root = NormalizedURL.from("s3://bucket/warehouse");
+    session.beginTransaction();
+    new StorageCleanupTaskRepository(sessionFactory)
+        .create(
+            session,
+            ManagedResourceType.valueOf(resourceType),
+            UUID.randomUUID(),
+            "pending",
+            root + "/retired");
+    session.getTransaction().commit();
+    assertThat(externalLocationUtils.getMapResourceIdsForPath(root, true)).isEmpty();
+    session.beginTransaction();
+    ExternalLocationUtils.validateNotOverlapWithRegisteredTables(
+        session, NormalizedURL.from(root + "/__unitystorage/catalogs/" + UUID.randomUUID()));
+    session.getTransaction().commit();
+    assertPendingCleanupDenied(() -> externalLocationUtils.validatePathAccess(root));
+  }
+
+  @ParameterizedTest
+  @ValueSource(strings = {"abfs", "abfss"})
+  public void storedAzurePercentPathsResolveForPathAccess(String scheme) {
+    String url = scheme + "://container@account.dfs.core.windows.net/legacy%20root";
+    session.beginTransaction();
+    session.persist(
+        ExternalLocationDAO.builder()
+            .id(UUID.randomUUID())
+            .name("legacy")
+            .url(url)
+            .credentialId(createCredential())
+            .build());
+    session.getTransaction().commit();
+    assertThat(externalLocationUtils.getMapResourceIdsForPath(NormalizedURL.from(url + "/table")))
+        .containsOnlyKeys(SecurableType.EXTERNAL_LOCATION);
+  }
+
+  @ParameterizedTest
+  @CsvSource({"abfs,abfss,", "abfs,abfss,/nested", "abfs,abfs,/nested", "abfss,abfss,/nested"})
+  public void storedAzureOverlapsRequireReconciliationBeforeStartup(
+      String firstScheme, String secondScheme, String nested) {
+    UUID credentialId = UUID.randomUUID();
+    UUID duplicateId = UUID.randomUUID();
+    String suffix = "://container@account.dfs.core.windows.net/root";
+    session.beginTransaction();
+    CredentialDAO credential =
+        CredentialDAO.builder()
+            .id(credentialId)
+            .name("credential")
+            .purpose(CredentialPurpose.STORAGE)
+            .createdAt(new Date())
+            .build();
+    credential.setAwsIamRole(new AwsIamRoleRequest().roleArn("arn:aws:iam::123456789012:role/r"));
+    session.persist(credential);
+    session.persist(
+        ExternalLocationDAO.builder()
+            .id(UUID.randomUUID())
+            .name("azure_plain")
+            .url(firstScheme + suffix)
+            .credentialId(credentialId)
+            .build());
+    session.persist(
+        ExternalLocationDAO.builder()
+            .id(duplicateId)
+            .name("azure_tls")
+            .url(secondScheme + suffix + (nested == null ? "" : nested))
+            .credentialId(credentialId)
+            .build());
+    session.getTransaction().commit();
+
+    assertThatThrownBy(externalLocationUtils::validateStoredAzureLocations)
+        .isInstanceOfSatisfying(
+            BaseException.class,
+            failure -> assertThat(failure.getErrorCode()).isEqualTo(ErrorCode.FAILED_PRECONDITION))
+        .hasMessageContaining("azure_plain", "azure_tls", "reconcile");
+    session.beginTransaction();
+    session.remove(session.get(ExternalLocationDAO.class, duplicateId));
+    session.getTransaction().commit();
+    externalLocationUtils.validateStoredAzureLocations();
+    for (String scheme : List.of("abfs", "abfss")) {
+      assertThat(
+              externalLocationUtils
+                  .getExternalLocationCredentialForPath(
+                      NormalizedURL.from(scheme + suffix + "/table"))
+                  .orElseThrow()
+                  .credential()
+                  .getId())
+          .isEqualTo(credentialId);
+    }
+  }
+
+  @ParameterizedTest
+  @ValueSource(
+      strings = {
+        "s3://bucket",
+        "gs://bucket",
+        "abfs://c@a.dfs.core.windows.net",
+        "abfss://c@a.dfs.core.windows.net"
+      })
+  public void registrationRejectsAmbiguousCloudUris(String storage) {
+    for (String suffix : List.of("/orders?query=1", "/orders#fragment")) {
+      NormalizedURL path = NormalizedURL.from(storage + "/root" + suffix);
+      for (Runnable operation : List.<Runnable>of(path::validateNewCloudStoragePath)) {
+        assertThatThrownBy(operation::run)
+            .isInstanceOfSatisfying(
+                BaseException.class,
+                e -> assertThat(e.getErrorCode()).isEqualTo(ErrorCode.INVALID_ARGUMENT))
+            .hasMessageContaining("must not contain a query or a fragment");
+      }
+    }
+  }
+
+  @ParameterizedTest
+  @ValueSource(
+      strings = {
+        "s3://bucket",
+        "gs://bucket",
+        "abfs://c@a.dfs.core.windows.net",
+        "abfss://c@a.dfs.core.windows.net"
+      })
+  public void storedCloudRootsRetainTheirSpellingForResourceLookup(String storage) {
+    for (String suffix :
+        List.of("?query=1", "#fragment", "/a%2Db", "/a%2db", "/%2520", "/caf%c3%a9", "/café")) {
+      UUID id = UUID.randomUUID();
+      String url = storage + "/root_" + id + suffix;
+      session.beginTransaction();
+      UUID credentialId = createCredential();
+      session.persist(
+          ExternalLocationDAO.builder()
+              .id(id)
+              .name("location_" + id)
+              .url(url)
+              .credentialId(credentialId)
+              .build());
+      session.getTransaction().commit();
+      for (boolean isStorageRoot : List.of(false, true)) {
+        assertThat(
+                externalLocationUtils.getMapResourceIdsForPath(
+                    NormalizedURL.from(url), isStorageRoot))
+            .containsExactlyEntriesOf(Map.of(SecurableType.EXTERNAL_LOCATION, id));
+      }
+      if (suffix.startsWith("/")) {
+        NormalizedURL path = NormalizedURL.from(url);
+        path.validateCloudStoragePath();
+        externalLocationUtils.validatePathAccess(path);
+      }
+    }
+  }
+
+  @ParameterizedTest
+  @CsvSource({
+    "abfss,false,false",
+    "abfss,false,true",
+    "abfss,true,false",
+    "abfss,true,true",
+    "s3,false,false",
+    "s3,false,true",
+    "s3,true,false",
+    "s3,true,true",
+    "gs,false,false",
+    "gs,false,true",
+    "gs,true,false",
+    "gs,true,true"
+  })
+  public void decodedCloudSpellingCannotSkipRegisteredStorageOrRetiredReservations(
+      String scheme, boolean retired, boolean escapedResource) {
+    String root =
+        scheme.equals("abfss")
+            ? "abfss://container@account.dfs.core.windows.net/warehouse"
+            : scheme + "://bucket/warehouse";
+    String table = root + (escapedResource ? "/orders%2Dcurrent" : "/orders-current");
+    UUID id = UUID.randomUUID();
+    session.beginTransaction();
+    UUID credentialId = createCredential();
+    session.persist(
+        ExternalLocationDAO.builder()
+            .id(UUID.randomUUID())
+            .name("warehouse")
+            .url(root)
+            .credentialId(credentialId)
+            .build());
+    if (retired) {
+      new StorageCleanupTaskRepository(sessionFactory)
+          .create(session, ManagedResourceType.REGISTERED_TABLE, id, "orders", table);
+    } else {
+      UUID catalogId = UUID.randomUUID();
+      UUID schemaId = UUID.randomUUID();
+      session.persist(
+          CatalogInfoDAO.builder().id(catalogId).name("cat").createdAt(new Date()).build());
+      session.persist(
+          SchemaInfoDAO.builder()
+              .id(schemaId)
+              .catalogId(catalogId)
+              .name("sch")
+              .createdAt(new Date())
+              .build());
+      session.persist(
+          TableInfoDAO.builder()
+              .id(id)
+              .schemaId(schemaId)
+              .name("orders")
+              .type("MANAGED")
+              .dataSourceFormat("ICEBERG")
+              .registrationStorageRoot(root)
+              .url(table)
+              .createdAt(new Date())
+              .build());
+    }
+    session.getTransaction().commit();
+
+    NormalizedURL storedSpelling =
+        NormalizedURL.from(
+            root + (escapedResource ? "/orders-current/data" : "/orders%2Dcurrent/data"));
+    storedSpelling.validateCloudStoragePath();
+    assertThatThrownBy(() -> externalLocationUtils.validatePathAccess(storedSpelling))
+        .isInstanceOfSatisfying(
+            BaseException.class,
+            e -> assertThat(e.getErrorCode()).isEqualTo(ErrorCode.PERMISSION_DENIED))
+        .hasMessageContaining(retired ? "storage cleanup" : "different storage resource");
+  }
+
+  @ParameterizedTest
+  @ValueSource(strings = {"s3://bucket", "gs://bucket"})
+  public void percentObjectKeysUseDecodedPolicyIdentityForReservations(String storage) {
+    session.beginTransaction();
+    String root = storage + "/warehouse/sales%20data/value=%2F%25";
+    TableInfoDAO table =
+        TableInfoDAO.builder()
+            .id(UUID.randomUUID())
+            .name("orders")
+            .type("MANAGED")
+            .dataSourceFormat("ICEBERG")
+            .registrationStorageRoot(storage + "/warehouse")
+            .url(root)
+            .build();
+    session.persist(table);
+    for (String path : List.of(root, root + "/data", root.replace("%2F", "/"))) {
+      assertInvalidRegistrationOverlap(NormalizedURL.from(path));
+    }
+    for (String path : List.of(root.replace("%20", "%2520"), root + "-sibling")) {
+      ExternalLocationUtils.validateNotOverlapWithRegisteredTables(
+          session, NormalizedURL.from(path));
+    }
+  }
+
+  @Test
+  public void completedReservationAllowsLifecycleAndDisjointNamespaceAllocation() {
+    session.beginTransaction();
+    ExternalLocationDAO external =
+        ExternalLocationDAO.builder()
+            .id(UUID.randomUUID())
+            .name("warehouse")
+            .url("s3://bucket/warehouse")
+            .credentialId(createCredential())
+            .build();
+    session.persist(external);
+    StorageCleanupTaskDAO task =
+        new StorageCleanupTaskRepository(sessionFactory)
+            .create(
+                session,
+                ManagedResourceType.REGISTERED_TABLE,
+                UUID.randomUUID(),
+                "orders",
+                external.getUrl() + "/orders");
+    task.setCompletedAt(new Date());
+    session.getTransaction().commit();
+    NormalizedURL root = NormalizedURL.from(external.getUrl());
+    NormalizedURL retired = NormalizedURL.from(task.getStorageLocation());
+    assertThat(externalLocationUtils.getMapResourceIdsForPath(root, true))
+        .containsEntry(SecurableType.EXTERNAL_LOCATION, external.getId());
+    for (String path : List.of(retired.toString(), retired + "/child")) {
+      assertPendingCleanupDenied(
+          () -> externalLocationUtils.getMapResourceIdsForPath(NormalizedURL.from(path), true));
+    }
+    // The same parent must still refuse broad read/write path credentials.
+    assertPendingCleanupDenied(() -> externalLocationUtils.getMapResourceIdsForPath(root));
+    session.beginTransaction();
+    assertThat(ExternalLocationUtils.hasPendingCleanupOverlap(session, root)).isFalse();
+    assertThat(ExternalLocationUtils.findLocationUse(session, root).inUse()).isFalse();
+    ExternalLocationUtils.validateExternalLocationNotInUse(session, root);
+    ExternalLocationUtils.validateNotOverlapWithRegisteredTables(
+        session, NormalizedURL.from(root + "/__unitystorage/catalogs/" + UUID.randomUUID()));
+    assertThatThrownBy(
+            () -> ExternalLocationUtils.validateNotOverlapWithRegisteredTables(session, retired))
+        .isInstanceOf(BaseException.class)
+        .hasMessageContaining("retired");
   }
 
   @Test
@@ -169,6 +957,75 @@ public class ExternalLocationUtilsTest {
     }
   }
 
+  @ParameterizedTest
+  @EnumSource(ManagedResourceType.class)
+  public void azureCleanupUsesDecodedPathsForEveryPendingResource(ManagedResourceType type) {
+    String root = "abfss://container@account.dfs.core.windows.net";
+    session.beginTransaction();
+    StorageCleanupTaskDAO task =
+        new StorageCleanupTaskRepository(sessionFactory)
+            .create(session, type, UUID.randomUUID(), "orders", root + "/ware%2Dhouse/retired");
+    session.getTransaction().commit();
+
+    for (String scheme : List.of("abfs", "abfss")) {
+      String parent = root.replace("abfss:", scheme + ":") + "/ware-house";
+      for (String path : List.of(parent, parent + "/retired", parent + "/retired/data")) {
+        NormalizedURL location = NormalizedURL.from(path);
+        assertPendingCleanupDenied(() -> externalLocationUtils.validatePathAccess(location));
+        session.beginTransaction();
+        assertThat(ExternalLocationUtils.hasPendingCleanupOverlap(session, location)).isTrue();
+        session.getTransaction().commit();
+        if (!path.equals(parent)) {
+          assertPendingCleanupDenied(
+              () -> externalLocationUtils.getMapResourceIdsForPath(location, true));
+        }
+      }
+      assertThat(externalLocationUtils.getMapResourceIdsForPath(NormalizedURL.from(parent), true))
+          .isEmpty();
+      assertThat(
+              externalLocationUtils.getMapResourceIdsForPath(
+                  NormalizedURL.from(parent + "-sibling")))
+          .isEmpty();
+    }
+    session.beginTransaction();
+    if (type == ManagedResourceType.REGISTERED_TABLE) {
+      task.setCompletedAt(new Date());
+      session.merge(task);
+    } else {
+      session.remove(task);
+    }
+    session.getTransaction().commit();
+    NormalizedURL location = NormalizedURL.from(root + "/ware-house");
+    if (type == ManagedResourceType.REGISTERED_TABLE) {
+      assertPendingCleanupDenied(() -> externalLocationUtils.validatePathAccess(location));
+    } else {
+      externalLocationUtils.validatePathAccess(location);
+    }
+    session.beginTransaction();
+    assertThat(ExternalLocationUtils.hasPendingCleanupOverlap(session, location)).isFalse();
+    session.getTransaction().commit();
+  }
+
+  @Test
+  public void azureRegisteredTableAliasesBlockLaterAllocations() {
+    String root = "abfss://container@account.dfs.core.windows.net";
+    session.beginTransaction();
+    session.persist(
+        TableInfoDAO.builder()
+            .id(UUID.randomUUID())
+            .name("adopted")
+            .type("MANAGED")
+            .dataSourceFormat("ICEBERG")
+            .registrationStorageRoot(root)
+            .url(root + "/ware%2Dhouse/retired")
+            .build());
+    for (String path : List.of("/ware-house", "/ware-house/retired", "/ware-house/retired/data")) {
+      assertInvalidRegistrationOverlap(NormalizedURL.from(root + path));
+    }
+    ExternalLocationUtils.validateNotOverlapWithRegisteredTables(
+        session, NormalizedURL.from(root + "/ware-house-sibling"));
+  }
+
   @Test
   public void testLocalRootSubdirectoryQueryExcludesRootItself() {
     session.beginTransaction();
@@ -179,7 +1036,7 @@ public class ExternalLocationUtilsTest {
               .id(UUID.randomUUID())
               .name("location")
               .url(url)
-              .credentialId(UUID.randomUUID())
+              .credentialId(createCredential())
               .build());
     }
     assertThat(
@@ -205,7 +1062,7 @@ public class ExternalLocationUtilsTest {
               .id(UUID.randomUUID())
               .name("external_" + url.length())
               .url(url)
-              .credentialId(UUID.randomUUID())
+              .credentialId(createCredential())
               .build());
     }
     session.getTransaction().commit();
@@ -245,12 +1102,74 @@ public class ExternalLocationUtilsTest {
     createCleanupTask("s3://bucket/literalX/child");
     createCleanupTask("s3://bucket/percentXYZ25/child");
     for (String path : List.of("s3://bucket/literal_", "s3://bucket/percent%25")) {
-      assertThat(externalLocationUtils.getMapResourceIdsForPath(session, NormalizedURL.from(path)))
-          .isEmpty();
+      assertThat(ExternalLocationUtils.hasPendingCleanupOverlap(session, NormalizedURL.from(path)))
+          .isFalse();
       createCleanupTask(path + "/child");
-      assertPendingCleanupDenied(
-          () -> externalLocationUtils.getMapResourceIdsForPath(session, NormalizedURL.from(path)));
+      assertThat(ExternalLocationUtils.hasPendingCleanupOverlap(session, NormalizedURL.from(path)))
+          .isTrue();
     }
+  }
+
+  /**
+   * The location and its credential come from one snapshot: a credential change committed between
+   * the two reads is not seen, so the pair is one that existed together.
+   */
+  @Test
+  public void testLocationAndCredentialAreReadFromOneSnapshot() {
+    UUID credentialId = UUID.randomUUID();
+    session.beginTransaction();
+    session.persist(
+        CredentialDAO.builder()
+            .id(credentialId)
+            .name("before")
+            .credentialType(CredentialDAO.CredentialType.AWS_IAM_ROLE)
+            .credential("{}")
+            .purpose(CredentialPurpose.STORAGE)
+            .createdAt(new Date())
+            .build());
+    session.persist(
+        ExternalLocationDAO.builder()
+            .id(UUID.randomUUID())
+            .name("external")
+            .url("s3://bucket/external")
+            .credentialId(credentialId)
+            .build());
+    session.getTransaction().commit();
+
+    // The pool has one connection, which the lookup holds, so the change uses its own.
+    Properties properties = testDatabase.hibernateProperties();
+    try (SessionFactory writerFactory =
+        testDatabase.openHibernateConfigurator(properties).getSessionFactory()) {
+      Runnable renameCredential =
+          () ->
+              TransactionManager.executeWithTransaction(
+                  writerFactory,
+                  writer ->
+                      writer
+                          .createMutationQuery(
+                              "UPDATE CredentialDAO SET name = :name WHERE id = :id")
+                          .setParameter("name", "after")
+                          .setParameter("id", credentialId)
+                          .executeUpdate(),
+                  "Failed to rename the credential",
+                  /* readOnly= */ false);
+      assertThat(
+              externalLocationUtils
+                  .getExternalLocationCredentialForPath(
+                      NormalizedURL.from("s3://bucket/external/t"), renameCredential)
+                  .orElseThrow()
+                  .credential()
+                  .getName())
+          .isEqualTo("before");
+    }
+    // A later lookup sees the change.
+    assertThat(
+            externalLocationUtils
+                .getExternalLocationCredentialForPath(NormalizedURL.from("s3://bucket/external/t"))
+                .orElseThrow()
+                .credential()
+                .getName())
+        .isEqualTo("after");
   }
 
   private StorageCleanupTaskDAO createCleanupTask(String location) {
@@ -264,7 +1183,10 @@ public class ExternalLocationUtilsTest {
             BaseException.class,
             exception -> {
               assertThat(exception.getErrorCode()).isEqualTo(ErrorCode.PERMISSION_DENIED);
-              assertThat(exception).hasMessage("Input path overlaps pending storage cleanup.");
+              assertThat(exception)
+                  .hasMessage(
+                      "Input path overlaps pending storage cleanup or a retired registered"
+                          + " directory.");
             });
   }
 

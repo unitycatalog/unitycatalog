@@ -210,6 +210,13 @@ def process_function_names(
     return tools_dict
 
 
+def is_null_default(parameter_default: Optional[str]) -> bool:
+    """
+    Returns whether a parameter default is the SQL NULL literal, in any case and with any padding.
+    """
+    return parameter_default is not None and parameter_default.strip().upper() == "NULL"
+
+
 def param_info_to_pydantic_type(param_info: Any, strict: bool = False) -> PydanticField:
     """
     Convert Unity Catalog function parameter information to Pydantic type.
@@ -234,8 +241,9 @@ def param_info_to_pydantic_type(param_info: Any, strict: bool = False) -> Pydant
     description = param_info.comment or ""
     if param_info.parameter_default:
         # Note: DEFAULT is supported for LANGUAGE SQL only.
-        if param_info.parameter_default.strip().upper() == "NULL":
+        if is_null_default(param_info.parameter_default):
             default = None
+            pydantic_field_type = Optional[pydantic_field_type]
         else:
             try:
                 default = json.loads(param_info.parameter_default)
@@ -284,9 +292,11 @@ def generate_function_input_params_schema(
     for param_info in param_infos:
         pydantic_field = param_info_to_pydantic_type(param_info, strict=strict)
         strict = strict and pydantic_field.strict
+        # Required without a default, the same rule validate_input_params applies at call time.
+        default = ... if param_info.parameter_default is None else pydantic_field.default
         fields[param_info.name] = (
             pydantic_field.pydantic_type,
-            Field(default=pydantic_field.default, description=pydantic_field.description),
+            Field(default=default, description=pydantic_field.description),
         )
     model = create_model(params_name, **fields, __config__={"extra": "forbid"})
 

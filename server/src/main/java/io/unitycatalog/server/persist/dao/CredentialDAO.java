@@ -11,26 +11,32 @@ import io.unitycatalog.server.model.AwsIamRoleResponse;
 import io.unitycatalog.server.model.CreateCredentialRequest;
 import io.unitycatalog.server.model.CredentialInfo;
 import io.unitycatalog.server.model.CredentialPurpose;
-import io.unitycatalog.server.model.S3AssumeRole;
-import io.unitycatalog.server.model.S3CompatibleRequest;
-import io.unitycatalog.server.model.S3CompatibleResponse;
+import io.unitycatalog.server.model.GcpServiceAccountKeyRequest;
+import io.unitycatalog.server.model.GcpServiceAccountKeyResponse;
+import io.unitycatalog.server.model.S3CompatibleAccessKeyRequest;
+import io.unitycatalog.server.model.S3CompatibleAccessKeyResponse;
 import io.unitycatalog.server.persist.secret.CredentialSecretStore;
 import io.unitycatalog.server.persist.secret.CredentialSecretStore.SecretContext;
 import io.unitycatalog.server.service.CredentialService;
 import io.unitycatalog.server.service.credential.aws.AwsCredentialVendor;
+import io.unitycatalog.server.utils.GcpServiceAccountKeys;
 import io.unitycatalog.server.utils.ValidationUtils;
 import jakarta.persistence.Column;
 import jakarta.persistence.Entity;
 import jakarta.persistence.EnumType;
 import jakarta.persistence.Enumerated;
 import jakarta.persistence.Table;
+import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.util.Date;
 import java.util.HexFormat;
+import java.util.List;
+import java.util.Objects;
 import java.util.Optional;
 import java.util.UUID;
+import java.util.stream.Stream;
 import lombok.AccessLevel;
 import lombok.AllArgsConstructor;
 import lombok.EqualsAndHashCode;
@@ -60,12 +66,20 @@ import org.hibernate.annotations.DynamicUpdate;
 @EqualsAndHashCode(callSuper = true)
 public class CredentialDAO extends IdentifiableDAO {
   private static ObjectMapper objectMapper = new ObjectMapper();
-  // Write-only request field of s3_compatible: stored in the JSON next to the S3CompatibleResponse
-  // fields and dropped when the JSON is read back as a response.
+  // Write-only request fields: each is stored, encrypted, in the blob next to the fields of its
+  // response type and dropped when the blob is read back as a response.
   private static final String SECRET_ACCESS_KEY_FIELD = "secret_access_key";
+  private static final String PRIVATE_KEY_FIELD = "private_key";
+  // A Google service account key has an email of under 100 characters, a key id of 40, and an RSA
+  // private key of about 1.7 KB in PEM; these leave room without storing an unbounded value.
+  private static final int MAX_GCP_FIELD_LENGTH = 1024;
+  private static final int MAX_GCP_PRIVATE_KEY_LENGTH = 4096;
+  private static final List<String> WRITE_ONLY_FIELDS =
+      List.of(SECRET_ACCESS_KEY_FIELD, PRIVATE_KEY_FIELD);
 
   public enum CredentialType {
     AWS_IAM_ROLE,
+    GCP_SERVICE_ACCOUNT_KEY,
     S3_COMPATIBLE,
     // Add other types as necessary
   }
@@ -126,15 +140,21 @@ public class CredentialDAO extends IdentifiableDAO {
             .updatedBy(callerId)
             .build();
     ValidationUtils.checkArgument(
-        createRequest.getAwsIamRole() == null || createRequest.getS3Compatible() == null,
-        "Specify only one of aws_iam_role and s3_compatible.");
+        Stream.of(
+                    createRequest.getAwsIamRole(),
+                    createRequest.getS3CompatibleAccessKey(),
+                    createRequest.getGcpServiceAccountKey())
+                .filter(Objects::nonNull)
+                .count()
+            == 1,
+        "Specify exactly one of aws_iam_role, s3_compatible_access_key and"
+            + " gcp_service_account_key.");
     if (createRequest.getAwsIamRole() != null) {
       dao.setAwsIamRole(createRequest.getAwsIamRole());
-    } else if (createRequest.getS3Compatible() != null) {
-      dao.setS3Compatible(createRequest.getS3Compatible(), secretStore);
+    } else if (createRequest.getS3CompatibleAccessKey() != null) {
+      dao.setS3CompatibleAccessKey(createRequest.getS3CompatibleAccessKey(), secretStore);
     } else {
-      throw new BaseException(
-          ErrorCode.INVALID_ARGUMENT, "Specify exactly one of aws_iam_role and s3_compatible.");
+      dao.setGcpServiceAccountKey(createRequest.getGcpServiceAccountKey(), secretStore);
     }
     return dao;
   }
@@ -158,9 +178,12 @@ public class CredentialDAO extends IdentifiableDAO {
         credentialInfo.setAwsIamRole(awsIamRole);
         break;
       case S3_COMPATIBLE:
-        credentialInfo.setS3Compatible(getS3CompatibleResponse());
+        credentialInfo.setS3CompatibleAccessKey(getS3CompatibleAccessKeyResponse());
         break;
-      // TODO: support Azure and GCP.
+      case GCP_SERVICE_ACCOUNT_KEY:
+        credentialInfo.setGcpServiceAccountKey(getGcpServiceAccountKeyResponse());
+        break;
+      // TODO: support Azure.
       default:
         throw new IllegalArgumentException("Unknown credential type: " + credentialType);
     }
@@ -197,7 +220,7 @@ public class CredentialDAO extends IdentifiableDAO {
   /** Parses the stored credential as its API response, without the write-only field. */
   private <T> T parseCredential(CredentialType expectedType, Class<T> clazz) {
     ObjectNode stored = readCredential(expectedType);
-    stored.remove(SECRET_ACCESS_KEY_FIELD);
+    WRITE_ONLY_FIELDS.forEach(stored::remove);
     try {
       return objectMapper.treeToValue(stored, clazz);
     } catch (JsonProcessingException e) {
@@ -210,43 +233,86 @@ public class CredentialDAO extends IdentifiableDAO {
   }
 
   /**
-   * Validates an {@code s3_compatible} credential and stores it, replacing the stored credential;
-   * its {@code secret_access_key} goes through {@code secretStore}, bound to this credential's id.
+   * Validates an {@code s3_compatible_access_key} credential and stores it, replacing the stored
+   * credential; its {@code secret_access_key} goes through {@code secretStore}, bound to this
+   * credential's id.
    *
-   * @param s3Compatible the credential to store
+   * @param accessKey the credential to store
    * @param secretStore keeps its {@code secret_access_key}
    */
-  public void setS3Compatible(S3CompatibleRequest s3Compatible, CredentialSecretStore secretStore) {
-    validateS3Compatible(s3Compatible);
-    ObjectNode stored = objectMapper.valueToTree(fromS3CompatibleRequest(s3Compatible));
+  public void setS3CompatibleAccessKey(
+      S3CompatibleAccessKeyRequest accessKey, CredentialSecretStore secretStore) {
+    validateS3CompatibleAccessKey(accessKey);
+    ObjectNode stored = objectMapper.valueToTree(fromS3CompatibleAccessKeyRequest(accessKey));
     stored.put(
         SECRET_ACCESS_KEY_FIELD,
-        secretStore.store(s3Compatible.getSecretAccessKey(), getS3SecretAccessKeyContext()));
+        secretStore.store(accessKey.getSecretAccessKey(), getS3SecretAccessKeyContext()));
     setCredential(CredentialType.S3_COMPATIBLE, stored);
   }
 
-  private static void validateS3Compatible(S3CompatibleRequest s3Compatible) {
+  private static void validateS3CompatibleAccessKey(S3CompatibleAccessKeyRequest accessKey) {
     ValidationUtils.checkArgument(
-        s3Compatible.getAccessKeyId() != null && !s3Compatible.getAccessKeyId().isEmpty(),
-        "s3_compatible.access_key_id is required.");
+        accessKey.getAccessKeyId() != null && !accessKey.getAccessKeyId().isEmpty(),
+        "s3_compatible_access_key.access_key_id is required.");
     ValidationUtils.checkArgument(
-        s3Compatible.getSecretAccessKey() != null && !s3Compatible.getSecretAccessKey().isEmpty(),
-        "s3_compatible.secret_access_key is required.");
-    ValidationUtils.validateHttpUrl(s3Compatible.getS3Endpoint(), "s3_compatible.s3_endpoint");
-    S3AssumeRole assumeRole = s3Compatible.getAssumeRole();
-    if (assumeRole != null) {
-      if (assumeRole.getStsEndpoint() != null) {
-        ValidationUtils.validateHttpUrl(
-            assumeRole.getStsEndpoint(), "s3_compatible.assume_role.sts_endpoint");
-      }
-      ValidationUtils.checkArgument(
-          assumeRole.getRoleArn() != null && !assumeRole.getRoleArn().isEmpty(),
-          "s3_compatible.assume_role.role_arn is required.");
-      // A region name signs AssumeRole requests; storage may use its own names, such as "garage".
-      ValidationUtils.checkArgument(
-          assumeRole.getStsRegion() == null || assumeRole.getStsRegion().matches("[A-Za-z0-9._-]+"),
-          "Invalid s3_compatible.assume_role.sts_region: use letters, digits, '.', '_' and '-'.");
+        accessKey.getSecretAccessKey() != null && !accessKey.getSecretAccessKey().isEmpty(),
+        "s3_compatible_access_key.secret_access_key is required.");
+    // role_arn turns STS on, and sts_endpoint only says where it is.
+    // Sent unchanged as AssumeRole's RoleArn.
+    ValidationUtils.checkArgument(
+        accessKey.getRoleArn() == null || accessKey.getRoleArn().startsWith("arn:"),
+        "s3_compatible_access_key.role_arn must be the ARN of the role to assume, such as"
+            + " arn:aws:iam:::role/uc-tables.");
+    ValidationUtils.checkArgument(
+        accessKey.getStsEndpoint() == null || accessKey.getRoleArn() != null,
+        "s3_compatible_access_key.sts_endpoint is allowed only with role_arn.");
+  }
+
+  /**
+   * Validates a {@code gcp_service_account_key} credential and stores it, replacing the stored
+   * credential; its {@code private_key} goes through {@code secretStore}, bound to this
+   * credential's id.
+   *
+   * @param key the credential to store
+   * @param secretStore keeps its {@code private_key}
+   */
+  public void setGcpServiceAccountKey(
+      GcpServiceAccountKeyRequest key, CredentialSecretStore secretStore) {
+    validateGcpServiceAccountKey(key);
+    ObjectNode stored = objectMapper.valueToTree(fromGcpServiceAccountKeyRequest(key));
+    stored.put(
+        PRIVATE_KEY_FIELD, secretStore.store(key.getPrivateKey(), getGcpPrivateKeyContext()));
+    setCredential(CredentialType.GCP_SERVICE_ACCOUNT_KEY, stored);
+  }
+
+  private static void validateGcpServiceAccountKey(GcpServiceAccountKeyRequest key) {
+    ValidationUtils.checkArgument(
+        key.getEmail() != null && !key.getEmail().isBlank(),
+        "gcp_service_account_key.email is required.");
+    ValidationUtils.checkArgument(
+        key.getPrivateKeyId() != null && !key.getPrivateKeyId().isBlank(),
+        "gcp_service_account_key.private_key_id is required.");
+    ValidationUtils.checkArgument(
+        key.getPrivateKey() != null && !key.getPrivateKey().isBlank(),
+        "gcp_service_account_key.private_key is required.");
+    checkLength("email", key.getEmail(), MAX_GCP_FIELD_LENGTH);
+    checkLength("private_key_id", key.getPrivateKeyId(), MAX_GCP_FIELD_LENGTH);
+    checkLength("private_key", key.getPrivateKey(), MAX_GCP_PRIVATE_KEY_LENGTH);
+    try {
+      GcpServiceAccountKeys.credentialsOf(key);
+    } catch (IOException | RuntimeException e) {
+      // The key is not part of the message.
+      throw new BaseException(
+          ErrorCode.INVALID_ARGUMENT,
+          "gcp_service_account_key.private_key is not a PEM-encoded PKCS#8 private key.");
     }
+  }
+
+  private static void checkLength(String field, String value, int maxLength) {
+    ValidationUtils.checkArgument(
+        value.length() <= maxLength,
+        String.format(
+            "gcp_service_account_key.%s is longer than %d characters.", field, maxLength));
   }
 
   private <T> void setCredential(CredentialType type, T inputCredential) {
@@ -265,26 +331,44 @@ public class CredentialDAO extends IdentifiableDAO {
         .externalId(UUID.randomUUID().toString());
   }
 
-  private static S3CompatibleResponse fromS3CompatibleRequest(S3CompatibleRequest s3Compatible) {
-    // An sts_endpoint not set stays absent, and AssumeRole goes to s3_endpoint at vend time, so a
-    // read-modify-write that changes s3_endpoint moves STS too.
-    return new S3CompatibleResponse()
-        .accessKeyId(s3Compatible.getAccessKeyId())
-        .s3Endpoint(s3Compatible.getS3Endpoint())
-        .assumeRole(s3Compatible.getAssumeRole());
+  private static S3CompatibleAccessKeyResponse fromS3CompatibleAccessKeyRequest(
+      S3CompatibleAccessKeyRequest accessKey) {
+    // An sts_endpoint not set stays absent, and AssumeRole goes to the endpoint of the requested
+    // path's external location at vend time.
+    return new S3CompatibleAccessKeyResponse()
+        .accessKeyId(accessKey.getAccessKeyId())
+        .stsEndpoint(
+            accessKey.getStsEndpoint() == null
+                ? null
+                : ValidationUtils.normalizeHttpUrl(
+                    accessKey.getStsEndpoint(), "s3_compatible_access_key.sts_endpoint"))
+        .roleArn(accessKey.getRoleArn());
+  }
+
+  private static GcpServiceAccountKeyResponse fromGcpServiceAccountKeyRequest(
+      GcpServiceAccountKeyRequest key) {
+    return new GcpServiceAccountKeyResponse()
+        .email(key.getEmail())
+        .privateKeyId(key.getPrivateKeyId());
   }
 
   public AwsIamRoleResponse getAwsIamRoleResponse() {
     return parseCredential(CredentialType.AWS_IAM_ROLE, AwsIamRoleResponse.class);
   }
 
-  public S3CompatibleResponse getS3CompatibleResponse() {
-    return parseCredential(CredentialType.S3_COMPATIBLE, S3CompatibleResponse.class);
+  public S3CompatibleAccessKeyResponse getS3CompatibleAccessKeyResponse() {
+    return parseCredential(CredentialType.S3_COMPATIBLE, S3CompatibleAccessKeyResponse.class);
+  }
+
+  public GcpServiceAccountKeyResponse getGcpServiceAccountKeyResponse() {
+    return parseCredential(
+        CredentialType.GCP_SERVICE_ACCOUNT_KEY, GcpServiceAccountKeyResponse.class);
   }
 
   /**
    * @param secretStore the store that keeps it
-   * @return the write-only {@code secret_access_key} of an {@code s3_compatible} credential
+   * @return the write-only {@code secret_access_key} of an {@code s3_compatible_access_key}
+   *     credential
    */
   public String getS3SecretAccessKey(CredentialSecretStore secretStore) {
     JsonNode stored = readCredential(CredentialType.S3_COMPATIBLE).get(SECRET_ACCESS_KEY_FIELD);
@@ -314,5 +398,24 @@ public class CredentialDAO extends IdentifiableDAO {
   /** What the {@code secret_access_key} belongs to, for its store. */
   public SecretContext getS3SecretAccessKeyContext() {
     return new SecretContext(getId(), getName(), SECRET_ACCESS_KEY_FIELD);
+  }
+
+  /**
+   * @param secretStore the store that keeps it
+   * @return the write-only {@code private_key} of a {@code gcp_service_account_key} credential
+   */
+  public String getGcpPrivateKey(CredentialSecretStore secretStore) {
+    JsonNode stored = readCredential(CredentialType.GCP_SERVICE_ACCOUNT_KEY).get(PRIVATE_KEY_FIELD);
+    if (stored == null || !stored.isTextual()) {
+      throw new BaseException(
+          ErrorCode.INTERNAL,
+          String.format("Storage credential '%s' has no stored private_key.", getName()));
+    }
+    return secretStore.load(stored.asText(), getGcpPrivateKeyContext());
+  }
+
+  /** What the {@code private_key} belongs to, for its store. */
+  public SecretContext getGcpPrivateKeyContext() {
+    return new SecretContext(getId(), getName(), PRIVATE_KEY_FIELD);
   }
 }

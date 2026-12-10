@@ -8,6 +8,7 @@ import scala.collection.JavaConverters._
 import scala.collection.convert.ImplicitConversions._
 import scala.collection.mutable.ArrayBuffer
 import scala.language.existentials
+import scala.util.control.NonFatal
 
 import com.fasterxml.jackson.core.JsonProcessingException
 import com.fasterxml.jackson.databind.ObjectMapper
@@ -32,6 +33,7 @@ import org.apache.spark.sql.SparkSession
 import org.apache.spark.sql.catalyst.{QualifiedTableName, TableIdentifier}
 import org.apache.spark.sql.catalyst.analysis.{NamespaceAlreadyExistsException, NoSuchNamespaceException, NoSuchTableException, TableAlreadyExistsException, ViewAlreadyExistsException}
 import org.apache.spark.sql.catalyst.catalog.{CatalogTable, CatalogTableType, CatalogUtils}
+import org.apache.spark.sql.catalyst.parser.ParseException
 import org.apache.spark.sql.connector.catalog._
 import org.apache.spark.sql.connector.expressions.Transform
 import org.apache.spark.sql.internal.SQLConf
@@ -1267,7 +1269,25 @@ private[spark] class UCProxy(
   private[spark] def toStructField(col: ColumnInfo): StructField =
     StructField(
       col.getName,
-      DataType.fromDDL(col.getTypeText),
+      // Prefer Spark's DDL parser, falling back to type_json when Delta stores a type string that
+      // fromDDL rejects (such as geometry(OGC:CRS84)) but fromJson reads.
+      try {
+        DataType.fromDDL(col.getTypeText)
+      } catch {
+        case ddlError: ParseException if col.getTypeJson != null =>
+          try {
+            UCColumnConversions.stripDeltaColumnMappingMetadata(
+              DataType.fromJson(s"""{"type":"struct","fields":[${col.getTypeJson}]}""")
+                .asInstanceOf[StructType]
+                .fields
+                .head
+                .dataType)
+          } catch {
+            case NonFatal(jsonError) =>
+              ddlError.addSuppressed(jsonError)
+              throw ddlError
+          }
+      },
       col.getNullable,
       UCColumnConversions.metadataOf(col.getName, col.getTypeJson))
       .withComment(col.getComment)
@@ -1326,10 +1346,18 @@ private[spark] class UCProxy(
       if (partitionIdx >= 0) column.setPartitionIndex(partitionIdx)
       column
     }
-    val comment = Option(properties.get(TableCatalog.PROP_COMMENT))
+    val dataSourceFormat = convertDatasourceFormat(format)
+    // Spark also passes each OPTIONS entry without the `option.` prefix, so OPTIONS (comment '#')
+    // arrives as the table comment unless a COMMENT clause replaced it. Non-Delta tables drop that
+    // bare copy here, as they do on load. Spark passes the same properties for an explicit COMMENT
+    // with the same value, so that description is also dropped.
+    val comment = Option(properties.get(TableCatalog.PROP_COMMENT)).filterNot { _ =>
+      dataSourceFormat != DataSourceFormat.DELTA &&
+        UCTableProperties.isBareCopyOfOption(properties, TableCatalog.PROP_COMMENT)
+    }
     comment.foreach(createTable.setComment(_))
     createTable.setColumns(columns)
-    createTable.setDataSourceFormat(convertDatasourceFormat(format))
+    createTable.setDataSourceFormat(dataSourceFormat)
     // Drop V2 reserved keys, vended fs.* credentials, and Spark Hive-metastore schema JSON.
     // Same deny-list as createView; see UCTableProperties.shouldPersistProperty.
     val propertiesToServer = properties.view
@@ -1388,7 +1416,7 @@ private[spark] class UCProxy(
       case _: NullType => ColumnTypeName.NULL
       case _: UserDefinedType[_] => ColumnTypeName.USER_DEFINED_TYPE
       case _: VariantType => ColumnTypeName.VARIANT
-      case _ => ColumnTypeName.UNKNOWN_DEFAULT_OPEN_API
+      case _ => GeoTypes.typeName(dataType).getOrElse(ColumnTypeName.UNKNOWN_DEFAULT_OPEN_API)
     }
   }
 

@@ -53,7 +53,7 @@ All URIs are relative to *http://localhost:8080/api/2.1/unity-catalog*
 *TablesApi* | [**deleteTable**](Apis/TablesApi.md#deletetable) | **DELETE** /tables/{full_name} | Delete a table |
 *TablesApi* | [**getTable**](Apis/TablesApi.md#gettable) | **GET** /tables/{full_name} | Get a table |
 *TablesApi* | [**listTables**](Apis/TablesApi.md#listtables) | **GET** /tables | List tables |
-*TablesApi* | [**updateTable**](Apis/TablesApi.md#updatetable) | **PATCH** /tables/{full_name} | Update a table owner |
+*TablesApi* | [**updateTable**](Apis/TablesApi.md#updatetable) | **PATCH** /tables/{full_name} | Update a table |
 | *TemporaryCredentialsApi* | [**generateTemporaryModelVersionCredentials**](Apis/TemporaryCredentialsApi.md#generatetemporarymodelversioncredentials) | **POST** /temporary-model-version-credentials | Generate temporary model version credentials. These credentials are used by clients to write and retrieve model artifacts from the model versions external storage location. |
 *TemporaryCredentialsApi* | [**generateTemporaryPathCredentials**](Apis/TemporaryCredentialsApi.md#generatetemporarypathcredentials) | **POST** /temporary-path-credentials | Generate temporary path credentials. |
 *TemporaryCredentialsApi* | [**generateTemporaryTableCredentials**](Apis/TemporaryCredentialsApi.md#generatetemporarytablecredentials) | **POST** /temporary-table-credentials | Generate temporary table credentials. |
@@ -101,6 +101,7 @@ All URIs are relative to *http://localhost:8080/api/2.1/unity-catalog*
  - [Dependency](./Models/Dependency.md)
  - [DependencyList](./Models/DependencyList.md)
  - [ExternalLocationInfo](./Models/ExternalLocationInfo.md)
+ - [ExternalLocationSettings](./Models/ExternalLocationSettings.md)
  - [FinalizeModelVersion](./Models/FinalizeModelVersion.md)
  - [FunctionDependency](./Models/FunctionDependency.md)
  - [FunctionInfo](./Models/FunctionInfo.md)
@@ -109,6 +110,8 @@ All URIs are relative to *http://localhost:8080/api/2.1/unity-catalog*
  - [FunctionParameterMode](./Models/FunctionParameterMode.md)
  - [FunctionParameterType](./Models/FunctionParameterType.md)
  - [GcpOauthToken](./Models/GcpOauthToken.md)
+ - [GcpServiceAccountKeyRequest](./Models/GcpServiceAccountKeyRequest.md)
+ - [GcpServiceAccountKeyResponse](./Models/GcpServiceAccountKeyResponse.md)
  - [GenerateTemporaryModelVersionCredential](./Models/GenerateTemporaryModelVersionCredential.md)
  - [GenerateTemporaryPathCredential](./Models/GenerateTemporaryPathCredential.md)
  - [GenerateTemporaryTableCredential](./Models/GenerateTemporaryTableCredential.md)
@@ -133,9 +136,9 @@ All URIs are relative to *http://localhost:8080/api/2.1/unity-catalog*
  - [Privilege](./Models/Privilege.md)
  - [PrivilegeAssignment](./Models/PrivilegeAssignment.md)
  - [RegisteredModelInfo](./Models/RegisteredModelInfo.md)
- - [S3AssumeRole](./Models/S3AssumeRole.md)
- - [S3CompatibleRequest](./Models/S3CompatibleRequest.md)
- - [S3CompatibleResponse](./Models/S3CompatibleResponse.md)
+ - [S3CompatibleAccessKeyRequest](./Models/S3CompatibleAccessKeyRequest.md)
+ - [S3CompatibleAccessKeyResponse](./Models/S3CompatibleAccessKeyResponse.md)
+ - [S3CompatibleSettings](./Models/S3CompatibleSettings.md)
  - [SchemaInfo](./Models/SchemaInfo.md)
  - [SecurableType](./Models/SecurableType.md)
  - [StagingTableInfo](./Models/StagingTableInfo.md)

@@ -54,6 +54,7 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -66,15 +67,18 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
+import java.util.stream.Stream;
 import org.apache.iceberg.CatalogProperties;
 import org.apache.iceberg.MetadataUpdate;
 import org.apache.iceberg.PartitionSpec;
 import org.apache.iceberg.Schema;
 import org.apache.iceberg.Snapshot;
+import org.apache.iceberg.SnapshotRefType;
 import org.apache.iceberg.SnapshotsTable;
 import org.apache.iceberg.SortOrder;
 import org.apache.iceberg.Table;
 import org.apache.iceberg.TableMetadata;
+import org.apache.iceberg.TableProperties;
 import org.apache.iceberg.UpdateRequirement;
 import org.apache.iceberg.catalog.Namespace;
 import org.apache.iceberg.catalog.TableIdentifier;
@@ -191,6 +195,7 @@ public class IcebergRestCatalogTest extends BaseServerTest {
                 + "\"DELETE /v1/{prefix}/namespaces/{namespace}\","
                 + "\"POST /v1/{prefix}/namespaces/{namespace}/properties\","
                 + "\"POST /v1/{prefix}/namespaces/{namespace}/tables\","
+                + "\"POST /v1/{prefix}/namespaces/{namespace}/register\","
                 + "\"POST /v1/{prefix}/namespaces/{namespace}/tables/{table}\","
                 + "\"DELETE /v1/{prefix}/namespaces/{namespace}/tables/{table}\","
                 + "\"POST /v1/{prefix}/namespaces/{namespace}/tables/{table}/unregister\","
@@ -1527,6 +1532,114 @@ public class IcebergRestCatalogTest extends BaseServerTest {
   }
 
   @Test
+  public void testCommitWithAStaleSnapshotIsRetriedAfterAConflict() throws Exception {
+    catalogOperations.createCatalog(
+        new CreateCatalog().name(TestUtils.CATALOG_NAME).comment(TestUtils.COMMENT));
+    schemaOperations.createSchema(
+        new CreateSchema().catalogName(TestUtils.CATALOG_NAME).name(TestUtils.SCHEMA_NAME));
+    String location =
+        Files.createTempDirectory(testDirectoryRoot, "iceberg-rest-stale").toUri().toString();
+    icebergClient.createTable(
+        TestUtils.CATALOG_NAME,
+        TestUtils.SCHEMA_NAME,
+        CreateTableRequest.builder()
+            .withName(TestUtils.TABLE_NAME)
+            .withSchema(new Schema(Types.NestedField.required(1, "id", Types.LongType.get())))
+            .withLocation(location)
+            .build());
+    commitToBranch("main", TestUtils.icebergAppendSnapshot(location, 1, null, 1), null);
+
+    // Two writers read the table at snapshot 1. The first appends snapshot 2 to main; the second
+    // then adds a snapshot built from what it read to a new branch, reusing sequence number 2.
+    commitToBranch("main", TestUtils.icebergAppendSnapshot(location, 2, 1L, 2), 1L);
+    String committed =
+        icebergClient
+            .loadTable(TestUtils.CATALOG_NAME, TestUtils.SCHEMA_NAME, TestUtils.TABLE_NAME)
+            .tableMetadata()
+            .metadataFileLocation();
+    TestUtils.assertIcebergApiException(
+        () -> commitToBranch("audit", TestUtils.icebergAppendSnapshot(location, 3, 1L, 2), null),
+        409,
+        CommitFailedException.class,
+        "Validation failed, please retry: ");
+    assertThat(
+            icebergClient
+                .loadTable(TestUtils.CATALOG_NAME, TestUtils.SCHEMA_NAME, TestUtils.TABLE_NAME)
+                .tableMetadata()
+                .metadataFileLocation())
+        .isEqualTo(committed);
+
+    // Which is what an Iceberg client retries on: rebuilt from the refreshed table, it lands.
+    commitToBranch("audit", TestUtils.icebergAppendSnapshot(location, 3, 1L, 3), null);
+    TableMetadata retried =
+        icebergClient
+            .loadTable(TestUtils.CATALOG_NAME, TestUtils.SCHEMA_NAME, TestUtils.TABLE_NAME)
+            .tableMetadata();
+    assertThat(retried.ref("audit").snapshotId()).isEqualTo(3L);
+    assertThat(retried.currentSnapshot().snapshotId()).isEqualTo(2L);
+  }
+
+  /**
+   * Commits {@code snapshot} to {@code branch} as an Iceberg client commits an append, requiring
+   * the branch to still point at {@code expectedSnapshotId}.
+   */
+  private void commitToBranch(String branch, Snapshot snapshot, Long expectedSnapshotId)
+      throws ApiException {
+    icebergClient.updateTable(
+        TestUtils.CATALOG_NAME,
+        TestUtils.SCHEMA_NAME,
+        TestUtils.TABLE_NAME,
+        new UpdateTableRequest(
+            List.of(new UpdateRequirement.AssertRefSnapshotID(branch, expectedSnapshotId)),
+            List.of(
+                new MetadataUpdate.AddSnapshot(snapshot),
+                new MetadataUpdate.SetSnapshotRef(
+                    branch, snapshot.snapshotId(), SnapshotRefType.BRANCH, null, null, null))));
+  }
+
+  @Test
+  public void testCommitsDeleteMetadataFilesDroppedFromTheMetadataLog()
+      throws ApiException, IOException {
+    catalogOperations.createCatalog(
+        new CreateCatalog().name(TestUtils.CATALOG_NAME).comment(TestUtils.COMMENT));
+    schemaOperations.createSchema(
+        new CreateSchema().catalogName(TestUtils.CATALOG_NAME).name(TestUtils.SCHEMA_NAME));
+    Path tableDirectory =
+        Files.createTempDirectory(testDirectoryRoot, "iceberg-rest-metadata-cleanup");
+    CreateTableRequest createRequest =
+        CreateTableRequest.builder()
+            .withName(TestUtils.TABLE_NAME)
+            .withSchema(new Schema(Types.NestedField.required(1, "id", Types.LongType.get())))
+            .withLocation(tableDirectory.toUri().toString())
+            .setProperties(
+                new HashMap<>(
+                    Map.of(
+                        TableProperties.METADATA_DELETE_AFTER_COMMIT_ENABLED, "true",
+                        TableProperties.METADATA_PREVIOUS_VERSIONS_MAX, "1")))
+            .build();
+    icebergClient.createTable(TestUtils.CATALOG_NAME, TestUtils.SCHEMA_NAME, createRequest);
+
+    for (String value : List.of("1", "2", "3")) {
+      icebergClient.updateTable(
+          TestUtils.CATALOG_NAME,
+          TestUtils.SCHEMA_NAME,
+          TestUtils.TABLE_NAME,
+          new UpdateTableRequest(
+              List.of(), List.of(new MetadataUpdate.SetProperties(Map.of("k", value)))));
+    }
+
+    // The current metadata file and the one the log keeps remain; versions 0 and 1 are deleted.
+    try (Stream<Path> metadataFiles = Files.list(tableDirectory.resolve("metadata"))) {
+      assertThat(
+              metadataFiles
+                  .map(file -> file.getFileName().toString().substring(0, 6))
+                  .sorted()
+                  .toList())
+          .containsExactly("00002-", "00003-");
+    }
+  }
+
+  @Test
   public void testLoadCredentials() throws Exception {
     createUniformIcebergTable();
     // The route is served: a table UC serves as Iceberg answers 200 with the spec's response. This
@@ -2172,6 +2285,95 @@ public class IcebergRestCatalogTest extends BaseServerTest {
     // client's business.
     assertThat(error.message()).isEqualTo("Could not read this table");
     assertThat(error.message()).doesNotContain(icebergTableLocation.toString());
+  }
+
+  @Test
+  public void testGeoTypeTableLifecycleAndRejection() throws ApiException, IOException {
+    catalogOperations.createCatalog(
+        new CreateCatalog().name(TestUtils.CATALOG_NAME).comment(TestUtils.COMMENT));
+    icebergClient.createNamespace(
+        TestUtils.CATALOG_NAME,
+        CreateNamespaceRequest.builder()
+            .withNamespace(Namespace.of(TestUtils.SCHEMA_NAME))
+            .build());
+    String location =
+        Files.createTempDirectory(testDirectoryRoot, "iceberg-geo-table").toUri().toString();
+    Schema initialSchema =
+        new Schema(
+            Types.NestedField.optional(1, "geom", Types.GeometryType.crs84()),
+            Types.NestedField.optional(
+                2,
+                "geog",
+                Types.GeographyType.of(
+                    "EPSG:4326", org.apache.iceberg.types.EdgeAlgorithm.KARNEY)));
+
+    CreateTableRequest createRequest =
+        CreateTableRequest.builder()
+            .withName(TestUtils.TABLE_NAME)
+            .withSchema(initialSchema)
+            .withLocation(location)
+            .setProperty("format-version", "3")
+            .build();
+    LoadTableResponse created =
+        icebergClient.createTable(TestUtils.CATALOG_NAME, TestUtils.SCHEMA_NAME, createRequest);
+    String tableUuid = created.tableMetadata().uuid();
+
+    TableInfo tableInfo = tableOperations.getTable(TestUtils.TABLE_FULL_NAME);
+    assertThat(tableInfo.getColumns())
+        .extracting(ColumnInfo::getName, ColumnInfo::getTypeName, ColumnInfo::getTypeText)
+        .containsExactly(
+            org.assertj.core.api.Assertions.tuple(
+                "geom", ColumnTypeName.GEOMETRY, "geometry(OGC:CRS84)"),
+            org.assertj.core.api.Assertions.tuple(
+                "geog", ColumnTypeName.GEOGRAPHY, "geography(EPSG:4326, karney)"));
+    assertThat(tableInfo.getColumns().get(0).getTypeJson())
+        .contains("\"type\":\"geometry(OGC:CRS84)\"");
+    assertThat(tableInfo.getColumns().get(1).getTypeJson())
+        .contains("\"type\":\"geography(EPSG:4326, karney)\"");
+
+    Schema updatedSchema =
+        new Schema(
+            Types.NestedField.optional(1, "geom", Types.GeometryType.crs84()),
+            Types.NestedField.optional(
+                2,
+                "geog",
+                Types.GeographyType.of("EPSG:4326", org.apache.iceberg.types.EdgeAlgorithm.KARNEY)),
+            Types.NestedField.optional(3, "geom2", Types.GeometryType.of("EPSG:4326")));
+    UpdateTableRequest updateRequest =
+        new UpdateTableRequest(
+            List.of(new UpdateRequirement.AssertTableUUID(tableUuid)),
+            List.of(
+                new MetadataUpdate.AddSchema(updatedSchema),
+                new MetadataUpdate.SetCurrentSchema(-1)));
+    icebergClient.updateTable(
+        TestUtils.CATALOG_NAME, TestUtils.SCHEMA_NAME, TestUtils.TABLE_NAME, updateRequest);
+
+    TableInfo updatedInfo = tableOperations.getTable(TestUtils.TABLE_FULL_NAME);
+    assertThat(updatedInfo.getColumns())
+        .extracting(ColumnInfo::getName, ColumnInfo::getTypeName, ColumnInfo::getTypeText)
+        .containsExactly(
+            org.assertj.core.api.Assertions.tuple(
+                "geom", ColumnTypeName.GEOMETRY, "geometry(OGC:CRS84)"),
+            org.assertj.core.api.Assertions.tuple(
+                "geog", ColumnTypeName.GEOGRAPHY, "geography(EPSG:4326, karney)"),
+            org.assertj.core.api.Assertions.tuple(
+                "geom2", ColumnTypeName.GEOMETRY, "geometry(EPSG:4326)"));
+
+    String rejectedLocation =
+        Files.createTempDirectory(testDirectoryRoot, "iceberg-geo-bad").toUri().toString();
+    Schema unsupportedSchema =
+        new Schema(Types.NestedField.optional(1, "g", Types.GeometryType.of("projjson:crs_def")));
+    CreateTableRequest badRequest =
+        CreateTableRequest.builder()
+            .withName("bad_geo_table")
+            .withSchema(unsupportedSchema)
+            .withLocation(rejectedLocation)
+            .setProperty("format-version", "3")
+            .build();
+    assertErrorType(
+        () -> icebergClient.createTable(TestUtils.CATALOG_NAME, TestUtils.SCHEMA_NAME, badRequest),
+        400,
+        BadRequestException.class);
   }
 
   /** Asserts the listing refuses the given {@code pageSize} as a bad request naming the value. */

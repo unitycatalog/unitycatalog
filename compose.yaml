@@ -3,17 +3,49 @@ name: unitycatalog
 services:
 
   server:
-    image: unitycatalog/unitycatalog:latest
+    # Built from this checkout on every `up`, so the server matches the configuration files mounted below
+    # even when another checkout built the same tag.
+    image: unitycatalog-local
+    pull_policy: build
+    # Gives the server time to shut down before Compose kills it (see docs/server/configuration.md).
+    stop_grace_period: 20s
+    build:
+      context: .
+      dockerfile: Dockerfile
+      # Leaves this checkout's etc/conf, and the secrets in it, out of the image.
+      target: runtime-without-config
+      args:
+        MAVEN_PROXY_URL: ${MAVEN_PROXY_URL:-}
     ports:
       - "8080:8080"
+    # The configuration files are mounted one by one: the server writes its signing keys to etc/conf,
+    # which it can't do in a mounted host folder owned by another user. The server runs as uid 100
+    # and gid 101, so each mounted file must be readable by them (see docs/docker_compose.md).
     volumes:
       - type: bind
-        source: ./etc/conf
-        target: /opt/unitycatalog/etc/conf
+        source: ./etc/conf/server.properties
+        target: /home/unitycatalog/etc/conf/server.properties
+        read_only: true
+      - type: bind
+        source: ./etc/conf/hibernate.properties
+        target: /home/unitycatalog/etc/conf/hibernate.properties
+        read_only: true
+      - type: bind
+        source: ./etc/conf/server.log4j2.properties
+        target: /home/unitycatalog/etc/conf/server.log4j2.properties
+        read_only: true
+      - type: bind
+        source: ./etc/conf/cli.log4j2.properties
+        target: /home/unitycatalog/etc/conf/cli.log4j2.properties
+        read_only: true
+      - type: volume
+        source: unitycatalog_db
+        target: /home/unitycatalog/etc/db
       - type: volume
         source: unitycatalog_data
-        target: /opt/unitycatalog/etc/data
+        target: /home/unitycatalog/etc/data
   ui:
+    pull_policy: build
     build:
       context: ui/
       dockerfile: Dockerfile
@@ -23,5 +55,7 @@ services:
       - server
 
 volumes:
-  # Persist docker volume across container restarts
+  # Persist the database and the data across container restarts and recreation. When Compose creates
+  # the container, Docker copies the image's sample database and data into each empty volume.
+  unitycatalog_db:
   unitycatalog_data:

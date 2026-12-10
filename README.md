@@ -67,7 +67,7 @@ Let's take Unity Catalog for spin. In this guide, we are going to do the followi
 You have to ensure that your local environment has the following:
 
 - Clone this repository.
-- Ensure the `JAVA_HOME` environment variable your terminal is configured to point to JDK17.
+- Ensure the `JAVA_HOME` environment variable your terminal is configured to point to JDK 17 or later (17, 21 and 25 are tested).
 - Compile the project using `build/sbt package`
 
 ### Run the UC Server
@@ -200,7 +200,7 @@ Refer to [sbt docs](https://www.scala-sbt.org/1.x/docs/) for more commands.
 
 ## Compiling and testing
 
-- Install JDK 17 by whatever mechanism is appropriate for your system, and
+- Install JDK 17 or later (17, 21 and 25 are tested) by whatever mechanism is appropriate for your system, and
   set that version to be the default Java version (e.g. via the env variable `JAVA_HOME`)
 - To compile all the code without running tests, run the following:
   ```sh
@@ -238,8 +238,7 @@ IntelliJ is the recommended IDE to use when developing Unity Catalog. The below 
 3. Under `Import project from external model` select `sbt`. Click `Next`.
 4. Click `Finish`.
 
-Java code adheres to the [Google style](https://google.github.io/styleguide/javaguide.html), which is verified via `build/sbt javafmtCheckAll` during builds.
-In order to automatically fix Java code style issues, please use `build/sbt javafmtAll`.
+Java code adheres to the [Google style](https://google.github.io/styleguide/javaguide.html), which `build/sbt javafmtAll` applies and CI checks with `build/sbt javafmtCheck` (main sources only; `javafmtCheckAll` also checks test sources).
 
 The build uses [sbt-java-formatter](https://github.com/sbt/sbt-java-formatter) 0.13.1 with
 `javafmtFormatterCompatibleJavaVersion := 17` (google-java-format **1.28.0**). Point IDE plugins
@@ -252,8 +251,10 @@ Follow the instructions for [Eclipse](https://github.com/google/google-java-form
 
 ### Using more recent JDKs
 
-The build script [checks for a lower bound on the JDK](./build.sbt#L14) but the [current SBT version](./project/build.properties)
-imposes an upper bound. Please check the [JDK compatibility](https://docs.scala-lang.org/overviews/jdk-compatibility/overview.html) documentation for more information
+The build script [requires JDK 17 or later](./build.sbt). CI runs the tests on JDK 17, 21 and 25. The main Java
+sources keep targeting Java 11 (the Java client and the connectors) and Java 17 (the server and the CLI), whichever JDK
+builds them. For JDKs newer than 25, the [current sbt version](./project/build.properties) may impose an upper bound;
+see the [JDK compatibility](https://docs.scala-lang.org/overviews/jdk-compatibility/overview.html) documentation.
 
 ### Serving the documentation with mkdocs
 
