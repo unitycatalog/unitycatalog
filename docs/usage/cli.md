@@ -532,7 +532,9 @@ bin/uc table create \
    schema name, and table name separated by dots (e.g., `catalog_name.schema_name.table_name`).
 2. `columns`: The columns of the table in SQL-like format `"column_name column_data_type"`.
    Supported data types include `BOOLEAN`, `BYTE`, `SHORT`, `INT`, `LONG`, `FLOAT`, `DOUBLE`, `DATE`, `TIMESTAMP`, `TIMESTAMP_NTZ`, `STRING`, `BINARY`, `DECIMAL(p,s)`, `GEOMETRY`, `GEOGRAPHY`. A bare `DECIMAL` means `DECIMAL(10,0)`. See [Geospatial types](#geospatial-types) for `GEOMETRY` and `GEOGRAPHY`. Separate multiple columns with a comma
-   (e.g., `"id INT, price DECIMAL(10,2)"`).
+   (e.g., `"id INT, price DECIMAL(10,2)"`). Each column must be exactly a name followed by a type. A column name
+   can contain letters, digits, underscores, and hyphens. Anything else, such as `NOT NULL`, a `COMMENT`, or a nested
+   type like `ARRAY<STRING>`, makes the command fail without creating the table.
 3. `storage_location`: The storage location associated with the table. It is a mandatory field for `EXTERNAL` tables.
 4. `format`: _\[Optional\]_ The format of the data source. Supported values are `DELTA`, `PARQUET`, `ORC`, `JSON`,`CSV`, `AVRO`, and `TEXT`. If not specified the default format is `DELTA`.
    For `DELTA`, the CLI creates a Delta table at the storage location unless one is already there. For any other
@@ -804,7 +806,10 @@ bin/uc function create \
 1. `full_name`: The full name of the function, which is a concatenation of the catalog name, schema name, and function
    name separated by dots (e.g., `catalog_name.schema_name.function_name`).
 2. `input_params`: The input parameters to the function in SQL-like format `"param_name param_data_type"`.
-   Multiple input parameters should be separated by a comma (e.g., `"param1 INT, param2 STRING"`).
+   Multiple input parameters should be separated by a comma (e.g., `"param1 INT, param2 STRING"`). They use the
+   same type syntax as the `columns` of [table create](#create-a-table), including `DECIMAL(p,s)`. However, the CLI's
+   `function call` command currently accepts only `INT`, `DOUBLE`, and `STRING` parameters. Python parameter names
+   must be valid Python identifiers, so hyphens are not allowed.
 3. `data_type`: The data type of the function. Either a type_name (for e.g. `INT`,`DOUBLE`, `BOOLEAN`, `DATE`), or
    `TABLE_TYPE` if this is a table valued function.
 4. `def`: The definition of the function. The definition should be a valid SQL statement or a python routine with the
