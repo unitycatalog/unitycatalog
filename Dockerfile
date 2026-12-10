@@ -1,5 +1,6 @@
 # syntax=docker.io/docker/dockerfile:1.7-labs@sha256:b99fecfe00268a8b556fad7d9c37ee25d716ae08a5d7320e6d51c4dd83246894
 ARG HOME="/home/unitycatalog"
+ARG USER="unitycatalog"
 
 # Build stage, using Amazon Corretto jdk 17 on alpine with arm64 support
 FROM amazoncorretto:17-alpine3.20-jdk@sha256:c045f0537bc890f9e61924f33f35e9667f696b4f372dad4a73861a9396b5d0b5 AS base
@@ -66,12 +67,13 @@ mkdir /staging
 tar -cf - -T /tmp/runtime-paths | tar -xf - -C /staging
 EOF
 
-# Small runtime image
-FROM alpine:3.20@sha256:a4f4213abb84c497377b8544c81b3564f313746700372ec4fe84653e4fb03805 AS runtime
+# Small runtime image without the build context's etc/conf. compose.yaml builds it and mounts
+# the configuration files, so the secrets users write in them stay out of its layers.
+FROM alpine:3.20@sha256:a4f4213abb84c497377b8544c81b3564f313746700372ec4fe84653e4fb03805 AS runtime-without-config
 
 # Same JAVA_HOME as Amazon Corretto, for images built on this one
 ARG JAVA_HOME="/usr/lib/jvm/default-jvm"
-ARG USER="unitycatalog"
+ARG USER
 ARG HOME
 
 ENV HOME=$HOME \
@@ -97,14 +99,24 @@ USER $USER
 # Copy remaining directories here for caching optimization. The server writes
 # its database, data, and logs under etc/. .dockerignore keeps the context's
 # sample database out, so the one below is the built one.
-COPY --chown=$USER:$USER --parents bin/ etc/ $HOME/
+COPY --chown=$USER:$USER --parents --exclude=etc/conf bin/ etc/ $HOME/
 COPY --from=base --chown=$USER:$USER $HOME/etc/db/h2db.mv.db $HOME/etc/db/h2db.mv.db
 
-# COPY creates $HOME with mode 755 and gives etc/ and etc/conf the modes of the
-# build context. Set these three directories, not their contents, so their modes
-# don't depend on the checkout and no layer stores the artifacts again.
-RUN chmod 550 "$HOME" && chmod 755 "$HOME/etc" "$HOME/etc/conf"
+# COPY creates $HOME with mode 755 and gives etc/ the mode of the build context.
+# Set these directories, not their contents, so their modes don't depend on the
+# checkout and no layer stores the artifacts again.
+RUN chmod 550 "$HOME" && chmod 755 "$HOME/etc" && install -d -m 755 "$HOME/etc/conf"
 
 WORKDIR $HOME
 
 CMD ["./bin/start-uc-server"]
+
+# The default image, with the build context's etc/conf
+FROM runtime-without-config AS runtime
+
+ARG USER
+
+COPY --chown=$USER:$USER etc/conf/ $HOME/etc/conf/
+
+# The COPY gives etc/conf the mode of the build context.
+RUN chmod 755 "$HOME/etc/conf"

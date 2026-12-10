@@ -30,6 +30,11 @@ lazy val sparkVersion = CrossSparkVersions.getSparkArtifactVersion()
 // Apache Snapshots resolver is in build/sbt-config/repositories (global).
 // No per-module sparkResolvers needed.
 lazy val hadoopVersion = sys.props.getOrElse("hadoopVersion", "3.4.3")
+// The server's dependencies declared only for embedded OpenSharing. serverShaded leaves out the
+// modules only they bring.
+lazy val openSharingDependencies = Set(
+  "opensharing-server-core", "delta-kernel-defaults", "delta-storage", "hadoop-client-runtime",
+  "hadoop-aws", "hadoop-azure")
 
 // Library versions
 // When bumping Iceberg, re-check the Failsafe pin in the server dependencyOverrides: iceberg-aws
@@ -427,6 +432,14 @@ lazy val server = (project in file("server"))
       "com.fasterxml.jackson.datatype" % "jackson-datatype-jsr310" % jacksonVersion,
       // Delta Kernel validates set-columns schema evolution.
       "io.delta" % "delta-kernel-api" % deltaVersion,
+      // Keep OpenSharing's Delta Kernel transitives explicit in the published POM, without the
+      // older published Unity Catalog integrations that would shadow the server's own classes.
+      "io.delta" % "delta-kernel-defaults" % deltaVersion
+        exclude("io.unitycatalog", "unitycatalog-client")
+        exclude("io.unitycatalog", "unitycatalog-hadoop"),
+      "io.delta" % "delta-storage" % deltaVersion
+        exclude("io.unitycatalog", "unitycatalog-client")
+        exclude("io.unitycatalog", "unitycatalog-hadoop"),
 
       "com.google.code.findbugs" % "jsr305" % "3.0.2",
       "com.github.ben-manes.caffeine" % "caffeine" % caffeineVersion,
@@ -470,8 +483,21 @@ lazy val server = (project in file("server"))
       // apache5-client instead, so declare apache-client explicitly
       "software.amazon.awssdk" % "apache-client" % awsSdkV2Version,
 
-      // Hadoop dependencies for ExternalLocationUtils
+      // Hadoop dependencies for ExternalLocationUtils and OpenSharing's published runtime.
       "org.apache.hadoop" % "hadoop-client-api" % hadoopVersion,
+      "org.apache.hadoop" % "hadoop-client-runtime" % hadoopVersion % Runtime,
+      "org.apache.hadoop" % "hadoop-aws" % hadoopVersion % Runtime
+        exclude("software.amazon.awssdk", "bundle"),
+      "org.apache.hadoop" % "hadoop-azure" % hadoopVersion % Runtime
+        exclude("com.microsoft.azure", "azure-storage")
+        exclude("com.microsoft.azure", "azure-keyvault-core")
+        exclude("org.eclipse.jetty", "jetty-util")
+        exclude("org.eclipse.jetty", "jetty-util-ajax"),
+
+      // Embedded OpenSharing: shares and recipients, and the Delta Sharing protocol. It runs on the
+      // Hibernate and the Armeria server above, and brings Delta Kernel's defaults, Parquet, and
+      // Hadoop's S3, Azure and GCS file systems, which read the shared tables.
+      "io.opensharing" % "opensharing-server-core" % "0.1.1",
 
       // Auth dependencies
       "com.unboundid.product.scim2" % "scim2-sdk-common" % "3.2.0",
@@ -528,6 +554,8 @@ lazy val server = (project in file("server"))
       "software.amazon.awssdk" % "sts" % awsSdkV2Version,
       "software.amazon.awssdk" % "kms" % awsSdkV2Version,
       "software.amazon.awssdk" % "auth" % awsSdkV2Version,
+      "io.delta" % "delta-kernel-defaults" % deltaVersion,
+      "io.delta" % "delta-storage" % deltaVersion,
       "io.netty" % "netty-all" % nettyVersion,
       "io.netty" % "netty-tcnative-classes" % nettyTcnativeVersion,
       "io.netty" % "netty-tcnative-boringssl-static" % nettyTcnativeVersion,
@@ -537,6 +565,11 @@ lazy val server = (project in file("server"))
       "com.fasterxml.jackson.dataformat" % "jackson-dataformat-xml" % jacksonVersion,
       "com.fasterxml.jackson.dataformat" % "jackson-dataformat-yaml" % jacksonVersion,
       "com.fasterxml.jackson.datatype" % "jackson-datatype-jsr310" % jacksonVersion,
+      // Keep the server on Unity Catalog's Hadoop release, whichever one OpenSharing builds against.
+      "org.apache.hadoop" % "hadoop-client-api" % hadoopVersion,
+      "org.apache.hadoop" % "hadoop-client-runtime" % hadoopVersion,
+      "org.apache.hadoop" % "hadoop-aws" % hadoopVersion,
+      "org.apache.hadoop" % "hadoop-azure" % hadoopVersion,
     ),
 
     Compile / sourceGenerators += Def.task {
@@ -551,6 +584,11 @@ lazy val server = (project in file("server"))
       Seq(file)
     },
     Test / javaOptions += s"-Duser.dir=${(ThisBuild / baseDirectory).value.getAbsolutePath}",
+    // Same StAX providers UnityCatalogServer sets when it loads, over hadoop-client-runtime's one.
+    Test / javaOptions ++= Seq(
+      "-Djavax.xml.stream.XMLInputFactory=com.ctc.wstx.stax.WstxInputFactory",
+      "-Djavax.xml.stream.XMLOutputFactory=com.ctc.wstx.stax.WstxOutputFactory",
+      "-Djavax.xml.stream.XMLEventFactory=com.ctc.wstx.stax.WstxEventFactory"),
     // Include server and control models in the bin package for server
     // This will allow us to have a single maven artifact and not multiple (server, server models, control models)
     Compile / packageBin / mappings ++= (Compile / packageBin / mappings).value ++
@@ -749,7 +787,37 @@ lazy val serverShaded = (project in file("server-shaded"))
     ),
     assemblyPackageScala / assembleArtifact := false,
     assembly / fullClasspath := {
+      // Embedded OpenSharing is never enabled where the shaded server runs, the Spark connector
+      // tests, and the Hadoop, Parquet and cloud file system jars it brings would clash with the
+      // ones Spark and Delta put on those classpaths. The server's own classes use
+      // opensharing-server-core, so it stays; only what the OpenSharing dependencies alone bring
+      // is left out, worked out by resolving the server's dependencies again without them.
+      val log = streams.value.log
+      val resolution = (server / dependencyResolution).value
+      val withoutOpenSharing = ModuleDescriptorConfiguration(
+          ModuleID(orgName, "server-without-opensharing", version.value),
+          ModuleInfo("server-without-opensharing"))
+        .withDependencies((server / libraryDependencies).value
+          .filterNot(m => openSharingDependencies(m.name)).toVector)
+        .withOverrides((server / dependencyOverrides).value.toVector)
+        .withExcludes((server / excludeDependencies).value.toVector)
+        .withScalaModuleInfo((server / scalaModuleInfo).value)
+        .withConfigurations((server / ivyConfigurations).value.toVector)
+      def compileModules(report: UpdateReport): Set[String] =
+        report.configuration(Compile).toSeq.flatMap(_.modules).filterNot(_.evicted)
+          // The server's sibling projects are not resolved here, and they stay.
+          .filterNot(_.module.organization == orgName)
+          .map(_.module.name).toSet
+      val withoutReport = resolution
+        .update(resolution.moduleDescriptor(withoutOpenSharing),
+          sbt.librarymanagement.UpdateConfiguration(),
+          sbt.librarymanagement.UnresolvedWarningConfiguration(), log)
+        .fold(warning => throw warning.resolveException, report => report)
+      val sharingOnlyModules = compileModules((server / Compile / update).value) --
+        compileModules(withoutReport) - "opensharing-server-core"
+      log.debug(s"Left out of the shaded server: ${sharingOnlyModules.toSeq.sorted.mkString(", ")}")
       val compileClasspath = (server / Compile / fullClasspath).value
+        .filterNot(entry => entry.get(moduleID.key).exists(m => sharingOnlyModules(m.name)))
       val testClasses = (server / Test / products).value
       compileClasspath ++ testClasses.map(Attributed.blank)
     }

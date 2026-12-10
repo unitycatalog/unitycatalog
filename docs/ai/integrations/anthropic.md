@@ -167,6 +167,7 @@ parsed_messages = extract_tool_call_data(response)
 results = []
 for message in parsed_messages:
     tool_result = message.execute(client)
+    # A failed function execution sets "is_error": True in the returned block.
     results.append(message.to_tool_result_message(tool_result))
 ```
 

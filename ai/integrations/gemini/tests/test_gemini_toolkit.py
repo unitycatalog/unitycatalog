@@ -238,6 +238,20 @@ def test_convert_to_gemini_schema_with_valid_function_info():
     )
 
 
+@pytest.mark.parametrize(
+    "generate", [generate_function_info_with_params, generate_function_info_with_params_oss]
+)
+def test_convert_to_gemini_schema_marks_null_default_param_nullable(generate):
+    function_info = generate({"name": ("string", "string"), "nick": ("string", "string")})
+    function_info.input_params.parameters[1].parameter_default = "NULL"
+
+    parameters = UCFunctionToolkit.convert_to_gemini_schema(function_info)["parameters"]
+
+    assert parameters["properties"]["nick"].get("nullable") is True
+    assert parameters["properties"]["name"].get("nullable") is not True
+    assert parameters["required"] == ["name"]
+
+
 def test_uc_function_to_gemini_tool(client):
     mock_function_info = generate_function_info()
     with (
@@ -907,6 +921,47 @@ def test_nullable_struct_elements_are_declared_with_their_fields(
     declaration(protos.FunctionCall(name=declaration.name, args={"x": argument}))
 
     assert client.execute_function.call_args.kwargs["parameters"] == {"x": argument}
+
+
+@pytest.mark.parametrize("parameter_default", [None, "NULL"])
+@pytest.mark.parametrize("contains_null", [False, True])
+@pytest.mark.parametrize("field_nullable", [False, True])
+@pytest.mark.parametrize(
+    "generate", [generate_function_info_with_params, generate_function_info_with_params_oss]
+)
+def test_generate_callable_tool_list_with_array_of_structs(
+    generate, field_nullable, contains_null, parameter_default
+):
+    place_type_json = {
+        "type": "struct",
+        "fields": [{"name": "city", "type": "string", "nullable": field_nullable, "metadata": {}}],
+    }
+    function_info = generate(
+        {
+            "stops": (
+                "array<struct<city:string>>",
+                {"type": "array", "elementType": place_type_json, "containsNull": contains_null},
+            )
+        }
+    )
+    function_info.input_params.parameters[0].parameter_default = parameter_default
+    client = mock.create_autospec(BaseFunctionClient, instance=True)
+    client.get_function.return_value = function_info
+    client.to_dict.return_value = {}
+    client.execute_function.return_value = FunctionExecutionResult(format="SCALAR", value="ok")
+    toolkit = UCFunctionToolkit(function_names=[function_info.full_name], client=client)
+
+    declaration = toolkit.generate_callable_tool_list()[0]
+
+    stops = declaration.to_proto().parameters.properties["stops"]
+    assert stops.nullable is (parameter_default == "NULL")
+    assert stops.items.type_ == protos.Type.OBJECT
+    assert stops.items.nullable is contains_null
+    assert stops.items.properties["city"].type_ == protos.Type.STRING
+    assert stops.items.properties["city"].nullable is field_nullable
+    arguments = {"stops": [{"city": "Oslo"}]}
+    declaration(protos.FunctionCall(name=declaration.name, args=arguments))
+    assert client.execute_function.call_args.kwargs["parameters"] == arguments
 
 
 POINT_TYPE_JSON = {

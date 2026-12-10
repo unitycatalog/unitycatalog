@@ -1600,7 +1600,11 @@ public class TableRepository {
           return deleteTable(session, schemaId, table, check, shouldCleanUpStorageAndCommits);
         },
         "Failed to delete table",
-        /* readOnly= */ false);
+        /* readOnly= */ false,
+        // The property read after the table lock must see the rows a commit that held the lock
+        // wrote; at REPEATABLE READ (the MySQL default) it returns the snapshot from before the
+        // wait.
+        Optional.of(TRANSACTION_READ_COMMITTED));
   }
 
   TableInfoDAO deleteTable(Session session, UUID schemaId, String tableName) {
