@@ -7,10 +7,12 @@ import io.unitycatalog.server.persist.CleanupTaskRepository;
 import io.unitycatalog.server.persist.CleanupTaskRepository.Claim;
 import io.unitycatalog.server.persist.CleanupTaskRepository.CleanupFailureReport;
 import io.unitycatalog.server.persist.ManagedResourceType;
+import io.unitycatalog.server.persist.utils.ExternalLocationUtils;
 import io.unitycatalog.server.persist.utils.FileOperations;
 import io.unitycatalog.server.utils.CooperativeDeadline;
 import io.unitycatalog.server.utils.NormalizedURL;
 import io.unitycatalog.server.utils.ServerProperties;
+import io.unitycatalog.server.utils.UriScheme;
 import io.unitycatalog.server.utils.ValidationUtils;
 import java.io.IOException;
 import java.net.URI;
@@ -183,7 +185,11 @@ public final class StorageCleanupWorker implements AutoCloseable {
     String prefix = location + "/";
     deadline.checkCancelled();
     try (SupportsPrefixOperations prefixOperations =
-        fileOperations.getCleanupFileIO(location, claim.resourceId(), deadline)) {
+        claim.resourceType() == ManagedResourceType.REGISTERED_TABLE
+                && UriScheme.fromURI(location.toUri()) == UriScheme.FILE
+            ? fileOperations.getRegisteredCleanupFileIO(
+                location, NormalizedURL.from(claim.storageRoot()), claim.resourceId(), deadline)
+            : fileOperations.getCleanupFileIO(location, claim.resourceId(), deadline)) {
       deadline.checkCancelled();
       prefixOperations.deletePrefix(prefix);
       deadline.checkCancelled();
@@ -210,9 +216,19 @@ public final class StorageCleanupWorker implements AutoCloseable {
         || uri.getRawQuery() != null
         || uri.getRawFragment() != null
         || uri.getRawPath() == null
-        || !uri.getRawPath().endsWith("/" + segment + "/" + claim.resourceId())) {
+        || uri.getRawPath().isEmpty()
+        || uri.getRawPath().equals("/")
+        || (resourceType != ManagedResourceType.REGISTERED_TABLE
+            && !uri.getRawPath().endsWith("/" + segment + "/" + claim.resourceId()))) {
       throw new IllegalArgumentException(
           "Cleanup task location does not match its " + resourceType + " resource id");
+    }
+    if (resourceType == ManagedResourceType.REGISTERED_TABLE) {
+      NormalizedURL root = NormalizedURL.from(claim.storageRoot());
+      if (root == null || !ExternalLocationUtils.isStrictSubpath(location, root)) {
+        throw new IllegalArgumentException(
+            "Registered cleanup location is outside its original storage boundary");
+      }
     }
     return location;
   }

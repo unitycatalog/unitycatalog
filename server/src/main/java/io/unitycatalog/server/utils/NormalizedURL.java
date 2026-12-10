@@ -141,6 +141,59 @@ public final class NormalizedURL {
   }
 
   /**
+   * Validates a cloud registration path. Azure escapes retain their stored spelling, except when
+   * decoding them would change path segments. Resource lookups do not apply request validation.
+   *
+   * @throws BaseException with INVALID_ARGUMENT for a query, fragment, or ambiguous Azure path
+   */
+  public void validateCloudStoragePath() {
+    URI uri = toUri();
+    UriScheme scheme = UriScheme.fromURI(uri);
+    if (scheme != UriScheme.FILE) {
+      ValidationUtils.checkArgument(
+          uri.getRawQuery() == null && uri.getRawFragment() == null,
+          "Cloud storage path ('%s') must not contain a query or a fragment.",
+          this);
+    }
+    if (scheme == UriScheme.ABFS || scheme == UriScheme.ABFSS) {
+      ValidationUtils.checkArgument(
+          !uri.isOpaque() && !hasEncodedSeparatorOrDotSegment(uri),
+          "Azure storage path ('%s') must have a hierarchical path without encoded separators"
+              + " or dot segments.",
+          this);
+    }
+  }
+
+  /**
+   * Validates a registration root. Azure percent escapes are rejected because credential and
+   * cleanup operations decode them; other noncanonical spellings are rejected too.
+   *
+   * @throws BaseException with INVALID_ARGUMENT for an unsupported cloud path
+   */
+  public void validateNewCloudStoragePath() {
+    URI uri = toUri();
+    UriScheme scheme = UriScheme.fromURI(uri);
+    if (scheme == UriScheme.ABFS || scheme == UriScheme.ABFSS) {
+      ValidationUtils.checkArgument(
+          !toString().contains("%"),
+          "Azure storage path ('%s') must not contain percent escapes.",
+          this);
+    }
+    validateCloudStoragePath();
+    if (scheme == UriScheme.ABFS || scheme == UriScheme.ABFSS) {
+      try {
+        String canonical = new URI(null, null, uri.getPath(), null).toASCIIString();
+        ValidationUtils.checkArgument(
+            canonical.equals(uri.getRawPath()),
+            "Azure storage path ('%s') must use canonical path escapes.",
+            this);
+      } catch (URISyntaxException e) {
+        throw new BaseException(ErrorCode.INVALID_ARGUMENT, "Invalid Azure storage path.", e);
+      }
+    }
+  }
+
+  /**
    * Returns whether {@code url} is an {@code s3://} path with a valid bucket name (see {@link
    * #getS3Bucket()}). A URL that does not parse, as one an earlier release stored may not, is not,
    * so the parser's error, which names the URL, never reaches a caller.
@@ -154,6 +207,32 @@ public final class NormalizedURL {
     } catch (BaseException | IllegalArgumentException e) {
       return false;
     }
+  }
+
+  /**
+   * Returns whether {@code url} is a {@code gs://} path with a bucket name, without user info or a
+   * port; see {@link #isS3Path}.
+   *
+   * @param url a location URL, as given or as stored
+   * @return whether {@code url} is a {@code gs://} path with a bucket
+   */
+  public static boolean isGsPath(String url) {
+    String prefix = UriScheme.GS + "://";
+    if (!url.regionMatches(/* ignoreCase= */ true, 0, prefix, 0, prefix.length())) {
+      return false;
+    }
+    URI uri;
+    try {
+      uri = from(url).toUri();
+    } catch (BaseException | IllegalArgumentException e) {
+      return false;
+    }
+    String bucket = uri.getRawAuthority();
+    return UriScheme.fromURI(uri) == UriScheme.GS
+        && bucket != null
+        && !bucket.isEmpty()
+        && bucket.indexOf('@') < 0
+        && bucket.indexOf(':') < 0;
   }
 
   /**

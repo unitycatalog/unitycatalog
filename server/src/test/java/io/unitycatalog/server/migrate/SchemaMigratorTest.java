@@ -23,6 +23,7 @@ import java.io.PrintStream;
 import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
 import java.lang.reflect.Proxy;
+import java.net.URLEncoder;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
 import java.sql.Connection;
@@ -36,6 +37,7 @@ import java.sql.SQLFeatureNotSupportedException;
 import java.sql.Statement;
 import java.time.Duration;
 import java.util.ArrayList;
+import java.util.HexFormat;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -566,6 +568,9 @@ public class SchemaMigratorTest {
                         }
                         throw new SQLException("Test: the restore fails");
                       }
+                      if (mm.getName().equals("prepareStatement") && isTryLock(aa[0].toString())) {
+                        lockers.set(c);
+                      }
                       Object result = invoke(mm, c, aa);
                       if (mm.getName().equals("createStatement")) {
                         // The connection that runs the lock SQL is the run lock's.
@@ -1091,10 +1096,11 @@ public class SchemaMigratorTest {
   }
 
   /**
-   * {@code fromBaseline}: a 0.7.0 database without schema history, so that steps 2 and 3 are both
-   * pending and step 2 is simulated first; otherwise only step 3 is pending. {@code onOtherTable}:
-   * another application's table has a constraint of the dropped name; PostgreSQL's constraint names
-   * are per table, so that is not the constraint that the step drops.
+   * {@code fromBaseline}: a 0.7.0 database without schema history, so that step 2 and the steps
+   * after it are all pending and step 2 is simulated first; otherwise only the steps after 2 are
+   * pending. {@code onOtherTable}: another application's table has a constraint of the dropped
+   * name; PostgreSQL's constraint names are per table, so that is not the constraint that the step
+   * drops.
    */
   @ParameterizedTest
   @CsvSource({"false, false", "true, false", "false, true", "true, true"})
@@ -1120,7 +1126,9 @@ public class SchemaMigratorTest {
               + " CHECK (x > 0)");
     }
     if (!fromBaseline) {
-      UpgradeTestUtils.execute(db, "DELETE FROM uc_schema_history WHERE version = '3'");
+      // Every step after 2 pending, so that a later step cannot be applied ahead of step 3.
+      UpgradeTestUtils.execute(
+          db, "DELETE FROM uc_schema_history WHERE CAST(version AS INTEGER) > 2");
     }
     String recorded = migrator.recordedVersion();
     ByteArrayOutputStream out = new ByteArrayOutputStream();
@@ -1720,6 +1728,161 @@ public class SchemaMigratorTest {
   }
 
   @Test
+  void mysqlRunLocksAreScopedToTheDatabaseAndReleased() throws Exception {
+    assumeTrue(DatabaseKind.of(db.dataSource()) == DatabaseKind.MYSQL, "only MySQL");
+    try (TestDatabase other = TestDatabases.newEmptyDatabase();
+        Connection connection = db.dataSource().getConnection();
+        Connection otherConnection = other.dataSource().getConnection();
+        PreparedStatement free = connection.prepareStatement("SELECT IS_FREE_LOCK(?)")) {
+      String name = SchemaMigrator.RunLock.mysqlLockName(currentDatabase(connection));
+      String otherName = SchemaMigrator.RunLock.mysqlLockName(currentDatabase(otherConnection));
+      assertThat(name).hasSize(51).isNotEqualTo(otherName);
+      free.setString(1, name);
+      try (ResultSet result = free.executeQuery()) {
+        assertThat(result.next()).isTrue();
+        assertThat(result.getInt(1)).isEqualTo(1);
+      }
+      for (TestDatabase database : List.of(db, other)) {
+        String lockName = database == db ? name : otherName;
+        free.setString(1, lockName);
+        try (SchemaMigrator.RunLock held =
+            SchemaMigrator.RunLock.acquire(database.dataSource(), DatabaseKind.MYSQL)) {
+          try (ResultSet result = free.executeQuery()) {
+            assertThat(result.next()).isTrue();
+            assertThat(result.getInt(1)).isZero();
+          }
+        }
+        try (ResultSet result = free.executeQuery()) {
+          assertThat(result.next()).isTrue();
+          assertThat(result.getInt(1)).isEqualTo(1);
+        }
+      }
+    }
+  }
+
+  @Test
+  void mysqlRunLockMatchesEarlierBuild() throws Exception {
+    assumeTrue(DatabaseKind.of(db.dataSource()) == DatabaseKind.MYSQL, "only MySQL");
+    try (Connection connection = db.dataSource().getConnection()) {
+      assumeTrue(connection.getMetaData().getDatabaseMajorVersion() == 8, "only MySQL 8");
+      assertThat(SchemaMigrator.RunLock.mysqlLockName(currentDatabase(connection)))
+          .isEqualTo(queryString(connection, "SELECT CONCAT('uc_migrate.', SHA1(DATABASE()))"));
+    }
+  }
+
+  @Test
+  void mysqlRunLockIsIndependentOfResultCharset() throws Exception {
+    assumeTrue(DatabaseKind.of(db.dataSource()) == DatabaseKind.MYSQL, "only MySQL");
+    String database = "uc_café中_" + UUID.randomUUID().toString().replace("-", "");
+    try (Connection admin = db.dataSource().getConnection();
+        Statement statement = admin.createStatement()) {
+      statement.execute("CREATE DATABASE `" + database + "`");
+      try {
+        String url =
+            db.jdbcUrl().substring(0, db.jdbcUrl().lastIndexOf('/') + 1)
+                + URLEncoder.encode(database, StandardCharsets.UTF_8);
+        Properties properties = db.hibernateProperties();
+        HikariConfig config = new HikariConfig();
+        config.setJdbcUrl(url);
+        config.setUsername(properties.getProperty("hibernate.connection.username"));
+        config.setPassword(properties.getProperty("hibernate.connection.password"));
+        HikariConfig latinConfig = new HikariConfig();
+        latinConfig.setJdbcUrl(url + "?characterSetResults=latin1");
+        latinConfig.setUsername(properties.getProperty("hibernate.connection.username"));
+        latinConfig.setPassword(properties.getProperty("hibernate.connection.password"));
+        try (HikariDataSource standard = new HikariDataSource(config);
+            HikariDataSource latin = new HikariDataSource(latinConfig);
+            Connection standardConnection = standard.getConnection();
+            Connection latinConnection = latin.getConnection()) {
+          assertThat(queryString(standardConnection, "SELECT DATABASE()")).isEqualTo(database);
+          assertThat(queryString(latinConnection, "SELECT DATABASE()")).isNotEqualTo(database);
+          byte[] standardName = currentDatabase(standardConnection);
+          byte[] latinName = currentDatabase(latinConnection);
+          assertThat(latinName).isEqualTo(standardName);
+          String lockName = SchemaMigrator.RunLock.mysqlLockName(standardName);
+          assertThat(SchemaMigrator.RunLock.mysqlLockName(latinName)).isEqualTo(lockName);
+          if (standardConnection.getMetaData().getDatabaseMajorVersion() == 8) {
+            assertThat(
+                    queryString(
+                        standardConnection, "SELECT CONCAT('uc_migrate.', SHA1(DATABASE()))"))
+                .isEqualTo(lockName);
+            assertThat(
+                    queryString(latinConnection, "SELECT CONCAT('uc_migrate.', SHA1(DATABASE()))"))
+                .isEqualTo(lockName);
+          }
+          CountDownLatch waiting = new CountDownLatch(1);
+          DataSource watched =
+              UpgradeTestUtils.watched(
+                  latin,
+                  (sql, prepared) -> {
+                    if (isBlockingLock(sql)) {
+                      waiting.countDown();
+                    }
+                    return sql;
+                  });
+          ExecutorService executor = Executors.newSingleThreadExecutor();
+          try {
+            Future<Boolean> other;
+            try (SchemaMigrator.RunLock held =
+                SchemaMigrator.RunLock.acquire(standard, DatabaseKind.MYSQL)) {
+              other =
+                  executor.submit(
+                      () -> {
+                        try (SchemaMigrator.RunLock acquired =
+                            SchemaMigrator.RunLock.acquire(watched, DatabaseKind.MYSQL)) {
+                          return true;
+                        }
+                      });
+              assertThat(waiting.await(30, TimeUnit.SECONDS)).isTrue();
+              assertThat(other.isDone()).isFalse();
+            }
+            assertThat(other.get(30, TimeUnit.SECONDS)).isTrue();
+          } finally {
+            executor.shutdownNow();
+          }
+        }
+      } finally {
+        statement.execute("DROP DATABASE `" + database + "`");
+      }
+    }
+  }
+
+  private static String queryString(Connection connection, String sql) throws SQLException {
+    try (Statement statement = connection.createStatement();
+        ResultSet result = statement.executeQuery(sql)) {
+      assertThat(result.next()).isTrue();
+      return result.getString(1);
+    }
+  }
+
+  private static byte[] currentDatabase(Connection connection) throws SQLException {
+    try (Statement statement = connection.createStatement();
+        ResultSet result = statement.executeQuery("SELECT HEX(DATABASE())")) {
+      assertThat(result.next()).isTrue();
+      return HexFormat.of().parseHex(result.getString(1));
+    }
+  }
+
+  @Test
+  void mysqlRunLockRefusesAConnectionWithoutACurrentDatabase() {
+    assumeTrue(DatabaseKind.of(db.dataSource()) == DatabaseKind.MYSQL, "only MySQL");
+    AtomicInteger lockCalls = new AtomicInteger();
+    DataSource noDatabase =
+        UpgradeTestUtils.watched(
+            db.dataSource(),
+            (sql, prepared) -> {
+              if (sql.contains("GET_LOCK(")) {
+                lockCalls.incrementAndGet();
+              }
+              return sql.equals("SELECT HEX(DATABASE())") ? "SELECT NULL" : sql;
+            });
+    assertThatThrownBy(() -> SchemaMigrator.RunLock.acquire(noDatabase, DatabaseKind.MYSQL))
+        .hasMessageContaining("Could not take the schema migration lock")
+        .hasMessageContaining("the connection has no current database");
+    assertThat(lockCalls).hasValue(0);
+  }
+
+  @Test
   void runsStartingAtOnceOnAnEmptyDatabaseTakeTurns() throws Exception {
     assumeFalse(isH2(), "H2 has no run lock");
     // The test holds the run lock, so both runs must wait for it before they change anything.
@@ -1765,7 +1928,10 @@ public class SchemaMigratorTest {
           case NOT_GRANTED ->
               withLockCall(
                   sql -> isTryLock(sql) || isBlockingLock(sql),
-                  sql -> "SELECT " + (isTryLock(sql) ? "false" : "NULL"));
+                  sql ->
+                      "SELECT "
+                          + (isTryLock(sql) ? "false" : "NULL")
+                          + (sql.contains("?") ? " WHERE ? IS NOT NULL" : ""));
         };
 
     AbstractThrowableAssert<?, ? extends Throwable> thrown =
@@ -1790,7 +1956,7 @@ public class SchemaMigratorTest {
     assumeFalse(isH2(), "H2 has no run lock");
     DataSource failing =
         withLockCall(
-            sql -> sql.contains("pg_advisory_unlock(") || sql.contains("RELEASE_LOCK("),
+            sql -> sql.contains("pg_advisory_unlock(") || sql.equals("SELECT RELEASE_LOCK(?)"),
             sql -> null);
 
     // The connection that was discarded is not used again.
@@ -1853,13 +2019,11 @@ public class SchemaMigratorTest {
   }
 
   private static boolean isTryLock(String sql) {
-    return sql.contains("pg_try_advisory_lock(")
-        || (sql.contains("GET_LOCK(") && sql.endsWith(", 0)"));
+    return sql.contains("pg_try_advisory_lock(") || sql.equals("SELECT GET_LOCK(?, 0)");
   }
 
   private static boolean isBlockingLock(String sql) {
-    return sql.contains("pg_advisory_lock(")
-        || (sql.contains("GET_LOCK(") && sql.endsWith(", -1)"));
+    return sql.contains("pg_advisory_lock(") || sql.equals("SELECT GET_LOCK(?, -1)");
   }
 
   /**
@@ -1870,7 +2034,7 @@ public class SchemaMigratorTest {
     return UpgradeTestUtils.watched(
         db.dataSource(),
         (sql, prepared) -> {
-          if (prepared || !matches.test(sql)) {
+          if (!matches.test(sql)) {
             return sql;
           }
           String rewritten = rewrite.apply(sql);

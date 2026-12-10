@@ -1,3 +1,4 @@
+import datetime
 import json
 from contextlib import nullcontext
 from unittest import mock
@@ -126,6 +127,53 @@ def test_tool_call_data_execute(mock_client):
     assert result == "65 degrees"
 
 
+def test_tool_call_data_execute_sends_json_forms_of_result_values(mock_client):
+    mock_client.execute_function.return_value = FunctionExecutionResult(
+        format="SCALAR", value=[datetime.date(2024, 1, 2), b"hi"]
+    )
+    tool_call = ToolCallData(
+        function_name="catalog__schema__get_days",
+        arguments={},
+        tool_use_id="toolu_01A09q90qw90lq917835lq9",
+    )
+
+    assert tool_call.execute(mock_client) == "['2024-01-02', 'aGk=']"
+
+
+def _self_referencing_list():
+    looped = [1]
+    looped.append(looped)
+    return looped
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        {1: "a", "1": "b"},
+        {b"hi": "a", "aGk=": "b"},
+        [{datetime.date(2024, 1, 2): 1, "2024-01-02": 2}],
+        _self_referencing_list(),
+    ],
+    ids=[
+        "int_and_str_key",
+        "binary_key_collision",
+        "nested_date_key_collision",
+        "self_referencing",
+    ],
+)
+def test_tool_call_data_execute_sends_text_of_result_without_json_form(mock_client, value):
+    mock_client.execute_function.return_value = FunctionExecutionResult(
+        format="SCALAR", value=value
+    )
+    tool_call = ToolCallData(
+        function_name="catalog__schema__get_days",
+        arguments={},
+        tool_use_id="toolu_01A09q90qw90lq917835lq9",
+    )
+
+    assert tool_call.execute(mock_client) == str(value)
+
+
 def test_generate_tool_call_messages_single_tool(
     mock_message_single_tool, mock_client, dummy_history
 ):
@@ -158,7 +206,65 @@ def test_tool_call_data_execute_reports_function_error(mock_client, error):
         tool_use_id="toolu_01A09q90qw90lq917835lq9",
     )
 
-    assert tool_call.execute(mock_client) == json.dumps({"error": error})
+    result = tool_call.execute(mock_client)
+
+    assert result == json.dumps({"error": error})
+    assert tool_call.to_tool_result_message(result) == {
+        "type": "tool_result",
+        "tool_use_id": "toolu_01A09q90qw90lq917835lq9",
+        "content": json.dumps({"error": error}),
+        "is_error": True,
+    }
+
+
+def test_tool_call_data_manual_flow_success_omits_is_error(mock_client):
+    tool_call = ToolCallData(
+        function_name="catalog.schema.get_weather",
+        arguments={"location": "San Francisco, CA"},
+        tool_use_id="toolu_01A09q90qw90lq917835lq9",
+    )
+
+    # Before execute(), to_tool_result_message omits is_error.
+    assert tool_call.to_tool_result_message("65 degrees") == {
+        "type": "tool_result",
+        "tool_use_id": "toolu_01A09q90qw90lq917835lq9",
+        "content": "65 degrees",
+    }
+
+    result = tool_call.execute(mock_client)
+
+    assert tool_call.to_tool_result_message(result) == {
+        "type": "tool_result",
+        "tool_use_id": "toolu_01A09q90qw90lq917835lq9",
+        "content": "65 degrees",
+    }
+
+
+def test_tool_call_data_execute_resets_is_error_across_calls(mock_client):
+    tool_call = ToolCallData(
+        function_name="catalog.schema.get_weather",
+        arguments={},
+        tool_use_id="toolu_01A09q90qw90lq917835lq9",
+    )
+
+    mock_client.execute_function.return_value = FunctionExecutionResult(error="temporary failure")
+    failed = tool_call.execute(mock_client)
+    assert tool_call.to_tool_result_message(failed)["is_error"] is True
+
+    mock_client.execute_function.return_value = FunctionExecutionResult(
+        format="SCALAR", value="65 degrees"
+    )
+    succeeded = tool_call.execute(mock_client)
+    assert "is_error" not in tool_call.to_tool_result_message(succeeded)
+
+    mock_client.execute_function.return_value = FunctionExecutionResult(error="failed again")
+    failed_again = tool_call.execute(mock_client)
+    assert tool_call.to_tool_result_message(failed_again)["is_error"] is True
+
+    mock_client.execute_function.side_effect = RuntimeError("transport error")
+    with pytest.raises(RuntimeError, match="transport error"):
+        tool_call.execute(mock_client)
+    assert "is_error" not in tool_call.to_tool_result_message("fallback")
 
 
 @pytest.mark.parametrize("error", ["date is in the past", ""])

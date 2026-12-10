@@ -137,9 +137,9 @@ public final class AuthorizeExpressions {
 
   /**
    * Authorization policy for creating a staging table (UC REST {@code POST /staging-tables} and UC
-   * Delta API {@code createStagingTable}). Catalog {@code USE_CATALOG}/{@code OWNER} plus either
-   * schema {@code OWNER} or schema {@code USE_SCHEMA}+{@code CREATE_TABLE}. Catalog OWNER alone is
-   * not sufficient.
+   * Delta API {@code createStagingTable}), and the namespace checks for Iceberg {@code
+   * registerTable}. Catalog {@code USE_CATALOG}/{@code OWNER} plus either schema {@code OWNER} or
+   * schema {@code USE_SCHEMA}+{@code CREATE_TABLE}. Catalog OWNER alone is not sufficient.
    */
   public static final String CREATE_STAGING_TABLE =
       """
@@ -147,6 +147,15 @@ public final class AuthorizeExpressions {
         && #authorize(#principal, #schema, OWNER)) ||
       (#authorizeAny(#principal, #catalog, OWNER, USE_CATALOG)
         && #authorizeAll(#principal, #schema, USE_SCHEMA, CREATE_TABLE))
+      """;
+
+  /**
+   * Adoption requires location ownership or CREATE_MANAGED_STORAGE, READ_FILES, and WRITE_FILES.
+   */
+  public static final String REGISTER_ICEBERG_STORAGE =
+      """
+      #authorize(#principal, #external_location, OWNER) ||
+      #authorizeAll(#principal, #external_location, CREATE_MANAGED_STORAGE, READ_FILES, WRITE_FILES)
       """;
 
   /**

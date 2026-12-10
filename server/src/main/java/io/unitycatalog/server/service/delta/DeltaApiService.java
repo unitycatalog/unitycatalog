@@ -220,8 +220,8 @@ public class DeltaApiService extends AuthorizedService implements RegisteredServ
    * Create a Delta table. Both MANAGED and EXTERNAL are supported (at feature parity with the UC
    * {@code TableService.createTable}). For MANAGED, the caller must have previously called {@code
    * POST /staging-tables}, written the initial Delta commit at the returned staging location, and
-   * passes that same location back here. For EXTERNAL, the caller supplies any storage location
-   * they have rights on.
+   * passes that same location back here. For EXTERNAL, the caller supplies an authorized location
+   * that meets the storage URL and overlap restrictions.
    *
    * <p>OWNER is the createTable-caller in both branches, matching UC REST {@code
    * TableService.createTable}. EXTERNAL wires it via the {@code

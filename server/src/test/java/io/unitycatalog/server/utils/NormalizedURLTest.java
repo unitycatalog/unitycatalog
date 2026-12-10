@@ -14,13 +14,65 @@ import org.apache.hadoop.fs.Path;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.MethodSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
 public class NormalizedURLTest {
 
+  @ParameterizedTest
+  @ValueSource(strings = {"abfs", "abfss"})
+  void azureRegistrationRejectsUnsupportedStoredSpellings(String scheme) {
+    String root = scheme + "://container@account.dfs.core.windows.net/root/";
+    for (String path :
+        List.of(
+            "a%20b",
+            "a%25b",
+            "a%2Db",
+            "a%2db",
+            "%2520",
+            "a%41",
+            "caf%C3%A9",
+            "caf%c3%a9",
+            // A cloud path is literal, so these are object names, not a separator or a dot segment.
+            "a%2Fb",
+            "%2e%2e/other")) {
+      NormalizedURL location = NormalizedURL.from(root + path);
+      location.validateCloudStoragePath();
+      assertThat(location.toString()).isEqualTo(root + path);
+      assertThatThrownBy(location::validateNewCloudStoragePath)
+          .isInstanceOf(BaseException.class)
+          .hasMessageContaining("must not contain percent escapes");
+    }
+    assertThatThrownBy(() -> NormalizedURL.from(root + "café").validateNewCloudStoragePath())
+        .isInstanceOf(BaseException.class)
+        .hasMessageContaining("canonical path escapes");
+    assertThatThrownBy(
+            () -> NormalizedURL.from(scheme + ":relative/path").validateCloudStoragePath())
+        .isInstanceOf(BaseException.class)
+        .hasMessageContaining("hierarchical path");
+  }
+
   void assertNormalizedURL(String url, String expected) {
     assertThat(NormalizedURL.from(url).toString()).isEqualTo(expected);
+  }
+
+  @ParameterizedTest
+  @CsvSource(
+      delimiter = '|',
+      textBlock =
+          """
+          gs://bucket          | true
+          gs://bucket/a/b      | true
+          gs://                | false
+          gs://user@bucket     | false
+          gs://bucket:80       | false
+          s3://bucket          | false
+          abfss://c@a.dfs.core.windows.net | false
+          /tmp/data            | false
+          """)
+  public void testIsGsPath(String url, boolean expected) {
+    assertThat(NormalizedURL.isGsPath(url)).isEqualTo(expected);
   }
 
   @Test

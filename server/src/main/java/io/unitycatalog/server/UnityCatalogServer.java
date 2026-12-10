@@ -118,6 +118,7 @@ public class UnityCatalogServer implements AutoCloseable {
   private MetricsRegistries.PrometheusMetrics metrics;
 
   static {
+    useWoodstoxForStax();
     System.setProperty("log4j.configurationFile", "etc/conf/server.log4j2.properties");
     Configurator.initialize(null, "etc/conf/server.log4j2.properties");
   }
@@ -347,6 +348,7 @@ public class UnityCatalogServer implements AutoCloseable {
     cloudCredentialVendor = repositories.getOwnedCloudCredentialVendor().orElse(null);
     // Init metastore
     repositories.getMetastoreRepository().initMetastoreIfNeeded();
+    repositories.getExternalLocationUtils().validateStoredAzureLocations();
     warnAboutUnreadableSecrets(repositories);
     if (unityCatalogServerBuilder.serverProperties.getS3CompatibleStaticKeyVending()
         == ServerProperties.S3CompatibleStaticKeyVending.STATIC_KEY) {
@@ -524,7 +526,8 @@ public class UnityCatalogServer implements AutoCloseable {
             new TemporaryModelVersionCredentialsService(storageCredentialVendor, repositories))
         .annotate(
             "temporary-path-credentials",
-            new TemporaryPathCredentialsService(storageCredentialVendor))
+            new TemporaryPathCredentialsService(
+                storageCredentialVendor, repositories.getExternalLocationUtils()))
         .annotate("credentials", new CredentialService(authorizer, repositories, serverProperties))
         .annotate(
             "delta/preview/commits",
@@ -580,6 +583,19 @@ public class UnityCatalogServer implements AutoCloseable {
           new UnityAccessDecorator(authorizer, repositories, serverProperties),
           new AuthDecorator(securityContext, repositories));
     }
+  }
+
+  /**
+   * hadoop-client-runtime registers a relocated Woodstox that Jackson XML can't use. System
+   * properties beat META-INF/services whatever the classpath order; an operator's -D still wins.
+   */
+  static void useWoodstoxForStax() {
+    System.getProperties()
+        .putIfAbsent("javax.xml.stream.XMLInputFactory", "com.ctc.wstx.stax.WstxInputFactory");
+    System.getProperties()
+        .putIfAbsent("javax.xml.stream.XMLOutputFactory", "com.ctc.wstx.stax.WstxOutputFactory");
+    System.getProperties()
+        .putIfAbsent("javax.xml.stream.XMLEventFactory", "com.ctc.wstx.stax.WstxEventFactory");
   }
 
   public static void main(String[] args) {
