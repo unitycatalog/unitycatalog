@@ -8,7 +8,7 @@ from collections.abc import Mapping, Sequence
 from typing import Any, Callable, Dict, List, Optional, Union
 
 from google.generativeai.types import CallableFunctionDeclaration, content_types
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, create_model, model_validator
 from pydantic_core import to_jsonable_python
 
 from unitycatalog.ai.core.client import BaseFunctionClient
@@ -30,6 +30,42 @@ _logger = logging.getLogger(__name__)
 _GEMINI_NAME_MAX_LENGTH = 63
 _GEMINI_NAME_DISALLOWED_CHARACTERS = re.compile(r"[^a-zA-Z0-9_-]")
 _DISAMBIGUATION_HASH_LENGTH = 8
+
+
+def _inline_refs(schema: Dict[str, Any], defs: Dict[str, Any]) -> Dict[str, Any]:
+    """
+    Returns the JSON schema with each `$ref` replaced by its definition and without `default`,
+    neither of which Gemini's Schema accepts. `content_types._build_schema` inlines a `$ref` only
+    directly on a property or its `items`, not one inside `anyOf`, as in a nullable array of structs.
+    """
+    if "$ref" in schema:
+        schema = {**defs[schema["$ref"].split("/")[-1]], **schema}
+        del schema["$ref"]
+    schema = {key: value for key, value in schema.items() if key != "default"}
+    if "properties" in schema:
+        schema["properties"] = {
+            name: _inline_refs(value, defs) for name, value in schema["properties"].items()
+        }
+    for key in ("items", "additionalProperties"):
+        if isinstance(schema.get(key), dict):
+            schema[key] = _inline_refs(schema[key], defs)
+    if "anyOf" in schema:
+        schema["anyOf"] = [_inline_refs(value, defs) for value in schema["anyOf"]]
+    return schema
+
+
+def _build_schema(name: str, fields_dict: Dict[str, Any]) -> Dict[str, Any]:
+    """
+    Builds the Gemini parameters schema as `content_types._build_schema` does, with every `$ref`
+    inlined.
+    """
+    parameters = create_model(name, **fields_dict).model_json_schema()
+    parameters = _inline_refs(parameters, parameters.pop("$defs", {}))
+    content_types.convert_to_nullable(parameters)
+    content_types.add_object_type(parameters)
+    content_types.strip_titles(parameters)
+    content_types.strip_additional_properties(parameters)
+    return parameters
 
 
 def _gemini_function_name(function_name: str) -> str:
@@ -246,7 +282,7 @@ class UCFunctionToolkit(BaseModel):
                 Field(description=pydantic_field.description),
             )
 
-        parameters = content_types._build_schema(function_info.name, fields_dict)
+        parameters = _build_schema(function_info.name, fields_dict)
 
         parameters["required"] = [
             k.name
