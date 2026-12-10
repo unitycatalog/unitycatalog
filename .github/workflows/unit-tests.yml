@@ -10,6 +10,14 @@ on:
     branches: [ "main", "branch-*" ]
   pull_request:
     branches: [ "main", "branch-*" ]
+    # These directories and the top-level Markdown files are not inputs to the JVM build or tests.
+    paths-ignore:
+      - 'ai/**'
+      - 'docs/**'
+      - 'ui/**'
+      - 'ui-new/**'
+      - 'helm/**'
+      - '*.md'
   schedule:
     - cron: "0 6 * * *"
   workflow_dispatch:

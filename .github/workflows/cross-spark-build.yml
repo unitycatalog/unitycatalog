@@ -5,11 +5,21 @@ on:
     paths-ignore:
       - '**.md'
       - '**.txt'
+      - 'ai/**'
+      - 'docs/**'
+      - 'ui/**'
+      - 'ui-new/**'
+      - 'helm/**'
   pull_request:
     branches: [main, branch-*]
     paths-ignore:
       - '**.md'
       - '**.txt'
+      - 'ai/**'
+      - 'docs/**'
+      - 'ui/**'
+      - 'ui-new/**'
+      - 'helm/**'
 
 permissions:
   contents: read
