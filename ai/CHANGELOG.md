@@ -25,6 +25,7 @@
 - Fixed `UnitycatalogFunctionClient` hanging forever when two or more function calls ran at the same time on one event loop, for example with `asyncio.gather` over `execute_function_async`, or when a coroutine called the sync `execute_function` while another call was running on the same loop, including while a sync call in `sandbox` mode was waiting for its subprocess. The client held a lock while it ran a nested run of that loop, and the other call then blocked the same thread on that lock. `execute_function_async` now fetches the function with `get_function_async` and takes no lock, `execute_function` only holds the lock while the function runs, and the lock can be taken again by the thread that holds it, so a call made on the same loop during a nested run no longer waits for itself. Sync calls from several threads still run the functions one at a time, as before.
 - Fixed tool schemas marking `DEFAULT NULL` parameters as non-nullable. LangChain and AutoGen previously rejected an explicit `null` for these parameters. Both function clients now also accept `None` when the SQL `NULL` default uses lowercase letters or surrounding spaces.
 - Fixed Gemini tools failing to build for an `ARRAY` of `STRUCT` parameter, or a `STRUCT` with a nullable field. `generate_callable_tool_list()` raised `ValueError: Unknown field for Schema: $ref` or `Unknown field for Schema: default`. The Gemini schema now inlines every struct definition and leaves out defaults.
+- Fixed `DatabricksFunctionClient` passing the source text of a SQL expression default as the argument value when the argument was left out, in the default `serverless` and in the `local` execution mode. A function with a default such as `current_timestamp() - INTERVAL 7 DAYS`, `current_date()` or `DATE'2024-01-01'` failed to cast or to parse, and a `STRING` parameter with a default such as `concat('v', '2')` or `current_user()` silently got that text instead of the value. The `serverless` mode now leaves omitted arguments out of the call, as the SQL warehouse mode already did, so Databricks evaluates every default. The `local` mode still fills in literal defaults, and raises a `ValueError` that names the parameter for a default it cannot evaluate. AutoGen tools sent every parameter the model left out with the tool schema default, which is the stored default text, so even the SQL warehouse mode got the expression text, and a string default such as `'lit'` reached the function with its quotes. AutoGen tools now send only the arguments the model passed.
 
 ### Change Log
 
@@ -44,6 +45,7 @@
 - Serialize date, decimal, binary and interval function results for tool calls by @maharanay22 in #2451
 - Stop concurrent function calls on one event loop from hanging by @maharanay22 in #2468
 - Declare DEFAULT NULL parameters as nullable in tool schemas by @maharanay22 in #2469
+- Let Databricks evaluate SQL expression parameter defaults by @maharanay22 in #2471
 
 ## Unity Catalog AI 0.4.0
 
