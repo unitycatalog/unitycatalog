@@ -77,10 +77,21 @@ def _without_schema_titles(schema):
             "struct<b:struct<a:int>>",
             {
                 "type": "struct",
-                "fields": [{"name": "b", "type": INT_STRUCT, "nullable": False, "metadata": {}}],
+                "fields": [
+                    {
+                        "name": "b",
+                        "type": INT_STRUCT,
+                        "nullable": False,
+                        "metadata": {"comment": "inner"},
+                    }
+                ],
             },
             False,
-            {"type": "object", "properties": {"b": INT_OBJECT}, "required": ["b"]},
+            {
+                "type": "object",
+                "properties": {"b": {**INT_OBJECT, "description": "inner"}},
+                "required": ["b"],
+            },
             id="nested-struct",
         ),
         pytest.param(

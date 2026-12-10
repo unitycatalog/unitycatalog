@@ -27,10 +27,7 @@ def _inline_schema_refs(schema: Dict[str, Any]) -> Dict[str, Any]:
     if not defs:
         return deepcopy(schema)
 
-    def inline(node: Any) -> Any:
-        if not isinstance(node, dict):
-            return deepcopy(node)
-
+    def inline(node: Dict[str, Any]) -> Dict[str, Any]:
         result: Dict[str, Any] = {}
         for keyword, value in node.items():
             if keyword == "properties":
