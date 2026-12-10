@@ -68,7 +68,8 @@ configure both roles to make it working.
 Here's how to create a Credential for S3-compatible storage, such as MinIO, Ceph or Garage. The server
 stores the secret encrypted, so it needs `server.credential-encryption-key` set (see
 [Secrets](../server/configuration.md#secrets)). The endpoint of the storage is set on the external
-location that uses the credential (see [Create an External Location](#create-an-external-location)).
+location that uses the credential (see [Create an External Location](#create-an-external-location)). For the
+full setup, see [S3-compatible storage](../server/s3-compatible.md).
 
 ```sh
 bin/uc credential create \
@@ -83,11 +84,38 @@ bin/uc credential create \
 2. `s3_access_key_id`: The access key id of the storage user.
 3. `s3_secret_access_key`: The secret access key paired with `s3_access_key_id`. Responses never return it.
 4. `s3_role_arn`: _\[Optional\]_ The ARN of the role to assume with STS, which makes the server vend
-   short-lived sessions scoped to the requested path. Storage that ignores the role, such as MinIO, still needs an
-   ARN-shaped value. Without it, clients get only the endpoint unless the server sets
-   `server.s3-compatible-storage.static-key-vending` to `static-key`.
+   short-lived sessions scoped to the requested path. Recommended whenever the storage supports STS; storage that
+   ignores the role, such as MinIO, still needs an ARN-shaped value. Without it, clients get only the endpoint
+   unless the server sets `server.s3-compatible-storage.static-key-vending` to `static-key`.
 5. `s3_sts_endpoint`: _\[Optional\]_ The STS endpoint to assume `s3_role_arn` at, allowed only with
    `s3_role_arn`. Defaults to the endpoint of the external location.
+
+Here's how to store a Google Cloud service account key as a Credential:
+
+```sh
+bin/uc credential create \
+  --name <name> # (1) \
+  --gcp_service_account_key_file /path/to/key.json # (2)
+```
+
+1. `name`: The name of the Credential.
+2. `gcp_service_account_key_file`: The JSON key file of the service account. Its `client_email`,
+   `private_key_id` and `private_key` are sent to the server.
+
+The server stores the `private_key` encrypted, so it needs the key set in the
+`UC_SERVER_CREDENTIAL_ENCRYPTION_KEY` environment variable (32 random bytes in base64, such as the
+output of `openssl rand -base64 32`); without it the request fails. Use the same key on every server
+instance and keep it as long as the credentials exist. The `private_key` is never returned: `get`
+and `list` show only the `email` and `private_key_id`.
+
+An external location that uses a Google Cloud Storage credential must be a `gs://` path. For these
+locations the stored key takes precedence over the `gcs.*` server settings. To replace a key, create
+a new credential and update each affected external location's `credential_name` to use it.
+
+When a client asks for access to a path under such a location, the server signs in with the stored
+key and returns a short-lived access token limited to that path. The service account needs
+`roles/storage.objectViewer` on the bucket to read, and `roles/storage.objectAdmin` to read and
+write.
 
 ### List Credentials
 
@@ -504,7 +532,9 @@ bin/uc table create \
    schema name, and table name separated by dots (e.g., `catalog_name.schema_name.table_name`).
 2. `columns`: The columns of the table in SQL-like format `"column_name column_data_type"`.
    Supported data types include `BOOLEAN`, `BYTE`, `SHORT`, `INT`, `LONG`, `FLOAT`, `DOUBLE`, `DATE`, `TIMESTAMP`, `TIMESTAMP_NTZ`, `STRING`, `BINARY`, `DECIMAL(p,s)`, `GEOMETRY`, `GEOGRAPHY`. A bare `DECIMAL` means `DECIMAL(10,0)`. See [Geospatial types](#geospatial-types) for `GEOMETRY` and `GEOGRAPHY`. Separate multiple columns with a comma
-   (e.g., `"id INT, price DECIMAL(10,2)"`).
+   (e.g., `"id INT, price DECIMAL(10,2)"`). Each column must be exactly a name followed by a type. A column name
+   can contain letters, digits, underscores, and hyphens. Anything else, such as `NOT NULL`, a `COMMENT`, or a nested
+   type like `ARRAY<STRING>`, makes the command fail without creating the table.
 3. `storage_location`: The storage location associated with the table. It is a mandatory field for `EXTERNAL` tables.
 4. `format`: _\[Optional\]_ The format of the data source. Supported values are `DELTA`, `PARQUET`, `ORC`, `JSON`,`CSV`, `AVRO`, and `TEXT`. If not specified the default format is `DELTA`.
    For `DELTA`, the CLI creates a Delta table at the storage location unless one is already there. For any other
@@ -776,7 +806,10 @@ bin/uc function create \
 1. `full_name`: The full name of the function, which is a concatenation of the catalog name, schema name, and function
    name separated by dots (e.g., `catalog_name.schema_name.function_name`).
 2. `input_params`: The input parameters to the function in SQL-like format `"param_name param_data_type"`.
-   Multiple input parameters should be separated by a comma (e.g., `"param1 INT, param2 STRING"`).
+   Multiple input parameters should be separated by a comma (e.g., `"param1 INT, param2 STRING"`). They use the
+   same type syntax as the `columns` of [table create](#create-a-table), including `DECIMAL(p,s)`. However, the CLI's
+   `function call` command currently accepts only `INT`, `DOUBLE`, and `STRING` parameters. Python parameter names
+   must be valid Python identifiers, so hyphens are not allowed.
 3. `data_type`: The data type of the function. Either a type_name (for e.g. `INT`,`DOUBLE`, `BOOLEAN`, `DATE`), or
    `TABLE_TYPE` if this is a table valued function.
 4. `def`: The definition of the function. The definition should be a valid SQL statement or a python routine with the

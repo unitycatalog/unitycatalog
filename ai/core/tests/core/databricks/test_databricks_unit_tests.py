@@ -16,6 +16,7 @@ from databricks.sdk.service.catalog import (
     CreateFunctionSqlDataAccess,
     DependencyList,
     FunctionInfo,
+    FunctionInfoRoutineBody,
     FunctionParameterInfo,
     FunctionParameterInfos,
 )
@@ -26,7 +27,9 @@ from unitycatalog.ai.core.databricks import (
     extract_function_name,
 )
 from unitycatalog.ai.core.envs.databricks_env_vars import UCAI_DATABRICKS_SESSION_RETRY_MAX_ATTEMPTS
+from unitycatalog.ai.core.types import Variant
 from unitycatalog.ai.core.utils.callable_utils import ServiceCredential
+from unitycatalog.ai.core.utils.execution_utils import load_function_from_string
 from unitycatalog.ai.core.utils.function_processing_utils import (
     FunctionEnvironment,
     get_function_credentials,
@@ -412,6 +415,39 @@ def test_validate_param_type_errors(client: DatabricksFunctionClient):
                 type_name=ColumnTypeName.VARIANT,
                 type_text="variant",
                 position=0,
+            ),
+        )
+
+
+@pytest.mark.parametrize("parameter_default", ["NULL", "null", " Null "])
+def test_validate_param_type_accepts_none_for_null_default(
+    client: DatabricksFunctionClient, parameter_default
+):
+    client._validate_param_type(
+        None,
+        FunctionParameterInfo(
+            "nick",
+            type_name=ColumnTypeName.STRING,
+            type_text="string",
+            position=0,
+            parameter_default=parameter_default,
+        ),
+    )
+
+
+@pytest.mark.parametrize("parameter_default", [None, "'NULL'"])
+def test_validate_param_type_rejects_none_without_null_default(
+    client: DatabricksFunctionClient, parameter_default
+):
+    with pytest.raises(ValueError, match=r"Parameter nick should be of type STRING"):
+        client._validate_param_type(
+            None,
+            FunctionParameterInfo(
+                "nick",
+                type_name=ColumnTypeName.STRING,
+                type_text="string",
+                position=0,
+                parameter_default=parameter_default,
             ),
         )
 
@@ -1589,6 +1625,121 @@ def test_execute_function_with_none_default_databricks(mock_workspace_client, mo
     assert result.value == "None"
 
 
+EXPRESSION_DEFAULTS = [
+    (ColumnTypeName.TIMESTAMP, "timestamp", "current_timestamp() - INTERVAL 1 DAY"),
+    (ColumnTypeName.DATE, "date", "current_date()"),
+    (ColumnTypeName.DATE, "date", "DATE'2024-01-01'"),
+    (ColumnTypeName.STRING, "string", "concat('a', 'b')"),
+    (ColumnTypeName.STRING, "string", "current_user()"),
+    (ColumnTypeName.INT, "int", "1 + 1"),
+]
+
+LITERAL_DEFAULTS = [
+    (ColumnTypeName.STRING, "string", "'lit'"),
+    (ColumnTypeName.STRING, "string", "NULL"),
+    (ColumnTypeName.INT, "int", "42"),
+    (ColumnTypeName.BOOLEAN, "boolean", "TRUE"),
+]
+
+
+def _function_with_default(type_name, type_text, default, routine_definition="return q"):
+    return FunctionInfo(
+        catalog_name=CATALOG,
+        schema_name=SCHEMA,
+        name="search",
+        full_name=f"{CATALOG}.{SCHEMA}.search",
+        data_type=ColumnTypeName.STRING,
+        routine_body=CreateFunctionRoutineBody.EXTERNAL,
+        routine_definition=routine_definition,
+        input_params=FunctionParameterInfos(
+            parameters=[
+                FunctionParameterInfo(
+                    name="q", type_name=ColumnTypeName.STRING, type_text="string", position=0
+                ),
+                FunctionParameterInfo(
+                    name="x",
+                    type_name=type_name,
+                    type_text=type_text,
+                    position=1,
+                    parameter_default=default,
+                ),
+                FunctionParameterInfo(
+                    name="n",
+                    type_name=ColumnTypeName.INT,
+                    type_text="int",
+                    position=2,
+                    parameter_default="7",
+                ),
+            ]
+        ),
+    )
+
+
+@pytest.mark.parametrize(
+    ("type_name", "type_text", "default"), EXPRESSION_DEFAULTS + LITERAL_DEFAULTS
+)
+@pytest.mark.parametrize(
+    ("parameters", "expected_query", "expected_args"),
+    [
+        ({"q": "hello"}, "(:q)", {"q": "hello"}),
+        ({"q": "hello", "n": 3}, "(:q,n => :n)", {"q": "hello", "n": 3}),
+    ],
+)
+def test_serverless_execution_leaves_omitted_defaults_to_spark(
+    mock_workspace_client,
+    mock_spark_session,
+    type_name,
+    type_text,
+    default,
+    parameters,
+    expected_query,
+    expected_args,
+):
+    client = DatabricksFunctionClient(client=mock_workspace_client)
+    client.set_spark_session = MagicMock()
+    client.spark = mock_spark_session
+    mock_spark_session.sql.return_value.collect.return_value = [["ok"]]
+
+    result = client._execute_uc_functions_with_serverless(
+        _function_with_default(type_name, type_text, default), parameters
+    )
+
+    assert result.error is None
+    mock_spark_session.sql.assert_called_once_with(
+        sqlQuery=f"SELECT `{CATALOG}`.`{SCHEMA}`.`search`{expected_query}", args=expected_args
+    )
+
+
+@pytest.mark.parametrize(("type_name", "type_text", "default"), EXPRESSION_DEFAULTS)
+def test_local_execution_rejects_omitted_expression_default(type_name, type_text, default):
+    client = DatabricksFunctionClient(client=MagicMock(), execution_mode="local")
+
+    with pytest.raises(ValueError, match=rf"'x'.*{re.escape(default)}"):
+        client._execute_uc_functions_with_local(
+            _function_with_default(type_name, type_text, default), {"q": "hello"}
+        )
+
+
+def test_local_execution_runs_with_given_value_for_expression_default():
+    client = DatabricksFunctionClient(client=MagicMock(), execution_mode="local")
+    info = _function_with_default(
+        ColumnTypeName.STRING, "string", "concat('a', 'b')", "return f'{q} {x} {n}'"
+    )
+
+    result = client._execute_uc_functions_with_local(info, {"q": "hello", "x": "given"})
+
+    assert (result.value, result.error) == ("hello given 7", None)
+
+
+def test_local_execution_fills_omitted_literal_defaults():
+    client = DatabricksFunctionClient(client=MagicMock(), execution_mode="local")
+    info = _function_with_default(ColumnTypeName.STRING, "string", "'lit'", "return f'{q} {x} {n}'")
+
+    result = client._execute_uc_functions_with_local(info, {"q": "hello"})
+
+    assert (result.value, result.error) == ("hello lit 7", None)
+
+
 class DummyParameter:
     def __init__(self, name: str, type_text: str, comment: str):
         self.name = name
@@ -1758,6 +1909,9 @@ def test_reconstruct_callable_complex_function(complex_function_info):
 
     assert "def _internal(g: float) -> int:" in reconstructed
     assert "return str(a+b+_internal(4.5))" in reconstructed
+    assert reconstructed.startswith("from unitycatalog.ai.core.types import Variant\n\n\ndef ")
+    loaded = load_function_from_string(reconstructed, register_function=False)
+    assert loaded.__annotations__["g"] is Variant
 
 
 @pytest.mark.parametrize(
@@ -1800,6 +1954,7 @@ def test_reconstruct_callable_complex_function(complex_function_info):
             dict[str, datetime.date],
             "2024-01-15",
         ),
+        ("variant", "return str(x['k'])", {"k": 1}, Variant, "1"),
     ],
 )
 def test_get_function_as_callable_typed_parameter(
@@ -1818,6 +1973,69 @@ def test_get_function_as_callable_typed_parameter(
     exec(compile(client.get_function_source("catalog.schema.test"), "<source>", "exec"), standalone)
 
     assert (result.error, result.value) == (None, expected)
+    assert fetched(x=value) == standalone["test"](x=value) == expected
+    assert fetched.__annotations__ == {"x": annotation, "return": str}
+
+
+@pytest.mark.parametrize(
+    ("type_text", "type_name", "routine_definition", "value", "annotation", "expected"),
+    [
+        ("smallint", ColumnTypeName.SHORT, "return str(x + 1)", 7, int, "8"),
+        ("tinyint", ColumnTypeName.BYTE, "return str(x + 1)", 3, int, "4"),
+        ("varchar(10)", ColumnTypeName.STRING, "return x.upper()", "abc", str, "ABC"),
+        (
+            "timestamp_ltz",
+            ColumnTypeName.TIMESTAMP,
+            "return x.isoformat()",
+            datetime.datetime(2024, 1, 15, 10, 30, tzinfo=datetime.timezone.utc),
+            datetime.datetime,
+            "2024-01-15T10:30:00+00:00",
+        ),
+        (
+            "interval year to month",
+            ColumnTypeName.INTERVAL,
+            "return x",
+            "INTERVAL '1-2' YEAR TO MONTH",
+            str,
+            "INTERVAL '1-2' YEAR TO MONTH",
+        ),
+    ],
+)
+def test_get_function_as_callable_sql_alias_and_year_month_interval(
+    type_text, type_name, routine_definition, value, annotation, expected
+):
+    client = DatabricksFunctionClient(client=MagicMock(), execution_mode="local")
+    client.get_function = MagicMock(
+        return_value=FunctionInfo(
+            catalog_name="catalog",
+            schema_name="schema",
+            name="test",
+            full_name="catalog.schema.test",
+            comment="A test function.",
+            routine_body=FunctionInfoRoutineBody.EXTERNAL,
+            routine_definition=routine_definition,
+            data_type=ColumnTypeName.STRING,
+            full_data_type="string",
+            input_params=FunctionParameterInfos(
+                parameters=[
+                    FunctionParameterInfo(
+                        name="x",
+                        type_text=type_text,
+                        type_name=type_name,
+                        type_json=json.dumps(
+                            {"name": "x", "type": type_text, "nullable": False, "metadata": {}}
+                        ),
+                        position=0,
+                    )
+                ]
+            ),
+        )
+    )
+
+    fetched = client.get_function_as_callable("catalog.schema.test", register_function=False)
+    standalone = {}
+    exec(compile(client.get_function_source("catalog.schema.test"), "<source>", "exec"), standalone)
+
     assert fetched(x=value) == standalone["test"](x=value) == expected
     assert fetched.__annotations__ == {"x": annotation, "return": str}
 

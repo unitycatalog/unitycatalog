@@ -429,6 +429,27 @@ def test_tool_rejects_missing_argument_without_default(function_info):
     client.execute_function.assert_not_called()
 
 
+@pytest.mark.parametrize("use_async", [False, True])
+@pytest.mark.parametrize(
+    "generate_info",
+    [generate_function_info_with_params, generate_function_info_with_params_oss],
+    ids=["databricks", "oss"],
+)
+@pytest.mark.asyncio
+async def test_tool_passes_null_to_null_default_param(generate_info, use_async):
+    function_info = generate_info({"name": ("string", "string"), "nick": ("string", "string")})
+    function_info.input_params.parameters[1].parameter_default = "NULL"
+    client, tool = _mock_client_and_tool(function_info)
+    arguments = {"name": "Ann", "nick": None}
+
+    if use_async:
+        await tool.ainvoke(arguments)
+    else:
+        tool.invoke(arguments)
+
+    assert client.execute_function.call_args.kwargs["parameters"] == arguments
+
+
 async def _call_tool(tool, method, arguments, *, tool_call_id=None, callbacks=None):
     tool_input = (
         {"type": "tool_call", "name": tool.name, "args": arguments, "id": tool_call_id}

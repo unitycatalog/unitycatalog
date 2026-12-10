@@ -8,7 +8,7 @@ using the [Helm](https://github.com/helm/helm) package manager.
 - Helm 3.8+
 
 ## Features
-- Deploys Unity Catalog server and UI
+- Deploys Unity Catalog server, and optionally the UI (`ui.enabled: true`)
 - Supports OAuth authentication
 - Supports file H2DB, PostgreSQL and MySQL as a database
 - Customizable configuration for server and UI using Helm values
@@ -21,7 +21,7 @@ To install release X.Y.Z with the release name `unitycatalog`:
 helm install unitycatalog oci://registry-1.docker.io/unitycatalog/unitycatalog-chart --version X.Y.Z
 ```
 
-Chart version X.Y.Z runs the server image `unitycatalog/unitycatalog:vX.Y.Z` and the UI image `unitycatalog/unitycatalog-ui:vX.Y.Z`.
+Chart version X.Y.Z runs the server image `unitycatalog/unitycatalog:vX.Y.Z` and, with `ui.enabled: true`, the UI image `unitycatalog/unitycatalog-ui:vX.Y.Z`.
 
 ## Uninstalling the Chart
 To uninstall the `unitycatalog` chart:
@@ -47,9 +47,10 @@ server:
       server.audit.sink: io.unitycatalog.server.audit.FileAuditSink
 ```
 
-## S3-compatible storage credentials
-`s3_compatible_access_key` storage credentials need a key that the server encrypts their secret
-values with in its database. Create the key once and keep it for as long as such credentials exist:
+## Storage credentials that need an encryption key
+`gcp_service_account_key` and `s3_compatible_access_key` storage credentials need a key that the
+server encrypts their secret values with in its database. Create the key once and keep it for as
+long as such credentials exist:
 
 ```sh
 kubectl create secret generic uc-credential-encryption \
@@ -400,7 +401,7 @@ encryption key, to the server as environment variables, and a secret in `server.
 is deprecated. A template that uses `${OAUTH_CLIENT_SECRET}`, `${S3_SECRET_KEY_<n>}` or
 `${ADLS_CLIENT_SECRET_<n>}` still gets them, but that is deprecated too: the server reads
 `UC_S3_SECRETKEY_<n>` and `UC_ADLS_CLIENTSECRET_<n>` from its environment. For the
-encryption key, see [S3-compatible storage credentials](#s3-compatible-storage-credentials).
+encryption key, see [Storage credentials that need an encryption key](#storage-credentials-that-need-an-encryption-key).
 </td>
 		</tr>
 		<tr>
@@ -484,13 +485,14 @@ not set
 </td>
 			<td>Name of a Secret with the key that the server encrypts the secret values of storage credentials with in its database
 
-Only `s3_compatible_access_key` storage credentials need it: without it, the server cannot
-create them or read their secret, so it cannot use them for its own storage access or vend
-their keys; an `endpoint-only` client vend, which reads no secret, still works. The server
-refuses to start with a malformed key. Keep the same key for as long as such credentials
-exist: values stored with a key cannot be read with another. The chart passes the key to the
-server container as `UC_SERVER_CREDENTIAL_ENCRYPTION_KEY`. See
-[S3-compatible storage credentials](#s3-compatible-storage-credentials) for a complete example.
+`gcp_service_account_key` and `s3_compatible_access_key` storage credentials need it: without
+it, the server cannot create them or read their secret, so it cannot use them for its own
+storage access or vend their keys; an `endpoint-only` client vend of an
+`s3_compatible_access_key` credential, which reads no secret, still works. The server refuses
+to start with a malformed key. Keep the same key for as long as such credentials exist:
+values stored with a key cannot be read with another. The chart passes the key to the server
+container as `UC_SERVER_CREDENTIAL_ENCRYPTION_KEY`. See
+[Storage credentials that need an encryption key](#storage-credentials-that-need-an-encryption-key) for a complete example.
 </td>
 		</tr>
 		<tr>
@@ -1844,7 +1846,7 @@ not set
 			<td>ui.enabled</td>
 			<td>bool</td>
 			<td><pre lang="json">
-true
+false
 </pre>
 </td>
 			<td>Enable the UI</td>

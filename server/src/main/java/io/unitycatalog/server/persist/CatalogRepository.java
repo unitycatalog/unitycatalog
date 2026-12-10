@@ -72,6 +72,11 @@ public class CatalogRepository {
     return TransactionManager.executeWithTransaction(
         sessionFactory,
         session -> {
+          if (storageRoot != null) {
+            ExternalLocationUtils.lockStorageAllocation(session);
+            ExternalLocationUtils.validateNotOverlapWithRegisteredTables(
+                session, NormalizedURL.from(catalogInfo.getStorageLocation()));
+          }
           if (RepositoryUtils.getCatalogDaoOpt(session, createCatalog.getName()).isPresent()) {
             throw new BaseException(
                 ErrorCode.CATALOG_ALREADY_EXISTS,
@@ -88,7 +93,8 @@ public class CatalogRepository {
           return catalogInfo;
         },
         "Failed to add catalog",
-        /* readOnly= */ false);
+        /* readOnly= */ false,
+        Optional.of(Connection.TRANSACTION_READ_COMMITTED));
   }
 
   /**
@@ -227,7 +233,11 @@ public class CatalogRepository {
     return TransactionManager.executeWithTransaction(
         sessionFactory,
         session -> {
-          CatalogInfoDAO catalogInfo = getCatalogDaoOrThrow(session, name);
+          CatalogInfoDAO catalogInfo =
+              RepositoryUtils.getForUpdateByName(session, CatalogInfoDAO.class, name);
+          if (catalogInfo == null) {
+            throw new BaseException(ErrorCode.CATALOG_NOT_FOUND, "Catalog not found: " + name);
+          }
           List<DeletedResource> deleted = new ArrayList<>();
 
           // First, check if there are any schemas in the catalog (to determine if force is needed)
@@ -292,6 +302,7 @@ public class CatalogRepository {
           return deleted;
         },
         "Failed to delete catalog",
-        /* readOnly= */ false);
+        /* readOnly= */ false,
+        Optional.of(Connection.TRANSACTION_READ_COMMITTED));
   }
 }
