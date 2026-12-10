@@ -430,6 +430,17 @@ public class SdkCreateTableTest extends BaseCRUDTestWithMockCredentials {
     assertDeltaInvalidParam(
         () ->
             createTableWithUniform(
+                "tbl_uniform_ts_too_low",
+                s ->
+                    new DeltaUniformMetadataIceberg()
+                        .metadataLocation(s.getLocation() + "/_uniform/v1.json")
+                        .convertedDeltaVersion(0L)
+                        .convertedDeltaTimestamp(-30610224000001L)),
+        "uniform.iceberg.converted-delta-timestamp must be epoch milliseconds from year 1000 to"
+            + " 9999 (-30610224000000 to 253402300799999), but was -30610224000001.");
+    assertDeltaInvalidParam(
+        () ->
+            createTableWithUniform(
                 "tbl_uniform_ts_oob",
                 s ->
                     new DeltaUniformMetadataIceberg()

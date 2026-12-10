@@ -51,7 +51,13 @@ public final class DeltaUniformUtils {
   private static final long END_CONVERTED_DELTA_TIMESTAMP_MS =
       END_CONVERTED_DELTA_TIMESTAMP.toEpochMilli();
 
-  /** Wire spelling of the UniForm Iceberg fields for each REST API that accepts them. */
+  /**
+   * Wire spelling of the UniForm Iceberg fields validated by both REST APIs ({@code
+   * metadata-location}/{@code metadata_location}, {@code converted-delta-version}/{@code
+   * converted_delta_version}, and {@code converted-delta-timestamp}/{@code
+   * converted_delta_timestamp}). Delta REST-only rules (such as {@link #validateCreate}) use Delta
+   * REST kebab-case directly.
+   */
   public enum FieldNames {
     /** Kebab-case field names used by the Delta REST API ({@code api/delta.yaml}). */
     DELTA_REST(
@@ -327,7 +333,8 @@ public final class DeltaUniformUtils {
   }
 
   /**
-   * Run the create-time validations that {@link #getUniformFields(DeltaUniformMetadata)} cannot:
+   * Run the Delta REST create-time validations that {@link #getUniformFields(DeltaUniformMetadata)}
+   * cannot (Delta REST only; all error messages use Delta REST kebab-case field names):
    *
    * <ul>
    *   <li>create-time atomicity: {@code converted-delta-version} is {@code 0} or {@code 1} (V2 or
@@ -370,7 +377,7 @@ public final class DeltaUniformUtils {
    * record without re-checking. Shared between {@link #getUniformFields(DeltaUniformMetadata)}
    * (Delta REST) and {@link #getUniformFields(DeltaCommit)} (UC REST).
    */
-  public static void requireBasicShape(UniformIcebergFields fields, FieldNames fieldNames) {
+  private static void requireBasicShape(UniformIcebergFields fields, FieldNames fieldNames) {
     ValidationUtils.checkArgument(
         fields.metadataLocation() != null,
         "%s is required when uniform is set.",
