@@ -504,6 +504,8 @@ public class ExternalLocationRepository {
             ExternalLocationUtils.validateExternalLocationNotInUse(
                 session, storedUrlToCheckOrRefuse(existingLocation.getUrl(), name));
           }
+          // The lock above makes this match; deleting by id and name, as RepositoryUtils#lockByKey
+          // asks, keeps the delete failing closed if the lock ever stops covering the name.
           RepositoryUtils.deleteByKey(
               session,
               existingLocation,
