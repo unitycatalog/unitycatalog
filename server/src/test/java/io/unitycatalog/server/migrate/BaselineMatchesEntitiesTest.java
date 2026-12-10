@@ -6,6 +6,7 @@ import io.unitycatalog.server.migrate.SchemaMigrator.DatabaseKind;
 import io.unitycatalog.server.testdatabase.TempDatabase;
 import io.unitycatalog.server.testdatabase.TestDatabase;
 import jakarta.persistence.metamodel.EntityType;
+import java.util.List;
 import org.hibernate.cfg.Configuration;
 import org.hibernate.cfg.JdbcSettings;
 import org.hibernate.cfg.SchemaToolingSettings;
@@ -45,8 +46,15 @@ public class BaselineMatchesEntitiesTest {
         .getProperties()
         .put(JdbcSettings.JAKARTA_NON_JTA_DATASOURCE, fromEntities.dataSource());
     entities.buildSessionFactory().close();
+    // OpenSharing stores its enums as varchar through converters, so that a later version can add a
+    // value without a schema change, and its own schema checks none of them. Hibernate derives
+    // checks from those enums anyway, which the steps leave out as OpenSharing's schema does.
+    List<String> entitySchema =
+        SchemaSnapshot.of(fromEntities.dataSource()).entries().stream()
+            .filter(entry -> !entry.startsWith("check os_"))
+            .toList();
     // On a mismatch, AssertJ also lists the missing and unexpected entries.
     assertThat(SchemaSnapshot.of(fromSteps.dataSource()).entries())
-        .containsExactlyElementsOf(SchemaSnapshot.of(fromEntities.dataSource()).entries());
+        .containsExactlyElementsOf(entitySchema);
   }
 }
