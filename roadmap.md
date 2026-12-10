@@ -9,15 +9,15 @@ features may move in/out of milestones pending available resources, priorities, 
 
 0.9 focuses on interoperability across engines and storage environments, with consistent identity and access management.
 
-### 1.0: Production operation and migration
+### 1.0: Production operation and upgrades
 
-1.0 focuses on reliable production operation, predictable upgrades, and migration from existing catalogs.
+1.0 focuses on reliable production operation, predictable upgrades, and recovery.
 
 ### 1.0+
 
 Beyond 1.0, we will focus on business semantics, advanced governance, and broader support for data and AI assets.
 
-> **Note:** The projected roadmap is tentative and may change.
+> **Note:** The projected roadmap is tentative and may change. For details of what shipped in each release, see the [Unity Catalog release notes](https://github.com/unitycatalog/unitycatalog/releases).
 
 ## Full roadmap
 
@@ -35,7 +35,7 @@ scope.
     <td><b>v0.8</b></td>
     <td><b>v0.9 (planned)</b></td>
     <td><b>v1.0 (planned)</b></td>
-    <td><b>v1.0+</b></td>
+    <td><b>v1.0+ (planned)</b></td>
   </tr>
   <tr>
     <td colspan="9" bgcolor="grey" align="center">Core</td>
@@ -244,6 +244,17 @@ scope.
   <tr>
     <td>OAuth token exchange for applications</td>
     <td>API + Server</td>
+    <td align="center">—</td>
+    <td align="center">✅</td>
+    <td align="center">✅</td>
+    <td align="center">✅</td>
+    <td align="center">✅</td>
+    <td align="center">✅</td>
+    <td align="center">✅</td>
+  </tr>
+  <tr>
+    <td>Opt-in OAuth token exchange</td>
+    <td>Java client</td>
     <td align="center">—</td>
     <td align="center">—</td>
     <td align="center">—</td>
@@ -494,7 +505,7 @@ scope.
     <td>API + Server</td>
     <td align="center">—</td>
     <td align="center">—</td>
-    <td align="center" bgcolor="green">✅</td>
+    <td align="center">✅</td>
     <td align="center">✅</td>
     <td align="center">✅</td>
     <td align="center">✅</td>
@@ -560,7 +571,7 @@ scope.
     <td>API + Server</td>
     <td align="center">—</td>
     <td align="center">—</td>
-    <td align="center" bgcolor="green">✅</td>
+    <td align="center">✅</td>
     <td align="center">✅</td>
     <td align="center">✅</td>
     <td align="center">✅</td>
@@ -625,9 +636,9 @@ scope.
   <tr>
     <td>External Delta table metadata through the UC Delta APIs</td>
     <td>API + Server</td>
-    <td align="center">—</td>
-    <td align="center">—</td>
-    <td align="center">—</td>
+    <td align="center">✅</td>
+    <td align="center">✅</td>
+    <td align="center">✅</td>
     <td align="center">✅</td>
     <td align="center">✅</td>
     <td align="center">✅</td>
@@ -677,7 +688,7 @@ scope.
     <td align="center">✅</td>
   </tr>
   <tr>
-    <td rowspan="2">Managed Delta tables creates+writes with catalog-managed commits</td>
+    <td rowspan="3">Managed Delta tables creates+writes with catalog-managed commits</td>
     <td>API + Server</td>
     <td align="center">✅</td>
     <td align="center">✅</td>
@@ -689,6 +700,16 @@ scope.
   </tr>
   <tr>
     <td>Delta-Spark integration</td>
+    <td align="center">✅</td>
+    <td align="center">✅</td>
+    <td align="center">✅</td>
+    <td align="center">✅</td>
+    <td align="center">✅</td>
+    <td align="center">✅</td>
+    <td align="center">✅</td>
+  </tr>
+  <tr>
+    <td>Delta Kernel integration</td>
     <td align="center">✅</td>
     <td align="center">✅</td>
     <td align="center">✅</td>
@@ -723,7 +744,7 @@ scope.
     <td>API + Server</td>
     <td align="center">—</td>
     <td align="center">—</td>
-    <td align="center" bgcolor="green">✅</td>
+    <td align="center">✅</td>
     <td align="center">✅</td>
     <td align="center">✅</td>
     <td align="center">✅</td>
@@ -769,7 +790,7 @@ scope.
     <td>Basic Spark SQL flavor views</td>
     <td>API + Server</td>
     <td align="center">—</td>
-    <td align="center" bgcolor="green">✅</td>
+    <td align="center">✅</td>
     <td align="center">✅</td>
     <td align="center">✅</td>
     <td align="center">✅</td>
@@ -802,7 +823,7 @@ scope.
     <td>Metric views</td>
     <td>API + Server</td>
     <td align="center">—</td>
-    <td align="center" bgcolor="green">✅</td>
+    <td align="center">✅</td>
     <td align="center">✅</td>
     <td align="center">✅</td>
     <td align="center">✅</td>
