@@ -1740,6 +1740,20 @@ def test_local_execution_fills_omitted_literal_defaults():
     assert (result.value, result.error) == ("hello lit 7", None)
 
 
+def test_local_execution_fills_omitted_interval_default():
+    client = DatabricksFunctionClient(client=MagicMock(), execution_mode="local")
+    info = _function_with_default(
+        ColumnTypeName.INTERVAL,
+        "interval day to second",
+        "INTERVAL '-0 1:0:0.000000' DAY TO SECOND",
+        "return f'{q} {type(x).__name__} {x.total_seconds()}'",
+    )
+
+    result = client._execute_uc_functions_with_local(info, {"q": "hello"})
+
+    assert (result.value, result.error) == ("hello timedelta -3600.0", None)
+
+
 class DummyParameter:
     def __init__(self, name: str, type_text: str, comment: str):
         self.name = name

@@ -846,6 +846,83 @@ def test_process_function_parameter_defaults_with_binary_literal(parameter_defau
     assert isinstance(result["bytes_param"], type(expected))
 
 
+@pytest.mark.parametrize(
+    ("parameter_default", "expected"),
+    [
+        # Valid DAY TO SECOND interval literals parse back to datetime.timedelta
+        ("INTERVAL '0 0:0:0.000000' DAY TO SECOND", datetime.timedelta(0)),
+        ("INTERVAL '0 1:0:0.000000' DAY TO SECOND", datetime.timedelta(hours=1)),
+        ("INTERVAL '-0 1:0:0.000000' DAY TO SECOND", datetime.timedelta(hours=-1)),
+        ("INTERVAL '+0 1:0:0.000000' DAY TO SECOND", datetime.timedelta(hours=1)),
+        ("INTERVAL -'0 1:0:0.000000' DAY TO SECOND", datetime.timedelta(hours=-1)),
+        ("INTERVAL +'0 1:0:0.000000' DAY TO SECOND", datetime.timedelta(hours=1)),
+        (
+            "INTERVAL '2 3:4:5.000678' DAY TO SECOND",
+            datetime.timedelta(days=2, hours=3, minutes=4, seconds=5, microseconds=678),
+        ),
+        (
+            "INTERVAL '-1 2:30:0.000000' DAY TO SECOND",
+            -datetime.timedelta(days=1, hours=2, minutes=30),
+        ),
+        ("INTERVAL '-0 0:0:0.000001' DAY TO SECOND", datetime.timedelta(microseconds=-1)),
+        # Optional fractional seconds and shorter fractions (1-6 digits)
+        ("INTERVAL '1 3:00:00' DAY TO SECOND", datetime.timedelta(days=1, hours=3)),
+        ("INTERVAL '0 0:0:1.5' DAY TO SECOND", datetime.timedelta(seconds=1, microseconds=500000)),
+        ("INTERVAL '0 0:0:0.005' DAY TO SECOND", datetime.timedelta(milliseconds=5)),
+        # Case-insensitive keywords and flexible whitespace
+        (
+            "interval '1 02:03:04.000005' day to second",
+            datetime.timedelta(days=1, hours=2, minutes=3, seconds=4, microseconds=5),
+        ),
+        # Double sign is rejected and falls back to the raw string
+        ("INTERVAL -'-0 1:0:0.000000' DAY TO SECOND", "INTERVAL -'-0 1:0:0.000000' DAY TO SECOND"),
+        # Out-of-range time components fall back to the raw string
+        ("INTERVAL '0 24:0:0' DAY TO SECOND", "INTERVAL '0 24:0:0' DAY TO SECOND"),
+        ("INTERVAL '0 0:60:0' DAY TO SECOND", "INTERVAL '0 0:60:0' DAY TO SECOND"),
+        ("INTERVAL '0 0:0:60' DAY TO SECOND", "INTERVAL '0 0:0:60' DAY TO SECOND"),
+        # Sub-microsecond precision (>6 digits) and dangling decimal point fall back
+        ("INTERVAL '0 0:0:1.1234567' DAY TO SECOND", "INTERVAL '0 0:0:1.1234567' DAY TO SECOND"),
+        ("INTERVAL '0 0:0:1.' DAY TO SECOND", "INTERVAL '0 0:0:1.' DAY TO SECOND"),
+        # Overflow beyond datetime.timedelta bounds falls back to the raw string
+        ("INTERVAL '9999999999 0:0:0' DAY TO SECOND", "INTERVAL '9999999999 0:0:0' DAY TO SECOND"),
+        (
+            "INTERVAL '-999999999 23:59:59.999999' DAY TO SECOND",
+            "INTERVAL '-999999999 23:59:59.999999' DAY TO SECOND",
+        ),
+        # Non-DAY-TO-SECOND qualifiers and malformed strings stay raw strings
+        ("INTERVAL '1-2' YEAR TO MONTH", "INTERVAL '1-2' YEAR TO MONTH"),
+        ("INTERVAL 'not an interval' DAY TO SECOND", "INTERVAL 'not an interval' DAY TO SECOND"),
+        # A quoted string literal that looks like an interval still parses as str
+        (
+            "'INTERVAL \\'0 1:0:0.000000\\' DAY TO SECOND'",
+            "INTERVAL '0 1:0:0.000000' DAY TO SECOND",
+        ),
+    ],
+)
+def test_process_function_parameter_defaults_with_interval_literal(parameter_default, expected):
+    func_info = FunctionInfo(
+        catalog_name="catalog",
+        schema_name="schema",
+        name="test_func",
+        input_params=FunctionParameterInfos(
+            parameters=[
+                FunctionParameterInfo(
+                    name="interval_param",
+                    type_name="INTERVAL",
+                    type_text="interval day to second",
+                    position=0,
+                    parameter_default=parameter_default,
+                ),
+            ]
+        ),
+    )
+
+    result = process_function_parameter_defaults(func_info, {})
+
+    assert result["interval_param"] == expected
+    assert isinstance(result["interval_param"], type(expected))
+
+
 @pytest.mark.parametrize("type_name", ["binary", "BINARY"])
 def test_param_info_to_pydantic_type_decodes_base64_binary_in_any_case(type_name):
     param_info = FunctionParameterInfo(
