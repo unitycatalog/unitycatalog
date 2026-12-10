@@ -105,17 +105,10 @@ public class RawCreateTableTest extends BaseCRUDTest {
     // -------- a field element that is the bare string instead of a DeltaStructField object --
     // Pins the bug shape from PR #1524: a client serializes the value of `type` (the bare
     // string "long") in the field position rather than the full DeltaStructField wrapper. Jackson
-    // can't coerce the string to a DeltaStructField bean, so the request must be rejected at the
-    // deserialization boundary before any validator runs. Substring match because the Jackson +
-    // Armeria envelope adds source-location and reference-chain noise we don't want to pin.
-    assertRejectedMessageContains(
-        staging,
-        "\"long\"",
-        "Cannot construct instance of"
-            + " `io.unitycatalog.server.delta.model.DeltaStructField`"
-            + " (although at least one Creator exists):"
-            + " no String-argument constructor/factory method"
-            + " to deserialize from String value ('long')");
+    // can't coerce the string to a DeltaStructField bean, so the request is rejected at the
+    // deserialization boundary with the fixed malformed-body message before any validator runs.
+    assertRejected(
+        staging, "\"long\"", "Malformed request body: not the structure this endpoint accepts");
 
     // -------- column with an unsupported primitive type --------
     // Pins that primitive type names go through validatePrimitiveType -> resolveColumnTypeName
@@ -347,18 +340,6 @@ public class RawCreateTableTest extends BaseCRUDTest {
       DeltaStagingTableResponse staging, String columnJson, String expectedMessage) {
     JsonNode error = postAndAssertRejected(staging, columnJson);
     assertThat(error.get("message").asText()).isEqualTo(expectedMessage);
-  }
-
-  /**
-   * Like {@link #assertRejected} but matches a substring of {@code error.message} -- used when the
-   * response message comes from Jackson + Armeria framework wrapping (e.g. a deserialization
-   * mismatch) and contains source-location / reference-chain noise we don't want to pin.
-   */
-  @SneakyThrows
-  private void assertRejectedMessageContains(
-      DeltaStagingTableResponse staging, String columnJson, String messageSubstring) {
-    JsonNode error = postAndAssertRejected(staging, columnJson);
-    assertThat(error.get("message").asText()).contains(messageSubstring);
   }
 
   /**

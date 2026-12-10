@@ -367,11 +367,7 @@ public class ArmeriaServerBuilder {
     RequestConverterFunction requestConverter =
         switch (protocol) {
           case AUTH, UC, SCIM -> bodyConverter(ucMapper);
-          // The Jackson converter leaks its own error text (exception class, mapped types, source
-          // position) on any surface. Only on the Iceberg surface is an unreadable body rewritten
-          // into a clean message, since its REST spec fixes the error contract clients parse; the
-          // other dialects still surface the raw converter message.
-          case ICEBERG -> new MalformedBodyRejectingConverter(bodyConverter(icebergMapper));
+          case ICEBERG -> bodyConverter(icebergMapper);
           case DELTA -> bodyConverter(deltaMapper);
         };
     // Auth and UC services have no response converter; they return HttpResponse.ofJson directly.
@@ -400,20 +396,21 @@ public class ArmeriaServerBuilder {
   }
 
   /**
-   * The request converter for a service's body parameters: the authorization gate wrapping Jackson
-   * when authorization is enabled, plain Jackson when it is not. With authorization disabled
-   * nothing produces a {@code PayloadAuthorizer}, so a gate would wait on a value never produced.
+   * The request converter for a service's body parameters: Jackson wrapped in {@link
+   * MalformedBodyRejectingConverter} so unreadable bodies never leak parser text or request tokens,
+   * plus the authorization gate when authorization is enabled. With authorization disabled nothing
+   * produces a {@code PayloadAuthorizer}, so a gate would wait on a value never produced.
    */
   private RequestConverterFunction bodyConverter(ObjectMapper mapper) {
-    JacksonRequestConverterFunction jackson = new JacksonRequestConverterFunction(mapper);
-    return authorizationEnabled ? new AuthorizationGateConverter(jackson, mapper) : jackson;
+    RequestConverterFunction body =
+        new MalformedBodyRejectingConverter(new JacksonRequestConverterFunction(mapper));
+    return authorizationEnabled ? new AuthorizationGateConverter(body, mapper) : body;
   }
 
   /**
-   * Reports a body the Jackson converter cannot read as an Iceberg bad request. Jackson's own
-   * failure names the exception, the Java types the body was being mapped onto, and the reader's
-   * location in it, none of which belongs in an error a client is shown; and the converter rethrows
-   * it as an {@link IllegalArgumentException}, a name an Iceberg client does not know.
+   * Reports a body the Jackson converter cannot read as {@link ErrorCode#INVALID_ARGUMENT}.
+   * Jackson's own failure can echo offending tokens from the body (including secrets) as well as
+   * the exception class, the Java types being mapped onto, and the reader's location in it.
    *
    * <p>Recognizing the failure here rather than in the exception handler keeps it to request
    * bodies: the same Jackson failures are raised when the server reads JSON of its own, such as a
@@ -445,7 +442,9 @@ public class ArmeriaServerBuilder {
         // propagates untouched.
         Throwable reason =
             failure instanceof JsonProcessingException ? failure : failure.getCause();
-        if (reason instanceof JsonParseException) {
+        // Jackson's BeanDeserializer wraps a JsonParseException thrown inside a mapped bean
+        // property in a JsonMappingException (via wrapWithPath), so check the cause chain too.
+        if (hasCause(reason, JsonParseException.class)) {
           throw new BaseException(
               ErrorCode.INVALID_ARGUMENT, "Malformed request body: not valid JSON");
         }
@@ -459,8 +458,22 @@ public class ArmeriaServerBuilder {
                   ? "Malformed request body: no content"
                   : "Malformed request body: not the structure this endpoint accepts");
         }
+        if (reason instanceof JsonProcessingException) {
+          throw new BaseException(
+              ErrorCode.INVALID_ARGUMENT,
+              "Malformed request body: not the structure this endpoint accepts");
+        }
         throw failure;
       }
+    }
+
+    private static boolean hasCause(Throwable failure, Class<? extends Throwable> type) {
+      for (Throwable t = failure; t != null; t = t.getCause()) {
+        if (type.isInstance(t)) {
+          return true;
+        }
+      }
+      return false;
     }
   }
 }
