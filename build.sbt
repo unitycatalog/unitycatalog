@@ -30,6 +30,11 @@ lazy val sparkVersion = CrossSparkVersions.getSparkArtifactVersion()
 // Apache Snapshots resolver is in build/sbt-config/repositories (global).
 // No per-module sparkResolvers needed.
 lazy val hadoopVersion = sys.props.getOrElse("hadoopVersion", "3.4.3")
+// The server's dependencies declared only for embedded OpenSharing. serverShaded leaves out the
+// modules only they bring.
+lazy val openSharingDependencies = Set(
+  "opensharing-server-core", "delta-kernel-defaults", "delta-storage", "hadoop-client-runtime",
+  "hadoop-aws", "hadoop-azure")
 
 // Library versions
 // When bumping Iceberg, re-check the Failsafe pin in the server dependencyOverrides: iceberg-aws
@@ -794,14 +799,33 @@ lazy val serverShaded = (project in file("server-shaded"))
     assembly / fullClasspath := {
       // Embedded OpenSharing is never enabled where the shaded server runs, the Spark connector
       // tests, and the Hadoop, Parquet and cloud file system jars it brings would clash with the
-      // ones Spark and Delta put on those classpaths. Only modules that the OpenSharing dependency
-      // adds are left out; Delta Kernel's API and everything else the server had stays.
-      val sharingOnlyModules = Set(
-        "analyticsaccelerator-s3", "commons-pool", "delta-kernel-defaults", "delta-storage",
-        "gcs-connector", "hadoop-aws", "hadoop-azure", "hadoop-client-runtime",
-        "hadoop-shaded-guava", "jts-core", "parquet-column", "parquet-common",
-        "parquet-encoding", "parquet-format-structures",
-        "parquet-hadoop", "parquet-jackson", "s3-transfer-manager", "wildfly-openssl", "zstd-jni")
+      // ones Spark and Delta put on those classpaths. The server's own classes use
+      // opensharing-server-core, so it stays; only what the OpenSharing dependencies alone bring
+      // is left out, worked out by resolving the server's dependencies again without them.
+      val log = streams.value.log
+      val resolution = (server / dependencyResolution).value
+      val withoutOpenSharing = ModuleDescriptorConfiguration(
+          ModuleID(orgName, "server-without-opensharing", version.value),
+          ModuleInfo("server-without-opensharing"))
+        .withDependencies((server / libraryDependencies).value
+          .filterNot(m => openSharingDependencies(m.name)).toVector)
+        .withOverrides((server / dependencyOverrides).value.toVector)
+        .withExcludes((server / excludeDependencies).value.toVector)
+        .withScalaModuleInfo((server / scalaModuleInfo).value)
+        .withConfigurations((server / ivyConfigurations).value.toVector)
+      def compileModules(report: UpdateReport): Set[String] =
+        report.configuration(Compile).toSeq.flatMap(_.modules).filterNot(_.evicted)
+          // The server's sibling projects are not resolved here, and they stay.
+          .filterNot(_.module.organization == orgName)
+          .map(_.module.name).toSet
+      val withoutReport = resolution
+        .update(resolution.moduleDescriptor(withoutOpenSharing),
+          sbt.librarymanagement.UpdateConfiguration(),
+          sbt.librarymanagement.UnresolvedWarningConfiguration(), log)
+        .fold(warning => throw warning.resolveException, report => report)
+      val sharingOnlyModules = compileModules((server / Compile / update).value) --
+        compileModules(withoutReport) - "opensharing-server-core"
+      log.debug(s"Left out of the shaded server: ${sharingOnlyModules.toSeq.sorted.mkString(", ")}")
       val compileClasspath = (server / Compile / fullClasspath).value
         .filterNot(entry => entry.get(moduleID.key).exists(m => sharingOnlyModules(m.name)))
       val testClasses = (server / Test / products).value

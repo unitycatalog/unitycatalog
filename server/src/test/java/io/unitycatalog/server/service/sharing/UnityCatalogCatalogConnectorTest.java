@@ -52,6 +52,7 @@ import io.unitycatalog.server.service.credential.aws.S3StorageConfig;
 import io.unitycatalog.server.utils.NormalizedURL;
 import io.unitycatalog.server.utils.ServerProperties;
 import java.time.Instant;
+import java.util.EnumSet;
 import java.util.HashMap;
 import java.util.Map;
 import java.util.UUID;
@@ -101,13 +102,21 @@ public class UnityCatalogCatalogConnectorTest {
     when(users.getUser(USER_ID))
         .thenReturn(
             new User().id(USER_ID).email("alice@example.com").state(User.StateEnum.ENABLED));
-    // Even the metastore OWNER: OpenSharingProviderService, not the connector, sets the admin flag.
-    when(authorizer.authorize(any(), any(), any(), any())).thenReturn(true);
     for (Privilege privilege : Privilege.values()) {
       UserContext user = connector.authorize(auth(), privilege);
       assertThat(user.userId()).isEqualTo(USER_ID);
       assertThat(user.admin()).isFalse();
     }
+  }
+
+  /**
+   * Fails when OpenSharing adds a privilege, which the connector refuses until UC's endpoints check
+   * it and it is added to {@code CHECKED_BY_UC}.
+   */
+  @Test
+  public void everyPrivilegeOfOpenSharingIsCheckedByUc() {
+    assertThat(UnityCatalogCatalogConnector.CHECKED_BY_UC)
+        .isEqualTo(EnumSet.allOf(Privilege.class));
   }
 
   @Test
@@ -163,6 +172,42 @@ public class UnityCatalogCatalogConnectorTest {
     assertThatThrownBy(
             () -> connector.resolveAsset(new Asset(AssetType.TABLE, "sales.orders"), auth()))
         .isInstanceOf(IllegalArgumentException.class);
+    CredentialRequest malformed =
+        new CredentialRequest(
+            AssetType.TABLE, "sales.orders", null, null, StorageOperation.READ, null);
+    assertThatThrownBy(() -> connector.getStorageCredentials(malformed, auth()))
+        .isInstanceOf(IllegalArgumentException.class);
+  }
+
+  @Test
+  public void schemaIsNotShareable() {
+    assertThatThrownBy(
+            () -> connector.resolveAsset(new Asset(AssetType.SCHEMA, "main.sales"), auth()))
+        .isInstanceOf(UnsupportedAssetTypeException.class);
+    CredentialRequest schema =
+        new CredentialRequest(
+            AssetType.SCHEMA, "main.sales", null, null, StorageOperation.READ, null);
+    assertRefused(schema, UnsupportedAssetTypeException.class);
+  }
+
+  /**
+   * Neither resolved nor given credentials, which also keeps a missing location from the vendor.
+   */
+  @Test
+  public void tablesTheConnectorCannotServeAreRefused() {
+    ordersTable(/* maySelect= */ true);
+    when(tables.getTable(ORDERS.fullName())).thenReturn(orders(null, Map.of()));
+    assertThatThrownBy(() -> connector.resolveAsset(ORDERS, auth()))
+        .isInstanceOf(UnsupportedAssetTypeException.class)
+        .hasMessageContaining("no storage location");
+    assertRefused(read(TABLE_ID.toString(), null), UnsupportedAssetTypeException.class);
+
+    when(tables.getTable(ORDERS.fullName()))
+        .thenReturn(orders(ORDERS_LOCATION, Map.of()).dataSourceFormat(DataSourceFormat.PARQUET));
+    assertThatThrownBy(() -> connector.resolveAsset(ORDERS, auth()))
+        .isInstanceOf(UnsupportedAssetTypeException.class)
+        .hasMessageContaining("unsupported format");
+    assertRefused(read(TABLE_ID.toString(), ORDERS_LOCATION), UnsupportedAssetTypeException.class);
   }
 
   @ParameterizedTest
@@ -199,6 +244,7 @@ public class UnityCatalogCatalogConnectorTest {
     assertThatThrownBy(() -> connector.resolveAsset(ORDERS, auth()))
         .isInstanceOf(UnsupportedAssetTypeException.class)
         .hasMessageContaining("catalog-managed");
+    assertRefused(read(TABLE_ID.toString(), ORDERS_LOCATION), UnsupportedAssetTypeException.class);
   }
 
   @Test
@@ -287,6 +333,7 @@ public class UnityCatalogCatalogConnectorTest {
         .hasMessageContaining("expiration");
   }
 
+  /** Whether the vend carries keys or, in endpoint-only mode, only the location's settings. */
   @Test
   public void s3CompatibleCredentialsAreRefused() {
     ordersTable(/* maySelect= */ true, ORDERS_LOCATION);
@@ -298,20 +345,30 @@ public class UnityCatalogCatalogConnectorTest {
             .expirationTime(EXPIRATION.toEpochMilli()));
     assertThatThrownBy(() -> readCredentials(ORDERS_LOCATION))
         .isExactlyInstanceOf(CatalogException.class)
-        .hasMessageContaining("S3-compatible");
-  }
+        .hasMessageContaining("does not support the storage");
 
-  /** A vend in endpoint-only mode carries the location's settings and no keys. */
-  @Test
-  public void s3CompatibleSettingsWithoutKeysAreRefused() {
-    ordersTable(/* maySelect= */ true, ORDERS_LOCATION);
     vend(
         new TemporaryCredentials()
             .externalLocationSettings(s3CompatibleSettings())
             .expirationTime(EXPIRATION.toEpochMilli()));
     assertThatThrownBy(() -> readCredentials(ORDERS_LOCATION))
         .isExactlyInstanceOf(CatalogException.class)
-        .hasMessageContaining("S3-compatible");
+        .hasMessageContaining("does not support the storage");
+  }
+
+  /** Settings of a kind added after this connector are refused too. */
+  @Test
+  public void credentialsWithEmptyLocationSettingsAreRefused() {
+    ordersTable(/* maySelect= */ true, ORDERS_LOCATION);
+    vend(
+        new TemporaryCredentials()
+            .awsTempCredentials(
+                new AwsCredentials().accessKeyId("AKIA123").secretAccessKey("secret"))
+            .externalLocationSettings(new ExternalLocationSettings())
+            .expirationTime(EXPIRATION.toEpochMilli()));
+    assertThatThrownBy(() -> readCredentials(ORDERS_LOCATION))
+        .isExactlyInstanceOf(CatalogException.class)
+        .hasMessageContaining("does not support the storage");
   }
 
   private static ExternalLocationSettings s3CompatibleSettings() {
@@ -371,17 +428,21 @@ public class UnityCatalogCatalogConnectorTest {
     assertThatThrownBy(() -> readCredentials(location))
         .isExactlyInstanceOf(CatalogException.class)
         .hasMessageContaining("empty credential");
+
+    vend(new TemporaryCredentials().expirationTime(EXPIRATION.toEpochMilli()));
+    assertThatThrownBy(() -> readCredentials(location))
+        .isExactlyInstanceOf(CatalogException.class)
+        .hasMessageContaining("vended no credentials");
   }
 
+  /** Local files need no credentials, so nothing vended is not a failure there. */
   @Test
-  public void credentialsWithTheLoadedTableIdAndLocationAreVended() {
-    ordersTable(/* maySelect= */ true, ORDERS_LOCATION);
-    vend(
-        new TemporaryCredentials()
-            .awsTempCredentials(
-                new AwsCredentials().accessKeyId("AKIA123").secretAccessKey("secret"))
-            .expirationTime(EXPIRATION.toEpochMilli()));
-    assertThat(readCredentials(ORDERS_LOCATION).expiration()).isEqualTo(EXPIRATION);
+  public void localTableGetsNoCredentials() {
+    String location = "file:///tmp/orders";
+    ordersTable(/* maySelect= */ true, location);
+    vend(new TemporaryCredentials().expirationTime(EXPIRATION.toEpochMilli()));
+    assertThat(connector.getStorageCredentials(read(TABLE_ID.toString(), location), auth()))
+        .isEmpty();
   }
 
   @Test
@@ -475,16 +536,7 @@ public class UnityCatalogCatalogConnectorTest {
     when(users.getUser(USER_ID))
         .thenReturn(
             new User().id(USER_ID).email("alice@example.com").state(User.StateEnum.ENABLED));
-    when(tables.getTable(ORDERS.fullName()))
-        .thenReturn(
-            new TableInfo()
-                .tableId(TABLE_ID.toString())
-                .catalogName("main")
-                .schemaName("sales")
-                .name("orders")
-                .dataSourceFormat(DataSourceFormat.DELTA)
-                .storageLocation(storageLocation)
-                .properties(properties));
+    when(tables.getTable(ORDERS.fullName())).thenReturn(orders(storageLocation, properties));
     when(keyMapper.mapResourceKeys(Map.of(TABLE, TABLE_ID.toString())))
         .thenReturn(Map.of(CATALOG, CATALOG_ID, SCHEMA, SCHEMA_ID, TABLE, TABLE_ID));
     when(metastore.getMetastoreId()).thenReturn(UUID.randomUUID());
@@ -497,6 +549,17 @@ public class UnityCatalogCatalogConnectorTest {
         .thenReturn(true);
     when(authorizer.authorizeAny(PRINCIPAL, TABLE, TABLE_ID, Privileges.OWNER, Privileges.SELECT))
         .thenReturn(maySelect);
+  }
+
+  private static TableInfo orders(String storageLocation, Map<String, String> properties) {
+    return new TableInfo()
+        .tableId(TABLE_ID.toString())
+        .catalogName("main")
+        .schemaName("sales")
+        .name("orders")
+        .dataSourceFormat(DataSourceFormat.DELTA)
+        .storageLocation(storageLocation)
+        .properties(properties);
   }
 
   private static AuthContext auth() {

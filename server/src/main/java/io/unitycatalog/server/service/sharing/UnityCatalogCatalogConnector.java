@@ -50,10 +50,12 @@ import io.unitycatalog.server.utils.NormalizedURL;
 import io.unitycatalog.server.utils.ServerProperties;
 import java.time.Instant;
 import java.util.Arrays;
+import java.util.EnumSet;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.UUID;
 
 /**
@@ -67,6 +69,14 @@ public final class UnityCatalogCatalogConnector implements CatalogConnector {
 
   /** Reading a table's data: what UC asks before vending it read-only table credentials. */
   private static final Map<String, Object> READ = Map.of("operation", "READ");
+
+  /** The privileges UC's sharing endpoints check before they call OpenSharing. */
+  static final Set<Privilege> CHECKED_BY_UC =
+      EnumSet.of(
+          Privilege.CREATE_SHARE,
+          Privilege.CREATE_RECIPIENT,
+          Privilege.USE_SHARE,
+          Privilege.USE_RECIPIENT);
 
   private final TableRepository tables;
   private final MetastoreRepository metastore;
@@ -100,17 +110,22 @@ public final class UnityCatalogCatalogConnector implements CatalogConnector {
   }
 
   /**
-   * A no-op beyond checking that the caller is an enabled UC user: {@code privilege} is ignored.
-   * The sharing privileges OpenSharing asks for here are checked by the {@code AuthorizeExpression}
-   * annotations on the methods of {@code OpenSharingProviderService}, and a new call into
-   * OpenSharing needs such an annotation first.
+   * A no-op beyond checking that the caller is an enabled UC user. UC's endpoints that call
+   * OpenSharing check the request's privileges with UC's own access expressions first, so the
+   * privileges OpenSharing then asks for here are already granted. A privilege that a later
+   * OpenSharing version adds is refused until UC's endpoints check it.
    *
-   * <p>The admin flag guards transferring the ownership of a share or recipient. UC checks that on
-   * the annotation too, and {@code OpenSharingProviderService} sets the flag on the context it
-   * passes to OpenSharing, so the context returned here is never an admin.
+   * <p>The admin flag guards transferring the ownership of a share or recipient. UC checks that
+   * before calling OpenSharing too, and sets the flag on the context it passes, so the context
+   * returned here is never an admin.
    */
   @Override
   public UserContext authorize(AuthContext auth, Privilege privilege) {
+    // A null privilege only asks who the caller is.
+    if (privilege != null && !CHECKED_BY_UC.contains(privilege)) {
+      throw new CatalogAuthorizationException(
+          "Unity Catalog does not check the privilege " + privilege);
+    }
     User user = user(auth);
     return new UserContext(user.getId(), null, user.getEmail(), false);
   }
@@ -126,10 +141,7 @@ public final class UnityCatalogCatalogConnector implements CatalogConnector {
     try {
       TableInfo table = tables.getTable(asset.fullName());
       requireReadable(asset, table.getTableId(), auth);
-      String refused = unshareable(table);
-      if (refused != null) {
-        throw new UnsupportedAssetTypeException("'" + asset.fullName() + "' " + refused);
-      }
+      requireShareable(asset, table);
       return ResolvedAsset.builder(AssetType.TABLE, fullName(table))
           .catalogAssetId(table.getTableId())
           .location(new AssetLocation(table.getStorageLocation(), List.of()))
@@ -159,9 +171,11 @@ public final class UnityCatalogCatalogConnector implements CatalogConnector {
       throw new UnsupportedAssetTypeException(
           "the Unity Catalog connector vends credentials for TABLE, not " + asset.type());
     }
+    qualifiedName(asset);
     try {
       TableInfo table = tables.getTable(asset.fullName());
       requireReadable(asset, table.getTableId(), auth);
+      requireShareable(asset, table);
       if (request.catalogAssetId() != null
           && !request.catalogAssetId().equals(table.getTableId())) {
         throw new CatalogException("the recorded table id for '" + asset.fullName() + "' is stale");
@@ -175,11 +189,12 @@ public final class UnityCatalogCatalogConnector implements CatalogConnector {
       TemporaryCredentials minted =
           credentialVendor.vendCredential(
               tableLocation, CredentialContext.READ_ONLY, CredentialUse.CLIENT);
-      // Settings are set exactly when the path is on S3-compatible storage, which OpenSharing
-      // cannot serve yet. Checked before the keys, since such a vend may carry none.
-      if (minted.getExternalLocationSettings() != null
-          && minted.getExternalLocationSettings().getS3Compatible() != null) {
-        throw new CatalogException("OpenSharing does not support S3-compatible storage yet");
+      // A client must not use credentials whose location settings it does not support, and
+      // OpenSharing supports none yet, such as S3-compatible storage's. Checked before the keys,
+      // since such a vend may carry none.
+      if (minted.getExternalLocationSettings() != null) {
+        throw new CatalogException(
+            "OpenSharing does not support the storage of '" + asset.fullName() + "' yet");
       }
       if (hasNoCredential(minted)) {
         if ("file".equals(tableLocation.toUri().getScheme())) {
@@ -252,6 +267,13 @@ public final class UnityCatalogCatalogConnector implements CatalogConnector {
 
   private static String fullName(TableInfo table) {
     return table.getCatalogName() + "." + table.getSchemaName() + "." + table.getName();
+  }
+
+  private static void requireShareable(Asset asset, TableInfo table) {
+    String refused = unshareable(table);
+    if (refused != null) {
+      throw new UnsupportedAssetTypeException("'" + asset.fullName() + "' " + refused);
+    }
   }
 
   private static String unshareable(TableInfo table) {
