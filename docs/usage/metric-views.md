@@ -32,7 +32,7 @@ export UC_TOKEN=
 
 bin/spark-sql --name "metric-view-test" \
     --master "local[*]" \
-    --packages "io.unitycatalog:unitycatalog-spark_4.2_2.13:0.7.0" \
+    --packages "io.unitycatalog:unitycatalog-spark_4.2_2.13:0.8.0" \
     --conf "spark.sql.catalog.$CATALOG_NAME=io.unitycatalog.spark.UCSingleCatalog" \
     --conf "spark.sql.catalog.$CATALOG_NAME.uri=$UC_URI" \
     --conf "spark.sql.catalog.$CATALOG_NAME.token=$UC_TOKEN" \
