@@ -381,7 +381,7 @@ export interface operations {
     };
     responses: {
       /** @description The new user was successfully created. */
-      200: {
+      201: {
         headers: {
           [name: string]: unknown;
         };

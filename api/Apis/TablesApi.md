@@ -9,7 +9,7 @@ All URIs are relative to *http://localhost:8080/api/2.1/unity-catalog*
 | [**deleteTable**](TablesApi.md#deleteTable) | **DELETE** /tables/{full_name} | Delete a table |
 | [**getTable**](TablesApi.md#getTable) | **GET** /tables/{full_name} | Get a table |
 | [**listTables**](TablesApi.md#listTables) | **GET** /tables | List tables |
-| [**updateTable**](TablesApi.md#updateTable) | **PATCH** /tables/{full_name} | Update a table owner |
+| [**updateTable**](TablesApi.md#updateTable) | **PATCH** /tables/{full_name} | Update a table |
 
 
 <a name="createStagingTable"></a>
@@ -158,9 +158,9 @@ No authorization required
 # **updateTable**
 > TableInfo updateTable(full\_name, UpdateTable)
 
-Update a table owner
+Update a table
 
-    Transfers ownership of a table or view to an existing user.
+    Partially updates a table or view. Omitted fields remain unchanged. Renames stay within the same schema. Comment, properties, and columns apply to views and non-Delta tables; Delta tables change them through the UC Delta API. View definition and dependencies apply only to views. The server currently supports only owner updates and rejects requests that set other fields.
 
 ### Parameters
 

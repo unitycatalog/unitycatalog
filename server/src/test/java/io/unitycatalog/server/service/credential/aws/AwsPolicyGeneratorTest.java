@@ -34,6 +34,19 @@ public class AwsPolicyGeneratorTest {
   private static final ObjectMapper YAML_MAPPER = new ObjectMapper(new YAMLFactory());
 
   @Test
+  public void testVolumePolicyCoversKeyReadByCli() throws Exception {
+    java.net.URI root = java.net.URI.create("s3://bucket/sales%20data/");
+    org.apache.hadoop.fs.Path path =
+        new org.apache.hadoop.fs.Path(
+            java.net.URI.create(root.resolve("record.json").toString().replace("s3:", "s3a:")));
+    assertThat(path.toUri().getPath()).isEqualTo("/sales data/record.json");
+    String policy =
+        AwsPolicyGenerator.generatePolicy(Set.of(SELECT), List.of(NormalizedURL.from(root)));
+    JsonNode resources = JSON_MAPPER.readTree(policy).get("Statement").get(0).get("Resource");
+    assertThat(resources).map(JsonNode::asText).contains("arn:aws:s3:::bucket/sales data/*");
+  }
+
+  @Test
   public void testPoliciesTemplatesYaml() {
     assertThatNoException().isThrownBy(() -> YAML_MAPPER.readTree(POLICY_STATEMENT));
 

@@ -375,6 +375,7 @@ public class CliUtils {
                           List.of(
                               CliParams.COMMENT,
                               CliParams.AWS_IAM_ROLE_ARN,
+                              CliParams.GCP_SERVICE_ACCOUNT_KEY_FILE,
                               CliParams.S3_ACCESS_KEY_ID,
                               CliParams.S3_SECRET_ACCESS_KEY,
                               CliParams.S3_STS_ENDPOINT,
@@ -844,10 +845,8 @@ public class CliUtils {
       columnInfo.setTypeScale(0);
       return params == null ? "" : formatGeoParams(typeText, params);
     }
-    if (params == null) {
-      columnInfo.setTypePrecision(0);
-      columnInfo.setTypeScale(0);
-    }
+    columnInfo.setTypePrecision(0);
+    columnInfo.setTypeScale(0);
     return "";
   }
 
@@ -861,64 +860,118 @@ public class CliUtils {
 
   private static final Pattern COLUMN_PATTERN =
       Pattern.compile(
-          "(\\w+)\\s+(\\w+)(?:\\(([^)]+)\\)|(?<=(?i:decimal|geometry|geography))\\s*\\(([^)]*)\\))?");
+          "([\\w-]+)\\s+(\\w+)(?:\\s*\\(([^()]*)\\))?", Pattern.UNICODE_CHARACTER_CLASS);
 
-  private static final Pattern UNPARSED_PARAMS = Pattern.compile("\\s*[(\\[\\d]");
+  private static final Pattern COLUMN_HEAD_PATTERN =
+      Pattern.compile("([\\w-]+)\\s+(\\w+)", Pattern.UNICODE_CHARACTER_CLASS);
+
+  private static final Set<String> NESTED_TYPES = Set.of("ARRAY", "MAP", "STRUCT");
 
   /**
    * Method to convert the columns string to a list of ColumnInfo objects the columns string is
    * expected to be in the format: column1 type1, column2 type2, ... e.g., id INT, name String, age
-   * INT
+   * INT. Every comma separated definition must be exactly one column name and one type, otherwise
+   * the whole string is rejected. A single trailing comma is ignored.
    *
    * @param columnsString
    * @return
    */
   public static List<ColumnInfo> parseColumns(String columnsString) {
+    List<String> specs = splitColumnSpecs(columnsString);
     List<ColumnInfo> columns = new ArrayList<>();
-    Matcher matcher = COLUMN_PATTERN.matcher(columnsString);
-    Matcher unparsedParams = UNPARSED_PARAMS.matcher(columnsString);
-    int position = 0;
-
-    while (matcher.find()) {
+    for (int position = 0; position < specs.size(); position++) {
+      String spec = specs.get(position);
+      if (spec.isEmpty()) {
+        throw new IllegalArgumentException("Empty column definition in: " + columnsString);
+      }
       try {
-        ColumnInfo columnInfo = new ColumnInfo();
-
-        String name = matcher.group(1); // e.g., column name
-        String typeName = matcher.group(2).toUpperCase(); // e.g., DECIMAL, VARCHAR, INT
-        String params = matcher.group(3) != null ? matcher.group(3) : matcher.group(4);
-        if (typeName.equals("DECIMAL")
-            && params == null
-            && unparsedParams.region(matcher.end(), columnsString.length()).lookingAt()) {
-          throw new IllegalArgumentException(
-              "Malformed DECIMAL parameters, expected DECIMAL(p) or DECIMAL(p,s)");
-        }
-        if (isGeoType(typeName)
-            && params == null
-            && unparsedParams.region(matcher.end(), columnsString.length()).lookingAt()) {
-          throw new IllegalArgumentException("Malformed " + typeName + " parameters");
-        }
-
-        String precisionAndScale = setPrecisionAndScale(columnInfo, typeName, params);
-
-        columnInfo.setName(name);
-        columnInfo.setTypeText(
-            typeNameVsTypeText.getOrDefault(typeName, typeName.toLowerCase()) + precisionAndScale);
-        columnInfo.setTypeName(ColumnTypeName.valueOf(typeName));
-        columnInfo.setTypeJson(
-            String.format(
-                "{\"name\":\"%s\",\"type\":\"%s\",\"nullable\":%s,\"metadata\":{}}",
-                name,
-                typeNameVsJsonText.getOrDefault(typeName, typeName.toLowerCase(Locale.ROOT))
-                    + precisionAndScale,
-                "true"));
-        columnInfo.setPosition(position++);
-        columns.add(columnInfo);
+        columns.add(parseColumn(spec, position));
       } catch (Exception e) {
-        throw new IllegalArgumentException("Invalid column definition: " + matcher.group(0), e);
+        throw new IllegalArgumentException("Invalid column definition: " + spec, e);
       }
     }
-
     return columns;
+  }
+
+  private static List<String> splitColumnSpecs(String columnsString) {
+    List<String> specs = new ArrayList<>();
+    int depth = 0;
+    int start = 0;
+    for (int i = 0; i < columnsString.length(); i++) {
+      char c = columnsString.charAt(i);
+      if (c == '(' || c == '<') {
+        depth++;
+      } else if (c == ')' || c == '>') {
+        depth--;
+      } else if (c == ',' && depth == 0) {
+        specs.add(columnsString.substring(start, i).trim());
+        start = i + 1;
+      }
+    }
+    String last = columnsString.substring(start).trim();
+    // Accept one trailing comma, as before column definitions were checked.
+    if (specs.isEmpty() || !last.isEmpty()) {
+      specs.add(last);
+    }
+    return specs;
+  }
+
+  private static ColumnInfo parseColumn(String spec, int position) {
+    Matcher matcher = COLUMN_PATTERN.matcher(spec);
+    if (!matcher.matches()) {
+      boolean trailingTextAfterParams = matcher.lookingAt() && matcher.group(3) != null;
+      Matcher head = COLUMN_HEAD_PATTERN.matcher(spec);
+      boolean hasHead = !trailingTextAfterParams && head.lookingAt();
+      String typeName = hasHead ? head.group(2).toUpperCase(Locale.ROOT) : "";
+      if (NESTED_TYPES.contains(typeName)) {
+        throw new IllegalArgumentException(typeName + " columns are not supported");
+      }
+      // Text after the type that starts like a word, as in DECIMAL NOT NULL, is not parameters.
+      String rest = hasHead ? spec.substring(head.end()).trim() : "";
+      boolean hasParams = !rest.isEmpty() && !Character.isLetter(rest.charAt(0));
+      if (hasParams && typeName.equals("DECIMAL")) {
+        throw new IllegalArgumentException(
+            "Malformed DECIMAL parameters, expected DECIMAL(p) or DECIMAL(p,s)");
+      }
+      if (hasParams && isGeoType(typeName)) {
+        throw new IllegalArgumentException("Malformed " + typeName + " parameters");
+      }
+      throw new IllegalArgumentException("Expected <name> <type>, got: " + spec);
+    }
+    String name = matcher.group(1);
+    String typeName = matcher.group(2).toUpperCase(Locale.ROOT);
+    String params = matcher.group(3);
+    ColumnTypeName columnTypeName = supportedColumnType(typeName);
+    if (params != null && !typeName.equals("DECIMAL") && !isGeoType(typeName)) {
+      throw new IllegalArgumentException(typeName + " does not accept parameters");
+    }
+
+    ColumnInfo columnInfo = new ColumnInfo();
+    String precisionAndScale = setPrecisionAndScale(columnInfo, typeName, params);
+    columnInfo.setName(name);
+    columnInfo.setTypeText(
+        typeNameVsTypeText.getOrDefault(typeName, typeName.toLowerCase()) + precisionAndScale);
+    columnInfo.setTypeName(columnTypeName);
+    columnInfo.setTypeJson(
+        String.format(
+            "{\"name\":\"%s\",\"type\":\"%s\",\"nullable\":%s,\"metadata\":{}}",
+            name,
+            typeNameVsJsonText.getOrDefault(typeName, typeName.toLowerCase(Locale.ROOT))
+                + precisionAndScale,
+            "true"));
+    columnInfo.setPosition(position);
+    return columnInfo;
+  }
+
+  private static ColumnTypeName supportedColumnType(String typeName) {
+    if (NESTED_TYPES.contains(typeName)) {
+      throw new IllegalArgumentException(typeName + " columns are not supported");
+    }
+    try {
+      return ColumnTypeName.valueOf(typeName);
+    } catch (IllegalArgumentException e) {
+      throw new IllegalArgumentException("Unsupported type: " + typeName);
+    }
   }
 
   static Map<String, String> typeNameVsTypeText =
@@ -942,25 +995,19 @@ public class CliUtils {
   --input_params "param1 INT, param2 STRING"
    */
   public static FunctionParameterInfos parseInputParams(JSONObject json) {
-    String[] inputParams = json.getString(CliParams.INPUT_PARAMS.getServerParam()).split(",");
-    List<FunctionParameterInfo> parameterInfos = new ArrayList<>();
-    for (int i = 0; i < inputParams.length; i++) {
-      String name = inputParams[i].trim().split(" ")[0];
-      String typeName = (inputParams[i].trim().split(" ")[1]).toUpperCase();
-      FunctionParameterInfo param =
-          new FunctionParameterInfo()
-              .name(name)
-              .typeName(ColumnTypeName.valueOf(typeName))
-              .typeText(typeNameVsTypeText.getOrDefault(typeName, typeName.toLowerCase()))
-              .typeJson(
-                  String.format(
-                      "{\"name\":\"%s\",\"type\":\"%s\",\"nullable\":%s,\"metadata\":{}}",
-                      name,
-                      typeNameVsJsonText.getOrDefault(typeName, typeName.toLowerCase()),
-                      "true"))
-              .position(i);
-      parameterInfos.add(param);
-    }
+    List<FunctionParameterInfo> parameterInfos =
+        parseColumns(json.getString(CliParams.INPUT_PARAMS.getServerParam())).stream()
+            .map(
+                column ->
+                    new FunctionParameterInfo()
+                        .name(column.getName())
+                        .typeName(column.getTypeName())
+                        .typeText(column.getTypeText())
+                        .typeJson(column.getTypeJson())
+                        .typePrecision(column.getTypePrecision())
+                        .typeScale(column.getTypeScale())
+                        .position(column.getPosition()))
+            .collect(Collectors.toList());
     json.remove(CliParams.INPUT_PARAMS.getServerParam());
     return new FunctionParameterInfos().parameters(parameterInfos);
   }
