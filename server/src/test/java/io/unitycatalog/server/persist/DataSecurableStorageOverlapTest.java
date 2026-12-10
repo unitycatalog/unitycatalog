@@ -26,7 +26,12 @@ import io.unitycatalog.server.utils.ServerProperties;
 import java.util.List;
 import java.util.Optional;
 import java.util.Properties;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
 import java.util.function.Consumer;
+import java.util.stream.IntStream;
 import org.hibernate.SessionFactory;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
@@ -158,7 +163,45 @@ class DataSecurableStorageOverlapTest {
         .isInstanceOfSatisfying(
             BaseException.class,
             e -> assertThat(e.getErrorCode()).isEqualTo(ErrorCode.INVALID_ARGUMENT))
-        .hasMessageContaining("overlaps with an existing registered_model");
+        .hasMessageContaining("overlaps with an existing registered model.");
+  }
+
+  @Test
+  void concurrentOverlappingCreatesAdmitOnlyOne() throws Exception {
+    List<String> paths = List.of(LOCATION, LOCATION, LOCATION + "/x", "s3://bucket/data");
+    List<Consumer<String>> creates =
+        List.of(create("table"), create("volume"), create("table"), create("volume"));
+    ExecutorService pool = Executors.newFixedThreadPool(paths.size());
+    try {
+      CountDownLatch start = new CountDownLatch(1);
+      List<Future<Boolean>> results =
+          IntStream.range(0, paths.size())
+              .mapToObj(
+                  i ->
+                      pool.submit(
+                          () -> {
+                            start.await();
+                            try (SafeCloseable ignored =
+                                ServiceRequestContext.of(HttpRequest.of(HttpMethod.POST, "/"))
+                                    .push()) {
+                              creates.get(i).accept(paths.get(i));
+                              return true;
+                            } catch (BaseException e) {
+                              assertThat(e.getErrorCode()).isEqualTo(ErrorCode.INVALID_ARGUMENT);
+                              assertThat(e.getMessage()).contains("overlaps with an existing");
+                              return false;
+                            }
+                          }))
+              .toList();
+      start.countDown();
+      long created = 0;
+      for (Future<Boolean> result : results) {
+        created += result.get() ? 1 : 0;
+      }
+      assertThat(created).isEqualTo(1);
+    } finally {
+      pool.shutdownNow();
+    }
   }
 
   @Test
@@ -232,6 +275,6 @@ class DataSecurableStorageOverlapTest {
         .isInstanceOfSatisfying(
             BaseException.class,
             e -> assertThat(e.getErrorCode()).isEqualTo(ErrorCode.INVALID_ARGUMENT))
-        .hasMessageContaining("overlaps");
+        .hasMessageContaining("overlaps with an existing");
   }
 }

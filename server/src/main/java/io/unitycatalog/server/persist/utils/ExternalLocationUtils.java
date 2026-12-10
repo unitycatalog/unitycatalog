@@ -1269,6 +1269,20 @@ public class ExternalLocationUtils {
   }
 
   /**
+   * Validates that a new external table or volume can claim a URL: it overlaps no managed storage,
+   * no registered table's directory, and no table, volume, or registered model.
+   *
+   * @param session the caller's Hibernate session, holding {@link #lockStorageAllocation}
+   * @param url the storage location to claim
+   * @throws BaseException with INVALID_ARGUMENT if the URL overlaps any of them
+   */
+  public static void validateExternalStorageAvailable(Session session, NormalizedURL url) {
+    validateNotOverlapWithManagedStorage(session, url);
+    validateNotOverlapWithRegisteredTables(session, url);
+    validateNotOverlapWithDataSecurables(session, url);
+  }
+
+  /**
    * Validates that no table, volume, or registered model is stored at, above, or under a URL that a
    * new external table or volume will claim. This holds whether or not authorization is enabled.
    *
@@ -1276,7 +1290,7 @@ public class ExternalLocationUtils {
    * @param url the storage location to claim
    * @throws BaseException with INVALID_ARGUMENT if a data securable overlaps the URL
    */
-  public static void validateNotOverlapWithDataSecurables(Session session, NormalizedURL url) {
+  private static void validateNotOverlapWithDataSecurables(Session session, NormalizedURL url) {
     validateNoDataSecurableOverlap(session, url, /* includeSubdir= */ true);
   }
 
@@ -1309,7 +1323,11 @@ public class ExternalLocationUtils {
             overlap -> {
               throw new BaseException(
                   ErrorCode.INVALID_ARGUMENT,
-                  "Input path '" + url + "' overlaps with an existing " + overlap.getLeft() + ".");
+                  "Input path '"
+                      + url
+                      + "' overlaps with an existing "
+                      + overlap.getLeft().toString().replace('_', ' ')
+                      + ".");
             });
   }
 
