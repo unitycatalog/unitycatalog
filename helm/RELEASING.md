@@ -19,14 +19,31 @@ tags such as `alpine:3`, which can move to a newer release than the tag you writ
 
 ## Publish the images
 
-The chart needs the server image `unitycatalog/unitycatalog:vX.Y.Z` for both `linux/amd64` and `linux/arm64`, pushed
-before the chart. From the release tag, also publish the UI image with the same version, even when `ui/` didn't change:
+The chart needs the server image `unitycatalog/unitycatalog:vX.Y.Z` and the UI image
+`unitycatalog/unitycatalog-ui:vX.Y.Z`, each for `linux/amd64` and `linux/arm64`, pushed before the chart. Publish the UI
+image with every release, even when `ui/` didn't change.
+
+Build and test both images with the [Release images](../.github/workflows/release-images.yml) workflow. It runs only
+by hand, builds the images from the release tag with no build args, runs them on both platforms, installs the chart
+with them, and uploads them as OCI archives. It pushes nothing.
 
 ```sh
-docker buildx build --platform linux/amd64,linux/arm64 -t unitycatalog/unitycatalog-ui:vX.Y.Z --push ui
+gh workflow run release-images.yml --repo unitycatalog/unitycatalog -f tag=vX.Y.Z
 ```
 
-If the build reports that multi-platform builds aren't supported, run `docker buildx create --use` first.
+When the run passes, download the archives and push them unchanged, so Docker Hub serves the images the run tested.
+`skopeo` uses your `docker login`.
+
+```sh
+gh run download <run-id> --repo unitycatalog/unitycatalog --dir release-images
+cd release-images && sha256sum -c ./*.sha256
+for image in unitycatalog unitycatalog-ui; do
+  skopeo copy --all --preserve-digests "oci-archive:$image.oci.tar" "docker://docker.io/unitycatalog/$image:vX.Y.Z"
+done
+```
+
+The run summary lists each image's digest, and `docker buildx imagetools inspect unitycatalog/<image>:vX.Y.Z` must
+show the same one.
 
 ## Publish the chart
 
