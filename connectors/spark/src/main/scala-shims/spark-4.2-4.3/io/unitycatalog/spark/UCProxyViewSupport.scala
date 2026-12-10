@@ -220,9 +220,13 @@ trait UCProxyViewSupport extends RelationCatalog { self: UCProxy =>
     true
   }
 
-  override def renameView(oldIdent: Identifier, newIdent: Identifier): Unit = {
-    throw new UnsupportedOperationException("Renaming a view is not supported yet")
-  }
+  /** Renames a view within its schema, as [[UCProxy.renameTable]] renames a table. */
+  override def renameView(oldIdent: Identifier, newIdent: Identifier): Unit =
+    renameInSchema(
+      oldIdent,
+      newIdent,
+      new NoSuchViewException(oldIdent),
+      new ViewAlreadyExistsException(_))
 
   /**
    * Builds a Spark `View` from a UC `UCTableInfo` for view-like rows. Round-trips

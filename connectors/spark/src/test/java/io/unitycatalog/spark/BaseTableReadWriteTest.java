@@ -36,11 +36,13 @@ import lombok.experimental.Accessors;
 import org.apache.commons.lang3.tuple.Pair;
 import org.apache.spark.sql.AnalysisException;
 import org.apache.spark.sql.Row;
+import org.apache.spark.sql.catalyst.analysis.TableAlreadyExistsException;
 import org.apache.spark.sql.types.DataType;
 import org.apache.spark.sql.types.StructType;
 import org.assertj.core.api.ThrowableAssert.ThrowingCallable;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.condition.DisabledIf;
 import org.junit.jupiter.api.condition.EnabledIf;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.MethodSource;
@@ -563,6 +565,53 @@ public abstract class BaseTableReadWriteTest extends BaseSparkIntegrationTest {
       sql("DROP TABLE IF EXISTS %s.%s.pagination_table_2", catalog, SCHEMA_NAME);
       sql("DROP TABLE IF EXISTS %s.%s.pagination_table_3", catalog, SCHEMA_NAME);
     }
+  }
+
+  /**
+   * ALTER TABLE ... RENAME TO renames a table of any format in place: same table id and data under
+   * the new name. Iceberg tables are out of scope: Iceberg's own REST catalog serves them.
+   */
+  @Test
+  @DisabledIf("testingIceberg")
+  public void testRenameTable() throws ApiException {
+    session = createSparkSessionWithCatalogs(sessionCatalogNames().toArray(new String[0]));
+    initializeSessionForTableTests();
+    for (String catalogName : supportedCatalogNames()) {
+      String source = setupTable(catalogName, "rename_src");
+      sql("INSERT INTO %s SELECT 1, 'a'", source);
+      String tableId = tableOperations.getTable(source).getTableId();
+
+      String target = qualifiedTableName(catalogName, "rename_dst");
+      sql("ALTER TABLE %s RENAME TO %s", source, target);
+      assertThat(session.catalog().tableExists(source)).isFalse();
+      assertTableId(target, tableId);
+      validateRows(sql("SELECT * FROM %s", target), Pair.of(1, "a"));
+      sql("INSERT INTO %s SELECT 2, 'b'", target);
+      validateRows(sql("SELECT * FROM %s ORDER BY i", target), Pair.of(1, "a"), Pair.of(2, "b"));
+
+      // A schema-qualified target renames within the same schema too.
+      String target2 = qualifiedTableName(catalogName, "rename_dst2");
+      sql("ALTER TABLE %s RENAME TO %s.rename_dst2", target, SCHEMA_NAME);
+      assertTableId(target2, tableId);
+
+      // The target name is taken.
+      String other = setupTable(catalogName, "rename_other");
+      assertThatThrownBy(() -> sql("ALTER TABLE %s RENAME TO %s", target2, other))
+          .isInstanceOf(TableAlreadyExistsException.class);
+      // Moving to another schema is not supported.
+      assertThatThrownBy(
+              () -> sql("ALTER TABLE %s RENAME TO %s.other_schema.rename_x", target2, catalogName))
+          .isInstanceOf(UnsupportedOperationException.class)
+          .hasMessageContaining("another catalog or schema");
+      assertTableId(target2, tableId);
+
+      sql("DROP TABLE %s", target2);
+      sql("DROP TABLE %s", other);
+    }
+  }
+
+  private void assertTableId(String fullTableName, String expectedTableId) throws ApiException {
+    assertThat(tableOperations.getTable(fullTableName).getTableId()).isEqualTo(expectedTableId);
   }
 
   /**

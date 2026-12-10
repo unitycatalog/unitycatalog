@@ -814,6 +814,33 @@ Merge Command
 2       test 2
 ```
 
+Rename Table
+
+=== "Spark SQL"
+
+    ```sql
+    -- Rename a table within its schema
+    ALTER TABLE demo.mytable RENAME TO demo.mytable_renamed;
+
+    -- Check results
+    SHOW TABLES IN demo;
+    ```
+
+=== "PySpark"
+
+    ```python
+    # Rename a table within its schema
+    spark.sql("ALTER TABLE demo.mytable RENAME TO demo.mytable_renamed")
+
+    # Check results
+    spark.sql("SHOW TABLES IN demo").show()
+    ```
+
+!!! note
+    A table can only be renamed within its catalog and schema. The rename only changes the table's
+    name in UC: its ID, data, and storage location stay the same. On Spark 4.2 and later,
+    `ALTER VIEW ... RENAME TO` renames a view the same way.
+
 Drop Table
 
 === "Spark SQL"
