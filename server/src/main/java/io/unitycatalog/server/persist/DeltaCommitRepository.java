@@ -666,7 +666,9 @@ public class DeltaCommitRepository {
     uniformFields.ifPresent(
         uf ->
             DeltaUniformUtils.requireMetadataLocationSubpath(
-                uf.metadataLocation(), NormalizedURL.from(dao.getUrl())));
+                uf.metadataLocation(),
+                NormalizedURL.from(dao.getUrl()),
+                DeltaUniformUtils.FieldNames.DELTA_REST));
     if (newestCommits.isEmpty()) {
       // Same per-field commit-info check as the UC REST validateCommit path.
       commitInfoOpt.ifPresent(DeltaCommitRepository::validateCommitInfo);
@@ -1534,7 +1536,9 @@ public class DeltaCommitRepository {
         commit.getTableUri(),
         tableInfoDAO.getUrl());
     uniformFields.ifPresent(
-        uf -> DeltaUniformUtils.requireMetadataLocationSubpath(uf.metadataLocation(), tableUri));
+        uf ->
+            DeltaUniformUtils.requireMetadataLocationSubpath(
+                uf.metadataLocation(), tableUri, DeltaUniformUtils.FieldNames.UC_REST));
     // validateCommit has already rejected a uniform block on a request without a commit.
     if (commit.getCommitInfo() != null) {
       validateUniformMetadataPresence(session, commit, tableInfoDAO);

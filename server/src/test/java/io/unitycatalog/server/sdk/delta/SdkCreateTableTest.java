@@ -425,6 +425,19 @@ public class SdkCreateTableTest extends BaseCRUDTestWithMockCredentials {
                         .convertedDeltaTimestamp(1700000000000L)
                         .baseConvertedDeltaVersion(0L)),
         "base-converted-delta-version must not be set at create time");
+
+    // -------- converted-delta-timestamp outside years 1000..9999 rejected --------
+    assertDeltaInvalidParam(
+        () ->
+            createTableWithUniform(
+                "tbl_uniform_ts_oob",
+                s ->
+                    new DeltaUniformMetadataIceberg()
+                        .metadataLocation(s.getLocation() + "/_uniform/v1.json")
+                        .convertedDeltaVersion(0L)
+                        .convertedDeltaTimestamp(253402300800000L)),
+        "uniform.iceberg.converted-delta-timestamp must be epoch milliseconds from year 1000 to"
+            + " 9999 (-30610224000000 to 253402300799999), but was 253402300800000.");
   }
 
   /**
