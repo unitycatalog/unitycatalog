@@ -30,6 +30,10 @@ public final class HibernateTransactions implements Transactions {
   public <T> T inTransaction(boolean readOnly, Function<EntityManager, T> work) {
     Session joined = current.get();
     if (joined != null) {
+      // A read-only session doesn't flush the changes made to its entities.
+      if (!readOnly && joined.isDefaultReadOnly()) {
+        throw new IllegalStateException("a write cannot join a read-only transaction");
+      }
       // The outer transaction decides: a failure here propagates and rolls all of it back.
       return work.apply(joined);
     }
@@ -39,11 +43,19 @@ public final class HibernateTransactions implements Transactions {
       current.set(session);
       try {
         T result = work.apply(session);
+        // Hibernate's own transactions roll back a rollback-only commit without saying so.
+        if (tx.getRollbackOnly()) {
+          throw new IllegalStateException("the transaction was marked for rollback only");
+        }
         tx.commit();
         return result;
       } catch (RuntimeException e) {
-        if (tx.isActive()) {
-          tx.rollback();
+        try {
+          if (tx.isActive()) {
+            tx.rollback();
+          }
+        } catch (RuntimeException rollbackFailure) {
+          e.addSuppressed(rollbackFailure);
         }
         throw e;
       } finally {

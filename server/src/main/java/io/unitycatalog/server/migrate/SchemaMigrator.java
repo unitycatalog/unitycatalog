@@ -1028,11 +1028,11 @@ public final class SchemaMigrator implements AutoCloseable {
 
   /**
    * Refuses when a name that pending {@code step} gives an index or a constraint is taken by an
-   * object that is not Unity Catalog's (not on a {@code uc_*} table): the step would then skip
-   * creating its index, as it creates indexes only if they don't exist, or fail part way. The names
-   * that clash are those the database shares between tables: H2's index names and constraint names
-   * in a schema, PostgreSQL's names of the schema's tables, views, sequences and indexes, and
-   * MySQL's foreign key and CHECK constraint names in a database.
+   * object that is not Unity Catalog's (not on a {@code uc_*} or {@code os_*} table): the step
+   * would then skip creating its index, as it creates indexes only if they don't exist, or fail
+   * part way. The names that clash are those the database shares between tables: H2's index names
+   * and constraint names in a schema, PostgreSQL's names of the schema's tables, views, sequences
+   * and indexes, and MySQL's foreign key and CHECK constraint names in a database.
    */
   private void refuseTakenNames(String step) {
     Set<String> added = new HashSet<>(expected(step).entries());
@@ -1091,10 +1091,10 @@ public final class SchemaMigrator implements AutoCloseable {
         String holder = rs.getString(1);
         String name = rs.getString(2).toLowerCase(Locale.ROOT);
         String table = rs.getString(3);
-        // Unity Catalog's only: a uc_* table, or an index or constraint on one. A view or a
+        // Unity Catalog's only: a uc_* or os_* table, or an index or constraint on one. A view or a
         // sequence has no owning table and is never skipped.
         String owner = table != null ? table : holder.equals("table") ? name : "";
-        if (owner.toLowerCase(Locale.ROOT).startsWith("uc_")) {
+        if (isUnityCatalogTable(owner)) {
           continue; // Unity Catalog's own: the schema check covers it
         }
         boolean taken =
@@ -1482,7 +1482,8 @@ public final class SchemaMigrator implements AutoCloseable {
     }
   }
 
-  private static final Pattern MISSING_INDEX = Pattern.compile("^missing index (uc_\\w+)\\.(\\w+)");
+  private static final Pattern MISSING_INDEX =
+      Pattern.compile("^missing index ((?:uc|os)_\\w+)\\.(\\w+)");
 
   /**
    * For the index {@code index} missing on {@code table}: when a table that is not Unity Catalog's
@@ -1513,7 +1514,8 @@ public final class SchemaMigrator implements AutoCloseable {
             + other
             + ", so it could not be created on "
             + table
-            + ": restore the backup (on a new install, drop the uc_* tables and uc_schema_history),"
+            + ": restore the backup (on a new install, drop the uc_* and os_* tables and"
+            + " uc_schema_history),"
             + " then rename that index or give Unity Catalog its own schema, and run the command"
             + " again";
       }

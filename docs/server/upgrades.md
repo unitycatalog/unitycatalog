@@ -5,7 +5,8 @@ For other upgrade impacts across releases, see [Breaking changes and upgrade not
 Unity Catalog uses [Flyway](https://flywaydb.org/) to manage the schema of its database. Each
 release ships the schema steps it needs, and each step is applied once and recorded in the
 `uc_schema_history` table. The steps also create the tables of embedded OpenSharing, whose names
-start with `os_`, whether or not it is enabled.
+start with `os_`, whether or not it is enabled. The `os_` prefix is reserved for them, like `uc_`:
+another table whose name starts with it stops the upgrade and the start.
 
 Hibernate no longer changes the schema. If your `etc/conf/hibernate.properties` still sets
 `hibernate.hbm2ddl.auto` (for example to `update`), the server ignores it and logs a warning. You can delete the
@@ -358,8 +359,9 @@ Messages that the server prints when it refuses to start, and that `--check-sche
   end with a note that another table's index already has that name: on PostgreSQL and H2, index
   names are unique within a schema, so the step skipped Unity Catalog's index but is recorded as
   applied. Renaming the other index and running the command again does not create it; follow the
-  note: restore the backup (on a new install, drop the `uc_*` tables and `uc_schema_history`),
-  rename the other index or give Unity Catalog its own schema, then run the command again.
+  note: restore the backup (on a new install, drop the `uc_*` and `os_*` tables and
+  `uc_schema_history`), rename the other index or give Unity Catalog its own schema, then run the
+  command again.
 
 `The database is in memory: the server sets it up itself when it starts, so there is nothing to upgrade.`
 : `--upgrade-schema` prints this and exits with 0 for an in-memory database, so a deployment that runs it
