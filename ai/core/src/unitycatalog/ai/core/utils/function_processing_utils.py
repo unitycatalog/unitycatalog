@@ -439,14 +439,17 @@ def _execute_uc_function_with_retriever_tracing(
         return _execute_uc_function(function_info, parameters, **kwargs)
 
 
-def _parse_decimal_default(type_text: Optional[str], default_str: str) -> Optional[decimal.Decimal]:
+def _parse_decimal_default(type_name: Any, default_str: str) -> Optional[decimal.Decimal]:
     # ast.literal_eval would read a DECIMAL default as a float and round away digits.
-    if type_text is None or not type_text.upper().startswith("DECIMAL"):
+    # type_name is a str enum in the OSS client and a plain Enum in the Databricks SDK.
+    if str(getattr(type_name, "value", type_name)).upper() != "DECIMAL":
         return None
     try:
-        return decimal.Decimal(default_str)
+        parsed = decimal.Decimal(default_str)
     except decimal.InvalidOperation:
         return None
+    # NaN and Infinity fall through to the float parsing, so the finite check still rejects them.
+    return parsed if parsed.is_finite() else None
 
 
 @handle_pydantic_validation_errors
@@ -495,7 +498,7 @@ def process_function_parameter_defaults(
                     except ValueError:
                         defaults[param.name] = default_str
                 elif (
-                    decimal_default := _parse_decimal_default(param.type_text, default_str)
+                    decimal_default := _parse_decimal_default(param.type_name, default_str)
                 ) is not None:
                     defaults[param.name] = decimal_default
                 else:

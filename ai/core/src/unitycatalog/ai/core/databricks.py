@@ -1011,6 +1011,14 @@ def get_execute_function_sql_command(
                         else param_value
                     )
                     arg_clause += interval_str
+                elif param_info.type_name == ColumnTypeName.DECIMAL and isinstance(
+                    param_value, Decimal
+                ):
+                    # Bind the exact digits as text. A bound Decimal gets a literal type inferred
+                    # from its digits, which can exceed precision 38 before the cast to the
+                    # parameter's type.
+                    arg_clause += f"CAST(:{param_info.name} AS {param_info.type_text})"
+                    params_dict[param_info.name] = format(param_value, "f")
                 else:
                     arg_clause += f":{param_info.name}"
                     params_dict[param_info.name] = param_value

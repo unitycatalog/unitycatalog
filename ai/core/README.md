@@ -760,4 +760,4 @@ To manage the function execution behavior using Databricks client under differen
 
 #### Reminders
 
-- A `DECIMAL` argument or default is passed to the function as an exact `Decimal`. The default shown in a tool schema is still read as a float, so a `DECIMAL` default with more than 15 significant digits can appear rounded there.
+- A `Decimal` argument, and a `DECIMAL` default that the client fills in for an omitted argument, reach the function as an exact `Decimal`. A `float` argument is still a float, and so is the default shown in a tool schema, so a `DECIMAL` value with more than 15 significant digits that reaches the client as a `float` is already rounded.

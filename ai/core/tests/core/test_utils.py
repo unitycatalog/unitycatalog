@@ -859,6 +859,8 @@ def test_process_function_parameter_defaults_with_binary_literal(parameter_defau
         ("DECIMAL", "decimal(38,18)", "-0.000000000000000001", decimal.Decimal("-1E-18")),
         ("decimal", "DECIMAL(10, 2)", "0.10", decimal.Decimal("0.10")),
         ("DOUBLE", "double", "12345678901234567.89", 12345678901234567.89),
+        # The decision follows type_name, as the argument conversion does, not type_text.
+        ("DOUBLE", "decimal(38,2)", "12345678901234567.89", 12345678901234567.89),
     ],
 )
 def test_process_function_parameter_defaults_keeps_decimal_exact(
@@ -885,6 +887,45 @@ def test_process_function_parameter_defaults_keeps_decimal_exact(
 
     assert type(result["amount"]) is type(expected)
     assert str(result["amount"]) == str(expected)
+
+
+def decimal_default_function_info(parameter_default: str) -> FunctionInfo:
+    return FunctionInfo(
+        catalog_name="catalog",
+        schema_name="schema",
+        name="test_func",
+        input_params=FunctionParameterInfos(
+            parameters=[
+                FunctionParameterInfo(
+                    name="amount",
+                    type_name="DECIMAL",
+                    type_text="decimal(10,2)",
+                    position=0,
+                    parameter_default=parameter_default,
+                ),
+            ]
+        ),
+    )
+
+
+@pytest.mark.parametrize("parameter_default", ["NaN", "-Infinity", "sNaN"])
+def test_process_function_parameter_defaults_does_not_read_non_finite_decimal(
+    parameter_default,
+):
+    result = process_function_parameter_defaults(decimal_default_function_info(parameter_default))
+
+    assert not isinstance(result["amount"], decimal.Decimal)
+
+
+@pytest.mark.parametrize(("parameter_default", "expected"), [("0.10", "0.10"), ("1 + 1", "1 + 1")])
+def test_process_function_parameter_defaults_without_decimal_traps(parameter_default, expected):
+    # Without the InvalidOperation trap, Decimal() returns NaN for text it cannot parse.
+    with decimal.localcontext(decimal.ExtendedContext):
+        result = process_function_parameter_defaults(
+            decimal_default_function_info(parameter_default)
+        )
+
+    assert str(result["amount"]) == expected
 
 
 @pytest.mark.parametrize("type_name", ["binary", "BINARY"])

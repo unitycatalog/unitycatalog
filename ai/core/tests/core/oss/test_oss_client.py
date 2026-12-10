@@ -1159,7 +1159,7 @@ async def test_execute_function_keeps_decimal_default_exact(
 ):
     function_info = repr_arg_function_info("DECIMAL", type_text)
     function_info.input_params.parameters[0].parameter_default = default
-    with mock.patch.object(local_execution_client, "get_function", return_value=function_info):
+    with serving_function(local_execution_client, function_info):
         result = local_execution_client.execute_function(function_info.full_name, {})
         async_result = await local_execution_client.execute_function_async(
             function_info.full_name, {}
@@ -1167,6 +1167,18 @@ async def test_execute_function_keeps_decimal_default_exact(
 
     assert (result.error, result.value) == (None, repr(decimal.Decimal(default)))
     assert async_result.value == repr(decimal.Decimal(default))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("default", ["NaN", "-Infinity", "sNaN"])
+async def test_execute_function_rejects_non_finite_decimal_default(local_execution_client, default):
+    function_info = repr_arg_function_info("DECIMAL", "decimal(10,2)")
+    function_info.input_params.parameters[0].parameter_default = default
+    with serving_function(local_execution_client, function_info):
+        with pytest.raises(ValueError, match="DECIMAL values must be finite"):
+            local_execution_client.execute_function(function_info.full_name, {})
+        with pytest.raises(ValueError, match="DECIMAL values must be finite"):
+            await local_execution_client.execute_function_async(function_info.full_name, {})
 
 
 @pytest.mark.asyncio
