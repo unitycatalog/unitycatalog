@@ -16,7 +16,7 @@ import textwrap
 import threading
 import time
 import warnings
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import closing, contextmanager, suppress
 from dataclasses import dataclass
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -949,6 +949,40 @@ async def test_validate_input_params_rejects_bool_for_floating_point_types(
         )
 
 
+def string_param_infos(parameter_default: Optional[str]) -> FunctionParameterInfos:
+    return FunctionParameterInfos(
+        parameters=[
+            FunctionParameterInfo(
+                name="nick",
+                type_name="STRING",
+                type_text="string",
+                type_json='{"name":"nick","type":"string","nullable":true,"metadata":{}}',
+                position=0,
+                parameter_default=parameter_default,
+            )
+        ]
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("parameter_default", ["NULL", "null", " Null "])
+async def test_validate_input_params_accepts_none_for_null_default(
+    validation_client, parameter_default
+):
+    validation_client.validate_input_params(string_param_infos(parameter_default), {"nick": None})
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("parameter_default", [None, "'NULL'"])
+async def test_validate_input_params_rejects_none_without_null_default(
+    validation_client, parameter_default
+):
+    with pytest.raises(ValueError, match="Parameter nick should be of type .*STRING"):
+        validation_client.validate_input_params(
+            string_param_infos(parameter_default), {"nick": None}
+        )
+
+
 @pytest_asyncio.fixture
 async def local_execution_client():
     uc_api_client = ApiClient(configuration=Configuration())
@@ -980,6 +1014,12 @@ def repr_arg_function_info(type_name: str, type_text: str) -> FunctionInfo:
         routine_definition="return repr(x)",
         external_language="PYTHON",
     )
+
+
+def serving_function(client: UnitycatalogFunctionClient, function_info: FunctionInfo):
+    functions_client = mock.AsyncMock(spec=FunctionsApi)
+    functions_client.get_function.return_value = function_info
+    return mock.patch.object(client.uc, "functions_client", functions_client)
 
 
 @pytest.mark.asyncio
@@ -1019,7 +1059,7 @@ async def test_execute_function_converts_json_arguments(
     local_execution_client, type_name, type_text, param_value, expected
 ):
     function_info = repr_arg_function_info(type_name, type_text)
-    with mock.patch.object(local_execution_client, "get_function", return_value=function_info):
+    with serving_function(local_execution_client, function_info):
         result = local_execution_client.execute_function(
             function_info.full_name, {"x": param_value}
         )
@@ -1054,7 +1094,7 @@ async def test_execute_function_rejects_invalid_json_arguments(
     local_execution_client, type_name, type_text, param_value
 ):
     function_info = repr_arg_function_info(type_name, type_text)
-    with mock.patch.object(local_execution_client, "get_function", return_value=function_info):
+    with serving_function(local_execution_client, function_info):
         with pytest.raises(ValueError, match=rf"Parameter x .*{type_name}, but got invalid value"):
             local_execution_client.execute_function(function_info.full_name, {"x": param_value})
         with pytest.raises(ValueError, match=rf"Parameter x .*{type_name}, but got invalid value"):
@@ -1094,7 +1134,7 @@ async def test_execute_function_converts_default_arguments(local_execution_clien
         external_language="PYTHON",
     )
     expected = repr((decimal.Decimal("2.5"), datetime.date(2026, 1, 11)))
-    with mock.patch.object(local_execution_client, "get_function", return_value=function_info):
+    with serving_function(local_execution_client, function_info):
         result = local_execution_client.execute_function(function_info.full_name, {"a": 2})
         async_result = await local_execution_client.execute_function_async(
             function_info.full_name, {"a": 2}
@@ -1604,6 +1644,115 @@ async def test_replacing_a_function_resets_only_its_cached_callable(mocked_store
     ]
 
     assert after == [1, 3]
+
+
+def run_on_new_loop_thread(make_coroutine, timeout: float = 30):
+    future = Future()
+
+    def run():
+        try:
+            future.set_result(asyncio.run(make_coroutine()))
+        except BaseException as e:
+            future.set_exception(e)
+
+    threading.Thread(target=run, daemon=True).start()
+    return future.result(timeout)
+
+
+@pytest.mark.parametrize(
+    "execution_mode",
+    [
+        "local",
+        pytest.param(
+            "sandbox",
+            marks=pytest.mark.skipif(not hasattr(os, "fork"), reason="sandbox needs os.fork"),
+        ),
+    ],
+)
+@pytest.mark.parametrize("calls", ["async", "sync", "mixed"])
+@pytest.mark.parametrize("count", [2, 10])
+@pytest.mark.parametrize("same_function", [True, False])
+def test_concurrent_executions_on_one_loop_all_return(execution_mode, calls, count, same_function):
+    names = [f"{CATALOG}.{SCHEMA}.add_{0 if same_function else i}" for i in range(count)]
+
+    async def execute_all():
+        client = UnitycatalogFunctionClient(
+            api_client=ApiClient(configuration=Configuration()), execution_mode=execution_mode
+        )
+        client.uc.functions_client = mock.AsyncMock(spec=FunctionsApi)
+        serve_functions(
+            client,
+            *(
+                stored_python_function(
+                    name, "return a + b", "INT", [int_param("a"), int_param("b", 1)]
+                )
+                for name in set(names)
+            ),
+        )
+
+        async def execute_sync(name, params):
+            return client.execute_function(name, params)
+
+        def execute_call(i, name):
+            use_async = calls == "async" or (calls == "mixed" and i % 2 == 0)
+            run = client.execute_function_async if use_async else execute_sync
+            return run(name, {"a": i, "b": 1})
+
+        try:
+            return await asyncio.gather(*(execute_call(i, name) for i, name in enumerate(names)))
+        finally:
+            await client.close_async()
+
+    results = run_on_new_loop_thread(execute_all)
+
+    assert [result.value for result in results] == [i + 1 for i in range(count)]
+
+
+@pytest.mark.parametrize("first_await", ["sleep", "execute_function_async"])
+def test_sync_call_from_task_woken_during_another_sync_sandbox_call_returns(
+    monkeypatch, first_await
+):
+    async def slow_sandbox(func, params):
+        await asyncio.sleep(0.5)
+        return True, func(**params)
+
+    monkeypatch.setattr("unitycatalog.ai.core.executor.local.run_in_sandbox_async", slow_sandbox)
+    monkeypatch.setattr("unitycatalog.ai.core.client.run_in_sandbox_async", slow_sandbox)
+    name = f"{CATALOG}.{SCHEMA}.add"
+
+    async def execute_all():
+        client = UnitycatalogFunctionClient(
+            api_client=ApiClient(configuration=Configuration()), execution_mode="sandbox"
+        )
+        client.uc.functions_client = mock.AsyncMock(spec=FunctionsApi)
+        serve_functions(
+            client,
+            stored_python_function(
+                name, "return a + b", "INT", [int_param("a"), int_param("b", 1)]
+            ),
+        )
+
+        async def in_flight():
+            return client.execute_function(name, {"a": 1, "b": 1}).value
+
+        async def woken_later():
+            if first_await == "sleep":
+                await asyncio.sleep(0.1)
+                first = None
+            else:
+                first = (await client.execute_function_async(name, {"a": 2, "b": 1})).value
+            return first, client.execute_function(name, {"a": 3, "b": 1}).value
+
+        try:
+            return await asyncio.gather(in_flight(), woken_later())
+        finally:
+            await client.close_async()
+
+    in_flight_value, (first_value, later_value) = run_on_new_loop_thread(execute_all, timeout=10)
+
+    assert in_flight_value == 2
+    assert later_value == 4
+    assert first_value == (None if first_await == "sleep" else 3)
 
 
 @pytest.mark.asyncio
