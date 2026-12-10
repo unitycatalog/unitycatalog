@@ -197,6 +197,28 @@ public class SdkOpaAccessControlTest extends SdkAccessControlBaseCRUDTest {
     assertThat(aliceTables.tableExists(fullName).getTableExists()).isTrue();
   }
 
+  @Test
+  public void tableExistsAcceptsOpaCatalogBrowse() throws Exception {
+    CreateTable request =
+        externalTable("browse_only", testDirectoryRoot.resolve("browse_only").toUri().toString());
+    adminTables.createTable(request);
+    String fullName = TestUtils.SCHEMA_FULL_NAME + "." + request.getName();
+    assertPermissionDenied(() -> aliceTables.tableExists(fullName));
+
+    installPolicy(
+        """
+        allow if {
+            input.principal.email == "%s"
+            input.privilege == "BROWSE"
+            input.resource.type == "CATALOG"
+            input.resource.id == "%s"
+            input.resource.name == "%s"
+        }
+        """
+            .formatted(ALICE, catalogId, TestUtils.CATALOG_NAME));
+    assertThat(aliceTables.tableExists(fullName).getTableExists()).isTrue();
+  }
+
   @ParameterizedTest
   @ValueSource(booleans = {false, true})
   public void nativeGrantsRecoverAfterFailedOwnerReload(boolean listFirst) throws Exception {

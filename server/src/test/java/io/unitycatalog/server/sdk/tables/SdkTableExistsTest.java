@@ -46,6 +46,7 @@ import java.util.UUID;
 import java.util.concurrent.atomic.AtomicBoolean;
 import lombok.SneakyThrows;
 import org.hibernate.SessionFactory;
+import org.hibernate.resource.jdbc.spi.StatementInspector;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.EnumSource;
@@ -237,12 +238,13 @@ public class SdkTableExistsTest extends BaseTableCRUDTestEnv {
                     .getSessionFactory()
                     .withOptions()
                     .statementInspector(
-                        sql -> {
-                          if (sql.contains("uc_tables") && renamed.compareAndSet(false, true)) {
-                            renameSchemaAndTable(created.getTableId());
-                          }
-                          return sql;
-                        })
+                        (StatementInspector)
+                            sql -> {
+                              if (sql.contains("uc_tables") && renamed.compareAndSet(false, true)) {
+                                renameSchemaAndTable(created.getTableId());
+                              }
+                              return sql;
+                            })
                     .openSession());
     TableRepository tables =
         new TableRepository(

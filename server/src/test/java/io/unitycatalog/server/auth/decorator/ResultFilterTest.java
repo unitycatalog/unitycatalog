@@ -44,6 +44,51 @@ import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.EnumSource;
 
 class ResultFilterTest {
+  @Test
+  void deferredLookupsRejectListAndSingleFiltering() {
+    UnityAccessEvaluator evaluator = mock(UnityAccessEvaluator.class);
+    ResultFilter filter =
+        new ResultFilter(
+            evaluator,
+            UUID.randomUUID(),
+            "true",
+            "",
+            Map.of(),
+            Map.of(),
+            mock(KeyMapper.class),
+            Mode.DEFERRED_SINGLE);
+
+    assertThatThrownBy(() -> filter.filter(TABLE, List.of(new TableInfo())))
+        .isInstanceOfSatisfying(
+            BaseException.class,
+            error -> assertThat(error.getErrorCode()).isEqualTo(ErrorCode.PERMISSION_DENIED))
+        .hasMessage(UnityAccessDecorator.ERR_AUTH_NOT_EXECUTED);
+    assertThatThrownBy(() -> filter.filterResult(TABLE, new TableInfo(), null))
+        .isInstanceOfSatisfying(
+            BaseException.class,
+            error -> assertThat(error.getErrorCode()).isEqualTo(ErrorCode.PERMISSION_DENIED))
+        .hasMessage(UnityAccessDecorator.ERR_AUTH_NOT_EXECUTED);
+    assertThat(filter.wasCalled()).isFalse();
+    verifyNoInteractions(evaluator);
+  }
+
+  @Test
+  void resultFilterRequiresResolvedMode() {
+    assertThatThrownBy(
+            () ->
+                new ResultFilter(
+                    mock(UnityAccessEvaluator.class),
+                    UUID.randomUUID(),
+                    "true",
+                    "",
+                    Map.of(),
+                    Map.of(),
+                    mock(KeyMapper.class),
+                    Mode.UNSPECIFIED))
+        .isInstanceOf(IllegalArgumentException.class)
+        .hasMessage("ResultFilter requires a resolved authorization mode.");
+  }
+
   @ParameterizedTest
   @EnumSource(
       value = Mode.class,

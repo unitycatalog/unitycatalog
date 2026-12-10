@@ -120,6 +120,14 @@ have a catalog parent. Catalogs, external locations, credentials, and the metast
 parent arrays. The metastore has no name. Staging table IDs use resource type `TABLE`.
 UC sends no native grants, owner fields, or cloud credentials.
 
+For the table existence check, UC uses the stored table, schema, and catalog names and IDs
+from the same lookup when building OPA input for those resources. If the lookup finds no
+matching table, UC skips the OPA privilege checks for the request.
+
+Authorizer wrappers that delegate to an implementation that uses captured names, such as
+`OpaAuthorizer`, must forward `UnityCatalogAuthorizer.authorizeResolvedTable` to preserve
+those names in policy input.
+
 OPA must return a boolean `result.allow`:
 
 ```json
@@ -290,8 +298,10 @@ where you run `bin/uc auth login`; the server does not read it. The file still w
 
 Set `server.token-signing-private-key-file` to your own private key. To keep the tokens issued before the upgrade
 working, point it at the key the server already has, `etc/conf/private_key.der`, or a copy of it; a new key makes
-those tokens fail with 401. A server without the setting keeps signing with the key it generated in `etc/conf`, which
-is deprecated (see [Configuration](configuration.md#configuration)).
+those tokens fail with 401. This setting requires a private key with CRT fields. If the existing key lacks CRT
+fields, leave the setting unset and keep its matching `public_key.der` in the configuration folder. A server without
+the setting keeps signing with the key it generated in `etc/conf`, which is deprecated (see
+[Configuration](configuration.md#configuration)).
 
 The server no longer writes the admin token to `etc/conf/token.txt`, and deletes that file at startup; if it cannot, it
 logs a warning, so delete the file yourself. Use `bin/uc-admin-token` instead (see [Testing User and Admin
@@ -299,6 +309,15 @@ Authentication](#testing-user-and-admin-authentication)). Copies of the old toke
 changes, so change the key to revoke them: point the token signing key file setting at a new key, or, with the generated
 key, delete `etc/conf/private_key.der` and `etc/conf/public_key.der`. A server reads its key only at startup, so restart
 every server instance that uses the old key. Every token signed with the old key stops working once it is restarted.
+
+When the server uses the deprecated `etc/conf` key folder, it derives the public key from
+`private_key.der` when that key contains the required RSA CRT fields. It creates a matching
+`public_key.der` on a best-effort basis for compatibility with earlier versions; if it generates a
+new private key, it replaces any existing public key file with the matching one. On later starts, an
+existing public key file is left untouched. Older RSA private keys without CRT fields still require a
+matching `public_key.der`; the server verifies the pair when it starts.
+Generating the folder key uses a hard link. A failed hard link fails startup with the underlying
+error; set `server.token-signing-private-key-file` to an operator-provided key instead.
 
 Other changes to the server's own tokens:
 
@@ -308,9 +327,22 @@ Other changes to the server's own tokens:
   also accepted; the server and the Helm chart have always signed with RS512.
 - The server no longer writes `etc/conf/key_id.txt` or `etc/conf/certs.json`, and leaves existing ones in place. An
   earlier version generates a new key when `key_id.txt` is missing, so before rolling back a server that was first
-  started on this version, create `etc/conf/key_id.txt` with any value, for example `uc`. An earlier version also
-  ignores the key file setting, so before rolling back a server that uses it, write its key to `etc/conf` in the
-  formats an earlier version reads:
+  started on this version, create `etc/conf/key_id.txt` with any value, for example `uc`. Before rolling back, check
+  that `etc/conf/public_key.der` exists and contains the public key for `etc/conf/private_key.der`; this release
+  repairs a stale public file when it generates a new private key but leaves existing files untouched on later
+  starts. Restore the matching public key before starting the earlier version if the file is absent or does not
+  match. An earlier version reads `private_key.der` as PKCS #8 DER and `public_key.der` as X.509
+  SubjectPublicKeyInfo DER, and it does not read PEM. If `public_key.der` is PEM text, convert it in
+  place with `openssl pkey -pubin -in etc/conf/public_key.der -outform DER -out etc/conf/public_key.der.tmp`
+  and rename `public_key.der.tmp` over `public_key.der`. If `private_key.der` is already in the DER
+  format, recreate its matching public key before rollback with:
+
+  ```sh
+  openssl rsa -in etc/conf/private_key.der -inform DER -pubout -outform DER -out etc/conf/public_key.der
+  ```
+
+  An earlier version also ignores the key file setting, so before rolling back a server that uses it, write its
+  key to `etc/conf` in the formats an earlier version reads:
   `openssl pkcs8 -topk8 -nocrypt -in private_key.pem -outform DER -out etc/conf/private_key.der` and
   `openssl rsa -in private_key.pem -pubout -outform DER -out etc/conf/public_key.der`.
 - A newly generated `etc/conf/private_key.der` is readable by its owner only, on file systems with POSIX permissions.

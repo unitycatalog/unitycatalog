@@ -71,6 +71,31 @@ class AuditorTest {
   }
 
   @Test
+  void registrationCredentialSnapshotIsAudited() {
+    NormalizedURL path = NormalizedURL.from("gs://bucket/table");
+    TemporaryCredentials credential = new TemporaryCredentials().expirationTime(1792500120000L);
+    StorageCredentialVendor delegate = mock(StorageCredentialVendor.class);
+    when(delegate.vendCredential(
+            path, CredentialContext.READ_WRITE, CredentialUse.CLIENT, Optional.empty()))
+        .thenReturn(credential);
+
+    assertThat(
+            auditor
+                .wrap(delegate)
+                .vendCredential(
+                    path, CredentialContext.READ_WRITE, CredentialUse.CLIENT, Optional.empty()))
+        .isSameAs(credential);
+    assertThat(CapturingAuditSink.RECORDS)
+        .singleElement()
+        .satisfies(
+            record -> {
+              assertThat(record.getPurpose()).isEqualTo(AuditRecord.Purpose.CLIENT);
+              assertThat(record.getAccess()).isEqualTo(AuditRecord.Access.READ_WRITE);
+              assertThat(record.getLocation()).isEqualTo(path.toString());
+            });
+  }
+
+  @Test
   void cleanupCredentialNamesTheCleanupUserAndResource() {
     NormalizedURL path = NormalizedURL.from("s3://key:secret@bkt/root/tables/" + ID + "?sig=x");
     TemporaryCredentials credential = new TemporaryCredentials().expirationTime(1792500120000L);

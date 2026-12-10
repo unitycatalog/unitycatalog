@@ -1,5 +1,7 @@
 # Upgrading the database schema
 
+For other upgrade impacts across releases, see [Breaking changes and upgrade notes](breaking-changes.md).
+
 Unity Catalog uses [Flyway](https://flywaydb.org/) to manage the schema of its database. Each
 release ships the schema steps it needs, and each step is applied once and recorded in the
 `uc_schema_history` table.
@@ -59,15 +61,17 @@ The first baseline release is 0.7.0: schema version 1 is its schema. A database 
 history is adopted at the version whose schema it matches exactly: version 1, the latest version,
 or a version between them; `--check-schema` lists every difference. A database from an earlier
 release must be upgraded to 0.7.0 first: start a 0.7.0 server on it once, stop it, then upgrade it
-to this release. Such a database still differs from version 1 in two checks, so repair it first (see
-[Repairing a database from before 0.7.0](#repairing-a-database-from-before-070)).
+to this release. Some older databases still differ from version 1 in two checks. An H2 database that
+release 0.1.0 set up, and the quickstart's sample database of any release up to 0.7.0, can also differ
+in four columns; a database that 0.1.0 set up also has an extra index. Repair any differences first
+(see [Repairing a database from before 0.7.0](#repairing-a-database-from-before-070)).
 
 ### Repairing a database from before 0.7.0
 
-A database that a release before 0.7.0 set up keeps that release's checks on the function type
-columns even after a 0.7.0 server ran on it: they allow types 0 to 20, while version 1 allows 0 to
-21. `--check-schema` and `--upgrade-schema` then list these differences (shown here for H2; the
-other databases print the checks in their own syntax):
+Some older databases keep checks on the function type columns that allow types 0 to 20, even after a
+0.7.0 server ran on them. Version 1 allows 0 to 21. For these databases, `--check-schema` and
+`--upgrade-schema` list the differences (shown here for H2; the other databases print the checks in
+their own syntax):
 
 ```console
 missing check uc_function_params "TYPE_NAME" BETWEEN 0 AND 21
@@ -76,12 +80,18 @@ missing check uc_functions "DATA_TYPE" BETWEEN 0 AND 21
 unexpected check uc_functions "DATA_TYPE" BETWEEN 0 AND 20
 ```
 
-To repair the database, stop all servers, back it up, and replace the two checks. The database
-named the checks itself when it created them, so first find their names: each query below returns
-one name. Put it in place of the `<...>` in the statements that follow, run them, then run
+To repair the database, stop all servers and back it up. Replace each function type check that
+`--check-schema` lists as allowing 0 to 20. The database named the checks itself when it created
+them, so first find each listed check's name with the query below, then put it in place of the
+`<...>` in the corresponding statements. Skip the queries and statements for any checks that are
+not listed. On H2, also repair the name columns and drop the index if needed, as described
+[below](#the-name-columns-and-the-index-of-an-older-h2-database). Then run
 `bin/start-uc-server --upgrade-schema`.
 
-- H2 (open the database file with the H2 shell while no server runs):
+- H2 (open the database file with the H2 shell while no server runs; the sample database's user
+  name and password are both empty). The `SET NOT NULL` statements repair the `name` columns
+  described [below](#the-name-columns-and-the-index-of-an-older-h2-database); before you run
+  them, check that no row lacks a name, as described there:
 
     ```sql
     -- <check of uc_functions.data_type>
@@ -93,6 +103,10 @@ one name. Put it in place of the `<...>` in the statements that follow, run them
     ALTER TABLE uc_functions ADD CHECK (data_type BETWEEN 0 AND 21);
     ALTER TABLE uc_function_params DROP CONSTRAINT "<check of uc_function_params.type_name>";
     ALTER TABLE uc_function_params ADD CHECK (type_name BETWEEN 0 AND 21);
+    ALTER TABLE uc_catalogs ALTER COLUMN name SET NOT NULL;
+    ALTER TABLE uc_schemas ALTER COLUMN name SET NOT NULL;
+    ALTER TABLE uc_tables ALTER COLUMN name SET NOT NULL;
+    ALTER TABLE uc_volumes ALTER COLUMN name SET NOT NULL;
     ```
 
 - PostgreSQL:
@@ -118,6 +132,54 @@ one name. Put it in place of the `<...>` in the statements that follow, run them
     ALTER TABLE uc_functions DROP CHECK `<check of uc_functions.data_type>`, ADD CHECK (data_type BETWEEN 0 AND 21);
     ALTER TABLE uc_function_params DROP CHECK `<check of uc_function_params.type_name>`, ADD CHECK (type_name BETWEEN 0 AND 21);
     ```
+
+#### The name columns and the index of an older H2 database
+
+An H2 database that release 0.1.0 set up, and the quickstart's sample database (`etc/db/h2db.mv.db`)
+of every release up to 0.7.0, let the `name` columns of `uc_catalogs`, `uc_schemas`, `uc_tables`
+and `uc_volumes` hold NULL, while version 1 does not. Hibernate's update never changed that, so
+these differences are listed too, for each of the four tables:
+
+```console
+missing column uc_catalogs.name type=character varying size=255 nullable=NO default=null
+unexpected column uc_catalogs.name type=character varying size=255 nullable=YES default=null
+```
+
+The `SET NOT NULL` statements of the H2 repair make these columns NOT NULL; they change nothing
+where a column already is NOT NULL. A statement fails if a row of its table has no name, so before
+the repair, list such rows:
+
+```sql
+SELECT 'uc_catalogs', id FROM uc_catalogs WHERE name IS NULL
+UNION ALL SELECT 'uc_schemas', id FROM uc_schemas WHERE name IS NULL
+UNION ALL SELECT 'uc_tables', id FROM uc_tables WHERE name IS NULL
+UNION ALL SELECT 'uc_volumes', id FROM uc_volumes WHERE name IS NULL;
+```
+
+Unity Catalog does not create such a row, so this normally returns nothing. For each row it returns,
+give the row a name that no other row under the same parent has, for example
+`UPDATE uc_tables SET name = 'restored_1' WHERE id = '<id>';`. H2 commits each statement of the
+repair on its own, so if a `SET NOT NULL` statement failed anyway, the statements before it have
+already run: name the rows, then run the failed statement and the ones after it again, not the
+whole block.
+
+A database that release 0.1.0 set up, such as that release's sample database, also has an index that
+later releases do not have:
+
+```console
+unexpected index uc_tables.idx_updated_at unique=false column=updated_at#1
+```
+
+Only if `--check-schema` lists this line, drop the index too, before you run
+`bin/start-uc-server --upgrade-schema`:
+
+```sql
+DROP INDEX idx_updated_at;
+```
+
+H2 gives each index of a schema its own name, so the line above means that `idx_updated_at` is this
+index of `uc_tables`. Where the line is not listed, an index of that name may belong to another
+application's table, so leave it.
 
 ## Upgrading to a new release
 
@@ -249,10 +311,10 @@ Messages that the server prints when it refuses to start, and that `--check-sche
 `The database schema is neither the schema of version <n-1> nor that of version <n>, so schema step <n> can't run. It differs from version <v> in:`
 : Followed by one line per difference (`missing ...` or `unexpected ...`). Repair the differences or
   restore the backup, then run `bin/start-uc-server --upgrade-schema` again. `--check-schema` prints
-  the same message. A database from before 0.7.0 shows the differences that
-  [Repairing a database from before 0.7.0](#repairing-a-database-from-before-070) repairs; the
-  message then adds that it must be started once on a 0.7.0 server first. Other differences come
-  from changes made outside Unity Catalog's steps: undo them.
+  the same message. Some databases from before 0.7.0 show the differences that
+  [Repairing a database from before 0.7.0](#repairing-a-database-from-before-070) repairs. A database
+  from before 0.7.0 must also be started once on a 0.7.0 server first. Other differences come from
+  changes made outside Unity Catalog's steps: undo them.
 
 `Schema step <n> creates a table, index or constraint named <name>, but the <object> <name> ... already has that name`
 : An object that is not Unity Catalog's holds a name that the step needs, in a namespace that the

@@ -2,13 +2,13 @@
 
 Use the `/tables` endpoint to work with tables.
 
-| Method | Description                           | Endpoint                     |
-| ------ | ------------------------------------- | ---------------------------- |
-| GET    | Retrieve a list of tables             | /tables                      |
-| GET    | Retrieve metadata of a specific table | /tables/catalog.schema.table |
-| GET    | Check whether a table exists          | /tables/catalog.schema.table/exists |
-| POST   | Create a new table                    | /tables                      |
-| DELETE | Remove a table                        | /tables/catalog.schema.table |
+| Method | Description                            | Endpoint                           |
+| ------ | -------------------------------------- | ---------------------------------- |
+| GET    | Retrieve a list of tables              | /tables                            |
+| GET    | Retrieve metadata of a specific table  | /tables/catalog.schema.table       |
+| GET    | Check whether a table exists           | /tables/catalog.schema.table/exists |
+| POST   | Create a new table                     | /tables                            |
+| DELETE | Remove a table                         | /tables/catalog.schema.table       |
 
 The following sections show how to use each of these methods. Examples are demonstrated using Python and the `requests` library.
 

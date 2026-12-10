@@ -10,7 +10,7 @@ All URIs are relative to *http://localhost:8080/api/2.1/unity-catalog*
 | [**getTable**](TablesApi.md#getTable) | **GET** /tables/{full_name} | Get a table |
 | [**listTables**](TablesApi.md#listTables) | **GET** /tables | List tables |
 | [**tableExists**](TablesApi.md#tableExists) | **GET** /tables/{full_name}/exists | Check whether a table exists |
-| [**updateTable**](TablesApi.md#updateTable) | **PATCH** /tables/{full_name} | Update a table owner |
+| [**updateTable**](TablesApi.md#updateTable) | **PATCH** /tables/{full_name} | Update a table |
 
 
 <a name="createStagingTable"></a>
@@ -161,7 +161,7 @@ No authorization required
 
 Check whether a table exists
 
-    Checks a registered table or view, including a metric view, by its three-part name. See the [table REST API usage guide](https://docs.unitycatalog.io/usage/api/tables/#how-to-check-whether-a-table-exists) for authorization and response behavior.
+    Checks whether a table exists in the specified catalog and schema. See the [table REST API usage guide](https://docs.unitycatalog.io/usage/api/tables/#how-to-check-whether-a-table-exists) for authorization and response behavior.
 
 ### Parameters
 
@@ -186,9 +186,9 @@ No authorization required
 # **updateTable**
 > TableInfo updateTable(full\_name, UpdateTable)
 
-Update a table owner
+Update a table
 
-    Transfers ownership of a table or view to an existing user.
+    Partially updates a table or view. Omitted fields remain unchanged. Renames stay within the same schema. Comment, properties, and columns apply to views and non-Delta tables; Delta tables change them through the UC Delta API. View definition and dependencies apply only to views. The server currently supports only owner updates and rejects requests that set other fields.
 
 ### Parameters
 

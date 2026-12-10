@@ -33,13 +33,14 @@ import lombok.SneakyThrows;
  * binding before calling it, so only the cloud vend is skipped; the binding is re-read on every
  * request.
  *
- * <p>An entry is keyed by {@code (locations, privileges, roleArn, externalId)}, plus, for
- * S3-compatible storage, the storage credential's version and its location's endpoint, region and
- * path style. The server and clients share an entry; {@link StorageCredentialVendorImpl} answers an
- * endpoint-only client before the cache, so such a client never reads one. It is served until
- * {@code min(vendTime + maxAge, credentialExpiry - expiryMargin)}, where {@code vendTime} is read
- * before the cloud call; a static credential with no expiry is bounded by the max age alone.
- * Callers always receive a copy, so they cannot change a cached credential.
+ * <p>An entry is keyed by {@code (locations, privileges, roleArn, externalId)}, plus, for a GCP
+ * service account key, the storage credential's version, and, for S3-compatible storage, the
+ * storage credential's version and its location's endpoint, region and path style. The server and
+ * clients share an entry; {@link StorageCredentialVendorImpl} answers an endpoint-only client
+ * before the cache, so such a client never reads one. It is served until {@code min(vendTime +
+ * maxAge, credentialExpiry - expiryMargin)}, where {@code vendTime} is read before the cloud call;
+ * a static credential with no expiry is bounded by the max age alone. Callers always receive a
+ * copy, so they cannot change a cached credential.
  *
  * <p>Each request is recorded as a hit or a miss in {@link StorageCredentialCacheMetrics}.
  */
@@ -136,17 +137,22 @@ public class CachingCloudCredentialVendor extends CloudCredentialVendor {
   /**
    * The resolved credential binding. Changing the role or external ID of a location's credential
    * changes the key, so credentials cached under the previous binding are never reused. An {@code
-   * s3_compatible_access_key} credential is identified by the fingerprint of its stored payload
-   * instead, which every change of its key pair or role changes, and the key also has the
-   * location's endpoint, region and path style, which a vend returns. Server and client vends share
-   * an entry; an endpoint-only client is answered before the cache, by the storage vendor.
+   * s3_compatible_access_key} or {@code gcp_service_account_key} credential is identified by its id
+   * and the fingerprint of its stored payload instead, which every change of its key pair, role, or
+   * service account key changes; for S3-compatible storage, the key also has the location's
+   * endpoint, region and path style, which a vend returns. Server and client vends share an entry;
+   * an endpoint-only client is answered before the cache, by the storage vendor.
+   *
+   * <p>A {@code gcp_service_account_key} credential's id and fingerprint are part of the key, so a
+   * token cached for the server's {@code gcs.*} settings cannot satisfy a request that uses it, and
+   * entries are replaced when the key changes.
    */
   private record Key(
       List<NormalizedURL> locations,
       Set<CredentialContext.Privilege> privileges,
       String roleArn,
       String externalId,
-      Optional<CredentialVersion> s3CompatibleVersion,
+      Optional<CredentialVersion> credentialVersion,
       Optional<String> s3Endpoint,
       Optional<String> s3Region,
       Optional<Boolean> s3PathStyleAccess) {
@@ -164,17 +170,21 @@ public class CachingCloudCredentialVendor extends CloudCredentialVendor {
               .getCredentialDAO()
               .filter(dao -> dao.getCredentialType() == CredentialType.AWS_IAM_ROLE)
               .map(CredentialDAO::getAwsIamRoleResponse);
-      Optional<CredentialVersion> s3CompatibleVersion =
+      // The stored key pair or service account key is the credential, so its version is the key.
+      Optional<CredentialVersion> credentialVersion =
           context
               .getCredentialDAO()
-              .filter(dao -> dao.getCredentialType() == CredentialType.S3_COMPATIBLE)
+              .filter(
+                  dao ->
+                      dao.getCredentialType() == CredentialType.S3_COMPATIBLE
+                          || dao.getCredentialType() == CredentialType.GCP_SERVICE_ACCOUNT_KEY)
               .map(dao -> new CredentialVersion(dao.getId(), dao.getCredentialFingerprint()));
       return new Key(
           context.getLocations(),
           context.getPrivileges(),
           awsIamRole.map(AwsIamRoleResponse::getRoleArn).orElse(null),
           awsIamRole.map(AwsIamRoleResponse::getExternalId).orElse(null),
-          s3CompatibleVersion,
+          credentialVersion,
           context.getS3Endpoint(),
           context.getS3Region(),
           context.getS3PathStyleAccess());

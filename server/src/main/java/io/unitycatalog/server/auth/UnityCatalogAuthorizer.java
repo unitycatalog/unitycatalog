@@ -44,7 +44,7 @@ public interface UnityCatalogAuthorizer {
 
   /**
    * Optionally evaluates privileges using the table and ancestor names captured by the lookup.
-   * Wrappers that delegate authorization should forward this method to preserve the captured names.
+   * Wrappers must forward this method when the delegate uses captured names for policy decisions.
    *
    * @param resource the ID of the table, schema or catalog in the supplied hierarchy for the
    *     requested type, or the separately bound metastore ID for a METASTORE check

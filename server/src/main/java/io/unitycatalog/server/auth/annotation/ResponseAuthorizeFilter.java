@@ -52,7 +52,7 @@ import java.lang.annotation.Target;
 public @interface ResponseAuthorizeFilter {
   /**
    * How the handler authorizes its response. When omitted, the handler uses {@link Mode#LIST}
-   * unless it declares the legacy {@code isList = false} setting.
+   * unless it declares {@code isList = false}.
    */
   Mode mode() default Mode.UNSPECIFIED;
 
@@ -80,7 +80,7 @@ public @interface ResponseAuthorizeFilter {
      * authorization expression applies. Leave {@link ResponseAuthorizeFilter#browse()} empty.
      */
     DEFERRED_SINGLE,
-    /** Use the legacy {@link ResponseAuthorizeFilter#isList()} setting to select the mode. */
+    /** Select the mode using {@link ResponseAuthorizeFilter#isList()}. */
     UNSPECIFIED
   }
 

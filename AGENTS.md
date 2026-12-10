@@ -18,7 +18,7 @@ These are the non-negotiables. The rest of this file makes them concrete.
 
 ## Build, test, format, generate
 
-Unity Catalog is a JVM project, and mostly Java: the server, the Java client, the Hadoop connector, and the CLI are Java, while Scala 2.13 is used only for the sbt build and part of the Spark connector. (The Python client and the `ai/` library are Python; the UI is TypeScript.) A single JDK 17 toolchain compiles and runs all the JVM code, so install JDK 17 and point `JAVA_HOME` at it. Always use the bundled launcher `build/sbt`, not a system `sbt`. Scope a task to one module with `module/task` (for example `server/test`).
+Unity Catalog is a JVM project, and mostly Java: the server, the Java client, the Hadoop connector, and the CLI are Java, while Scala 2.13 is used only for the sbt build and part of the Spark connector. (The Python client and the `ai/` library are Python; the UI is TypeScript.) A single JDK toolchain compiles and runs all the JVM code. JDK 17 is the baseline, and CI also runs the tests on JDK 21 and 25, so install one of them (17 matches most CI rows) and point `JAVA_HOME` at it. Always use the bundled launcher `build/sbt`, not a system `sbt`. Scope a task to one module with `module/task` (for example `server/test`).
 
 ```bash
 build/sbt clean compile                 # compile everything, no tests
@@ -39,12 +39,12 @@ Run the server, CLI, and UI locally:
 build/sbt package
 bin/start-uc-server            # starts the server on localhost
 bin/uc table list           # exercise the CLI against it
-cd ui && yarn install && yarn start
+cd ui && bun install && bun run start
 ```
 
-Java follows the Google Java Format (a format check runs in CI; run `build/sbt javafmtAll` before pushing). Scala follows the Apache Spark Scala Style Guide. The UI has its own format check (`yarn test:format` in `ui/`).
+Java follows the Google Java Format (a format check runs in CI; run `build/sbt javafmtAll` before pushing). Scala follows the Apache Spark Scala Style Guide. The UI has its own format check (`bun run test:format` in `ui/`). The format and lint checks CI runs, and how to fix each, are in `CONTRIBUTING.md` under "Formatting and lint".
 
-**CI checks a pull request must satisfy:** unit tests across an engine/format matrix (currently Spark 4.0/4.1/4.2 with the pinned Delta release, plus informational non-blocking runs against a Delta development snapshot; the primary combination also runs license and connector tests), the Java and UI format checks, the cross-Spark build, and the Python client generation and tests. The development-snapshot runs do not block, but a failure there signals an upcoming incompatibility worth understanding.
+**CI checks a pull request must satisfy:** unit tests across an engine/format matrix (currently Spark 4.0/4.1/4.2 with the pinned Delta release, plus informational non-blocking runs against a Delta development snapshot; the primary combination also runs license and connector tests; rows run on JDK 17, except the MySQL row on JDK 21 and the PostgreSQL row on JDK 25 (Spark 4.2)), the Java and UI format checks, the cross-Spark build, and the Python client generation and tests. The development-snapshot runs do not block, but a failure there signals an upcoming incompatibility worth understanding.
 
 CI does not always start automatically. A pull request from a fork (the usual path for contributors who are not project members with push access) needs a maintainer or reviewer to approve and trigger the workflow runs, especially for a contributor's first PR; do not be surprised if checks stay unstarted until someone kicks them off during review. All required checks must still pass before a PR can be merged.
 
@@ -88,7 +88,7 @@ Key points: HTTP verb annotations (`@Post`, `@Get`, `@Patch`, `@Delete`) with `@
 | `examples/cli/` | The `uc` command-line client. |
 | `examples/sample-database/` | Builds the sample H2 database (`etc/db/h2db.mv.db`) that the quickstart examples use. |
 | `integration-tests/` | Cross-module and end-to-end tests. |
-| `ui/` | The web UI (React, built with Yarn / Node). |
+| `ui/` | The web UI (React, managed and run with Bun). |
 | `docs/` | User documentation, published with MkDocs (`mkdocs.yml`). |
 | `ai/` | The Unity Catalog AI library: function-calling integrations for various frameworks. A separate Python subproject with its own `uv`-based toolchain. It is not the catalog server; do not confuse `ai/` with server code. |
 | `bin/` | `bin/start-uc-server`, `bin/uc`. |
@@ -194,6 +194,15 @@ Server configuration is read through `ServerProperties` (`server/src/main/java/i
 - **Python client** (`clients/python`): generated from the same OpenAPI spec.
 - **Spark connector** (`connectors/spark`, Scala): entry point `io.unitycatalog.spark.UCSingleCatalog` (extends Spark's `StagingTableCatalog`), which talks to the server through the Java client. Connector changes must hold up across the supported Spark and Delta versions (see the CI matrix); do not rely on a single-version assumption.
 - **CLI** (`examples/cli`): the `uc` command, built on the Java client.
+
+## Adding a new data type
+
+Adding a column or function type touches the following layers, in dependency order:
+
+- **OpenAPI & migrations:** append to the end of `ColumnTypeName` in `api/all.yaml` (never insert in the middle—`uc_functions` and `uc_function_params` persist it as JPA ordinals) and run `build/sbt generate`. Widen the ordinal `CHECK` constraints across H2, PostgreSQL, and MySQL in new Flyway steps (add wider before dropping narrower), then run `build/sbt updateSchemaDumps` (see "Persistence and transactions").
+- **Server APIs:** map the type in `utils/ColumnUtils.java` (and `service/delta/DeltaSchemaEvolutionValidator.java` if wire normalization matters) for the UC Delta API, and in `service/iceberg/IcebergSchemaConverter.java` for Iceberg REST (rejecting unsupported type parameters explicitly).
+- **Spark connector (`connectors/spark/`):** update `UCColumnConversions.java` and `UCSingleCatalog.scala`. Put types that only exist in newer Spark versions behind `src/main/scala-shims/` (`project/spark-versions.json`) and test across all supported Spark versions.
+- **CLI, UI, and docs:** update `examples/cli/` (`CliUtils`, `DeltaKernelUtils`, `DeltaKernelReadUtils`), `ui-new/` (`proto/uc/v1/common.proto`, `server/src/mapping.rs`), `ui/src/types/api/catalog.gen.ts` (`bun run generate:catalog`), and `docs/usage/`.
 
 ## Coding conventions
 

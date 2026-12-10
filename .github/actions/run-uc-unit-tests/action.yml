@@ -24,6 +24,10 @@ inputs:
     description: Database the tests run on (default H2).
     required: false
     default: 'H2'
+  java-version:
+    description: JDK major version to build and test with.
+    required: false
+    default: '17'
 
 runs:
   using: composite
@@ -35,6 +39,7 @@ runs:
       with:
         spark-version: ${{ inputs.spark-version }}
         use-spark-source-cache: ${{ inputs.use-spark-source-cache }}
+        java-version: ${{ inputs.java-version }}
 
     # Publish UC artifacts before building Delta. Delta's build resolves the pinned
     # coordinates from Maven local, and its setup check also recognizes ~/.ivy2/local.

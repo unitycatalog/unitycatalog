@@ -879,6 +879,46 @@ public class SdkManageAccessControlTest extends SdkAccessControlBaseCRUDTest {
 
   @Test
   @SneakyThrows
+  void updateTableRejectsUnsupportedFieldsWithoutChangingOwner() {
+    TablesApi tables = new TablesApi(adminApiClient);
+    TableInfo original = getTable(tables, TABLE_FULL_NAME);
+    List<Map.Entry<String, UpdateTable>> updates =
+        List.of(
+            Map.entry("new_name", new UpdateTable().newName("renamed")),
+            Map.entry("comment", new UpdateTable().comment("updated")),
+            Map.entry("properties", new UpdateTable().properties(Map.of("key", "value"))),
+            Map.entry("columns", new UpdateTable().columns(TEST_COLUMNS)),
+            Map.entry("view_definition", new UpdateTable().viewDefinition("SELECT 1")),
+            Map.entry(
+                "view_dependencies", new UpdateTable().viewDependencies(new DependencyList())));
+    for (var update : updates) {
+      assertApiException(
+          () -> tables.updateTable(TABLE_FULL_NAME, update.getValue()),
+          ErrorCode.UNIMPLEMENTED,
+          "Updating '" + update.getKey() + "' is not supported yet");
+    }
+    assertPermissionDenied(
+        () -> new TablesApi(manager).updateTable(TABLE_FULL_NAME, new UpdateTable().comment("x")));
+    assertApiException(
+        () ->
+            tables.updateTable(
+                TABLE_FULL_NAME, new UpdateTable().owner(PRINCIPAL_2).comment("updated")),
+        ErrorCode.UNIMPLEMENTED,
+        "Updating 'comment' is not supported yet");
+    assertThat(getTable(tables, TABLE_FULL_NAME)).isEqualTo(original);
+
+    assertThat(tables.updateTable(TABLE_FULL_NAME, new UpdateTable())).isEqualTo(original);
+    assertThat(getTable(tables, TABLE_FULL_NAME)).isEqualTo(original);
+    // The Java client sends an empty map and list by default, which count as not set.
+    UpdateTable ownerOnly = new UpdateTable().owner(PRINCIPAL_2);
+    assertThat(adminApiClient.getObjectMapper().writeValueAsString(ownerOnly))
+        .contains("\"properties\":{}", "\"columns\":[]");
+    assertThat(tables.updateTable(TABLE_FULL_NAME, ownerOnly).getOwner()).isEqualTo(PRINCIPAL_2);
+    assertThat(getTable(tables, TABLE_FULL_NAME).getOwner()).isEqualTo(PRINCIPAL_2);
+  }
+
+  @Test
+  @SneakyThrows
   void viewFunctionAndModelRecipientsRequireConsentOrAdmin() {
     DependencyList dependencies =
         new DependencyList()

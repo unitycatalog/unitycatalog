@@ -200,8 +200,12 @@ export interface paths {
     options?: never;
     head?: never;
     /**
-     * Update a table owner
-     * @description Transfers ownership of a table or view to an existing user.
+     * Update a table
+     * @description Partially updates a table or view. Omitted fields remain unchanged. Renames stay within
+     *     the same schema. Comment, properties, and columns apply to views and non-Delta tables;
+     *     Delta tables change them through the UC Delta API. View definition and dependencies apply
+     *     only to views. The server currently supports only owner updates and rejects requests that
+     *     set other fields.
      */
     patch: operations['updateTable'];
     trace?: never;
@@ -215,7 +219,7 @@ export interface paths {
     };
     /**
      * Check whether a table exists
-     * @description Checks a registered table or view, including a metric view, by its three-part name. A missing catalog, schema, or table and a staging-only table return false. With authorization enabled, callers must authenticate with a bearer token in the Authorization header or a valid UC_TOKEN session cookie. They must also have metadata access or BROWSE on the parent catalog. Catalog BROWSE applies without an include_browse parameter. An existing table the caller cannot see returns a permission error. Stored names from older releases remain valid. If no table matches, each name part must satisfy current naming rules. Repeated concurrent changes may return a retryable service-unavailable error.
+     * @description Checks whether a table exists in the specified catalog and schema. See the [table REST API usage guide](https://docs.unitycatalog.io/usage/api/tables/#how-to-check-whether-a-table-exists) for authorization and response behavior.
      */
     get: operations['tableExists'];
     put?: never;
@@ -648,8 +652,15 @@ export interface paths {
     /**
      * Create a credential
      * @description Creates a new credential. The credential type is determined by which credential field is set.
-     *     Set exactly one of `aws_iam_role` and `s3_compatible_access_key`; otherwise the request
-     *     fails with `INVALID_ARGUMENT`.
+     *     Set exactly one of `aws_iam_role`, `s3_compatible_access_key` and `gcp_service_account_key`;
+     *     otherwise the request fails with `INVALID_ARGUMENT`.
+     *
+     *     A `gcp_service_account_key` credential holds a Google Cloud service account key: the server
+     *     encrypts its `private_key` with `server.credential-encryption-key` and never returns it, and
+     *     its external locations must be `gs://` paths. A request for access under such a location is
+     *     vended from the stored key. It fails with `FAILED_PRECONDITION` if Google rejects or refuses
+     *     the key, `INVALID_ARGUMENT` if Google rejects the location, `UNAVAILABLE` if Google cannot be
+     *     reached, and `INTERNAL` if Google rejects the server's clock.
      *
      *     An `s3_compatible_access_key` credential holds an access key pair of S3-compatible storage.
      *     The server stores its secret access key encrypted with the server property
@@ -728,6 +739,9 @@ export interface paths {
      *     external location uses it; otherwise the request fails with `INVALID_ARGUMENT`. Updates
      *     without either, such as of the name or comment, keep the stored credential.
      *
+     *     A `gcp_service_account_key` credential cannot change its type or private key through this
+     *     endpoint. Its name and comment can still be updated.
+     *
      *     Whoever may update a credential is trusted with how the data under it is
      *     reached. Changing `sts_endpoint` of an `s3_compatible_access_key` credential
      *     moves where the credentials for every path under its external locations are issued,
@@ -756,8 +770,9 @@ export interface paths {
      * Create an external location
      * @description Creates a new external location entry in the metastore. The caller must be a metastore admin to be able to create external locations.
      *     A location whose credential is `s3_compatible_access_key` must have an `s3://`
-     *     URL and an `endpoint`; a location with another credential must not have an `endpoint`.
-     *     Otherwise the request fails with `INVALID_ARGUMENT`.
+     *     URL and an `endpoint`; one whose credential is `gcp_service_account_key` must have a `gs://`
+     *     URL; a location with a credential other than `s3_compatible_access_key` must not have an
+     *     `endpoint`. Otherwise the request fails with `INVALID_ARGUMENT`.
      */
     post: operations['createExternalLocation'];
     delete?: never;
@@ -809,9 +824,10 @@ export interface paths {
      *     scheme or host is no change. Such a refusal fails with `INVALID_ARGUMENT`, or with
      *     `FAILED_PRECONDITION` when a storage cleanup is pending at, above or under the url.
      *     A location whose credential is `s3_compatible_access_key` must have an `s3://`
-     *     URL and an `endpoint`; a location with another credential must not have an `endpoint`. An
-     *     update without `endpoint` keeps the stored one. A location keeps its storage kind, even after
-     *     its credential was force-deleted: one with an `endpoint` can only get an
+     *     URL and an `endpoint`; one whose credential is `gcp_service_account_key` must have a `gs://`
+     *     URL; a location with a credential other than `s3_compatible_access_key` must not have an
+     *     `endpoint`. An update without `endpoint` keeps the stored one. A location keeps its storage
+     *     kind, even after its credential was force-deleted: one with an `endpoint` can only get an
      *     `s3_compatible_access_key` credential, and one without can get neither an `endpoint` nor
      *     such a credential. To move a location to other storage, delete it and create a new one. An
      *     update that breaks any of these storage rules fails with `INVALID_ARGUMENT`.
@@ -1273,8 +1289,21 @@ export interface components {
       owner: string;
     };
     UpdateTable: {
+      /** @description New name for the table or view. */
+      new_name?: string;
+      /** @description User-provided free-form text description. */
+      comment?: string;
+      /** @description A map of key-value properties attached to the securable. */
+      properties?: {
+        [key: string]: string;
+      };
+      /** @description The array of __ColumnInfo__ definitions of the table's columns. */
+      columns?: components['schemas']['ColumnInfo'][];
+      /** @description Definition text for the view. */
+      view_definition?: string;
+      view_dependencies?: components['schemas']['DependencyList'];
       /** @description Username of the new owner. Only a metastore admin can transfer a view to another user. */
-      owner: string;
+      owner?: string;
     };
     /** @description A function that is dependent on a SQL object. */
     FunctionDependency: {
@@ -1644,7 +1673,11 @@ export interface components {
       version: number;
     };
     GenerateTemporaryPathCredential: {
-      /** @description The URL of the storage path for which temporary credentials need to be generated. */
+      /**
+       * @description URL of the storage path for which temporary credentials are generated. Paths above, at,
+       *     or below pending storage cleanup or a retired registered directory are denied, including
+       *     when authorization is disabled.
+       */
       url: string;
       operation: components['schemas']['PathOperation'];
     };
@@ -1715,6 +1748,7 @@ export interface components {
       name?: string;
       aws_iam_role?: components['schemas']['AwsIamRoleResponse'];
       s3_compatible_access_key?: components['schemas']['S3CompatibleAccessKeyResponse'];
+      gcp_service_account_key?: components['schemas']['GcpServiceAccountKeyResponse'];
       /** @description Comment associated with the credential. */
       comment?: string;
       /** @description Username of current owner of credential. */
@@ -1746,6 +1780,7 @@ export interface components {
       comment?: string;
       aws_iam_role?: components['schemas']['AwsIamRoleRequest'];
       s3_compatible_access_key?: components['schemas']['S3CompatibleAccessKeyRequest'];
+      gcp_service_account_key?: components['schemas']['GcpServiceAccountKeyRequest'];
       purpose: components['schemas']['CredentialPurpose'];
     };
     UpdateCredentialRequest: {
@@ -1887,6 +1922,28 @@ export interface components {
        *     virtual-hosted requests.
        */
       path_style_access?: boolean;
+    };
+    /** @description The email of the Google Cloud service account. */
+    GcpServiceAccountEmail: string;
+    /** @description The ID of the service account key. */
+    GcpPrivateKeyId: string;
+    /**
+     * @description A key of a Google Cloud service account with access to Google Cloud Storage. Set `email`
+     *     from the key file's `client_email`, and copy `private_key_id` and `private_key`. Its
+     *     locations must be `gs://` paths. The server stores `private_key` encrypted with
+     *     `server.credential-encryption-key`, so it cannot create one without that key. It checks the
+     *     fields and that the private key parses, not that Google accepts the key.
+     */
+    GcpServiceAccountKeyRequest: {
+      email: components['schemas']['GcpServiceAccountEmail'];
+      private_key_id: components['schemas']['GcpPrivateKeyId'];
+      /** @description The PEM-encoded PKCS#8 private key of the service account key. Write-only; never returned. */
+      private_key: string;
+    };
+    /** @description The service account key of a `gcp_service_account_key` credential, without its write-only `private_key`. */
+    GcpServiceAccountKeyResponse: {
+      email: components['schemas']['GcpServiceAccountEmail'];
+      private_key_id: components['schemas']['GcpPrivateKeyId'];
     };
     ListCredentialsResponse: {
       /** @description An array of credential information objects. */
@@ -2587,7 +2644,7 @@ export interface operations {
       };
     };
     responses: {
-      /** @description The table owner was successfully updated. */
+      /** @description The table was successfully updated. */
       200: {
         headers: {
           [name: string]: unknown;
@@ -3318,7 +3375,7 @@ export interface operations {
   get: {
     parameters: {
       query?: {
-        /** @description If provided, only the permissions for the specified principal (user or group) are returned. */
+        /** @description If provided, only the permissions for the specified principal, a user's email, are returned. Grants to groups are not supported yet. A principal that names no user, or an empty one, returns NOT_FOUND, and a caller who can only see their own grants gets PERMISSION_DENIED for another principal. */
         principal?: string;
       };
       header?: never;
@@ -3833,6 +3890,8 @@ export enum ColumnTypeName {
   NULL = 'NULL',
   USER_DEFINED_TYPE = 'USER_DEFINED_TYPE',
   TABLE_TYPE = 'TABLE_TYPE',
+  GEOMETRY = 'GEOMETRY',
+  GEOGRAPHY = 'GEOGRAPHY',
 }
 export enum TableType {
   MANAGED = 'MANAGED',
