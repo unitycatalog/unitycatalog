@@ -16,6 +16,7 @@ from databricks.sdk.service.catalog import (
     CreateFunctionSqlDataAccess,
     DependencyList,
     FunctionInfo,
+    FunctionInfoRoutineBody,
     FunctionParameterInfo,
     FunctionParameterInfos,
 )
@@ -26,7 +27,9 @@ from unitycatalog.ai.core.databricks import (
     extract_function_name,
 )
 from unitycatalog.ai.core.envs.databricks_env_vars import UCAI_DATABRICKS_SESSION_RETRY_MAX_ATTEMPTS
+from unitycatalog.ai.core.types import Variant
 from unitycatalog.ai.core.utils.callable_utils import ServiceCredential
+from unitycatalog.ai.core.utils.execution_utils import load_function_from_string
 from unitycatalog.ai.core.utils.function_processing_utils import (
     FunctionEnvironment,
     get_function_credentials,
@@ -1791,6 +1794,9 @@ def test_reconstruct_callable_complex_function(complex_function_info):
 
     assert "def _internal(g: float) -> int:" in reconstructed
     assert "return str(a+b+_internal(4.5))" in reconstructed
+    assert reconstructed.startswith("from unitycatalog.ai.core.types import Variant\n\n\ndef ")
+    loaded = load_function_from_string(reconstructed, register_function=False)
+    assert loaded.__annotations__["g"] is Variant
 
 
 @pytest.mark.parametrize(
@@ -1833,6 +1839,7 @@ def test_reconstruct_callable_complex_function(complex_function_info):
             dict[str, datetime.date],
             "2024-01-15",
         ),
+        ("variant", "return str(x['k'])", {"k": 1}, Variant, "1"),
     ],
 )
 def test_get_function_as_callable_typed_parameter(
@@ -1851,6 +1858,69 @@ def test_get_function_as_callable_typed_parameter(
     exec(compile(client.get_function_source("catalog.schema.test"), "<source>", "exec"), standalone)
 
     assert (result.error, result.value) == (None, expected)
+    assert fetched(x=value) == standalone["test"](x=value) == expected
+    assert fetched.__annotations__ == {"x": annotation, "return": str}
+
+
+@pytest.mark.parametrize(
+    ("type_text", "type_name", "routine_definition", "value", "annotation", "expected"),
+    [
+        ("smallint", ColumnTypeName.SHORT, "return str(x + 1)", 7, int, "8"),
+        ("tinyint", ColumnTypeName.BYTE, "return str(x + 1)", 3, int, "4"),
+        ("varchar(10)", ColumnTypeName.STRING, "return x.upper()", "abc", str, "ABC"),
+        (
+            "timestamp_ltz",
+            ColumnTypeName.TIMESTAMP,
+            "return x.isoformat()",
+            datetime.datetime(2024, 1, 15, 10, 30, tzinfo=datetime.timezone.utc),
+            datetime.datetime,
+            "2024-01-15T10:30:00+00:00",
+        ),
+        (
+            "interval year to month",
+            ColumnTypeName.INTERVAL,
+            "return x",
+            "INTERVAL '1-2' YEAR TO MONTH",
+            str,
+            "INTERVAL '1-2' YEAR TO MONTH",
+        ),
+    ],
+)
+def test_get_function_as_callable_sql_alias_and_year_month_interval(
+    type_text, type_name, routine_definition, value, annotation, expected
+):
+    client = DatabricksFunctionClient(client=MagicMock(), execution_mode="local")
+    client.get_function = MagicMock(
+        return_value=FunctionInfo(
+            catalog_name="catalog",
+            schema_name="schema",
+            name="test",
+            full_name="catalog.schema.test",
+            comment="A test function.",
+            routine_body=FunctionInfoRoutineBody.EXTERNAL,
+            routine_definition=routine_definition,
+            data_type=ColumnTypeName.STRING,
+            full_data_type="string",
+            input_params=FunctionParameterInfos(
+                parameters=[
+                    FunctionParameterInfo(
+                        name="x",
+                        type_text=type_text,
+                        type_name=type_name,
+                        type_json=json.dumps(
+                            {"name": "x", "type": type_text, "nullable": False, "metadata": {}}
+                        ),
+                        position=0,
+                    )
+                ]
+            ),
+        )
+    )
+
+    fetched = client.get_function_as_callable("catalog.schema.test", register_function=False)
+    standalone = {}
+    exec(compile(client.get_function_source("catalog.schema.test"), "<source>", "exec"), standalone)
+
     assert fetched(x=value) == standalone["test"](x=value) == expected
     assert fetched.__annotations__ == {"x": annotation, "return": str}
 
