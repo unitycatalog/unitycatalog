@@ -26,6 +26,7 @@
 - Fixed tool schemas marking `DEFAULT NULL` parameters as non-nullable. LangChain and AutoGen previously rejected an explicit `null` for these parameters. Both function clients now also accept `None` when the SQL `NULL` default uses lowercase letters or surrounding spaces.
 - Fixed Gemini tools failing to build for an `ARRAY` of `STRUCT` parameter, or a `STRUCT` with a nullable field. `generate_callable_tool_list()` raised `ValueError: Unknown field for Schema: $ref` or `Unknown field for Schema: default`. The Gemini schema now inlines every struct definition and leaves out defaults.
 - Fixed `DatabricksFunctionClient` passing the source text of a SQL expression default as the argument value when the argument was left out, in the default `serverless` and in the `local` execution mode. A function with a default such as `current_timestamp() - INTERVAL 7 DAYS`, `current_date()` or `DATE'2024-01-01'` failed to cast or to parse, and a `STRING` parameter with a default such as `concat('v', '2')` or `current_user()` silently got that text instead of the value. The `serverless` mode now leaves omitted arguments out of the call, as the SQL warehouse mode already did, so Databricks evaluates every default. The `local` mode still fills in literal defaults, and raises a `ValueError` that names the parameter for a default it cannot evaluate. AutoGen tools sent every parameter the model left out with the tool schema default, which is the stored default text, so even the SQL warehouse mode got the expression text, and a string default such as `'lit'` reached the function with its quotes. AutoGen tools now send only the arguments the model passed.
+- Fixed a string parameter default that contains a newline, a carriage return or another control character, such as `sep: str = "\n"`, reaching the function with its SQL quotes when the function was created with `create_python_function` of `UnitycatalogFunctionClient` and called without that argument. The default was stored with the raw character between the quotes, which the function client could not parse, so `a + sep + b` returned `x'\n'y` instead of `x\ny`. A tab, a newline and a carriage return in a string default are now written as `\t`, `\n` and `\r`, and any other control character as a `\uXXXX` escape, both in the stored default and in the SQL body that `DatabricksFunctionClient` sends. Spark SQL reads these escapes back as the same characters.
 
 ### Change Log
 
@@ -46,6 +47,7 @@
 - Stop concurrent function calls on one event loop from hanging by @maharanay22 in #2468
 - Declare DEFAULT NULL parameters as nullable in tool schemas by @maharanay22 in #2469
 - Let Databricks evaluate SQL expression parameter defaults by @maharanay22 in #2471
+- Escape control characters in string parameter defaults by @maharanay22 in #2472
 
 ## Unity Catalog AI 0.4.0
 

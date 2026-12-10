@@ -2907,6 +2907,42 @@ async def test_multiline_string_literal_survives_create_and_execute(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("use_async", [False, True])
+@pytest.mark.parametrize("sep", ["\n", "\r\n", "\x00", "it's\n", "\\n"])
+async def test_string_default_with_control_characters_survives_create_and_execute(
+    offline_uc_client, use_async, sep
+):
+    def make_join_lines(default: str):
+        def join_lines(a: str, b: str, sep: str = default) -> str:
+            """
+            Joins two strings with a separator.
+
+            Args:
+                a: the first string
+                b: the second string
+                sep: the separator
+            """
+            return a + sep + b
+
+        return join_lines
+
+    store_created_functions(offline_uc_client)
+    func = make_join_lines(sep)
+    if use_async:
+        await offline_uc_client.create_python_function_async(
+            func=func, catalog=CATALOG, schema=SCHEMA
+        )
+    else:
+        offline_uc_client.create_python_function(func=func, catalog=CATALOG, schema=SCHEMA)
+
+    result = await execute(
+        offline_uc_client, use_async, f"{CATALOG}.{SCHEMA}.join_lines", {"a": "x", "b": "y"}
+    )
+
+    assert (result.error, result.value) == (None, f"x{sep}y")
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(("func", "params", "expected"), MULTILINE_STRING_CASES)
 async def test_multiline_string_literal_survives_get_function_as_callable(
     offline_uc_client, func, params, expected

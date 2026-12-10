@@ -299,6 +299,20 @@ def generate_type_hint_error_message(param_name: str, param_hint: Any, exception
     )
 
 
+# Escapes for SQL string literals that Spark SQL and Python's ast.literal_eval
+# both decode back to the original character (\' is an escaped quote; '' is
+# not). Control characters are escaped because a raw newline, carriage return
+# or NUL makes the stored default unparseable with ast.literal_eval.
+_SQL_STRING_ESCAPES = {
+    **{code: f"\\u{code:04x}" for code in range(0x20)},
+    ord("\t"): "\\t",
+    ord("\n"): "\\n",
+    ord("\r"): "\\r",
+    ord("\\"): "\\\\",
+    ord("'"): "\\'",
+}
+
+
 def format_default_value(default: Any) -> str:
     """
     Formats the default value for SQL.
@@ -329,10 +343,7 @@ def format_default_value(default: Any) -> str:
     if default is None:
         return "NULL"
     elif isinstance(default, str):
-        # Escape backslashes first, then single quotes, matching how Spark
-        # SQL parses string literals (\' is an escaped quote; '' is not).
-        escaped = default.replace("\\", "\\\\").replace("'", "\\'")
-        return f"'{escaped}'"
+        return f"'{default.translate(_SQL_STRING_ESCAPES)}'"
     elif isinstance(default, (datetime.date, datetime.time)):
         # Date/time defaults are string literals in SQL (datetime is a date
         # subclass, so one check covers both). Unquoted, a date renders as
