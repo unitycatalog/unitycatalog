@@ -39,8 +39,6 @@ import io.unitycatalog.server.persist.TableRepository;
 import io.unitycatalog.server.persist.dao.TableInfoDAO;
 import io.unitycatalog.server.utils.ServerProperties;
 import io.unitycatalog.server.utils.ValidationUtils;
-import java.util.Collection;
-import java.util.Map;
 import java.util.Optional;
 import lombok.SneakyThrows;
 
@@ -211,14 +209,8 @@ public class TableService extends AuthorizedService implements UnityCatalogRestS
   @AuthorizeResourceKey(METASTORE)
   public HttpResponse updateTable(
       @Param("full_name") @AuthorizeResourceKey(TABLE) String fullName, UpdateTable updateTable) {
-    rejectUnsupportedUpdate("new_name", updateTable.getNewName());
-    rejectUnsupportedUpdate("comment", updateTable.getComment());
-    rejectUnsupportedUpdate("properties", updateTable.getProperties());
-    rejectUnsupportedUpdate("columns", updateTable.getColumns());
-    rejectUnsupportedUpdate("view_definition", updateTable.getViewDefinition());
-    rejectUnsupportedUpdate("view_dependencies", updateTable.getViewDependencies());
-    if (updateTable.getOwner() == null) {
-      return HttpResponse.ofJson(tableRepository.getTable(fullName));
+    if (updateTable.getNewName() != null) {
+      throw new BaseException(ErrorCode.UNIMPLEMENTED, "Updating 'new_name' is not supported yet");
     }
     boolean canTransferViewToRecipient = canTransferOwnerTo(updateTable.getOwner());
     TableInfo result =
@@ -228,17 +220,6 @@ public class TableService extends AuthorizedService implements UnityCatalogRestS
                 tableRepository.updateTable(
                     fullName, updateTable, canTransferViewToRecipient, beforeCommit));
     return HttpResponse.ofJson(result);
-  }
-
-  /** Rejects a set field; an empty map or list counts as not set, as in the other update RPCs. */
-  private static void rejectUnsupportedUpdate(String field, Object value) {
-    boolean isEmpty =
-        (value instanceof Map<?, ?> map && map.isEmpty())
-            || (value instanceof Collection<?> collection && collection.isEmpty());
-    if (value != null && !isEmpty) {
-      throw new BaseException(
-          ErrorCode.UNIMPLEMENTED, "Updating '" + field + "' is not supported yet");
-    }
   }
 
   @Delete("/{full_name}")

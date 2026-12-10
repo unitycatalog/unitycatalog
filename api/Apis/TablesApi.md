@@ -188,7 +188,7 @@ No authorization required
 
 Update a table
 
-    Partially updates a table or view. Omitted fields remain unchanged. Renames stay within the same schema. Comment, properties, and columns apply to views and non-Delta tables; Delta tables change them through the UC Delta API. View definition and dependencies apply only to views. The server currently supports only owner updates and rejects requests that set other fields.
+    Partially updates a table or view. Omitted fields remain unchanged. Renames stay within the same schema. Comment, properties, and columns apply to views and non-Delta tables; Delta tables change them through the UC Delta API. View definition and dependencies apply only to views. An empty properties map or columns list counts as omitted; a non-empty one replaces the stored set. Setting view_definition also replaces view_dependencies, since lineage belongs to the definition: an omitted view_dependencies then stores none (METRIC_VIEW requires at least one). An update keeps the table&#39;s ID, creation metadata, and grants. Setting view_definition or view_dependencies on a table that is not a view fails with FAILED_PRECONDITION. The server does not yet support renames, or comment, properties, and columns on tables that are not views, and rejects them with UNIMPLEMENTED.
 
 ### Parameters
 

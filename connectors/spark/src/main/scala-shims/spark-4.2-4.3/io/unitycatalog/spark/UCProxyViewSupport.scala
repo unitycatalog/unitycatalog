@@ -13,7 +13,8 @@ import io.unitycatalog.client.model.{
   DependencyList => UCDependencyList,
   TableDependency => UCTableDependency,
   TableInfo => UCTableInfo,
-  TableType
+  TableType,
+  UpdateTable
 }
 import io.unitycatalog.client.api.TablesApi
 import org.apache.spark.sql.catalyst.analysis.{
@@ -126,6 +127,65 @@ trait UCProxyViewSupport extends RelationCatalog { self: UCProxy =>
   }
 
   override def createView(ident: Identifier, view: View): View = {
+    val ct = buildCreateViewRequest(ident, view)
+    try {
+      tablesApi.createTable(ct)
+    } catch {
+      case e: ApiException if UCSingleCatalog.isTableAlreadyExists(e) =>
+        throw new ViewAlreadyExistsException(ident)
+      // A missing schema of a view dependency fails the same way, so check the view's own schema.
+      case e: ApiException
+          if UCSingleCatalog.isNamespaceNotFound(e) && !namespaceExists(ident.namespace()) =>
+        throw new NoSuchNamespaceException(Array(name(), ident.namespace().head))
+    }
+    loadView(ident)
+  }
+
+  /**
+   * Replaces the view in place with `updateTable`, keeping its ID, owner, and grants. Spark's
+   * default `createOrReplaceView` replaces, and creates on `NoSuchViewException`, so a missing view
+   * or a non-view at `ident` is reported that way: over a table, the follow-up `createView` then
+   * fails and Spark reports its "cannot replace a table with a view" error.
+   *
+   * The comment, properties, and columns come from `view`, as in Spark's v1 catalog. Without a
+   * `COMMENT` the update sends an empty one, since an omitted comment would keep the old one.
+   */
+  override def replaceView(ident: Identifier, view: View): View = {
+    val ct = buildCreateViewRequest(ident, view)
+    val existing = getUCTableLike(ident)
+      .filter(t => UCViewTypes.isViewLikeTableType(t.getTableType))
+      .getOrElse(throw new NoSuchViewException(ident))
+    // updateTable has no table type, so the server validates the definition as the stored type.
+    if (existing.getTableType != ct.getTableType) {
+      throw new UnsupportedOperationException(
+        s"Cannot replace the ${existing.getTableType} $ident with a ${ct.getTableType}; " +
+          "drop it and create it again")
+    }
+    val update = new UpdateTable()
+      .columns(ct.getColumns)
+      .properties(ct.getProperties)
+      .comment(Option(ct.getComment).getOrElse(""))
+    // `ALTER VIEW ... SET/UNSET TBLPROPERTIES` keeps the definition, but Spark 4.2 does not pass a
+    // metric view's dependencies, and its YAML has none to derive. Leave the stored definition and
+    // dependencies alone then, since the server replaces the dependencies with the definition.
+    if (ct.getViewDefinition != existing.getViewDefinition || ct.getViewDependencies != null) {
+      update.viewDefinition(ct.getViewDefinition).viewDependencies(ct.getViewDependencies)
+    }
+    try {
+      toView(tablesApi.updateTable(UCSingleCatalog.fullTableNameForApi(this.name, ident), update))
+    } catch {
+      // The view was dropped, or replaced by a table, after the read above.
+      case e: ApiException
+          if UCSingleCatalog.hasErrorCode(e, "TABLE_NOT_FOUND") ||
+            UCSingleCatalog.hasErrorCode(e, "FAILED_PRECONDITION") =>
+        throw new NoSuchViewException(ident)
+      case e: ApiException if UCSingleCatalog.hasErrorCode(e, "UNIMPLEMENTED") =>
+        throw new UnsupportedOperationException(
+          "Replacing a view needs a newer Unity Catalog server", e)
+    }
+  }
+
+  private def buildCreateViewRequest(ident: Identifier, view: View): CreateTable = {
     UCSingleCatalog.checkSingleLevelNamespace(ident)
     val properties: util.Map[String, String] = view.properties()
     // A plain `CREATE VIEW` may omit PROP_TABLE_TYPE; treat that as a regular VIEW.
@@ -182,22 +242,7 @@ trait UCProxyViewSupport extends RelationCatalog { self: UCProxy =>
         view.currentNamespace())
     }
     ct.setProperties(propertiesToServer)
-
-    try {
-      tablesApi.createTable(ct)
-    } catch {
-      case e: ApiException if e.getCode == 409 =>
-        throw new ViewAlreadyExistsException(ident)
-      // A missing schema of a view dependency fails the same way, so check the view's own schema.
-      case e: ApiException
-          if UCSingleCatalog.isNamespaceNotFound(e) && !namespaceExists(ident.namespace()) =>
-        throw new NoSuchNamespaceException(Array(name(), ident.namespace().head))
-    }
-    loadView(ident)
-  }
-
-  override def replaceView(ident: Identifier, view: View): View = {
-    throw new UnsupportedOperationException("Replacing a view is not supported yet")
+    ct
   }
 
   override def dropView(ident: Identifier): Boolean = {
@@ -267,7 +312,8 @@ trait UCProxyViewSupport extends RelationCatalog { self: UCProxy =>
       .withSqlConfigs(sqlConfigs)
       .withSchemaMode(schemaMode)
       .withQueryColumnNames(queryColumnNames)
-    Option(t.getComment).foreach(builder.withComment)
+    // An empty comment is what `CREATE OR REPLACE VIEW` without a `COMMENT` stores.
+    Option(t.getComment).filter(_.nonEmpty).foreach(builder.withComment)
     Option(t.getViewDependencies).foreach { ucDeps =>
       builder.withViewDependencies(fromUcDependencyList(ucDeps))
     }
