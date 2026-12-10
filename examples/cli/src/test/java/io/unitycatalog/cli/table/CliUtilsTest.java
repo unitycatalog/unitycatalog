@@ -14,7 +14,9 @@ import io.unitycatalog.cli.delta.DeltaKernelWriteUtils;
 import io.unitycatalog.cli.utils.CliUtils;
 import io.unitycatalog.client.model.ColumnInfo;
 import io.unitycatalog.client.model.ColumnTypeName;
+import io.unitycatalog.client.model.FunctionParameterInfo;
 import java.util.List;
+import org.json.JSONObject;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
@@ -25,8 +27,7 @@ public class CliUtilsTest {
   public void testParseDecimalColumns() {
     List<ColumnInfo> columns =
         CliUtils.parseColumns(
-            "price DECIMAL(12, 3), amount DECIMAL, tax decimal (10,2), qty DECIMAL(7), id INT,"
-                + " code CHAR(10)");
+            "price DECIMAL(12, 3), amount DECIMAL, tax decimal (10,2), qty DECIMAL(7), id INT");
     assertThat(columns)
         .extracting(
             ColumnInfo::getName,
@@ -39,8 +40,7 @@ public class CliUtilsTest {
             tuple("amount", "decimal(10,0)", 10, 0, 1),
             tuple("tax", "decimal(10,2)", 10, 2, 2),
             tuple("qty", "decimal(7,0)", 7, 0, 3),
-            tuple("id", "int", 0, 0, 4),
-            tuple("code", "char", null, null, 5));
+            tuple("id", "int", 0, 0, 4));
     assertThat(columns.get(0).getTypeJson()).contains("\"type\":\"decimal(12,3)\"");
     assertThat(columns.get(1).getTypeJson()).contains("\"type\":\"decimal(10,0)\"");
     assertThat(DeltaKernelUtils.getSchema(columns.subList(0, 4)))
@@ -67,7 +67,15 @@ public class CliUtilsTest {
         "price DECIMAL(5,6)    | DECIMAL scale must be between 0 and precision 5: 6",
         "price DECIMAL(12,3    | Malformed DECIMAL parameters, expected DECIMAL(p) or DECIMAL(p,s)",
         "price DECIMAL[10,2]   | Malformed DECIMAL parameters, expected DECIMAL(p) or DECIMAL(p,s)",
-        "price DECIMAL 10      | Malformed DECIMAL parameters, expected DECIMAL(p) or DECIMAL(p,s)"
+        "price DECIMAL 10      | Malformed DECIMAL parameters, expected DECIMAL(p) or DECIMAL(p,s)",
+        "price DECIMAL(10,2) NOT NULL | Expected <name> <type>, got: price DECIMAL(10,2) NOT NULL",
+        "loc GEOMETRY(OGC:CRS84) NOT NULL | Expected <name> <type>, got: loc GEOMETRY(OGC:CRS84)"
+            + " NOT NULL",
+        "a INT (5)             | INT does not accept parameters",
+        "b INT()               | INT does not accept parameters",
+        "rate DOUBLE(10,2)     | DOUBLE does not accept parameters",
+        "code CHAR(10)         | CHAR does not accept parameters",
+        "id INT(name STRING, age INT) | INT does not accept parameters"
       })
   public void testParseInvalidDecimalColumns(String columns, String reason) {
     assertThatThrownBy(() -> CliUtils.parseColumns(columns))
@@ -91,18 +99,64 @@ public class CliUtilsTest {
   }
 
   @Test
-  public void testParseNonDecimalColumnsStaysLenient() {
-    assertThat(CliUtils.parseColumns("id INT name STRING, "))
-        .extracting(ColumnInfo::getName, ColumnInfo::getTypeText)
-        .containsExactly(tuple("id", "int"), tuple("name", "string"));
-    assertThat(CliUtils.parseColumns("a INT (5), b INT(), c DECIMAL extra"))
-        .extracting(
-            ColumnInfo::getName,
-            ColumnInfo::getTypeText,
-            ColumnInfo::getTypePrecision,
-            ColumnInfo::getTypeScale)
+  public void testParseColumnsKeepsEveryColumnNameExactly() {
+    List<ColumnInfo> columns = CliUtils.parseColumns("café STRING, first-name  STRING,id INT");
+    assertThat(columns)
+        .extracting(ColumnInfo::getName, ColumnInfo::getTypeText, ColumnInfo::getPosition)
         .containsExactly(
-            tuple("a", "int", 0, 0), tuple("b", "int", 0, 0), tuple("c", "decimal(10,0)", 10, 0));
+            tuple("café", "string", 0), tuple("first-name", "string", 1), tuple("id", "int", 2));
+    assertThat(DeltaKernelUtils.getSchema(columns).fieldNames())
+        .containsExactly("café", "first-name", "id");
+  }
+
+  @ParameterizedTest
+  @ValueSource(
+      strings = {
+        "id INT NOT NULL, name STRING",
+        "id INT COMMENT 'key', name STRING",
+        "id INT name STRING",
+        "tags ARRAY<STRING>",
+        "tags ARRAY",
+        "attrs MAP",
+        "point STRUCT",
+        "id INT, , name STRING",
+        "id INT, ",
+        "id",
+        "c DECIMAL extra",
+        "full name STRING",
+        "id INT, name$ STRING"
+      })
+  public void testParseColumnsRejectsSpecsItCannotFullyParse(String columns) {
+    assertThatThrownBy(() -> CliUtils.parseColumns(columns))
+        .isInstanceOf(IllegalArgumentException.class)
+        .hasMessageStartingWith("Invalid column definition");
+  }
+
+  @Test
+  public void testParseInputParamsUsesTheColumnSpecParser() {
+    JSONObject json =
+        new JSONObject().put("input_params", "amount DECIMAL(10,2),  first-name STRING");
+    assertThat(CliUtils.parseInputParams(json).getParameters())
+        .extracting(
+            FunctionParameterInfo::getName,
+            FunctionParameterInfo::getTypeName,
+            FunctionParameterInfo::getTypeText,
+            FunctionParameterInfo::getTypePrecision,
+            FunctionParameterInfo::getTypeScale,
+            FunctionParameterInfo::getPosition)
+        .containsExactly(
+            tuple("amount", ColumnTypeName.DECIMAL, "decimal(10,2)", 10, 2, 0),
+            tuple("first-name", ColumnTypeName.STRING, "string", 0, 0, 1));
+    assertThat(json.has("input_params")).isFalse();
+  }
+
+  @ParameterizedTest
+  @ValueSource(strings = {"x INT NOT NULL", "x INT y INT", "x", "x INT,", "x ARRAY<INT>"})
+  public void testParseInputParamsRejectsSpecsItCannotFullyParse(String inputParams) {
+    JSONObject json = new JSONObject().put("input_params", inputParams);
+    assertThatThrownBy(() -> CliUtils.parseInputParams(json))
+        .isInstanceOf(IllegalArgumentException.class)
+        .hasMessageStartingWith("Invalid column definition");
   }
 
   @Test

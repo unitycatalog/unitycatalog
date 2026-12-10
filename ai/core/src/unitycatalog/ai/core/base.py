@@ -10,6 +10,7 @@ from unitycatalog.ai.core.paged_list import PagedList
 from unitycatalog.ai.core.utils.function_processing_utils import (
     _execute_uc_function_with_retriever_tracing,
 )
+from unitycatalog.ai.core.utils.type_utils import convert_to_json_value
 from unitycatalog.ai.core.utils.validation_utils import has_retriever_signature
 
 _logger = logging.getLogger(__name__)
@@ -31,7 +32,31 @@ class FunctionExecutionResult:
 
     def to_json(self) -> str:
         data = {k: v for (k, v) in self.__dict__.items() if v is not None}
-        return json.dumps(data)
+        return json.dumps(convert_to_json_value(data))
+
+    def to_json_value(self) -> Any:
+        """
+        Returns `value` in the form that `to_json()` sends. DATE and TIMESTAMP values become
+        ISO 8601 strings, DECIMAL values strings, BINARY values base64 text and day-time INTERVAL
+        values `INTERVAL '...' DAY TO SECOND` strings, also inside lists, tuples and dicts and as
+        dict keys, and tuples become lists. Other values, including dict keys of other types such
+        as tuples, are returned unchanged.
+
+        Raises:
+            ValueError: If `value` contains itself, or if two keys of a dict in it would be
+                written as the same JSON key.
+        """
+        return convert_to_json_value(self.value)
+
+    def to_text(self) -> str:
+        """
+        Returns the text of `value` that integrations which send plain text use: the text of
+        `to_json_value()`, or `str(value)` when `value` has no JSON form.
+        """
+        try:
+            return str(self.to_json_value())
+        except ValueError:
+            return str(self.value)
 
 
 class BaseFunctionClient(ABC):
@@ -40,7 +65,7 @@ class BaseFunctionClient(ABC):
     """
 
     def __init__(self, client: Any = None, **kwargs: Any) -> None:  # noqa: ARG002
-        self._lock = threading.Lock()
+        self._lock = threading.RLock()
 
     @abstractmethod
     def create_function(self, *args: Any, **kwargs: Any) -> Any:
@@ -185,11 +210,11 @@ class BaseFunctionClient(ABC):
         Returns:
             FunctionExecutionResult: The result of executing the function.
         """
-        with self._lock:
-            function_info = self.get_function(function_name, **kwargs)
-            parameters = self._prepare_parameters(function_info, parameters or {})
-            self.validate_input_params(function_info.input_params, parameters)
+        function_info = self.get_function(function_name, **kwargs)
+        parameters = self._prepare_parameters(function_info, parameters or {})
+        self.validate_input_params(function_info.input_params, parameters)
 
+        with self._lock:
             if kwargs.get("enable_retriever_tracing", False) and has_retriever_signature(
                 function_info
             ):

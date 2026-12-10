@@ -35,6 +35,7 @@ from unitycatalog.ai.core.utils.function_processing_utils import (
     extract_function_name,
     get_function_credentials,
     get_function_secrets,
+    is_null_default,
     process_function_parameter_defaults,
 )
 from unitycatalog.ai.core.utils.retry_utils import retry_on_session_expiration
@@ -628,7 +629,7 @@ class DatabricksFunctionClient(BaseFunctionClient):
     @override
     def _validate_param_type(self, value: Any, param_info: "FunctionParameterInfo") -> None:
         value_python_type = column_type_to_python_type(param_info.type_name.value)
-        if value is None and param_info.parameter_default == "NULL":
+        if value is None and is_null_default(param_info.parameter_default):
             return
         if value_python_type is Variant:
             Variant.validate(value)
@@ -794,8 +795,6 @@ class DatabricksFunctionClient(BaseFunctionClient):
         _logger.info("Using databricks connect to execute functions with serverless compute.")
         self.set_spark_session()
 
-        parameters = process_function_parameter_defaults(function_info, parameters)
-
         sql_command = get_execute_function_sql_command(function_info, parameters)
         try:
             result = self.spark.sql(sqlQuery=sql_command.sql_query, args=sql_command.args or None)
@@ -836,7 +835,7 @@ class DatabricksFunctionClient(BaseFunctionClient):
             )
         _logger.info("Using local sandbox to execute functions.")
 
-        parameters = process_function_parameter_defaults(function_info, parameters)
+        parameters = _fill_literal_parameter_defaults(function_info, parameters)
         python_def = get_callable_definition(function_info)
         succeeded, result = run_in_sandbox_subprocess(python_def, parameters)
         if not succeeded:
@@ -917,6 +916,28 @@ class DatabricksFunctionClient(BaseFunctionClient):
         return load_function_from_string(
             func_def_str=source, register_function=register_function, namespace=namespace
         )
+
+
+def _fill_literal_parameter_defaults(
+    function_info: "FunctionInfo", parameters: Dict[str, Any]
+) -> Dict[str, Any]:
+    """
+    Fills omitted parameters with their literal defaults for local execution, which runs only
+    the Python body and cannot evaluate a SQL expression default such as current_date().
+    """
+    arguments = process_function_parameter_defaults(function_info, parameters)
+    for param in (function_info.input_params and function_info.input_params.parameters) or []:
+        if param.name in parameters or param.parameter_default is None:
+            continue
+        default = param.parameter_default.strip()
+        # An unparsable default comes back as its own source text.
+        if arguments[param.name] == default:
+            raise ValueError(
+                f"Parameter '{param.name}' of function {function_info.full_name} was omitted and "
+                f"its default `{default}` is not a literal value, so local execution cannot "
+                f"evaluate it. Pass a value for '{param.name}' or use 'serverless' execution mode."
+            )
+    return arguments
 
 
 def is_scalar(function: "FunctionInfo") -> bool:

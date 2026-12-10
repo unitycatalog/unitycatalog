@@ -1,5 +1,6 @@
 package io.unitycatalog.server.service.iceberg;
 
+import io.unitycatalog.server.persist.utils.ExternalLocationUtils.LocationCredential;
 import io.unitycatalog.server.persist.utils.FileOperations;
 import io.unitycatalog.server.service.credential.CredentialContext;
 import io.unitycatalog.server.utils.NormalizedURL;
@@ -19,8 +20,8 @@ public class TableConfigService {
   }
 
   /**
-   * Builds credentials from the location persisted in the UC table DAO. Do not accept a location
-   * extracted from client-supplied Iceberg metadata here: that metadata is untrusted input.
+   * Builds credentials from the location persisted in the UC table DAO. Registration instead uses a
+   * validated metadata location and a checked credential snapshot.
    *
    * @param credentialsEndpoint path of this table's loadCredentials endpoint, relative to the
    *     catalog URI, so a client can renew the credentials before they expire
@@ -31,5 +32,26 @@ public class TableConfigService {
       String credentialsEndpoint) {
     return fileOperations.getFileIOConfig(
         tableLocation, privileges, Optional.of(credentialsEndpoint));
+  }
+
+  /**
+   * Builds registration credentials before insertion, using the checked storage credential
+   * snapshot. The caller must validate the metadata-derived table location against its authorized
+   * boundary.
+   *
+   * @param tableLocation the table directory validated against the registration boundary
+   * @param privileges the storage privileges already authorized for registration
+   * @param credentialsEndpoint the table's credential-renewal endpoint, relative to the catalog URI
+   * @param credential the checked location and credential, or empty for local storage or per-bucket
+   *     configuration
+   * @return the client's FileIO configuration
+   */
+  public Map<String, String> getTableConfig(
+      NormalizedURL tableLocation,
+      Set<CredentialContext.Privilege> privileges,
+      String credentialsEndpoint,
+      Optional<LocationCredential> credential) {
+    return fileOperations.getFileIOConfig(
+        tableLocation, privileges, Optional.of(credentialsEndpoint), credential);
   }
 }

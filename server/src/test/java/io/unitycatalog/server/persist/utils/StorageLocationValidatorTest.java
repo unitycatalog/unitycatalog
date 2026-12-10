@@ -15,6 +15,7 @@ import io.unitycatalog.server.model.AwsIamRoleRequest;
 import io.unitycatalog.server.model.CreateCredentialRequest;
 import io.unitycatalog.server.model.CredentialPurpose;
 import io.unitycatalog.server.model.DataSourceFormat;
+import io.unitycatalog.server.model.GcpServiceAccountKeyRequest;
 import io.unitycatalog.server.model.S3CompatibleAccessKeyRequest;
 import io.unitycatalog.server.persist.dao.CredentialDAO;
 import io.unitycatalog.server.persist.secret.EncryptedCredentialSecretStore;
@@ -1032,6 +1033,35 @@ public class StorageLocationValidatorTest {
   }
 
   @Test
+  public void testCredentialChangeToAGcpKeyChecksItsAccessBoundary() {
+    StorageLocationValidator validator = validatorFor(Optional.empty());
+    CredentialDAO gcpKey =
+        CredentialDAO.from(
+            new CreateCredentialRequest()
+                .name("gcp-key-credential")
+                .purpose(CredentialPurpose.STORAGE)
+                .gcpServiceAccountKey(
+                    new GcpServiceAccountKeyRequest()
+                        .email("uc-test@my-project.iam.gserviceaccount.com")
+                        .privateKeyId("key-id-1")
+                        .privateKey(TestUtils.generatePkcs8PrivateKeyPem())),
+            "test-user",
+            SECRET_STORE);
+
+    assertThatCode(
+            () ->
+                validator.validateExternalLocationCredential(
+                    NormalizedURL.from("gs://keyed-bucket/" + "g".repeat(500)), gcpKey))
+        .doesNotThrowAnyException();
+    assertThatThrownBy(
+            () ->
+                validator.validateExternalLocationCredential(
+                    NormalizedURL.from("gs://keyed-bucket/" + "g".repeat(700)), gcpKey))
+        .isInstanceOf(BaseException.class)
+        .hasMessageContaining("its GCS access boundary condition is");
+  }
+
+  @Test
   public void testGcsObjectNamesAreCountedInBytes() {
     StorageLocationValidator validator = validatorFor(Optional.empty());
     // An unconfigured bucket builds no access boundary, so only the object name limit applies.
@@ -1062,7 +1092,7 @@ public class StorageLocationValidatorTest {
   @Test
   public void testGcsConditionIsCheckedOnlyWhenTheVendBuildsOne() {
     StorageLocationValidator validator = validatorFor(Optional.empty());
-    String path = "/" + "g".repeat(500);
+    String path = "/" + "g".repeat(700);
 
     assertThatThrownBy(
             () ->
@@ -1078,7 +1108,7 @@ public class StorageLocationValidatorTest {
                     2048,
                     Extent.OBJECT_OR_PREFIX))
         .doesNotThrowAnyException();
-    // A vend for a location with a storage credential builds no access boundary.
+    // A vend with a storage credential that is not a GCP key builds no access boundary.
     CredentialDAO credential =
         CredentialDAO.from(
             new CreateCredentialRequest()

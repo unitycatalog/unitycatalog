@@ -34,6 +34,7 @@ import io.unitycatalog.server.persist.dao.PropertyDAO;
 import io.unitycatalog.server.persist.dao.SchemaInfoDAO;
 import io.unitycatalog.server.persist.dao.TableInfoDAO;
 import io.unitycatalog.server.persist.dao.UserDAO;
+import io.unitycatalog.server.persist.utils.ExternalLocationUtils.LocationCredential;
 import io.unitycatalog.server.persist.utils.FileOperations;
 import io.unitycatalog.server.persist.utils.FileOperationsImpl;
 import io.unitycatalog.server.service.credential.CachingCloudCredentialVendor;
@@ -312,8 +313,9 @@ class RepositoriesTest {
                     .build());
           }
         });
-    StagingTableRepository stagingTables =
-        new Repositories(sessionFactory, serverProperties).getStagingTableRepository();
+    Repositories repositories = new Repositories(sessionFactory, serverProperties);
+    repositories.getMetastoreRepository().initMetastoreIfNeeded();
+    StagingTableRepository stagingTables = repositories.getStagingTableRepository();
 
     try (SafeCloseable ignored =
         ServiceRequestContext.of(HttpRequest.of(HttpMethod.POST, "/")).push()) {
@@ -353,8 +355,9 @@ class RepositoriesTest {
                     .name("cat")
                     .createdAt(new Date())
                     .build()));
-    CatalogRepository catalogs =
-        new Repositories(sessionFactory, serverProperties).getCatalogRepository();
+    Repositories repositories = new Repositories(sessionFactory, serverProperties);
+    repositories.getMetastoreRepository().initMetastoreIfNeeded();
+    CatalogRepository catalogs = repositories.getCatalogRepository();
     CreateCatalog tooLongRoot =
         new CreateCatalog()
             .name("cat")
@@ -391,6 +394,14 @@ class RepositoriesTest {
     }
 
     @Override
+    public FileIO getFileIO(
+        NormalizedURL rootPath,
+        Set<CredentialContext.Privilege> privileges,
+        Optional<LocationCredential> credential) {
+      return delegate.getFileIO(rootPath, privileges, credential);
+    }
+
+    @Override
     public SupportsPrefixOperations getCleanupFileIO(
         NormalizedURL rootPath, UUID resourceId, CooperativeDeadline deadline) {
       return delegate.getCleanupFileIO(rootPath, resourceId, deadline);
@@ -402,6 +413,15 @@ class RepositoriesTest {
         Set<CredentialContext.Privilege> privileges,
         Optional<String> credentialsEndpoint) {
       return delegate.getFileIOConfig(path, privileges, credentialsEndpoint);
+    }
+
+    @Override
+    public Map<String, String> getFileIOConfig(
+        NormalizedURL path,
+        Set<CredentialContext.Privilege> privileges,
+        Optional<String> credentialsEndpoint,
+        Optional<LocationCredential> credential) {
+      return delegate.getFileIOConfig(path, privileges, credentialsEndpoint, credential);
     }
   }
 }
