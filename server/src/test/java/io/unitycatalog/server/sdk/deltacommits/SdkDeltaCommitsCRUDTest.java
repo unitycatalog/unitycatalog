@@ -3,6 +3,7 @@ package io.unitycatalog.server.sdk.deltacommits;
 import static io.unitycatalog.server.utils.TestUtils.assertApiException;
 import static org.assertj.core.api.AssertionsForClassTypes.assertThat;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 
 import io.unitycatalog.client.ApiException;
@@ -1232,8 +1233,7 @@ public class SdkDeltaCommitsCRUDTest extends BaseTableCRUDTestEnv {
     TableInfo updatedTable4 = tableOperations.getTable(TestUtils.TABLE_FULL_NAME);
     assertEquals("Complete metadata test table", updatedTable4.getComment());
     assertNotNull(updatedTable4.getProperties());
-    // Delta never resends feature keys in its configuration, so the stored one is kept.
-    assertEquals("enabled", updatedTable4.getProperties().get("delta.feature.test"));
+    assertFalse(updatedTable4.getProperties().containsKey("delta.feature.test")); // removed
     assertEquals("customValueNew", updatedTable4.getProperties().get("customProperty"));
     assertNotNull(updatedTable4.getColumns());
     assertEquals(1, updatedTable4.getColumns().size());

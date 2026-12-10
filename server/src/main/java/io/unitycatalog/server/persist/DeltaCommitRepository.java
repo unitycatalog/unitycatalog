@@ -21,7 +21,6 @@ import io.unitycatalog.server.persist.dao.TableInfoDAO;
 import io.unitycatalog.server.persist.utils.FileOperations;
 import io.unitycatalog.server.persist.utils.RepositoryUtils;
 import io.unitycatalog.server.persist.utils.TransactionManager;
-import io.unitycatalog.server.service.delta.DeltaConsts.TableProperties;
 import io.unitycatalog.server.service.delta.DeltaUniformUtils;
 import io.unitycatalog.server.service.delta.UcManagedDeltaContract;
 import io.unitycatalog.server.utils.Constants;
@@ -1297,8 +1296,7 @@ public class DeltaCommitRepository {
     boolean hasUpdates = false;
 
     if (commit.getMetadata() != null) {
-      updateTableMetadata(
-          session, tableId, tableInfoDAO, commit.getMetadata(), commit.getCommitInfo());
+      updateTableMetadata(session, tableId, tableInfoDAO, commit.getMetadata());
       hasUpdates = true;
     }
 
@@ -1320,13 +1318,8 @@ public class DeltaCommitRepository {
    * metadata provided in a commit. This method handles:
    *
    * <ul>
-   *   <li>Properties: Replaces all existing properties with new ones, except the synthetic keys the
-   *       server derives from the protocol, domain metadata and commit bookkeeping (see {@link
-   *       UcManagedDeltaContract#isSyntheticPropertyKey}), which are kept unless the request sets
-   *       them. Clears the UniForm metadata when the new properties no longer enable
-   *       UniForm-Iceberg
-   *   <li>Bookkeeping: Advances {@code delta.lastUpdateVersion} and {@code
-   *       delta.lastCommitTimestamp} to this commit when the table tracks them
+   *   <li>Properties: Replaces all existing properties with new ones, and clears the UniForm
+   *       metadata when the new properties no longer enable UniForm-Iceberg
    *   <li>Schema: Replaces all existing columns with new ones
    *   <li>Description: Updates the table comment
    * </ul>
@@ -1337,32 +1330,18 @@ public class DeltaCommitRepository {
    * @param tableId the unique identifier of the table
    * @param tableInfoDAO the table information data access object to update
    * @param metadata the metadata containing properties, schema, and/or description updates
-   * @param commitInfo the commit carrying the metadata
    */
   private static void updateTableMetadata(
-      Session session,
-      UUID tableId,
-      TableInfoDAO tableInfoDAO,
-      DeltaMetadata metadata,
-      DeltaCommitInfo commitInfo) {
-    MutablePropertyMap properties = MutablePropertyMap.load(session, tableId);
+      Session session, UUID tableId, TableInfoDAO tableInfoDAO, DeltaMetadata metadata) {
     if (metadata.getProperties() != null) {
-      // The request carries the Delta configuration, which never holds the protocol, feature or
-      // commit bookkeeping keys the server derives. Keep those and replace only the others.
-      properties.removeAll(
-          properties.asMap().keySet().stream()
-              .filter(key -> !UcManagedDeltaContract.isSyntheticPropertyKey(key))
-              .toList());
-      properties.putAll(metadata.getProperties().getProperties());
-      DeltaUniformUtils.clearUnlessIcebergEnabled(tableInfoDAO, properties.asMap());
+      // Update properties. They aren't part of TableInfoDAO so they'll do a separate update.
+      PropertyRepository.findProperties(session, tableId, Constants.TABLE).forEach(session::remove);
+      session.flush();
+      PropertyDAO.from(metadata.getProperties().getProperties(), tableId, Constants.TABLE)
+          .forEach(session::persist);
+      DeltaUniformUtils.clearUnlessIcebergEnabled(
+          tableInfoDAO, metadata.getProperties().getProperties());
     }
-    // Advance the Delta REST metadata-change bookkeeping on tables that track it.
-    if (properties.get(TableProperties.LAST_UPDATE_VERSION) != null) {
-      properties.put(TableProperties.LAST_UPDATE_VERSION, String.valueOf(commitInfo.getVersion()));
-      properties.put(
-          TableProperties.LAST_COMMIT_TIMESTAMP, String.valueOf(commitInfo.getTimestamp()));
-    }
-    properties.flush(session, tableId);
 
     if (metadata.getSchema() != null) {
       // Update columns - clear existing and add new to trigger orphan removal
