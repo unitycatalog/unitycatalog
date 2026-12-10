@@ -7,6 +7,7 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import java.io.File;
 import java.util.List;
+import org.apache.spark.sql.AnalysisException;
 import org.apache.spark.sql.Row;
 import org.junit.jupiter.api.Assumptions;
 import org.junit.jupiter.api.BeforeAll;
@@ -45,6 +46,12 @@ public class MetricViewE2ETest extends BaseSparkIntegrationTest {
         "CREATE TABLE %s (region STRING, cnt INT) USING parquet LOCATION '%s'",
         tbl("events"), sourceTableDir.toURI());
     sql("INSERT INTO %s VALUES ('us', 1), ('us', 2), ('eu', 3)", tbl("events"));
+  }
+
+  private List<String> viewNames() {
+    return sql("SHOW VIEWS IN %s.%s", CATALOG_NAME, SCHEMA_NAME).stream()
+        .map(r -> r.getString(1))
+        .collect(java.util.stream.Collectors.toList());
   }
 
   /** {@code CREATE VIEW ... WITH METRICS LANGUAGE YAML AS $$...$$} against the UC v2 catalog. */
@@ -116,17 +123,25 @@ public class MetricViewE2ETest extends BaseSparkIntegrationTest {
     assertThat(rows.get(1).getString(0)).isEqualTo("us");
     assertThat(rows.get(1).getLong(1)).isEqualTo(3L);
 
-    // ALTER VIEW ... RENAME TO delegates to UCSingleCatalogViewSupport.renameView ->
-    // ucProxy.renameView, which is unsupported today, so the rename fails with a clear
-    // UnsupportedOperationException and leaves the original view in place (target not created).
-    assertThatThrownBy(() -> sql("ALTER VIEW %s RENAME TO %s", tbl("mv_e2e"), tbl("mv_renamed")))
-        .isInstanceOf(UnsupportedOperationException.class)
-        .hasMessageContaining("Renaming a view is not supported");
-    List<String> afterRename =
-        sql("SHOW VIEWS IN %s.%s", CATALOG_NAME, SCHEMA_NAME).stream()
-            .map(r -> r.getString(1))
-            .collect(java.util.stream.Collectors.toList());
-    assertThat(afterRename).contains("mv_e2e").doesNotContain("mv_renamed");
+    // Spark's analyzer refuses ALTER TABLE ... RENAME TO on a view, and ALTER VIEW ... RENAME TO on
+    // a table, before the connector is called.
+    assertThatThrownBy(() -> sql("ALTER TABLE %s RENAME TO %s", tbl("mv_e2e"), tbl("mv_renamed")))
+        .isInstanceOf(AnalysisException.class)
+        .hasMessageContaining("EXPECT_TABLE_NOT_VIEW");
+    assertThatThrownBy(
+            () -> sql("ALTER VIEW %s RENAME TO %s", tbl("events"), tbl("events_renamed")))
+        .isInstanceOf(AnalysisException.class);
+    assertThat(viewNames()).contains("mv_e2e").doesNotContain("mv_renamed");
+    assertThat(session.catalog().tableExists(tbl("events"))).isTrue();
+
+    // ALTER VIEW ... RENAME TO renames the metric view in place; it stays queryable under the new
+    // name. Rename it back for the DROP checks below.
+    sql("ALTER VIEW %s RENAME TO %s", tbl("mv_e2e"), tbl("mv_renamed"));
+    assertThat(viewNames()).contains("mv_renamed").doesNotContain("mv_e2e");
+    assertThat(sql("SELECT region, measure(cnt_sum) FROM %s GROUP BY region", tbl("mv_renamed")))
+        .hasSize(2);
+    sql("ALTER VIEW %s RENAME TO %s", tbl("mv_renamed"), tbl("mv_e2e"));
+    assertThat(viewNames()).contains("mv_e2e").doesNotContain("mv_renamed");
 
     // DROP VIEW removes it; it no longer shows up.
     sql("DROP VIEW %s", tbl("mv_e2e"));
