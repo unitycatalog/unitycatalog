@@ -1515,17 +1515,53 @@ public class SchemaMigratorTest {
     }
   }
 
-  @Test
-  void doesNotBlameAnOpenSharingTableForAStepsIndexName() {
+  /**
+   * A step's index that is missing because another table's index has its name gets that clash
+   * noted. os_* tables are Unity Catalog's own, so their index is never the other application's.
+   */
+  @ParameterizedTest
+  @CsvSource({
+    "uc_tables, idx_name, other_app, true",
+    "uc_tables, idx_name, os_other, false",
+    "os_shares, idx_shares_owner_id, other_app, true",
+  })
+  void notesAnotherApplicationsIndexOfTheNameOfAMissingOne(
+      String table, String index, String holder, boolean noted) {
     assumeFalse(db.jdbcUrl().startsWith("jdbc:mysql:"), "MySQL names indexes per table");
-    UpgradeTestUtils.execute(db, "CREATE TABLE os_other (x INT)");
-    UpgradeTestUtils.execute(db, "CREATE INDEX idx_name ON os_other (x)");
+    new SchemaMigrator(db.dataSource()).upgradeSchema();
+    UpgradeTestUtils.execute(db, "DROP INDEX " + index);
+    UpgradeTestUtils.execute(db, "CREATE TABLE " + holder + " (x INT)");
+    UpgradeTestUtils.execute(db, "CREATE INDEX " + index + " ON " + holder + " (x)");
 
-    // os_* tables are Unity Catalog's own: an unknown one is a schema difference, and its index is
-    // not "another application's".
     assertThatThrownBy(() -> new SchemaMigrator(db.dataSource()).upgradeSchema())
-        .hasMessageContaining("unexpected table os_other")
-        .hasMessageNotContaining("is used by table");
+        .hasMessageContaining("missing index " + table + "." + index)
+        .satisfies(
+            e -> {
+              String note =
+                  "is used by table " + holder + ", so it could not be created on " + table;
+              if (noted) {
+                assertThat(e.getMessage()).containsIgnoringCase(note);
+              } else {
+                assertThat(e.getMessage())
+                    .contains("unexpected table " + holder)
+                    .doesNotContainIgnoringCase("is used by table");
+              }
+            });
+  }
+
+  /** Step 39 creates its index only if no index has that name, so it would skip it instead. */
+  @Test
+  void refusesWhenAnotherApplicationsIndexTookAnOpenSharingIndexName() {
+    assumeFalse(db.jdbcUrl().startsWith("jdbc:mysql:"), "MySQL names indexes per table");
+    UpgradeTestUtils.migrateTo(db, "38");
+    UpgradeTestUtils.execute(db, "CREATE TABLE other_app (x INT)");
+    UpgradeTestUtils.execute(db, "CREATE INDEX idx_shares_owner_id ON other_app (x)");
+    SchemaMigrator migrator = new SchemaMigrator(db.dataSource());
+
+    assertThatThrownBy(migrator::upgradeSchema)
+        .hasMessageContaining("Schema step 39 creates a table, index or constraint named")
+        .hasMessageContaining("idx_shares_owner_id on table other_app");
+    assertThat(migrator.recordedVersion()).isEqualTo("38");
   }
 
   @Test
