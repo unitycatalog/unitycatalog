@@ -35,7 +35,10 @@ from unitycatalog.ai.core.utils.callable_utils_oss import (
     generate_wrapped_function_info,
 )
 from unitycatalog.ai.core.utils.execution_utils import ExecutionMode, load_function_from_string
-from unitycatalog.ai.core.utils.function_processing_utils import process_function_parameter_defaults
+from unitycatalog.ai.core.utils.function_processing_utils import (
+    is_null_default,
+    process_function_parameter_defaults,
+)
 from unitycatalog.ai.core.utils.type_utils import (
     column_type_to_python_type,
     is_value_of_column_type,
@@ -1066,7 +1069,7 @@ class UnitycatalogFunctionClient(BaseFunctionClient):
 
     @override
     def _validate_param_type(self, value: Any, param_info: FunctionParameterInfo) -> None:
-        if value is None and param_info.parameter_default == "NULL":
+        if value is None and is_null_default(param_info.parameter_default):
             return
 
         value_python_type = column_type_to_python_type(
@@ -1155,8 +1158,7 @@ class UnitycatalogFunctionClient(BaseFunctionClient):
             parameters: Optional dictionary of parameters to pass to the function.
             **kwargs: Additional keyword arguments.
         """
-        with self._lock:
-            function_info = self.get_function(function_name, **kwargs)
+        function_info = await self.get_function_async(function_name, **kwargs)
         parameters = self._prepare_parameters(function_info, parameters or {})
         self.validate_input_params(function_info.input_params, parameters)
 
@@ -1338,7 +1340,9 @@ def _parameter_type(param: FunctionParameterInfo) -> Union[str, Dict[str, Any]]:
 
 def _is_type_json(type_json: Any) -> bool:
     if isinstance(type_json, str):
-        return type_json.lower() not in ("array", "map", "struct")
+        # A bare complex type name, an empty name or SQL text such as `array<date>` does not
+        # describe the type in the JSON form that the conversion reads.
+        return type_json.lower() not in ("", "array", "map", "struct") and "<" not in type_json
     if not isinstance(type_json, dict):
         return False
     kind = type_json.get("type")
@@ -1457,10 +1461,14 @@ def _convert_json_map_key_value(key: Any, column_type: str) -> Any:
             raise ValueError("expected an integer")
         return int(key)
     if column_type in ("FLOAT", "DOUBLE"):
-        try:
-            number = float(key)
-        except ValueError:
-            raise ValueError("expected a number") from None
+        # Unlike float(), which also accepts surrounding spaces and underscores.
+        if not re.fullmatch(
+            r"[+-]?([0-9]+\.?[0-9]*|\.[0-9]+)([eE][+-]?[0-9]+)?|[+-]?(nan|inf|infinity)",
+            key,
+            re.IGNORECASE,
+        ):
+            raise ValueError("expected a number")
+        number = float(key)
         if not math.isfinite(number):
             raise ValueError("expected a finite number")
         return number

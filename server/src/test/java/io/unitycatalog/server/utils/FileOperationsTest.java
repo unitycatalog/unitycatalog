@@ -624,6 +624,76 @@ public class FileOperationsTest {
     verify(vendor, never()).vendCredential(any(), any(), any());
   }
 
+  @org.junit.jupiter.params.ParameterizedTest
+  @org.junit.jupiter.params.provider.ValueSource(
+      strings = {
+        "s3://bucket",
+        "gs://bucket",
+        "abfs://c@a.dfs.core.windows.net",
+        "abfss://c@a.dfs.core.windows.net"
+      })
+  public void registeredCloudCleanupChecksBoundaryBeforeCredentials(String base) {
+    StorageCredentialVendor vendor = mock(StorageCredentialVendor.class);
+    FileOperations operations =
+        new FileOperationsImpl(vendor, new ServerProperties(new Properties()));
+    NormalizedURL location = NormalizedURL.from(base + "/table");
+    for (NormalizedURL boundary :
+        new NormalizedURL[] {
+          null,
+          location,
+          NormalizedURL.from(base + "/sibling"),
+          NormalizedURL.from(base + "/table/child")
+        }) {
+      assertThatThrownBy(
+              () ->
+                  operations.getRegisteredCleanupFileIO(
+                      location, boundary, RESOURCE_ID, CooperativeDeadline.NO_DEADLINE))
+          .isInstanceOfSatisfying(
+              BaseException.class,
+              e -> assertThat(e.getErrorCode()).isEqualTo(ErrorCode.FAILED_PRECONDITION));
+    }
+    org.mockito.Mockito.verifyNoInteractions(vendor);
+  }
+
+  @Test
+  public void registeredLocalCleanupRequiresItsContainingBoundary() throws Exception {
+    StorageCredentialVendor vendor = mock(StorageCredentialVendor.class);
+    FileOperations operations =
+        new FileOperationsImpl(vendor, new ServerProperties(new Properties()));
+    Path boundary = Files.createDirectory(rootBase.resolve("boundary"));
+    Path table = Files.createDirectories(boundary.resolve("adopted"));
+    Path data = Files.writeString(table.resolve("data.txt"), "data");
+    Path retained = Files.writeString(boundary.resolve("keep.txt"), "keep");
+    NormalizedURL location = NormalizedURL.from(table.toUri());
+    for (NormalizedURL invalid :
+        new NormalizedURL[] {
+          null,
+          location,
+          NormalizedURL.from(rootBase.resolve("sibling").toUri()),
+          NormalizedURL.from(table.resolve("child").toUri())
+        }) {
+      assertThatThrownBy(
+              () ->
+                  operations.getRegisteredCleanupFileIO(
+                      location, invalid, RESOURCE_ID, CooperativeDeadline.NO_DEADLINE))
+          .isInstanceOfSatisfying(
+              BaseException.class,
+              e -> assertThat(e.getErrorCode()).isEqualTo(ErrorCode.FAILED_PRECONDITION))
+          .hasMessage("Registered cleanup requires its original storage boundary.");
+    }
+    try (SupportsPrefixOperations cleanup =
+        operations.getRegisteredCleanupFileIO(
+            location,
+            NormalizedURL.from(boundary.toUri()),
+            RESOURCE_ID,
+            CooperativeDeadline.NO_DEADLINE)) {
+      cleanup.deletePrefix(location + "/");
+    }
+    assertThat(data).doesNotExist();
+    assertThat(retained).hasContent("keep");
+    verify(vendor, never()).vendCredential(any(), any(), any());
+  }
+
   @Test
   @SuppressWarnings("unchecked")
   public void testGetCleanupFileIOForAdlsUsesFreshCredentials() {

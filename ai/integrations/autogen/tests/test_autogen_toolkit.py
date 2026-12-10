@@ -473,7 +473,7 @@ class NativeArgs(BaseModel):
     at: datetime.datetime
     amount: decimal.Decimal
     data: bytes
-    default_data: bytes = b"\xff\x00"
+    raw_data: bytes
 
 
 @pytest.mark.asyncio
@@ -492,6 +492,7 @@ async def test_tool_keeps_native_argument_values():
         at=datetime.datetime(2024, 1, 2, 3, 4, 5, tzinfo=datetime.timezone.utc),
         amount=decimal.Decimal("12.50"),
         data=b"aGk=",
+        raw_data=b"\xff\x00",
     )
 
     await tool.run(args, CancellationToken())
@@ -502,6 +503,56 @@ async def test_tool_keeps_native_argument_values():
         "at": datetime.datetime(2024, 1, 2, 3, 4, 5, tzinfo=datetime.timezone.utc),
         "amount": decimal.Decimal("12.50"),
         "data": b"aGk=",
-        "default_data": b"\xff\x00",
+        "raw_data": b"\xff\x00",
     }
     assert str(parameters["amount"]) == "12.50"
+
+
+@pytest.mark.parametrize("default", ["current_date()", "concat('a', 'b')", "'lit'", "42"])
+@pytest.mark.asyncio
+async def test_tool_leaves_omitted_defaulted_arguments_to_the_function(default):
+    function_info = generate_function_info_with_params(
+        {"q": ("string", "string"), "x": ("string", "string")}
+    )
+    function_info.input_params.parameters[1].parameter_default = default
+    client = mock.create_autospec(BaseFunctionClient, instance=True)
+    client.get_function.return_value = function_info
+    client.to_dict.return_value = {}
+    client.execute_function.return_value = FunctionExecutionResult(format="SCALAR", value="ok")
+    tool = UCFunctionToolkit(function_names=[function_info.full_name], client=client).tools[0]
+
+    await tool.run_json({"q": "hello"}, CancellationToken())
+
+    assert client.execute_function.call_args.kwargs["parameters"] == {"q": "hello"}
+
+
+@pytest.mark.asyncio
+async def test_tool_keeps_omitted_nullable_struct_fields_as_none():
+    struct_type = {
+        "type": "struct",
+        "fields": [
+            {"name": "a", "type": "integer", "nullable": False},
+            {"name": "b", "type": "integer", "nullable": True},
+        ],
+    }
+    function_info = generate_function_info_with_params_oss(
+        {
+            "s": ("struct<a:int,b:int>", struct_type),
+            "l": (
+                "array<struct<a:int,b:int>>",
+                {"type": "array", "elementType": struct_type, "containsNull": False},
+            ),
+        }
+    )
+    client = mock.create_autospec(BaseFunctionClient, instance=True)
+    client.get_function.return_value = function_info
+    client.to_dict.return_value = {}
+    client.execute_function.return_value = FunctionExecutionResult(format="SCALAR", value="ok")
+    tool = UCFunctionToolkit(function_names=[function_info.full_name], client=client).tools[0]
+
+    await tool.run_json({"s": {"a": 1}, "l": [{"a": 2}]}, CancellationToken())
+
+    assert client.execute_function.call_args.kwargs["parameters"] == {
+        "s": {"a": 1, "b": None},
+        "l": [{"a": 2, "b": None}],
+    }

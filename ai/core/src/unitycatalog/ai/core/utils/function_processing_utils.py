@@ -68,7 +68,7 @@ def uc_type_json_to_pydantic_type(
             pydantic_type = Annotated[
                 pydantic_type,
                 BeforeValidator(_decode_base64_text),
-                PlainSerializer(_encode_bytes, when_used="json"),
+                PlainSerializer(_encode_bytes, return_type=str, when_used="json"),
             ]
         if type_name not in JSON_SCHEMA_TYPE:
             strict = False
@@ -216,6 +216,13 @@ def process_function_names(
     return tools_dict
 
 
+def is_null_default(parameter_default: Optional[str]) -> bool:
+    """
+    Returns whether a parameter default is the SQL NULL literal, in any case and with any padding.
+    """
+    return parameter_default is not None and parameter_default.strip().upper() == "NULL"
+
+
 def param_info_to_pydantic_type(param_info: Any, strict: bool = False) -> PydanticField:
     """
     Convert Unity Catalog function parameter information to Pydantic type.
@@ -238,8 +245,9 @@ def param_info_to_pydantic_type(param_info: Any, strict: bool = False) -> Pydant
     description = param_info.comment or ""
     if param_info.parameter_default:
         # Note: DEFAULT is supported for LANGUAGE SQL only.
-        if param_info.parameter_default.strip().upper() == "NULL":
+        if is_null_default(param_info.parameter_default):
             default = None
+            pydantic_field_type = Optional[pydantic_field_type]
         else:
             try:
                 default = json.loads(param_info.parameter_default)
@@ -313,7 +321,8 @@ def to_tool_call_parameters(arguments: Dict[str, Any]) -> Dict[str, Any]:
     also inside lists, tuples and dicts, become base64 text, the form that a model sends for a
     BINARY value. Other values are converted with `to_jsonable_python`, falling back to their string
     form, so a pydantic model is sent in its JSON form, where the BINARY fields of a tool's schema
-    are base64 text too.
+    are base64 text too. A `bytes` field of another pydantic model is sent as pydantic serializes it,
+    which is UTF-8 text, so bytes that are not UTF-8 raise a `UnicodeDecodeError`.
     """
     return {
         name: to_jsonable_python(_encode_bytes(value), fallback=str)

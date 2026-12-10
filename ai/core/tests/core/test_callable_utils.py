@@ -6,6 +6,7 @@ import re
 import sys
 import textwrap
 import warnings
+from types import SimpleNamespace
 from typing import Any, Dict, List, Optional, Tuple, Union
 
 import pytest
@@ -26,6 +27,7 @@ from unitycatalog.ai.core.utils.callable_utils import (
     get_callable_definition,
 )
 from unitycatalog.ai.core.utils.callable_utils_oss import generate_function_info
+from unitycatalog.ai.core.utils.execution_utils import load_function_from_string
 from unitycatalog.ai.core.utils.function_processing_utils import (
     process_function_parameter_defaults,
 )
@@ -1675,6 +1677,7 @@ $$;
         ("a'b'c", "'a\\'b\\'c'"),
         ("'", "'\\''"),
         ("C:\\path", "'C:\\\\path'"),
+        ("a\r\nb\t\x00", "'a\\r\\nb\\t\\u0000'"),
         (None, "NULL"),
         (42, "42"),
         (datetime.date(2024, 1, 15), "'2024-01-15'"),
@@ -1716,6 +1719,66 @@ AS $$
 $$;
     """
     assert sql_body.strip() == expected_sql.strip()
+
+
+CONTROL_CHARACTER_STRING_DEFAULTS = [
+    "\n",
+    "\r\n",
+    "a\tb",
+    "\\n",
+    "it's\n",
+    "\x00",
+    "\x001",
+    "\x1b[0m",
+    "café ✓\n",
+]
+
+
+def _unescape_spark_sql_string(literal: str) -> str:
+    # Mirrors Spark's ParserUtils.unescapeSQLString for a single-quoted literal.
+    body = literal[1:-1]
+    simple = {"0": "\x00", "b": "\b", "n": "\n", "r": "\r", "t": "\t", "Z": "\x1a"}
+    out = []
+    i = 0
+    while i < len(body):
+        char = body[i]
+        if char != "\\":
+            out.append(char)
+            i += 1
+        elif body[i + 1] == "u" and re.fullmatch(r"[0-9a-fA-F]{4}", body[i + 2 : i + 6]):
+            out.append(chr(int(body[i + 2 : i + 6], 16)))
+            i += 6
+        elif re.fullmatch(r"[0-3][0-7][0-7]", body[i + 1 : i + 4]):
+            out.append(chr(int(body[i + 1 : i + 4], 8)))
+            i += 4
+        else:
+            out.append(simple.get(body[i + 1], body[i + 1]))
+            i += 2
+    return "".join(out)
+
+
+@pytest.mark.parametrize("default", CONTROL_CHARACTER_STRING_DEFAULTS)
+def test_string_default_in_sql_body_is_read_back_by_spark(default):
+    def make_func(value: str):
+        def func_with_default(a: str = value) -> str:
+            """
+            A function with an optional string parameter.
+
+            Args:
+                a: Optional string parameter.
+
+            Returns:
+                str: The input value.
+            """
+            return a
+
+        return func_with_default
+
+    sql_body = generate_sql_function_body(make_func(default), "test_catalog", "test_schema")
+    header = sql_body.strip().split(" COMMENT ", 1)[0]
+    literal = re.search(r"DEFAULT ('(?:[^'\\]|\\.)*')$", header).group(1)
+
+    assert _unescape_spark_sql_string(literal) == default
 
 
 def test_function_with_default_date_and_datetime_values():
@@ -1819,7 +1882,7 @@ def test_bytes_default_round_trip(default, stored):
     assert isinstance(result["a"], bytes)
 
 
-@pytest.mark.parametrize("default", ["don't", "'", "C:\\path"])
+@pytest.mark.parametrize("default", ["don't", "'", "C:\\path", *CONTROL_CHARACTER_STRING_DEFAULTS])
 def test_string_default_round_trip(default):
     # The formatted default stored as parameter metadata must parse back to
     # the original value when the function is executed with defaults.
@@ -2463,18 +2526,35 @@ class FakeParam:
         ("DATE", "datetime.date"),
         ("timestamp", "datetime.datetime"),
         ("TIMESTAMP_NTZ", "datetime.datetime"),
+        ("TIMESTAMP_LTZ", "datetime.datetime"),
+        ("timestamp_ltz", "datetime.datetime"),
         ("DECIMAL(38, 18)", "Decimal"),
         ("decimal(10,2)", "Decimal"),
         ("INTERVAL DAY TO SECOND", "datetime.timedelta"),
         ("interval hour to second", "datetime.timedelta"),
         ("INTERVAL	DAY TO SECOND", "datetime.timedelta"),
         ("STRING	COLLATE UTF8_BINARY", "str"),
-        ("INTERVAL YEAR TO MONTH", "interval year to month"),
-        ("interval month", "interval month"),
-        ("INTERVAL YEAR", "interval year"),
+        ("INTERVAL YEAR TO MONTH", "str"),
+        ("INTERVAL	YEAR TO MONTH", "str"),
+        ("interval month", "str"),
+        ("INTERVAL YEAR", "str"),
+        ("ARRAY<INTERVAL YEAR TO MONTH>", "list[str]"),
         ("INTERVAL", "datetime.timedelta"),
         ("CHAR(5)", "str"),
         ("char(10)", "str"),
+        ("VARCHAR(10)", "str"),
+        ("varchar(10) collate utf8_binary", "str"),
+        ("SMALLINT", "int"),
+        ("smallint", "int"),
+        ("TINYINT", "int"),
+        ("tinyint", "int"),
+        ("INTEGER", "int"),
+        ("VARIANT", "Variant"),
+        ("variant", "Variant"),
+        ("ARRAY<VARIANT>", "list[Variant]"),
+        ("MAP<VARCHAR(10), SMALLINT>", "dict[str, int]"),
+        ("ARRAY<TINYINT>", "list[int]"),
+        ("ARRAY<TIMESTAMP_LTZ>", "list[datetime.datetime]"),
         ("STRING COLLATE UTF8_BINARY", "str"),
         ("ARRAY<STRING COLLATE UTF8_LCASE>", "list[str]"),
         ("MAP<STRING, CHAR(3)>", "dict[str, str]"),
@@ -2691,6 +2771,12 @@ def test_dynamically_construct_python_function_indentation(input_body, expected_
             ["def test(name: str) -> str:"],
             "str",
         ),
+        (
+            {"span": ("INTERVAL YEAR TO MONTH", "interval year to month")},
+            "INTERVAL YEAR",
+            ["def test(span: str) -> str:"],
+            "str",
+        ),
     ],
 )
 def test_reconstructed_source_starts_with_the_imports_its_annotations_need(
@@ -2701,24 +2787,107 @@ def test_reconstructed_source_starts_with_the_imports_its_annotations_need(
     )
 
     source = dynamically_construct_python_function(function_info)
+    loaded = load_function_from_string(source, register_function=False)
     namespace = {}
     exec(compile(source, "<source>", "exec"), namespace)
 
     assert source.splitlines()[: len(expected_head)] == expected_head
+    assert loaded(*(None for _ in params)) is None
     assert namespace["test"](*(None for _ in params)) is None
     assert namespace["test"].__doc__.split("Returns:", 1)[1].strip() == expected_returns
 
 
-def test_year_month_interval_is_not_annotated_as_timedelta():
-    # Loading still fails for this type, tracked in #2335.
-    function_info = generate_function_info_with_params_oss(
-        {"span": ("INTERVAL YEAR TO MONTH", "interval year to month")},
+@pytest.mark.parametrize(
+    ("params", "return_type", "expected_head", "expected_annotations"),
+    [
+        (
+            [("x", "SMALLINT")],
+            "SMALLINT",
+            ["def test(x: int) -> int:"],
+            {"x": int, "return": int},
+        ),
+        (
+            [("x", "TINYINT")],
+            "TINYINT",
+            ["def test(x: int) -> int:"],
+            {"x": int, "return": int},
+        ),
+        (
+            [("x", "INTEGER")],
+            "INTEGER",
+            ["def test(x: int) -> int:"],
+            {"x": int, "return": int},
+        ),
+        (
+            [("x", "VARCHAR(10)")],
+            "VARCHAR(10)",
+            ["def test(x: str) -> str:"],
+            {"x": str, "return": str},
+        ),
+        (
+            [("x", "TIMESTAMP_LTZ")],
+            "TIMESTAMP_LTZ",
+            ["import datetime", "", "", "def test(x: datetime.datetime) -> datetime.datetime:"],
+            {"x": datetime.datetime, "return": datetime.datetime},
+        ),
+        (
+            [("x", "INTERVAL YEAR TO MONTH")],
+            "INTERVAL YEAR TO MONTH",
+            ["def test(x: str) -> str:"],
+            {"x": str, "return": str},
+        ),
+        (
+            [("x", "VARIANT")],
+            "VARIANT",
+            [
+                "from unitycatalog.ai.core.types import Variant",
+                "",
+                "",
+                "def test(x: Variant) -> Variant:",
+            ],
+            {"x": Variant, "return": Variant},
+        ),
+        (
+            [("day", "DATE"), ("items", "ARRAY<VARIANT>")],
+            "STRING",
+            [
+                "import datetime",
+                "",
+                "from unitycatalog.ai.core.types import Variant",
+                "",
+                "",
+                "def test(day: datetime.date, items: list[Variant]) -> str:",
+            ],
+            {"day": datetime.date, "items": list[Variant], "return": str},
+        ),
+    ],
+)
+def test_reconstructed_source_loads_variant_sql_aliases_and_year_month_interval(
+    params, return_type, expected_head, expected_annotations
+):
+    function_info = SimpleNamespace(
+        name="test",
+        comment="A test function.",
+        full_data_type=return_type,
+        routine_body="EXTERNAL",
         routine_definition="return None",
+        input_params=SimpleNamespace(
+            parameters=[
+                SimpleNamespace(name=name, type_text=type_text, comment=None)
+                for name, type_text in params
+            ]
+        ),
     )
 
     source = dynamically_construct_python_function(function_info)
+    loaded = load_function_from_string(source, register_function=False)
+    namespace = {}
+    exec(compile(source, "<source>", "exec"), namespace)
 
-    assert "span: interval year to month" in source
+    assert source.splitlines()[: len(expected_head)] == expected_head
+    assert loaded.__annotations__ == expected_annotations
+    assert namespace["test"].__annotations__ == expected_annotations
+    assert loaded(*(None for _ in params)) is None
     assert "timedelta" not in source
 
 

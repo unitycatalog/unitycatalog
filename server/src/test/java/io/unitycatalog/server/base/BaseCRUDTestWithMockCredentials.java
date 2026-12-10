@@ -194,11 +194,16 @@ public abstract class BaseCRUDTestWithMockCredentials extends BaseCRUDTest {
         .filter(e -> e.getKey().toString().startsWith("adls.storageAccountName"))
         .map(e -> e.getValue().toString())
         .forEach(
-            path ->
-                doReturn(azureCredential)
-                    .when(azureCredentialVendor)
-                    .vendAzureCredential(
-                        argThat(isCredentialContextForCloudPath(UriScheme.ABFS, path))));
+            path -> {
+              doReturn(azureCredential)
+                  .when(azureCredentialVendor)
+                  .vendAzureCredential(
+                      argThat(isCredentialContextForCloudPath(UriScheme.ABFS, path)));
+              doReturn(azureCredential)
+                  .when(azureCredentialVendor)
+                  .vendAzureCredential(
+                      argThat(isCredentialContextForCloudPath(UriScheme.ABFSS, path)));
+            });
   }
 
   private void setupGcpCredentials() {
