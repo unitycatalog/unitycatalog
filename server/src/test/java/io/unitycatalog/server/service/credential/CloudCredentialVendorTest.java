@@ -57,7 +57,6 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
-import java.util.concurrent.CompletionException;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
@@ -300,7 +299,7 @@ public class CloudCredentialVendorTest {
         .extracting(exception -> ((BaseException) exception).getErrorCode())
         .isEqualTo(ErrorCode.FAILED_PRECONDITION);
 
-    // Use datalake service client
+    // A non-DFS host is rejected with INVALID_ARGUMENT.
     when(serverProperties.getAdlsConfigurations())
         .thenReturn(
             Map.of(
@@ -317,7 +316,9 @@ public class CloudCredentialVendorTest {
             () ->
                 vendCredential(
                     "abfss://test@uctest/abc", Set.of(CredentialContext.Privilege.UPDATE)))
-        .isInstanceOf(CompletionException.class);
+        .isInstanceOfSatisfying(
+            BaseException.class,
+            e -> assertThat(e.getErrorCode()).isEqualTo(ErrorCode.INVALID_ARGUMENT));
   }
 
   @Test

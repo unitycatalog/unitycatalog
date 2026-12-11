@@ -405,7 +405,10 @@ public class FileOperationsTest {
     when(vendor.vendCredential(any(), any(), any()))
         .thenReturn(
             new TemporaryCredentials()
-                .azureUserDelegationSas(new AzureUserDelegationSAS().sasToken("sas-token")));
+                .azureUserDelegationSas(new AzureUserDelegationSAS().sasToken("sas-token")),
+            new TemporaryCredentials()
+                .azureUserDelegationSas(new AzureUserDelegationSAS().sasToken("sas-token"))
+                .expirationTime(12345L));
     FileOperations fileOps = new FileOperationsImpl(vendor, new ServerProperties(new Properties()));
 
     Map<String, String> config =
@@ -417,6 +420,18 @@ public class FileOperationsTest {
             AzureProperties.ADLS_SAS_TOKEN_PREFIX + "myaccount.dfs.core.windows.net", "sas-token")
         .doesNotContainKey(
             AzureProperties.ADLS_SAS_TOKEN_EXPIRES_AT_MS_PREFIX + "myaccount.dfs.core.windows.net");
+
+    // Preserve original host case and include expiration timestamp when present.
+    Map<String, String> mixedCaseConfig =
+        fileOps.getFileIOConfig(
+            NormalizedURL.from("abfss://container@myaccount.dfs.CORE.WINDOWS.NET/table"));
+
+    assertThat(mixedCaseConfig)
+        .containsEntry(
+            AzureProperties.ADLS_SAS_TOKEN_PREFIX + "myaccount.dfs.CORE.WINDOWS.NET", "sas-token")
+        .containsEntry(
+            AzureProperties.ADLS_SAS_TOKEN_EXPIRES_AT_MS_PREFIX + "myaccount.dfs.CORE.WINDOWS.NET",
+            "12345");
   }
 
   @Test
