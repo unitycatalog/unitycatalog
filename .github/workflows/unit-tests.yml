@@ -22,7 +22,6 @@ on:
       - 'spec/**'
       - 'docker/**'
       - 'tests/**'
-      - '.idea/**'
       - 'Dockerfile'
       - 'compose.yaml'
       - '.dockerignore'
