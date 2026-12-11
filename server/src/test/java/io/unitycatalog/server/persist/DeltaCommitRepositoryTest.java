@@ -46,7 +46,7 @@ public class DeltaCommitRepositoryTest {
 
   /**
    * Generated clients drop a null field, so only a hand-written request can send a properties
-   * object without its map. Before, such a commit deleted every stored property.
+   * object without its map.
    */
   @Test
   public void metadataCommitWithNullPropertiesMapIsRejected() {
@@ -84,7 +84,8 @@ public class DeltaCommitRepositoryTest {
 
       assertThatThrownBy(() -> repositories.getDeltaCommitRepository().postCommit(commit))
           .isInstanceOf(BaseException.class)
-          .hasFieldOrPropertyWithValue("errorCode", ErrorCode.INVALID_ARGUMENT);
+          .hasFieldOrPropertyWithValue("errorCode", ErrorCode.INVALID_ARGUMENT)
+          .hasMessageContaining(TableProperties.UC_TABLE_ID);
       assertThat(properties(tables)).isEqualTo(before);
     }
   }

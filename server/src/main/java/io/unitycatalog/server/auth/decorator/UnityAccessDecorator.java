@@ -19,6 +19,7 @@ import io.unitycatalog.server.auth.annotation.AuthorizeExpression;
 import io.unitycatalog.server.auth.annotation.AuthorizeKey;
 import io.unitycatalog.server.auth.annotation.AuthorizeResourceKey;
 import io.unitycatalog.server.auth.annotation.ResponseAuthorizeFilter;
+import io.unitycatalog.server.auth.annotation.ResponseAuthorizeFilter.Mode;
 import io.unitycatalog.server.exception.BaseException;
 import io.unitycatalog.server.exception.ErrorCode;
 import io.unitycatalog.server.model.SecurableType;
@@ -191,7 +192,7 @@ public class UnityAccessDecorator implements DecoratingHttpServiceFunction {
 
     EvaluationAction evaluateAction =
         filterAnnotation
-            .<EvaluationAction>map(x -> new ResultFilterAction(ctx, method))
+            .<EvaluationAction>map(annotation -> new ResultFilterAction(ctx, method, annotation))
             .orElseGet(() -> new RequestEvaluationAction(method));
 
     if (payloadLocators.isEmpty()) {
@@ -352,13 +353,53 @@ public class UnityAccessDecorator implements DecoratingHttpServiceFunction {
     protected void successCheck() {}
   }
 
+  /** Validates response-filter settings on an annotated route before the server starts. */
+  public static void validateResponseFilter(HttpService service) {
+    Method method = findServiceMethod(service);
+    if (method != null) {
+      ResponseAuthorizeFilter annotation = method.getAnnotation(ResponseAuthorizeFilter.class);
+      if (annotation != null) {
+        resolveFilterMode(method, annotation);
+      }
+    }
+  }
+
+  @SuppressWarnings("deprecation")
+  private static Mode resolveFilterMode(Method method, ResponseAuthorizeFilter annotation) {
+    Mode mode = annotation.mode();
+    if (mode == Mode.UNSPECIFIED) {
+      return annotation.isList() ? Mode.LIST : Mode.SINGLE;
+    }
+    if (!annotation.isList()) {
+      throw new IllegalArgumentException(
+          method.getDeclaringClass().getName()
+              + "#"
+              + method.getName()
+              + ": remove the deprecated isList setting when specifying mode.");
+    }
+    if (mode == Mode.DEFERRED_SINGLE && !annotation.browse().isEmpty()) {
+      throw new IllegalArgumentException(
+          method.getDeclaringClass().getName()
+              + "#"
+              + method.getName()
+              + ": include any BROWSE condition in the authorization expression for"
+              + " DEFERRED_SINGLE.");
+    }
+    return mode;
+  }
+
   private class ResultFilterAction extends EvaluationAction {
     private final ServiceRequestContext ctx;
+    private final Mode mode;
+    private final String browse;
     private volatile ResultFilter resultFilter = null;
 
-    ResultFilterAction(ServiceRequestContext ctx, Method method) {
+    ResultFilterAction(
+        ServiceRequestContext ctx, Method method, ResponseAuthorizeFilter annotation) {
       super(method);
       this.ctx = ctx;
+      this.mode = resolveFilterMode(method, annotation);
+      this.browse = annotation.browse();
     }
 
     @Override
@@ -368,11 +409,10 @@ public class UnityAccessDecorator implements DecoratingHttpServiceFunction {
         Map<SecurableType, UUID> resourceIds,
         Map<String, Object> nonResourceValues) {
       // Handlers declare @Param("include_browse") so Armeria validates the value.
-      ResponseAuthorizeFilter annotation = method().getAnnotation(ResponseAuthorizeFilter.class);
       Boolean includeBrowse = ctx.queryParams().getBoolean("include_browse");
-      String browseExpression = Boolean.TRUE.equals(includeBrowse) ? annotation.browse() : "";
+      String browseExpression = Boolean.TRUE.equals(includeBrowse) ? browse : "";
       // Leave invalid Boolean values to Armeria's parameter binding.
-      if (!annotation.isList()
+      if (mode == Mode.SINGLE
           && browseExpression.isEmpty()
           && (includeBrowse != null || ctx.queryParam("include_browse") == null)
           && !evaluator.evaluate(principal, expression, resourceIds, nonResourceValues)) {
@@ -386,13 +426,14 @@ public class UnityAccessDecorator implements DecoratingHttpServiceFunction {
               browseExpression,
               resourceIds,
               nonResourceValues,
-              keyMapper);
+              keyMapper,
+              mode);
       ctx.setAttr(RESULT_FILTER_ATTR, resultFilter);
     }
 
     @Override
     protected boolean needsSuccessCheck() {
-      // The handler is trusted to call applyResponseFilter(); nothing upstream can confirm it did,
+      // The handler must complete response authorization; nothing upstream can confirm it did,
       // so this action always needs the response-time check.
       return true;
     }
@@ -400,12 +441,21 @@ public class UnityAccessDecorator implements DecoratingHttpServiceFunction {
     @Override
     protected void successCheck() {
       // beforeRequestRan is already confirmed by the base class, so resultFilter is non-null here.
-      // Additionally require the handler to have actually applied the response filter.
+      // Require a filtering, resolved-ID, or explicit absent-result completion call.
       if (!resultFilter.wasCalled()) {
+        String expectedCall =
+            switch (mode) {
+              case LIST -> "applyResponseFilter";
+              case SINGLE -> "applyGetResponseFilter";
+              case DEFERRED_SINGLE -> "authorizeResolved or completeAbsentResult";
+              case UNSPECIFIED ->
+                  throw new IllegalStateException("Unresolved response filter mode");
+            };
         LOGGER.error(
-            "SECURITY VIOLATION: Method {} with @ResponseAuthorizeFilter did not call "
-                + "applyResponseFilter(). This is a security vulnerability!",
-            method().getName());
+            "SECURITY VIOLATION: Method {} did not complete {} response authorization. Call {}.",
+            method().getName(),
+            mode,
+            expectedCall);
         throw new BaseException(ErrorCode.PERMISSION_DENIED, ERR_AUTH_NOT_EXECUTED);
       }
     }

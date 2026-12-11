@@ -126,6 +126,26 @@ final class UCProxyTestFixture {
         .getOrCreate();
   }
 
+  /** A {@link UCSingleCatalog} over {@code delegate} and {@code proxy}, without a session. */
+  static UCSingleCatalog catalogWithDelegate(
+      TableCatalog delegate, Object proxy, boolean deltaRestApiEnabled) {
+    UCSingleCatalog catalog = new UCSingleCatalog();
+    setCatalogField(catalog, "delegate", delegate);
+    setCatalogField(catalog, "ucProxy", proxy);
+    setCatalogField(catalog, "deltaRestApiEnabled", deltaRestApiEnabled);
+    return catalog;
+  }
+
+  static void setCatalogField(UCSingleCatalog catalog, String fieldName, Object value) {
+    try {
+      Field field = UCSingleCatalog.class.getDeclaredField(fieldName);
+      field.setAccessible(true);
+      field.set(catalog, value);
+    } catch (ReflectiveOperationException e) {
+      throw new RuntimeException(e);
+    }
+  }
+
   /** Points the session's {@link UCSingleCatalog}, through its Delta catalog, at {@code proxy}. */
   static void routeToProxy(SparkSession spark, String catalogName, UCProxy proxy) {
     UCSingleCatalog catalog =

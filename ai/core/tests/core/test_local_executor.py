@@ -1,5 +1,6 @@
 import asyncio
 import concurrent.futures
+import functools
 import importlib
 import logging
 import mmap
@@ -13,6 +14,7 @@ import time
 import pytest
 
 import unitycatalog.ai.core.executor.local as local_executor
+from tests.core.sandbox_decorators import opaque, passthrough
 from unitycatalog.ai.core.executor.common import SANDBOX_UNSUPPORTED_MESSAGE
 from unitycatalog.ai.core.executor.local import run_in_sandbox, run_in_sandbox_async
 
@@ -70,6 +72,91 @@ def none_returning_function():
     A function that returns None.
     """
     return None
+
+
+def mean_of(values: list[float]) -> float:
+    import statistics
+
+    return statistics.mean(values)
+
+
+def gzip_round_trip(text: str) -> str:
+    import gzip
+
+    return gzip.decompress(gzip.compress(text.encode())).decode()
+
+
+def mime_type_from_file(path: str) -> str:
+    import mimetypes
+
+    return mimetypes.MimeTypes([path]).guess_type("report.uctest")[0]
+
+
+def dunder_import_function():
+    return __import__("sys").version
+
+
+def from_import_function():
+    from subprocess import run
+
+    return run
+
+
+def nested_import_function():
+    def load():
+        import sys
+
+        return sys.version
+
+    return load()
+
+
+def exec_import_function():
+    exec("import sys", {})
+    return "imported"
+
+
+def builtins_namespace_import_function():
+    import builtins
+
+    exec("import sys", builtins.__dict__)
+    return "imported"
+
+
+def builtins_namespace_open_function():
+    import builtins
+
+    return eval("open('test.txt')", builtins.__dict__)
+
+
+def main_namespace_import_function():
+    exec("import sys", __import__("__main__").__dict__)
+    return "imported"
+
+
+@passthrough
+def decorated_import_function():
+    import subprocess
+
+    return subprocess.__name__
+
+
+@passthrough
+def decorated_mean_of(values: list[float]) -> float:
+    import statistics
+
+    return statistics.mean(values)
+
+
+@opaque
+def opaque_decorated_import_function():
+    import subprocess
+
+    return subprocess.__name__
+
+
+def restricted_import_with_argument(name: str):
+    return __import__(name).__name__
 
 
 def test_invalid_import():
@@ -476,3 +563,116 @@ def test_lower_existing_memory_limit_is_not_raised(monkeypatch):
 
     assert succeeded, result
     assert result == (lower_soft_limit, lower_soft_limit)
+
+
+@pytest.fixture(params=[True, False], ids=["preloaded", "not_preloaded"])
+def library_loaded_in_parent(request, monkeypatch):
+    def prepare(module_name: str):
+        if request.param:
+            importlib.import_module(module_name)
+        else:
+            monkeypatch.delitem(sys.modules, module_name, raising=False)
+
+    return prepare
+
+
+LIBRARY_CASES = [
+    pytest.param(mean_of, {"values": [1, 2, 3, 4]}, "statistics", 2.5, id="statistics"),
+    pytest.param(decorated_mean_of, {"values": [1, 2, 3, 4]}, "statistics", 2.5, id="decorated"),
+    pytest.param(
+        functools.partial(mean_of, values=[1, 2, 3, 4]), {}, "statistics", 2.5, id="partial"
+    ),
+    pytest.param(gzip_round_trip, {"text": "uc"}, "gzip", "uc", id="gzip"),
+]
+
+
+@pytest.mark.parametrize(("func", "params", "module_name", "expected"), LIBRARY_CASES)
+def test_function_can_import_library_that_imports_restricted_modules(
+    func, params, module_name, expected, library_loaded_in_parent
+):
+    library_loaded_in_parent(module_name)
+    succeeded, result = run_in_sandbox(func, params)
+    assert succeeded, result
+    assert result == expected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("func", "params", "module_name", "expected"), LIBRARY_CASES)
+async def test_function_can_import_library_that_imports_restricted_modules_async(
+    func, params, module_name, expected, library_loaded_in_parent
+):
+    library_loaded_in_parent(module_name)
+    succeeded, result = await run_in_sandbox_async(func, params)
+    assert succeeded, result
+    assert result == expected
+
+
+def test_library_called_by_function_can_open_files(tmp_path, library_loaded_in_parent):
+    library_loaded_in_parent("mimetypes")
+    mime_types = tmp_path / "mime.types"
+    mime_types.write_text("application/x-uctest uctest\n")
+    succeeded, result = run_in_sandbox(mime_type_from_file, {"path": str(mime_types)})
+    assert succeeded, result
+    assert result == "application/x-uctest"
+
+
+@pytest.mark.parametrize(
+    ("func", "message"),
+    [
+        (dunder_import_function, "The import of module 'sys' is restricted"),
+        (from_import_function, "The import of module 'subprocess' is restricted"),
+        (nested_import_function, "The import of module 'sys' is restricted"),
+        (exec_import_function, "The import of module 'sys' is restricted"),
+        (builtins_namespace_import_function, "The import of module 'sys' is restricted"),
+        (builtins_namespace_open_function, "is restricted"),
+        (main_namespace_import_function, "The import of module 'sys' is restricted"),
+        (decorated_import_function, "The import of module 'subprocess' is restricted"),
+        (
+            functools.partial(restricted_import_with_argument, name="sys"),
+            "The import of module 'sys' is restricted",
+        ),
+    ],
+)
+def test_restricted_import_by_function_is_blocked(func, message):
+    succeeded, result = run_in_sandbox(func, {})
+    assert not succeeded
+    assert message in result
+
+
+def test_wrapper_without_wrapped_is_not_looked_through():
+    succeeded, result = run_in_sandbox(opaque_decorated_import_function, {})
+    assert succeeded, result
+    assert result == "subprocess"
+
+
+def build_function_like_the_client(source: str, name: str):
+    namespace = {}
+    exec(source, namespace)
+    return namespace[name]
+
+
+def test_function_built_from_source_can_import_library(monkeypatch):
+    func = build_function_like_the_client(
+        "def mean_of(values):\n    import statistics\n    return statistics.mean(values)\n",
+        "mean_of",
+    )
+    monkeypatch.delitem(sys.modules, "statistics", raising=False)
+    succeeded, result = run_in_sandbox(func, {"values": [1, 2]})
+    assert succeeded, result
+    assert result == 1.5
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        "import sys\n    return sys.version",
+        "return open('test.txt').read()",
+        "exec(\"__name__ = 'json'\\nimport sys\", {})",
+    ],
+    ids=["import", "open", "spoofed_module_name"],
+)
+def test_function_built_from_source_is_still_restricted(body):
+    func = build_function_like_the_client(f"def restricted():\n    {body}\n", "restricted")
+    succeeded, result = run_in_sandbox(func, {})
+    assert not succeeded
+    assert "is restricted" in result
