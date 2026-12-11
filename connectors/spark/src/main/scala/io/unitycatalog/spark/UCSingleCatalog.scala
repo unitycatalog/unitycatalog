@@ -1078,6 +1078,7 @@ object UCSingleCatalog extends Logging {
       catalogName: String,
       oldIdent: Identifier,
       newIdent: Identifier): Unit = {
+    checkSingleLevelNamespace(oldIdent)
     val schema = oldIdent.namespace().head
     val isSameSchema = newIdent.namespace() match {
       case Array() => true
@@ -1541,14 +1542,25 @@ private[spark] class UCProxy(
         UCSingleCatalog.fullTableNameForApi(this.name, oldIdent),
         new UpdateTable().newName(newIdent.name()))
     } catch {
-      case e: ApiException if e.getCode == 404 => throw notFound
+      case e: ApiException if e.getCode == 404 => throw withServerError(notFound, e)
       case e: ApiException if UCSingleCatalog.isTableAlreadyExists(e) =>
-        throw alreadyExists(Identifier.of(oldIdent.namespace(), newIdent.name()))
+        throw withServerError(
+          alreadyExists(Identifier.of(oldIdent.namespace(), newIdent.name())),
+          e)
       // A server from before `updateTable` supported `new_name` answers 501 UNIMPLEMENTED.
       case e: ApiException if e.getCode == 501 =>
         throw new UnsupportedOperationException(
           "Renaming is not supported by this Unity Catalog server", e)
     }
+  }
+
+  /**
+   * Attaches the server's error, which says whether a 404 was the table, schema or catalog. Spark's
+   * view exceptions take no cause and refuse `initCause`, so it is attached as suppressed.
+   */
+  private def withServerError(error: Throwable, serverError: ApiException): Throwable = {
+    error.addSuppressed(serverError)
+    error
   }
 
   override def listNamespaces(): Array[Array[String]] = {

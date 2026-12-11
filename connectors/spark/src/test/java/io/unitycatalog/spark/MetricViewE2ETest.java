@@ -123,14 +123,15 @@ public class MetricViewE2ETest extends BaseSparkIntegrationTest {
     assertThat(rows.get(1).getString(0)).isEqualTo("us");
     assertThat(rows.get(1).getLong(1)).isEqualTo(3L);
 
-    // Spark's analyzer refuses ALTER TABLE ... RENAME TO on a view, and ALTER VIEW ... RENAME TO on
-    // a table, before the connector is called.
+    // Spark refuses ALTER TABLE ... RENAME TO on a view (analyzer) and ALTER VIEW ... RENAME TO on
+    // a table (planner), before the connector is called.
     assertThatThrownBy(() -> sql("ALTER TABLE %s RENAME TO %s", tbl("mv_e2e"), tbl("mv_renamed")))
         .isInstanceOf(AnalysisException.class)
         .hasMessageContaining("EXPECT_TABLE_NOT_VIEW");
     assertThatThrownBy(
             () -> sql("ALTER VIEW %s RENAME TO %s", tbl("events"), tbl("events_renamed")))
-        .isInstanceOf(AnalysisException.class);
+        .isInstanceOf(AnalysisException.class)
+        .hasMessageContaining("Cannot rename a table with ALTER VIEW");
     assertThat(viewNames()).contains("mv_e2e").doesNotContain("mv_renamed");
     assertThat(session.catalog().tableExists(tbl("events"))).isTrue();
 

@@ -808,11 +808,16 @@ public class UCProxySuite {
           .isInstanceOf(ApiException.class)
           .hasMessage("Empty namespaces are not supported: name a schema, as in catalog.schema");
     }
-    assertThatThrownBy(
-            () -> proxy.createTable(unqualified, columns, new Transform[0], PARQUET_AT_LOCATION))
-        .isInstanceOf(ApiException.class)
-        .hasMessage(
-            "Empty namespaces are not supported: name a schema for t1, as in catalog.schema.t1");
+    List<ThrowingCallable> identifierCalls =
+        List.of(
+            () -> proxy.createTable(unqualified, columns, new Transform[0], PARQUET_AT_LOCATION),
+            () -> proxy.renameTable(unqualified, Identifier.of(empty, "t2")));
+    for (ThrowingCallable call : identifierCalls) {
+      assertThatThrownBy(call)
+          .isInstanceOf(ApiException.class)
+          .hasMessage(
+              "Empty namespaces are not supported: name a schema for t1, as in catalog.schema.t1");
+    }
     verifyNoInteractions(mockTablesApi, mockSchemasApi);
   }
 
@@ -1223,7 +1228,11 @@ public class UCProxySuite {
     assertThatThrownBy(() -> proxy.renameTable(RENAME_SOURCE, Identifier.of(NAMESPACE, "dst")))
         .isInstanceOf(expectedType)
         .hasMessageContaining(expectedMessage)
-        .hasMessageNotContaining(unexpectedMessage);
+        .hasMessageNotContaining(unexpectedMessage)
+        // The server's error is kept, as the cause or, where Spark takes none, as suppressed.
+        .satisfiesAnyOf(
+            t -> assertThat(t.getCause()).isSameAs(serverError),
+            t -> assertThat(t.getSuppressed()).containsExactly(serverError));
   }
 
   @Test

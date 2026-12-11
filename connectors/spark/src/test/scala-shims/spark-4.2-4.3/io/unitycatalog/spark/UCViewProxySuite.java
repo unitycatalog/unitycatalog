@@ -523,20 +523,23 @@ public class UCViewProxySuite {
   public void testRenameViewMapsServerErrors() throws Exception {
     Identifier source = Identifier.of(NAMESPACE, "mv1");
     Identifier target = Identifier.of(NAMESPACE, "mv2");
-    when(mockTablesApi.updateTable(any(), any()))
-        .thenThrow(new ApiException(404, "Not Found"))
-        .thenThrow(
-            new ApiException(
-                400,
-                "Bad Request",
-                null,
-                "{\"error_code\":\"TABLE_ALREADY_EXISTS\",\"message\":\"m\"}"));
+    ApiException notFound = new ApiException(404, "Not Found");
+    ApiException alreadyExists =
+        new ApiException(
+            400,
+            "Bad Request",
+            null,
+            "{\"error_code\":\"TABLE_ALREADY_EXISTS\",\"message\":\"m\"}");
+    when(mockTablesApi.updateTable(any(), any())).thenThrow(notFound).thenThrow(alreadyExists);
+    // Spark's view exceptions take no cause, so the server's error is kept as suppressed.
     assertThatThrownBy(() -> proxyViews.renameView(source, target))
         .isInstanceOf(NoSuchViewException.class)
-        .hasMessageContaining("mv1");
+        .hasMessageContaining("mv1")
+        .satisfies(t -> assertThat(t.getSuppressed()).containsExactly(notFound));
     assertThatThrownBy(() -> proxyViews.renameView(source, target))
         .isInstanceOf(ViewAlreadyExistsException.class)
-        .hasMessageContaining("mv2");
+        .hasMessageContaining("mv2")
+        .satisfies(t -> assertThat(t.getSuppressed()).containsExactly(alreadyExists));
   }
 
   @Test

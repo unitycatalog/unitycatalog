@@ -160,7 +160,7 @@ No authorization required
 
 Update a table
 
-    Partially updates a table or view. Omitted fields remain unchanged. Renames stay within the same schema. Comment, properties, and columns apply to views and non-Delta tables; Delta tables change them through the UC Delta API. View definition and dependencies apply only to views. The server currently supports only owner updates and rejects requests that set other fields.
+    Partially updates a table or view. Omitted fields remain unchanged. Renames stay within the same schema and apply to every table format, including UniForm tables. Comment, properties, and columns apply to views and non-Delta tables; Delta tables change them through the UC Delta API. View definition and dependencies apply only to views. The server supports owner and &#x60;new_name&#x60; updates and rejects other fields.
 
 ### Parameters
 
