@@ -167,12 +167,14 @@ trait UCProxyViewSupport extends RelationCatalog { self: UCProxy =>
     Option(ct.getComment)
       .orElse(Option(existing.getComment).map(_ => ""))
       .foreach(update.comment)
-    // `ALTER VIEW ... SET/UNSET TBLPROPERTIES` keeps the definition, and Spark 4.2 passes no
-    // dependencies then. Leave the stored definition and dependencies alone, since the server
-    // replaces the dependencies with the definition: a metric view's YAML has none to derive, and
-    // a plain view's derived ones may name a dropped source table.
+    // `ALTER VIEW ... SET/UNSET TBLPROPERTIES` keeps the definition, and passes no dependencies
+    // (Spark 4.2) or the stored ones (Spark 4.3). Leave the stored definition and dependencies
+    // alone then, since the server re-checks the dependencies it is sent: a metric view's YAML has
+    // none to derive, and a plain view's may name a dropped source table.
     val definitionChanged = ct.getViewDefinition != existing.getViewDefinition
-    if (definitionChanged || view.viewDependencies() != null) {
+    val dependenciesChanged = view.viewDependencies() != null &&
+      dependencyNames(ct.getViewDependencies) != dependencyNames(existing.getViewDependencies)
+    if (definitionChanged || dependenciesChanged) {
       update.viewDefinition(ct.getViewDefinition).viewDependencies(ct.getViewDependencies)
     }
     // Columns follow the definition, so a property-only change does not write back columns that
@@ -347,6 +349,11 @@ trait UCProxyViewSupport extends RelationCatalog { self: UCProxy =>
     }
     new UCDependencyList().dependencies(ucDeps)
   }
+
+  /** The table names a UC dependency list names, ignoring order. */
+  private def dependencyNames(deps: UCDependencyList): Set[String] =
+    Option(deps).flatMap(d => Option(d.getDependencies)).map(_.asScala.toSet).getOrElse(Set.empty)
+      .flatMap(dep => Option(dep.getTable).map(_.getTableFullName))
 
   /** Builds a wire-format UC `DependencyList` from derived `catalog.schema.table` names. */
   private def ucDependencyListFromNames(fullNames: Seq[String]): UCDependencyList = {

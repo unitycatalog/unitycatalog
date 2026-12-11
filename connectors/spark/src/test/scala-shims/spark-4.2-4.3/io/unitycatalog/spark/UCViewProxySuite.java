@@ -631,6 +631,57 @@ public class UCViewProxySuite {
     assertThat(update.getProperties()).containsEntry("k", "v");
   }
 
+  /**
+   * `ALTER VIEW ... SET TBLPROPERTIES` on Spark 4.3 passes the stored dependencies back, so the
+   * update leaves them alone; a replace with the same definition but other dependencies sends them.
+   */
+  @Test
+  public void testReplaceViewSendsDependenciesOnlyWhenTheyChange() throws Exception {
+    TableInfo existing =
+        metricViewRow()
+            .viewDependencies(
+                new DependencyList()
+                    .dependencies(
+                        List.of(
+                            new Dependency()
+                                .table(
+                                    new TableDependency()
+                                        .tableFullName("test_catalog.test_schema.events")))));
+    stubGetTable("mv1", existing);
+    when(mockTablesApi.updateTable(eq("test_catalog.test_schema.mv1"), any(UpdateTable.class)))
+        .thenReturn(existing);
+
+    proxyViews.replaceView(Identifier.of(NAMESPACE, "mv1"), metricViewDependingOn("events"));
+    UpdateTable unchanged = captureUpdate("mv1");
+    assertThat(unchanged.getViewDefinition()).isNull();
+    assertThat(unchanged.getViewDependencies()).isNull();
+
+    org.mockito.Mockito.clearInvocations(mockTablesApi);
+    proxyViews.replaceView(Identifier.of(NAMESPACE, "mv1"), metricViewDependingOn("orders"));
+    UpdateTable changed = captureUpdate("mv1");
+    assertThat(changed.getViewDefinition()).isEqualTo(existing.getViewDefinition());
+    assertThat(changed.getViewDependencies().getDependencies())
+        .extracting(dependency -> dependency.getTable().getTableFullName())
+        .containsExactly("test_catalog.test_schema.orders");
+  }
+
+  /** A metric view with {@link #metricViewRow()}'s definition that depends on {@code table}. */
+  private static View metricViewDependingOn(String table) {
+    return new View.Builder()
+        .withColumns(new Column[] {Column.create("c", DataTypes.StringType, true)})
+        .withProperties(Map.of(TableCatalog.PROP_TABLE_TYPE, TableSummary.METRIC_VIEW_TABLE_TYPE))
+        .withQueryText(metricViewRow().getViewDefinition())
+        .withCurrentCatalog(CATALOG_NAME)
+        .withCurrentNamespace(NAMESPACE)
+        .withViewDependencies(
+            org.apache.spark.sql.connector.catalog.DependencyList.of(
+                new org.apache.spark.sql.connector.catalog.Dependency[] {
+                  org.apache.spark.sql.connector.catalog.Dependency.table(
+                      new String[] {CATALOG_NAME, SCHEMA_NAME, table})
+                }))
+        .build();
+  }
+
   @Test
   public void testReplaceViewRejectsTypeChange() throws Exception {
     stubGetTable("v1", plainViewRow());
