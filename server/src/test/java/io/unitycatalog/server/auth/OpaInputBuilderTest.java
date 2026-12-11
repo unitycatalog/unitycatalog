@@ -46,6 +46,8 @@ import java.util.UUID;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.EnumSource;
 
 public class OpaInputBuilderTest {
   private final UserDAO user =
@@ -163,6 +165,45 @@ public class OpaInputBuilderTest {
     assertInput(TABLE, staging, parents);
     assertInput(CREDENTIAL, credential, List.of());
     assertInput(EXTERNAL_LOCATION, location, List.of());
+  }
+
+  @ParameterizedTest
+  @EnumSource(names = {"CATALOG", "SCHEMA", "TABLE", "VOLUME"})
+  void capturedHierarchyRejectsMismatchedIdsAndUnsupportedTypes(SecurableType type) {
+    TableHierarchy hierarchy =
+        new TableHierarchy(
+            catalog.getId(),
+            catalog.getName(),
+            schema.getId(),
+            schema.getName(),
+            UUID.randomUUID(),
+            "orders");
+
+    assertThatExceptionOfType(BaseException.class)
+        .isThrownBy(() -> inputBuilder.build(user.getId(), type, UUID.randomUUID(), hierarchy))
+        .withCauseInstanceOf(IllegalArgumentException.class)
+        .satisfies(error -> assertThat(error.getErrorCode()).isEqualTo(ErrorCode.INTERNAL));
+  }
+
+  @Test
+  void capturedHierarchyResolvesMetastoreFromStorage() {
+    TableHierarchy hierarchy =
+        new TableHierarchy(
+            catalog.getId(),
+            catalog.getName(),
+            schema.getId(),
+            schema.getName(),
+            UUID.randomUUID(),
+            "orders");
+    MetastoreDAO metastore = MetastoreDAO.builder().id(UUID.randomUUID()).build();
+
+    assertThatExceptionOfType(BaseException.class)
+        .isThrownBy(() -> inputBuilder.build(user.getId(), METASTORE, metastore.getId(), hierarchy))
+        .satisfies(error -> assertThat(error.getErrorCode()).isEqualTo(ErrorCode.NOT_FOUND));
+
+    persist(metastore);
+    assertThat(inputBuilder.build(user.getId(), METASTORE, metastore.getId(), hierarchy))
+        .isEqualTo(inputBuilder.build(user.getId(), METASTORE, metastore.getId()));
   }
 
   @Test
