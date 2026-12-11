@@ -35,10 +35,18 @@ public class CloudCredentialVendor implements AutoCloseable {
     this.gcpCredentialVendor = gcpCredentialVendor;
   }
 
-  /** Closes the STS clients of the AWS vendor. */
+  /** Closes the clients of the AWS and Azure vendors. */
   @Override
   public void close() {
-    awsCredentialVendor.close();
+    try {
+      if (awsCredentialVendor != null) {
+        awsCredentialVendor.close();
+      }
+    } finally {
+      if (azureCredentialVendor != null) {
+        azureCredentialVendor.close();
+      }
+    }
   }
 
   public TemporaryCredentials vendCredential(CredentialContext context) {
