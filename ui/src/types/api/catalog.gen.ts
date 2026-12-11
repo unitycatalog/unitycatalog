@@ -200,10 +200,34 @@ export interface paths {
     options?: never;
     head?: never;
     /**
-     * Update a table owner
-     * @description Transfers ownership of a table or view to an existing user.
+     * Update a table
+     * @description Partially updates a table or view. Omitted fields remain unchanged. Renames stay within
+     *     the same schema. Comment, properties, and columns apply to views and non-Delta tables;
+     *     Delta tables change them through the UC Delta API. View definition and dependencies apply
+     *     only to views. The server currently supports only owner updates and rejects requests that
+     *     set other fields.
      */
     patch: operations['updateTable'];
+    trace?: never;
+  };
+  '/tables/{full_name}/exists': {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    /**
+     * Check whether a table exists
+     * @description Checks whether a table exists in the specified catalog and schema. See the [table REST API usage guide](https://docs.unitycatalog.io/usage/api/tables/#how-to-check-whether-a-table-exists) for authorization and response behavior.
+     */
+    get: operations['tableExists'];
+    put?: never;
+    post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
     trace?: never;
   };
   '/volumes': {
@@ -1057,6 +1081,10 @@ export interface components {
       /** @description Name of parent schema relative to its parent catalog. */
       schema_name: string;
     };
+    TableExistsResponse: {
+      /** @description Whether the table exists. */
+      table_exists: boolean;
+    };
     ListTablesResponse: {
       /** @description An array of table information objects. */
       tables?: components['schemas']['TableInfo'][];
@@ -1261,8 +1289,21 @@ export interface components {
       owner: string;
     };
     UpdateTable: {
+      /** @description New name for the table or view. */
+      new_name?: string;
+      /** @description User-provided free-form text description. */
+      comment?: string;
+      /** @description A map of key-value properties attached to the securable. */
+      properties?: {
+        [key: string]: string;
+      };
+      /** @description The array of __ColumnInfo__ definitions of the table's columns. */
+      columns?: components['schemas']['ColumnInfo'][];
+      /** @description Definition text for the view. */
+      view_definition?: string;
+      view_dependencies?: components['schemas']['DependencyList'];
       /** @description Username of the new owner. Only a metastore admin can transfer a view to another user. */
-      owner: string;
+      owner?: string;
     };
     /** @description A function that is dependent on a SQL object. */
     FunctionDependency: {
@@ -2603,13 +2644,36 @@ export interface operations {
       };
     };
     responses: {
-      /** @description The table owner was successfully updated. */
+      /** @description The table was successfully updated. */
       200: {
         headers: {
           [name: string]: unknown;
         };
         content: {
           'application/json': components['schemas']['TableInfo'];
+        };
+      };
+    };
+  };
+  tableExists: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        /** @description Full name of the table, in the form catalog.schema.table. */
+        full_name: string;
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description The table existence check completed. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          'application/json': components['schemas']['TableExistsResponse'];
         };
       };
     };
@@ -3311,8 +3375,7 @@ export interface operations {
   get: {
     parameters: {
       query?: {
-        /** @description If provided, only the permissions for the specified principal, a user's email, are returned. Grants to groups are not supported yet. A principal that names no user, or an empty one, returns NOT_FOUND, and a caller who can only see their own grants gets PERMISSION_DENIED for another principal.
-         *      */
+        /** @description If provided, only the permissions for the specified principal, a user's email, are returned. Grants to groups are not supported yet. A principal that names no user, or an empty one, returns NOT_FOUND, and a caller who can only see their own grants gets PERMISSION_DENIED for another principal. */
         principal?: string;
       };
       header?: never;

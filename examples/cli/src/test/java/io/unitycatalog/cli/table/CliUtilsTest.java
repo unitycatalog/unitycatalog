@@ -68,6 +68,9 @@ public class CliUtilsTest {
         "price DECIMAL(12,3    | Malformed DECIMAL parameters, expected DECIMAL(p) or DECIMAL(p,s)",
         "price DECIMAL[10,2]   | Malformed DECIMAL parameters, expected DECIMAL(p) or DECIMAL(p,s)",
         "price DECIMAL 10      | Malformed DECIMAL parameters, expected DECIMAL(p) or DECIMAL(p,s)",
+        "price DECIMAL NOT NULL | Expected <name> <type>, got: price DECIMAL NOT NULL",
+        "loc GEOMETRY NOT NULL | Expected <name> <type>, got: loc GEOMETRY NOT NULL",
+        "loc GEOGRAPHY NOT NULL | Expected <name> <type>, got: loc GEOGRAPHY NOT NULL",
         "price DECIMAL(10,2) NOT NULL | Expected <name> <type>, got: price DECIMAL(10,2) NOT NULL",
         "loc GEOMETRY(OGC:CRS84) NOT NULL | Expected <name> <type>, got: loc GEOMETRY(OGC:CRS84)"
             + " NOT NULL",
@@ -75,12 +78,17 @@ public class CliUtilsTest {
         "b INT()               | INT does not accept parameters",
         "rate DOUBLE(10,2)     | DOUBLE does not accept parameters",
         "code CHAR(10)         | CHAR does not accept parameters",
-        "id INT(name STRING, age INT) | INT does not accept parameters"
+        "id INT(name STRING, age INT) | INT does not accept parameters",
+        "x VARCHAR(10)         | Unsupported type: VARCHAR",
+        "x VARCHAR             | Unsupported type: VARCHAR",
+        "m MAP<STRING,INT>     | MAP columns are not supported",
+        "tags ARRAY<INT>       | ARRAY columns are not supported",
+        "s STRUCT<a: INT, b: STRING> | STRUCT columns are not supported"
       })
-  public void testParseInvalidDecimalColumns(String columns, String reason) {
+  public void testParseInvalidColumnTypes(String columns, String reason) {
     assertThatThrownBy(() -> CliUtils.parseColumns(columns))
         .isInstanceOf(IllegalArgumentException.class)
-        .hasMessageStartingWith("Invalid column definition")
+        .hasMessage("Invalid column definition: " + columns)
         .cause()
         .isInstanceOf(IllegalArgumentException.class)
         .hasMessage(reason);
@@ -119,8 +127,6 @@ public class CliUtilsTest {
         "tags ARRAY",
         "attrs MAP",
         "point STRUCT",
-        "id INT, , name STRING",
-        "id INT, ",
         "id",
         "c DECIMAL extra",
         "full name STRING",
@@ -130,6 +136,28 @@ public class CliUtilsTest {
     assertThatThrownBy(() -> CliUtils.parseColumns(columns))
         .isInstanceOf(IllegalArgumentException.class)
         .hasMessageStartingWith("Invalid column definition");
+  }
+
+  @ParameterizedTest
+  @ValueSource(strings = {"", ",", "id INT, , name STRING", "id INT,,", ", id INT"})
+  public void testParseColumnsRejectsEmptyDefinitions(String columns) {
+    assertThatThrownBy(() -> CliUtils.parseColumns(columns))
+        .isInstanceOf(IllegalArgumentException.class)
+        .hasMessage("Empty column definition in: " + columns);
+  }
+
+  @ParameterizedTest
+  @CsvSource(
+      delimiter = '|',
+      value = {
+        "'id INT,'              | id",
+        "'id INT, '             | id",
+        "id INT, name STRING, | id,name"
+      })
+  public void testParseColumnsAcceptsOneTrailingComma(String columns, String names) {
+    assertThat(CliUtils.parseColumns(columns))
+        .extracting(ColumnInfo::getName)
+        .containsExactly(names.split(","));
   }
 
   @Test
@@ -151,7 +179,8 @@ public class CliUtilsTest {
   }
 
   @ParameterizedTest
-  @ValueSource(strings = {"x INT NOT NULL", "x INT y INT", "x", "x INT,", "x ARRAY<INT>"})
+  @ValueSource(
+      strings = {"x INT NOT NULL", "x INT y INT", "x", "x DECIMAL NOT NULL", "x ARRAY<INT>"})
   public void testParseInputParamsRejectsSpecsItCannotFullyParse(String inputParams) {
     JSONObject json = new JSONObject().put("input_params", inputParams);
     assertThatThrownBy(() -> CliUtils.parseInputParams(json))

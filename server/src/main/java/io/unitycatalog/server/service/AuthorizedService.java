@@ -1,6 +1,7 @@
 package io.unitycatalog.server.service;
 
 import com.linecorp.armeria.server.ServiceRequestContext;
+import io.unitycatalog.server.auth.TableHierarchy;
 import io.unitycatalog.server.auth.UnityCatalogAuthorizer;
 import io.unitycatalog.server.auth.decorator.KeyMapper;
 import io.unitycatalog.server.auth.decorator.ResultFilter;
@@ -191,9 +192,7 @@ public abstract class AuthorizedService {
    * When authorization is enabled, it retrieves the {@link ResultFilter} from the request context
    * and applies it to the provided list, removing items that the user is not authorized to access.
    *
-   * <p><b>IMPORTANT:</b> Service methods annotated with {@code @ResponseAuthorizeFilter} MUST call
-   * this method before returning a successful response. Failure to do so will result in a security
-   * exception being thrown by {@link UnityAccessDecorator}.
+   * <p>List handlers call this method before returning a successful response.
    *
    * @param securableType The type of resources being filtered (TABLE, VOLUME, FUNCTION, etc.)
    * @param items The list of items to filter. The list is modified in-place by removing
@@ -218,6 +217,24 @@ public abstract class AuthorizedService {
     return serverProperties.isAuthorizationEnabled()
         ? getResponseFilter().filterResult(securableType, item, browseOnly)
         : item;
+  }
+
+  /**
+   * Authorizes the table and parent identities and names captured in one lookup.
+   *
+   * @param hierarchy the table hierarchy captured by the repository
+   */
+  protected void authorizeResolved(TableHierarchy hierarchy) {
+    if (serverProperties.isAuthorizationEnabled()) {
+      getResponseFilter().authorizeResolved(hierarchy);
+    }
+  }
+
+  /** Completes a deferred lookup after the repository has confirmed the object is absent. */
+  protected void completeAbsentResult() {
+    if (serverProperties.isAuthorizationEnabled()) {
+      getResponseFilter().completeAbsentResult();
+    }
   }
 
   private ResultFilter getResponseFilter() {
