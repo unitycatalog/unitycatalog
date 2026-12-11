@@ -884,7 +884,6 @@ public class SdkManageAccessControlTest extends SdkAccessControlBaseCRUDTest {
     TableInfo original = getTable(tables, TABLE_FULL_NAME);
     List<Map.Entry<String, UpdateTable>> updates =
         List.of(
-            Map.entry("new_name", new UpdateTable().newName("renamed")),
             Map.entry("comment", new UpdateTable().comment("updated")),
             Map.entry("properties", new UpdateTable().properties(Map.of("key", "value"))),
             Map.entry("columns", new UpdateTable().columns(TEST_COLUMNS)),

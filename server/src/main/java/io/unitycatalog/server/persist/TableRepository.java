@@ -62,6 +62,7 @@ import java.util.Objects;
 import java.util.Optional;
 import java.util.UUID;
 import java.util.function.Consumer;
+import java.util.function.Supplier;
 import java.util.stream.Collectors;
 import org.apache.commons.lang3.tuple.Pair;
 import org.hibernate.Session;
@@ -1089,7 +1090,7 @@ public class TableRepository {
                       session, catalogName, schemaName, registrationStorage.get())
                   : repositories
                       .getSchemaRepository()
-                      .getSchemaIdOrThrow(session, catalogName, schemaName);
+                      .lockSchemaIdOrThrow(session, catalogName, schemaName);
 
           // Check if table already exists
           TableInfoDAO existingTable =
@@ -1487,43 +1488,73 @@ public class TableRepository {
     return new ListTablesResponse().tables(result).nextPageToken(nextPageToken);
   }
 
-  /** Transfers ownership, validating view recipients against the locked table. */
+  /**
+   * Transfers ownership, validating view recipients against the locked table, and renames the table
+   * within its schema, in one transaction. A rename to the current name is a no-op, as in {@link
+   * #renameTable(String, String, String, String)}.
+   */
   public TableInfo updateTable(
       String fullName,
       UpdateTable updateTable,
       boolean canTransferViewToRecipient,
       Runnable beforeCommit) {
     String[] parts = ValidationUtils.splitFullName(fullName, 3, "Invalid table name: " + fullName);
+    String newName = updateTable.getNewName();
+    if (newName != null) {
+      ValidationUtils.validateSqlObjectName(newName);
+    }
+    boolean isRename = newName != null && !newName.equals(parts[2]);
     return TransactionManager.executeWithTransaction(
         sessionFactory,
         session -> {
+          SchemaRepository schemas = repositories.getSchemaRepository();
           UUID schemaId =
-              repositories.getSchemaRepository().getSchemaIdOrThrow(session, parts[0], parts[1]);
-          TableInfoDAO dao = findBySchemaIdAndName(session, schemaId, parts[2]);
+              isRename
+                  ? schemas.lockSchemaIdOrThrow(session, parts[0], parts[1])
+                  : schemas.getSchemaIdOrThrow(session, parts[0], parts[1]);
+          Supplier<BaseException> notFound =
+              () -> new BaseException(ErrorCode.TABLE_NOT_FOUND, "Table not found: " + fullName);
+          // A rename locks the row, so a drop that commits first makes it TABLE_NOT_FOUND rather
+          // than an update of a row that is gone.
+          TableInfoDAO dao =
+              isRename
+                  ? lockTable(session, schemaId, parts[2], notFound)
+                  : findBySchemaIdAndName(session, schemaId, parts[2]);
           if (dao == null) {
-            throw new BaseException(ErrorCode.TABLE_NOT_FOUND, "Table not found: " + fullName);
+            throw notFound.get();
           }
-          String owner =
-              repositories
-                  .getOwnershipRepository()
-                  .updateOwner(session, dao, updateTable.getOwner(), beforeCommit);
-          if (RepositoryUtils.isViewLike(dao.getType()) && !canTransferViewToRecipient) {
-            throw new BaseException(
-                ErrorCode.PERMISSION_DENIED,
-                "Only a metastore admin can transfer a view, function, or model to another user.");
+          if (updateTable.getOwner() != null) {
+            String owner =
+                repositories
+                    .getOwnershipRepository()
+                    .updateOwner(session, dao, updateTable.getOwner(), beforeCommit);
+            if (RepositoryUtils.isViewLike(dao.getType()) && !canTransferViewToRecipient) {
+              throw new BaseException(
+                  ErrorCode.PERMISSION_DENIED,
+                  "Only a metastore admin can transfer a view, function, or model to another"
+                      + " user.");
+            }
+            dao.setOwner(owner);
           }
-          dao.setOwner(owner);
-          dao.setUpdatedAt(new Date());
-          dao.setUpdatedBy(IdentityUtils.findPrincipalEmailAddress());
+          if (isRename) {
+            requireTableNameAvailable(session, schemaId, newName);
+            dao.setName(newName);
+          }
+          if (updateTable.getOwner() != null || isRename) {
+            dao.setUpdatedAt(new Date());
+            dao.setUpdatedBy(IdentityUtils.findPrincipalEmailAddress());
+          }
           TableInfo result = dao.toTableInfo(true, parts[0], parts[1]);
           RepositoryUtils.attachDependencies(
               result, dao, session, repositories.getDependencyRepository());
           return RepositoryUtils.attachProperties(
               result, TableInfo::setProperties, result.getTableId(), Constants.TABLE, session);
         },
-        "Failed to update table owner",
+        "Failed to update table " + fullName,
         /* readOnly= */ false,
-        Optional.of(TRANSACTION_READ_COMMITTED));
+        updateTable.getOwner() == null && !isRename
+            ? Optional.empty()
+            : Optional.of(TRANSACTION_READ_COMMITTED));
   }
 
   /**
@@ -1649,21 +1680,10 @@ public class TableRepository {
       String tableName,
       Consumer<TableInfoDAO> check,
       boolean shouldCleanUpStorageAndCommits) {
-    TableInfoDAO found = findBySchemaIdAndName(session, schemaId, tableName);
-    if (found == null) {
-      throw tableNotFound(tableName);
-    }
-    Map<String, Object> key = Map.of("name", tableName);
     // A commit rewrites the table's columns under this lock; waiting for it lets the column delete
     // below see the rows the commit wrote.
     TableInfoDAO tableInfoDAO =
-        RepositoryUtils.lockByKey(
-            session,
-            TableInfoDAO.class,
-            found.getId(),
-            key,
-            "table " + tableName,
-            () -> tableNotFound(tableName));
+        lockTable(session, schemaId, tableName, () -> tableNotFound(tableName));
     check.accept(tableInfoDAO);
     if (shouldCleanUpStorageAndCommits
         && TableType.MANAGED.getValue().equals(tableInfoDAO.getType())) {
@@ -1695,8 +1715,29 @@ public class TableRepository {
         .createMutationQuery("delete from ColumnInfoDAO where table.id = :id")
         .setParameter("id", tableInfoDAO.getId())
         .executeUpdate();
-    RepositoryUtils.deleteByKey(session, tableInfoDAO, key, () -> tableNotFound(tableName));
+    RepositoryUtils.deleteByKey(
+        session, tableInfoDAO, Map.of("name", tableName), () -> tableNotFound(tableName));
     return tableInfoDAO;
+  }
+
+  /**
+   * Reads the table {@code tableName} in the schema with a write lock on its row until the
+   * transaction ends, or throws {@code notFound} if it is absent or was dropped or renamed while
+   * the lock was waited for. Lock order: the schema row, if needed, before this lock.
+   */
+  private TableInfoDAO lockTable(
+      Session session, UUID schemaId, String tableName, Supplier<BaseException> notFound) {
+    TableInfoDAO found = findBySchemaIdAndName(session, schemaId, tableName);
+    if (found == null) {
+      throw notFound.get();
+    }
+    return RepositoryUtils.lockByKey(
+        session,
+        TableInfoDAO.class,
+        found.getId(),
+        Map.of("name", tableName),
+        "table " + tableName,
+        notFound);
   }
 
   private static BaseException tableNotFound(String tableName) {
@@ -1731,7 +1772,7 @@ public class TableRepository {
         sessionFactory,
         session -> {
           UUID schemaId =
-              repositories.getSchemaRepository().getSchemaIdOrThrow(session, catalog, schema);
+              repositories.getSchemaRepository().lockSchemaIdOrThrow(session, catalog, schema);
           TableInfoDAO tableInfoDAO = findBySchemaIdAndName(session, schemaId, table);
           if (tableInfoDAO == null) {
             throw new BaseException(ErrorCode.TABLE_NOT_FOUND, "Table not found: " + table);
@@ -1742,10 +1783,7 @@ public class TableRepository {
           if (table.equals(newName)) {
             return null;
           }
-          if (findBySchemaIdAndName(session, schemaId, newName) != null) {
-            throw new BaseException(
-                ErrorCode.TABLE_ALREADY_EXISTS, "Table already exists: " + newName);
-          }
+          requireTableNameAvailable(session, schemaId, newName);
           tableInfoDAO.setName(newName);
           tableInfoDAO.setUpdatedAt(new Date());
           tableInfoDAO.setUpdatedBy(callerId);
@@ -1753,6 +1791,13 @@ public class TableRepository {
           return null;
         },
         "Failed to rename table " + catalog + "." + schema + "." + table,
-        /* readOnly= */ false);
+        /* readOnly= */ false,
+        Optional.of(TRANSACTION_READ_COMMITTED));
+  }
+
+  private void requireTableNameAvailable(Session session, UUID schemaId, String name) {
+    if (findBySchemaIdAndName(session, schemaId, name) != null) {
+      throw new BaseException(ErrorCode.TABLE_ALREADY_EXISTS, "Table already exists: " + name);
+    }
   }
 }

@@ -205,19 +205,28 @@ public class TableService extends AuthorizedService implements UnityCatalogRestS
     return HttpResponse.ofJson(listTablesResponse);
   }
 
+  /**
+   * Transfers ownership and renames a table within its schema. A metastore admin can make any
+   * update. Otherwise a rename needs {@link AuthorizeExpressions#RENAME_TABLE} and other updates
+   * need {@link AuthorizeExpressions#DELETE_TABLE}.
+   */
   @Patch("/{full_name}")
   @AuthorizeExpression(
-      "#authorize(#principal, #metastore, OWNER) || (" + AuthorizeExpressions.DELETE_TABLE + ")")
+      "#authorize(#principal, #metastore, OWNER) || (#new_name == null && ("
+          + AuthorizeExpressions.DELETE_TABLE
+          + ")) || (#new_name != null && ("
+          + AuthorizeExpressions.RENAME_TABLE
+          + "))")
   @AuthorizeResourceKey(METASTORE)
   public HttpResponse updateTable(
-      @Param("full_name") @AuthorizeResourceKey(TABLE) String fullName, UpdateTable updateTable) {
-    rejectUnsupportedUpdate("new_name", updateTable.getNewName());
+      @Param("full_name") @AuthorizeResourceKey(TABLE) String fullName,
+      @AuthorizeKey(key = "new_name") UpdateTable updateTable) {
     rejectUnsupportedUpdate("comment", updateTable.getComment());
     rejectUnsupportedUpdate("properties", updateTable.getProperties());
     rejectUnsupportedUpdate("columns", updateTable.getColumns());
     rejectUnsupportedUpdate("view_definition", updateTable.getViewDefinition());
     rejectUnsupportedUpdate("view_dependencies", updateTable.getViewDependencies());
-    if (updateTable.getOwner() == null) {
+    if (updateTable.getOwner() == null && updateTable.getNewName() == null) {
       return HttpResponse.ofJson(tableRepository.getTable(fullName));
     }
     boolean canTransferViewToRecipient = canTransferOwnerTo(updateTable.getOwner());
