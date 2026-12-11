@@ -1541,9 +1541,7 @@ public class TableRepository {
         },
         "Failed to update table " + fullName,
         /* readOnly= */ false,
-        updateTable.getOwner() == null
-            ? Optional.empty()
-            : Optional.of(TRANSACTION_READ_COMMITTED));
+        Optional.of(TRANSACTION_READ_COMMITTED));
   }
 
   /**
