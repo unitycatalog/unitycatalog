@@ -12,17 +12,17 @@ import java.lang.annotation.Target;
  * Annotation to mark service methods that require response filtering for authorization.
  *
  * <p>When a method is annotated with {@code @ResponseAuthorizeFilter}, it indicates that the method
- * returns resources that must be filtered based on the user's permissions. The service method MUST
- * call {@code applyResponseFilter()} to filter the results before returning them to the client.
+ * returns resources that must be authorized before a successful response. The service method must
+ * use list filtering, single-result filtering, or resolved-ID authorization. A deferred lookup that
+ * finds no resource completes through {@code completeAbsentResult()}.
  *
  * <p>This annotation works in conjunction with {@link AuthorizeExpression} to implement
  * authorization for GET and LIST operations. The {@link UnityAccessDecorator} creates a {@link
  * ResultFilter} instance and stores it in the request context. The service method retrieves this
- * filter and applies it to the response by calling {@code applyResponseFilter()}.
+ * filter and calls the appropriate authorization method.
  *
- * <p><b>Security Enforcement:</b> If a method is annotated with {@code @ResponseAuthorizeFilter}
- * but does not call the filter on successful responses, the decorator will throw a security
- * exception to prevent unauthorized data leakage.
+ * <p>The decorator rejects a successful response if the handler did not complete response
+ * authorization.
  *
  * <p><b>Usage Example:</b>
  *
@@ -35,7 +35,7 @@ import java.lang.annotation.Target;
  *     @AuthorizeResourceKey(CATALOG) String catalogName,
  *     @AuthorizeResourceKey(SCHEMA) String schemaName) {
  *   List<TableInfo> tables = tableRepository.listTables(catalogName, schemaName);
- *   applyResponseFilter(TABLE, tables);  // REQUIRED - filters based on user permissions
+ *   applyResponseFilter(TABLE, tables);  // Required in LIST mode
  *   return HttpResponse.ofJson(new ListTablesResponse().tables(tables));
  * }
  * }</pre>
@@ -43,15 +43,46 @@ import java.lang.annotation.Target;
  * @see AuthorizeExpression
  * @see ResultFilter
  * @see AuthorizedService#applyResponseFilter
+ * @see AuthorizedService#applyGetResponseFilter
+ * @see AuthorizedService#authorizeResolved
+ * @see AuthorizedService#completeAbsentResult
  */
 @Retention(RetentionPolicy.RUNTIME)
 @Target(ElementType.METHOD)
 public @interface ResponseAuthorizeFilter {
   /**
-   * Whether the handler returns a list. Single-object requests check ordinary access before the
-   * handler runs when the BROWSE fallback is disabled.
+   * How the handler authorizes its response. When omitted, the handler uses {@link Mode#LIST}
+   * unless it declares {@code isList = false}.
    */
+  Mode mode() default Mode.UNSPECIFIED;
+
+  /**
+   * Whether the handler returns a list.
+   *
+   * @deprecated Use {@link #mode()} for new handlers. Existing handlers using {@code isList =
+   *     false} retain {@link Mode#SINGLE} behavior. Use only one of these settings.
+   */
+  @Deprecated
   boolean isList() default true;
+
+  /** How the handler completes response authorization and when the decorator checks access. */
+  enum Mode {
+    /** The handler filters a page using {@link AuthorizedService#applyResponseFilter}. */
+    LIST,
+    /**
+     * The handler calls {@link AuthorizedService#applyGetResponseFilter}. The decorator pre-checks
+     * access when the BROWSE fallback is disabled.
+     */
+    SINGLE,
+    /**
+     * The handler calls {@link AuthorizedService#authorizeResolved} for a match or {@link
+     * AuthorizedService#completeAbsentResult} for an absent lookup. Only the handler's
+     * authorization expression applies. Leave {@link ResponseAuthorizeFilter#browse()} empty.
+     */
+    DEFERRED_SINGLE,
+    /** Select the mode using {@link ResponseAuthorizeFilter#isList()}. */
+    UNSPECIFIED
+  }
 
   /**
    * Optional BROWSE fallback, evaluated only with {@code include_browse=true} after ordinary
