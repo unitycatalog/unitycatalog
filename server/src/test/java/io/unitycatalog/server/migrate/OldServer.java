@@ -133,12 +133,14 @@ final class OldServer {
    * {@code null} to leave it alone. Releases from before the launcher moved to the Maven Central
    * mirror on GCS fetch it from repo1.maven.org, which rate-limits CI runners (HTTP 429), so they
    * get the repository today's {@code build/sbt} uses: {@code MAVEN_PROXY_URL} when set, else the
-   * GCS mirror. Their script appends the path directly, so the URL ends with a slash. An explicit
-   * {@code DEFAULT_ARTIFACT_REPOSITORY} is kept.
+   * GCS mirror. Their script appends the path directly, so the URL ends with a slash. A non-empty
+   * {@code DEFAULT_ARTIFACT_REPOSITORY} is kept (their script treats an empty one as unset), and a
+   * release without {@code build/sbt-launch-lib.bash} is left alone.
    */
   private static String oldLauncherRepository(Path source) throws IOException {
     Path launcher = source.resolve("build/sbt-launch-lib.bash");
-    if (System.getenv("DEFAULT_ARTIFACT_REPOSITORY") != null
+    String explicit = System.getenv("DEFAULT_ARTIFACT_REPOSITORY");
+    if ((explicit != null && !explicit.isEmpty())
         || !Files.exists(launcher)
         || Files.readString(launcher).contains("storage-download.googleapis.com")) {
       return null;
