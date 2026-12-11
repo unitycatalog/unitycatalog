@@ -1,5 +1,7 @@
 name: "Cross-Spark Build"
 on:
+  # Both lists are the one in unit-tests.yml, with Markdown and text files ignored in every
+  # directory: project/tests/test_ci_paths_ignore.py checks it.
   push:
     branches: [main, branch-*]
     paths-ignore:
@@ -10,6 +12,28 @@ on:
       - 'ui/**'
       - 'ui-new/**'
       - 'helm/**'
+      - 'spec/**'
+      - 'docker/**'
+      - 'tests/**'
+      - '.idea/**'
+      - 'Dockerfile'
+      - 'compose.yaml'
+      - '.dockerignore'
+      - 'mkdocs.yml'
+      - 'requirements-docs.txt'
+      - '.markdownlint.yaml'
+      - '.pre-commit-config.yaml'
+      - '.github/CODEOWNERS'
+      - '.github/pull_request_template.md'
+      - '.github/ISSUE_TEMPLATE/**'
+      - '.github/omnigent/**'
+      - '.github/scripts/**'
+      - '.github/workflows/ai-review.yml'
+      - '.github/workflows/disabled_*.yml'
+      - '.github/workflows/helm-chart-tests.yml'
+      - '.github/workflows/lint-check.yml'
+      - '.github/workflows/ucai-*.yml'
+      - '.github/workflows/upgrade-tests.yml'
   pull_request:
     branches: [main, branch-*]
     paths-ignore:
@@ -20,6 +44,28 @@ on:
       - 'ui/**'
       - 'ui-new/**'
       - 'helm/**'
+      - 'spec/**'
+      - 'docker/**'
+      - 'tests/**'
+      - '.idea/**'
+      - 'Dockerfile'
+      - 'compose.yaml'
+      - '.dockerignore'
+      - 'mkdocs.yml'
+      - 'requirements-docs.txt'
+      - '.markdownlint.yaml'
+      - '.pre-commit-config.yaml'
+      - '.github/CODEOWNERS'
+      - '.github/pull_request_template.md'
+      - '.github/ISSUE_TEMPLATE/**'
+      - '.github/omnigent/**'
+      - '.github/scripts/**'
+      - '.github/workflows/ai-review.yml'
+      - '.github/workflows/disabled_*.yml'
+      - '.github/workflows/helm-chart-tests.yml'
+      - '.github/workflows/lint-check.yml'
+      - '.github/workflows/ucai-*.yml'
+      - '.github/workflows/upgrade-tests.yml'
 
 permissions:
   contents: read
@@ -49,6 +95,9 @@ jobs:
 
       - name: Verify project/scripts/check_etc_conf.sh
         run: python3 project/tests/test_check_etc_conf.py
+
+      - name: Verify the workflow paths-ignore lists
+        run: python3 project/tests/test_ci_paths_ignore.py
 
       - name: Run cross-Spark build test
         run: python3 project/tests/test_cross_spark_publish.py

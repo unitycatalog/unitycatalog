@@ -10,13 +10,37 @@ on:
     branches: [ "main", "branch-*" ]
   pull_request:
     branches: [ "main", "branch-*" ]
-    # These directories and the top-level Markdown files are not inputs to the JVM build or tests.
+    # None of these paths is an input to the JVM build or tests. Keep the list in step with
+    # python-client-tests.yml and cross-spark-build.yml: project/tests/test_ci_paths_ignore.py
+    # checks it.
     paths-ignore:
       - 'ai/**'
       - 'docs/**'
       - 'ui/**'
       - 'ui-new/**'
       - 'helm/**'
+      - 'spec/**'
+      - 'docker/**'
+      - 'tests/**'
+      - '.idea/**'
+      - 'Dockerfile'
+      - 'compose.yaml'
+      - '.dockerignore'
+      - 'mkdocs.yml'
+      - 'requirements-docs.txt'
+      - '.markdownlint.yaml'
+      - '.pre-commit-config.yaml'
+      - '.github/CODEOWNERS'
+      - '.github/pull_request_template.md'
+      - '.github/ISSUE_TEMPLATE/**'
+      - '.github/omnigent/**'
+      - '.github/scripts/**'
+      - '.github/workflows/ai-review.yml'
+      - '.github/workflows/disabled_*.yml'
+      - '.github/workflows/helm-chart-tests.yml'
+      - '.github/workflows/lint-check.yml'
+      - '.github/workflows/ucai-*.yml'
+      - '.github/workflows/upgrade-tests.yml'
       - '*.md'
   schedule:
     - cron: "0 6 * * *"
