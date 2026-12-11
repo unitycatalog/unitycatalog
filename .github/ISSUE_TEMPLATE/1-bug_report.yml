@@ -12,20 +12,20 @@ body:
   - type: dropdown
     attributes:
       label: Component
-      description: The same name as the title prefix. Client is the Java client; Python is the Python client and the AI library.
+      description: Matches the title prefix; pick Other if none fits. Client is the Java client; Python is the Python client and the AI library.
       options: [Server, Spark, Hadoop, Client, Python, UI, CLI, API, Helm, Docs, Build, Docker, Other]
     validations:
       required: true
   - type: textarea
     attributes:
       label: Describe the bug
-      description: What goes wrong, in a sentence or two.
+      description: In one sentence, what is wrong.
     validations:
       required: true
   - type: textarea
     attributes:
       label: Steps to reproduce
-      description: Commands, requests or code a maintainer can copy and run. Include the full error and stack trace.
+      description: Commands, requests or code a maintainer can copy and run.
       placeholder: |
         1. Start the server with ...
         2. Run `bin/uc table create ...`
@@ -35,7 +35,7 @@ body:
   - type: textarea
     attributes:
       label: Actual behavior
-      description: What happened, including the output or logs.
+      description: What happened, with the output and the full error and stack trace.
     validations:
       required: true
   - type: textarea

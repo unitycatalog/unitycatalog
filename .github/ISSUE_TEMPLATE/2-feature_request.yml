@@ -12,7 +12,7 @@ body:
   - type: dropdown
     attributes:
       label: Component
-      description: The same name as the title prefix. Client is the Java client; Python is the Python client and the AI library.
+      description: Matches the title prefix; pick Other if none fits. Client is the Java client; Python is the Python client and the AI library.
       options: [Server, Spark, Hadoop, Client, Python, UI, CLI, API, Helm, Docs, Build, Docker, Other]
     validations:
       required: true
