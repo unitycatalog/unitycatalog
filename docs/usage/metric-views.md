@@ -202,6 +202,14 @@ ORDER BY region;
     Measures must be read through the `measure(...)` function; selecting a measure column directly
     (for example `SELECT cnt_sum FROM ...`) is not supported.
 
+## Rename a metric view
+
+```sql
+ALTER VIEW unity.default.events_metrics RENAME TO unity.default.region_metrics;
+```
+
+A metric view can only be renamed within its catalog and schema. This needs Spark 4.2 or later.
+
 ## Drop a metric view
 
 ```sql
@@ -209,7 +217,3 @@ DROP VIEW unity.default.events_metrics;
 ```
 
 Use `DROP VIEW IF EXISTS` to make the drop a no-op when the view does not exist.
-
-!!! note "Rename is not supported yet"
-    Renaming a metric view (`ALTER VIEW ... RENAME TO`) is not supported yet and fails with an
-    `UnsupportedOperationException`.

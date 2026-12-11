@@ -31,6 +31,7 @@ import io.unitycatalog.client.model.ListTablesResponse;
 import io.unitycatalog.client.model.SchemaInfo;
 import io.unitycatalog.client.model.TableInfo;
 import io.unitycatalog.client.model.TableType;
+import io.unitycatalog.client.model.UpdateTable;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.Arrays;
@@ -39,6 +40,7 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.stream.Collectors;
+import java.util.stream.Stream;
 import org.apache.spark.sql.AnalysisException;
 import org.apache.spark.sql.Encoders;
 import org.apache.spark.sql.RowFactory;
@@ -65,8 +67,10 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.EnumSource;
+import org.junit.jupiter.params.provider.MethodSource;
 import org.junit.jupiter.params.provider.ValueSource;
 import scala.Option;
 import scala.jdk.javaapi.CollectionConverters;
@@ -804,11 +808,16 @@ public class UCProxySuite {
           .isInstanceOf(ApiException.class)
           .hasMessage("Empty namespaces are not supported: name a schema, as in catalog.schema");
     }
-    assertThatThrownBy(
-            () -> proxy.createTable(unqualified, columns, new Transform[0], PARQUET_AT_LOCATION))
-        .isInstanceOf(ApiException.class)
-        .hasMessage(
-            "Empty namespaces are not supported: name a schema for t1, as in catalog.schema.t1");
+    List<ThrowingCallable> identifierCalls =
+        List.of(
+            () -> proxy.createTable(unqualified, columns, new Transform[0], PARQUET_AT_LOCATION),
+            () -> proxy.renameTable(unqualified, Identifier.of(empty, "t2")));
+    for (ThrowingCallable call : identifierCalls) {
+      assertThatThrownBy(call)
+          .isInstanceOf(ApiException.class)
+          .hasMessage(
+              "Empty namespaces are not supported: name a schema for t1, as in catalog.schema.t1");
+    }
     verifyNoInteractions(mockTablesApi, mockSchemasApi);
   }
 
@@ -1149,6 +1158,89 @@ public class UCProxySuite {
     String location = dir.resolve("id" + id).toUri().toString();
     spark.sql("SELECT " + id + " AS id").write().parquet(location);
     return location;
+  }
+
+  // -- renameTable tests --
+
+  private static final Identifier RENAME_SOURCE = Identifier.of(NAMESPACE, "src");
+
+  // Each namespace is wrapped in Arguments: a bare String[] would be spread into one argument per
+  // element.
+  static Stream<Arguments> sameSchemaRenameTargetNamespaces() {
+    return Stream.of(
+            new String[0], new String[] {SCHEMA_NAME}, new String[] {CATALOG_NAME, SCHEMA_NAME})
+        .map(ns -> Arguments.of((Object) ns));
+  }
+
+  @ParameterizedTest
+  @MethodSource("sameSchemaRenameTargetNamespaces")
+  public void testRenameTableUpdatesNameInSameSchema(String[] namespace) throws Exception {
+    proxy.renameTable(RENAME_SOURCE, Identifier.of(namespace, "dst"));
+    verify(mockTablesApi)
+        .updateTable("test_catalog.test_schema.src", new UpdateTable().newName("dst"));
+  }
+
+  static Stream<Arguments> otherSchemaRenameTargetNamespaces() {
+    return Stream.of(
+            new String[] {"other_schema"},
+            new String[] {"other_catalog", SCHEMA_NAME},
+            new String[] {CATALOG_NAME, "other_schema"},
+            new String[] {CATALOG_NAME, SCHEMA_NAME, "x"})
+        .map(ns -> Arguments.of((Object) ns));
+  }
+
+  @ParameterizedTest
+  @MethodSource("otherSchemaRenameTargetNamespaces")
+  public void testRenameTableRejectsTargetInOtherCatalogOrSchema(String[] namespace) {
+    assertThatThrownBy(() -> proxy.renameTable(RENAME_SOURCE, Identifier.of(namespace, "dst")))
+        .isInstanceOf(UnsupportedOperationException.class)
+        .hasMessageContaining("another catalog or schema");
+    verifyNoInteractions(mockTablesApi);
+  }
+
+  // The message must name the table the error is about and not the other one. Spark versions differ
+  // in whether they quote the names, so match the bare names.
+  static Stream<Arguments> mappedRenameErrors() {
+    return Stream.of(
+        Arguments.of(notFound("TABLE_NOT_FOUND"), NoSuchTableException.class, "src", "dst"),
+        Arguments.of(
+            badRequest("{\"error_code\":\"TABLE_ALREADY_EXISTS\",\"message\":\"m\"}"),
+            TableAlreadyExistsException.class,
+            "dst",
+            "src"),
+        // A server from before `updateTable` supported `new_name`.
+        Arguments.of(
+            new ApiException(501, "Not Implemented"),
+            UnsupportedOperationException.class,
+            "not supported by this Unity Catalog server",
+            "src"));
+  }
+
+  @ParameterizedTest
+  @MethodSource("mappedRenameErrors")
+  public void testRenameTableMapsServerErrors(
+      ApiException serverError,
+      Class<? extends Throwable> expectedType,
+      String expectedMessage,
+      String unexpectedMessage)
+      throws Exception {
+    when(mockTablesApi.updateTable(any(), any())).thenThrow(serverError);
+    assertThatThrownBy(() -> proxy.renameTable(RENAME_SOURCE, Identifier.of(NAMESPACE, "dst")))
+        .isInstanceOf(expectedType)
+        .hasMessageContaining(expectedMessage)
+        .hasMessageNotContaining(unexpectedMessage)
+        // The server's error is kept, as the cause or, where Spark takes none, as suppressed.
+        .satisfiesAnyOf(
+            t -> assertThat(t.getCause()).isSameAs(serverError),
+            t -> assertThat(t.getSuppressed()).containsExactly(serverError));
+  }
+
+  @Test
+  public void testRenameTablePassesThroughOtherServerErrors() throws Exception {
+    ApiException denied = new ApiException(403, "Forbidden");
+    when(mockTablesApi.updateTable(any(), any())).thenThrow(denied);
+    assertThatThrownBy(() -> proxy.renameTable(RENAME_SOURCE, Identifier.of(NAMESPACE, "dst")))
+        .isSameAs(denied);
   }
 
   private static int readId(SparkSession spark, String tableName) {

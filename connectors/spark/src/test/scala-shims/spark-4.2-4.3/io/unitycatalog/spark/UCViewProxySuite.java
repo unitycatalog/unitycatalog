@@ -28,6 +28,7 @@ import io.unitycatalog.client.model.SchemaInfo;
 import io.unitycatalog.client.model.TableDependency;
 import io.unitycatalog.client.model.TableInfo;
 import io.unitycatalog.client.model.TableType;
+import io.unitycatalog.client.model.UpdateTable;
 import java.lang.reflect.Field;
 import java.util.List;
 import java.util.Map;
@@ -512,12 +513,44 @@ public class UCViewProxySuite {
   }
 
   @Test
-  public void testRenameViewThrowsUnsupportedOperation() throws Exception {
+  public void testRenameViewUpdatesNameInSameSchema() throws Exception {
+    proxyViews.renameView(Identifier.of(NAMESPACE, "mv1"), Identifier.of(NAMESPACE, "mv2"));
+    verify(mockTablesApi)
+        .updateTable("test_catalog.test_schema.mv1", new UpdateTable().newName("mv2"));
+  }
+
+  @Test
+  public void testRenameViewMapsServerErrors() throws Exception {
+    Identifier source = Identifier.of(NAMESPACE, "mv1");
+    Identifier target = Identifier.of(NAMESPACE, "mv2");
+    ApiException notFound = new ApiException(404, "Not Found");
+    ApiException alreadyExists =
+        new ApiException(
+            400,
+            "Bad Request",
+            null,
+            "{\"error_code\":\"TABLE_ALREADY_EXISTS\",\"message\":\"m\"}");
+    when(mockTablesApi.updateTable(any(), any())).thenThrow(notFound).thenThrow(alreadyExists);
+    // Spark's view exceptions take no cause, so the server's error is kept as suppressed.
+    assertThatThrownBy(() -> proxyViews.renameView(source, target))
+        .isInstanceOf(NoSuchViewException.class)
+        .hasMessageContaining("mv1")
+        .satisfies(t -> assertThat(t.getSuppressed()).containsExactly(notFound));
+    assertThatThrownBy(() -> proxyViews.renameView(source, target))
+        .isInstanceOf(ViewAlreadyExistsException.class)
+        .hasMessageContaining("mv2")
+        .satisfies(t -> assertThat(t.getSuppressed()).containsExactly(alreadyExists));
+  }
+
+  @Test
+  public void testRenameViewRejectsTargetInOtherSchema() {
     assertThatThrownBy(
             () ->
                 proxyViews.renameView(
-                    Identifier.of(NAMESPACE, "mv1"), Identifier.of(NAMESPACE, "mv2")))
-        .isInstanceOf(UnsupportedOperationException.class);
+                    Identifier.of(NAMESPACE, "mv1"), Identifier.of(new String[] {"other"}, "mv2")))
+        .isInstanceOf(UnsupportedOperationException.class)
+        .hasMessageContaining("another catalog or schema");
+    verifyNoInteractions(mockTablesApi);
   }
 
   @Test

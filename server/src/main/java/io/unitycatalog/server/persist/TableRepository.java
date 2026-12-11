@@ -1487,13 +1487,22 @@ public class TableRepository {
     return new ListTablesResponse().tables(result).nextPageToken(nextPageToken);
   }
 
-  /** Transfers ownership, validating view recipients against the locked table. */
+  /**
+   * Transfers ownership, validating view recipients against the locked table, and renames the table
+   * within its schema, in one transaction. A rename to the current name is a no-op, as in {@link
+   * #renameTable(String, String, String, String)}.
+   */
   public TableInfo updateTable(
       String fullName,
       UpdateTable updateTable,
       boolean canTransferViewToRecipient,
       Runnable beforeCommit) {
     String[] parts = ValidationUtils.splitFullName(fullName, 3, "Invalid table name: " + fullName);
+    String newName = updateTable.getNewName();
+    if (newName != null) {
+      ValidationUtils.validateSqlObjectName(newName);
+    }
+    boolean isRename = newName != null && !newName.equals(parts[2]);
     return TransactionManager.executeWithTransaction(
         sessionFactory,
         session -> {
@@ -1503,25 +1512,34 @@ public class TableRepository {
           if (dao == null) {
             throw new BaseException(ErrorCode.TABLE_NOT_FOUND, "Table not found: " + fullName);
           }
-          String owner =
-              repositories
-                  .getOwnershipRepository()
-                  .updateOwner(session, dao, updateTable.getOwner(), beforeCommit);
-          if (RepositoryUtils.isViewLike(dao.getType()) && !canTransferViewToRecipient) {
-            throw new BaseException(
-                ErrorCode.PERMISSION_DENIED,
-                "Only a metastore admin can transfer a view, function, or model to another user.");
+          if (updateTable.getOwner() != null) {
+            String owner =
+                repositories
+                    .getOwnershipRepository()
+                    .updateOwner(session, dao, updateTable.getOwner(), beforeCommit);
+            if (RepositoryUtils.isViewLike(dao.getType()) && !canTransferViewToRecipient) {
+              throw new BaseException(
+                  ErrorCode.PERMISSION_DENIED,
+                  "Only a metastore admin can transfer a view, function, or model to another"
+                      + " user.");
+            }
+            dao.setOwner(owner);
           }
-          dao.setOwner(owner);
-          dao.setUpdatedAt(new Date());
-          dao.setUpdatedBy(IdentityUtils.findPrincipalEmailAddress());
+          if (isRename) {
+            requireTableNameAvailable(session, schemaId, newName);
+            dao.setName(newName);
+          }
+          if (updateTable.getOwner() != null || isRename) {
+            dao.setUpdatedAt(new Date());
+            dao.setUpdatedBy(IdentityUtils.findPrincipalEmailAddress());
+          }
           TableInfo result = dao.toTableInfo(true, parts[0], parts[1]);
           RepositoryUtils.attachDependencies(
               result, dao, session, repositories.getDependencyRepository());
           return RepositoryUtils.attachProperties(
               result, TableInfo::setProperties, result.getTableId(), Constants.TABLE, session);
         },
-        "Failed to update table owner",
+        "Failed to update table " + fullName,
         /* readOnly= */ false,
         Optional.of(TRANSACTION_READ_COMMITTED));
   }
@@ -1742,10 +1760,7 @@ public class TableRepository {
           if (table.equals(newName)) {
             return null;
           }
-          if (findBySchemaIdAndName(session, schemaId, newName) != null) {
-            throw new BaseException(
-                ErrorCode.TABLE_ALREADY_EXISTS, "Table already exists: " + newName);
-          }
+          requireTableNameAvailable(session, schemaId, newName);
           tableInfoDAO.setName(newName);
           tableInfoDAO.setUpdatedAt(new Date());
           tableInfoDAO.setUpdatedBy(callerId);
@@ -1754,5 +1769,11 @@ public class TableRepository {
         },
         "Failed to rename table " + catalog + "." + schema + "." + table,
         /* readOnly= */ false);
+  }
+
+  private void requireTableNameAvailable(Session session, UUID schemaId, String name) {
+    if (findBySchemaIdAndName(session, schemaId, name) != null) {
+      throw new BaseException(ErrorCode.TABLE_ALREADY_EXISTS, "Table already exists: " + name);
+    }
   }
 }
