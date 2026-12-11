@@ -61,6 +61,7 @@ import java.util.Objects;
 import java.util.Optional;
 import java.util.UUID;
 import java.util.function.Consumer;
+import java.util.function.Supplier;
 import java.util.stream.Collectors;
 import org.apache.commons.lang3.tuple.Pair;
 import org.hibernate.Session;
@@ -1480,9 +1481,16 @@ public class TableRepository {
               isRename
                   ? schemas.lockSchemaIdOrThrow(session, parts[0], parts[1])
                   : schemas.getSchemaIdOrThrow(session, parts[0], parts[1]);
-          TableInfoDAO dao = findBySchemaIdAndName(session, schemaId, parts[2]);
+          Supplier<BaseException> notFound =
+              () -> new BaseException(ErrorCode.TABLE_NOT_FOUND, "Table not found: " + fullName);
+          // A rename locks the row, so a drop that commits first makes it TABLE_NOT_FOUND rather
+          // than an update of a row that is gone.
+          TableInfoDAO dao =
+              isRename
+                  ? lockTable(session, schemaId, parts[2], notFound)
+                  : findBySchemaIdAndName(session, schemaId, parts[2]);
           if (dao == null) {
-            throw new BaseException(ErrorCode.TABLE_NOT_FOUND, "Table not found: " + fullName);
+            throw notFound.get();
           }
           if (updateTable.getOwner() != null) {
             String owner =
@@ -1641,21 +1649,10 @@ public class TableRepository {
       String tableName,
       Consumer<TableInfoDAO> check,
       boolean shouldCleanUpStorageAndCommits) {
-    TableInfoDAO found = findBySchemaIdAndName(session, schemaId, tableName);
-    if (found == null) {
-      throw tableNotFound(tableName);
-    }
-    Map<String, Object> key = Map.of("name", tableName);
     // A commit rewrites the table's columns under this lock; waiting for it lets the column delete
     // below see the rows the commit wrote.
     TableInfoDAO tableInfoDAO =
-        RepositoryUtils.lockByKey(
-            session,
-            TableInfoDAO.class,
-            found.getId(),
-            key,
-            "table " + tableName,
-            () -> tableNotFound(tableName));
+        lockTable(session, schemaId, tableName, () -> tableNotFound(tableName));
     check.accept(tableInfoDAO);
     if (shouldCleanUpStorageAndCommits
         && TableType.MANAGED.getValue().equals(tableInfoDAO.getType())) {
@@ -1687,8 +1684,29 @@ public class TableRepository {
         .createMutationQuery("delete from ColumnInfoDAO where table.id = :id")
         .setParameter("id", tableInfoDAO.getId())
         .executeUpdate();
-    RepositoryUtils.deleteByKey(session, tableInfoDAO, key, () -> tableNotFound(tableName));
+    RepositoryUtils.deleteByKey(
+        session, tableInfoDAO, Map.of("name", tableName), () -> tableNotFound(tableName));
     return tableInfoDAO;
+  }
+
+  /**
+   * Reads the table {@code tableName} in the schema with a write lock on its row until the
+   * transaction ends, or throws {@code notFound} if it is absent or was dropped or renamed while
+   * the lock was waited for. Lock order: the schema row, if needed, before this lock.
+   */
+  private TableInfoDAO lockTable(
+      Session session, UUID schemaId, String tableName, Supplier<BaseException> notFound) {
+    TableInfoDAO found = findBySchemaIdAndName(session, schemaId, tableName);
+    if (found == null) {
+      throw notFound.get();
+    }
+    return RepositoryUtils.lockByKey(
+        session,
+        TableInfoDAO.class,
+        found.getId(),
+        Map.of("name", tableName),
+        "table " + tableName,
+        notFound);
   }
 
   private static BaseException tableNotFound(String tableName) {

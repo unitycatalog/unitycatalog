@@ -22,6 +22,7 @@ import io.unitycatalog.server.model.CreateTable;
 import io.unitycatalog.server.model.TableType;
 import io.unitycatalog.server.model.UpdateTable;
 import io.unitycatalog.server.observability.UnityCatalogMetrics;
+import io.unitycatalog.server.persist.dao.SchemaInfoDAO;
 import io.unitycatalog.server.testdatabase.SupportedDatabase;
 import io.unitycatalog.server.testdatabase.TempDatabase;
 import io.unitycatalog.server.testdatabase.TestDatabase;
@@ -37,6 +38,7 @@ import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import org.hibernate.Session;
 import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 
@@ -94,29 +96,7 @@ class TableNameRaceTest {
         new TableRepository(
             pausing, testDatabase.sessionFactory(), serverProperties, UnityCatalogMetrics.noop());
     // Waits for the paused create well past any slow runner, rather than H2's short default.
-    TableRepository tables = tablesWithLockTimeout(30_000);
-    Callable<Object> racingChange =
-        switch (change) {
-          case "create" -> () -> inRequest(HttpMethod.POST, () -> createView(tables, "t"));
-          case "rename" ->
-              () ->
-                  inRequest(
-                      HttpMethod.POST,
-                      () -> {
-                        tables.renameTable(CATALOG, SCHEMA, "src", "t");
-                        return null;
-                      });
-          default ->
-              () ->
-                  inRequest(
-                      HttpMethod.PATCH,
-                      () ->
-                          tables.updateTable(
-                              CATALOG + "." + SCHEMA + ".src",
-                              new UpdateTable().newName("t"),
-                              /* canTransferViewToRecipient= */ true,
-                              () -> {}));
-        };
+    Callable<Object> racingChange = racingChange(change, tablesWithLockTimeout(30_000));
 
     ExecutorService executor = Executors.newFixedThreadPool(2);
     try {
@@ -139,6 +119,67 @@ class TableNameRaceTest {
       resume.countDown();
       executor.shutdownNow();
     }
+  }
+
+  /**
+   * A create or rename that waits for the schema lock while the schema is renamed is refused,
+   * rather than writing a table into the renamed schema.
+   */
+  @ParameterizedTest
+  @ValueSource(strings = {"create", "rename", "updateTable"})
+  void changeWaitingForASchemaRenameIsRefused(String change) throws Exception {
+    UUID schemaId = repositories.getSchemaRepository().getSchemaIdOrThrow(CATALOG, SCHEMA);
+    Callable<Object> racing = racingChange(change, tablesWithLockTimeout(30_000));
+    assertThatThrownBy(
+            () ->
+                testDatabase.runBlockedByHeldWrite(
+                    s ->
+                        TestDatabase.setColumn(s, SchemaInfoDAO.class, schemaId, "name", "renamed"),
+                    racing))
+        .isInstanceOf(BaseException.class)
+        .extracting(e -> ((BaseException) e).getErrorCode())
+        .isEqualTo(ErrorCode.SCHEMA_NOT_FOUND);
+    assertThat(tableNames()).containsExactly("src");
+  }
+
+  /** A rename through {@code updateTable} that waits for a drop of its table finds no table. */
+  @Test
+  void updateTableRenameWaitingForADropIsNotFound() throws Exception {
+    UUID schemaId = repositories.getSchemaRepository().getSchemaIdOrThrow(CATALOG, SCHEMA);
+    Callable<Object> racing = racingChange("updateTable", tablesWithLockTimeout(30_000));
+    assertThatThrownBy(
+            () ->
+                testDatabase.runBlockedByHeldWrite(
+                    s -> repositories.getTableRepository().deleteTable(s, schemaId, "src"), racing))
+        .isInstanceOf(BaseException.class)
+        .extracting(e -> ((BaseException) e).getErrorCode())
+        .isEqualTo(ErrorCode.TABLE_NOT_FOUND);
+    assertThat(tableNames()).isEmpty();
+  }
+
+  /** Creates {@code t}, or renames {@code src} to {@code t}, in a request. */
+  private static Callable<Object> racingChange(String change, TableRepository tables) {
+    return switch (change) {
+      case "create" -> () -> inRequest(HttpMethod.POST, () -> createView(tables, "t"));
+      case "rename" ->
+          () ->
+              inRequest(
+                  HttpMethod.POST,
+                  () -> {
+                    tables.renameTable(CATALOG, SCHEMA, "src", "t");
+                    return null;
+                  });
+      default ->
+          () ->
+              inRequest(
+                  HttpMethod.PATCH,
+                  () ->
+                      tables.updateTable(
+                          CATALOG + "." + SCHEMA + ".src",
+                          new UpdateTable().newName("t"),
+                          /* canTransferViewToRecipient= */ true,
+                          () -> {}));
+    };
   }
 
   private List<String> tableNames() {

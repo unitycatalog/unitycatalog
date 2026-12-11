@@ -151,17 +151,30 @@ public class SchemaRepository {
   public UUID lockSchemaIdOrThrow(Session session, String catalogName, String schemaName) {
     RepositoryUtils.CatalogAndSchemaDao names =
         RepositoryUtils.getCatalogAndSchemaDaoOrThrow(session, catalogName, schemaName);
-    return RepositoryUtils.lockByKey(
+    return lockSchema(
             session,
-            SchemaInfoDAO.class,
+            names.catalogInfoDAO().getId(),
             names.schemaInfoDAO().getId(),
-            Map.of("catalogId", names.catalogInfoDAO().getId(), "name", schemaName),
-            "schema '" + catalogName + "." + schemaName + "'",
-            () ->
-                new BaseException(
-                    ErrorCode.SCHEMA_NOT_FOUND,
-                    "Schema not found: " + catalogName + "." + schemaName))
+            catalogName,
+            schemaName)
         .getId();
+  }
+
+  /**
+   * Locks the schema row {@code schemaId} if it still has the given catalog and name, else throws
+   * {@code SCHEMA_NOT_FOUND}.
+   */
+  private static SchemaInfoDAO lockSchema(
+      Session session, UUID catalogId, UUID schemaId, String catalogName, String schemaName) {
+    return RepositoryUtils.lockByKey(
+        session,
+        SchemaInfoDAO.class,
+        schemaId,
+        Map.of("catalogId", catalogId, "name", schemaName),
+        "schema '" + catalogName + "." + schemaName + "'",
+        () ->
+            new BaseException(
+                ErrorCode.SCHEMA_NOT_FOUND, "Schema not found: " + catalogName + "." + schemaName));
   }
 
   /**
@@ -562,17 +575,7 @@ public class SchemaRepository {
         "catalog '" + catalogName + "'",
         () -> new BaseException(ErrorCode.CATALOG_NOT_FOUND, "Catalog not found: " + catalogName));
     SchemaInfoDAO schemaInfo = getSchemaDaoOrThrow(session, catalogId, catalogName, schemaName);
-    schemaInfo =
-        RepositoryUtils.lockByKey(
-            session,
-            SchemaInfoDAO.class,
-            schemaInfo.getId(),
-            Map.of("catalogId", catalogId, "name", schemaName),
-            "schema '" + catalogName + "." + schemaName + "'",
-            () ->
-                new BaseException(
-                    ErrorCode.SCHEMA_NOT_FOUND,
-                    "Schema not found: " + catalogName + "." + schemaName));
+    schemaInfo = lockSchema(session, catalogId, schemaInfo.getId(), catalogName, schemaName);
     UUID schemaId = schemaInfo.getId();
     List<DeletedResource> deleted = new ArrayList<>();
     deleted.addAll(deleteChildTables(session, schemaId, catalogName, schemaName, force));
