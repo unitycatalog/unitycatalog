@@ -44,7 +44,6 @@ import io.unitycatalog.server.service.credential.CloudCredentialVendor;
 import io.unitycatalog.server.service.credential.CredentialContext;
 import io.unitycatalog.server.service.iceberg.MetadataService;
 import io.unitycatalog.server.service.iceberg.TableConfigService;
-import io.unitycatalog.server.testdatabase.SupportedDatabase;
 import io.unitycatalog.server.testdatabase.TempDatabase;
 import io.unitycatalog.server.testdatabase.TestDatabase;
 import io.unitycatalog.server.utils.NormalizedURL;
@@ -746,17 +745,7 @@ class ManagedTableCleanupTaskTest {
    * on MySQL, its minimum).
    */
   private Repositories impatientRepositories() {
-    Properties impatient = testDatabase.hibernateProperties();
-    impatient.setProperty("hibernate.hbm2ddl.auto", "none");
-    // Set on the URL, not with SET: a PostgreSQL SET is undone when its transaction rolls back.
-    impatient.setProperty(
-        "hibernate.connection.url",
-        testDatabase.jdbcUrl()
-            + switch (SupportedDatabase.selected()) {
-              case H2 -> ";LOCK_TIMEOUT=50";
-              case POSTGRES_18 -> "?options=-c%20lock_timeout%3D50";
-              case MYSQL_8 -> "?sessionVariables=innodb_lock_wait_timeout=1";
-            });
+    Properties impatient = testDatabase.hibernatePropertiesWithLockTimeout(50);
     return StorageCleanupTestSupport.auditedRepositories(
         testDatabase.openHibernateConfigurator(impatient).getSessionFactory(), serverProperties);
   }

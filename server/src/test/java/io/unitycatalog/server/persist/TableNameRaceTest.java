@@ -2,7 +2,6 @@ package io.unitycatalog.server.persist;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
-import static org.assertj.core.api.Assertions.fail;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doReturn;
@@ -23,7 +22,6 @@ import io.unitycatalog.server.model.TableType;
 import io.unitycatalog.server.model.UpdateTable;
 import io.unitycatalog.server.observability.UnityCatalogMetrics;
 import io.unitycatalog.server.persist.dao.SchemaInfoDAO;
-import io.unitycatalog.server.testdatabase.SupportedDatabase;
 import io.unitycatalog.server.testdatabase.TempDatabase;
 import io.unitycatalog.server.testdatabase.TestDatabase;
 import io.unitycatalog.server.utils.ServerProperties;
@@ -104,7 +102,7 @@ class TableNameRaceTest {
           executor.submit(() -> inRequest(HttpMethod.POST, () -> createView(pausedTables, "t")));
       assertThat(paused.await(30, TimeUnit.SECONDS)).isTrue();
       Future<Object> racing = executor.submit(racingChange);
-      awaitLockWaitOrDone(racing);
+      testDatabase.awaitLockWaitOrDone(racing);
       resume.countDown();
 
       first.get(30, TimeUnit.SECONDS);
@@ -189,31 +187,12 @@ class TableNameRaceTest {
   }
 
   private TableRepository tablesWithLockTimeout(int millis) {
-    Properties properties = testDatabase.hibernateProperties();
-    properties.setProperty(
-        "hibernate.connection.url",
-        testDatabase.jdbcUrl()
-            + switch (SupportedDatabase.selected()) {
-              case H2 -> ";LOCK_TIMEOUT=" + millis;
-              case POSTGRES_18 -> "?options=-c%20lock_timeout%3D" + millis;
-              case MYSQL_8 -> "?sessionVariables=innodb_lock_wait_timeout=" + (millis + 999) / 1000;
-            });
+    Properties properties = testDatabase.hibernatePropertiesWithLockTimeout(millis);
     return new TableRepository(
         repositories,
         testDatabase.openHibernateConfigurator(properties).getSessionFactory(),
         serverProperties,
         UnityCatalogMetrics.noop());
-  }
-
-  /** Waits until the racing change finished or waits for a lock another transaction holds. */
-  private void awaitLockWaitOrDone(Future<?> racing) throws InterruptedException {
-    long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(30);
-    while (!racing.isDone() && !testDatabase.hasLockWaiter()) {
-      if (System.nanoTime() > deadline) {
-        fail("The racing change neither finished nor waited for a lock");
-      }
-      Thread.sleep(100);
-    }
   }
 
   private static Object createView(TableRepository tables, String name) {

@@ -53,7 +53,6 @@ import io.unitycatalog.server.persist.model.Privileges;
 import io.unitycatalog.server.persist.utils.HibernateConfigurator;
 import io.unitycatalog.server.service.CatalogService;
 import io.unitycatalog.server.service.TableService;
-import io.unitycatalog.server.testdatabase.SupportedDatabase;
 import io.unitycatalog.server.testdatabase.TestDatabase;
 import io.unitycatalog.server.testdatabase.TestDatabases;
 import io.unitycatalog.server.utils.Constants;
@@ -775,16 +774,7 @@ public class OwnershipRepositoryTest {
   @ParameterizedTest
   @ValueSource(booleans = {false, true})
   void transferLockTimeoutIsUnavailableAndRollsBack(boolean policyLock) {
-    Properties impatient = database.hibernateProperties();
-    impatient.setProperty("hibernate.hbm2ddl.auto", "none");
-    impatient.setProperty(
-        "hibernate.connection.url",
-        database.jdbcUrl()
-            + switch (SupportedDatabase.selected()) {
-              case H2 -> ";LOCK_TIMEOUT=50";
-              case POSTGRES_18 -> "?options=-c%20lock_timeout%3D50";
-              case MYSQL_8 -> "?sessionVariables=innodb_lock_wait_timeout=1";
-            });
+    Properties impatient = database.hibernatePropertiesWithLockTimeout(50);
     CatalogRepository updates =
         new CatalogRepository(
             repositories, database.openHibernateConfigurator(impatient).getSessionFactory());
