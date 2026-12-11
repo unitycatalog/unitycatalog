@@ -315,7 +315,7 @@ public class IcebergRestCatalogServiceTest {
               assertThat(failure)
                   .hasMessageContaining(
                       suffix.contains("?") || suffix.contains("#")
-                          ? "must not contain a query or a fragment"
+                          ? "Unsupported path"
                           : "canonical cloud object path");
             });
     verifyNoInteractions(metadataService, tableConfigService);
