@@ -1051,6 +1051,8 @@ public final class SchemaMigrator implements AutoCloseable {
     while (checkMatcher.find()) {
       checkConstraints.add(checkMatcher.group(1).toLowerCase(Locale.ROOT));
     }
+    // The tables the schema check reads.
+    Set<String> schemaTables = tableNamesLowerCase();
     String sql =
         switch (kind) {
           case H2 ->
@@ -1092,9 +1094,10 @@ public final class SchemaMigrator implements AutoCloseable {
         String name = rs.getString(2).toLowerCase(Locale.ROOT);
         String table = rs.getString(3);
         // Unity Catalog's only: a uc_* or os_* table, or an index or constraint on one. A view or a
-        // sequence has no owning table and is never skipped.
+        // sequence has no owning table and is never skipped, and neither is an object on a table
+        // that the schema check doesn't read, such as a partitioned table on PostgreSQL.
         String owner = table != null ? table : holder.equals("table") ? name : "";
-        if (isUnityCatalogTable(owner)) {
+        if (isUnityCatalogTable(owner) && schemaTables.contains(owner.toLowerCase(Locale.ROOT))) {
           continue; // Unity Catalog's own: the schema check covers it
         }
         boolean taken =
