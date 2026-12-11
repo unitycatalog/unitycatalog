@@ -132,24 +132,25 @@ final class OldServer {
    * The repository an older release's {@code build/sbt} should fetch its sbt launcher from, or
    * {@code null} to leave it alone. Releases from before the launcher moved to the Maven Central
    * mirror on GCS fetch it from repo1.maven.org, which rate-limits CI runners (HTTP 429), so they
-   * get the repository today's {@code build/sbt} uses: {@code MAVEN_PROXY_URL} when set, else the
-   * GCS mirror. Their script appends the path directly, so the URL ends with a slash. A non-empty
-   * {@code DEFAULT_ARTIFACT_REPOSITORY} is kept (their script treats an empty one as unset), and a
-   * release without {@code build/sbt-launch-lib.bash} is left alone.
+   * get the repository today's {@code build/sbt} uses: a non-empty {@code
+   * DEFAULT_ARTIFACT_REPOSITORY} (their script treats an empty one as unset), else {@code
+   * MAVEN_PROXY_URL} when set, else the GCS mirror. Their script appends the path directly, so the
+   * URL ends with a slash. A release without {@code build/sbt-launch-lib.bash} is left alone.
    */
   private static String oldLauncherRepository(Path source) throws IOException {
     Path launcher = source.resolve("build/sbt-launch-lib.bash");
-    String explicit = System.getenv("DEFAULT_ARTIFACT_REPOSITORY");
-    if ((explicit != null && !explicit.isEmpty())
-        || !Files.exists(launcher)
+    if (!Files.exists(launcher)
         || Files.readString(launcher).contains("storage-download.googleapis.com")) {
       return null;
     }
+    String explicit = System.getenv("DEFAULT_ARTIFACT_REPOSITORY");
     String proxy = System.getenv("MAVEN_PROXY_URL");
     String repository =
-        proxy != null && !proxy.isBlank()
-            ? proxy
-            : "https://maven-central.storage-download.googleapis.com/maven2";
+        explicit != null && !explicit.isEmpty()
+            ? explicit
+            : proxy != null && !proxy.isBlank()
+                ? proxy
+                : "https://maven-central.storage-download.googleapis.com/maven2";
     return repository.endsWith("/") ? repository : repository + "/";
   }
 
