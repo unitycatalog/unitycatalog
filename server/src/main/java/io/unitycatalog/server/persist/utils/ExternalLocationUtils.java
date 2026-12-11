@@ -468,6 +468,37 @@ public class ExternalLocationUtils {
             });
   }
 
+  /**
+   * Names the S3-compatible storage settings that credential vending returns for a path, so a
+   * caller can tell when they changed while the path stayed the same.
+   *
+   * @param session the session to read with
+   * @param url a storage path
+   * @return for a path on S3-compatible storage, a value that changes with its external location's
+   *     endpoint or path style, with the location's credential, and with that credential's stored
+   *     payload (its key pair, role or STS endpoint); empty for other storage
+   * @throws BaseException with INTERNAL if multiple external locations cover the path
+   */
+  public static Optional<String> getS3CompatibleStorageVersion(Session session, NormalizedURL url) {
+    if (UriScheme.fromURI(url.toUri()) != UriScheme.S3) {
+      return Optional.empty();
+    }
+    // A stored endpoint is what makes a location S3-compatible, with or without its credential.
+    return getExternalLocationForPath(session, url)
+        .filter(location -> location.getEndpoint() != null)
+        .map(
+            location ->
+                String.join(
+                    "\n",
+                    location.getEndpoint(),
+                    String.valueOf(location.getS3PathStyleAccess()),
+                    String.valueOf(location.getCredentialId()),
+                    Optional.ofNullable(
+                            session.get(CredentialDAO.class, location.getCredentialId()))
+                        .map(CredentialDAO::getCredentialFingerprint)
+                        .orElse("")));
+  }
+
   private static Optional<ExternalLocationDAO> getExternalLocationForPath(
       Session session, NormalizedURL url) {
     // Get the external location

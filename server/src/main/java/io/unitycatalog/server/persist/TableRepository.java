@@ -97,12 +97,27 @@ public class TableRepository {
    */
   public record TableStorageLocationInfo(NormalizedURL url, TableType tableType) {}
 
-  /** Detached catalog state needed to load or commit an Iceberg metadata file. */
+  /**
+   * Detached catalog state needed to load or commit an Iceberg metadata file.
+   *
+   * @param s3CompatibleStorageVersion for a table on S3-compatible storage, {@link
+   *     ExternalLocationUtils#getS3CompatibleStorageVersion} of its location, read with the table;
+   *     empty for other storage
+   */
   public record IcebergTableState(
       UUID tableId,
       DataSourceFormat dataSourceFormat,
       String metadataLocation,
-      String storageLocation) {}
+      String storageLocation,
+      Optional<String> s3CompatibleStorageVersion) {
+    public IcebergTableState(
+        UUID tableId,
+        DataSourceFormat dataSourceFormat,
+        String metadataLocation,
+        String storageLocation) {
+      this(tableId, dataSourceFormat, metadataLocation, storageLocation, Optional.empty());
+    }
+  }
 
   /**
    * Retrieves the storage location for a table or staging table by its ID, plus the table type.
@@ -715,7 +730,12 @@ public class TableRepository {
                   ? null
                   : DataSourceFormat.fromValue(dao.getDataSourceFormat());
           return new IcebergTableState(
-              dao.getId(), dataSourceFormat, dao.getIcebergMetadataLocation(), dao.getUrl());
+              dao.getId(),
+              dataSourceFormat,
+              dao.getIcebergMetadataLocation(),
+              dao.getUrl(),
+              ExternalLocationUtils.getS3CompatibleStorageVersion(
+                  session, NormalizedURL.from(dao.getUrl())));
         },
         "Failed to load Iceberg table state for " + fullName,
         /* readOnly= */ true);

@@ -8,14 +8,18 @@ import static org.assertj.core.api.Assertions.catchThrowable;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.clearInvocations;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
+import com.linecorp.armeria.common.HttpHeaderNames;
+import com.linecorp.armeria.common.HttpHeaders;
 import com.linecorp.armeria.common.HttpMethod;
 import com.linecorp.armeria.common.HttpRequest;
 import com.linecorp.armeria.server.ServiceRequestContext;
@@ -42,6 +46,7 @@ import io.unitycatalog.server.service.iceberg.MetadataService;
 import io.unitycatalog.server.service.iceberg.TableConfigService;
 import io.unitycatalog.server.utils.NormalizedURL;
 import io.unitycatalog.server.utils.ServerProperties;
+import io.unitycatalog.server.utils.ServerProperties.S3CompatibleStaticKeyVending;
 import io.unitycatalog.server.utils.TestUtils;
 import java.util.ArrayList;
 import java.util.List;
@@ -908,6 +913,68 @@ public class IcebergRestCatalogServiceTest {
     assertThat(staged.properties()).containsEntry("k", "v");
     assertThat(staged.schema().asStruct()).isEqualTo(SCHEMA.asStruct());
     verify(metadataService).prepareTableLocation(staged, NormalizedURL.from(stagingLocation));
+  }
+
+  @Test
+  public void loadTableETagFollowsS3CompatibleStorageSettings() {
+    UUID principalId = UUID.randomUUID();
+    UUID tableId = UUID.randomUUID();
+    when(userRepository.findPrincipalId()).thenReturn(principalId);
+    when(authorizer.authorize(principalId, SecurableType.TABLE, tableId, Privileges.OWNER))
+        .thenReturn(true);
+    when(metadataService.readTableMetadata(any(), any()))
+        .thenReturn(
+            TableMetadata.newTableMetadata(
+                SCHEMA, PartitionSpec.unpartitioned(), TABLE_LOCATION, Map.of()));
+    when(tableConfigService.getTableConfig(any(), any(), any())).thenReturn(Map.of());
+    when(serverProperties.getS3CompatibleStaticKeyVending())
+        .thenReturn(S3CompatibleStaticKeyVending.ENDPOINT_ONLY);
+    String held = loadTableETag(tableId, Optional.of("storage-1"), Optional.empty());
+
+    // A caller holding the tag is answered without vending credentials or reading the metadata.
+    clearInvocations(tableConfigService, metadataService);
+    assertThat(loadTableETag(tableId, Optional.of("storage-1"), Optional.of(held))).isEqualTo(held);
+    verifyNoInteractions(tableConfigService, metadataService);
+
+    // The storage's settings changed, or the server now vends its key pair: the response's config
+    // differs for the same metadata, so the held tag gets the full response under a new tag.
+    assertThat(loadTableETag(tableId, Optional.of("storage-2"), Optional.of(held)))
+        .isNotEqualTo(held);
+    when(serverProperties.getS3CompatibleStaticKeyVending())
+        .thenReturn(S3CompatibleStaticKeyVending.STATIC_KEY);
+    assertThat(loadTableETag(tableId, Optional.of("storage-1"), Optional.of(held)))
+        .isNotEqualTo(held);
+    verify(tableConfigService, times(2)).getTableConfig(any(), any(), any());
+
+    // Other storage has no such settings, so the vending mode is not part of its tag.
+    String other = loadTableETag(tableId, Optional.empty(), Optional.empty());
+    assertThat(other).isNotEqualTo(held);
+    when(serverProperties.getS3CompatibleStaticKeyVending())
+        .thenReturn(S3CompatibleStaticKeyVending.ENDPOINT_ONLY);
+    assertThat(loadTableETag(tableId, Optional.empty(), Optional.empty())).isEqualTo(other);
+  }
+
+  /**
+   * @param s3CompatibleStorageVersion what the table's state reports for its storage
+   * @param heldETag the tag the caller sends in {@code If-None-Match}, if any
+   * @return the tag of the response, which is a 304 exactly when it equals {@code heldETag}
+   */
+  private String loadTableETag(
+      UUID tableId, Optional<String> s3CompatibleStorageVersion, Optional<String> heldETag) {
+    when(tableRepository.getIcebergTableState("cat", "ns", "tbl"))
+        .thenReturn(
+            new TableRepository.IcebergTableState(
+                tableId,
+                DataSourceFormat.ICEBERG,
+                TABLE_LOCATION + "/metadata/00001.metadata.json",
+                TABLE_LOCATION,
+                s3CompatibleStorageVersion));
+    HttpHeaders headers =
+        service.loadTable("cat", "ns", "tbl", Optional.empty(), heldETag).headers();
+    String etag = headers.get(HttpHeaderNames.ETAG);
+    assertThat(headers.get(HttpHeaderNames.STATUS))
+        .isEqualTo(Optional.of(etag).equals(heldETag) ? "304" : "200");
+    return etag;
   }
 
   @Test

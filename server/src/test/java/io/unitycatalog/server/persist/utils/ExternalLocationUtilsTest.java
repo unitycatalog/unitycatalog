@@ -38,6 +38,7 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.Properties;
 import java.util.UUID;
+import java.util.function.Consumer;
 import org.hibernate.Session;
 import org.hibernate.SessionFactory;
 import org.hibernate.query.Query;
@@ -1170,6 +1171,93 @@ public class ExternalLocationUtilsTest {
                 .credential()
                 .getName())
         .isEqualTo("after");
+  }
+
+  @Test
+  public void testS3CompatibleStorageVersionFollowsTheLocationAndItsCredential() {
+    UUID credentialId = UUID.randomUUID();
+    UUID locationId = UUID.randomUUID();
+    session.beginTransaction();
+    session.persist(
+        CredentialDAO.builder()
+            .id(credentialId)
+            .name("compat")
+            .credentialType(CredentialDAO.CredentialType.S3_COMPATIBLE)
+            .credential("{\"access_key_id\":\"key-1\"}")
+            .purpose(CredentialPurpose.STORAGE)
+            .createdAt(new Date())
+            .build());
+    session.persist(
+        ExternalLocationDAO.builder()
+            .id(locationId)
+            .name("compat_location")
+            .url("s3://compat/external")
+            .credentialId(credentialId)
+            .endpoint("https://storage.example.com")
+            .pathStyleAccess(true)
+            .build());
+    // Other storage has no version: AWS S3 behind a location, and paths no location covers.
+    session.persist(
+        ExternalLocationDAO.builder()
+            .id(UUID.randomUUID())
+            .name("aws_location")
+            .url("s3://aws/external")
+            .credentialId(createCredential())
+            .build());
+    session.getTransaction().commit();
+    for (String other : List.of("s3://aws/external/t", "s3://uncovered/t", "file:///tmp/t")) {
+      assertThat(storageVersion(other)).as(other).isEmpty();
+    }
+
+    NormalizedURL table = NormalizedURL.from("s3://compat/external/t");
+    String version = storageVersion(table.toString()).orElseThrow();
+    // A change that vending does not return keeps the version.
+    updateInTransaction(CredentialDAO.class, credentialId, dao -> dao.setComment("rotated soon"));
+    assertThat(storageVersion(table.toString())).contains(version);
+
+    // Each setting that vending returns for the path changes it.
+    List<Runnable> changes =
+        List.of(
+            // A rotated key pair, as an update of the credential stores it.
+            () ->
+                updateInTransaction(
+                    CredentialDAO.class,
+                    credentialId,
+                    dao ->
+                        session
+                            .createMutationQuery(
+                                "UPDATE CredentialDAO SET credential = :payload WHERE id = :id")
+                            .setParameter("payload", "{\"access_key_id\":\"key-2\"}")
+                            .setParameter("id", credentialId)
+                            .executeUpdate()),
+            () ->
+                updateInTransaction(
+                    ExternalLocationDAO.class,
+                    locationId,
+                    dao -> dao.setEndpoint("https://moved.example.com")),
+            () ->
+                updateInTransaction(
+                    ExternalLocationDAO.class, locationId, dao -> dao.setPathStyleAccess(false)),
+            // A location whose credential was force-deleted still has a version.
+            () ->
+                updateInTransaction(CredentialDAO.class, credentialId, dao -> session.remove(dao)));
+    for (Runnable change : changes) {
+      change.run();
+      String changed = storageVersion(table.toString()).orElseThrow();
+      assertThat(changed).isNotEqualTo(version);
+      version = changed;
+    }
+  }
+
+  private Optional<String> storageVersion(String url) {
+    session.clear();
+    return ExternalLocationUtils.getS3CompatibleStorageVersion(session, NormalizedURL.from(url));
+  }
+
+  private <T> void updateInTransaction(Class<T> type, UUID id, Consumer<T> update) {
+    session.beginTransaction();
+    update.accept(session.get(type, id));
+    session.getTransaction().commit();
   }
 
   private StorageCleanupTaskDAO createCleanupTask(String location) {

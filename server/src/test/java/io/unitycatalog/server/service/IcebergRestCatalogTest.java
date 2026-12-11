@@ -2,6 +2,13 @@ package io.unitycatalog.server.service;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.Mockito.clearInvocations;
+import static org.mockito.Mockito.doCallRealMethod;
+import static org.mockito.Mockito.doThrow;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.spy;
+import static org.mockito.Mockito.verify;
 
 import com.linecorp.armeria.client.WebClient;
 import com.linecorp.armeria.common.AggregatedHttpResponse;
@@ -32,9 +39,12 @@ import io.unitycatalog.server.base.BaseServerTest;
 import io.unitycatalog.server.base.catalog.CatalogOperations;
 import io.unitycatalog.server.base.schema.SchemaOperations;
 import io.unitycatalog.server.base.table.TableOperations;
+import io.unitycatalog.server.exception.BaseException;
+import io.unitycatalog.server.exception.ErrorCode;
 import io.unitycatalog.server.persist.dao.StagingTableDAO;
 import io.unitycatalog.server.persist.dao.StorageCleanupTaskDAO;
 import io.unitycatalog.server.persist.dao.TableInfoDAO;
+import io.unitycatalog.server.persist.utils.FileOperations;
 import io.unitycatalog.server.persist.utils.PagedListingHelper;
 import io.unitycatalog.server.sdk.catalog.SdkCatalogOperations;
 import io.unitycatalog.server.sdk.schema.SdkSchemaOperations;
@@ -144,6 +154,14 @@ public class IcebergRestCatalogTest extends BaseServerTest {
   // hand-built HTTP. Tests that assert HTTP-level behavior (status/headers, invalid input, unrouted
   // paths) keep using the raw {@code client} below.
   private IcebergRestClient icebergClient;
+  // Lets a test see whether a request built a FileIO config, which vends credentials.
+  private FileOperations fileOperations;
+
+  @Override
+  protected FileOperations decorateFileOperations(FileOperations fileOperations) {
+    this.fileOperations = spy(fileOperations);
+    return this.fileOperations;
+  }
 
   @BeforeEach
   public void setUp() {
@@ -2032,11 +2050,18 @@ public class IcebergRestCatalogTest extends BaseServerTest {
     // The tag must not hand out the metadata file location.
     assertThat(etag).doesNotContain("iceberg.metadata");
 
-    // A caller that already holds this version gets a bodiless 304.
+    // A caller that already holds this version gets a bodiless 304. It vends no credentials, so
+    // it writes no audit record for one, and it succeeds even when vending would fail.
+    clearInvocations(fileOperations);
+    doThrow(new BaseException(ErrorCode.INTERNAL, "vending failed"))
+        .when(fileOperations)
+        .getFileIOConfig(any(), any(), any());
     AggregatedHttpResponse notModified = conditionalGet(tablePath, etag);
     assertThat(notModified.status().code()).isEqualTo(304);
     assertThat(notModified.content().isEmpty()).isTrue();
     assertThat(notModified.headers().get(HttpHeaderNames.ETAG)).isEqualTo(etag);
+    verify(fileOperations, never()).getFileIOConfig(any(), any(), any());
+    doCallRealMethod().when(fileOperations).getFileIOConfig(any(), any(), any());
 
     // The header may list several tags; ours being one of them is enough.
     assertThat(conditionalGet(tablePath, "W/\"0\", " + etag).status().code()).isEqualTo(304);

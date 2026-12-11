@@ -402,7 +402,7 @@ public class IcebergRestCatalogService extends AuthorizedService implements Regi
 
     // A caller holding this tag already has what this request would return, so answer it without
     // reading the metadata file at all.
-    String etag = metadataETag(state.metadataLocation(), refsOnly, credentialPrivileges);
+    String etag = metadataETag(state, refsOnly, credentialPrivileges);
     if (holdsETag(ifNoneMatch, etag)) {
       return HttpResult.of(ResponseHeaders.of(HttpStatus.NOT_MODIFIED, HttpHeaderNames.ETAG, etag));
     }
@@ -1211,22 +1211,32 @@ public class IcebergRestCatalogService extends AuthorizedService implements Regi
   }
 
   /**
-   * Names the version of the metadata this endpoint would return for the given snapshots mode. The
-   * pointer is hashed rather than returned as-is so the tag does not hand callers a storage
-   * location, and the mode is part of it because {@code refs} and {@code all} return different
-   * bodies for the same version. Credential permissions are included because grants can change the
-   * response without a metadata update. The tag is weak: it does not identify a byte-for-byte body.
+   * Names the version of the response this endpoint would return for the given snapshots mode. The
+   * metadata pointer is hashed rather than returned as-is so the tag does not hand callers a
+   * storage location, and the mode is part of it because {@code refs} and {@code all} return
+   * different bodies for the same version. Credential permissions are included because grants can
+   * change the response without a metadata update. So are the settings of S3-compatible storage
+   * (its endpoint, path style and credential, and whether the server vends key pairs): they are in
+   * the returned config and can change without a metadata update, and a client holding the tag has
+   * no other way to pick up a new endpoint or key pair. The tag is weak: it does not identify a
+   * byte-for-byte body.
    */
-  private static String metadataETag(
-      String metadataLocation,
+  private String metadataETag(
+      TableRepository.IcebergTableState state,
       boolean refsOnly,
       Set<CredentialContext.Privilege> credentialPrivileges) {
     String version =
-        metadataLocation
+        state.metadataLocation()
             + "\n"
             + modeName(refsOnly ? SnapshotMode.REFS : SnapshotMode.ALL)
             + "\n"
-            + credentialPrivileges.stream().sorted().toList();
+            + credentialPrivileges.stream().sorted().toList()
+            + state
+                .s3CompatibleStorageVersion()
+                .map(
+                    storage ->
+                        "\n" + storage + "\n" + serverProperties.getS3CompatibleStaticKeyVending())
+                .orElse("");
     return "W/\"" + Hashing.sha256().hashString(version, StandardCharsets.UTF_8) + "\"";
   }
 
