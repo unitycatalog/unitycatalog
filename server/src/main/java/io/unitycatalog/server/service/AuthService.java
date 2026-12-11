@@ -46,10 +46,10 @@ import io.unitycatalog.server.utils.ServerProperties;
 import java.lang.reflect.ParameterizedType;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
-import java.util.stream.Collectors;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -330,12 +330,24 @@ public class AuthService implements RegisteredService {
       if (expectedResultType == OAuthTokenExchangeForm.class
           && contentType != null
           && contentType.belongsTo(MediaType.FORM_DATA)) {
-        Map<String, String> form =
+        Map<String, String> form = new HashMap<>();
+        for (Map.Entry<String, String> param :
             QueryParams.fromQueryString(
-                    request.content(contentType.charset(StandardCharsets.UTF_8)))
-                .stream()
-                .collect(Collectors.toMap(Map.Entry::getKey, Map.Entry::getValue));
-        return mapper.convertValue(form, OAuthTokenExchangeForm.class);
+                request.content(contentType.charset(StandardCharsets.UTF_8)))) {
+          // Name the key only: the values include the subject token.
+          if (form.put(param.getKey(), param.getValue()) != null) {
+            throw new OAuthInvalidRequestException(
+                ErrorCode.INVALID_ARGUMENT, "Duplicate form parameter: " + param.getKey());
+          }
+        }
+        try {
+          return mapper.convertValue(form, OAuthTokenExchangeForm.class);
+        } catch (IllegalArgumentException e) {
+          // The message of the Jackson failure quotes the submitted value and model class names.
+          throw new OAuthInvalidRequestException(
+              ErrorCode.INVALID_ARGUMENT,
+              "Malformed request body: not the structure this endpoint accepts");
+        }
       }
       return RequestConverterFunction.fallthrough();
     }
