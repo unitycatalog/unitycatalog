@@ -3,6 +3,15 @@ package io.unitycatalog.server.sdk.access;
 import static io.unitycatalog.server.utils.TestUtils.assertApiException;
 import static org.assertj.core.api.Assertions.assertThat;
 
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import com.linecorp.armeria.client.WebClient;
+import com.linecorp.armeria.common.AggregatedHttpResponse;
+import com.linecorp.armeria.common.HttpData;
+import com.linecorp.armeria.common.HttpMethod;
+import com.linecorp.armeria.common.MediaType;
+import com.linecorp.armeria.common.RequestHeaders;
+import com.linecorp.armeria.common.auth.AuthToken;
 import io.unitycatalog.client.ApiException;
 import io.unitycatalog.client.api.CredentialsApi;
 import io.unitycatalog.client.model.AwsIamRoleRequest;
@@ -265,5 +274,36 @@ public class SdkCredentialAccessControlTest extends SdkAccessControlBaseCRUDTest
   private void assertDeleteFailure(CredentialsApi api, String name) {
     assertApiException(
         () -> api.deleteCredential(name, false), ErrorCode.PERMISSION_DENIED, "Access denied");
+  }
+
+  @Test
+  public void testMalformedCredentialBodyWithAuthorizationEnabledDoesNotLeakSecret()
+      throws Exception {
+    WebClient rawClient =
+        WebClient.builder(adminConfig.getServerUrl())
+            .auth(AuthToken.ofOAuth2(adminConfig.getAuthToken()))
+            .build();
+    RequestHeaders headers =
+        RequestHeaders.builder()
+            .method(HttpMethod.POST)
+            .path("/api/2.1/unity-catalog/credentials")
+            .contentType(MediaType.JSON)
+            .build();
+    String malformedBody =
+        "{\"name\":\"c\",\"purpose\":\"STORAGE\","
+            + "\"s3_compatible_access_key\":{\"secret_access_key\":LEAKME123}}";
+
+    AggregatedHttpResponse resp =
+        rawClient.execute(headers, HttpData.ofUtf8(malformedBody)).aggregate().join();
+
+    String content = resp.contentUtf8();
+    assertThat(resp.status().code()).isEqualTo(400);
+    assertThat(content)
+        .doesNotContain("LEAKME123")
+        .doesNotContainIgnoringCase("jackson")
+        .doesNotContain("io.unitycatalog.server.model");
+    JsonNode json = new ObjectMapper().readTree(content);
+    assertThat(json.get("error_code").asText()).isEqualTo("INVALID_ARGUMENT");
+    assertThat(json.get("message").asText()).isEqualTo("Malformed request body: not valid JSON");
   }
 }

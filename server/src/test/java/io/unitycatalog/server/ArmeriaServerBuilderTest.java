@@ -3,8 +3,21 @@ package io.unitycatalog.server;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
+import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.databind.exc.InvalidDefinitionException;
+import com.linecorp.armeria.common.AggregatedHttpRequest;
+import com.linecorp.armeria.common.HttpData;
+import com.linecorp.armeria.common.HttpMethod;
+import com.linecorp.armeria.common.HttpRequest;
+import com.linecorp.armeria.common.MediaType;
+import com.linecorp.armeria.common.RequestHeaders;
 import com.linecorp.armeria.common.util.BlockingTaskExecutor;
 import com.linecorp.armeria.server.Server;
+import com.linecorp.armeria.server.ServiceRequestContext;
+import com.linecorp.armeria.server.annotation.JacksonRequestConverterFunction;
+import com.linecorp.armeria.server.annotation.RequestConverterFunction;
+import io.unitycatalog.server.exception.BaseException;
+import io.unitycatalog.server.exception.ErrorCode;
 import io.unitycatalog.server.utils.ServerProperties;
 import java.util.Properties;
 import org.junit.jupiter.api.AfterAll;
@@ -83,4 +96,27 @@ public class ArmeriaServerBuilderTest {
         .isInstanceOf(IllegalArgumentException.class)
         .hasMessageContaining("between 1 and 65535");
   }
+
+  @Test
+  public void malformedBodyConverterMapsServerDefinitionErrorToInternal() {
+    RequestConverterFunction converter =
+        new ArmeriaServerBuilder.MalformedBodyRejectingConverter(
+            new JacksonRequestConverterFunction(new ObjectMapper()));
+    RequestHeaders headers =
+        RequestHeaders.builder(HttpMethod.POST, "/api/test").contentType(MediaType.JSON).build();
+    AggregatedHttpRequest request = AggregatedHttpRequest.of(headers, HttpData.ofUtf8("{}"));
+    ServiceRequestContext ctx = ServiceRequestContext.of(HttpRequest.of(headers));
+
+    assertThatThrownBy(() -> converter.convertRequest(ctx, request, AbstractDto.class, null))
+        .isInstanceOf(BaseException.class)
+        .satisfies(
+            failure -> {
+              BaseException ex = (BaseException) failure;
+              assertThat(ex.getErrorCode()).isEqualTo(ErrorCode.INTERNAL);
+              assertThat(ex.getErrorMessage()).isEqualTo("Internal server error");
+              assertThat(ex.getCause()).isInstanceOf(InvalidDefinitionException.class);
+            });
+  }
+
+  private interface AbstractDto {}
 }
