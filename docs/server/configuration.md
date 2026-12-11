@@ -207,6 +207,48 @@ complete example.
   read it from the Secret named by the database's `passwordSecretName`. In a `server.db.overrideConfig`
   template, remove the line `hibernate.connection.password=${DB_PASSWORD}`.
 
+## Storage location limits
+
+The server rejects a location with `INVALID_ARGUMENT` when its database column or its cloud storage can't hold it:
+
+- Column widths: catalog and schema storage roots, table and volume locations, and model version sources are stored in
+  columns of 2,048 characters, registered model and model version locations in 4,096, and external location URLs in
+  255. A location given in a request is checked against its column in characters, counted the way the database counts
+  them.
+- Storage roots: a location the server builds, such as a managed table location, is checked against its column in
+  UTF-8 bytes. Managed table and volume locations are built under a catalog or schema storage root, so a catalog storage
+  root can be at most 1,942 bytes in UTF-8 and a schema storage root at most 1,943.
+- Object names: a location that holds files has to leave room for one under it: a storage root, an external location, a
+  volume, and a Delta or Iceberg table. An external Delta table has to leave room for its first commit
+  (`_delta_log/00000000000000000000.json`, 37 characters and 2 path segments more), which every Delta table has. A
+  managed Delta table uses V2 checkpoints, so it has to leave room for the temporary file of a checkpoint sidecar
+  (`_delta_log/_sidecars/.<version>.checkpoint.<part>.<parts>.<uuid>.parquet.<uuid>.tmp`, 162 characters and 3 path
+  segments more). An Iceberg table has to leave room for the manifest list each commit writes
+  (`metadata/snap-<snapshot id>-<attempt>-<uuid>.avro`, 78 characters and 2 path segments more with a 19 digit
+  snapshot id on the first attempt). A table in another format, such as CSV, may be a single file. On Azure an object
+  name is at most 1,024 characters and 254 path segments, and on GCS at most 1,024 bytes, whatever the server is
+  configured with. On S3 it is at most 1,024 bytes for a location whose storage credential is an `aws_iam_role`, or on a
+  bucket the server is configured for without a custom credential generator. S3-compatible storage is not checked. A
+  client may write a path as given or decode its percent escapes, so an escape counts as the three characters it is
+  written with, and an escaped slash (`%2F`) starts a new path segment.
+- Vended credentials: for those same S3 locations, the AWS STS session policy the server sends has to fit 2,048
+  characters when it assumes a role. Every location can be vended credentials to write to it, so managed locations,
+  external locations, external tables and external volumes are all checked with the read and write policy. On a GCS
+  bucket the server is configured for without a custom credential generator,
+  the access boundary it builds has to fit its limit.
+- When an S3 or GCS location is covered by an external location whose storage credential was force-deleted, the checks
+  that depend on the credential are skipped, since a vend then fails on the missing credential: the S3 object key and
+  session policy limits, and the GCS access boundary. The column width and the GCS object name limit are still
+  checked. A location that no external location covers still gets the applicable cloud checks.
+- Changing only the storage credential of an external location checks only the limits that depend on the credential,
+  the AWS STS session policy of an S3 location on AWS. The column width and object name limits depend on the URL
+  alone, so they aren't checked again.
+
+On an Azure storage account with a hierarchical namespace, a path has at most 63 segments, counting the account and
+container. Nothing the server is given says whether an account has one, so it doesn't check that limit. Under a
+catalog or schema storage root, a managed table location adds 5 segments and a managed model version location adds 7,
+before the names of the files in it.
+
 ## Local file system storage
 
 Unity Catalog can store data on the server's local file system, which is convenient for development and single-machine

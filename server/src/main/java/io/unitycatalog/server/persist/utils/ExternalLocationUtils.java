@@ -468,6 +468,25 @@ public class ExternalLocationUtils {
             });
   }
 
+  /**
+   * Finds the storage credential of the external location that covers the URL.
+   *
+   * @throws BaseException with INTERNAL if multiple external locations cover the path (invalid
+   *     state)
+   */
+  public CoveringCredential findCoveringCredential(Session session, NormalizedURL url) {
+    return getExternalLocationForPath(session, url)
+        .<CoveringCredential>map(
+            location -> {
+              CredentialDAO credentialDAO =
+                  session.get(CredentialDAO.class, location.getCredentialId());
+              return credentialDAO == null
+                  ? new CoveringCredential.Deleted()
+                  : new CoveringCredential.Covered(credentialDAO);
+            })
+        .orElseGet(CoveringCredential.NotCovered::new);
+  }
+
   private static Optional<ExternalLocationDAO> getExternalLocationForPath(
       Session session, NormalizedURL url) {
     // Get the external location
