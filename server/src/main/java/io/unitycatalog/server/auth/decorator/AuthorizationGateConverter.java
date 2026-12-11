@@ -33,8 +33,9 @@ import org.slf4j.LoggerFactory;
  * service is added.
  *
  * <p>Registered only when authorization is enabled, since it depends on {@link
- * UnityAccessDecorator} to supply the callback. Without authorization, body binding still sanitizes
- * malformed input. That pairing is what lets a missing callback be treated as a fault and denied.
+ * UnityAccessDecorator} to supply the callback. That pairing is what lets a missing callback be
+ * treated as a fault and denied. Without authorization, body binding still sanitizes malformed
+ * input.
  *
  * <p>Scope: runs only for parameters bound via the converter chain. Endpoints with no body-bound
  * parameter (pure {@code @Param}/path) don't trigger this converter at all.
