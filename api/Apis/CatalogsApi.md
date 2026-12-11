@@ -31,7 +31,7 @@ Create a catalog
 
 ### Authorization
 
-No authorization required
+See the [authentication requirements](../README.md#documentation-for-authorization).
 
 ### HTTP request headers
 
@@ -59,7 +59,7 @@ Delete a catalog
 
 ### Authorization
 
-No authorization required
+See the [authentication requirements](../README.md#documentation-for-authorization).
 
 ### HTTP request headers
 
@@ -87,7 +87,7 @@ Get a catalog
 
 ### Authorization
 
-No authorization required
+See the [authentication requirements](../README.md#documentation-for-authorization).
 
 ### HTTP request headers
 
@@ -116,7 +116,7 @@ List catalogs
 
 ### Authorization
 
-No authorization required
+See the [authentication requirements](../README.md#documentation-for-authorization).
 
 ### HTTP request headers
 
@@ -144,7 +144,7 @@ Update a catalog
 
 ### Authorization
 
-No authorization required
+See the [authentication requirements](../README.md#documentation-for-authorization).
 
 ### HTTP request headers
 

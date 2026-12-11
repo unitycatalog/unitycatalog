@@ -367,12 +367,19 @@ lazy val apiDocs = (project in file("api"))
     name := s"$artifactNamePrefix-docs",
     skipReleaseSettings,
     generate := {
+      val markdownTemplates = (file("build") / "templates" / "markdown").toString
       OpenApiHelper.generate(
         outputDir = (file("api")).toString,
         generatorName = "markdown",
         specs = Seq(
           OpenApiSpec(
-            inputSpec = (file("api") / "all.yaml").toString
+            inputSpec = (file("api") / "all.yaml").toString,
+            templateDir = markdownTemplates,
+            additionalProperties = Map("authenticationDescription" ->
+              ("When server authorization is enabled, authenticate with a bearer token or a " +
+                "`UC_TOKEN` session cookie. When it is disabled, requests can be anonymous. " +
+                "See [server authentication and authorization](../docs/server/auth.md) for " +
+                "cookie requirements and privileges."))
           )
         )
       )
@@ -381,7 +388,11 @@ lazy val apiDocs = (project in file("api"))
         generatorName = "markdown",
         specs = Seq(
           OpenApiSpec(
-            inputSpec = (file("api") / "delta.yaml").toString
+            inputSpec = (file("api") / "delta.yaml").toString,
+            templateDir = markdownTemplates,
+            additionalProperties = Map("authenticationDescription" ->
+              ("The [UC Delta API specification](../delta.yaml) requires an " +
+                "`Authorization: Bearer <token>` header on every request."))
           )
         )
       )
