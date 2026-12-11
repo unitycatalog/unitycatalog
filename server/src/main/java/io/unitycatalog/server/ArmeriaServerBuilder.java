@@ -6,6 +6,7 @@ import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.DeserializationFeature;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.SerializationFeature;
+import com.fasterxml.jackson.databind.exc.InvalidDefinitionException;
 import com.fasterxml.jackson.databind.exc.MismatchedInputException;
 import com.fasterxml.jackson.databind.json.JsonMapper;
 import com.linecorp.armeria.common.AggregatedHttpRequest;
@@ -401,7 +402,7 @@ public class ArmeriaServerBuilder {
    * plus the authorization gate when authorization is enabled. With authorization disabled nothing
    * produces a {@code PayloadAuthorizer}, so a gate would wait on a value never produced.
    */
-  private RequestConverterFunction bodyConverter(ObjectMapper mapper) {
+  RequestConverterFunction bodyConverter(ObjectMapper mapper) {
     RequestConverterFunction body =
         new MalformedBodyRejectingConverter(new JacksonRequestConverterFunction(mapper));
     return authorizationEnabled ? new AuthorizationGateConverter(body, mapper) : body;
@@ -457,6 +458,11 @@ public class ArmeriaServerBuilder {
               request.content().isEmpty()
                   ? "Malformed request body: no content"
                   : "Malformed request body: not the structure this endpoint accepts");
+        }
+        if (reason instanceof InvalidDefinitionException) {
+          // A mapping definition failure is a server bug, not bad client input: surface 500 so
+          // BaseExceptionHandler logs the cause while keeping internal types off the wire.
+          throw new BaseException(ErrorCode.INTERNAL, "Internal server error", reason);
         }
         if (reason instanceof JsonProcessingException) {
           throw new BaseException(
