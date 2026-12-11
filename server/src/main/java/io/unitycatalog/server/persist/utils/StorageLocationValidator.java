@@ -327,9 +327,14 @@ public class StorageLocationValidator {
 
   /**
    * @throws BaseException with {@link ErrorCode#INVALID_ARGUMENT} for a location without a bucket
-   *     or container, such as {@code s3:///}, which normalizes to a URL that does not parse
+   *     or container, such as {@code s3:///} or {@code s3:a/b}, which normalizes to a URL that does
+   *     not parse or has no authority
    */
-  private boolean limitsDependOnCredential(NormalizedURL location) {
+  public static void validateNamesBucket(NormalizedURL location) {
+    parseNamingBucket(location);
+  }
+
+  private static URI parseNamingBucket(NormalizedURL location) {
     URI uri;
     try {
       uri = location.toUri();
@@ -337,11 +342,16 @@ public class StorageLocationValidator {
       throw new BaseException(
           ErrorCode.INVALID_ARGUMENT, "Invalid storage location: " + location, e);
     }
-    UriScheme scheme = UriScheme.fromURI(uri);
-    if (CLOUD_SCHEMES.contains(scheme) && (uri.isOpaque() || uri.getAuthority() == null)) {
+    if (CLOUD_SCHEMES.contains(UriScheme.fromURI(uri))
+        && (uri.isOpaque() || uri.getAuthority() == null)) {
       throw new BaseException(ErrorCode.INVALID_ARGUMENT, "Invalid storage location: " + location);
     }
-    return cloudCredentialVendor.limitsDependOnCredential(scheme);
+    return uri;
+  }
+
+  private boolean limitsDependOnCredential(NormalizedURL location) {
+    return cloudCredentialVendor.limitsDependOnCredential(
+        UriScheme.fromURI(parseNamingBucket(location)));
   }
 
   private void validateLocation(

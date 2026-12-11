@@ -376,6 +376,25 @@ class RepositoriesTest {
     }
   }
 
+  @Test
+  void catalogStorageRootWithoutABucketIsInvalid() {
+    Repositories repositories = new Repositories(sessionFactory, serverProperties);
+    repositories.getMetastoreRepository().initMetastoreIfNeeded();
+    CatalogRepository catalogs = repositories.getCatalogRepository();
+
+    try (SafeCloseable ignored =
+        ServiceRequestContext.of(HttpRequest.of(HttpMethod.POST, "/")).push()) {
+      for (String root : List.of("s3:///", "gs://", "s3:a/b", "gs:a/b")) {
+        assertThatThrownBy(
+                () -> catalogs.addCatalog(new CreateCatalog().name("cat").storageRoot(root)))
+            .as(root)
+            .isInstanceOfSatisfying(
+                BaseException.class,
+                e -> assertThat(e.getErrorCode()).isEqualTo(ErrorCode.INVALID_ARGUMENT));
+      }
+    }
+  }
+
   private static CreateStagingTable staging(String schema, String name) {
     return new CreateStagingTable().catalogName("cat").schemaName(schema).name(name);
   }
