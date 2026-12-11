@@ -54,6 +54,7 @@ import io.unitycatalog.server.persist.dao.TableInfoDAO;
 import io.unitycatalog.server.persist.model.DeletedResource;
 import io.unitycatalog.server.persist.model.Privileges;
 import io.unitycatalog.server.persist.utils.ExternalLocationUtils;
+import io.unitycatalog.server.persist.utils.ExternalLocationUtils.LocationBinding;
 import io.unitycatalog.server.persist.utils.ExternalLocationUtils.RegistrationStorage;
 import io.unitycatalog.server.persist.utils.FileOperations;
 import io.unitycatalog.server.persist.utils.LocalStorageLocationValidator;
@@ -392,8 +393,9 @@ public class IcebergRestCatalogService extends AuthorizedService implements Regi
       @Param("table") @AuthorizeResourceKey(TABLE) String table,
       @Param(RESTCatalogProperties.SNAPSHOTS_QUERY_PARAMETER) Optional<String> snapshots,
       @Header("if-none-match") Optional<String> ifNoneMatch) {
-    TableRepository.IcebergTableState state =
-        tableRepository.getIcebergTableState(catalog, namespace, table);
+    TableRepository.IcebergLoadState loadState =
+        tableRepository.getIcebergLoadState(catalog, namespace, table);
+    TableRepository.IcebergTableState state = loadState.table();
     if (state.metadataLocation() == null) {
       throw new NoSuchTableException("Table does not exist: %s", namespace + "." + table);
     }
@@ -401,8 +403,13 @@ public class IcebergRestCatalogService extends AuthorizedService implements Regi
     Set<CredentialContext.Privilege> credentialPrivileges = getLoadCredentialPrivileges(state);
 
     // A caller holding this tag already has what this request would return, so answer it without
-    // reading the metadata file at all.
-    String etag = metadataETag(state, refsOnly, credentialPrivileges);
+    // reading the metadata file or vending credentials.
+    String etag =
+        metadataETag(
+            state.metadataLocation(),
+            refsOnly,
+            credentialPrivileges,
+            loadState.storage().flatMap(LocationBinding::s3CompatibleStorageVersion));
     if (holdsETag(ifNoneMatch, etag)) {
       return HttpResult.of(ResponseHeaders.of(HttpStatus.NOT_MODIFIED, HttpHeaderNames.ETAG, etag));
     }
@@ -421,10 +428,13 @@ public class IcebergRestCatalogService extends AuthorizedService implements Regi
     Map<String, String> config =
         credentialPrivileges.isEmpty()
             ? Map.of()
+            // Vended from the storage binding the tag was computed from, not from a second
+            // lookup, so the tag never names other settings than the config it is sent with.
             : tableConfigService.getTableConfig(
                 tableLocation,
                 credentialPrivileges,
-                credentialsEndpoint(catalog, namespace, table));
+                credentialsEndpoint(catalog, namespace, table),
+                loadState.storage().map(binding -> binding.toLocationCredential(tableLocation)));
 
     return HttpResult.of(
         ResponseHeaders.builder(HttpStatus.OK)
@@ -1215,24 +1225,28 @@ public class IcebergRestCatalogService extends AuthorizedService implements Regi
    * metadata pointer is hashed rather than returned as-is so the tag does not hand callers a
    * storage location, and the mode is part of it because {@code refs} and {@code all} return
    * different bodies for the same version. Credential permissions are included because grants can
-   * change the response without a metadata update. So are the settings of S3-compatible storage
-   * (its endpoint, path style and credential, and whether the server vends key pairs): they are in
-   * the returned config and can change without a metadata update, and a client holding the tag has
-   * no other way to pick up a new endpoint or key pair. The tag is weak: it does not identify a
-   * byte-for-byte body.
+   * change the response without a metadata update. So are the settings of S3-compatible storage:
+   * they are in the returned config and can change without a metadata update, and a client holding
+   * the tag has no other way to pick up a new endpoint or key pair. The tag is weak: it does not
+   * identify a byte-for-byte body.
+   *
+   * @param s3CompatibleStorageVersion {@link LocationBinding#s3CompatibleStorageVersion} of the
+   *     table's location
    */
   private String metadataETag(
-      TableRepository.IcebergTableState state,
+      String metadataLocation,
       boolean refsOnly,
-      Set<CredentialContext.Privilege> credentialPrivileges) {
+      Set<CredentialContext.Privilege> credentialPrivileges,
+      Optional<String> s3CompatibleStorageVersion) {
     String version =
-        state.metadataLocation()
+        metadataLocation
             + "\n"
             + modeName(refsOnly ? SnapshotMode.REFS : SnapshotMode.ALL)
             + "\n"
             + credentialPrivileges.stream().sorted().toList()
-            + state
-                .s3CompatibleStorageVersion()
+            // The vending mode is the one server setting in the config: it decides whether a
+            // credential without a role vends its key pair.
+            + s3CompatibleStorageVersion
                 .map(
                     storage ->
                         "\n" + storage + "\n" + serverProperties.getS3CompatibleStaticKeyVending())

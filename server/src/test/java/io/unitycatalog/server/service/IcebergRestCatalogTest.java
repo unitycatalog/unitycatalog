@@ -32,7 +32,10 @@ import io.unitycatalog.client.model.CreateSchema;
 import io.unitycatalog.client.model.CreateTable;
 import io.unitycatalog.client.model.CredentialPurpose;
 import io.unitycatalog.client.model.DataSourceFormat;
+import io.unitycatalog.client.model.Dependency;
+import io.unitycatalog.client.model.DependencyList;
 import io.unitycatalog.client.model.SchemaInfo;
+import io.unitycatalog.client.model.TableDependency;
 import io.unitycatalog.client.model.TableInfo;
 import io.unitycatalog.client.model.TableType;
 import io.unitycatalog.server.base.BaseServerTest;
@@ -41,6 +44,8 @@ import io.unitycatalog.server.base.schema.SchemaOperations;
 import io.unitycatalog.server.base.table.TableOperations;
 import io.unitycatalog.server.exception.BaseException;
 import io.unitycatalog.server.exception.ErrorCode;
+import io.unitycatalog.server.persist.dao.CredentialDAO;
+import io.unitycatalog.server.persist.dao.ExternalLocationDAO;
 import io.unitycatalog.server.persist.dao.StagingTableDAO;
 import io.unitycatalog.server.persist.dao.StorageCleanupTaskDAO;
 import io.unitycatalog.server.persist.dao.TableInfoDAO;
@@ -64,6 +69,7 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
+import java.util.Date;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -2098,6 +2104,66 @@ public class IcebergRestCatalogTest extends BaseServerTest {
     // Released Iceberg clients keep response headers in a map keyed by the name as received and
     // look this one up as "ETag", so the name has to reach the wire spelled that way.
     assertThat(responseHead(tablePath)).contains("ETag: W/\"");
+
+    // A view has no storage to read settings from; it is still the 404 of a table that is not
+    // served as Iceberg.
+    String fullName =
+        TestUtils.CATALOG_NAME + "." + TestUtils.SCHEMA_NAME + "." + TestUtils.TABLE_NAME;
+    tableOperations.createTable(
+        new CreateTable()
+            .name("a_view")
+            .catalogName(TestUtils.CATALOG_NAME)
+            .schemaName(TestUtils.SCHEMA_NAME)
+            .columns(table.getColumns())
+            .tableType(TableType.VIEW)
+            .viewDefinition("SELECT as_int FROM " + fullName)
+            .viewDependencies(
+                new DependencyList()
+                    .dependencies(
+                        List.of(
+                            new Dependency()
+                                .table(new TableDependency().tableFullName(fullName))))));
+    assertThat(
+            client
+                .get(tablePath.replace(TestUtils.TABLE_NAME, "a_view"))
+                .aggregate()
+                .join()
+                .status()
+                .code())
+        .isEqualTo(404);
+
+    // The tag also names the settings of S3-compatible storage, read with the table. Moving the
+    // table's row under a path alone keeps the tag; an S3-compatible location covering that path
+    // retires it, as would any later change of that location's settings.
+    String currentETag = reloaded.headers().get(HttpHeaderNames.ETAG);
+    UUID credentialId = UUID.randomUUID();
+    try (Session session = hibernateConfigurator.getSessionFactory().openSession()) {
+      Transaction tx = session.beginTransaction();
+      session.get(TableInfoDAO.class, UUID.fromString(table.getTableId())).setUrl("s3://compat/t");
+      tx.commit();
+      assertThat(conditionalGet(tablePath, currentETag).status().code()).isEqualTo(304);
+
+      tx = session.beginTransaction();
+      session.persist(
+          CredentialDAO.builder()
+              .id(credentialId)
+              .name("compat")
+              .credentialType(CredentialDAO.CredentialType.S3_COMPATIBLE)
+              .credential("{}")
+              .purpose(io.unitycatalog.server.model.CredentialPurpose.STORAGE)
+              .createdAt(new Date())
+              .build());
+      session.persist(
+          ExternalLocationDAO.builder()
+              .id(UUID.randomUUID())
+              .name("compat_location")
+              .url("s3://compat")
+              .credentialId(credentialId)
+              .endpoint("https://storage.example.com")
+              .build());
+      tx.commit();
+    }
+    assertThat(conditionalGet(tablePath, currentETag).status().code()).isNotEqualTo(304);
   }
 
   /**

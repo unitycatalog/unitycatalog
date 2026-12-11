@@ -1247,11 +1247,25 @@ public class ExternalLocationUtilsTest {
       assertThat(changed).isNotEqualTo(version);
       version = changed;
     }
+    // The binding of that location still names it, and fails only when credentials are vended.
+    ExternalLocationUtils.LocationBinding orphaned =
+        ExternalLocationUtils.getLocationBindingForPath(session, table).orElseThrow();
+    assertThat(orphaned.location().getId()).isEqualTo(locationId);
+    assertThatThrownBy(() -> orphaned.toLocationCredential(table))
+        .isInstanceOfSatisfying(
+            BaseException.class,
+            exception -> {
+              assertThat(exception.getErrorCode()).isEqualTo(ErrorCode.INTERNAL);
+              assertThat(exception).hasMessageContaining("s3://compat/external/t");
+            });
+    // An object without storage, such as a view, has no binding.
+    assertThat(ExternalLocationUtils.getLocationBindingForPath(session, null)).isEmpty();
   }
 
   private Optional<String> storageVersion(String url) {
     session.clear();
-    return ExternalLocationUtils.getS3CompatibleStorageVersion(session, NormalizedURL.from(url));
+    return ExternalLocationUtils.getLocationBindingForPath(session, NormalizedURL.from(url))
+        .flatMap(ExternalLocationUtils.LocationBinding::s3CompatibleStorageVersion);
   }
 
   private <T> void updateInTransaction(Class<T> type, UUID id, Consumer<T> update) {
