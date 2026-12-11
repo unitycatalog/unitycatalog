@@ -101,10 +101,15 @@ final class OldServer {
     git("-C", repo.toString(), "archive", "-o", archive.toString(), sha);
     run(new ProcessBuilder("tar", "-xf", archive.toString(), "-C", source.toString()));
     System.err.println("Building the server jar of " + sha + " in " + source);
-    run(
+    ProcessBuilder sbt =
         new ProcessBuilder("build/sbt", "-J-Xmx2G", "serverShaded/assembly")
             .directory(source.toFile())
-            .redirectOutput(ProcessBuilder.Redirect.INHERIT));
+            .redirectOutput(ProcessBuilder.Redirect.INHERIT);
+    String launcherRepository = oldLauncherRepository(source);
+    if (launcherRepository != null) {
+      sbt.environment().put("DEFAULT_ARTIFACT_REPOSITORY", launcherRepository);
+    }
+    run(sbt);
     try (DirectoryStream<Path> jars =
         Files.newDirectoryStream(
             source.resolve("server-shaded/target"), "unitycatalog-server-shaded-assembly-*.jar")) {
@@ -121,6 +126,29 @@ final class OldServer {
     run(
         new ProcessBuilder("git", "show", tag + ":etc/db/h2db.mv.db")
             .redirectOutput(target.toFile()));
+  }
+
+  /**
+   * The repository an older release's {@code build/sbt} should fetch its sbt launcher from, or
+   * {@code null} to leave it alone. Releases from before the launcher moved to the Maven Central
+   * mirror on GCS fetch it from repo1.maven.org, which rate-limits CI runners (HTTP 429), so they
+   * get the repository today's {@code build/sbt} uses: {@code MAVEN_PROXY_URL} when set, else the
+   * GCS mirror. Their script appends the path directly, so the URL ends with a slash. An explicit
+   * {@code DEFAULT_ARTIFACT_REPOSITORY} is kept.
+   */
+  private static String oldLauncherRepository(Path source) throws IOException {
+    Path launcher = source.resolve("build/sbt-launch-lib.bash");
+    if (System.getenv("DEFAULT_ARTIFACT_REPOSITORY") != null
+        || !Files.exists(launcher)
+        || Files.readString(launcher).contains("storage-download.googleapis.com")) {
+      return null;
+    }
+    String proxy = System.getenv("MAVEN_PROXY_URL");
+    String repository =
+        proxy != null && !proxy.isBlank()
+            ? proxy
+            : "https://maven-central.storage-download.googleapis.com/maven2";
+    return repository.endsWith("/") ? repository : repository + "/";
   }
 
   // Running one.
