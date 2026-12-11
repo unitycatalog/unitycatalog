@@ -297,7 +297,7 @@ public class AwsPolicyGenerator {
             Collectors.toMap(
                 // Only bucket-name characters, so a "*" never widens the policy's ARNs.
                 NormalizedURL::getS3Bucket,
-                location -> new LinkedList<>(List.of(location.toUri().getPath())),
+                location -> new LinkedList<>(List.of(location.getStoragePath())),
                 (map, newPaths) -> {
                   map.addAll(newPaths);
                   return map;
