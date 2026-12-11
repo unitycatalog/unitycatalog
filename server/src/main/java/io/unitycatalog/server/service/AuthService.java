@@ -129,7 +129,12 @@ public class AuthService implements RegisteredService {
       @Param("ext") Optional<TokenEndpointExtensionType> ext,
       @RequestConverter(ToOAuthTokenExchangeFormConverter.class) OAuthTokenExchangeForm form,
       HttpRequest request) {
-    LOGGER.debug("Got token: {}", form);
+    // Not the whole form: it includes the subject token.
+    LOGGER.debug(
+        "Got token exchange: grant_type={}, requested_token_type={}, subject_token_type={}",
+        form.getGrantType(),
+        form.getRequestedTokenType(),
+        form.getSubjectTokenType());
 
     boolean isCookie = ext.orElse(null) == TokenEndpointExtensionType.COOKIE;
     if (isCookie) {
@@ -167,9 +172,10 @@ public class AuthService implements RegisteredService {
     try {
       decodedJWT = JWT.decode(form.getSubjectToken());
     } catch (JWTDecodeException e) {
-      LOGGER.error("Token rejected: malformed token", e);
+      // The exception message quotes the decoded part of the submitted token, so keep it out.
+      LOGGER.error("Token rejected: malformed token");
       throw new OAuthInvalidRequestException(
-          ErrorCode.UNAUTHENTICATED, "Invalid token: " + e.getMessage(), e);
+          ErrorCode.UNAUTHENTICATED, "Invalid token: malformed JWT");
     }
 
     String issuer = decodedJWT.getIssuer();
@@ -334,10 +340,11 @@ public class AuthService implements RegisteredService {
         for (Map.Entry<String, String> param :
             QueryParams.fromQueryString(
                 request.content(contentType.charset(StandardCharsets.UTF_8)))) {
-          // Name the key only: the values include the subject token.
+          // Neither the key nor the values: the caller chose the key, and the values include the
+          // subject token.
           if (form.put(param.getKey(), param.getValue()) != null) {
             throw new OAuthInvalidRequestException(
-                ErrorCode.INVALID_ARGUMENT, "Duplicate form parameter: " + param.getKey());
+                ErrorCode.INVALID_ARGUMENT, "Malformed request body: duplicate form parameter");
           }
         }
         try {

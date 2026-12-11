@@ -26,6 +26,7 @@ import io.unitycatalog.server.security.JwtTokenType;
 import io.unitycatalog.server.utils.ServerProperties.Property;
 import io.unitycatalog.server.utils.TestUtils;
 import java.io.IOException;
+import java.nio.charset.StandardCharsets;
 import java.security.KeyPairGenerator;
 import java.security.NoSuchAlgorithmException;
 import java.security.interfaces.RSAPrivateKey;
@@ -34,6 +35,7 @@ import java.time.Duration;
 import java.time.Instant;
 import java.time.temporal.ChronoUnit;
 import java.util.Arrays;
+import java.util.Base64;
 import java.util.Date;
 import java.util.List;
 import java.util.Map;
@@ -370,7 +372,7 @@ public class AuthServiceTest extends BaseAuthCRUDTest {
     Map<String, String> cases =
         Map.of(
             exchange + "&subject_token=LEAKME1&subject_token=LEAKME2",
-            "Duplicate form parameter: subject_token",
+            "Malformed request body: duplicate form parameter",
             "grant_type=LEAKME123",
             structure,
             exchange + "&subject_token=LEAKME1&unknown_field=LEAKME2",
@@ -393,6 +395,22 @@ public class AuthServiceTest extends BaseAuthCRUDTest {
           .doesNotContainIgnoringCase("jackson")
           .doesNotContain("io.unitycatalog");
     }
+  }
+
+  @Test
+  public void testUndecodableSubjectTokenIsNotEchoed() throws Exception {
+    // Three parts, so it gets past the length check, but the first part is not JSON.
+    String header =
+        Base64.getUrlEncoder()
+            .withoutPadding()
+            .encodeToString("{\"x\":LEAKME123}".getBytes(StandardCharsets.UTF_8));
+
+    AggregatedHttpResponse response = exchangeToken(header + ".e30.sig");
+
+    assertThat(response.status()).isEqualTo(HttpStatus.UNAUTHORIZED);
+    JsonNode error = MAPPER.readTree(response.contentUtf8());
+    assertThat(error.get("message").asText()).isEqualTo("Invalid token: malformed JWT");
+    assertThat(response.contentUtf8()).doesNotContain("LEAKME123");
   }
 
   @Test
