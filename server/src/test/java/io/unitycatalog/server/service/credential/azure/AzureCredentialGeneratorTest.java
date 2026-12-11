@@ -6,28 +6,51 @@ import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.clearInvocations;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doReturn;
+import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.when;
 
 import com.azure.core.credential.TokenCredential;
+import com.azure.core.exception.ClientAuthenticationException;
+import com.azure.core.exception.HttpResponseException;
 import com.azure.core.http.HttpClient;
+import com.azure.core.http.HttpHeaderName;
+import com.azure.core.http.HttpHeaders;
+import com.azure.core.http.HttpMethod;
+import com.azure.core.http.HttpRequest;
+import com.azure.core.http.HttpResponse;
+import com.azure.core.http.policy.FixedDelayOptions;
+import com.azure.core.http.policy.RetryOptions;
 import com.azure.core.util.Context;
+import com.azure.identity.ClientSecretCredentialBuilder;
+import com.azure.identity.CredentialUnavailableException;
+import com.azure.storage.blob.models.BlobErrorCode;
+import com.azure.storage.blob.models.BlobStorageException;
+import com.azure.storage.common.policy.RequestRetryOptions;
+import com.azure.storage.common.policy.RetryPolicyType;
 import com.azure.storage.common.sas.SasProtocol;
 import com.azure.storage.file.datalake.DataLakeFileSystemClient;
 import com.azure.storage.file.datalake.DataLakeServiceClient;
 import com.azure.storage.file.datalake.DataLakeServiceClientBuilder;
+import com.azure.storage.file.datalake.models.DataLakeStorageException;
 import com.azure.storage.file.datalake.models.UserDelegationKey;
 import com.azure.storage.file.datalake.sas.DataLakeServiceSasSignatureValues;
 import com.azure.storage.file.datalake.sas.PathSasPermission;
+import io.netty.handler.timeout.ReadTimeoutException;
 import io.unitycatalog.server.exception.BaseException;
 import io.unitycatalog.server.exception.ErrorCode;
 import io.unitycatalog.server.service.credential.CredentialContext;
 import io.unitycatalog.server.utils.NormalizedURL;
 import io.unitycatalog.server.utils.UriScheme;
+import java.io.IOException;
+import java.io.UncheckedIOException;
 import java.net.URLDecoder;
+import java.nio.ByteBuffer;
+import java.nio.charset.Charset;
 import java.nio.charset.StandardCharsets;
 import java.time.Clock;
 import java.time.Duration;
@@ -43,24 +66,40 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionException;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.mockito.ArgumentCaptor;
+import reactor.core.Exceptions;
+import reactor.core.publisher.Flux;
+import reactor.core.publisher.Mono;
 
 public class AzureCredentialGeneratorTest {
 
   private static final Instant T0 = Instant.parse("2026-06-01T12:00:00Z");
+  private static final String TEST_SECRET = "super-secret-client-secret-value";
   private static final String TEST_UDK_VALUE =
       Base64.getEncoder()
           .encodeToString("unit-test-user-delegation-key-32".getBytes(StandardCharsets.UTF_8));
+
+  private static final String ENTRA_DISCOVERY_JSON =
+      "{\"tenant_discovery_endpoint\":"
+          + "\"https://login.microsoftonline.com/tenant-1/v2.0/.well-known/openid-configuration\","
+          + "\"api-version\":\"1.1\","
+          + "\"metadata\":[{\"preferred_network\":\"login.microsoftonline.com\","
+          + "\"preferred_cache\":\"login.windows.net\","
+          + "\"aliases\":[\"login.microsoftonline.com\",\"login.windows.net\"]}]}";
 
   private AtomicReference<Instant> currentInstant;
   private Clock clock;
@@ -477,6 +516,15 @@ public class AzureCredentialGeneratorTest {
     assertThat(parseSasParams(hitA.getSasToken())).containsEntry("skoid", "oid-a-1");
     verify(clientA, times(1)).getUserDelegationKey(any(), any());
 
+    // Generator rejects locations targeting a different storage account host.
+    assertThatThrownBy(
+            () ->
+                generatorA.generate(
+                    context("abfss://c1@" + accountB + "/tbl1", CredentialContext.READ_ONLY)))
+        .isInstanceOfSatisfying(
+            BaseException.class,
+            e -> assertThat(e.getErrorCode()).isEqualTo(ErrorCode.INVALID_ARGUMENT));
+
     // Different storage account has its own generator and UDK cache
     AzureCredential firstB =
         generatorB.generate(
@@ -589,7 +637,7 @@ public class AzureCredentialGeneratorTest {
               if (attempt == 1) {
                 fetchStarted.countDown();
                 assertThat(allowFetchToFinish.await(5, TimeUnit.SECONDS)).isTrue();
-                throw new RuntimeException("transient UDK fetch failure");
+                throw dataLakeStorageException(503, "ServerBusy");
               }
               return recoveredUdk;
             })
@@ -628,8 +676,9 @@ public class AzureCredentialGeneratorTest {
         assertThatThrownBy(() -> future.get(10, TimeUnit.SECONDS))
             .isInstanceOf(ExecutionException.class)
             .cause()
-            .isInstanceOf(RuntimeException.class)
-            .hasMessage("transient UDK fetch failure");
+            .isInstanceOfSatisfying(
+                BaseException.class,
+                e -> assertThat(e.getErrorCode()).isEqualTo(ErrorCode.UNAVAILABLE));
       }
       // All 16 callers shared the single failed Azure fetch rather than stacking 16 retries.
       assertThat(fetchCount.get()).isEqualTo(1);
@@ -643,6 +692,102 @@ public class AzureCredentialGeneratorTest {
       assertThat(parseSasParams(recovered.getSasToken())).containsEntry("skoid", "oid-recovered");
       assertThat(fetchCount.get()).isEqualTo(2);
       verify(client, times(2)).getUserDelegationKey(any(), any());
+    } finally {
+      allowFetchToFinish.countDown();
+      pool.shutdownNow();
+    }
+  }
+
+  @Test
+  void testInterruptedUdkFetchRestoresLeaderInterruptFlagAndNotifiesWaitersWithUnavailable()
+      throws Exception {
+    int numWaiters = 3;
+    String account = "myaccount.dfs.core.windows.net";
+    DataLakeServiceClient client = spyRealServiceClient(account);
+
+    CountDownLatch fetchStarted = new CountDownLatch(1);
+    CountDownLatch allowFetchToFinish = new CountDownLatch(1);
+    AtomicInteger fetchCount = new AtomicInteger();
+    UserDelegationKey recoveredUdk =
+        fakeUdk(
+            "oid-after-interrupt",
+            T0.minus(Duration.ofMinutes(10)).atOffset(ZoneOffset.UTC),
+            T0.plus(Duration.ofMinutes(110)).atOffset(ZoneOffset.UTC));
+
+    doAnswer(
+            inv -> {
+              int attempt = fetchCount.incrementAndGet();
+              if (attempt == 1) {
+                fetchStarted.countDown();
+                assertThat(allowFetchToFinish.await(5, TimeUnit.SECONDS)).isTrue();
+                throw Exceptions.propagate(new InterruptedException("retry sleep interrupted"));
+              }
+              return recoveredUdk;
+            })
+        .when(client)
+        .getUserDelegationKey(any(), any());
+
+    AzureCredentialGenerator.DatalakeCredentialGenerator generator =
+        generatorForClient(account, client);
+    ExecutorService pool = Executors.newFixedThreadPool(1 + numWaiters);
+    try {
+      Future<Boolean> leaderFuture =
+          pool.submit(
+              () -> {
+                try {
+                  assertThatThrownBy(
+                          () ->
+                              generator.generate(
+                                  context(
+                                      "abfss://container@" + account + "/leader",
+                                      CredentialContext.READ_ONLY)))
+                      .isInstanceOfSatisfying(
+                          BaseException.class,
+                          e -> assertThat(e.getErrorCode()).isEqualTo(ErrorCode.UNAVAILABLE));
+                  return Thread.interrupted();
+                } finally {
+                  // Ensure pooled thread's interrupt status is cleared even on assertion failure.
+                  Thread.interrupted();
+                }
+              });
+
+      assertThat(fetchStarted.await(5, TimeUnit.SECONDS)).isTrue();
+      CompletableFuture<?> inFlight = generator.cachedOrInFlightUdkFuture();
+      assertThat(inFlight).isNotNull();
+      int baselineDependents = inFlight.getNumberOfDependents();
+
+      List<Future<Boolean>> waiterFutures = new ArrayList<>();
+      for (int i = 0; i < numWaiters; i++) {
+        String path = "abfss://container@" + account + "/waiter-" + i;
+        waiterFutures.add(
+            pool.submit(
+                () -> {
+                  assertThatThrownBy(
+                          () -> generator.generate(context(path, CredentialContext.READ_ONLY)))
+                      .isInstanceOfSatisfying(
+                          BaseException.class,
+                          e -> assertThat(e.getErrorCode()).isEqualTo(ErrorCode.UNAVAILABLE));
+                  return Thread.currentThread().isInterrupted();
+                }));
+      }
+
+      awaitInFlightWaiters(inFlight, baselineDependents + numWaiters);
+      allowFetchToFinish.countDown();
+
+      assertThat(leaderFuture.get(10, TimeUnit.SECONDS)).isTrue();
+      for (Future<Boolean> waiterFuture : waiterFutures) {
+        assertThat(waiterFuture.get(10, TimeUnit.SECONDS)).isFalse();
+      }
+      assertThat(fetchCount.get()).isEqualTo(1);
+      assertThat(generator.cachedOrInFlightUdkFuture()).isNull();
+
+      // Subsequent request retries cleanly and succeeds.
+      AzureCredential recovered =
+          generator.generate(
+              context("abfss://container@" + account + "/retry", CredentialContext.READ_ONLY));
+      assertThat(parseSasParams(recovered.getSasToken()))
+          .containsEntry("skoid", "oid-after-interrupt");
+      assertThat(fetchCount.get()).isEqualTo(2);
     } finally {
       allowFetchToFinish.countDown();
       pool.shutdownNow();
@@ -700,7 +845,7 @@ public class AzureCredentialGeneratorTest {
   }
 
   @Test
-  void testExpiredAndNullUdkRejectedAndNotCached() {
+  void testExpiredUdkRejectedLoudlyAndNotCached() {
     String account = "myaccount.dfs.core.windows.net";
     DataLakeServiceClient client = spyRealServiceClient(account);
     doReturn(
@@ -719,8 +864,6 @@ public class AzureCredentialGeneratorTest {
                 "oid-inverted",
                 T0.plus(Duration.ofMinutes(30)).atOffset(ZoneOffset.UTC),
                 T0.plus(Duration.ofMinutes(20)).atOffset(ZoneOffset.UTC)),
-            // Null key
-            null,
             // Valid key on subsequent retry
             fakeUdk(
                 "oid-valid",
@@ -733,16 +876,16 @@ public class AzureCredentialGeneratorTest {
         generatorForClient(account, client);
     CredentialContext ctx = context("abfss://c@" + account + "/t", CredentialContext.READ_ONLY);
 
-    for (int i = 0; i < 4; i++) {
+    for (int i = 0; i < 3; i++) {
       assertThatThrownBy(() -> generator.generate(ctx))
           .isInstanceOfSatisfying(
               BaseException.class, e -> assertThat(e.getErrorCode()).isEqualTo(ErrorCode.INTERNAL));
     }
 
-    // Expired/null keys were never cached, so the next call fetches the valid key.
+    // Expired keys were never cached, so the next call fetches the valid key.
     AzureCredential recovered = generator.generate(ctx);
     assertThat(parseSasParams(recovered.getSasToken())).containsEntry("skoid", "oid-valid");
-    verify(client, times(5)).getUserDelegationKey(any(), any());
+    verify(client, times(4)).getUserDelegationKey(any(), any());
   }
 
   @Test
@@ -831,5 +974,451 @@ public class AzureCredentialGeneratorTest {
             BaseException.class,
             e -> assertThat(e.getErrorCode()).isEqualTo(ErrorCode.INVALID_ARGUMENT));
     verify(client, never()).getUserDelegationKey(any(), any());
+  }
+
+  @ParameterizedTest
+  @CsvSource({
+    "400, InvalidQueryParameterValue, INTERNAL",
+    "400, HierarchicalNamespaceNotEnabled, FAILED_PRECONDITION",
+    "400, FeatureNotSupportedForAccount, FAILED_PRECONDITION",
+    "400, AccountIsDisabled, FAILED_PRECONDITION",
+    "400, AccountRequiresHttps, FAILED_PRECONDITION",
+    "401, AuthenticationFailed, FAILED_PRECONDITION",
+    "403, AuthorizationPermissionMismatch, FAILED_PRECONDITION",
+    "403, AccountIsDisabled, FAILED_PRECONDITION",
+    "403, AccountRequiresHttps, FAILED_PRECONDITION",
+    "403, HierarchicalNamespaceNotEnabled, FAILED_PRECONDITION",
+    "404, AccountNotFound, FAILED_PRECONDITION",
+    "408, OperationTimedOut, UNAVAILABLE",
+    "409, AccountBeingCreated, INTERNAL",
+    "429, ServerBusy, UNAVAILABLE",
+    "500, InternalError, UNAVAILABLE",
+    "503, ServerBusy, UNAVAILABLE"
+  })
+  void testDataLakeStorageHttpStatusMapping(
+      int statusCode, String azureErrorCode, ErrorCode expectedErrorCode) {
+    String account = "myaccount.dfs.core.windows.net";
+    DataLakeServiceClient client = spyRealServiceClient(account);
+    AzureCredentialGenerator.DatalakeCredentialGenerator generator =
+        generatorForClient(account, client);
+    CredentialContext ctx = context("abfss://c@" + account + "/table", CredentialContext.READ_ONLY);
+
+    doThrow(dataLakeStorageException(statusCode, azureErrorCode))
+        .when(client)
+        .getUserDelegationKey(any(), any());
+    assertErrorCodeAndNoSecretLeak(generator, ctx, expectedErrorCode);
+  }
+
+  @Test
+  void testRecognizedStorageErrorCodesTakePrecedenceOverStatusCodeFallbacks() {
+    String account = "myaccount.dfs.core.windows.net";
+    DataLakeServiceClient client = spyRealServiceClient(account);
+    AzureCredentialGenerator.DatalakeCredentialGenerator generator =
+        generatorForClient(account, client);
+    CredentialContext ctx = context("abfss://c@" + account + "/table", CredentialContext.READ_ONLY);
+
+    // HTTP 403 AccountIsDisabled must report disabled account, not Storage Blob Delegator role.
+    doThrow(dataLakeStorageException(403, "AccountIsDisabled"))
+        .when(client)
+        .getUserDelegationKey(any(), any());
+    assertThatThrownBy(() -> generator.generate(ctx))
+        .isInstanceOfSatisfying(
+            BaseException.class,
+            e -> {
+              assertThat(e.getErrorCode()).isEqualTo(ErrorCode.FAILED_PRECONDITION);
+              assertThat(e.getErrorMessage()).contains("disabled");
+              assertThat(e.getErrorMessage()).doesNotContain("Storage Blob Delegator");
+            });
+
+    doThrow(dataLakeStorageException(403, "AccountRequiresHttps"))
+        .when(client)
+        .getUserDelegationKey(any(), any());
+    assertThatThrownBy(() -> generator.generate(ctx))
+        .isInstanceOfSatisfying(
+            BaseException.class,
+            e -> {
+              assertThat(e.getErrorCode()).isEqualTo(ErrorCode.FAILED_PRECONDITION);
+              assertThat(e.getErrorMessage()).contains("HTTPS");
+              assertThat(e.getErrorMessage()).doesNotContain("Storage Blob Delegator");
+            });
+
+    doThrow(dataLakeStorageException(400, "HierarchicalNamespaceNotEnabled"))
+        .when(client)
+        .getUserDelegationKey(any(), any());
+    assertThatThrownBy(() -> generator.generate(ctx))
+        .isInstanceOfSatisfying(
+            BaseException.class,
+            e -> {
+              assertThat(e.getErrorCode()).isEqualTo(ErrorCode.FAILED_PRECONDITION);
+              assertThat(e.getErrorMessage()).contains("hierarchical namespace");
+            });
+
+    doThrow(dataLakeStorageException(403, "AuthorizationPermissionMismatch"))
+        .when(client)
+        .getUserDelegationKey(any(), any());
+    assertThatThrownBy(() -> generator.generate(ctx))
+        .isInstanceOfSatisfying(
+            BaseException.class,
+            e -> {
+              assertThat(e.getErrorCode()).isEqualTo(ErrorCode.FAILED_PRECONDITION);
+              assertThat(e.getErrorMessage()).contains("Storage Blob Delegator");
+            });
+  }
+
+  @Test
+  void testErrorMappingForAuthStorageAndNetworkFailures() {
+    String account = "myaccount.dfs.core.windows.net";
+    DataLakeServiceClient client = spyRealServiceClient(account);
+    AzureCredentialGenerator.DatalakeCredentialGenerator generator =
+        generatorForClient(account, client);
+    CredentialContext ctx = context("abfss://c@" + account + "/table", CredentialContext.READ_ONLY);
+
+    // 1. ClientAuthenticationException (including wrapped in CompletionException)
+    ClientAuthenticationException authErr =
+        new ClientAuthenticationException("Invalid client secret " + TEST_SECRET, null);
+    doThrow(new CompletionException(authErr)).when(client).getUserDelegationKey(any(), any());
+    assertErrorCodeAndNoSecretLeak(generator, ctx, ErrorCode.FAILED_PRECONDITION);
+
+    // 2. CredentialUnavailableException (wrapped via Reactor Exceptions.propagate)
+    CredentialUnavailableException credUnavailable =
+        new CredentialUnavailableException("Credential unavailable: " + TEST_SECRET);
+    doThrow(Exceptions.propagate(credUnavailable)).when(client).getUserDelegationKey(any(), any());
+    assertErrorCodeAndNoSecretLeak(generator, ctx, ErrorCode.FAILED_PRECONDITION);
+
+    // 3. BlobStorageException 403 / 400 / 503
+    doThrow(blobStorageException(403, BlobErrorCode.AUTHORIZATION_PERMISSION_MISMATCH))
+        .when(client)
+        .getUserDelegationKey(any(), any());
+    assertErrorCodeAndNoSecretLeak(generator, ctx, ErrorCode.FAILED_PRECONDITION);
+
+    doThrow(blobStorageException(400, BlobErrorCode.INVALID_INPUT))
+        .when(client)
+        .getUserDelegationKey(any(), any());
+    assertErrorCodeAndNoSecretLeak(generator, ctx, ErrorCode.INTERNAL);
+
+    doThrow(blobStorageException(503, BlobErrorCode.SERVER_BUSY))
+        .when(client)
+        .getUserDelegationKey(any(), any());
+    assertErrorCodeAndNoSecretLeak(generator, ctx, ErrorCode.UNAVAILABLE);
+
+    // 4. Generic HttpResponseException (with and without an HttpResponse)
+    HttpRequest dummyRequest =
+        new HttpRequest(HttpMethod.POST, "https://" + account + "/?comp=userdelegationkey");
+    doThrow(
+            new HttpResponseException(
+                "Unauthorized", mockHttpResponse(dummyRequest, 401, new HttpHeaders(), "")))
+        .when(client)
+        .getUserDelegationKey(any(), any());
+    assertErrorCodeAndNoSecretLeak(generator, ctx, ErrorCode.FAILED_PRECONDITION);
+
+    doThrow(
+            new HttpResponseException(
+                "Service unavailable", mockHttpResponse(dummyRequest, 503, new HttpHeaders(), "")))
+        .when(client)
+        .getUserDelegationKey(any(), any());
+    assertErrorCodeAndNoSecretLeak(generator, ctx, ErrorCode.UNAVAILABLE);
+
+    doThrow(
+            new HttpResponseException(
+                "Conflict", mockHttpResponse(dummyRequest, 409, new HttpHeaders(), "")))
+        .when(client)
+        .getUserDelegationKey(any(), any());
+    assertErrorCodeAndNoSecretLeak(generator, ctx, ErrorCode.INTERNAL);
+
+    doThrow(new HttpResponseException("No response", null))
+        .when(client)
+        .getUserDelegationKey(any(), any());
+    assertErrorCodeAndNoSecretLeak(generator, ctx, ErrorCode.INTERNAL);
+
+    // 5. Transient network and timeout failures -> UNAVAILABLE
+    for (RuntimeException networkErr :
+        List.<RuntimeException>of(
+            new UncheckedIOException(new IOException("Connection reset by peer")),
+            Exceptions.propagate(new TimeoutException("Timed out")),
+            ReadTimeoutException.INSTANCE)) {
+      doAnswer(
+              inv -> {
+                throw networkErr;
+              })
+          .when(client)
+          .getUserDelegationKey(any(), any());
+      assertErrorCodeAndNoSecretLeak(generator, ctx, ErrorCode.UNAVAILABLE);
+    }
+
+    // 6. Unexpected non-HTTP runtime exception -> INTERNAL (without leaking secrets)
+    doThrow(new IllegalStateException("Unexpected SDK bug " + TEST_SECRET))
+        .when(client)
+        .getUserDelegationKey(any(), any());
+    assertErrorCodeAndNoSecretLeak(generator, ctx, ErrorCode.INTERNAL);
+
+    // 7. Null UDK returned by Azure Storage -> INTERNAL and not cached
+    doReturn(
+            null,
+            fakeUdk(
+                "oid-after-null",
+                T0.minus(Duration.ofMinutes(10)).atOffset(ZoneOffset.UTC),
+                T0.plus(Duration.ofMinutes(110)).atOffset(ZoneOffset.UTC)))
+        .when(client)
+        .getUserDelegationKey(any(), any());
+    assertErrorCodeAndNoSecretLeak(generator, ctx, ErrorCode.INTERNAL);
+    AzureCredential recovered = generator.generate(ctx);
+    assertThat(parseSasParams(recovered.getSasToken())).containsEntry("skoid", "oid-after-null");
+  }
+
+  @ParameterizedTest
+  @CsvSource(
+      value = {
+        "bad tenant/id, client-1, " + TEST_SECRET,
+        "tenant?invalid=1, client-1, " + TEST_SECRET,
+        "NULL, client-1, " + TEST_SECRET,
+        "'', client-1, " + TEST_SECRET,
+        "tenant-1, NULL, " + TEST_SECRET,
+        "tenant-1, '', " + TEST_SECRET,
+        "tenant-1, client-1, NULL",
+        "tenant-1, client-1, ''"
+      },
+      nullValues = "NULL")
+  void testMalformedOrMissingEntraConfigMappedToFailedPrecondition(
+      String tenantId, String clientId, String clientSecret) {
+    String account = "myaccount.dfs.core.windows.net";
+    ADLSStorageConfig badConfig =
+        ADLSStorageConfig.builder()
+            .storageAccountName("myaccount")
+            .tenantId(tenantId)
+            .clientId(clientId)
+            .clientSecret(clientSecret)
+            .build();
+    // Exercise the real ClientSecretCredentialBuilder (not a mock) to verify invalid server
+    // configuration fails with sanitized FAILED_PRECONDITION before contacting Azure Storage.
+    assertThatThrownBy(
+            () ->
+                new AzureCredentialGenerator.DatalakeCredentialGenerator(
+                    badConfig, account, httpClient, clock))
+        .isInstanceOfSatisfying(
+            BaseException.class,
+            e -> {
+              assertThat(e.getErrorCode()).isEqualTo(ErrorCode.FAILED_PRECONDITION);
+              assertThat(e.getErrorMessage()).doesNotContain(TEST_SECRET);
+            });
+  }
+
+  @Test
+  void testRealPinnedSdkMsalExceptionChains() {
+    String account = "myaccount.dfs.core.windows.net";
+    CredentialContext ctx = context("abfss://c@" + account + "/table", CredentialContext.READ_ONLY);
+
+    // 1. Invalid client secret -> real azure-identity + msal4j MsalServiceException (HTTP 401)
+    assertRealSdkEntraResponseMapped(
+        "client-bad-secret",
+        ctx,
+        401,
+        new HttpHeaders(),
+        "{\"error\":\"invalid_client\",\"error_description\":\"AADSTS7000215: Invalid client secret"
+            + " provided: "
+            + TEST_SECRET
+            + "\"}",
+        ErrorCode.FAILED_PRECONDITION);
+
+    // 2. Entra throttling -> real MsalServiceException (HTTP 429) -> UNAVAILABLE
+    assertRealSdkEntraResponseMapped(
+        "client-throttled",
+        ctx,
+        429,
+        new HttpHeaders().set(HttpHeaderName.RETRY_AFTER, "1"),
+        "{\"error\":\"temporarily_unavailable\",\"error_description\":\"Too many requests\"}",
+        ErrorCode.UNAVAILABLE);
+
+    // 3. Entra service outage with JSON body -> real MsalServiceException (HTTP 503) -> UNAVAILABLE
+    assertRealSdkEntraResponseMapped(
+        "client-503-json",
+        ctx,
+        503,
+        new HttpHeaders().set(HttpHeaderName.RETRY_AFTER, "1"),
+        "{\"error\":\"server_error\",\"error_description\":\"Service unavailable\"}",
+        ErrorCode.UNAVAILABLE);
+
+    // 4. Entra service outage with empty body (MSAL leaves statusCode() null and embeds status in
+    // message) -> UNAVAILABLE
+    assertRealSdkEntraResponseMapped(
+        "client-503-empty",
+        ctx,
+        503,
+        new HttpHeaders().set(HttpHeaderName.RETRY_AFTER, "1"),
+        "",
+        ErrorCode.UNAVAILABLE);
+
+    // 5. Entra token endpoint HTML 503 -> MSAL INVALID_JSON without statusCode -> UNAVAILABLE
+    String html503 = "<html><body><h1>503 Service Unavailable</h1></body></html>";
+    assertRealSdkEntraResponseMapped(
+        "client-503-html-token",
+        ctx,
+        503,
+        new HttpHeaders().set(HttpHeaderName.CONTENT_TYPE, "text/html"),
+        html503,
+        ErrorCode.UNAVAILABLE);
+
+    // 6. Entra discovery endpoint HTML 503 -> MSAL INVALID_JSON -> UNAVAILABLE
+    AtomicInteger discoveryCalls = new AtomicInteger();
+    HttpClient discoveryHtml503HttpClient =
+        request -> {
+          if (request.getUrl().getPath().contains("/discovery/instance")) {
+            discoveryCalls.incrementAndGet();
+          }
+          return Mono.just(
+              mockHttpResponse(
+                  request,
+                  503,
+                  new HttpHeaders().set(HttpHeaderName.CONTENT_TYPE, "text/html"),
+                  html503));
+        };
+    AzureCredentialGenerator.DatalakeCredentialGenerator discovery503Generator =
+        realSdkNoRetryGenerator(
+            "client-503-html-discovery",
+            "https://test-discovery-html503.example.com/",
+            discoveryHtml503HttpClient);
+    assertErrorCodeAndNoSecretLeak(discovery503Generator, ctx, ErrorCode.UNAVAILABLE);
+    assertThat(discoveryCalls.get()).isGreaterThanOrEqualTo(1);
+
+    // 7. Network failure contacting Entra token endpoint -> real MsalClientException wrapping
+    // IOException -> UNAVAILABLE
+    HttpClient ioFailureHttpClient =
+        request -> {
+          if (request.getUrl().getPath().contains("/discovery/instance")) {
+            return Mono.just(
+                mockHttpResponse(request, 200, new HttpHeaders(), ENTRA_DISCOVERY_JSON));
+          }
+          return Mono.error(new IOException("Connection reset while contacting Entra"));
+        };
+    AzureCredentialGenerator.DatalakeCredentialGenerator ioGenerator =
+        realSdkNoRetryGenerator("client-io-err", null, ioFailureHttpClient);
+    assertErrorCodeAndNoSecretLeak(ioGenerator, ctx, ErrorCode.UNAVAILABLE);
+  }
+
+  private AzureCredentialGenerator.DatalakeCredentialGenerator realSdkNoRetryGenerator(
+      String clientId, String authorityHost, HttpClient customHttpClient) {
+    // Use real ClientSecretCredentialBuilder + real DataLakeServiceClientBuilder with zero
+    // retries so tests exercise the actual pinned MSAL/Azure SDK exception chains without
+    // exponential retry sleeps.
+    RetryOptions noRetry = new RetryOptions(new FixedDelayOptions(0, Duration.ZERO));
+    RequestRetryOptions storageNoRetry =
+        new RequestRetryOptions(RetryPolicyType.FIXED, 1, 10, 1L, 1L, null);
+    return new AzureCredentialGenerator.DatalakeCredentialGenerator(
+        "myaccount.dfs.core.windows.net",
+        clock,
+        () -> {
+          ClientSecretCredentialBuilder builder =
+              new ClientSecretCredentialBuilder()
+                  .tenantId("tenant-1")
+                  .clientId(clientId)
+                  .clientSecret(TEST_SECRET)
+                  .httpClient(customHttpClient)
+                  .retryOptions(noRetry);
+          if (authorityHost != null) {
+            builder.authorityHost(authorityHost);
+          }
+          return builder.build();
+        },
+        (acct, cred) ->
+            new DataLakeServiceClientBuilder()
+                .httpClient(customHttpClient)
+                .retryOptions(storageNoRetry)
+                .endpoint("https://" + acct)
+                .credential(cred)
+                .buildClient());
+  }
+
+  private void assertRealSdkEntraResponseMapped(
+      String clientId,
+      CredentialContext ctx,
+      int tokenStatus,
+      HttpHeaders tokenHeaders,
+      String tokenBody,
+      ErrorCode expectedCode) {
+    HttpClient fakeEntraHttpClient =
+        request -> {
+          if (request.getUrl().getPath().contains("/discovery/instance")) {
+            return Mono.just(
+                mockHttpResponse(request, 200, new HttpHeaders(), ENTRA_DISCOVERY_JSON));
+          }
+          return Mono.just(mockHttpResponse(request, tokenStatus, tokenHeaders, tokenBody));
+        };
+    AzureCredentialGenerator.DatalakeCredentialGenerator realSdkGenerator =
+        realSdkNoRetryGenerator(clientId, null, fakeEntraHttpClient);
+    assertErrorCodeAndNoSecretLeak(realSdkGenerator, ctx, expectedCode);
+  }
+
+  private static HttpResponse mockHttpResponse(
+      HttpRequest request, int statusCode, HttpHeaders headers, String body) {
+    byte[] bytes = body.getBytes(StandardCharsets.UTF_8);
+    HttpHeaders responseHeaders = new HttpHeaders(headers);
+    if (responseHeaders.getValue(HttpHeaderName.CONTENT_TYPE) == null) {
+      responseHeaders.set(HttpHeaderName.CONTENT_TYPE, "application/json");
+    }
+    return new HttpResponse(request) {
+      @Override
+      public int getStatusCode() {
+        return statusCode;
+      }
+
+      @Override
+      @SuppressWarnings("deprecation")
+      public String getHeaderValue(String name) {
+        return responseHeaders.getValue(HttpHeaderName.fromString(name));
+      }
+
+      @Override
+      public HttpHeaders getHeaders() {
+        return responseHeaders;
+      }
+
+      @Override
+      public Flux<ByteBuffer> getBody() {
+        return bytes.length == 0 ? Flux.empty() : Flux.just(ByteBuffer.wrap(bytes));
+      }
+
+      @Override
+      public Mono<byte[]> getBodyAsByteArray() {
+        return Mono.just(bytes);
+      }
+
+      @Override
+      public Mono<String> getBodyAsString() {
+        return Mono.just(body);
+      }
+
+      @Override
+      public Mono<String> getBodyAsString(Charset charset) {
+        return Mono.just(new String(bytes, charset));
+      }
+    };
+  }
+
+  private static void assertErrorCodeAndNoSecretLeak(
+      AzureCredentialGenerator.DatalakeCredentialGenerator generator,
+      CredentialContext ctx,
+      ErrorCode expectedCode) {
+    assertThatThrownBy(() -> generator.generate(ctx))
+        .isInstanceOfSatisfying(
+            BaseException.class,
+            e -> {
+              assertThat(e.getErrorCode()).isEqualTo(expectedCode);
+              assertThat(e.getErrorMessage()).doesNotContain(TEST_SECRET);
+            });
+  }
+
+  private static DataLakeStorageException dataLakeStorageException(int status, String errorCode) {
+    DataLakeStorageException ex = mock(DataLakeStorageException.class);
+    when(ex.getStatusCode()).thenReturn(status);
+    when(ex.getErrorCode()).thenReturn(errorCode);
+    when(ex.getMessage()).thenReturn("HTTP " + status + " " + errorCode);
+    return ex;
+  }
+
+  private static BlobStorageException blobStorageException(int status, BlobErrorCode errorCode) {
+    BlobStorageException ex = mock(BlobStorageException.class);
+    when(ex.getStatusCode()).thenReturn(status);
+    when(ex.getErrorCode()).thenReturn(errorCode);
+    when(ex.getMessage()).thenReturn("HTTP " + status + " " + errorCode);
+    return ex;
   }
 }
