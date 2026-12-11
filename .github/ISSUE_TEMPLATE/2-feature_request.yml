@@ -8,7 +8,7 @@ body:
         * Search the [open issues](https://github.com/unitycatalog/unitycatalog/issues) first; the feature may already be requested.
         * Do not share passwords, tokens, credentials or private URLs.
         * Title: `[Component] Short summary of the feature`, for example `[CLI] Support listing volumes by owner`.
-        * A change to the REST API or a protocol spec, or a major feature, uses the **Proposal** template instead.
+        * If you plan to build a major feature yourself, or the change is to the REST API or a protocol spec, use the **Proposal** template instead.
   - type: dropdown
     attributes:
       label: Component

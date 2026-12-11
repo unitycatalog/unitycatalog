@@ -48,10 +48,10 @@ body:
       label: Environment
       description: Leave out anything that does not apply.
       placeholder: |
-        Unity Catalog version or commit: 0.4.0
+        Unity Catalog version or commit: 0.x.y or commit SHA
         Database: H2 / PostgreSQL / MySQL
         Storage: local / S3 / S3-compatible / GCS / ADLS
-        Client or engine and version: Spark 4.0.0, Python client 0.4.0
+        Client or engine and version: Spark 4.x, Python client 0.x.y
         OS and Java version: Ubuntu 24.04, JDK 17
     validations:
       required: true
