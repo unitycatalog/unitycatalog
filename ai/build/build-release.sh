@@ -1,8 +1,9 @@
 #!/bin/bash
 
-# Script for updating version numbers, building, and validating core and integrations.
-# Usage: ./prepare_release.sh <release_version> <package1> [<package2> ...]
-# Example: ./prepare_release.sh 1.2.3 core langchain openai
+# Script for synchronizing version numbers, building, and validating core and integrations.
+# Usage: ai/build/build-release.sh <release_version> <package1> [<package2> ...]
+# Example: ai/build/build-release.sh 1.2.3 core langchain openai
+# Run it from the repository root.
 
 # Exit immediately if a command exits with a non-zero status.
 set -e
@@ -25,83 +26,12 @@ NC='\033[0m'         # No Color (reset)
 usage() {
   echo -e "${BOLD}Usage:${NC} $0 <release_version> <package1> [<package2> ...]"
   echo -e "${BOLD}Example:${NC} $0 1.2.3 core langchain openai"
+  echo "Run it from the repository root."
+  echo "<release_version> must equal the Python version of version.sbt, which is checked before"
+  echo "any file is changed: version.sbt 1.2.3 gives 1.2.3, 1.2.3-rc1 gives 1.2.3-rc1, and"
+  echo "1.2.3-SNAPSHOT gives 1.2.3.dev0. Supported formats: X.Y.Z, X.Y.Z-rcN, X.Y.ZrcN, and"
+  echo "any of them with a .devN suffix."
   exit 1
-}
-
-# --------------------------------------------------
-# Function: update_version_in_file
-# Description:
-#   Updates the version number in a specified file by replacing lines that match a given pattern.
-# Parameters:
-#   $1 - Path to the file to be updated.
-#   $2 - Regex pattern to identify the line containing the version.
-#   $3 - The new version line to replace the matched line.
-# Usage:
-#   update_version_in_file <file_path> <pattern> <new_version_line>
-# --------------------------------------------------
-update_version_in_file() {
-  local file_path="$1"
-  local pattern="$2"
-  local new_version_line="$3"
-  local temp_file
-
-  if [[ -f "$file_path" ]]; then
-    # Create a temporary file to store the updated content.
-    temp_file=$(mktemp)
-    while IFS= read -r line; do
-      if [[ $line =~ $pattern ]]; then
-        # Replace the matched line with the new version line.
-        echo "$new_version_line" >> "$temp_file"
-      else
-        # Keep the original line.
-        echo "$line" >> "$temp_file"
-      fi
-    done < "$file_path"
-    # Overwrite the original file with the updated content.
-    mv "$temp_file" "$file_path"
-    echo "Updated version in $file_path"
-  else
-    # If the file does not exist, output an error and exit.
-    echo -e "${RED}${BOLD}Error:${NC} File not found: $file_path" >&2
-    exit 1
-  fi
-}
-
-# --------------------------------------------------
-# Function: update_version_py
-# Description:
-#   Specifically updates the VERSION variable in a Python version.py file.
-# Parameters:
-#   $1 - Path to the version.py file.
-#   $2 - The new version string.
-# Usage:
-#   update_version_py <file_path> <new_version>
-# --------------------------------------------------
-update_version_py() {
-  local file_path="$1"
-  local new_version="$2"
-  local temp_file
-
-  if [[ -f "$file_path" ]]; then
-    # Create a temporary file to store the updated content.
-    temp_file=$(mktemp)
-    while IFS= read -r line; do
-      if [[ $line =~ ^VERSION[[:space:]]*=[[:space:]]*\"[^\"]+\" ]]; then
-        # Replace the VERSION line with the new version.
-        echo "VERSION = \"$new_version\"" >> "$temp_file"
-      else
-        # Keep the original line.
-        echo "$line" >> "$temp_file"
-      fi
-    done < "$file_path"
-    # Overwrite the original file with the updated content.
-    mv "$temp_file" "$file_path"
-    echo "Updated VERSION in $file_path"
-  else
-    # If the file does not exist, output an error and exit.
-    echo -e "${RED}${BOLD}Error:${NC} File not found: $file_path" >&2
-    exit 1
-  fi
 }
 
 # --------------------------------------------------
@@ -181,21 +111,11 @@ process_package() {
 
   echo -e "${BOLD}Processing package:${NC} $package"
 
-  # Define paths to the files that need to be updated.
+  # Define paths to the files that were synchronized by update-python-versions.sh.
   PYPROJECT_PATH="$package_path/pyproject.toml"
   VERSION_PY_PATH="$package_path/src/unitycatalog/ai/${package}/version.py"
 
-  # Define the pattern and new line for updating pyproject.toml.
-  PYPROJECT_PATTERN='^[[:space:]]*version[[:space:]]*='
-  PYPROJECT_NEW_LINE="version = \"$RELEASE_VERSION\""
-  
-  # Update the version in pyproject.toml.
-  update_version_in_file "$PYPROJECT_PATH" "$PYPROJECT_PATTERN" "$PYPROJECT_NEW_LINE"
-
-  # Update the VERSION variable in version.py.
-  update_version_py "$VERSION_PY_PATH" "$RELEASE_VERSION"
-
-  # Validate that the versions have been correctly updated.
+  # Validate that the synchronized versions match the release version.
   validate_version_in_file "$PYPROJECT_PATH" '^[[:space:]]*version[[:space:]]*=' "$RELEASE_VERSION"
   validate_version_in_file "$VERSION_PY_PATH" '^VERSION' "$RELEASE_VERSION"
 
@@ -240,21 +160,24 @@ RELEASE_VERSION="$1"
 shift
 PACKAGES=("$@")
 
-# Version validation regex to accept formats like:
-# 1.2.3, 1.2.3-beta, 1.2.3beta, 1.2.3.beta, 1.2.3rc1, 1.2.3.dev0, etc.
-if [[ ! "$RELEASE_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+([.-]?[A-Za-z0-9]+)?$ ]]; then
-  echo -e "${RED}${BOLD}Error:${NC} Invalid release version format."
-  usage
-fi
-
 # Define repository root and directories for AI core and integrations.
 REPO_ROOT="$(pwd)"
 AI_DIR="$REPO_ROOT/ai"
 INTEGRATIONS_DIR="$AI_DIR/integrations"
+SYNC_DIR="$REPO_ROOT/clients/python/build"
 
-# Synchronize all package versions before building, and reject a mismatched release version.
-bash "$REPO_ROOT/clients/python/build/update-python-versions.sh"
-validate_version_in_file "$AI_DIR/core/pyproject.toml" '^version[[:space:]]*=' "$RELEASE_VERSION"
+# Accept the same versions as the version sync, which owns the supported formats.
+if ! python3 "$SYNC_DIR/update-ai-versions.py" --check-version "$RELEASE_VERSION"; then
+  echo -e "${RED}${BOLD}Error:${NC} Invalid release version format: $RELEASE_VERSION" >&2
+  usage >&2
+fi
+
+# Reject a release version that does not match version.sbt before any file is changed.
+EXPECTED_VERSION="$(bash "$SYNC_DIR/update-python-versions.sh" --print-version)"
+if [[ "$RELEASE_VERSION" != "$EXPECTED_VERSION" ]]; then
+  echo -e "${RED}${BOLD}Error:${NC} Release version $RELEASE_VERSION does not match version.sbt, which gives $EXPECTED_VERSION. Update version.sbt first." >&2
+  exit 1
+fi
 
 # --------------------------------------------------
 # Function: validate_package
@@ -278,6 +201,9 @@ validate_package() {
 for package in "${PACKAGES[@]}"; do
   validate_package "$package"
 done
+
+# Synchronize all package versions once, then build each package.
+bash "$SYNC_DIR/update-python-versions.sh" --include-ai
 
 # Process each validated package.
 for package in "${PACKAGES[@]}"; do

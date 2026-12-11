@@ -13,11 +13,20 @@ def replace_once(path, pattern, replacement):
     path.write_text(updated)
 
 
-def main(version):
+def parse_version(version):
+    """Returns the (major, minor) of a release, release candidate or dev version, or exits."""
     match = re.fullmatch(r"(\d+)\.(\d+)\.\d+(?:-?rc\d+)?(?:\.dev\d+)?", version)
     if not match:
-        raise SystemExit(f"Unsupported Python version: {version}")
-    upper_bound = f"{match[1]}.{int(match[2]) + 1}.0"
+        raise SystemExit(
+            f"Unsupported Python version: {version} "
+            "(expected X.Y.Z, X.Y.Z-rcN or X.Y.ZrcN, optionally followed by .devN)"
+        )
+    return int(match[1]), int(match[2])
+
+
+def main(version):
+    major, minor = parse_version(version)
+    upper_bound = f"{major}.{minor + 1}.0"
     ai_dir = Path(__file__).resolve().parents[3] / "ai"
     packages = [
         ai_dir / "core",
@@ -52,4 +61,7 @@ def main(version):
 
 
 if __name__ == "__main__":
-    main(sys.argv[1])
+    if sys.argv[1] == "--check-version":
+        parse_version(sys.argv[2])
+    else:
+        main(sys.argv[1])
