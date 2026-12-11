@@ -11,15 +11,17 @@ import com.linecorp.armeria.common.HttpMethod;
 import com.linecorp.armeria.common.MediaType;
 import com.linecorp.armeria.common.RequestHeaders;
 import io.unitycatalog.server.base.BaseServerTest;
+import io.unitycatalog.server.delta.model.DeltaErrorType;
 import io.unitycatalog.server.utils.ServerProperties.Property;
 import java.util.List;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
 /**
- * Verifies that malformed request bodies on every API dialect return a fixed client error message
- * without echoing body tokens (such as credential secrets), Jackson parser details, or mapped Java
- * model class names.
+ * Verifies that malformed request bodies on the UC, AUTH, SCIM, and DELTA surfaces return a fixed
+ * client error message without echoing body tokens (such as credential secrets), Jackson parser
+ * details, or mapped Java model class names. (Iceberg is covered in {@code
+ * IcebergRestCatalogTest}.)
  */
 public class MalformedRequestBodyTest extends BaseServerTest {
 
@@ -27,11 +29,10 @@ public class MalformedRequestBodyTest extends BaseServerTest {
 
   private static final String CREDENTIALS_PATH = "/api/2.1/unity-catalog/credentials";
   private static final String CREDENTIAL_PATCH_PATH = CREDENTIALS_PATH + "/test_cred";
+  private static final String AUTH_TOKENS_PATH = "/api/1.0/unity-control/auth/tokens";
   private static final String SCIM_USERS_PATH = "/api/1.0/unity-control/scim2/Users";
   private static final String DELTA_TABLES_PATH =
       "/api/2.1/unity-catalog/delta/v1/catalogs/c/schemas/s/tables";
-  private static final String ICEBERG_NAMESPACES_PATH =
-      "/api/2.1/unity-catalog/iceberg/v1/catalogs/c/namespaces";
 
   private static final String MSG_NO_CONTENT = "Malformed request body: no content";
   private static final String MSG_INVALID_JSON = "Malformed request body: not valid JSON";
@@ -56,9 +57,9 @@ public class MalformedRequestBodyTest extends BaseServerTest {
 
   private enum Surface {
     UC,
+    AUTH,
     SCIM,
-    DELTA,
-    ICEBERG
+    DELTA
   }
 
   private record Case(
@@ -130,6 +131,13 @@ public class MalformedRequestBodyTest extends BaseServerTest {
                 CREDENTIALS_PATH,
                 "{\"name\":\"c\",\"purpose\":\"NOT_A_PURPOSE\"}",
                 MSG_WRONG_STRUCTURE),
+            // AUTH surface (JSON request to /auth/tokens)
+            new Case(
+                Surface.AUTH,
+                HttpMethod.POST,
+                AUTH_TOKENS_PATH,
+                "{\"grant_type\":LEAKME123}",
+                MSG_INVALID_JSON),
             // SCIM surface
             new Case(Surface.SCIM, HttpMethod.POST, SCIM_USERS_PATH, "", MSG_NO_CONTENT),
             new Case(Surface.SCIM, HttpMethod.POST, SCIM_USERS_PATH, "{", MSG_INVALID_JSON),
@@ -147,16 +155,6 @@ public class MalformedRequestBodyTest extends BaseServerTest {
                 HttpMethod.POST,
                 DELTA_TABLES_PATH,
                 "{\"name\":{\"nested\":1}}",
-                MSG_WRONG_STRUCTURE),
-            // ICEBERG surface
-            new Case(Surface.ICEBERG, HttpMethod.POST, ICEBERG_NAMESPACES_PATH, "", MSG_NO_CONTENT),
-            new Case(
-                Surface.ICEBERG, HttpMethod.POST, ICEBERG_NAMESPACES_PATH, "{", MSG_INVALID_JSON),
-            new Case(
-                Surface.ICEBERG,
-                HttpMethod.POST,
-                ICEBERG_NAMESPACES_PATH,
-                "{\"namespace\":[\"x\"],\"properties\":5}",
                 MSG_WRONG_STRUCTURE));
 
     for (Case testCase : cases) {
@@ -182,20 +180,15 @@ public class MalformedRequestBodyTest extends BaseServerTest {
 
       JsonNode json = MAPPER.readTree(content);
       switch (testCase.surface()) {
-        case UC, SCIM -> {
+        case UC, AUTH, SCIM -> {
           assertThat(json.get("error_code").asText()).isEqualTo("INVALID_ARGUMENT");
           assertThat(json.get("message").asText()).isEqualTo(testCase.expectedMessage());
         }
         case DELTA -> {
           JsonNode error = json.get("error");
           assertThat(error.get("code").asInt()).isEqualTo(400);
-          assertThat(error.get("type").asText()).isNotBlank();
-          assertThat(error.get("message").asText()).isEqualTo(testCase.expectedMessage());
-        }
-        case ICEBERG -> {
-          JsonNode error = json.get("error");
-          assertThat(error.get("code").asInt()).isEqualTo(400);
-          assertThat(error.get("type").asText()).isEqualTo("BadRequestException");
+          assertThat(error.get("type").asText())
+              .isEqualTo(DeltaErrorType.INVALID_PARAMETER_VALUE_EXCEPTION.getValue());
           assertThat(error.get("message").asText()).isEqualTo(testCase.expectedMessage());
         }
       }

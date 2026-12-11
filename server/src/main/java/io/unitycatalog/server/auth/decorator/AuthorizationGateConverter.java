@@ -33,8 +33,8 @@ import org.slf4j.LoggerFactory;
  * service is added.
  *
  * <p>Registered only when authorization is enabled, since it depends on {@link
- * UnityAccessDecorator} to supply the callback; otherwise a plain Jackson converter is used. That
- * pairing is what lets a missing callback be treated as a fault and denied.
+ * UnityAccessDecorator} to supply the callback. Without authorization, body binding still sanitizes
+ * malformed input. That pairing is what lets a missing callback be treated as a fault and denied.
  *
  * <p>Scope: runs only for parameters bound via the converter chain. Endpoints with no body-bound
  * parameter (pure {@code @Param}/path) don't trigger this converter at all.
@@ -47,10 +47,10 @@ public final class AuthorizationGateConverter implements RequestConverterFunctio
   private final ObjectMapper mapper;
 
   /**
-   * @param delegate the Jackson converter this gate stands in for, which it calls to bind the body
-   * @param mapper the mapper {@code delegate} was built from. Passed separately because Jackson's
-   *     converter does not expose its own mapper, and it must be the same one so the keys read for
-   *     authorization resolve exactly as the handler's binding did.
+   * @param delegate the body converter this gate stands in for, which it calls to bind the body
+   * @param mapper the mapper the underlying Jackson converter was built from. Passed separately
+   *     because the delegate does not expose its own mapper, and it must be the same one so the
+   *     keys read for authorization resolve exactly as the handler's binding did.
    */
   public AuthorizationGateConverter(RequestConverterFunction delegate, ObjectMapper mapper) {
     this.delegate = Objects.requireNonNull(delegate);

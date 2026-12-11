@@ -402,26 +402,28 @@ public class ArmeriaServerBuilder {
    * plus the authorization gate when authorization is enabled. With authorization disabled nothing
    * produces a {@code PayloadAuthorizer}, so a gate would wait on a value never produced.
    */
-  RequestConverterFunction bodyConverter(ObjectMapper mapper) {
+  private RequestConverterFunction bodyConverter(ObjectMapper mapper) {
     RequestConverterFunction body =
         new MalformedBodyRejectingConverter(new JacksonRequestConverterFunction(mapper));
     return authorizationEnabled ? new AuthorizationGateConverter(body, mapper) : body;
   }
 
   /**
-   * Reports a body the Jackson converter cannot read as {@link ErrorCode#INVALID_ARGUMENT}.
-   * Jackson's own failure can echo offending tokens from the body (including secrets) as well as
-   * the exception class, the Java types being mapped onto, and the reader's location in it.
+   * Reports a body the Jackson converter cannot read as {@link ErrorCode#INVALID_ARGUMENT}, except
+   * for {@link InvalidDefinitionException} (a server-side mapping bug), which is reported as {@link
+   * ErrorCode#INTERNAL}. Jackson's own failure can echo offending tokens from the body (including
+   * secrets) as well as the exception class, the Java types being mapped onto, and the reader's
+   * location in it.
    *
    * <p>Recognizing the failure here rather than in the exception handler keeps it to request
    * bodies: the same Jackson failures are raised when the server reads JSON of its own, such as a
    * table's metadata file, and those have nothing to do with the body the caller sent.
    */
-  private static final class MalformedBodyRejectingConverter implements RequestConverterFunction {
+  static final class MalformedBodyRejectingConverter implements RequestConverterFunction {
 
     private final RequestConverterFunction delegate;
 
-    private MalformedBodyRejectingConverter(RequestConverterFunction delegate) {
+    MalformedBodyRejectingConverter(RequestConverterFunction delegate) {
       this.delegate = Objects.requireNonNull(delegate);
     }
 

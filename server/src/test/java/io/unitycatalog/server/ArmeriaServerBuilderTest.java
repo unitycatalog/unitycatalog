@@ -14,6 +14,7 @@ import com.linecorp.armeria.common.RequestHeaders;
 import com.linecorp.armeria.common.util.BlockingTaskExecutor;
 import com.linecorp.armeria.server.Server;
 import com.linecorp.armeria.server.ServiceRequestContext;
+import com.linecorp.armeria.server.annotation.JacksonRequestConverterFunction;
 import com.linecorp.armeria.server.annotation.RequestConverterFunction;
 import io.unitycatalog.server.exception.BaseException;
 import io.unitycatalog.server.exception.ErrorCode;
@@ -97,8 +98,10 @@ public class ArmeriaServerBuilderTest {
   }
 
   @Test
-  public void bodyConverterMapsServerDefinitionErrorToInternal() {
-    RequestConverterFunction converter = newBuilder(8080).bodyConverter(new ObjectMapper());
+  public void malformedBodyConverterMapsServerDefinitionErrorToInternal() {
+    RequestConverterFunction converter =
+        new ArmeriaServerBuilder.MalformedBodyRejectingConverter(
+            new JacksonRequestConverterFunction(new ObjectMapper()));
     RequestHeaders headers =
         RequestHeaders.builder(HttpMethod.POST, "/api/test").contentType(MediaType.JSON).build();
     AggregatedHttpRequest request = AggregatedHttpRequest.of(headers, HttpData.ofUtf8("{}"));
