@@ -3,7 +3,7 @@ import json
 import logging
 import os
 import re
-from decimal import Decimal
+from decimal import Decimal, ExtendedContext, localcontext
 from typing import Dict, List, Union
 from unittest.mock import MagicMock, patch
 
@@ -1380,6 +1380,28 @@ def test_execute_function_with_local_returns_decimal_default(routine_definition,
 
     assert (result.error, result.value) == (None, expected)
     assert str(result.value) == str(expected)
+
+
+@pytest.mark.parametrize(
+    "returned",
+    [
+        {"__unitycatalog_decimal__": "abc"},
+        {"__unitycatalog_decimal__": None},
+        {"__unitycatalog_decimal__": 1},
+        {"__unitycatalog_decimal__": "1", "other": 2},
+    ],
+)
+def test_execute_function_with_local_returns_undecodable_decimal_marker_unchanged(returned):
+    function_info = decimal_function_info("decimal(38,2)", default="1")
+    function_info.routine_definition = f"return {returned!r}"
+    client = DatabricksFunctionClient(client=MagicMock(), execution_mode="local")
+    client.get_function = MagicMock(return_value=function_info)
+
+    # Without the InvalidOperation trap, Decimal() returns NaN for text it cannot parse.
+    with localcontext(ExtendedContext):
+        result = client.execute_function("catalog.schema.test", {})
+
+    assert (result.error, result.value) == (None, returned)
 
 
 def test_to_dict_includes_warehouse_id(mock_workspace_client, mock_spark_session):

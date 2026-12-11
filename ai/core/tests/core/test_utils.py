@@ -846,6 +846,27 @@ def test_process_function_parameter_defaults_with_binary_literal(parameter_defau
     assert isinstance(result["bytes_param"], type(expected))
 
 
+def decimal_default_function_info(
+    parameter_default: str, type_name: str = "DECIMAL", type_text: str = "decimal(10,2)"
+) -> FunctionInfo:
+    return FunctionInfo(
+        catalog_name="catalog",
+        schema_name="schema",
+        name="test_func",
+        input_params=FunctionParameterInfos(
+            parameters=[
+                FunctionParameterInfo(
+                    name="amount",
+                    type_name=type_name,
+                    type_text=type_text,
+                    position=0,
+                    parameter_default=parameter_default,
+                ),
+            ]
+        ),
+    )
+
+
 @pytest.mark.parametrize(
     ("type_name", "type_text", "parameter_default", "expected"),
     [
@@ -866,46 +887,12 @@ def test_process_function_parameter_defaults_with_binary_literal(parameter_defau
 def test_process_function_parameter_defaults_keeps_decimal_exact(
     type_name, type_text, parameter_default, expected
 ):
-    func_info = FunctionInfo(
-        catalog_name="catalog",
-        schema_name="schema",
-        name="test_func",
-        input_params=FunctionParameterInfos(
-            parameters=[
-                FunctionParameterInfo(
-                    name="amount",
-                    type_name=type_name,
-                    type_text=type_text,
-                    position=0,
-                    parameter_default=parameter_default,
-                ),
-            ]
-        ),
-    )
+    func_info = decimal_default_function_info(parameter_default, type_name, type_text)
 
     result = process_function_parameter_defaults(func_info, {})
 
     assert type(result["amount"]) is type(expected)
     assert str(result["amount"]) == str(expected)
-
-
-def decimal_default_function_info(parameter_default: str) -> FunctionInfo:
-    return FunctionInfo(
-        catalog_name="catalog",
-        schema_name="schema",
-        name="test_func",
-        input_params=FunctionParameterInfos(
-            parameters=[
-                FunctionParameterInfo(
-                    name="amount",
-                    type_name="DECIMAL",
-                    type_text="decimal(10,2)",
-                    position=0,
-                    parameter_default=parameter_default,
-                ),
-            ]
-        ),
-    )
 
 
 @pytest.mark.parametrize("parameter_default", ["NaN", "-Infinity", "sNaN"])

@@ -139,9 +139,17 @@ def _read_result(result_path: str) -> tuple[dict[str, Any] | None, str | None]:
 
 
 def _decode_decimal(obj: dict[str, Any]) -> Any:
-    if obj.keys() == {DECIMAL_KEY}:
-        return decimal.Decimal(obj[DECIMAL_KEY])
-    return obj
+    # A function can return a dict that only looks like an encoded Decimal; leave it as is.
+    value = obj.get(DECIMAL_KEY)
+    if obj.keys() != {DECIMAL_KEY} or not isinstance(value, str):
+        return obj
+    with decimal.localcontext() as context:
+        # Without this trap, Decimal() returns NaN for text it cannot parse.
+        context.traps[decimal.InvalidOperation] = True
+        try:
+            return decimal.Decimal(value)
+        except decimal.InvalidOperation:
+            return obj
 
 
 def _stderr_tail(stderr: str) -> str:

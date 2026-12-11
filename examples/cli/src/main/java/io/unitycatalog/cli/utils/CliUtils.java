@@ -871,7 +871,7 @@ public class CliUtils {
    * Method to convert the columns string to a list of ColumnInfo objects the columns string is
    * expected to be in the format: column1 type1, column2 type2, ... e.g., id INT, name String, age
    * INT. Every comma separated definition must be exactly one column name and one type, otherwise
-   * the whole string is rejected.
+   * the whole string is rejected. A single trailing comma is ignored.
    *
    * @param columnsString
    * @return
@@ -881,6 +881,9 @@ public class CliUtils {
     List<ColumnInfo> columns = new ArrayList<>();
     for (int position = 0; position < specs.size(); position++) {
       String spec = specs.get(position);
+      if (spec.isEmpty()) {
+        throw new IllegalArgumentException("Empty column definition in: " + columnsString);
+      }
       try {
         columns.add(parseColumn(spec, position));
       } catch (Exception e) {
@@ -896,16 +899,20 @@ public class CliUtils {
     int start = 0;
     for (int i = 0; i < columnsString.length(); i++) {
       char c = columnsString.charAt(i);
-      if (c == '(') {
+      if (c == '(' || c == '<') {
         depth++;
-      } else if (c == ')') {
+      } else if (c == ')' || c == '>') {
         depth--;
       } else if (c == ',' && depth == 0) {
         specs.add(columnsString.substring(start, i).trim());
         start = i + 1;
       }
     }
-    specs.add(columnsString.substring(start).trim());
+    String last = columnsString.substring(start).trim();
+    // Accept one trailing comma, as before column definitions were checked.
+    if (specs.isEmpty() || !last.isEmpty()) {
+      specs.add(last);
+    }
     return specs;
   }
 
@@ -914,15 +921,19 @@ public class CliUtils {
     if (!matcher.matches()) {
       boolean trailingTextAfterParams = matcher.lookingAt() && matcher.group(3) != null;
       Matcher head = COLUMN_HEAD_PATTERN.matcher(spec);
-      String typeName =
-          !trailingTextAfterParams && head.lookingAt()
-              ? head.group(2).toUpperCase(Locale.ROOT)
-              : "";
-      if (typeName.equals("DECIMAL")) {
+      boolean hasHead = !trailingTextAfterParams && head.lookingAt();
+      String typeName = hasHead ? head.group(2).toUpperCase(Locale.ROOT) : "";
+      if (NESTED_TYPES.contains(typeName)) {
+        throw new IllegalArgumentException(typeName + " columns are not supported");
+      }
+      // Text after the type that starts like a word, as in DECIMAL NOT NULL, is not parameters.
+      String rest = hasHead ? spec.substring(head.end()).trim() : "";
+      boolean hasParams = !rest.isEmpty() && !Character.isLetter(rest.charAt(0));
+      if (hasParams && typeName.equals("DECIMAL")) {
         throw new IllegalArgumentException(
             "Malformed DECIMAL parameters, expected DECIMAL(p) or DECIMAL(p,s)");
       }
-      if (isGeoType(typeName)) {
+      if (hasParams && isGeoType(typeName)) {
         throw new IllegalArgumentException("Malformed " + typeName + " parameters");
       }
       throw new IllegalArgumentException("Expected <name> <type>, got: " + spec);
@@ -930,9 +941,7 @@ public class CliUtils {
     String name = matcher.group(1);
     String typeName = matcher.group(2).toUpperCase(Locale.ROOT);
     String params = matcher.group(3);
-    if (NESTED_TYPES.contains(typeName)) {
-      throw new IllegalArgumentException(typeName + " columns are not supported");
-    }
+    ColumnTypeName columnTypeName = supportedColumnType(typeName);
     if (params != null && !typeName.equals("DECIMAL") && !isGeoType(typeName)) {
       throw new IllegalArgumentException(typeName + " does not accept parameters");
     }
@@ -942,7 +951,7 @@ public class CliUtils {
     columnInfo.setName(name);
     columnInfo.setTypeText(
         typeNameVsTypeText.getOrDefault(typeName, typeName.toLowerCase()) + precisionAndScale);
-    columnInfo.setTypeName(ColumnTypeName.valueOf(typeName));
+    columnInfo.setTypeName(columnTypeName);
     columnInfo.setTypeJson(
         String.format(
             "{\"name\":\"%s\",\"type\":\"%s\",\"nullable\":%s,\"metadata\":{}}",
@@ -952,6 +961,17 @@ public class CliUtils {
             "true"));
     columnInfo.setPosition(position);
     return columnInfo;
+  }
+
+  private static ColumnTypeName supportedColumnType(String typeName) {
+    if (NESTED_TYPES.contains(typeName)) {
+      throw new IllegalArgumentException(typeName + " columns are not supported");
+    }
+    try {
+      return ColumnTypeName.valueOf(typeName);
+    } catch (IllegalArgumentException e) {
+      throw new IllegalArgumentException("Unsupported type: " + typeName);
+    }
   }
 
   static Map<String, String> typeNameVsTypeText =
