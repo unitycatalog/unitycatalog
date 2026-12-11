@@ -53,6 +53,9 @@ public final class AuthorizeExpressions {
               (!#strict_privilege_checks && #authorize(#principal, #table, MODIFY))))
       """;
 
+  /** Checking a table name also permits discovery through BROWSE on its catalog. */
+  public static final String CHECK_TABLE_EXISTS = "(" + GET_TABLE + ") || " + BROWSE_CATALOG;
+
   /**
    * Catalog-level read access: metastore admin, or {@code OWNER}/{@code MANAGE}/{@code USE_CATALOG}
    * on the catalog, or {@code READ_METADATA} on the metastore or catalog. Shared by the catalog

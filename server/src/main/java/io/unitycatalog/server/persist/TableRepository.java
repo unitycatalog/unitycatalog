@@ -3,6 +3,7 @@ package io.unitycatalog.server.persist;
 import static java.sql.Connection.TRANSACTION_READ_COMMITTED;
 import static java.sql.Connection.TRANSACTION_REPEATABLE_READ;
 
+import io.unitycatalog.server.auth.TableHierarchy;
 import io.unitycatalog.server.delta.model.DeltaCommit;
 import io.unitycatalog.server.delta.model.DeltaLoadTableResponse;
 import io.unitycatalog.server.delta.model.DeltaMaintenanceOperation;
@@ -176,6 +177,36 @@ public class TableRepository {
         sessionFactory,
         session -> findTableOrThrow(session, catalog, schema, table),
         "Failed to find table " + catalog + "." + schema + "." + table,
+        /* readOnly= */ true);
+  }
+
+  /**
+   * Captures the table and parent IDs and stored names in a single database query.
+   *
+   * @param catalog the catalog name
+   * @param schema the schema name
+   * @param table the table name
+   * @return the stored table and parent IDs and names, or empty if any component is absent
+   */
+  public Optional<TableHierarchy> findTableHierarchy(String catalog, String schema, String table) {
+    return TransactionManager.executeWithTransaction(
+        sessionFactory,
+        session ->
+            session
+                .createQuery(
+                    """
+                    SELECT c.id, c.name, s.id, s.name, t.id, t.name
+                    FROM TableInfoDAO t
+                    JOIN SchemaInfoDAO s ON t.schemaId = s.id
+                    JOIN CatalogInfoDAO c ON s.catalogId = c.id
+                    WHERE c.name = :catalog AND s.name = :schema AND t.name = :table
+                    """,
+                    TableHierarchy.class)
+                .setParameter("catalog", catalog)
+                .setParameter("schema", schema)
+                .setParameter("table", table)
+                .uniqueResultOptional(),
+        "Failed to find table hierarchy",
         /* readOnly= */ true);
   }
 
@@ -1600,7 +1631,11 @@ public class TableRepository {
           return deleteTable(session, schemaId, table, check, shouldCleanUpStorageAndCommits);
         },
         "Failed to delete table",
-        /* readOnly= */ false);
+        /* readOnly= */ false,
+        // The property read after the table lock must see the rows a commit that held the lock
+        // wrote; at REPEATABLE READ (the MySQL default) it returns the snapshot from before the
+        // wait.
+        Optional.of(TRANSACTION_READ_COMMITTED));
   }
 
   TableInfoDAO deleteTable(Session session, UUID schemaId, String tableName) {

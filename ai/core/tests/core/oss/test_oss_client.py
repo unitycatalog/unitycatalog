@@ -16,7 +16,7 @@ import textwrap
 import threading
 import time
 import warnings
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import closing, contextmanager, suppress
 from dataclasses import dataclass
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -26,7 +26,7 @@ from unittest import mock
 
 import pytest
 import pytest_asyncio
-from pydantic import ValidationError
+from pydantic import BaseModel, ValidationError, field_serializer
 
 from unitycatalog.ai.core.client import (
     UnitycatalogClient,
@@ -39,6 +39,10 @@ from unitycatalog.ai.core.executor.common import SANDBOX_UNSUPPORTED_MESSAGE
 from unitycatalog.ai.core.executor.local import run_in_sandbox, run_in_sandbox_async
 from unitycatalog.ai.core.types import Variant
 from unitycatalog.ai.core.utils.execution_utils import load_function_from_string
+from unitycatalog.ai.core.utils.function_processing_utils import (
+    generate_function_input_params_schema,
+    to_tool_call_parameters,
+)
 from unitycatalog.ai.test_utils.function_utils import (
     CATALOG,
     async_int_func,
@@ -949,6 +953,40 @@ async def test_validate_input_params_rejects_bool_for_floating_point_types(
         )
 
 
+def string_param_infos(parameter_default: Optional[str]) -> FunctionParameterInfos:
+    return FunctionParameterInfos(
+        parameters=[
+            FunctionParameterInfo(
+                name="nick",
+                type_name="STRING",
+                type_text="string",
+                type_json='{"name":"nick","type":"string","nullable":true,"metadata":{}}',
+                position=0,
+                parameter_default=parameter_default,
+            )
+        ]
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("parameter_default", ["NULL", "null", " Null "])
+async def test_validate_input_params_accepts_none_for_null_default(
+    validation_client, parameter_default
+):
+    validation_client.validate_input_params(string_param_infos(parameter_default), {"nick": None})
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("parameter_default", [None, "'NULL'"])
+async def test_validate_input_params_rejects_none_without_null_default(
+    validation_client, parameter_default
+):
+    with pytest.raises(ValueError, match="Parameter nick should be of type .*STRING"):
+        validation_client.validate_input_params(
+            string_param_infos(parameter_default), {"nick": None}
+        )
+
+
 @pytest_asyncio.fixture
 async def local_execution_client():
     uc_api_client = ApiClient(configuration=Configuration())
@@ -957,7 +995,15 @@ async def local_execution_client():
     await client.close_async()
 
 
-def repr_arg_function_info(type_name: str, type_text: str) -> FunctionInfo:
+def repr_arg_function_info(
+    type_name: str, type_text: str, type_json_type: Union[str, Dict[str, Any], None] = None
+) -> FunctionInfo:
+    type_json = {
+        "name": "x",
+        "type": type_json_type or type_text,
+        "nullable": False,
+        "metadata": {},
+    }
     return FunctionInfo(
         name="repr_arg",
         catalog_name=CATALOG,
@@ -969,7 +1015,7 @@ def repr_arg_function_info(type_name: str, type_text: str) -> FunctionInfo:
                     name="x",
                     type_name=type_name,
                     type_text=type_text,
-                    type_json=f'{{"name":"x","type":"{type_text}","nullable":false,"metadata":{{}}}}',
+                    type_json=json.dumps(type_json),
                     position=0,
                 )
             ]
@@ -980,6 +1026,12 @@ def repr_arg_function_info(type_name: str, type_text: str) -> FunctionInfo:
         routine_definition="return repr(x)",
         external_language="PYTHON",
     )
+
+
+def serving_function(client: UnitycatalogFunctionClient, function_info: FunctionInfo):
+    functions_client = mock.AsyncMock(spec=FunctionsApi)
+    functions_client.get_function.return_value = function_info
+    return mock.patch.object(client.uc, "functions_client", functions_client)
 
 
 @pytest.mark.asyncio
@@ -1019,7 +1071,7 @@ async def test_execute_function_converts_json_arguments(
     local_execution_client, type_name, type_text, param_value, expected
 ):
     function_info = repr_arg_function_info(type_name, type_text)
-    with mock.patch.object(local_execution_client, "get_function", return_value=function_info):
+    with serving_function(local_execution_client, function_info):
         result = local_execution_client.execute_function(
             function_info.full_name, {"x": param_value}
         )
@@ -1054,13 +1106,454 @@ async def test_execute_function_rejects_invalid_json_arguments(
     local_execution_client, type_name, type_text, param_value
 ):
     function_info = repr_arg_function_info(type_name, type_text)
-    with mock.patch.object(local_execution_client, "get_function", return_value=function_info):
-        with pytest.raises(ValueError, match=rf"Parameter x .*{type_name}, but got invalid value"):
+    with serving_function(local_execution_client, function_info):
+        with pytest.raises(
+            ValueError, match=rf"^Parameter x should be of type {type_name}, but got invalid value"
+        ):
             local_execution_client.execute_function(function_info.full_name, {"x": param_value})
-        with pytest.raises(ValueError, match=rf"Parameter x .*{type_name}, but got invalid value"):
+        with pytest.raises(
+            ValueError, match=rf"^Parameter x should be of type {type_name}, but got invalid value"
+        ):
             await local_execution_client.execute_function_async(
                 function_info.full_name, {"x": param_value}
             )
+
+
+def array_type(element_type):
+    return {"type": "array", "elementType": element_type, "containsNull": True}
+
+
+def map_type(key_type, value_type):
+    return {"type": "map", "keyType": key_type, "valueType": value_type, "valueContainsNull": True}
+
+
+def struct_type(**field_types):
+    return {
+        "type": "struct",
+        "fields": [
+            {"name": name, "type": field_type, "nullable": True, "metadata": {}}
+            for name, field_type in field_types.items()
+        ],
+    }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("type_name", "type_json_type", "param_value", "expected"),
+    [
+        (
+            "ARRAY",
+            array_type("date"),
+            ["2026-01-11", None],
+            [datetime.date(2026, 1, 11), None],
+        ),
+        (
+            "ARRAY",
+            array_type("timestamp"),
+            ("2026-01-11T05:00:00Z",),
+            (datetime.datetime(2026, 1, 11, 5, tzinfo=datetime.timezone.utc),),
+        ),
+        (
+            "ARRAY",
+            array_type("decimal(10,2)"),
+            ["1.10", 2],
+            [decimal.Decimal("1.10"), decimal.Decimal("2")],
+        ),
+        (
+            "ARRAY",
+            array_type(array_type("date")),
+            [None, ["2026-01-11"]],
+            [None, [datetime.date(2026, 1, 11)]],
+        ),
+        ("ARRAY", array_type("date"), [5, "2026-01-11"], [5, datetime.date(2026, 1, 11)]),
+        ("MAP", map_type("long", "string"), {"1": "a", "-20": "b"}, {1: "a", -20: "b"}),
+        ("MAP", map_type("integer", "date"), {"7": "2026-01-11"}, {7: datetime.date(2026, 1, 11)}),
+        ("MAP", map_type("double", "string"), {"1.5": "a", "2": "b"}, {1.5: "a", 2.0: "b"}),
+        ("MAP", map_type("boolean", "long"), {"true": 1, "False": 0}, {True: 1, False: 0}),
+        ("MAP", map_type("boolean", "long"), {True: 1}, {True: 1}),
+        (
+            "MAP",
+            map_type("string", map_type("string", "date")),
+            {"a": None, "b": {"k": "2026-01-11"}},
+            {"a": None, "b": {"k": datetime.date(2026, 1, 11)}},
+        ),
+        (
+            "MAP",
+            map_type("string", "decimal(10,2)"),
+            {"a": "1.10", "b": 2, "c": None},
+            {"a": decimal.Decimal("1.10"), "b": decimal.Decimal("2"), "c": None},
+        ),
+        (
+            "MAP",
+            map_type("date", "binary"),
+            {"2026-01-11": "aGk="},
+            {datetime.date(2026, 1, 11): b"hi"},
+        ),
+        (
+            "MAP",
+            map_type("string", array_type("timestamp_ntz")),
+            {"k": ["2026-01-11T05:00:00"]},
+            {"k": [datetime.datetime(2026, 1, 11, 5)]},
+        ),
+        (
+            "ARRAY",
+            array_type(struct_type(d="date", b="binary")),
+            [{"d": "2026-01-11", "b": "aGk="}, None],
+            [{"d": datetime.date(2026, 1, 11), "b": b"hi"}, None],
+        ),
+        (
+            "STRUCT",
+            struct_type(m=map_type("string", "date"), s="string"),
+            {"m": {"k": "2026-01-11"}, "s": "2026-01-11", "extra": "2026-01-11"},
+            {"m": {"k": datetime.date(2026, 1, 11)}, "s": "2026-01-11", "extra": "2026-01-11"},
+        ),
+    ],
+)
+async def test_execute_function_converts_nested_json_arguments(
+    local_execution_client, type_name, type_json_type, param_value, expected
+):
+    function_info = repr_arg_function_info(type_name, type_name.lower(), type_json_type)
+    with serving_function(local_execution_client, function_info):
+        result = local_execution_client.execute_function(
+            function_info.full_name, {"x": param_value}
+        )
+        async_result = await local_execution_client.execute_function_async(
+            function_info.full_name, {"x": param_value}
+        )
+
+    assert result.error is None
+    assert result.value == repr(expected)
+    assert async_result.value == repr(expected)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("type_name", "type_json_type", "param_value", "message"),
+    [
+        ("ARRAY", array_type("date"), ["2026-01-11", "2026-13-01"], "x[1] should be of type DATE"),
+        (
+            "MAP",
+            map_type("string", "decimal(10,2)"),
+            {"a": "abc"},
+            "x['a'] should be of type DECIMAL(10,2)",
+        ),
+        ("MAP", map_type("date", "string"), {"today": "v"}, "x key 'today' should be of type DATE"),
+        (
+            "ARRAY",
+            array_type(struct_type(b="binary")),
+            [{"b": "not base64!"}],
+            "x[0].b should be of type BINARY",
+        ),
+    ],
+)
+async def test_execute_function_rejects_invalid_nested_json_arguments(
+    local_execution_client, type_name, type_json_type, param_value, message
+):
+    function_info = repr_arg_function_info(type_name, type_name.lower(), type_json_type)
+    with serving_function(local_execution_client, function_info):
+        with pytest.raises(ValueError, match=rf"^Parameter {re.escape(message)}, but got invalid"):
+            local_execution_client.execute_function(function_info.full_name, {"x": param_value})
+        with pytest.raises(ValueError, match=rf"^Parameter {re.escape(message)}, but got invalid"):
+            await local_execution_client.execute_function_async(
+                function_info.full_name, {"x": param_value}
+            )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("type_name", "type_json", "param_value"),
+    [
+        ("ARRAY", "not json", ["2026-01-11"]),
+        ("ARRAY", '{"name": "x"}', ["2026-01-11"]),
+        ("ARRAY", '"array<date>"', ["2026-01-11"]),
+        ("ARRAY", '{"type": 5}', ["2026-01-11"]),
+        ("ARRAY", '{"type": {"type": "array"}}', ["2026-01-11"]),
+        ("ARRAY", '{"type": {"type": "array", "elementType": {"type": 5}}}', ["2026-01-11"]),
+        ("MAP", '{"type": {"type": "map", "valueType": "date"}}', {"k": "2026-01-11"}),
+        ("MAP", '{"type": {"type": "map", "keyType": "date"}}', {"2026-01-11": "v"}),
+        ("STRUCT", '{"type": {"type": "struct", "fields": null}}', {"d": "2026-01-11"}),
+        ("STRUCT", '{"type": {"type": "struct", "fields": [{"type": "date"}]}}', {"d": "x"}),
+        ("STRUCT", '{"type": {"type": "struct", "fields": [{"name": "d"}]}}', {"d": "x"}),
+        (
+            "MAP",
+            '{"type": {"type": "map", "keyType": "date", "valueType": "array"}}',
+            {"2026-01-11": ["2026-01-12"]},
+        ),
+        (
+            "MAP",
+            '{"type": {"type": "map", "keyType": "date", "valueType": ""}}',
+            {"2026-01-11": "v"},
+        ),
+        (
+            "MAP",
+            '{"type": {"type": "map", "keyType": "date", "valueType": "array<date>"}}',
+            {"2026-01-11": ["2026-01-12"]},
+        ),
+    ],
+)
+async def test_execute_function_passes_nested_arguments_unchanged_without_a_usable_type_json(
+    local_execution_client, type_name, type_json, param_value
+):
+    function_info = repr_arg_function_info(type_name, type_name.lower())
+    function_info.input_params.parameters[0].type_json = type_json
+    with serving_function(local_execution_client, function_info):
+        result = local_execution_client.execute_function(
+            function_info.full_name, {"x": param_value}
+        )
+        async_result = await local_execution_client.execute_function_async(
+            function_info.full_name, {"x": param_value}
+        )
+
+    assert result.error is None
+    assert result.value == repr(param_value)
+    assert async_result.value == repr(param_value)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("type_name", "type_json_type", "param_value", "message"),
+    [
+        (
+            "DECIMAL",
+            "decimal(10,2)",
+            "abc",
+            "Parameter x should be of type DECIMAL, but got invalid value 'abc': "
+            "expected a decimal number",
+        ),
+        (
+            "ARRAY",
+            array_type("decimal(10,2)"),
+            ["abc"],
+            "Parameter x[0] should be of type DECIMAL(10,2), but got invalid value 'abc': "
+            "expected a decimal number",
+        ),
+        (
+            "MAP",
+            map_type("long", "string"),
+            {"1.5": "v"},
+            "Parameter x key '1.5' should be of type LONG, but got invalid value '1.5': "
+            "expected an integer",
+        ),
+        (
+            "MAP",
+            map_type("long", "string"),
+            {"1_000": "v"},
+            "Parameter x key '1_000' should be of type LONG, but got invalid value '1_000': "
+            "expected an integer",
+        ),
+        (
+            "MAP",
+            map_type("long", "string"),
+            {" 1 ": "v"},
+            "Parameter x key ' 1 ' should be of type LONG, but got invalid value ' 1 ': "
+            "expected an integer",
+        ),
+        (
+            "MAP",
+            map_type("double", "string"),
+            {"one": "v"},
+            "Parameter x key 'one' should be of type DOUBLE, but got invalid value 'one': "
+            "expected a number",
+        ),
+        (
+            "MAP",
+            map_type("double", "string"),
+            {" 1.5 ": "v"},
+            "Parameter x key ' 1.5 ' should be of type DOUBLE, but got invalid value ' 1.5 ': "
+            "expected a number",
+        ),
+        (
+            "MAP",
+            map_type("float", "string"),
+            {"1_0": "v"},
+            "Parameter x key '1_0' should be of type FLOAT, but got invalid value '1_0': "
+            "expected a number",
+        ),
+        (
+            "MAP",
+            map_type("double", "long"),
+            {"nan": 1, "NaN": 2},
+            "Parameter x key 'nan' should be of type DOUBLE, but got invalid value 'nan': "
+            "expected a finite number",
+        ),
+        (
+            "MAP",
+            map_type("float", "long"),
+            {"inf": 1},
+            "Parameter x key 'inf' should be of type FLOAT, but got invalid value 'inf': "
+            "expected a finite number",
+        ),
+        (
+            "MAP",
+            map_type("boolean", "string"),
+            {"yes": "v"},
+            "Parameter x key 'yes' should be of type BOOLEAN, but got invalid value 'yes': "
+            "expected true or false",
+        ),
+    ],
+)
+async def test_execute_function_explains_unparseable_json_arguments(
+    local_execution_client, type_name, type_json_type, param_value, message
+):
+    function_info = repr_arg_function_info(type_name, type_name.lower(), type_json_type)
+    with serving_function(local_execution_client, function_info):
+        with pytest.raises(ValueError, match=f"^{re.escape(message)}$"):
+            local_execution_client.execute_function(function_info.full_name, {"x": param_value})
+        with pytest.raises(ValueError, match=f"^{re.escape(message)}$"):
+            await local_execution_client.execute_function_async(
+                function_info.full_name, {"x": param_value}
+            )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("type_json_type", "param_value", "message"),
+    [
+        (
+            map_type("decimal(10,2)", "long"),
+            {"1.0": 10, "1.00": 20},
+            "Parameter x has keys '1.0' and '1.00'",
+        ),
+        pytest.param(
+            map_type("date", "long"),
+            {"2024-01-02": 10, "20240102": 20},
+            "Parameter x has keys '2024-01-02' and '20240102'",
+            marks=pytest.mark.skipif(
+                sys.version_info < (3, 11),
+                reason="date.fromisoformat accepts only YYYY-MM-DD before Python 3.11",
+            ),
+        ),
+        (
+            map_type("timestamp", "long"),
+            {"2024-01-02": 10, "2024-01-02T00:00:00": 20},
+            "Parameter x has keys '2024-01-02' and '2024-01-02T00:00:00'",
+        ),
+        (
+            map_type("timestamp", "long"),
+            {"2024-01-02T00:00:00Z": 10, "2024-01-02T01:00:00+01:00": 20},
+            "Parameter x has keys '2024-01-02T00:00:00Z' and '2024-01-02T01:00:00+01:00'",
+        ),
+        (map_type("long", "long"), {"1": 10, "01": 20}, "Parameter x has keys '1' and '01'"),
+        (
+            map_type("boolean", "long"),
+            {"true": 10, "TRUE": 20},
+            "Parameter x has keys 'true' and 'TRUE'",
+        ),
+        (
+            array_type(map_type("decimal(10,2)", "long")),
+            [{"2": 10, "2.00": 20}],
+            "Parameter x[0] has keys '2' and '2.00'",
+        ),
+    ],
+)
+async def test_execute_function_rejects_map_keys_that_convert_to_the_same_key(
+    local_execution_client, type_json_type, param_value, message
+):
+    type_name = type_json_type["type"].upper()
+    function_info = repr_arg_function_info(type_name, type_name.lower(), type_json_type)
+    with serving_function(local_execution_client, function_info):
+        with pytest.raises(ValueError, match=rf"^{re.escape(message)}, which convert to the same"):
+            local_execution_client.execute_function(function_info.full_name, {"x": param_value})
+        with pytest.raises(ValueError, match=rf"^{re.escape(message)}, which convert to the same"):
+            await local_execution_client.execute_function_async(
+                function_info.full_name, {"x": param_value}
+            )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("native", [False, True], ids=["model_json", "native_bytes"])
+@pytest.mark.parametrize(
+    ("type_name", "type_json_type", "model_value", "native_value"),
+    [
+        ("ARRAY", array_type("binary"), ["aGk=", None, "/wA="], [b"hi", None, b"\xff\x00"]),
+        ("MAP", map_type("string", "binary"), {"k": "/wA="}, {"k": b"\xff\x00"}),
+        (
+            "STRUCT",
+            struct_type(b="binary", blobs=array_type("binary")),
+            {"b": "aGk=", "blobs": ["/wA="]},
+            {"b": b"hi", "blobs": [b"\xff\x00"]},
+        ),
+    ],
+)
+async def test_execute_function_decodes_nested_binary_of_validated_tool_call_arguments(
+    local_execution_client, type_name, type_json_type, model_value, native_value, native
+):
+    # The tool path of the LangChain, DSPy and CrewAI integrations: the arguments are
+    # validated with the tool's pydantic schema, then serialized with to_tool_call_parameters.
+    function_info = repr_arg_function_info(type_name, type_name.lower(), type_json_type)
+    schema = generate_function_input_params_schema(function_info).pydantic_model
+    validated = schema(x=native_value if native else model_value)
+    parameters = to_tool_call_parameters({"x": validated.x})
+    with serving_function(local_execution_client, function_info):
+        result = local_execution_client.execute_function(function_info.full_name, parameters)
+        async_result = await local_execution_client.execute_function_async(
+            function_info.full_name, parameters
+        )
+
+    assert parameters == {"x": model_value}
+    assert result.error is None
+    assert result.value == repr(native_value)
+    assert async_result.value == repr(native_value)
+
+
+def test_to_tool_call_parameters_keeps_json_serializers_of_models():
+    class Reading(BaseModel):
+        n: int
+
+        @field_serializer("n", when_used="json")
+        def _serialize_n(self, n: int) -> str:
+            return f"json-{n}"
+
+    assert to_tool_call_parameters({"x": Reading(n=1), "y": [Reading(n=2)], "z": b"hi"}) == {
+        "x": {"n": "json-1"},
+        "y": [{"n": "json-2"}],
+        "z": "aGk=",
+    }
+
+
+def test_to_tool_call_parameters_sends_bytes_field_of_a_plain_model_as_pydantic_does():
+    # Only the BINARY fields of a tool's schema model are base64 text. A bytes field of another
+    # model is UTF-8 text, as pydantic serializes it.
+    class Blob(BaseModel):
+        b: bytes
+
+    assert to_tool_call_parameters({"x": Blob(b=b"hi")}) == {"x": {"b": "hi"}}
+    with pytest.raises(UnicodeDecodeError):
+        to_tool_call_parameters({"x": Blob(b=b"\xff")})
+
+
+@pytest.mark.asyncio
+async def test_execute_function_converts_nested_json_arguments_of_python_function(
+    mocked_store_client,
+):
+    def latest_price(prices: Dict[datetime.date, List[decimal.Decimal]]) -> str:
+        """
+        Returns the latest day and its prices.
+
+        Args:
+            prices: The prices by day.
+        """
+        latest = max(prices)
+        return repr((latest, prices[latest]))
+
+    async def store(create_function_request, **_):
+        function_info = create_function_request.function_info
+        return FunctionInfo.from_dict(
+            {**function_info.to_dict(), "full_name": f"{CATALOG}.{SCHEMA}.latest_price"}
+        )
+
+    mocked_store_client.uc.functions_client.create_function.side_effect = store
+    function_info = mocked_store_client.create_python_function(
+        func=latest_price, catalog=CATALOG, schema=SCHEMA, replace=True
+    )
+    mocked_store_client.uc.functions_client.get_function.return_value = function_info
+
+    result = mocked_store_client.execute_function(
+        function_info.full_name, {"prices": {"2026-01-11": [1.5], "2026-01-02": [9]}}
+    )
+
+    assert result.error is None
+    assert result.value == repr((datetime.date(2026, 1, 11), [decimal.Decimal("1.5")]))
 
 
 @pytest.mark.asyncio
@@ -1094,7 +1587,7 @@ async def test_execute_function_converts_default_arguments(local_execution_clien
         external_language="PYTHON",
     )
     expected = repr((decimal.Decimal("2.5"), datetime.date(2026, 1, 11)))
-    with mock.patch.object(local_execution_client, "get_function", return_value=function_info):
+    with serving_function(local_execution_client, function_info):
         result = local_execution_client.execute_function(function_info.full_name, {"a": 2})
         async_result = await local_execution_client.execute_function_async(
             function_info.full_name, {"a": 2}
@@ -1339,6 +1832,155 @@ async def test_function_is_reexecuted_instead_of_memoized(
     assert results == ["first", "second", "third"]
 
 
+needs_fork = pytest.mark.skipif(not hasattr(os, "fork"), reason="needs os.fork")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("execution_mode", ["local", pytest.param("sandbox", marks=needs_fork)])
+@pytest.mark.parametrize("use_async", [False, True])
+@pytest.mark.parametrize(
+    ("data_type", "returned", "expected_json"),
+    [
+        ("DATE", datetime.date(2024, 1, 2), "2024-01-02"),
+        ("TIMESTAMP_NTZ", datetime.datetime(2024, 1, 2, 3, 4), "2024-01-02T03:04:00"),
+        (
+            "TIMESTAMP",
+            datetime.datetime(2024, 1, 2, 3, 4, tzinfo=datetime.timezone.utc),
+            "2024-01-02T03:04:00+00:00",
+        ),
+        ("DECIMAL", decimal.Decimal("12345678901234567890.25"), "12345678901234567890.25"),
+        ("BINARY", b"\xff\x00", "/wA="),
+        ("BINARY", bytearray(b"hi"), "aGk="),
+        (
+            "INTERVAL",
+            datetime.timedelta(days=1, hours=2, microseconds=5),
+            "INTERVAL '1 2:0:0.000005' DAY TO SECOND",
+        ),
+        ("INTERVAL", -datetime.timedelta(seconds=1), "INTERVAL '-0 0:0:1.000000' DAY TO SECOND"),
+        ("ARRAY", (datetime.date(2024, 1, 2), "a"), ["2024-01-02", "a"]),
+        ("ARRAY", [datetime.date(2024, 1, 2), None], ["2024-01-02", None]),
+        (
+            "STRUCT",
+            {"day": datetime.date(2024, 1, 2), "amounts": (decimal.Decimal("1.50"),)},
+            {"day": "2024-01-02", "amounts": ["1.50"]},
+        ),
+        ("MAP", {datetime.date(2024, 1, 2): b"hi"}, {"2024-01-02": "aGk="}),
+        ("INT", 3, 3),
+    ],
+)
+async def test_to_json_serializes_result_while_value_keeps_python_object(
+    mocked_store_client, use_async, execution_mode, data_type, returned, expected_json
+):
+    mocked_store_client.execution_mode = execution_mode
+    function_name = f"{CATALOG}.{SCHEMA}.typed_result"
+    serve_functions(
+        mocked_store_client,
+        stored_python_function(
+            function_name,
+            f"import datetime\nfrom decimal import Decimal\nreturn {returned!r}",
+            data_type,
+        ),
+    )
+
+    result = await execute(mocked_store_client, use_async, function_name, {})
+
+    assert (result.error, result.value, type(result.value)) == (None, returned, type(returned))
+    assert json.loads(result.to_json()) == {"format": "SCALAR", "value": expected_json}
+    assert result.to_json_value() == expected_json
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("use_async", [False, True])
+@pytest.mark.parametrize(
+    ("body", "error", "message"),
+    [
+        ("return {(1, 2): datetime.date(2024, 1, 2)}", TypeError, "keys must be str"),
+        (
+            'return {b"hi": "a", "aGk=": "b"}',
+            ValueError,
+            "The dict keys b'hi' and 'aGk=' both convert",
+        ),
+        (
+            'return {datetime.date(2024, 1, 2): 1, "2024-01-02": 2}',
+            ValueError,
+            "The dict keys datetime.date(2024, 1, 2) and '2024-01-02' both convert",
+        ),
+        (
+            'import decimal\nreturn {decimal.Decimal("0.1"): "x", 0.1: "y"}',
+            ValueError,
+            "The dict keys Decimal('0.1') and 0.1 both convert",
+        ),
+        ('x = {}\nx["self"] = x\nreturn x', ValueError, "Circular reference detected"),
+    ],
+    ids=[
+        "tuple_key",
+        "binary_key_collision",
+        "date_key_collision",
+        "decimal_float_key_collision",
+        "circular",
+    ],
+)
+async def test_to_json_rejects_result_that_has_no_json_form(
+    mocked_store_client, use_async, body, error, message
+):
+    function_name = f"{CATALOG}.{SCHEMA}.unserializable"
+    serve_functions(
+        mocked_store_client,
+        stored_python_function(function_name, f"import datetime\n{body}", "MAP"),
+    )
+
+    result = await execute(mocked_store_client, use_async, function_name, {})
+
+    assert (result.error, result.format) == (None, "SCALAR")
+    with pytest.raises(error, match=re.escape(message)):
+        result.to_json()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("use_async", [False, True])
+@pytest.mark.parametrize(
+    ("returned", "data_type", "param_type", "next_body", "expected"),
+    [
+        (
+            "datetime.timedelta(minutes=90)",
+            "INTERVAL",
+            "interval day to second",
+            "return int(x.total_seconds())",
+            5400,
+        ),
+        (
+            "[datetime.date(2024, 1, 2), datetime.date(2024, 1, 5)]",
+            "ARRAY",
+            "array<date>",
+            "return (x[-1] - x[0]).days",
+            3,
+        ),
+    ],
+    ids=["interval", "array_of_dates"],
+)
+async def test_function_result_value_can_be_passed_to_another_function(
+    mocked_store_client, use_async, returned, data_type, param_type, next_body, expected
+):
+    produce, consume = f"{CATALOG}.{SCHEMA}.produce", f"{CATALOG}.{SCHEMA}.consume"
+    x_param = FunctionParameterInfo(
+        name="x",
+        type_name=data_type,
+        type_text=param_type,
+        type_json=f'{{"name":"x","type":"{param_type}","nullable":false,"metadata":{{}}}}',
+        position=0,
+    )
+    serve_functions(
+        mocked_store_client,
+        stored_python_function(produce, f"import datetime\nreturn {returned}", data_type),
+        stored_python_function(consume, next_body, "INT", [x_param]),
+    )
+
+    produced = await execute(mocked_store_client, use_async, produce, {})
+    consumed = await execute(mocked_store_client, use_async, consume, {"x": produced.value})
+
+    assert (consumed.error, consumed.value) == (None, expected)
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("use_async", [False, True])
 @pytest.mark.parametrize(
@@ -1455,6 +2097,115 @@ async def test_replacing_a_function_resets_only_its_cached_callable(mocked_store
     ]
 
     assert after == [1, 3]
+
+
+def run_on_new_loop_thread(make_coroutine, timeout: float = 30):
+    future = Future()
+
+    def run():
+        try:
+            future.set_result(asyncio.run(make_coroutine()))
+        except BaseException as e:
+            future.set_exception(e)
+
+    threading.Thread(target=run, daemon=True).start()
+    return future.result(timeout)
+
+
+@pytest.mark.parametrize(
+    "execution_mode",
+    [
+        "local",
+        pytest.param(
+            "sandbox",
+            marks=pytest.mark.skipif(not hasattr(os, "fork"), reason="sandbox needs os.fork"),
+        ),
+    ],
+)
+@pytest.mark.parametrize("calls", ["async", "sync", "mixed"])
+@pytest.mark.parametrize("count", [2, 10])
+@pytest.mark.parametrize("same_function", [True, False])
+def test_concurrent_executions_on_one_loop_all_return(execution_mode, calls, count, same_function):
+    names = [f"{CATALOG}.{SCHEMA}.add_{0 if same_function else i}" for i in range(count)]
+
+    async def execute_all():
+        client = UnitycatalogFunctionClient(
+            api_client=ApiClient(configuration=Configuration()), execution_mode=execution_mode
+        )
+        client.uc.functions_client = mock.AsyncMock(spec=FunctionsApi)
+        serve_functions(
+            client,
+            *(
+                stored_python_function(
+                    name, "return a + b", "INT", [int_param("a"), int_param("b", 1)]
+                )
+                for name in set(names)
+            ),
+        )
+
+        async def execute_sync(name, params):
+            return client.execute_function(name, params)
+
+        def execute_call(i, name):
+            use_async = calls == "async" or (calls == "mixed" and i % 2 == 0)
+            run = client.execute_function_async if use_async else execute_sync
+            return run(name, {"a": i, "b": 1})
+
+        try:
+            return await asyncio.gather(*(execute_call(i, name) for i, name in enumerate(names)))
+        finally:
+            await client.close_async()
+
+    results = run_on_new_loop_thread(execute_all)
+
+    assert [result.value for result in results] == [i + 1 for i in range(count)]
+
+
+@pytest.mark.parametrize("first_await", ["sleep", "execute_function_async"])
+def test_sync_call_from_task_woken_during_another_sync_sandbox_call_returns(
+    monkeypatch, first_await
+):
+    async def slow_sandbox(func, params):
+        await asyncio.sleep(0.5)
+        return True, func(**params)
+
+    monkeypatch.setattr("unitycatalog.ai.core.executor.local.run_in_sandbox_async", slow_sandbox)
+    monkeypatch.setattr("unitycatalog.ai.core.client.run_in_sandbox_async", slow_sandbox)
+    name = f"{CATALOG}.{SCHEMA}.add"
+
+    async def execute_all():
+        client = UnitycatalogFunctionClient(
+            api_client=ApiClient(configuration=Configuration()), execution_mode="sandbox"
+        )
+        client.uc.functions_client = mock.AsyncMock(spec=FunctionsApi)
+        serve_functions(
+            client,
+            stored_python_function(
+                name, "return a + b", "INT", [int_param("a"), int_param("b", 1)]
+            ),
+        )
+
+        async def in_flight():
+            return client.execute_function(name, {"a": 1, "b": 1}).value
+
+        async def woken_later():
+            if first_await == "sleep":
+                await asyncio.sleep(0.1)
+                first = None
+            else:
+                first = (await client.execute_function_async(name, {"a": 2, "b": 1})).value
+            return first, client.execute_function(name, {"a": 3, "b": 1}).value
+
+        try:
+            return await asyncio.gather(in_flight(), woken_later())
+        finally:
+            await client.close_async()
+
+    in_flight_value, (first_value, later_value) = run_on_new_loop_thread(execute_all, timeout=10)
+
+    assert in_flight_value == 2
+    assert later_value == 4
+    assert first_value == (None if first_await == "sleep" else 3)
 
 
 @pytest.mark.asyncio
@@ -2606,6 +3357,81 @@ async def test_multiline_string_literal_survives_create_and_execute(
     result = offline_uc_client.execute_function(f"{CATALOG}.{SCHEMA}.{func.__name__}", params)
 
     assert (result.error, result.value) == (None, expected)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("use_async", [False, True])
+@pytest.mark.parametrize("sep", ["\n", "\r\n", "\x00", "it's\n", "\\n"])
+async def test_string_default_with_control_characters_survives_create_and_execute(
+    offline_uc_client, use_async, sep
+):
+    def make_join_lines(default: str):
+        def join_lines(a: str, b: str, sep: str = default) -> str:
+            """
+            Joins two strings with a separator.
+
+            Args:
+                a: the first string
+                b: the second string
+                sep: the separator
+            """
+            return a + sep + b
+
+        return join_lines
+
+    store_created_functions(offline_uc_client)
+    func = make_join_lines(sep)
+    if use_async:
+        await offline_uc_client.create_python_function_async(
+            func=func, catalog=CATALOG, schema=SCHEMA
+        )
+    else:
+        offline_uc_client.create_python_function(func=func, catalog=CATALOG, schema=SCHEMA)
+
+    result = await execute(
+        offline_uc_client, use_async, f"{CATALOG}.{SCHEMA}.join_lines", {"a": "x", "b": "y"}
+    )
+
+    assert (result.error, result.value) == (None, f"x{sep}y")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("use_async", [False, True])
+@pytest.mark.parametrize(
+    "default",
+    [
+        datetime.timedelta(0),
+        datetime.timedelta(hours=1),
+        datetime.timedelta(hours=-1),
+        datetime.timedelta(days=1, hours=2, minutes=3, seconds=4, microseconds=5),
+    ],
+)
+async def test_timedelta_default_survives_create_and_execute(offline_uc_client, use_async, default):
+    def make_shift_time(default_delta: datetime.timedelta):
+        def shift_time(delta: datetime.timedelta = default_delta) -> datetime.timedelta:
+            """
+            Returns the given duration.
+
+            Args:
+                delta: the duration
+            """
+            return delta
+
+        return shift_time
+
+    store_created_functions(offline_uc_client)
+    func = make_shift_time(default)
+    if use_async:
+        await offline_uc_client.create_python_function_async(
+            func=func, catalog=CATALOG, schema=SCHEMA
+        )
+    else:
+        offline_uc_client.create_python_function(func=func, catalog=CATALOG, schema=SCHEMA)
+
+    result = await execute(offline_uc_client, use_async, f"{CATALOG}.{SCHEMA}.shift_time", {})
+
+    assert (result.error, result.value) == (None, default)
+    assert isinstance(result.value, datetime.timedelta)
 
 
 @pytest.mark.asyncio

@@ -39,10 +39,10 @@ Run the server, CLI, and UI locally:
 build/sbt package
 bin/start-uc-server            # starts the server on localhost
 bin/uc table list           # exercise the CLI against it
-cd ui && yarn install && yarn start
+cd ui && bun install && bun run start
 ```
 
-Java follows the Google Java Format (a format check runs in CI; run `build/sbt javafmtAll` before pushing). Scala follows the Apache Spark Scala Style Guide. The UI has its own format check (`yarn test:format` in `ui/`).
+Java follows the Google Java Format (a format check runs in CI; run `build/sbt javafmtAll` before pushing). Scala follows the Apache Spark Scala Style Guide. The UI has its own format check (`bun run test:format` in `ui/`). The format and lint checks CI runs, and how to fix each, are in `CONTRIBUTING.md` under "Formatting and lint".
 
 **CI checks a pull request must satisfy:** unit tests across an engine/format matrix (currently Spark 4.0/4.1/4.2 with the pinned Delta release, plus informational non-blocking runs against a Delta development snapshot; the primary combination also runs license and connector tests; rows run on JDK 17, except the MySQL row on JDK 21 and the PostgreSQL row on JDK 25 (Spark 4.2)), the Java and UI format checks, the cross-Spark build, and the Python client generation and tests. The development-snapshot runs do not block, but a failure there signals an upcoming incompatibility worth understanding.
 
@@ -88,7 +88,7 @@ Key points: HTTP verb annotations (`@Post`, `@Get`, `@Patch`, `@Delete`) with `@
 | `examples/cli/` | The `uc` command-line client. |
 | `examples/sample-database/` | Builds the sample H2 database (`etc/db/h2db.mv.db`) that the quickstart examples use. |
 | `integration-tests/` | Cross-module and end-to-end tests. |
-| `ui/` | The web UI (React, built with Yarn / Node). |
+| `ui/` | The web UI (React, managed and run with Bun). |
 | `docs/` | User documentation, published with MkDocs (`mkdocs.yml`). |
 | `ai/` | The Unity Catalog AI library: function-calling integrations for various frameworks. A separate Python subproject with its own `uv`-based toolchain. It is not the catalog server; do not confuse `ai/` with server code. |
 | `bin/` | `bin/start-uc-server`, `bin/uc`. |
@@ -120,9 +120,12 @@ Authorization is declared on the handler with a SpEL expression, not written imp
 public HttpResponse getCatalog(@Param("name") @AuthorizeResourceKey(CATALOG) String name) { ... }
 ```
 
-- `@AuthorizeExpression` holds a SpEL string evaluated before the handler runs. Context variables: `#principal`, `#metastore`, `#catalog`, `#schema`, `#table`, and so on. Functions: `#authorize(...)` (requires the listed privilege) and `#authorizeAny(...)` (any of them), plus related helpers.
+- `@AuthorizeExpression` declares the privileges to check. Its SpEL expression can use `#principal`, `#metastore`, `#catalog`, `#schema` and `#table`. Use `#authorize(...)` for a specific privilege or `#authorizeAny(...)` for any listed privilege.
 - `@AuthorizeResourceKey` binds a parameter (or the method) to a `SecurableType` so the evaluator can resolve which resource is being checked. `@AuthorizeKey` extracts a raw scalar value (for example a `storage_root` path).
-- `@ResponseAuthorizeFilter` marks list/get responses that must be filtered to the entries the principal may see; the handler calls `applyResponseFilter(...)`.
+- `@ResponseAuthorizeFilter` requires the handler to complete authorization before returning success. Choose the mode that matches the handler.
+  - `LIST` (default) filters a page of results with `applyResponseFilter(...)`.
+  - `SINGLE` checks one result with `applyGetResponseFilter(...)`. The decorator also checks ordinary access before the handler runs when the BROWSE fallback is disabled. Existing handlers that declare `isList = false` retain this behavior.
+  - `DEFERRED_SINGLE` lets the handler resolve the object. Call `authorizeResolved(...)` with the captured hierarchy when the object exists, or `completeAbsentResult()` when the lookup finds no object.
 - The authorizer is behind the `UnityCatalogAuthorizer` interface: `JCasbinAuthorizer` in normal operation, `AllowingAuthorizer` (permissive) in tests and simple setups.
 
 **The create-checks-parent, mutate-checks-self rule.** Creating a child checks a privilege on the parent (create a catalog needs `OWNER`/`CREATE_CATALOG` on the metastore). Updating or deleting an object checks a privilege on the object itself (or its parent for delete). Follow this pattern for any new endpoint, and make sure a disabled or default authorization path fails closed (never widen access).

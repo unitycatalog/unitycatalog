@@ -1,5 +1,6 @@
 import ast
 import base64
+import datetime
 import decimal
 import inspect
 import json
@@ -11,7 +12,7 @@ from hashlib import md5
 from io import StringIO
 from typing import Annotated, Any, Callable, Dict, List, Optional, Tuple, Union
 
-from pydantic import BeforeValidator, Field, create_model
+from pydantic import BeforeValidator, Field, PlainSerializer, create_model
 from pydantic_core import to_jsonable_python
 
 from unitycatalog.ai.core.utils.callable_utils import ServiceCredential
@@ -64,6 +65,12 @@ def uc_type_json_to_pydantic_type(
                 f"Type {uc_type_json} is not supported. Supported "
                 f"types are: {UC_TYPE_JSON_MAPPING.keys()}"
             )
+        if type_name == "BINARY":
+            pydantic_type = Annotated[
+                pydantic_type,
+                BeforeValidator(_decode_base64_text),
+                PlainSerializer(_encode_bytes, return_type=str, when_used="json"),
+            ]
         if type_name not in JSON_SCHEMA_TYPE:
             strict = False
     elif isinstance(uc_type_json, dict):
@@ -210,6 +217,13 @@ def process_function_names(
     return tools_dict
 
 
+def is_null_default(parameter_default: Optional[str]) -> bool:
+    """
+    Returns whether a parameter default is the SQL NULL literal, in any case and with any padding.
+    """
+    return parameter_default is not None and parameter_default.strip().upper() == "NULL"
+
+
 def param_info_to_pydantic_type(param_info: Any, strict: bool = False) -> PydanticField:
     """
     Convert Unity Catalog function parameter information to Pydantic type.
@@ -228,14 +242,13 @@ def param_info_to_pydantic_type(param_info: Any, strict: bool = False) -> Pydant
     nullable = type_json.get("nullable")
     pydantic_type = uc_type_json_to_pydantic_type(type_json["type"], strict=strict)
     pydantic_field_type = pydantic_type.pydantic_type
-    if str(type_json["type"]).lower() == "binary":
-        pydantic_field_type = Annotated[pydantic_field_type, BeforeValidator(_decode_base64_text)]
     default = None
     description = param_info.comment or ""
     if param_info.parameter_default:
         # Note: DEFAULT is supported for LANGUAGE SQL only.
-        if param_info.parameter_default.strip().upper() == "NULL":
+        if is_null_default(param_info.parameter_default):
             default = None
+            pydantic_field_type = Optional[pydantic_field_type]
         else:
             try:
                 default = json.loads(param_info.parameter_default)
@@ -305,16 +318,27 @@ def _decode_base64_text(value: Any) -> Any:
 
 def to_tool_call_parameters(arguments: Dict[str, Any]) -> Dict[str, Any]:
     """
-    Returns the JSON values to send to `execute_function` for the arguments of a tool call. Bytes
-    become base64 text, which the function clients decode for a BINARY parameter. Other values are
-    converted with `to_jsonable_python`, falling back to their string form.
+    Returns the JSON values to send to `execute_function` for the arguments of a tool call. Bytes,
+    also inside lists, tuples and dicts, become base64 text, the form that a model sends for a
+    BINARY value. Other values are converted with `to_jsonable_python`, falling back to their string
+    form, so a pydantic model is sent in its JSON form, where the BINARY fields of a tool's schema
+    are base64 text too. A `bytes` field of another pydantic model is sent as pydantic serializes it,
+    which is UTF-8 text, so bytes that are not UTF-8 raise a `UnicodeDecodeError`.
     """
     return {
-        name: base64.b64encode(value).decode("ascii")
-        if isinstance(value, bytes)
-        else to_jsonable_python(value, fallback=str)
+        name: to_jsonable_python(_encode_bytes(value), fallback=str)
         for name, value in arguments.items()
     }
+
+
+def _encode_bytes(value: Any) -> Any:
+    if isinstance(value, bytes):
+        return base64.b64encode(value).decode("ascii")
+    if isinstance(value, dict):
+        return {key: _encode_bytes(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_encode_bytes(item) for item in value]
+    return value
 
 
 def supported_param_info_types():
@@ -431,6 +455,56 @@ def _execute_uc_function_with_retriever_tracing(
         return _execute_uc_function(function_info, parameters, **kwargs)
 
 
+_DAY_TIME_INTERVAL_LITERAL_RE = re.compile(
+    r"""
+    INTERVAL\s+
+    (?:(?P<outer_sign>[+-])\s*)?
+    '\s*(?P<inner_sign>[+-])?
+    (?P<days>\d+)\s+
+    (?P<hours>\d{1,2}):(?P<minutes>\d{1,2}):(?P<seconds>\d{1,2})
+    (?:\.(?P<fraction>\d{1,6}))?
+    \s*'
+    \s+DAY\s+TO\s+SECOND
+    """,
+    re.IGNORECASE | re.VERBOSE,
+)
+
+
+def _parse_day_time_interval_literal(value: str) -> Optional[datetime.timedelta]:
+    """
+    Parse a Spark SQL `INTERVAL '[+|-]d h:m:s[.ffffff]' DAY TO SECOND` literal into a
+    `datetime.timedelta`, returning `None` when the text is not a valid day-time interval literal.
+    """
+    match = _DAY_TIME_INTERVAL_LITERAL_RE.fullmatch(value)
+    if match is None:
+        return None
+    outer_sign = match.group("outer_sign")
+    inner_sign = match.group("inner_sign")
+    if outer_sign and inner_sign:
+        return None
+    days = int(match.group("days"))
+    hours = int(match.group("hours"))
+    minutes = int(match.group("minutes"))
+    seconds = int(match.group("seconds"))
+    if hours > 23 or minutes > 59 or seconds > 59:
+        return None
+    fraction = match.group("fraction")
+    microseconds = int(fraction.ljust(6, "0")) if fraction is not None else 0
+    try:
+        delta = datetime.timedelta(
+            days=days,
+            hours=hours,
+            minutes=minutes,
+            seconds=seconds,
+            microseconds=microseconds,
+        )
+        if (outer_sign or inner_sign) == "-":
+            delta = -delta
+    except OverflowError:
+        return None
+    return delta
+
+
 @handle_pydantic_validation_errors
 def process_function_parameter_defaults(
     function_info: "FunctionInfo", parameters: Optional[dict[str, Any]] = None
@@ -476,6 +550,14 @@ def process_function_parameter_defaults(
                         defaults[param.name] = bytes.fromhex(hex_str)
                     except ValueError:
                         defaults[param.name] = default_str
+                elif (
+                    upper_str.startswith("INTERVAL")
+                    and (interval := _parse_day_time_interval_literal(default_str)) is not None
+                ):
+                    # Spark SQL day-time interval literal (INTERVAL '...' DAY TO SECOND),
+                    # the form format_default_value writes for timedelta defaults;
+                    # ast.literal_eval and json.loads cannot parse it.
+                    defaults[param.name] = interval
                 else:
                     try:
                         defaults[param.name] = ast.literal_eval(default_str)
