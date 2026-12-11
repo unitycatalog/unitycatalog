@@ -1549,18 +1549,31 @@ public class SchemaMigratorTest {
             });
   }
 
-  /** Step 39 creates its index only if no index has that name, so it would skip it instead. */
-  @Test
-  void refusesWhenAnotherApplicationsIndexTookAnOpenSharingIndexName() {
+  /**
+   * Step 39 creates its index only if no index has that name, so it would skip it instead. A
+   * partitioned table is not in the schema snapshot, so even an os_* or uc_* one is not Unity
+   * Catalog's.
+   */
+  @ParameterizedTest
+  @CsvSource({
+    "other_app, ''",
+    "os_other, PARTITION BY RANGE (x)",
+    "uc_other, PARTITION BY RANGE (x)",
+  })
+  void refusesWhenAnotherApplicationsIndexTookAnOpenSharingIndexName(
+      String holder, String partitioning) {
     assumeFalse(db.jdbcUrl().startsWith("jdbc:mysql:"), "MySQL names indexes per table");
+    assumeTrue(
+        partitioning.isEmpty() || db.jdbcUrl().startsWith("jdbc:postgresql:"),
+        "PostgreSQL's partitioned tables");
     UpgradeTestUtils.migrateTo(db, "38");
-    UpgradeTestUtils.execute(db, "CREATE TABLE other_app (x INT)");
-    UpgradeTestUtils.execute(db, "CREATE INDEX idx_shares_owner_id ON other_app (x)");
+    UpgradeTestUtils.execute(db, "CREATE TABLE " + holder + " (x INT) " + partitioning);
+    UpgradeTestUtils.execute(db, "CREATE INDEX idx_shares_owner_id ON " + holder + " (x)");
     SchemaMigrator migrator = new SchemaMigrator(db.dataSource());
 
     assertThatThrownBy(migrator::upgradeSchema)
         .hasMessageContaining("Schema step 39 creates a table, index or constraint named")
-        .hasMessageContaining("idx_shares_owner_id on table other_app");
+        .hasMessageContaining("idx_shares_owner_id on table " + holder);
     assertThat(migrator.recordedVersion()).isEqualTo("38");
   }
 
