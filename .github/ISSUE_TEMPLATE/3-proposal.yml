@@ -1,0 +1,50 @@
+name: Proposal
+description: Propose a major feature, or a change to the REST API or a protocol spec
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        * A major feature changes more than 100 lines (not counting tests) or changes user-facing behavior; agree on it here before writing code (see CONTRIBUTING.md).
+        * Do not share passwords, tokens, credentials or private URLs.
+        * Title: `[Component] Short summary of the proposal`, for example `[API] Add a batch get-tables endpoint`.
+  - type: textarea
+    attributes:
+      label: Motivation
+      description: The problem this solves, and who needs it.
+    validations:
+      required: true
+  - type: textarea
+    attributes:
+      label: Proposed change
+      description: What changes, at a high level. Show the API or behavior before and after.
+    validations:
+      required: true
+  - type: input
+    attributes:
+      label: Design document
+      description: If the change needs a design document, link it here; it must be world-readable (see CONTRIBUTING.md).
+  - type: checkboxes
+    attributes:
+      label: Affected areas
+      options:
+        - label: REST API (OpenAPI spec)
+        - label: Iceberg REST catalog API
+        - label: Delta API or protocol spec
+        - label: Database schema
+        - label: Server configuration
+        - label: Clients or connectors
+        - label: Other
+  - type: textarea
+    attributes:
+      label: Compatibility
+      description: How existing deployments, clients and data are affected, and the migration path if anything breaks.
+    validations:
+      required: true
+  - type: checkboxes
+    attributes:
+      label: Willingness to contribute
+      description: Would you like to build this? Comment `take` on the issue to be assigned it.
+      options:
+        - label: I can contribute this change.
+        - label: I can contribute this change with guidance from the community.

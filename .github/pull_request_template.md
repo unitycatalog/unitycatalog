@@ -1,6 +1,7 @@
 <!--
 Thanks for the pull request. Before you open it:
-- Start the title with the component you changed, for example `[Server] Validate ...` (see "Contribution workflow" in AGENTS.md).
+- Title: `[Component] What this PR does`, for example `[Server] Validate storage paths on create`.
+  Components: Server, Spark, Hadoop, Client, Python, UI, CLI, API, Helm, Docs, Build, Docker (see "Contribution workflow" in AGENTS.md).
 - A change over 100 lines (not counting tests), or one that changes user-facing behavior, needs a GitHub issue agreed first (see CONTRIBUTING.md).
 - Open the pull request as a draft until it is ready for review.
 - Keep this description in sync with the diff as the pull request changes.
@@ -39,10 +40,8 @@ If you tested by hand, give steps a reviewer can copy and run. If you added no t
 
 ## Checklist
 
-- [ ] I understand every line of this change and can explain it in review (see AI_POLICY.md).
-- [ ] Every commit is signed off (`git commit -s`).
-- [ ] Tests cover the change, including failure cases, or the testing section says why not.
-- [ ] The code is formatted (`build/sbt javafmtAll`; see "Formatting and lint" in CONTRIBUTING.md).
-- [ ] An API change edits the spec under `api/` and includes the regenerated docs.
-- [ ] A feature or behavior change updates the documentation under `docs/`.
-- [ ] If AI tools wrote a significant part of this change, the description says so.
+- [ ] The sections above are filled in, and a related issue, if any, is linked.
+- [ ] Tests cover the change, or the testing section says why not.
+- [ ] Docs under `docs/` are updated for a feature change, and an API change includes the regenerated `api/` docs.
+- [ ] Commits are signed off (`git commit -s`) and the code is formatted (`build/sbt javafmtAll`).
+- [ ] I understand every line of this change and can explain it in review, and the non-obvious parts have comments.

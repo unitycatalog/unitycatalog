@@ -1,0 +1,68 @@
+name: Bug report
+description: Report something that does not work as documented
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        * Search the [open issues](https://github.com/unitycatalog/unitycatalog/issues) first; the issue may already be reported.
+        * **Possible security vulnerability?** Do not open an issue. [Report it privately](https://github.com/unitycatalog/unitycatalog/security/advisories/new) instead.
+        * Do not share passwords, tokens, credentials or private URLs.
+        * Title: `[Component] Short summary of the bug`, for example `[Server] Listing tables fails after a schema rename`.
+  - type: dropdown
+    attributes:
+      label: Component
+      options: [Server, Spark, Hadoop, Client (Java), Python (client or AI library), UI, CLI, API, Helm, Docs, Build, Docker, Other]
+    validations:
+      required: true
+  - type: textarea
+    attributes:
+      label: Describe the bug
+      description: What goes wrong, in a sentence or two.
+    validations:
+      required: true
+  - type: textarea
+    attributes:
+      label: Steps to reproduce
+      description: Commands, requests or code a maintainer can copy and run. Include the full error and stack trace.
+      placeholder: |
+        1. Start the server with ...
+        2. Run `bin/uc table create ...`
+        3. See error ...
+    validations:
+      required: true
+  - type: textarea
+    attributes:
+      label: Actual behavior
+      description: What happened, including the output or logs.
+    validations:
+      required: true
+  - type: textarea
+    attributes:
+      label: Expected behavior
+      description: What you expected to happen instead.
+    validations:
+      required: true
+  - type: textarea
+    attributes:
+      label: Environment
+      description: Leave out anything that does not apply.
+      placeholder: |
+        Unity Catalog version or commit: 0.4.0
+        Database: H2 / PostgreSQL / MySQL
+        Storage: local / S3 / S3-compatible / GCS / ADLS
+        Client or engine and version: Spark 4.0.0, Python client 0.4.0
+        OS and Java version: Ubuntu 24.04, JDK 17
+    validations:
+      required: true
+  - type: textarea
+    attributes:
+      label: Additional context
+      description: Anything else that helps, such as configuration (with secrets removed) or screenshots.
+  - type: checkboxes
+    attributes:
+      label: Willingness to contribute
+      description: Would you like to fix this bug? Comment `take` on the issue to be assigned it.
+      options:
+        - label: I can contribute a fix.
+        - label: I can contribute a fix with guidance from the community.

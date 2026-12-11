@@ -232,14 +232,14 @@ Concrete review expectations for this repository:
 
 ## Contribution workflow
 
-1. **Discuss first for anything non-trivial.** A "major feature" is any change over 100 lines altered (excluding tests) or any change to user-facing behavior. For those, open a GitHub issue and reach agreement before writing code; larger designs need a design document hosted in or linked from the issue. Small patches and bug fixes need no prior discussion. To claim an open issue, comment `take` on it.
+1. **Discuss first for anything non-trivial.** A "major feature" is any change over 100 lines altered (excluding tests) or any change to user-facing behavior. For those, open a GitHub issue and reach agreement before writing code; larger designs need a design document hosted in or linked from the issue. Small patches and bug fixes need no prior discussion. To claim an open issue, comment `take` on it. Use the issue form that fits: Bug report, Feature request, or Proposal for a major feature or an API or spec change.
 2. **Branch and implement** following the principles and conventions above.
 3. **Sign off every commit.** A Developer Certificate of Origin sign-off with your real name is required (no pseudonyms). Use `git commit -s`:
    ```
    Signed-off-by: Jane Smith <jane.smith@email.com>
    ```
-4. **Title with a component prefix.** The project consistently uses `[Component]` prefixes that signal scope: `[Server]`, `[Spark]`, `[Hadoop]`, `[Python]`, `[UI]`, `[CLI]`, `[API]`, `[Docs]`, `[Build]`, `[Docker]`. Use the prefix for the primary area you touched.
-5. **Fill in the pull request template.** It asks what changed, why (with the issue linked), any user-facing change, and how it was tested, then a checklist: you understand the change, commits are signed off, tests cover it, code is formatted, an API change includes the regenerated docs, documentation under `docs/` is updated for a feature change, and significant AI help is disclosed.
+4. **Title with a component prefix.** The project consistently uses `[Component]` prefixes that signal scope: `[Server]`, `[Spark]`, `[Hadoop]`, `[Client]`, `[Python]`, `[UI]`, `[CLI]`, `[API]`, `[Helm]`, `[Docs]`, `[Build]`, `[Docker]`. Use the prefix for the primary area you touched.
+5. **Fill in the pull request template.** It asks what changed, why (with the issue linked), any user-facing change, and how it was tested, then a short checklist: the sections are filled in and the issue linked, tests cover the change, `docs/` and the regenerated `api/` docs are updated, commits are signed off and formatted, and you understand every line and commented the non-obvious parts.
 6. **Write a description that matches the diff.** State what changed and how it affects users. For anything beyond a trivial fix, include the motivation, a short list of the technical changes, the test commands you ran, and a note on backward compatibility or API changes. Reviewers check that the title and description match the actual change; a refactor PR that also changes behavior must say so.
 7. **Keep scope tight; run checks locally.** Do not fold in unrelated or cosmetic changes; pull a refactor into its own PR. Run format, tests, and generation locally before pushing (CI may not start until a maintainer approves the run, and must pass before merge; see the CI note under "Build, test, format"), and address any failures before expecting review.
 8. **Stacked PRs:** if you split dependent work into a stack, keep the stack listing in each PR description current, and say which PR depends on which.

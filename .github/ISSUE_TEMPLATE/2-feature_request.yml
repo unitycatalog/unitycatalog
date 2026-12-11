@@ -1,0 +1,44 @@
+name: Feature request
+description: Suggest a new feature or an improvement
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        * Search the [open issues](https://github.com/unitycatalog/unitycatalog/issues) first; the feature may already be requested.
+        * Do not share passwords, tokens, credentials or private URLs.
+        * Title: `[Component] Short summary of the feature`, for example `[CLI] Support listing volumes by owner`.
+        * A change to the REST API or a protocol spec, or a major feature, uses the **Proposal** template instead.
+  - type: dropdown
+    attributes:
+      label: Component
+      options: [Server, Spark, Hadoop, Client (Java), Python (client or AI library), UI, CLI, API, Helm, Docs, Build, Docker, Other]
+    validations:
+      required: true
+  - type: textarea
+    attributes:
+      label: Problem
+      description: What you are trying to do and what stops you. Who benefits from solving it?
+    validations:
+      required: true
+  - type: textarea
+    attributes:
+      label: Proposed solution
+      description: What you would like to happen.
+    validations:
+      required: true
+  - type: textarea
+    attributes:
+      label: Alternatives considered
+      description: Other solutions or workarounds you tried, and why they fall short.
+  - type: textarea
+    attributes:
+      label: Additional context
+      description: Anything else that helps, such as examples or screenshots.
+  - type: checkboxes
+    attributes:
+      label: Willingness to contribute
+      description: Would you like to build this? Comment `take` on the issue to be assigned it.
+      options:
+        - label: I can contribute this feature.
+        - label: I can contribute this feature with guidance from the community.
