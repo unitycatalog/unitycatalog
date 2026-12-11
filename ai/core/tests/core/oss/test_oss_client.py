@@ -2943,6 +2943,45 @@ async def test_string_default_with_control_characters_survives_create_and_execut
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("use_async", [False, True])
+@pytest.mark.parametrize(
+    "default",
+    [
+        datetime.timedelta(0),
+        datetime.timedelta(hours=1),
+        datetime.timedelta(hours=-1),
+        datetime.timedelta(days=1, hours=2, minutes=3, seconds=4, microseconds=5),
+    ],
+)
+async def test_timedelta_default_survives_create_and_execute(offline_uc_client, use_async, default):
+    def make_shift_time(default_delta: datetime.timedelta):
+        def shift_time(delta: datetime.timedelta = default_delta) -> datetime.timedelta:
+            """
+            Returns the given duration.
+
+            Args:
+                delta: the duration
+            """
+            return delta
+
+        return shift_time
+
+    store_created_functions(offline_uc_client)
+    func = make_shift_time(default)
+    if use_async:
+        await offline_uc_client.create_python_function_async(
+            func=func, catalog=CATALOG, schema=SCHEMA
+        )
+    else:
+        offline_uc_client.create_python_function(func=func, catalog=CATALOG, schema=SCHEMA)
+
+    result = await execute(offline_uc_client, use_async, f"{CATALOG}.{SCHEMA}.shift_time", {})
+
+    assert (result.error, result.value) == (None, default)
+    assert isinstance(result.value, datetime.timedelta)
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(("func", "params", "expected"), MULTILINE_STRING_CASES)
 async def test_multiline_string_literal_survives_get_function_as_callable(
     offline_uc_client, func, params, expected

@@ -31,6 +31,7 @@ from unitycatalog.ai.core.utils.code_layout import (
 from unitycatalog.ai.core.utils.docstring_utils import DocstringInfo, parse_docstring
 from unitycatalog.ai.core.utils.type_utils import (
     SQL_TYPE_TO_PYTHON_TYPE_MAPPING,
+    convert_timedelta_to_interval_str,
     python_type_to_sql_type,
 )
 
@@ -336,6 +337,8 @@ def format_default_value(default: Any) -> str:
         "'2024-01-15'"
         >>> format_default_value(datetime.datetime(2024, 1, 15, 10, 30))
         "'2024-01-15T10:30:00'"
+        >>> format_default_value(datetime.timedelta(hours=1))
+        "INTERVAL '0 1:0:0.000000' DAY TO SECOND"
         >>> format_default_value(b"\\x01\\x02")
         "X'0102'"
     """
@@ -350,6 +353,10 @@ def format_default_value(default: Any) -> str:
         # arithmetic (2024-01-15 is 2024 - 1 - 15) and a datetime does not
         # parse as a timestamp at all, so quote the ISO representation.
         return f"'{default.isoformat()}'"
+    elif isinstance(default, datetime.timedelta):
+        # Timedelta defaults map to INTERVAL DAY TO SECOND; str(timedelta)
+        # renders unquoted text such as '1:00:00' which is not valid SQL.
+        return convert_timedelta_to_interval_str(default)
     elif isinstance(default, bytes):
         # Bytes defaults are binary literals in SQL, written in hex form.
         # The Python repr (b'...') is not valid SQL; Spark SQL binary

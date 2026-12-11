@@ -1,5 +1,6 @@
 import ast
 import base64
+import datetime
 import decimal
 import inspect
 import json
@@ -439,6 +440,56 @@ def _execute_uc_function_with_retriever_tracing(
         return _execute_uc_function(function_info, parameters, **kwargs)
 
 
+_DAY_TIME_INTERVAL_LITERAL_RE = re.compile(
+    r"""
+    INTERVAL\s+
+    (?:(?P<outer_sign>[+-])\s*)?
+    '\s*(?P<inner_sign>[+-])?
+    (?P<days>\d+)\s+
+    (?P<hours>\d{1,2}):(?P<minutes>\d{1,2}):(?P<seconds>\d{1,2})
+    (?:\.(?P<fraction>\d{1,6}))?
+    \s*'
+    \s+DAY\s+TO\s+SECOND
+    """,
+    re.IGNORECASE | re.VERBOSE,
+)
+
+
+def _parse_day_time_interval_literal(value: str) -> Optional[datetime.timedelta]:
+    """
+    Parse a Spark SQL `INTERVAL '[+|-]d h:m:s[.ffffff]' DAY TO SECOND` literal into a
+    `datetime.timedelta`, returning `None` when the text is not a valid day-time interval literal.
+    """
+    match = _DAY_TIME_INTERVAL_LITERAL_RE.fullmatch(value)
+    if match is None:
+        return None
+    outer_sign = match.group("outer_sign")
+    inner_sign = match.group("inner_sign")
+    if outer_sign and inner_sign:
+        return None
+    days = int(match.group("days"))
+    hours = int(match.group("hours"))
+    minutes = int(match.group("minutes"))
+    seconds = int(match.group("seconds"))
+    if hours > 23 or minutes > 59 or seconds > 59:
+        return None
+    fraction = match.group("fraction")
+    microseconds = int(fraction.ljust(6, "0")) if fraction is not None else 0
+    try:
+        delta = datetime.timedelta(
+            days=days,
+            hours=hours,
+            minutes=minutes,
+            seconds=seconds,
+            microseconds=microseconds,
+        )
+        if (outer_sign or inner_sign) == "-":
+            delta = -delta
+    except OverflowError:
+        return None
+    return delta
+
+
 @handle_pydantic_validation_errors
 def process_function_parameter_defaults(
     function_info: "FunctionInfo", parameters: Optional[dict[str, Any]] = None
@@ -484,6 +535,14 @@ def process_function_parameter_defaults(
                         defaults[param.name] = bytes.fromhex(hex_str)
                     except ValueError:
                         defaults[param.name] = default_str
+                elif (
+                    upper_str.startswith("INTERVAL")
+                    and (interval := _parse_day_time_interval_literal(default_str)) is not None
+                ):
+                    # Spark SQL day-time interval literal (INTERVAL '...' DAY TO SECOND),
+                    # the form format_default_value writes for timedelta defaults;
+                    # ast.literal_eval and json.loads cannot parse it.
+                    defaults[param.name] = interval
                 else:
                     try:
                         defaults[param.name] = ast.literal_eval(default_str)
