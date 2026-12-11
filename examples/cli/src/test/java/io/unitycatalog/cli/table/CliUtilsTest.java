@@ -69,6 +69,8 @@ public class CliUtilsTest {
         "price DECIMAL[10,2]   | Malformed DECIMAL parameters, expected DECIMAL(p) or DECIMAL(p,s)",
         "price DECIMAL 10      | Malformed DECIMAL parameters, expected DECIMAL(p) or DECIMAL(p,s)",
         "price DECIMAL NOT NULL | Expected <name> <type>, got: price DECIMAL NOT NULL",
+        "loc GEOMETRY NOT NULL | Expected <name> <type>, got: loc GEOMETRY NOT NULL",
+        "loc GEOGRAPHY NOT NULL | Expected <name> <type>, got: loc GEOGRAPHY NOT NULL",
         "price DECIMAL(10,2) NOT NULL | Expected <name> <type>, got: price DECIMAL(10,2) NOT NULL",
         "loc GEOMETRY(OGC:CRS84) NOT NULL | Expected <name> <type>, got: loc GEOMETRY(OGC:CRS84)"
             + " NOT NULL",
@@ -86,7 +88,7 @@ public class CliUtilsTest {
   public void testParseInvalidColumnTypes(String columns, String reason) {
     assertThatThrownBy(() -> CliUtils.parseColumns(columns))
         .isInstanceOf(IllegalArgumentException.class)
-        .hasMessageStartingWith("Invalid column definition")
+        .hasMessage("Invalid column definition: " + columns)
         .cause()
         .isInstanceOf(IllegalArgumentException.class)
         .hasMessage(reason);
@@ -145,11 +147,17 @@ public class CliUtilsTest {
   }
 
   @ParameterizedTest
-  @ValueSource(strings = {"id INT,", "id INT, ", "id INT, name STRING,"})
-  public void testParseColumnsAcceptsOneTrailingComma(String columns) {
+  @CsvSource(
+      delimiter = '|',
+      value = {
+        "'id INT,'              | id",
+        "'id INT, '             | id",
+        "id INT, name STRING, | id,name"
+      })
+  public void testParseColumnsAcceptsOneTrailingComma(String columns, String names) {
     assertThat(CliUtils.parseColumns(columns))
         .extracting(ColumnInfo::getName)
-        .isEqualTo(columns.contains("name") ? List.of("id", "name") : List.of("id"));
+        .containsExactly(names.split(","));
   }
 
   @Test
