@@ -308,7 +308,7 @@ public class TableRepository {
         /* readOnly= */ true,
         // One snapshot for the row, properties, and dependencies, which updateTable changes
         // together.
-        Optional.of(TRANSACTION_REPEATABLE_READ));
+        Optional.of(TransactionManager.snapshotIsolation(sessionFactory)));
   }
 
   /**
@@ -1294,6 +1294,10 @@ public class TableRepository {
     DependencyList viewDeps = createTable.getViewDependencies();
     if (viewDeps == null || viewDeps.getDependencies() == null) {
       return;
+    }
+    if (viewDeps.getDependencies().stream().anyMatch(Objects::isNull)) {
+      throw new BaseException(
+          ErrorCode.INVALID_ARGUMENT, "view_dependencies must not contain null entries");
     }
     List<DependencyDAO> depDAOs =
         viewDeps.getDependencies().stream()

@@ -149,6 +149,32 @@ public class UCViewDDLIntegrationTest extends AbstractViewReadIntegrationTest {
     assertThat(after.getProperties()).containsEntry("k", "v");
   }
 
+  /** Stored dependencies are not re-validated, so a dropped source does not block the change. */
+  @Test
+  public void testAlterViewSetPropertiesAfterSourceTableIsDropped() {
+    createSessionAndView();
+    TableInfo before = getServerTable(VIEW_FULL_NAME);
+    sql("DROP TABLE %s", EMPLOYEES_TABLE_FULL_NAME);
+
+    sql("ALTER VIEW %s SET TBLPROPERTIES ('k' = 'v')", VIEW_FULL_NAME);
+
+    TableInfo after = getServerTable(VIEW_FULL_NAME);
+    assertThat(after.getProperties()).containsEntry("k", "v");
+    assertThat(after.getViewDefinition()).isEqualTo(before.getViewDefinition());
+    assertThat(after.getViewDependencies()).isEqualTo(before.getViewDependencies());
+    assertThat(after.getColumns()).isEqualTo(before.getColumns());
+  }
+
+  @Test
+  public void testCreateViewIfNotExistsKeepsExistingView() {
+    createSessionAndView();
+    TableInfo before = getServerTable(VIEW_FULL_NAME);
+
+    sql("CREATE VIEW IF NOT EXISTS %s AS SELECT 1 AS other", VIEW_FULL_NAME);
+
+    assertThat(getServerTable(VIEW_FULL_NAME)).isEqualTo(before);
+  }
+
   @Test
   public void testCreateOrReplaceCreatesMissingView() {
     session = createSparkSessionWithCatalogs(SPARK_CATALOG, CATALOG_NAME, CATALOG_NAME2);

@@ -206,8 +206,9 @@ ORDER BY region;
 
 Use `CREATE OR REPLACE VIEW` with the same syntax as creation. An existing metric view is replaced in
 place, preserving its identity, owner, and grants; its definition, comment, and properties come
-entirely from the statement. A missing view is created normally. Replacing requires ownership of the
-view, its schema, or its catalog, and a metric view cannot be replaced by a plain view or vice versa.
+entirely from the statement. A missing view is created normally. A metric view cannot be replaced by
+a plain view or vice versa. Replacing requires the privileges and server version listed under
+[SQL views and metric views](../integrations/unity-catalog-spark.md).
 
 ## Drop a metric view
 

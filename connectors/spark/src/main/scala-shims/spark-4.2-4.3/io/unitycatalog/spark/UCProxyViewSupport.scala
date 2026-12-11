@@ -148,7 +148,8 @@ trait UCProxyViewSupport extends RelationCatalog { self: UCProxy =>
    * fails and Spark reports its "cannot replace a table with a view" error.
    *
    * The comment, properties, and columns come from `view`, as in Spark's v1 catalog. Without a
-   * `COMMENT` the update sends an empty one, since an omitted comment would keep the old one.
+   * `COMMENT` the update sends an empty one if the view has a comment, since an omitted comment
+   * would keep the old one.
    */
   override def replaceView(ident: Identifier, view: View): View = {
     val ct = buildCreateViewRequest(ident, view)
@@ -161,15 +162,23 @@ trait UCProxyViewSupport extends RelationCatalog { self: UCProxy =>
         s"Cannot replace the ${existing.getTableType} $ident with a ${ct.getTableType}; " +
           "drop it and create it again")
     }
-    val update = new UpdateTable()
-      .columns(ct.getColumns)
-      .properties(ct.getProperties)
-      .comment(Option(ct.getComment).getOrElse(""))
-    // `ALTER VIEW ... SET/UNSET TBLPROPERTIES` keeps the definition, but Spark 4.2 does not pass a
-    // metric view's dependencies, and its YAML has none to derive. Leave the stored definition and
-    // dependencies alone then, since the server replaces the dependencies with the definition.
-    if (ct.getViewDefinition != existing.getViewDefinition || ct.getViewDependencies != null) {
+    val update = new UpdateTable().properties(ct.getProperties)
+    // An empty comment clears the old one; a view that has none keeps none.
+    Option(ct.getComment)
+      .orElse(Option(existing.getComment).map(_ => ""))
+      .foreach(update.comment)
+    // `ALTER VIEW ... SET/UNSET TBLPROPERTIES` keeps the definition, and Spark 4.2 passes no
+    // dependencies then. Leave the stored definition and dependencies alone, since the server
+    // replaces the dependencies with the definition: a metric view's YAML has none to derive, and
+    // a plain view's derived ones may name a dropped source table.
+    val definitionChanged = ct.getViewDefinition != existing.getViewDefinition
+    if (definitionChanged || view.viewDependencies() != null) {
       update.viewDefinition(ct.getViewDefinition).viewDependencies(ct.getViewDependencies)
+    }
+    // Columns follow the definition, so a property-only change does not write back columns that
+    // a concurrent replace changed. A replace with the same query can still change column comments.
+    if (definitionChanged || columnsDiffer(ct.getColumns, existing.getColumns)) {
+      update.columns(ct.getColumns)
     }
     try {
       toView(tablesApi.updateTable(UCSingleCatalog.fullTableNameForApi(this.name, ident), update))
@@ -361,6 +370,17 @@ trait UCProxyViewSupport extends RelationCatalog { self: UCProxy =>
       }
     }.toArray
     DependencyList.of(sparkDeps)
+  }
+
+  /** Compares the parts of the columns a view statement sets, ignoring server-filled fields. */
+  private def columnsDiffer(
+      requested: util.List[ColumnInfo],
+      stored: util.List[ColumnInfo]): Boolean = {
+    def schema(columns: util.List[ColumnInfo]) =
+      Option(columns).map(_.asScala.toSeq).getOrElse(Seq.empty).map { c =>
+        (c.getName, c.getTypeText, c.getNullable, c.getComment)
+      }
+    schema(requested) != schema(stored)
   }
 
   /**

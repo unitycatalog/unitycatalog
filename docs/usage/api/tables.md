@@ -8,6 +8,7 @@ Use the `/tables` endpoint to work with tables.
 | GET    | Retrieve metadata of a specific table  | /tables/catalog.schema.table       |
 | GET    | Check whether a table exists           | /tables/catalog.schema.table/exists |
 | POST   | Create a new table                     | /tables                            |
+| PATCH  | Update a table or view                 | /tables/catalog.schema.table       |
 | DELETE | Remove a table                         | /tables/catalog.schema.table       |
 
 The following sections show how to use each of these methods. Examples are demonstrated using Python and the `requests` library.
@@ -177,6 +178,31 @@ This will return:
  'updated_by': None,
  'table_id': '53b8c66f-01c8-41bc-a762-edbe20aa7813'}
 ```
+
+## How to update a table or view
+
+Use the `PATCH` command at the `/tables/<full-table-name>` endpoint to partially update a table or
+view. Omitted fields keep their stored values. For example, to replace the definition of a view:
+
+```python
+BASE_URL = "http://localhost:8080/api/2.1/unity-catalog"
+ENDPOINT = "/tables/unity.default.my_view"
+URL = f"{BASE_URL}{ENDPOINT}"
+
+data = {
+    "view_definition": "SELECT id FROM unity.default.marksheet",
+    "view_dependencies": {
+        "dependencies": [{"table": {"table_full_name": "unity.default.marksheet"}}]
+    },
+}
+
+response = requests.patch(URL, json=data)
+response.json()
+```
+
+The update keeps the view's ID, owner, creation metadata, and grants. The server does not yet
+support renames, or changing the comment, properties, or columns of a table that is not a view, and
+rejects those requests with `UNIMPLEMENTED`.
 
 ## How to delete a table
 

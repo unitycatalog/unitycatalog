@@ -55,6 +55,10 @@ public abstract class BaseViewCRUDTest extends BaseTableCRUDTestEnv {
   protected static final Map<String, String> PROPERTIES =
       Map.of("team", "analytics", "refresh", "daily");
 
+  private static DependencyList nullDependencyList() {
+    return new DependencyList().dependencies(Arrays.asList((Dependency) null));
+  }
+
   private static DependencyList makeDependencyList(String... tableFullNames) {
     DependencyList depList = new DependencyList();
     depList.setDependencies(
@@ -265,7 +269,12 @@ public abstract class BaseViewCRUDTest extends BaseTableCRUDTestEnv {
                     makeDependencyList(
                         TestUtils.CATALOG_NAME + "." + TestUtils.SCHEMA_NAME + ".missing")),
             ErrorCode.NOT_FOUND,
-            "View dependency table does not exist"));
+            "View dependency table does not exist"),
+        Arguments.of(
+            "null dependency",
+            new UpdateTable().viewDefinition("SELECT 1").viewDependencies(nullDependencyList()),
+            ErrorCode.INVALID_ARGUMENT,
+            "view_dependencies must not contain null entries"));
   }
 
   @ParameterizedTest(name = "updateTable rejects view with {0} and leaves it unchanged")
@@ -394,7 +403,12 @@ public abstract class BaseViewCRUDTest extends BaseTableCRUDTestEnv {
                         makeDependencyList(
                             TestUtils.CATALOG_NAME + "." + TestUtils.SCHEMA_NAME + ".missing")),
             ErrorCode.NOT_FOUND,
-            "View dependency table does not exist"));
+            "View dependency table does not exist"),
+        Arguments.of(
+            "null dependency",
+            (UnaryOperator<CreateTable>) request -> request.viewDependencies(nullDependencyList()),
+            ErrorCode.INVALID_ARGUMENT,
+            "view_dependencies must not contain null entries"));
   }
 
   @ParameterizedTest(name = "createTable rejects view with {0}")

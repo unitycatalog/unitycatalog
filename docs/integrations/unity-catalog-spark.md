@@ -36,8 +36,12 @@ data stored in Unity Catalog through a controlled mechanism.
     **metric views** — the latter being reusable dimensions and measures defined over a source table
     or SQL query. `CREATE OR REPLACE VIEW` replaces an existing view in place, preserving its identity,
     owner, and grants, or creates it when it does not exist. The new definition, comment, and
-    properties come entirely from the statement. Replacing a view requires ownership of the view,
-    its schema, or its catalog. See [Metric Views](../usage/metric-views.md).
+    properties come entirely from the statement: without a `COMMENT`, an existing comment is
+    replaced by an empty one, which Spark shows as none. Replacing a view, or changing it with `ALTER VIEW`,
+    requires `OWNER` or `MANAGE` on the view, its schema, or its catalog, with `USE_CATALOG` and
+    `USE_SCHEMA` on the levels above it, or metastore ownership. It also requires a Unity Catalog
+    server that supports view updates through `updateTable` (0.9.0 or later). See
+    [Metric Views](../usage/metric-views.md).
 
 ## Download and Configure Unity Catalog for Apache Spark
 

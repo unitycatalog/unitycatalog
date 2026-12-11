@@ -545,17 +545,60 @@ public class UCViewProxySuite {
 
   /**
    * `CREATE OR REPLACE VIEW` takes the comment from the statement: without one it sends an empty
-   * comment, since an omitted comment would keep the old one.
+   * comment over an old one, since an omitted comment would keep it, and none if there was none.
    */
   @Test
-  public void testReplaceViewWithoutCommentSendsEmptyComment() throws Exception {
-    TableInfo existing = stubPlainView();
+  public void testReplaceViewWithoutCommentClearsOnlyAnExistingComment() throws Exception {
     when(mockTablesApi.updateTable(eq("test_catalog.test_schema.v1"), any(UpdateTable.class)))
-        .thenReturn(existing);
+        .thenReturn(plainViewRow());
+
+    stubGetTable("v1", plainViewRow().comment("old"));
+    proxyViews.replaceView(Identifier.of(NAMESPACE, "v1"), plainViewBuilder().build());
+    assertThat(captureUpdate("v1").getComment()).isEmpty();
+
+    org.mockito.Mockito.clearInvocations(mockTablesApi);
+    stubGetTable("v1", plainViewRow());
+    proxyViews.replaceView(Identifier.of(NAMESPACE, "v1"), plainViewBuilder().build());
+    assertThat(captureUpdate("v1").getComment()).isNull();
+  }
+
+  /**
+   * `ALTER VIEW ... SET TBLPROPERTIES` on a plain view: the derived dependencies, which may name a
+   * dropped source table, and the unchanged columns are left out, so the server keeps its own.
+   */
+  @Test
+  public void testReplacePlainViewWithUnchangedDefinitionSendsOnlyProperties() throws Exception {
+    stubGetTable("v1", plainViewRow());
+    when(mockTablesApi.updateTable(eq("test_catalog.test_schema.v1"), any(UpdateTable.class)))
+        .thenReturn(plainViewRow());
 
     proxyViews.replaceView(Identifier.of(NAMESPACE, "v1"), plainViewBuilder().build());
 
-    assertThat(captureUpdate("v1").getComment()).isEmpty();
+    UpdateTable update = captureUpdate("v1");
+    assertThat(update.getViewDefinition()).isNull();
+    assertThat(update.getViewDependencies()).isNull();
+    assertThat(update.getColumns()).isNullOrEmpty();
+  }
+
+  /** A replace with the same query but a new column comment still sends the columns. */
+  @Test
+  public void testReplaceViewWithUnchangedDefinitionSendsChangedColumns() throws Exception {
+    stubGetTable("v1", plainViewRow());
+    when(mockTablesApi.updateTable(eq("test_catalog.test_schema.v1"), any(UpdateTable.class)))
+        .thenReturn(plainViewRow());
+    View view =
+        plainViewBuilder()
+            .withColumns(
+                new Column[] {Column.create("c", DataTypes.IntegerType, true, "new comment", null)})
+            .build();
+
+    proxyViews.replaceView(Identifier.of(NAMESPACE, "v1"), view);
+
+    UpdateTable update = captureUpdate("v1");
+    assertThat(update.getViewDefinition()).isNull();
+    assertThat(update.getColumns())
+        .extracting(ColumnInfo::getComment)
+        .containsExactly("new comment");
   }
 
   /**
@@ -584,6 +627,7 @@ public class UCViewProxySuite {
     UpdateTable update = captureUpdate("mv1");
     assertThat(update.getViewDefinition()).isNull();
     assertThat(update.getViewDependencies()).isNull();
+    assertThat(update.getColumns()).isNullOrEmpty();
     assertThat(update.getProperties()).containsEntry("k", "v");
   }
 
