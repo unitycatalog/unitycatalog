@@ -236,8 +236,7 @@ public class MetadataServiceTest {
               assertThat(failure)
                   .hasMessageContaining(
                       switch (kind) {
-                        case "write.metadata.path", "write.data.path" ->
-                            "must not contain a query or a fragment";
+                        case "write.metadata.path", "write.data.path" -> "Unsupported path";
                         default -> "canonical cloud object path";
                       },
                       path);
@@ -486,32 +485,14 @@ public class MetadataServiceTest {
   }
 
   @Test
-  public void readsStoredUniformPointersWithQueriesAndFragments() throws Exception {
-    String bucket = "uniform-stored-pointer";
-    mockS3Client.createBucket(builder -> builder.bucket(bucket));
-    String table = "s3://" + bucket + "/orders";
-    String file = table + "/metadata/00000-a.metadata.json";
-    TableMetadata original =
-        TableMetadata.newTableMetadata(
-            new Schema(Types.NestedField.required(1, "id", Types.LongType.get())),
-            PartitionSpec.unpartitioned(),
-            table,
-            Map.of());
-    when(mockFileOperations.getFileIO(any()))
-        .thenAnswer(ignored -> new S3FileIO(S3_MOCK::createS3ClientV2));
-    when(mockFileOperations.getFileIO(any(), any()))
-        .thenAnswer(ignored -> new S3FileIO(S3_MOCK::createS3ClientV2));
-    metadataService.writeTableMetadata(
-        original, NormalizedURL.from(file), NormalizedURL.from(table));
+  public void rejectsUniformPointersWithQueriesAndFragments() {
+    String file = "s3://uniform-pointer/orders/metadata/00000-a.metadata.json";
     for (String suffix : List.of("?version=one", "#fragment", "?redirect=/metadata/file.json")) {
-      NormalizedURL pointer = NormalizedURL.from(file + suffix);
-      io.unitycatalog.server.service.delta.DeltaUniformUtils.requireMetadataLocationSubpath(
-          pointer, NormalizedURL.from(table));
-      assertThat(metadataService.readTableMetadata(pointer, NormalizedURL.from(table)).uuid())
-          .isEqualTo(original.uuid());
-      assertThatThrownBy(() -> MetadataService.registrationMetadataLocation(pointer.toString()))
-          .isInstanceOf(BaseException.class)
-          .hasMessageContaining("must not contain a query or a fragment");
+      assertThatThrownBy(() -> NormalizedURL.from(file + suffix))
+          .isInstanceOfSatisfying(
+              BaseException.class,
+              e -> assertThat(e.getErrorCode()).isEqualTo(ErrorCode.INVALID_ARGUMENT))
+          .hasMessageContaining("cannot contain '?' or '#'");
     }
   }
 
