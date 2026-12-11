@@ -8,11 +8,12 @@ body:
         * Search the [open issues](https://github.com/unitycatalog/unitycatalog/issues) first; the feature may already be requested.
         * Do not share passwords, tokens, credentials or private URLs.
         * Title: `[Component] Short summary of the feature`, for example `[CLI] Support listing volumes by owner`.
-        * If you plan to build a major feature yourself, or the change is to the REST API or a protocol spec, use the **Proposal** template instead.
+        * If you plan to build a major feature yourself (more than 100 lines, or a user-facing change such as a REST API or protocol spec change), use the **Proposal** template instead.
   - type: dropdown
     attributes:
       label: Component
-      options: [Server, Spark, Hadoop, Client (Java), Python (client or AI library), UI, CLI, API, Helm, Docs, Build, Docker, Other]
+      description: The same name as the title prefix. Client is the Java client; Python is the Python client and the AI library.
+      options: [Server, Spark, Hadoop, Client, Python, UI, CLI, API, Helm, Docs, Build, Docker, Other]
     validations:
       required: true
   - type: textarea

@@ -12,7 +12,8 @@ body:
   - type: dropdown
     attributes:
       label: Component
-      options: [Server, Spark, Hadoop, Client (Java), Python (client or AI library), UI, CLI, API, Helm, Docs, Build, Docker, Other]
+      description: The same name as the title prefix. Client is the Java client; Python is the Python client and the AI library.
+      options: [Server, Spark, Hadoop, Client, Python, UI, CLI, API, Helm, Docs, Build, Docker, Other]
     validations:
       required: true
   - type: textarea
@@ -46,7 +47,7 @@ body:
   - type: textarea
     attributes:
       label: Environment
-      description: Leave out anything that does not apply.
+      description: Leave out anything that does not apply, or write N/A if nothing does.
       placeholder: |
         Unity Catalog version or commit: 0.x.y or commit SHA
         Database: H2 / PostgreSQL / MySQL

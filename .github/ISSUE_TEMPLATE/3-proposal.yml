@@ -1,17 +1,18 @@
 name: Proposal
-description: Agree on a major feature you plan to build, or a change to the REST API or a protocol spec
+description: Agree on a major feature you plan to build, such as a change to the REST API or a protocol spec
 labels: ["enhancement"]
 body:
   - type: markdown
     attributes:
       value: |
-        * A major feature changes more than 100 lines (not counting tests) or changes user-facing behavior; agree on it here before writing code (see CONTRIBUTING.md).
+        * A major feature changes more than 100 lines (not counting tests) or changes user-facing behavior, which includes any change to the REST API or a protocol spec; agree on it here before writing code (see CONTRIBUTING.md). Bug fixes and small patches do not need a proposal.
         * Do not share passwords, tokens, credentials or private URLs.
         * Title: `[Component] Short summary of the proposal`, for example `[API] Add a batch get-tables endpoint`.
   - type: dropdown
     attributes:
       label: Component
-      options: [Server, Spark, Hadoop, Client (Java), Python (client or AI library), UI, CLI, API, Helm, Docs, Build, Docker, Other]
+      description: The same name as the title prefix. Client is the Java client; Python is the Python client and the AI library.
+      options: [Server, Spark, Hadoop, Client, Python, UI, CLI, API, Helm, Docs, Build, Docker, Other]
     validations:
       required: true
   - type: textarea
