@@ -3,6 +3,7 @@ package io.unitycatalog.spark;
 import static io.unitycatalog.spark.UCProxyTestFixture.CATALOG_NAME;
 import static io.unitycatalog.spark.UCProxyTestFixture.NAMESPACE;
 import static io.unitycatalog.spark.UCProxyTestFixture.SCHEMA_NAME;
+import static io.unitycatalog.spark.UCProxyTestFixture.catalogWithDelegate;
 import static io.unitycatalog.spark.UCProxyTestFixture.routeToProxy;
 import static io.unitycatalog.spark.UCProxyTestFixture.sessionWithCatalog;
 import static org.assertj.core.api.Assertions.assertThat;
@@ -20,7 +21,6 @@ import io.unitycatalog.client.model.ColumnTypeName;
 import io.unitycatalog.client.model.ListTablesResponse;
 import io.unitycatalog.client.model.TableInfo;
 import io.unitycatalog.client.model.TableType;
-import java.lang.reflect.Field;
 import java.util.List;
 import java.util.Map;
 import org.apache.spark.sql.AnalysisException;
@@ -228,19 +228,29 @@ public class UCViewReadOnlySuite {
     Identifier ident = Identifier.of(NAMESPACE, "v1");
     TableCatalog delegate = org.mockito.Mockito.mock(TableCatalog.class);
     when(delegate.tableExists(eq(ident))).thenReturn(true);
-    UCSingleCatalog catalog = new UCSingleCatalog();
-    setCatalogField(catalog, "delegate", delegate);
-    setCatalogField(catalog, "ucProxy", proxy);
-    setCatalogField(catalog, "deltaRestApiEnabled", true);
 
-    assertThat(catalog.tableExists(ident)).isEqualTo(exists);
+    assertThat(catalogWithDelegate(delegate, proxy, true).tableExists(ident)).isEqualTo(exists);
   }
 
-  private static void setCatalogField(UCSingleCatalog catalog, String fieldName, Object value)
-      throws ReflectiveOperationException {
-    Field field = UCSingleCatalog.class.getDeclaredField(fieldName);
-    field.setAccessible(true);
-    field.set(catalog, value);
+  /** A UC schema may be named like Delta's or Iceberg's path namespace. */
+  @ParameterizedTest(name = "{0}")
+  @CsvSource({"delta", "iceberg"})
+  public void testTableExistsWithDeltaRestApiHidesMetricViewsInPathNamedSchemas(String schema)
+      throws Exception {
+    when(mockTablesApi.getTable(
+            eq("test_catalog." + schema + ".mv1"), eq(true), eq(true), eq(false)))
+        .thenReturn(
+            new TableInfo()
+                .catalogName(CATALOG_NAME)
+                .schemaName(schema)
+                .name("mv1")
+                .tableType(TableType.METRIC_VIEW)
+                .viewDefinition("version: \"0.1\""));
+    Identifier ident = Identifier.of(new String[] {schema}, "mv1");
+    TableCatalog delegate = org.mockito.Mockito.mock(TableCatalog.class);
+    when(delegate.tableExists(eq(ident))).thenReturn(true);
+
+    assertThat(catalogWithDelegate(delegate, proxy, true).tableExists(ident)).isFalse();
   }
 
   @Test

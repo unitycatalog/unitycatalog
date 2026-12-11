@@ -271,13 +271,14 @@ class UCSingleCatalog
   override def tableExists(ident: Identifier): Boolean = {
     if (ident.namespace().isEmpty) {
       false
-    } else if (isDeltaOrIcebergPath(ident) || ident.namespace().length != 1) {
-      delegate.tableExists(ident)
-    } else if (!UCSingleCatalog.isAddressableTableName(ident)) {
+    } else if (!isDeltaOrIcebergPath(ident) && ident.namespace().length == 1 &&
+        !UCSingleCatalog.isAddressableTableName(ident)) {
       false
     } else {
       // With the Delta REST API on, `DeltaCatalog.tableExists` asks Delta's UC client, which also
-      // reports view rows, so recheck them the way `UCProxy.loadTable` does.
+      // reports view rows, so recheck them the way `UCProxy.loadTable` does. This covers a schema
+      // named `delta` or `iceberg` too. A real path or nested name is not addressable, so
+      // `getUCTableLike` skips the call for it.
       delegate.tableExists(ident) && !(deltaRestApiEnabled && isHiddenViewLike(ident))
     }
   }

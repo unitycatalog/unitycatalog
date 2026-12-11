@@ -3,8 +3,10 @@ package io.unitycatalog.spark;
 import static io.unitycatalog.spark.UCProxyTestFixture.CATALOG_NAME;
 import static io.unitycatalog.spark.UCProxyTestFixture.NAMESPACE;
 import static io.unitycatalog.spark.UCProxyTestFixture.SCHEMA_NAME;
+import static io.unitycatalog.spark.UCProxyTestFixture.catalogWithDelegate;
 import static io.unitycatalog.spark.UCProxyTestFixture.routeToProxy;
 import static io.unitycatalog.spark.UCProxyTestFixture.sessionWithCatalog;
+import static io.unitycatalog.spark.UCProxyTestFixture.setCatalogField;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
@@ -28,7 +30,6 @@ import io.unitycatalog.client.model.SchemaInfo;
 import io.unitycatalog.client.model.TableDependency;
 import io.unitycatalog.client.model.TableInfo;
 import io.unitycatalog.client.model.TableType;
-import java.lang.reflect.Field;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.atomic.AtomicReference;
@@ -458,12 +459,40 @@ public class UCViewProxySuite {
     // Delta's UC client, used when the Delta REST API is on, reports a view row as a table.
     TableCatalog delegate = org.mockito.Mockito.mock(TableCatalog.class);
     when(delegate.tableExists(eq(ident))).thenReturn(true);
-    UCSingleCatalog catalog = new UCSingleCatalog();
-    setCatalogField(catalog, "delegate", delegate);
-    setCatalogField(catalog, "ucProxy", proxyRelations);
-    setCatalogField(catalog, "deltaRestApiEnabled", deltaRestApiEnabled);
+    UCSingleCatalog catalog = catalogWithDelegate(delegate, proxyRelations, deltaRestApiEnabled);
 
     assertThat(catalog.tableExists(ident)).isEqualTo(!deltaRestApiEnabled);
+  }
+
+  /** A UC schema may be named like Delta's or Iceberg's path namespace. */
+  @ParameterizedTest(name = "{0}")
+  @ValueSource(strings = {"delta", "iceberg"})
+  public void testTableExistsWithDeltaRestApiHidesViewsInPathNamedSchemas(String schema)
+      throws Exception {
+    when(mockTablesApi.getTable(
+            eq("test_catalog." + schema + ".v1"), eq(true), eq(true), eq(false)))
+        .thenReturn(
+            new TableInfo()
+                .catalogName(CATALOG_NAME)
+                .schemaName(schema)
+                .name("v1")
+                .tableType(TableType.VIEW)
+                .viewDefinition("SELECT 1 AS c"));
+    Identifier ident = Identifier.of(new String[] {schema}, "v1");
+    TableCatalog delegate = org.mockito.Mockito.mock(TableCatalog.class);
+    when(delegate.tableExists(eq(ident))).thenReturn(true);
+
+    assertThat(catalogWithDelegate(delegate, proxyRelations, true).tableExists(ident)).isFalse();
+  }
+
+  @Test
+  public void testTableExistsWithDeltaRestApiKeepsPathTables() throws Exception {
+    Identifier ident = Identifier.of(new String[] {"delta"}, "/tmp/uc/t1");
+    TableCatalog delegate = org.mockito.Mockito.mock(TableCatalog.class);
+    when(delegate.tableExists(eq(ident))).thenReturn(true);
+
+    assertThat(catalogWithDelegate(delegate, proxyRelations, true).tableExists(ident)).isTrue();
+    verifyNoInteractions(mockTablesApi);
   }
 
   /**
@@ -1092,13 +1121,4 @@ public class UCViewProxySuite {
                         .position(0)));
   }
 
-  private static void setCatalogField(UCSingleCatalog catalog, String fieldName, Object value) {
-    try {
-      Field field = UCSingleCatalog.class.getDeclaredField(fieldName);
-      field.setAccessible(true);
-      field.set(catalog, value);
-    } catch (ReflectiveOperationException e) {
-      throw new RuntimeException(e);
-    }
-  }
 }
