@@ -14,7 +14,7 @@ import time
 import pytest
 
 import unitycatalog.ai.core.executor.local as local_executor
-from tests.core.sandbox_decorators import passthrough
+from tests.core.sandbox_decorators import opaque, passthrough
 from unitycatalog.ai.core.executor.common import SANDBOX_UNSUPPORTED_MESSAGE
 from unitycatalog.ai.core.executor.local import run_in_sandbox, run_in_sandbox_async
 
@@ -146,6 +146,13 @@ def decorated_mean_of(values: list[float]) -> float:
     import statistics
 
     return statistics.mean(values)
+
+
+@opaque
+def opaque_decorated_import_function():
+    import subprocess
+
+    return subprocess.__name__
 
 
 def restricted_import_with_argument(name: str):
@@ -630,6 +637,12 @@ def test_restricted_import_by_function_is_blocked(func, message):
     succeeded, result = run_in_sandbox(func, {})
     assert not succeeded
     assert message in result
+
+
+def test_wrapper_without_wrapped_is_not_looked_through():
+    succeeded, result = run_in_sandbox(opaque_decorated_import_function, {})
+    assert succeeded, result
+    assert result == "subprocess"
 
 
 def build_function_like_the_client(source: str, name: str):

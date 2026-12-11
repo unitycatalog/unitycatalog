@@ -130,6 +130,10 @@ def _function_globals(func: Callable[..., Any]) -> Optional[dict[str, Any]]:
     """
     Returns the globals of the code that `func` runs as its own, looking through
     decorators that set `__wrapped__` and through `functools.partial`.
+
+    A wrapper that does not set `__wrapped__` is not looked through. Its own module's
+    globals are used, so the body of a function it wraps from another loaded module
+    counts as library code and is not restricted.
     """
     target = inspect.unwrap(func)
     while isinstance(target, functools.partial):

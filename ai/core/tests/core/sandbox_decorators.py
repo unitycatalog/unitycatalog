@@ -7,3 +7,10 @@ def passthrough(func):
         return func(*args, **kwargs)
 
     return wrapper
+
+
+def opaque(func):
+    def wrapper(*args, **kwargs):
+        return func(*args, **kwargs)
+
+    return wrapper
