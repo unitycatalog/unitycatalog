@@ -214,7 +214,6 @@ def test_convert_to_json_value_rejects_circular_references():
             },
             {"a": 123, "b": {"key": 123.0}, "c": 123},
         ),
-        ("binary", bytes),
         ("interval day to second", Union[datetime.timedelta, str]),
         ("timestamp", Union[str, datetime.datetime]),
         ("timestamp_ntz", Union[str, datetime.datetime]),
@@ -938,6 +937,49 @@ def test_param_info_to_pydantic_type_decodes_base64_binary_in_any_case(type_name
     field_type = param_info_to_pydantic_type(param_info).pydantic_type
 
     assert TypeAdapter(field_type).validate_python("YWJjZA==") == b"abcd"
+
+
+@pytest.mark.parametrize(
+    ("uc_type_json", "value", "expected"),
+    [
+        ("binary", "YWJjZA==", b"abcd"),
+        ("binary", b"YWJjZA==", b"YWJjZA=="),
+        (
+            {"type": "array", "elementType": "binary", "containsNull": True},
+            ["YWJjZA==", None, b"\xff"],
+            [b"abcd", None, b"\xff"],
+        ),
+        (
+            {"type": "map", "keyType": "string", "valueType": "BINARY", "valueContainsNull": False},
+            {"k": "/wA="},
+            {"k": b"\xff\x00"},
+        ),
+    ],
+)
+def test_uc_type_json_to_pydantic_type_decodes_base64_binary_at_any_depth(
+    uc_type_json, value, expected
+):
+    pydantic_type = uc_type_json_to_pydantic_type(uc_type_json).pydantic_type
+
+    assert TypeAdapter(pydantic_type).validate_python(value) == expected
+
+
+def test_uc_type_json_to_pydantic_type_decodes_base64_binary_in_struct_fields():
+    struct_type = {
+        "type": "struct",
+        "fields": [{"name": "b", "type": "binary", "nullable": False, "metadata": {}}],
+    }
+    model = uc_type_json_to_pydantic_type(struct_type).pydantic_type
+
+    assert model(b="YWJjZA==").b == b"abcd"
+    assert model.model_json_schema()["properties"]["b"] == {
+        "title": "B",
+        **TypeAdapter(bytes).json_schema(),
+    }
+    assert model.model_json_schema(mode="serialization")["properties"]["b"] == {
+        "title": "B",
+        "type": "string",
+    }
 
 
 class PagedFunctionClient:

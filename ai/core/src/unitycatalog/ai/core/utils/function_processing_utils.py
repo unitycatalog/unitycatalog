@@ -12,7 +12,7 @@ from hashlib import md5
 from io import StringIO
 from typing import Annotated, Any, Callable, Dict, List, Optional, Tuple, Union
 
-from pydantic import BeforeValidator, Field, create_model
+from pydantic import BeforeValidator, Field, PlainSerializer, create_model
 from pydantic_core import to_jsonable_python
 
 from unitycatalog.ai.core.utils.callable_utils import ServiceCredential
@@ -65,6 +65,12 @@ def uc_type_json_to_pydantic_type(
                 f"Type {uc_type_json} is not supported. Supported "
                 f"types are: {UC_TYPE_JSON_MAPPING.keys()}"
             )
+        if type_name == "BINARY":
+            pydantic_type = Annotated[
+                pydantic_type,
+                BeforeValidator(_decode_base64_text),
+                PlainSerializer(_encode_bytes, return_type=str, when_used="json"),
+            ]
         if type_name not in JSON_SCHEMA_TYPE:
             strict = False
     elif isinstance(uc_type_json, dict):
@@ -236,8 +242,6 @@ def param_info_to_pydantic_type(param_info: Any, strict: bool = False) -> Pydant
     nullable = type_json.get("nullable")
     pydantic_type = uc_type_json_to_pydantic_type(type_json["type"], strict=strict)
     pydantic_field_type = pydantic_type.pydantic_type
-    if str(type_json["type"]).lower() == "binary":
-        pydantic_field_type = Annotated[pydantic_field_type, BeforeValidator(_decode_base64_text)]
     default = None
     description = param_info.comment or ""
     if param_info.parameter_default:
@@ -314,16 +318,27 @@ def _decode_base64_text(value: Any) -> Any:
 
 def to_tool_call_parameters(arguments: Dict[str, Any]) -> Dict[str, Any]:
     """
-    Returns the JSON values to send to `execute_function` for the arguments of a tool call. Bytes
-    become base64 text, which the function clients decode for a BINARY parameter. Other values are
-    converted with `to_jsonable_python`, falling back to their string form.
+    Returns the JSON values to send to `execute_function` for the arguments of a tool call. Bytes,
+    also inside lists, tuples and dicts, become base64 text, the form that a model sends for a
+    BINARY value. Other values are converted with `to_jsonable_python`, falling back to their string
+    form, so a pydantic model is sent in its JSON form, where the BINARY fields of a tool's schema
+    are base64 text too. A `bytes` field of another pydantic model is sent as pydantic serializes it,
+    which is UTF-8 text, so bytes that are not UTF-8 raise a `UnicodeDecodeError`.
     """
     return {
-        name: base64.b64encode(value).decode("ascii")
-        if isinstance(value, bytes)
-        else to_jsonable_python(value, fallback=str)
+        name: to_jsonable_python(_encode_bytes(value), fallback=str)
         for name, value in arguments.items()
     }
+
+
+def _encode_bytes(value: Any) -> Any:
+    if isinstance(value, bytes):
+        return base64.b64encode(value).decode("ascii")
+    if isinstance(value, dict):
+        return {key: _encode_bytes(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_encode_bytes(item) for item in value]
+    return value
 
 
 def supported_param_info_types():
