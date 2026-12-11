@@ -13,7 +13,8 @@ import io.unitycatalog.client.model.{
   DependencyList => UCDependencyList,
   TableDependency => UCTableDependency,
   TableInfo => UCTableInfo,
-  TableType
+  TableType,
+  UpdateTable
 }
 import io.unitycatalog.client.api.TablesApi
 import org.apache.spark.sql.catalyst.analysis.{
@@ -126,6 +127,76 @@ trait UCProxyViewSupport extends RelationCatalog { self: UCProxy =>
   }
 
   override def createView(ident: Identifier, view: View): View = {
+    val ct = buildCreateViewRequest(ident, view)
+    try {
+      tablesApi.createTable(ct)
+    } catch {
+      case e: ApiException if UCSingleCatalog.isTableAlreadyExists(e) =>
+        throw new ViewAlreadyExistsException(ident)
+      // A missing schema of a view dependency fails the same way, so check the view's own schema.
+      case e: ApiException
+          if UCSingleCatalog.isNamespaceNotFound(e) && !namespaceExists(ident.namespace()) =>
+        throw new NoSuchNamespaceException(Array(name(), ident.namespace().head))
+    }
+    loadView(ident)
+  }
+
+  /**
+   * Replaces the view in place with `updateTable`, keeping its ID, owner, and grants. Spark's
+   * default `createOrReplaceView` replaces, and creates on `NoSuchViewException`, so a missing view
+   * or a non-view at `ident` is reported that way: over a table, the follow-up `createView` then
+   * fails and Spark reports its "cannot replace a table with a view" error.
+   *
+   * The comment, properties, and columns come from `view`, as in Spark's v1 catalog. Without a
+   * `COMMENT` the update sends an empty one if the view has a comment, since an omitted comment
+   * would keep the old one.
+   */
+  override def replaceView(ident: Identifier, view: View): View = {
+    val ct = buildCreateViewRequest(ident, view)
+    val existing = getUCTableLike(ident)
+      .filter(t => UCViewTypes.isViewLikeTableType(t.getTableType))
+      .getOrElse(throw new NoSuchViewException(ident))
+    // updateTable has no table type, so the server validates the definition as the stored type.
+    if (existing.getTableType != ct.getTableType) {
+      throw new UnsupportedOperationException(
+        s"Cannot replace the ${existing.getTableType} $ident with a ${ct.getTableType}; " +
+          "drop it and create it again")
+    }
+    val update = new UpdateTable().properties(ct.getProperties)
+    // An empty comment clears the old one; a view that has none keeps none.
+    Option(ct.getComment)
+      .orElse(Option(existing.getComment).map(_ => ""))
+      .foreach(update.comment)
+    // `ALTER VIEW ... SET/UNSET TBLPROPERTIES` keeps the definition, and passes no dependencies
+    // (Spark 4.2) or the stored ones (Spark 4.3). Leave the stored definition and dependencies
+    // alone then, since the server re-checks the dependencies it is sent: a metric view's YAML has
+    // none to derive, and a plain view's may name a dropped source table.
+    val definitionChanged = ct.getViewDefinition != existing.getViewDefinition
+    val dependenciesChanged = view.viewDependencies() != null &&
+      dependencyNames(ct.getViewDependencies) != dependencyNames(existing.getViewDependencies)
+    if (definitionChanged || dependenciesChanged) {
+      update.viewDefinition(ct.getViewDefinition).viewDependencies(ct.getViewDependencies)
+    }
+    // Columns follow the definition, so a property-only change does not write back columns that
+    // a concurrent replace changed. A replace with the same query can still change column comments.
+    if (definitionChanged || columnsDiffer(ct.getColumns, existing.getColumns)) {
+      update.columns(ct.getColumns)
+    }
+    try {
+      toView(tablesApi.updateTable(UCSingleCatalog.fullTableNameForApi(this.name, ident), update))
+    } catch {
+      // The view was dropped, or replaced by a table, after the read above.
+      case e: ApiException
+          if UCSingleCatalog.hasErrorCode(e, "TABLE_NOT_FOUND") ||
+            UCSingleCatalog.hasErrorCode(e, "FAILED_PRECONDITION") =>
+        throw new NoSuchViewException(ident)
+      case e: ApiException if UCSingleCatalog.hasErrorCode(e, "UNIMPLEMENTED") =>
+        throw new UnsupportedOperationException(
+          "Replacing a view needs a newer Unity Catalog server", e)
+    }
+  }
+
+  private def buildCreateViewRequest(ident: Identifier, view: View): CreateTable = {
     UCSingleCatalog.checkSingleLevelNamespace(ident)
     val properties: util.Map[String, String] = view.properties()
     // A plain `CREATE VIEW` may omit PROP_TABLE_TYPE; treat that as a regular VIEW.
@@ -182,22 +253,7 @@ trait UCProxyViewSupport extends RelationCatalog { self: UCProxy =>
         view.currentNamespace())
     }
     ct.setProperties(propertiesToServer)
-
-    try {
-      tablesApi.createTable(ct)
-    } catch {
-      case e: ApiException if e.getCode == 409 =>
-        throw new ViewAlreadyExistsException(ident)
-      // A missing schema of a view dependency fails the same way, so check the view's own schema.
-      case e: ApiException
-          if UCSingleCatalog.isNamespaceNotFound(e) && !namespaceExists(ident.namespace()) =>
-        throw new NoSuchNamespaceException(Array(name(), ident.namespace().head))
-    }
-    loadView(ident)
-  }
-
-  override def replaceView(ident: Identifier, view: View): View = {
-    throw new UnsupportedOperationException("Replacing a view is not supported yet")
+    ct
   }
 
   override def dropView(ident: Identifier): Boolean = {
@@ -267,7 +323,8 @@ trait UCProxyViewSupport extends RelationCatalog { self: UCProxy =>
       .withSqlConfigs(sqlConfigs)
       .withSchemaMode(schemaMode)
       .withQueryColumnNames(queryColumnNames)
-    Option(t.getComment).foreach(builder.withComment)
+    // An empty comment is what `CREATE OR REPLACE VIEW` without a `COMMENT` stores.
+    Option(t.getComment).filter(_.nonEmpty).foreach(builder.withComment)
     Option(t.getViewDependencies).foreach { ucDeps =>
       builder.withViewDependencies(fromUcDependencyList(ucDeps))
     }
@@ -293,6 +350,11 @@ trait UCProxyViewSupport extends RelationCatalog { self: UCProxy =>
     new UCDependencyList().dependencies(ucDeps)
   }
 
+  /** The table names a UC dependency list names, ignoring order. */
+  private def dependencyNames(deps: UCDependencyList): Set[String] =
+    Option(deps).flatMap(d => Option(d.getDependencies)).map(_.asScala.toSet).getOrElse(Set.empty)
+      .flatMap(dep => Option(dep.getTable).map(_.getTableFullName))
+
   /** Builds a wire-format UC `DependencyList` from derived `catalog.schema.table` names. */
   private def ucDependencyListFromNames(fullNames: Seq[String]): UCDependencyList = {
     val ucDeps = new java.util.ArrayList[UCDependency]()
@@ -315,6 +377,17 @@ trait UCProxyViewSupport extends RelationCatalog { self: UCProxy =>
       }
     }.toArray
     DependencyList.of(sparkDeps)
+  }
+
+  /** Compares the parts of the columns a view statement sets, ignoring server-filled fields. */
+  private def columnsDiffer(
+      requested: util.List[ColumnInfo],
+      stored: util.List[ColumnInfo]): Boolean = {
+    def schema(columns: util.List[ColumnInfo]) =
+      Option(columns).map(_.asScala.toSeq).getOrElse(Seq.empty).map { c =>
+        (c.getName, c.getTypeText, c.getNullable, c.getComment)
+      }
+    schema(requested) != schema(stored)
   }
 
   /**

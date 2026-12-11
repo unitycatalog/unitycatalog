@@ -54,6 +54,7 @@ import io.unitycatalog.server.utils.ServerProperties;
 import io.unitycatalog.server.utils.ValidationUtils;
 import java.sql.Connection;
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.Comparator;
 import java.util.Date;
 import java.util.List;
@@ -63,6 +64,7 @@ import java.util.Optional;
 import java.util.UUID;
 import java.util.function.Consumer;
 import java.util.stream.Collectors;
+import java.util.stream.Stream;
 import org.apache.commons.lang3.tuple.Pair;
 import org.hibernate.Session;
 import org.hibernate.SessionFactory;
@@ -303,7 +305,10 @@ public class TableRepository {
           return tableInfo;
         },
         "Failed to get table",
-        /* readOnly= */ true);
+        /* readOnly= */ true,
+        // One snapshot for the row, properties, and dependencies, which updateTable changes
+        // together.
+        Optional.of(TransactionManager.snapshotIsolation(sessionFactory)));
   }
 
   /**
@@ -1290,6 +1295,10 @@ public class TableRepository {
     if (viewDeps == null || viewDeps.getDependencies() == null) {
       return;
     }
+    if (viewDeps.getDependencies().stream().anyMatch(Objects::isNull)) {
+      throw new BaseException(
+          ErrorCode.INVALID_ARGUMENT, "view_dependencies must not contain null entries");
+    }
     List<DependencyDAO> depDAOs =
         viewDeps.getDependencies().stream()
             .map(dep -> DependencyDAO.from(dep, null, DependencyDAO.DependentType.TABLE))
@@ -1487,13 +1496,34 @@ public class TableRepository {
     return new ListTablesResponse().tables(result).nextPageToken(nextPageToken);
   }
 
-  /** Transfers ownership, validating view recipients against the locked table. */
+  /**
+   * Partially updates a table: transfers ownership and, for a view, changes its definition,
+   * dependencies, columns, comment, or properties, in one transaction. Omitted fields, and an empty
+   * properties map or columns list, stay unchanged; a non-empty one replaces the stored set.
+   * Setting view_definition also replaces the dependencies, since lineage belongs to the
+   * definition: an omitted view_dependencies then stores none, as on create.
+   *
+   * @throws BaseException TABLE_NOT_FOUND if no table has the name; FAILED_PRECONDITION if
+   *     view_definition or view_dependencies is set on a table that is not a view; UNIMPLEMENTED if
+   *     comment, properties, or columns is set on one; INVALID_ARGUMENT if the updated view is
+   *     invalid
+   */
   public TableInfo updateTable(
       String fullName,
       UpdateTable updateTable,
       boolean canTransferViewToRecipient,
       Runnable beforeCommit) {
     String[] parts = ValidationUtils.splitFullName(fullName, 3, "Invalid table name: " + fullName);
+    boolean updatesView = isViewUpdate(updateTable);
+    if (isSet(updateTable.getColumns())) {
+      updateTable
+          .getColumns()
+          .forEach(
+              c -> {
+                ColumnUtils.validateTypeJson(c, /* format= */ null);
+                ColumnUtils.validateRequiredFields(c);
+              });
+    }
     return TransactionManager.executeWithTransaction(
         sessionFactory,
         session -> {
@@ -1503,27 +1533,149 @@ public class TableRepository {
           if (dao == null) {
             throw new BaseException(ErrorCode.TABLE_NOT_FOUND, "Table not found: " + fullName);
           }
-          String owner =
-              repositories
-                  .getOwnershipRepository()
-                  .updateOwner(session, dao, updateTable.getOwner(), beforeCommit);
-          if (RepositoryUtils.isViewLike(dao.getType()) && !canTransferViewToRecipient) {
-            throw new BaseException(
-                ErrorCode.PERMISSION_DENIED,
-                "Only a metastore admin can transfer a view, function, or model to another user.");
+          if (updatesView) {
+            // Lock by name too, so a concurrent rename or delete makes this miss the row.
+            dao =
+                RepositoryUtils.lockByKey(
+                    session,
+                    TableInfoDAO.class,
+                    dao.getId(),
+                    Map.of("name", parts[2]),
+                    "table " + fullName,
+                    () ->
+                        new BaseException(
+                            ErrorCode.TABLE_NOT_FOUND, "Table not found: " + fullName));
+            requireViewForUpdate(dao, fullName, updateTable);
           }
-          dao.setOwner(owner);
-          dao.setUpdatedAt(new Date());
-          dao.setUpdatedBy(IdentityUtils.findPrincipalEmailAddress());
+          if (updateTable.getOwner() != null) {
+            String owner =
+                repositories
+                    .getOwnershipRepository()
+                    .updateOwner(session, dao, updateTable.getOwner(), beforeCommit);
+            if (RepositoryUtils.isViewLike(dao.getType()) && !canTransferViewToRecipient) {
+              throw new BaseException(
+                  ErrorCode.PERMISSION_DENIED,
+                  "Only a metastore admin can transfer a view, function, or model to another"
+                      + " user.");
+            }
+            dao.setOwner(owner);
+          }
+          if (updatesView) {
+            updateView(session, dao, parts, updateTable);
+          }
+          if (updateTable.getOwner() != null || updatesView) {
+            dao.setUpdatedAt(new Date());
+            dao.setUpdatedBy(IdentityUtils.findPrincipalEmailAddress());
+            session.flush();
+          }
           TableInfo result = dao.toTableInfo(true, parts[0], parts[1]);
           RepositoryUtils.attachDependencies(
               result, dao, session, repositories.getDependencyRepository());
           return RepositoryUtils.attachProperties(
               result, TableInfo::setProperties, result.getTableId(), Constants.TABLE, session);
         },
-        "Failed to update table owner",
+        "Failed to update table",
         /* readOnly= */ false,
         Optional.of(TRANSACTION_READ_COMMITTED));
+  }
+
+  /** An empty map or list counts as not set, as in the other update RPCs. */
+  private static boolean isSet(Object value) {
+    return value != null
+        && !(value instanceof Map<?, ?> map && map.isEmpty())
+        && !(value instanceof Collection<?> collection && collection.isEmpty());
+  }
+
+  private static boolean isViewUpdate(UpdateTable update) {
+    return Stream.of(
+            update.getViewDefinition(),
+            update.getViewDependencies(),
+            update.getColumns(),
+            update.getComment(),
+            update.getProperties())
+        .anyMatch(TableRepository::isSet);
+  }
+
+  private static void requireViewForUpdate(TableInfoDAO dao, String fullName, UpdateTable update) {
+    if (RepositoryUtils.isViewLike(dao.getType())) {
+      return;
+    }
+    // FAILED_PRECONDITION rather than INVALID_ARGUMENT: the request is valid, but the target is not
+    // a view. Clients (e.g. the Spark connector) rely on the distinct code.
+    if (update.getViewDefinition() != null || update.getViewDependencies() != null) {
+      throw new BaseException(
+          ErrorCode.FAILED_PRECONDITION,
+          "Cannot update the view definition of "
+              + fullName
+              + ": it is a "
+              + dao.getType()
+              + ", not a view");
+    }
+    throw new BaseException(
+        ErrorCode.UNIMPLEMENTED,
+        "Updating the comment, properties, or columns of a "
+            + dao.getType()
+            + " table is not supported yet");
+  }
+
+  /** Applies the view fields of {@code update} to the locked view {@code dao}. */
+  private void updateView(Session session, TableInfoDAO dao, String[] parts, UpdateTable update) {
+    boolean isMetricView = TableType.METRIC_VIEW.getValue().equals(dao.getType());
+    boolean replacesDependencies =
+        update.getViewDefinition() != null || update.getViewDependencies() != null;
+    TableInfo current = dao.toTableInfo(true, parts[0], parts[1]);
+    // Validate the view as it will be stored. Unchanged dependencies are not re-checked, so a
+    // dropped dependency does not block a comment or property change.
+    CreateTable updated =
+        new CreateTable()
+            .columns(isSet(update.getColumns()) ? update.getColumns() : current.getColumns())
+            .viewDefinition(
+                Optional.ofNullable(update.getViewDefinition()).orElse(current.getViewDefinition()))
+            .viewDependencies(replacesDependencies ? update.getViewDependencies() : null);
+    if (isMetricView && replacesDependencies) {
+      validateMetricView(session, updated);
+    } else {
+      validateViewLike(session, updated, isMetricView ? "metric view" : "view");
+    }
+
+    if (isSet(update.getColumns())) {
+      List<ColumnInfoDAO> columns = ColumnInfoDAO.fromList(update.getColumns());
+      columns.forEach(
+          column -> {
+            column.setId(UUID.randomUUID());
+            column.setTable(dao);
+          });
+      // Delete the old columns before inserting the new ones, which reuse their positions.
+      dao.getColumns().clear();
+      session.flush();
+      dao.getColumns().addAll(columns);
+      dao.setColumnCount(columns.size());
+    }
+    if (isSet(update.getProperties())) {
+      MutablePropertyMap properties = MutablePropertyMap.load(session, dao.getId());
+      properties.removeAll(List.copyOf(properties.asMap().keySet()));
+      properties.putAll(update.getProperties());
+      properties.flush(session, dao.getId());
+    }
+    if (update.getComment() != null) {
+      dao.setComment(update.getComment());
+    }
+    if (update.getViewDefinition() != null) {
+      dao.setViewDefinition(update.getViewDefinition());
+    }
+    if (replacesDependencies) {
+      DependencyDAO.DependentType dependentType = DependencyDAO.DependentType.TABLE;
+      DependencyRepository dependencyRepository = repositories.getDependencyRepository();
+      dependencyRepository.deleteDependencies(session, dao.getId(), dependentType);
+      List<DependencyDAO> dependencies =
+          Optional.ofNullable(update.getViewDependencies())
+              .map(DependencyList::getDependencies)
+              .orElse(List.of())
+              .stream()
+              .map(dep -> DependencyDAO.from(dep, dao.getId(), dependentType))
+              .toList();
+      dependencyRepository.createDependencies(session, dao.getId(), dependentType, dependencies);
+    }
   }
 
   /**

@@ -1,14 +1,19 @@
 package io.unitycatalog.server.base.table;
 
 import static io.unitycatalog.server.utils.TestUtils.assertApiException;
+import static io.unitycatalog.server.utils.TestUtils.assertSameIdentity;
 import static org.assertj.core.api.Assertions.assertThat;
 
+import io.unitycatalog.client.model.ColumnInfo;
+import io.unitycatalog.client.model.ColumnTypeName;
 import io.unitycatalog.client.model.CreateTable;
 import io.unitycatalog.client.model.Dependency;
 import io.unitycatalog.client.model.DependencyList;
 import io.unitycatalog.client.model.TableDependency;
 import io.unitycatalog.client.model.TableInfo;
 import io.unitycatalog.client.model.TableType;
+import io.unitycatalog.client.model.UpdateTable;
+import io.unitycatalog.server.base.ServerConfig;
 import io.unitycatalog.server.exception.ErrorCode;
 import io.unitycatalog.server.utils.TestUtils;
 import java.nio.file.Files;
@@ -19,12 +24,24 @@ import java.util.Optional;
 import java.util.function.UnaryOperator;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
+import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.MethodSource;
 
 public abstract class BaseViewCRUDTest extends BaseTableCRUDTestEnv {
+
+  protected ViewOperations viewOperations;
+
+  protected abstract ViewOperations createViewOperations(ServerConfig serverConfig);
+
+  @BeforeEach
+  @Override
+  public void setUp() {
+    super.setUp();
+    viewOperations = createViewOperations(serverConfig);
+  }
 
   protected static final String VIEW_NAME = "uc_test_view";
   protected static final String VIEW_FULL_NAME =
@@ -37,6 +54,10 @@ public abstract class BaseViewCRUDTest extends BaseTableCRUDTestEnv {
 
   protected static final Map<String, String> PROPERTIES =
       Map.of("team", "analytics", "refresh", "daily");
+
+  private static DependencyList nullDependencyList() {
+    return new DependencyList().dependencies(Arrays.asList((Dependency) null));
+  }
 
   private static DependencyList makeDependencyList(String... tableFullNames) {
     DependencyList depList = new DependencyList();
@@ -59,11 +80,214 @@ public abstract class BaseViewCRUDTest extends BaseTableCRUDTestEnv {
   }
 
   private void createSourceTable() throws Exception {
+    createSourceTable("source_events");
+  }
+
+  private void createSourceTable(String name) throws Exception {
     createTestingTable(
-        "source_events",
+        name,
         TableType.EXTERNAL,
         Optional.of(Files.createTempDirectory(testDirectoryRoot, "source").toString()),
         tableOperations);
+  }
+
+  @Test
+  public void testUpdateViewReplacesDefinition() throws Exception {
+    createSourceTable();
+    createSourceTable("replacement_events");
+    TableInfo created =
+        tableOperations.createTable(
+            validViewRequest().comment("old comment").properties(Map.of("old", "value")));
+
+    String replacementDependency =
+        TestUtils.CATALOG_NAME + "." + TestUtils.SCHEMA_NAME + ".replacement_events";
+    UpdateTable update =
+        new UpdateTable()
+            .columns(List.of(COLUMNS.get(0)))
+            .viewDefinition("SELECT as_int FROM " + replacementDependency)
+            .viewDependencies(makeDependencyList(replacementDependency))
+            .comment("new comment")
+            .properties(Map.of("new", "value"));
+
+    TableInfo updated = viewOperations.updateTable(VIEW_FULL_NAME, update);
+
+    assertSameIdentity(created, updated);
+    assertThat(updated.getUpdatedAt()).isGreaterThanOrEqualTo(created.getUpdatedAt());
+    assertThat(updated.getComment()).isEqualTo("new comment");
+    assertThat(updated.getColumns()).extracting(ColumnInfo::getName).containsExactly("as_int");
+    assertThat(updated.getProperties()).containsExactly(Map.entry("new", "value"));
+    assertThat(updated.getViewDefinition()).isEqualTo(update.getViewDefinition());
+    assertThat(updated.getViewDependencies().getDependencies())
+        .extracting(dep -> dep.getTable().getTableFullName())
+        .containsExactly(replacementDependency);
+    assertThat(tableOperations.getTable(VIEW_FULL_NAME)).isEqualTo(updated);
+  }
+
+  @Test
+  public void testUpdateViewKeepsOmittedFields() throws Exception {
+    createSourceTable();
+    TableInfo created =
+        tableOperations.createTable(
+            validViewRequest().comment("old comment").properties(Map.of("old", "value")));
+
+    // The Java client sends an empty columns list by default, which counts as omitted.
+    TableInfo updated =
+        viewOperations.updateTable(
+            VIEW_FULL_NAME, new UpdateTable().properties(Map.of("new", "value")));
+
+    assertThat(updated.getProperties()).containsExactly(Map.entry("new", "value"));
+    assertThat(updated)
+        .usingRecursiveComparison()
+        .ignoringFields("properties", "updatedAt", "updatedBy")
+        .isEqualTo(created);
+    assertThat(tableOperations.getTable(VIEW_FULL_NAME)).isEqualTo(updated);
+  }
+
+  @Test
+  public void testUpdateViewDefinitionReplacesDependencies() throws Exception {
+    createSourceTable();
+    tableOperations.createTable(validViewRequest().comment("comment"));
+
+    // Omitting view_dependencies with a new definition stores none, as on create.
+    TableInfo updated =
+        viewOperations.updateTable(VIEW_FULL_NAME, new UpdateTable().viewDefinition("SELECT 1"));
+
+    assertThat(updated.getViewDefinition()).isEqualTo("SELECT 1");
+    assertThat(updated.getViewDependencies().getDependencies()).isEmpty();
+    assertThat(updated.getComment()).isEqualTo("comment");
+    assertThat(tableOperations.getTable(VIEW_FULL_NAME)).isEqualTo(updated);
+  }
+
+  @Test
+  public void testUpdateViewStoresEmptyComment() throws Exception {
+    createSourceTable();
+    tableOperations.createTable(validViewRequest().comment("old comment"));
+
+    TableInfo updated = viewOperations.updateTable(VIEW_FULL_NAME, new UpdateTable().comment(""));
+
+    assertThat(updated.getComment()).isEmpty();
+    assertThat(tableOperations.getTable(VIEW_FULL_NAME)).isEqualTo(updated);
+  }
+
+  @Test
+  public void testUpdateViewDoesNotRecheckUnchangedDependencies() throws Exception {
+    createSourceTable();
+    tableOperations.createTable(validViewRequest());
+    tableOperations.deleteTable(SOURCE_TABLE_FULL_NAME);
+
+    TableInfo updated =
+        viewOperations.updateTable(VIEW_FULL_NAME, new UpdateTable().comment("still readable"));
+
+    assertThat(updated.getComment()).isEqualTo("still readable");
+    assertThat(updated.getViewDependencies().getDependencies())
+        .extracting(dep -> dep.getTable().getTableFullName())
+        .containsExactly(SOURCE_TABLE_FULL_NAME);
+  }
+
+  @Test
+  public void testUpdateMissingViewIsNotFound() {
+    assertApiException(
+        () ->
+            viewOperations.updateTable(
+                VIEW_FULL_NAME, new UpdateTable().viewDefinition("SELECT 1")),
+        ErrorCode.TABLE_NOT_FOUND,
+        "Table not found: " + VIEW_FULL_NAME);
+  }
+
+  private static Stream<Arguments> nonViewUpdateCases() {
+    String notAView =
+        "Cannot update the view definition of "
+            + SOURCE_TABLE_FULL_NAME
+            + ": it is a EXTERNAL, not a view";
+    String unimplemented =
+        "Updating the comment, properties, or columns of a EXTERNAL table is not supported yet";
+    // The Spark connector maps FAILED_PRECONDITION (not INVALID_ARGUMENT) to NoSuchViewException.
+    return Stream.of(
+        Arguments.of(
+            "view_definition",
+            new UpdateTable().viewDefinition("SELECT 1"),
+            ErrorCode.FAILED_PRECONDITION,
+            notAView),
+        Arguments.of(
+            "view_dependencies",
+            new UpdateTable().viewDependencies(makeDependencyList(SOURCE_TABLE_FULL_NAME)),
+            ErrorCode.FAILED_PRECONDITION,
+            notAView),
+        Arguments.of(
+            "comment", new UpdateTable().comment("c"), ErrorCode.UNIMPLEMENTED, unimplemented),
+        Arguments.of(
+            "properties",
+            new UpdateTable().properties(Map.of("k", "v")),
+            ErrorCode.UNIMPLEMENTED,
+            unimplemented),
+        Arguments.of(
+            "columns",
+            new UpdateTable().columns(List.of(COLUMNS.get(0))),
+            ErrorCode.UNIMPLEMENTED,
+            unimplemented));
+  }
+
+  @ParameterizedTest(name = "updateTable rejects {0} on a table and leaves it unchanged")
+  @MethodSource("nonViewUpdateCases")
+  public void testUpdateTableRejectsViewFieldsOnTable(
+      String label, UpdateTable update, ErrorCode expectedCode, String expectedMessage)
+      throws Exception {
+    createSourceTable();
+    TableInfo before = tableOperations.getTable(SOURCE_TABLE_FULL_NAME);
+
+    assertApiException(
+        () -> viewOperations.updateTable(SOURCE_TABLE_FULL_NAME, update),
+        expectedCode,
+        expectedMessage);
+    assertThat(tableOperations.getTable(SOURCE_TABLE_FULL_NAME)).isEqualTo(before);
+  }
+
+  private static Stream<Arguments> negativeUpdateCases() {
+    return Stream.of(
+        Arguments.of(
+            "empty view_definition",
+            new UpdateTable().viewDefinition(""),
+            ErrorCode.INVALID_ARGUMENT,
+            "view_definition is required for view"),
+        Arguments.of(
+            "column without type_json",
+            new UpdateTable()
+                .columns(
+                    List.of(
+                        new ColumnInfo()
+                            .name("c")
+                            .typeName(ColumnTypeName.INT)
+                            .typeText("int")
+                            .position(0))),
+            ErrorCode.INVALID_ARGUMENT,
+            "Invalid type_json for column c"),
+        Arguments.of(
+            "non-existent dependency",
+            new UpdateTable()
+                .viewDefinition("SELECT 1")
+                .viewDependencies(
+                    makeDependencyList(
+                        TestUtils.CATALOG_NAME + "." + TestUtils.SCHEMA_NAME + ".missing")),
+            ErrorCode.NOT_FOUND,
+            "View dependency table does not exist"),
+        Arguments.of(
+            "null dependency",
+            new UpdateTable().viewDefinition("SELECT 1").viewDependencies(nullDependencyList()),
+            ErrorCode.INVALID_ARGUMENT,
+            "view_dependencies must not contain null entries"));
+  }
+
+  @ParameterizedTest(name = "updateTable rejects view with {0} and leaves it unchanged")
+  @MethodSource("negativeUpdateCases")
+  public void testUpdateViewNegativeCases(
+      String label, UpdateTable update, ErrorCode expectedCode, String expectedMessage)
+      throws Exception {
+    createSourceTable();
+    TableInfo created = tableOperations.createTable(validViewRequest());
+
+    assertApiException(
+        () -> viewOperations.updateTable(VIEW_FULL_NAME, update), expectedCode, expectedMessage);
+    assertThat(tableOperations.getTable(VIEW_FULL_NAME)).isEqualTo(created);
   }
 
   @Test
@@ -179,7 +403,12 @@ public abstract class BaseViewCRUDTest extends BaseTableCRUDTestEnv {
                         makeDependencyList(
                             TestUtils.CATALOG_NAME + "." + TestUtils.SCHEMA_NAME + ".missing")),
             ErrorCode.NOT_FOUND,
-            "View dependency table does not exist"));
+            "View dependency table does not exist"),
+        Arguments.of(
+            "null dependency",
+            (UnaryOperator<CreateTable>) request -> request.viewDependencies(nullDependencyList()),
+            ErrorCode.INVALID_ARGUMENT,
+            "view_dependencies must not contain null entries"));
   }
 
   @ParameterizedTest(name = "createTable rejects view with {0}")
