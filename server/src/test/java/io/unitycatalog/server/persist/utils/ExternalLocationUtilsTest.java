@@ -218,7 +218,7 @@ public class ExternalLocationUtilsTest {
     "pending,abfss,orders%2Dcurrent",
     "completed,abfs,orders%2Dcurrent"
   })
-  public void registrationRejectsLegacyAzureStorageAliases(
+  public void registrationTreatsEscapedAzureSpellingAsDistinctPath(
       String kind, String scheme, String leaf) {
     session.beginTransaction();
     String root = "abfss://container@account.dfs.core.windows.net/warehouse";
@@ -295,18 +295,16 @@ public class ExternalLocationUtilsTest {
             root + "/orders-current",
             root + "/orders-current/data",
             root + "/orders-current/data/metadata/v1.metadata.json")) {
-      assertThatThrownBy(
-              () ->
-                  ExternalLocationUtils.resolveRegistrationStorage(
+      // The stored escape is a literal name, so the decoded spelling is a different path.
+      assertThat(
+              ExternalLocationUtils.resolveRegistrationStorage(
                       session,
                       parents,
                       NormalizedURL.from(path),
                       Optional.empty(),
-                      Optional.empty()))
-          .isInstanceOfSatisfying(
-              BaseException.class,
-              failure -> assertThat(failure.getErrorCode()).isEqualTo(ErrorCode.INVALID_ARGUMENT))
-          .hasMessageContaining("storage alias");
+                      Optional.empty())
+                  .location())
+          .isEqualTo(NormalizedURL.from(root));
     }
     assertThat(
             ExternalLocationUtils.resolveRegistrationStorage(
@@ -730,14 +728,11 @@ public class ExternalLocationUtilsTest {
       })
   public void registrationRejectsAmbiguousCloudUris(String storage) {
     for (String suffix : List.of("/orders?query=1", "/orders#fragment")) {
-      NormalizedURL path = NormalizedURL.from(storage + "/root" + suffix);
-      for (Runnable operation : List.<Runnable>of(path::validateNewCloudStoragePath)) {
-        assertThatThrownBy(operation::run)
-            .isInstanceOfSatisfying(
-                BaseException.class,
-                e -> assertThat(e.getErrorCode()).isEqualTo(ErrorCode.INVALID_ARGUMENT))
-            .hasMessageContaining("must not contain a query or a fragment");
-      }
+      assertThatThrownBy(() -> NormalizedURL.from(storage + "/root" + suffix))
+          .isInstanceOfSatisfying(
+              BaseException.class,
+              e -> assertThat(e.getErrorCode()).isEqualTo(ErrorCode.INVALID_ARGUMENT))
+          .hasMessageContaining("cannot contain '?' or '#'");
     }
   }
 
@@ -750,8 +745,7 @@ public class ExternalLocationUtilsTest {
         "abfss://c@a.dfs.core.windows.net"
       })
   public void storedCloudRootsRetainTheirSpellingForResourceLookup(String storage) {
-    for (String suffix :
-        List.of("?query=1", "#fragment", "/a%2Db", "/a%2db", "/%2520", "/caf%c3%a9", "/café")) {
+    for (String suffix : List.of("/a%2Db", "/a%2db", "/%2520", "/caf%c3%a9", "/café")) {
       UUID id = UUID.randomUUID();
       String url = storage + "/root_" + id + suffix;
       session.beginTransaction();
@@ -770,37 +764,21 @@ public class ExternalLocationUtilsTest {
                     NormalizedURL.from(url), isStorageRoot))
             .containsExactlyEntriesOf(Map.of(SecurableType.EXTERNAL_LOCATION, id));
       }
-      if (suffix.startsWith("/")) {
-        NormalizedURL path = NormalizedURL.from(url);
-        path.validateCloudStoragePath();
-        externalLocationUtils.validatePathAccess(path);
-      }
+      NormalizedURL path = NormalizedURL.from(url);
+      path.validateCloudStoragePath();
+      externalLocationUtils.validatePathAccess(path);
     }
   }
 
   @ParameterizedTest
-  @CsvSource({
-    "abfss,false,false",
-    "abfss,false,true",
-    "abfss,true,false",
-    "abfss,true,true",
-    "s3,false,false",
-    "s3,false,true",
-    "s3,true,false",
-    "s3,true,true",
-    "gs,false,false",
-    "gs,false,true",
-    "gs,true,false",
-    "gs,true,true"
-  })
-  public void decodedCloudSpellingCannotSkipRegisteredStorageOrRetiredReservations(
-      String scheme, boolean retired, boolean escapedResource) {
+  @CsvSource({"abfss,false", "abfss,true", "s3,false", "s3,true", "gs,false", "gs,true"})
+  public void onlyTheLiteralCloudSpellingIsBlockedByRetiredReservations(
+      String scheme, boolean escapedResource) {
     String root =
         scheme.equals("abfss")
             ? "abfss://container@account.dfs.core.windows.net/warehouse"
             : scheme + "://bucket/warehouse";
     String table = root + (escapedResource ? "/orders%2Dcurrent" : "/orders-current");
-    UUID id = UUID.randomUUID();
     session.beginTransaction();
     UUID credentialId = createCredential();
     session.persist(
@@ -810,49 +788,26 @@ public class ExternalLocationUtilsTest {
             .url(root)
             .credentialId(credentialId)
             .build());
-    if (retired) {
-      new StorageCleanupTaskRepository(sessionFactory)
-          .create(session, ManagedResourceType.REGISTERED_TABLE, id, "orders", table);
-    } else {
-      UUID catalogId = UUID.randomUUID();
-      UUID schemaId = UUID.randomUUID();
-      session.persist(
-          CatalogInfoDAO.builder().id(catalogId).name("cat").createdAt(new Date()).build());
-      session.persist(
-          SchemaInfoDAO.builder()
-              .id(schemaId)
-              .catalogId(catalogId)
-              .name("sch")
-              .createdAt(new Date())
-              .build());
-      session.persist(
-          TableInfoDAO.builder()
-              .id(id)
-              .schemaId(schemaId)
-              .name("orders")
-              .type("MANAGED")
-              .dataSourceFormat("ICEBERG")
-              .registrationStorageRoot(root)
-              .url(table)
-              .createdAt(new Date())
-              .build());
-    }
+    new StorageCleanupTaskRepository(sessionFactory)
+        .create(session, ManagedResourceType.REGISTERED_TABLE, UUID.randomUUID(), "orders", table);
     session.getTransaction().commit();
 
-    NormalizedURL storedSpelling =
-        NormalizedURL.from(
-            root + (escapedResource ? "/orders-current/data" : "/orders%2Dcurrent/data"));
-    storedSpelling.validateCloudStoragePath();
-    assertThatThrownBy(() -> externalLocationUtils.validatePathAccess(storedSpelling))
+    NormalizedURL reservedSpelling = NormalizedURL.from(table + "/data");
+    reservedSpelling.validateCloudStoragePath();
+    assertThatThrownBy(() -> externalLocationUtils.validatePathAccess(reservedSpelling))
         .isInstanceOfSatisfying(
             BaseException.class,
             e -> assertThat(e.getErrorCode()).isEqualTo(ErrorCode.PERMISSION_DENIED))
-        .hasMessageContaining(retired ? "storage cleanup" : "different storage resource");
+        .hasMessageContaining("storage cleanup");
+    // The other spelling is a different literal path.
+    externalLocationUtils.validatePathAccess(
+        NormalizedURL.from(
+            root + (escapedResource ? "/orders-current/data" : "/orders%2Dcurrent/data")));
   }
 
   @ParameterizedTest
   @ValueSource(strings = {"s3://bucket", "gs://bucket"})
-  public void percentObjectKeysUseDecodedPolicyIdentityForReservations(String storage) {
+  public void percentObjectKeysUseLiteralIdentityForReservations(String storage) {
     session.beginTransaction();
     String root = storage + "/warehouse/sales%20data/value=%2F%25";
     TableInfoDAO table =
@@ -865,10 +820,11 @@ public class ExternalLocationUtilsTest {
             .url(root)
             .build();
     session.persist(table);
-    for (String path : List.of(root, root + "/data", root.replace("%2F", "/"))) {
+    for (String path : List.of(root, root + "/data")) {
       assertInvalidRegistrationOverlap(NormalizedURL.from(path));
     }
-    for (String path : List.of(root.replace("%20", "%2520"), root + "-sibling")) {
+    for (String path :
+        List.of(root.replace("%2F", "/"), root.replace("%20", "%2520"), root + "-sibling")) {
       ExternalLocationUtils.validateNotOverlapWithRegisteredTables(
           session, NormalizedURL.from(path));
     }
@@ -959,7 +915,7 @@ public class ExternalLocationUtilsTest {
 
   @ParameterizedTest
   @EnumSource(ManagedResourceType.class)
-  public void azureCleanupUsesDecodedPathsForEveryPendingResource(ManagedResourceType type) {
+  public void azureCleanupUsesLiteralPathsForEveryPendingResource(ManagedResourceType type) {
     String root = "abfss://container@account.dfs.core.windows.net";
     session.beginTransaction();
     StorageCleanupTaskDAO task =
@@ -968,7 +924,7 @@ public class ExternalLocationUtilsTest {
     session.getTransaction().commit();
 
     for (String scheme : List.of("abfs", "abfss")) {
-      String parent = root.replace("abfss:", scheme + ":") + "/ware-house";
+      String parent = root.replace("abfss:", scheme + ":") + "/ware%2Dhouse";
       for (String path : List.of(parent, parent + "/retired", parent + "/retired/data")) {
         NormalizedURL location = NormalizedURL.from(path);
         assertPendingCleanupDenied(() -> externalLocationUtils.validatePathAccess(location));
@@ -986,6 +942,9 @@ public class ExternalLocationUtilsTest {
               externalLocationUtils.getMapResourceIdsForPath(
                   NormalizedURL.from(parent + "-sibling")))
           .isEmpty();
+      // The decoded spelling is a different literal path.
+      externalLocationUtils.validatePathAccess(
+          NormalizedURL.from(parent.replace("%2D", "-") + "/retired"));
     }
     session.beginTransaction();
     if (type == ManagedResourceType.REGISTERED_TABLE) {
@@ -995,7 +954,7 @@ public class ExternalLocationUtilsTest {
       session.remove(task);
     }
     session.getTransaction().commit();
-    NormalizedURL location = NormalizedURL.from(root + "/ware-house");
+    NormalizedURL location = NormalizedURL.from(root + "/ware%2Dhouse");
     if (type == ManagedResourceType.REGISTERED_TABLE) {
       assertPendingCleanupDenied(() -> externalLocationUtils.validatePathAccess(location));
     } else {
@@ -1007,7 +966,7 @@ public class ExternalLocationUtilsTest {
   }
 
   @Test
-  public void azureRegisteredTableAliasesBlockLaterAllocations() {
+  public void azureRegisteredTablesBlockLaterAllocationsByLiteralPath() {
     String root = "abfss://container@account.dfs.core.windows.net";
     session.beginTransaction();
     session.persist(
@@ -1019,11 +978,14 @@ public class ExternalLocationUtilsTest {
             .registrationStorageRoot(root)
             .url(root + "/ware%2Dhouse/retired")
             .build());
-    for (String path : List.of("/ware-house", "/ware-house/retired", "/ware-house/retired/data")) {
+    for (String path :
+        List.of("/ware%2Dhouse", "/ware%2Dhouse/retired", "/ware%2Dhouse/retired/data")) {
       assertInvalidRegistrationOverlap(NormalizedURL.from(root + path));
     }
-    ExternalLocationUtils.validateNotOverlapWithRegisteredTables(
-        session, NormalizedURL.from(root + "/ware-house-sibling"));
+    for (String path : List.of("/ware-house", "/ware-house/retired", "/ware%2Dhouse-sibling")) {
+      ExternalLocationUtils.validateNotOverlapWithRegisteredTables(
+          session, NormalizedURL.from(root + path));
+    }
   }
 
   @Test
