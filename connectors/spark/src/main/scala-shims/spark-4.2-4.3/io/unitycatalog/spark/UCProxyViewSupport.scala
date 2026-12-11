@@ -99,7 +99,7 @@ trait UCProxyViewSupport extends RelationCatalog { self: UCProxy =>
   // `dropTable` to passive-filter view-like rows: a `DROP TABLE <view>` must look like "nothing
   // here" and return false rather than delete the view. (`dropView` is symmetric: returns false
   // for a table.)
-  protected[spark] def dropViewLikeFromTableSurface(t: UCTableInfo, ident: Identifier): Boolean =
+  protected[spark] def dropViewLikeFromTableSurface(t: UCTableInfo): Boolean =
     false
 
   override def loadRelation(ident: Identifier): Relation = {

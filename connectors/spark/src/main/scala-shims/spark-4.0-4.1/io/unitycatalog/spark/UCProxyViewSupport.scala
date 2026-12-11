@@ -3,6 +3,7 @@ package io.unitycatalog.spark
 import scala.collection.JavaConverters._
 
 import io.unitycatalog.client.model.{TableInfo => UCTableInfo, TableType}
+import org.apache.spark.sql.AnalysisException
 import org.apache.spark.sql.catalyst.TableIdentifier
 import org.apache.spark.sql.catalyst.analysis.{NoSuchTableException, SchemaCompensation}
 import org.apache.spark.sql.catalyst.catalog.{CatalogStorageFormat, CatalogTable, CatalogTableType}
@@ -26,14 +27,19 @@ trait UCProxyViewSupport { self: UCProxy =>
     UCViewTypes.isViewLikeTableType(tableType) && tableType != TableType.VIEW
 
   // A plain view loads as a table here, so Spark's `DROP TABLE` sees it as existing and ignores
-  // what `dropTable` returns. Returning false would report a drop that did not happen, so refuse.
-  // Other view kinds do not load (`tableExists` is false), so `DROP TABLE` already reports them as
-  // not found.
-  protected[spark] def dropViewLikeFromTableSurface(t: UCTableInfo, ident: Identifier): Boolean =
+  // what `dropTable` returns. Returning false would report a drop that did not happen, so raise the
+  // error Spark's own catalogs raise for `DROP TABLE` on a view. Other view kinds do not load
+  // (`tableExists` is false), so `DROP TABLE` already reports them as not found.
+  protected[spark] def dropViewLikeFromTableSurface(t: UCTableInfo): Boolean =
     if (t.getTableType == TableType.VIEW) {
-      throw new UnsupportedOperationException(
-        s"Cannot drop view ${t.getCatalogName}.${t.getSchemaName}.${t.getName}: dropping a view " +
-          "is not supported on Spark 4.0 and 4.1")
+      throw new AnalysisException(
+        "WRONG_COMMAND_FOR_OBJECT_TYPE",
+        Map(
+          "operation" -> "DROP TABLE",
+          "requiredType" -> "TABLE",
+          "objectName" -> s"${t.getCatalogName}.${t.getSchemaName}.${t.getName}",
+          "foundType" -> "VIEW",
+          "alternative" -> "DROP VIEW on Spark 4.2 or later"))
     } else {
       false
     }

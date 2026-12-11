@@ -20,8 +20,10 @@ import io.unitycatalog.client.model.ColumnTypeName;
 import io.unitycatalog.client.model.ListTablesResponse;
 import io.unitycatalog.client.model.TableInfo;
 import io.unitycatalog.client.model.TableType;
+import java.lang.reflect.Field;
 import java.util.List;
 import java.util.Map;
+import org.apache.spark.sql.AnalysisException;
 import org.apache.spark.sql.RowFactory;
 import org.apache.spark.sql.SparkSession;
 import org.apache.spark.sql.catalyst.analysis.NoSuchTableException;
@@ -36,6 +38,8 @@ import org.apache.spark.sql.connector.expressions.Transform;
 import org.apache.spark.sql.types.DataTypes;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 
 /**
  * Spark-4.0/4.1 view tests -- the pre-view-API counterpart to the Spark-4.2 {@code
@@ -175,7 +179,7 @@ public class UCViewReadOnlySuite {
   public void testDropTableRejectsPlainView() throws Exception {
     stubGetTable("v1", TableType.VIEW);
     assertThatThrownBy(() -> proxy.dropTable(Identifier.of(NAMESPACE, "v1")))
-        .isInstanceOf(UnsupportedOperationException.class)
+        .isInstanceOfSatisfying(AnalysisException.class, UCViewReadOnlySuite::assertWrongCommand)
         .hasMessageContaining("test_catalog.test_schema.v1");
     verify(mockTablesApi, never()).deleteTable(anyString());
   }
@@ -195,7 +199,8 @@ public class UCViewReadOnlySuite {
       for (String drop : List.of("DROP TABLE ", "DROP TABLE IF EXISTS ")) {
         assertThatThrownBy(() -> spark.sql(drop + view))
             .as(drop)
-            .isInstanceOf(UnsupportedOperationException.class)
+            .isInstanceOfSatisfying(
+                AnalysisException.class, UCViewReadOnlySuite::assertWrongCommand)
             .hasMessageContaining(view);
       }
       verify(mockTablesApi, never()).deleteTable(anyString());
@@ -204,6 +209,38 @@ public class UCViewReadOnlySuite {
     } finally {
       spark.stop();
     }
+  }
+
+  private static void assertWrongCommand(AnalysisException e) {
+    assertThat(e.getCondition()).isEqualTo("WRONG_COMMAND_FOR_OBJECT_TYPE");
+  }
+
+  /**
+   * With the Delta REST API on, Delta's UC client reports every view row as a table. A plain view
+   * loads as a table on these versions and stays visible; other view kinds do not load, so
+   * {@code tableExists} hides them as it does with the API off.
+   */
+  @ParameterizedTest(name = "{0}")
+  @CsvSource({"VIEW, true", "METRIC_VIEW, false", "MATERIALIZED_VIEW, false"})
+  public void testTableExistsWithDeltaRestApi(TableType tableType, boolean exists)
+      throws Exception {
+    stubGetTable("v1", tableType);
+    Identifier ident = Identifier.of(NAMESPACE, "v1");
+    TableCatalog delegate = org.mockito.Mockito.mock(TableCatalog.class);
+    when(delegate.tableExists(eq(ident))).thenReturn(true);
+    UCSingleCatalog catalog = new UCSingleCatalog();
+    setCatalogField(catalog, "delegate", delegate);
+    setCatalogField(catalog, "ucProxy", proxy);
+    setCatalogField(catalog, "deltaRestApiEnabled", true);
+
+    assertThat(catalog.tableExists(ident)).isEqualTo(exists);
+  }
+
+  private static void setCatalogField(UCSingleCatalog catalog, String fieldName, Object value)
+      throws ReflectiveOperationException {
+    Field field = UCSingleCatalog.class.getDeclaredField(fieldName);
+    field.setAccessible(true);
+    field.set(catalog, value);
   }
 
   @Test

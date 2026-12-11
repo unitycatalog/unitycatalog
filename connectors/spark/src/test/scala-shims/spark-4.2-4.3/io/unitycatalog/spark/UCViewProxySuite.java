@@ -32,6 +32,7 @@ import java.lang.reflect.Field;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.atomic.AtomicReference;
+import org.apache.spark.sql.AnalysisException;
 import org.apache.spark.sql.SparkSession;
 import org.apache.spark.sql.catalyst.analysis.NoSuchNamespaceException;
 import org.apache.spark.sql.catalyst.analysis.NoSuchTableException;
@@ -50,6 +51,8 @@ import org.apache.spark.sql.connector.catalog.ViewCatalog;
 import org.apache.spark.sql.types.DataTypes;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.ArgumentCaptor;
 
 /**
@@ -444,6 +447,56 @@ public class UCViewProxySuite {
     assertThat(dropped).isFalse();
     verify(mockTablesApi, org.mockito.Mockito.never())
         .deleteTable(org.mockito.ArgumentMatchers.anyString());
+  }
+
+  @ParameterizedTest(name = "deltaRestApi={0}")
+  @ValueSource(booleans = {false, true})
+  public void testTableExistsWithDeltaRestApiHidesViews(boolean deltaRestApiEnabled)
+      throws Exception {
+    stubPlainView();
+    Identifier ident = Identifier.of(NAMESPACE, "v1");
+    // Delta's UC client, used when the Delta REST API is on, reports a view row as a table.
+    TableCatalog delegate = org.mockito.Mockito.mock(TableCatalog.class);
+    when(delegate.tableExists(eq(ident))).thenReturn(true);
+    UCSingleCatalog catalog = new UCSingleCatalog();
+    setCatalogField(catalog, "delegate", delegate);
+    setCatalogField(catalog, "ucProxy", proxyRelations);
+    setCatalogField(catalog, "deltaRestApiEnabled", deltaRestApiEnabled);
+
+    assertThat(catalog.tableExists(ident)).isEqualTo(!deltaRestApiEnabled);
+  }
+
+  /**
+   * With the Delta REST API on, {@code tableExists} must still be false for a view, or Spark runs
+   * {@code dropTable}, which returns false for views, and reports DROP TABLE as successful.
+   */
+  @Test
+  public void testDropTableSqlOnPlainViewWithDeltaRestApiFails() throws Exception {
+    stubPlainView();
+    SparkSession spark = sessionWithCatalog(CATALOG_NAME);
+    try {
+      routeToProxy(spark, CATALOG_NAME, (UCProxy) fixture.proxyObj);
+      UCSingleCatalog catalog =
+          (UCSingleCatalog) spark.sessionState().catalogManager().catalog(CATALOG_NAME);
+      // Stand in for Delta's UC client, which reports the view row as a table.
+      TableCatalog delegate = org.mockito.Mockito.spy(catalog.delegate());
+      org.mockito.Mockito.doReturn(true).when(delegate).tableExists(any());
+      setCatalogField(catalog, "delegate", delegate);
+      setCatalogField(catalog, "deltaRestApiEnabled", true);
+
+      String view = "test_catalog.test_schema.v1";
+      for (String drop : List.of("DROP TABLE ", "DROP TABLE IF EXISTS ")) {
+        assertThatThrownBy(() -> spark.sql(drop + view))
+            .as(drop)
+            .isInstanceOfSatisfying(
+                AnalysisException.class,
+                e -> assertThat(e.getCondition()).isEqualTo("WRONG_COMMAND_FOR_OBJECT_TYPE"));
+      }
+      verify(mockTablesApi, org.mockito.Mockito.never())
+          .deleteTable(org.mockito.ArgumentMatchers.anyString());
+    } finally {
+      spark.stop();
+    }
   }
 
   @Test

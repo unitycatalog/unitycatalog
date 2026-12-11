@@ -276,9 +276,20 @@ class UCSingleCatalog
     } else if (!UCSingleCatalog.isAddressableTableName(ident)) {
       false
     } else {
-      delegate.tableExists(ident)
+      // With the Delta REST API on, `DeltaCatalog.tableExists` asks Delta's UC client, which also
+      // reports view rows, so recheck them the way `UCProxy.loadTable` does.
+      delegate.tableExists(ident) && !(deltaRestApiEnabled && isHiddenViewLike(ident))
     }
   }
+
+  /**
+   * True for a view-like row that the table surface does not load as a table on this Spark
+   * version. `tableExists` must be false for it: Spark's `DROP TABLE` otherwise calls `dropTable`,
+   * which returns false for such rows, and reports success without dropping anything instead of
+   * raising `WRONG_COMMAND_FOR_OBJECT_TYPE` or "table not found".
+   */
+  private def isHiddenViewLike(ident: Identifier): Boolean =
+    ucProxy.getUCTableLike(ident).exists(t => ucProxy.hideFromTableListing(t.getTableType))
 
   /** Matches DeltaCatalog's `hasDeltaNamespace` / `hasIcebergNamespace` path-table probe. */
   private def isDeltaOrIcebergPath(ident: Identifier): Boolean = {
@@ -1456,7 +1467,7 @@ private[spark] class UCProxy(
       case None => return false
     }
     if (UCViewTypes.isViewLikeTableType(t.getTableType)) {
-      return dropViewLikeFromTableSurface(t, ident)
+      return dropViewLikeFromTableSurface(t)
     }
     // `deleteTable` returns the (empty) response body, not an HTTP status; a real failure throws
     // ApiException. Issue the delete for its side effect and report success.
