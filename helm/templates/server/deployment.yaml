@@ -172,9 +172,8 @@ spec:
           args:
             - --upgrade-schema
           {{- $upgradeEnv := list (include "unitycatalog.server.dbPasswordEnv" . | trim) (include "unitycatalog.server.mysqlDriverEnv" . | trim) | compact }}
-          {{- with $upgradeEnv }}
-          env:
-            {{- join "\n" . | nindent 12 }}
+          {{- with include "unitycatalog.server.containerEnv" (dict "root" . "env" (join "\n" $upgradeEnv)) | trim }}
+          {{- . | nindent 10 }}
           {{- end }}
           volumeMounts: {{- include "unitycatalog.server.volumeMounts" . | nindent 12 }}
       {{- $obsPort := .Values.server.deployment.obsPort }}
@@ -200,18 +199,13 @@ spec:
             - --obs-port
             - {{ . | quote }}
             {{- end }}
-          {{- $secretEnv := include "unitycatalog.server.secretEnv" . | trim }}
-          {{- $driverEnv := include "unitycatalog.server.mysqlDriverEnv" . | trim }}
-          {{- /* One env list: a second env key would replace this one, and the secrets with it. */}}
-          {{- if or $secretEnv $driverEnv }}
-          env:
-            {{- with $secretEnv }}
-            # Secrets reach the server as environment variables, not through the properties files.
-            {{- . | nindent 12 }}
-            {{- end }}
-            {{- with $driverEnv }}
-            {{- . | nindent 12 }}
-            {{- end }}
+          {{- $serverEnv := list }}
+          {{- with include "unitycatalog.server.secretEnv" . | trim }}
+          {{- $serverEnv = append $serverEnv (printf "# Secrets reach the server as environment variables, not through the properties files.\n%s" .) }}
+          {{- end }}
+          {{- $serverEnv = append $serverEnv (include "unitycatalog.server.mysqlDriverEnv" . | trim) | compact }}
+          {{- with include "unitycatalog.server.containerEnv" (dict "root" . "env" (join "\n" $serverEnv)) | trim }}
+          {{- . | nindent 10 }}
           {{- end }}
           ports:
             - name: api
