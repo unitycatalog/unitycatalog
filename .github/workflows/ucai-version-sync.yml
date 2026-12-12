@@ -43,11 +43,6 @@ jobs:
       - name: Check the AI package lock files are up to date
         run: |
           for package in ai/core ai/integrations/*/; do
-            # The OpenAI lock was resolved with a relative exclude-newer span, so the pinned
-            # exclude-newer date above would re-resolve it to older versions.
-            if [[ "$package" == "ai/integrations/openai/" ]]; then
-              continue
-            fi
             echo "Checking $package"
             (cd "$package" && uv lock --check)
           done
