@@ -154,6 +154,12 @@ toolkit = UCFunctionToolkit(function_names=[func_name], client=client)
 Now that we have our toolkit defined, we can use the property `tools` of the `UCFunctionToolkit` object just as any other tool would
 be defined for use in LangChain.
 
+This example uses `ChatDatabricks` from the `databricks-langchain` package, which `unitycatalog-langchain` does not install. Install it first:
+
+```sh
+pip install databricks-langchain
+```
+
 ``` python
 from langchain.agents import AgentExecutor, create_tool_calling_agent
 from langchain_core.prompts import ChatPromptTemplate

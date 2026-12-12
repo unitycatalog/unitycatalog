@@ -5,6 +5,7 @@
 ### Major Changes
 
 - Unity Catalog AI packages share the Unity Catalog release version starting with 0.8.0.
+- **`unitycatalog-langchain` no longer installs `langchain-community`**: The package never imported it, so it is dropped from the dependencies. `langchain-community` (and transitively `langchain-classic`) is no longer installed; add it explicitly if you import it. The LangChain examples now import `ChatDatabricks` from `databricks-langchain`, which you install with `pip install databricks-langchain`.
 - **Sandbox memory limit is relative to the inherited address space**: In the `sandbox` execution mode, `EXECUTOR_MAX_MEMORY_LIMIT` (added in 0.3.0) is now the extra virtual memory, in MB, that the function can allocate on top of the address space the forked sandbox process inherits from your application. It used to be an absolute cap on the whole process, so functions could not allocate anything once your application used more memory than the limit. An existing lower limit is never raised, and no memory limit is applied when the current address space size cannot be read. The `local` execution mode of `DatabricksFunctionClient` is unchanged and still caps the whole subprocess. To keep a hard cap on the whole process in sandbox mode, set an address space limit on your application, for example with `ulimit -v`, which the sandbox inherits.
 
 ### Bug Fixes
@@ -59,6 +60,7 @@
 - Let libraries imported by sandboxed functions import their own dependencies by @maharanay22 in #2475
 - Keep DECIMAL arguments and defaults exact instead of rounding them through float by @maharanay22 in #2470
 - Inline struct definitions in DSPy tool schemas by @greglum in #2391
+- Remove the unused langchain-community dependency from unitycatalog-langchain by @hannonpi1228 in #1947
 
 ## Unity Catalog AI 0.4.0
 
