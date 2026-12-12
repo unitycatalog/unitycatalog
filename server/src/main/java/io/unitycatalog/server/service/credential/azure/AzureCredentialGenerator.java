@@ -25,6 +25,7 @@ import java.util.List;
 import java.util.Objects;
 import java.util.Set;
 import java.util.function.BiFunction;
+import java.util.function.Supplier;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -53,7 +54,8 @@ public interface AzureCredentialGenerator {
   }
 
   /**
-   * Generates directory-scoped Azure Data Lake Storage Gen2 User Delegation SAS tokens.
+   * Generates directory-scoped Azure Data Lake Storage Gen2 User Delegation SAS tokens for a single
+   * storage account host.
    *
    * <p>Each SAS is signed for {@code [now - 10m, min(now + 50m, key.signedExpiry)]} (at most a
    * 60-minute signed interval), which complies with Azure storage accounts configured with a 1-hour
@@ -74,35 +76,42 @@ public interface AzureCredentialGenerator {
      */
     static final Duration SAS_DURATION = Duration.ofHours(1);
 
-    private final TokenCredential tokenCredential;
+    private final String accountHost;
     private final Clock clock;
-    private final BiFunction<String, TokenCredential, DataLakeServiceClient> serviceClientFactory;
+    private final DataLakeServiceClient serviceClient;
 
-    public DatalakeCredentialGenerator(ADLSStorageConfig config) {
+    /**
+     * Creates a generator for {@code accountHost} sharing {@code httpClient} and using {@code
+     * clock} for timestamps.
+     */
+    DatalakeCredentialGenerator(
+        ADLSStorageConfig config, String accountHost, HttpClient httpClient, Clock clock) {
       this(
-          new ClientSecretCredentialBuilder()
-              .tenantId(config.getTenantId())
-              .clientId(config.getClientId())
-              .clientSecret(config.getClientSecret())
-              .build(),
-          Clock.systemUTC(),
-          (accountHost, cred) ->
+          accountHost,
+          clock,
+          () -> createTokenCredential(config, httpClient),
+          (account, cred) ->
               new DataLakeServiceClientBuilder()
-                  .httpClient(HttpClient.createDefault())
-                  .endpoint("https://" + accountHost)
+                  .httpClient(Objects.requireNonNull(httpClient, "httpClient"))
+                  .endpoint("https://" + account)
                   .credential(cred)
                   .buildClient());
     }
 
     /** Test constructor allowing deterministic injection of clients, credentials, and clock. */
     DatalakeCredentialGenerator(
-        TokenCredential tokenCredential,
+        String accountHost,
         Clock clock,
+        Supplier<TokenCredential> credentialSupplier,
         BiFunction<String, TokenCredential, DataLakeServiceClient> serviceClientFactory) {
-      this.tokenCredential = Objects.requireNonNull(tokenCredential, "tokenCredential");
+      this.accountHost = Objects.requireNonNull(accountHost, "accountHost");
       this.clock = Objects.requireNonNull(clock, "clock");
-      this.serviceClientFactory =
-          Objects.requireNonNull(serviceClientFactory, "serviceClientFactory");
+      Objects.requireNonNull(credentialSupplier, "credentialSupplier");
+      Objects.requireNonNull(serviceClientFactory, "serviceClientFactory");
+      TokenCredential credential = Objects.requireNonNull(credentialSupplier.get(), "credential");
+      this.serviceClient =
+          Objects.requireNonNull(
+              serviceClientFactory.apply(this.accountHost, credential), "serviceClient");
     }
 
     @Override
@@ -116,11 +125,12 @@ public interface AzureCredentialGenerator {
 
       ADLSLocationUtils.ADLSLocationParts locationParts =
           ADLSLocationUtils.parseDatalakeLocation(locations.get(0));
+      ValidationUtils.checkArgument(
+          accountHost.equals(locationParts.canonicalAccount()),
+          "Generator for account '%s' cannot sign location for account '%s'.",
+          accountHost,
+          locationParts.canonicalAccount());
       PathSasPermission perms = resolvePrivileges(ctx.getPrivileges());
-
-      String canonicalAccount = locationParts.canonicalAccount();
-      DataLakeServiceClient serviceClient =
-          serviceClientFactory.apply(canonicalAccount, tokenCredential);
 
       OffsetDateTime now = clock.instant().atOffset(ZoneOffset.UTC);
       OffsetDateTime sasStart = now.minus(CLOCK_SKEW_BACKDATE);
@@ -129,12 +139,11 @@ public interface AzureCredentialGenerator {
       UserDelegationKey key = serviceClient.getUserDelegationKey(sasStart, sasExpiry);
       if (key == null) {
         LOGGER.warn(
-            "Azure Storage returned a null user delegation key for account '{}'.",
-            canonicalAccount);
+            "Azure Storage returned a null user delegation key for account '{}'.", accountHost);
         throw new BaseException(
             ErrorCode.INTERNAL, "Azure Storage returned an empty user delegation key.");
       }
-      validateKeyNotExpired(key, canonicalAccount, now);
+      validateKeyNotExpired(key, accountHost, now);
 
       if (key.getSignedExpiry() != null
           && key.getSignedExpiry().toInstant().isBefore(sasExpiry.toInstant())) {
@@ -163,6 +172,18 @@ public interface AzureCredentialGenerator {
       return AzureCredential.builder()
           .sasToken(sasToken)
           .expirationTimeInEpochMillis(sasExpiry.toInstant().toEpochMilli())
+          .build();
+    }
+
+    private static TokenCredential createTokenCredential(
+        ADLSStorageConfig config, HttpClient httpClient) {
+      Objects.requireNonNull(config, "config");
+      Objects.requireNonNull(httpClient, "httpClient");
+      return new ClientSecretCredentialBuilder()
+          .tenantId(config.getTenantId())
+          .clientId(config.getClientId())
+          .clientSecret(config.getClientSecret())
+          .httpClient(httpClient)
           .build();
     }
 

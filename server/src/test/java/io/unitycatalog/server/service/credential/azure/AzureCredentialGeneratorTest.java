@@ -128,9 +128,9 @@ public class AzureCredentialGeneratorTest {
   }
 
   private AzureCredentialGenerator.DatalakeCredentialGenerator generatorForClient(
-      DataLakeServiceClient client) {
+      String accountHost, DataLakeServiceClient client) {
     return new AzureCredentialGenerator.DatalakeCredentialGenerator(
-        tokenCredential, clock, (account, cred) -> client);
+        accountHost, clock, () -> tokenCredential, (account, cred) -> client);
   }
 
   @Test
@@ -146,7 +146,8 @@ public class AzureCredentialGeneratorTest {
     UserDelegationKey udk = fakeUdk("oid-1", expectedStart, expectedExpiry);
     doReturn(udk).when(client).getUserDelegationKey(any(), any());
 
-    AzureCredentialGenerator.DatalakeCredentialGenerator generator = generatorForClient(client);
+    AzureCredentialGenerator.DatalakeCredentialGenerator generator =
+        generatorForClient(account, client);
 
     // SELECT on abfss:// with nested path and trailing slash
     AzureCredential readCred =
@@ -298,7 +299,7 @@ public class AzureCredentialGeneratorTest {
       DataLakeServiceClient specialClient = spyRealServiceClient(specialHost);
       doReturn(udk).when(specialClient).getUserDelegationKey(any(), any());
       AzureCredentialGenerator.DatalakeCredentialGenerator specialGenerator =
-          generatorForClient(specialClient);
+          generatorForClient(specialHost, specialClient);
       AzureCredential specialCred =
           specialGenerator.generate(
               context("abfss://container@" + specialHost + "/dir", CredentialContext.READ_ONLY));
@@ -321,6 +322,51 @@ public class AzureCredentialGeneratorTest {
                   SasProtocol.HTTPS_ONLY,
                   udk));
     }
+  }
+
+  @Test
+  void testReusesSingleServiceClientAndRejectsMismatchedHost() {
+    String account = "myaccount.dfs.core.windows.net";
+    DataLakeServiceClient client = spyRealServiceClient(account);
+    doReturn(
+            fakeUdk(
+                "oid-reuse",
+                T0.minus(Duration.ofMinutes(10)).atOffset(ZoneOffset.UTC),
+                T0.plus(Duration.ofMinutes(50)).atOffset(ZoneOffset.UTC)))
+        .when(client)
+        .getUserDelegationKey(any(), any());
+
+    AtomicInteger credCalls = new AtomicInteger();
+    AtomicInteger serviceClientCalls = new AtomicInteger();
+    AzureCredentialGenerator.DatalakeCredentialGenerator generator =
+        new AzureCredentialGenerator.DatalakeCredentialGenerator(
+            account,
+            clock,
+            () -> {
+              credCalls.incrementAndGet();
+              return tokenCredential;
+            },
+            (acct, cred) -> {
+              assertThat(acct).isEqualTo(account);
+              assertThat(cred).isSameAs(tokenCredential);
+              serviceClientCalls.incrementAndGet();
+              return client;
+            });
+
+    generator.generate(context("abfss://c1@" + account + "/t1", CredentialContext.READ_ONLY));
+    generator.generate(context("abfss://c2@" + account + "/t2", CredentialContext.READ_WRITE));
+    assertThat(credCalls.get()).isEqualTo(1);
+    assertThat(serviceClientCalls.get()).isEqualTo(1);
+
+    assertThatThrownBy(
+            () ->
+                generator.generate(
+                    context(
+                        "abfss://c1@otheraccount.dfs.core.windows.net/t1",
+                        CredentialContext.READ_ONLY)))
+        .isInstanceOfSatisfying(
+            BaseException.class,
+            e -> assertThat(e.getErrorCode()).isEqualTo(ErrorCode.INVALID_ARGUMENT));
   }
 
   @Test
@@ -369,7 +415,8 @@ public class AzureCredentialGeneratorTest {
         .when(client)
         .getUserDelegationKey(any(), any());
 
-    AzureCredentialGenerator.DatalakeCredentialGenerator generator = generatorForClient(client);
+    AzureCredentialGenerator.DatalakeCredentialGenerator generator =
+        generatorForClient(account, client);
 
     AzureCredential cred =
         generator.generate(context("abfss://c@" + account + "/t", CredentialContext.READ_ONLY));
@@ -404,7 +451,8 @@ public class AzureCredentialGeneratorTest {
         .when(client)
         .getUserDelegationKey(any(), any());
 
-    AzureCredentialGenerator.DatalakeCredentialGenerator generator = generatorForClient(client);
+    AzureCredentialGenerator.DatalakeCredentialGenerator generator =
+        generatorForClient(account, client);
     CredentialContext ctx = context("abfss://c@" + account + "/t", CredentialContext.READ_ONLY);
 
     for (int i = 0; i < 4; i++) {
@@ -416,16 +464,10 @@ public class AzureCredentialGeneratorTest {
   }
 
   @Test
-  void testNonPublicMixedCaseAndNonAsciiHostsRejectedBeforeCreatingClient() {
-    AtomicInteger serviceClientCalls = new AtomicInteger();
+  void testNonPublicMixedCaseAndNonAsciiHostsRejectedBeforeRequestingUdk() {
+    DataLakeServiceClient client = mock(DataLakeServiceClient.class);
     AzureCredentialGenerator.DatalakeCredentialGenerator generator =
-        new AzureCredentialGenerator.DatalakeCredentialGenerator(
-            tokenCredential,
-            clock,
-            (acct, cred) -> {
-              serviceClientCalls.incrementAndGet();
-              return mock(DataLakeServiceClient.class);
-            });
+        generatorForClient("myaccount.dfs.core.windows.net", client);
 
     char kelvinSign = 0x212A;
     for (String unsupportedUrl :
@@ -445,14 +487,15 @@ public class AzureCredentialGeneratorTest {
               BaseException.class,
               e -> assertThat(e.getErrorCode()).isEqualTo(ErrorCode.INVALID_ARGUMENT));
     }
-    assertThat(serviceClientCalls.get()).isZero();
+    verify(client, never()).getUserDelegationKey(any(), any());
   }
 
   @Test
   void testMultiLocationAndEmptyLocationRejectedLoudly() {
     String account = "myaccount.dfs.core.windows.net";
     DataLakeServiceClient client = spyRealServiceClient(account);
-    AzureCredentialGenerator.DatalakeCredentialGenerator generator = generatorForClient(client);
+    AzureCredentialGenerator.DatalakeCredentialGenerator generator =
+        generatorForClient(account, client);
 
     NormalizedURL loc1 = NormalizedURL.from("abfss://c@myaccount.dfs.core.windows.net/table1");
     NormalizedURL loc2 = NormalizedURL.from("abfss://c@myaccount.dfs.core.windows.net/table2");
@@ -495,7 +538,8 @@ public class AzureCredentialGeneratorTest {
   void testEmptyPrivilegesRejectedLoudly() {
     String account = "myaccount.dfs.core.windows.net";
     DataLakeServiceClient client = spyRealServiceClient(account);
-    AzureCredentialGenerator.DatalakeCredentialGenerator generator = generatorForClient(client);
+    AzureCredentialGenerator.DatalakeCredentialGenerator generator =
+        generatorForClient(account, client);
 
     assertThatThrownBy(
             () ->

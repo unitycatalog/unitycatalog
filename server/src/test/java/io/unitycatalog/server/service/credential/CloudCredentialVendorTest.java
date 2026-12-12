@@ -319,6 +319,7 @@ public class CloudCredentialVendorTest {
         .isInstanceOfSatisfying(
             BaseException.class,
             e -> assertThat(e.getErrorCode()).isEqualTo(ErrorCode.INVALID_ARGUMENT));
+    credentialsOperations.close();
   }
 
   @Test
