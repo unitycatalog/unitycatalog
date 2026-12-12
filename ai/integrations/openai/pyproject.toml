@@ -74,7 +74,7 @@ docstring-code-line-length = 88
 convention = "google"
 
 [tool.uv]
-exclude-newer = "30d"
+exclude-newer = "2026-10-05T00:00:00Z"
 exclude-newer-package = { certifi = "2026-10-23T00:00:00Z", uv = "2026-10-23T00:00:00Z" }
 
 [tool.uv.sources]

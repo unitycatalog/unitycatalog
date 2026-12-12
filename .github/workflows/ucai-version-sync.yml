@@ -20,9 +20,6 @@ on:
 permissions:
   contents: read
 
-env:
-  UV_EXCLUDE_NEWER: "2026-03-10T00:00:00Z"
-
 jobs:
   version_sync:
     runs-on: ubuntu-latest
@@ -41,13 +38,9 @@ jobs:
       - name: Check the synchronized files are committed
         run: git diff --exit-code
       - name: Check the AI package lock files are up to date
+        # No UV_EXCLUDE_NEWER here: each package pins its own exclude-newer date in pyproject.toml.
         run: |
           for package in ai/core ai/integrations/*/; do
-            # The OpenAI lock was resolved with a relative exclude-newer span, so the pinned
-            # exclude-newer date above would re-resolve it to older versions.
-            if [[ "$package" == "ai/integrations/openai/" ]]; then
-              continue
-            fi
             echo "Checking $package"
             (cd "$package" && uv lock --check)
           done
