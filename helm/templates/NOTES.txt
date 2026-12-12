@@ -1,7 +1,16 @@
-{{- if and .Values.server.enabled .Values.server.jwtKeypairSecret.create }}
+{{- if .Values.server.enabled }}
+{{- if and .Values.server.jwtKeypairSecret.create (not .Values.server.jwtKeypairSecret.name) }}
 WARNING: server.jwtKeypairSecret.create=true is deprecated. The chart generates the key the
 server signs its tokens with, and a later release will stop doing so. Set
 server.jwtKeypairSecret.create=false and server.jwtKeypairSecret.name to the Secret the chart
 generated ({{ include "unitycatalog.server.jwtKeypairSecretName" . }}), which keeps the current key,
 or to your own Secret holding private_key.pem.
+{{- else }}
+NOTE: The server signs its tokens with the key in the Secret
+{{ include "unitycatalog.server.jwtKeypairSecretName" . | quote }}, which the chart does not create
+{{- if .Values.server.jwtKeypairSecret.create }}, even with
+server.jwtKeypairSecret.create=true, since server.jwtKeypairSecret.name is set{{ end }}.
+Create it before the server pods start: until it exists, they stay in ContainerCreating with a
+FailedMount event.
+{{- end }}
 {{- end }}
