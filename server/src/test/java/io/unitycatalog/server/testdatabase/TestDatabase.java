@@ -4,6 +4,8 @@ import static org.assertj.core.api.Assertions.fail;
 
 import com.zaxxer.hikari.HikariConfig;
 import com.zaxxer.hikari.HikariDataSource;
+import io.unitycatalog.server.migrate.SchemaMigrator;
+import io.unitycatalog.server.migrate.SchemaTrack;
 import io.unitycatalog.server.persist.utils.HibernateConfigurator;
 import io.unitycatalog.server.utils.ServerProperties;
 import java.sql.Connection;
@@ -40,6 +42,7 @@ public final class TestDatabase implements AutoCloseable {
   private final Runnable release;
   private final List<HibernateConfigurator> openedConfigurators = new ArrayList<>();
   private HibernateConfigurator defaultConfigurator;
+  private HibernateConfigurator openSharingConfigurator;
   private HikariDataSource dataSource;
 
   TestDatabase(String driver, String url, String user, String password, Runnable release) {
@@ -97,9 +100,32 @@ public final class TestDatabase implements AutoCloseable {
     return hibernateConfigurator().getSessionFactory();
   }
 
+  /**
+   * As on a server with server.opensharing.enabled: runs OpenSharing's schema steps on this
+   * database and opens a configurator that also maps OpenSharing's entities, both on first use;
+   * {@link #close()} closes it.
+   */
+  public synchronized HibernateConfigurator openSharingHibernateConfigurator() {
+    if (openSharingConfigurator == null) {
+      new SchemaMigrator(dataSource(), SchemaTrack.OPENSHARING).upgradeSchema();
+      openSharingConfigurator = openHibernateConfigurator(hibernateProperties(), true);
+    }
+    return openSharingConfigurator;
+  }
+
   /** A configurator built from {@code hibernateProperties} that {@link #close()} closes. */
   public HibernateConfigurator openHibernateConfigurator(Properties hibernateProperties) {
-    HibernateConfigurator configurator = new HibernateConfigurator(hibernateProperties);
+    return openHibernateConfigurator(hibernateProperties, false);
+  }
+
+  /**
+   * The same, also mapping OpenSharing's entities with {@code openSharingEnabled}, as a server with
+   * server.opensharing.enabled does.
+   */
+  public HibernateConfigurator openHibernateConfigurator(
+      Properties hibernateProperties, boolean openSharingEnabled) {
+    HibernateConfigurator configurator =
+        new HibernateConfigurator(hibernateProperties, openSharingEnabled);
     openedConfigurators.add(configurator);
     return configurator;
   }
@@ -216,6 +242,7 @@ public final class TestDatabase implements AutoCloseable {
     } finally {
       openedConfigurators.clear();
       defaultConfigurator = null;
+      openSharingConfigurator = null;
       try {
         if (dataSource != null) {
           dataSource.close();

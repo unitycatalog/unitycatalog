@@ -1,0 +1,57 @@
+package io.unitycatalog.server.service.sharing;
+
+import static org.assertj.core.api.Assertions.assertThat;
+
+import com.linecorp.armeria.client.WebClient;
+import com.linecorp.armeria.common.AggregatedHttpResponse;
+import com.linecorp.armeria.common.HttpHeaderNames;
+import com.linecorp.armeria.common.HttpMethod;
+import com.linecorp.armeria.common.RequestHeaders;
+import io.unitycatalog.server.base.auth.BaseAuthCRUDTest;
+import java.sql.Connection;
+import java.sql.DatabaseMetaData;
+import java.sql.ResultSet;
+import java.sql.SQLException;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Locale;
+import org.junit.jupiter.api.Test;
+
+/** With server.opensharing.enabled left at false, UC has none of OpenSharing's tables. */
+public class OpenSharingDisabledTest extends BaseAuthCRUDTest {
+
+  /** The server serves, authorization included, on a database without them. */
+  @Test
+  public void servesWithoutOpenSharingsTables() throws SQLException {
+    assertThat(openSharingTables()).isEmpty();
+
+    assertThat(get("/api/2.1/unity-catalog/catalogs").status().code()).isEqualTo(200);
+    assertThat(get("/api/2.1/unity-catalog/permissions/metastore/metastore").status().code())
+        .isEqualTo(200);
+  }
+
+  private List<String> openSharingTables() throws SQLException {
+    List<String> tables = new ArrayList<>();
+    try (Connection connection = hibernateConfigurator.getDataSource().getConnection()) {
+      DatabaseMetaData metaData = connection.getMetaData();
+      try (ResultSet rs =
+          metaData.getTables(connection.getCatalog(), connection.getSchema(), null, null)) {
+        while (rs.next()) {
+          String name = rs.getString("TABLE_NAME").toLowerCase(Locale.ROOT);
+          if (name.startsWith("os_")) {
+            tables.add(name);
+          }
+        }
+      }
+    }
+    return tables;
+  }
+
+  private AggregatedHttpResponse get(String path) {
+    RequestHeaders headers =
+        RequestHeaders.builder(HttpMethod.GET, path)
+            .add(HttpHeaderNames.AUTHORIZATION, "Bearer " + securityContext.createServiceToken())
+            .build();
+    return WebClient.of(serverConfig.getServerUrl()).execute(headers).aggregate().join();
+  }
+}

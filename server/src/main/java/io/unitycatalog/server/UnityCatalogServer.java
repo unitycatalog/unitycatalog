@@ -20,6 +20,7 @@ import io.unitycatalog.server.exception.BaseException;
 import io.unitycatalog.server.exception.BaseExceptionHandler;
 import io.unitycatalog.server.exception.ErrorCode;
 import io.unitycatalog.server.migrate.SchemaMigrator;
+import io.unitycatalog.server.migrate.SchemaTrack;
 import io.unitycatalog.server.observability.DbReadinessChecker;
 import io.unitycatalog.server.observability.MetricsRegistries;
 import io.unitycatalog.server.observability.UnityCatalogMetrics;
@@ -148,10 +149,18 @@ public class UnityCatalogServer implements AutoCloseable {
               unityCatalogServerBuilder.hibernatePropertiesFile);
       // Before Hibernate connects: H2 creates a missing database file when it connects.
       SchemaMigrator.requireH2DatabaseExists(ownProperties);
-      this.hibernateConfigurator = new HibernateConfigurator(ownProperties);
+      this.hibernateConfigurator =
+          new HibernateConfigurator(
+              ownProperties, unityCatalogServerBuilder.serverProperties.isOpenSharingEnabled());
       ownTestDatabaseUrl = HibernateConfigurator.ownTestDatabaseUrl(ownProperties);
     } else {
       this.hibernateConfigurator = unityCatalogServerBuilder.hibernateConfigurator;
+      if (hibernateConfigurator.isOpenSharingEnabled()
+          != unityCatalogServerBuilder.serverProperties.isOpenSharingEnabled()) {
+        throw new IllegalArgumentException(
+            "The Hibernate configurator maps OpenSharing's entities only when"
+                + " server.opensharing.enabled is set: build it with the server's setting.");
+      }
     }
     BlockingTaskExecutor createdBlockingTaskExecutor = null;
     try {
@@ -165,14 +174,17 @@ public class UnityCatalogServer implements AutoCloseable {
           inMemoryDatabase
               && ownTestDatabaseUrl != null
               && sameDatabase(ownTestDatabaseUrl, inMemoryMigrator.connectionUrl());
-      if (inMemoryDatabase) {
-        inMemoryMigrator.upgradeSchema();
-      } else {
-        // The schema check has its own small pool, so the server's pool can be any size.
-        try (SchemaMigrator migrator =
-            SchemaMigrator.fromHibernateProperties(
-                hibernateConfigurator.getHibernateProperties())) {
-          migrator.requireCurrentSchema();
+      for (SchemaTrack track :
+          SchemaTrack.enabled(unityCatalogServerBuilder.serverProperties.isOpenSharingEnabled())) {
+        if (inMemoryDatabase) {
+          new SchemaMigrator(hibernateConfigurator.getDataSource(), track).upgradeSchema();
+        } else {
+          // The schema check has its own small pool, so the server's pool can be any size.
+          try (SchemaMigrator migrator =
+              SchemaMigrator.fromHibernateProperties(
+                  hibernateConfigurator.getHibernateProperties(), track)) {
+            migrator.requireCurrentSchema();
+          }
         }
       }
       createdBlockingTaskExecutor =

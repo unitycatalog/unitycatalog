@@ -1500,6 +1500,143 @@ public class SchemaMigratorTest {
   }
 
   @Test
+  void unityCatalogsStepsCreateNoOpenSharingTable() {
+    new SchemaMigrator(db.dataSource()).upgradeSchema();
+
+    SchemaMigrator openSharing = new SchemaMigrator(db.dataSource(), SchemaTrack.OPENSHARING);
+    assertThat(openSharing.state()).isEqualTo(SchemaState.EMPTY);
+    assertThat(SchemaSnapshot.of(db.dataSource(), SchemaTrack.OPENSHARING))
+        .isEqualTo(SchemaSnapshot.NONE);
+  }
+
+  @Test
+  void openSharingsStepsCreateItsTablesWithAHistoryOfTheirOwn() {
+    SchemaMigrator unityCatalog = new SchemaMigrator(db.dataSource());
+    unityCatalog.upgradeSchema();
+    String unityCatalogVersion = unityCatalog.recordedVersion();
+    SchemaMigrator openSharing = new SchemaMigrator(db.dataSource(), SchemaTrack.OPENSHARING);
+
+    assertThat(openSharing.upgradeSchema()).isEqualTo(openSharing.steps().size());
+    assertThat(openSharing.state()).isEqualTo(SchemaState.CURRENT);
+    assertThat(openSharing.steps()).first().isEqualTo("1");
+    // Unity Catalog's history and schema are as they were.
+    assertThat(unityCatalog.recordedVersion()).isEqualTo(unityCatalogVersion);
+    unityCatalog.requireCurrentSchema();
+    for (String table :
+        List.of(
+            "os_shares",
+            "os_share_properties",
+            "os_shared_data_objects",
+            "os_share_permissions",
+            "os_recipients",
+            "os_recipient_tokens")) {
+      // Each table exists and is empty.
+      UpgradeTestUtils.execute(db, "SELECT 1 FROM " + table + " WHERE 1 = 0");
+    }
+  }
+
+  /** Sharing can be turned on before or after any Unity Catalog upgrade. */
+  @Test
+  void openSharingsStepsRunAtAnyUnityCatalogVersion() {
+    UpgradeTestUtils.migrateTo(db, "10");
+    SchemaMigrator openSharing = new SchemaMigrator(db.dataSource(), SchemaTrack.OPENSHARING);
+    openSharing.upgradeSchema();
+    SchemaMigrator unityCatalog = new SchemaMigrator(db.dataSource());
+    assertThat(unityCatalog.recordedVersion()).isEqualTo("10");
+
+    unityCatalog.upgradeSchema();
+
+    assertThat(unityCatalog.state()).isEqualTo(SchemaState.CURRENT);
+    openSharing.requireCurrentSchema();
+  }
+
+  /** An OpenSharing step that can't run leaves Unity Catalog's history and schema alone. */
+  @Test
+  void refusalOfOpenSharingsStepsLeavesUnityCatalogsSchemaAlone() {
+    SchemaMigrator unityCatalog = new SchemaMigrator(db.dataSource());
+    unityCatalog.upgradeSchema();
+    String unityCatalogVersion = unityCatalog.recordedVersion();
+    UpgradeTestUtils.execute(db, "CREATE TABLE os_shares (x INT)");
+
+    assertThatThrownBy(
+            () -> new SchemaMigrator(db.dataSource(), SchemaTrack.OPENSHARING).upgradeSchema())
+        .hasMessageContaining("schema step 1 can't run");
+    assertThat(unityCatalog.recordedVersion()).isEqualTo(unityCatalogVersion);
+    unityCatalog.requireCurrentSchema();
+  }
+
+  /**
+   * A track's step index that is missing because another table's index has its name gets that clash
+   * noted. Another track's tables are not the track's own; an unknown table of its own is a schema
+   * difference instead.
+   */
+  @ParameterizedTest
+  @CsvSource({
+    "UNITY_CATALOG, uc_tables, idx_name, other_app, true",
+    "UNITY_CATALOG, uc_tables, idx_name, os_other, true",
+    "UNITY_CATALOG, uc_tables, idx_name, uc_other, false",
+    "OPENSHARING, os_shares, idx_shares_owner_id, other_app, true",
+    "OPENSHARING, os_shares, idx_shares_owner_id, uc_other, true",
+    "OPENSHARING, os_shares, idx_shares_owner_id, os_other, false",
+  })
+  void notesAnotherApplicationsIndexOfTheNameOfAMissingOne(
+      SchemaTrack track, String table, String index, String holder, boolean noted) {
+    assumeFalse(db.jdbcUrl().startsWith("jdbc:mysql:"), "MySQL names indexes per table");
+    new SchemaMigrator(db.dataSource(), track).upgradeSchema();
+    UpgradeTestUtils.execute(db, "DROP INDEX " + index);
+    UpgradeTestUtils.execute(db, "CREATE TABLE " + holder + " (x INT)");
+    UpgradeTestUtils.execute(db, "CREATE INDEX " + index + " ON " + holder + " (x)");
+
+    assertThatThrownBy(() -> new SchemaMigrator(db.dataSource(), track).upgradeSchema())
+        .hasMessageContaining("missing index " + table + "." + index)
+        .satisfies(
+            e -> {
+              String note =
+                  "is used by table " + holder + ", so it could not be created on " + table;
+              if (noted) {
+                assertThat(e.getMessage())
+                    .containsIgnoringCase(note)
+                    .contains("drop the " + track.tablePrefix() + "* tables");
+              } else {
+                assertThat(e.getMessage())
+                    .contains("unexpected table " + holder)
+                    .doesNotContainIgnoringCase("is used by table");
+              }
+            });
+  }
+
+  /**
+   * A step that creates its index only if no index has that name would skip it instead. Another
+   * track's table is not the track's own, and neither is a partitioned table of its own prefix,
+   * which the schema snapshot doesn't read.
+   */
+  @ParameterizedTest
+  @CsvSource({
+    "OPENSHARING, 7, idx_shares_owner_id, other_app, ''",
+    "OPENSHARING, 7, idx_shares_owner_id, uc_other, ''",
+    "OPENSHARING, 7, idx_shares_owner_id, os_other, PARTITION BY RANGE (x)",
+    "UNITY_CATALOG, 23, idx_token_revocations_expires_at, os_other, ''",
+    "UNITY_CATALOG, 23, idx_token_revocations_expires_at, uc_other, PARTITION BY RANGE (x)",
+  })
+  void refusesWhenAnotherApplicationsIndexTookAStepsIndexName(
+      SchemaTrack track, int step, String index, String holder, String partitioning) {
+    assumeFalse(db.jdbcUrl().startsWith("jdbc:mysql:"), "MySQL names indexes per table");
+    assumeTrue(
+        partitioning.isEmpty() || db.jdbcUrl().startsWith("jdbc:postgresql:"),
+        "PostgreSQL's partitioned tables");
+    String before = String.valueOf(step - 1);
+    UpgradeTestUtils.migrateTo(db, track, before);
+    UpgradeTestUtils.execute(db, "CREATE TABLE " + holder + " (x INT) " + partitioning);
+    UpgradeTestUtils.execute(db, "CREATE INDEX " + index + " ON " + holder + " (x)");
+    SchemaMigrator migrator = new SchemaMigrator(db.dataSource(), track);
+
+    assertThatThrownBy(migrator::upgradeSchema)
+        .hasMessageContaining("Schema step " + step + " creates a table, index or constraint named")
+        .hasMessageContaining(index + " on table " + holder);
+    assertThat(migrator.recordedVersion()).isEqualTo(before);
+  }
+
+  @Test
   void readsOnlyTheConfiguredSchema() {
     assumeFalse(db.jdbcUrl().startsWith("jdbc:mysql:"), "MySQL has no schemas within a database");
     // In a metadata search, "_" matches any character: uc_a would also list ucxa's tables.

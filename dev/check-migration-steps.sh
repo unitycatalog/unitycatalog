@@ -4,8 +4,9 @@
 # migration helper, or a step's effect file that exists on <base-ref>. Databases already ran those
 # steps, and the effect files tell --upgrade-schema what they did, so a change to the schema must
 # be a new step.
-# Fails when a new step's version (SQL or Java) is not above every step on <base-ref>:
-# databases already past it would never run it (Flyway refuses such a step).
+# Fails when a new step's version (SQL or Java) is not above every step of its track on
+# <base-ref>: databases already past it would never run it (Flyway refuses such a step). Unity
+# Catalog's steps and OpenSharing's are numbered on their own, each with its own schema history.
 # Also fails on any new step when <base-branch> is a release branch (branch-*): the step's number
 # could clash with a different step on main, and the next upgrade would break.
 #
@@ -26,6 +27,8 @@ base_branch=${2:-}
 
 steps_dir=server/src/main/resources/db/migration
 effects_dir=server/src/main/resources/schema-effects
+os_steps_dir=server/src/main/resources/db/migration-opensharing
+os_effects_dir=server/src/main/resources/schema-effects-opensharing
 java_steps_dir=server/src/main/java/io/unitycatalog/server/migrate
 java_step_glob="$java_steps_dir/V*.java"
 java_helper="$java_steps_dir/DropRangeCheckMigration.java"
@@ -36,7 +39,7 @@ if ! merge_base=$(git merge-base "$1" HEAD); then
 fi
 
 changed=$(git diff --diff-filter=MDRT --name-status "$merge_base" HEAD -- \
-  "$steps_dir" "$effects_dir" "$java_step_glob" "$java_helper")
+  "$steps_dir" "$effects_dir" "$os_steps_dir" "$os_effects_dir" "$java_step_glob" "$java_helper")
 if [[ -n "$changed" ]]; then
   echo "These merged migration steps, helpers, or effect files changed since $1:" >&2
   echo "$changed" >&2
@@ -47,7 +50,7 @@ echo "No merged migration step, helper, or effect file changed since $1."
 
 # A release branch takes no new steps at all, so say that before checking their numbers.
 added=$(git diff --diff-filter=A --name-only "$merge_base" HEAD -- \
-  "$steps_dir" "$effects_dir" "$java_step_glob")
+  "$steps_dir" "$effects_dir" "$os_steps_dir" "$os_effects_dir" "$java_step_glob")
 if [[ -n "$added" && "$base_branch" == branch-* ]]; then
   echo "These migration steps are new on the release branch $base_branch:" >&2
   echo "$added" >&2
@@ -59,32 +62,40 @@ fi
 version_of_step() { basename "$1" | sed -n 's/^V\([0-9]*\)__.*/\1/p'; }
 version_of_effect() { basename "$1" | sed -n 's/^V\([0-9]*\)\.txt$/\1/p'; }
 
-# Highest step version on <base-ref> across SQL steps, Java steps, and schema-effects.
+# Highest step version on <base-ref> across a track's SQL steps, Java steps and effect files.
+# Arguments: <base-ref> <steps dir> <effects dir> [<Java step glob>]
 highest_on_base() {
   {
-    git ls-tree -r --name-only "$1" -- "$steps_dir/" "$java_step_glob" \
+    git ls-tree -r --name-only "$1" -- "$2/" ${4:+"$4"} \
       | while read -r f; do version_of_step "$f"; done
-    git ls-tree -r --name-only "$1" -- "$effects_dir/" \
+    git ls-tree -r --name-only "$1" -- "$3/" \
       | while read -r f; do version_of_effect "$f"; done
   } | awk '/^[0-9]+$/ { print $1 + 0 }' | sort -n | tail -n 1
 }
 
-highest=$(highest_on_base "$1")
+# Fails unless each step a track adds is above the track's steps on <base-ref>.
+# Arguments: <steps dir> <effects dir> [<Java step glob>]
+check_new_versions() {
+  local highest added_steps step version
+  highest=$(highest_on_base "$base_ref" "$@")
+  added_steps=$(git diff --diff-filter=A --name-only "$merge_base" HEAD -- "$1" ${3:+"$3"})
+  for step in $added_steps; do
+    version=$(version_of_step "$step")
+    if [[ ! "$version" =~ ^[0-9]+$ ]]; then
+      echo "The new step $step has a version that is not a whole number." >&2
+      echo "Name it V<number>__<description>.sql or V<number>__<description>.java." >&2
+      exit 1
+    fi
+    # 10# keeps bash from reading a leading zero (V08) as octal.
+    version=$((10#$version))
+    if [[ -n "$highest" && "$version" -le "$highest" ]]; then
+      echo "The new step $step is not above step $highest, the highest of its track on $base_ref." >&2
+      echo "Renumber it above every merged step of its track." >&2
+      exit 1
+    fi
+  done
+}
 
-added_steps=$(git diff --diff-filter=A --name-only "$merge_base" HEAD -- \
-  "$steps_dir" "$java_step_glob")
-for step in $added_steps; do
-  version=$(version_of_step "$step")
-  if [[ ! "$version" =~ ^[0-9]+$ ]]; then
-    echo "The new step $step has a version that is not a whole number." >&2
-    echo "Name it V<number>__<description>.sql or V<number>__<description>.java." >&2
-    exit 1
-  fi
-  # 10# keeps bash from reading a leading zero (V08) as octal.
-  version=$((10#$version))
-  if [[ -n "$highest" && "$version" -le "$highest" ]]; then
-    echo "The new step $step is not above step $highest, the highest on $1." >&2
-    echo "Renumber it above every merged step." >&2
-    exit 1
-  fi
-done
+base_ref=$1
+check_new_versions "$steps_dir" "$effects_dir" "$java_step_glob"
+check_new_versions "$os_steps_dir" "$os_effects_dir"
