@@ -22,6 +22,7 @@ fn test_state(uc_server: String) -> AppState {
             okta_enabled: false,
             keycloak_enabled: false,
             allowed_origins: vec![],
+            web_dist: None,
         }),
         upstream_timeout: UPSTREAM_TIMEOUT,
     }
@@ -470,6 +471,27 @@ async fn definitions_are_limited_to_one_mebibyte_of_utf8() {
             }
         }
         uc.verify().await;
+    }
+}
+
+#[tokio::test]
+async fn rpc_bodies_are_limited_to_four_mebibytes() {
+    // connectrpc's default transport limit, which the README documents.
+    const LIMIT: usize = 4 * 1024 * 1024;
+    let app = build_app("http://127.0.0.1:1".to_string());
+    for (bytes, code) in [(LIMIT, "unavailable"), (LIMIT + 1, "resource_exhausted")] {
+        let envelope = serde_json::json!({"catalog": {"name": "main"}, "pad": ""});
+        let padding = padded("", bytes - envelope.to_string().len(), 'x');
+        let body = serde_json::json!({"catalog": {"name": "main"}, "pad": padding});
+        assert_eq!(body.to_string().len(), bytes);
+
+        let response = app
+            .clone()
+            .oneshot(rpc_request("CatalogService", "GetCatalog", body))
+            .await
+            .unwrap();
+        let json = body_json(response).await;
+        assert_eq!(json["code"], code, "{bytes} bytes: {}", json["message"]);
     }
 }
 

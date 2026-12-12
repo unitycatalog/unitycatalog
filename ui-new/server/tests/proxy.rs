@@ -19,6 +19,7 @@ fn test_config(uc_server: String) -> Config {
         okta_enabled: false,
         keycloak_enabled: true,
         allowed_origins: vec![],
+        web_dist: None,
     }
 }
 
@@ -475,8 +476,8 @@ async fn config_reports_auth_flags() {
 
 #[tokio::test]
 async fn unknown_routes_are_not_found() {
-    // The bridge no longer serves the SPA, so only RPCs, /config, and /healthz
-    // resolve.
+    // Without WEB_DIST the bridge serves no SPA, so only RPCs, /config, and
+    // /healthz resolve.
     for (method, uri) in [
         ("POST", "/uc.v1.FooService/Bar"),
         ("POST", "/uc.v1.CatalogService/Missing"),
