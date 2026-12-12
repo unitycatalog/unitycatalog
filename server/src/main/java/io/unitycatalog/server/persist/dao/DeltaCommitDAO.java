@@ -18,7 +18,11 @@ import org.hibernate.annotations.UuidGenerator;
 @Entity
 @Table(
     name = "uc_delta_commits",
-    uniqueConstraints = {@UniqueConstraint(columnNames = {"table_id", "commit_version"})})
+    uniqueConstraints = {
+      @UniqueConstraint(
+          name = "UKj7f8drl3byq8f2999frq9w2cv",
+          columnNames = {"table_id", "commit_version"})
+    })
 // Lombok
 @Getter
 @Setter

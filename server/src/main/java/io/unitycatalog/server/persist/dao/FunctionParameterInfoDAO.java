@@ -7,6 +7,7 @@ import io.unitycatalog.server.model.FunctionParameterMode;
 import io.unitycatalog.server.model.FunctionParameterType;
 import jakarta.persistence.Column;
 import jakarta.persistence.Entity;
+import jakarta.persistence.ForeignKey;
 import jakarta.persistence.JoinColumn;
 import jakarta.persistence.ManyToOne;
 import jakarta.persistence.Table;
@@ -36,7 +37,10 @@ public class FunctionParameterInfoDAO extends IdentifiableDAO {
   }
 
   @ManyToOne
-  @JoinColumn(name = "function_id", referencedColumnName = "id")
+  @JoinColumn(
+      name = "function_id",
+      referencedColumnName = "id",
+      foreignKey = @ForeignKey(name = "FKegal88myrpa6m0jle9iv4p37t"))
   private FunctionInfoDAO function;
 
   // Whether the parameter is an input or return parameter

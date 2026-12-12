@@ -4,6 +4,7 @@ import io.unitycatalog.server.model.ColumnInfo;
 import io.unitycatalog.server.model.ColumnTypeName;
 import jakarta.persistence.Column;
 import jakarta.persistence.Entity;
+import jakarta.persistence.ForeignKey;
 import jakarta.persistence.JoinColumn;
 import jakarta.persistence.ManyToOne;
 import jakarta.persistence.Table;
@@ -24,7 +25,11 @@ import lombok.experimental.SuperBuilder;
 @Entity
 @Table(
     name = "uc_columns",
-    uniqueConstraints = {@UniqueConstraint(columnNames = {"table_id", "ordinal_position", "name"})})
+    uniqueConstraints = {
+      @UniqueConstraint(
+          name = "UKacw3qyt0a4xgqxpuo0i2ee12x",
+          columnNames = {"table_id", "ordinal_position", "name"})
+    })
 // Lombok annotations
 @Getter
 @Setter
@@ -35,7 +40,11 @@ import lombok.experimental.SuperBuilder;
 @SuperBuilder
 public class ColumnInfoDAO extends IdentifiableDAO {
   @ManyToOne
-  @JoinColumn(name = "table_id", nullable = false, referencedColumnName = "id")
+  @JoinColumn(
+      name = "table_id",
+      nullable = false,
+      referencedColumnName = "id",
+      foreignKey = @ForeignKey(name = "FK1xslfe25li3uopodup6mylm3l"))
   private TableInfoDAO table;
 
   @Column(name = "ordinal_position", nullable = false)
