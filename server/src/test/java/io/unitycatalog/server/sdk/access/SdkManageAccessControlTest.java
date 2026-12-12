@@ -152,6 +152,8 @@ public class SdkManageAccessControlTest extends SdkAccessControlBaseCRUDTest {
   protected FileOperations decorateFileOperations(FileOperations operations) {
     FileOperations result = spy(operations);
     doReturn(CREDENTIAL_CONFIG).when(result).getFileIOConfig(any(), any(), any());
+    // loadTable vends from the storage binding it read with the table.
+    doReturn(CREDENTIAL_CONFIG).when(result).getFileIOConfig(any(), any(), any(), any());
     return result;
   }
 

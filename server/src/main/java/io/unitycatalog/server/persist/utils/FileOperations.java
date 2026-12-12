@@ -165,12 +165,15 @@ public interface FileOperations {
       Optional<String> credentialsEndpoint);
 
   /**
-   * Builds registration response credentials from the checked snapshot without another lookup.
+   * Builds FileIO configuration handed to a client from a location and credential the caller
+   * already read, without another lookup: an Iceberg {@code loadTable} reads them with the table,
+   * and registration checks them before insertion.
    *
-   * @param path the table location validated against the authorized registration boundary
+   * @param path the table location; registration validates it against its authorized boundary
    * @param privileges the required storage privileges
    * @param credentialsEndpoint the client's credential-renewal endpoint, if supplied
-   * @param credential the checked payload, or empty for local storage or per-bucket configuration
+   * @param credential the location and credential read by the caller, or empty for local storage or
+   *     per-bucket configuration
    * @return the client's FileIO configuration, or an empty map for local storage
    */
   Map<String, String> getFileIOConfig(

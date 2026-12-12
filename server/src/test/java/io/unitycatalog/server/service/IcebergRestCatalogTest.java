@@ -2,6 +2,13 @@ package io.unitycatalog.server.service;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.Mockito.clearInvocations;
+import static org.mockito.Mockito.doCallRealMethod;
+import static org.mockito.Mockito.doThrow;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.spy;
+import static org.mockito.Mockito.verify;
 
 import com.linecorp.armeria.client.WebClient;
 import com.linecorp.armeria.common.AggregatedHttpResponse;
@@ -25,16 +32,24 @@ import io.unitycatalog.client.model.CreateSchema;
 import io.unitycatalog.client.model.CreateTable;
 import io.unitycatalog.client.model.CredentialPurpose;
 import io.unitycatalog.client.model.DataSourceFormat;
+import io.unitycatalog.client.model.Dependency;
+import io.unitycatalog.client.model.DependencyList;
 import io.unitycatalog.client.model.SchemaInfo;
+import io.unitycatalog.client.model.TableDependency;
 import io.unitycatalog.client.model.TableInfo;
 import io.unitycatalog.client.model.TableType;
 import io.unitycatalog.server.base.BaseServerTest;
 import io.unitycatalog.server.base.catalog.CatalogOperations;
 import io.unitycatalog.server.base.schema.SchemaOperations;
 import io.unitycatalog.server.base.table.TableOperations;
+import io.unitycatalog.server.exception.BaseException;
+import io.unitycatalog.server.exception.ErrorCode;
+import io.unitycatalog.server.persist.dao.CredentialDAO;
+import io.unitycatalog.server.persist.dao.ExternalLocationDAO;
 import io.unitycatalog.server.persist.dao.StagingTableDAO;
 import io.unitycatalog.server.persist.dao.StorageCleanupTaskDAO;
 import io.unitycatalog.server.persist.dao.TableInfoDAO;
+import io.unitycatalog.server.persist.utils.FileOperations;
 import io.unitycatalog.server.persist.utils.PagedListingHelper;
 import io.unitycatalog.server.sdk.catalog.SdkCatalogOperations;
 import io.unitycatalog.server.sdk.schema.SdkSchemaOperations;
@@ -54,6 +69,7 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
+import java.util.Date;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -144,6 +160,14 @@ public class IcebergRestCatalogTest extends BaseServerTest {
   // hand-built HTTP. Tests that assert HTTP-level behavior (status/headers, invalid input, unrouted
   // paths) keep using the raw {@code client} below.
   private IcebergRestClient icebergClient;
+  // Lets a test see whether a request built a FileIO config, which vends credentials.
+  private FileOperations fileOperations;
+
+  @Override
+  protected FileOperations decorateFileOperations(FileOperations fileOperations) {
+    this.fileOperations = spy(fileOperations);
+    return this.fileOperations;
+  }
 
   @BeforeEach
   public void setUp() {
@@ -2032,11 +2056,18 @@ public class IcebergRestCatalogTest extends BaseServerTest {
     // The tag must not hand out the metadata file location.
     assertThat(etag).doesNotContain("iceberg.metadata");
 
-    // A caller that already holds this version gets a bodiless 304.
+    // A caller that already holds this version gets a bodiless 304. It vends no credentials, so
+    // it writes no audit record for one, and it succeeds even when vending would fail.
+    clearInvocations(fileOperations);
+    doThrow(new BaseException(ErrorCode.INTERNAL, "vending failed"))
+        .when(fileOperations)
+        .getFileIOConfig(any(), any(), any(), any());
     AggregatedHttpResponse notModified = conditionalGet(tablePath, etag);
     assertThat(notModified.status().code()).isEqualTo(304);
     assertThat(notModified.content().isEmpty()).isTrue();
     assertThat(notModified.headers().get(HttpHeaderNames.ETAG)).isEqualTo(etag);
+    verify(fileOperations, never()).getFileIOConfig(any(), any(), any(), any());
+    doCallRealMethod().when(fileOperations).getFileIOConfig(any(), any(), any(), any());
 
     // The header may list several tags; ours being one of them is enough.
     assertThat(conditionalGet(tablePath, "W/\"0\", " + etag).status().code()).isEqualTo(304);
@@ -2073,6 +2104,70 @@ public class IcebergRestCatalogTest extends BaseServerTest {
     // Released Iceberg clients keep response headers in a map keyed by the name as received and
     // look this one up as "ETag", so the name has to reach the wire spelled that way.
     assertThat(responseHead(tablePath)).contains("ETag: W/\"");
+
+    // A view has no storage to read settings from; it is still the 404 of a table that is not
+    // served as Iceberg.
+    String fullName =
+        TestUtils.CATALOG_NAME + "." + TestUtils.SCHEMA_NAME + "." + TestUtils.TABLE_NAME;
+    tableOperations.createTable(
+        new CreateTable()
+            .name("a_view")
+            .catalogName(TestUtils.CATALOG_NAME)
+            .schemaName(TestUtils.SCHEMA_NAME)
+            .columns(table.getColumns())
+            .tableType(TableType.VIEW)
+            .viewDefinition("SELECT as_int FROM " + fullName)
+            .viewDependencies(
+                new DependencyList()
+                    .dependencies(
+                        List.of(
+                            new Dependency()
+                                .table(new TableDependency().tableFullName(fullName))))));
+    assertThat(
+            client
+                .get(tablePath.replace(TestUtils.TABLE_NAME, "a_view"))
+                .aggregate()
+                .join()
+                .status()
+                .code())
+        .isEqualTo(404);
+
+    // The tag also names the settings of S3-compatible storage, read with the table. Moving the
+    // table's row under a path alone keeps the tag; an S3-compatible location covering that path
+    // retires it, as would any later change of that location's settings.
+    String currentETag = reloaded.headers().get(HttpHeaderNames.ETAG);
+    UUID credentialId = UUID.randomUUID();
+    try (Session session = hibernateConfigurator.getSessionFactory().openSession()) {
+      Transaction tx = session.beginTransaction();
+      session.get(TableInfoDAO.class, UUID.fromString(table.getTableId())).setUrl("s3://compat/t");
+      tx.commit();
+      assertThat(conditionalGet(tablePath, currentETag).status().code()).isEqualTo(304);
+
+      tx = session.beginTransaction();
+      session.persist(
+          CredentialDAO.builder()
+              .id(credentialId)
+              .name("compat")
+              .credentialType(CredentialDAO.CredentialType.S3_COMPATIBLE)
+              .credential("{}")
+              .purpose(io.unitycatalog.server.model.CredentialPurpose.STORAGE)
+              .createdAt(new Date())
+              .build());
+      session.persist(
+          ExternalLocationDAO.builder()
+              .id(UUID.randomUUID())
+              .name("compat_location")
+              .url("s3://compat")
+              .credentialId(credentialId)
+              .endpoint("https://storage.example.com")
+              .build());
+      tx.commit();
+    }
+    // The held tag no longer matches, so the load goes on past the tag check to the full
+    // response. Here that stops at this row's metadata file, which is not under the new path.
+    AggregatedHttpResponse retired = conditionalGet(tablePath, currentETag);
+    assertThat(retired.status().code()).isEqualTo(400);
+    assertThat(retired.contentUtf8()).contains("must be a subpath of the persisted table location");
   }
 
   /**

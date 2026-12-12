@@ -468,6 +468,70 @@ public class ExternalLocationUtils {
             });
   }
 
+  /**
+   * The external location covering a path, with its storage credential if that still exists. It is
+   * read in the caller's transaction, so the caller decides what else is read with it.
+   */
+  public record LocationBinding(ExternalLocationDAO location, Optional<CredentialDAO> credential) {
+    /**
+     * @param requestedPath the path credentials are vended for, named in the error
+     * @return the location with its credential
+     * @throws BaseException with INTERNAL if the credential was deleted
+     */
+    public LocationCredential toLocationCredential(NormalizedURL requestedPath) {
+      return new LocationCredential(
+          location, credential.orElseThrow(() -> credentialNoLongerExists(requestedPath)));
+    }
+
+    /**
+     * Names the S3-compatible storage settings that credential vending returns for the location, so
+     * a caller can tell when they changed while a path under it stayed the same.
+     *
+     * @return for S3-compatible storage, a value that changes with the location's endpoint or path
+     *     style, with its credential, and with that credential's stored payload (its key pair, role
+     *     or STS endpoint); empty for other storage
+     */
+    public Optional<String> s3CompatibleStorageVersion() {
+      // A stored endpoint is what makes a location S3-compatible, with or without its credential:
+      // ExternalLocationRepository.validateStorageKindKept keeps it in step with the credential's
+      // type, which is what vending goes by.
+      return Optional.ofNullable(location.getEndpoint())
+          .map(
+              endpoint ->
+                  String.join(
+                      "\n",
+                      endpoint,
+                      String.valueOf(location.getS3PathStyleAccess()),
+                      String.valueOf(location.getCredentialId()),
+                      credential.map(CredentialDAO::getCredentialFingerprint).orElse("")));
+    }
+  }
+
+  /**
+   * @param session the session to read with
+   * @param url a storage path, or null for an object without storage, such as a view
+   * @return the external location covering the path and its credential; empty for a local path, for
+   *     no path, and for a path that no external location covers
+   * @throws BaseException with INTERNAL if multiple external locations cover the path
+   */
+  public static Optional<LocationBinding> getLocationBindingForPath(
+      Session session, NormalizedURL url) {
+    if (url == null) {
+      return Optional.empty();
+    }
+    UriScheme scheme = UriScheme.fromURI(url.toUri());
+    if (scheme == UriScheme.FILE || scheme == UriScheme.NULL) {
+      return Optional.empty();
+    }
+    return getExternalLocationForPath(session, url)
+        .map(
+            location ->
+                new LocationBinding(
+                    location,
+                    Optional.ofNullable(
+                        session.get(CredentialDAO.class, location.getCredentialId()))));
+  }
+
   private static Optional<ExternalLocationDAO> getExternalLocationForPath(
       Session session, NormalizedURL url) {
     // Get the external location
@@ -503,14 +567,18 @@ public class ExternalLocationUtils {
       Session session, ExternalLocationDAO location, NormalizedURL requestedPath) {
     CredentialDAO credentialDAO = session.get(CredentialDAO.class, location.getCredentialId());
     if (credentialDAO == null) {
-      throw new BaseException(
-          ErrorCode.INTERNAL,
-          String.format(
-              "The storage credential for '%s' no longer exists. Update the external location "
-                  + "that covers this path with a new credential.",
-              requestedPath));
+      throw credentialNoLongerExists(requestedPath);
     }
     return credentialDAO;
+  }
+
+  private static BaseException credentialNoLongerExists(NormalizedURL requestedPath) {
+    return new BaseException(
+        ErrorCode.INTERNAL,
+        String.format(
+            "The storage credential for '%s' no longer exists. Update the external location "
+                + "that covers this path with a new credential.",
+            requestedPath));
   }
 
   /**

@@ -8,6 +8,7 @@ import static org.assertj.core.api.Assertions.catchThrowable;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.clearInvocations;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
@@ -16,6 +17,8 @@ import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
+import com.linecorp.armeria.common.HttpHeaderNames;
+import com.linecorp.armeria.common.HttpHeaders;
 import com.linecorp.armeria.common.HttpMethod;
 import com.linecorp.armeria.common.HttpRequest;
 import com.linecorp.armeria.server.ServiceRequestContext;
@@ -34,14 +37,18 @@ import io.unitycatalog.server.persist.SchemaRepository;
 import io.unitycatalog.server.persist.StagingTableRepository;
 import io.unitycatalog.server.persist.TableRepository;
 import io.unitycatalog.server.persist.UserRepository;
+import io.unitycatalog.server.persist.dao.CredentialDAO;
+import io.unitycatalog.server.persist.dao.ExternalLocationDAO;
 import io.unitycatalog.server.persist.dao.TableInfoDAO;
 import io.unitycatalog.server.persist.model.Privileges;
+import io.unitycatalog.server.persist.utils.ExternalLocationUtils.LocationBinding;
 import io.unitycatalog.server.persist.utils.ExternalLocationUtils.RegistrationStorage;
 import io.unitycatalog.server.persist.utils.FileOperations;
 import io.unitycatalog.server.service.iceberg.MetadataService;
 import io.unitycatalog.server.service.iceberg.TableConfigService;
 import io.unitycatalog.server.utils.NormalizedURL;
 import io.unitycatalog.server.utils.ServerProperties;
+import io.unitycatalog.server.utils.ServerProperties.S3CompatibleStaticKeyVending;
 import io.unitycatalog.server.utils.TestUtils;
 import java.util.ArrayList;
 import java.util.List;
@@ -911,14 +918,118 @@ public class IcebergRestCatalogServiceTest {
   }
 
   @Test
-  public void loadTableOfStoredMetadataIcebergRejectsIsAServerError() {
-    when(tableRepository.getIcebergTableState("cat", "ns", "tbl"))
+  public void loadTableETagFollowsS3CompatibleStorageSettings() {
+    UUID principalId = UUID.randomUUID();
+    UUID tableId = UUID.randomUUID();
+    when(userRepository.findPrincipalId()).thenReturn(principalId);
+    when(authorizer.authorize(principalId, SecurableType.TABLE, tableId, Privileges.OWNER))
+        .thenReturn(true);
+    when(metadataService.readTableMetadata(any(), any()))
         .thenReturn(
-            new TableRepository.IcebergTableState(
-                UUID.randomUUID(),
-                DataSourceFormat.ICEBERG,
-                TABLE_LOCATION + "/metadata/00001-" + UUID.randomUUID() + ".metadata.json",
-                TABLE_LOCATION));
+            TableMetadata.newTableMetadata(
+                SCHEMA, PartitionSpec.unpartitioned(), TABLE_LOCATION, Map.of()));
+    when(tableConfigService.getTableConfig(any(), any(), any(), any())).thenReturn(Map.of());
+    when(serverProperties.getS3CompatibleStaticKeyVending())
+        .thenReturn(S3CompatibleStaticKeyVending.ENDPOINT_ONLY);
+    Optional<LocationBinding> storage = s3CompatibleBinding("https://storage.example.com");
+    String held = loadTableETag(tableId, storage, Optional.empty());
+    // The config is vended from the binding the tag names, not from another lookup.
+    verify(tableConfigService)
+        .getTableConfig(
+            NormalizedURL.from(TABLE_LOCATION),
+            READ_WRITE,
+            "v1/catalogs/cat/namespaces/ns/tables/tbl/credentials",
+            storage.map(binding -> binding.toLocationCredential(null)));
+
+    // A caller holding the tag is answered without vending credentials or reading the metadata.
+    clearInvocations(tableConfigService, metadataService);
+    assertThat(loadTableETag(tableId, storage, Optional.of(held))).isEqualTo(held);
+    verifyNoInteractions(tableConfigService, metadataService);
+
+    // The storage's settings changed, or the server now vends its key pair: the response's config
+    // differs for the same metadata, so the held tag gets the full response under a new tag.
+    assertThat(
+            loadTableETag(
+                tableId, s3CompatibleBinding("https://moved.example.com"), Optional.of(held)))
+        .isNotEqualTo(held);
+    when(serverProperties.getS3CompatibleStaticKeyVending())
+        .thenReturn(S3CompatibleStaticKeyVending.STATIC_KEY);
+    assertThat(loadTableETag(tableId, storage, Optional.of(held))).isNotEqualTo(held);
+
+    // Other storage has no such settings, so the vending mode is not part of its tag.
+    String other = loadTableETag(tableId, Optional.empty(), Optional.empty());
+    assertThat(other).isNotEqualTo(held);
+    when(serverProperties.getS3CompatibleStaticKeyVending())
+        .thenReturn(S3CompatibleStaticKeyVending.ENDPOINT_ONLY);
+    assertThat(loadTableETag(tableId, Optional.empty(), Optional.empty())).isEqualTo(other);
+
+    // A caller that gets no credentials gets no storage settings, so they are not in its tag.
+    when(serverProperties.isAuthorizationEnabled()).thenReturn(true);
+    when(serverProperties.isStrictPrivilegeChecksEnabled()).thenReturn(true);
+    when(keyMapper.mapResourceKeys(any()))
+        .thenReturn(
+            Map.of(
+                SecurableType.CATALOG, UUID.randomUUID(),
+                SecurableType.SCHEMA, UUID.randomUUID(),
+                SecurableType.METASTORE, UUID.randomUUID(),
+                SecurableType.TABLE, tableId));
+    String withoutCredentials = loadTableETag(tableId, storage, Optional.empty());
+    assertThat(
+            loadTableETag(
+                tableId,
+                s3CompatibleBinding("https://moved.example.com"),
+                Optional.of(withoutCredentials)))
+        .isEqualTo(withoutCredentials);
+  }
+
+  private static Optional<LocationBinding> s3CompatibleBinding(String endpoint) {
+    UUID credentialId = UUID.randomUUID();
+    return Optional.of(
+        new LocationBinding(
+            ExternalLocationDAO.builder()
+                .id(UUID.randomUUID())
+                .url("s3://bucket")
+                .credentialId(credentialId)
+                .endpoint(endpoint)
+                .build(),
+            Optional.of(CredentialDAO.builder().id(credentialId).credential("{}").build())));
+  }
+
+  /**
+   * @param storage the storage binding read with the table
+   * @param heldETag the tag the caller sends in {@code If-None-Match}, if any
+   * @return the tag of the response, which is a 304 exactly when it equals {@code heldETag}
+   */
+  private String loadTableETag(
+      UUID tableId, Optional<LocationBinding> storage, Optional<String> heldETag) {
+    when(tableRepository.getIcebergLoadState("cat", "ns", "tbl"))
+        .thenReturn(
+            new TableRepository.IcebergLoadState(
+                new TableRepository.IcebergTableState(
+                    tableId,
+                    DataSourceFormat.ICEBERG,
+                    TABLE_LOCATION + "/metadata/00001.metadata.json",
+                    TABLE_LOCATION),
+                storage));
+    HttpHeaders headers =
+        service.loadTable("cat", "ns", "tbl", Optional.empty(), heldETag).headers();
+    String etag = headers.get(HttpHeaderNames.ETAG);
+    assertThat(headers.get(HttpHeaderNames.STATUS))
+        .isEqualTo(Optional.of(etag).equals(heldETag) ? "304" : "200");
+    return etag;
+  }
+
+  @Test
+  public void loadTableOfStoredMetadataIcebergRejectsIsAServerError() {
+    when(tableRepository.getIcebergLoadState("cat", "ns", "tbl"))
+        .thenReturn(
+            new TableRepository.IcebergLoadState(
+                new TableRepository.IcebergTableState(
+                    UUID.randomUUID(),
+                    DataSourceFormat.ICEBERG,
+                    TABLE_LOCATION + "/metadata/00001-" + UUID.randomUUID() + ".metadata.json",
+                    TABLE_LOCATION),
+                Optional.empty()));
     // What Iceberg's metadata parser raises for a stored file whose snapshots are inconsistent.
     when(metadataService.readTableMetadata(any(), any()))
         .thenThrow(new ValidationException("Invalid snapshot"));

@@ -50,6 +50,8 @@ public class SdkIcebergCredentialMigrationTest extends SdkAccessControlBaseCRUDT
   protected FileOperations decorateFileOperations(FileOperations fileOperations) {
     FileOperations operations = spy(fileOperations);
     doReturn(CREDENTIAL_CONFIG).when(operations).getFileIOConfig(any(), any(), any());
+    // loadTable vends from the storage binding it read with the table.
+    doReturn(CREDENTIAL_CONFIG).when(operations).getFileIOConfig(any(), any(), any(), any());
     return operations;
   }
 

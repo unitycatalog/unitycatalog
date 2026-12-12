@@ -20,8 +20,9 @@ public class TableConfigService {
   }
 
   /**
-   * Builds credentials from the location persisted in the UC table DAO. Registration instead uses a
-   * validated metadata location and a checked credential snapshot.
+   * Builds credentials from the location persisted in the UC table DAO, looking up its external
+   * location and credential. A caller that already read those, as {@code loadTable} and
+   * registration do, uses the overload that takes them.
    *
    * @param credentialsEndpoint path of this table's loadCredentials endpoint, relative to the
    *     catalog URI, so a client can renew the credentials before they expire
@@ -35,15 +36,16 @@ public class TableConfigService {
   }
 
   /**
-   * Builds registration credentials before insertion, using the checked storage credential
-   * snapshot. The caller must validate the metadata-derived table location against its authorized
-   * boundary.
+   * Builds credentials from a location and credential the caller already read, without another
+   * lookup: {@code loadTable} reads them with the table, and registration checks them before
+   * insertion. Registration must also validate the metadata-derived table location against its
+   * authorized boundary.
    *
-   * @param tableLocation the table directory validated against the registration boundary
-   * @param privileges the storage privileges already authorized for registration
+   * @param tableLocation the table directory
+   * @param privileges the storage privileges already authorized for the caller
    * @param credentialsEndpoint the table's credential-renewal endpoint, relative to the catalog URI
-   * @param credential the checked location and credential, or empty for local storage or per-bucket
-   *     configuration
+   * @param credential the location and credential read by the caller, or empty for local storage or
+   *     per-bucket configuration
    * @return the client's FileIO configuration
    */
   public Map<String, String> getTableConfig(

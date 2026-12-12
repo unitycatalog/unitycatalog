@@ -36,6 +36,7 @@ import io.unitycatalog.server.persist.dao.SchemaInfoDAO;
 import io.unitycatalog.server.persist.dao.StagingTableDAO;
 import io.unitycatalog.server.persist.dao.TableInfoDAO;
 import io.unitycatalog.server.persist.utils.ExternalLocationUtils;
+import io.unitycatalog.server.persist.utils.ExternalLocationUtils.LocationBinding;
 import io.unitycatalog.server.persist.utils.ExternalLocationUtils.LocationCredential;
 import io.unitycatalog.server.persist.utils.ExternalLocationUtils.RegistrationStorage;
 import io.unitycatalog.server.persist.utils.PagedListingHelper;
@@ -103,6 +104,12 @@ public class TableRepository {
       DataSourceFormat dataSourceFormat,
       String metadataLocation,
       String storageLocation) {}
+
+  /**
+   * What an Iceberg {@code loadTable} answers from: the table, and the external location and
+   * credential that its client config is built from, all read from one snapshot.
+   */
+  public record IcebergLoadState(IcebergTableState table, Optional<LocationBinding> storage) {}
 
   /**
    * Retrieves the storage location for a table or staging table by its ID, plus the table type.
@@ -710,15 +717,41 @@ public class TableRepository {
         session -> {
           TableInfoDAO dao = findTableOrThrow(session, catalogName, schemaName, tableName);
           check.accept(dao);
-          DataSourceFormat dataSourceFormat =
-              dao.getDataSourceFormat() == null
-                  ? null
-                  : DataSourceFormat.fromValue(dao.getDataSourceFormat());
-          return new IcebergTableState(
-              dao.getId(), dataSourceFormat, dao.getIcebergMetadataLocation(), dao.getUrl());
+          return toIcebergTableState(dao);
         },
         "Failed to load Iceberg table state for " + fullName,
         /* readOnly= */ true);
+  }
+
+  private static IcebergTableState toIcebergTableState(TableInfoDAO dao) {
+    DataSourceFormat dataSourceFormat =
+        dao.getDataSourceFormat() == null
+            ? null
+            : DataSourceFormat.fromValue(dao.getDataSourceFormat());
+    return new IcebergTableState(
+        dao.getId(), dataSourceFormat, dao.getIcebergMetadataLocation(), dao.getUrl());
+  }
+
+  /**
+   * Reads a table for an Iceberg {@code loadTable}, with the storage binding its config is built
+   * from. Both come from one snapshot ({@link TransactionManager#snapshotIsolation}), so the
+   * response's tag and its config describe the same storage settings.
+   */
+  public IcebergLoadState getIcebergLoadState(
+      String catalogName, String schemaName, String tableName) {
+    String fullName = catalogName + "." + schemaName + "." + tableName;
+    return TransactionManager.executeWithTransaction(
+        sessionFactory,
+        session -> {
+          TableInfoDAO dao = findTableOrThrow(session, catalogName, schemaName, tableName);
+          return new IcebergLoadState(
+              toIcebergTableState(dao),
+              ExternalLocationUtils.getLocationBindingForPath(
+                  session, NormalizedURL.from(dao.getUrl())));
+        },
+        "Failed to load Iceberg table state for " + fullName,
+        /* readOnly= */ true,
+        Optional.of(TransactionManager.snapshotIsolation(sessionFactory)));
   }
 
   /**

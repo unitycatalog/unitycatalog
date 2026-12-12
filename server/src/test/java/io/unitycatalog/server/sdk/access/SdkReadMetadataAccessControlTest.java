@@ -109,6 +109,8 @@ public class SdkReadMetadataAccessControlTest extends SdkAccessControlBaseCRUDTe
     FileOperations operations = spy(fileOperations);
     // A credential leak must be visible even though the metadata files stay local.
     doReturn(CREDENTIAL_CONFIG).when(operations).getFileIOConfig(any(), any(), any());
+    // loadTable vends from the storage binding it read with the table.
+    doReturn(CREDENTIAL_CONFIG).when(operations).getFileIOConfig(any(), any(), any(), any());
     return operations;
   }
 
