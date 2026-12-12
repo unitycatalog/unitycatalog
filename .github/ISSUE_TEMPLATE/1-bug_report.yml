@@ -1,0 +1,69 @@
+name: Bug report
+description: Report something that does not work as documented
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        * Search the [open issues](https://github.com/unitycatalog/unitycatalog/issues) first; the issue may already be reported.
+        * **Possible security vulnerability?** Do not open an issue. [Report it privately](https://github.com/unitycatalog/unitycatalog/security/advisories/new) instead.
+        * Do not share passwords, tokens, credentials or private URLs.
+        * Title: `[Component] Short summary of the bug`, for example `[Server] Listing tables fails after a schema rename`.
+  - type: dropdown
+    attributes:
+      label: Component
+      description: Matches the title prefix; pick Other if none fits. Client is the Java client; Python is the Python client and the AI library.
+      options: [Server, Spark, Hadoop, Client, Python, UI, CLI, API, Helm, Docs, Build, Docker, Other]
+    validations:
+      required: true
+  - type: textarea
+    attributes:
+      label: Describe the bug
+      description: In one sentence, what is wrong.
+    validations:
+      required: true
+  - type: textarea
+    attributes:
+      label: Steps to reproduce
+      description: Commands, requests or code a maintainer can copy and run.
+      placeholder: |
+        1. Start the server with ...
+        2. Run `bin/uc table create ...`
+        3. See error ...
+    validations:
+      required: true
+  - type: textarea
+    attributes:
+      label: Actual behavior
+      description: What happened, with the output and the full error and stack trace.
+    validations:
+      required: true
+  - type: textarea
+    attributes:
+      label: Expected behavior
+      description: What you expected to happen instead.
+    validations:
+      required: true
+  - type: textarea
+    attributes:
+      label: Environment
+      description: Leave out anything that does not apply, or write N/A if nothing does.
+      placeholder: |
+        Unity Catalog version or commit: 0.x.y or commit SHA
+        Database: H2 / PostgreSQL / MySQL
+        Storage: local / S3 / S3-compatible / GCS / ADLS
+        Client or engine and version: Spark 4.x, Python client 0.x.y
+        OS and Java version: Ubuntu 24.04, JDK 17
+    validations:
+      required: true
+  - type: textarea
+    attributes:
+      label: Additional context
+      description: Anything else that helps, such as configuration (with secrets removed) or screenshots.
+  - type: checkboxes
+    attributes:
+      label: Willingness to contribute
+      description: Would you like to fix this bug? Comment `take` on the issue to be assigned it.
+      options:
+        - label: I can contribute a fix.
+        - label: I can contribute a fix with guidance from the community.
