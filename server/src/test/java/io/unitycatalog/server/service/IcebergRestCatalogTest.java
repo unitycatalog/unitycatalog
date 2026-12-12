@@ -2061,13 +2061,13 @@ public class IcebergRestCatalogTest extends BaseServerTest {
     clearInvocations(fileOperations);
     doThrow(new BaseException(ErrorCode.INTERNAL, "vending failed"))
         .when(fileOperations)
-        .getFileIOConfig(any(), any(), any());
+        .getFileIOConfig(any(), any(), any(), any());
     AggregatedHttpResponse notModified = conditionalGet(tablePath, etag);
     assertThat(notModified.status().code()).isEqualTo(304);
     assertThat(notModified.content().isEmpty()).isTrue();
     assertThat(notModified.headers().get(HttpHeaderNames.ETAG)).isEqualTo(etag);
-    verify(fileOperations, never()).getFileIOConfig(any(), any(), any());
-    doCallRealMethod().when(fileOperations).getFileIOConfig(any(), any(), any());
+    verify(fileOperations, never()).getFileIOConfig(any(), any(), any(), any());
+    doCallRealMethod().when(fileOperations).getFileIOConfig(any(), any(), any(), any());
 
     // The header may list several tags; ours being one of them is enough.
     assertThat(conditionalGet(tablePath, "W/\"0\", " + etag).status().code()).isEqualTo(304);
