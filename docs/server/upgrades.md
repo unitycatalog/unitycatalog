@@ -4,9 +4,16 @@ For other upgrade impacts across releases, see [Breaking changes and upgrade not
 
 Unity Catalog uses [Flyway](https://flywaydb.org/) to manage the schema of its database. Each
 release ships the schema steps it needs, and each step is applied once and recorded in the
-`uc_schema_history` table. The steps also create the tables of embedded OpenSharing, whose names
-start with `os_`, whether or not it is enabled. The `os_` prefix is reserved for them, like `uc_`:
-another table whose name starts with it stops the upgrade and the start.
+`uc_schema_history` table.
+
+Embedded OpenSharing's tables, whose names start with `os_`, have steps of their own, recorded in
+the `os_schema_history` table and numbered on their own. They run only where
+`server.opensharing.enabled` is set: `--upgrade-schema` and `--check-schema` then go through Unity
+Catalog's steps first, then OpenSharing's, and the server checks both when it starts. So sharing can
+be turned on at any release, by setting the property and running `--upgrade-schema` again. Turned
+off again, its tables stay, and nothing checks or uses them. Where it is enabled, the `os_` prefix
+is OpenSharing's, as `uc_` is Unity Catalog's: another table whose name starts with it stops the
+upgrade and the start.
 
 Hibernate no longer changes the schema. If your `etc/conf/hibernate.properties` still sets
 `hibernate.hbm2ddl.auto` (for example to `update`), the server ignores it and logs a warning. You can delete the
@@ -302,6 +309,12 @@ Messages that the server prints when it refuses to start, and that `--check-sche
 : The server refuses to start on a database without Unity Catalog tables, such as a new one. Run
   `bin/start-uc-server --upgrade-schema` with this release, then start the server.
 
+`The database has no OpenSharing schema yet (server.opensharing.enabled needs it). Set it up with bin/start-uc-server --upgrade-schema, then start the server.`
+: `server.opensharing.enabled` is set, but `--upgrade-schema` has not run since. Run it with the
+  same `server.properties` as the server, then start the server. The other messages below can name
+  OpenSharing's steps too: `--check-schema` and `--upgrade-schema` print `OpenSharing's schema:`
+  before them.
+
 `The database schema is at version <n>, and this release needs version <m>. Stop every server of the previous release, run bin/start-uc-server --upgrade-schema with this release, then start the server.`
 : The server refuses to start on a database that is not at its release's schema version: `none`
   for a database without schema history, such as one from the baseline release. Follow
@@ -359,9 +372,9 @@ Messages that the server prints when it refuses to start, and that `--check-sche
   end with a note that another table's index already has that name: on PostgreSQL and H2, index
   names are unique within a schema, so the step skipped Unity Catalog's index but is recorded as
   applied. Renaming the other index and running the command again does not create it; follow the
-  note: restore the backup (on a new install, drop the `uc_*` and `os_*` tables and
-  `uc_schema_history`), rename the other index or give Unity Catalog its own schema, then run the
-  command again.
+  note: restore the backup (on a new install, drop the `uc_*` tables and `uc_schema_history`, or
+  for an OpenSharing step the `os_*` tables and `os_schema_history`), rename the other index or give
+  Unity Catalog its own schema, then run the command again.
 
 `The database is in memory: the server sets it up itself when it starts, so there is nothing to upgrade.`
 : `--upgrade-schema` prints this and exits with 0 for an in-memory database, so a deployment that runs it

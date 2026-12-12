@@ -65,7 +65,12 @@ final class UpgradeTestUtils {
 
   /** Runs this build's steps up to {@code version} on {@code db}, as a new install does. */
   static void migrateTo(TestDatabase db, String version) {
-    new SchemaMigrator(db.dataSource())
+    migrateTo(db, SchemaTrack.UNITY_CATALOG, version);
+  }
+
+  /** Runs this build's steps of {@code track} up to {@code version} on {@code db}. */
+  static void migrateTo(TestDatabase db, SchemaTrack track, String version) {
+    new SchemaMigrator(db.dataSource(), track)
         .flyway()
         .baselineOnMigrate(true)
         .baselineVersion("0")
@@ -80,6 +85,11 @@ final class UpgradeTestUtils {
    * Flyway's parser split the step.
    */
   static Map<String, List<String>> sentStatements(TestDatabase db) {
+    return sentStatements(db, SchemaTrack.UNITY_CATALOG);
+  }
+
+  /** {@link #sentStatements(TestDatabase)} for {@code track}'s steps. */
+  static Map<String, List<String>> sentStatements(TestDatabase db, SchemaTrack track) {
     Map<String, List<String>> sent = new LinkedHashMap<>();
     AtomicReference<List<String>> step = new AtomicReference<>();
     Callback recorder =
@@ -121,7 +131,7 @@ final class UpgradeTestUtils {
               return sql;
             });
     // The server's own configuration, so the recorder sees the steps the server would run.
-    new SchemaMigrator(watched).flyway().callbacks(recorder).load().migrate();
+    new SchemaMigrator(watched, track).flyway().callbacks(recorder).load().migrate();
     return sent;
   }
 

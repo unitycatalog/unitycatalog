@@ -75,8 +75,14 @@ public class HibernateConfigurator implements AutoCloseable {
   private final Properties hibernateProperties;
   private final HikariDataSource dataSource;
 
+  /**
+   * Whether the session factory maps OpenSharing's entities, which server.opensharing.enabled
+   * needs.
+   */
+  private final boolean openSharingEnabled;
+
   public HibernateConfigurator(ServerProperties serverProperties) {
-    this(setupHibernateProperties(serverProperties));
+    this(setupHibernateProperties(serverProperties), serverProperties.isOpenSharingEnabled());
   }
 
   /**
@@ -84,13 +90,23 @@ public class HibernateConfigurator implements AutoCloseable {
    * properties (e.g. point at PostgreSQL via Testcontainers) before construction.
    */
   public HibernateConfigurator(Properties hibernateProperties) {
+    this(hibernateProperties, false);
+  }
+
+  /**
+   * {@link #HibernateConfigurator(Properties)}, also mapping OpenSharing's entities with {@code
+   * openSharingEnabled}. Their tables exist only where OpenSharing's schema steps ran.
+   */
+  public HibernateConfigurator(Properties hibernateProperties, boolean openSharingEnabled) {
+    this.openSharingEnabled = openSharingEnabled;
     requireSchemaFromConnection(hibernateProperties);
     requireNoSchemaChanges(settingsHibernateReads(hibernateProperties));
     requireNamedMemoryDatabase(hibernateProperties);
     this.hibernateProperties = hibernateProperties;
     this.dataSource = createDataSource(hibernateProperties);
     try {
-      this.sessionFactory = createSessionFactory(hibernateProperties, dataSource);
+      this.sessionFactory =
+          createSessionFactory(hibernateProperties, dataSource, openSharingEnabled);
     } catch (Throwable t) {
       dataSource.close();
       throw t;
@@ -282,7 +298,7 @@ public class HibernateConfigurator implements AutoCloseable {
   }
 
   private static SessionFactory createSessionFactory(
-      Properties hibernateProperties, HikariDataSource dataSource) {
+      Properties hibernateProperties, HikariDataSource dataSource, boolean openSharingEnabled) {
     try {
       Properties sessionFactoryProperties = new Properties();
       sessionFactoryProperties.putAll(hibernateProperties);
@@ -319,8 +335,9 @@ public class HibernateConfigurator implements AutoCloseable {
       configuration.addAnnotatedClass(DependencyDAO.class);
       configuration.addAnnotatedClass(StorageCleanupTaskDAO.class);
       configuration.addAnnotatedClass(TokenRevocationDAO.class);
-      // OpenSharing's tables (os_*) have schema steps like UC's own, enabled or not.
-      OpenSharing.entities().forEach(configuration::addAnnotatedClass);
+      if (openSharingEnabled) {
+        OpenSharing.entities().forEach(configuration::addAnnotatedClass);
+      }
 
       ServiceRegistry serviceRegistry =
           new StandardServiceRegistryBuilder().applySettings(configuration.getProperties()).build();

@@ -1,5 +1,6 @@
-    -- OpenSharing's tables, created on UC's database: see OpenSharing's V1 migration. One
-    -- statement per step, the tables in foreign-key order.
+    -- OpenSharing's tables, on UC's database where server.opensharing.enabled is set: the schema
+    -- of OpenSharing's own V1 migration, recorded in os_schema_history. One statement per step,
+    -- the tables in foreign-key order.
 
     create table if not exists os_shares (
         created_at datetime(6) not null,

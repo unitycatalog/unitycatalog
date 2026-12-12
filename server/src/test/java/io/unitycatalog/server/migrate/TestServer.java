@@ -51,12 +51,28 @@ final class TestServer implements AutoCloseable {
   /** The same, with the given Hibernate properties for {@code db}. */
   static TestServer start(
       TestDatabase db, Properties hibernateProperties, Path storageRoot, Path configurationFolder) {
+    return start(db, hibernateProperties, false, storageRoot, configurationFolder);
+  }
+
+  /** The same, with server.opensharing.enabled set to {@code openSharingEnabled}. */
+  static TestServer start(
+      TestDatabase db,
+      Properties hibernateProperties,
+      boolean openSharingEnabled,
+      Path storageRoot,
+      Path configurationFolder) {
     return start(
-        db.openHibernateConfigurator(hibernateProperties), storageRoot, configurationFolder);
+        db.openHibernateConfigurator(hibernateProperties, openSharingEnabled),
+        openSharingEnabled,
+        storageRoot,
+        configurationFolder);
   }
 
   private static TestServer start(
-      HibernateConfigurator configurator, Path storageRoot, Path configurationFolder) {
+      HibernateConfigurator configurator,
+      boolean openSharingEnabled,
+      Path storageRoot,
+      Path configurationFolder) {
     try {
       int port;
       try (ServerSocket socket = new ServerSocket(0)) {
@@ -67,6 +83,8 @@ final class TestServer implements AutoCloseable {
       properties.setProperty(Property.AUTHORIZATION_ENABLED.getKey(), "enable");
       properties.setProperty(Property.TABLE_STORAGE_ROOT.getKey(), storageRoot.toUri().toString());
       properties.setProperty(Property.EXTERNAL_LOCAL_ROOTS.getKey(), storageRoot.toString());
+      properties.setProperty(
+          Property.OPENSHARING_ENABLED.getKey(), String.valueOf(openSharingEnabled));
       UnityCatalogServer server =
           UnityCatalogServer.builder()
               .port(port)
