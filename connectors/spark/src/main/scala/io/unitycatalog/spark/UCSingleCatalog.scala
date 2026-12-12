@@ -271,14 +271,26 @@ class UCSingleCatalog
   override def tableExists(ident: Identifier): Boolean = {
     if (ident.namespace().isEmpty) {
       false
-    } else if (isDeltaOrIcebergPath(ident) || ident.namespace().length != 1) {
-      delegate.tableExists(ident)
-    } else if (!UCSingleCatalog.isAddressableTableName(ident)) {
+    } else if (!isDeltaOrIcebergPath(ident) && ident.namespace().length == 1 &&
+        !UCSingleCatalog.isAddressableTableName(ident)) {
       false
     } else {
-      delegate.tableExists(ident)
+      // With the Delta REST API on, `DeltaCatalog.tableExists` asks Delta's UC client, which also
+      // reports view rows, so recheck them the way `UCProxy.loadTable` does. This covers a schema
+      // named `delta` or `iceberg` too. A real path or nested name is not addressable, so
+      // `getUCTableLike` skips the call for it.
+      delegate.tableExists(ident) && !(deltaRestApiEnabled && isHiddenViewLike(ident))
     }
   }
+
+  /**
+   * True for a view-like row that the table surface does not load as a table on this Spark
+   * version. `tableExists` must be false for it: Spark's `DROP TABLE` otherwise calls `dropTable`,
+   * which returns false for such rows, and reports success without dropping anything instead of
+   * raising `WRONG_COMMAND_FOR_OBJECT_TYPE` or "table not found".
+   */
+  private def isHiddenViewLike(ident: Identifier): Boolean =
+    ucProxy.getUCTableLike(ident).exists(t => ucProxy.hideFromTableListing(t.getTableType))
 
   /** Matches DeltaCatalog's `hasDeltaNamespace` / `hasIcebergNamespace` path-table probe. */
   private def isDeltaOrIcebergPath(ident: Identifier): Boolean = {
@@ -1448,18 +1460,15 @@ private[spark] class UCProxy(
 
   override def dropTable(ident: Identifier): Boolean = {
     // Spark's `DROP TABLE` always lands in `TableCatalog.dropTable`, regardless of what kind
-    // of object actually sits at `ident`. `RelationCatalog` puts tables and views in a
-    // shared identifier namespace, and the spec requires `dropTable` to passive-filter
-    // view-like rows -- a `DROP TABLE <view>` must look like "nothing here" and return false
-    // rather than delete the view. (`dropView` is symmetric: returns false for a table.)
-    // We resolve the kind via UC `getTable` first so a view-like row never reaches
-    // `tablesApi.deleteTable`.
+    // of object actually sits at `ident`. We resolve the kind via UC `getTable` first so a
+    // view-like row never reaches `tablesApi.deleteTable`; the version-specific hook decides
+    // whether such a row is passively filtered (returns false) or rejected.
     val t = getUCTableLike(ident) match {
       case Some(t) => t
       case None => return false
     }
     if (UCViewTypes.isViewLikeTableType(t.getTableType)) {
-      return false
+      return dropViewLikeFromTableSurface(t)
     }
     // `deleteTable` returns the (empty) response body, not an HTTP status; a real failure throws
     // ApiException. Issue the delete for its side effect and report success.

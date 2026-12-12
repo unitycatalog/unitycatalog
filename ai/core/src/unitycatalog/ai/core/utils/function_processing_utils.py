@@ -505,6 +505,19 @@ def _parse_day_time_interval_literal(value: str) -> Optional[datetime.timedelta]
     return delta
 
 
+def _parse_decimal_default(type_name: Any, default_str: str) -> Optional[decimal.Decimal]:
+    # ast.literal_eval would read a DECIMAL default as a float and round away digits.
+    # type_name is a str enum in the OSS client and a plain Enum in the Databricks SDK.
+    if str(getattr(type_name, "value", type_name)).upper() != "DECIMAL":
+        return None
+    try:
+        parsed = decimal.Decimal(default_str)
+    except decimal.InvalidOperation:
+        return None
+    # NaN and Infinity fall through to the float parsing, so the finite check still rejects them.
+    return parsed if parsed.is_finite() else None
+
+
 @handle_pydantic_validation_errors
 def process_function_parameter_defaults(
     function_info: "FunctionInfo", parameters: Optional[dict[str, Any]] = None
@@ -558,6 +571,10 @@ def process_function_parameter_defaults(
                     # the form format_default_value writes for timedelta defaults;
                     # ast.literal_eval and json.loads cannot parse it.
                     defaults[param.name] = interval
+                elif (
+                    decimal_default := _parse_decimal_default(param.type_name, default_str)
+                ) is not None:
+                    defaults[param.name] = decimal_default
                 else:
                     try:
                         defaults[param.name] = ast.literal_eval(default_str)

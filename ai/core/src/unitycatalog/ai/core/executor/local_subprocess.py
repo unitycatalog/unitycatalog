@@ -1,5 +1,6 @@
 import ast
 import base64
+import decimal
 import json
 import logging
 import os
@@ -30,6 +31,9 @@ _logger = logging.getLogger(__name__)
 
 _MAX_STDERR_CHARS_IN_MESSAGE = 4096
 
+# Marks a Decimal in the result file, which the runner writes as JSON.
+DECIMAL_KEY = "__unitycatalog_decimal__"
+
 
 def _extract_function_name(function_source: str) -> str:
     """
@@ -57,7 +61,7 @@ def _generate_runner_script(
     function_source = dedent_code(function_source)
     function_name = _extract_function_name(function_source)
     script = f"""
-import sys, base64, cloudpickle, json, traceback, asyncio, os, types
+import sys, base64, cloudpickle, decimal, json, traceback, asyncio, os, types
 
 try:
     import resource
@@ -72,6 +76,12 @@ function_module.__file__ = FUNCTION_FILE
 sys.modules["__main__"] = function_module
 with open(FUNCTION_FILE, encoding="utf-8") as f:
     exec(compile(f.read(), FUNCTION_FILE, "exec"), function_module.__dict__)
+
+def encode_decimal(value):
+    # JSON has no exact decimal type; the parent restores the text as a Decimal.
+    if isinstance(value, decimal.Decimal):
+        return {{{DECIMAL_KEY!r}: str(value)}}
+    raise TypeError(f"Object of type {{type(value).__name__}} is not JSON serializable")
 
 def limit_resources():
     if resource is None:
@@ -96,7 +106,7 @@ def main():
             result = asyncio.run(result)
         if result is None:
             result = "{NO_OUTPUT_MESSAGE}"
-        output = json.dumps({{"success": True, "result": result}})
+        output = json.dumps({{"success": True, "result": result}}, default=encode_decimal)
     except Exception:
         output = json.dumps({{"success": False, "error": traceback.format_exc()}})
     with open(result_path, "w", encoding="utf-8") as f:
@@ -120,12 +130,26 @@ def _read_result(result_path: str) -> tuple[dict[str, Any] | None, str | None]:
             output = f.read()
         if not output:
             return None, None
-        result_data = json.loads(output)
+        result_data = json.loads(output, object_hook=_decode_decimal)
     except (OSError, ValueError, RecursionError) as e:
         return None, f"{type(e).__name__}: {e}"
     if not isinstance(result_data, dict):
         return None, f"expected a JSON object, got {type(result_data).__name__}"
     return result_data, None
+
+
+def _decode_decimal(obj: dict[str, Any]) -> Any:
+    # A function can return a dict that only looks like an encoded Decimal; leave it as is.
+    value = obj.get(DECIMAL_KEY)
+    if obj.keys() != {DECIMAL_KEY} or not isinstance(value, str):
+        return obj
+    with decimal.localcontext() as context:
+        # Without this trap, Decimal() returns NaN for text it cannot parse.
+        context.traps[decimal.InvalidOperation] = True
+        try:
+            return decimal.Decimal(value)
+        except decimal.InvalidOperation:
+            return obj
 
 
 def _stderr_tail(stderr: str) -> str:

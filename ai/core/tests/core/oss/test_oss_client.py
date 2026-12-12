@@ -1599,6 +1599,42 @@ async def test_execute_function_converts_default_arguments(local_execution_clien
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("type_text", "default"),
+    [
+        ("decimal(38,2)", "12345678901234567.89"),
+        ("decimal(38,18)", "0.123456789012345678"),
+        ("decimal(38,18)", "-1.000000000000000001"),
+    ],
+)
+async def test_execute_function_keeps_decimal_default_exact(
+    local_execution_client, type_text, default
+):
+    function_info = repr_arg_function_info("DECIMAL", type_text)
+    function_info.input_params.parameters[0].parameter_default = default
+    with serving_function(local_execution_client, function_info):
+        result = local_execution_client.execute_function(function_info.full_name, {})
+        async_result = await local_execution_client.execute_function_async(
+            function_info.full_name, {}
+        )
+
+    assert (result.error, result.value) == (None, repr(decimal.Decimal(default)))
+    assert async_result.value == repr(decimal.Decimal(default))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("default", ["NaN", "-Infinity", "sNaN"])
+async def test_execute_function_rejects_non_finite_decimal_default(local_execution_client, default):
+    function_info = repr_arg_function_info("DECIMAL", "decimal(10,2)")
+    function_info.input_params.parameters[0].parameter_default = default
+    with serving_function(local_execution_client, function_info):
+        with pytest.raises(ValueError, match="DECIMAL values must be finite"):
+            local_execution_client.execute_function(function_info.full_name, {})
+        with pytest.raises(ValueError, match="DECIMAL values must be finite"):
+            await local_execution_client.execute_function_async(function_info.full_name, {})
+
+
+@pytest.mark.asyncio
 async def test_create_function_long_name(uc_client):
     long_function_name = f"{CATALOG}.{SCHEMA}." + "a" * 256  # Function name exceeds typical limits
     routine_definition = "return x"
