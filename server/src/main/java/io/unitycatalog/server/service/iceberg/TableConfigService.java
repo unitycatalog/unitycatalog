@@ -20,8 +20,9 @@ public class TableConfigService {
   }
 
   /**
-   * Builds credentials from the location persisted in the UC table DAO. Registration instead uses a
-   * validated metadata location and a checked credential snapshot.
+   * Builds credentials from the location persisted in the UC table DAO, looking up its external
+   * location and credential. A caller that already read those, as {@code loadTable} and
+   * registration do, uses the overload that takes them.
    *
    * @param credentialsEndpoint path of this table's loadCredentials endpoint, relative to the
    *     catalog URI, so a client can renew the credentials before they expire

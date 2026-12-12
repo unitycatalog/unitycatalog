@@ -49,6 +49,7 @@ import io.unitycatalog.client.model.TableOperation;
 import io.unitycatalog.client.model.TableType;
 import io.unitycatalog.client.model.TemporaryCredentials;
 import io.unitycatalog.client.model.UpdateCredentialRequest;
+import io.unitycatalog.client.model.UpdateExternalLocation;
 import io.unitycatalog.client.model.VolumeInfo;
 import io.unitycatalog.client.model.VolumeOperation;
 import io.unitycatalog.client.model.VolumeType;
@@ -290,6 +291,26 @@ public class S3CompatibleCredentialVendingTest extends BaseCRUDTest {
     String rotated = reloaded.headers().get(HttpHeaderNames.ETAG);
     assertThat(rotated).isNotEqualTo(etag);
     assertThat(conditionalGet(http, tablePath, rotated).status().code()).isEqualTo(304);
+
+    // So does moving the location to another credential, even one with the same key pair, and
+    // the full response still carries a config for the storage.
+    credentialsApi.createCredential(
+        new CreateCredentialRequest()
+            .name("vending_credential_2")
+            .purpose(CredentialPurpose.STORAGE)
+            .s3CompatibleAccessKey(
+                new S3CompatibleAccessKeyRequest()
+                    .accessKeyId(storage.accessKeyId())
+                    .secretAccessKey(storage.secretAccessKey())
+                    .roleArn(storage.roleArn().orElse(null))));
+    new ExternalLocationsApi(apiClient)
+        .updateExternalLocation(
+            "vending_location",
+            new UpdateExternalLocation().credentialName("vending_credential_2"));
+    AggregatedHttpResponse moved = conditionalGet(http, tablePath, rotated);
+    assertThat(moved.status().code()).isEqualTo(200);
+    assertThat(moved.headers().get(HttpHeaderNames.ETAG)).isNotEqualTo(rotated);
+    assertIcebergConfig(icebergClient.loadTable(CATALOG_NAME, "iceberg", "iceberg_table").config());
   }
 
   private static AggregatedHttpResponse conditionalGet(

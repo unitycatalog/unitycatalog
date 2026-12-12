@@ -409,7 +409,10 @@ public class IcebergRestCatalogService extends AuthorizedService implements Regi
             state.metadataLocation(),
             refsOnly,
             credentialPrivileges,
-            loadState.storage().flatMap(LocationBinding::s3CompatibleStorageVersion));
+            // A caller that gets no credentials gets no storage settings either.
+            credentialPrivileges.isEmpty()
+                ? Optional.empty()
+                : loadState.storage().flatMap(LocationBinding::s3CompatibleStorageVersion));
     if (holdsETag(ifNoneMatch, etag)) {
       return HttpResult.of(ResponseHeaders.of(HttpStatus.NOT_MODIFIED, HttpHeaderNames.ETAG, etag));
     }
@@ -1227,8 +1230,9 @@ public class IcebergRestCatalogService extends AuthorizedService implements Regi
    * different bodies for the same version. Credential permissions are included because grants can
    * change the response without a metadata update. So are the settings of S3-compatible storage:
    * they are in the returned config and can change without a metadata update, and a client holding
-   * the tag has no other way to pick up a new endpoint or key pair. The tag is weak: it does not
-   * identify a byte-for-byte body.
+   * the tag has no other way to pick up a new endpoint or key pair. The region the server detects
+   * for that storage is not part of the tag, as finding it takes a request to the storage. The tag
+   * is weak: it does not identify a byte-for-byte body.
    *
    * @param s3CompatibleStorageVersion {@link LocationBinding#s3CompatibleStorageVersion} of the
    *     table's location

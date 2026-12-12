@@ -2163,7 +2163,11 @@ public class IcebergRestCatalogTest extends BaseServerTest {
               .build());
       tx.commit();
     }
-    assertThat(conditionalGet(tablePath, currentETag).status().code()).isNotEqualTo(304);
+    // The held tag no longer matches, so the load goes on past the tag check to the full
+    // response. Here that stops at this row's metadata file, which is not under the new path.
+    AggregatedHttpResponse retired = conditionalGet(tablePath, currentETag);
+    assertThat(retired.status().code()).isEqualTo(400);
+    assertThat(retired.contentUtf8()).contains("must be a subpath of the persisted table location");
   }
 
   /**

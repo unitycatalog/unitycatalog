@@ -492,7 +492,9 @@ public class ExternalLocationUtils {
      *     or STS endpoint); empty for other storage
      */
     public Optional<String> s3CompatibleStorageVersion() {
-      // A stored endpoint is what makes a location S3-compatible, with or without its credential.
+      // A stored endpoint is what makes a location S3-compatible, with or without its credential:
+      // ExternalLocationRepository.validateStorageKindKept keeps it in step with the credential's
+      // type, which is what vending goes by.
       return Optional.ofNullable(location.getEndpoint())
           .map(
               endpoint ->

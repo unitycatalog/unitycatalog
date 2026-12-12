@@ -1176,6 +1176,7 @@ public class ExternalLocationUtilsTest {
   @Test
   public void testS3CompatibleStorageVersionFollowsTheLocationAndItsCredential() {
     UUID credentialId = UUID.randomUUID();
+    UUID otherCredentialId = UUID.randomUUID();
     UUID locationId = UUID.randomUUID();
     session.beginTransaction();
     session.persist(
@@ -1238,9 +1239,27 @@ public class ExternalLocationUtilsTest {
             () ->
                 updateInTransaction(
                     ExternalLocationDAO.class, locationId, dao -> dao.setPathStyleAccess(false)),
+            // Another credential, even one with the same payload.
+            () ->
+                updateInTransaction(
+                    ExternalLocationDAO.class,
+                    locationId,
+                    dao -> {
+                      session.persist(
+                          CredentialDAO.builder()
+                              .id(otherCredentialId)
+                              .name("compat_other")
+                              .credentialType(CredentialDAO.CredentialType.S3_COMPATIBLE)
+                              .credential("{\"access_key_id\":\"key-2\"}")
+                              .purpose(CredentialPurpose.STORAGE)
+                              .createdAt(new Date())
+                              .build());
+                      dao.setCredentialId(otherCredentialId);
+                    }),
             // A location whose credential was force-deleted still has a version.
             () ->
-                updateInTransaction(CredentialDAO.class, credentialId, dao -> session.remove(dao)));
+                updateInTransaction(
+                    CredentialDAO.class, otherCredentialId, dao -> session.remove(dao)));
     for (Runnable change : changes) {
       change.run();
       String changed = storageVersion(table.toString()).orElseThrow();

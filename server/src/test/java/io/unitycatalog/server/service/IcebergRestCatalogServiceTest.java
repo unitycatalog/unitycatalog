@@ -962,6 +962,24 @@ public class IcebergRestCatalogServiceTest {
     when(serverProperties.getS3CompatibleStaticKeyVending())
         .thenReturn(S3CompatibleStaticKeyVending.ENDPOINT_ONLY);
     assertThat(loadTableETag(tableId, Optional.empty(), Optional.empty())).isEqualTo(other);
+
+    // A caller that gets no credentials gets no storage settings, so they are not in its tag.
+    when(serverProperties.isAuthorizationEnabled()).thenReturn(true);
+    when(serverProperties.isStrictPrivilegeChecksEnabled()).thenReturn(true);
+    when(keyMapper.mapResourceKeys(any()))
+        .thenReturn(
+            Map.of(
+                SecurableType.CATALOG, UUID.randomUUID(),
+                SecurableType.SCHEMA, UUID.randomUUID(),
+                SecurableType.METASTORE, UUID.randomUUID(),
+                SecurableType.TABLE, tableId));
+    String withoutCredentials = loadTableETag(tableId, storage, Optional.empty());
+    assertThat(
+            loadTableETag(
+                tableId,
+                s3CompatibleBinding("https://moved.example.com"),
+                Optional.of(withoutCredentials)))
+        .isEqualTo(withoutCredentials);
   }
 
   private static Optional<LocationBinding> s3CompatibleBinding(String endpoint) {
