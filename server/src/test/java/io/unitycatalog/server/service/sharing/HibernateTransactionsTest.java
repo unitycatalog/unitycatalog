@@ -27,7 +27,8 @@ public class HibernateTransactionsTest {
 
   @BeforeEach
   void setUp() {
-    transactions = new HibernateTransactions(db.sessionFactory());
+    transactions =
+        new HibernateTransactions(db.openSharingHibernateConfigurator().getSessionFactory());
   }
 
   @Test

@@ -11,7 +11,10 @@ import java.util.List;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
-/** Regression tests for {@code dev/check-migration-steps.sh}, covering both SQL and Java steps. */
+/**
+ * Regression tests for {@code dev/check-migration-steps.sh}, covering SQL and Java steps, and
+ * OpenSharing's steps, which are numbered on their own.
+ */
 class CheckMigrationStepsScriptTest {
 
   private static final Path SCRIPT = Path.of("dev/check-migration-steps.sh").toAbsolutePath();
@@ -19,6 +22,10 @@ class CheckMigrationStepsScriptTest {
   private static final String SQL_STEP = "server/src/main/resources/db/migration/h2/";
   private static final String EFFECTS = "server/src/main/resources/schema-effects/h2/";
   private static final String JAVA_DIR = "server/src/main/java/io/unitycatalog/server/migrate/";
+  private static final String OS_SQL_STEP =
+      "server/src/main/resources/db/migration-opensharing/h2/";
+  private static final String OS_EFFECTS =
+      "server/src/main/resources/schema-effects-opensharing/h2/";
 
   @TempDir Path repo;
 
@@ -102,6 +109,40 @@ class CheckMigrationStepsScriptTest {
     assertThat(r.exitCode()).isZero();
   }
 
+  /** OpenSharing's steps are numbered on their own, below Unity Catalog's. */
+  @Test
+  void acceptsAnOpenSharingStepAboveItsTracksSteps() throws Exception {
+    initBaseRepo();
+    write(OS_SQL_STEP + "V3__add_index.sql", "SELECT 1;\n");
+    write(OS_EFFECTS + "V3.txt", "+ index os_shares.idx_x unique=false column=x#1\n");
+    commit("add OpenSharing step");
+
+    Result r = runScript("base", "main");
+    assertThat(r.exitCode()).as(r.output()).isZero();
+  }
+
+  @Test
+  void refusesAnOpenSharingStepNotAboveItsTracksSteps() throws Exception {
+    initBaseRepo();
+    write(OS_SQL_STEP + "V2__out_of_order.sql", "SELECT 1;\n");
+    commit("add out-of-order OpenSharing step");
+
+    Result r = runScript("base", "main");
+    assertThat(r.exitCode()).isEqualTo(1);
+    assertThat(r.output()).contains("not above step 2, the highest of its track");
+  }
+
+  @Test
+  void refusesEditingAMergedOpenSharingStep() throws Exception {
+    initBaseRepo();
+    write(OS_SQL_STEP + "V1__create_shares.sql", "SELECT 2;\n");
+    commit("edit OpenSharing step");
+
+    Result r = runScript("base", "main");
+    assertThat(r.exitCode()).isEqualTo(1);
+    assertThat(r.output()).contains("V1__create_shares.sql");
+  }
+
   private void initBaseRepo() throws Exception {
     git("init", "-b", "main");
     git("config", "user.email", "test@example.com");
@@ -114,6 +155,10 @@ class CheckMigrationStepsScriptTest {
     write(EFFECTS + "V18.txt", "- check uc_functions a\n");
     write(SQL_STEP + "V20__later_sql.sql", "SELECT 1;\n");
     write(EFFECTS + "V20.txt", "+ check uc_functions b\n");
+    write(OS_SQL_STEP + "V1__create_shares.sql", "SELECT 1;\n");
+    write(OS_EFFECTS + "V1.txt", "+ table os_shares\n");
+    write(OS_SQL_STEP + "V2__create_recipients.sql", "SELECT 1;\n");
+    write(OS_EFFECTS + "V2.txt", "+ table os_recipients\n");
     commit("base");
     git("branch", "base");
   }
