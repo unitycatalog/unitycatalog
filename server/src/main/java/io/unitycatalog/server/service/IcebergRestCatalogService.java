@@ -718,6 +718,14 @@ public class IcebergRestCatalogService extends AuthorizedService implements Regi
             .storageLocation(committed.location())
             .properties(committed.properties());
     if (tableType == TableType.EXTERNAL) {
+      // Report a name conflict as such before the location check, which would otherwise reject a
+      // repeated create of the same table as an overlap with itself.
+      if (ucTableExists(catalog, namespace, name)) {
+        throw fromCommit
+            ? new CommitFailedException(
+                "Requirement failed: table already exists: %s.%s", namespace, name)
+            : new AlreadyExistsException("Table already exists: %s.%s", namespace, name);
+      }
       stagingTableRepository.validateExternalIcebergLocation(tableLocation);
     }
     metadataService.writeTableMetadata(committed, metadataLocation, tableLocation);

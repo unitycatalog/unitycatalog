@@ -1111,8 +1111,7 @@ public class TableRepository {
                 !storageLocation.isCloudStorageRoot(),
                 "External table storage location must include a non-empty path prefix: %s",
                 createTable.getStorageLocation());
-            ExternalLocationUtils.validateNotOverlapWithManagedStorage(session, storageLocation);
-            ExternalLocationUtils.validateNotOverlapWithRegisteredTables(session, storageLocation);
+            ExternalLocationUtils.validateExternalStorageAvailable(session, storageLocation);
             tableUUID = UUID.randomUUID();
           } else if (tableType == TableType.MANAGED) {
             storageLocation = NormalizedURL.from(createTable.getStorageLocation());

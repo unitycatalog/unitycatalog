@@ -753,8 +753,8 @@ public class ExternalLocationUtils {
           ErrorCode.INVALID_ARGUMENT, "Input path '" + url + "' overlaps with managed storage.");
     }
 
-    // volumes, committed tables, and models are already checked by KeyMapper. Uncommitted staging
-    // tables aren't yet.
+    // volumes, committed tables, and models are checked by validateNotOverlapWithDataSecurables.
+    // Uncommitted staging tables aren't yet.
     // In normal cases the staging tables are under catalogs or schemas so the above check already
     // makes sure the input url doesn't cover any staging tables or tables. However, because the
     // staging tables are not deleted synchronously when the catalog/schema is deleted, there can be
@@ -1266,6 +1266,69 @@ public class ExternalLocationUtils {
           ErrorCode.FAILED_PRECONDITION,
           "The metastore must be initialized before storage can be allocated.");
     }
+  }
+
+  /**
+   * Validates that a new external table or volume can claim a URL: it overlaps no managed storage,
+   * no registered table's directory, and no table, volume, or registered model.
+   *
+   * @param session the caller's Hibernate session, holding {@link #lockStorageAllocation}
+   * @param url the storage location to claim
+   * @throws BaseException with INVALID_ARGUMENT if the URL overlaps any of them
+   */
+  public static void validateExternalStorageAvailable(Session session, NormalizedURL url) {
+    validateNotOverlapWithManagedStorage(session, url);
+    validateNotOverlapWithRegisteredTables(session, url);
+    validateNotOverlapWithDataSecurables(session, url);
+  }
+
+  /**
+   * Validates that no table, volume, or registered model is stored at, above, or under a URL that a
+   * new external table or volume will claim. This holds whether or not authorization is enabled.
+   *
+   * @param session the caller's Hibernate session, holding {@link #lockStorageAllocation}
+   * @param url the storage location to claim
+   * @throws BaseException with INVALID_ARGUMENT if a data securable overlaps the URL
+   */
+  private static void validateNotOverlapWithDataSecurables(Session session, NormalizedURL url) {
+    validateNoDataSecurableOverlap(session, url, /* includeSubdir= */ true);
+  }
+
+  /**
+   * Validates that a catalog or schema storage root is not at or under a table, volume, or
+   * registered model, so that its managed storage cannot land inside their directories.
+   *
+   * @param session the caller's Hibernate session, holding {@link #lockStorageAllocation}
+   * @param storageRoot the storage root of the new catalog or schema
+   * @throws BaseException with INVALID_ARGUMENT if a data securable contains the storage root
+   */
+  public static void validateStorageRootNotInDataSecurable(
+      Session session, NormalizedURL storageRoot) {
+    validateNoDataSecurableOverlap(session, storageRoot, /* includeSubdir= */ false);
+  }
+
+  private static void validateNoDataSecurableOverlap(
+      Session session, NormalizedURL url, boolean includeSubdir) {
+    getAllEntityDAOsWithURLOverlap(
+            session,
+            url,
+            DATA_SECURABLE_TYPES,
+            /* limit= */ 1,
+            /* includeParent= */ true,
+            /* includeSelf= */ true,
+            includeSubdir)
+        .stream()
+        .findAny()
+        .ifPresent(
+            overlap -> {
+              throw new BaseException(
+                  ErrorCode.INVALID_ARGUMENT,
+                  "Input path '"
+                      + url
+                      + "' overlaps with an existing "
+                      + overlap.getLeft().toString().replace('_', ' ')
+                      + ".");
+            });
   }
 
   /** Prevents later creates from claiming an adopted directory, including after a drop. */

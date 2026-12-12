@@ -74,6 +74,7 @@ public class CatalogRepository {
         session -> {
           if (storageRoot != null) {
             ExternalLocationUtils.lockStorageAllocation(session);
+            ExternalLocationUtils.validateStorageRootNotInDataSecurable(session, storageRoot);
             ExternalLocationUtils.validateNotOverlapWithRegisteredTables(
                 session, NormalizedURL.from(catalogInfo.getStorageLocation()));
           }

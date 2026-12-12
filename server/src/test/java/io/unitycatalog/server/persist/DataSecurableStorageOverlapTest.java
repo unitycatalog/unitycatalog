@@ -1,0 +1,280 @@
+package io.unitycatalog.server.persist;
+
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+
+import com.linecorp.armeria.common.HttpMethod;
+import com.linecorp.armeria.common.HttpRequest;
+import com.linecorp.armeria.common.util.SafeCloseable;
+import com.linecorp.armeria.server.ServiceRequestContext;
+import io.unitycatalog.server.exception.BaseException;
+import io.unitycatalog.server.exception.ErrorCode;
+import io.unitycatalog.server.model.ColumnInfo;
+import io.unitycatalog.server.model.ColumnTypeName;
+import io.unitycatalog.server.model.CreateCatalog;
+import io.unitycatalog.server.model.CreateRegisteredModel;
+import io.unitycatalog.server.model.CreateSchema;
+import io.unitycatalog.server.model.CreateTable;
+import io.unitycatalog.server.model.CreateVolumeRequestContent;
+import io.unitycatalog.server.model.DataSourceFormat;
+import io.unitycatalog.server.model.TableType;
+import io.unitycatalog.server.model.VolumeType;
+import io.unitycatalog.server.testdatabase.TempDatabase;
+import io.unitycatalog.server.testdatabase.TestDatabase;
+import io.unitycatalog.server.utils.NormalizedURL;
+import io.unitycatalog.server.utils.ServerProperties;
+import java.util.List;
+import java.util.Optional;
+import java.util.Properties;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.function.Consumer;
+import java.util.stream.IntStream;
+import org.hibernate.SessionFactory;
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
+import org.junit.jupiter.params.provider.ValueSource;
+
+/**
+ * The repositories, not the authorization layer, keep tables, volumes, registered models and
+ * namespace storage roots from sharing storage, so the rule also holds when authorization is
+ * disabled.
+ */
+class DataSecurableStorageOverlapTest {
+  private static final String CATALOG = "catalog";
+  private static final String SCHEMA = "schema";
+  private static final String LOCATION = "s3://bucket/data/orders";
+  private static final String MODEL_STORAGE_ROOT = "s3://bucket/models";
+
+  @TempDatabase private TestDatabase testDatabase;
+  private Repositories repositories;
+  private SafeCloseable requestContext;
+  private int names;
+
+  @BeforeEach
+  void setUp() {
+    requestContext = ServiceRequestContext.of(HttpRequest.of(HttpMethod.POST, "/")).push();
+    Properties properties = new Properties();
+    properties.setProperty("server.env", "test");
+    properties.setProperty(
+        ServerProperties.Property.MODEL_STORAGE_ROOT.getKey(), MODEL_STORAGE_ROOT);
+    SessionFactory sessionFactory = testDatabase.sessionFactory();
+    repositories = new Repositories(sessionFactory, new ServerProperties(properties));
+    repositories.getMetastoreRepository().initMetastoreIfNeeded();
+    repositories.getCatalogRepository().addCatalog(new CreateCatalog().name(CATALOG));
+    repositories
+        .getSchemaRepository()
+        .createSchema(new CreateSchema().catalogName(CATALOG).name(SCHEMA));
+  }
+
+  @AfterEach
+  void tearDown() {
+    requestContext.close();
+  }
+
+  @ParameterizedTest
+  @CsvSource({
+    "table, table, s3://bucket/data/orders",
+    "table, table, s3://bucket/data/orders/date=2026-01-01",
+    "table, table, s3://bucket/data",
+    "table, volume, s3://bucket/data/orders",
+    "table, volume, s3://bucket/data/orders/files",
+    "table, volume, s3://bucket/data",
+    "volume, table, s3://bucket/data/orders",
+    "volume, table, s3://bucket/data/orders/t",
+    "volume, table, s3://bucket/data",
+    "volume, volume, s3://bucket/data/orders",
+    "volume, volume, s3://bucket/data/orders/v",
+    "volume, volume, s3://bucket/data",
+    "table, delta_table, s3://bucket/data/orders/t",
+    "table, iceberg_location, s3://bucket/data/orders/t",
+    "volume, iceberg_location, s3://bucket/data"
+  })
+  void externalStorageCannotOverlapAnotherDataSecurable(
+      String existing, String created, String location) {
+    create(existing).accept(LOCATION);
+
+    assertInvalidArgument(() -> create(created).accept(location));
+  }
+
+  @ParameterizedTest
+  @ValueSource(strings = {"table", "volume", "delta_table", "iceberg_location"})
+  void disjointAndSharedPrefixSiblingsAreAllowed(String created) {
+    create("table").accept(LOCATION);
+
+    create(created).accept("s3://bucket/data/orders_archive");
+    create(created).accept("s3://bucket/data/returns");
+  }
+
+  @ParameterizedTest
+  @ValueSource(strings = {LOCATION, LOCATION + "/managed"})
+  void namespaceStorageRootCannotBeInsideADataSecurable(String storageRoot) {
+    create("table").accept(LOCATION);
+
+    assertInvalidArgument(
+        () ->
+            repositories
+                .getCatalogRepository()
+                .addCatalog(new CreateCatalog().name("other").storageRoot(storageRoot)));
+    assertInvalidArgument(
+        () ->
+            repositories
+                .getSchemaRepository()
+                .createSchema(
+                    new CreateSchema()
+                        .catalogName(CATALOG)
+                        .name("other")
+                        .storageRoot(storageRoot)));
+  }
+
+  @ParameterizedTest
+  @ValueSource(strings = {"s3://bucket/data", "s3://bucket"})
+  void namespaceStorageRootCanBeAboveADataSecurable(String storageRoot) {
+    create("table").accept(LOCATION);
+    createModel();
+
+    repositories
+        .getCatalogRepository()
+        .addCatalog(new CreateCatalog().name("other").storageRoot(storageRoot));
+    repositories
+        .getSchemaRepository()
+        .createSchema(
+            new CreateSchema().catalogName(CATALOG).name("other").storageRoot(storageRoot));
+  }
+
+  // A model is stored under the managed storage prefix, which no external table or volume can
+  // be at or under, so only a location above it reaches the data securable check.
+  @ParameterizedTest
+  @CsvSource({
+    "table, s3://bucket/models",
+    "volume, s3://bucket/models",
+    "delta_table, s3://bucket/models",
+    "iceberg_location, s3://bucket/models"
+  })
+  void externalStorageCannotBeAboveARegisteredModel(String created, String location) {
+    createModel();
+
+    assertThatThrownBy(() -> create(created).accept(location))
+        .isInstanceOfSatisfying(
+            BaseException.class,
+            e -> assertThat(e.getErrorCode()).isEqualTo(ErrorCode.INVALID_ARGUMENT))
+        .hasMessageContaining("overlaps with an existing registered model.");
+  }
+
+  @Test
+  void concurrentOverlappingCreatesAdmitOnlyOne() throws Exception {
+    List<String> paths = List.of(LOCATION, LOCATION, LOCATION + "/x", "s3://bucket/data");
+    List<Consumer<String>> creates =
+        List.of(create("table"), create("volume"), create("table"), create("volume"));
+    ExecutorService pool = Executors.newFixedThreadPool(paths.size());
+    try {
+      CountDownLatch start = new CountDownLatch(1);
+      List<Future<Boolean>> results =
+          IntStream.range(0, paths.size())
+              .mapToObj(
+                  i ->
+                      pool.submit(
+                          () -> {
+                            start.await();
+                            try (SafeCloseable ignored =
+                                ServiceRequestContext.of(HttpRequest.of(HttpMethod.POST, "/"))
+                                    .push()) {
+                              creates.get(i).accept(paths.get(i));
+                              return true;
+                            } catch (BaseException e) {
+                              assertThat(e.getErrorCode()).isEqualTo(ErrorCode.INVALID_ARGUMENT);
+                              assertThat(e.getMessage()).contains("overlaps with an existing");
+                              return false;
+                            }
+                          }))
+              .toList();
+      start.countDown();
+      long created = 0;
+      for (Future<Boolean> result : results) {
+        created += result.get() ? 1 : 0;
+      }
+      assertThat(created).isEqualTo(1);
+    } finally {
+      pool.shutdownNow();
+    }
+  }
+
+  @Test
+  void droppedTableReleasesItsLocation() {
+    create("table").accept(LOCATION);
+    repositories.getTableRepository().deleteTable(CATALOG + "." + SCHEMA + ".t1");
+
+    create("table").accept(LOCATION);
+    assertThat(repositories.getTableRepository().getTable(CATALOG + "." + SCHEMA + ".t2"))
+        .satisfies(t -> assertThat(t.getStorageLocation()).isEqualTo(LOCATION));
+  }
+
+  private Consumer<String> create(String kind) {
+    String name = "t" + ++names;
+    return switch (kind) {
+      case "table" ->
+          location -> repositories.getTableRepository().createTable(table(name, location));
+      case "delta_table" ->
+          location ->
+              repositories
+                  .getTableRepository()
+                  .createTableForDelta(table(name, location), Optional.empty());
+      case "volume" ->
+          location ->
+              repositories
+                  .getVolumeRepository()
+                  .createVolume(
+                      new CreateVolumeRequestContent()
+                          .catalogName(CATALOG)
+                          .schemaName(SCHEMA)
+                          .name(name)
+                          .volumeType(VolumeType.EXTERNAL)
+                          .storageLocation(location));
+      case "iceberg_location" ->
+          location ->
+              repositories
+                  .getStagingTableRepository()
+                  .validateExternalIcebergLocation(NormalizedURL.from(location));
+      default -> throw new IllegalArgumentException(kind);
+    };
+  }
+
+  private void createModel() {
+    repositories
+        .getModelRepository()
+        .createRegisteredModel(
+            new CreateRegisteredModel().catalogName(CATALOG).schemaName(SCHEMA).name("model"));
+  }
+
+  private static CreateTable table(String name, String location) {
+    return new CreateTable()
+        .catalogName(CATALOG)
+        .schemaName(SCHEMA)
+        .name(name)
+        .tableType(TableType.EXTERNAL)
+        .dataSourceFormat(DataSourceFormat.DELTA)
+        .storageLocation(location)
+        .columns(
+            List.of(
+                new ColumnInfo()
+                    .name("id")
+                    .typeText("int")
+                    .typeName(ColumnTypeName.INT)
+                    .typeJson(
+                        "{\"name\":\"id\",\"type\":\"integer\",\"nullable\":true,\"metadata\":{}}")
+                    .position(0)));
+  }
+
+  private static void assertInvalidArgument(Runnable action) {
+    assertThatThrownBy(action::run)
+        .isInstanceOfSatisfying(
+            BaseException.class,
+            e -> assertThat(e.getErrorCode()).isEqualTo(ErrorCode.INVALID_ARGUMENT))
+        .hasMessageContaining("overlaps with an existing");
+  }
+}

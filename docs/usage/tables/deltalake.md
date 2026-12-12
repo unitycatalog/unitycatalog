@@ -117,11 +117,11 @@ This command has multiple parameters:
 | `full_name` | The full name of the table, which is a concatenation of the catalog name, schema name, and table name separated by dots (e.g., `catalog_name.schema_name.table_name`). |
 | `columns` | The columns of the table in SQL-like format "column_name column_data_type". Supported data types include `BOOLEAN, BYTE, SHORT, INT, LONG, FLOAT, DOUBLE, DATE, TIMESTAMP, TIMESTAMP_NTZ, STRING, BINARY, DECIMAL(p,s), GEOMETRY, GEOGRAPHY`. A bare `DECIMAL` means `DECIMAL(10,0)`. `GEOMETRY` and `GEOGRAPHY` take an optional CRS, and `GEOGRAPHY` an optional algorithm: `GEOMETRY(OGC:CRS84)`, `GEOGRAPHY(OGC:CRS84, spherical)` (see [Geospatial types](../cli.md#geospatial-types)). Separate multiple columns with a comma (e.g., "`id INT, price DECIMAL(10,2)`"). |
 | `format`| [Optional] The format of the data source. Supported values are DELTA, PARQUET, ORC, JSON, CSV, AVRO, and TEXT. If not specified the default format is DELTA. |
-| `storage_location` | The storage location associated with the table. It is a mandatory field for EXTERNAL tables. |
+| `storage_location` | The storage location associated with the table. It is a mandatory field for EXTERNAL tables. It must not be the same as, inside, or above the storage location of another table, volume, or registered model. |
 | `properties` | [Optional] The properties of the entity in JSON format (e.g., `'{"key1": "value1", "key2": "value2"}'`). Make sure to either escape the double quotes(") inside the properties string or just use single quotes(`''`) around the same. |
 
 Run the command below to create a new DELTA table with 2 columns: `some_numbers` and `some_letters`.
-You can get the storage location from the `STORAGE_LOCATION` field of your `bin/uc table get ...` call above.
+Use a separate storage directory, such as `/tmp/uc/test` below; do not reuse the existing table's location.
 
 ```sh
 bin/uc table create --full_name unity.default.test \
