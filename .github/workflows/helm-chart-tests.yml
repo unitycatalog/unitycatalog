@@ -380,6 +380,16 @@ jobs:
               f && /- name:/ {f = 0} f && /mountPath:/ {sub(/^ *mountPath: /, ""); print}' <<<"$server")"
             [ "$mount_path" = "$key_file" ]
           done
+          # The init container installs envsubst unless told not to, and either way stops when it has none.
+          for values in "" "--set server.deployment.initContainer.installPackages=null" "--set server.deployment.initContainer.installPackages=false"; do
+            init="$(helm template uc helm --show-only templates/server/deployment.yaml $values | sed -n '/^        - name: init$/,/^        - name: upgrade-schema$/p')"
+            if [ "$values" = "--set server.deployment.initContainer.installPackages=false" ]; then
+              ! grep -qF 'apk add' <<<"$init" || exit 1
+            else
+              grep -qE '^ *apk add --no-cache envsubst$' <<<"$init"
+            fi
+            grep -qF 'if ! command -v envsubst > /dev/null; then' <<<"$init"
+          done
 
       - name: Run the create-users job script against a stub server
         if: matrix.db == 'file'
