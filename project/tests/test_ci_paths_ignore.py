@@ -9,18 +9,30 @@ WORKFLOWS = Path(__file__).resolve().parents[2] / ".github" / "workflows"
 
 
 def ignore_lists(workflow: str) -> list:
-    """Every paths-ignore list in the workflow file, in order."""
+    """Every paths-ignore list in the workflow file, in order.
+
+    A list runs until the first line indented no deeper than its `paths-ignore:` key. Blank
+    lines and comments inside it are skipped, and any other line that is not a quoted
+    `- 'pattern'` or `- "pattern"` entry fails the check instead of being dropped.
+    """
     lists = []
     current = None
-    for line in (WORKFLOWS / workflow).read_text().splitlines():
-        entry = re.fullmatch(r"\s+- '(.+)'", line)
-        if line.strip() == "paths-ignore:":
+    key_indent = 0
+    for number, line in enumerate((WORKFLOWS / workflow).read_text().splitlines(), start=1):
+        stripped = line.strip()
+        indent = len(line) - len(line.lstrip())
+        if stripped == "paths-ignore:":
             current = []
+            key_indent = indent
             lists.append(current)
-        elif entry and current is not None:
-            current.append(entry.group(1))
-        else:
+        elif current is None or not stripped or stripped.startswith("#"):
+            continue
+        elif indent <= key_indent:
             current = None
+        else:
+            entry = re.fullmatch(r"- (?:'([^']+)'|\"([^\"]+)\")", stripped)
+            assert entry, f"{workflow}:{number}: unexpected paths-ignore entry: {stripped}"
+            current.append(entry.group(1) or entry.group(2))
     return lists
 
 
