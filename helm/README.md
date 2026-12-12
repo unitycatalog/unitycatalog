@@ -496,6 +496,34 @@ container as `UC_SERVER_CREDENTIAL_ENCRYPTION_KEY`. See
 </td>
 		</tr>
 		<tr>
+			<td>server.db.extraProperties</td>
+			<td>object</td>
+			<td><pre lang="">
+not set
+</pre>
+</td>
+			<td>Extra properties that will be added to hibernate.properties
+
+Example:
+```yaml
+extraProperties:
+  hibernate.hikari.maximumPoolSize: 20
+  hibernate.hikari.maxLifetime: 1800000
+```
+
+They come after the chart's own properties, so they override them, except the connection
+driver, URL, user (or username) and password, which come from `db.type` and the database's
+config. The server passes each `hibernate.hikari.*` property to its connection pool, so
+advanced ones such as `hibernate.hikari.dataSourceClassName` and
+`hibernate.hikari.dataSource.*` can change the database the server connects to. Setting
+this together with `overrideConfig` fails the render.
+
+Names and values must be printable ASCII without `$` or a backslash; a name cannot contain
+whitespace, `=` or `:`, or start with `#` or `!`, and a value cannot start with a space.
+Values are written to a ConfigMap, so keep secrets out of them.
+</td>
+		</tr>
+		<tr>
 			<td>server.db.fileConfig.persistence.accessModes</td>
 			<td>array</td>
 			<td><pre lang="json">

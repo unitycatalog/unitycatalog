@@ -42,6 +42,9 @@ gcs.jsonKeyFilePath.{{ $index }}={{ include "unitycatalog.server.gcsKeyFilePath"
 {{- end }}
 
 {{- define "unitycatalog.server.hibernateConfigTemplate" -}}
+{{- if and .Values.server.db.overrideConfig .Values.server.db.extraProperties }}
+{{- fail "server.db.extraProperties is not used with server.db.overrideConfig: put the properties in overrideConfig" }}
+{{- end }}
 {{- if .Values.server.db.overrideConfig -}}
 {{ .Values.server.db.overrideConfig }}
 {{- else if eq .Values.server.db.type "file" -}}
@@ -110,6 +113,28 @@ hibernate.archive.autodetection=class
 hibernate.use_sql_comments=true
 org.hibernate.SQL=INFO
 org.hibernate.type.descriptor.sql.BasicBinder=TRACE
+
+{{- range $key, $value := .Values.server.db.extraProperties }}
+{{- /* The server reads hibernate.connection.username before hibernate.connection.user. */}}
+{{- if has $key (list "hibernate.connection.driver_class" "hibernate.connection.url" "hibernate.connection.user" "hibernate.connection.username" "hibernate.connection.password") }}
+{{- fail (printf "server.db.extraProperties: %q is set by the chart: use server.db.type and the database's config, and passwordSecretName for the password" $key) }}
+{{- end }}
+{{- if not (has (kindOf $value) (list "string" "bool" "float64" "int64" "int")) }}
+{{- fail (printf "server.db.extraProperties: the value of %q must be a string, number or boolean: write a dotted property name as one key, not as nested maps" $key) }}
+{{- end }}
+{{- /*
+  The init container runs envsubst on the file, and the server reads it with Properties.load, which
+  decodes ISO-8859-1, drops a leading space in a value, and reads a line starting with # or ! as a comment.
+*/}}
+{{- if regexMatch "^$|^[#!]|[\\s=:$\\\\]|[^ -~]" $key }}
+{{- fail (printf "server.db.extraProperties: the name %q must not be empty or start with # or !, and must be printable ASCII without whitespace, =, :, $ or a backslash" $key) }}
+{{- end }}
+{{- if regexMatch "^ |[$\\\\]|[^ -~]" (toString $value) }}
+{{- fail (printf "server.db.extraProperties: the value of %q must not start with a space, and must be printable ASCII without $ or a backslash" $key) }}
+{{- end }}
+{{- /* A YAML number is a float64, which prints a large whole number as 1.8e+06; toJson prints 1800000. */}}
+{{ $key }}={{ if kindIs "float64" $value }}{{ toJson $value }}{{ else }}{{ $value }}{{ end }}
+{{- end }}
 {{- end }}
 
 {{- define "unitycatalog.server.log4j2ConfigTemplate" -}}
