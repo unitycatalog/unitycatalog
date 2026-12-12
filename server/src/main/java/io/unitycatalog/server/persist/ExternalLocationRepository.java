@@ -74,9 +74,9 @@ public class ExternalLocationRepository {
   /**
    * Checks that a location can be reached with its credential: an {@code s3_compatible_access_key}
    * credential reaches S3-compatible storage, so its locations must be {@code s3://} paths with the
-   * storage's endpoint; a {@code gcp_service_account_key} credential reaches Google Cloud Storage,
-   * so its locations must be {@code gs://} paths; and non-S3-compatible credentials' locations have
-   * neither an endpoint nor a path-style setting.
+   * storage's endpoint; a {@code gcp_service_account_key} or {@code gcp_server_identity} credential
+   * reaches Google Cloud Storage, so its locations must be {@code gs://} paths; and
+   * non-S3-compatible credentials' locations have neither an endpoint nor a path-style setting.
    *
    * @param url the location URL
    * @param endpoint the location's endpoint, or null if it has none
@@ -104,12 +104,16 @@ public class ExternalLocationRepository {
           "Storage credential '%s' is not an s3_compatible_access_key credential, so its external"
               + " locations have no endpoint or path_style_access.",
           credentialDAO.getName());
-      if (credentialDAO.getCredentialType() == CredentialType.GCP_SERVICE_ACCOUNT_KEY) {
+      if (credentialDAO.getCredentialType() == CredentialType.GCP_SERVICE_ACCOUNT_KEY
+          || credentialDAO.getCredentialType() == CredentialType.GCP_SERVER_IDENTITY) {
         ValidationUtils.checkArgument(
             NormalizedURL.isGsPath(url),
-            "Storage credential '%s' is a gcp_service_account_key credential, so its external"
-                + " locations must be gs:// paths: %s",
+            "Storage credential '%s' is a %s credential, so its external locations must be gs://"
+                + " paths: %s",
             credentialDAO.getName(),
+            credentialDAO.getCredentialType() == CredentialType.GCP_SERVICE_ACCOUNT_KEY
+                ? "gcp_service_account_key"
+                : "gcp_server_identity",
             url);
       }
       return;

@@ -537,7 +537,7 @@ public class PermissionService implements UnityCatalogRestService {
           case VOLUME -> volumeRepository.getVolume(name).getVolumeId();
           case REGISTERED_MODEL -> modelRepository.getRegisteredModel(name).getId();
           case EXTERNAL_LOCATION -> externalLocationRepository.getExternalLocation(name).getId();
-          case CREDENTIAL -> credentialRepository.getCredential(name).getId();
+          case CREDENTIAL -> credentialRepository.getCredentialId(name);
           default ->
               throw new BaseException(ErrorCode.FAILED_PRECONDITION, "Unknown resource type");
         };
