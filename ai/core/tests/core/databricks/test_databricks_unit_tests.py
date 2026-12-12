@@ -3,7 +3,7 @@ import json
 import logging
 import os
 import re
-from decimal import Decimal
+from decimal import Decimal, ExtendedContext, localcontext
 from typing import Dict, List, Union
 from unittest.mock import MagicMock, patch
 
@@ -1286,6 +1286,122 @@ def test_execute_function_with_warehouse_failed_state(mock_workspace_client, moc
 
     assert result.error is not None
     assert "RUNTIME_ERROR" in result.error
+
+
+EXACT_DECIMALS = [
+    ("decimal(38,2)", "12345678901234567.89"),
+    ("decimal(38,18)", "1E-18"),
+    ("decimal(38,18)", "-0.000000000000000001"),
+]
+
+
+def decimal_function_info(type_text: str, default: str | None = None) -> FunctionInfo:
+    function_info = generate_function_info_with_params(
+        {"amount": (type_text, type_text)}, routine_definition="return str(amount)"
+    )
+    function_info.input_params.parameters[0].parameter_default = default
+    return function_info
+
+
+@pytest.mark.parametrize(("type_text", "value"), EXACT_DECIMALS)
+def test_execute_function_with_warehouse_sends_exact_decimal(
+    mock_workspace_client, type_text, value
+):
+    from databricks.sdk.service.sql import StatementState
+
+    mock_response = MagicMock()
+    mock_response.status.state = StatementState.SUCCEEDED
+    mock_response.result.data_array = [["ok"]]
+    mock_workspace_client.statement_execution.execute_statement.return_value = mock_response
+    client = DatabricksFunctionClient(client=mock_workspace_client, warehouse_id="wh-1")
+    client.get_function = MagicMock(return_value=decimal_function_info(type_text))
+
+    client.execute_function("catalog.schema.test", {"amount": Decimal(value)})
+
+    parameters = mock_workspace_client.statement_execution.execute_statement.call_args.kwargs[
+        "parameters"
+    ]
+    amount = next(p for p in parameters if p.name == "amount")
+    assert (Decimal(amount.value), amount.type) == (Decimal(value), type_text)
+    assert "E" not in amount.value.upper()
+
+
+@pytest.mark.parametrize(
+    ("type_text", "value"),
+    [
+        *EXACT_DECIMALS,
+        # More digits than Spark's maximum precision of 38, though the value fits the parameter.
+        ("decimal(10,2)", "1." + "0" * 38),
+        ("decimal(10,2)", str(Decimal(0.1))),
+    ],
+)
+def test_execute_function_with_serverless_sends_exact_decimal(
+    mock_workspace_client, mock_spark_session, type_text, value
+):
+    mock_spark_session.sql.return_value.collect.return_value = [["ok"]]
+    client = DatabricksFunctionClient(client=mock_workspace_client)
+    client.set_spark_session = MagicMock()
+    client.spark = mock_spark_session
+    client.get_function = MagicMock(return_value=decimal_function_info(type_text))
+
+    client.execute_function("catalog.schema.test", {"amount": Decimal(value)})
+
+    sql_query = mock_spark_session.sql.call_args.kwargs["sqlQuery"]
+    sent = mock_spark_session.sql.call_args.kwargs["args"]["amount"]
+    assert f"CAST(:amount AS {type_text})" in sql_query
+    assert Decimal(sent) == Decimal(value)
+    assert "E" not in sent.upper()
+
+
+@pytest.mark.parametrize(("type_text", "value"), EXACT_DECIMALS)
+def test_execute_function_with_local_uses_exact_decimal_default(type_text, value):
+    client = DatabricksFunctionClient(client=MagicMock(), execution_mode="local")
+    client.get_function = MagicMock(return_value=decimal_function_info(type_text, default=value))
+
+    result = client.execute_function("catalog.schema.test", {})
+
+    assert (result.error, result.value) == (None, str(Decimal(value)))
+
+
+@pytest.mark.parametrize(
+    ("routine_definition", "expected"),
+    [
+        ("return amount", Decimal("12345678901234567.89")),
+        ("return {'total': [amount]}", {"total": [Decimal("12345678901234567.89")]}),
+    ],
+)
+def test_execute_function_with_local_returns_decimal_default(routine_definition, expected):
+    function_info = decimal_function_info("decimal(38,2)", default="12345678901234567.89")
+    function_info.routine_definition = routine_definition
+    client = DatabricksFunctionClient(client=MagicMock(), execution_mode="local")
+    client.get_function = MagicMock(return_value=function_info)
+
+    result = client.execute_function("catalog.schema.test", {})
+
+    assert (result.error, result.value) == (None, expected)
+    assert str(result.value) == str(expected)
+
+
+@pytest.mark.parametrize(
+    "returned",
+    [
+        {"__unitycatalog_decimal__": "abc"},
+        {"__unitycatalog_decimal__": None},
+        {"__unitycatalog_decimal__": 1},
+        {"__unitycatalog_decimal__": "1", "other": 2},
+    ],
+)
+def test_execute_function_with_local_returns_undecodable_decimal_marker_unchanged(returned):
+    function_info = decimal_function_info("decimal(38,2)", default="1")
+    function_info.routine_definition = f"return {returned!r}"
+    client = DatabricksFunctionClient(client=MagicMock(), execution_mode="local")
+    client.get_function = MagicMock(return_value=function_info)
+
+    # Without the InvalidOperation trap, Decimal() returns NaN for text it cannot parse.
+    with localcontext(ExtendedContext):
+        result = client.execute_function("catalog.schema.test", {})
+
+    assert (result.error, result.value) == (None, returned)
 
 
 def test_to_dict_includes_warehouse_id(mock_workspace_client, mock_spark_session):
