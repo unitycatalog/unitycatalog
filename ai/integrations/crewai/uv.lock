@@ -5695,7 +5695,7 @@ wheels = [
 
 [[package]]
 name = "unitycatalog-ai"
-version = "0.4.1"
+version = "0.9.0.dev0"
 source = { editable = "../../core" }
 dependencies = [
     { name = "cloudpickle" },
@@ -5774,7 +5774,7 @@ wheels = [
 
 [[package]]
 name = "unitycatalog-crewai"
-version = "0.4.0"
+version = "0.9.0.dev0"
 source = { editable = "." }
 dependencies = [
     { name = "crewai" },

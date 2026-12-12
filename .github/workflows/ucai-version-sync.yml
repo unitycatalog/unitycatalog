@@ -1,0 +1,53 @@
+name: UCAI Version Sync
+
+on:
+  push:
+    branches:
+      - main
+      - branch-*
+    paths:
+      - ai/**
+      - clients/python/build/**
+      - version.sbt
+      - .github/workflows/ucai-*.yml
+  pull_request:
+    paths:
+      - ai/**
+      - clients/python/build/**
+      - version.sbt
+      - .github/workflows/ucai-*.yml
+
+permissions:
+  contents: read
+
+env:
+  UV_EXCLUDE_NEWER: "2026-03-10T00:00:00Z"
+
+jobs:
+  version_sync:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Check out code
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+      - name: Set up Python
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: '3.10'
+      - name: Install uv
+        run: bash "$GITHUB_WORKSPACE/.github/scripts/install-uv.sh"
+      - name: Synchronize the AI package versions with version.sbt
+        run: bash clients/python/build/update-python-versions.sh --include-ai
+      - name: Check the synchronized files are committed
+        run: git diff --exit-code
+      - name: Check the AI package lock files are up to date
+        run: |
+          for package in ai/core ai/integrations/*/; do
+            # The OpenAI lock was resolved with a relative exclude-newer span, so the pinned
+            # exclude-newer date above would re-resolve it to older versions.
+            if [[ "$package" == "ai/integrations/openai/" ]]; then
+              continue
+            fi
+            echo "Checking $package"
+            (cd "$package" && uv lock --check)
+          done
