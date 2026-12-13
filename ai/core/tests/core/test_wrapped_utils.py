@@ -666,6 +666,35 @@ class BoundNameConverter:
     def from_loop(self, value) -> loop_type:
         return value
 
+    if if_header_type := int:
+
+        @converts_to_return_type
+        def from_if_header(self, value) -> if_header_type:
+            return value
+
+    while while_header_type := int:
+
+        @converts_to_return_type
+        def from_while_header(self, value) -> while_header_type:
+            return value
+
+        break
+    match match_subject_type := int:
+        case _:
+
+            @converts_to_return_type
+            def from_match_subject(self, value) -> match_subject_type:
+                return value
+
+    match 0:
+        case _ if match_guard_type := int:
+
+            @converts_to_return_type
+            def from_match_guard(self, value) -> match_guard_type:
+                return value
+
+    annotated: type(annotated) = 0
+
     @converts_to_return_type
     def from_lambda(self, value) -> (lambda t: t)(int):
         return value
@@ -684,7 +713,12 @@ def convert_with_bound_names(text: str) -> list:
     """
     c = BoundNameConverter()
     methods = (c.from_loop_else, c.from_try_else, c.from_with, c.from_if, c.from_loop)
-    return [method(text) for method in (*methods, c.from_lambda, c.from_comprehension)]
+    headers = (c.from_if_header, c.from_while_header, c.from_match_subject, c.from_match_guard)
+    annotated = BoundNameConverter.__annotations__["annotated"]
+    return [
+        method(text)
+        for method in (*methods, *headers, c.from_lambda, c.from_comprehension, annotated)
+    ]
 
 
 def test_annotations_using_names_bound_in_the_class_stay_real_types():
@@ -695,7 +729,7 @@ def test_annotations_using_names_bound_in_the_class_stay_real_types():
         "'"
         not in generate_wrapped_function_info(convert_with_bound_names, helpers).routine_definition
     )
-    assert _run_stored_bodies(convert_with_bound_names, helpers, "7") == [[7] * 7] * 2
+    assert _run_stored_bodies(convert_with_bound_names, helpers, "7") == [[7] * 12] * 2
 
 
 def list_length(values: list[int]) -> int:
@@ -714,8 +748,70 @@ def shadows_list(values: list) -> int:
     return result + len(list)
 
 
-def test_built_in_names_that_the_primary_assigns_are_quoted():
-    body = generate_wrapped_function_info(shadows_list, [list_length]).routine_definition
+def shadows_list_in_handler(values: list) -> int:
+    """
+    Calls a helper annotated with `list`, and then names an `except` clause `list`.
+
+    Args:
+        values: The values to count.
+    """
+    result = list_length(values)
+    try:
+        raise ValueError
+    except ValueError as list:  # noqa: A001
+        return result + len(str(list)) + 1
+
+
+def shadows_list_with_annotation(values: list) -> int:
+    """
+    Calls a helper annotated with `list`, and declares `list` without a value.
+
+    Args:
+        values: The values to count.
+    """
+    result = list_length(values)
+    list: type  # noqa: A001
+    return result + 1
+
+
+def shadows_list_with_del(values: list) -> int:
+    """
+    Calls a helper annotated with `list`, and deletes `list` on a path that does not run.
+
+    Args:
+        values: The values to count.
+    """
+    result = list_length(values)
+    if not values:
+        del list  # noqa: F821
+    return result + 1
+
+
+@pytest.mark.parametrize(
+    "primary",
+    [shadows_list, shadows_list_in_handler, shadows_list_with_annotation, shadows_list_with_del],
+)
+def test_built_in_names_that_the_primary_makes_local_are_quoted(primary):
+    body = generate_wrapped_function_info(primary, [list_length]).routine_definition
 
     assert "def list_length(values: 'list[int]') -> int:" in body
-    assert _run_stored_bodies(shadows_list, [list_length], [1, 2]) == [3, 3]
+    assert _run_stored_bodies(primary, [list_length], [1, 2]) == [3, 3]
+
+
+def declares_list_global(values: list) -> int:
+    """
+    Calls a helper annotated with `list` from a body that declares `list` global.
+
+    Args:
+        values: The values to count.
+    """
+    global list
+    if not values:
+        list = None  # noqa: A001
+    return list_length(values)
+
+
+def test_built_in_names_that_the_primary_declares_global_are_not_quoted():
+    body = generate_wrapped_function_info(declares_list_global, [list_length]).routine_definition
+
+    assert "def list_length(values: list[int]) -> int:" in body

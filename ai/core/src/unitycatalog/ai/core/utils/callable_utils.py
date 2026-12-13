@@ -257,6 +257,33 @@ def _bound_names(statement: ast.stmt) -> set[str]:
     return names
 
 
+def _local_names(statements: list[ast.stmt]) -> set[str]:
+    """
+    Returns the names that a function body with `statements` makes local: those it binds,
+    including `except` clause names, annotation targets without a value and `del` targets,
+    minus those it declares `global` or `nonlocal`.
+    """
+    names = set()
+    declared = set()
+    nodes = list(statements)
+    while nodes:
+        node = nodes.pop()
+        if isinstance(node, (*_FUNCTION_DEFINITIONS, ast.ClassDef, ast.Import, ast.ImportFrom)):
+            names |= _bound_names(node)
+        elif isinstance(node, (ast.Global, ast.Nonlocal)):
+            declared.update(node.names)
+        elif isinstance(node, ast.excepthandler):
+            names |= {node.name} if node.name else set()
+            nodes += node.body
+        elif isinstance(node, ast.pattern):
+            names |= _capture_names(node)
+        elif isinstance(node, ast.Name) and isinstance(node.ctx, (ast.Store, ast.Del)):
+            names.add(node.id)
+        elif not isinstance(node, _EXPRESSION_SCOPES):
+            nodes += ast.iter_child_nodes(node)
+    return names - declared
+
+
 def _stored_names(target: Optional[ast.expr]) -> set[str]:
     if target is None:
         return set()
@@ -267,15 +294,39 @@ def _stored_names(target: Optional[ast.expr]) -> set[str]:
     }
 
 
+def _walrus_names(node: Optional[ast.AST]) -> set[str]:
+    if node is None or isinstance(node, _EXPRESSION_SCOPES):
+        return set()
+    if isinstance(node, ast.NamedExpr):
+        return _stored_names(node.target) | _walrus_names(node.value)
+    return set().union(*map(_walrus_names, ast.iter_child_nodes(node)))
+
+
+def _header_expressions(statement: ast.stmt) -> list[ast.expr]:
+    if isinstance(statement, (ast.If, ast.While)):
+        return [statement.test]
+    if isinstance(statement, (ast.For, ast.AsyncFor)):
+        return [statement.iter]
+    if isinstance(statement, (ast.With, ast.AsyncWith)):
+        return [item.context_expr for item in statement.items]
+    if isinstance(statement, ast.Match):
+        return [statement.subject]
+    return []
+
+
 def _header_names(statement: ast.stmt) -> set[str]:
     """
-    Returns the names that the header of a `for` or `with` statement binds before its body runs.
+    Returns the names that the header of an `if`, `while`, `for`, `with` or `match` statement
+    binds before its blocks run: its walruses, and the targets of a `for` or `with`.
     """
+    names = set().union(*map(_walrus_names, _header_expressions(statement)))
     if isinstance(statement, (ast.For, ast.AsyncFor)):
-        return _stored_names(statement.target)
+        return names | _stored_names(statement.target)
     if isinstance(statement, (ast.With, ast.AsyncWith)):
-        return {name for item in statement.items for name in _stored_names(item.optional_vars)}
-    return set()
+        return names | {
+            name for item in statement.items for name in _stored_names(item.optional_vars)
+        }
+    return names
 
 
 def _capture_names(pattern: ast.pattern) -> set[str]:
@@ -356,11 +407,13 @@ def _annotations_to_quote(
             outer = (function_names if in_class else names) | _type_parameter_names(statement)
             found += _annotations_to_quote(statement.body, outer, outer, in_class=True)
         elif isinstance(statement, ast.AnnAssign):
-            if in_class and _uses_missing_name(statement.annotation, names):
+            # With a value, Python stores the target before it evaluates the annotation.
+            bound = _stored_names(statement.target) if statement.value is not None else set()
+            if in_class and _uses_missing_name(statement.annotation, names | bound):
                 found.append(statement.annotation)
         else:
-            # Each block with the names that may be bound before it runs besides `names`: a `for`
-            # or `with` target, an `except` clause's name, or a case pattern's captures. The blocks
+            # Each block with the names that may be bound before it runs besides `names`: those of
+            # the header, an `except` clause's name, or a case pattern's captures and guard. The blocks
             # of a `try`, `for` or `while` statement run one after another, so each also sees the
             # names the blocks before it may bind, and a `for` target counts in the `else` block.
             header = _header_names(statement)
@@ -371,7 +424,7 @@ def _annotations_to_quote(
             ]
             blocks += [(getattr(statement, field, []), header) for field in ("orelse", "finalbody")]
             blocks += [
-                (case.body, _capture_names(case.pattern))
+                (case.body, header | _capture_names(case.pattern) | _walrus_names(case.guard))
                 for case in getattr(statement, "cases", [])
             ]
             sequential = not isinstance(statement, (ast.If, ast.Match))
@@ -492,7 +545,7 @@ def inline_wrapped_functions(
     imports = _leading_imports(body)
     imported = {name for statement in imports for name in _bound_names(statement)}
     try:
-        assigned = {name for statement in ast.parse(body).body for name in _bound_names(statement)}
+        assigned = _local_names(ast.parse(body).body)
     except SyntaxError:
         assigned = set()
     helpers = extract_wrapped_functions(
