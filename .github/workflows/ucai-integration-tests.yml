@@ -7,10 +7,20 @@ on:
     paths:
       - ai/integrations/**
       - .github/workflows/ucai-integration-tests.yml
+      - api/**
+      - clients/python/**
+      - build.sbt
+      - project/**
+      - version.sbt
   pull_request:
     paths:
       - ai/integrations/**
       - .github/workflows/ucai-integration-tests.yml
+      - api/**
+      - clients/python/**
+      - build.sbt
+      - project/**
+      - version.sbt
 
 permissions:
   contents: read

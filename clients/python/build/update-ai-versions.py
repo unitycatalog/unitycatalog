@@ -5,12 +5,12 @@ import sys
 from pathlib import Path
 
 
-def replace_once(path, pattern, replacement):
-    text = path.read_text()
+def replace_once(path, text, pattern, replacement):
+    """Returns text with the one match of pattern replaced, without writing anything."""
     updated, count = re.subn(pattern, replacement, text, flags=re.MULTILINE)
     if count != 1:
         raise ValueError(f"Expected one match in {path}, found {count}")
-    path.write_text(updated)
+    return updated
 
 
 def parse_version(version):
@@ -33,15 +33,14 @@ def main(version):
         *sorted(p.parent for p in (ai_dir / "integrations").glob("*/pyproject.toml")),
     ]
 
+    # Compute every edit first, so a failure leaves the checkout untouched.
+    edits = {}
     for package in packages:
         pyproject = package / "pyproject.toml"
         text = pyproject.read_text()
         name = re.search(r'^name = "([^"]+)"$', text, re.MULTILINE).group(1)
-        replace_once(pyproject, r'^version = "[^"]+"$', f'version = "{version}"')
-        version_file = package / "src" / "unitycatalog" / "ai" / package.name / "version.py"
-        replace_once(version_file, r'^VERSION = "[^"]+"$', f'VERSION = "{version}"')
+        text = replace_once(pyproject, text, r'^version = "[^"]+"$', f'version = "{version}"')
         dependency = "unitycatalog-client" if package.name == "core" else "unitycatalog-ai"
-        text = pyproject.read_text()
         text, count = re.subn(
             rf"({dependency}(?:\[[^]]+\])?)>=[^,\"]+,\s*<[^\"]+",
             lambda m: f"{m[1]}>={version},<{upper_bound}",
@@ -49,15 +48,25 @@ def main(version):
         )
         if count == 0:
             raise ValueError(f"No {dependency} dependency in {pyproject}")
-        pyproject.write_text(text)
+        edits[pyproject] = text
+        version_file = package / "src" / "unitycatalog" / "ai" / package.name / "version.py"
+        edits[version_file] = replace_once(
+            version_file, version_file.read_text(), r'^VERSION = "[^"]+"$', f'VERSION = "{version}"'
+        )
         # Local project versions change without changing the dependency resolution.
         lock = package / "uv.lock"
+        text = lock.read_text()
         for locked_name in {name, "unitycatalog-ai", "unitycatalog-client"}:
-            replace_once(
+            text = replace_once(
                 lock,
+                text,
                 rf'(^name = "{re.escape(locked_name)}"\nversion = ")[^"]+("$)',
                 rf"\g<1>{version}\g<2>",
             )
+        edits[lock] = text
+
+    for path, text in edits.items():
+        path.write_text(text)
 
 
 if __name__ == "__main__":

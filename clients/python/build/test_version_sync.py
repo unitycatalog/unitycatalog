@@ -135,25 +135,30 @@ class VersionSyncTest(SyncFixture):
                 self.assertIn(f"Unsupported Python version: {version}", result.stderr)
                 self.assertEqual(before, {path: path.read_bytes() for path in files})
 
+    def assert_sync_fails_without_writing(self, message):
+        files = self.all_files()
+        before = {path: path.read_bytes() for path in files}
+        result = self.run_sync("0.8.0", "--include-ai")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn(message, result.stderr)
+        self.assertEqual(before, {path: path.read_bytes() for path in files})
+
     def test_missing_lock_entry_fails(self):
         (self.packages[1] / "uv.lock").write_text('[[package]]\nname = "other"\nversion = "1.0"\n')
-        result = self.run_sync("0.8.0", "--include-ai")
-        self.assertNotEqual(result.returncode, 0)
-        self.assertIn("Expected one match", result.stderr)
+        self.assert_sync_fails_without_writing("Expected one match")
 
     def test_missing_client_dependency_fails(self):
-        project = self.packages[0] / "pyproject.toml"
-        project.write_text(project.read_text().replace("unitycatalog-client", "other"))
-        result = self.run_sync("0.8.0", "--include-ai")
-        self.assertNotEqual(result.returncode, 0)
-        self.assertIn("No unitycatalog-client dependency", result.stderr)
+        project = self.packages[1] / "pyproject.toml"
+        project.write_text(project.read_text().replace("unitycatalog-ai", "other"))
+        self.assert_sync_fails_without_writing("No unitycatalog-ai dependency")
+        core = self.packages[0] / "pyproject.toml"
+        core.write_text(core.read_text().replace("unitycatalog-client", "other"))
+        self.assert_sync_fails_without_writing("No unitycatalog-client dependency")
 
     def test_missing_client_lock_entry_fails(self):
-        lock = self.packages[0] / "uv.lock"
+        lock = self.packages[1] / "uv.lock"
         lock.write_text(lock.read_text().replace('name = "unitycatalog-client"', 'name = "absent"'))
-        result = self.run_sync("0.8.0", "--include-ai")
-        self.assertNotEqual(result.returncode, 0)
-        self.assertIn("Expected one match", result.stderr)
+        self.assert_sync_fails_without_writing("Expected one match")
 
 
 class BuildReleaseTest(SyncFixture):

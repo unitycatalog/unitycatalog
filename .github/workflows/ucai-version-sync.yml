@@ -7,13 +7,19 @@ on:
       - branch-*
     paths:
       - ai/**
-      - clients/python/build/**
+      - api/**
+      - clients/python/**
+      - build.sbt
+      - project/**
       - version.sbt
       - .github/workflows/ucai-*.yml
   pull_request:
     paths:
       - ai/**
-      - clients/python/build/**
+      - api/**
+      - clients/python/**
+      - build.sbt
+      - project/**
       - version.sbt
       - .github/workflows/ucai-*.yml
 

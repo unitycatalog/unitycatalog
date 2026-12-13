@@ -7,10 +7,20 @@ on:
     paths:
       - ai/**
       - .github/workflows/ucai-*.yml
+      - api/**
+      - clients/python/**
+      - build.sbt
+      - project/**
+      - version.sbt
   pull_request:
     paths:
       - ai/**
       - .github/workflows/ucai-*.yml
+      - api/**
+      - clients/python/**
+      - build.sbt
+      - project/**
+      - version.sbt
 
 env:
   UV_EXCLUDE_NEWER: "2026-03-10T00:00:00Z"

@@ -4094,7 +4094,7 @@ async def test_close_closes_the_original_session_on_its_own_loop(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("is_subclass", [False, True], ids=["custom", "subclass"])
-async def test_custom_rest_client_closes_on_its_owner_loop(is_subclass):
+async def test_custom_rest_client_closes_on_its_owner_loop(is_subclass, caplog):
     class CustomRESTClient:
         async def close(self):
             self.closed_on = asyncio.get_running_loop()
@@ -4115,6 +4115,7 @@ async def test_custom_rest_client_closes_on_its_owner_loop(is_subclass):
     await client.close_async()
 
     assert replaced.closed_on is asyncio.get_running_loop()
+    assert client_errors(caplog) == []
 
 
 @pytest.mark.asyncio
