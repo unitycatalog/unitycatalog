@@ -1,9 +1,12 @@
 import asyncio
 import builtins
+import functools
+import inspect
 import logging
 import multiprocessing
 import multiprocessing.connection
 import pickle
+import sys
 import traceback
 from typing import Any, Callable, Optional
 
@@ -99,15 +102,62 @@ def _address_space_in_use() -> Optional[int]:
         return None
 
 
-def _disable_unwanted_imports():
+def _is_library_code(
+    caller_globals: dict[str, Any], func_globals: Optional[dict[str, Any]]
+) -> bool:
+    """
+    Returns whether code running with `caller_globals` belongs to an imported module
+    other than the one that defines the sandboxed function.
+
+    The function's own namespace, the `builtins` namespace and the `__main__`
+    namespace are never treated as library code, so `exec` or `eval` with one of
+    them stays restricted. Any other loaded module's namespace counts as library
+    code, which means these checks are not a security boundary.
+    """
+    main_module = sys.modules.get("__main__")
+    restricted_namespaces = (
+        func_globals,
+        builtins.__dict__,
+        getattr(main_module, "__dict__", None),
+    )
+    if func_globals is None or any(caller_globals is ns for ns in restricted_namespaces):
+        return False
+    module = sys.modules.get(caller_globals.get("__name__"))
+    return getattr(module, "__dict__", None) is caller_globals
+
+
+def _function_globals(func: Callable[..., Any]) -> Optional[dict[str, Any]]:
+    """
+    Returns the globals of the code that `func` runs as its own, looking through
+    decorators that set `__wrapped__` and through `functools.partial`.
+
+    A wrapper that does not set `__wrapped__` is not looked through. Its own module's
+    globals are used, so the body of a function it wraps from another loaded module
+    counts as library code and is not restricted.
+    """
+    target = inspect.unwrap(func)
+    while isinstance(target, functools.partial):
+        target = inspect.unwrap(target.func)
+    return getattr(target, "__globals__", None)
+
+
+def _disable_unwanted_imports(func: Callable[..., Any]):
     """
     Override the built-in __import__ and open function to block
-    potentially dangerous modules and file access.
+    potentially dangerous modules and file access in the sandboxed function.
+
+    Only the function's own code is restricted. Imported libraries can still import
+    the modules they depend on and read their files, so that a library the function
+    uses works whether or not it was already loaded before the sandbox started.
     """
     original_import = builtins.__import__
+    original_open = builtins.open
+    func_globals = _function_globals(func)
 
     def restricted_import(name, globals=None, locals=None, fromlist=(), level=0):
-        if name in EXECUTOR_DISALLOWED_MODULES.get():
+        if name in EXECUTOR_DISALLOWED_MODULES.get() and not _is_library_code(
+            sys._getframe(1).f_globals, func_globals
+        ):
             error_msg = IMPORT_DISALLOWED_MESSAGE_TEMPLATE.format(
                 module_name=name, import_disallowed_message=IMPORT_DISALLOWED_MESSAGE
             )
@@ -117,6 +167,8 @@ def _disable_unwanted_imports():
     builtins.__import__ = restricted_import
 
     def disabled_open(*args, **kwargs):
+        if _is_library_code(sys._getframe(1).f_globals, func_globals):
+            return original_open(*args, **kwargs)
         raise ImportError(OPEN_DISALLOWED_MESSAGE)
 
     builtins.open = disabled_open
@@ -142,7 +194,7 @@ def _sandboxed_wrapper(
     """
     try:
         _limit_resources(cpu_time_limit, memory_limit)
-        _disable_unwanted_imports()
+        _disable_unwanted_imports(func)
         result = func(**params)
         if asyncio.iscoroutine(result):
             result = asyncio.run(result)
