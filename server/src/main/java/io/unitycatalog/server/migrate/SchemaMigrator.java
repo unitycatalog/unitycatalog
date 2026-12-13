@@ -75,7 +75,7 @@ public final class SchemaMigrator implements AutoCloseable {
      * The track's tables without its schema history, such as a database a server set up when it
      * started.
      */
-    UNVERSIONED_UC
+    UNVERSIONED
   }
 
   /** The databases Unity Catalog's schema steps exist for; each has its folder of steps. */
@@ -203,21 +203,29 @@ public final class SchemaMigrator implements AutoCloseable {
       if (!upgrade) {
         openH2OnlyIfItExists(hibernateProperties);
       }
-      // Unity Catalog's track first: a later track is upgraded only on top of the earlier ones.
+      // Unity Catalog's track first. An upgrade stops at the first track it can't bring up to date,
+      // so a later one is upgraded only on top of the earlier ones; a check reports every track.
       List<SchemaTrack> tracks = SchemaTrack.enabled(serverProperties.isOpenSharingEnabled());
+      int exitCode = 0;
       for (SchemaTrack track : tracks) {
         if (tracks.size() > 1) {
           out.println(track.displayName() + "'s schema:");
         }
-        int exitCode;
+        int trackExitCode;
+        boolean inMemory;
         try (SchemaMigrator migrator = fromHibernateProperties(hibernateProperties, track)) {
-          exitCode = runCommand(migrator, upgrade, out);
+          inMemory = migrator.isInMemory();
+          trackExitCode = runCommand(migrator, upgrade, out);
         }
-        if (exitCode != 0) {
-          return exitCode;
+        // An in-memory database is the same for every track.
+        if (inMemory || (upgrade && trackExitCode != 0)) {
+          return trackExitCode;
+        }
+        if (exitCode == 0) {
+          exitCode = trackExitCode;
         }
       }
-      return 0;
+      return exitCode;
     } catch (RuntimeException e) {
       LOGGER.error("{} failed", command, e);
       out.println(
@@ -691,12 +699,22 @@ public final class SchemaMigrator implements AutoCloseable {
     if (state != SchemaState.CURRENT) {
       String recorded = recordedVersion();
       throw new IllegalStateException(
-          "The database schema is at version "
+          "The database's "
+              + track.displayName()
+              + " schema is at version "
               + (recorded == null ? "none" : recorded)
               + ", and this release needs version "
               + latestVersion()
               + ". Stop every server of the previous release, run bin/start-uc-server"
-              + " --upgrade-schema with this release, then start the server.");
+              + " --upgrade-schema with this release, then start the server."
+              + (state == SchemaState.UNVERSIONED
+                  ? " The database has "
+                      + track.tablePrefix()
+                      + "* tables but no "
+                      + track.historyTable()
+                      + ": bin/start-uc-server --check-schema shows what the upgrade would do with"
+                      + " them."
+                  : ""));
     }
     requireValidHistory(false);
     requireLastStepsSchema(", then start the server");
@@ -1071,11 +1089,11 @@ public final class SchemaMigrator implements AutoCloseable {
 
   /**
    * Refuses when a name that pending {@code step} gives an index or a constraint is taken by an
-   * object that is not Unity Catalog's (not on a {@code uc_*} or {@code os_*} table): the step
-   * would then skip creating its index, as it creates indexes only if they don't exist, or fail
-   * part way. The names that clash are those the database shares between tables: H2's index names
-   * and constraint names in a schema, PostgreSQL's names of the schema's tables, views, sequences
-   * and indexes, and MySQL's foreign key and CHECK constraint names in a database.
+   * object that is not the track's (not on one of its tables): the step would then skip creating
+   * its index, as it creates indexes only if they don't exist, or fail part way. The names that
+   * clash are those the database shares between tables: H2's index names and constraint names in a
+   * schema, PostgreSQL's names of the schema's tables, views, sequences and indexes, and MySQL's
+   * foreign key and CHECK constraint names in a database.
    */
   private void refuseTakenNames(String step) {
     Set<String> added = new HashSet<>(expected(step).entries());
@@ -1175,8 +1193,13 @@ public final class SchemaMigrator implements AutoCloseable {
                   + (table == null ? "" : " on table " + table.toLowerCase(Locale.ROOT))
                   + " already has that name"
                   + (kind == DatabaseKind.MYSQL ? " in the database" : " in the schema")
-                  + ", which is not Unity Catalog's. Rename it, or give Unity Catalog a schema of"
-                  + " its own, then run the command again.");
+                  + ", which is not "
+                  + track.displayName()
+                  + "'s. Rename it"
+                  + (SchemaTrack.isAnyTracksTable(owner)
+                      ? ""
+                      : ", or give Unity Catalog a schema of its own")
+                  + ", then run the command again.");
         }
       }
     } catch (SQLException e) {
@@ -1353,7 +1376,7 @@ public final class SchemaMigrator implements AutoCloseable {
     }
     // Other tables (Casbin's, another application's) don't count: the steps run alongside them.
     return tables.stream().anyMatch(track::isSchemaTable)
-        ? SchemaState.UNVERSIONED_UC
+        ? SchemaState.UNVERSIONED
         : SchemaState.EMPTY;
   }
 
@@ -1564,8 +1587,9 @@ public final class SchemaMigrator implements AutoCloseable {
             + "* tables and "
             + track.historyTable()
             + "),"
-            + " then rename that index or give Unity Catalog its own schema, and run the command"
-            + " again";
+            + " then rename that index"
+            + (SchemaTrack.isAnyTracksTable(other) ? "" : " or give Unity Catalog its own schema")
+            + ", and run the command again";
       }
     }
     return null;

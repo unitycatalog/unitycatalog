@@ -9,13 +9,14 @@ import org.hibernate.Transaction;
 
 /**
  * Runs OpenSharing's store work in Hibernate sessions of Unity Catalog's session factory, the way
- * UC's own repositories do. Not built on {@code TransactionManager.executeWithTransaction}: that
- * rethrows anything other than a UC {@code BaseException} as an internal error, which would turn
- * OpenSharing's not-found, already-exists and permission errors into 500s.
+ * UC's own repositories do. Not built on {@code TransactionManager.executeWithTransaction}, which
+ * opens a transaction of its own on every call, and commits one marked rollback-only without saying
+ * that it rolled back.
  *
  * <p>Work started while the calling thread is already in one of these transactions joins it, so a
  * caller can run several OpenSharing calls and its own steps as one unit: all of it commits, or
- * none of it does.
+ * none of it does. A failure of joined work marks the transaction rollback-only, so it still rolls
+ * back when the outer work catches the failure.
  */
 public final class HibernateTransactions implements Transactions {
 
@@ -34,8 +35,15 @@ public final class HibernateTransactions implements Transactions {
       if (!readOnly && joined.isDefaultReadOnly()) {
         throw new IllegalStateException("a write cannot join a read-only transaction");
       }
-      // The outer transaction decides: a failure here propagates and rolls all of it back.
-      return work.apply(joined);
+      try {
+        return work.apply(joined);
+      } catch (RuntimeException e) {
+        Transaction outer = joined.getTransaction();
+        if (outer.isActive()) {
+          outer.setRollbackOnly();
+        }
+        throw e;
+      }
     }
     try (Session session = sessionFactory.openSession()) {
       session.setDefaultReadOnly(readOnly);

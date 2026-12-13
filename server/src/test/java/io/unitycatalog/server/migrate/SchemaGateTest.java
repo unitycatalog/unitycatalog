@@ -9,6 +9,7 @@ import com.zaxxer.hikari.HikariDataSource;
 import io.unitycatalog.client.ApiException;
 import io.unitycatalog.client.api.CatalogsApi;
 import io.unitycatalog.server.migrate.SchemaMigrator.SchemaState;
+import io.unitycatalog.server.persist.utils.HibernateConfigurator;
 import io.unitycatalog.server.testdatabase.TempDatabase;
 import io.unitycatalog.server.testdatabase.TestDatabase;
 import java.io.ByteArrayOutputStream;
@@ -24,6 +25,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
+import org.junit.jupiter.params.provider.ValueSource;
 
 public class SchemaGateTest {
 
@@ -78,6 +80,42 @@ public class SchemaGateTest {
     assertThat(openSharing.state()).isEqualTo(SchemaState.CURRENT);
     assertThat(SchemaMigrator.runCommand(false, conf, new PrintStream(new ByteArrayOutputStream())))
         .isZero();
+  }
+
+  /**
+   * A check goes through every enabled track, so a difference in Unity Catalog's schema doesn't
+   * hide OpenSharing's state. OpenSharing's steps would run, so its part allows the upgrade.
+   */
+  @Test
+  void checkSchemaCommandReportsEveryTrack(@TempDir Path conf) throws IOException {
+    new SchemaMigrator(db.dataSource()).upgradeSchema();
+    UpgradeTestUtils.execute(db, "CREATE TABLE uc_other (x INT)");
+    writeConfiguration(conf, db.jdbcUrl(), "server.opensharing.enabled=true\n");
+    ByteArrayOutputStream out = new ByteArrayOutputStream();
+
+    assertThat(SchemaMigrator.runCommand(false, conf, new PrintStream(out, true, UTF_8))).isOne();
+    String output = out.toString(UTF_8);
+    assertThat(output)
+        .contains("Unity Catalog's schema:", "unexpected table uc_other", "OpenSharing's schema:");
+    assertThat(output.substring(output.indexOf("OpenSharing's schema:")))
+        .contains("Pending steps:", "The schema allows the upgrade");
+  }
+
+  /** The server's entities have to match the tracks it checks. */
+  @ParameterizedTest
+  @ValueSource(booleans = {false, true})
+  void refusesAConfiguratorThatDoesNotMatchTheOpenSharingSetting(boolean openSharingEnabled) {
+    new SchemaMigrator(db.dataSource()).upgradeSchema();
+    new SchemaMigrator(db.dataSource(), SchemaTrack.OPENSHARING).upgradeSchema();
+    HibernateConfigurator mismatched =
+        db.openHibernateConfigurator(db.hibernateProperties(), !openSharingEnabled);
+
+    assertThatThrownBy(
+            () ->
+                TestServer.start(mismatched, openSharingEnabled, storageRoot, configurationFolder))
+        .isInstanceOf(IllegalArgumentException.class)
+        .hasMessageContaining(
+            "maps OpenSharing's entities only when server.opensharing.enabled is set");
   }
 
   @Test

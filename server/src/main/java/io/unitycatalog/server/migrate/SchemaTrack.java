@@ -72,6 +72,19 @@ public enum SchemaTrack {
         : new JavaMigration[0];
   }
 
+  /**
+   * Whether a table of this name is one of any track's: moving Unity Catalog to a schema of its own
+   * would take it along.
+   */
+  static boolean isAnyTracksTable(String name) {
+    for (SchemaTrack track : values()) {
+      if (track.isSchemaTable(name)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
   /** What {@code server.opensharing.enabled} adds to a message about this track, or nothing. */
   String requiredBy() {
     return this == OPENSHARING ? " (server.opensharing.enabled needs it)" : "";

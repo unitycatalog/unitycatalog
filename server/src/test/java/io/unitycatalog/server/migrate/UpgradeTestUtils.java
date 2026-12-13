@@ -57,9 +57,14 @@ final class UpgradeTestUtils {
 
   /** The schema the steps build on a new empty database. */
   static SchemaSnapshot freshInstallSnapshot() {
+    return freshInstallSnapshot(SchemaTrack.UNITY_CATALOG);
+  }
+
+  /** The schema of {@code track}'s tables that its steps build on a new empty database. */
+  static SchemaSnapshot freshInstallSnapshot(SchemaTrack track) {
     try (TestDatabase fresh = TestDatabases.newEmptyDatabase()) {
-      new SchemaMigrator(fresh.dataSource()).upgradeSchema();
-      return SchemaSnapshot.of(fresh.dataSource());
+      new SchemaMigrator(fresh.dataSource(), track).upgradeSchema();
+      return SchemaSnapshot.of(fresh.dataSource(), track);
     }
   }
 
@@ -140,6 +145,13 @@ final class UpgradeTestUtils {
    * or, with {@code historyRecord}, it runs and the schema history record Flyway writes next fails.
    */
   static DataSource failingAt(TestDatabase db, String statement, boolean historyRecord) {
+    return failingAt(db, SchemaTrack.UNITY_CATALOG, statement, historyRecord);
+  }
+
+  /** {@link #failingAt(TestDatabase, String, boolean)} for a step of {@code track}. */
+  static DataSource failingAt(
+      TestDatabase db, SchemaTrack track, String statement, boolean historyRecord) {
+    String historyInsert = "(?s)\\s*insert into .*" + track.historyTable() + ".*";
     AtomicBoolean sent = new AtomicBoolean();
     AtomicBoolean failed = new AtomicBoolean();
     return watched(
@@ -150,9 +162,7 @@ final class UpgradeTestUtils {
           }
           boolean fails =
               historyRecord
-                  ? sent.get()
-                      && sql.toLowerCase(Locale.ROOT)
-                          .matches("(?s)\\s*insert into .*uc_schema_history.*")
+                  ? sent.get() && sql.toLowerCase(Locale.ROOT).matches(historyInsert)
                   : sql.equals(statement);
           sent.compareAndSet(false, sql.equals(statement));
           if (fails) {

@@ -89,6 +89,32 @@ public class HibernateTransactionsTest {
     assertThat(storedNames()).isEmpty();
   }
 
+  /** The outer work can't commit the partial writes of joined work by catching its failure. */
+  @Test
+  void failureOfJoinedWorkRollsBackAnOuterWorkThatCatchesIt() {
+    assertThatThrownBy(
+            () ->
+                transactions.inTransaction(
+                    false,
+                    outer -> {
+                      persistShare(outer, "sales");
+                      try {
+                        transactions.inTransaction(
+                            false,
+                            inner -> {
+                              persistShare(inner, "marketing");
+                              throw new IllegalStateException("inner work failed");
+                            });
+                      } catch (IllegalStateException e) {
+                        // The outer work goes on as if nothing happened.
+                      }
+                      return null;
+                    }))
+        .isInstanceOf(IllegalStateException.class)
+        .hasMessageContaining("rollback only");
+    assertThat(storedNames()).isEmpty();
+  }
+
   @Test
   void runsNewWorkAfterAFailure() {
     assertThatThrownBy(

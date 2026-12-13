@@ -68,7 +68,8 @@ final class TestServer implements AutoCloseable {
         configurationFolder);
   }
 
-  private static TestServer start(
+  /** Starts a server on {@code configurator}, with server.opensharing.enabled as given. */
+  static TestServer start(
       HibernateConfigurator configurator,
       boolean openSharingEnabled,
       Path storageRoot,
