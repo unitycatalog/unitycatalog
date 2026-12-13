@@ -4,6 +4,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.clearInvocations;
+import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
@@ -33,6 +34,7 @@ import java.time.Duration;
 import java.time.Instant;
 import java.time.OffsetDateTime;
 import java.time.ZoneOffset;
+import java.util.ArrayList;
 import java.util.Base64;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -40,7 +42,15 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.mockito.ArgumentCaptor;
@@ -52,13 +62,31 @@ public class AzureCredentialGeneratorTest {
       Base64.getEncoder()
           .encodeToString("unit-test-user-delegation-key-32".getBytes(StandardCharsets.UTF_8));
 
+  private AtomicReference<Instant> currentInstant;
   private Clock clock;
   private HttpClient httpClient;
   private TokenCredential tokenCredential;
 
   @BeforeEach
   void setUp() {
-    clock = Clock.fixed(T0, ZoneOffset.UTC);
+    currentInstant = new AtomicReference<>(T0);
+    clock =
+        new Clock() {
+          @Override
+          public java.time.ZoneId getZone() {
+            return ZoneOffset.UTC;
+          }
+
+          @Override
+          public Clock withZone(java.time.ZoneId zone) {
+            return this;
+          }
+
+          @Override
+          public Instant instant() {
+            return currentInstant.get();
+          }
+        };
     httpClient = mock(HttpClient.class);
     tokenCredential = mock(TokenCredential.class);
   }
@@ -141,9 +169,9 @@ public class AzureCredentialGeneratorTest {
     clearInvocations(client);
     doReturn(spiedFs).when(client).getFileSystemClient("container");
 
-    OffsetDateTime expectedStart = T0.minus(Duration.ofMinutes(10)).atOffset(ZoneOffset.UTC);
-    OffsetDateTime expectedExpiry = T0.plus(Duration.ofMinutes(50)).atOffset(ZoneOffset.UTC);
-    UserDelegationKey udk = fakeUdk("oid-1", expectedStart, expectedExpiry);
+    OffsetDateTime udkStart = T0.minus(Duration.ofMinutes(10)).atOffset(ZoneOffset.UTC);
+    OffsetDateTime udkExpiry = T0.plus(Duration.ofMinutes(110)).atOffset(ZoneOffset.UTC);
+    UserDelegationKey udk = fakeUdk("oid-1", udkStart, udkExpiry);
     doReturn(udk).when(client).getUserDelegationKey(any(), any());
 
     AzureCredentialGenerator.DatalakeCredentialGenerator generator =
@@ -157,12 +185,8 @@ public class AzureCredentialGeneratorTest {
                 CredentialContext.READ_ONLY));
     Map<String, String> readParams = parseSasParams(readCred.getSasToken());
 
-    ArgumentCaptor<OffsetDateTime> startCaptor = ArgumentCaptor.forClass(OffsetDateTime.class);
-    ArgumentCaptor<OffsetDateTime> expiryCaptor = ArgumentCaptor.forClass(OffsetDateTime.class);
-    verify(client, times(1)).getUserDelegationKey(startCaptor.capture(), expiryCaptor.capture());
-    assertThat(startCaptor.getValue().toInstant()).isEqualTo(expectedStart.toInstant());
-    assertThat(expiryCaptor.getValue().toInstant()).isEqualTo(expectedExpiry.toInstant());
-
+    OffsetDateTime expectedStart = T0.minus(Duration.ofMinutes(10)).atOffset(ZoneOffset.UTC);
+    OffsetDateTime expectedExpiry = T0.plus(Duration.ofMinutes(50)).atOffset(ZoneOffset.UTC);
     assertThat(readParams)
         .containsEntry("sp", "rl")
         .containsEntry("sr", "d")
@@ -332,7 +356,7 @@ public class AzureCredentialGeneratorTest {
             fakeUdk(
                 "oid-reuse",
                 T0.minus(Duration.ofMinutes(10)).atOffset(ZoneOffset.UTC),
-                T0.plus(Duration.ofMinutes(50)).atOffset(ZoneOffset.UTC)))
+                T0.plus(Duration.ofMinutes(110)).atOffset(ZoneOffset.UTC)))
         .when(client)
         .getUserDelegationKey(any(), any());
 
@@ -403,31 +427,280 @@ public class AzureCredentialGeneratorTest {
   }
 
   @Test
-  void testShortLivedUdkCapsSasExpiryAndReturnedExpiration() {
-    String account = "myaccount.dfs.core.windows.net";
-    DataLakeServiceClient client = spyRealServiceClient(account);
-    Instant shortExpiry = T0.plus(Duration.ofMinutes(20));
+  void testUdkCachingReusesKeyUntilRefreshMarginAndIsolatesAccounts() {
+    String accountA = "accounta.dfs.core.windows.net";
+    String accountB = "accountb.dfs.core.windows.net";
+    DataLakeServiceClient clientA = spyRealServiceClient(accountA);
+    DataLakeServiceClient clientB = spyRealServiceClient(accountB);
+
     doReturn(
             fakeUdk(
-                "oid-short-1",
+                "oid-a-1",
                 T0.minus(Duration.ofMinutes(10)).atOffset(ZoneOffset.UTC),
-                shortExpiry.atOffset(ZoneOffset.UTC)))
+                T0.plus(Duration.ofMinutes(110)).atOffset(ZoneOffset.UTC)),
+            fakeUdk(
+                "oid-a-2",
+                T0.plus(Duration.ofMinutes(40)).atOffset(ZoneOffset.UTC),
+                T0.plus(Duration.ofMinutes(160)).atOffset(ZoneOffset.UTC)))
+        .when(clientA)
+        .getUserDelegationKey(any(), any());
+    doReturn(
+            fakeUdk(
+                "oid-b-1",
+                T0.minus(Duration.ofMinutes(10)).atOffset(ZoneOffset.UTC),
+                T0.plus(Duration.ofMinutes(110)).atOffset(ZoneOffset.UTC)))
+        .when(clientB)
+        .getUserDelegationKey(any(), any());
+
+    AzureCredentialGenerator.DatalakeCredentialGenerator generatorA =
+        generatorForClient(accountA, clientA);
+    AzureCredentialGenerator.DatalakeCredentialGenerator generatorB =
+        generatorForClient(accountB, clientB);
+
+    // Initial request fetches UDK for [T0 - 10m, T0 + 110m]
+    AzureCredential firstA =
+        generatorA.generate(
+            context("abfss://c1@" + accountA + "/tbl1", CredentialContext.READ_ONLY));
+    assertThat(parseSasParams(firstA.getSasToken())).containsEntry("skoid", "oid-a-1");
+
+    ArgumentCaptor<OffsetDateTime> startCaptor = ArgumentCaptor.forClass(OffsetDateTime.class);
+    ArgumentCaptor<OffsetDateTime> expiryCaptor = ArgumentCaptor.forClass(OffsetDateTime.class);
+    verify(clientA, times(1)).getUserDelegationKey(startCaptor.capture(), expiryCaptor.capture());
+    assertThat(startCaptor.getValue().toInstant()).isEqualTo(T0.minus(Duration.ofMinutes(10)));
+    assertThat(expiryCaptor.getValue().toInstant()).isEqualTo(T0.plus(Duration.ofMinutes(110)));
+
+    // Different container on the same account at T0 + 49m59s (1s before refresh margin) hits cache
+    currentInstant.set(T0.plus(Duration.ofMinutes(50)).minusSeconds(1));
+    AzureCredential hitA =
+        generatorA.generate(
+            context("abfss://c2@" + accountA + "/tbl2", CredentialContext.READ_WRITE));
+    assertThat(parseSasParams(hitA.getSasToken())).containsEntry("skoid", "oid-a-1");
+    verify(clientA, times(1)).getUserDelegationKey(any(), any());
+
+    // Different storage account has its own generator and UDK cache
+    AzureCredential firstB =
+        generatorB.generate(
+            context("abfss://c1@" + accountB + "/tbl1", CredentialContext.READ_ONLY));
+    assertThat(parseSasParams(firstB.getSasToken())).containsEntry("skoid", "oid-b-1");
+    verify(clientB, times(1)).getUserDelegationKey(any(), any());
+
+    // At T0 + 50m (exactly udkExpiry - 60m), cached UDK is refreshed
+    currentInstant.set(T0.plus(Duration.ofMinutes(50)));
+    AzureCredential refreshedA =
+        generatorA.generate(
+            context("abfss://c1@" + accountA + "/tbl1", CredentialContext.READ_ONLY));
+    assertThat(parseSasParams(refreshedA.getSasToken())).containsEntry("skoid", "oid-a-2");
+    verify(clientA, times(2)).getUserDelegationKey(any(), any());
+
+    // Immediately after refresh, the new UDK is served from cache
+    currentInstant.set(T0.plus(Duration.ofMinutes(60)));
+    AzureCredential hitAfterRefreshA =
+        generatorA.generate(
+            context("abfss://c1@" + accountA + "/tbl1", CredentialContext.READ_ONLY));
+    assertThat(parseSasParams(hitAfterRefreshA.getSasToken())).containsEntry("skoid", "oid-a-2");
+    verify(clientA, times(2)).getUserDelegationKey(any(), any());
+  }
+
+  @Test
+  void testConcurrentCacheMissesShareSingleUdkFetch() throws Exception {
+    int numWaiters = 15;
+    String account = "myaccount.dfs.core.windows.net";
+    DataLakeServiceClient client = spyRealServiceClient(account);
+
+    CountDownLatch fetchStarted = new CountDownLatch(1);
+    CountDownLatch allowFetchToFinish = new CountDownLatch(1);
+    AtomicInteger fetchCount = new AtomicInteger();
+    UserDelegationKey udk =
+        fakeUdk(
+            "oid-single-flight",
+            T0.minus(Duration.ofMinutes(10)).atOffset(ZoneOffset.UTC),
+            T0.plus(Duration.ofMinutes(110)).atOffset(ZoneOffset.UTC));
+
+    doAnswer(
+            inv -> {
+              fetchCount.incrementAndGet();
+              fetchStarted.countDown();
+              assertThat(allowFetchToFinish.await(5, TimeUnit.SECONDS)).isTrue();
+              return udk;
+            })
         .when(client)
         .getUserDelegationKey(any(), any());
 
     AzureCredentialGenerator.DatalakeCredentialGenerator generator =
         generatorForClient(account, client);
 
-    AzureCredential cred =
-        generator.generate(context("abfss://c@" + account + "/t", CredentialContext.READ_ONLY));
-    Map<String, String> params = parseSasParams(cred.getSasToken());
-    assertThat(params).containsEntry("skoid", "oid-short-1");
-    assertThat(OffsetDateTime.parse(params.get("se")).toInstant()).isEqualTo(shortExpiry);
-    assertThat(cred.getExpirationTimeInEpochMillis()).isEqualTo(shortExpiry.toEpochMilli());
+    ExecutorService pool = Executors.newFixedThreadPool(1 + numWaiters);
+    List<Future<AzureCredential>> futures = new ArrayList<>();
+    try {
+      futures.add(
+          pool.submit(
+              () ->
+                  generator.generate(
+                      context(
+                          "abfss://container@" + account + "/leader",
+                          CredentialContext.READ_ONLY))));
+      assertThat(fetchStarted.await(5, TimeUnit.SECONDS)).isTrue();
+
+      CompletableFuture<?> inFlight = generator.cachedOrInFlightUdkFuture();
+      assertThat(inFlight).isNotNull();
+      int baselineDependents = inFlight.getNumberOfDependents();
+
+      for (int i = 0; i < numWaiters; i++) {
+        String path = "abfss://container@" + account + "/table-" + i;
+        futures.add(
+            pool.submit(() -> generator.generate(context(path, CredentialContext.READ_ONLY))));
+      }
+
+      awaitInFlightWaiters(inFlight, baselineDependents + numWaiters);
+      allowFetchToFinish.countDown();
+
+      for (Future<AzureCredential> future : futures) {
+        AzureCredential cred = future.get(10, TimeUnit.SECONDS);
+        assertThat(parseSasParams(cred.getSasToken()))
+            .containsEntry("skoid", "oid-single-flight")
+            .containsKey("sig");
+      }
+      assertThat(fetchCount.get()).isEqualTo(1);
+      verify(client, times(1)).getUserDelegationKey(any(), any());
+    } finally {
+      allowFetchToFinish.countDown();
+      pool.shutdownNow();
+    }
   }
 
   @Test
-  void testExpiredAndNullUdkRejectedWithInternal() {
+  void testConcurrentCacheMissesShareFailureAndAllowSubsequentRetry() throws Exception {
+    int numWaiters = 15;
+    String account = "myaccount.dfs.core.windows.net";
+    DataLakeServiceClient client = spyRealServiceClient(account);
+
+    CountDownLatch fetchStarted = new CountDownLatch(1);
+    CountDownLatch allowFetchToFinish = new CountDownLatch(1);
+    AtomicInteger fetchCount = new AtomicInteger();
+    UserDelegationKey recoveredUdk =
+        fakeUdk(
+            "oid-recovered",
+            T0.minus(Duration.ofMinutes(10)).atOffset(ZoneOffset.UTC),
+            T0.plus(Duration.ofMinutes(110)).atOffset(ZoneOffset.UTC));
+
+    doAnswer(
+            inv -> {
+              int attempt = fetchCount.incrementAndGet();
+              if (attempt == 1) {
+                fetchStarted.countDown();
+                assertThat(allowFetchToFinish.await(5, TimeUnit.SECONDS)).isTrue();
+                throw new RuntimeException("transient UDK fetch failure");
+              }
+              return recoveredUdk;
+            })
+        .when(client)
+        .getUserDelegationKey(any(), any());
+
+    AzureCredentialGenerator.DatalakeCredentialGenerator generator =
+        generatorForClient(account, client);
+
+    ExecutorService pool = Executors.newFixedThreadPool(1 + numWaiters);
+    List<Future<AzureCredential>> futures = new ArrayList<>();
+    try {
+      futures.add(
+          pool.submit(
+              () ->
+                  generator.generate(
+                      context(
+                          "abfss://container@" + account + "/leader",
+                          CredentialContext.READ_ONLY))));
+      assertThat(fetchStarted.await(5, TimeUnit.SECONDS)).isTrue();
+
+      CompletableFuture<?> inFlight = generator.cachedOrInFlightUdkFuture();
+      assertThat(inFlight).isNotNull();
+      int baselineDependents = inFlight.getNumberOfDependents();
+
+      for (int i = 0; i < numWaiters; i++) {
+        String path = "abfss://container@" + account + "/table-" + i;
+        futures.add(
+            pool.submit(() -> generator.generate(context(path, CredentialContext.READ_ONLY))));
+      }
+
+      awaitInFlightWaiters(inFlight, baselineDependents + numWaiters);
+      allowFetchToFinish.countDown();
+
+      for (Future<AzureCredential> future : futures) {
+        assertThatThrownBy(() -> future.get(10, TimeUnit.SECONDS))
+            .isInstanceOf(ExecutionException.class)
+            .cause()
+            .isInstanceOf(RuntimeException.class)
+            .hasMessage("transient UDK fetch failure");
+      }
+      // All 16 callers shared the single failed Azure fetch rather than stacking 16 retries.
+      assertThat(fetchCount.get()).isEqualTo(1);
+      assertThat(generator.cachedOrInFlightUdkFuture()).isNull();
+
+      // A subsequent caller retries and succeeds once Azure recovers.
+      AzureCredential recovered =
+          generator.generate(
+              context(
+                  "abfss://container@" + account + "/table-retry", CredentialContext.READ_ONLY));
+      assertThat(parseSasParams(recovered.getSasToken())).containsEntry("skoid", "oid-recovered");
+      assertThat(fetchCount.get()).isEqualTo(2);
+      verify(client, times(2)).getUserDelegationKey(any(), any());
+    } finally {
+      allowFetchToFinish.countDown();
+      pool.shutdownNow();
+    }
+  }
+
+  private static void awaitInFlightWaiters(CompletableFuture<?> inFlight, int expectedDependents) {
+    long deadlineNanos = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+    while (inFlight.getNumberOfDependents() < expectedDependents) {
+      assertThat(System.nanoTime())
+          .as("Timed out waiting for %d dependents on in-flight UDK fetch", expectedDependents)
+          .isLessThan(deadlineNanos);
+      Thread.onSpinWait();
+    }
+  }
+
+  @Test
+  void testShortLivedUdkCapsSasExpiryAndIsNotCached() {
+    String account = "myaccount.dfs.core.windows.net";
+    DataLakeServiceClient client = spyRealServiceClient(account);
+    Instant shortExpiry = T0.plus(Duration.ofMinutes(20));
+    // UDK expires in 20 minutes (< 50m SAS expiry and < 60m refresh margin).
+    doReturn(
+            fakeUdk(
+                "oid-short-1",
+                T0.minus(Duration.ofMinutes(10)).atOffset(ZoneOffset.UTC),
+                shortExpiry.atOffset(ZoneOffset.UTC)),
+            fakeUdk(
+                "oid-short-2",
+                T0.minus(Duration.ofMinutes(10)).atOffset(ZoneOffset.UTC),
+                T0.plus(Duration.ofMinutes(110)).atOffset(ZoneOffset.UTC)))
+        .when(client)
+        .getUserDelegationKey(any(), any());
+
+    AzureCredentialGenerator.DatalakeCredentialGenerator generator =
+        generatorForClient(account, client);
+
+    AzureCredential first =
+        generator.generate(context("abfss://c@" + account + "/t", CredentialContext.READ_ONLY));
+    Map<String, String> firstParams = parseSasParams(first.getSasToken());
+    assertThat(firstParams).containsEntry("skoid", "oid-short-1");
+    assertThat(OffsetDateTime.parse(firstParams.get("se")).toInstant()).isEqualTo(shortExpiry);
+    assertThat(first.getExpirationTimeInEpochMillis()).isEqualTo(shortExpiry.toEpochMilli());
+
+    // Next call must not reuse the short-lived entry and must fetch again with full 50m expiry.
+    AzureCredential second =
+        generator.generate(context("abfss://c@" + account + "/t", CredentialContext.READ_ONLY));
+    Map<String, String> secondParams = parseSasParams(second.getSasToken());
+    assertThat(secondParams).containsEntry("skoid", "oid-short-2");
+    assertThat(OffsetDateTime.parse(secondParams.get("se")).toInstant())
+        .isEqualTo(T0.plus(Duration.ofMinutes(50)));
+    assertThat(second.getExpirationTimeInEpochMillis())
+        .isEqualTo(T0.plus(Duration.ofMinutes(50)).toEpochMilli());
+    verify(client, times(2)).getUserDelegationKey(any(), any());
+  }
+
+  @Test
+  void testExpiredAndNullUdkRejectedAndNotCached() {
     String account = "myaccount.dfs.core.windows.net";
     DataLakeServiceClient client = spyRealServiceClient(account);
     doReturn(
@@ -447,7 +720,12 @@ public class AzureCredentialGeneratorTest {
                 T0.plus(Duration.ofMinutes(30)).atOffset(ZoneOffset.UTC),
                 T0.plus(Duration.ofMinutes(20)).atOffset(ZoneOffset.UTC)),
             // Null key
-            null)
+            null,
+            // Valid key on subsequent retry
+            fakeUdk(
+                "oid-valid",
+                T0.minus(Duration.ofMinutes(10)).atOffset(ZoneOffset.UTC),
+                T0.plus(Duration.ofMinutes(110)).atOffset(ZoneOffset.UTC)))
         .when(client)
         .getUserDelegationKey(any(), any());
 
@@ -460,7 +738,11 @@ public class AzureCredentialGeneratorTest {
           .isInstanceOfSatisfying(
               BaseException.class, e -> assertThat(e.getErrorCode()).isEqualTo(ErrorCode.INTERNAL));
     }
-    verify(client, times(4)).getUserDelegationKey(any(), any());
+
+    // Expired/null keys were never cached, so the next call fetches the valid key.
+    AzureCredential recovered = generator.generate(ctx);
+    assertThat(parseSasParams(recovered.getSasToken())).containsEntry("skoid", "oid-valid");
+    verify(client, times(5)).getUserDelegationKey(any(), any());
   }
 
   @Test

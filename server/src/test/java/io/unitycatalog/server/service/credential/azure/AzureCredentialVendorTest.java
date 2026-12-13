@@ -331,7 +331,7 @@ public class AzureCredentialVendorTest {
       assertThat(c2First.getSasToken()).isEqualTo("custom-2");
       assertThat(CountingCustomGenerator.INSTANCES.get()).isEqualTo(2);
 
-      // Built-in DatalakeCredentialGenerator shares one instance (and MSAL token cache)
+      // Built-in DatalakeCredentialGenerator shares one instance (and MSAL token + UDK caches)
       // across containers of the same account, while rejecting mixed-case hosts.
       for (String url :
           new String[] {
@@ -353,8 +353,7 @@ public class AzureCredentialVendorTest {
               e -> assertThat(e.getErrorCode()).isEqualTo(ErrorCode.INVALID_ARGUMENT));
       assertThat(stubAzure.entraAuthorityHosts).containsExactly("login.microsoftonline.com");
       assertThat(stubAzure.entraTokenPaths).containsExactly("/tenant-1/oauth2/v2.0/token");
-      assertThat(stubAzure.storageHosts)
-          .containsExactly("realacct.blob.core.windows.net", "realacct.blob.core.windows.net");
+      assertThat(stubAzure.storageHosts).containsExactly("realacct.blob.core.windows.net");
     }
   }
 
