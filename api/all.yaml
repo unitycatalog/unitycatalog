@@ -1202,7 +1202,7 @@ paths:
     parameters:
       - name: securable_type
         in: path
-        description: Type of securable.
+        description: Type of securable. This endpoint does not support shares or recipients.
         required: true
         schema:
           $ref: '#/components/schemas/SecurableType'

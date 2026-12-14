@@ -116,8 +116,8 @@ For the `CREATE_TABLE` check, UC sends:
 membership to include; your policy can resolve it using your own data sources. Privileges and
 resource types use uppercase enum names, such as `CREATE_TABLE` and `REGISTERED_MODEL`.
 Names are local names. Parents are ordered from schema to catalog for data objects; schemas
-have a catalog parent. Catalogs, external locations, credentials, and the metastore have empty
-parent arrays. The metastore has no name. Staging table IDs use resource type `TABLE`.
+have a catalog parent. Catalogs, external locations, credentials, shares, recipients, and the
+metastore have empty parent arrays. The metastore has no name. Staging table IDs use resource type `TABLE`.
 UC sends no native grants, owner fields, or cloud credentials.
 
 For the table existence check, UC uses the stored table, schema, and catalog names and IDs

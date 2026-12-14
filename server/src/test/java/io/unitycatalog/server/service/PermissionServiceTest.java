@@ -61,6 +61,22 @@ public class PermissionServiceTest extends SdkAccessControlBaseCRUDTest {
   // Tests
   // ---------------------------------------------------------------------------
 
+  /**
+   * The securable type has shares and recipients for the privileges on the metastore, but UC grants
+   * nothing on a share or recipient, so the permissions API refuses both.
+   */
+  @Test
+  public void permissionsApiRefusesSharesAndRecipients() {
+    for (SecurableType type : List.of(SecurableType.SHARE, SecurableType.RECIPIENT)) {
+      String refusal = "Unity Catalog grants nothing on a " + type.getValue() + ": ";
+      assertApiException(() -> grantsApi.get(type, "x", null), ErrorCode.INVALID_ARGUMENT, refusal);
+      assertApiException(
+          () -> grantsApi.update(type, "x", addPrivileges(REGULAR_1, Privilege.USE_SHARE)),
+          ErrorCode.INVALID_ARGUMENT,
+          refusal);
+    }
+  }
+
   @Test
   @SneakyThrows
   public void testPermissionsServiceUseCases() {
