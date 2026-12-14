@@ -1,5 +1,6 @@
 package io.unitycatalog.server.service;
 
+import static io.unitycatalog.server.auth.annotation.ResponseAuthorizeFilter.Mode.SINGLE;
 import static io.unitycatalog.server.model.SecurableType.CATALOG;
 import static io.unitycatalog.server.model.SecurableType.FUNCTION;
 import static io.unitycatalog.server.model.SecurableType.METASTORE;
@@ -99,7 +100,7 @@ public class FunctionService extends AuthorizedService implements UnityCatalogRe
   @Get("/{name}")
   @AuthorizeResourceKey(METASTORE)
   @AuthorizeExpression(AuthorizeExpressions.GET_FUNCTION)
-  @ResponseAuthorizeFilter(isList = false, browse = AuthorizeExpressions.BROWSE_CATALOG)
+  @ResponseAuthorizeFilter(mode = SINGLE, browse = AuthorizeExpressions.BROWSE_CATALOG)
   public HttpResponse getFunction(
       @Param("name") @AuthorizeResourceKey(FUNCTION) String name,
       @Param("include_browse") Optional<Boolean> includeBrowse) {

@@ -7,16 +7,20 @@ import io.unitycatalog.server.utils.NormalizedURL;
 import io.unitycatalog.server.utils.ValidationUtils;
 import java.io.IOException;
 import java.io.UncheckedIOException;
+import java.nio.file.DirectoryStream;
 import java.nio.file.FileVisitResult;
 import java.nio.file.Files;
 import java.nio.file.LinkOption;
 import java.nio.file.NoSuchFileException;
 import java.nio.file.Path;
 import java.nio.file.Paths;
+import java.nio.file.SecureDirectoryStream;
 import java.nio.file.SimpleFileVisitor;
+import java.nio.file.attribute.BasicFileAttributeView;
 import java.nio.file.attribute.BasicFileAttributes;
 import java.util.Objects;
 import java.util.concurrent.CancellationException;
+import java.util.function.Consumer;
 import java.util.stream.Stream;
 import org.apache.iceberg.io.BulkDeletionFailureException;
 import org.apache.iceberg.io.CloseableGroup;
@@ -52,8 +56,13 @@ import org.slf4j.LoggerFactory;
  *   <li>the ancestors of the root are not checked.
  * </ul>
  *
- * <p>The check is not atomic with the file access: a link created after it (including before a
- * returned {@link InputFile} or {@link OutputFile} is opened) is not detected.
+ * <p>Recursive prefix deletion below the root uses secure directory handles when the filesystem
+ * provides them. Other filesystems check ancestors before each recursive deletion. Individual file
+ * deletion uses a separate path check and delete.
+ *
+ * <p>For reads, writes, and deletion without secure directory streams, the check is not atomic with
+ * file access: a link created after it (including before a returned {@link InputFile} or {@link
+ * OutputFile} is opened) is not detected.
  */
 public class SimpleLocalFileIO implements DelegateFileIO {
 
@@ -149,7 +158,72 @@ public class SimpleLocalFileIO implements DelegateFileIO {
     // The walk does not follow a link at the path it starts from, but the OS follows links in the
     // components before it. At the root, a link is removed itself, so cleanup of an entity whose
     // directory was replaced by a link can finish; below it, check the components in between.
-    deleteDirectory(dir.equals(root) ? dir : resolve(prefix), deadline);
+    if (dir.equals(root)) {
+      deleteDirectory(dir, deadline);
+    } else {
+      deleteWithinRoot(resolve(prefix));
+    }
+  }
+
+  private void deleteWithinRoot(Path directory) {
+    validateCleanupBoundary();
+    Path parent = root.getParent();
+    try (DirectoryStream<Path> stream = Files.newDirectoryStream(parent == null ? root : parent)) {
+      if (!(stream instanceof SecureDirectoryStream<Path> secure)) {
+        deleteDirectory(directory, deadline, path -> resolve(path.toUri().toString()));
+      } else if (parent == null) {
+        deleteRelativeDirectory(secure, root.relativize(directory));
+      } else {
+        try (SecureDirectoryStream<Path> boundary =
+            secure.newDirectoryStream(root.getFileName(), LinkOption.NOFOLLOW_LINKS)) {
+          deleteRelativeDirectory(boundary, root.relativize(directory));
+        }
+      }
+    } catch (NoSuchFileException ignored) {
+      // A missing descendant is clean only if the original boundary is still available.
+    } catch (IOException e) {
+      throw new UncheckedIOException("Failed to delete directory " + directory, e);
+    }
+    validateCleanupBoundary();
+  }
+
+  private void validateCleanupBoundary() {
+    if (!existsRejectingLink(root, root.toUri().toString())) {
+      throw new BaseException(
+          ErrorCode.FAILED_PRECONDITION, "Local cleanup storage boundary is missing: " + root);
+    }
+  }
+
+  private void deleteRelativeDirectory(SecureDirectoryStream<Path> parent, Path relative)
+      throws IOException {
+    deadline.checkCancelled();
+    Path name = relative.getName(0);
+    try (SecureDirectoryStream<Path> child =
+        parent.newDirectoryStream(name, LinkOption.NOFOLLOW_LINKS)) {
+      if (relative.getNameCount() > 1) {
+        deleteRelativeDirectory(child, relative.subpath(1, relative.getNameCount()));
+        return;
+      }
+      for (Path entry : child) {
+        deadline.checkCancelled();
+        Path entryName = entry.getFileName();
+        try {
+          BasicFileAttributes attributes =
+              child
+                  .getFileAttributeView(
+                      entryName, BasicFileAttributeView.class, LinkOption.NOFOLLOW_LINKS)
+                  .readAttributes();
+          if (attributes.isDirectory()) {
+            deleteRelativeDirectory(child, entryName);
+          } else {
+            child.deleteFile(entryName);
+          }
+        } catch (NoSuchFileException ignored) {
+          // Another cleanup attempt may have removed this entry.
+        }
+      }
+    }
+    parent.deleteDirectory(name);
   }
 
   /** Closes directory listings, including listings whose iteration stopped early. */
@@ -178,6 +252,11 @@ public class SimpleLocalFileIO implements DelegateFileIO {
   // The walk does not follow links: a link is visited as a file, so deleting it removes the
   // link and leaves its target alone.
   private static void deleteDirectory(Path prefix, CooperativeDeadline deadline) {
+    deleteDirectory(prefix, deadline, ignored -> {});
+  }
+
+  private static void deleteDirectory(
+      Path prefix, CooperativeDeadline deadline, Consumer<Path> validatePath) {
     try {
       Files.walkFileTree(
           prefix,
@@ -186,6 +265,7 @@ public class SimpleLocalFileIO implements DelegateFileIO {
             public FileVisitResult preVisitDirectory(
                 Path directory, BasicFileAttributes attributes) {
               deadline.checkCancelled();
+              validatePath.accept(directory);
               return FileVisitResult.CONTINUE;
             }
 
@@ -193,6 +273,7 @@ public class SimpleLocalFileIO implements DelegateFileIO {
             public FileVisitResult visitFile(Path file, BasicFileAttributes attributes)
                 throws IOException {
               deadline.checkCancelled();
+              validatePath.accept(file.getParent());
               Files.deleteIfExists(file);
               return FileVisitResult.CONTINUE;
             }
@@ -201,6 +282,7 @@ public class SimpleLocalFileIO implements DelegateFileIO {
             public FileVisitResult postVisitDirectory(Path directory, IOException failure)
                 throws IOException {
               deadline.checkCancelled();
+              validatePath.accept(directory);
               if (failure != null && !(failure instanceof NoSuchFileException)) {
                 throw failure;
               }
@@ -311,13 +393,16 @@ public class SimpleLocalFileIO implements DelegateFileIO {
   }
 
   /**
-   * Returns the local path the file system opens for a location. The location is normalized first,
-   * which rejects an escape that would change the path when decoded (e.g. {@code ..%2F}), so the
-   * path checked is the path opened.
+   * Returns the path the filesystem opens. Absolute filesystem paths keep their literal characters.
+   * URLs are normalized first, which rejects an escape that changes path segments when decoded
+   * (e.g. {@code ..%2F}), so the path checked is the path opened.
    *
    * @throws BaseException with {@code INVALID_ARGUMENT} if the location is not one plain path
    */
   private static Path toPath(String path) {
+    if (path.startsWith("/")) {
+      return Paths.get(path).normalize();
+    }
     return Paths.get(NormalizedURL.from(path).toUri());
   }
 }

@@ -1,5 +1,6 @@
 import ast
 import base64
+import decimal
 import json
 import logging
 import os
@@ -16,19 +17,20 @@ from unitycatalog.ai.core.envs.executor_env_vars import (
     EXECUTOR_TIMEOUT,
 )
 from unitycatalog.ai.core.executor.common import (
-    EXITED_WITHOUT_RESULT_MESSAGE_TEMPLATE,
     LOCAL_MEMORY_LIMIT_SCOPE,
     MB_CONVERSION,
     NO_OUTPUT_MESSAGE,
-    TERMINATED_MESSAGE_TEMPLATE,
     TIMEOUT_ERROR_MESSAGE,
-    UNREADABLE_RESULT_MESSAGE_TEMPLATE,
+    no_result_error_message,
 )
 from unitycatalog.ai.core.utils.code_layout import dedent_code
 
 _logger = logging.getLogger(__name__)
 
 _MAX_STDERR_CHARS_IN_MESSAGE = 4096
+
+# Marks a Decimal in the result file, which the runner writes as JSON.
+_DECIMAL_KEY = "__unitycatalog_decimal__"
 
 
 def _extract_function_name(function_source: str) -> str:
@@ -57,7 +59,7 @@ def _generate_runner_script(
     function_source = dedent_code(function_source)
     function_name = _extract_function_name(function_source)
     script = f"""
-import sys, base64, cloudpickle, json, traceback, asyncio, os, types
+import sys, base64, cloudpickle, decimal, json, traceback, asyncio, os, types
 
 try:
     import resource
@@ -72,6 +74,12 @@ function_module.__file__ = FUNCTION_FILE
 sys.modules["__main__"] = function_module
 with open(FUNCTION_FILE, encoding="utf-8") as f:
     exec(compile(f.read(), FUNCTION_FILE, "exec"), function_module.__dict__)
+
+def encode_decimal(value):
+    # JSON has no exact decimal type; the parent restores the text as a Decimal.
+    if isinstance(value, decimal.Decimal):
+        return {{{_DECIMAL_KEY!r}: str(value)}}
+    raise TypeError(f"Object of type {{type(value).__name__}} is not JSON serializable")
 
 def limit_resources():
     if resource is None:
@@ -96,7 +104,7 @@ def main():
             result = asyncio.run(result)
         if result is None:
             result = "{NO_OUTPUT_MESSAGE}"
-        output = json.dumps({{"success": True, "result": result}})
+        output = json.dumps({{"success": True, "result": result}}, default=encode_decimal)
     except Exception:
         output = json.dumps({{"success": False, "error": traceback.format_exc()}})
     with open(result_path, "w", encoding="utf-8") as f:
@@ -120,12 +128,26 @@ def _read_result(result_path: str) -> tuple[dict[str, Any] | None, str | None]:
             output = f.read()
         if not output:
             return None, None
-        result_data = json.loads(output)
+        result_data = json.loads(output, object_hook=_decode_decimal)
     except (OSError, ValueError, RecursionError) as e:
         return None, f"{type(e).__name__}: {e}"
     if not isinstance(result_data, dict):
         return None, f"expected a JSON object, got {type(result_data).__name__}"
     return result_data, None
+
+
+def _decode_decimal(obj: dict[str, Any]) -> Any:
+    # A function can return a dict that only looks like an encoded Decimal; leave it as is.
+    value = obj.get(_DECIMAL_KEY)
+    if obj.keys() != {_DECIMAL_KEY} or not isinstance(value, str):
+        return obj
+    with decimal.localcontext() as context:
+        # Without this trap, Decimal() returns NaN for text it cannot parse.
+        context.traps[decimal.InvalidOperation] = True
+        try:
+            return decimal.Decimal(value)
+        except decimal.InvalidOperation:
+            return obj
 
 
 def _stderr_tail(stderr: str) -> str:
@@ -233,19 +255,10 @@ def run_in_sandbox_subprocess(function_source: str, params: dict[str, Any]) -> t
     if proc.stderr:
         _logger.error("Subprocess stderr: %s", proc.stderr)
 
-    # TODO(#2359): share this no-result decision order with the sandbox executor.
     if result_data is not None:
         if result_data.get("success"):
             return True, result_data.get("result")
         return False, result_data.get("error")
-    if proc.returncode < 0:
-        return False, TERMINATED_MESSAGE_TEMPLATE.format(
-            signal_num=-proc.returncode, memory_limit_scope=LOCAL_MEMORY_LIMIT_SCOPE
-        )
-    if read_error is not None:
-        message = UNREADABLE_RESULT_MESSAGE_TEMPLATE.format(
-            exit_code=proc.returncode, error=read_error
-        )
-    else:
-        message = EXITED_WITHOUT_RESULT_MESSAGE_TEMPLATE.format(exit_code=proc.returncode)
-    return False, message + _stderr_tail(proc.stderr)
+    return False, no_result_error_message(
+        proc.returncode, read_error, LOCAL_MEMORY_LIMIT_SCOPE, _stderr_tail(proc.stderr)
+    )
