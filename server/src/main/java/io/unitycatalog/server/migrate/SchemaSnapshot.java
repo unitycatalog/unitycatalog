@@ -14,6 +14,8 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.TreeSet;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 import java.util.stream.Collectors;
 import javax.sql.DataSource;
 
@@ -128,6 +130,44 @@ record SchemaSnapshot(List<String> entries) {
       }
     }
     return new SchemaSnapshot(new ArrayList<>(result));
+  }
+
+  /** The primary key columns of {@code table}, in key order; empty when it has none. */
+  List<String> primaryKey(String table) {
+    Pattern pk = Pattern.compile("pk " + Pattern.quote(table) + "\\.(\\S+)#(\\d+)");
+    return entries.stream()
+        .map(pk::matcher)
+        .filter(Matcher::matches)
+        .sorted(Comparator.comparingInt(m -> Integer.parseInt(m.group(2))))
+        .map(m -> m.group(1))
+        .toList();
+  }
+
+  /**
+   * The primary key columns of {@code table} in the database {@code connection} is on, in key
+   * order, lower-cased; empty when it has none.
+   */
+  static List<String> primaryKeyOf(Connection connection, String table) throws SQLException {
+    DatabaseMetaData metaData = connection.getMetaData();
+    String name = metaData.storesUpperCaseIdentifiers() ? table.toUpperCase(Locale.ROOT) : table;
+    return new SchemaSnapshot(
+            primaryKeys(metaData, connection.getCatalog(), connection.getSchema(), name))
+        .primaryKey(table);
+  }
+
+  /** Whether {@code table} has every one of {@code columns}. */
+  boolean hasColumns(String table, List<String> columns) {
+    return entries.contains("table " + table)
+        && columns.stream().allMatch(c -> entries.stream().anyMatch(e -> isColumn(e, table, c)));
+  }
+
+  /** The entry of {@code table.column}, or null when it has no such column. */
+  String column(String table, String column) {
+    return entries.stream().filter(e -> isColumn(e, table, column)).findFirst().orElse(null);
+  }
+
+  private static boolean isColumn(String entry, String table, String column) {
+    return entry.startsWith("column " + table + "." + column + " ");
   }
 
   /**

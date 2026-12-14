@@ -18,6 +18,7 @@ import io.unitycatalog.server.persist.utils.HibernateConfigurator;
 import io.unitycatalog.server.testdatabase.TempDatabase;
 import io.unitycatalog.server.testdatabase.TestDatabase;
 import io.unitycatalog.server.testdatabase.TestDatabases;
+import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.PrintStream;
 import java.lang.reflect.InvocationTargetException;
@@ -2085,6 +2086,38 @@ public class SchemaMigratorTest {
       SchemaMigrator migrator = new SchemaMigrator(db.dataSource());
       assertThat(applied).isEqualTo(releaseSteps(migrator));
       assertThat(migrator.state()).isEqualTo(SchemaState.CURRENT);
+    } finally {
+      executor.shutdownNow();
+    }
+  }
+
+  @Test
+  void fixingDuplicatesWaitsForTheRunLock() throws Exception {
+    assumeFalse(isH2(), "H2 has no run lock");
+    CountDownLatch waitingInTheDatabase = new CountDownLatch(1);
+    DataSource watched =
+        withLockCall(
+            SchemaMigratorTest::isBlockingLock,
+            sql -> {
+              waitingInTheDatabase.countDown();
+              return sql;
+            });
+    ExecutorService executor = Executors.newSingleThreadExecutor();
+    try {
+      Future<Integer> run;
+      try (SchemaMigrator.RunLock held =
+          SchemaMigrator.RunLock.acquire(db.dataSource(), DatabaseKind.of(db.dataSource()))) {
+        run =
+            executor.submit(
+                () ->
+                    new SchemaMigrator(watched)
+                        .fixDuplicates(
+                            new ByteArrayInputStream(new byte[0]),
+                            new PrintStream(new ByteArrayOutputStream())));
+        assertThat(waitingInTheDatabase.await(30, TimeUnit.SECONDS)).isTrue();
+        assertThat(run.isDone()).isFalse();
+      }
+      assertThat(run.get(1, TimeUnit.MINUTES)).isZero();
     } finally {
       executor.shutdownNow();
     }

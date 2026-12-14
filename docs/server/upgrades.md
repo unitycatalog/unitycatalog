@@ -45,7 +45,7 @@ On PostgreSQL, index creation blocks writes to `casbin_rule` while it runs. This
 and revokes on running instances during a rolling upgrade. A database administrator can create
 the index before the upgrade during a maintenance window.
 
-Two options of `bin/start-uc-server` check and change the schema. Neither starts the server. Both
+Three options of `bin/start-uc-server` check and change the schema. None starts the server. They
 exit with 0 when they succeed, and with 1 and the reasons when they refuse (see
 [Messages](#messages)).
 
@@ -63,6 +63,51 @@ exit with 0 when they succeed, and with 1 and the reasons when they refuse (see
   In a source checkout, the quickstart's sample database (`etc/db/h2db.mv.db`) is built by
   `build/sbt buildSampleDatabase` or by the first start and needs no `--upgrade-schema`: running it first
   creates an empty database instead.
+
+- `--fix-duplicates` repairs rows that stop a step from adding a unique key (see
+  [Steps that add a unique key](#steps-that-add-a-unique-key)). Stop every server first.
+
+## Steps that add a unique key
+
+A schema step can make columns unique together, and lower-case some of them first. Rows that are
+already in the database can break such a step, so `--check-schema` and `--upgrade-schema` look for
+them before they run any step, and refuse when they find some, changing nothing:
+
+```
+Step V33 would leave existing rows that break a unique key:
+  uc_tables (schema_id, name): 2 groups, 5 rows
+Run bin/start-uc-server --fix-duplicates with all servers stopped, then run the command again.
+```
+
+A group is the rows that would share one key value. Rows with no value in a key column never
+share one. `--check-schema` reads in a transaction that it rolls back, so it can run while servers
+of the previous release still run, but a pass is no guarantee while they run: they can still add
+duplicates, and `--upgrade-schema` checks again. Each track's steps (Unity Catalog's, then
+OpenSharing's where `server.opensharing.enabled` is set) are checked in that track's run.
+
+`bin/start-uc-server --fix-duplicates` walks the groups one at a time, shows each row, and renames
+the row you pick. It asks on the terminal, so it needs one. It takes the same lock as
+`--upgrade-schema`, so stop every server first. It only renames: delete a duplicate through the API
+after the upgrade. The new value must be valid for the column and not taken by another row of the
+same key; where the step lower-cases the column, the value is stored lower-case. A step lower-cases
+as the server does, with Java's `toLowerCase(Locale.ROOT)`, so `JOSÉ` becomes `josé` on every
+database, whatever its collation or locale, and two values that differ only in case are duplicates.
+With `server.opensharing.enabled` set, the command goes through Unity Catalog's track and then
+OpenSharing's, and stops at the first track that still has a group left.
+
+```
+$ bin/start-uc-server --fix-duplicates
+Group 1 of 2: uc_tables (schema_id, name)
+  1  id 6f0c...  name orders
+  2  id 9a41...  name orders
+Change name of which row (1-2), or s to skip: 2
+New name: orders_old
+```
+
+Run `--upgrade-schema` when no group is left. A group you skip is left as it is, and the command
+goes on to the next group. The renames already made stay, and the command exits with 1. If the input
+ends before every group is fixed or skipped, the command stops there with exit code 1 and the renames
+already made stay.
 
 ## The baseline release
 
@@ -337,6 +382,11 @@ Messages that the server prints when it refuses to start, and that `--check-sche
   [Repairing a database from before 0.7.0](#repairing-a-database-from-before-070) repairs. A database
   from before 0.7.0 must also be started once on a 0.7.0 server first. Other differences come from
   changes made outside Unity Catalog's steps: undo them.
+
+`Step <n> would leave existing rows that break a unique key:`
+: Followed by one line per key: the table, its columns, and how many groups and rows share a key
+  value. Nothing was changed. See [Steps that add a unique key](#steps-that-add-a-unique-key):
+  stop every server, run `bin/start-uc-server --fix-duplicates`, then run the command again.
 
 `Schema step <n> creates a table, index or constraint named <name>, but the <object> <name> ... already has that name`
 : An object that is not the track's (Unity Catalog's or OpenSharing's) holds a name that the step needs, in a namespace that the

@@ -8,10 +8,12 @@ import com.zaxxer.hikari.HikariConfig;
 import com.zaxxer.hikari.HikariDataSource;
 import io.unitycatalog.client.ApiException;
 import io.unitycatalog.client.api.CatalogsApi;
+import io.unitycatalog.server.migrate.SchemaMigrator.DatabaseKind;
 import io.unitycatalog.server.migrate.SchemaMigrator.SchemaState;
 import io.unitycatalog.server.persist.utils.HibernateConfigurator;
 import io.unitycatalog.server.testdatabase.TempDatabase;
 import io.unitycatalog.server.testdatabase.TestDatabase;
+import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.OutputStream;
@@ -186,6 +188,49 @@ public class SchemaGateTest {
     // On H2 the check opens the file that now exists, with IFEXISTS=TRUE added to its URL.
     assertThat(SchemaMigrator.runCommand(false, conf, new PrintStream(new ByteArrayOutputStream())))
         .isZero();
+    // Nothing pending breaks a unique key, so there is nothing to fix and no question to answer.
+    ByteArrayOutputStream fixed = new ByteArrayOutputStream();
+    assertThat(
+            SchemaMigrator.runCommand(
+                SchemaMigrator.Command.FIX_DUPLICATES,
+                conf,
+                new ByteArrayInputStream(new byte[0]),
+                new PrintStream(fixed, true, UTF_8)))
+        .isZero();
+    assertThat(fixed.toString(UTF_8)).contains("No unique key of the pending steps is broken");
+  }
+
+  /**
+   * One run of {@code --fix-duplicates} reads the answers for every track from the same input:
+   * groups on Unity Catalog's track and on OpenSharing's are fixed by one piped input.
+   */
+  @Test
+  void fixDuplicatesReadsOneInputForEveryTrack(@TempDir Path conf) throws Exception {
+    writeConfiguration(conf, db.jdbcUrl(), "server.opensharing.enabled=true\n");
+    DatabaseKind kind = DatabaseKind.of(db.dataSource());
+    for (SchemaTrack track : SchemaTrack.values()) {
+      SchemaMigrator migrator = UpgradeTestUtils.withUniqueTestSteps(db.dataSource(), track);
+      UpgradeTestUtils.migrateTo(db, migrator, "1001");
+      UpgradeTestUtils.executeStatements(
+          db,
+          UpgradeTestUtils.resource(
+              UpgradeTestUtils.uniqueFixturesFolder(track) + "/" + kind.folder() + "/V1002.sql"));
+    }
+    ByteArrayOutputStream out = new ByteArrayOutputStream();
+
+    assertThat(
+            SchemaMigrator.runCommand(
+                SchemaMigrator.Command.FIX_DUPLICATES,
+                conf,
+                new ByteArrayInputStream("2\nuc_new\n2\nos_new\n".getBytes(UTF_8)),
+                new PrintStream(out, true, UTF_8),
+                (properties, track) ->
+                    UpgradeTestUtils.withUniqueTestSteps(db.dataSource(), track)))
+        .isZero();
+    assertThat(out.toString(UTF_8))
+        .contains("Unity Catalog's schema:")
+        .contains("OpenSharing's schema:")
+        .contains("No duplicates are left");
   }
 
   /**
@@ -277,6 +322,16 @@ public class SchemaGateTest {
 
     assertThat(SchemaMigrator.runCommand(false, conf, new PrintStream(out, true, UTF_8))).isOne();
 
+    assertThat(out.toString(UTF_8)).contains("is not found").contains("etc/conf");
+    // --fix-duplicates reads the database too, and doesn't create it either.
+    out.reset();
+    assertThat(
+            SchemaMigrator.runCommand(
+                SchemaMigrator.Command.FIX_DUPLICATES,
+                conf,
+                new ByteArrayInputStream(new byte[0]),
+                new PrintStream(out, true, UTF_8)))
+        .isOne();
     assertThat(out.toString(UTF_8)).contains("is not found").contains("etc/conf");
     try (var files = Files.list(data)) {
       assertThat(files).isEmpty();
