@@ -238,6 +238,7 @@ public class OpenSharingEmbeddedTest extends BaseAuthCRUDTest {
                 UnityCatalogServer.builder()
                     .serverProperties(new ServerProperties(withoutPublicUrl))
                     .hibernateConfigurator(hibernateConfigurator)
+                    .configurationFolder(configurationFolder)
                     .build())
         .isInstanceOf(IllegalStateException.class)
         .hasMessageContaining(Property.OPENSHARING_PUBLIC_URL.getKey());
