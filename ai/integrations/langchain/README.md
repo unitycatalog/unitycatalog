@@ -148,8 +148,14 @@ print(result.value)  # Outputs: 2
 
 Now we create an agent and use the tools.
 
+This example uses `ChatDatabricks` from the `databricks-langchain` package, which `unitycatalog-langchain` does not install. Install it first:
+
+```sh
+pip install databricks-langchain
+```
+
 ```python
-from langchain_community.chat_models.databricks import ChatDatabricks
+from databricks_langchain import ChatDatabricks
 from langchain.agents import AgentExecutor, create_tool_calling_agent
 from langchain_core.prompts import ChatPromptTemplate
 
