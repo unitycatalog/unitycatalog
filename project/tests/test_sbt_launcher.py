@@ -25,9 +25,12 @@ PRIMARY = f"https://maven-central.storage-download.googleapis.com/maven2/{JAR_UR
 BACKUP = f"https://repo1.maven.org/maven2/{JAR_URL_PATH}"
 GOOD = "good launcher"
 BAD = "tampered launcher"
-SYSTEM_TOOLS = ("awk", "basename", "cat", "dirname", "grep", "mktemp", "mv", "readlink", "rm", "sed")
+SYSTEM_TOOLS = (
+    "awk", "basename", "cat", "chmod", "dirname", "grep", "mktemp", "mv", "readlink", "rm", "sed",
+)
 
-CURL_STUB = """
+# Stands in for curl and wget; both are called with the URL last and write the body to stdout.
+DOWNLOAD_STUB = """
 import json, os, sys
 url = sys.argv[-1]
 with open(os.environ["STUB_LOG"], "a") as log:
@@ -109,6 +112,7 @@ class Case:
     cached: str | None = None
     downloads: dict[str, str] = field(default_factory=dict)
     hash_tools: tuple[str, ...] = ("sha256sum",)
+    downloaders: tuple[str, ...] = ("curl",)
     rm_fails: bool = False
     args: tuple[str, ...] = ()
     inherited_sbt_jar: str | None = None
@@ -129,6 +133,10 @@ CASES = [
     Case("both downloads fail without leaving partial files", 255, None, [PRIMARY, BACKUP]),
     Case("both URLs failing verification is fatal", 255, None, [PRIMARY, BACKUP],
          downloads={PRIMARY: BAD, BACKUP: BAD}),
+    Case("wget alone downloads and falls back to backup", 0, JAR_PATH, [PRIMARY, BACKUP],
+         downloaders=("wget",), downloads={PRIMARY: BAD, BACKUP: GOOD}, expected_cached=GOOD),
+    Case("no curl or wget fails before any download", 255, None, downloaders=(),
+         downloads={PRIMARY: GOOD}),
     Case("sbt.version without a recorded hash fails closed", 1, None, sbt_version="0.0.1",
          downloads={PRIMARY: GOOD}),
     Case("no hash tool fails closed", 1, None, hash_tools=(), downloads={PRIMARY: GOOD}),
@@ -164,6 +172,7 @@ def make_checkout(work: Path, case: Case) -> None:
     (work / "custom.jar").write_text("custom launcher")
     if case.cached is not None:
         (work / JAR_PATH).write_text(case.cached)
+        (work / JAR_PATH).chmod(0o644)
 
     bin_dir = work / "bin"
     bin_dir.mkdir()
@@ -174,7 +183,8 @@ def make_checkout(work: Path, case: Case) -> None:
         write_stub(bin_dir / "rm", FAILING_STUB)
     for tool in case.hash_tools:
         write_stub(bin_dir / tool, HASH_STUB)
-    write_stub(bin_dir / "curl", CURL_STUB)
+    for tool in case.downloaders:
+        write_stub(bin_dir / tool, DOWNLOAD_STUB)
     write_stub(bin_dir / "java", JAVA_STUB)
 
 
@@ -210,6 +220,8 @@ def check(case: Case) -> None:
             "jar": java_jars[0] if java_jars else None,
             "fetches": fetches,
             "cached": jar.read_text() if jar.exists() else None,
+            # Other users of a shared checkout must be able to read and verify the launcher.
+            "world-readable": bool(jar.stat().st_mode & 0o004) if jar.exists() else None,
             "partial files": {p.name: p.read_text() for p in jar.parent.glob(jar.name + ".*")},
         }
         expected = {
@@ -217,6 +229,7 @@ def check(case: Case) -> None:
             "jar": case.expected_jar,
             "fetches": case.expected_fetches,
             "cached": case.expected_cached,
+            "world-readable": True if case.expected_cached is not None else None,
             "partial files": {part.name: "in progress"},
         }
         assert actual == expected, (

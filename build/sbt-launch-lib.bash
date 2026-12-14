@@ -80,7 +80,9 @@ checksum_matches () {
 # Downloads $1 to a unique temporary file beside $2, verifies it against expected SHA-256 $3,
 # and atomically renames it into place on a match. Each invocation gets its own file so
 # concurrent launches in the same checkout cannot overwrite each other's download before move.
-# Deletes the temporary file and returns 1 on download, verification, or move failure.
+# Deletes the temporary file and returns 1 on download, verification, or move failure. A run
+# killed mid-download leaves its own ${jar_dest}.part.XXXXXX behind; it is gitignored and never
+# run, and is not swept here because it may be another run's live download.
 download_sbt_jar () {
   local url="$1"
   local jar_dest="$2"
@@ -97,8 +99,10 @@ download_sbt_jar () {
   fi
 
   jar_dl=$(mktemp "${jar_dest}.part.XXXXXX") || return 1
-  if "${download[@]}" "$url" > "$jar_dl" && checksum_matches "$jar_dl" "$expected_sha256" &&
-      mv -f "$jar_dl" "$jar_dest"; then
+  # mktemp creates the file 0600; the launcher is public, so keep it readable to other users of
+  # a shared checkout.
+  if "${download[@]}" "$url" > "$jar_dl" && chmod a+r "$jar_dl" &&
+      checksum_matches "$jar_dl" "$expected_sha256" && mv -f "$jar_dl" "$jar_dest"; then
     return 0
   fi
   rm -f "$jar_dl"
