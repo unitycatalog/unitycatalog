@@ -282,7 +282,7 @@ public class SampleDatabaseTest {
   @Test
   void execsJavaWithLog4jShutdownHookDisabled(@TempDir Path dir) throws Exception {
     Path javaInfo = dir.resolve("java-info");
-    createSourceCheckout(dir, "", "printf '%s\\n%s\\n' \"$$\" \"$*\" > '" + javaInfo + "'\n");
+    createSourceCheckout(dir, "", "printf '%s\\n' \"$$\" \"$@\" > '" + javaInfo + "'\n");
 
     ProcessBuilder launcher = new ProcessBuilder(dir.resolve("bin/start-uc-server").toString());
     launcher.environment().put("PATH", dir.resolve("fake") + ":" + System.getenv("PATH"));
@@ -292,9 +292,11 @@ public class SampleDatabaseTest {
     assertThat(process.waitFor()).isZero();
 
     List<String> lines = Files.readAllLines(javaInfo);
-    assertThat(lines).hasSize(2);
+    assertThat(lines).hasSizeGreaterThan(2);
     assertThat(Long.parseLong(lines.get(0))).isEqualTo(launcherPid);
-    assertThat(lines.get(1)).contains("-Dlog4j2.shutdownHookEnabled=false");
+    int mainClassIndex = lines.indexOf("io.unitycatalog.server.UnityCatalogServer");
+    assertThat(mainClassIndex).isGreaterThan(1);
+    assertThat(lines.subList(1, mainClassIndex)).contains("-Dlog4j2.shutdownHookEnabled=false");
   }
 
   @Test
