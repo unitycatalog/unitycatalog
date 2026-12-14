@@ -53,7 +53,7 @@ jobs:
       - name: Test the container scripts
         run: |
           aws_cli="$(cd ui-new && docker compose config --format json | jq -r '.services["config-init"].image // empty')"
-          alpine="$(sed -n 's/^FROM \(alpine:[^ ]*\) AS runtime$/\1/p' Dockerfile)"
+          alpine="$(sed -n 's/^FROM \(alpine:[^ ]*\) AS runtime-without-config$/\1/p' Dockerfile)"
           : "${aws_cli:?no config-init image in ui-new/docker-compose.yaml}"
           : "${alpine:?no Alpine runtime stage in Dockerfile}"
           for test in ui-new/docker/unitycatalog/*-test.sh; do
@@ -69,6 +69,7 @@ jobs:
         run: |
           docker compose config --quiet
           UC_SERVER=http://uc.invalid docker compose -f docker-compose-remote.yaml config --quiet
+          docker compose -f ../compose.yaml config --quiet
 
   java-fmt:
     runs-on: ubuntu-latest
