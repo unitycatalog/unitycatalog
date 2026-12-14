@@ -1,3 +1,4 @@
+import copy
 import hashlib
 import itertools
 import json
@@ -8,7 +9,7 @@ from collections.abc import Mapping, Sequence
 from typing import Any, Callable, Dict, List, Optional, Union
 
 from google.generativeai.types import CallableFunctionDeclaration, content_types
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, create_model, model_validator
 from pydantic_core import to_jsonable_python
 
 from unitycatalog.ai.core.client import BaseFunctionClient
@@ -30,6 +31,28 @@ _logger = logging.getLogger(__name__)
 _GEMINI_NAME_MAX_LENGTH = 63
 _GEMINI_NAME_DISALLOWED_CHARACTERS = re.compile(r"[^a-zA-Z0-9_-]")
 _DISAMBIGUATION_HASH_LENGTH = 8
+
+
+def _inline_refs(schema: Dict[str, Any], defs: Dict[str, Any]) -> Dict[str, Any]:
+    """
+    Returns the JSON schema with each `$ref` replaced by its definition and without `default`,
+    neither of which Gemini's Schema accepts. `content_types._build_schema` inlines a `$ref` only
+    directly on a property or its `items`, not one inside `anyOf`, as in a nullable array of structs.
+    """
+    if "$ref" in schema:
+        schema = {**defs[schema["$ref"].split("/")[-1]], **schema}
+        del schema["$ref"]
+    schema = {key: value for key, value in schema.items() if key != "default"}
+    if "properties" in schema:
+        schema["properties"] = {
+            name: _inline_refs(value, defs) for name, value in schema["properties"].items()
+        }
+    for key in ("items", "additionalProperties"):
+        if isinstance(schema.get(key), dict):
+            schema[key] = _inline_refs(schema[key], defs)
+    if "anyOf" in schema:
+        schema["anyOf"] = [_inline_refs(value, defs) for value in schema["anyOf"]]
+    return schema
 
 
 def _gemini_function_name(function_name: str) -> str:
@@ -121,6 +144,98 @@ def _restore_integers(value: Any, uc_type_json: Union[str, Dict[str, Any]]) -> A
             for key, item in value.items()
         }
     return value
+
+
+_GEMINI_STRING_TYPE_NAMES = frozenset(
+    {"DATE", "TIMESTAMP", "TIMESTAMP_NTZ", "INTERVAL", "INTERVAL DAY TO SECOND"}
+)
+
+
+def _gemini_type_json(uc_type_json: Union[str, Dict[str, Any]]) -> Union[str, Dict[str, Any]]:
+    """
+    Returns the UC type json with DATE, TIMESTAMP and INTERVAL types replaced by STRING and DECIMAL
+    types replaced by DOUBLE, including in STRUCT fields and ARRAY elements.
+
+    The core maps these types to a union of a python type and its JSON form, and a Gemini function
+    schema accepts no union type. The function clients convert the JSON form of these values. MAP
+    values are left as they are, since the Gemini SDK leaves them out of the schema.
+    """
+    if isinstance(uc_type_json, str):
+        type_name = uc_type_json.upper()
+        if type_name in _GEMINI_STRING_TYPE_NAMES:
+            return "string"
+        if type_name.startswith("DECIMAL"):
+            return "double"
+        return uc_type_json
+    type_ = uc_type_json["type"]
+    if type_ == "array":
+        return {**uc_type_json, "elementType": _gemini_type_json(uc_type_json["elementType"])}
+    if type_ == "struct":
+        return {
+            **uc_type_json,
+            "fields": [
+                {**field, "type": _gemini_type_json(field["type"])}
+                for field in uc_type_json["fields"]
+            ],
+        }
+    return uc_type_json
+
+
+def _gemini_param_info(param_info: Any) -> Any:
+    """
+    Returns a copy of the parameter info whose type json declares the parameter by the Gemini
+    compatible types of `_gemini_type_json`, with the UC type text appended to the comment when
+    the type changes so that the model knows which value to send.
+    """
+    type_json = json.loads(param_info.type_json)
+    gemini_type = _gemini_type_json(type_json["type"])
+    if gemini_type == type_json["type"]:
+        return param_info
+    gemini_param_info = copy.copy(param_info)
+    gemini_param_info.type_json = json.dumps({**type_json, "type": gemini_type})
+    type_hint = param_info.type_text
+    if isinstance(type_json["type"], str) and type_json["type"].upper() in (
+        "INTERVAL",
+        "INTERVAL DAY TO SECOND",
+    ):
+        type_hint += ", for example INTERVAL '1 02:03:04.5' DAY TO SECOND"
+    gemini_param_info.comment = f"{param_info.comment or ''} (type: {type_hint})".strip()
+    return gemini_param_info
+
+
+def _build_schema(name: str, fields_dict: Dict[str, Any]) -> Dict[str, Any]:
+    """
+    Builds the Gemini parameters schema like `content_types._build_schema`, except that every
+    `$ref` is inlined. The SDK inlines only some references and leaves the reference of a
+    nullable STRUCT array element, which Gemini rejects with "Unknown field for Schema: $ref".
+    """
+    schema = create_model(name, **fields_dict).model_json_schema()
+    defs = schema.pop("$defs", {})
+    parameters = _inline_refs(schema, defs)
+    content_types.convert_to_nullable(parameters)
+    content_types.add_object_type(parameters)
+    content_types.strip_titles(parameters)
+    return _without_defaults(parameters)
+
+
+def _without_defaults(schema: Dict[str, Any]) -> Dict[str, Any]:
+    """
+    Returns the schema without `default` and `additionalProperties`, including in nested
+    properties and array items, since a Gemini function schema has neither. The SDK strips
+    `additionalProperties` only from google-generativeai 0.8.5 on.
+    """
+    result = {
+        key: value
+        for key, value in schema.items()
+        if key not in ("default", "additionalProperties")
+    }
+    if "properties" in schema:
+        result["properties"] = {
+            name: _without_defaults(value) for name, value in schema["properties"].items()
+        }
+    if "items" in schema:
+        result["items"] = _without_defaults(schema["items"])
+    return result
 
 
 class GeminiTool(BaseModel):
@@ -240,13 +355,15 @@ class UCFunctionToolkit(BaseModel):
             raise ValueError("Function input parameters are None.")
 
         for param_info in param_infos:
-            pydantic_field = param_info_to_pydantic_type(param_info, strict=strict)
+            pydantic_field = param_info_to_pydantic_type(
+                _gemini_param_info(param_info), strict=strict
+            )
             fields_dict[param_info.name] = (
                 pydantic_field.pydantic_type,
                 Field(description=pydantic_field.description),
             )
 
-        parameters = content_types._build_schema(function_info.name, fields_dict)
+        parameters = _build_schema(function_info.name, fields_dict)
 
         parameters["required"] = [
             k.name

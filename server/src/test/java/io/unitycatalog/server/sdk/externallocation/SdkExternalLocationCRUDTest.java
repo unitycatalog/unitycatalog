@@ -32,8 +32,34 @@ import io.unitycatalog.server.utils.TestUtils;
 import java.util.List;
 import java.util.Optional;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 public class SdkExternalLocationCRUDTest extends BaseExternalLocationCRUDTest {
+  @Test
+  public void testExternalLocationWritesPreservePercentKeys() throws ApiException {
+    for (String scheme : List.of("s3", "gs")) {
+      String root = scheme + "://bucket/data%20lake/value=%2F%25";
+      String name = "percent_" + scheme;
+      create(name, root);
+      externalLocationOperations.updateExternalLocation(
+          name, new UpdateExternalLocation().url(root + "/child"));
+      assertThat(externalLocationOperations.getExternalLocation(name).getUrl())
+          .isEqualTo(root + "/child");
+    }
+  }
+
+  @ParameterizedTest
+  @ValueSource(strings = {"abfs", "abfss"})
+  public void testExternalLocationWritesRetainAzureEscapes(String scheme) throws ApiException {
+    String root = scheme + "://c@a.dfs.core.windows.net/data%20lake";
+    create("legacy_spelling", root);
+    externalLocationOperations.updateExternalLocation(
+        "legacy_spelling", new UpdateExternalLocation().url(root + "/child%2Dpath"));
+    assertThat(externalLocationOperations.getExternalLocation("legacy_spelling").getUrl())
+        .isEqualTo(root + "/child%2Dpath");
+  }
+
   @Override
   protected CatalogOperations createCatalogOperations(ServerConfig serverConfig) {
     return new SdkCatalogOperations(TestUtils.createApiClient(serverConfig));
