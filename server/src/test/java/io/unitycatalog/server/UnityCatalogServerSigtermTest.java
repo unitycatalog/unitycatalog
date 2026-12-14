@@ -3,7 +3,6 @@ package io.unitycatalog.server;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.fail;
 
-import com.linecorp.armeria.client.BlockingWebClient;
 import com.linecorp.armeria.client.WebClient;
 import com.linecorp.armeria.common.AggregatedHttpResponse;
 import com.linecorp.armeria.common.HttpRequest;
@@ -27,6 +26,7 @@ import java.sql.Statement;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Optional;
 import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
@@ -54,9 +54,9 @@ class UnityCatalogServerSigtermTest {
   private static final String SHIPPED_DATABASE_FILE = "./etc/db/h2db";
   private static final String PORT_LINE = "port=";
   private static final String VENDOR_ENTERED_LINE = "vendor entered";
+  private static final String READY_LINE = "server ready";
   private static final String DRAIN_LOG_MARKER =
       "credential vendor finished query during SIGTERM drain";
-  private static final String STARTED_LOG_LINE = "Unity Catalog server started.";
   private static final String STOPPED_LOG_LINE = "Unity Catalog server stopped.";
 
   /** Unique marker that {@link Child#drain} adds so {@link Child#awaitLine} fails on EOF. */
@@ -110,15 +110,17 @@ class UnityCatalogServerSigtermTest {
   /** Covers that main() registers the shutdown hook, which the other test does itself. */
   @Test
   void sigtermStopsServerStartedByMain() throws Exception {
-    Path confDir = writeConfiguration();
-    // main() only serves a database that is already at this release's schema.
-    assertThat(SchemaMigrator.runCommand(/* upgrade= */ true, confDir, System.out)).isZero();
+    writeConfiguration();
     for (int attempt = 1; attempt <= MAX_START_ATTEMPTS; attempt++) {
       // A start that fails to bind its port logs the stop line too.
       Files.deleteIfExists(serverLog());
       int port = findAvailablePort();
-      try (Child child = startChild(UnityCatalogServer.class, "-p", String.valueOf(port))) {
-        if (!awaitServing(child, port)) {
+      try (Child child = startChild(MainServer.class, "-p", String.valueOf(port))) {
+        if (child.awaitLineOrEof(READY_LINE).isEmpty()) {
+          child.outputReader.join(5000);
+          assertThat(child.output)
+              .as("the child exited before serving")
+              .anyMatch(line -> line.contains(ServerPortBindException.class.getName()));
           continue;
         }
 
@@ -130,29 +132,6 @@ class UnityCatalogServerSigtermTest {
       }
     }
     fail("No port could be bound in %d attempts", MAX_START_ATTEMPTS);
-  }
-
-  /** Waits until the child serves requests. Returns false if its port was taken. */
-  private boolean awaitServing(Child child, int port) throws Exception {
-    BlockingWebClient client = BlockingWebClient.of("http://127.0.0.1:" + port);
-    long deadlineNanos = System.nanoTime() + TimeUnit.MINUTES.toNanos(1);
-    while (child.process.isAlive()) {
-      // The log line shows this child has the port; main() registers the hook right after it.
-      if (Files.isRegularFile(serverLog())
-          && Files.readString(serverLog()).contains(STARTED_LOG_LINE)
-          && client.get("/api/2.1/unity-catalog/catalogs").status().equals(HttpStatus.OK)) {
-        return true;
-      }
-      assertThat(System.nanoTime() - deadlineNanos)
-          .as("nanos past the deadline; child output: %s", child.output)
-          .isNegative();
-      Thread.sleep(100);
-    }
-    child.outputReader.join(5000);
-    assertThat(child.output)
-        .as("the child exited before serving")
-        .anyMatch(line -> line.contains(ServerPortBindException.class.getName()));
-    return false;
   }
 
   private Path serverLog() {
@@ -249,14 +228,23 @@ class UnityCatalogServerSigtermTest {
 
     /** Waits for a line that starts with {@code prefix} and returns the rest of it. */
     private String awaitLine(String prefix) throws InterruptedException {
+      Optional<String> match = awaitLineOrEof(prefix);
+      if (match.isEmpty()) {
+        fail("Child exited before printing '%s'; child output: %s", prefix, output);
+      }
+      return match.get();
+    }
+
+    /** Waits for a line starting with {@code prefix}, returning empty if the child exits first. */
+    private Optional<String> awaitLineOrEof(String prefix) throws InterruptedException {
       while (true) {
         String line = lines.poll(1, TimeUnit.MINUTES);
         assertThat(line).as("a '%s' line; child output: %s", prefix, output).isNotNull();
         if (line == EOF) {
-          fail("Child exited before printing '%s'; child output: %s", prefix, output);
+          return Optional.empty();
         }
         if (line.startsWith(prefix)) {
-          return line.substring(prefix.length());
+          return Optional.of(line.substring(prefix.length()));
         }
       }
     }
@@ -284,6 +272,40 @@ class UnityCatalogServerSigtermTest {
         process.destroyForcibly().waitFor();
       }
       outputReader.join(5000);
+    }
+  }
+
+  /** The test JVM holds the other end of stdin, so EOF means it is gone. */
+  private static void exitWhenParentDies() {
+    Thread watchdog =
+        new Thread(
+            () -> {
+              try {
+                while (System.in.read() != -1) {
+                  // The test sends no input.
+                }
+              } catch (IOException e) {
+                // The same as EOF.
+              }
+              System.exit(1);
+            },
+            "parent-watchdog");
+    watchdog.setDaemon(true);
+    watchdog.start();
+  }
+
+  /** The child JVM for {@link #sigtermStopsServerStartedByMain}: the real main(), then a line. */
+  static final class MainServer {
+
+    public static void main(String[] args) {
+      exitWhenParentDies();
+      int migrationExit =
+          SchemaMigrator.runCommand(/* upgrade= */ true, Path.of("etc", "conf"), System.out);
+      if (migrationExit != 0) {
+        throw new IllegalStateException("Schema migration failed with exit code " + migrationExit);
+      }
+      UnityCatalogServer.main(args);
+      System.out.println(READY_LINE);
     }
   }
 
@@ -330,25 +352,6 @@ class UnityCatalogServerSigtermTest {
       }
       server.closeOnJvmShutdown();
       System.out.println(PORT_LINE + port);
-    }
-
-    /** The test JVM holds the other end of stdin, so EOF means it is gone. */
-    private static void exitWhenParentDies() {
-      Thread watchdog =
-          new Thread(
-              () -> {
-                try {
-                  while (System.in.read() != -1) {
-                    // The test sends no input.
-                  }
-                } catch (IOException e) {
-                  // The same as EOF.
-                }
-                System.exit(1);
-              },
-              "parent-watchdog");
-      watchdog.setDaemon(true);
-      watchdog.start();
     }
   }
 
