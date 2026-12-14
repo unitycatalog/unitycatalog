@@ -23,6 +23,7 @@ import io.unitycatalog.server.persist.utils.RepositoryUtils;
 import io.unitycatalog.server.persist.utils.TransactionManager;
 import io.unitycatalog.server.service.delta.DeltaUniformUtils;
 import io.unitycatalog.server.service.delta.UcManagedDeltaContract;
+import io.unitycatalog.server.utils.ColumnUtils;
 import io.unitycatalog.server.utils.Constants;
 import io.unitycatalog.server.utils.IdentityUtils;
 import io.unitycatalog.server.utils.NormalizedURL;
@@ -1374,6 +1375,7 @@ public class DeltaCommitRepository {
    *   <li>If metadata is present: ensures at least one of description, properties, or schema is set
    *   <li>If metadata properties are present: validates that table ID property matches the commit's
    *       table ID
+   *   <li>If a schema is present: every column passes {@link ColumnUtils#validateRequiredFields}
    *   <li>If commit info is absent: ensures this is a valid backfill-only commit with backfilled
    *       version set and no metadata or uniform
    * </ul>
@@ -1416,6 +1418,9 @@ public class DeltaCommitRepository {
         if (metadata.getProperties() != null) {
           UcManagedDeltaContract.validateTableIdProperty(
               metadata.getProperties().getProperties(), commit.getTableId());
+        }
+        if (hasSchema) {
+          metadata.getSchema().getColumns().forEach(ColumnUtils::validateRequiredFields);
         }
       }
     } else {
