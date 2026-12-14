@@ -49,6 +49,7 @@ public class VolumeRepository {
     return TransactionManager.executeWithTransaction(
         sessionFactory,
         session -> {
+          ExternalLocationUtils.lockStorageAllocation(session);
           RepositoryUtils.CatalogAndSchemaDao catalogAndSchemaDao =
               RepositoryUtils.getCatalogAndSchemaDaoOrThrow(
                   session,
@@ -93,6 +94,7 @@ public class VolumeRepository {
                 createVolumeRequest.getStorageLocation());
             ExternalLocationUtils.validateNotOverlapWithManagedStorage(session, storageLocation);
           }
+          ExternalLocationUtils.validateNotOverlapWithRegisteredTables(session, storageLocation);
           Date now = new Date();
 
           VolumeInfoDAO volumeInfoDAO =
@@ -118,7 +120,8 @@ public class VolumeRepository {
               createVolumeRequest.getCatalogName(), createVolumeRequest.getSchemaName());
         },
         "Failed to create volume",
-        /* readOnly= */ false);
+        /* readOnly= */ false,
+        Optional.of(Connection.TRANSACTION_READ_COMMITTED));
   }
 
   public VolumeInfo getVolume(String fullName) {

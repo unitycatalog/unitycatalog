@@ -5,3 +5,7 @@ ALTER TABLE uc_functions DROP CONSTRAINT "<check of uc_functions.data_type>";
 ALTER TABLE uc_functions ADD CHECK (data_type BETWEEN 0 AND 21);
 ALTER TABLE uc_function_params DROP CONSTRAINT "<check of uc_function_params.type_name>";
 ALTER TABLE uc_function_params ADD CHECK (type_name BETWEEN 0 AND 21);
+ALTER TABLE uc_catalogs ALTER COLUMN name SET NOT NULL;
+ALTER TABLE uc_schemas ALTER COLUMN name SET NOT NULL;
+ALTER TABLE uc_tables ALTER COLUMN name SET NOT NULL;
+ALTER TABLE uc_volumes ALTER COLUMN name SET NOT NULL;
