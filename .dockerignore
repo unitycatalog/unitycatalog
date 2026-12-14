@@ -1,3 +1,14 @@
 # The image builds its own sample database.
 etc/db/h2db.*
 etc/db/building-*
+# What a local server writes, now or in earlier versions: its key pair and the
+# temporary files it writes them through, the admin token, key id and certs, and logs.
+# Other files in etc/conf, such as a signing key you configured, stay in the image.
+etc/conf/private_key.der
+etc/conf/private_key.der*.der
+etc/conf/public_key.der
+etc/conf/public_key.der*.der
+etc/conf/token.txt
+etc/conf/key_id.txt
+etc/conf/certs.json
+etc/logs/
