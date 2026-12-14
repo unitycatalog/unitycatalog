@@ -24,6 +24,7 @@ import java.util.stream.Stream;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
+import org.junit.jupiter.params.provider.EnumSource;
 import org.junit.jupiter.params.provider.MethodSource;
 
 /**
@@ -76,6 +77,43 @@ public class DeltaCreateTableMapperTest {
         DeltaCreateTableMapper.toCreateTable("cat", "sch", req, new ServerProperties())
             .createTable();
     assertThat(created.getTableType()).isEqualTo(io.unitycatalog.server.model.TableType.EXTERNAL);
+  }
+
+  @ParameterizedTest
+  @EnumSource(DeltaTableType.class)
+  public void clientSyntheticKeysAreStrippedForBothTableTypes(DeltaTableType type) {
+    // Protocol and timestamp are required, so their keys come back derived. Keys whose source is
+    // absent (an unlisted feature, domain-metadata projections) must not be stored at all.
+    DeltaCreateTableRequest req =
+        type == DeltaTableType.MANAGED ? baseManagedRequest() : baseExternalRequest();
+    Map<String, String> props = new HashMap<>(req.getProperties());
+    props.put("custom.key", "custom.value");
+    props.put(TableProperties.UC_TABLE_ID, "uuid-x");
+    props.put(TableProperties.ENABLE_DELETION_VECTORS, "true");
+    props.put(featureKey("unlistedFeature"), "supported");
+    props.put(TableProperties.MIN_READER_VERSION, "1");
+    props.put(TableProperties.MIN_WRITER_VERSION, "2");
+    props.put(TableProperties.CLUSTERING_COLUMNS, "[[\"x\"]]");
+    props.put(TableProperties.ROW_TRACKING_ROW_ID_HIGH_WATER_MARK, "7");
+    props.put(TableProperties.LAST_UPDATE_VERSION, "5");
+    props.put(TableProperties.LAST_COMMIT_TIMESTAMP, "999");
+    CreateTable created =
+        DeltaCreateTableMapper.toCreateTable(
+                "cat", "sch", req.properties(props), new ServerProperties())
+            .createTable();
+    assertThat(created.getProperties())
+        .doesNotContainKeys(
+            featureKey("unlistedFeature"),
+            TableProperties.CLUSTERING_COLUMNS,
+            TableProperties.ROW_TRACKING_ROW_ID_HIGH_WATER_MARK)
+        .containsEntry("custom.key", "custom.value")
+        .containsEntry(TableProperties.UC_TABLE_ID, "uuid-x")
+        .containsEntry(TableProperties.ENABLE_DELETION_VECTORS, "true")
+        .containsEntry(featureKey(TableFeature.DELETION_VECTORS.specName()), "supported")
+        .containsEntry(TableProperties.MIN_READER_VERSION, "3")
+        .containsEntry(TableProperties.MIN_WRITER_VERSION, "7")
+        .containsEntry(TableProperties.LAST_COMMIT_TIMESTAMP, "1700000000000")
+        .containsEntry(TableProperties.LAST_UPDATE_VERSION, "0");
   }
 
   @ParameterizedTest(name = "{1}")

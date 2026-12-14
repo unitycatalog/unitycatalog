@@ -57,18 +57,24 @@ public final class DeltaPropertyMapper {
   private static final String FEATURE_ENABLED = "enabled";
 
   /**
-   * Builds the stored UC property map by layering client-supplied entries first, then overlaying
-   * protocol- and domain-metadata-derived entries on top. The structured {@code protocol} and
-   * {@code domain-metadata} blocks are the canonical source for the keys this method derives
-   * ({@code delta.feature.*}, {@code clusteringColumns}, {@code
-   * delta.rowTracking.rowIdHighWaterMark}); a stray client property under those names cannot
-   * silently override the projection. Client-only properties (e.g. {@code
-   * delta.rowTracking.materializedRowIdColumnName}) flow through untouched.
+   * Builds the stored UC property map from the client-supplied entries plus the entries derived
+   * from {@code protocol}, {@code domain-metadata} and {@code last-commit-timestamp-ms}.
+   *
+   * <p>Client-sent synthetic keys ({@link UcManagedDeltaContract#isSyntheticPropertyKey}) are
+   * dropped, not persisted: the server derives them only from the structured request fields, so a
+   * stray client entry can neither override a projection nor store a key with no source (e.g. an
+   * unlisted {@code delta.feature.<name>} or a {@code clusteringColumns} without clustering domain
+   * metadata). Other client properties (e.g. {@code delta.rowTracking.materializedRowIdColumnName})
+   * flow through untouched.
    */
   public static Map<String, String> buildStoredProperties(DeltaCreateTableRequest req) {
     Map<String, String> merged = new HashMap<>();
     if (req.getProperties() != null) {
-      merged.putAll(req.getProperties());
+      for (Map.Entry<String, String> entry : req.getProperties().entrySet()) {
+        if (!UcManagedDeltaContract.isSyntheticPropertyKey(entry.getKey())) {
+          merged.put(entry.getKey(), entry.getValue());
+        }
+      }
     }
     deriveFromProtocol(merged, req.getProtocol());
     deriveFromDomainMetadata(merged, req.getDomainMetadata());
