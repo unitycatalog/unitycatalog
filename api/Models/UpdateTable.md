@@ -3,7 +3,13 @@
 
 | Name | Type | Description | Notes |
 |------------ | ------------- | ------------- | -------------|
-| **owner** | **String** | Username of the new owner. Only a metastore admin can transfer a view to another user. | [default to null] |
+| **new\_name** | **String** | New name for the table or view. | [optional] [default to null] |
+| **comment** | **String** | User-provided free-form text description. | [optional] [default to null] |
+| **properties** | **Map** | A map of key-value properties attached to the securable. | [optional] [default to null] |
+| **columns** | [**List**](ColumnInfo.md) | The array of __ColumnInfo__ definitions of the table&#39;s columns. | [optional] [default to null] |
+| **view\_definition** | **String** | Definition text for the view. | [optional] [default to null] |
+| **view\_dependencies** | [**DependencyList**](DependencyList.md) |  | [optional] [default to null] |
+| **owner** | **String** | Username of the new owner. Only a metastore admin can transfer a view to another user. | [optional] [default to null] |
 
 [[Back to Model list]](../README.md#documentation-for-models) [[Back to API list]](../README.md#documentation-for-api-endpoints) [[Back to README]](../README.md)
 
