@@ -455,7 +455,7 @@ public class UnityCatalogServerTest extends BaseServerTest {
   @Test
   public void requestLogsExcludeQueryStringAndCorrelateWithErrorLogs() throws Exception {
     CapturingAppender appender = new CapturingAppender();
-    Logger requestLogger = (Logger) LogManager.getLogger("io.unitycatalog.server.request");
+    Logger requestLogger = (Logger) LogManager.getLogger(ArmeriaServerBuilder.REQUEST_LOGGER_NAME);
     Logger errorLogger = (Logger) LogManager.getLogger(BaseExceptionHandler.class);
     Level previousRequestLevel = requestLogger.getLevel();
     Level previousErrorLevel = errorLogger.getLevel();

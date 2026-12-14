@@ -70,8 +70,10 @@ import org.slf4j.LoggerFactory;
  */
 public class ArmeriaServerBuilder {
 
-  private static final Logger REQUEST_LOGGER =
-      LoggerFactory.getLogger("io.unitycatalog.server.request");
+  /** Logger for request-start lines. Operators set its level by this name, so keep it stable. */
+  static final String REQUEST_LOGGER_NAME = "io.unitycatalog.server.request";
+
+  private static final Logger REQUEST_LOGGER = LoggerFactory.getLogger(REQUEST_LOGGER_NAME);
 
   /**
    * Relative path the Iceberg REST API is mounted at. Shared with the error handler that renders

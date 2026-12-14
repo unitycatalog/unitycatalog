@@ -362,11 +362,13 @@ can be found together. To add them to a log format of your own, use `${hostName}
 At `INFO` level, the server logs the HTTP method and path (for example, `GET /api/2.1/unity-catalog/catalogs`) when
 each request on the API port starts, including requests that are rejected or match no endpoint, with that
 `request_id`. The query string, headers, and body are not logged; paths can include catalog, schema, table, and volume
-names. These lines share the rotation limits of `server.log`. Requests to the observability port are not logged.
+names. In the default distribution, these lines share the rotation limits of `server.log`. With the Helm chart they
+go to the console with the other server logs and follow `server.logLevel`. Requests to the observability port are not
+logged.
 
-These lines are written by the logger `io.unitycatalog.server.request`. To reduce or silence them without changing
-the level of other server logs, set its level in `etc/conf/server.log4j2.properties` (`warn` drops them; `off`
-turns the logger off):
+These lines are written by the logger `io.unitycatalog.server.request`. In the default distribution, to reduce or
+silence them without changing the level of other server logs, set its level in `etc/conf/server.log4j2.properties`
+(`warn` drops them; `off` turns the logger off):
 
 ```properties
 logger.request.name = io.unitycatalog.server.request
