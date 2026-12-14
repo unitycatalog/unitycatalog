@@ -656,6 +656,14 @@ public class UCViewProxySuite {
   }
 
   @Test
+  public void testRenameViewRejectsPathStyleSourceWithoutRpc() {
+    Identifier pathSource = Identifier.of(NAMESPACE, "/tmp/foo");
+    assertThatThrownBy(() -> proxyViews.renameView(pathSource, Identifier.of(NAMESPACE, "mv2")))
+        .isInstanceOf(NoSuchViewException.class);
+    verifyNoInteractions(mockTablesApi);
+  }
+
+  @Test
   public void testCreateViewDropsFunctionDependencies() throws Exception {
     // UC OSS does not persist function dependencies, so toUcDependencyList silently drops them.
     // Pin that the lossy drop is intentional: a View carrying both a table dep and a function

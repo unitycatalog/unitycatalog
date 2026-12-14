@@ -1198,6 +1198,14 @@ public class UCProxySuite {
     verifyNoInteractions(mockTablesApi);
   }
 
+  @Test
+  public void testRenameTableRejectsPathStyleSourceWithoutRpc() {
+    Identifier pathSource = Identifier.of(NAMESPACE, "/tmp/foo");
+    assertThatThrownBy(() -> proxy.renameTable(pathSource, Identifier.of(NAMESPACE, "dst")))
+        .isInstanceOf(NoSuchTableException.class);
+    verifyNoInteractions(mockTablesApi);
+  }
+
   // The message must name the table the error is about and not the other one. Spark versions differ
   // in whether they quote the names, so match the bare names.
   static Stream<Arguments> mappedRenameErrors() {

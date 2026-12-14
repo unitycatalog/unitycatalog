@@ -1546,6 +1546,8 @@ private[spark] class UCProxy(
       notFound: => Throwable,
       alreadyExists: Identifier => Throwable): Unit = {
     UCSingleCatalog.requireSameSchemaRenameTarget(this.name, oldIdent, newIdent)
+    // Path-style names are not UC tables: answer not-found without an RPC, as getUCTableLike does.
+    if (!UCSingleCatalog.isAddressableTableName(oldIdent)) throw notFound
     try {
       tablesApi.updateTable(
         UCSingleCatalog.fullTableNameForApi(this.name, oldIdent),
