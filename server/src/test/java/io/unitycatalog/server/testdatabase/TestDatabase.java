@@ -159,6 +159,14 @@ public final class TestDatabase implements AutoCloseable {
    */
   public <T> T runBlockedByHeldWrite(Consumer<Session> heldWrite, Callable<T> operation)
       throws Exception {
+    return runBlockedByHeldWrite(heldWrite, () -> {}, operation);
+  }
+
+  /**
+   * Runs {@code beforeRelease} after the operation waits for the lock and before it is released.
+   */
+  public <T> T runBlockedByHeldWrite(
+      Consumer<Session> heldWrite, Runnable beforeRelease, Callable<T> operation) throws Exception {
     ExecutorService executor = Executors.newSingleThreadExecutor();
     try (Session held = sessionFactory().openSession()) {
       Transaction transaction = held.beginTransaction();
@@ -183,6 +191,7 @@ public final class TestDatabase implements AutoCloseable {
         // statement being waited for.
         Thread.sleep(100);
       }
+      beforeRelease.run();
       transaction.commit();
       try {
         return result.get(30, TimeUnit.SECONDS);

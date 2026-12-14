@@ -77,6 +77,11 @@ public class CatalogRepository {
     return TransactionManager.executeWithTransaction(
         sessionFactory,
         session -> {
+          if (storageRoot != null) {
+            ExternalLocationUtils.lockStorageAllocation(session);
+            ExternalLocationUtils.validateNotOverlapWithRegisteredTables(
+                session, NormalizedURL.from(catalogInfo.getStorageLocation()));
+          }
           if (RepositoryUtils.getCatalogDaoOpt(session, createCatalog.getName()).isPresent()) {
             throw new BaseException(
                 ErrorCode.CATALOG_ALREADY_EXISTS,
@@ -93,7 +98,8 @@ public class CatalogRepository {
           return catalogInfo;
         },
         "Failed to add catalog",
-        /* readOnly= */ false);
+        /* readOnly= */ false,
+        Optional.of(TRANSACTION_READ_COMMITTED));
   }
 
   /**

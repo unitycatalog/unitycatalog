@@ -67,10 +67,14 @@ public class SchemaRepository {
   public SchemaInfo createSchema(CreateSchema createSchema) {
     ValidationUtils.validateSqlObjectName(createSchema.getName());
     String callerId = IdentityUtils.findPrincipalEmailAddress();
+    NormalizedURL storageRoot = NormalizedURL.from(createSchema.getStorageRoot());
 
     return TransactionManager.executeWithTransaction(
         sessionFactory,
         session -> {
+          if (storageRoot != null) {
+            ExternalLocationUtils.lockStorageAllocation(session);
+          }
           CatalogInfoDAO catalogDAO =
               repositories
                   .getCatalogRepository()
@@ -90,13 +94,13 @@ public class SchemaRepository {
                   .updatedAt(createTime)
                   .updatedBy(callerId)
                   .properties(createSchema.getProperties());
-          NormalizedURL storageRoot = NormalizedURL.from(createSchema.getStorageRoot());
           if (storageRoot != null) {
             // storageRoot, if set, is already authorized as a valid external location by
             // SchemaService.
             ExternalLocationUtils.validateNotSameOrUnderManagedStoragePrefix(storageRoot);
             NormalizedURL storageLocation =
                 ExternalLocationUtils.getManagedLocationForSchema(storageRoot, schemaId);
+            ExternalLocationUtils.validateNotOverlapWithRegisteredTables(session, storageLocation);
             schemaInfo.setStorageRoot(storageRoot.toString());
             schemaInfo.setStorageLocation(storageLocation.toString());
           }
@@ -112,7 +116,8 @@ public class SchemaRepository {
           return schemaInfo;
         },
         "Failed to create schema",
-        /* readOnly= */ false);
+        /* readOnly= */ false,
+        Optional.of(TRANSACTION_READ_COMMITTED));
   }
 
   private void addNamespaceData(SchemaInfo schemaInfo, String catalogName) {
@@ -599,8 +604,19 @@ public class SchemaRepository {
     return () -> RepositoryUtils.concurrentModification("schema " + catalogName + "." + schemaName);
   }
 
+  /**
+   * Deletes a schema in the caller's READ COMMITTED transaction. Locks the catalog and then the
+   * schema so the child checks see registrations that commit while deletion waits.
+   */
   public List<DeletedResource> deleteSchema(
       Session session, UUID catalogId, String catalogName, String schemaName, boolean force) {
+    RepositoryUtils.lockByKey(
+        session,
+        CatalogInfoDAO.class,
+        catalogId,
+        Map.of("name", catalogName),
+        "catalog '" + catalogName + "'",
+        () -> new BaseException(ErrorCode.CATALOG_NOT_FOUND, "Catalog not found: " + catalogName));
     SchemaInfoDAO schemaInfo = getSchemaDaoOrThrow(session, catalogId, catalogName, schemaName);
     return deleteSchema(
         session,

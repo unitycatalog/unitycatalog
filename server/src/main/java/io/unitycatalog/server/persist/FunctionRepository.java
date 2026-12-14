@@ -319,6 +319,12 @@ public class FunctionRepository {
   void deleteFunction(
       Session session, UUID functionId, String functionName, Supplier<BaseException> notFound) {
     Map<String, Object> key = Map.of("name", functionName);
+    // Refreshing a function that a listing in this transaction loaded (a forced schema delete)
+    // fails inside Hibernate with a NullPointerException, so drop it and let the lock reload it.
+    FunctionInfoDAO loaded = session.find(FunctionInfoDAO.class, functionId);
+    if (loaded != null) {
+      session.detach(loaded);
+    }
     FunctionInfoDAO functionInfoDAO =
         RepositoryUtils.lockByKey(
             session, FunctionInfoDAO.class, functionId, key, "function " + functionName, notFound);

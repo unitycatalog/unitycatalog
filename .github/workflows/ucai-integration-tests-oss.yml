@@ -51,6 +51,9 @@ jobs:
           dev/start_unitycatalog.sh
       - name: Run OpenAI OSS Integration Tests
         working-directory: ai/integrations/openai
+        env:
+          # The OpenAI lock pins its own exclude-newer date, which the workflow-wide value would override.
+          UV_EXCLUDE_NEWER: "2026-10-05T00:00:00Z"
         run: |
           uv sync --extra dev
           if [ ${{ matrix.pydantic-version }} == 1 ]; then
