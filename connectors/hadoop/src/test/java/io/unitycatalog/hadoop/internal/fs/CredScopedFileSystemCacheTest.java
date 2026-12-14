@@ -63,7 +63,7 @@ class CredScopedFileSystemCacheTest {
     CloseTrackingFileSystem.CREATED.clear();
   }
 
-  private static CredScopedFileSystem init(URI uri, Configuration conf) throws Exception {
+  static CredScopedFileSystem init(URI uri, Configuration conf) throws Exception {
     CredScopedFileSystem fs = new CredScopedFileSystem();
     fs.initialize(uri, conf);
     return fs;
@@ -488,7 +488,7 @@ class CredScopedFileSystemCacheTest {
     return (int) cacheSize.invoke(null);
   }
 
-  private static Configuration trackedConf(String tableId) {
+  static Configuration trackedConf(String tableId) {
     Configuration conf = tableConf(tableId, "READ");
     conf.set("fs.file.impl", CloseTrackingFileSystem.class.getName());
     return conf;
