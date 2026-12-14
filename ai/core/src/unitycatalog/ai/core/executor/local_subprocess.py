@@ -32,7 +32,7 @@ _logger = logging.getLogger(__name__)
 _MAX_STDERR_CHARS_IN_MESSAGE = 4096
 
 # Marks a Decimal in the result file, which the runner writes as JSON.
-DECIMAL_KEY = "__unitycatalog_decimal__"
+_DECIMAL_KEY = "__unitycatalog_decimal__"
 
 
 def _extract_function_name(function_source: str) -> str:
@@ -80,7 +80,7 @@ with open(FUNCTION_FILE, encoding="utf-8") as f:
 def encode_decimal(value):
     # JSON has no exact decimal type; the parent restores the text as a Decimal.
     if isinstance(value, decimal.Decimal):
-        return {{{DECIMAL_KEY!r}: str(value)}}
+        return {{{_DECIMAL_KEY!r}: str(value)}}
     raise TypeError(f"Object of type {{type(value).__name__}} is not JSON serializable")
 
 def limit_resources():
@@ -140,8 +140,8 @@ def _read_result(result_path: str) -> tuple[dict[str, Any] | None, str | None]:
 
 def _decode_decimal(obj: dict[str, Any]) -> Any:
     # A function can return a dict that only looks like an encoded Decimal; leave it as is.
-    value = obj.get(DECIMAL_KEY)
-    if obj.keys() != {DECIMAL_KEY} or not isinstance(value, str):
+    value = obj.get(_DECIMAL_KEY)
+    if obj.keys() != {_DECIMAL_KEY} or not isinstance(value, str):
         return obj
     with decimal.localcontext() as context:
         # Without this trap, Decimal() returns NaN for text it cannot parse.
