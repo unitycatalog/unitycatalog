@@ -77,16 +77,33 @@ checksum_matches () {
   return 1
 }
 
-# Verifies $1 (a freshly downloaded "*.part" file) against the expected SHA-256 $3, and moves it
-# to $2 only on a match, reporting whether the move itself succeeded. On a mismatch, deletes $1 so
-# the caller can retry from another URL or fail.
-verify_and_install_sbt_jar () {
-  local jar_dl="$1"
+# Downloads $1 to a unique temporary file beside $2, verifies it against expected SHA-256 $3,
+# and atomically renames it into place on a match. Each invocation gets its own file so
+# concurrent launches in the same checkout cannot overwrite each other's download before move.
+# Deletes the temporary file and returns 1 on download, verification, or move failure. A run
+# killed mid-download leaves its own ${jar_dest}.part.XXXXXX behind; it is gitignored and never
+# run, and is not swept here because it may be another run's live download.
+download_sbt_jar () {
+  local url="$1"
   local jar_dest="$2"
   local expected_sha256="$3"
-  if checksum_matches "$jar_dl" "$expected_sha256"; then
-    mv "$jar_dl" "$jar_dest"
-    return $?
+  local jar_dl
+  local -a download
+  if command -v curl > /dev/null 2>&1; then
+    download=(curl --fail --location --silent)
+  elif command -v wget > /dev/null 2>&1; then
+    download=(wget --quiet -O -)
+  else
+    printf "You do not have curl or wget installed, please install sbt manually from https://www.scala-sbt.org/\n"
+    exit 255
+  fi
+
+  jar_dl=$(mktemp "${jar_dest}.part.XXXXXX") || return 1
+  # mktemp creates the file 0600; the launcher is public, so keep it readable to other users of
+  # a shared checkout.
+  if "${download[@]}" "$url" > "$jar_dl" && chmod a+r "$jar_dl" &&
+      checksum_matches "$jar_dl" "$expected_sha256" && mv -f "$jar_dl" "$jar_dest"; then
+    return 0
   fi
   rm -f "$jar_dl"
   return 1
@@ -130,40 +147,19 @@ acquire_sbt_jar () {
   fi
 
   if [[ ! -f "$sbt_jar" ]]; then
-    # Download sbt launch jar if it hasn't been downloaded yet
-    if [ ! -f "${JAR}" ]; then
-    # Download
     printf 'Attempting to fetch sbt from %s\n' "${URL1}"
-    JAR_DL="${JAR}.part"
-    if [ $(command -v curl) ]; then
-      curl --fail --location --silent ${URL1} > "${JAR_DL}" &&\
-        verify_and_install_sbt_jar "${JAR_DL}" "${JAR}" "${SBT_LAUNCH_SHA256}"
-    elif [ $(command -v wget) ]; then
-      wget --quiet ${URL1} -O "${JAR_DL}" &&\
-        verify_and_install_sbt_jar "${JAR_DL}" "${JAR}" "${SBT_LAUNCH_SHA256}"
-    else
-      printf "You do not have curl or wget installed, please install sbt manually from https://www.scala-sbt.org/\n"
-      exit -1
-    fi
+    download_sbt_jar "${URL1}" "${JAR}" "${SBT_LAUNCH_SHA256}"
+    if [ ! -f "${JAR}" ]; then
+      # Primary download failed (or failed checksum verification), retry from Maven Central directly
+      printf 'Could not fetch a verified sbt launcher from %s. Retrying from %s\n' "${URL1}" "${BACKUP_URL}"
+      download_sbt_jar "${BACKUP_URL}" "${JAR}" "${SBT_LAUNCH_SHA256}"
     fi
     if [ ! -f "${JAR}" ]; then
-    # Primary download failed (or failed checksum verification), retry from Maven Central directly
-    printf 'Could not fetch a verified sbt launcher from %s. Retrying from %s\n' "${URL1}" "${BACKUP_URL}"
-    JAR_DL="${JAR}.part"
-    if [ $(command -v curl) ]; then
-      curl --fail --location --silent ${BACKUP_URL} > "${JAR_DL}" &&\
-        verify_and_install_sbt_jar "${JAR_DL}" "${JAR}" "${SBT_LAUNCH_SHA256}"
-    elif [ $(command -v wget) ]; then
-      wget --quiet ${BACKUP_URL} -O "${JAR_DL}" &&\
-        verify_and_install_sbt_jar "${JAR_DL}" "${JAR}" "${SBT_LAUNCH_SHA256}"
+      # Both downloads failed, or neither one passed checksum verification
+      printf 'Our attempt to download and verify sbt locally to %s failed. Please install sbt manually from https://www.scala-sbt.org/\n' "${JAR}"
+      exit 255
     fi
-    fi
-    if [ ! -f "${JAR}" ]; then
-    # Both downloads failed, or neither one passed checksum verification
-    printf "Our attempt to download and verify sbt locally to ${JAR} failed. Please install sbt manually from https://www.scala-sbt.org/\n"
-    exit -1
-    fi
-    printf "Launching sbt from ${JAR}\n"
+    printf 'Launching sbt from %s\n' "${JAR}"
   fi
 }
 

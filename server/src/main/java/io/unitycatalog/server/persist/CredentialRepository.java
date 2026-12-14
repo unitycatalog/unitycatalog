@@ -4,6 +4,7 @@ import io.unitycatalog.server.exception.BaseException;
 import io.unitycatalog.server.exception.ErrorCode;
 import io.unitycatalog.server.model.CreateCredentialRequest;
 import io.unitycatalog.server.model.CredentialInfo;
+import io.unitycatalog.server.model.CredentialPurpose;
 import io.unitycatalog.server.model.ListCredentialsResponse;
 import io.unitycatalog.server.model.UpdateCredentialRequest;
 import io.unitycatalog.server.persist.dao.CredentialDAO;
@@ -127,12 +128,20 @@ public class CredentialRepository {
   }
 
   public ListCredentialsResponse listCredentials(
-      Optional<Integer> maxResults, Optional<String> pageToken) {
+      Optional<CredentialPurpose> purpose,
+      Optional<Integer> maxResults,
+      Optional<String> pageToken) {
     return TransactionManager.executeWithTransaction(
         sessionFactory,
         session -> {
           List<CredentialDAO> daoList =
-              LISTING_HELPER.listEntity(session, maxResults, pageToken, /* parentEntityId= */ null);
+              LISTING_HELPER.listEntity(
+                  session,
+                  maxResults,
+                  pageToken,
+                  /* parentEntityId= */ null,
+                  purpose.map(
+                      p -> root -> session.getCriteriaBuilder().equal(root.get("purpose"), p)));
           String nextPageToken = LISTING_HELPER.getNextPageToken(daoList, maxResults);
           List<CredentialInfo> results = new ArrayList<>();
           for (CredentialDAO dao : daoList) {
@@ -186,6 +195,16 @@ public class CredentialRepository {
             }
             existingCredential.setName(updateCredential.getNewName());
           }
+          // A gcp_service_account_key credential reaches only gs:// paths, so it cannot become
+          // another type; the update API has no field to change its key.
+          ValidationUtils.checkArgument(
+              existingCredential.getCredentialType()
+                      != CredentialDAO.CredentialType.GCP_SERVICE_ACCOUNT_KEY
+                  || (updateCredential.getAwsIamRole() == null
+                      && updateCredential.getS3CompatibleAccessKey() == null),
+              "Storage credential '%s' is a gcp_service_account_key credential, so aws_iam_role and"
+                  + " s3_compatible_access_key cannot be set on it.",
+              name);
           // Every part of a credential can change while external locations use it, but not its
           // type: an s3_compatible_access_key credential's locations carry the storage's endpoint,
           // and other credentials' locations must not.
@@ -248,9 +267,8 @@ public class CredentialRepository {
   }
 
   /**
-   * Reads the stored secret of every {@code s3_compatible_access_key} credential, so that a missing
-   * or changed {@code server.credential-encryption-key} shows at startup rather than on the first
-   * request.
+   * Reads the stored secret of every credential that has one, so that a missing or changed {@code
+   * server.credential-encryption-key} shows at startup rather than on the first request.
    *
    * @return the name of each credential whose secret cannot be read, with the failure
    */
@@ -261,11 +279,19 @@ public class CredentialRepository {
           Map<String, RuntimeException> unreadable = new TreeMap<>();
           Query<CredentialDAO> query =
               session.createQuery(
-                  "FROM CredentialDAO WHERE credentialType = :type", CredentialDAO.class);
-          query.setParameter("type", CredentialDAO.CredentialType.S3_COMPATIBLE);
+                  "FROM CredentialDAO WHERE credentialType IN :types", CredentialDAO.class);
+          query.setParameterList(
+              "types",
+              List.of(
+                  CredentialDAO.CredentialType.S3_COMPATIBLE,
+                  CredentialDAO.CredentialType.GCP_SERVICE_ACCOUNT_KEY));
           for (CredentialDAO dao : query.list()) {
             try {
-              dao.getS3SecretAccessKey(secretStore);
+              if (dao.getCredentialType() == CredentialDAO.CredentialType.S3_COMPATIBLE) {
+                dao.getS3SecretAccessKey(secretStore);
+              } else {
+                dao.getGcpPrivateKey(secretStore);
+              }
             } catch (RuntimeException e) {
               unreadable.put(dao.getName(), e);
             }
