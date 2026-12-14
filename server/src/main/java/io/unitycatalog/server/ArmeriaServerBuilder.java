@@ -49,6 +49,8 @@ import io.unitycatalog.server.utils.ServerProperties;
 import java.lang.reflect.ParameterizedType;
 import java.util.List;
 import java.util.Objects;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 /**
  * Wraps Armeria's {@link ServerBuilder} with Unity-Catalog-aware registration. Callers register
@@ -67,6 +69,8 @@ import java.util.Objects;
  * properties or security context.
  */
 public class ArmeriaServerBuilder {
+
+  private static final Logger LOGGER = LoggerFactory.getLogger(ArmeriaServerBuilder.class);
 
   /**
    * Relative path the Iceberg REST API is mounted at. Shared with the error handler that renders
@@ -236,6 +240,20 @@ public class ArmeriaServerBuilder {
     // rendering as 500 -- it did not wrap this port-based virtual host's route decorators. This
     // instance carries no dialect: it finds the per-service one for the matched route.
     apiVirtualHost.decorator(GlobalExceptionHandlingDecorator::new);
+    return this;
+  }
+
+  /**
+   * Attaches a request-start decorator on the API virtual host that logs the HTTP method and path
+   * without query string, headers, or body. Not attached to the observability virtual host so
+   * health probes and metrics scrapes add no noise.
+   */
+  ArmeriaServerBuilder withRequestLogging() {
+    apiVirtualHost.decorator(
+        (delegate, ctx, req) -> {
+          LOGGER.info("{} {}", ctx.method(), ctx.path());
+          return delegate.serve(ctx, req);
+        });
     return this;
   }
 

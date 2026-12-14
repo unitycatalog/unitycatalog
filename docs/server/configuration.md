@@ -359,6 +359,10 @@ With the default log4j2 config, each log line names the host that wrote it. A li
 also carries an ID the server generates for that request, as `request_id=<id>`, so all the lines one request writes
 can be found together. To add them to a log format of your own, use `${hostName}` and `%X{request_id}`.
 
+At `INFO` level, the server logs the HTTP method and path (for example, `GET /api/2.1/unity-catalog/catalogs`) at the
+start of each API request, with that `request_id`, without the query string, headers, or body. Health and metrics
+requests on the observability port are not logged.
+
 ## Authentication and Authorization
 
 Please refer to [Authentication and Authorization](./auth.md) section for more information.

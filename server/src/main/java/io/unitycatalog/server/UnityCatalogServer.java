@@ -369,8 +369,10 @@ public class UnityCatalogServer implements AutoCloseable {
     // Init security decorators
     addSecurityDecorators(
         armeriaServerBuilder, unityCatalogServerBuilder.serverProperties, authorizer, repositories);
-    // Armeria runs decorators in reverse registration order. Register metrics last so it wraps
-    // authentication and authorization and records rejected requests as well.
+    // Armeria runs decorators in reverse registration order. Register request logging after
+    // security so it wraps authentication (logging 401/403 as well), and metrics last so it wraps
+    // both and records rejected requests.
+    armeriaServerBuilder.withRequestLogging();
     if (metrics != null) {
       armeriaServerBuilder.meterRegistry(metrics.registry());
     }
