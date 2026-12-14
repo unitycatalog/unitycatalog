@@ -3,6 +3,7 @@ package io.unitycatalog.server;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.fail;
 
+import com.linecorp.armeria.client.BlockingWebClient;
 import com.linecorp.armeria.client.WebClient;
 import com.linecorp.armeria.common.AggregatedHttpResponse;
 import com.linecorp.armeria.common.HttpRequest;
@@ -15,7 +16,7 @@ import io.unitycatalog.server.service.credential.CloudCredentialVendor;
 import io.unitycatalog.server.service.credential.CredentialContext;
 import io.unitycatalog.server.utils.ServerProperties;
 import io.unitycatalog.server.utils.ServerProperties.Property;
-import java.io.BufferedReader;
+import java.io.IOException;
 import java.net.ServerSocket;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -43,7 +44,8 @@ import org.slf4j.LoggerFactory;
 /**
  * SIGTERM must let an in-flight request finish, database access and logging included, before the
  * process exits. The server runs in a child JVM because only a real JVM exit runs the shutdown
- * hooks: the server's own, and those of libraries such as H2 and Log4j, which run at the same time.
+ * hooks: the server's own, and those of libraries such as H2, which run at the same time. The child
+ * turns Log4j's own hook off, as {@code bin/start-uc-server} does.
  */
 @DisabledOnOs(OS.WINDOWS)
 class UnityCatalogServerSigtermTest {
@@ -54,8 +56,10 @@ class UnityCatalogServerSigtermTest {
   private static final String VENDOR_ENTERED_LINE = "vendor entered";
   private static final String DRAIN_LOG_MARKER =
       "credential vendor finished query during SIGTERM drain";
+  private static final String STARTED_LOG_LINE = "Unity Catalog server started.";
+  private static final String STOPPED_LOG_LINE = "Unity Catalog server stopped.";
 
-  /** Unique marker enqueued by {@link #drain} so {@link #awaitLine} fails immediately on EOF. */
+  /** Unique marker that {@link Child#drain} adds so {@link Child#awaitLine} fails on EOF. */
   private static final String EOF = new String();
 
   private static final int MAX_START_ATTEMPTS = 5;
@@ -68,14 +72,8 @@ class UnityCatalogServerSigtermTest {
   @Test
   void sigtermDrainsAnInFlightRequestThatUsesTheDatabase() throws Exception {
     Path confDir = writeConfiguration();
-    Process child = startChild(confDir);
-    BlockingQueue<String> lines = new LinkedBlockingQueue<>();
-    List<String> output = new CopyOnWriteArrayList<>();
-    Thread outputReader = new Thread(() -> drain(child.inputReader(), lines, output));
-    outputReader.setDaemon(true);
-    outputReader.start();
-    try {
-      int port = Integer.parseInt(awaitLine(lines, output, PORT_LINE));
+    try (Child child = startChild(SlowVendorServer.class, confDir.toString())) {
+      int port = Integer.parseInt(child.awaitLine(PORT_LINE));
       CompletableFuture<AggregatedHttpResponse> response =
           WebClient.builder("http://127.0.0.1:" + port)
               .responseTimeout(Duration.ofSeconds(30))
@@ -88,30 +86,82 @@ class UnityCatalogServerSigtermTest {
                           "{\"url\":\"s3://bucket/slow\",\"operation\":\"PATH_READ\"}")
                       .build())
               .aggregate();
-      awaitLine(lines, output, VENDOR_ENTERED_LINE);
+      child.awaitLine(VENDOR_ENTERED_LINE);
 
-      child.destroy();
+      child.sendSigterm();
 
       assertThat(response)
-          .as("the request in flight at SIGTERM; child output: %s", output)
+          .as("the request in flight at SIGTERM; child output: %s", child.output)
           .succeedsWithin(30, TimeUnit.SECONDS)
           .extracting(AggregatedHttpResponse::status)
           .isEqualTo(HttpStatus.OK);
-      assertThat(child.waitFor(30, TimeUnit.SECONDS))
-          .as("the child exits after the drain; child output: %s", output)
-          .isTrue();
-      assertThat(child.exitValue()).isEqualTo(SIGTERM_EXIT_CODE);
+      child.assertExitsFromSigterm();
 
-      Path serverLog = tempDir.resolve("etc/logs/server.log");
-      assertThat(serverLog).isRegularFile();
-      assertThat(Files.readString(serverLog))
-          .contains(DRAIN_LOG_MARKER)
-          .contains("Unity Catalog server stopped.");
-    } finally {
-      if (child.isAlive()) {
-        child.destroyForcibly().waitFor();
+      // The log rolls hourly: an hour turning between the lines moves the first to a .log.gz.
+      String log = Files.readString(serverLog());
+      int drained = log.indexOf(DRAIN_LOG_MARKER);
+      assertThat(drained).as("drain marker; server log: %s", log).isNotNegative();
+      assertThat(log.indexOf(STOPPED_LOG_LINE, drained))
+          .as("stopped after the drain; server log: %s", log)
+          .isPositive();
+    }
+  }
+
+  /** Covers that main() registers the shutdown hook, which the other test does itself. */
+  @Test
+  void sigtermStopsServerStartedByMain() throws Exception {
+    Path confDir = writeConfiguration();
+    // main() only serves a database that is already at this release's schema.
+    assertThat(SchemaMigrator.runCommand(/* upgrade= */ true, confDir, System.out)).isZero();
+    for (int attempt = 1; attempt <= MAX_START_ATTEMPTS; attempt++) {
+      // A start that fails to bind its port logs the stop line too.
+      Files.deleteIfExists(serverLog());
+      int port = findAvailablePort();
+      try (Child child = startChild(UnityCatalogServer.class, "-p", String.valueOf(port))) {
+        if (!awaitServing(child, port)) {
+          continue;
+        }
+
+        child.sendSigterm();
+
+        child.assertExitsFromSigterm();
+        assertThat(Files.readString(serverLog())).contains(STOPPED_LOG_LINE);
+        return;
       }
-      outputReader.join(5000);
+    }
+    fail("No port could be bound in %d attempts", MAX_START_ATTEMPTS);
+  }
+
+  /** Waits until the child serves requests. Returns false if its port was taken. */
+  private boolean awaitServing(Child child, int port) throws Exception {
+    BlockingWebClient client = BlockingWebClient.of("http://127.0.0.1:" + port);
+    long deadlineNanos = System.nanoTime() + TimeUnit.MINUTES.toNanos(1);
+    while (child.process.isAlive()) {
+      // The log line shows this child has the port; main() registers the hook right after it.
+      if (Files.isRegularFile(serverLog())
+          && Files.readString(serverLog()).contains(STARTED_LOG_LINE)
+          && client.get("/api/2.1/unity-catalog/catalogs").status().equals(HttpStatus.OK)) {
+        return true;
+      }
+      assertThat(System.nanoTime() - deadlineNanos)
+          .as("nanos past the deadline; child output: %s", child.output)
+          .isNegative();
+      Thread.sleep(100);
+    }
+    child.outputReader.join(5000);
+    assertThat(child.output)
+        .as("the child exited before serving")
+        .anyMatch(line -> line.contains(ServerPortBindException.class.getName()));
+    return false;
+  }
+
+  private Path serverLog() {
+    return tempDir.resolve("etc/logs/server.log");
+  }
+
+  private static int findAvailablePort() throws IOException {
+    try (ServerSocket socket = new ServerSocket(0)) {
+      return socket.getLocalPort();
     }
   }
 
@@ -143,7 +193,8 @@ class UnityCatalogServerSigtermTest {
     return confDir;
   }
 
-  private Process startChild(Path confDir) throws Exception {
+  /** Runs {@code mainClass} in a child JVM, in {@code tempDir}. */
+  private Child startChild(Class<?> mainClass, String... args) throws IOException {
     List<String> command = new ArrayList<>();
     command.add(Path.of(System.getProperty("java.home"), "bin", "java").toString());
     // A coverage run tells this JVM where to write its coverage data; the child gets the same file.
@@ -153,46 +204,86 @@ class UnityCatalogServerSigtermTest {
     }
     // As bin/start-uc-server runs the server; configure Log4j before SchemaMigrator initializes it.
     command.add("-Dlog4j2.shutdownHookEnabled=false");
-    command.add("-Dlog4j2.configurationFile=" + confDir.resolve("server.log4j2.properties"));
+    command.add(
+        "-Dlog4j2.configurationFile=" + tempDir.resolve("etc/conf/server.log4j2.properties"));
     command.add("-cp");
     command.add(System.getProperty("java.class.path"));
-    command.add(SlowVendorServer.class.getName());
-    command.add(confDir.toString());
+    command.add(mainClass.getName());
+    command.addAll(List.of(args));
     // Relative paths, such as the server log's, stay out of the checkout; isolate from UC_* env.
     ProcessBuilder pb =
         new ProcessBuilder(command).directory(tempDir.toFile()).redirectErrorStream(true);
     pb.environment().keySet().removeIf(key -> key.startsWith("UC_"));
-    return pb.start();
+    return new Child(pb.start());
   }
 
-  /** Reads the child's output to its end, so that a full pipe never blocks the child. */
-  private static void drain(
-      BufferedReader reader, BlockingQueue<String> lines, List<String> output) {
-    try {
-      reader
-          .lines()
-          .forEach(
-              line -> {
-                output.add(line);
-                lines.add(line);
-              });
-    } finally {
-      lines.add(EOF);
+  /** A child JVM and its output. Closing it kills the JVM if it still runs. */
+  private static final class Child implements AutoCloseable {
+
+    private final Process process;
+    private final BlockingQueue<String> lines = new LinkedBlockingQueue<>();
+    private final List<String> output = new CopyOnWriteArrayList<>();
+    private final Thread outputReader = new Thread(this::drain, "child-output-reader");
+
+    private Child(Process process) {
+      this.process = process;
+      outputReader.setDaemon(true);
+      outputReader.start();
     }
-  }
 
-  /** Waits for a line that starts with {@code prefix} and returns the rest of it. */
-  private static String awaitLine(BlockingQueue<String> lines, List<String> output, String prefix)
-      throws InterruptedException {
-    while (true) {
-      String line = lines.poll(1, TimeUnit.MINUTES);
-      assertThat(line).as("a '%s' line; child output: %s", prefix, output).isNotNull();
-      if (line == EOF) {
-        fail("Child exited before printing '%s'; child output: %s", prefix, output);
+    /** Reads the output to its end, so that a full pipe never blocks the child. */
+    private void drain() {
+      try {
+        process
+            .inputReader()
+            .lines()
+            .forEach(
+                line -> {
+                  output.add(line);
+                  lines.add(line);
+                });
+      } finally {
+        lines.add(EOF);
       }
-      if (line.startsWith(prefix)) {
-        return line.substring(prefix.length());
+    }
+
+    /** Waits for a line that starts with {@code prefix} and returns the rest of it. */
+    private String awaitLine(String prefix) throws InterruptedException {
+      while (true) {
+        String line = lines.poll(1, TimeUnit.MINUTES);
+        assertThat(line).as("a '%s' line; child output: %s", prefix, output).isNotNull();
+        if (line == EOF) {
+          fail("Child exited before printing '%s'; child output: %s", prefix, output);
+        }
+        if (line.startsWith(prefix)) {
+          return line.substring(prefix.length());
+        }
       }
+    }
+
+    /**
+     * Only signals: {@link Process#destroy} also closes the child's stdin, and the parent watchdog
+     * would then race SIGTERM for the exit code.
+     */
+    private void sendSigterm() {
+      assertThat(process.toHandle().destroy()).as("SIGTERM sent").isTrue();
+    }
+
+    private void assertExitsFromSigterm() throws InterruptedException {
+      assertThat(process.waitFor(30, TimeUnit.SECONDS))
+          .as("the child exits after SIGTERM; child output: %s", output)
+          .isTrue();
+      assertThat(process.exitValue())
+          .as("exit code; child output: %s", output)
+          .isEqualTo(SIGTERM_EXIT_CODE);
+    }
+
+    @Override
+    public void close() throws InterruptedException {
+      if (process.isAlive()) {
+        process.destroyForcibly().waitFor();
+      }
+      outputReader.join(5000);
     }
   }
 
@@ -200,6 +291,7 @@ class UnityCatalogServerSigtermTest {
   static final class SlowVendorServer {
 
     public static void main(String[] args) throws Exception {
+      exitWhenParentDies();
       Path configurationFolder = Path.of(args[0]);
       int migrationExit =
           SchemaMigrator.runCommand(/* upgrade= */ true, configurationFolder, System.out);
@@ -240,18 +332,31 @@ class UnityCatalogServerSigtermTest {
       System.out.println(PORT_LINE + port);
     }
 
-    private static int findAvailablePort() throws Exception {
-      try (ServerSocket socket = new ServerSocket(0)) {
-        return socket.getLocalPort();
-      }
+    /** The test JVM holds the other end of stdin, so EOF means it is gone. */
+    private static void exitWhenParentDies() {
+      Thread watchdog =
+          new Thread(
+              () -> {
+                try {
+                  while (System.in.read() != -1) {
+                    // The test sends no input.
+                  }
+                } catch (IOException e) {
+                  // The same as EOF.
+                }
+                System.exit(1);
+              },
+              "parent-watchdog");
+      watchdog.setDaemon(true);
+      watchdog.start();
     }
   }
 
   /**
-   * Waits for SIGTERM and lets concurrent shutdown hooks (such as H2 and Log4j) run before querying
-   * the database and logging. It holds one connection throughout, as a transaction does: the pool
-   * would replace a closed connection, and H2 would reopen the file for it, which hides that the
-   * database closed during the drain.
+   * Waits for SIGTERM and gives a concurrent shutdown hook, such as H2's, time to run before it
+   * queries the database and logs. It holds one connection throughout, as a transaction does: the
+   * pool would replace a closed connection, and H2 would reopen the file for it, which hides that
+   * the database closed during the drain.
    */
   private static final class SlowCredentialVendor extends CloudCredentialVendor {
 
@@ -272,6 +377,9 @@ class UnityCatalogServerSigtermTest {
         if (!sigtermReceived.await(30, TimeUnit.SECONDS)) {
           throw new IllegalStateException("Timed out waiting for SIGTERM");
         }
+        // The latch only shows that JVM shutdown has started, so this is a best guess at the time
+        // H2's DatabaseCloser needs: on a slow host a DB_CLOSE_ON_EXIT=TRUE regression could pass,
+        // but a correct server never fails. Keep server.shutdown-timeout (10s) above this wait.
         Thread.sleep(1000);
         try (ResultSet rs = statement.executeQuery("SELECT id FROM uc_metastore")) {
           if (!rs.next()) {

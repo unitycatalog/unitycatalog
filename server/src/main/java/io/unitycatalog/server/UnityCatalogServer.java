@@ -640,7 +640,8 @@ public class UnityCatalogServer implements AutoCloseable {
    * thread: it stops the storage cleanup, lets in-flight requests finish for up to {@code
    * server.shutdown-timeout}, then closes everything else. Log4j stops last, even when {@code
    * close()} fails (Armeria logs that failure); {@code bin/start-uc-server} turns off Log4j's own
-   * shutdown hook so it doesn't stop logging during the drain.
+   * shutdown hook so it doesn't stop logging during the drain. Call after {@link #start()}
+   * succeeds; a SIGTERM during startup exits without running {@link #close()}.
    */
   void closeOnJvmShutdown() {
     server.closeOnJvmShutdown(this::close).whenComplete((unused, failure) -> LogManager.shutdown());
