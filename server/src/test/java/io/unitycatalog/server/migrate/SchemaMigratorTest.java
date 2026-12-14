@@ -1537,21 +1537,25 @@ public class SchemaMigratorTest {
     }
   }
 
-  @Test
-  void startRefusalNamesTheTrackThatIsBehind() {
-    new SchemaMigrator(db.dataSource()).upgradeSchema();
-    SchemaMigrator openSharing = new SchemaMigrator(db.dataSource(), SchemaTrack.OPENSHARING);
-    List<String> steps = openSharing.steps();
+  /** The wording operators see on every upgrade, and may alert on. */
+  @ParameterizedTest
+  @EnumSource(SchemaTrack.class)
+  void startRefusalNamesTheTrackThatIsBehind(SchemaTrack track) {
+    SchemaMigrator migrator = new SchemaMigrator(db.dataSource(), track);
+    List<String> steps = migrator.steps();
     String behind = steps.get(steps.size() - 2);
-    UpgradeTestUtils.migrateTo(db, SchemaTrack.OPENSHARING, behind);
+    UpgradeTestUtils.migrateTo(db, track, behind);
 
-    new SchemaMigrator(db.dataSource()).requireCurrentSchema();
-    assertThatThrownBy(openSharing::requireCurrentSchema)
-        .hasMessageContaining(
-            "The database's OpenSharing schema is at version "
+    assertThatThrownBy(migrator::requireCurrentSchema)
+        .hasMessage(
+            "The database's "
+                + track.displayName()
+                + " schema is at version "
                 + behind
                 + ", and this release needs version "
-                + openSharing.latestVersion());
+                + migrator.latestVersion()
+                + ". Stop every server of the previous release, run bin/start-uc-server"
+                + " --upgrade-schema with this release, then start the server.");
   }
 
   /** Such as another application's table whose name starts with the track's prefix. */

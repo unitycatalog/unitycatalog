@@ -345,11 +345,11 @@ Messages that the server prints when it refuses to start, and that `--check-sche
   (also partitioned ones), views, sequences and indexes, and its types (for a table's name); on MySQL
   the foreign key and `CHECK` constraint names of a database, and the names of its tables
   and views.
-  A view, a sequence or an index on another application's table never counts as Unity Catalog's,
-  even when its name starts with `uc_`. During an OpenSharing step, Unity Catalog's own `uc_*`
-  tables are not the track's either. The step did not run. Rename that object, or give Unity
-  Catalog a schema of its own (when the object is not on a `uc_*` or `os_*` table), then run the
-  command again.
+  A view, a sequence or an index on a table that is not one of the running track's never counts
+  as the track's, even when its name starts with `uc_` or `os_`: during an OpenSharing step, Unity
+  Catalog's own `uc_*` tables are not the track's either. The step did not run. Rename that object,
+  then run the command again. When the object is not on a `uc_*` or `os_*` table, giving Unity
+  Catalog a schema of its own works too, and the message says so.
 
 `Schema step <n> creates the constraint <name> on table <table>, which already has a constraint of that name`
 : A `uc_*` table already has a constraint with the name that step `<n>` creates (for example, after
@@ -382,8 +382,9 @@ Messages that the server prints when it refuses to start, and that `--check-sche
   names are unique within a schema, so the step skipped Unity Catalog's index but is recorded as
   applied. Renaming the other index and running the command again does not create it; follow the
   note: restore the backup (on a new install, drop the `uc_*` tables and `uc_schema_history`, or
-  for an OpenSharing step the `os_*` tables and `os_schema_history`), rename the other index or give
-  Unity Catalog its own schema, then run the command again.
+  for an OpenSharing step the `os_*` tables and `os_schema_history`), then rename the other index
+  and run the command again. When the other index is not on a `uc_*` or `os_*` table, the note
+  also offers giving Unity Catalog its own schema instead.
 
 `The database is in memory: the server sets it up itself when it starts, so there is nothing to upgrade.`
 : `--upgrade-schema` prints this and exits with 0 for an in-memory database, so a deployment that runs it

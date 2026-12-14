@@ -38,9 +38,13 @@ public final class HibernateTransactions implements Transactions {
       try {
         return work.apply(joined);
       } catch (RuntimeException e) {
-        Transaction outer = joined.getTransaction();
-        if (outer.isActive()) {
-          outer.setRollbackOnly();
+        try {
+          Transaction outer = joined.getTransaction();
+          if (outer.isActive()) {
+            outer.setRollbackOnly();
+          }
+        } catch (RuntimeException markingFailure) {
+          e.addSuppressed(markingFailure);
         }
         throw e;
       }

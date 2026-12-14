@@ -206,6 +206,35 @@ public class HibernateTransactionsTest {
         .hasSuppressedException(rollbackFailure);
   }
 
+  /** Mocked because a real transaction can't be made to fail on demand. */
+  @Test
+  void keepsJoinedWorksFailureWhenMarkingTheTransactionFails() {
+    SessionFactory sessionFactory = mock(SessionFactory.class);
+    Session session = mock(Session.class);
+    Transaction tx = mock(Transaction.class);
+    when(sessionFactory.openSession()).thenReturn(session);
+    when(session.beginTransaction()).thenReturn(tx);
+    when(session.getTransaction()).thenReturn(tx);
+    when(tx.isActive()).thenReturn(true);
+    IllegalStateException markingFailure = new IllegalStateException("connection broken");
+    doThrow(markingFailure).when(tx).setRollbackOnly();
+    IllegalStateException failure = new IllegalStateException("inner work failed");
+    HibernateTransactions mocked = new HibernateTransactions(sessionFactory);
+
+    assertThatThrownBy(
+            () ->
+                mocked.inTransaction(
+                    false,
+                    outer ->
+                        mocked.inTransaction(
+                            false,
+                            inner -> {
+                              throw failure;
+                            })))
+        .isSameAs(failure)
+        .hasSuppressedException(markingFailure);
+  }
+
   private static UUID persistShare(EntityManager em, String name) {
     ShareEntity share = new ShareEntity();
     share.setName(name);
