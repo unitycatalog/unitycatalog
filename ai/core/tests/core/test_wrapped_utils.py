@@ -189,6 +189,19 @@ def test_quote_annotations_keeps_names_bound_by_block_headers():
     )
 
 
+def test_quote_annotations_keeps_names_bound_by_walruses_in_annotations():
+    # Python 3.14 rejects a walrus in an annotation when it compiles the source, so the source is
+    # only parsed here.
+    source = textwrap.dedent("""\
+        def convert(value: (Kind := int)) -> Kind:
+            return value
+        def later() -> Kind:
+            return 0
+        """)
+
+    assert _quote_annotations(source, {"int"}) == (source, {"convert", "Kind", "later"})
+
+
 @pytest.mark.skipif(sys.version_info < (3, 12), reason="Type aliases need Python 3.12")
 def test_quote_annotations_keeps_type_alias_names():
     source = textwrap.dedent("""\
@@ -732,6 +745,74 @@ def test_annotations_using_names_bound_in_the_class_stay_real_types():
     assert _run_stored_bodies(convert_with_bound_names, helpers, "7") == [[7] * 12] * 2
 
 
+def reads_annotation_types(func):
+    func.seen = {key: type(value).__name__ for key, value in func.__annotations__.items()}
+    return func
+
+
+class WalrusAndDeferredConverter((ConverterBase := object)):
+    from_base_of_class: ConverterBase = None
+
+    from_lambda_default = staticmethod(lambda value=(LambdaDefaultKind := int): value)
+
+    class Base((BaseKind := object)):
+        pass
+
+    @[reads_annotation_types, (DecoratorKind := int)][0]
+    def from_decorator(self) -> DecoratorKind:
+        pass
+
+    @reads_annotation_types
+    def from_default(self, value=(DefaultKind := int)) -> DefaultKind:
+        pass
+
+    @reads_annotation_types
+    def from_base(self) -> BaseKind:
+        pass
+
+    @reads_annotation_types
+    def from_walrus_in_lambda_default(self) -> LambdaDefaultKind:
+        pass
+
+    @reads_annotation_types
+    def lambda_body(self) -> lambda: Later:
+        pass
+
+    @reads_annotation_types
+    def generator_body(self) -> (kind for kind in [1] if Later):
+        pass
+
+    class Later:
+        pass
+
+
+def walrus_and_deferred_annotation_types() -> list:
+    """
+    Returns the types of annotations that use names bound by walruses or read only later.
+    """
+    c = WalrusAndDeferredConverter
+    methods = (c.from_decorator, c.from_default, c.from_base)
+    deferred = (c.from_walrus_in_lambda_default, c.lambda_body, c.generator_body)
+    annotations = c.__annotations__["from_base_of_class"]
+    return [method.seen["return"] for method in (*methods, *deferred)] + [
+        type(annotations).__name__
+    ]
+
+
+def test_annotations_using_walrus_names_or_deferred_names_stay_real_values():
+    helpers = [reads_annotation_types, WalrusAndDeferredConverter]
+
+    # No annotation is quoted.
+    assert (
+        "'"
+        not in generate_wrapped_function_info(
+            walrus_and_deferred_annotation_types, helpers
+        ).routine_definition
+    )
+    expected = ["type"] * 4 + ["function", "generator", "type"]
+    assert _run_stored_bodies(walrus_and_deferred_annotation_types, helpers) == [expected] * 2
+
+
 def list_length(values: list[int]) -> int:
     return len(values)
 
@@ -787,9 +868,27 @@ def shadows_list_with_del(values: list) -> int:
     return result + 1
 
 
+def shadows_list_in_comprehension(values: list) -> int:
+    """
+    Calls a helper annotated with `list`, and then assigns `list` with a walrus in a comprehension.
+
+    Args:
+        values: The values to count.
+    """
+    result = list_length(values)
+    _ = [(list := [1]) for _ in [0]]  # noqa: A001
+    return result + len(list)
+
+
 @pytest.mark.parametrize(
     "primary",
-    [shadows_list, shadows_list_in_handler, shadows_list_with_annotation, shadows_list_with_del],
+    [
+        shadows_list,
+        shadows_list_in_handler,
+        shadows_list_with_annotation,
+        shadows_list_with_del,
+        shadows_list_in_comprehension,
+    ],
 )
 def test_built_in_names_that_the_primary_makes_local_are_quoted(primary):
     body = generate_wrapped_function_info(primary, [list_length]).routine_definition

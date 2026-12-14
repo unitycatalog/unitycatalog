@@ -221,7 +221,7 @@ def extract_function_body(func: Callable[..., Any]) -> tuple[str, int]:
 _FUNCTION_DEFINITIONS = (ast.FunctionDef, ast.AsyncFunctionDef)
 
 
-# Expressions with a scope of their own, whose names are not bound in the scope around them.
+# Expressions with a scope of their own. Only their walruses bind names in the scope around them.
 _EXPRESSION_SCOPES = (ast.Lambda, ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)
 
 
@@ -234,7 +234,7 @@ def _bound_names(statement: ast.stmt) -> set[str]:
     when the handler ends.
     """
     if isinstance(statement, (*_FUNCTION_DEFINITIONS, ast.ClassDef)):
-        return {statement.name}
+        return {statement.name} | _definition_walrus_names(statement)
     if isinstance(statement, ast.Import):
         return {alias.asname or alias.name.partition(".")[0] for alias in statement.names}
     if isinstance(statement, ast.ImportFrom):
@@ -253,7 +253,9 @@ def _bound_names(statement: ast.stmt) -> set[str]:
             names |= _capture_names(node)
         elif isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store):
             names.add(node.id)
-        elif not isinstance(node, _EXPRESSION_SCOPES):
+        elif isinstance(node, _EXPRESSION_SCOPES):
+            names |= _walrus_names(node)
+        else:
             nodes += ast.iter_child_nodes(node)
     return names
 
@@ -280,7 +282,9 @@ def _local_names(statements: list[ast.stmt]) -> set[str]:
             names |= _capture_names(node)
         elif isinstance(node, ast.Name) and isinstance(node.ctx, (ast.Store, ast.Del)):
             names.add(node.id)
-        elif not isinstance(node, _EXPRESSION_SCOPES):
+        elif isinstance(node, _EXPRESSION_SCOPES):
+            names |= _walrus_names(node)
+        else:
             nodes += ast.iter_child_nodes(node)
     return names - declared
 
@@ -296,11 +300,44 @@ def _stored_names(target: Optional[ast.expr]) -> set[str]:
 
 
 def _walrus_names(node: Optional[ast.AST]) -> set[str]:
-    if node is None or isinstance(node, _EXPRESSION_SCOPES):
+    """
+    Returns the names that the walruses in `node` bind in the scope it runs in. A walrus in a
+    comprehension binds there too, but of a lambda only the defaults run there.
+    """
+    if node is None:
         return set()
+    if isinstance(node, ast.Lambda):
+        return set().union(*map(_walrus_names, _defaults(node.args)))
     if isinstance(node, ast.NamedExpr):
         return _stored_names(node.target) | _walrus_names(node.value)
     return set().union(*map(_walrus_names, ast.iter_child_nodes(node)))
+
+
+def _parameters(args: ast.arguments) -> list[ast.arg]:
+    parameters = [*args.posonlyargs, *args.args, args.vararg, *args.kwonlyargs, args.kwarg]
+    return [parameter for parameter in parameters if parameter]
+
+
+def _defaults(args: ast.arguments) -> list[ast.expr]:
+    return [*args.defaults, *filter(None, args.kw_defaults)]
+
+
+def _definition_walrus_names(definition: ast.stmt) -> set[str]:
+    """
+    Returns the names that the walruses in a definition's decorators, defaults, annotations or
+    base classes bind. Python runs these before the definition's annotations.
+    """
+    if isinstance(definition, ast.ClassDef):
+        parts = [*definition.decorator_list, *definition.bases, *definition.keywords]
+    else:
+        annotations = [parameter.annotation for parameter in _parameters(definition.args)]
+        parts = [
+            *definition.decorator_list,
+            *_defaults(definition.args),
+            *annotations,
+            definition.returns,
+        ]
+    return set().union(*map(_walrus_names, parts))
 
 
 def _header_expressions(statement: ast.stmt) -> list[ast.expr]:
@@ -347,20 +384,18 @@ def _type_parameter_names(definition: ast.stmt) -> set[str]:
 
 def _free_names(node: ast.AST) -> set[str]:
     """
-    Returns the names that `node` reads from the scope it runs in, leaving out the parameters
-    of a lambda and the targets of a comprehension inside it.
+    Returns the names that `node` reads from the scope it runs in when it is evaluated. A lambda
+    reads only its defaults then, and a generator expression only its first iterable.
     """
     if isinstance(node, ast.Name):
         return {node.id} if isinstance(node.ctx, ast.Load) else set()
     if isinstance(node, ast.Lambda):
-        args = node.args
-        parameters = [*args.posonlyargs, *args.args, args.vararg, *args.kwonlyargs, args.kwarg]
-        defaults = [*args.defaults, *filter(None, args.kw_defaults)]
-        local = {parameter.arg for parameter in parameters if parameter}
-        return _free_names_of(defaults) | (_free_names(node.body) - local)
+        return _free_names_of(_defaults(node.args))
     if isinstance(node, (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)):
         # The first iterable is evaluated in the scope around the comprehension.
         first, *rest = node.generators
+        if isinstance(node, ast.GeneratorExp):
+            return _free_names(first.iter)
         local = _stored_names(first.target)
         inner = _free_names_of(first.ifs) - local
         for generator in rest:
@@ -399,13 +434,17 @@ def _annotations_to_quote(
     found = []
     for statement in statements:
         if isinstance(statement, _FUNCTION_DEFINITIONS):
-            args = statement.args
-            arguments = [*args.posonlyargs, *args.args, args.vararg, *args.kwonlyargs, args.kwarg]
-            annotations = [arg.annotation for arg in arguments if arg] + [statement.returns]
-            visible = names | _type_parameter_names(statement)
+            parameters = _parameters(statement.args)
+            annotations = [parameter.annotation for parameter in parameters] + [statement.returns]
+            visible = names | _type_parameter_names(statement) | _definition_walrus_names(statement)
             found += [a for a in annotations if _uses_missing_name(a, visible)]
         elif isinstance(statement, ast.ClassDef):
-            outer = (function_names if in_class else names) | _type_parameter_names(statement)
+            if in_class:
+                outer = function_names | _type_parameter_names(statement)
+            else:
+                outer = (
+                    names | _definition_walrus_names(statement) | _type_parameter_names(statement)
+                )
             found += _annotations_to_quote(statement.body, outer, outer, in_class=True)
         elif isinstance(statement, ast.AnnAssign):
             # With a value, Python stores the target before it evaluates the annotation.
