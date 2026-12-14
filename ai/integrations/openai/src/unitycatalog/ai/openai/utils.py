@@ -47,7 +47,7 @@ def generate_tool_call_messages(
             content = (
                 result.to_json()
                 if result.error is not None
-                else json.dumps({"content": result.value})
+                else json.dumps({"content": result.to_json_value()})
             )
             function_call_result_message = {
                 "role": "tool",

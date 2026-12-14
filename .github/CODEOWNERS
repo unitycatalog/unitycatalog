@@ -18,6 +18,9 @@
 # Misc
 /.gitignore @tdas @yili-db @TimothyW553
 
+# API
+/api/control.yaml @tdas @yili-db @TimothyW553
+
 # Etc
 /etc/ @tdas @yili-db @TimothyW553
 
@@ -46,6 +49,7 @@
 /mkdocs.yml @tdas @openinx @yili-db @TimothyW553
 /README.md @tdas @yili-db @TimothyW553
 /CONTRIBUTING.md @tdas @yili-db @TimothyW553
+/NOTICE @tdas @yili-db @TimothyW553
 
 # UI
 /ui/ @tdas @yili-db
@@ -64,6 +68,8 @@
 # Docker
 /Dockerfile @tdas @yili-db @TimothyW553
 /.dockerignore @tdas @yili-db @TimothyW553
+/compose.yaml @tdas @yili-db @TimothyW553
+/docker/ @tdas @yili-db @TimothyW553
 
 # Helper scripts
 /bin/ @tdas @openinx @yili-db @TimothyW553

@@ -10,12 +10,14 @@ logic lives in one governed place in Unity Catalog instead of being copy-pasted 
 
 !!! warning "Prerequisites"
     Metric views require **Apache Spark 4.2 or later** (the `CREATE VIEW ... WITH METRICS` SQL DDL
-    was introduced in Spark 4.2) and the **Unity Catalog 0.6.0 or later** Spark 4.2 connector. Use
-    the Spark 4.2 connector artifact:
+    was introduced in Spark 4.2) and the Unity Catalog Spark connector that matches your Spark version
+    (**Unity Catalog 0.6.0 or later** for Spark 4.2.x, **0.8.0 or later** for Spark 4.3.x). Use the
+    matching connector artifact:
 
     | Spark version | UC Spark connector artifact |
     | --- | --- |
     | Apache Spark 4.2.x | `io.unitycatalog:unitycatalog-spark_4.2_2.13` |
+    | Apache Spark 4.3.x | `io.unitycatalog:unitycatalog-spark_4.3_2.13` |
 
     Metric views are not available on Spark 4.0.x / 4.1.x. For general Spark setup (downloading
     Spark, configuring cloud storage, and the shell launch commands), see the
@@ -23,29 +25,48 @@ logic lives in one governed place in Unity Catalog instead of being copy-pasted 
 
 ## Launch Spark SQL against Unity Catalog
 
-Start a Spark SQL shell wired to your local Unity Catalog server with the Spark 4.2 connector:
+Start a Spark SQL shell wired to your local Unity Catalog server with the connector for your Spark
+version:
 
-```sh
-export CATALOG_NAME=unity
-export UC_URI=http://localhost:8080
-export UC_TOKEN=
+=== "Spark 4.2.x"
 
-bin/spark-sql --name "metric-view-test" \
-    --master "local[*]" \
-    --packages "io.unitycatalog:unitycatalog-spark_4.2_2.13:0.7.0" \
-    --conf "spark.sql.catalog.$CATALOG_NAME=io.unitycatalog.spark.UCSingleCatalog" \
-    --conf "spark.sql.catalog.$CATALOG_NAME.uri=$UC_URI" \
-    --conf "spark.sql.catalog.$CATALOG_NAME.token=$UC_TOKEN" \
-    --conf "spark.sql.defaultCatalog=$CATALOG_NAME"
-```
+    ```sh
+    export CATALOG_NAME=unity
+    export UC_URI=http://localhost:8080
+    export UC_TOKEN=
+
+    bin/spark-sql --name "metric-view-test" \
+        --master "local[*]" \
+        --packages "io.unitycatalog:unitycatalog-spark_4.2_2.13:0.8.0" \
+        --conf "spark.sql.catalog.$CATALOG_NAME=io.unitycatalog.spark.UCSingleCatalog" \
+        --conf "spark.sql.catalog.$CATALOG_NAME.uri=$UC_URI" \
+        --conf "spark.sql.catalog.$CATALOG_NAME.token=$UC_TOKEN" \
+        --conf "spark.sql.defaultCatalog=$CATALOG_NAME"
+    ```
+
+=== "Spark 4.3.x"
+
+    ```sh
+    export CATALOG_NAME=unity
+    export UC_URI=http://localhost:8080
+    export UC_TOKEN=
+
+    bin/spark-sql --name "metric-view-test" \
+        --master "local[*]" \
+        --packages "io.unitycatalog:unitycatalog-spark_4.3_2.13:0.8.0" \
+        --conf "spark.sql.catalog.$CATALOG_NAME=io.unitycatalog.spark.UCSingleCatalog" \
+        --conf "spark.sql.catalog.$CATALOG_NAME.uri=$UC_URI" \
+        --conf "spark.sql.catalog.$CATALOG_NAME.token=$UC_TOKEN" \
+        --conf "spark.sql.defaultCatalog=$CATALOG_NAME"
+    ```
 
 !!! note "No Delta package here"
     Unlike the examples on the [Apache Spark integration](../integrations/unity-catalog-spark.md)
-    page, this command deliberately omits the `delta-spark` package and the
+    page, these commands deliberately omit the `delta-spark` package and the
     `spark.sql.catalog.spark_catalog=...DeltaCatalog` conf, because the walkthrough below uses a
     parquet source table. The connector logs a benign `WARN ... DeltaCatalog is not available in
     the classpath`, which is expected. To use a Delta source table instead, add the
-    `io.delta:delta-spark_4.2_2.13:4.4.1` package, the
+    `io.delta:delta-spark_4.2_2.13:4.5.0` package (`io.delta:delta-spark_4.3_2.13:4.5.0` on Spark 4.3.x), the
     `spark.sql.extensions=io.delta.sql.DeltaSparkSessionExtension` conf, and the
     `spark.sql.catalog.spark_catalog=org.apache.spark.sql.delta.catalog.DeltaCatalog` conf, as shown
     on the [Apache Spark integration](../integrations/unity-catalog-spark.md) page.
@@ -53,7 +74,7 @@ bin/spark-sql --name "metric-view-test" \
 ## Create a source table
 
 A metric view computes over an existing source. Create a parquet external table to use as the
-source (this needs no Delta package and works with the launch command above):
+source (this needs no Delta package and works with the launch commands above):
 
 ```sql
 CREATE TABLE unity.default.events (region STRING, cnt INT)
