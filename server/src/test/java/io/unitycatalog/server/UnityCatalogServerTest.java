@@ -455,7 +455,7 @@ public class UnityCatalogServerTest extends BaseServerTest {
   @Test
   public void requestLogsExcludeQueryStringAndCorrelateWithErrorLogs() throws Exception {
     CapturingAppender appender = new CapturingAppender();
-    Logger requestLogger = (Logger) LogManager.getLogger(ArmeriaServerBuilder.class);
+    Logger requestLogger = (Logger) LogManager.getLogger("io.unitycatalog.server.request");
     Logger errorLogger = (Logger) LogManager.getLogger(BaseExceptionHandler.class);
     Level previousRequestLevel = requestLogger.getLevel();
     Level previousErrorLevel = errorLogger.getLevel();
@@ -473,6 +473,7 @@ public class UnityCatalogServerTest extends BaseServerTest {
       assertThat(okEvents).hasSize(1);
       CapturedEvent okEvent = okEvents.get(0);
       assertThat(okEvent.level()).isEqualTo(Level.INFO);
+      assertThat(okEvent.loggerName()).isEqualTo(requestLogger.getName());
       assertThat(okEvent.message()).isEqualTo("GET /api/2.1/unity-catalog/catalogs");
       assertThat(okEvent.message())
           .doesNotContain("?")
@@ -766,7 +767,7 @@ public class UnityCatalogServerTest extends BaseServerTest {
     }
   }
 
-  private record CapturedEvent(Level level, String message, String requestId) {}
+  private record CapturedEvent(Level level, String message, String requestId, String loggerName) {}
 
   private static final class CapturingAppender extends AbstractAppender {
 
@@ -787,7 +788,8 @@ public class UnityCatalogServerTest extends BaseServerTest {
           new CapturedEvent(
               event.getLevel(),
               event.getMessage().getFormattedMessage(),
-              event.getContextData().getValue("request_id")));
+              event.getContextData().getValue("request_id"),
+              event.getLoggerName()));
     }
 
     List<CapturedEvent> events() {

@@ -70,7 +70,8 @@ import org.slf4j.LoggerFactory;
  */
 public class ArmeriaServerBuilder {
 
-  private static final Logger LOGGER = LoggerFactory.getLogger(ArmeriaServerBuilder.class);
+  private static final Logger REQUEST_LOGGER =
+      LoggerFactory.getLogger("io.unitycatalog.server.request");
 
   /**
    * Relative path the Iceberg REST API is mounted at. Shared with the error handler that renders
@@ -246,12 +247,13 @@ public class ArmeriaServerBuilder {
   /**
    * Attaches a request-start decorator on the API virtual host that logs the HTTP method and path
    * without query string, headers, or body. Not attached to the observability virtual host so
-   * health probes and metrics scrapes add no noise.
+   * health probes and metrics scrapes add no noise. Register after the security decorators so
+   * rejected requests are logged too.
    */
   ArmeriaServerBuilder withRequestLogging() {
     apiVirtualHost.decorator(
         (delegate, ctx, req) -> {
-          LOGGER.info("{} {}", ctx.method(), ctx.path());
+          REQUEST_LOGGER.info("{} {}", ctx.method(), ctx.path());
           return delegate.serve(ctx, req);
         });
     return this;
