@@ -8,8 +8,7 @@ resolution-markers = [
 ]
 
 [options]
-exclude-newer = "0001-01-01T00:00:00Z" # This has no effect and is included for backwards compatibility when using relative exclude-newer values.
-exclude-newer-span = "P30D"
+exclude-newer = "2026-10-05T00:00:00Z"
 
 [options.exclude-newer-package]
 uv = "2026-10-23T00:00:00Z"
@@ -3840,7 +3839,7 @@ wheels = [
 
 [[package]]
 name = "unitycatalog-ai"
-version = "0.4.1"
+version = "0.9.0.dev0"
 source = { editable = "../../core" }
 dependencies = [
     { name = "cloudpickle" },
@@ -3919,7 +3918,7 @@ wheels = [
 
 [[package]]
 name = "unitycatalog-openai"
-version = "0.4.1"
+version = "0.9.0.dev0"
 source = { editable = "." }
 dependencies = [
     { name = "openai" },

@@ -9,7 +9,8 @@ All URIs are relative to *http://localhost:8080/api/2.1/unity-catalog*
 | [**deleteTable**](TablesApi.md#deleteTable) | **DELETE** /tables/{full_name} | Delete a table |
 | [**getTable**](TablesApi.md#getTable) | **GET** /tables/{full_name} | Get a table |
 | [**listTables**](TablesApi.md#listTables) | **GET** /tables | List tables |
-| [**updateTable**](TablesApi.md#updateTable) | **PATCH** /tables/{full_name} | Update a table owner |
+| [**tableExists**](TablesApi.md#tableExists) | **GET** /tables/{full_name}/exists | Check whether a table exists |
+| [**updateTable**](TablesApi.md#updateTable) | **PATCH** /tables/{full_name} | Update a table |
 
 
 <a name="createStagingTable"></a>
@@ -154,13 +155,40 @@ No authorization required
 - **Content-Type**: Not defined
 - **Accept**: application/json
 
+<a name="tableExists"></a>
+# **tableExists**
+> TableExistsResponse tableExists(full\_name)
+
+Check whether a table exists
+
+    Checks whether a table exists in the specified catalog and schema. See the [table REST API usage guide](https://docs.unitycatalog.io/usage/api/tables/#how-to-check-whether-a-table-exists) for authorization and response behavior.
+
+### Parameters
+
+|Name | Type | Description  | Notes |
+|------------- | ------------- | ------------- | -------------|
+| **full\_name** | **String**| Full name of the table, in the form catalog.schema.table. | [default to null] |
+
+### Return type
+
+[**TableExistsResponse**](../Models/TableExistsResponse.md)
+
+### Authorization
+
+No authorization required
+
+### HTTP request headers
+
+- **Content-Type**: Not defined
+- **Accept**: application/json
+
 <a name="updateTable"></a>
 # **updateTable**
 > TableInfo updateTable(full\_name, UpdateTable)
 
-Update a table owner
+Update a table
 
-    Transfers ownership of a table or view to an existing user.
+    Partially updates a table or view. Omitted fields remain unchanged. Renames stay within the same schema. Comment, properties, and columns apply to views and non-Delta tables; Delta tables change them through the UC Delta API. View definition and dependencies apply only to views. The server currently supports only owner updates and rejects requests that set other fields.
 
 ### Parameters
 
