@@ -1,4 +1,14 @@
 #!/usr/bin/env python3
+"""Sets the version of every AI package in ai/ to the given Python version.
+
+Usage: update-ai-versions.py <version> | --check-version <version>
+
+Updates, for each package, `version` in pyproject.toml, `VERSION` in version.py and the editable
+package entries in uv.lock. Also sets the `unitycatalog-ai` bound in each integration, the
+`unitycatalog-client` requirement in ai/core/pyproject.toml and the `unitycatalog-client` entry in
+each uv.lock to the same version, with the next minor version as the upper bound. All edits are
+validated before any file is written. `--check-version` only validates the version format.
+"""
 
 import re
 import sys

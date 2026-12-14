@@ -5,7 +5,9 @@
 #
 # Usage: update-python-versions.sh [--include-ai | --print-version]
 #   (no option)      update the Python client version only (used by Python client generation)
-#   --include-ai     also update all AI package versions, integration bounds and lock entries;
+#   --include-ai     also update all AI package versions, integration bounds and lock entries,
+#                    including the `unitycatalog-client` requirement in ai/core/pyproject.toml and
+#                    the `unitycatalog-client` entry in each AI uv.lock;
 #                    used by ai/build/build-release.sh and the AI version sync CI check, and
 #                    the one command to run when bumping versions for a release
 #   --print-version  print the Python version derived from version.sbt and exit without writing
