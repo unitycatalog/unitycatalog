@@ -280,6 +280,24 @@ public class SampleDatabaseTest {
   }
 
   @Test
+  void execsJavaWithLog4jShutdownHookDisabled(@TempDir Path dir) throws Exception {
+    Path javaInfo = dir.resolve("java-info");
+    createSourceCheckout(dir, "", "printf '%s\\n%s\\n' \"$$\" \"$*\" > '" + javaInfo + "'\n");
+
+    ProcessBuilder launcher = new ProcessBuilder(dir.resolve("bin/start-uc-server").toString());
+    launcher.environment().put("PATH", dir.resolve("fake") + ":" + System.getenv("PATH"));
+    launcher.redirectErrorStream(true).redirectOutput(ProcessBuilder.Redirect.DISCARD);
+    Process process = launcher.start();
+    long launcherPid = process.pid();
+    assertThat(process.waitFor()).isZero();
+
+    List<String> lines = Files.readAllLines(javaInfo);
+    assertThat(lines).hasSize(2);
+    assertThat(Long.parseLong(lines.get(0))).isEqualTo(launcherPid);
+    assertThat(lines.get(1)).contains("-Dlog4j2.shutdownHookEnabled=false");
+  }
+
+  @Test
   void theLauncherKnowsEveryServerOption() {
     // A new option must also be added to starts_server in bin/start-uc-server.
     List<String> names = new ArrayList<>();
