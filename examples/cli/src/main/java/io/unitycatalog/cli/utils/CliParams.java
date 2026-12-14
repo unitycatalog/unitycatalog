@@ -69,7 +69,10 @@ public enum CliParams {
   VERSION("version", "Version number of a registered model entity.", "version"),
   FORCE("force", "To force the operation even if it would otherwise be refused", "force"),
   SECURABLE_TYPE("securable_type", "The type of the securable", "securable_type"),
-  PRINCIPAL("principal", "The target principal of the permission change", "principal"),
+  PRINCIPAL(
+      "principal",
+      "The principal (a user's email) whose permissions are changed or listed",
+      "principal"),
   PRIVILEGE("privilege", "The privilege to grant or revoke", "privilege"),
   ID("id", "The unique id of the user", "id"),
   EXTERNAL_ID("external_id", "The identity provider's id for the user", "externalId"),
@@ -108,6 +111,11 @@ public enum CliParams {
       "The ARN of the role to assume, for example arn:aws:iam:::role/uc-tables; storage that"
           + " ignores the role, such as MinIO, still needs an ARN-shaped value",
       "s3_role_arn"),
+  GCP_SERVICE_ACCOUNT_KEY_FILE(
+      "gcp_service_account_key_file",
+      "The JSON key file of the Google Cloud service account of a gcp_service_account_key"
+          + " credential",
+      "gcp_service_account_key_file"),
   STORAGE_ROOT(
       "storage_root",
       "The storage root URL for managed tables/volumes within the catalog or schema.",
