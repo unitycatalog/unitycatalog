@@ -359,6 +359,22 @@ With the default log4j2 config, each log line names the host that wrote it. A li
 also carries an ID the server generates for that request, as `request_id=<id>`, so all the lines one request writes
 can be found together. To add them to a log format of your own, use `${hostName}` and `%X{request_id}`.
 
+At `INFO` level, the server logs the HTTP method and path (for example, `GET /api/2.1/unity-catalog/catalogs`) when
+each request on the API port starts, including requests that are rejected or match no endpoint, with that
+`request_id`. The query string, headers, and body are not logged; paths can include catalog, schema, table, and volume
+names. In the default distribution, these lines share the rotation limits of `server.log`. With the Helm chart they
+go to the console with the other server logs and follow `server.logLevel`. Requests to the observability port are not
+logged.
+
+These lines are written by the logger `io.unitycatalog.server.request`. In the default distribution, to reduce or
+silence them without changing the level of other server logs, set its level in `etc/conf/server.log4j2.properties`
+(`warn` drops them; `off` turns the logger off):
+
+```properties
+logger.request.name = io.unitycatalog.server.request
+logger.request.level = warn
+```
+
 ## Authentication and Authorization
 
 Please refer to [Authentication and Authorization](./auth.md) section for more information.
