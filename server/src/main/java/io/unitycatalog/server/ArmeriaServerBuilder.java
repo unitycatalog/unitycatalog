@@ -407,7 +407,11 @@ public class ArmeriaServerBuilder {
           case AUTH, UC, SCIM -> bodyConverter(ucMapper);
           case ICEBERG -> bodyConverter(icebergMapper);
           case DELTA -> bodyConverter(deltaMapper);
-          case OPENSHARING -> bodyConverter(ApiJson.MAPPER);
+          // OpenSharing's exception handler answers a body it can't read with OpenSharing's own
+          // error codes, without the body's text. UC's wrapper would hand it a UC error instead,
+          // which it answers as an internal error.
+          case OPENSHARING ->
+              bodyConverter(ApiJson.MAPPER, new JacksonRequestConverterFunction(ApiJson.MAPPER));
         };
     // Auth and UC services have no response converter; they return HttpResponse.ofJson directly.
     List<JacksonResponseConverterFunction> responseConverters =
@@ -442,12 +446,20 @@ public class ArmeriaServerBuilder {
   /**
    * The request converter for a service's body parameters: Jackson wrapped in {@link
    * MalformedBodyRejectingConverter} so unreadable bodies never leak parser text or request tokens,
-   * plus the authorization gate when authorization is enabled. With authorization disabled nothing
-   * produces a {@code PayloadAuthorizer}, so a gate would wait on a value never produced.
+   * plus the authorization gate when authorization is enabled.
    */
   private RequestConverterFunction bodyConverter(ObjectMapper mapper) {
-    RequestConverterFunction body =
-        new MalformedBodyRejectingConverter(new JacksonRequestConverterFunction(mapper));
+    return bodyConverter(
+        mapper, new MalformedBodyRejectingConverter(new JacksonRequestConverterFunction(mapper)));
+  }
+
+  /**
+   * {@code body} behind the authorization gate when authorization is enabled. With authorization
+   * disabled nothing produces a {@code PayloadAuthorizer}, so a gate would wait on a value never
+   * produced.
+   */
+  private RequestConverterFunction bodyConverter(
+      ObjectMapper mapper, RequestConverterFunction body) {
     return authorizationEnabled ? new AuthorizationGateConverter(body, mapper) : body;
   }
 

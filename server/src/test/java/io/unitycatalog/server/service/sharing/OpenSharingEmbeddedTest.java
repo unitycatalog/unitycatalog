@@ -137,6 +137,16 @@ public class OpenSharingEmbeddedTest extends BaseAuthCRUDTest {
     expectDenied(alice, HttpMethod.DELETE, adminShare, null);
   }
 
+  /** A body the provider API can't read gets OpenSharing's own 400, without the body's text. */
+  @Test
+  public void unreadableBodiesGetOpenSharingsMalformedRequest() {
+    for (String body : List.of("{\"name\": LEAKME123}", "[\"LEAKME123\"]", "")) {
+      JsonNode error = expect(400, admin, HttpMethod.POST, PROVIDER + "/shares", body);
+      assertThat(error.path("errorCode").asText()).as(body).isEqualTo("MALFORMED_REQUEST");
+      assertThat(error.path("message").asText()).as(body).isEqualTo("request body is malformed");
+    }
+  }
+
   @Test
   public void unityCatalogRecordsShareOwners() {
     // CREATE SHARE on the metastore lets alice create a share.
