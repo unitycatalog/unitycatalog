@@ -17,13 +17,11 @@ from unitycatalog.ai.core.envs.executor_env_vars import (
     EXECUTOR_TIMEOUT,
 )
 from unitycatalog.ai.core.executor.common import (
-    EXITED_WITHOUT_RESULT_MESSAGE_TEMPLATE,
     LOCAL_MEMORY_LIMIT_SCOPE,
     MB_CONVERSION,
     NO_OUTPUT_MESSAGE,
-    TERMINATED_MESSAGE_TEMPLATE,
     TIMEOUT_ERROR_MESSAGE,
-    UNREADABLE_RESULT_MESSAGE_TEMPLATE,
+    no_result_error_message,
 )
 from unitycatalog.ai.core.utils.code_layout import dedent_code
 
@@ -257,19 +255,10 @@ def run_in_sandbox_subprocess(function_source: str, params: dict[str, Any]) -> t
     if proc.stderr:
         _logger.error("Subprocess stderr: %s", proc.stderr)
 
-    # TODO(#2359): share this no-result decision order with the sandbox executor.
     if result_data is not None:
         if result_data.get("success"):
             return True, result_data.get("result")
         return False, result_data.get("error")
-    if proc.returncode < 0:
-        return False, TERMINATED_MESSAGE_TEMPLATE.format(
-            signal_num=-proc.returncode, memory_limit_scope=LOCAL_MEMORY_LIMIT_SCOPE
-        )
-    if read_error is not None:
-        message = UNREADABLE_RESULT_MESSAGE_TEMPLATE.format(
-            exit_code=proc.returncode, error=read_error
-        )
-    else:
-        message = EXITED_WITHOUT_RESULT_MESSAGE_TEMPLATE.format(exit_code=proc.returncode)
-    return False, message + _stderr_tail(proc.stderr)
+    return False, no_result_error_message(
+        proc.returncode, read_error, LOCAL_MEMORY_LIMIT_SCOPE, _stderr_tail(proc.stderr)
+    )
