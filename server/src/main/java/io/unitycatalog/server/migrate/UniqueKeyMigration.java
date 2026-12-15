@@ -189,8 +189,7 @@ abstract class UniqueKeyMigration extends BaseJavaMigration {
    * The one lower-casing of a name or an email: the server's own function, and the one the steps
    * and the checks use, so that all agree on what two values that differ only in case are.
    * Locale.ROOT keeps a Turkish default locale from turning {@code I} into a dotless {@code ı}; it
-   * lower-cases non-ASCII letters too ({@code JOSÉ} to {@code josé}), as Databricks Unity Catalog
-   * does.
+   * lower-cases non-ASCII letters too ({@code JOSÉ} to {@code josé}).
    */
   static String lowercase(String value) {
     return Names.lower(value);

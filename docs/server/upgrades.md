@@ -157,7 +157,7 @@ already made stay.
 
 ### Object names become lower-case and unique
 
-Schema steps V33 to V40 make every object name lower-case and unique, as in Databricks Unity Catalog, one list per step:
+Schema steps V33 to V40 make every object name lower-case and unique, one list per step:
 
 | Names | Unique within |
 |---|---|

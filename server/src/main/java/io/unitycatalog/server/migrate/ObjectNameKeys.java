@@ -4,8 +4,8 @@ import io.unitycatalog.server.migrate.UniqueKeyMigration.Key;
 import java.util.List;
 
 /**
- * The unique keys of the object-name lists, as in Databricks Unity Catalog: the name is lower-cased
- * and unique in its scope, and {@code --fix-duplicates} renames a row by its full name.
+ * The unique keys of the object-name lists: the name is lower-cased and unique in its scope, and
+ * {@code --fix-duplicates} renames a row by its full name.
  */
 final class ObjectNameKeys {
 

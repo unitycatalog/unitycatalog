@@ -36,8 +36,7 @@ release details, see the [GitHub release notes](https://github.com/unitycatalog/
 **Object names are lower-case and unique.**
 
 - Catalogs, schemas, tables, views, volumes, functions, registered models, storage credentials and external locations
-  are stored and returned in lower-case, and a name is unique in its scope whatever its case, as in Databricks
-  Unity Catalog. A request finds an object by its name in any case, and a response shows the lower-case name, so
+  are stored and returned in lower-case, and a name is unique in its scope whatever its case. A request finds an object by its name in any case, and a response shows the lower-case name, so
   clients that compare a returned name with the one they sent must compare ignoring case.
 - The schema upgrade refuses while two names in one scope differ only in case. Run
   `bin/start-uc-server --fix-duplicates` to rename them. See
