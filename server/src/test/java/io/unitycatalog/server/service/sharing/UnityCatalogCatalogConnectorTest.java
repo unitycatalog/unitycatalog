@@ -49,12 +49,10 @@ import io.unitycatalog.server.service.credential.CredentialContext;
 import io.unitycatalog.server.service.credential.CredentialUse;
 import io.unitycatalog.server.service.credential.StorageCredentialVendor;
 import io.unitycatalog.server.service.credential.aws.S3BucketRegions;
-import io.unitycatalog.server.service.credential.aws.S3StorageConfig;
 import io.unitycatalog.server.utils.NormalizedURL;
 import io.unitycatalog.server.utils.ServerProperties;
 import java.time.Instant;
 import java.util.EnumSet;
-import java.util.HashMap;
 import java.util.Map;
 import java.util.UUID;
 import org.junit.jupiter.api.Test;
@@ -85,7 +83,6 @@ public class UnityCatalogCatalogConnectorTest {
   private final StorageCredentialVendor vendor = mock(StorageCredentialVendor.class);
   // Mocked because discovery calls S3 HeadBucket, which a unit test must not reach.
   private final S3BucketRegions regions = mock(S3BucketRegions.class);
-  private final Map<NormalizedURL, S3StorageConfig> s3Buckets = new HashMap<>();
   private final UnityCatalogCatalogConnector connector;
 
   public UnityCatalogCatalogConnectorTest() {
@@ -97,7 +94,6 @@ public class UnityCatalogCatalogConnectorTest {
     when(repositories.getStorageCredentialVendor()).thenReturn(vendor);
     when(repositories.getS3BucketRegions()).thenReturn(regions);
     ServerProperties properties = mock(ServerProperties.class);
-    when(properties.getS3Configurations()).thenReturn(s3Buckets);
     connector = new UnityCatalogCatalogConnector(repositories, authorizer, properties);
   }
 
@@ -270,10 +266,10 @@ public class UnityCatalogCatalogConnectorTest {
   }
 
   @Test
-  public void awsCredentialsCarryTheKeysTokenAndConfiguredRegion() {
+  public void awsCredentialsCarryTheKeysTokenAndBucketRegion() {
     ordersTable(/* maySelect= */ true, ORDERS_LOCATION);
-    s3Buckets.put(
-        NormalizedURL.from("s3://bucket"), S3StorageConfig.builder().region("us-west-2").build());
+    // The shared lookup answers a configured region first; S3BucketRegionsTest covers that.
+    when(regions.getAwsRegion("bucket")).thenReturn("us-west-2");
     vend(
         new TemporaryCredentials()
             .awsTempCredentials(
@@ -315,29 +311,6 @@ public class UnityCatalogCatalogConnectorTest {
                 StorageCredentials.SECRET_ACCESS_KEY, "secret",
                 StorageCredentials.REGION, "us-east-1"));
     assertThat(vended.expiration()).isEqualTo(EXPIRATION);
-  }
-
-  @Test
-  public void configuredRegionWinsOverDiscovery() {
-    ordersTable(/* maySelect= */ true, ORDERS_LOCATION);
-    s3Buckets.put(
-        NormalizedURL.from("s3://bucket"), S3StorageConfig.builder().region("us-west-2").build());
-    when(regions.getAwsRegion("bucket")).thenReturn("eu-west-1");
-    vend(awsCredentialsValidFor(EXPIRATION));
-
-    assertThat(readCredentials(ORDERS_LOCATION).credentials())
-        .containsEntry(StorageCredentials.REGION, "us-west-2");
-    verify(regions, never()).getAwsRegion(any());
-  }
-
-  @Test
-  public void discoveredRegionIsUsedWhenNoneIsConfigured() {
-    ordersTable(/* maySelect= */ true, ORDERS_LOCATION);
-    when(regions.getAwsRegion("bucket")).thenReturn("eu-west-1");
-    vend(awsCredentialsValidFor(EXPIRATION));
-
-    assertThat(readCredentials(ORDERS_LOCATION).credentials())
-        .containsEntry(StorageCredentials.REGION, "eu-west-1");
   }
 
   @Test

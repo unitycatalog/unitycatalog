@@ -12,9 +12,11 @@ import static org.mockito.Mockito.when;
 
 import io.unitycatalog.server.exception.BaseException;
 import io.unitycatalog.server.exception.ErrorCode;
+import io.unitycatalog.server.utils.NormalizedURL;
 import java.net.URI;
 import java.time.Duration;
 import java.util.List;
+import java.util.Map;
 import java.util.concurrent.Callable;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
@@ -71,6 +73,27 @@ public class S3BucketRegionsTest {
             .statusCode(statusCode)
             .awsErrorDetails(AwsErrorDetails.builder().sdkHttpResponse(http.build()).build())
             .build();
+  }
+
+  @Test
+  public void testConfiguredRegionWinsWithoutAskingTheBucket() {
+    S3BucketRegions configured =
+        new S3BucketRegions(
+            Map.of(
+                NormalizedURL.from("s3://bucket"),
+                S3StorageConfig.builder().region("us-west-2").build(),
+                NormalizedURL.from("s3://no-region"),
+                S3StorageConfig.builder().build()),
+            () -> builder);
+    when(s3.headBucket(any(HeadBucketRequest.class)))
+        .thenReturn(HeadBucketResponse.builder().bucketRegion("eu-west-1").build());
+
+    assertThat(configured.getAwsRegion("bucket")).isEqualTo("us-west-2");
+    verify(s3, never()).headBucket(any(HeadBucketRequest.class));
+    // A bucket configured without a region, or not configured at all, is still asked.
+    assertThat(configured.getAwsRegion("no-region")).isEqualTo("eu-west-1");
+    assertThat(configured.getAwsRegion("other")).isEqualTo("eu-west-1");
+    verify(s3, times(2)).headBucket(any(HeadBucketRequest.class));
   }
 
   @Test

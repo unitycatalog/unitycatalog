@@ -44,7 +44,6 @@ import io.unitycatalog.server.service.credential.CredentialContext;
 import io.unitycatalog.server.service.credential.CredentialUse;
 import io.unitycatalog.server.service.credential.StorageCredentialVendor;
 import io.unitycatalog.server.service.credential.aws.S3BucketRegions;
-import io.unitycatalog.server.service.credential.aws.S3StorageConfig;
 import io.unitycatalog.server.service.delta.DeltaConsts.TableFeature;
 import io.unitycatalog.server.service.delta.DeltaPropertyMapper;
 import io.unitycatalog.server.utils.NormalizedURL;
@@ -83,7 +82,6 @@ public final class UnityCatalogCatalogConnector implements CatalogConnector {
   private final MetastoreRepository metastore;
   private final UserRepository users;
   private final StorageCredentialVendor credentialVendor;
-  private final Map<NormalizedURL, S3StorageConfig> s3Buckets;
   private final S3BucketRegions regions;
   private final KeyMapper keyMapper;
   private final UnityAccessEvaluator evaluator;
@@ -96,7 +94,6 @@ public final class UnityCatalogCatalogConnector implements CatalogConnector {
     this.metastore = repositories.getMetastoreRepository();
     this.users = repositories.getUserRepository();
     this.credentialVendor = repositories.getStorageCredentialVendor();
-    this.s3Buckets = serverProperties.getS3Configurations();
     this.regions = repositories.getS3BucketRegions();
     this.keyMapper = repositories.getKeyMapper();
     try {
@@ -258,14 +255,10 @@ public final class UnityCatalogCatalogConnector implements CatalogConnector {
 
   /**
    * The region to sign AWS credentials for: the one configured for the bucket, otherwise the one
-   * the bucket reports. Failing to find one is a failure, since the credentials cannot be used
-   * without it.
+   * the bucket reports, as the file IO signs for. Failing to find one is a failure, since the
+   * credentials cannot be used without it.
    */
   private String awsRegion(NormalizedURL location) {
-    S3StorageConfig bucket = s3Buckets.get(location.getStorageBase());
-    if (bucket != null && bucket.getRegion() != null) {
-      return bucket.getRegion();
-    }
     try {
       return regions.getAwsRegion(location.getS3Bucket());
     } catch (BaseException e) {

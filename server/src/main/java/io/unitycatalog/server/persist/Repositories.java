@@ -36,7 +36,8 @@ public class Repositories {
   // The vendor built here rather than injected, which the owner of this object closes.
   private final Optional<CloudCredentialVendor> ownedCloudCredentialVendor;
   private final FileOperations fileOperations;
-  // Shared with the OpenSharing connector, so each bucket's region is looked up once.
+  // Shared with the OpenSharing connector, so both sign for the same region, a configured one
+  // first, and each bucket's region is looked up once.
   private final S3BucketRegions s3BucketRegions;
 
   private final CatalogRepository catalogRepository;
@@ -137,10 +138,10 @@ public class Repositories {
             resolvedCloudCredentialVendor,
             externalLocationUtils::findCoveringCredential,
             Suppliers.memoize(() -> columnLengthUnit(sessionFactory)));
-    this.s3BucketRegions = new S3BucketRegions();
+    this.s3BucketRegions = new S3BucketRegions(serverProperties.getS3Configurations());
     this.fileOperations =
         fileOperationsDecorator.apply(
-            new FileOperationsImpl(storageCredentialVendor, serverProperties, s3BucketRegions));
+            new FileOperationsImpl(storageCredentialVendor, s3BucketRegions));
 
     this.catalogRepository = new CatalogRepository(this, sessionFactory);
     this.schemaRepository = new SchemaRepository(this, sessionFactory);
