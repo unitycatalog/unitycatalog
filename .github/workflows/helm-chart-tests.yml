@@ -438,9 +438,11 @@ jobs:
                   length = int(self.headers.get("Content-Length", 0))
                   body = json.loads(self.rfile.read(length)) if length else None
                   query = parse_qs(url.query)
-                  log.write(json.dumps({"method": self.command, "path": url.path, "query": query, "body": body}) + "\n")
+                  auth = self.headers.get("Authorization")
+                  log.write(json.dumps({"method": self.command, "path": url.path, "query": query, "body": body,
+                                        "auth": auth}) + "\n")
                   log.flush()
-                  if self.headers.get("Authorization") != "Bearer token":
+                  if auth != "Bearer token" and not re.fullmatch(r"Bearer [\w-]+\.[\w-]+\.[\w-]+", auth or ""):
                       return self.reply(401, {"detail": "no token"})
                   if (self.command, url.path) == ("GET", "/api/2.1/unity-catalog/metastore_summary"):
                       return self.reply(200, {"metastore_id": "m"})
@@ -499,7 +501,8 @@ jobs:
             timeout 300 docker run --rm --network host -v "$dir:$dir" -v "$dir/key:$(mount jwt-key-volume)" \
               -v "$dir/scripts:$(mount create-users)" "${env[@]}" --env SERVER_URL="http://127.0.0.1:$port" \
               "$(yq "$container | .image" "$dir/job.yaml")" /bin/sh -c \
-              'apk add --no-cache curl jq > /dev/null && PATH="$1:$PATH" && shift && exec "$@"' sh "$dir/bin" "${command[@]}"
+              'apk add --no-cache curl jq > /dev/null && PATH="$1:$PATH" && shift && exec "$@"' sh "${2:-$dir/bin}" \
+              "${command[@]}"
           }
           cat > "$dir/users.yaml" <<'YAML'
           auth:
@@ -538,6 +541,34 @@ jobs:
           done <<'CASES'
           GET|lookupfail@example.com|lookup failed
           POST|fail@example.com|create failed
+          CASES
+          # With the real jwt-cli, every key the server accepts signs a token that verifies against it, and
+          # private_key.pem wins over private_key.der.
+          mkdir "$dir/no-stubs"
+          openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048 -out "$dir/pkcs8.pem"
+          openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048 -out "$dir/other.pem"
+          openssl rsa -in "$dir/pkcs8.pem" -traditional -out "$dir/pkcs1.pem"
+          openssl pkcs8 -topk8 -nocrypt -in "$dir/pkcs8.pem" -outform DER -out "$dir/pkcs8.der"
+          openssl pkcs8 -topk8 -nocrypt -in "$dir/other.pem" -outform DER -out "$dir/other.der"
+          openssl pkey -in "$dir/pkcs8.pem" -pubout -out "$dir/public.pem"
+          b64url_decode() { tr '_-' '/+' | awk '{ while (length($0) % 4) $0 = $0 "="; print }' | base64 -d; }
+          printf 'auth:\n  users:\n    - {email: signed@example.com}\n' > "$dir/users.yaml"
+          while read -r pem der; do
+            rm -f "$dir/key/"*
+            [ "$pem" = - ] || cp "$dir/$pem" "$dir/key/private_key.pem"
+            [ "$der" = - ] || cp "$dir/$der" "$dir/key/private_key.der"
+            run_job "$dir/users.yaml" "$dir/no-stubs"
+            token="$(jq -rs 'map(.auth) | unique | if length == 1 then .[0] else error("tokens differ") end' \
+              "$dir/requests.jsonl" | sed 's/^Bearer //')"
+            printf '%s' "${token%.*}" > "$dir/signed"
+            printf '%s' "${token##*.}" | b64url_decode > "$dir/signature"
+            openssl dgst -sha512 -verify "$dir/public.pem" -signature "$dir/signature" "$dir/signed"
+            cut -d. -f2 <<<"$token" | b64url_decode | jq -e '.sub == "admin" and .iss == "internal"'
+          done <<'CASES'
+          - pkcs8.der
+          pkcs8.pem -
+          pkcs1.pem -
+          pkcs8.pem other.der
           CASES
 
       - name: Build the server and UI images

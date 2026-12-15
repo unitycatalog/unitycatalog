@@ -12,7 +12,9 @@ apk add --no-cache jwt-cli --repository=https://dl-cdn.alpinelinux.org/alpine/ed
 if [ -f "${KEY_DIR}/private_key.pem" ]; then
   KEY="${KEY_DIR}/private_key.pem"
 elif [ -f "${KEY_DIR}/private_key.der" ]; then
-  KEY="${KEY_DIR}/private_key.der"
+  # jwt-cli reads a key file not named .pem as PKCS #1 DER, but the server takes DER only as PKCS #8.
+  KEY="$(mktemp -d)/private_key.pem"
+  openssl pkey -inform DER -in "${KEY_DIR}/private_key.der" -out "${KEY}"
 else
   echo "Private key not found in ${KEY_DIR} directory. Exiting."
   exit 1
