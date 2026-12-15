@@ -2234,6 +2234,40 @@ EMPTY = inspect.Parameter.empty
             {"x": EMPTY, "y": EMPTY},
         ),
         ([("s", "string", ColumnTypeName.STRING, " null ")], {"s": None}),
+        (
+            [
+                ("n", "int", ColumnTypeName.INT, "2"),
+                ("xs", "array<double>", ColumnTypeName.ARRAY, "[NaN]"),
+                ("ys", "array<double>", ColumnTypeName.ARRAY, "[1e309]"),
+            ],
+            {"n": EMPTY, "xs": EMPTY, "ys": EMPTY},
+        ),
+        (
+            [
+                ("m", "map<string,int>", ColumnTypeName.MAP, "{[1]: 2}"),
+                ("n", "int", ColumnTypeName.INT, "2"),
+            ],
+            {"m": EMPTY, "n": 2},
+        ),
+        (
+            [
+                ("a", "array<decimal(22,2)>", ColumnTypeName.ARRAY, "[12345678901234567.89]"),
+                ("m", "map<string,decimal(22,2)>", ColumnTypeName.MAP, "{'a': 1.10}"),
+                ("d", "array<date>", ColumnTypeName.ARRAY, "['2024-01-15']"),
+                ("e", "array<date>", ColumnTypeName.ARRAY, "[]"),
+                ("n", "int", ColumnTypeName.INT, "2"),
+            ],
+            {"a": EMPTY, "m": EMPTY, "d": EMPTY, "e": [], "n": 2},
+        ),
+        (
+            [
+                ("day", "date", ColumnTypeName.DATE, "'20240115'"),
+                ("at", "timestamp", ColumnTypeName.TIMESTAMP, "'20240115T103000'"),
+                ("s", "string", ColumnTypeName.STRING, "'x'"),
+            ],
+            {"day": EMPTY, "at": EMPTY, "s": "x"},
+        ),
+        ([("s", "string", ColumnTypeName.STRING, "'it''s'")], {"s": "it's"}),
     ],
 )
 def test_get_function_as_callable_keeps_literal_parameter_defaults(params, expected_defaults):

@@ -513,6 +513,24 @@ def _parse_decimal_default(type_name: Any, default_str: str) -> Optional[decimal
     return parsed if parsed.is_finite() else None
 
 
+_DOUBLED_QUOTE_STRING_RE = re.compile(r"'(?:[^'\\]|\\.|'')*'", re.DOTALL)
+
+
+def _parse_doubled_quote_string(type_name: Any, default_str: str) -> Optional[str]:
+    """
+    Parses a STRING default that escapes a quote by doubling it, as SQL allows ('it''s').
+    ast.literal_eval would read it as two adjacent strings and drop the quote. Returns None for
+    any other default.
+    """
+    if (
+        str(getattr(type_name, "value", type_name)).upper() != "STRING"
+        or not _DOUBLED_QUOTE_STRING_RE.fullmatch(default_str)
+        or "''" not in default_str[1:-1]
+    ):
+        return None
+    return ast.literal_eval("'" + default_str[1:-1].replace("''", "\\'") + "'")
+
+
 @handle_pydantic_validation_errors
 def process_function_parameter_defaults(
     function_info: "FunctionInfo", parameters: Optional[dict[str, Any]] = None
@@ -570,10 +588,15 @@ def process_function_parameter_defaults(
                     decimal_default := _parse_decimal_default(param.type_name, default_str)
                 ) is not None:
                     defaults[param.name] = decimal_default
+                elif (
+                    quoted_default := _parse_doubled_quote_string(param.type_name, default_str)
+                ) is not None:
+                    defaults[param.name] = quoted_default
                 else:
                     try:
                         defaults[param.name] = ast.literal_eval(default_str)
-                    except (ValueError, SyntaxError):
+                    # TypeError: an unhashable MAP key, such as {[1]: 2}.
+                    except (ValueError, SyntaxError, TypeError):
                         try:
                             defaults[param.name] = json.loads(default_str)
                         except json.JSONDecodeError:

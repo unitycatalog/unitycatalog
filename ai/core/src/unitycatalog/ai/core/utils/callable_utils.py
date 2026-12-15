@@ -1365,11 +1365,36 @@ def _signature_defaults(
     return [None] * last_required + defaults[last_required:]
 
 
+# Python 3.11 and later also accept the basic ISO 8601 forms, such as 20240115, and 3.10 does
+# not, so a default must start with YYYY-MM-DD to give the same signature on every version.
+_ISO_DATE_RE = re.compile(r"\d{4}-\d{2}-\d{2}")
+
+# Annotations of values that a parsed literal never holds: it reads a DECIMAL element as a float
+# and a DATE or TIMESTAMP element as a string.
+_NON_LITERAL_TYPE_RE = re.compile(r"\bDecimal\b|\bdatetime\.")
+
+
+def _has_non_finite(value: Any) -> bool:
+    if isinstance(value, float):
+        return not math.isfinite(value)
+    if isinstance(value, (list, tuple, set)):
+        return any(_has_non_finite(v) for v in value)
+    if isinstance(value, dict):
+        return any(_has_non_finite(k) or _has_non_finite(v) for k, v in value.items())
+    return False
+
+
 def _default_source(param_type: str, value: Any) -> Optional[str]:
-    if isinstance(value, float) and not math.isfinite(value):
+    # repr of inf or nan is not valid source.
+    if _has_non_finite(value):
         return None
+    if isinstance(value, (list, tuple, set, dict)):
+        # A container would keep elements that do not match the annotated element type.
+        return None if value and _NON_LITERAL_TYPE_RE.search(param_type) else repr(value)
     if not isinstance(value, str):
         return repr(value)
+    if param_type in ("datetime.date", "datetime.datetime") and not _ISO_DATE_RE.match(value):
+        return None
     try:
         if param_type == "datetime.date":
             return repr(datetime.date.fromisoformat(value))
