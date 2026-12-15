@@ -459,8 +459,8 @@ lazy val server = (project in file("server"))
       "com.azure" % "azure-storage-file-datalake" % "12.28.1",
 
       // For GCS Access
-      "com.google.cloud" % "google-cloud-storage" % "2.81.0",
-      "com.google.auth" % "google-auth-library-oauth2-http" % "1.60.0",
+      "com.google.cloud" % "google-cloud-storage" % "2.79.0",
+      "com.google.auth" % "google-auth-library-oauth2-http" % "1.58.0",
 
       //For s3 access
       "com.amazonaws" % "aws-java-sdk-s3" % awsSdkV1Version,
