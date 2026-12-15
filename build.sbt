@@ -50,6 +50,8 @@ lazy val armeriaVersion = "1.41.1"
 lazy val micrometerVersion = "1.17.0"
 lazy val nettyVersion = "4.2.18.Final"
 lazy val nettyTcnativeVersion = "2.0.84.Final"
+// google-cloud-storage brings 1.62.0, which has CVE-2026-118259.
+lazy val openTelemetryVersion = "1.69.0"
 lazy val postgresqlVersion = "42.7.14"
 lazy val flywayVersion = "13.10.3"
 // Keep in step with the Caffeine version iceberg-core depends on (3.2.4 in Iceberg 1.12.0).
@@ -570,6 +572,16 @@ lazy val server = (project in file("server"))
       "org.apache.hadoop" % "hadoop-client-runtime" % hadoopVersion,
       "org.apache.hadoop" % "hadoop-aws" % hadoopVersion,
       "org.apache.hadoop" % "hadoop-azure" % hadoopVersion,
+      // One OpenTelemetry release for every artifact google-cloud-storage brings.
+      "io.opentelemetry" % "opentelemetry-api" % openTelemetryVersion,
+      "io.opentelemetry" % "opentelemetry-common" % openTelemetryVersion,
+      "io.opentelemetry" % "opentelemetry-context" % openTelemetryVersion,
+      "io.opentelemetry" % "opentelemetry-sdk" % openTelemetryVersion,
+      "io.opentelemetry" % "opentelemetry-sdk-common" % openTelemetryVersion,
+      "io.opentelemetry" % "opentelemetry-sdk-extension-autoconfigure-spi" % openTelemetryVersion,
+      "io.opentelemetry" % "opentelemetry-sdk-logs" % openTelemetryVersion,
+      "io.opentelemetry" % "opentelemetry-sdk-metrics" % openTelemetryVersion,
+      "io.opentelemetry" % "opentelemetry-sdk-trace" % openTelemetryVersion,
     ),
 
     Compile / sourceGenerators += Def.task {
