@@ -410,6 +410,72 @@ scope.
     <td align="center">✅</td>
   </tr>
   <tr>
+    <td>Knowledge pages, with typed pages for ontology modeling</td>
+    <td>API + Server</td>
+    <td align="center">—</td>
+    <td align="center">—</td>
+    <td align="center">—</td>
+    <td align="center">—</td>
+    <td align="center">—</td>
+    <td align="center">—</td>
+    <td align="center">✅</td>
+  </tr>
+  <tr>
+    <td>Knowledge snippets and source sync</td>
+    <td>API + Server</td>
+    <td align="center">—</td>
+    <td align="center">—</td>
+    <td align="center">—</td>
+    <td align="center">—</td>
+    <td align="center">—</td>
+    <td align="center">—</td>
+    <td align="center">✅</td>
+  </tr>
+  <tr>
+    <td>Ontology MCP endpoint</td>
+    <td>API + Server</td>
+    <td align="center">—</td>
+    <td align="center">—</td>
+    <td align="center">—</td>
+    <td align="center">—</td>
+    <td align="center">—</td>
+    <td align="center">—</td>
+    <td align="center">✅</td>
+  </tr>
+  <tr>
+    <td>Ontology export to Turtle</td>
+    <td>API + Server</td>
+    <td align="center">—</td>
+    <td align="center">—</td>
+    <td align="center">—</td>
+    <td align="center">—</td>
+    <td align="center">—</td>
+    <td align="center">—</td>
+    <td align="center">✅</td>
+  </tr>
+  <tr>
+    <td>Knowledge connectors and RDF import</td>
+    <td>Python client</td>
+    <td align="center">—</td>
+    <td align="center">—</td>
+    <td align="center">—</td>
+    <td align="center">—</td>
+    <td align="center">—</td>
+    <td align="center">—</td>
+    <td align="center">✅</td>
+  </tr>
+  <tr>
+    <td>Ontology Manager</td>
+    <td>UI</td>
+    <td align="center">—</td>
+    <td align="center">—</td>
+    <td align="center">—</td>
+    <td align="center">—</td>
+    <td align="center">—</td>
+    <td align="center">—</td>
+    <td align="center">✅</td>
+  </tr>
+  <tr>
     <td>Audit records for credential issuance, permissions, and storage cleanup</td>
     <td>API + Server</td>
     <td align="center">—</td>
