@@ -11,8 +11,8 @@ import io.unitycatalog.server.utils.ServerProperties.Property;
  * it builds with the server: the provider API behind UC's security decorators.
  *
  * <p>OpenSharing's tables, all prefixed {@code os_}, are mapped by UC's own session factory, so
- * OpenSharing and UC share one connection pool and an operation that touches both sides' tables is
- * one transaction.
+ * OpenSharing and UC share one connection pool, and the owner record in UC's authorizer is written
+ * in the transaction that creates or transfers a share.
  */
 public final class OpenSharingLifecycle {
 

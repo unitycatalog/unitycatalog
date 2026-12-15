@@ -13,7 +13,8 @@ import java.util.concurrent.CompletionException;
 
 /**
  * Renders every failure on OpenSharing's provider routes as OpenSharing's {@code {errorCode,
- * message}} body, including UC's own authentication and authorization rejections.
+ * message}} body. A failure UC raises itself, such as an authentication or authorization rejection,
+ * keeps its status.
  */
 final class OpenSharingExceptionHandler implements ExceptionHandlerFunction {
 
@@ -26,12 +27,30 @@ final class OpenSharingExceptionHandler implements ExceptionHandlerFunction {
       // UC's AuthDecorator throws this for a malformed or unverifiable token.
       failure = ApiException.unauthenticated("Invalid access token.");
     } else if (failure instanceof BaseException uc) {
-      if (uc.getErrorCode() == ErrorCode.UNAUTHENTICATED) {
-        failure = ApiException.unauthenticated(uc.getErrorMessage());
-      } else if (uc.getErrorCode() == ErrorCode.PERMISSION_DENIED) {
-        failure = ApiException.permissionDenied(uc.getErrorMessage());
-      }
+      failure = openSharingFailure(uc);
     }
     return openSharing.handleException(ctx, req, failure);
+  }
+
+  /**
+   * UC's failure with its own status and OpenSharing's error code for that status, or UC's code
+   * where OpenSharing has none. A server error other than UNAVAILABLE stays as it is, so
+   * OpenSharing's handler logs it and keeps its message from the caller.
+   */
+  private static Throwable openSharingFailure(BaseException uc) {
+    int status = uc.getErrorCode().getHttpStatus().code();
+    String message = uc.getErrorMessage();
+    return switch (status) {
+      case 400 -> ApiException.invalidParameter(message);
+      case 401 -> ApiException.unauthenticated(message);
+      case 403 -> ApiException.permissionDenied(message);
+      case 404 -> ApiException.notFound(message);
+      case 409 -> ApiException.conflict(message);
+      case 501 -> ApiException.notImplemented(message);
+      default ->
+          status < 500 || uc.getErrorCode() == ErrorCode.UNAVAILABLE
+              ? new ApiException(status, uc.getErrorCode().name(), message)
+              : uc;
+    };
   }
 }

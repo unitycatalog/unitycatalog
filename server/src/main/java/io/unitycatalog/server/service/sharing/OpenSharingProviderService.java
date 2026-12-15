@@ -14,6 +14,7 @@ import com.linecorp.armeria.server.annotation.Patch;
 import com.linecorp.armeria.server.annotation.Post;
 import com.linecorp.armeria.server.annotation.ProducesJson;
 import com.linecorp.armeria.server.annotation.StatusCode;
+import io.opensharing.auth.Ownership;
 import io.opensharing.auth.UserContext;
 import io.opensharing.http.ApiException;
 import io.opensharing.http.ListResponse;
@@ -22,6 +23,7 @@ import io.opensharing.share.CreateShareRequest;
 import io.opensharing.share.ShareResponse;
 import io.opensharing.share.ShareService;
 import io.opensharing.share.UpdateShareRequest;
+import io.unitycatalog.control.model.User;
 import io.unitycatalog.server.auth.UnityCatalogAuthorizer;
 import io.unitycatalog.server.auth.annotation.AuthorizeExpression;
 import io.unitycatalog.server.auth.annotation.AuthorizeKey;
@@ -32,15 +34,19 @@ import io.unitycatalog.server.persist.MetastoreRepository;
 import io.unitycatalog.server.persist.OwnershipRepository;
 import io.unitycatalog.server.persist.Repositories;
 import io.unitycatalog.server.persist.model.Privileges;
+import io.unitycatalog.server.persist.utils.TransactionManager;
 import io.unitycatalog.server.service.AuthorizedService;
 import io.unitycatalog.server.service.RegisteredService;
 import io.unitycatalog.server.utils.IdentityUtils;
 import io.unitycatalog.server.utils.ServerProperties;
+import java.sql.Connection;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.UUID;
+import java.util.function.Function;
+import java.util.function.Supplier;
 import org.hibernate.Session;
 
 /**
@@ -56,7 +62,7 @@ public final class OpenSharingProviderService extends AuthorizedService
 
   private static final String OWN_SHARE = "#authorize(#principal, #share, OWNER)";
 
-  /** Transferring a share's ownership: the ownerId the body sets, checked by catalog admins. */
+  /** Transferring a share's ownership, to the ownerId the body sets: takes the metastore owner. */
   private static final String TRANSFER_SHARE =
       """
       #ownerId != null && #authorize(#principal, #metastore, OWNER)
@@ -143,8 +149,9 @@ public final class OpenSharingProviderService extends AuthorizedService
 
   /**
    * {@code PATCH /shares/{share}}: applies the table removes, then the adds, then the other fields
-   * set in the body, all or nothing. Owner only; a catalog admin may instead transfer the ownership
-   * to the body's {@code ownerId}.
+   * set in the body, all or nothing. Owner only; the metastore owner may instead transfer the share
+   * to the enabled UC user the body's {@code ownerId} names, which moves the owner record in UC's
+   * authorizer in the transaction of OpenSharing's own change.
    */
   @Patch("/shares/{share}")
   @AuthorizeExpression(OWN_SHARE + " || " + TRANSFER_SHARE)
@@ -152,35 +159,34 @@ public final class OpenSharingProviderService extends AuthorizedService
   public ShareResponse updateShare(
       @Param("share") @AuthorizeResourceKey(SHARE) String share,
       @AuthorizeKey(key = "ownerId") UpdateShareRequest request) {
-    return transactions.inTransaction(
-        false,
-        session -> {
-          if (request.ownerId() == null) {
-            return shares.update(user(), share, request);
-          }
-          // Read before the update, which moves the owner in OpenSharing.
-          String ownerBefore = shares.get(user(), share, false).ownerId();
-          ShareResponse updated = shares.update(user(), share, request);
-          transferOwnership(updated.id(), ownerBefore, request.ownerId());
-          return updated;
-        });
+    UserContext caller = user();
+    if (request.ownerId() == null) {
+      return shares.update(caller, share, request);
+    }
+    User newOwner = newOwner(caller, "share '" + share + "'", request.ownerId());
+    UpdateShareRequest transfer =
+        new UpdateShareRequest(
+            request.displayName(),
+            request.comment(),
+            request.properties(),
+            request.updates(),
+            newOwner.getId());
+    return transferOwnership(
+        newOwner, () -> shares.update(caller, share, transfer), ShareResponse::id);
   }
 
   /**
-   * {@code DELETE /shares/{share}}: deletes the share and its owner record in UC's authorizer as
-   * one unit of work. Owner only.
+   * {@code DELETE /shares/{share}}: deletes the share, then its records in UC's authorizer. Owner
+   * only.
    */
   @Delete("/shares/{share}")
   @AuthorizeExpression(OWN_SHARE)
   public HttpResponse deleteShare(@Param("share") @AuthorizeResourceKey(SHARE) String share) {
     UUID id = id(SHARE, share);
-    transactions.inTransaction(
-        false,
-        session -> {
-          shares.delete(user(), share);
-          removeAuthorizations(id.toString());
-          return null;
-        });
+    shares.delete(user(), share);
+    // The authorizer writes on a connection of its own, so its records go once the delete has
+    // committed, as after UC's own deletes: a delete that fails leaves the share with its owner.
+    removeAuthorizations(id.toString());
     return HttpResponse.of(HttpStatus.NO_CONTENT);
   }
 
@@ -214,11 +220,55 @@ public final class OpenSharingProviderService extends AuthorizedService
     return new UserContext(id.toString(), null, IdentityUtils.findPrincipalEmailAddress(), admin);
   }
 
-  /** Moves UC's OWNER record to the new owner, after OpenSharing moved the ownership itself. */
-  private void transferOwnership(String resourceId, String oldOwnerId, String newOwnerId) {
-    authorizer.revokeAuthorization(
-        UUID.fromString(oldOwnerId), UUID.fromString(resourceId), Privileges.OWNER);
-    authorizer.grantAuthorization(
-        UUID.fromString(newOwnerId), UUID.fromString(resourceId), Privileges.OWNER);
+  /**
+   * The enabled UC user a transfer's {@code ownerId} names, for a caller who may transfer. Both
+   * sides then record that user's own id, so an id written another way, such as in upper case,
+   * can't leave them disagreeing on the owner.
+   */
+  private User newOwner(UserContext caller, String what, String ownerId) {
+    // Only a caller who may transfer learns whether the id names a user.
+    Ownership.checkAdminTransferOwner(caller, what, ownerId, /* otherChanges= */ false);
+    UUID id;
+    try {
+      id = UUID.fromString(ownerId);
+    } catch (IllegalArgumentException e) {
+      throw ApiException.invalidParameter("ownerId must be the id of a Unity Catalog user");
+    }
+    User user = userRepository.getUser(id.toString());
+    if (user.getState() != User.StateEnum.ENABLED) {
+      throw ApiException.invalidParameter("user '" + user.getEmail() + "' is not enabled");
+    }
+    return user;
+  }
+
+  /**
+   * Runs OpenSharing's transfer and moves the OWNER record in UC's authorizer to the new owner in
+   * one transaction, then reloads the authorizer, as UC's own owner changes do. OpenSharing locks
+   * the object's row for the transfer, so transfers of one object take turns, and each replaces
+   * whichever owner the one before it left.
+   *
+   * @param transfer OpenSharing's update, with the new owner's id
+   * @param id the id of the object {@code transfer} returns
+   */
+  private <T> T transferOwnership(User newOwner, Supplier<T> transfer, Function<T, String> id) {
+    return updateWithOwnerReload(
+        newOwner.getEmail(),
+        commitAttempted ->
+            transactions.inTransaction(
+                false,
+                em -> {
+                  Session session = em.unwrap(Session.class);
+                  // UC's owner changes run at READ COMMITTED, where replacing the OWNER grants
+                  // takes no gap locks on MySQL.
+                  TransactionManager.setIsolationLevel(
+                      session, Connection.TRANSACTION_READ_COMMITTED);
+                  T transferred = transfer.get();
+                  ownership.updateOwner(
+                      session,
+                      UUID.fromString(id.apply(transferred)),
+                      newOwner.getEmail(),
+                      commitAttempted);
+                  return transferred;
+                }));
   }
 }

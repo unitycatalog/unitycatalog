@@ -14,6 +14,7 @@ import com.linecorp.armeria.common.HttpMethod;
 import com.linecorp.armeria.common.MediaType;
 import com.linecorp.armeria.common.RequestHeaders;
 import com.linecorp.armeria.common.RequestHeadersBuilder;
+import io.unitycatalog.server.auth.JCasbinAuthorizer;
 import io.unitycatalog.server.base.auth.BaseAuthCRUDTest;
 import io.unitycatalog.server.utils.ServerProperties.Property;
 import java.io.IOException;
@@ -21,6 +22,9 @@ import java.net.URLEncoder;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Locale;
+import java.util.UUID;
+import org.hibernate.Session;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
@@ -34,6 +38,10 @@ public class OpenSharingEmbeddedTest extends BaseAuthCRUDTest {
       "{\"updates\": [{\"action\": \"ADD\", \"dataObject\": {\"name\": \"main.sales.orders\","
           + " \"type\": \"TABLE\", \"sharedAs\": \"sales.orders\"}}]}";
   private static final String COMMENT = "{\"comment\": \"x\"}";
+  private static final String SCIM_USERS = "/api/1.0/unity-control/scim2/Users";
+  private static final String DEACTIVATE =
+      "{\"schemas\": [\"urn:ietf:params:scim:api:messages:2.0:PatchOp\"],"
+          + " \"Operations\": [{\"op\": \"replace\", \"value\": {\"active\": false}}]}";
   private static final ObjectMapper JSON = new ObjectMapper();
 
   private WebClient client;
@@ -112,6 +120,16 @@ public class OpenSharingEmbeddedTest extends BaseAuthCRUDTest {
     grant("table", "main.sales.orders", "SELECT");
     // Alice adds the table to her share.
     expect(200, alice, HttpMethod.PATCH, PROVIDER + "/shares/alice_share", ADD_ORDERS);
+    // The share's tables come back only when the request asks for them.
+    String aliceShare = PROVIDER + "/shares/alice_share";
+    assertThat(expect(200, alice, HttpMethod.GET, aliceShare, null).path("objects")).isEmpty();
+    JsonNode objects =
+        expect(200, alice, HttpMethod.GET, aliceShare + "?include_shared_data=true", null)
+            .path("objects");
+    assertThat(objects).hasSize(1);
+    assertThat(objects.get(0).path("name").asText()).isEqualTo("main.sales.orders");
+    assertThat(objects.get(0).path("type").asText()).isEqualTo("TABLE");
+    assertThat(objects.get(0).path("sharedAs").asText()).isEqualTo("sales.orders");
 
     // Other users' shares take USE SHARE to read.
     // Admin creates a share that alice doesn't own.
@@ -152,7 +170,11 @@ public class OpenSharingEmbeddedTest extends BaseAuthCRUDTest {
     // CREATE SHARE on the metastore lets alice create a share.
     grant("metastore", "metastore", "CREATE SHARE");
     // Alice creates her share.
-    expect(201, alice, HttpMethod.POST, PROVIDER + "/shares", share("alice_share"));
+    JsonNode created =
+        expect(201, alice, HttpMethod.POST, PROVIDER + "/shares", share("alice_share"));
+    String shareId = created.path("id").asText();
+    assertThat(authorizerRecords(shareId))
+        .containsExactly(created.path("ownerId").asText() + " OWNER");
 
     // Reading one takes ownership, which UC records as OpenSharing creates it, or what the
     // metastore owner holds. Names resolve in any case, as OpenSharing's do.
@@ -169,9 +191,15 @@ public class OpenSharingEmbeddedTest extends BaseAuthCRUDTest {
     // Admin, who doesn't own the share, can't change it.
     expectDenied(admin, HttpMethod.PATCH, PROVIDER + "/shares/alice_share", COMMENT);
 
+    // Deleting the share leaves nothing about its id in UC's authorizer.
+    expect(204, alice, HttpMethod.DELETE, PROVIDER + "/shares/alice_share", null);
+    assertThat(authorizerRecords(shareId)).isEmpty();
+    // Deleting a share that doesn't exist is OpenSharing's 404.
+    JsonNode gone = expect(404, alice, HttpMethod.DELETE, PROVIDER + "/shares/alice_share", null);
+    assertThat(gone.path("errorCode").asText()).isEqualTo("RESOURCE_DOES_NOT_EXIST");
+
     // Ownership is recorded by id, so a share made again under the same name is its new
     // creator's alone.
-    expect(204, alice, HttpMethod.DELETE, PROVIDER + "/shares/alice_share", null);
     // Admin recreates a share under the name alice's old share had.
     expect(201, admin, HttpMethod.POST, PROVIDER + "/shares", share("alice_share"));
     // Alice can't read the recreated share.
@@ -185,10 +213,13 @@ public class OpenSharingEmbeddedTest extends BaseAuthCRUDTest {
     // CREATE SHARE on the metastore lets alice create a share.
     grant("metastore", "metastore", "CREATE SHARE");
     // Alice creates her share.
-    expect(201, alice, HttpMethod.POST, PROVIDER + "/shares", share("alice_share"));
+    String shareId =
+        expect(201, alice, HttpMethod.POST, PROVIDER + "/shares", share("alice_share"))
+            .path("id")
+            .asText();
     String bob = createEnabledUserReturningId("bob@example.com");
     String bobToken = securityContext.createAccessToken("bob@example.com", Duration.ofHours(1));
-    String transfer = "{\"ownerId\": \"" + bob + "\"}";
+    String transfer = transfer(bob);
     String path = PROVIDER + "/shares/alice_share";
 
     // A transfer takes a catalog admin, and rides on no other change. Alice owns the share, so
@@ -209,9 +240,123 @@ public class OpenSharingEmbeddedTest extends BaseAuthCRUDTest {
     assertThat(transferred.path("ownerId").asText()).isEqualTo(bob);
 
     // UC's owner record moved with it: the new owner keeps the share, the old one loses it.
+    assertThat(authorizerRecords(shareId)).containsExactly(bob + " OWNER");
     expect(200, bobToken, HttpMethod.PATCH, path, COMMENT);
     // The previous owner can no longer change the share.
     expectDenied(alice, HttpMethod.PATCH, path, COMMENT);
+  }
+
+  @Test
+  public void transferTakesTheIdOfAnEnabledUser() throws IOException {
+    // CREATE SHARE on the metastore lets alice create a share.
+    grant("metastore", "metastore", "CREATE SHARE");
+    // Alice creates her share.
+    JsonNode created =
+        expect(201, alice, HttpMethod.POST, PROVIDER + "/shares", share("alice_share"));
+    String shareId = created.path("id").asText();
+    String aliceId = created.path("ownerId").asText();
+    String path = PROVIDER + "/shares/alice_share";
+    String disabled = createEnabledUserReturningId("carol@example.com");
+    assertThat(scim(HttpMethod.PATCH, "/" + disabled, DEACTIVATE).status().code()).isEqualTo(200);
+
+    // An id that names no user is refused as UC refuses an unknown owner of its own objects, and
+    // one that is no id, or names a disabled user, as an invalid parameter.
+    JsonNode unknown = expect(404, admin, HttpMethod.PATCH, path, transfer(UUID.randomUUID()));
+    assertThat(unknown.path("errorCode").asText()).isEqualTo("RESOURCE_DOES_NOT_EXIST");
+    for (String refused : List.of("not-a-uuid", disabled)) {
+      JsonNode invalid = expect(400, admin, HttpMethod.PATCH, path, transfer(refused));
+      assertThat(invalid.path("errorCode").asText())
+          .as(refused)
+          .isEqualTo("INVALID_PARAMETER_VALUE");
+    }
+    // A refused transfer leaves the share with its owner on both sides.
+    assertThat(expect(200, admin, HttpMethod.GET, path, null).path("ownerId").asText())
+        .isEqualTo(aliceId);
+    assertThat(authorizerRecords(shareId)).containsExactly(aliceId + " OWNER");
+    expect(200, alice, HttpMethod.PATCH, path, COMMENT);
+
+    // An id in another case names the same user, and both sides record the user's own id.
+    String bob = createEnabledUserReturningId("bob@example.com");
+    String bobToken = securityContext.createAccessToken("bob@example.com", Duration.ofHours(1));
+    JsonNode transferred =
+        expect(200, admin, HttpMethod.PATCH, path, transfer(bob.toUpperCase(Locale.ROOT)));
+    assertThat(transferred.path("ownerId").asText()).isEqualTo(bob);
+    assertThat(authorizerRecords(shareId)).containsExactly(bob + " OWNER");
+    expect(200, bobToken, HttpMethod.PATCH, path, COMMENT);
+    expectDenied(alice, HttpMethod.PATCH, path, COMMENT);
+  }
+
+  @Test
+  public void transferWaitsForTheOneBeforeItAndReplacesItsOwner() throws Exception {
+    // CREATE SHARE on the metastore lets alice create a share.
+    grant("metastore", "metastore", "CREATE SHARE");
+    // Alice creates her share.
+    UUID shareId =
+        UUID.fromString(
+            expect(201, alice, HttpMethod.POST, PROVIDER + "/shares", share("alice_share"))
+                .path("id")
+                .asText());
+    String bob = createEnabledUserReturningId("bob@example.com");
+    String bobToken = securityContext.createAccessToken("bob@example.com", Duration.ofHours(1));
+    String carol = createEnabledUserReturningId("carol@example.com");
+    String carolToken = securityContext.createAccessToken("carol@example.com", Duration.ofHours(1));
+    String path = PROVIDER + "/shares/alice_share";
+
+    // A transfer to bob that hasn't committed holds the share's row. The transfer to carol reads
+    // alice as the owner, waits for the row, and then replaces bob, the owner it finds.
+    JsonNode transferred =
+        runBlockedByHeldWrite(
+            session -> {
+              int moved =
+                  session
+                      .createNativeMutationQuery(
+                          "UPDATE os_shares SET owner_id = :owner WHERE name = 'alice_share'")
+                      .setParameter("owner", bob)
+                      .executeUpdate();
+              assertThat(moved).isEqualTo(1);
+              JCasbinAuthorizer.replaceOwner(session, shareId, UUID.fromString(bob));
+            },
+            () -> expect(200, admin, HttpMethod.PATCH, path, transfer(carol)));
+
+    assertThat(transferred.path("ownerId").asText()).isEqualTo(carol);
+    assertThat(authorizerRecords(shareId.toString())).containsExactly(carol + " OWNER");
+    expect(200, carolToken, HttpMethod.PATCH, path, COMMENT);
+    for (String token : List.of(alice, bobToken)) {
+      expectDenied(token, HttpMethod.PATCH, path, COMMENT);
+    }
+  }
+
+  @Test
+  public void metastoreOwnerRecoversAShareWhoseOwnerIsDeleted() throws IOException {
+    String dave = createEnabledUserReturningId("dave@example.com");
+    String daveToken = securityContext.createAccessToken("dave@example.com", Duration.ofHours(1));
+    // CREATE SHARE on the metastore lets dave create a share.
+    expect(
+        200,
+        admin,
+        HttpMethod.PATCH,
+        UC + "/permissions/metastore/metastore",
+        "{\"changes\": [{\"principal\": \"dave@example.com\", \"add\": [\"CREATE SHARE\"]}]}");
+    String shareId =
+        expect(201, daveToken, HttpMethod.POST, PROVIDER + "/shares", share("dave_share"))
+            .path("id")
+            .asText();
+    String path = PROVIDER + "/shares/dave_share";
+
+    // Deleting a user clears what UC's authorizer holds about them, so the share has no owner
+    // there, while OpenSharing still names the deleted user.
+    assertThat(scim(HttpMethod.DELETE, "/" + dave, null).status().code()).isEqualTo(200);
+    assertThat(authorizerRecords(shareId)).isEmpty();
+    assertThat(expect(200, admin, HttpMethod.GET, path, null).path("ownerId").asText())
+        .isEqualTo(dave);
+    // The metastore owner can't change the share, as before, but can transfer it.
+    expectDenied(admin, HttpMethod.PATCH, path, COMMENT);
+    String bob = createEnabledUserReturningId("bob@example.com");
+    String bobToken = securityContext.createAccessToken("bob@example.com", Duration.ofHours(1));
+    expect(200, admin, HttpMethod.PATCH, path, transfer(bob));
+    // The new owner changes and deletes it.
+    expect(200, bobToken, HttpMethod.PATCH, path, COMMENT);
+    expect(204, bobToken, HttpMethod.DELETE, path, null);
   }
 
   @Test
@@ -245,27 +390,46 @@ public class OpenSharingEmbeddedTest extends BaseAuthCRUDTest {
     return "{\"name\": \"" + name + "\"}";
   }
 
+  private static String transfer(Object ownerId) {
+    return "{\"ownerId\": \"" + ownerId + "\"}";
+  }
+
   /** Creates an ENABLED user and returns the id UC assigned it. */
   private String createEnabledUserReturningId(String email) throws IOException {
+    AggregatedHttpResponse response =
+        scim(
+            HttpMethod.POST,
+            "",
+            "{\"displayName\": \"Test User\", \"emails\": [{\"value\": \""
+                + email
+                + "\", \"primary\": true}]}");
+    assertThat(response.status().code()).isEqualTo(201);
+    return JSON.readTree(response.contentUtf8()).path("id").asText();
+  }
+
+  /** Calls UC's SCIM API for users as the metastore owner. */
+  private AggregatedHttpResponse scim(HttpMethod method, String path, String body) {
     RequestHeaders headers =
-        RequestHeaders.builder(HttpMethod.POST, "/api/1.0/unity-control/scim2/Users")
+        RequestHeaders.builder(method, SCIM_USERS + path)
             .contentType(MediaType.JSON)
             .add(HttpHeaderNames.X_REQUESTED_WITH, "XMLHttpRequest")
             .add(HttpHeaderNames.COOKIE, "UC_TOKEN=" + securityContext.createServiceToken())
             .build();
-    AggregatedHttpResponse response =
-        WebClient.builder(serverConfig.getServerUrl())
-            .build()
-            .execute(
-                headers,
-                HttpData.ofUtf8(
-                    "{\"displayName\": \"Test User\", \"emails\": [{\"value\": \""
-                        + email
-                        + "\", \"primary\": true}]}"))
-            .aggregate()
-            .join();
-    assertThat(response.status().code()).isEqualTo(201);
-    return JSON.readTree(response.contentUtf8()).path("id").asText();
+    return (body == null ? client.execute(headers) : client.execute(headers, HttpData.ofUtf8(body)))
+        .aggregate()
+        .join();
+  }
+
+  /** What UC's authorizer has stored about a resource: each principal's id and its privilege. */
+  private List<String> authorizerRecords(String resourceId) {
+    try (Session session = hibernateConfigurator.getSessionFactory().openSession()) {
+      return session
+          .createNativeQuery(
+              "SELECT concat(v0, ' ', v2) FROM casbin_rule WHERE ptype = 'p' AND v1 = :resource",
+              String.class)
+          .setParameter("resource", resourceId)
+          .getResultList();
+    }
   }
 
   private void grant(String securableType, String fullName, String privilege) {

@@ -5,6 +5,10 @@ library, so one Unity Catalog server can share the Delta tables it governs. Unit
 authentication, authorization, table metadata and storage credentials. OpenSharing owns shares and
 what is in them.
 
+!!! note "What is served so far"
+    Unity Catalog serves only the part of OpenSharing that manages shares. Recipients, their
+    activation links and reading the tables in a share are not served yet.
+
 Embedded OpenSharing is **off by default**. To turn it on, set the following in
 `etc/conf/server.properties`:
 
@@ -15,9 +19,9 @@ server.opensharing.public-url=https://sharing.example.com
 ```
 
 It needs authorization, because each share is owned by the Unity Catalog user who creates it. The
-required `server.opensharing.public-url` value is the address recipients reach this server at;
-OpenSharing uses it in activation links. The code is part of the server: no extra module or classpath
-is needed.
+required `server.opensharing.public-url` value is the address recipients will reach this server at;
+OpenSharing uses it in the activation links of recipients, once they are served. The code is part of
+the server: no extra module or classpath is needed.
 
 ## Provider API
 
@@ -61,15 +65,17 @@ credentials: `USE CATALOG` on its catalog, `USE SCHEMA` on its schema and `SELEC
 owning them. Only Delta tables with a storage location can be shared.
 
 An owner can't give a share away, but the metastore owner can transfer it to another user with
-`ownerId`. When the owner of a share is deleted, nobody can change or delete it.
+`ownerId`, the id of an enabled Unity Catalog user. When the owner of a share is deleted, nobody can
+change or delete it until the metastore owner transfers it to another user.
 
 ## Storage credentials
 
-OpenSharing reads shared tables through Unity Catalog's credential vendor, so the cloud storage a
-table lives on is configured as it is for the rest of the server. The connector asks the vendor for
-read-only credentials for the table's own storage location, and refuses a request for any other
-operation. OpenSharing may suggest how long credentials should last, but Unity Catalog doesn't vary
-it: they last the vendor's default, and carry their expiration.
+Recipients can't read shared tables yet. When they can, OpenSharing reads them through Unity
+Catalog's credential vendor, so the cloud storage a table lives on is configured as it is for the
+rest of the server. The connector asks the vendor for read-only credentials for the table's own
+storage location, and refuses a request for any other operation. OpenSharing may suggest how long
+credentials should last, but Unity Catalog doesn't vary it: they last the vendor's default, and
+carry their expiration.
 
 ## Database
 
