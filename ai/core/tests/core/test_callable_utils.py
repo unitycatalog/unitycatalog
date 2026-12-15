@@ -3017,7 +3017,11 @@ def test_reconstructed_source_keeps_backslashes_and_quotes_in_descriptions(
         routine_body="EXTERNAL",
         routine_definition="return value + '!'",
         input_params=SimpleNamespace(
-            parameters=[SimpleNamespace(name="value", type_text="STRING", comment=param_comment)]
+            parameters=[
+                SimpleNamespace(
+                    name="value", type_text="STRING", comment=param_comment, parameter_default=None
+                )
+            ]
         ),
     )
 
