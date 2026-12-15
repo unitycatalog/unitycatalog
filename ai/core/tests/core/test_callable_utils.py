@@ -2971,7 +2971,9 @@ def test_reconstructed_source_loads_variant_sql_aliases_and_year_month_interval(
         routine_definition="return None",
         input_params=SimpleNamespace(
             parameters=[
-                SimpleNamespace(name=name, type_text=type_text, comment=None)
+                SimpleNamespace(
+                    name=name, type_text=type_text, comment=None, parameter_default=None
+                )
                 for name, type_text in params
             ]
         ),

@@ -1,4 +1,5 @@
 import datetime
+import inspect
 import json
 import logging
 import os
@@ -1875,6 +1876,7 @@ class DummyParameter:
         self.name = name
         self.type_text = type_text
         self.comment = comment
+        self.parameter_default = None
 
 
 class DummyInputParams:
@@ -1906,6 +1908,7 @@ def test_get_python_callable_valid(client: DatabricksFunctionClient):
         '{"name": "x", "type": "int", "nullable": true, "metadata": {"comment": "an int"}}'
     )
     fake_param.comment = "an int"
+    fake_param.parameter_default = None
     fake_function_info.input_params = DummyInputParams([fake_param])
     fake_function_info.full_data_type = "STRING"
 
@@ -2168,6 +2171,98 @@ def test_get_function_as_callable_sql_alias_and_year_month_interval(
 
     assert fetched(x=value) == standalone["test"](x=value) == expected
     assert fetched.__annotations__ == {"x": annotation, "return": str}
+
+
+EMPTY = inspect.Parameter.empty
+
+
+@pytest.mark.parametrize(
+    ("params", "expected_defaults"),
+    [
+        (
+            [
+                ("x", "int", ColumnTypeName.INT, None),
+                ("amount", "decimal(10,2)", ColumnTypeName.DECIMAL, "1.10"),
+                ("day", "date", ColumnTypeName.DATE, "'2024-01-15'"),
+                ("at", "timestamp", ColumnTypeName.TIMESTAMP, "'2024-02-03T04:05:00+00:00'"),
+                ("flag", "boolean", ColumnTypeName.BOOLEAN, "TRUE"),
+                ("label", "string", ColumnTypeName.STRING, "'a\\'b'"),
+            ],
+            {
+                "x": EMPTY,
+                "amount": Decimal("1.10"),
+                "day": datetime.date(2024, 1, 15),
+                "at": datetime.datetime(2024, 2, 3, 4, 5, tzinfo=datetime.timezone.utc),
+                "flag": True,
+                "label": "a'b",
+            },
+        ),
+        (
+            [
+                ("x", "int", ColumnTypeName.INT, None),
+                ("n", "int", ColumnTypeName.INT, "2"),
+                ("at", "timestamp", ColumnTypeName.TIMESTAMP, "current_timestamp()"),
+            ],
+            {"x": EMPTY, "n": EMPTY, "at": EMPTY},
+        ),
+        (
+            [
+                ("who", "string", ColumnTypeName.STRING, "current_user()"),
+                ("n", "int", ColumnTypeName.INT, "2"),
+            ],
+            {"who": EMPTY, "n": 2},
+        ),
+        (
+            [
+                ("day", "date", ColumnTypeName.DATE, "'2024/01/15'"),
+                ("s", "string", ColumnTypeName.STRING, "'x'"),
+            ],
+            {"day": EMPTY, "s": "x"},
+        ),
+        ([("s", "string", ColumnTypeName.STRING, " null ")], {"s": None}),
+    ],
+)
+def test_get_function_as_callable_keeps_literal_parameter_defaults(params, expected_defaults):
+    client = DatabricksFunctionClient(client=MagicMock(), execution_mode="local")
+    client.get_function = MagicMock(
+        return_value=FunctionInfo(
+            catalog_name="catalog",
+            schema_name="schema",
+            name="test",
+            full_name="catalog.schema.test",
+            routine_body=FunctionInfoRoutineBody.EXTERNAL,
+            routine_definition="return repr(locals())",
+            data_type=ColumnTypeName.STRING,
+            full_data_type="string",
+            input_params=FunctionParameterInfos(
+                parameters=[
+                    FunctionParameterInfo(
+                        name=name,
+                        type_text=type_text,
+                        type_name=type_name,
+                        parameter_default=parameter_default,
+                        position=position,
+                    )
+                    for position, (name, type_text, type_name, parameter_default) in enumerate(
+                        params
+                    )
+                ]
+            ),
+        )
+    )
+
+    fetched = client.get_function_as_callable("catalog.schema.test", register_function=False)
+    standalone = {}
+    exec(compile(client.get_function_source("catalog.schema.test"), "<source>", "exec"), standalone)
+    required = {name: name for name, default in expected_defaults.items() if default is EMPTY}
+    expected_locals = {
+        name: required.get(name, default) for name, default in expected_defaults.items()
+    }
+
+    for func in (fetched, standalone["test"]):
+        parameters = inspect.signature(func).parameters
+        assert {name: p.default for name, p in parameters.items()} == expected_defaults
+        assert func(**required) == repr(expected_locals)
 
 
 def test_local_execution_mode_warning(caplog):

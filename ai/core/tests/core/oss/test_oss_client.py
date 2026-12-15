@@ -3676,6 +3676,62 @@ async def test_get_function_as_callable_matches_execution_for_typed_parameters(
     assert fetched.__annotations__ == {**annotations, "return": str}
 
 
+def describe_defaults(
+    name: str,
+    note: str = 'it\'s "quoted" \\ caf\u00e9',
+    count: int = -3,
+    ratio: float = 0.25,
+    loud: bool = True,
+    quiet: bool = False,
+    suffix: Optional[str] = None,
+    day: datetime.date = datetime.date(2024, 1, 15),
+    at: datetime.datetime = datetime.datetime(2024, 2, 3, 4, 5, 6),
+    at_utc: datetime.datetime = datetime.datetime(2024, 3, 4, 5, 6, tzinfo=datetime.timezone.utc),
+    span: datetime.timedelta = datetime.timedelta(hours=1, microseconds=5),
+    raw: bytes = b"\x00\xff",
+    amount: decimal.Decimal = decimal.Decimal("1.10"),
+) -> str:
+    """
+    Describes its arguments.
+
+    Args:
+        name: the name
+        note: a note
+        count: a count
+        ratio: a ratio
+        loud: whether loud
+        quiet: whether quiet
+        suffix: an optional suffix
+        day: a day
+        at: a time
+        at_utc: a UTC time
+        span: a span
+        raw: raw bytes
+        amount: an amount
+    """
+    return repr((name, note, count, ratio, loud, quiet, suffix, day, at, at_utc, span, raw, amount))
+
+
+def test_get_function_as_callable_keeps_parameter_defaults(offline_uc_client):
+    store_created_functions(offline_uc_client)
+    offline_uc_client.create_python_function(func=describe_defaults, catalog=CATALOG, schema=SCHEMA)
+    function_name = f"{CATALOG}.{SCHEMA}.describe_defaults"
+
+    fetched = offline_uc_client.get_function_as_callable(function_name, register_function=False)
+    standalone = {}
+    exec(
+        compile(offline_uc_client.get_function_source(function_name), "<source>", "exec"),
+        standalone,
+    )
+
+    expected = describe_defaults("Bo")
+    assert fetched("Bo") == standalone["describe_defaults"]("Bo") == expected
+    assert offline_uc_client.execute_function(function_name, {"name": "Bo"}).value == expected
+    assert [(p.name, p.default) for p in inspect.signature(fetched).parameters.values()] == [
+        (p.name, p.default) for p in inspect.signature(describe_defaults).parameters.values()
+    ]
+
+
 FALSY_RESULT_CASES = [
     ("False", "BOOLEAN", False),
     ("0", "INT", 0),

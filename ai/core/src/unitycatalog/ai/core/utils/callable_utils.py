@@ -34,6 +34,7 @@ from unitycatalog.ai.core.utils.type_utils import (
     convert_timedelta_to_interval_str,
     python_type_to_sql_type,
 )
+from unitycatalog.ai.core.utils.validation_utils import parse_iso_datetime
 
 FORBIDDEN_PARAMS = ["self", "cls"]
 WRAPPED_INDENT = " " * 6
@@ -1338,6 +1339,46 @@ def _signature_imports(annotations: list[str]) -> str:
     return "\n\n".join(groups) + "\n" if groups else ""
 
 
+def _signature_defaults(
+    function_info: "FunctionInfo", params: list[Any], param_types: list[str]
+) -> list[Optional[str]]:
+    """
+    Returns the Python source of each parameter's default, or None where the signature gets no
+    default. A default that is a SQL expression, such as current_date(), has no Python value, so
+    that parameter and every parameter before it get no default, which keeps the signature valid.
+    """
+    from unitycatalog.ai.core.utils.function_processing_utils import (
+        process_function_parameter_defaults,
+    )
+
+    values = process_function_parameter_defaults(function_info)
+    defaults = [
+        _default_source(param, param_type, values)
+        for param, param_type in zip(params, param_types, strict=True)
+    ]
+    last_required = max((i for i, default in enumerate(defaults) if default is None), default=0)
+    return [None] * last_required + defaults[last_required:]
+
+
+def _default_source(param: Any, param_type: str, values: dict[str, Any]) -> Optional[str]:
+    if param.parameter_default is None:
+        return None
+    value = values[param.name]
+    if not isinstance(value, str):
+        return repr(value)
+    # An unparsable default comes back as its own source text.
+    if value == param.parameter_default.strip():
+        return None
+    try:
+        if param_type == "datetime.date":
+            return repr(datetime.date.fromisoformat(value))
+        if param_type == "datetime.datetime":
+            return repr(parse_iso_datetime(value))
+    except ValueError:
+        return None
+    return repr(value)
+
+
 def dynamically_construct_python_function(
     function_info: "FunctionInfo",
 ) -> str:
@@ -1363,13 +1404,13 @@ def dynamically_construct_python_function(
             f"routine_body {function_type} is not supported. Only 'EXTERNAL' Python body extraction is supported."
         )
 
-    param_names = []
-    param_types = []
-    if function_info.input_params and function_info.input_params.parameters:
-        for param in function_info.input_params.parameters:
-            param_type = _parse_sql_data_type(param.type_text)
-            param_types.append(param_type)
-            param_names.append(f"{param.name}: {param_type}")
+    params = (function_info.input_params and function_info.input_params.parameters) or []
+    param_types = [_parse_sql_data_type(param.type_text) for param in params]
+    defaults = _signature_defaults(function_info, params, param_types)
+    param_names = [
+        f"{param.name}: {param_type}" + (f" = {default}" if default is not None else "")
+        for param, param_type, default in zip(params, param_types, defaults, strict=True)
+    ]
     return_type = _parse_sql_data_type(function_info.full_data_type)
     function_head = f"{function_info.name}({', '.join(param_names)}) -> {return_type}"
     func_def = _signature_imports([*param_types, return_type])
