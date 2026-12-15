@@ -15,6 +15,12 @@ release details, see the [GitHub release notes](https://github.com/unitycatalog/
 - A database from before 0.7.0 must first be started on 0.7.0. Do not run 0.7.0 and 0.8.0 servers together;
   restore the backup to go back. See [schema upgrades](upgrades.md).
 
+**User emails are lower case and unique.**
+
+- Schema step V33 lower-cases `uc_users.email` and adds a unique key. The upgrade refuses, and changes nothing, while
+  two users have emails that differ only in case. Stop all servers and run `bin/start-uc-server --fix-duplicates` to
+  rename one user of each pair, then run the upgrade again. See [schema upgrades](upgrades.md#steps-that-add-a-unique-key).
+
 **Some older databases need repair before upgrading.**
 
 - H2 databases with nullable `name` columns, older quickstart databases, and databases first created by 0.1.0 may need

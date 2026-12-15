@@ -13,7 +13,9 @@ public class IdentityUtils {
     // TODO: if/when authorization becomes mandatory, maybe just throw an exception here?
     if (decodedJWT != null) {
       Claim sub = decodedJWT.getClaim(JwtClaim.SUBJECT.key());
-      return sub.asString();
+      // Emails are stored lower-case, so the caller is recorded in that form whatever the token
+      // says.
+      return Names.lower(sub.asString());
     } else {
       return null;
     }

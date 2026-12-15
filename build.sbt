@@ -604,6 +604,8 @@ lazy val serverModels = (project in file("server") / "target" / "models")
     skipReleaseSettings,
     (Compile / compile) := ((Compile / compile) dependsOn generate).value,
     Compile / compile / javacOptions ++= javacRelease17,
+    // The name lowercasing helper, shared by the server and (through templates) the generated models.
+    Compile / unmanagedSourceDirectories += baseDirectory.value.getParentFile.getParentFile / "model-support" / "java",
     libraryDependencies ++= Seq(
       "jakarta.annotation" % "jakarta.annotation-api" % "3.0.0" % Provided,
       "com.fasterxml.jackson.core" % "jackson-annotations" % jacksonVersion,

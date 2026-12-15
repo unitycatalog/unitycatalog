@@ -49,7 +49,9 @@ final class UniqueKeys {
    * The rules a new value of a fix column can be checked with, by name. A declaration names one.
    */
   private static final Map<String, Consumer<String>> VALIDATORS =
-      Map.of("object-name", ValidationUtils::validateSqlObjectName);
+      Map.of(
+          "object-name", ValidationUtils::validateSqlObjectName,
+          "email", ValidationUtils::validateEmail);
 
   private static final Pattern UNIQUE_INDEX =
       Pattern.compile("index (\\S+)\\.(\\S+) unique=true column=(\\S+)#(\\d+).*");

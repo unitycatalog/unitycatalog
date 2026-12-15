@@ -247,6 +247,57 @@ class UniqueStepsTest {
   }
 
   /**
+   * V33, the shipped step that lower-cases and keys {@code uc_users.email}, on emails that differ
+   * only in case (ASCII and non-ASCII): the upgrade refuses, {@code --fix-duplicates} renames one
+   * row per group, and the upgrade then stores every email lower-case and enforces the key.
+   */
+  @Test
+  void userEmailsAreLowercasedAndUnique() throws SQLException {
+    DatabaseKind kind = DatabaseKind.of(db.dataSource());
+    SchemaMigrator migrator = new SchemaMigrator(db.dataSource(), SchemaTrack.UNITY_CATALOG);
+    UpgradeTestUtils.migrateTo(db, migrator, "32");
+    UpgradeTestUtils.executeStatements(
+        db,
+        UpgradeTestUtils.resource(
+            UpgradeTestUtils.uniqueFixturesFolder(SchemaTrack.UNITY_CATALOG)
+                + "/"
+                + kind.folder()
+                + "/V33.sql"));
+    table = "uc_users";
+
+    assertThatThrownBy(migrator::upgradeSchema)
+        .isInstanceOf(IllegalStateException.class)
+        .hasMessageContaining("Step V33 would leave existing rows that break a unique key")
+        .hasMessageContaining("| uc_users (email) |                2 |             4 |")
+        .hasMessageContaining("--fix-duplicates");
+    assertThat(migrator.recordedVersion()).isEqualTo("32");
+
+    // One row per group is renamed: a bad address and one that another user holds are refused.
+    String answers = ("2\nbad email\nCAROL@x.com\nbob2@X.com\n2\nbad email\njosé2@x.com\n");
+    ByteArrayOutputStream out = new ByteArrayOutputStream();
+    assertThat(
+            migrator.fixDuplicates(
+                new ByteArrayInputStream(answers.getBytes(StandardCharsets.UTF_8)),
+                new PrintStream(out, true, StandardCharsets.UTF_8)))
+        .isZero();
+    assertThat(out.toString(StandardCharsets.UTF_8))
+        .contains("Not valid: ")
+        .contains("carol@x.com is taken");
+
+    migrator.upgradeSchema();
+    assertThat(migrator.state()).isEqualTo(SchemaMigrator.SchemaState.CURRENT);
+    assertThat(values("email"))
+        .containsExactlyInAnyOrder(
+            "bob@x.com", "bob2@x.com", "josé@x.com", "josé2@x.com", "carol@x.com");
+    String duplicate =
+        "INSERT INTO uc_users (id, name, email, state) VALUES (%s, 'Dup', 'carol@x.com', 'ENABLED')"
+            .formatted(id(kind, 99));
+    assertThatThrownBy(() -> UpgradeTestUtils.execute(db, duplicate))
+        .hasCauseInstanceOf(SQLException.class)
+        .satisfies(e -> assertThat(isUniqueViolation((SQLException) e.getCause())).isTrue());
+  }
+
+  /**
    * A lower-cased column is judged by every unique index over it. Rows that differ only in case
    * would break a key that a running step adds after the lower-casing, or one that is there
    * already: the upgrade refuses them up front, {@code --fix-duplicates} repairs them, and the

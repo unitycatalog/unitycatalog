@@ -95,6 +95,10 @@ The output is plain ASCII like this when it does not go to a terminal (a pipe, a
 logs) or when the environment variable `NO_COLOR` is set. On a terminal it draws the tables with box
 characters and colors the marks.
 
+Step V33 is one of these: it lower-cases `uc_users.email` and makes it unique, so two users whose emails
+differ only in case (`Bob@x.com` and `bob@x.com`) are a group, and `--fix-duplicates` changes the email of the
+row you pick.
+
 A group is the rows that would share one key value. Rows with no value in a key column never
 share one. `--check-schema` reads in a transaction that it rolls back, so it can run while servers
 of the previous release still run, but a pass is no guarantee while they run: they can still add
