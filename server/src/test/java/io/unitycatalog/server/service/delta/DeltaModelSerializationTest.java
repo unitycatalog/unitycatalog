@@ -577,6 +577,18 @@ public class DeltaModelSerializationTest {
         .isEqualTo(expected);
   }
 
+  @Test
+  public void setTableCommentDeserializesOmittedOrNullComment() throws Exception {
+    for (String json :
+        List.of(
+            "{\"action\":\"set-table-comment\"}",
+            "{\"action\":\"set-table-comment\",\"comment\":null}")) {
+      DeltaTableUpdate update = MAPPER.readValue(json, DeltaTableUpdate.class);
+      assertThat(update).isInstanceOf(DeltaSetTableCommentUpdate.class);
+      assertThat(((DeltaSetTableCommentUpdate) update).getComment()).isNull();
+    }
+  }
+
   private static String readFixture(String resourcePath) throws Exception {
     try (InputStream is = DeltaModelSerializationTest.class.getResourceAsStream(resourcePath)) {
       return new String(is.readAllBytes(), StandardCharsets.UTF_8);

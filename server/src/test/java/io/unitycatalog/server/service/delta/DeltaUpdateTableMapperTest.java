@@ -422,6 +422,30 @@ public class DeltaUpdateTableMapperTest {
   }
 
   @Test
+  public void setTableCommentWithoutCommentClearsStoredComment() {
+    TableInfoDAO dao = managedDao();
+    dao.setComment("existing comment");
+
+    DeltaUpdateTableMapper.applyUpdates(
+        null,
+        dao,
+        propsFrom(Map.of()),
+        collectUpdatesRequest(new DeltaSetTableCommentUpdate().action("set-table-comment")),
+        new ServerProperties());
+    assertThat(dao.getComment()).isNull();
+
+    // Clearing a table that already has no comment is a valid no-op.
+    DeltaUpdateTableMapper.applyUpdates(
+        null,
+        dao,
+        propsFrom(Map.of()),
+        collectUpdatesRequest(
+            new DeltaSetTableCommentUpdate().comment(null).action("set-table-comment")),
+        new ServerProperties());
+    assertThat(dao.getComment()).isNull();
+  }
+
+  @Test
   public void resendingTheStoredColumnMappingModeWithoutSetColumnsIsAccepted() {
     // Only turning the mode on needs set-columns; re-sending the stored mode does not.
     assertThatCode(

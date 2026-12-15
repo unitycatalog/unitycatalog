@@ -519,11 +519,6 @@ public class SdkUpdateTableTest extends DeltaBaseTableCRUDTestEnv {
           "set-domain-metadata requires at least one domain entry");
 
       TestUtils.assertDeltaApiException(
-          () -> updateTable(h, new DeltaSetTableCommentUpdate().comment(null)),
-          DeltaErrorType.INVALID_PARAMETER_VALUE_EXCEPTION,
-          "set-table-comment requires a comment");
-
-      TestUtils.assertDeltaApiException(
           () ->
               updateTable(
                   h, new DeltaRemoveDomainMetadataUpdate().domains(List.of("delta.unknown"))),
@@ -2385,6 +2380,50 @@ public class SdkUpdateTableTest extends DeltaBaseTableCRUDTestEnv {
                 setColumns(fld("a", prim("long"), false, null, null))),
         DeltaErrorType.INVALID_PARAMETER_VALUE_EXCEPTION,
         "set-columns dropped column mapping metadata for column(s): a");
+  }
+
+  @Test
+  public void testSetTableCommentWithoutCommentClearsTheComment() throws Exception {
+    Handle h = createDeltaManaged("tbl_clear_comment", Map.of());
+    String fullName = TestUtils.CATALOG_NAME + "." + TestUtils.SCHEMA_NAME + "." + h.name();
+
+    // Set an initial comment and verify it is persisted.
+    DeltaLoadTableResponse r1 =
+        updateTable(h, new DeltaSetTableCommentUpdate().comment("initial comment"));
+    assertThat(tableOperations.getTable(fullName).getComment()).isEqualTo("initial comment");
+    long t1 = r1.getMetadata().getUpdatedTime();
+
+    // Standalone set-table-comment with comment=null clears the stored comment and rolls the etag.
+    DeltaLoadTableResponse r2 =
+        updateTable(
+            h.withEtag(r1.getMetadata().getEtag()), new DeltaSetTableCommentUpdate().comment(null));
+    assertThat(tableOperations.getTable(fullName).getComment()).isNull();
+    assertThat(r2.getMetadata().getEtag()).isNotEqualTo(r1.getMetadata().getEtag());
+    assertThat(r2.getMetadata().getUpdatedTime()).isGreaterThan(t1);
+
+    // Clearing when no comment is set stays valid and still rolls the etag.
+    DeltaLoadTableResponse r3 =
+        updateTable(h.withEtag(r2.getMetadata().getEtag()), new DeltaSetTableCommentUpdate());
+    assertThat(tableOperations.getTable(fullName).getComment()).isNull();
+    assertThat(r3.getMetadata().getEtag()).isNotEqualTo(r2.getMetadata().getEtag());
+
+    // Restore a comment, then run a CREATE OR REPLACE TABLE-style atomic update (add-commit +
+    // set-columns + comment-less set-table-comment) and confirm the comment is cleared.
+    DeltaLoadTableResponse r4 =
+        updateTable(
+            h.withEtag(r3.getMetadata().getEtag()),
+            new DeltaSetTableCommentUpdate().comment("before replace"));
+    assertThat(tableOperations.getTable(fullName).getComment()).isEqualTo("before replace");
+
+    DeltaLoadTableResponse r5 =
+        updateTable(
+            h.withEtag(r4.getMetadata().getEtag()),
+            setColumns(fld("n", prim("integer"), true, null, null)),
+            new DeltaSetTableCommentUpdate(),
+            new DeltaAddCommitUpdate().commit(commit(1L, "00000001.json")));
+    assertThat(r5.getLatestTableVersion()).isEqualTo(1L);
+    assertThat(columnNames(r5)).containsExactly("n");
+    assertThat(tableOperations.getTable(fullName).getComment()).isNull();
   }
 
   // ---------------------------------------------------------------- helpers
