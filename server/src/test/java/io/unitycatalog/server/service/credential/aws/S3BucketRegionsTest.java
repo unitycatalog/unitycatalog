@@ -13,10 +13,12 @@ import static org.mockito.Mockito.when;
 import io.unitycatalog.server.exception.BaseException;
 import io.unitycatalog.server.exception.ErrorCode;
 import io.unitycatalog.server.utils.NormalizedURL;
+import io.unitycatalog.server.utils.ServerProperties;
 import java.net.URI;
 import java.time.Duration;
 import java.util.List;
 import java.util.Map;
+import java.util.Properties;
 import java.util.concurrent.Callable;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
@@ -94,6 +96,25 @@ public class S3BucketRegionsTest {
     assertThat(configured.getAwsRegion("no-region")).isEqualTo("eu-west-1");
     assertThat(configured.getAwsRegion("other")).isEqualTo("eu-west-1");
     verify(s3, times(2)).headBucket(any(HeadBucketRequest.class));
+  }
+
+  @Test
+  public void testConfigurationWithoutABucketPathIsIgnored() {
+    // Static keys and a region with no s3.bucketPath, which ServerProperties keys by null.
+    Properties properties = new Properties();
+    properties.setProperty("s3.accessKey.0", "accessKey");
+    properties.setProperty("s3.secretKey.0", "secretKey");
+    properties.setProperty("s3.sessionToken.0", "sessionToken");
+    properties.setProperty("s3.region.0", "us-west-2");
+    Map<NormalizedURL, S3StorageConfig> s3Configurations =
+        new ServerProperties(properties).getS3Configurations();
+    assertThat(s3Configurations.keySet()).containsOnlyNulls();
+    when(s3.headBucket(any(HeadBucketRequest.class)))
+        .thenReturn(HeadBucketResponse.builder().bucketRegion("eu-west-1").build());
+
+    S3BucketRegions configured = new S3BucketRegions(s3Configurations, () -> builder);
+
+    assertThat(configured.getAwsRegion("bucket")).isEqualTo("eu-west-1");
   }
 
   @Test

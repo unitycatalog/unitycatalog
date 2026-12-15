@@ -144,7 +144,9 @@ public class S3BucketRegions {
     Map<NormalizedURL, String> configured = new HashMap<>();
     s3Configurations.forEach(
         (bucket, config) -> {
-          if (config.getRegion() != null) {
+          // ServerProperties keys a configuration that has no s3.bucketPath by null. It names no
+          // bucket, so it configures no bucket's region.
+          if (bucket != null && config.getRegion() != null) {
             configured.put(bucket, config.getRegion());
           }
         });
