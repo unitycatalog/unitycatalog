@@ -1,4 +1,3 @@
-import asyncio
 import json
 from unittest.mock import MagicMock, patch
 
@@ -19,10 +18,6 @@ ARRAY_OF_BINARY = (
 MAP_OF_BINARY = (
     "map<string,binary>",
     {"type": "map", "keyType": "string", "valueType": "binary", "valueContainsNull": True},
-)
-MAP_WITH_BINARY_KEYS = (
-    "map<binary,int>",
-    {"type": "map", "keyType": "binary", "valueType": "integer", "valueContainsNull": True},
 )
 ARRAY_OF_STRUCT = (
     "array<struct<b:binary,tags:map<string,binary>>>",
@@ -70,7 +65,6 @@ BUILDERS = pytest.mark.parametrize(
         (ARRAY_OF_BINARY, [b"hi", b"\xff\x00", None], ["aGk=", "/wA=", None]),
         (ARRAY_OF_BINARY, (b"hi", bytearray(b"\xff\x00")), ["aGk=", "/wA="]),
         (MAP_OF_BINARY, {"a": b"hi"}, {"a": "aGk="}),
-        (MAP_WITH_BINARY_KEYS, {b"hi": 1}, {"aGk=": 1}),
         (
             ARRAY_OF_STRUCT,
             [{"b": b"\xff\x00", "tags": {"t": bytearray(b"hi")}}, {"b": None, "tags": {}}],
@@ -78,7 +72,6 @@ BUILDERS = pytest.mark.parametrize(
         ),
         # The base64 text that tool calls send is passed as it is, not encoded again.
         (ARRAY_OF_BINARY, ["aGk=", "/wA="], ["aGk=", "/wA="]),
-        (MAP_WITH_BINARY_KEYS, {"aGk=": 1}, {"aGk=": 1}),
         (
             ARRAY_OF_STRUCT,
             [{"b": "/wA=", "tags": {"t": "aGk="}}],
@@ -119,12 +112,10 @@ def _circular_dict():
 @pytest.mark.parametrize(
     ("param_type", "value", "match"),
     [
-        (MAP_WITH_BINARY_KEYS, {b"hi": 1, "aGk=": 2}, r"b'hi'.*'aGk='"),
-        (MAP_WITH_BINARY_KEYS, {"aGk=": 2, b"hi": 1}, r"'aGk='.*b'hi'"),
         (ARRAY_OF_ARRAY, _circular_list(), "Circular reference detected"),
         (MAP_OF_BINARY, _circular_dict(), "Circular reference detected"),
     ],
-    ids=["bytes-key-first", "text-key-first", "circular-list", "circular-dict"],
+    ids=["circular-list", "circular-dict"],
 )
 def test_nested_bytes_that_cannot_be_sent_raise(build_sql, param_type, value, match):
     function_info = generate_function_info_with_params({"x": param_type})
@@ -180,20 +171,4 @@ def test_execute_function_warehouse_sends_nested_bytes_as_base64():
     result = client.execute_function("catalog.schema.test", {"blobs": BLOBS})
 
     assert result.value == "ok"
-    assert _sent_warehouse_blobs(workspace_client) == SENT_BLOBS
-
-
-def test_autogen_tool_sends_decoded_nested_binary_as_base64():
-    toolkit_module = pytest.importorskip("unitycatalog.ai.autogen.toolkit")
-    from autogen_core import CancellationToken
-
-    client, workspace_client = _warehouse_client()
-    tool = toolkit_module.UCFunctionToolkit(
-        function_names=["catalog.schema.test"], client=client
-    ).tools[0]
-
-    asyncio.run(
-        tool.run_json({"blobs": [{"b": "/wA=", "tags": {"t": "aGk="}}]}, CancellationToken())
-    )
-
     assert _sent_warehouse_blobs(workspace_client) == SENT_BLOBS

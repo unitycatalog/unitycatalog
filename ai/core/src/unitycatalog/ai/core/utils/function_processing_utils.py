@@ -26,6 +26,7 @@ from unitycatalog.ai.core.utils.pydantic_utils import (
 from unitycatalog.ai.core.utils.type_utils import (
     UC_DEFAULT_VALUE_TO_PYTHON_EQUIVALENT_MAPPING,
     UC_TYPE_JSON_MAPPING,
+    encode_nested_bytes,
 )
 from unitycatalog.ai.core.utils.validation_utils import FullFunctionName
 
@@ -69,7 +70,7 @@ def uc_type_json_to_pydantic_type(
             pydantic_type = Annotated[
                 pydantic_type,
                 BeforeValidator(_decode_base64_text),
-                PlainSerializer(_encode_bytes, return_type=str, when_used="json"),
+                PlainSerializer(encode_nested_bytes, return_type=str, when_used="json"),
             ]
         if type_name not in JSON_SCHEMA_TYPE:
             strict = False
@@ -318,27 +319,17 @@ def _decode_base64_text(value: Any) -> Any:
 
 def to_tool_call_parameters(arguments: Dict[str, Any]) -> Dict[str, Any]:
     """
-    Returns the JSON values to send to `execute_function` for the arguments of a tool call. Bytes,
-    also inside lists, tuples and dicts, become base64 text, the form that a model sends for a
-    BINARY value. Other values are converted with `to_jsonable_python`, falling back to their string
-    form, so a pydantic model is sent in its JSON form, where the BINARY fields of a tool's schema
-    are base64 text too. A `bytes` field of another pydantic model is sent as pydantic serializes it,
-    which is UTF-8 text, so bytes that are not UTF-8 raise a `UnicodeDecodeError`.
+    Returns the JSON values to send to `execute_function` for the arguments of a tool call. Bytes
+    and bytearrays, also inside lists, tuples and dicts, become base64 text, the form that a model
+    sends for a BINARY value. Other values are converted with `to_jsonable_python`, falling back to
+    their string form, so a pydantic model is sent in its JSON form, where the BINARY fields of a
+    tool's schema are base64 text too. A `bytes` field of another pydantic model is sent as pydantic
+    serializes it, which is UTF-8 text, so bytes that are not UTF-8 raise a `UnicodeDecodeError`.
     """
     return {
-        name: to_jsonable_python(_encode_bytes(value), fallback=str)
+        name: to_jsonable_python(encode_nested_bytes(value), fallback=str)
         for name, value in arguments.items()
     }
-
-
-def _encode_bytes(value: Any) -> Any:
-    if isinstance(value, bytes):
-        return base64.b64encode(value).decode("ascii")
-    if isinstance(value, dict):
-        return {key: _encode_bytes(item) for key, item in value.items()}
-    if isinstance(value, (list, tuple)):
-        return [_encode_bytes(item) for item in value]
-    return value
 
 
 def supported_param_info_types():
