@@ -25,8 +25,9 @@ import javax.sql.DataSource;
  * delete rules), and CHECK constraints (read from the database's catalog tables, by clause: their
  * generated names differ between a schema the steps built and one Hibernate built). Names are
  * lower-cased; CHECK clauses and enum values keep their case, since they are case-sensitive. Only
- * Unity Catalog's tables (names starting with {@code uc_}) are read, without its schema history
- * table: Casbin's rule table and other applications' tables are left out.
+ * one {@link SchemaTrack}'s tables are read (for Unity Catalog's, names starting with {@code uc_}),
+ * without its schema history table: Casbin's rule table, another track's tables and other
+ * applications' tables are left out.
  */
 record SchemaSnapshot(List<String> entries) {
 
@@ -38,12 +39,7 @@ record SchemaSnapshot(List<String> entries) {
   /** The schema before the first step: nothing. */
   static final SchemaSnapshot NONE = new SchemaSnapshot(List.of());
 
-  /** Whether a table of this lower-case name is part of Unity Catalog's schema. */
-  private static boolean isSchemaTable(String lowerName) {
-    return lowerName.startsWith("uc_") && !lowerName.equals("uc_schema_history");
-  }
-
-  /** H2 and MySQL list CHECK constraints in the standard information schema. */
+  /** H2 lists CHECK constraints in the standard information schema. */
   private static final String STANDARD_CHECKS =
       """
       select tc.table_name, cc.check_clause
@@ -51,6 +47,16 @@ record SchemaSnapshot(List<String> entries) {
       join information_schema.check_constraints cc
         on cc.constraint_schema = tc.constraint_schema and cc.constraint_name = tc.constraint_name
       where tc.constraint_type = 'CHECK' and tc.table_schema = %s
+      """;
+
+  /** MySQL also exposes ENFORCED (YES or NO) on CHECK constraints. */
+  private static final String MYSQL_CHECKS =
+      """
+      select tc.table_name, cc.check_clause, tc.enforced
+      from information_schema.table_constraints tc
+      join information_schema.check_constraints cc
+        on cc.constraint_schema = tc.constraint_schema and cc.constraint_name = tc.constraint_name
+      where tc.constraint_type = 'CHECK' and tc.table_schema = database()
       """;
 
   private static final String POSTGRES_CHECKS =
@@ -135,36 +141,43 @@ record SchemaSnapshot(List<String> entries) {
   }
 
   static SchemaSnapshot of(DataSource dataSource) {
+    return of(dataSource, SchemaTrack.UNITY_CATALOG);
+  }
+
+  /** The schema of {@code track}'s tables in {@code dataSource}'s current schema. */
+  static SchemaSnapshot of(DataSource dataSource, SchemaTrack track) {
     DatabaseKind kind = DatabaseKind.of(dataSource);
     try (Connection connection = dataSource.getConnection()) {
-      return read(connection, kind);
+      return read(connection, kind, track);
     } catch (SQLException e) {
       throw new IllegalStateException("Could not read the schema: " + e.getMessage(), e);
     }
   }
 
-  private static SchemaSnapshot read(Connection connection, DatabaseKind kind) throws SQLException {
+  private static SchemaSnapshot read(Connection connection, DatabaseKind kind, SchemaTrack track)
+      throws SQLException {
     DatabaseMetaData metaData = connection.getMetaData();
     String catalog = connection.getCatalog();
     String schema = connection.getSchema();
     Map<String, String> details = columnDetails(connection, kind);
     List<String> entries = new ArrayList<>();
-    for (String tableName : tables(metaData, catalog, schema)) {
+    for (String tableName : tables(metaData, catalog, schema, track)) {
       entries.add("table " + lower(tableName));
       entries.addAll(columns(metaData, catalog, schema, tableName, details));
       entries.addAll(primaryKeys(metaData, catalog, schema, tableName));
       entries.addAll(indexes(metaData, catalog, schema, tableName));
       entries.addAll(foreignKeys(metaData, catalog, schema, tableName));
     }
-    entries.addAll(checks(connection, kind));
+    entries.addAll(checks(connection, kind, track));
     return new SchemaSnapshot(entries);
   }
 
-  private static List<String> checks(Connection connection, DatabaseKind kind) throws SQLException {
+  private static List<String> checks(Connection connection, DatabaseKind kind, SchemaTrack track)
+      throws SQLException {
     String query =
         switch (kind) {
           case H2 -> STANDARD_CHECKS.formatted("current_schema");
-          case MYSQL -> STANDARD_CHECKS.formatted("database()");
+          case MYSQL -> MYSQL_CHECKS;
           case POSTGRESQL -> POSTGRES_CHECKS;
         };
     List<String> checks = new ArrayList<>();
@@ -172,10 +185,15 @@ record SchemaSnapshot(List<String> entries) {
         ResultSet rs = statement.executeQuery(query)) {
       while (rs.next()) {
         String table = lower(rs.getString(1));
-        if (isSchemaTable(table)) {
+        if (track.isSchemaTable(table)) {
           // PostgreSQL's definition starts with "CHECK"; the others give the bare clause.
           String clause = rs.getString(2).replaceAll("\\s+", " ").trim();
-          checks.add("check %s %s".formatted(table, clause.replaceFirst("^(?i)check ", "")));
+          String enforced =
+              kind == DatabaseKind.MYSQL && "NO".equalsIgnoreCase(rs.getString(3))
+                  ? " not enforced"
+                  : "";
+          checks.add(
+              "check %s %s%s".formatted(table, clause.replaceFirst("^(?i)check ", ""), enforced));
         }
       }
     }
@@ -315,7 +333,8 @@ record SchemaSnapshot(List<String> entries) {
     return entries;
   }
 
-  private static List<String> tables(DatabaseMetaData metaData, String catalog, String schema)
+  private static List<String> tables(
+      DatabaseMetaData metaData, String catalog, String schema, SchemaTrack track)
       throws SQLException {
     List<String> tables = new ArrayList<>();
     try (ResultSet rs =
@@ -323,7 +342,7 @@ record SchemaSnapshot(List<String> entries) {
             catalog, SchemaMigrator.exactPattern(metaData, schema), null, new String[] {"TABLE"})) {
       while (rs.next()) {
         String name = rs.getString("TABLE_NAME");
-        if (isSchemaTable(lower(name))) {
+        if (track.isSchemaTable(name)) {
           tables.add(name);
         }
       }

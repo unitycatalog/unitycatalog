@@ -3,6 +3,7 @@ package io.unitycatalog.server.service.iceberg;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatCode;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.junit.jupiter.api.Assumptions.assumeFalse;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.mock;
@@ -14,29 +15,49 @@ import com.adobe.testing.s3mock.junit5.S3MockExtension;
 import com.amazonaws.util.IOUtils;
 import io.unitycatalog.server.exception.BaseException;
 import io.unitycatalog.server.exception.ErrorCode;
+import io.unitycatalog.server.model.TemporaryCredentials;
+import io.unitycatalog.server.persist.utils.ExternalLocationUtils;
 import io.unitycatalog.server.persist.utils.FileOperations;
 import io.unitycatalog.server.persist.utils.SimpleLocalFileIO;
+import io.unitycatalog.server.service.credential.CloudCredentialVendor;
 import io.unitycatalog.server.service.credential.CredentialContext;
+import io.unitycatalog.server.service.credential.CredentialUse;
+import io.unitycatalog.server.service.credential.StorageCredentialVendorImpl;
+import io.unitycatalog.server.service.iceberg.MetadataService.MetadataCleanupPlan;
+import io.unitycatalog.server.utils.IcebergTestUtils;
 import io.unitycatalog.server.utils.NormalizedURL;
+import io.unitycatalog.server.utils.ServerProperties;
+import java.io.File;
 import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.UUID;
+import java.util.stream.Stream;
 import lombok.SneakyThrows;
+import org.apache.iceberg.DataFiles;
+import org.apache.iceberg.FileMetadata;
 import org.apache.iceberg.PartitionSpec;
 import org.apache.iceberg.Schema;
 import org.apache.iceberg.TableMetadata;
+import org.apache.iceberg.TableMetadataParser;
 import org.apache.iceberg.TableProperties;
 import org.apache.iceberg.aws.s3.S3FileIO;
+import org.apache.iceberg.data.GenericRecord;
 import org.apache.iceberg.types.Types;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
 import org.junit.jupiter.api.extension.RegisterExtension;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.Arguments;
+import org.junit.jupiter.params.provider.CsvSource;
+import org.junit.jupiter.params.provider.MethodSource;
+import org.junit.jupiter.params.provider.ValueSource;
 import software.amazon.awssdk.core.sync.RequestBody;
 import software.amazon.awssdk.services.s3.S3Client;
 
@@ -93,6 +114,201 @@ public class MetadataServiceTest {
     TableMetadata tableMetadata =
         metadataService.readTableMetadata(metadataLocation, tableLocation);
     assertThat(tableMetadata.uuid()).isEqualTo("11111111-2222-3333-4444-555555555555");
+  }
+
+  @ParameterizedTest
+  @ValueSource(strings = {"", "/warehouse"})
+  public void registrationUsesChildCloudScope(String prefix) throws Exception {
+    String bucket = "registration-" + (prefix.isEmpty() ? "bucket" : "prefix");
+    mockS3Client.createBucket(builder -> builder.bucket(bucket));
+    NormalizedURL storageRoot = NormalizedURL.from("s3://" + bucket + prefix);
+    String tableLocation = storageRoot + "/orders";
+    TableMetadata original;
+    try (var fileIO = new S3FileIO(S3_MOCK::createS3ClientV2)) {
+      var table =
+          IcebergTestUtils.createTable(
+              tableLocation,
+              new Schema(Types.NestedField.required(1, "id", Types.LongType.get())),
+              Map.of(
+                  TableProperties.WRITE_DATA_LOCATION, tableLocation + "/",
+                  TableProperties.WRITE_FOLDER_STORAGE_LOCATION, tableLocation,
+                  TableProperties.OBJECT_STORE_PATH, tableLocation),
+              fileIO);
+      GenericRecord record = GenericRecord.create(table.schema());
+      record.setField("id", 42L);
+      table
+          .newFastAppend()
+          .appendFile(IcebergTestUtils.writeDataFile(table, "record", record))
+          .commit();
+      original = table.operations().current();
+    }
+    CloudCredentialVendor cloudVendor = mock();
+    when(cloudVendor.vendCredential(any())).thenReturn(new TemporaryCredentials());
+    var vendor =
+        new StorageCredentialVendorImpl(
+            cloudVendor, mock(ExternalLocationUtils.class), mock(ServerProperties.class));
+    when(mockFileOperations.getFileIO(any()))
+        .thenAnswer(
+            invocation -> {
+              vendor.vendCredential(
+                  invocation.getArgument(0), CredentialContext.READ_ONLY, CredentialUse.SERVER);
+              return new S3FileIO(S3_MOCK::createS3ClientV2);
+            });
+
+    TableMetadata registered =
+        metadataService.readRegistrationMetadata(
+            MetadataService.registrationMetadataLocation(original.metadataFileLocation()),
+            storageRoot,
+            discoveredLocation -> {},
+            mockFileOperations::getFileIO);
+    assertThat(registered.uuid()).isEqualTo(original.uuid());
+    assertThat(registered.snapshots()).hasSize(1);
+    verify(mockFileOperations).getFileIO(NormalizedURL.from(tableLocation));
+  }
+
+  @ParameterizedTest
+  @CsvSource({
+    "data,/data/./record.avro",
+    "delete,/data//delete.avro",
+    "location,/.",
+    "write.data.path,/data?version=1",
+    "write.metadata.path,/metadata#fragment"
+  })
+  public void registrationRejectsNoncanonicalCloudLocations(String kind, String suffix)
+      throws Exception {
+    String bucket = "registration-canonical-" + kind.replace('.', '-');
+    mockS3Client.createBucket(builder -> builder.bucket(bucket));
+    String tableLocation = "s3://" + bucket + "/orders";
+    String path = tableLocation + suffix;
+    String metadataPath = tableLocation + "/metadata/import.metadata.json";
+    try (var fileIO = new S3FileIO(S3_MOCK::createS3ClientV2)) {
+      var table =
+          IcebergTestUtils.createTable(
+              tableLocation,
+              new Schema(Types.NestedField.required(1, "id", Types.LongType.get())),
+              Map.of(),
+              fileIO);
+      if (kind.equals("data")) {
+        table
+            .newFastAppend()
+            .appendFile(
+                DataFiles.builder(table.spec())
+                    .withPath(path)
+                    .withFormat("avro")
+                    .withFileSizeInBytes(1)
+                    .withRecordCount(1)
+                    .build())
+            .commit();
+      } else if (kind.equals("delete")) {
+        table
+            .newRowDelta()
+            .addDeletes(
+                FileMetadata.deleteFileBuilder(table.spec())
+                    .ofPositionDeletes()
+                    .withPath(path)
+                    .withFormat("avro")
+                    .withFileSizeInBytes(1)
+                    .withRecordCount(1)
+                    .build())
+            .commit();
+      }
+      TableMetadata metadata = table.operations().current();
+      if (kind.equals("location")) {
+        metadata = TableMetadata.buildFrom(metadata).setLocation(path).build();
+      } else if (kind.startsWith("write.")) {
+        metadata = TableMetadata.buildFrom(metadata).setProperties(Map.of(kind, path)).build();
+      }
+      TableMetadataParser.write(metadata, fileIO.newOutputFile(metadataPath));
+    }
+    when(mockFileOperations.getFileIO(any()))
+        .thenAnswer(invocation -> new S3FileIO(S3_MOCK::createS3ClientV2));
+    assertThatThrownBy(
+            () ->
+                metadataService.readRegistrationMetadata(
+                    NormalizedURL.from(metadataPath),
+                    NormalizedURL.from("s3://" + bucket),
+                    discoveredLocation -> {},
+                    mockFileOperations::getFileIO))
+        .isInstanceOfSatisfying(
+            BaseException.class,
+            failure -> {
+              assertThat(failure.getErrorCode()).isEqualTo(ErrorCode.INVALID_ARGUMENT);
+              assertThat(failure)
+                  .hasMessageContaining(
+                      switch (kind) {
+                        case "write.metadata.path", "write.data.path" ->
+                            "must not contain a query or a fragment";
+                        default -> "canonical cloud object path";
+                      },
+                      path);
+            });
+  }
+
+  @ParameterizedTest
+  @ValueSource(strings = {"data", "delete"})
+  public void registrationRejectsFileAtTableRoot(String kind) throws Exception {
+    String bucket = "registration-root-" + kind;
+    mockS3Client.createBucket(builder -> builder.bucket(bucket));
+    String tableLocation = "s3://" + bucket + "/orders";
+    TableMetadata metadata;
+    try (var fileIO = new S3FileIO(S3_MOCK::createS3ClientV2)) {
+      var table =
+          IcebergTestUtils.createTable(
+              tableLocation,
+              new Schema(Types.NestedField.required(1, "id", Types.LongType.get())),
+              Map.of(),
+              fileIO);
+      GenericRecord record = GenericRecord.create(table.schema());
+      record.setField("id", 42L);
+      var dataFile = IcebergTestUtils.writeDataFile(table, "record", record);
+      mockS3Client.copyObject(
+          builder ->
+              builder
+                  .sourceBucket(bucket)
+                  .sourceKey("orders/data/record.avro")
+                  .destinationBucket(bucket)
+                  .destinationKey("orders"));
+      if (kind.equals("data")) {
+        table
+            .newFastAppend()
+            .appendFile(
+                DataFiles.builder(table.spec()).copy(dataFile).withPath(tableLocation).build())
+            .commit();
+      } else {
+        table
+            .newRowDelta()
+            .addDeletes(
+                FileMetadata.deleteFileBuilder(table.spec())
+                    .ofPositionDeletes()
+                    .withPath(tableLocation)
+                    .withFormat("avro")
+                    .withFileSizeInBytes(dataFile.fileSizeInBytes())
+                    .withRecordCount(1)
+                    .build())
+            .commit();
+      }
+      metadata = table.operations().current();
+    }
+    when(mockFileOperations.getFileIO(any()))
+        .thenAnswer(invocation -> new S3FileIO(S3_MOCK::createS3ClientV2));
+    assertThatThrownBy(
+            () ->
+                metadataService.readRegistrationMetadata(
+                    NormalizedURL.from(metadata.metadataFileLocation()),
+                    NormalizedURL.from("s3://" + bucket),
+                    discoveredLocation -> {},
+                    mockFileOperations::getFileIO))
+        .isInstanceOfSatisfying(
+            BaseException.class,
+            failure -> {
+              assertThat(failure.getErrorCode()).isEqualTo(ErrorCode.INVALID_ARGUMENT);
+              assertThat(failure).hasMessageContaining("must be strictly below", tableLocation);
+            });
+    assertThat(
+            mockS3Client
+                .headObject(builder -> builder.bucket(bucket).key("orders"))
+                .contentLength())
+        .isPositive();
   }
 
   @SneakyThrows
@@ -270,6 +486,51 @@ public class MetadataServiceTest {
   }
 
   @Test
+  public void readsStoredUniformPointersWithQueriesAndFragments() throws Exception {
+    String bucket = "uniform-stored-pointer";
+    mockS3Client.createBucket(builder -> builder.bucket(bucket));
+    String table = "s3://" + bucket + "/orders";
+    String file = table + "/metadata/00000-a.metadata.json";
+    TableMetadata original =
+        TableMetadata.newTableMetadata(
+            new Schema(Types.NestedField.required(1, "id", Types.LongType.get())),
+            PartitionSpec.unpartitioned(),
+            table,
+            Map.of());
+    when(mockFileOperations.getFileIO(any()))
+        .thenAnswer(ignored -> new S3FileIO(S3_MOCK::createS3ClientV2));
+    when(mockFileOperations.getFileIO(any(), any()))
+        .thenAnswer(ignored -> new S3FileIO(S3_MOCK::createS3ClientV2));
+    metadataService.writeTableMetadata(
+        original, NormalizedURL.from(file), NormalizedURL.from(table));
+    for (String suffix : List.of("?version=one", "#fragment", "?redirect=/metadata/file.json")) {
+      NormalizedURL pointer = NormalizedURL.from(file + suffix);
+      io.unitycatalog.server.service.delta.DeltaUniformUtils.requireMetadataLocationSubpath(
+          pointer, NormalizedURL.from(table));
+      assertThat(metadataService.readTableMetadata(pointer, NormalizedURL.from(table)).uuid())
+          .isEqualTo(original.uuid());
+      assertThatThrownBy(() -> MetadataService.registrationMetadataLocation(pointer.toString()))
+          .isInstanceOf(BaseException.class)
+          .hasMessageContaining("must not contain a query or a fragment");
+    }
+  }
+
+  @ParameterizedTest
+  @ValueSource(strings = {"abfs", "abfss"})
+  public void planMetadataCleanupKeepsAzureEntryRetainedUnderOtherScheme(String scheme) {
+    String root = scheme + "://container@account.dfs.core.windows.net/t";
+    String file = root + "/metadata/00000-a.metadata.json";
+    String alias = file.replace(scheme + ":", scheme.equals("abfs") ? "abfss:" : "abfs:");
+    assertThat(
+            MetadataService.planMetadataCleanup(
+                List.of(file, alias), List.of(alias), NormalizedURL.from(root)))
+        .isEqualTo(new MetadataCleanupPlan(List.of(), List.of()));
+    assertThat(
+            MetadataService.planMetadataCleanup(List.of(file), List.of(), NormalizedURL.from(root)))
+        .isEqualTo(new MetadataCleanupPlan(List.of(file), List.of()));
+  }
+
+  @Test
   public void toIcebergMetadataLocationStripsFileSchemeButKeepsObjectStoreUris() {
     // Local files are handed to Iceberg as filesystem paths (no scheme), so SimpleLocalFileIO's
     // java.nio-based reads/writes resolve them.
@@ -282,5 +543,62 @@ public class MetadataServiceTest {
     String s3Location = "s3://bucket/table/metadata/v1.metadata.json";
     assertThat(MetadataService.toIcebergMetadataLocation(NormalizedURL.from(s3Location)))
         .isEqualTo(s3Location);
+  }
+
+  /** A base log, the committed log, and the dropped entries deleted and skipped. */
+  static Stream<Arguments> objectStoreCleanupPlans() {
+    String file = "s3://bucket/table/metadata/00000-a.metadata.json";
+    String other = "s3://bucket/table/metadata/00001-b.metadata.json";
+    String dotted = "s3://bucket/table/metadata/./00000-a.metadata.json";
+    String parent = "s3://bucket/table/metadata/../metadata/00000-a.metadata.json";
+    return Stream.of(
+        Arguments.of(List.of(file, other), List.of(other), List.of(file), List.of()),
+        Arguments.of(List.of(file, file + "?"), List.of(file + "?"), List.of(), List.of()),
+        Arguments.of(List.of(file, file + "#x"), List.of(file + "#x"), List.of(), List.of()),
+        Arguments.of(List.of(file, dotted), List.of(dotted), List.of(), List.of()),
+        Arguments.of(List.of(dotted, parent), List.of(), List.of(), List.of(dotted, parent)));
+  }
+
+  @ParameterizedTest
+  @MethodSource("objectStoreCleanupPlans")
+  public void planMetadataCleanupComparesObjectStoreEntriesByTheKeyAsLogged(
+      List<String> baseLog,
+      List<String> committedLog,
+      List<String> deletable,
+      List<String> skipped) {
+    assertThat(
+            MetadataService.planMetadataCleanup(
+                baseLog, committedLog, NormalizedURL.from("s3://bucket/table")))
+        .isEqualTo(new MetadataCleanupPlan(deletable, skipped));
+  }
+
+  @Test
+  public void planMetadataCleanupComparesLocalEntriesByTheDecodedPath(@TempDir Path tableRoot) {
+    NormalizedURL table = NormalizedURL.from(tableRoot.toUri());
+    String plain = table + "/metadata/00000-a.metadata.json";
+    String encoded = table + "/metadata/00000-%61.metadata.json";
+    String dotted = table + "/metadata/./00001-b.metadata.json";
+
+    assertThat(MetadataService.planMetadataCleanup(List.of(plain, dotted), List.of(encoded), table))
+        .isEqualTo(
+            new MetadataCleanupPlan(List.of(NormalizedURL.from(dotted).toString()), List.of()));
+  }
+
+  /** The server logs local metadata files as decoded paths, which a URI would escape. */
+  @ParameterizedTest
+  @ValueSource(strings = {"a#b", "a?b", "a b", "100%"})
+  public void planMetadataCleanupDeletesLocalEntriesWhosePathAUriWouldEscape(
+      String directory, @TempDir Path root) {
+    assumeFalse(directory.contains("?") && File.separatorChar == '\\', "Windows rejects '?'");
+    Path tableRoot = root.resolve(directory);
+    NormalizedURL table = NormalizedURL.from(tableRoot.toUri());
+    String dropped = tableRoot.resolve("metadata/00000-a.metadata.json").toString();
+    String retained = tableRoot.resolve("metadata/00001-b.metadata.json").toString();
+
+    assertThat(
+            MetadataService.planMetadataCleanup(
+                List.of(dropped, retained), List.of(retained), table))
+        .isEqualTo(
+            new MetadataCleanupPlan(List.of(table + "/metadata/00000-a.metadata.json"), List.of()));
   }
 }

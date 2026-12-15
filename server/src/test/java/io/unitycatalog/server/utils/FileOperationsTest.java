@@ -405,7 +405,10 @@ public class FileOperationsTest {
     when(vendor.vendCredential(any(), any(), any()))
         .thenReturn(
             new TemporaryCredentials()
-                .azureUserDelegationSas(new AzureUserDelegationSAS().sasToken("sas-token")));
+                .azureUserDelegationSas(new AzureUserDelegationSAS().sasToken("sas-token")),
+            new TemporaryCredentials()
+                .azureUserDelegationSas(new AzureUserDelegationSAS().sasToken("sas-token"))
+                .expirationTime(12345L));
     FileOperations fileOps = new FileOperationsImpl(vendor, new ServerProperties(new Properties()));
 
     Map<String, String> config =
@@ -417,6 +420,18 @@ public class FileOperationsTest {
             AzureProperties.ADLS_SAS_TOKEN_PREFIX + "myaccount.dfs.core.windows.net", "sas-token")
         .doesNotContainKey(
             AzureProperties.ADLS_SAS_TOKEN_EXPIRES_AT_MS_PREFIX + "myaccount.dfs.core.windows.net");
+
+    // Preserve original host case and include expiration timestamp when present.
+    Map<String, String> mixedCaseConfig =
+        fileOps.getFileIOConfig(
+            NormalizedURL.from("abfss://container@myaccount.dfs.CORE.WINDOWS.NET/table"));
+
+    assertThat(mixedCaseConfig)
+        .containsEntry(
+            AzureProperties.ADLS_SAS_TOKEN_PREFIX + "myaccount.dfs.CORE.WINDOWS.NET", "sas-token")
+        .containsEntry(
+            AzureProperties.ADLS_SAS_TOKEN_EXPIRES_AT_MS_PREFIX + "myaccount.dfs.CORE.WINDOWS.NET",
+            "12345");
   }
 
   @Test
@@ -624,6 +639,76 @@ public class FileOperationsTest {
     verify(vendor, never()).vendCredential(any(), any(), any());
   }
 
+  @org.junit.jupiter.params.ParameterizedTest
+  @org.junit.jupiter.params.provider.ValueSource(
+      strings = {
+        "s3://bucket",
+        "gs://bucket",
+        "abfs://c@a.dfs.core.windows.net",
+        "abfss://c@a.dfs.core.windows.net"
+      })
+  public void registeredCloudCleanupChecksBoundaryBeforeCredentials(String base) {
+    StorageCredentialVendor vendor = mock(StorageCredentialVendor.class);
+    FileOperations operations =
+        new FileOperationsImpl(vendor, new ServerProperties(new Properties()));
+    NormalizedURL location = NormalizedURL.from(base + "/table");
+    for (NormalizedURL boundary :
+        new NormalizedURL[] {
+          null,
+          location,
+          NormalizedURL.from(base + "/sibling"),
+          NormalizedURL.from(base + "/table/child")
+        }) {
+      assertThatThrownBy(
+              () ->
+                  operations.getRegisteredCleanupFileIO(
+                      location, boundary, RESOURCE_ID, CooperativeDeadline.NO_DEADLINE))
+          .isInstanceOfSatisfying(
+              BaseException.class,
+              e -> assertThat(e.getErrorCode()).isEqualTo(ErrorCode.FAILED_PRECONDITION));
+    }
+    org.mockito.Mockito.verifyNoInteractions(vendor);
+  }
+
+  @Test
+  public void registeredLocalCleanupRequiresItsContainingBoundary() throws Exception {
+    StorageCredentialVendor vendor = mock(StorageCredentialVendor.class);
+    FileOperations operations =
+        new FileOperationsImpl(vendor, new ServerProperties(new Properties()));
+    Path boundary = Files.createDirectory(rootBase.resolve("boundary"));
+    Path table = Files.createDirectories(boundary.resolve("adopted"));
+    Path data = Files.writeString(table.resolve("data.txt"), "data");
+    Path retained = Files.writeString(boundary.resolve("keep.txt"), "keep");
+    NormalizedURL location = NormalizedURL.from(table.toUri());
+    for (NormalizedURL invalid :
+        new NormalizedURL[] {
+          null,
+          location,
+          NormalizedURL.from(rootBase.resolve("sibling").toUri()),
+          NormalizedURL.from(table.resolve("child").toUri())
+        }) {
+      assertThatThrownBy(
+              () ->
+                  operations.getRegisteredCleanupFileIO(
+                      location, invalid, RESOURCE_ID, CooperativeDeadline.NO_DEADLINE))
+          .isInstanceOfSatisfying(
+              BaseException.class,
+              e -> assertThat(e.getErrorCode()).isEqualTo(ErrorCode.FAILED_PRECONDITION))
+          .hasMessage("Registered cleanup requires its original storage boundary.");
+    }
+    try (SupportsPrefixOperations cleanup =
+        operations.getRegisteredCleanupFileIO(
+            location,
+            NormalizedURL.from(boundary.toUri()),
+            RESOURCE_ID,
+            CooperativeDeadline.NO_DEADLINE)) {
+      cleanup.deletePrefix(location + "/");
+    }
+    assertThat(data).doesNotExist();
+    assertThat(retained).hasContent("keep");
+    verify(vendor, never()).vendCredential(any(), any(), any());
+  }
+
   @Test
   @SuppressWarnings("unchecked")
   public void testGetCleanupFileIOForAdlsUsesFreshCredentials() {
@@ -711,19 +796,41 @@ public class FileOperationsTest {
 
   @Test
   public void testGetFileIOConfigS3DiscoversRegionWhenNotConfigured() {
-    S3Client s3 = mock(S3Client.class);
-    when(s3.headBucket(any(HeadBucketRequest.class)))
-        .thenReturn(HeadBucketResponse.builder().bucketRegion("eu-central-1").build());
-    FileOperations fileOps = fileOpsWithDiscoveryClient(s3);
+    // Also for valid bucket names that are not valid host names, such as data.2024 or my_bucket.
+    for (String bucket : List.of("my-bucket", "data.2024", "my_bucket")) {
+      S3Client s3 = mock(S3Client.class);
+      when(s3.headBucket(any(HeadBucketRequest.class)))
+          .thenReturn(HeadBucketResponse.builder().bucketRegion("eu-central-1").build());
+      FileOperations fileOps = fileOpsWithDiscoveryClient(s3);
 
-    // A valid bucket name that is not a valid host name.
-    Map<String, String> config =
-        fileOps.getFileIOConfig(NormalizedURL.from("s3://my_bucket/table"));
+      Map<String, String> config =
+          fileOps.getFileIOConfig(NormalizedURL.from("s3://" + bucket + "/table"));
 
-    assertThat(config).containsEntry(AwsClientProperties.CLIENT_REGION, "eu-central-1");
-    ArgumentCaptor<HeadBucketRequest> request = ArgumentCaptor.forClass(HeadBucketRequest.class);
-    verify(s3).headBucket(request.capture());
-    assertThat(request.getValue().bucket()).isEqualTo("my_bucket");
+      assertThat(config)
+          .as(bucket)
+          .containsEntry(AwsClientProperties.CLIENT_REGION, "eu-central-1");
+      ArgumentCaptor<HeadBucketRequest> request = ArgumentCaptor.forClass(HeadBucketRequest.class);
+      verify(s3).headBucket(request.capture());
+      assertThat(request.getValue().bucket()).as(bucket).isEqualTo(bucket);
+    }
+  }
+
+  @Test
+  public void testGetFileIOConfigS3RefusesAnInvalidBucketWithoutDiscovery() {
+    // Checked on the URL as written: the storage base would decode %62ucket into bucket.
+    for (String location : List.of("s3://%62ucket/t", "s3://*/t", "s3://user@bucket/t")) {
+      S3Client s3 = mock(S3Client.class);
+      FileOperations fileOps = fileOpsWithDiscoveryClient(s3);
+      NormalizedURL url = NormalizedURL.from(location);
+
+      assertThatThrownBy(() -> fileOps.getFileIOConfig(url))
+          .as(location)
+          .isInstanceOfSatisfying(
+              BaseException.class,
+              e -> assertThat(e.getErrorCode()).isEqualTo(ErrorCode.INVALID_ARGUMENT))
+          .hasMessageContaining(url.toString());
+      verify(s3, never()).headBucket(any(HeadBucketRequest.class));
+    }
   }
 
   @Test
@@ -758,6 +865,12 @@ public class FileOperationsTest {
         fileOps.getFileIOConfig(NormalizedURL.from("s3://my-bucket/table"));
 
     assertThat(config).containsEntry(AwsClientProperties.CLIENT_REGION, "us-west-2");
+    // The bucket is checked as written, so an escape does not reach the configured region.
+    NormalizedURL escaped = NormalizedURL.from("s3://%6Dy-bucket/table");
+    assertThatThrownBy(() -> fileOps.getFileIOConfig(escaped))
+        .isInstanceOfSatisfying(
+            BaseException.class,
+            e -> assertThat(e.getErrorCode()).isEqualTo(ErrorCode.INVALID_ARGUMENT));
     verify(supplier, never()).get();
   }
 

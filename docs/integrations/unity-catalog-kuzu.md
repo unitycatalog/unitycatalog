@@ -22,7 +22,7 @@ Unity Catalog server.
 # Clone the repo
 > git clone git@github.com:unitycatalog/unitycatalog.git
 
-# Ensure you have Java 18+ installed
+# Ensure you have Java 17 or later installed
 > java -version
 openjdk version "23.0.2" 2025-01-21
 OpenJDK Runtime Environment Homebrew (build 23.0.2)

@@ -220,9 +220,10 @@ def test_api_client_serializes_delta_requests_with_struct_columns():
 
 
 def test_uc_server_keeps_generated_credentials_out_of_checkout(uc_server, etc_conf_before_server):
-    # The server must write its signing keys and token.txt into the fixture's own folder; the
-    # checkout's etc/conf, including any files already there, stays as it was before startup.
-    assert (uc_server / "token.txt").exists()
+    # The server must write its signing keys into the fixture's own folder; the checkout's
+    # etc/conf, including any files already there, stays as it was before startup.
+    assert (uc_server / "private_key.der").exists()
+    assert (uc_server / "public_key.der").exists()
 
     assert conftest.snapshot_etc_conf() == etc_conf_before_server
 
@@ -237,15 +238,11 @@ def test_uc_server_fixture_fails_when_the_port_is_taken(uc_server):
 
 def test_uc_server_fixture_ignores_a_listener_that_appears_after_the_port_check(
         monkeypatch, tmp_path):
-    # Another server answers on the port once the port check is past, while our child has written
-    # its token.txt but never starts serving. The session's uc_server plays that other server.
-    # The fixture must not report ready on its answer.
+    # Another server answers on the port once the port check is past, while our child never starts
+    # serving. The session's uc_server plays that other server. The fixture only polls its own
+    # observability port, so it must not report ready on that server's answer.
     real_popen = subprocess.Popen
-    child = (
-        "import os, pathlib, time\n"
-        "pathlib.Path(os.environ['UC_SERVER_CONFIGURATION_FOLDER'], 'token.txt').write_text('t')\n"
-        "time.sleep(60)\n"
-    )
+    child = "import time\ntime.sleep(60)\n"
     monkeypatch.setattr(conftest, "port_is_taken", lambda port: False)
     monkeypatch.setattr(conftest, "STARTUP_POLL_SECONDS", 0.01)
     monkeypatch.setattr(

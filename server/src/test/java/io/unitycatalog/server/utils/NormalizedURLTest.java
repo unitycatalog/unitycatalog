@@ -7,15 +7,62 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import io.unitycatalog.server.exception.BaseException;
 import io.unitycatalog.server.exception.ErrorCode;
 import java.net.URI;
+import java.util.List;
 import java.util.UUID;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
 public class NormalizedURLTest {
 
+  @ParameterizedTest
+  @ValueSource(strings = {"abfs", "abfss"})
+  void azureRegistrationRejectsUnsupportedStoredSpellings(String scheme) {
+    String root = scheme + "://container@account.dfs.core.windows.net/root/";
+    for (String path :
+        List.of("a%20b", "a%25b", "a%2Db", "a%2db", "%2520", "a%41", "caf%C3%A9", "caf%c3%a9")) {
+      NormalizedURL location = NormalizedURL.from(root + path);
+      location.validateCloudStoragePath();
+      assertThat(location.toString()).isEqualTo(root + path);
+      assertThatThrownBy(location::validateNewCloudStoragePath)
+          .isInstanceOf(BaseException.class)
+          .hasMessageContaining("must not contain percent escapes");
+    }
+    for (String path : List.of("a%2Fb", "%2e%2e/other")) {
+      assertThatThrownBy(() -> NormalizedURL.from(root + path).validateCloudStoragePath())
+          .isInstanceOf(BaseException.class)
+          .hasMessageContaining("without encoded separators or dot segments");
+    }
+    assertThatThrownBy(() -> NormalizedURL.from(root + "café").validateNewCloudStoragePath())
+        .isInstanceOf(BaseException.class)
+        .hasMessageContaining("canonical path escapes");
+    assertThatThrownBy(
+            () -> NormalizedURL.from(scheme + ":relative/path").validateCloudStoragePath())
+        .isInstanceOf(BaseException.class)
+        .hasMessageContaining("hierarchical path");
+  }
+
   void assertNormalizedURL(String url, String expected) {
     assertThat(NormalizedURL.from(url).toString()).isEqualTo(expected);
+  }
+
+  @ParameterizedTest
+  @CsvSource(
+      delimiter = '|',
+      textBlock =
+          """
+          gs://bucket          | true
+          gs://bucket/a/b      | true
+          gs://                | false
+          gs://user@bucket     | false
+          gs://bucket:80       | false
+          s3://bucket          | false
+          abfss://c@a.dfs.core.windows.net | false
+          /tmp/data            | false
+          """)
+  public void testIsGsPath(String url, boolean expected) {
+    assertThat(NormalizedURL.isGsPath(url)).isEqualTo(expected);
   }
 
   @Test
@@ -147,6 +194,41 @@ public class NormalizedURLTest {
         .hasMessageContaining(url)
         .extracting(e -> ((BaseException) e).getErrorCode())
         .isEqualTo(ErrorCode.INVALID_ARGUMENT);
+  }
+
+  @ParameterizedTest
+  @ValueSource(strings = {"my-bucket", "data.2024", "my_bucket", "Bucket9"})
+  public void testGetS3BucketTakesTheBucketAsWritten(String bucket) {
+    assertThat(NormalizedURL.from("s3://" + bucket + "/p").getS3Bucket()).isEqualTo(bucket);
+    assertThat(NormalizedURL.isS3Path("s3://" + bucket + "/p")).isTrue();
+  }
+
+  @ParameterizedTest
+  @ValueSource(
+      strings = {
+        // No bucket, or one that starts with a character other than a letter or digit.
+        "s3:///p",
+        "s3://-bucket/p",
+        "s3://.bucket/p",
+        "s3://_bucket/p",
+        // Not a bucket name: a wildcard, an escape, user info or a port.
+        "s3://*/p",
+        "s3://%62ucket/p",
+        "s3://user@bucket/p",
+        "s3://bucket:80/p",
+        // Not s3://.
+        "gs://bucket/p",
+        "abfss://container@account.dfs.core.windows.net/p",
+        "file:///tmp/p"
+      })
+  public void testGetS3BucketRefusesAnythingElse(String location) {
+    assertThat(NormalizedURL.isS3Path(location)).isFalse();
+    NormalizedURL url = NormalizedURL.from(location);
+    assertThatThrownBy(url::getS3Bucket)
+        .isInstanceOfSatisfying(
+            BaseException.class,
+            e -> assertThat(e.getErrorCode()).isEqualTo(ErrorCode.INVALID_ARGUMENT))
+        .hasMessageContaining(url.toString());
   }
 
   @Test

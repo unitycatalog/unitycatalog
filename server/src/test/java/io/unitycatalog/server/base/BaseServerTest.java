@@ -50,7 +50,7 @@ public abstract class BaseServerTest {
 
   /**
    * The server's configuration folder for this test, used instead of the shared {@code etc/conf}
-   * because the server writes {@code token.txt} there on every start.
+   * because the server reads, and may generate, its signing keys there.
    */
   @TempDir protected Path configurationFolder;
 
@@ -133,7 +133,10 @@ public abstract class BaseServerTest {
       setUpProperties();
       ServerProperties initServerProperties = new ServerProperties(serverProperties);
       setUpCredentialOperations(initServerProperties);
-      hibernateConfigurator = testDatabase.hibernateConfigurator();
+      hibernateConfigurator =
+          initServerProperties.isOpenSharingEnabled()
+              ? testDatabase.openSharingHibernateConfigurator()
+              : testDatabase.hibernateConfigurator();
       copySigningKeys(configurationFolder);
       startServerOnFreePorts(initServerProperties);
     }

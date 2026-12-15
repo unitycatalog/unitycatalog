@@ -2,6 +2,10 @@ package io.unitycatalog.server.sdk.externallocation;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
+import com.linecorp.armeria.client.WebClient;
+import com.linecorp.armeria.common.AggregatedHttpResponse;
+import com.linecorp.armeria.common.HttpStatus;
+import com.linecorp.armeria.common.MediaType;
 import io.unitycatalog.client.ApiException;
 import io.unitycatalog.client.api.TemporaryCredentialsApi;
 import io.unitycatalog.client.model.GenerateTemporaryPathCredential;
@@ -25,10 +29,37 @@ import io.unitycatalog.server.sdk.tables.SdkTableOperations;
 import io.unitycatalog.server.sdk.volume.SdkVolumeOperations;
 import io.unitycatalog.server.service.credential.aws.S3BucketRegions;
 import io.unitycatalog.server.utils.TestUtils;
+import java.util.List;
 import java.util.Optional;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 public class SdkExternalLocationCRUDTest extends BaseExternalLocationCRUDTest {
+  @Test
+  public void testExternalLocationWritesPreservePercentKeys() throws ApiException {
+    for (String scheme : List.of("s3", "gs")) {
+      String root = scheme + "://bucket/data%20lake/value=%2F%25";
+      String name = "percent_" + scheme;
+      create(name, root);
+      externalLocationOperations.updateExternalLocation(
+          name, new UpdateExternalLocation().url(root + "/child"));
+      assertThat(externalLocationOperations.getExternalLocation(name).getUrl())
+          .isEqualTo(root + "/child");
+    }
+  }
+
+  @ParameterizedTest
+  @ValueSource(strings = {"abfs", "abfss"})
+  public void testExternalLocationWritesRetainAzureEscapes(String scheme) throws ApiException {
+    String root = scheme + "://c@a.dfs.core.windows.net/data%20lake";
+    create("legacy_spelling", root);
+    externalLocationOperations.updateExternalLocation(
+        "legacy_spelling", new UpdateExternalLocation().url(root + "/child%2Dpath"));
+    assertThat(externalLocationOperations.getExternalLocation("legacy_spelling").getUrl())
+        .isEqualTo(root + "/child%2Dpath");
+  }
+
   @Override
   protected CatalogOperations createCatalogOperations(ServerConfig serverConfig) {
     return new SdkCatalogOperations(TestUtils.createApiClient(serverConfig));
@@ -114,6 +145,34 @@ public class SdkExternalLocationCRUDTest extends BaseExternalLocationCRUDTest {
         "el_s3", new UpdateExternalLocation().credentialName(ANOTHER_COMPAT_CREDENTIAL_NAME));
     assertThat(vendedS3Endpoint(path)).isEqualTo(endpoint);
     credentialOperations.deleteCredential(ANOTHER_COMPAT_CREDENTIAL_NAME, Optional.of(true));
+  }
+
+  /**
+   * The spec marks {@code url} required, but the generated model accepts null, so a body with a
+   * null or missing url must be rejected as the caller's fault, naming the field.
+   */
+  @Test
+  public void testCreateExternalLocationNullUrlRaw() {
+    WebClient client = WebClient.builder(serverConfig.getServerUrl()).build();
+    for (String body :
+        List.of(
+            "{\"name\":\"e\",\"url\":null,\"credential_name\":\"x\"}",
+            "{\"name\":\"e\",\"credential_name\":\"x\"}")) {
+      AggregatedHttpResponse response =
+          client
+              .prepare()
+              .post("/api/2.1/unity-catalog/external-locations")
+              .content(MediaType.JSON, body)
+              .execute()
+              .aggregate()
+              .join();
+      assertThat(response.status())
+          .as("body: %s, response: %s", body, response.contentUtf8())
+          .isEqualTo(HttpStatus.BAD_REQUEST);
+      assertThat(response.contentUtf8())
+          .contains(ErrorCode.INVALID_ARGUMENT.name())
+          .contains("url");
+    }
   }
 
   /** The S3 endpoint vended for a path. */

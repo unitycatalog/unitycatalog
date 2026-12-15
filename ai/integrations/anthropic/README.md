@@ -237,6 +237,7 @@ print(parsed)
 results = []
 for message in parsed_messages:
     result = message.execute(uc_client)
+    # A failed function execution sets "is_error": True in the returned block.
     results.append(message.to_tool_result_message(result))
 
 print(results)

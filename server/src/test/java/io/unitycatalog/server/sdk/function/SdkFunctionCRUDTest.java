@@ -227,6 +227,83 @@ public class SdkFunctionCRUDTest extends BaseFunctionCRUDTest {
   }
 
   @Test
+  public void testGeoTypesInFunctions() throws ApiException {
+    createCommonResources();
+    Map<ColumnTypeName, String> geoTypeTexts =
+        Map.of(
+            ColumnTypeName.GEOMETRY, "geometry(OGC:CRS84)",
+            ColumnTypeName.GEOGRAPHY, "geography(OGC:CRS84, spherical)");
+    for (Map.Entry<ColumnTypeName, String> entry : geoTypeTexts.entrySet()) {
+      ColumnTypeName type = entry.getKey();
+      String typeText = entry.getValue();
+      String name = "fn_" + type.getValue().toLowerCase();
+      FunctionInfo created =
+          functionOperations.createFunction(
+              new CreateFunctionRequest()
+                  .functionInfo(
+                      new CreateFunction()
+                          .name(name)
+                          .catalogName(CATALOG_NAME)
+                          .schemaName(SCHEMA_NAME)
+                          .parameterStyle(CreateFunction.ParameterStyleEnum.S)
+                          .isDeterministic(true)
+                          .externalLanguage("python")
+                          .dataType(type)
+                          .fullDataType(typeText)
+                          .isNullCall(false)
+                          .routineBody(CreateFunction.RoutineBodyEnum.EXTERNAL)
+                          .routineDefinition("return x")
+                          .securityType(CreateFunction.SecurityTypeEnum.DEFINER)
+                          .specificName(name)
+                          .sqlDataAccess(CreateFunction.SqlDataAccessEnum.NO_SQL)
+                          .inputParams(
+                              new FunctionParameterInfos()
+                                  .parameters(
+                                      List.of(
+                                          new FunctionParameterInfo()
+                                              .name("x")
+                                              .typeText(typeText)
+                                              .typeName(type)
+                                              .position(0))))));
+      assertThat(created.getDataType()).isEqualTo(type);
+      assertThat(created.getFullDataType()).isEqualTo(typeText);
+      FunctionInfo loaded =
+          functionOperations.getFunction(CATALOG_NAME + "." + SCHEMA_NAME + "." + name);
+      assertThat(loaded.getDataType()).isEqualTo(type);
+      assertThat(loaded.getFullDataType()).isEqualTo(typeText);
+      assertThat(loaded.getInputParams().getParameters())
+          .singleElement()
+          .satisfies(
+              param -> {
+                assertThat(param.getTypeName()).isEqualTo(type);
+                assertThat(param.getTypeText()).isEqualTo(typeText);
+              });
+    }
+    List<FunctionInfo> listed =
+        functionOperations.listFunctions(CATALOG_NAME, SCHEMA_NAME, Optional.empty());
+    for (Map.Entry<ColumnTypeName, String> entry : geoTypeTexts.entrySet()) {
+      ColumnTypeName type = entry.getKey();
+      String typeText = entry.getValue();
+      String name = "fn_" + type.getValue().toLowerCase();
+      assertThat(listed)
+          .filteredOn(f -> name.equals(f.getName()))
+          .singleElement()
+          .satisfies(
+              f -> {
+                assertThat(f.getDataType()).isEqualTo(type);
+                assertThat(f.getFullDataType()).isEqualTo(typeText);
+                assertThat(f.getInputParams().getParameters())
+                    .singleElement()
+                    .satisfies(
+                        param -> {
+                          assertThat(param.getTypeName()).isEqualTo(type);
+                          assertThat(param.getTypeText()).isEqualTo(typeText);
+                        });
+              });
+    }
+  }
+
+  @Test
   public void testInvalidFunctionPropertiesRejected() throws ApiException {
     createCommonResources();
     for (String properties :

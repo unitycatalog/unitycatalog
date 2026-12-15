@@ -560,7 +560,7 @@ The returned value from the `get_function_source` API will be the same as the or
 
 - `tuple` types will be cast to `list` due to the inability to express a Python `tuple` within Unity Catalog
 - The docstring of the original function will be stripped out. Unity Catalog persists the docstring information in the logged function and it is available in the return of the `get_function` API call if needed.
-- `DATE` parameters are annotated as `datetime.date`, `TIMESTAMP` and `TIMESTAMP_NTZ` as `datetime.datetime`, day-time `INTERVAL` as `datetime.timedelta` and `DECIMAL` as `Decimal`, also inside `ARRAY` and `MAP` types and in the return type. The definition then starts with the `import datetime` or `from decimal import Decimal` statement that these annotations need. The imports cover the annotations only, so a function body that uses `datetime` or `Decimal` still needs its own import, as it does for `execute_function`. The annotations describe the parameter types, not what `execute_function` passes. `UnitycatalogFunctionClient` converts only top-level `DATE`, `TIMESTAMP`, `TIMESTAMP_NTZ`, `DECIMAL` and `BINARY` arguments, so these values inside an `ARRAY` or a `MAP` reach the function as their JSON values, and it accepts an `INTERVAL` argument only as a `datetime.timedelta`. The `local` execution mode of `DatabricksFunctionClient` converts no arguments, so a `DATE` string reaches the function as a string.
+- `DATE` parameters are annotated as `datetime.date`, `TIMESTAMP`, `TIMESTAMP_NTZ` and `TIMESTAMP_LTZ` as `datetime.datetime`, day-time `INTERVAL` as `datetime.timedelta`, year-month `INTERVAL` as `str`, `DECIMAL` as `Decimal` and `VARIANT` as `Variant`, also inside `ARRAY` and `MAP` types and in the return type. The definition then starts with the `import datetime`, `from decimal import Decimal` or `from unitycatalog.ai.core.types import Variant` statement that these annotations need. The imports cover the annotations only, so a function body that uses `datetime`, `Decimal` or `Variant` still needs its own import, as it does for `execute_function`. The annotations describe the parameter types, not what `execute_function` passes. `UnitycatalogFunctionClient` converts `DATE`, `TIMESTAMP`, `TIMESTAMP_NTZ`, `DECIMAL` and `BINARY` arguments from their JSON values, also inside `ARRAY`, `MAP` and `STRUCT` arguments, and it accepts an `INTERVAL` argument only as a `datetime.timedelta`. The `local` execution mode of `DatabricksFunctionClient` converts no arguments, so a `DATE` string reaches the function as a string.
 
 The result of calling the `get_function_source` API on the `sample_python_func` registered function will be (when printed):
 
@@ -611,6 +611,8 @@ result = client.execute_function(
 
 print(result.value)  # Outputs: HELLO WORLD
 ```
+
+With the `UnitycatalogFunctionClient`, `result.value` is the Python object that the function returned, such as a `datetime.date` or a `decimal.Decimal`, so it can be passed on to another function. `result.to_json()` sends `DATE`, `TIMESTAMP`, `DECIMAL`, `BINARY` and `INTERVAL` values in a JSON form instead. A `DATE` or `TIMESTAMP` value is sent as an ISO 8601 string such as `"2024-01-02T03:04:05"`, a `DECIMAL` value as a string, a `BINARY` value as base64 text, and a day-time `INTERVAL` value as an `INTERVAL '...' DAY TO SECOND` string. This includes values inside an `ARRAY`, a `MAP` or a `STRUCT`, and `MAP` keys of these types. `to_json()` raises a `ValueError` when two keys of a `MAP` would be sent as the same string. `result.to_json_value()` returns the converted value, for building your own tool result message, and the OpenAI integration sends it as JSON. `result.to_text()` returns the text of the converted value, such as `['2024-01-02', 'aGk=']` for a list, or `str(result.value)` when the value has no JSON form. The Anthropic and LiteLLM integrations send that text, and the other integrations send `to_json()`.
 
 ### Client Execution Modes
 
@@ -674,13 +676,17 @@ The following imports are not permitted:
 - `socket`
 - `importlib`
 - `pickle`
-- `marshall`
+- `marshal`
 - `shutil`
 
 If you want to customize the allowed package imports, you can override the entire list by submitting a list of standard package names to the
 environment variable `EXECUTOR_DISALLOWED_MODULES` (must be a list[str]).
 
 In addition, callables executed within the sandbox environment do not have access to the built-in file `open` command.
+
+These restrictions block direct imports and direct calls to the built-in `open` in your callable's own code only. Libraries that
+your callable imports, such as `statistics`, `gzip`, `numpy` or `pandas`, can still import these modules and open files, also on
+your callable's behalf. These Python-level checks are not a security boundary for untrusted code.
 
 If your function requires access to these modules or needs to have access to the local operating system's file store, use the `"local"` mode of
 execution instead.
@@ -696,7 +702,7 @@ process in which you are calling the `execute_function` API.
 
 Local execution mode has no restrictions regarding allowable imports or the ability to access local file system directories and files, unlike the
 `"sandbox"` option. However, the sandbox mode is recommended in order to gain the stability benefits of isolated process execution, CPU and memory
-limits for callable execution, and the inability to use potentially dangerous libraries within function calls (i.e., `sys`, `shutil`, `marshall`, `subprocess`)
+limits for callable execution, and a best-effort check on direct imports of the restricted modules (i.e., `sys`, `shutil`, `marshal`, `subprocess`). The check looks through decorators that set `__wrapped__`, such as those using `functools.wraps`, and through `functools.partial`, but not through other wrappers, so the body of a function wrapped that way is not checked.
 
 Read the notes above about security considerations for unknown code execution before calling this API.
 
@@ -846,6 +852,8 @@ scoped_ns.multiply_numbers_with_constant(a=2, b=3)  # returns 252, utilizing the
 ## Function Parameter Defaults
 
 Defining and executing functions with parameter defaults behave similarly to standard Python function argument defaults. If a parameter is not provided that is marked as having a default value when called via the `execute_function` API, the existing default parameter value will be mapped to the function invocation call.
+
+With `DatabricksFunctionClient`, a default can also be a SQL expression such as `current_date()` or `concat('v', '2')`. In the `serverless` and SQL warehouse execution modes, Databricks evaluates the expression when the argument is left out. The `local` execution mode runs only the Python body and cannot evaluate it, so it raises a `ValueError` that names the parameter. Pass a value for that parameter or use the `serverless` mode.
 
 If using defaults in your function signatures, ensure that the descriptions are accurate and declare what the default value is to ensure that Agentic use of your function is accurate.
 

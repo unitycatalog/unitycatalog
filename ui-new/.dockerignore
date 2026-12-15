@@ -1,0 +1,12 @@
+web/node_modules
+web/dist
+web/coverage
+web/src/gen
+web/src/routeTree.gen.ts
+web/*.tsbuildinfo
+# Vite reads web/.env.local and web/.env.*.local, which web/.gitignore keeps out of
+# the repository, so a checkout's own settings never change the image either.
+web/*.local
+server/target
+.git
+**/.npmrc

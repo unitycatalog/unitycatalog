@@ -130,6 +130,9 @@ jobs:
       matrix:
         python-version: ['3.10', '3.11']
     timeout-minutes: 20
+    env:
+      # The OpenAI lock pins its own exclude-newer date, which the workflow-wide value would override.
+      UV_EXCLUDE_NEWER: "2026-10-05T00:00:00Z"
     defaults:
       run:
         working-directory: ai/integrations/openai

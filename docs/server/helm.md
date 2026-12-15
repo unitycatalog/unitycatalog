@@ -1,8 +1,8 @@
 # Deploy with Helm
 
 Starting with 0.8.0, each Unity Catalog release publishes a Helm chart to Docker Hub with the same version as the
-release. Chart version X.Y.Z runs the server image `unitycatalog/unitycatalog:vX.Y.Z` and the UI image
-`unitycatalog/unitycatalog-ui:vX.Y.Z`.
+release. Chart version X.Y.Z runs the server image `unitycatalog/unitycatalog:vX.Y.Z` and, with `ui.enabled: true`,
+the UI image `unitycatalog/unitycatalog-ui:vX.Y.Z`.
 
 ## Prerequisites
 
@@ -18,9 +18,9 @@ helm install unitycatalog oci://registry-1.docker.io/unitycatalog/unitycatalog-c
 
 Replace `X.Y.Z` with the Unity Catalog release to install.
 
-With the default values, the chart runs one server, which keeps its H2 database on a persistent volume. Run
-`helm test unitycatalog --namespace unitycatalog` to check that the server and the UI respond. With authentication on,
-it checks only the UI.
+With the default values, the chart runs one server, which keeps its H2 database on a persistent volume, and no UI. Run
+`helm test unitycatalog --namespace unitycatalog` to check that the server and, when enabled, the UI respond. With
+authentication on, it checks only the UI, so it needs `ui.enabled: true`.
 
 ## Open the API and the UI
 
@@ -31,7 +31,8 @@ kubectl port-forward --namespace unitycatalog svc/unitycatalog-server 8080:8080
 The API is then at `http://localhost:8080/api/2.1/unity-catalog`. With authentication on, API calls need a bearer
 token; see [Authentication](auth.md).
 
-By default, the UI forwards API requests to the server, and in this mode you open it through `kubectl port-forward`:
+The UI is off by default; set `ui.enabled: true` to deploy it. By default, the UI forwards API requests to the server,
+and in this mode you open it through `kubectl port-forward`:
 
 ```sh
 kubectl port-forward --namespace unitycatalog svc/unitycatalog-ui 3000:3000
@@ -160,6 +161,13 @@ server:
   jwtKeypairSecret:
     create: false
     name: uc-token-signing-key
+```
+
+To get an admin token signed with that key, for example to create the first users, run `bin/uc-admin-token` in the
+server container:
+
+```sh
+kubectl exec --namespace unitycatalog deploy/unitycatalog-server -c server -- bin/uc-admin-token
 ```
 
 ## Upgrade and uninstall

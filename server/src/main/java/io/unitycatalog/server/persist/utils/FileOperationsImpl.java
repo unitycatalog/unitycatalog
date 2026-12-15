@@ -8,6 +8,7 @@ import io.unitycatalog.server.model.ExternalLocationSettings;
 import io.unitycatalog.server.model.GcpOauthToken;
 import io.unitycatalog.server.model.S3CompatibleSettings;
 import io.unitycatalog.server.model.TemporaryCredentials;
+import io.unitycatalog.server.persist.utils.ExternalLocationUtils.LocationCredential;
 import io.unitycatalog.server.service.credential.CredentialContext;
 import io.unitycatalog.server.service.credential.CredentialUse;
 import io.unitycatalog.server.service.credential.StorageCredentialVendor;
@@ -77,6 +78,26 @@ public class FileOperationsImpl implements FileOperations {
   // TODO: Cache fileIOs
   @Override
   public FileIO getFileIO(NormalizedURL rootPath, Set<CredentialContext.Privilege> privileges) {
+    return createFileIO(
+        rootPath, () -> serverFileIOConfig(rootPath, privileges, CredentialUse.SERVER));
+  }
+
+  @Override
+  public FileIO getFileIO(
+      NormalizedURL rootPath,
+      Set<CredentialContext.Privilege> privileges,
+      Optional<LocationCredential> credential) {
+    return createFileIO(
+        rootPath,
+        () ->
+            toFileIOConfig(
+                rootPath,
+                storageCredentialVendor.vendCredential(
+                    rootPath, privileges, CredentialUse.SERVER, credential),
+                Optional.empty()));
+  }
+
+  private FileIO createFileIO(NormalizedURL rootPath, Supplier<Map<String, String>> config) {
     return switch (UriScheme.fromURI(rootPath.toUri())) {
       // Local paths are served by SimpleLocalFileIO (backed by java.nio + iceberg-core). We
       // deliberately do NOT route these through ResolvingFileIO: it resolves the file:// scheme to
@@ -86,7 +107,7 @@ public class FileOperationsImpl implements FileOperations {
       case FILE, NULL -> new SimpleLocalFileIO(Paths.get(rootPath.toUri()));
       case S3, GS, ABFS, ABFSS -> {
         ResolvingFileIO fileio = new ResolvingFileIO();
-        fileio.initialize(serverFileIOConfig(rootPath, privileges, CredentialUse.SERVER));
+        fileio.initialize(config.get());
         yield fileio;
       }
     };
@@ -136,6 +157,20 @@ public class FileOperationsImpl implements FileOperations {
         path,
         storageCredentialVendor.vendCredential(path, privileges, CredentialUse.CLIENT),
         credentialsEndpoint);
+  }
+
+  @Override
+  public Map<String, String> getFileIOConfig(
+      NormalizedURL path,
+      Set<CredentialContext.Privilege> privileges,
+      Optional<String> credentialsEndpoint,
+      Optional<LocationCredential> credential) {
+    TemporaryCredentials vended =
+        storageCredentialVendor.vendCredential(path, privileges, CredentialUse.CLIENT, credential);
+    UriScheme scheme = UriScheme.fromURI(path.toUri());
+    return scheme == UriScheme.FILE || scheme == UriScheme.NULL
+        ? Map.of()
+        : toFileIOConfig(path, vended, credentialsEndpoint);
   }
 
   /** The FileIO config for credentials the server uses itself, labeled with their purpose. */
@@ -229,7 +264,7 @@ public class FileOperationsImpl implements FileOperations {
           Optional.ofNullable(s3Compatible.get().getRegion())
               .orElse(S3BucketRegions.DEFAULT_S3_COMPATIBLE_REGION));
     } else {
-      config.put(AwsClientProperties.CLIENT_REGION, getRegion(path.getStorageBase()));
+      config.put(AwsClientProperties.CLIENT_REGION, getRegion(path));
     }
     // Iceberg's refreshing credentials provider requires a session token, so a vended key pair goes
     // without its lifetime and the refresh endpoint, and an Iceberg client keeps it until the table
@@ -247,17 +282,16 @@ public class FileOperationsImpl implements FileOperations {
   }
 
   /**
-   * The configured region of an AWS bucket, otherwise the region it reports.
+   * The configured region of the AWS bucket of {@code path}, otherwise the region it reports.
    *
-   * @throws BaseException {@code FAILED_PRECONDITION} if the region cannot be determined, or {@code
-   *     INTERNAL} if the lookup failed transiently (retriable); see {@link
-   *     S3BucketRegions#getAwsRegion}
+   * @throws BaseException {@code INVALID_ARGUMENT} if {@code path} has no valid bucket name, which
+   *     is checked as written: {@link NormalizedURL#getStorageBase()} decodes escapes; {@code
+   *     FAILED_PRECONDITION} if the region cannot be determined, or {@code INTERNAL} if the lookup
+   *     failed transiently (retriable); see {@link S3BucketRegions#getAwsRegion}
    */
-  private String getRegion(NormalizedURL storageBase) {
-    String configured = configuredS3Regions.get(storageBase);
-    // getAuthority(), not getHost(): a valid bucket name is not always a valid host name.
-    return configured != null
-        ? configured
-        : s3BucketRegions.getAwsRegion(storageBase.toUri().getAuthority());
+  private String getRegion(NormalizedURL path) {
+    String bucket = path.getS3Bucket();
+    String configured = configuredS3Regions.get(NormalizedURL.from("s3://" + bucket));
+    return configured != null ? configured : s3BucketRegions.getAwsRegion(bucket);
   }
 }

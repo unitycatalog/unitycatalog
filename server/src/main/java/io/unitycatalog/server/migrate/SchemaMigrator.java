@@ -12,6 +12,8 @@ import java.io.UncheckedIOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
 import java.sql.Connection;
 import java.sql.DatabaseMetaData;
 import java.sql.PreparedStatement;
@@ -22,6 +24,7 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.HexFormat;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -42,24 +45,25 @@ import org.flywaydb.core.api.MigrationInfo;
 import org.flywaydb.core.api.MigrationInfoService;
 import org.flywaydb.core.api.MigrationVersion;
 import org.flywaydb.core.api.configuration.FluentConfiguration;
+import org.flywaydb.core.api.migration.JavaMigration;
 import org.flywaydb.core.api.output.MigrateResult;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 /**
- * Upgrades Unity Catalog's database schema with the steps of {@code db/migration/<database>}: sets
- * up an empty database, adopts a database of the baseline release (recording step 1 without running
- * it) or of a later step (recording the steps up to it without running them) and applies the
- * pending steps, checking the schema against the steps' effect files ({@code
- * schema-effects/<database>}) before each step and at the end. Each {@link #upgradeSchema()} holds
- * a {@link RunLock} from classifying the database to the last step: on H2, one that holds within
- * this process.
+ * Upgrades one {@link SchemaTrack} of the database schema, Unity Catalog's by default, with the
+ * track's steps (for Unity Catalog's, {@code db/migration/<database>}): sets up an empty database,
+ * adopts a database of the baseline release (recording step 1 without running it) or of a later
+ * step (recording the steps up to it without running them) and applies the pending steps, checking
+ * the track's tables against the steps' effect files ({@code schema-effects/<database>} for Unity
+ * Catalog's) before each step and at the end. Each {@link #upgradeSchema()} holds a {@link RunLock}
+ * from classifying the database to the last step: on H2, one that holds within this process.
  */
 public final class SchemaMigrator implements AutoCloseable {
 
   /** What a database holds, compared with the schema steps of this build. */
   enum SchemaState {
-    /** None of Unity Catalog's tables (names starting with {@code uc_}), but maybe others. */
+    /** None of the track's tables (for Unity Catalog's, names starting with {@code uc_}). */
     EMPTY,
     /** Every step of this build is applied. */
     CURRENT,
@@ -68,10 +72,10 @@ public final class SchemaMigrator implements AutoCloseable {
     /** A step newer than this build is applied: the database belongs to a newer release. */
     AHEAD,
     /**
-     * Unity Catalog's tables without Flyway's history, such as a database a server set up when it
+     * The track's tables without its schema history, such as a database a server set up when it
      * started.
      */
-    UNVERSIONED_UC
+    UNVERSIONED
   }
 
   /** The databases Unity Catalog's schema steps exist for; each has its folder of steps. */
@@ -88,12 +92,15 @@ public final class SchemaMigrator implements AutoCloseable {
      * @throws IllegalArgumentException for any other database
      */
     static DatabaseKind of(DataSource dataSource) {
-      String product;
       try (Connection connection = dataSource.getConnection()) {
-        product = connection.getMetaData().getDatabaseProductName();
+        return of(connection);
       } catch (SQLException e) {
         throw new IllegalStateException("Could not connect to the database: " + e.getMessage(), e);
       }
+    }
+
+    static DatabaseKind of(Connection connection) throws SQLException {
+      String product = connection.getMetaData().getDatabaseProductName();
       return switch (product) {
         case "H2" -> H2;
         case "PostgreSQL" -> POSTGRESQL;
@@ -115,7 +122,6 @@ public final class SchemaMigrator implements AutoCloseable {
           "(?i)create\\s+(?:unique\\s+)?index\\s+(?:if\\s+not\\s+exists\\s+)?(\\w+)\\s+on\\s+(\\w+)");
 
   private static final Logger LOGGER = LoggerFactory.getLogger(SchemaMigrator.class);
-  private static final String HISTORY_TABLE = "uc_schema_history";
 
   /**
    * The release whose databases are adopted as version 1: one without schema history whose schema
@@ -138,6 +144,7 @@ public final class SchemaMigrator implements AutoCloseable {
 
   private final DataSource dataSource;
   private final DatabaseKind kind;
+  private final SchemaTrack track;
   private final String[] locations;
   private final HikariDataSource ownedPool; // null: the caller's pool
 
@@ -146,6 +153,12 @@ public final class SchemaMigrator implements AutoCloseable {
    * #close()} closes. The server's pool can then be any size.
    */
   public static SchemaMigrator fromHibernateProperties(Properties hibernateProperties) {
+    return fromHibernateProperties(hibernateProperties, SchemaTrack.UNITY_CATALOG);
+  }
+
+  /** {@link #fromHibernateProperties(Properties)} for {@code track}'s steps. */
+  public static SchemaMigrator fromHibernateProperties(
+      Properties hibernateProperties, SchemaTrack track) {
     HibernateConfigurator.requireSchemaFromConnection(hibernateProperties);
     HikariConfig config = HibernateConfigurator.hikariConfig(hibernateProperties);
     refuseH2ServerMode(config);
@@ -154,7 +167,7 @@ public final class SchemaMigrator implements AutoCloseable {
     config.setPoolName("schema-migrator");
     HikariDataSource pool = new HikariDataSource(config);
     try {
-      return new SchemaMigrator(pool, DatabaseKind.of(pool), List.of(), pool);
+      return new SchemaMigrator(pool, DatabaseKind.of(pool), track, List.of(), pool);
     } catch (RuntimeException e) {
       pool.close();
       throw e;
@@ -190,25 +203,29 @@ public final class SchemaMigrator implements AutoCloseable {
       if (!upgrade) {
         openH2OnlyIfItExists(hibernateProperties);
       }
-      try (SchemaMigrator migrator = fromHibernateProperties(hibernateProperties)) {
-        if (migrator.isInMemory()) {
-          // The server sets it up when it starts, so an upgrade has nothing to do and succeeds, as
-          // in a deployment that runs the upgrade before every start. A check has nothing to
-          // report on a database that does not exist yet, and so fails.
-          String message =
-              "The database is in memory: the server sets it up itself when it starts, so there is"
-                  + " nothing to "
-                  + (upgrade ? "upgrade." : "check.");
-          out.println(message);
-          return upgrade ? 0 : 1;
+      // Unity Catalog's track first. An upgrade stops at the first track it can't bring up to date,
+      // so a later one is upgraded only on top of the earlier ones; a check reports every track.
+      List<SchemaTrack> tracks = SchemaTrack.enabled(serverProperties.isOpenSharingEnabled());
+      int exitCode = 0;
+      for (SchemaTrack track : tracks) {
+        if (tracks.size() > 1) {
+          out.println(track.displayName() + "'s schema:");
         }
-        if (!upgrade) {
-          return migrator.checkSchema(out);
+        int trackExitCode;
+        boolean inMemory;
+        try (SchemaMigrator migrator = fromHibernateProperties(hibernateProperties, track)) {
+          inMemory = migrator.isInMemory();
+          trackExitCode = runCommand(migrator, upgrade, out);
         }
-        migrator.upgradeSchema();
-        out.println("The database schema is at version " + migrator.latestVersion() + ".");
-        return 0;
+        // An in-memory database is the same for every track.
+        if (inMemory || (upgrade && trackExitCode != 0)) {
+          return trackExitCode;
+        }
+        if (exitCode == 0) {
+          exitCode = trackExitCode;
+        }
       }
+      return exitCode;
     } catch (RuntimeException e) {
       LOGGER.error("{} failed", command, e);
       out.println(
@@ -220,6 +237,26 @@ public final class SchemaMigrator implements AutoCloseable {
               : e.getMessage());
       return 1;
     }
+  }
+
+  /** {@link #runCommand(boolean, Path, PrintStream)} on one track. */
+  private static int runCommand(SchemaMigrator migrator, boolean upgrade, PrintStream out) {
+    if (migrator.isInMemory()) {
+      // The server sets it up when it starts, so an upgrade has nothing to do and succeeds, as in a
+      // deployment that runs the upgrade before every start. A check has nothing to report on a
+      // database that does not exist yet, and so fails.
+      out.println(
+          "The database is in memory: the server sets it up itself when it starts, so there is"
+              + " nothing to "
+              + (upgrade ? "upgrade." : "check."));
+      return upgrade ? 0 : 1;
+    }
+    if (!upgrade) {
+      return migrator.checkSchema(out);
+    }
+    migrator.upgradeSchema();
+    out.println("The database schema is at version " + migrator.latestVersion() + ".");
+    return 0;
   }
 
   /**
@@ -393,26 +430,36 @@ public final class SchemaMigrator implements AutoCloseable {
         && Set.of("1", "t", "y", "yes", "true").contains(value.trim().toLowerCase(Locale.ROOT));
   }
 
-  /** Applies this release's steps to {@code dataSource}; closing it stays with the caller. */
+  /**
+   * Applies this release's Unity Catalog steps to {@code dataSource}; closing it stays with the
+   * caller.
+   */
   public SchemaMigrator(DataSource dataSource) {
-    this(dataSource, List.of());
+    this(dataSource, SchemaTrack.UNITY_CATALOG);
+  }
+
+  /** Applies this release's steps of {@code track} to {@code dataSource}. */
+  public SchemaMigrator(DataSource dataSource, SchemaTrack track) {
+    this(dataSource, DatabaseKind.of(dataSource), track, List.of(), null);
   }
 
   /** Also applies the steps in {@code extraLocations} (tests' own steps). */
   SchemaMigrator(DataSource dataSource, List<String> extraLocations) {
-    this(dataSource, DatabaseKind.of(dataSource), extraLocations, null);
+    this(dataSource, DatabaseKind.of(dataSource), SchemaTrack.UNITY_CATALOG, extraLocations, null);
   }
 
   private SchemaMigrator(
       DataSource dataSource,
       DatabaseKind kind,
+      SchemaTrack track,
       List<String> extraLocations,
       HikariDataSource ownedPool) {
-    requireCurrentSchema(dataSource, kind);
+    requireCurrentSchema(dataSource, kind, track);
     this.dataSource = dataSource;
     this.kind = kind;
+    this.track = track;
     List<String> locations = new ArrayList<>();
-    locations.add("classpath:db/migration/" + kind.folder());
+    locations.add("classpath:" + track.stepsFolder() + "/" + kind.folder());
     locations.addAll(extraLocations);
     this.locations = locations.toArray(String[]::new);
     this.ownedPool = ownedPool;
@@ -422,7 +469,8 @@ public final class SchemaMigrator implements AutoCloseable {
    * On PostgreSQL, a connection whose search_path names no existing schema has no current schema,
    * and a table search without a schema reads every schema.
    */
-  private static void requireCurrentSchema(DataSource dataSource, DatabaseKind kind) {
+  private static void requireCurrentSchema(
+      DataSource dataSource, DatabaseKind kind, SchemaTrack track) {
     if (kind != DatabaseKind.POSTGRESQL) {
       return;
     }
@@ -434,16 +482,19 @@ public final class SchemaMigrator implements AutoCloseable {
                 + " existing schema.");
       }
       // Unqualified names resolve through the whole search_path, so tables that a step creates in
-      // a current schema without Unity Catalog tables would hide those in a later schema.
-      String later = laterSchemaWithUcTables(connection);
+      // a current schema without the track's tables would hide those in a later schema.
+      String later = laterSchemaWithTrackTables(connection, track);
       if (later != null) {
         throw new IllegalStateException(
-            "Unity Catalog tables are in schema "
+            track.displayName()
+                + " tables are in schema "
                 + later
                 + ", which the search_path reaches after the current schema "
                 + schema
                 + ", so tables that the steps create there would hide them: set currentSchema in"
-                + " the JDBC URL to the schema that holds the Unity Catalog tables to use.");
+                + " the JDBC URL to the schema that holds the "
+                + track.displayName()
+                + " tables to use.");
       }
     } catch (SQLException e) {
       throw new IllegalStateException("Could not connect to the database: " + e.getMessage(), e);
@@ -451,13 +502,16 @@ public final class SchemaMigrator implements AutoCloseable {
   }
 
   /**
-   * When the current schema has no {@code uc_*} tables (its schema history alone does not count), a
-   * later schema on the search_path that has them; otherwise {@code null}.
+   * When the current schema has none of {@code track}'s tables (its schema history alone does not
+   * count), a later schema on the search_path that has them; otherwise {@code null}.
    */
-  private static String laterSchemaWithUcTables(Connection connection) throws SQLException {
+  private static String laterSchemaWithTrackTables(Connection connection, SchemaTrack track)
+      throws SQLException {
     String ucTables =
         "SELECT n.nspname FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace"
-            + " WHERE c.relkind IN ('r', 'p') AND c.relname LIKE 'uc\\_%'";
+            + " WHERE c.relkind IN ('r', 'p') AND c.relname LIKE '"
+            + track.tablePrefix().replace("_", "\\_")
+            + "%'";
     try (Statement statement = connection.createStatement();
         ResultSet rs =
             statement.executeQuery(
@@ -467,11 +521,19 @@ public final class SchemaMigrator implements AutoCloseable {
                     + " AND NOT EXISTS ("
                     + ucTables
                     + " AND n.nspname = current_schema() AND c.relname <> '"
-                    + HISTORY_TABLE
+                    + track.historyTable()
                     + "')"
                     + " ORDER BY n.nspname LIMIT 1")) {
       return rs.next() ? rs.getString(1) : null;
     }
+  }
+
+  /**
+   * Unity Catalog's migration steps written in Java, which need runtime catalog lookups (e.g.
+   * dropping unnamed CHECKs).
+   */
+  public static JavaMigration[] javaMigrations() {
+    return SchemaTrack.UNITY_CATALOG.javaMigrations();
   }
 
   /** This build's Flyway configuration; tests add callbacks to it. */
@@ -479,7 +541,8 @@ public final class SchemaMigrator implements AutoCloseable {
     return Flyway.configure()
         .dataSource(dataSource)
         .locations(locations)
-        .table(HISTORY_TABLE)
+        .javaMigrations(track.javaMigrations())
+        .table(track.historyTable())
         .failOnMissingLocations(true)
         .validateMigrationNaming(true);
   }
@@ -518,7 +581,7 @@ public final class SchemaMigrator implements AutoCloseable {
           });
       int changed = 0;
       for (String step : pendingSteps()) {
-        SchemaSnapshot schema = SchemaSnapshot.of(dataSource);
+        SchemaSnapshot schema = SchemaSnapshot.of(dataSource, track);
         boolean record = adopted || !runs(step, schema);
         // Only once the schema check passed, so that a run that refuses leaves the history as is.
         deleteFailedRecord(step);
@@ -627,18 +690,31 @@ public final class SchemaMigrator implements AutoCloseable {
     refuseIfUnsupported(state);
     if (state == SchemaState.EMPTY) {
       throw new IllegalStateException(
-          "The database has no Unity Catalog schema yet. Set it up with bin/start-uc-server"
-              + " --upgrade-schema, then start the server.");
+          "The database has no "
+              + track.displayName()
+              + " schema yet"
+              + track.requiredBy()
+              + ". Set it up with bin/start-uc-server --upgrade-schema, then start the server.");
     }
     if (state != SchemaState.CURRENT) {
       String recorded = recordedVersion();
       throw new IllegalStateException(
-          "The database schema is at version "
+          "The database's "
+              + track.displayName()
+              + " schema is at version "
               + (recorded == null ? "none" : recorded)
               + ", and this release needs version "
               + latestVersion()
               + ". Stop every server of the previous release, run bin/start-uc-server"
-              + " --upgrade-schema with this release, then start the server.");
+              + " --upgrade-schema with this release, then start the server."
+              + (state == SchemaState.UNVERSIONED
+                  ? " The database has "
+                      + track.tablePrefix()
+                      + "* tables but no "
+                      + track.historyTable()
+                      + ": bin/start-uc-server --check-schema shows what the upgrade would do with"
+                      + " them."
+                  : ""));
     }
     requireValidHistory(false);
     requireLastStepsSchema(", then start the server");
@@ -695,7 +771,7 @@ public final class SchemaMigrator implements AutoCloseable {
       return false;
     }
     if (previous.equals(EMPTY_BASELINE_VERSION)
-        && tableNamesLowerCase().contains(HISTORY_TABLE)
+        && tableNamesLowerCase().contains(track.historyTable())
         && isLeftByAStoppedRun(step, schema, after)) {
       return true;
     }
@@ -717,7 +793,8 @@ public final class SchemaMigrator implements AutoCloseable {
             + differences(schema, expected(nearer))
             + "\nRepair these differences (see docs/server/upgrades.md) or restore the backup,"
             + " then run bin/start-uc-server --upgrade-schema again."
-            + (tableNamesLowerCase().contains(HISTORY_TABLE)
+            + (track != SchemaTrack.UNITY_CATALOG
+                    || tableNamesLowerCase().contains(track.historyTable())
                 ? ""
                 : " A database from a release before "
                     + ADOPTED_RELEASE
@@ -768,7 +845,10 @@ public final class SchemaMigrator implements AutoCloseable {
     return indexes;
   }
 
-  /** The text of {@code step}'s script, from the first of the step locations that has it. */
+  /**
+   * The text of {@code step}'s SQL script, from the first of the step locations that has it, or an
+   * empty string for a Java migration step.
+   */
   private String stepScript(String step) {
     String script =
         resolvedSteps(flyway().load().info()).stream()
@@ -776,6 +856,9 @@ public final class SchemaMigrator implements AutoCloseable {
             .map(MigrationInfo::getScript)
             .findFirst()
             .orElseThrow();
+    if (!script.endsWith(".sql")) {
+      return "";
+    }
     for (String location : locations) {
       String path = location.replaceFirst("^classpath:", "") + "/" + script;
       try (InputStream in = SchemaMigrator.class.getClassLoader().getResourceAsStream(path)) {
@@ -790,6 +873,9 @@ public final class SchemaMigrator implements AutoCloseable {
   }
 
   private static final Pattern CONSTRAINT = Pattern.compile("(?i)\\bconstraint\\s+(\\w+)");
+
+  private static final Pattern NAMED_CHECK_CONSTRAINT =
+      Pattern.compile("(?i)\\bconstraint\\s+(\\w+)\\s+check\\b");
 
   private static final Pattern DROP_CONSTRAINT =
       Pattern.compile("(?i)\\bdrop\\s+constraint\\s+(if\\s+exists\\s+)?(\\w+)");
@@ -817,14 +903,28 @@ public final class SchemaMigrator implements AutoCloseable {
    */
   private SchemaSnapshot simulate(
       List<String> pending, boolean adopted, BiConsumer<String, Boolean> onStep) {
-    SchemaSnapshot schema = SchemaSnapshot.of(dataSource);
+    SchemaSnapshot schema = SchemaSnapshot.of(dataSource, track);
     Set<String> available = pending.isEmpty() ? new HashSet<>() : constraintKeys();
+    Set<String> mysqlCheckConstraints =
+        pending.isEmpty() || kind != DatabaseKind.MYSQL
+            ? new HashSet<>()
+            : mysqlCheckConstraintKeys();
+    Set<String> existingTables = pending.isEmpty() ? Set.of() : tableNamesLowerCase();
     Set<String> checkedTables = new HashSet<>();
     for (String step : pending) {
       boolean runs = !adopted && runs(step, schema);
       onStep.accept(step, runs);
       if (!runs) {
         continue; // its change is already in the database, and so are its names
+      }
+      for (JavaMigration migration : track.javaMigrations()) {
+        if (migration instanceof DropRangeCheckMigration drop
+            && step.equals(migration.getVersion().getVersion())
+            && existingTables.contains(drop.table())) {
+          String droppedKey = constraintKey(drop.table(), drop.verifySingleMatch(dataSource, kind));
+          available.remove(droppedKey);
+          mysqlCheckConstraints.remove(droppedKey);
+        }
       }
       // One entry per statement (a step's statements do not contain a semicolon otherwise).
       String[] statements = stepScript(step).replaceAll("(?m)--.*$", "").split(";");
@@ -868,11 +968,45 @@ public final class SchemaMigrator implements AutoCloseable {
           .filter(e -> e.startsWith("check "))
           .forEach(e -> checkedTables.add(e.split(" ")[1].toLowerCase(Locale.ROOT)));
       available.removeAll(dropped);
+      mysqlCheckConstraints.removeAll(dropped);
       for (String statement : statements) {
         String table = statementTable(statement);
-        Matcher created = CONSTRAINT.matcher(DROP_CONSTRAINT.matcher(statement).replaceAll(""));
+        boolean alterTable = statement.trim().regionMatches(true, 0, "ALTER TABLE", 0, 11);
+        String stripped = DROP_CONSTRAINT.matcher(statement).replaceAll("");
+        Set<String> createdChecks = new HashSet<>();
+        Matcher checkMatcher = NAMED_CHECK_CONSTRAINT.matcher(stripped);
+        while (checkMatcher.find()) {
+          createdChecks.add(checkMatcher.group(1).toLowerCase(Locale.ROOT));
+        }
+        Matcher created = CONSTRAINT.matcher(stripped);
         while (created.find()) {
-          available.add(constraintKey(table, created.group(1)));
+          String name = created.group(1).toLowerCase(Locale.ROOT);
+          boolean isCheck = createdChecks.contains(name);
+          String key = constraintKey(table, name);
+          String holder =
+              alterTable
+                  ? existingConstraintHolder(available, mysqlCheckConstraints, table, name, isCheck)
+                  : null;
+          if (holder != null) {
+            String conflict =
+                holder.equals(table.toLowerCase(Locale.ROOT))
+                    ? ", which already has a constraint of that name."
+                    : ", but table " + holder + " already has a constraint of that name.";
+            throw new IllegalStateException(
+                "Schema step "
+                    + step
+                    + " creates the constraint "
+                    + name
+                    + " on table "
+                    + table
+                    + conflict
+                    + " Rename the existing constraint, or restore the backup, then run the command"
+                    + " again.");
+          }
+          available.add(key);
+          if (isCheck && kind == DatabaseKind.MYSQL) {
+            mysqlCheckConstraints.add(key);
+          }
         }
       }
       schema = after;
@@ -884,6 +1018,34 @@ public final class SchemaMigrator implements AutoCloseable {
   private static String statementTable(String statement) {
     Matcher m = STATEMENT_TABLE.matcher(statement);
     return m.find() ? m.group(1) : "";
+  }
+
+  /**
+   * Returns the lower-case owning table name if {@code name} is already taken according to this
+   * database's constraint namespace (per-table on PostgreSQL, schema-wide on H2, and schema-wide
+   * among CHECK constraints on MySQL), or {@code null} when free.
+   */
+  private String existingConstraintHolder(
+      Set<String> available,
+      Set<String> mysqlCheckConstraints,
+      String table,
+      String name,
+      boolean isCheck) {
+    String lowerTable = table.toLowerCase(Locale.ROOT);
+    if (available.contains(constraintKey(lowerTable, name))) {
+      return lowerTable;
+    }
+    if (kind == DatabaseKind.POSTGRESQL || (kind == DatabaseKind.MYSQL && !isCheck)) {
+      return null;
+    }
+    Set<String> scope = kind == DatabaseKind.MYSQL ? mysqlCheckConstraints : available;
+    String suffix = "." + name.toLowerCase(Locale.ROOT);
+    return scope.stream()
+        .filter(k -> k.endsWith(suffix))
+        .map(k -> k.substring(0, k.indexOf('.')))
+        .sorted()
+        .findFirst()
+        .orElse(null);
   }
 
   /** The constraints in the database's schema, as {@link #constraintKey}s. */
@@ -901,6 +1063,17 @@ public final class SchemaMigrator implements AutoCloseable {
               "SELECT TABLE_NAME, CONSTRAINT_NAME FROM information_schema.TABLE_CONSTRAINTS"
                   + " WHERE CONSTRAINT_SCHEMA = DATABASE()";
         };
+    return queryConstraintKeys(sql);
+  }
+
+  /** MySQL CHECK constraints in the database's schema, as {@link #constraintKey}s. */
+  private Set<String> mysqlCheckConstraintKeys() {
+    return queryConstraintKeys(
+        "SELECT TABLE_NAME, CONSTRAINT_NAME FROM information_schema.TABLE_CONSTRAINTS"
+            + " WHERE CONSTRAINT_SCHEMA = DATABASE() AND CONSTRAINT_TYPE = 'CHECK'");
+  }
+
+  private Set<String> queryConstraintKeys(String sql) {
     Set<String> keys = new HashSet<>();
     try (Connection connection = dataSource.getConnection();
         Statement statement = connection.createStatement();
@@ -916,11 +1089,11 @@ public final class SchemaMigrator implements AutoCloseable {
 
   /**
    * Refuses when a name that pending {@code step} gives an index or a constraint is taken by an
-   * object that is not Unity Catalog's (not on a {@code uc_*} table): the step would then skip
-   * creating its index, as it creates indexes only if they don't exist, or fail part way. The names
-   * that clash are those the database shares between tables: H2's index names and constraint names
-   * in a schema, PostgreSQL's names of the schema's tables, views, sequences and indexes, and
-   * MySQL's foreign key names in a database.
+   * object that is not the track's (not on one of its tables): the step would then skip creating
+   * its index, as it creates indexes only if they don't exist, or fail part way. The names that
+   * clash are those the database shares between tables: H2's index names and constraint names in a
+   * schema, PostgreSQL's names of the schema's tables, views, sequences and indexes, and MySQL's
+   * foreign key and CHECK constraint names in a database.
    */
   private void refuseTakenNames(String step) {
     Set<String> added = new HashSet<>(expected(step).entries());
@@ -929,10 +1102,18 @@ public final class SchemaMigrator implements AutoCloseable {
     Set<String> indexes = namesOf(added, "index ");
     Set<String> foreignKeys = namesOf(added, "fk ");
     Set<String> constraints = new HashSet<>();
-    Matcher m = CONSTRAINT.matcher(stepScript(step));
+    String script = stepScript(step);
+    Matcher m = CONSTRAINT.matcher(script);
     while (m.find()) {
       constraints.add(m.group(1).toLowerCase(Locale.ROOT));
     }
+    Set<String> checkConstraints = new HashSet<>();
+    Matcher checkMatcher = NAMED_CHECK_CONSTRAINT.matcher(script);
+    while (checkMatcher.find()) {
+      checkConstraints.add(checkMatcher.group(1).toLowerCase(Locale.ROOT));
+    }
+    // The tables the schema check reads.
+    Set<String> schemaTables = tableNamesLowerCase();
     String sql =
         switch (kind) {
           case H2 ->
@@ -960,6 +1141,9 @@ public final class SchemaMigrator implements AutoCloseable {
               "SELECT 'foreign key', CONSTRAINT_NAME, TABLE_NAME"
                   + " FROM information_schema.TABLE_CONSTRAINTS"
                   + " WHERE CONSTRAINT_SCHEMA = DATABASE() AND CONSTRAINT_TYPE = 'FOREIGN KEY'"
+                  + " UNION ALL SELECT 'check constraint', CONSTRAINT_NAME, TABLE_NAME"
+                  + " FROM information_schema.TABLE_CONSTRAINTS"
+                  + " WHERE CONSTRAINT_SCHEMA = DATABASE() AND CONSTRAINT_TYPE = 'CHECK'"
                   + " UNION ALL SELECT 'view', TABLE_NAME, NULL FROM information_schema.TABLES"
                   + " WHERE TABLE_SCHEMA = DATABASE() AND TABLE_TYPE = 'VIEW'";
         };
@@ -970,11 +1154,12 @@ public final class SchemaMigrator implements AutoCloseable {
         String holder = rs.getString(1);
         String name = rs.getString(2).toLowerCase(Locale.ROOT);
         String table = rs.getString(3);
-        // Unity Catalog's only: a uc_* table, or an index or constraint on one. A view or a
-        // sequence has no owning table and is never skipped.
+        // The track's only: one of its tables, or an index or constraint on one. A view or a
+        // sequence has no owning table and is never skipped, and neither is an object on a table
+        // that the schema check doesn't read, such as a partitioned table on PostgreSQL.
         String owner = table != null ? table : holder.equals("table") ? name : "";
-        if (owner.toLowerCase(Locale.ROOT).startsWith("uc_")) {
-          continue; // Unity Catalog's own: the schema check covers it
+        if (track.isSchemaTable(owner) && schemaTables.contains(owner.toLowerCase(Locale.ROOT))) {
+          continue; // the track's own: the schema check covers it
         }
         boolean taken =
             switch (kind) {
@@ -989,7 +1174,11 @@ public final class SchemaMigrator implements AutoCloseable {
                   holder.equals("type")
                       ? tables.contains(name)
                       : indexes.contains(name) || tables.contains(name);
-              case MYSQL -> (holder.equals("view") ? tables : foreignKeys).contains(name);
+              case MYSQL ->
+                  (holder.equals("view")
+                          ? tables
+                          : holder.equals("check constraint") ? checkConstraints : foreignKeys)
+                      .contains(name);
             };
         if (taken) {
           throw new IllegalStateException(
@@ -1004,8 +1193,13 @@ public final class SchemaMigrator implements AutoCloseable {
                   + (table == null ? "" : " on table " + table.toLowerCase(Locale.ROOT))
                   + " already has that name"
                   + (kind == DatabaseKind.MYSQL ? " in the database" : " in the schema")
-                  + ", which is not Unity Catalog's. Rename it, or give Unity Catalog a schema of"
-                  + " its own, then run the command again.");
+                  + ", which is not "
+                  + track.displayName()
+                  + "'s. Rename it"
+                  + (SchemaTrack.isAnyTracksTable(owner)
+                      ? ""
+                      : ", or give Unity Catalog a schema of its own")
+                  + ", then run the command again.");
         }
       }
     } catch (SQLException e) {
@@ -1026,16 +1220,15 @@ public final class SchemaMigrator implements AutoCloseable {
    * Whether the database has no applied step in its schema history (no history table, an empty one,
    * or one holding only Flyway's baseline row, as a run leaves that stopped before step 1's record)
    * and the schema of this build's last step, exactly: what Hibernate's update builds from the
-   * entities on a new database, with a {@code uc_*} table other than the history table. Every step
-   * is then recorded without running.
+   * entities on a new database, with one of the track's tables. Every step is then recorded without
+   * running.
    */
   private boolean hasLastStepsSchemaWithoutHistory() {
     String recorded = recordedVersion();
     boolean noAppliedStep = recorded == null || recorded.equals(EMPTY_BASELINE_VERSION);
     return noAppliedStep
-        && tableNamesLowerCase().stream()
-            .anyMatch(t -> t.startsWith("uc_") && !t.equals(HISTORY_TABLE))
-        && SchemaSnapshot.of(dataSource).equals(expected(latestVersion()));
+        && tableNamesLowerCase().stream().anyMatch(track::isSchemaTable)
+        && SchemaSnapshot.of(dataSource, track).equals(expected(latestVersion()));
   }
 
   /** The step before {@code step} in this build, {@value #EMPTY_BASELINE_VERSION} for the first. */
@@ -1053,7 +1246,8 @@ public final class SchemaMigrator implements AutoCloseable {
   /** This build's steps after the recorded version. */
   private List<String> pendingSteps() {
     MigrationInfoService info = flyway().load().info();
-    String recorded = tableNamesLowerCase().contains(HISTORY_TABLE) ? recordedVersion(info) : null;
+    String recorded =
+        tableNamesLowerCase().contains(track.historyTable()) ? recordedVersion(info) : null;
     return stepVersions(info).stream()
         .filter(
             step ->
@@ -1070,7 +1264,7 @@ public final class SchemaMigrator implements AutoCloseable {
    * checksums.
    */
   private void deleteFailedRecord(String step) {
-    if (!tableNamesLowerCase().contains(HISTORY_TABLE)) {
+    if (!tableNamesLowerCase().contains(track.historyTable())) {
       return;
     }
     Connection connection = null;
@@ -1085,7 +1279,7 @@ public final class SchemaMigrator implements AutoCloseable {
       try (PreparedStatement delete =
           connection.prepareStatement(
               "DELETE FROM %1$s%2$s%1$s WHERE %1$ssuccess%1$s = false AND %1$sversion%1$s = ?"
-                  .formatted(q, HISTORY_TABLE))) {
+                  .formatted(q, track.historyTable()))) {
         delete.setString(1, step);
         if (delete.executeUpdate() > 0) {
           LOGGER.info("Deleted the record of failed schema step {}; it is tried again", step);
@@ -1114,7 +1308,7 @@ public final class SchemaMigrator implements AutoCloseable {
    * changed, and a fix for a failed step ships as a new step.
    */
   private void requireValidHistory(boolean upgrading) {
-    if (!tableNamesLowerCase().contains(HISTORY_TABLE)) {
+    if (!tableNamesLowerCase().contains(track.historyTable())) {
       return;
     }
     FluentConfiguration configuration = flyway();
@@ -1167,7 +1361,7 @@ public final class SchemaMigrator implements AutoCloseable {
    */
   SchemaState state() {
     Set<String> tables = tableNamesLowerCase();
-    if (tables.contains(HISTORY_TABLE)) {
+    if (tables.contains(track.historyTable())) {
       String recorded = recordedVersion();
       if (recorded == null) {
         return SchemaState.PENDING;
@@ -1181,8 +1375,8 @@ public final class SchemaMigrator implements AutoCloseable {
       return cmp > 0 ? SchemaState.AHEAD : SchemaState.PENDING;
     }
     // Other tables (Casbin's, another application's) don't count: the steps run alongside them.
-    return tables.stream().anyMatch(t -> t.startsWith("uc_"))
-        ? SchemaState.UNVERSIONED_UC
+    return tables.stream().anyMatch(track::isSchemaTable)
+        ? SchemaState.UNVERSIONED
         : SchemaState.EMPTY;
   }
 
@@ -1191,7 +1385,7 @@ public final class SchemaMigrator implements AutoCloseable {
    * that failed does not count; Flyway's own {@code current()} counts it.
    */
   String recordedVersion() {
-    if (!tableNamesLowerCase().contains(HISTORY_TABLE)) {
+    if (!tableNamesLowerCase().contains(track.historyTable())) {
       return null;
     }
     return recordedVersion(flyway().load().info());
@@ -1234,7 +1428,8 @@ public final class SchemaMigrator implements AutoCloseable {
 
   /**
    * The schema that this build's steps up to {@code version} leave, added up from their effect
-   * files {@code schema-effects/<database>/V<step>.txt}; {@link SchemaSnapshot#NONE} for version 0.
+   * files ({@code schema-effects/<database>/V<step>.txt} for Unity Catalog's); {@link
+   * SchemaSnapshot#NONE} for version 0.
    *
    * @throws IllegalStateException when an effect file is missing or does not fit
    */
@@ -1245,7 +1440,7 @@ public final class SchemaMigrator implements AutoCloseable {
       if (MigrationVersion.fromVersion(step).compareTo(upTo) > 0) {
         break;
       }
-      String path = "schema-effects/" + kind.folder() + "/V" + step + ".txt";
+      String path = track.effectsFolder() + "/" + kind.folder() + "/V" + step + ".txt";
       try (InputStream in = SchemaMigrator.class.getClassLoader().getResourceAsStream(path)) {
         if (in == null) {
           throw new IllegalStateException(
@@ -1320,7 +1515,7 @@ public final class SchemaMigrator implements AutoCloseable {
    * last step, naming the differences and then {@code then}.
    */
   private void requireLastStepsSchema(String then) {
-    SchemaSnapshot schema = SchemaSnapshot.of(dataSource);
+    SchemaSnapshot schema = SchemaSnapshot.of(dataSource, track);
     SchemaSnapshot expected = expected(latestVersion());
     if (!schema.equals(expected)) {
       throw new IllegalStateException(
@@ -1357,14 +1552,14 @@ public final class SchemaMigrator implements AutoCloseable {
     }
   }
 
-  private static final Pattern MISSING_INDEX = Pattern.compile("^missing index (uc_\\w+)\\.(\\w+)");
+  private static final Pattern MISSING_INDEX = Pattern.compile("^missing index (\\w+)\\.(\\w+)");
 
   /**
-   * For the index {@code index} missing on {@code table}: when a table that is not Unity Catalog's
-   * ({@code uc_*}) has an index of that name, the clash: "index idx on other_app, so ... could not
-   * create it on uc_x ...". {@code null} when the index is missing for another reason.
+   * For the index {@code index} missing on {@code table}: when a table that is not the track's has
+   * an index of that name, the clash: "index idx on other_app, so ... could not create it on uc_x
+   * ...". {@code null} when the index is missing for another reason.
    */
-  private static String indexClashHint(Connection connection, String index, String table)
+  private String indexClashHint(Connection connection, String index, String table)
       throws SQLException {
     DatabaseMetaData metaData = connection.getMetaData();
     List<String> others = new ArrayList<>();
@@ -1379,7 +1574,7 @@ public final class SchemaMigrator implements AutoCloseable {
       }
     }
     for (String other : others) {
-      if (!other.toLowerCase(Locale.ROOT).startsWith("uc_")
+      if (!track.isSchemaTable(other)
           && indexNames(metaData, connection, other).contains(index.toLowerCase(Locale.ROOT))) {
         return "index "
             + index
@@ -1387,9 +1582,14 @@ public final class SchemaMigrator implements AutoCloseable {
             + other
             + ", so it could not be created on "
             + table
-            + ": restore the backup (on a new install, drop the uc_* tables and uc_schema_history),"
-            + " then rename that index or give Unity Catalog its own schema, and run the command"
-            + " again";
+            + ": restore the backup (on a new install, drop the "
+            + track.tablePrefix()
+            + "* tables and "
+            + track.historyTable()
+            + "),"
+            + " then rename that index"
+            + (SchemaTrack.isAnyTracksTable(other) ? "" : " or give Unity Catalog its own schema")
+            + ", and run the command again";
       }
     }
     return null;
@@ -1465,12 +1665,6 @@ public final class SchemaMigrator implements AutoCloseable {
     private static final long POSTGRES_KEY = 0x75635f6d69677261L; // "uc_migra"
 
     /**
-     * The lock name, as SQL. MySQL's locks are per server, so the name includes the database; SHA1
-     * keeps it within MySQL's 64-character limit.
-     */
-    private static final String MYSQL_NAME = "CONCAT('uc_migrate.', SHA1(DATABASE()))";
-
-    /**
      * The lock calls of one database: the try that returns at once, the blocking one, the unlock.
      */
     private record LockCalls(String tryLock, String lock, String unlock) {
@@ -1483,9 +1677,7 @@ public final class SchemaMigrator implements AutoCloseable {
 
       static final LockCalls MYSQL =
           new LockCalls(
-              "SELECT GET_LOCK(" + MYSQL_NAME + ", 0)",
-              "SELECT GET_LOCK(" + MYSQL_NAME + ", -1)",
-              "SELECT RELEASE_LOCK(" + MYSQL_NAME + ")");
+              "SELECT GET_LOCK(?, 0)", "SELECT GET_LOCK(?, -1)", "SELECT RELEASE_LOCK(?)");
     }
 
     /**
@@ -1497,6 +1689,7 @@ public final class SchemaMigrator implements AutoCloseable {
     private final DataSource dataSource;
     private final Connection connection; // null on H2
     private final String unlockSql;
+    private final String lockName; // null except on MySQL
     private final ReentrantLock h2Lock; // null except on H2
     private final boolean autoCommit;
 
@@ -1504,11 +1697,13 @@ public final class SchemaMigrator implements AutoCloseable {
         DataSource dataSource,
         Connection connection,
         String unlockSql,
+        String lockName,
         ReentrantLock h2Lock,
         boolean autoCommit) {
       this.dataSource = dataSource;
       this.connection = connection;
       this.unlockSql = unlockSql;
+      this.lockName = lockName;
       this.h2Lock = h2Lock;
       this.autoCommit = autoCommit;
     }
@@ -1528,7 +1723,7 @@ public final class SchemaMigrator implements AutoCloseable {
         }
         ReentrantLock lock = H2_LOCKS.computeIfAbsent(url, u -> new ReentrantLock());
         lock.lock();
-        return new RunLock(dataSource, null, null, lock, true);
+        return new RunLock(dataSource, null, null, null, lock, true);
       }
       LockCalls calls = kind == DatabaseKind.POSTGRESQL ? LockCalls.POSTGRESQL : LockCalls.MYSQL;
       Connection connection = null;
@@ -1538,13 +1733,15 @@ public final class SchemaMigrator implements AutoCloseable {
         autoCommit = connection.getAutoCommit();
         // Outside a transaction, so the run doesn't keep one open while it holds the lock.
         connection.setAutoCommit(true);
-        if (!isTrue(connection, calls.tryLock())) {
+        String lockName =
+            kind == DatabaseKind.MYSQL ? mysqlLockName(currentDatabase(connection)) : null;
+        if (!isTrue(connection, calls.tryLock(), lockName)) {
           logWaiting();
-          if (!isTrue(connection, calls.lock())) {
+          if (!isTrue(connection, calls.lock(), lockName)) {
             throw new SQLException("the database did not grant it");
           }
         }
-        return new RunLock(dataSource, connection, calls.unlock(), null, autoCommit);
+        return new RunLock(dataSource, connection, calls.unlock(), lockName, null, autoCommit);
       } catch (SQLException e) {
         if (connection != null) {
           restoreAutoCommit(dataSource, connection, autoCommit);
@@ -1570,7 +1767,7 @@ public final class SchemaMigrator implements AutoCloseable {
         return;
       }
       try {
-        if (!isTrue(connection, unlockSql)) {
+        if (!isTrue(connection, unlockSql, lockName)) {
           throw new SQLException("the database did not hold it for this run");
         }
         restoreAutoCommit(dataSource, connection, autoCommit);
@@ -1605,21 +1802,56 @@ public final class SchemaMigrator implements AutoCloseable {
       LOGGER.info("Another run is migrating the schema; waiting for it to finish.");
     }
 
+    private static byte[] currentDatabase(Connection connection) throws SQLException {
+      try (Statement statement = connection.createStatement();
+          ResultSet rs = statement.executeQuery("SELECT HEX(DATABASE())")) {
+        String database = rs.next() ? rs.getString(1) : null;
+        if (database == null) {
+          throw new SQLException("the connection has no current database");
+        }
+        return HexFormat.of().parseHex(database);
+      }
+    }
+
+    /**
+     * Builds the MySQL lock name used by earlier builds in SQL. It must stay identical across
+     * releases so servers of different versions exclude each other.
+     */
+    static String mysqlLockName(byte[] database) throws SQLException {
+      try {
+        byte[] digest = MessageDigest.getInstance("SHA-1").digest(database);
+        return "uc_migrate." + HexFormat.of().formatHex(digest);
+      } catch (NoSuchAlgorithmException e) {
+        throw new SQLException("SHA-1 is unavailable", e);
+      }
+    }
+
     /**
      * Runs a lock call and returns whether it returned true (MySQL's 1). A NULL result throws
      * (MySQL's error result); a false result returns false.
      */
-    private static boolean isTrue(Connection connection, String sql) throws SQLException {
-      try (Statement statement = connection.createStatement();
-          ResultSet rs = statement.executeQuery(sql)) {
-        if (!rs.next()) {
-          return false;
+    private static boolean isTrue(Connection connection, String sql, String lockName)
+        throws SQLException {
+      try (Statement statement =
+          lockName == null ? connection.createStatement() : connection.prepareStatement(sql)) {
+        ResultSet result;
+        if (lockName == null) {
+          result = statement.executeQuery(sql);
+        } else {
+          PreparedStatement prepared = (PreparedStatement) statement;
+          prepared.setString(1, lockName);
+          result = prepared.executeQuery();
         }
-        boolean value = rs.getBoolean(1);
-        if (rs.wasNull()) {
-          throw new SQLException("the lock call returned NULL");
+        try (ResultSet rs = result) {
+          if (!rs.next()) {
+            return false;
+          }
+          boolean value = rs.getBoolean(1);
+          if (rs.wasNull()) {
+            throw new SQLException("the lock call returned NULL");
+          }
+          return value;
         }
-        return value;
       }
     }
 
