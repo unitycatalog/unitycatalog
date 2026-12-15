@@ -11,7 +11,7 @@ features may move in/out of milestones pending available resources, priorities, 
 
 ### 1.0: Production operation and upgrades
 
-1.0 focuses on reliable production operation, predictable upgrades, and recovery.
+1.0 focuses on reliable production operation and predictable upgrades.
 
 ### 1.0+
 
@@ -322,7 +322,7 @@ scope.
     <td align="center">✅</td>
   </tr>
   <tr>
-    <td>Expanded privileges</td>
+    <td>Expanded privileges (MANAGE, BROWSE, READ METADATA, WRITE VOLUME, and CREATE MODEL VERSION)</td>
     <td>API + Server</td>
     <td align="center">—</td>
     <td align="center">—</td>
@@ -722,7 +722,18 @@ scope.
     <td align="center">✅</td>
   </tr>
   <tr>
-    <td>Register/unregister APIs for tables</td>
+    <td>Iceberg REST <code>registerTable</code> for adopting existing Iceberg tables as managed tables</td>
+    <td>API + Server</td>
+    <td align="center">—</td>
+    <td align="center">—</td>
+    <td align="center">—</td>
+    <td align="center">—</td>
+    <td align="center">✅</td>
+    <td align="center">✅</td>
+    <td align="center">✅</td>
+  </tr>
+  <tr>
+    <td>Register/unregister APIs for other table types</td>
     <td>API + Server</td>
     <td align="center">—</td>
     <td align="center">—</td>
