@@ -493,6 +493,76 @@ async def test_tool_forwards_parameters_named_like_langchain_run_arguments(
     }
 
 
+@pytest.mark.parametrize(
+    "arguments",
+    [{"q": "hello"}, {"q": "hello", "n": 3}, {"q": "hello", "n": 7}],
+    ids=["all_omitted", "later_given", "given_equal_to_default"],
+)
+@pytest.mark.parametrize("default", ["current_date()", "'v1'", "NULL"])
+@pytest.mark.parametrize("tool_call_id", [None, "call-1"], ids=["no_call_id", "call_id"])
+@pytest.mark.parametrize("method", ["invoke", "ainvoke", "arun"])
+@pytest.mark.parametrize(
+    "generate_info",
+    [generate_function_info_with_params, generate_function_info_with_params_oss],
+    ids=["databricks", "oss"],
+)
+@pytest.mark.asyncio
+async def test_tool_leaves_omitted_defaulted_arguments_to_the_function(
+    generate_info, method, tool_call_id, default, arguments
+):
+    function_info = generate_info(
+        {"q": ("string", "string"), "x": ("string", "string"), "n": ("int", "integer")}
+    )
+    function_info.input_params.parameters[1].parameter_default = default
+    function_info.input_params.parameters[2].parameter_default = "7"
+    client, tool = _mock_client_and_tool(function_info)
+
+    await _call_tool(tool, method, arguments, tool_call_id=tool_call_id)
+
+    assert client.execute_function.call_args.kwargs["parameters"] == arguments
+
+
+@pytest.mark.parametrize("method", ["invoke", "ainvoke", "arun"])
+@pytest.mark.asyncio
+async def test_tool_keeps_omitted_nullable_struct_fields_as_none(method):
+    struct_type = {
+        "type": "struct",
+        "fields": [
+            {"name": "a", "type": "integer", "nullable": False},
+            {"name": "b", "type": "integer", "nullable": True},
+        ],
+    }
+    function_info = generate_function_info_with_params_oss(
+        {
+            "s": ("struct<a:int,b:int>", struct_type),
+            "l": (
+                "array<struct<a:int,b:int>>",
+                {"type": "array", "elementType": struct_type, "containsNull": False},
+            ),
+        }
+    )
+    client, tool = _mock_client_and_tool(function_info)
+
+    await _call_tool(tool, method, {"s": {"a": 1}, "l": [{"a": 2}]})
+
+    assert client.execute_function.call_args.kwargs["parameters"] == {
+        "s": {"a": 1, "b": None},
+        "l": [{"a": 2, "b": None}],
+    }
+
+
+@pytest.mark.parametrize("method", ["invoke", "ainvoke", "arun"])
+@pytest.mark.asyncio
+async def test_tool_still_runs_with_string_input(method):
+    client, tool = _mock_client_and_tool(
+        generate_function_info_with_params({"q": ("string", "string")})
+    )
+
+    await _call_tool(tool, method, "hello")
+
+    client.execute_function.assert_called_once()
+
+
 class _ToolEventRecorder(BaseCallbackHandler):
     def __init__(self):
         self.events = []
