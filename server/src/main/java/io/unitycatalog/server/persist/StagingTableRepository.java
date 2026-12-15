@@ -127,6 +127,13 @@ public class StagingTableRepository {
                   parentStorageLocation, stagingTableId);
           ExternalLocationUtils.validateNotOverlapWithRegisteredTables(session, stagingLocation);
           UUID schemaId = catalogAndSchemaDao.schemaInfoDAO().getId();
+          repositories
+              .getSchemaRepository()
+              .lockSchemaForChildCreate(
+                  session,
+                  schemaId,
+                  createStagingTable.getCatalogName(),
+                  createStagingTable.getSchemaName());
           validateIfAlreadyExists(session, schemaId, createStagingTable.getName(), stagingLocation);
 
           StagingTableDAO stagingTableDAO = new StagingTableDAO();

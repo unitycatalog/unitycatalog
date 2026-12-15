@@ -33,10 +33,10 @@ public class RepositoryUtils {
 
   /**
    * Acquires the table row lock shared by the Delta and Iceberg commit paths, so concurrent commits
-   * on the same table serialize; table deletion waits for them through {@link #lockByKey}. A
-   * lock-wait timeout or deadlock victim is reported as {@code lockContentionError} (rolling back
-   * only this transaction) rather than leaking the ORM exception; each caller passes the code whose
-   * client reaction is safe for it:
+   * on the same table serialize; table deletion and rename wait for them through {@link
+   * #lockByKey}. A lock-wait timeout or deadlock victim is reported as {@code lockContentionError}
+   * (rolling back only this transaction) rather than leaking the ORM exception; each caller passes
+   * the code whose client reaction is safe for it:
    *
    * <ul>
    *   <li><b>Delta</b> passes {@code COMMIT_STATE_UNKNOWN} (500). Failing to acquire the lock does
@@ -84,7 +84,7 @@ public class RepositoryUtils {
       }
       // The caller read dao in this transaction and its row is now locked, so the locking re-read
       // finds it. lockByKeyOrNull's guard covers an entity it reads first, with a plain read.
-      refreshUnderLock(session, dao);
+      refreshUnderLock(session, dao, LockMode.PESSIMISTIC_WRITE);
     } catch (RuntimeException e) {
       // The lock query wraps Hibernate's lock exception in a JPA one, so check the cause as well.
       // A deadlock victim arrives as OptimisticLockException wrapping LockAcquisitionException.
@@ -117,7 +117,29 @@ public class RepositoryUtils {
       Map<String, Object> key,
       String description,
       Supplier<BaseException> notFound) {
-    T locked = lockByKeyOrNull(session, type, id, key, description);
+    T locked = lockByKeyOrNull(session, type, id, key, description, LockMode.PESSIMISTIC_WRITE);
+    if (locked == null) {
+      throw notFound.get();
+    }
+    return locked;
+  }
+
+  /**
+   * As {@link #lockByKey}, but a shared lock: it waits for a concurrent exclusive lock on the row
+   * (a delete or update of it) and holds off a later one until the transaction ends, while shared
+   * locks of other transactions do not wait for each other on PostgreSQL and MySQL (H2 has no
+   * shared row lock and takes an exclusive one). A create takes it on its parent row, so that a
+   * delete of the parent and the create are serialized and a create after the delete finds no
+   * parent.
+   */
+  public static <T extends UuidEntity> T lockSharedByKey(
+      Session session,
+      Class<T> type,
+      UUID id,
+      Map<String, Object> key,
+      String description,
+      Supplier<BaseException> notFound) {
+    T locked = lockByKeyOrNull(session, type, id, key, description, LockMode.PESSIMISTIC_READ);
     if (locked == null) {
       throw notFound.get();
     }
@@ -151,7 +173,13 @@ public class RepositoryUtils {
     if (id == null) {
       return null;
     }
-    return lockByKeyOrNull(session, entityClass, id, Map.of("name", name), "'" + name + "'");
+    return lockByKeyOrNull(
+        session,
+        entityClass,
+        id,
+        Map.of("name", name),
+        "'" + name + "'",
+        LockMode.PESSIMISTIC_WRITE);
   }
 
   /**
@@ -165,12 +193,20 @@ public class RepositoryUtils {
    */
   public static <T extends IdentifiableDAO> T getForUpdate(
       Session session, Class<T> entityClass, UUID id) {
-    return lockByKeyOrNull(session, entityClass, id, Map.of(), id.toString());
+    return lockByKeyOrNull(
+        session, entityClass, id, Map.of(), id.toString(), LockMode.PESSIMISTIC_WRITE);
   }
 
-  /** As {@link #lockByKey}, but null where that throws {@code notFound}. */
+  /**
+   * As {@link #lockByKey}, but null where that throws {@code notFound}, and with a given lock mode.
+   */
   private static <T extends UuidEntity> T lockByKeyOrNull(
-      Session session, Class<T> type, UUID id, Map<String, Object> key, String description) {
+      Session session,
+      Class<T> type,
+      UUID id,
+      Map<String, Object> key,
+      String description,
+      LockMode lockMode) {
     return unavailableOnLockFailure(
         description,
         () -> {
@@ -179,8 +215,7 @@ public class RepositoryUtils {
                   "select id from " + type.getSimpleName() + " where " + predicate(key),
                   UUID.class);
           bindKey(query, id, key);
-          if (query.setHibernateLockMode(LockMode.PESSIMISTIC_WRITE).getSingleResultOrNull()
-              == null) {
+          if (query.setHibernateLockMode(lockMode).getSingleResultOrNull() == null) {
             return null;
           }
           // An entity already in the session is returned as it was first read.
@@ -189,9 +224,39 @@ public class RepositoryUtils {
             // Not in the snapshot of a REPEATABLE READ transaction that began before it committed.
             return null;
           }
-          refreshUnderLock(session, locked);
+          refreshUnderLock(session, locked, lockMode);
           return locked;
         });
+  }
+
+  /**
+   * Sets the {@code set} attributes (and no others) on the {@code locked} row, identified by its id
+   * and {@code key}, then refreshes {@code locked}. Attribute names must be code constants.
+   *
+   * @throws BaseException {@code notFound} if no row matches
+   */
+  public static void updateByKey(
+      Session session,
+      UuidEntity locked,
+      Map<String, Object> key,
+      Map<String, Object> set,
+      Supplier<BaseException> notFound) {
+    String assignments =
+        set.keySet().stream().map(a -> a + " = :set_" + a).collect(Collectors.joining(", "));
+    MutationQuery update =
+        session.createMutationQuery(
+            "update "
+                + session.getEntityName(locked)
+                + " set "
+                + assignments
+                + " where "
+                + predicate(key));
+    bindKey(update, locked.getId(), key);
+    set.forEach((attribute, value) -> update.setParameter("set_" + attribute, value));
+    if (update.executeUpdate() == 0) {
+      throw notFound.get();
+    }
+    session.refresh(locked, LockMode.PESSIMISTIC_WRITE);
   }
 
   /**
@@ -201,14 +266,14 @@ public class RepositoryUtils {
    * no locking read for an entity it already holds locked: a locking query that returned the entity
    * itself would leave this refresh a plain read. An entity already locked was re-read here under
    * the same lock earlier in the transaction, so it is current. That holds only while every path
-   * that locks an entity at PESSIMISTIC_WRITE re-reads it through this method; a new one must too.
-   * An entity this transaction changed is at WRITE, which ranks above PESSIMISTIC_WRITE, once the
-   * lock query's auto-flush writes it, and is re-read too: with {@code @DynamicUpdate} the columns
-   * it did not change can predate the lock. The flush leaves no pending change to discard.
+   * that locks an entity re-reads it through this method; a new one must too, with the lock mode it
+   * took. An entity this transaction changed is at WRITE, which ranks above PESSIMISTIC_WRITE, once
+   * the lock query's auto-flush writes it, and is re-read too: with {@code @DynamicUpdate} the
+   * columns it did not change can predate the lock. The flush leaves no pending change to discard.
    */
-  private static void refreshUnderLock(Session session, Object entity) {
-    if (session.getCurrentLockMode(entity) != LockMode.PESSIMISTIC_WRITE) {
-      session.refresh(entity, LockMode.PESSIMISTIC_WRITE);
+  private static void refreshUnderLock(Session session, Object entity, LockMode lockMode) {
+    if (session.getCurrentLockMode(entity) != lockMode) {
+      session.refresh(entity, lockMode);
     }
   }
 
@@ -233,6 +298,31 @@ public class RepositoryUtils {
     session.detach(locked);
   }
 
+  /** Whether any {@code type} row has {@code parentId} as its {@code parentAttribute}. */
+  public static boolean hasChildren(
+      Session session, Class<?> type, String parentAttribute, UUID parentId) {
+    return !session
+        .createSelectionQuery(
+            "select id from " + type.getSimpleName() + " where " + parentAttribute + " = :parentId",
+            UUID.class)
+        .setParameter("parentId", parentId)
+        .setMaxResults(1)
+        .getResultList()
+        .isEmpty();
+  }
+
+  /** The error for a change that raced this request: the request did nothing and can be retried. */
+  public static BaseException concurrentModification(String description) {
+    return concurrentModification(description, null);
+  }
+
+  private static BaseException concurrentModification(String description, Throwable cause) {
+    return new BaseException(
+        ErrorCode.UNAVAILABLE,
+        "Concurrent modification in progress on " + description + "; retry the request.",
+        cause);
+  }
+
   /**
    * Runs a locking operation; a lock timeout or deadlock victim becomes {@code UNAVAILABLE} (503).
    * The caller must roll back its transaction before retrying. The Iceberg REST spec lists 503, not
@@ -245,10 +335,7 @@ public class RepositoryUtils {
       if (!isLockFailure(e) && !isLockFailure(e.getCause())) {
         throw e;
       }
-      throw new BaseException(
-          ErrorCode.UNAVAILABLE,
-          "Concurrent modification in progress on " + description + "; retry the request.",
-          e);
+      throw concurrentModification(description, e);
     }
   }
 
