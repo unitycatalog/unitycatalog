@@ -181,6 +181,7 @@ execRunner () {
 
 addJava () {
   dlog "[addJava] arg = '$1'"
+  [[ -z "$1" ]] && return 0
   java_args=( "${java_args[@]}" "$1" )
 }
 

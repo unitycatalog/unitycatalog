@@ -327,6 +327,14 @@ def check_java_args_quoting() -> None:
             ["-Dsbt.global.base=project/.sbtboot", "-Dsbt.boot.directory=project/.boot",
              "-Dsbt.ivy.home=project/.ivy"],
         ),
+        (
+            ("-J", "compile"),
+            [],
+        ),
+        (
+            ("-J", "-J-Xmx512m", "-J", "compile"),
+            ["-Xmx512m"],
+        ),
     ]
     for args, flags in scenarios:
         with tempfile.TemporaryDirectory() as tmp:
@@ -357,8 +365,9 @@ def check_java_args_quoting() -> None:
             # Compare only the end of argv: the flags from SBT_OPTS before it hold temp paths.
             expected = [*flags, "-jar", JAR_PATH, "compile"]
             actual = argvs[0][-len(expected):] if argvs else None
-            assert result.returncode == 0 and actual == expected, (
+            assert result.returncode == 0 and argvs and "" not in argvs[0] and actual == expected, (
                 f"java args for {args}\nexpected: {expected}\nactual:   {actual}\n"
+                f"full argv: {argvs[0] if argvs else None}\n"
                 f"stdout:\n{result.stdout}\nstderr:\n{result.stderr}"
             )
 
