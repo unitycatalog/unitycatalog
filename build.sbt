@@ -50,6 +50,8 @@ lazy val armeriaVersion = "1.41.1"
 lazy val micrometerVersion = "1.17.0"
 lazy val nettyVersion = "4.2.18.Final"
 lazy val nettyTcnativeVersion = "2.0.84.Final"
+// The Google Cloud client libraries bring 33.6.0-jre, which has CVE-2026-102554.
+lazy val guavaVersion = "33.8.0-jre"
 lazy val postgresqlVersion = "42.7.14"
 lazy val flywayVersion = "13.10.3"
 // Keep in step with the Caffeine version iceberg-core depends on (3.2.4 in Iceberg 1.12.0).
@@ -570,6 +572,7 @@ lazy val server = (project in file("server"))
       "org.apache.hadoop" % "hadoop-client-runtime" % hadoopVersion,
       "org.apache.hadoop" % "hadoop-aws" % hadoopVersion,
       "org.apache.hadoop" % "hadoop-azure" % hadoopVersion,
+      "com.google.guava" % "guava" % guavaVersion,
     ),
 
     Compile / sourceGenerators += Def.task {
