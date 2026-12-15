@@ -184,7 +184,9 @@ class UCFunctionToolkit(BaseModel):
             __base__=generated_model,
             __module__=__name__,
             __validators__={
-                "drop_crewai_security_context": model_validator(mode="before")(
+                # Pydantic fields cannot start with an underscore, so this name cannot
+                # shadow a function parameter.
+                "_drop_crewai_security_context": model_validator(mode="before")(
                     _drop_crewai_security_context
                 )
             },
