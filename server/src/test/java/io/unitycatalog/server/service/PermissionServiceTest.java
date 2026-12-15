@@ -80,11 +80,22 @@ public class PermissionServiceTest extends SdkAccessControlBaseCRUDTest {
   @Test
   @SneakyThrows
   public void testPermissionsServiceUseCases() {
-    // Grants are scoped to a single securable, so we exercise the catalog, schema and table levels
-    // independently and then read each one back. The base test only creates the catalog and schema,
-    // so the table is created here before privileges can be granted on it.
+    // Grants are scoped to a single securable, so we exercise the metastore, catalog, schema and
+    // table levels independently and then read each one back. The base test only creates the
+    // catalog and schema, so the table is created here before privileges can be granted on it.
     createExternalTable(
         new TablesApi(adminApiClient), CATALOG_NAME, SCHEMA_NAME, TABLE_NAME, "/tmp/" + TABLE_NAME);
+
+    // The share and recipient privileges are granted on the metastore.
+    grantsApi.update(
+        SecurableType.METASTORE,
+        METASTORE_NAME,
+        addPrivileges(
+            REGULAR_1,
+            Privilege.CREATE_SHARE,
+            Privilege.USE_SHARE,
+            Privilege.CREATE_RECIPIENT,
+            Privilege.USE_RECIPIENT));
 
     // Admin (metastore owner) grants catalog-level privileges.
     grantsApi.update(
@@ -108,6 +119,15 @@ public class PermissionServiceTest extends SdkAccessControlBaseCRUDTest {
 
     // Reading back as the owner exposes the full ACL. Each securable is queried separately because
     // a GET only returns the privileges granted directly on that securable.
+    PermissionsList metastorePermissions =
+        grantsApi.get(SecurableType.METASTORE, METASTORE_NAME, null);
+    assertThat(privilegesFor(metastorePermissions, REGULAR_1))
+        .containsExactlyInAnyOrder(
+            Privilege.CREATE_SHARE,
+            Privilege.USE_SHARE,
+            Privilege.CREATE_RECIPIENT,
+            Privilege.USE_RECIPIENT);
+
     PermissionsList catalogPermissions = grantsApi.get(SecurableType.CATALOG, CATALOG_NAME, null);
     assertThat(privilegesFor(catalogPermissions, REGULAR_1))
         .containsExactlyInAnyOrder(Privilege.USE_CATALOG, Privilege.CREATE_SCHEMA);

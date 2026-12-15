@@ -115,13 +115,16 @@ class OpaInputBuilder {
       }
       case EXTERNAL_LOCATION -> withParents(type, required(session, ExternalLocationDAO.class, id));
       case CREDENTIAL -> withParents(type, required(session, CredentialDAO.class, id));
+      // TODO: Read shares and recipients through OpenSharing's ShareStore and RecipientStore, so
+      // OpenSharing owns every query on its tables, once the stores can look one up by id. The
+      // stores in 0.1.1 look up only by name.
       case SHARE -> {
         ShareEntity share = required(session, ShareEntity.class, id);
-        yield withoutParents(type, share.getId().toString(), share.getName());
+        yield withParents(describe(type, share.getId(), share.getName()));
       }
       case RECIPIENT -> {
         RecipientEntity recipient = required(session, RecipientEntity.class, id);
-        yield withoutParents(type, recipient.getId().toString(), recipient.getName());
+        yield withParents(describe(type, recipient.getId(), recipient.getName()));
       }
     };
   }
@@ -181,22 +184,6 @@ class OpaInputBuilder {
         .put("id", id.toString())
         .put("type", type.name())
         .put("name", name);
-  }
-
-  /**
-   * Shares and recipients sit directly under the metastore, so they have no parents. The key stays
-   * as an empty array, as for a catalog, so every resource reaches OPA in the same shape. They are
-   * OpenSharing's entities, not UC DAOs, so {@link #withParents} cannot describe them.
-   */
-  private ObjectNode withoutParents(SecurableType type, String id, String name) {
-    ObjectNode result =
-        JsonUtils.getInstance()
-            .createObjectNode()
-            .put("id", id)
-            .put("type", type.name())
-            .put("name", name);
-    result.putArray("parents");
-    return result;
   }
 
   private <T> T required(Session session, Class<T> type, UUID id) {

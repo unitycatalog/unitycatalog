@@ -1708,7 +1708,7 @@ export interface components {
      */
     PrincipalType: PrincipalType;
     /**
-     * @description The type of the resource.
+     * @description The type of the resource. Nothing can be granted on a share or a recipient; the share and recipient privileges are granted on the metastore.
      * @enum {string}
      */
     SecurableType: SecurableType;
