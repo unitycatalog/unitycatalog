@@ -231,7 +231,7 @@ def test_uc_server_keeps_generated_credentials_out_of_checkout(uc_server, etc_co
 def test_uc_server_fixture_fails_when_the_port_is_taken(uc_server):
     # uc_server already holds the port, so a second launch must fail instead of reporting the
     # first server as its own.
-    fixture = conftest.uc_server._get_wrapped_function()
+    fixture = inspect.unwrap(conftest.uc_server)
     with pytest.raises(Exception, match="already in use"):
         next(fixture(etc_conf_before_server={}))
 
@@ -248,6 +248,28 @@ def test_uc_server_fixture_ignores_a_listener_that_appears_after_the_port_check(
     monkeypatch.setattr(
         conftest.subprocess, "Popen",
         lambda args, **kwargs: real_popen([sys.executable, "-c", child], **kwargs))
-    fixture = conftest.uc_server._get_wrapped_function()
+    fixture = inspect.unwrap(conftest.uc_server)
     with pytest.raises(Exception, match="took too long"):
         next(fixture(etc_conf_before_server={}))
+
+
+def test_nested_uc_server_fixture_keeps_the_session_server_log(monkeypatch, uc_server):
+    # The session server's JVM writes to its log while a nested fixture run starts and fails; the
+    # nested run must not truncate that log.
+    log_path = uc_server / "server_log.txt"
+    marker = "session-server-log-marker\n"
+    with open(log_path, "a") as f:
+        f.write(marker)
+    child = "import time\ntime.sleep(60)\n"
+    real_popen = subprocess.Popen
+    monkeypatch.setattr(conftest, "port_is_taken", lambda port: False)
+    monkeypatch.setattr(conftest, "STARTUP_POLL_SECONDS", 0.01)
+    monkeypatch.setattr(
+        conftest.subprocess, "Popen",
+        lambda args, **kwargs: real_popen([sys.executable, "-c", child], **kwargs))
+    fixture = inspect.unwrap(conftest.uc_server)
+    with pytest.raises(Exception, match="took too long"):
+        next(fixture(etc_conf_before_server={}))
+
+    with open(log_path) as f:
+        assert marker in f.read()

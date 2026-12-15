@@ -612,6 +612,16 @@ public class UnityCatalogServer implements AutoCloseable {
         .putIfAbsent("javax.xml.stream.XMLEventFactory", "com.ctc.wstx.stax.WstxEventFactory");
   }
 
+  /**
+   * The folder that holds the server-kept signing keys: the one named by the environment-only
+   * {@code UC_SERVER_CONFIGURATION_FOLDER} variable, otherwise {@code etc/conf}. The server and
+   * {@code bin/uc-admin-token} both use it, so they read the same keys.
+   */
+  public static Path configurationFolder(ServerProperties serverProperties) {
+    String folder = serverProperties.getEnv("server.configuration-folder");
+    return folder == null || folder.isBlank() ? Path.of("etc", "conf") : Path.of(folder);
+  }
+
   public static void main(String[] args) {
     OptionParser options = new OptionParser();
     options.parse(args);
@@ -628,11 +638,7 @@ public class UnityCatalogServer implements AutoCloseable {
     if (options.getObservabilityPort() != null) {
       serverBuilder.observabilityPort(options.getObservabilityPort());
     }
-    // Environment only: redirects the generated signing keys away from etc/conf.
-    String configurationFolder = serverProperties.getEnv("server.configuration-folder");
-    if (configurationFolder != null) {
-      serverBuilder.configurationFolder(Path.of(configurationFolder));
-    }
+    serverBuilder.configurationFolder(configurationFolder(serverProperties));
     UnityCatalogServer unityCatalogServer = serverBuilder.build();
     unityCatalogServer.printArt();
     // A failed start, such as a port that cannot be bound or a cleanup worker that cannot start

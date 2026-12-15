@@ -70,7 +70,8 @@ def uc_server(etc_conf_before_server):
         # Our JVM serves /readyz on this port in the same start() that binds SERVER_PORT, so a 200
         # there comes from our server and not from whatever else may answer on SERVER_PORT.
         obs_port = free_port()
-        log_file = "/tmp/server_log.txt"
+        # The log lives in this launch's own folder, so a second launch cannot truncate it.
+        log_file = str(Path(conf_dir) / "server_log.txt")
         process = None
         try:
             with open(log_file, 'w') as fp:
