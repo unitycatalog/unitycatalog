@@ -19,6 +19,11 @@ All URIs are relative to *http://localhost:8080/api/2.1/unity-catalog*
 *CredentialsApi* | [**updateCredential**](Apis/CredentialsApi.md#updatecredential) | **PATCH** /credentials/{name} | Update a credential |
 | *DeltaCommitsApi* | [**commit**](Apis/DeltaCommitsApi.md#commit) | **POST** /delta/preview/commits | Commit changes to a specified Delta table. The server has a limit defined in config on how many unbackfilled commits it can hold. Clients are expected to do active backfill of the commit after committing to UC. So in most cases the number of unbackfilled commits should be close to zero or one. But if clients misbehave and unbackfilled commits accumulate beyond the limit, server will reject further commits until more backfill is done. Replaying an already-accepted commit (same version and file-name) is an idempotent no-op that returns 200, so a client that lost the response can safely resend. WARNING: This API is experimental and may change in future versions.  |
 *DeltaCommitsApi* | [**getCommits**](Apis/DeltaCommitsApi.md#getcommits) | **GET** /delta/preview/commits | List unbackfilled Delta table commits. WARNING: This API is experimental and may change in future versions.  |
+| *EntityTagAssignmentsApi* | [**createEntityTagAssignment**](Apis/EntityTagAssignmentsApi.md#createentitytagassignment) | **POST** /entity-tag-assignments | Create a tag assignment |
+*EntityTagAssignmentsApi* | [**deleteEntityTagAssignment**](Apis/EntityTagAssignmentsApi.md#deleteentitytagassignment) | **DELETE** /entity-tag-assignments/{entity_type}/{entity_name}/tags/{tag_key} | Delete a tag assignment |
+*EntityTagAssignmentsApi* | [**getEntityTagAssignment**](Apis/EntityTagAssignmentsApi.md#getentitytagassignment) | **GET** /entity-tag-assignments/{entity_type}/{entity_name}/tags/{tag_key} | Get a tag assignment |
+*EntityTagAssignmentsApi* | [**listEntityTagAssignments**](Apis/EntityTagAssignmentsApi.md#listentitytagassignments) | **GET** /entity-tag-assignments/{entity_type}/{entity_name}/tags | List tag assignments |
+*EntityTagAssignmentsApi* | [**updateEntityTagAssignment**](Apis/EntityTagAssignmentsApi.md#updateentitytagassignment) | **PATCH** /entity-tag-assignments/{entity_type}/{entity_name}/tags/{tag_key} | Update a tag assignment |
 | *ExternalLocationsApi* | [**createExternalLocation**](Apis/ExternalLocationsApi.md#createexternallocation) | **POST** /external-locations | Create an external location |
 *ExternalLocationsApi* | [**deleteExternalLocation**](Apis/ExternalLocationsApi.md#deleteexternallocation) | **DELETE** /external-locations/{name} | Delete an external location |
 *ExternalLocationsApi* | [**getExternalLocation**](Apis/ExternalLocationsApi.md#getexternallocation) | **GET** /external-locations/{name} | Get an external location |
@@ -101,6 +106,7 @@ All URIs are relative to *http://localhost:8080/api/2.1/unity-catalog*
  - [DeltaUniformIceberg](./Models/DeltaUniformIceberg.md)
  - [Dependency](./Models/Dependency.md)
  - [DependencyList](./Models/DependencyList.md)
+ - [EntityTagAssignment](./Models/EntityTagAssignment.md)
  - [ExternalLocationInfo](./Models/ExternalLocationInfo.md)
  - [ExternalLocationSettings](./Models/ExternalLocationSettings.md)
  - [FinalizeModelVersion](./Models/FinalizeModelVersion.md)
@@ -120,6 +126,7 @@ All URIs are relative to *http://localhost:8080/api/2.1/unity-catalog*
  - [GetMetastoreSummaryResponse](./Models/GetMetastoreSummaryResponse.md)
  - [ListCatalogsResponse](./Models/ListCatalogsResponse.md)
  - [ListCredentialsResponse](./Models/ListCredentialsResponse.md)
+ - [ListEntityTagAssignmentsResponse](./Models/ListEntityTagAssignmentsResponse.md)
  - [ListExternalLocationsResponse](./Models/ListExternalLocationsResponse.md)
  - [ListFunctionsResponse](./Models/ListFunctionsResponse.md)
  - [ListModelVersionsResponse](./Models/ListModelVersionsResponse.md)

@@ -273,7 +273,8 @@ public class PermissionServiceGrantValidationTest {
                   Privilege.READ_VOLUME,
                   Privilege.WRITE_VOLUME,
                   Privilege.CREATE_MODEL,
-                  Privilege.CREATE_MODEL_VERSION);
+                  Privilege.CREATE_MODEL_VERSION,
+                  Privilege.APPLY_TAG);
           case SCHEMA ->
               Set.of(
                   Privilege.MANAGE,
@@ -287,12 +288,19 @@ public class PermissionServiceGrantValidationTest {
                   Privilege.READ_VOLUME,
                   Privilege.WRITE_VOLUME,
                   Privilege.CREATE_MODEL,
-                  Privilege.CREATE_MODEL_VERSION);
-          case TABLE -> Set.of(Privilege.SELECT, Privilege.MODIFY, Privilege.MANAGE);
+                  Privilege.CREATE_MODEL_VERSION,
+                  Privilege.APPLY_TAG);
+          case TABLE ->
+              Set.of(Privilege.SELECT, Privilege.MODIFY, Privilege.MANAGE, Privilege.APPLY_TAG);
           case FUNCTION -> Set.of(Privilege.EXECUTE, Privilege.MANAGE);
           case REGISTERED_MODEL ->
               Set.of(Privilege.EXECUTE, Privilege.CREATE_MODEL_VERSION, Privilege.MANAGE);
-          case VOLUME -> Set.of(Privilege.READ_VOLUME, Privilege.WRITE_VOLUME, Privilege.MANAGE);
+          case VOLUME ->
+              Set.of(
+                  Privilege.READ_VOLUME,
+                  Privilege.WRITE_VOLUME,
+                  Privilege.MANAGE,
+                  Privilege.APPLY_TAG);
           case EXTERNAL_LOCATION ->
               Set.of(
                   Privilege.BROWSE,
