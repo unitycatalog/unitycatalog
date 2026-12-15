@@ -3,6 +3,7 @@ import numbers
 import re
 import sys
 import textwrap
+from datetime import date
 from typing import Callable, List, Optional
 
 import pydantic
@@ -556,6 +557,29 @@ def test_helpers_with_annotations_are_stored_after_leading_imports():
 
 def test_helpers_with_annotations_are_stored_and_run():
     assert _run_stored_bodies(wrap_typed_helpers, TYPED_HELPERS, [1, 2, 3]) == [34, 34]
+
+
+class DatedNote:
+    date: date
+
+
+def year_of_dated_note(year: int) -> int:
+    """
+    Returns the year of a helper whose bare annotation uses a type imported after the helper.
+
+    Args:
+        year: The year.
+    """
+    note = DatedNote()
+    from datetime import date
+
+    note.date = date(year, 1, 1)
+    return note.date.year
+
+
+def test_bare_class_annotation_named_like_its_type_is_quoted_and_runs():
+    # A bare annotation binds nothing, so `date` is still unbound when the class body runs.
+    assert _run_stored_bodies(year_of_dated_note, [DatedNote], 2026) == [2026, 2026]
 
 
 precision = int

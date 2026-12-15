@@ -448,8 +448,11 @@ def _annotations_to_quote(
                 )
             found += _annotations_to_quote(statement.body, outer, outer, in_class=True)
         elif isinstance(statement, ast.AnnAssign):
-            # With a value, Python stores the target before it evaluates the annotation.
-            bound = _stored_names(statement.target) | _walrus_names(statement.value)
+            # With a value, Python stores the target before it evaluates the annotation. A bare
+            # annotation binds nothing.
+            bound = (
+                _stored_names(statement.target) if statement.value is not None else set()
+            ) | _walrus_names(statement.value)
             if in_class and _uses_missing_name(statement.annotation, names | bound):
                 found.append(statement.annotation)
         else:
