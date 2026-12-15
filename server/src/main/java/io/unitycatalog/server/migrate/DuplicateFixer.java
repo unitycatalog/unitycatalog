@@ -15,9 +15,12 @@ import java.sql.ResultSetMetaData;
 import java.sql.SQLException;
 import java.sql.Statement;
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.HexFormat;
 import java.util.List;
+import java.util.Locale;
 import java.util.Set;
+import java.util.regex.Pattern;
 import java.util.stream.Collectors;
 import javax.sql.DataSource;
 
@@ -33,12 +36,19 @@ final class DuplicateFixer {
   private final DatabaseKind kind;
   private final BufferedReader in;
   private final PrintStream out;
+  private final ConsoleTable style;
 
-  DuplicateFixer(DataSource dataSource, DatabaseKind kind, BufferedReader in, PrintStream out) {
+  DuplicateFixer(
+      DataSource dataSource,
+      DatabaseKind kind,
+      BufferedReader in,
+      PrintStream out,
+      ConsoleTable style) {
     this.dataSource = dataSource;
     this.kind = kind;
     this.in = in;
     this.out = out;
+    this.style = style;
   }
 
   private record Group(Target target, List<Row> rows) {}
@@ -89,59 +99,123 @@ final class DuplicateFixer {
       throws SQLException {
     Key key = group.target().key();
     List<Row> rows = new ArrayList<>(group.rows());
-    out.println("Group " + number + " of " + total + ": " + describe(connection, group, rows));
-    while (rows.size() > 1) {
-      out.print("Change " + key.fix() + " of which row (1-" + rows.size() + "), or s to skip: ");
+    // The numbers of the rows that still share a key value, as shown.
+    List<Integer> open = new ArrayList<>();
+    for (int i = 1; i <= rows.size(); i++) {
+      open.add(i);
+    }
+    View view = view(connection, key, rows);
+    if (number > 1) {
+      out.println();
+    }
+    out.println(
+        "Group "
+            + number
+            + " of "
+            + total
+            + style.dim(
+                " "
+                    + style.dot()
+                    + " "
+                    + key.label()
+                    + (view.label() == null ? "" : " " + style.dot() + " " + view.label())));
+    out.println();
+    out.print(view.table());
+    out.println();
+    while (open.size() > 1) {
+      String range = range(open);
+      out.print("Change " + key.fix() + " of which row (" + range + "), or s to skip: ");
       String answer = readLine();
       if (answer.equals("s")) {
+        out.println();
+        out.println("  Group " + number + " skipped: left as it is.");
         return false;
       }
-      int picked = pick(answer, rows.size());
+      int picked = pick(answer, open);
       if (picked == 0) {
-        out.println("Enter a number from 1 to " + rows.size() + ", or s.");
+        out.println(
+            "  "
+                + style.error()
+                + (open.size() == rows.size()
+                    ? " Enter a number from 1 to " + rows.size() + ", or s."
+                    : " Enter one of " + range + ", or s."));
+        out.println();
         continue;
       }
       Row row = rows.get(picked - 1);
-      update(connection, group.target(), row, newValue(connection, group.target(), row));
-      rows.remove(row);
-      if (rows.size() > 1) {
-        out.println(describe(connection, group, rows));
+      NewValue value = newValue(connection, group.target(), row);
+      update(connection, group.target(), row, value.stored());
+      rows.set(picked - 1, new Row(row.id(), value.stored()));
+      open.remove(Integer.valueOf(picked));
+      String id = ids(rows).get(picked - 1);
+      out.println(
+          "  "
+              + style.ok()
+              + " Renamed row "
+              + picked
+              + " (id "
+              + id
+              + "): "
+              + row.fixValue()
+              + " "
+              + style.arrow()
+              + " "
+              + value.stored());
+      if (!value.stored().equals(value.typed())) {
+        out.println("    (stored lowercase: this key lowercases " + key.fix() + ")");
       }
+      out.println();
+      out.print(view(connection, key, rows).table());
+      out.println();
     }
+    out.println("  " + style.ok() + " Group " + number + " has no duplicates left.");
     return true;
   }
 
+  /** The numbers as {@code 1-3} when they run on, else {@code 1, 3}. */
+  private static String range(List<Integer> open) {
+    int first = open.get(0);
+    int last = open.get(open.size() - 1);
+    return last - first + 1 == open.size()
+        ? first + "-" + last
+        : open.stream().map(String::valueOf).collect(Collectors.joining(", "));
+  }
+
   /**
-   * The row number {@code answer} names in a group of {@code size} rows, or 0 when it is not a
-   * number from 1 to {@code size}: also for digits too many to fit an int.
+   * The row number {@code answer} names among {@code open}, or 0 when it is not one of them: also
+   * for digits too many to fit an int.
    */
-  private static int pick(String answer, int size) {
+  private static int pick(String answer, List<Integer> open) {
     try {
       int picked = Integer.parseInt(answer);
-      return picked >= 1 && picked <= size ? picked : 0;
+      return open.contains(picked) ? picked : 0;
     } catch (NumberFormatException e) {
       return 0;
     }
   }
 
+  /** What the operator typed, and the value the column stores for it. */
+  private record NewValue(String typed, String stored) {}
+
   /** Asks for a new value until it is valid and free. */
-  private String newValue(Connection connection, Target target, Row row) throws SQLException {
+  private NewValue newValue(Connection connection, Target target, Row row) throws SQLException {
     Key key = target.key();
     while (true) {
+      out.println();
       out.print("New " + key.fix() + ": ");
       String value = readLine();
       String problem = UniqueKeys.validate(key.validator(), value);
       if (problem != null) {
-        out.println("Not valid: " + problem);
+        out.println("  " + style.error() + " Not valid: " + problem);
         continue;
       }
       // The stored value of a lower-cased column is the lower-case one.
       String stored = key.isLowercased(key.fix()) ? UniqueKeyMigration.lowercase(value) : value;
       if (UniqueKeys.isTaken(connection, target, row.id(), stored)) {
-        out.println(stored + " is taken: another row of " + key.label() + " has it.");
+        out.println("  " + style.error() + " " + stored + " is taken in this group's key");
         continue;
       }
-      return stored;
+      return new NewValue(value, stored);
     }
   }
 
@@ -226,44 +300,76 @@ final class DuplicateFixer {
   }
 
   /**
-   * The group's label, then each row of {@code rows}. With a describe query the label is its first
-   * column and a row shows the other columns; otherwise the label is the key and a row shows its
-   * primary key and fix column. Empty values are left out.
+   * The group's table, and the first column of the describe query as its label, when there is one.
    */
-  private String describe(Connection connection, Group group, List<Row> rows) throws SQLException {
-    Key key = group.target().key();
-    StringBuilder text = new StringBuilder();
-    String label = key.label();
+  private record View(String label, String table) {}
+
+  /**
+   * The rows as a table: their number, id and then the describe query's columns after its first,
+   * which is the group's label; without a describe query, the fix column. Empty values are blank.
+   */
+  private View view(Connection connection, Key key, List<Row> rows) throws SQLException {
+    List<String> ids = ids(rows);
+    List<String> headers = new ArrayList<>(List.of("#", "id"));
+    List<List<String>> cells = new ArrayList<>();
+    String label = null;
+    boolean described = false;
+    if (key.describe() == null) {
+      headers.add(key.fix());
+    }
     for (int i = 0; i < rows.size(); i++) {
       Row row = rows.get(i);
-      StringBuilder line = new StringBuilder("  " + (i + 1) + "  ");
+      List<String> cell = new ArrayList<>(List.of(String.valueOf(i + 1), ids.get(i)));
       if (key.describe() == null) {
-        line.append("id ").append(show(row.id())).append("  ").append(key.fix());
-        line.append(' ').append(row.fixValue());
+        cell.add(row.fixValue() == null ? "" : row.fixValue());
       } else {
         try (PreparedStatement statement = connection.prepareStatement(key.describe())) {
           UniqueKeys.bindId(statement, 1, row.id());
           try (ResultSet rs = statement.executeQuery()) {
             if (rs.next()) {
               ResultSetMetaData columns = rs.getMetaData();
-              label = show(rs.getObject(1));
+              label = rs.getObject(1) == null ? label : show(rs.getObject(1));
               for (int c = 2; c <= columns.getColumnCount(); c++) {
-                Object value = rs.getObject(c);
-                if (value != null && !show(value).isEmpty()) {
-                  line.append(columns.getColumnLabel(c))
-                      .append(' ')
-                      .append(show(value))
-                      .append("  ");
+                // H2 returns an unquoted alias in upper case.
+                if (!described) {
+                  headers.add(columns.getColumnLabel(c).toLowerCase(Locale.ROOT));
                 }
+                cell.add(rs.getObject(c) == null ? "" : show(rs.getObject(c)));
               }
+              described = true;
             }
           }
         }
       }
-      text.append('\n').append(line.toString().stripTrailing());
+      cells.add(cell);
     }
-    return label + text;
+    // A row whose describe query returned nothing has blank cells.
+    for (List<String> cell : cells) {
+      while (cell.size() < headers.size()) {
+        cell.add("");
+      }
+    }
+    return new View(label, style.table(headers, cells, List.of()));
   }
+
+  /**
+   * The ids as shown: the first 8 characters of a hex or UUID key, or the whole value of a short
+   * other one; the whole value of every row when two rows would show the same.
+   */
+  private static List<String> ids(List<Row> rows) {
+    List<String> full = rows.stream().map(row -> show(row.id())).toList();
+    List<String> shortened =
+        full.stream()
+            .map(
+                id ->
+                    id.length() > 8 && (HEX.matcher(id).matches() || id.length() > 12)
+                        ? id.substring(0, 8)
+                        : id)
+            .toList();
+    return new HashSet<>(shortened).size() == shortened.size() ? shortened : full;
+  }
+
+  private static final Pattern HEX = Pattern.compile("[0-9a-fA-F-]+");
 
   /** MySQL returns binary ids as bytes. */
   private static String show(Object value) {

@@ -246,6 +246,8 @@ public final class SchemaMigrator implements AutoCloseable {
       List<SchemaTrack> tracks = SchemaTrack.enabled(serverProperties.isOpenSharingEnabled());
       // One reader for every track: a second one would not see what the first has buffered.
       BufferedReader answers = reader(in);
+      // The style is chosen once, for every track.
+      ConsoleTable style = ConsoleTable.detect();
       int exitCode = 0;
       for (SchemaTrack track : tracks) {
         if (tracks.size() > 1) {
@@ -255,7 +257,7 @@ public final class SchemaMigrator implements AutoCloseable {
         boolean inMemory;
         try (SchemaMigrator migrator = migrators.apply(hibernateProperties, track)) {
           inMemory = migrator.isInMemory();
-          trackExitCode = runCommand(migrator, command, answers, out);
+          trackExitCode = runCommand(migrator, command, answers, out, style);
         }
         // An in-memory database is the same for every track.
         if (inMemory || (command != Command.CHECK && trackExitCode != 0)) {
@@ -274,14 +276,18 @@ public final class SchemaMigrator implements AutoCloseable {
                   + " command does not create it: check the configuration, and run "
                   + commandLine
                   + " in the Unity Catalog folder, the one that holds etc/conf."
-              : e.getMessage());
+              : shown(e));
       return 1;
     }
   }
 
   /** {@link #runCommand(Command, Path, InputStream, PrintStream)} on one track. */
   private static int runCommand(
-      SchemaMigrator migrator, Command command, BufferedReader in, PrintStream out) {
+      SchemaMigrator migrator,
+      Command command,
+      BufferedReader in,
+      PrintStream out,
+      ConsoleTable style) {
     if (migrator.isInMemory()) {
       // The server sets it up when it starts, so an upgrade has nothing to do and succeeds, as in a
       // deployment that runs the upgrade before every start. A check has nothing to report on a
@@ -297,10 +303,10 @@ public final class SchemaMigrator implements AutoCloseable {
       return command == Command.CHECK ? 1 : 0;
     }
     if (command == Command.CHECK) {
-      return migrator.checkSchema(out);
+      return migrator.checkSchema(out, style);
     }
     if (command == Command.FIX_DUPLICATES) {
-      return migrator.fixDuplicates(in, out) == 0 ? 0 : 1;
+      return migrator.fixDuplicates(in, out, style) == 0 ? 0 : 1;
     }
     migrator.upgradeSchema();
     out.println("The database schema is at version " + migrator.latestVersion() + ".");
@@ -646,7 +652,7 @@ public final class SchemaMigrator implements AutoCloseable {
               running.add(step);
             }
           });
-      refuseDuplicates(running);
+      refuseDuplicates(running, ConsoleTable.detect());
       int changed = 0;
       for (String step : pendingSteps()) {
         SchemaSnapshot schema = SchemaSnapshot.of(dataSource, track);
@@ -692,38 +698,53 @@ public final class SchemaMigrator implements AutoCloseable {
    * @return 0 when the schema allows the upgrade, 1 when it would refuse
    */
   int checkSchema(PrintStream out) {
+    return checkSchema(out, ConsoleTable.detect());
+  }
+
+  /** {@link #checkSchema(PrintStream)} printing in {@code style}. */
+  int checkSchema(PrintStream out, ConsoleTable style) {
     try {
       refuseIfUnsupported(state());
       requireValidHistory(true);
       String recorded = recordedVersion();
-      out.println(
-          "Database schema version: "
-              + (recorded == null ? "none" : recorded)
-              + "; this release ends at "
-              + latestVersion()
-              + ".");
       List<String> pending = pendingSteps();
-      out.println(pending.isEmpty() ? "Pending steps: none." : "Pending steps:");
+      out.println(
+          "Schema: version "
+              + (recorded == null ? "none" : recorded)
+              + " "
+              + style.arrow()
+              + " "
+              + latestVersion()
+              + (pending.isEmpty()
+                  ? " (no pending steps)"
+                  : " (%d pending step%s)"
+                      .formatted(pending.size(), pending.size() == 1 ? "" : "s")));
       Map<String, String> descriptions = descriptions();
       List<String> running = new ArrayList<>();
-      SchemaSnapshot schema =
-          simulate(
-              pending,
-              hasLastStepsSchemaWithoutHistory(),
-              (step, runs) -> {
-                out.println(
-                    "  "
-                        + step
-                        + " "
-                        + descriptions.get(step)
-                        + (runs
-                            ? ": runs"
-                            : ": recorded without running (its change is already there)"));
-                if (runs) {
-                  refuseTakenNames(step);
-                  running.add(step);
-                }
-              });
+      List<List<String>> steps = new ArrayList<>();
+      SchemaSnapshot schema;
+      try {
+        schema =
+            simulate(
+                pending,
+                hasLastStepsSchemaWithoutHistory(),
+                (step, runs) -> {
+                  steps.add(
+                      List.of(
+                          "V" + step,
+                          descriptions.get(step),
+                          runs ? "will run" : "already applied, recorded only"));
+                  if (runs) {
+                    refuseTakenNames(step);
+                    running.add(step);
+                  }
+                });
+      } finally {
+        if (!steps.isEmpty()) {
+          out.println();
+          out.print(style.table(List.of("Step", "What it does", "Status"), steps, List.of()));
+        }
+      }
       SchemaSnapshot expected = expected(latestVersion());
       if (!schema.equals(expected)) {
         throw new IllegalStateException(
@@ -733,12 +754,17 @@ public final class SchemaMigrator implements AutoCloseable {
                 + differences(schema, expected));
       }
       // After the schema comparison, so a schema that differs is reported as such.
-      refuseDuplicates(running);
-      out.println("The schema allows the upgrade: --upgrade-schema would run the steps above.");
+      refuseDuplicates(running, style);
+      out.println();
+      out.println(
+          style.ok()
+              + " The schema allows the upgrade: --upgrade-schema would run the steps above.");
       return 0;
     } catch (IllegalStateException e) {
-      out.println(e.getMessage());
-      out.println("The schema does not allow the upgrade.");
+      out.println();
+      out.println(shown(e));
+      out.println();
+      out.println(style.error() + " The schema does not allow the upgrade.");
       return 1;
     }
   }
@@ -911,30 +937,54 @@ public final class SchemaMigrator implements AutoCloseable {
   }
 
   /** Throws when rows break a unique key of one of the running steps, naming each. */
-  private void refuseDuplicates(List<String> runningSteps) {
+  private void refuseDuplicates(List<String> runningSteps, ConsoleTable style) {
     List<UniqueKeys.Duplicates> found = duplicates(uniqueKeys(runningSteps));
     if (found.isEmpty()) {
       return;
     }
-    StringBuilder message = new StringBuilder();
-    String step = null;
-    for (UniqueKeys.Duplicates d : found) {
-      if (!d.target().step().equals(step)) {
-        step = d.target().step();
-        message.append("Step " + step + " would leave existing rows that break a unique key:\n");
-      }
-      message.append(
-          "  %s: %d %s, %d rows\n"
-              .formatted(
-                  d.target().key().label(),
-                  d.groups(),
-                  d.groups() == 1 ? "group" : "groups",
-                  d.rows()));
+    throw new DuplicatesRefused(
+        duplicatesMessage(found, new ConsoleTable(false)), duplicatesMessage(found, style));
+  }
+
+  /**
+   * The refusal of an upgrade that would leave duplicates: plain for logs, styled for the screen.
+   */
+  private static final class DuplicatesRefused extends IllegalStateException {
+    private final String styled;
+
+    DuplicatesRefused(String plain, String styled) {
+      super(plain);
+      this.styled = styled;
     }
-    throw new IllegalStateException(
-        message
-            + "Run bin/start-uc-server --fix-duplicates with all servers stopped, then run the"
-            + " command again.");
+  }
+
+  /** What an exception says on the operator's screen: the styled text where there is one. */
+  private static String shown(RuntimeException e) {
+    return e instanceof DuplicatesRefused refused ? refused.styled : e.getMessage();
+  }
+
+  private static String duplicatesMessage(List<UniqueKeys.Duplicates> found, ConsoleTable style) {
+    StringBuilder message = new StringBuilder();
+    List<String> steps = found.stream().map(d -> d.target().step()).distinct().toList();
+    for (String step : steps) {
+      List<List<String>> rows = new ArrayList<>();
+      for (UniqueKeys.Duplicates d : found) {
+        if (d.target().step().equals(step)) {
+          rows.add(
+              List.of(
+                  d.target().key().label(), String.valueOf(d.groups()), String.valueOf(d.rows())));
+        }
+      }
+      message
+          .append(style.error())
+          .append(" Step V")
+          .append(step)
+          .append(" would leave existing rows that break a unique key\n")
+          .append(
+              style.table(
+                  List.of("unique key", "duplicate groups", "rows involved"), rows, List.of(1, 2)));
+    }
+    return message + "  Fix: stop all servers, then run bin/start-uc-server --fix-duplicates";
   }
 
   /**
@@ -943,7 +993,12 @@ public final class SchemaMigrator implements AutoCloseable {
    * {@code in}). Returns the number of groups still left, 0 when the upgrade can go on.
    */
   int fixDuplicates(InputStream in, PrintStream out) {
-    return fixDuplicates(reader(in), out);
+    return fixDuplicates(reader(in), out, ConsoleTable.detect());
+  }
+
+  /** {@link #fixDuplicates(InputStream, PrintStream)} printing in {@code style}. */
+  int fixDuplicates(InputStream in, PrintStream out, ConsoleTable style) {
+    return fixDuplicates(reader(in), out, style);
   }
 
   /** The reader of the operator's answers, which every track's fix reads from. */
@@ -951,7 +1006,7 @@ public final class SchemaMigrator implements AutoCloseable {
     return new BufferedReader(new InputStreamReader(in, StandardCharsets.UTF_8));
   }
 
-  private int fixDuplicates(BufferedReader in, PrintStream out) {
+  private int fixDuplicates(BufferedReader in, PrintStream out, ConsoleTable style) {
     try (RunLock lock = RunLock.acquire(dataSource, kind)) {
       refuseIfUnsupported(state());
       requireValidHistory(true);
@@ -968,15 +1023,24 @@ public final class SchemaMigrator implements AutoCloseable {
       List<UniqueKeys.Target> broken =
           duplicates(targets).stream().map(UniqueKeys.Duplicates::target).toList();
       if (broken.isEmpty()) {
-        out.println("No unique key of the pending steps is broken by existing rows.");
+        out.println(style.ok() + " No unique key of the pending steps is broken by existing rows.");
         return 0;
       }
-      new DuplicateFixer(dataSource, kind, in, out).run(broken);
+      new DuplicateFixer(dataSource, kind, in, out, style).run(broken);
       long left = duplicates(targets).stream().mapToLong(UniqueKeys.Duplicates::groups).sum();
-      out.println(
-          left == 0
-              ? "No duplicates are left: run bin/start-uc-server --upgrade-schema."
-              : left + " group(s) are left: run this command again to fix them.");
+      out.println();
+      out.println();
+      if (left == 0) {
+        out.println(style.ok() + " No duplicates are left. Next, either:");
+        out.println("  " + style.bullet() + " run bin/start-uc-server --upgrade-schema, or");
+        out.println(
+            "  "
+                + style.bullet()
+                + " redeploy with Helm (its upgrade-schema init container runs it)");
+      } else {
+        out.println(
+            style.error() + " " + left + " group(s) are left: run this command again to fix them.");
+      }
       return (int) left;
     }
   }

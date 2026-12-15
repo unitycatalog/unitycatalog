@@ -841,7 +841,7 @@ public class SchemaMigratorTest {
     SchemaMigrator migrator = new SchemaMigrator(sending(sent), NEXT_RELEASE);
     ByteArrayOutputStream out = new ByteArrayOutputStream();
     assertThat(migrator.checkSchema(new PrintStream(out, true, StandardCharsets.UTF_8))).isZero();
-    assertThat(out.toString(StandardCharsets.UTF_8)).doesNotContain(": runs");
+    assertThat(out.toString(StandardCharsets.UTF_8)).doesNotContain("will run");
     assertThat(migrator.upgradeSchema()).isEqualTo(steps - (stoppedRecord - 1));
     assertThat(sent)
         .noneMatch(sql -> isStep1(sql) || isStep2(sql) || sql.contains("uc_test_only_step"));
@@ -855,7 +855,7 @@ public class SchemaMigratorTest {
 
     assertThat(migrator.checkSchema(new PrintStream(out, true, StandardCharsets.UTF_8))).isZero();
     assertThat(out.toString(StandardCharsets.UTF_8))
-        .contains("  1 baseline 0 7: runs")
+        .containsPattern("\\| V1 +\\| baseline 0 7 +\\| will run +\\|")
         .endsWith("The schema allows the upgrade: --upgrade-schema would run the steps above.\n");
     assertThat(migrator.state()).isEqualTo(SchemaState.EMPTY);
   }
@@ -871,7 +871,8 @@ public class SchemaMigratorTest {
     ByteArrayOutputStream out = new ByteArrayOutputStream();
 
     assertThat(migrator.checkSchema(new PrintStream(out, true, StandardCharsets.UTF_8))).isZero();
-    assertThat(out.toString(StandardCharsets.UTF_8)).contains("  1000 test only step: runs");
+    assertThat(out.toString(StandardCharsets.UTF_8))
+        .containsPattern("\\| V1000 +\\| test only step +\\| will run +\\|");
     // The failed record is still there: the check changes nothing.
     assertThat(failedRecords()).isOne();
   }
@@ -884,7 +885,8 @@ public class SchemaMigratorTest {
     ByteArrayOutputStream out = new ByteArrayOutputStream();
 
     assertThat(migrator.checkSchema(new PrintStream(out, true, StandardCharsets.UTF_8))).isZero();
-    assertThat(out.toString(StandardCharsets.UTF_8)).contains("  1000 test only step: runs");
+    assertThat(out.toString(StandardCharsets.UTF_8))
+        .containsPattern("\\| V1000 +\\| test only step +\\| will run +\\|");
     assertThat(migrator.recordedVersion()).isEqualTo(recorded);
   }
 

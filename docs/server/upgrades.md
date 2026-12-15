@@ -74,10 +74,26 @@ already in the database can break such a step, so `--check-schema` and `--upgrad
 them before they run any step, and refuse when they find some, changing nothing:
 
 ```
-Step V33 would leave existing rows that break a unique key:
-  uc_tables (schema_id, name): 2 groups, 5 rows
-Run bin/start-uc-server --fix-duplicates with all servers stopped, then run the command again.
+Schema: version 32 -> 33 (1 pending step)
+
+  +------+---------------------+----------+
+  | Step | What it does        | Status   |
+  +------+---------------------+----------+
+  | V33  | unique schema names | will run |
+  +------+---------------------+----------+
+
+[x] Step V33 would leave existing rows that break a unique key
+  +-------------------------------+------------------+---------------+
+  | unique key                    | duplicate groups | rows involved |
+  +-------------------------------+------------------+---------------+
+  | uc_schemas (catalog_id, name) |                1 |             2 |
+  +-------------------------------+------------------+---------------+
+  Fix: stop all servers, then run bin/start-uc-server --fix-duplicates
 ```
+
+The output is plain ASCII like this when it does not go to a terminal (a pipe, a file, Kubernetes
+logs) or when the environment variable `NO_COLOR` is set. On a terminal it draws the tables with box
+characters and colors the marks.
 
 A group is the rows that would share one key value. Rows with no value in a key column never
 share one. `--check-schema` reads in a transaction that it rolls back, so it can run while servers
@@ -97,15 +113,45 @@ OpenSharing's, and stops at the first track that still has a group left.
 
 ```
 $ bin/start-uc-server --fix-duplicates
-Group 1 of 2: uc_tables (schema_id, name)
-  1  id 6f0c...  name orders
-  2  id 9a41...  name orders
+Group 1 of 1 - uc_schemas (catalog_id, name) - unity
+
+  +---+----------+--------+------------------------+-------------------------+
+  | # | id       | schema | comment                | created                 |
+  +---+----------+--------+------------------------+-------------------------+
+  | 1 | 7c41e0a2 | Sales  | made by bob later      | 2026-12-15 02:27:05.406 |
+  | 2 | 3f9b12d8 | Sales  | made by alice in March | 2026-12-15 02:27:05.352 |
+  +---+----------+--------+------------------------+-------------------------+
+
 Change name of which row (1-2), or s to skip: 2
-New name: orders_old
+
+New name: sales/old
+  [x] Not valid: <the reason>
+
+New name: finance
+  [x] finance is taken in this group's key
+
+New name: Sales_Alice
+  [ok] Renamed row 2 (id 3f9b12d8): Sales -> sales_alice
+    (stored lowercase: this key lowercases name)
+
+  <the group again, with the new values>
+
+  [ok] Group 1 has no duplicates left.
+
+
+[ok] No duplicates are left. Next, either:
+  * run bin/start-uc-server --upgrade-schema, or
+  * redeploy with Helm (its upgrade-schema init container runs it)
 ```
 
-Run `--upgrade-schema` when no group is left. A group you skip is left as it is, and the command
-goes on to the next group. The renames already made stay, and the command exits with 1. If the input
+The id column shows the row's primary key: its first 8 characters for a UUID or another key over 12
+characters, otherwise all of it, and all of it for every row where two rows of the group would
+show the same.
+
+Run `--upgrade-schema` when no group is left. A group you skip is left as it is (`Group N skipped:
+left as it is.`), and the command goes on to the next group. At the end it prints `N group(s) are
+left: run this command again to fix them.` The renames already made stay, and the command exits with
+1. If the input
 ends before every group is fixed or skipped, the command stops there with exit code 1 and the renames
 already made stay.
 
@@ -383,9 +429,9 @@ Messages that the server prints when it refuses to start, and that `--check-sche
   from before 0.7.0 must also be started once on a 0.7.0 server first. Other differences come from
   changes made outside Unity Catalog's steps: undo them.
 
-`Step <n> would leave existing rows that break a unique key:`
-: Followed by one line per key: the table, its columns, and how many groups and rows share a key
-  value. Nothing was changed. See [Steps that add a unique key](#steps-that-add-a-unique-key):
+`Step V<n> would leave existing rows that break a unique key`
+: Followed by a table with one row per key: the table, its columns, and how many groups and rows
+  share a key value. Nothing was changed. See [Steps that add a unique key](#steps-that-add-a-unique-key):
   stop every server, run `bin/start-uc-server --fix-duplicates`, then run the command again.
 
 `Schema step <n> creates a table, index or constraint named <name>, but the <object> <name> ... already has that name`

@@ -178,14 +178,22 @@ class UniqueStepsTest {
     assertThatThrownBy(migrator::upgradeSchema)
         .isInstanceOf(IllegalStateException.class)
         .hasMessageContaining(
-            "Step " + step + " would leave existing rows that break a unique key:")
-        .hasMessageContaining("  " + key + ": 1 group, 2 rows")
-        .hasMessageContaining("--fix-duplicates");
+            "Step V" + step + " would leave existing rows that break a unique key")
+        .hasMessageContaining("| unique key")
+        .hasMessageContaining("| " + key + " |                1 |             2 |")
+        .hasMessageContaining(
+            "Fix: stop all servers, then run bin/start-uc-server --fix-duplicates");
     assertThat(migrator.recordedVersion()).isEqualTo(before);
     ByteArrayOutputStream checked = new ByteArrayOutputStream();
     assertThat(migrator.checkSchema(new PrintStream(checked, true, StandardCharsets.UTF_8)))
         .isOne();
-    assertThat(checked.toString(StandardCharsets.UTF_8)).contains(key + ": 1 group, 2 rows");
+    assertThat(checked.toString(StandardCharsets.UTF_8))
+        .contains("| V" + step + " ", "will run", "| " + key + " |");
+    // On a terminal the same check draws box characters and colors.
+    ByteArrayOutputStream drawn = new ByteArrayOutputStream();
+    migrator.checkSchema(
+        new PrintStream(drawn, true, StandardCharsets.UTF_8), new ConsoleTable(true));
+    assertThat(drawn.toString(StandardCharsets.UTF_8)).contains("┌", "│ " + key, (char) 27 + "[");
 
     // Row 2 of the group; a value with a space or over the column's 255 is invalid, "TAKEN" is
     // held by another row once lower-cased where the column is, and the last one is free.
@@ -201,11 +209,20 @@ class UniqueStepsTest {
                 new PrintStream(out, true, StandardCharsets.UTF_8)))
         .isZero();
     assertThat(out.toString(StandardCharsets.UTF_8))
-        .contains("Group 1 of 1: ")
+        .contains("Group 1 of 1 - " + key)
+        .contains("| # | id ")
         .contains("Enter a number from 1 to 2")
-        .contains("Not valid: ")
+        .contains("[x] Not valid: ")
         .contains("cannot be longer than 255")
-        .contains(lowercased ? "taken is taken" : "other is taken");
+        .contains(lowercased ? "taken is taken in this group's key" : "other is taken")
+        .contains("[ok] Renamed row 2 (id ")
+        .contains("[ok] Group 1 has no duplicates left.")
+        .contains("[ok] No duplicates are left. Next, either:")
+        .contains("* redeploy with Helm (its upgrade-schema init container runs it)");
+    // The group is printed again, with the new value, after the rename.
+    assertThat(out.toString(StandardCharsets.UTF_8).split("\\| # \\| id ", -1)).hasSize(3);
+    assertThat(out.toString(StandardCharsets.UTF_8).contains("(stored lowercase: "))
+        .isEqualTo(lowercased);
     assertThat(migrator.recordedVersion()).isEqualTo(before);
 
     migrator.upgradeSchema();
@@ -266,8 +283,8 @@ class UniqueStepsTest {
 
     assertThatThrownBy(migrator::upgradeSchema)
         .isInstanceOf(IllegalStateException.class)
-        .hasMessageContaining("Step " + step + " ")
-        .hasMessageContaining("  " + key + ": 1 group, 2 rows")
+        .hasMessageContaining("Step V" + step + " ")
+        .hasMessageContaining("| " + key + " |                1 |             2 |")
         .hasMessageContaining("--fix-duplicates");
     assertThat(migrator.recordedVersion()).isEqualTo(before);
 
@@ -280,6 +297,19 @@ class UniqueStepsTest {
 
     migrator.upgradeSchema();
     assertThat(migrator.state()).isEqualTo(SchemaMigrator.SchemaState.CURRENT);
+  }
+
+  /** A comment with a line break and a long value stay one line in their cells, box intact. */
+  @Test
+  void tableCellsAreOneShortLine() {
+    String table =
+        new ConsoleTable(false)
+            .table(
+                List.of("#", "comment"),
+                List.of(List.of("1", "two\nlines\tand\r" + "x".repeat(100))),
+                List.of());
+    assertThat(table.split("\n")).hasSize(5).allMatch(line -> line.length() == table.indexOf('\n'));
+    assertThat(table).contains("| two lines and " + "x".repeat(43) + "... |");
   }
 
   /** A UUID as the table's id column takes it: {@code binary(16)} on MySQL. */

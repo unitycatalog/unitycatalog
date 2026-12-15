@@ -100,7 +100,7 @@ public class SchemaGateTest {
     assertThat(output)
         .contains("Unity Catalog's schema:", "unexpected table uc_other", "OpenSharing's schema:");
     assertThat(output.substring(output.indexOf("OpenSharing's schema:")))
-        .contains("Pending steps:", "The schema allows the upgrade");
+        .contains("| Step ", "The schema allows the upgrade");
   }
 
   /** The server's entities have to match the tracks it checks. */
