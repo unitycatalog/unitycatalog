@@ -398,3 +398,67 @@ def test_tool_rejects_missing_argument_without_default(function_info):
     assert isinstance(cause, ValidationError)
     assert [(e["type"], e["loc"]) for e in cause.errors()] == [("missing", ("a",))]
     client.execute_function.assert_not_called()
+
+
+async def _call_tool(tool, method, arguments):
+    if method == "run":
+        return tool.run(**arguments)
+    if method == "invoke":
+        return tool.to_structured_tool().invoke(arguments)
+    return await tool.to_structured_tool().ainvoke(arguments)
+
+
+@pytest.mark.parametrize(
+    "arguments",
+    [{"q": "hello"}, {"q": "hello", "n": 3}, {"q": "hello", "n": 7}],
+    ids=["all_omitted", "later_given", "given_equal_to_default"],
+)
+@pytest.mark.parametrize("default", ["current_date()", "NULL"])
+@pytest.mark.parametrize("method", ["run", "invoke", "ainvoke"])
+@pytest.mark.parametrize(
+    "generate_info",
+    [generate_function_info_with_params, generate_function_info_with_params_oss],
+    ids=["databricks", "oss"],
+)
+@pytest.mark.asyncio
+async def test_tool_leaves_omitted_defaulted_arguments_to_the_function(
+    generate_info, method, default, arguments
+):
+    function_info = generate_info(
+        {"q": ("string", "string"), "x": ("string", "string"), "n": ("int", "integer")}
+    )
+    function_info.input_params.parameters[1].parameter_default = default
+    function_info.input_params.parameters[2].parameter_default = "7"
+    client = mock.create_autospec(BaseFunctionClient, instance=True)
+    client.get_function.return_value = function_info
+    client.to_dict.return_value = {}
+    client.execute_function.return_value = FunctionExecutionResult(format="SCALAR", value="ok")
+    toolkit = UCFunctionToolkit(function_names=[function_info.full_name], client=client)
+
+    await _call_tool(toolkit.tools[0], method, arguments)
+
+    assert client.execute_function.call_args.kwargs["parameters"] == arguments
+
+
+@pytest.mark.parametrize("method", ["run", "invoke", "ainvoke"])
+@pytest.mark.asyncio
+async def test_tool_keeps_omitted_nullable_struct_fields_as_none(method):
+    struct_type = {
+        "type": "struct",
+        "fields": [
+            {"name": "a", "type": "integer", "nullable": False},
+            {"name": "b", "type": "integer", "nullable": True},
+        ],
+    }
+    function_info = generate_function_info_with_params_oss(
+        {"s": ("struct<a:int,b:int>", struct_type)}
+    )
+    client = mock.create_autospec(BaseFunctionClient, instance=True)
+    client.get_function.return_value = function_info
+    client.to_dict.return_value = {}
+    client.execute_function.return_value = FunctionExecutionResult(format="SCALAR", value="ok")
+    toolkit = UCFunctionToolkit(function_names=[function_info.full_name], client=client)
+
+    await _call_tool(toolkit.tools[0], method, {"s": {"a": 1}})
+
+    assert client.execute_function.call_args.kwargs["parameters"] == {"s": {"a": 1, "b": None}}

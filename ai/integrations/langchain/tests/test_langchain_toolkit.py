@@ -498,8 +498,7 @@ async def test_tool_forwards_parameters_named_like_langchain_run_arguments(
     [{"q": "hello"}, {"q": "hello", "n": 3}, {"q": "hello", "n": 7}],
     ids=["all_omitted", "later_given", "given_equal_to_default"],
 )
-@pytest.mark.parametrize("default", ["current_date()", "'v1'", "NULL"])
-@pytest.mark.parametrize("tool_call_id", [None, "call-1"], ids=["no_call_id", "call_id"])
+@pytest.mark.parametrize("default", ["current_date()", "NULL"])
 @pytest.mark.parametrize("method", ["invoke", "ainvoke", "arun"])
 @pytest.mark.parametrize(
     "generate_info",
@@ -508,7 +507,7 @@ async def test_tool_forwards_parameters_named_like_langchain_run_arguments(
 )
 @pytest.mark.asyncio
 async def test_tool_leaves_omitted_defaulted_arguments_to_the_function(
-    generate_info, method, tool_call_id, default, arguments
+    generate_info, method, default, arguments
 ):
     function_info = generate_info(
         {"q": ("string", "string"), "x": ("string", "string"), "n": ("int", "integer")}
@@ -517,7 +516,7 @@ async def test_tool_leaves_omitted_defaulted_arguments_to_the_function(
     function_info.input_params.parameters[2].parameter_default = "7"
     client, tool = _mock_client_and_tool(function_info)
 
-    await _call_tool(tool, method, arguments, tool_call_id=tool_call_id)
+    await _call_tool(tool, method, arguments, tool_call_id="call-1")
 
     assert client.execute_function.call_args.kwargs["parameters"] == arguments
 

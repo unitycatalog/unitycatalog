@@ -24,6 +24,12 @@ else:
 _logger = logging.getLogger(__name__)
 
 
+# CrewAI dumps every field, so omitted arguments would get their stored default text.
+def _dump_passed_arguments(self: BaseModel, **kwargs: Any) -> Dict[str, Any]:
+    dumped = BaseModel.model_dump(self, **kwargs)
+    return {name: value for name, value in dumped.items() if name in self.model_fields_set}
+
+
 class UnityCatalogTool(CrewAIBaseTool):
     """
     A tool class that integrates Unity Catalog functions into a tool structure.
@@ -172,14 +178,11 @@ class UCFunctionToolkit(BaseModel):
             return result.to_json()
 
         generated_model = generate_function_input_params_schema(function_info).pydantic_model
-
-        if generated_model == BaseModel:
-            # NB: Pydantic BaseModel.schema(), which is used by CrewAI, requires a subclass
-            # of BaseClass. When function_info.input_params is None, we return a BaseModel as the
-            # pydantic_model
-            class _BaseModelWrapper(generated_model): ...
-
-            generated_model = _BaseModelWrapper
+        args_schema = type(
+            generated_model.__name__,
+            (generated_model,),
+            {"model_dump": _dump_passed_arguments},
+        )
 
         return UnityCatalogTool(
             # UnityCatalogTool params
@@ -188,7 +191,7 @@ class UCFunctionToolkit(BaseModel):
             # CrewAI params from UC
             name=get_tool_name(function_name),
             description=function_info.comment or "",
-            args_schema=generated_model,
+            args_schema=args_schema,
             # CrewAI params from user
             description_updated=description_updated,
             cache_function=cache_function,

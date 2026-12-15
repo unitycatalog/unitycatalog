@@ -41,9 +41,7 @@ class UnityCatalogTool(StructuredTool):
         # context to the worker thread.
         return await run_in_executor(None, self._run, *args, **kwargs)
 
-    # Since langchain-core 1.2.5 the parsed input also holds the schema default of every argument
-    # the model left out. Those defaults are the stored default text, such as `current_date()`, so
-    # only the arguments in the input are passed on and the function client applies the defaults.
+    # Schema defaults are the stored default text, so only passed arguments are forwarded.
     def _parse_input(
         self, tool_input: Union[str, Dict[str, Any]], tool_call_id: Optional[str]
     ) -> Union[str, Dict[str, Any]]:
