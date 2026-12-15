@@ -509,8 +509,11 @@ Lists can mix full and browse-only objects. A filtered page can be empty and sti
 
 ### Ownership transfer
 
-Set `owner` in an object's PATCH request to transfer ownership to an existing user. Table and
-function PATCH requests support only ownership changes. For views, functions, and models, a user
+Set `owner` in an object's PATCH request to transfer ownership to an existing user. Function PATCH
+requests support only ownership changes, and table PATCH requests support ownership changes and
+`new_name`. Renaming a table or view needs permission to drop it and to create a table in its
+schema, as with the Delta and Iceberg rename endpoints. Through PATCH, a metastore admin can
+also rename any table. For views, functions, and models, a user
 can transfer ownership to themselves; a metastore admin can transfer to another user.
 
 Omit `owner` when updating other fields. In v0.3.0, credential and external location PATCH
@@ -813,7 +816,7 @@ export UC_TOKEN=$token
 
 bin/spark-sql --name "local-uc-test" \
     --master "local[*]" \
-    --packages "io.delta:delta-spark_4.2_2.13:4.4.1,io.unitycatalog:unitycatalog-spark_4.2_2.13:0.7.0" \
+    --packages "io.delta:delta-spark_4.2_2.13:4.5.0,io.unitycatalog:unitycatalog-spark_4.2_2.13:0.8.0" \
     --conf "spark.sql.extensions=io.delta.sql.DeltaSparkSessionExtension" \
     --conf "spark.sql.catalog.spark_catalog=org.apache.spark.sql.delta.catalog.DeltaCatalog" \
     --conf "spark.sql.catalog.$CATALOG_NAME=io.unitycatalog.spark.UCSingleCatalog" \

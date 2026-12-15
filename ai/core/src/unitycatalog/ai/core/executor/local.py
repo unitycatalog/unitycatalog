@@ -22,7 +22,6 @@ from unitycatalog.ai.core.envs.executor_env_vars import (
     EXECUTOR_TIMEOUT,
 )
 from unitycatalog.ai.core.executor.common import (
-    EXITED_WITHOUT_RESULT_MESSAGE_TEMPLATE,
     IMPORT_DISALLOWED_MESSAGE,
     IMPORT_DISALLOWED_MESSAGE_TEMPLATE,
     MB_CONVERSION,
@@ -30,9 +29,8 @@ from unitycatalog.ai.core.executor.common import (
     OPEN_DISALLOWED_MESSAGE,
     SANDBOX_MEMORY_LIMIT_SCOPE,
     SANDBOX_UNSUPPORTED_MESSAGE,
-    TERMINATED_MESSAGE_TEMPLATE,
     TIMEOUT_ERROR_MESSAGE,
-    UNREADABLE_RESULT_MESSAGE_TEMPLATE,
+    no_result_error_message,
 )
 
 _logger = logging.getLogger(__name__)
@@ -238,15 +236,7 @@ def _receive_result(
     exit_code = process.exitcode
     if result is not None:
         return result
-    if exit_code is not None and exit_code < 0:
-        return False, TERMINATED_MESSAGE_TEMPLATE.format(
-            signal_num=-exit_code, memory_limit_scope=SANDBOX_MEMORY_LIMIT_SCOPE
-        )
-    if read_error is not None:
-        return False, UNREADABLE_RESULT_MESSAGE_TEMPLATE.format(
-            exit_code=exit_code, error=read_error
-        )
-    return False, EXITED_WITHOUT_RESULT_MESSAGE_TEMPLATE.format(exit_code=exit_code)
+    return False, no_result_error_message(exit_code, read_error, SANDBOX_MEMORY_LIMIT_SCOPE)
 
 
 def is_sandbox_supported() -> bool:
