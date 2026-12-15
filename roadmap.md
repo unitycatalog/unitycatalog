@@ -15,7 +15,7 @@ features may move in/out of milestones pending available resources, priorities, 
 
 ### 1.0+
 
-Beyond 1.0, we will focus on business semantics, advanced governance, and broader support for data and AI assets.
+Beyond 1.0, we will focus on business semantics, ontology, advanced governance, and broader support for data and AI assets.
 
 > **Note:** The projected roadmap is tentative and may change. For details of what shipped in each release, see the [Unity Catalog release notes](https://github.com/unitycatalog/unitycatalog/releases).
 
