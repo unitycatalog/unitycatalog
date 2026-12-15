@@ -3,13 +3,18 @@ package io.unitycatalog.server.persist.utils;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
+import io.opensharing.runtime.OpenSharing;
+import io.unitycatalog.server.persist.dao.CatalogInfoDAO;
 import io.unitycatalog.server.utils.ServerProperties;
+import jakarta.persistence.metamodel.EntityType;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Properties;
+import java.util.Set;
 import java.util.UUID;
+import java.util.stream.Collectors;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
@@ -30,6 +35,26 @@ class HibernateConfiguratorTest {
       assertThat(configurator.getDataSource().isAutoCommit()).isFalse();
       assertThat(configurator.getDataSource().getUsername()).isEqualTo("sa");
       assertThat(configurator.getSessionFactory().isOpen()).isTrue();
+    }
+  }
+
+  /** OpenSharing's tables exist only where server.opensharing.enabled ran their schema steps. */
+  @ParameterizedTest
+  @ValueSource(booleans = {false, true})
+  void mapsOpenSharingsEntitiesOnlyWhenItIsEnabled(boolean openSharingEnabled) {
+    try (HibernateConfigurator configurator =
+        new HibernateConfigurator(h2Properties(), openSharingEnabled)) {
+      Set<Class<?>> entities =
+          configurator.getSessionFactory().getMetamodel().getEntities().stream()
+              .map(EntityType::getJavaType)
+              .collect(Collectors.toSet());
+      assertThat(configurator.isOpenSharingEnabled()).isEqualTo(openSharingEnabled);
+      assertThat(entities).contains(CatalogInfoDAO.class);
+      if (openSharingEnabled) {
+        assertThat(entities).containsAll(OpenSharing.entities());
+      } else {
+        assertThat(entities).doesNotContainAnyElementsOf(OpenSharing.entities());
+      }
     }
   }
 

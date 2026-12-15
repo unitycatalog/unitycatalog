@@ -11,7 +11,7 @@ from databricks.sdk.service.catalog import (
     FunctionParameterInfo,
     FunctionParameterInfos,
 )
-from pydantic import ValidationError
+from pydantic import TypeAdapter, ValidationError
 
 from unitycatalog.ai.core.base import BaseFunctionClient
 from unitycatalog.ai.core.client import FunctionExecutionResult
@@ -483,6 +483,20 @@ def test_toolkit_convert_to_dspy_schema_strict_mode():
     assert "x" in schema["args_dict"]
     assert "x" in schema["args_type"]
     assert schema["args_type"]["x"] == typing.Optional[str]
+
+
+@pytest.mark.parametrize(
+    "generate", [generate_function_info_with_params, generate_function_info_with_params_oss]
+)
+def test_toolkit_convert_to_dspy_schema_lets_null_default_param_be_null(generate):
+    function_info = generate({"name": ("string", "string"), "nick": ("string", "string")})
+    function_info.input_params.parameters[1].parameter_default = "NULL"
+
+    schema = UCFunctionToolkit.convert_to_dspy_schema(function_info)
+
+    assert {"type": "null"} in schema["args_dict"]["nick"]["anyOf"]
+    assert "anyOf" not in schema["args_dict"]["name"]
+    assert TypeAdapter(schema["args_type"]["nick"]).validate_python(None) is None
 
 
 def test_toolkit_convert_to_dspy_schema_non_strict_mode():

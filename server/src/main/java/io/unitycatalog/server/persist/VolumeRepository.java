@@ -13,6 +13,8 @@ import io.unitycatalog.server.persist.utils.ExternalLocationUtils;
 import io.unitycatalog.server.persist.utils.PagedListingHelper;
 import io.unitycatalog.server.persist.utils.RepositoryUtils;
 import io.unitycatalog.server.persist.utils.TransactionManager;
+import io.unitycatalog.server.service.credential.StorageLimits;
+import io.unitycatalog.server.utils.Constants;
 import io.unitycatalog.server.utils.IdentityUtils;
 import io.unitycatalog.server.utils.NormalizedURL;
 import io.unitycatalog.server.utils.ValidationUtils;
@@ -46,6 +48,7 @@ public class VolumeRepository {
     return TransactionManager.executeWithTransaction(
         sessionFactory,
         session -> {
+          ExternalLocationUtils.lockStorageAllocation(session);
           RepositoryUtils.CatalogAndSchemaDao catalogAndSchemaDao =
               RepositoryUtils.getCatalogAndSchemaDaoOrThrow(
                   session,
@@ -70,6 +73,13 @@ public class VolumeRepository {
                 ExternalLocationUtils.getManagedStorageLocation(catalogAndSchemaDao);
             storageLocation =
                 ExternalLocationUtils.getManagedLocationForVolume(parentStorageLocation, volumeId);
+            repositories
+                .getStorageLocationValidator()
+                .validateManagedLocation(
+                    session,
+                    storageLocation,
+                    Constants.MAX_STORAGE_LOCATION_LENGTH,
+                    StorageLimits.Extent.PREFIX);
           } else {
             // EXTERNAL volume.
             if (createVolumeRequest.getStorageLocation() == null) {
@@ -82,7 +92,15 @@ public class VolumeRepository {
                 "External volume storage location must include a non-empty path prefix: %s",
                 createVolumeRequest.getStorageLocation());
             ExternalLocationUtils.validateNotOverlapWithManagedStorage(session, storageLocation);
+            repositories
+                .getStorageLocationValidator()
+                .validateLocation(
+                    session,
+                    storageLocation,
+                    Constants.MAX_STORAGE_LOCATION_LENGTH,
+                    StorageLimits.Extent.PREFIX);
           }
+          ExternalLocationUtils.validateNotOverlapWithRegisteredTables(session, storageLocation);
           Date now = new Date();
 
           VolumeInfoDAO volumeInfoDAO =
@@ -108,7 +126,8 @@ public class VolumeRepository {
               createVolumeRequest.getCatalogName(), createVolumeRequest.getSchemaName());
         },
         "Failed to create volume",
-        /* readOnly= */ false);
+        /* readOnly= */ false,
+        Optional.of(Connection.TRANSACTION_READ_COMMITTED));
   }
 
   public VolumeInfo getVolume(String fullName) {

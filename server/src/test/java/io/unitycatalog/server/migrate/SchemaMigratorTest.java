@@ -23,6 +23,7 @@ import java.io.PrintStream;
 import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
 import java.lang.reflect.Proxy;
+import java.net.URLEncoder;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
 import java.sql.Connection;
@@ -36,6 +37,7 @@ import java.sql.SQLFeatureNotSupportedException;
 import java.sql.Statement;
 import java.time.Duration;
 import java.util.ArrayList;
+import java.util.HexFormat;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -295,7 +297,7 @@ public class SchemaMigratorTest {
     UpgradeTestUtils.createBaselineSchema(db);
     List<String> sent = new CopyOnWriteArrayList<>();
     SchemaMigrator migrator = new SchemaMigrator(sending(sent));
-    assertThat(migrator.state()).isEqualTo(SchemaState.UNVERSIONED_UC);
+    assertThat(migrator.state()).isEqualTo(SchemaState.UNVERSIONED);
 
     // Step 1 is recorded without running; the steps after it run.
     assertThat(migrator.upgradeSchema()).isEqualTo(releaseSteps(migrator));
@@ -314,7 +316,7 @@ public class SchemaMigratorTest {
     assertThatThrownBy(migrator::upgradeSchema)
         .hasMessageContaining("differs from version 1 in:\nunexpected column uc_catalogs.extra ")
         .hasMessageContaining("must be started once on a 0.7.0 server first");
-    assertThat(migrator.state()).isEqualTo(SchemaState.UNVERSIONED_UC);
+    assertThat(migrator.state()).isEqualTo(SchemaState.UNVERSIONED);
   }
 
   @Test
@@ -327,7 +329,7 @@ public class SchemaMigratorTest {
         db, "DROP TABLE %1$suc_schema_history%1$s".formatted(identifierQuote(db.dataSource())));
     List<String> sent = new CopyOnWriteArrayList<>();
     SchemaMigrator migrator = new SchemaMigrator(sending(sent));
-    assertThat(migrator.state()).isEqualTo(SchemaState.UNVERSIONED_UC);
+    assertThat(migrator.state()).isEqualTo(SchemaState.UNVERSIONED);
 
     // Every step is recorded without running.
     assertThat(migrator.upgradeSchema()).isEqualTo(releaseSteps(migrator));
@@ -566,6 +568,9 @@ public class SchemaMigratorTest {
                         }
                         throw new SQLException("Test: the restore fails");
                       }
+                      if (mm.getName().equals("prepareStatement") && isTryLock(aa[0].toString())) {
+                        lockers.set(c);
+                      }
                       Object result = invoke(mm, c, aa);
                       if (mm.getName().equals("createStatement")) {
                         // The connection that runs the lock SQL is the run lock's.
@@ -705,17 +710,19 @@ public class SchemaMigratorTest {
   }
 
   /**
-   * Every step of this build runs again after a run that stopped at any of its statements, or
+   * Every step of each track runs again after a run that stopped at any of its statements, or
    * between its last statement and its history record: {@code --upgrade-schema} then ends with a
    * new install's schema. Runs with {@code UC_TEST_MIGRATION_CHECKS=true}.
    */
-  @Test
+  @ParameterizedTest
+  @EnumSource(SchemaTrack.class)
   @EnabledIfEnvironmentVariable(named = "UC_TEST_MIGRATION_CHECKS", matches = "true")
-  void everyStepRunsAgainAfterARunThatStoppedInIt() {
-    SchemaSnapshot newInstall = UpgradeTestUtils.freshInstallSnapshot();
+  void everyStepRunsAgainAfterARunThatStoppedInIt(SchemaTrack track) {
+    SchemaSnapshot newInstall = UpgradeTestUtils.freshInstallSnapshot(track);
     List<String> problems = new ArrayList<>();
     String previous = null;
-    for (Map.Entry<String, List<String>> step : UpgradeTestUtils.sentStatements(db).entrySet()) {
+    for (Map.Entry<String, List<String>> step :
+        UpgradeTestUtils.sentStatements(db, track).entrySet()) {
       List<String> statements = step.getValue();
       for (int k = 0; k < 2 * statements.size(); k++) {
         // Stop at statement k / 2, or after it, before the next one or the history record.
@@ -730,15 +737,15 @@ public class SchemaMigratorTest {
                 + (after ? " before its record" : " at statement " + (k / 2 + 1));
         try (TestDatabase stopped = TestDatabases.newEmptyDatabase()) {
           if (previous != null) {
-            UpgradeTestUtils.migrateTo(stopped, previous);
+            UpgradeTestUtils.migrateTo(stopped, track, previous);
           }
-          DataSource stopping = UpgradeTestUtils.failingAt(stopped, statement, after);
-          assertThatThrownBy(new SchemaMigrator(stopping)::upgradeSchema)
+          DataSource stopping = UpgradeTestUtils.failingAt(stopped, track, statement, after);
+          assertThatThrownBy(new SchemaMigrator(stopping, track)::upgradeSchema)
               .as(where)
               .hasStackTraceContaining("Test: the run stops here");
-          SchemaMigrator migrator = new SchemaMigrator(stopped.dataSource());
+          SchemaMigrator migrator = new SchemaMigrator(stopped.dataSource(), track);
           migrator.upgradeSchema();
-          if (!SchemaSnapshot.of(stopped.dataSource()).equals(newInstall)) {
+          if (!SchemaSnapshot.of(stopped.dataSource(), track).equals(newInstall)) {
             problems.add(where + ": the schema is not a new install's");
           }
         } catch (RuntimeException e) {
@@ -1091,10 +1098,11 @@ public class SchemaMigratorTest {
   }
 
   /**
-   * {@code fromBaseline}: a 0.7.0 database without schema history, so that steps 2 and 3 are both
-   * pending and step 2 is simulated first; otherwise only step 3 is pending. {@code onOtherTable}:
-   * another application's table has a constraint of the dropped name; PostgreSQL's constraint names
-   * are per table, so that is not the constraint that the step drops.
+   * {@code fromBaseline}: a 0.7.0 database without schema history, so that step 2 and the steps
+   * after it are all pending and step 2 is simulated first; otherwise only the steps after 2 are
+   * pending. {@code onOtherTable}: another application's table has a constraint of the dropped
+   * name; PostgreSQL's constraint names are per table, so that is not the constraint that the step
+   * drops.
    */
   @ParameterizedTest
   @CsvSource({"false, false", "true, false", "false, true", "true, true"})
@@ -1120,7 +1128,9 @@ public class SchemaMigratorTest {
               + " CHECK (x > 0)");
     }
     if (!fromBaseline) {
-      UpgradeTestUtils.execute(db, "DELETE FROM uc_schema_history WHERE version = '3'");
+      // Every step after 2 pending, so that a later step cannot be applied ahead of step 3.
+      UpgradeTestUtils.execute(
+          db, "DELETE FROM uc_schema_history WHERE CAST(version AS INTEGER) > 2");
     }
     String recorded = migrator.recordedVersion();
     ByteArrayOutputStream out = new ByteArrayOutputStream();
@@ -1492,6 +1502,176 @@ public class SchemaMigratorTest {
   }
 
   @Test
+  void unityCatalogsStepsCreateNoOpenSharingTable() {
+    new SchemaMigrator(db.dataSource()).upgradeSchema();
+
+    SchemaMigrator openSharing = new SchemaMigrator(db.dataSource(), SchemaTrack.OPENSHARING);
+    assertThat(openSharing.state()).isEqualTo(SchemaState.EMPTY);
+    assertThat(SchemaSnapshot.of(db.dataSource(), SchemaTrack.OPENSHARING))
+        .isEqualTo(SchemaSnapshot.NONE);
+  }
+
+  @Test
+  void openSharingsStepsCreateItsTablesWithAHistoryOfTheirOwn() {
+    SchemaMigrator unityCatalog = new SchemaMigrator(db.dataSource());
+    unityCatalog.upgradeSchema();
+    String unityCatalogVersion = unityCatalog.recordedVersion();
+    SchemaMigrator openSharing = new SchemaMigrator(db.dataSource(), SchemaTrack.OPENSHARING);
+
+    assertThat(openSharing.upgradeSchema()).isEqualTo(openSharing.steps().size());
+    assertThat(openSharing.state()).isEqualTo(SchemaState.CURRENT);
+    assertThat(openSharing.steps()).first().isEqualTo("1");
+    // Unity Catalog's history and schema are as they were.
+    assertThat(unityCatalog.recordedVersion()).isEqualTo(unityCatalogVersion);
+    unityCatalog.requireCurrentSchema();
+    for (String table :
+        List.of(
+            "os_shares",
+            "os_share_properties",
+            "os_shared_data_objects",
+            "os_share_permissions",
+            "os_recipients",
+            "os_recipient_tokens")) {
+      // Each table exists and is empty.
+      UpgradeTestUtils.execute(db, "SELECT 1 FROM " + table + " WHERE 1 = 0");
+    }
+  }
+
+  /** The wording operators see on every upgrade, and may alert on. */
+  @ParameterizedTest
+  @EnumSource(SchemaTrack.class)
+  void startRefusalNamesTheTrackThatIsBehind(SchemaTrack track) {
+    SchemaMigrator migrator = new SchemaMigrator(db.dataSource(), track);
+    List<String> steps = migrator.steps();
+    String behind = steps.get(steps.size() - 2);
+    UpgradeTestUtils.migrateTo(db, track, behind);
+
+    assertThatThrownBy(migrator::requireCurrentSchema)
+        .hasMessage(
+            "The database's "
+                + track.displayName()
+                + " schema is at version "
+                + behind
+                + ", and this release needs version "
+                + migrator.latestVersion()
+                + ". Stop every server of the previous release, run bin/start-uc-server"
+                + " --upgrade-schema with this release, then start the server.");
+  }
+
+  /** Such as another application's table whose name starts with the track's prefix. */
+  @Test
+  void startRefusalOfTablesWithoutTheirHistoryPointsAtTheCheck() {
+    UpgradeTestUtils.execute(db, "CREATE TABLE os_other (x INT)");
+
+    assertThatThrownBy(
+            new SchemaMigrator(db.dataSource(), SchemaTrack.OPENSHARING)::requireCurrentSchema)
+        .hasMessageContaining("The database's OpenSharing schema is at version none")
+        .hasMessageContaining("The database has os_* tables but no os_schema_history")
+        .hasMessageContaining("bin/start-uc-server --check-schema");
+  }
+
+  /** Sharing can be turned on before or after any Unity Catalog upgrade. */
+  @Test
+  void openSharingsStepsRunAtAnyUnityCatalogVersion() {
+    UpgradeTestUtils.migrateTo(db, "10");
+    SchemaMigrator openSharing = new SchemaMigrator(db.dataSource(), SchemaTrack.OPENSHARING);
+    openSharing.upgradeSchema();
+    SchemaMigrator unityCatalog = new SchemaMigrator(db.dataSource());
+    assertThat(unityCatalog.recordedVersion()).isEqualTo("10");
+
+    unityCatalog.upgradeSchema();
+
+    assertThat(unityCatalog.state()).isEqualTo(SchemaState.CURRENT);
+    openSharing.requireCurrentSchema();
+  }
+
+  /** An OpenSharing step that can't run leaves Unity Catalog's history and schema alone. */
+  @Test
+  void refusalOfOpenSharingsStepsLeavesUnityCatalogsSchemaAlone() {
+    SchemaMigrator unityCatalog = new SchemaMigrator(db.dataSource());
+    unityCatalog.upgradeSchema();
+    String unityCatalogVersion = unityCatalog.recordedVersion();
+    UpgradeTestUtils.execute(db, "CREATE TABLE os_shares (x INT)");
+
+    assertThatThrownBy(
+            () -> new SchemaMigrator(db.dataSource(), SchemaTrack.OPENSHARING).upgradeSchema())
+        .hasMessageContaining("schema step 1 can't run");
+    assertThat(unityCatalog.recordedVersion()).isEqualTo(unityCatalogVersion);
+    unityCatalog.requireCurrentSchema();
+  }
+
+  /**
+   * A track's step index that is missing because another table's index has its name gets that clash
+   * noted. Another track's tables are not the track's own; an unknown table of its own is a schema
+   * difference instead.
+   */
+  @ParameterizedTest
+  @CsvSource({
+    "UNITY_CATALOG, uc_tables, idx_name, other_app, true",
+    "UNITY_CATALOG, uc_tables, idx_name, os_other, true",
+    "UNITY_CATALOG, uc_tables, idx_name, uc_other, false",
+    "OPENSHARING, os_shares, idx_shares_owner_id, other_app, true",
+    "OPENSHARING, os_shares, idx_shares_owner_id, uc_other, true",
+    "OPENSHARING, os_shares, idx_shares_owner_id, os_other, false",
+  })
+  void notesAnotherApplicationsIndexOfTheNameOfAMissingOne(
+      SchemaTrack track, String table, String index, String holder, boolean noted) {
+    assumeFalse(db.jdbcUrl().startsWith("jdbc:mysql:"), "MySQL names indexes per table");
+    new SchemaMigrator(db.dataSource(), track).upgradeSchema();
+    UpgradeTestUtils.execute(db, "DROP INDEX " + index);
+    UpgradeTestUtils.execute(db, "CREATE TABLE " + holder + " (x INT)");
+    UpgradeTestUtils.execute(db, "CREATE INDEX " + index + " ON " + holder + " (x)");
+
+    assertThatThrownBy(() -> new SchemaMigrator(db.dataSource(), track).upgradeSchema())
+        .hasMessageContaining("missing index " + table + "." + index)
+        .satisfies(
+            e -> {
+              String note =
+                  "is used by table " + holder + ", so it could not be created on " + table;
+              if (noted) {
+                assertThat(e.getMessage())
+                    .containsIgnoringCase(note)
+                    .contains("drop the " + track.tablePrefix() + "* tables");
+              } else {
+                assertThat(e.getMessage())
+                    .contains("unexpected table " + holder)
+                    .doesNotContainIgnoringCase("is used by table");
+              }
+            });
+  }
+
+  /**
+   * A step that creates its index only if no index has that name would skip it instead. Another
+   * track's table is not the track's own, and neither is a partitioned table of its own prefix,
+   * which the schema snapshot doesn't read.
+   */
+  @ParameterizedTest
+  @CsvSource({
+    "OPENSHARING, 7, idx_shares_owner_id, other_app, ''",
+    "OPENSHARING, 7, idx_shares_owner_id, uc_other, ''",
+    "OPENSHARING, 7, idx_shares_owner_id, os_other, PARTITION BY RANGE (x)",
+    "UNITY_CATALOG, 23, idx_token_revocations_expires_at, os_other, ''",
+    "UNITY_CATALOG, 23, idx_token_revocations_expires_at, uc_other, PARTITION BY RANGE (x)",
+  })
+  void refusesWhenAnotherApplicationsIndexTookAStepsIndexName(
+      SchemaTrack track, int step, String index, String holder, String partitioning) {
+    assumeFalse(db.jdbcUrl().startsWith("jdbc:mysql:"), "MySQL names indexes per table");
+    assumeTrue(
+        partitioning.isEmpty() || db.jdbcUrl().startsWith("jdbc:postgresql:"),
+        "PostgreSQL's partitioned tables");
+    String before = String.valueOf(step - 1);
+    UpgradeTestUtils.migrateTo(db, track, before);
+    UpgradeTestUtils.execute(db, "CREATE TABLE " + holder + " (x INT) " + partitioning);
+    UpgradeTestUtils.execute(db, "CREATE INDEX " + index + " ON " + holder + " (x)");
+    SchemaMigrator migrator = new SchemaMigrator(db.dataSource(), track);
+
+    assertThatThrownBy(migrator::upgradeSchema)
+        .hasMessageContaining("Schema step " + step + " creates a table, index or constraint named")
+        .hasMessageContaining(index + " on table " + holder);
+    assertThat(migrator.recordedVersion()).isEqualTo(before);
+  }
+
+  @Test
   void readsOnlyTheConfiguredSchema() {
     assumeFalse(db.jdbcUrl().startsWith("jdbc:mysql:"), "MySQL has no schemas within a database");
     // In a metadata search, "_" matches any character: uc_a would also list ucxa's tables.
@@ -1720,6 +1900,161 @@ public class SchemaMigratorTest {
   }
 
   @Test
+  void mysqlRunLocksAreScopedToTheDatabaseAndReleased() throws Exception {
+    assumeTrue(DatabaseKind.of(db.dataSource()) == DatabaseKind.MYSQL, "only MySQL");
+    try (TestDatabase other = TestDatabases.newEmptyDatabase();
+        Connection connection = db.dataSource().getConnection();
+        Connection otherConnection = other.dataSource().getConnection();
+        PreparedStatement free = connection.prepareStatement("SELECT IS_FREE_LOCK(?)")) {
+      String name = SchemaMigrator.RunLock.mysqlLockName(currentDatabase(connection));
+      String otherName = SchemaMigrator.RunLock.mysqlLockName(currentDatabase(otherConnection));
+      assertThat(name).hasSize(51).isNotEqualTo(otherName);
+      free.setString(1, name);
+      try (ResultSet result = free.executeQuery()) {
+        assertThat(result.next()).isTrue();
+        assertThat(result.getInt(1)).isEqualTo(1);
+      }
+      for (TestDatabase database : List.of(db, other)) {
+        String lockName = database == db ? name : otherName;
+        free.setString(1, lockName);
+        try (SchemaMigrator.RunLock held =
+            SchemaMigrator.RunLock.acquire(database.dataSource(), DatabaseKind.MYSQL)) {
+          try (ResultSet result = free.executeQuery()) {
+            assertThat(result.next()).isTrue();
+            assertThat(result.getInt(1)).isZero();
+          }
+        }
+        try (ResultSet result = free.executeQuery()) {
+          assertThat(result.next()).isTrue();
+          assertThat(result.getInt(1)).isEqualTo(1);
+        }
+      }
+    }
+  }
+
+  @Test
+  void mysqlRunLockMatchesEarlierBuild() throws Exception {
+    assumeTrue(DatabaseKind.of(db.dataSource()) == DatabaseKind.MYSQL, "only MySQL");
+    try (Connection connection = db.dataSource().getConnection()) {
+      assumeTrue(connection.getMetaData().getDatabaseMajorVersion() == 8, "only MySQL 8");
+      assertThat(SchemaMigrator.RunLock.mysqlLockName(currentDatabase(connection)))
+          .isEqualTo(queryString(connection, "SELECT CONCAT('uc_migrate.', SHA1(DATABASE()))"));
+    }
+  }
+
+  @Test
+  void mysqlRunLockIsIndependentOfResultCharset() throws Exception {
+    assumeTrue(DatabaseKind.of(db.dataSource()) == DatabaseKind.MYSQL, "only MySQL");
+    String database = "uc_café中_" + UUID.randomUUID().toString().replace("-", "");
+    try (Connection admin = db.dataSource().getConnection();
+        Statement statement = admin.createStatement()) {
+      statement.execute("CREATE DATABASE `" + database + "`");
+      try {
+        String url =
+            db.jdbcUrl().substring(0, db.jdbcUrl().lastIndexOf('/') + 1)
+                + URLEncoder.encode(database, StandardCharsets.UTF_8);
+        Properties properties = db.hibernateProperties();
+        HikariConfig config = new HikariConfig();
+        config.setJdbcUrl(url);
+        config.setUsername(properties.getProperty("hibernate.connection.username"));
+        config.setPassword(properties.getProperty("hibernate.connection.password"));
+        HikariConfig latinConfig = new HikariConfig();
+        latinConfig.setJdbcUrl(url + "?characterSetResults=latin1");
+        latinConfig.setUsername(properties.getProperty("hibernate.connection.username"));
+        latinConfig.setPassword(properties.getProperty("hibernate.connection.password"));
+        try (HikariDataSource standard = new HikariDataSource(config);
+            HikariDataSource latin = new HikariDataSource(latinConfig);
+            Connection standardConnection = standard.getConnection();
+            Connection latinConnection = latin.getConnection()) {
+          assertThat(queryString(standardConnection, "SELECT DATABASE()")).isEqualTo(database);
+          assertThat(queryString(latinConnection, "SELECT DATABASE()")).isNotEqualTo(database);
+          byte[] standardName = currentDatabase(standardConnection);
+          byte[] latinName = currentDatabase(latinConnection);
+          assertThat(latinName).isEqualTo(standardName);
+          String lockName = SchemaMigrator.RunLock.mysqlLockName(standardName);
+          assertThat(SchemaMigrator.RunLock.mysqlLockName(latinName)).isEqualTo(lockName);
+          if (standardConnection.getMetaData().getDatabaseMajorVersion() == 8) {
+            assertThat(
+                    queryString(
+                        standardConnection, "SELECT CONCAT('uc_migrate.', SHA1(DATABASE()))"))
+                .isEqualTo(lockName);
+            assertThat(
+                    queryString(latinConnection, "SELECT CONCAT('uc_migrate.', SHA1(DATABASE()))"))
+                .isEqualTo(lockName);
+          }
+          CountDownLatch waiting = new CountDownLatch(1);
+          DataSource watched =
+              UpgradeTestUtils.watched(
+                  latin,
+                  (sql, prepared) -> {
+                    if (isBlockingLock(sql)) {
+                      waiting.countDown();
+                    }
+                    return sql;
+                  });
+          ExecutorService executor = Executors.newSingleThreadExecutor();
+          try {
+            Future<Boolean> other;
+            try (SchemaMigrator.RunLock held =
+                SchemaMigrator.RunLock.acquire(standard, DatabaseKind.MYSQL)) {
+              other =
+                  executor.submit(
+                      () -> {
+                        try (SchemaMigrator.RunLock acquired =
+                            SchemaMigrator.RunLock.acquire(watched, DatabaseKind.MYSQL)) {
+                          return true;
+                        }
+                      });
+              assertThat(waiting.await(30, TimeUnit.SECONDS)).isTrue();
+              assertThat(other.isDone()).isFalse();
+            }
+            assertThat(other.get(30, TimeUnit.SECONDS)).isTrue();
+          } finally {
+            executor.shutdownNow();
+          }
+        }
+      } finally {
+        statement.execute("DROP DATABASE `" + database + "`");
+      }
+    }
+  }
+
+  private static String queryString(Connection connection, String sql) throws SQLException {
+    try (Statement statement = connection.createStatement();
+        ResultSet result = statement.executeQuery(sql)) {
+      assertThat(result.next()).isTrue();
+      return result.getString(1);
+    }
+  }
+
+  private static byte[] currentDatabase(Connection connection) throws SQLException {
+    try (Statement statement = connection.createStatement();
+        ResultSet result = statement.executeQuery("SELECT HEX(DATABASE())")) {
+      assertThat(result.next()).isTrue();
+      return HexFormat.of().parseHex(result.getString(1));
+    }
+  }
+
+  @Test
+  void mysqlRunLockRefusesAConnectionWithoutACurrentDatabase() {
+    assumeTrue(DatabaseKind.of(db.dataSource()) == DatabaseKind.MYSQL, "only MySQL");
+    AtomicInteger lockCalls = new AtomicInteger();
+    DataSource noDatabase =
+        UpgradeTestUtils.watched(
+            db.dataSource(),
+            (sql, prepared) -> {
+              if (sql.contains("GET_LOCK(")) {
+                lockCalls.incrementAndGet();
+              }
+              return sql.equals("SELECT HEX(DATABASE())") ? "SELECT NULL" : sql;
+            });
+    assertThatThrownBy(() -> SchemaMigrator.RunLock.acquire(noDatabase, DatabaseKind.MYSQL))
+        .hasMessageContaining("Could not take the schema migration lock")
+        .hasMessageContaining("the connection has no current database");
+    assertThat(lockCalls).hasValue(0);
+  }
+
+  @Test
   void runsStartingAtOnceOnAnEmptyDatabaseTakeTurns() throws Exception {
     assumeFalse(isH2(), "H2 has no run lock");
     // The test holds the run lock, so both runs must wait for it before they change anything.
@@ -1765,7 +2100,10 @@ public class SchemaMigratorTest {
           case NOT_GRANTED ->
               withLockCall(
                   sql -> isTryLock(sql) || isBlockingLock(sql),
-                  sql -> "SELECT " + (isTryLock(sql) ? "false" : "NULL"));
+                  sql ->
+                      "SELECT "
+                          + (isTryLock(sql) ? "false" : "NULL")
+                          + (sql.contains("?") ? " WHERE ? IS NOT NULL" : ""));
         };
 
     AbstractThrowableAssert<?, ? extends Throwable> thrown =
@@ -1790,7 +2128,7 @@ public class SchemaMigratorTest {
     assumeFalse(isH2(), "H2 has no run lock");
     DataSource failing =
         withLockCall(
-            sql -> sql.contains("pg_advisory_unlock(") || sql.contains("RELEASE_LOCK("),
+            sql -> sql.contains("pg_advisory_unlock(") || sql.equals("SELECT RELEASE_LOCK(?)"),
             sql -> null);
 
     // The connection that was discarded is not used again.
@@ -1853,13 +2191,11 @@ public class SchemaMigratorTest {
   }
 
   private static boolean isTryLock(String sql) {
-    return sql.contains("pg_try_advisory_lock(")
-        || (sql.contains("GET_LOCK(") && sql.endsWith(", 0)"));
+    return sql.contains("pg_try_advisory_lock(") || sql.equals("SELECT GET_LOCK(?, 0)");
   }
 
   private static boolean isBlockingLock(String sql) {
-    return sql.contains("pg_advisory_lock(")
-        || (sql.contains("GET_LOCK(") && sql.endsWith(", -1)"));
+    return sql.contains("pg_advisory_lock(") || sql.equals("SELECT GET_LOCK(?, -1)");
   }
 
   /**
@@ -1870,7 +2206,7 @@ public class SchemaMigratorTest {
     return UpgradeTestUtils.watched(
         db.dataSource(),
         (sql, prepared) -> {
-          if (prepared || !matches.test(sql)) {
+          if (!matches.test(sql)) {
             return sql;
           }
           String rewritten = rewrite.apply(sql);

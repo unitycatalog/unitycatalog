@@ -12,6 +12,7 @@ import static org.mockito.Mockito.reset;
 import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
@@ -56,7 +57,6 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
-import java.util.concurrent.CompletionException;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
@@ -120,6 +120,71 @@ public class CloudCredentialVendorTest {
             credentialsOperations, externalLocationUtils, serverProperties, s3BucketRegions);
     return storageCredentialVendor.vendCredential(
         NormalizedURL.from(path), privileges, CredentialUse.CLIENT);
+  }
+
+  @ParameterizedTest
+  @ValueSource(booleans = {false, true})
+  public void testRegistrationUsesCheckedSnapshotWithoutAnotherLookup(boolean hasCredential) {
+    reset(externalLocationUtils);
+    Optional<LocationCredential> snapshot =
+        hasCredential
+            ? Optional.of(
+                new LocationCredential(
+                    Mockito.mock(ExternalLocationDAO.class), Mockito.mock(CredentialDAO.class)))
+            : Optional.empty();
+    CloudCredentialVendor cloud = Mockito.mock(CloudCredentialVendor.class);
+    TemporaryCredentials expected = new TemporaryCredentials();
+    when(cloud.vendCredential(any())).thenReturn(expected);
+    StorageCredentialVendor vendor =
+        new StorageCredentialVendorImpl(
+            cloud, externalLocationUtils, serverProperties, s3BucketRegions);
+    NormalizedURL path = NormalizedURL.from("gs://bucket/table");
+
+    assertThat(
+            vendor.vendCredential(
+                path, CredentialContext.READ_ONLY, CredentialUse.SERVER, snapshot))
+        .isSameAs(expected);
+    ArgumentCaptor<CredentialContext> context = ArgumentCaptor.forClass(CredentialContext.class);
+    verify(cloud).vendCredential(context.capture());
+    assertThat(context.getValue().getCredentialDAO())
+        .isEqualTo(snapshot.map(LocationCredential::credential));
+    verifyNoInteractions(externalLocationUtils);
+  }
+
+  @ParameterizedTest
+  @ValueSource(booleans = {false, true})
+  public void testRegistrationUsesS3LocationSnapshotWithoutAnotherLookup(boolean isPathStyle) {
+    reset(externalLocationUtils);
+    CredentialDAO credential = Mockito.mock(CredentialDAO.class);
+    when(credential.getCredentialType()).thenReturn(CredentialType.S3_COMPATIBLE);
+    var snapshot =
+        new LocationCredential(
+            ExternalLocationDAO.builder()
+                .endpoint(S3_ENDPOINT)
+                .pathStyleAccess(isPathStyle)
+                .build(),
+            credential);
+    CloudCredentialVendor cloud = Mockito.mock(CloudCredentialVendor.class);
+    TemporaryCredentials expected = new TemporaryCredentials();
+    when(cloud.vendCredential(any())).thenReturn(expected);
+    StorageCredentialVendor vendor =
+        new StorageCredentialVendorImpl(
+            cloud, externalLocationUtils, serverProperties, s3BucketRegions);
+
+    assertThat(
+            vendor.vendCredential(
+                NormalizedURL.from(COMPAT_PATH),
+                CredentialContext.READ_ONLY,
+                CredentialUse.SERVER,
+                Optional.of(snapshot)))
+        .isSameAs(expected);
+    ArgumentCaptor<CredentialContext> context = ArgumentCaptor.forClass(CredentialContext.class);
+    verify(cloud).vendCredential(context.capture());
+    assertThat(context.getValue().getCredentialDAO()).containsSame(credential);
+    assertThat(context.getValue().getS3Endpoint()).contains(S3_ENDPOINT);
+    assertThat(context.getValue().getS3Region()).contains(DISCOVERED_REGION);
+    assertThat(context.getValue().getS3PathStyleAccess()).contains(isPathStyle);
+    verifyNoInteractions(externalLocationUtils);
   }
 
   @Test
@@ -234,7 +299,7 @@ public class CloudCredentialVendorTest {
         .extracting(exception -> ((BaseException) exception).getErrorCode())
         .isEqualTo(ErrorCode.FAILED_PRECONDITION);
 
-    // Use datalake service client
+    // A non-DFS host is rejected with INVALID_ARGUMENT.
     when(serverProperties.getAdlsConfigurations())
         .thenReturn(
             Map.of(
@@ -251,7 +316,10 @@ public class CloudCredentialVendorTest {
             () ->
                 vendCredential(
                     "abfss://test@uctest/abc", Set.of(CredentialContext.Privilege.UPDATE)))
-        .isInstanceOf(CompletionException.class);
+        .isInstanceOfSatisfying(
+            BaseException.class,
+            e -> assertThat(e.getErrorCode()).isEqualTo(ErrorCode.INVALID_ARGUMENT));
+    credentialsOperations.close();
   }
 
   @Test
@@ -599,9 +667,24 @@ public class CloudCredentialVendorTest {
                   .sessionToken("vended-session"));
       assertThat(credentials.getExternalLocationSettings()).isEqualTo(COMPAT_SETTINGS);
       assertThat(credentials.getUrl()).isEqualTo(COMPAT_PATH);
+
+      // S3-compatible STS publishes no session policy limit, so a policy longer than AWS STS
+      // allows is still sent.
+      vendCredential(
+          COMPAT_PATH + "/" + "r".repeat(600),
+          Set.of(CredentialContext.Privilege.SELECT, CredentialContext.Privilege.UPDATE));
+      assertThat(requestCaptor.getValue().policy().length()).isGreaterThan(2048);
     }
-    assertThat(requestCaptor.getValue().roleArn()).isEqualTo(ROLE_ARN);
-    assertThat(requestCaptor.getValue().policy()).contains("arn:aws:s3:::compat-bucket/data");
+    assertThat(requestCaptor.getAllValues())
+        .hasSize(2)
+        .allSatisfy(
+            request -> {
+              assertThat(request.roleArn()).isEqualTo(ROLE_ARN);
+              assertThat(request.policy()).contains("arn:aws:s3:::compat-bucket/data");
+              assertThat(signingKeyId(request)).isEqualTo("key-id-1");
+              assertThat(signer(request).resolveCredentials().secretAccessKey())
+                  .isEqualTo("key-value-1");
+            });
     verify(mockBuilder)
         .endpointOverride(URI.create(stsEndpoint == null ? S3_ENDPOINT : stsEndpoint));
     // STS runs on the storage, so AssumeRole is signed with the storage's region.
@@ -609,9 +692,6 @@ public class CloudCredentialVendorTest {
     // The client holds no keys; the request is signed with the credential's key pair.
     verify(mockBuilder).credentialsProvider(providerCaptor.capture());
     assertThat(providerCaptor.getValue()).isInstanceOf(AnonymousCredentialsProvider.class);
-    assertThat(signingKeyId(requestCaptor.getValue())).isEqualTo("key-id-1");
-    assertThat(signer(requestCaptor.getValue()).resolveCredentials().secretAccessKey())
-        .isEqualTo("key-value-1");
     // Closing the vendor, as the server does on shutdown, closes its STS client. A call after that
     // uses a client of its own, which it closes too.
     verify(mockStsClient, never()).close();

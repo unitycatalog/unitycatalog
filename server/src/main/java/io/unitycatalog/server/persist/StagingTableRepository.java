@@ -9,10 +9,13 @@ import io.unitycatalog.server.persist.dao.TableInfoDAO;
 import io.unitycatalog.server.persist.utils.ExternalLocationUtils;
 import io.unitycatalog.server.persist.utils.RepositoryUtils;
 import io.unitycatalog.server.persist.utils.TransactionManager;
+import io.unitycatalog.server.service.credential.StorageLimits;
+import io.unitycatalog.server.utils.Constants;
 import io.unitycatalog.server.utils.IdentityUtils;
 import io.unitycatalog.server.utils.NormalizedURL;
 import io.unitycatalog.server.utils.ServerProperties;
 import io.unitycatalog.server.utils.ValidationUtils;
+import java.sql.Connection;
 import java.util.Date;
 import java.util.Objects;
 import java.util.Optional;
@@ -68,6 +71,29 @@ public class StagingTableRepository {
   }
 
   /**
+   * Checks an external write directory under the allocation lock before storage I/O.
+   *
+   * @param location the directory the external writer will use
+   */
+  public void validateExternalIcebergLocation(NormalizedURL location) {
+    ValidationUtils.checkArgument(
+        !location.isCloudStorageRoot(),
+        "External table storage location must include a non-empty path prefix: %s",
+        location);
+    TransactionManager.executeWithTransaction(
+        sessionFactory,
+        session -> {
+          ExternalLocationUtils.lockStorageAllocation(session);
+          ExternalLocationUtils.validateNotOverlapWithManagedStorage(session, location);
+          ExternalLocationUtils.validateNotOverlapWithRegisteredTables(session, location);
+          return null;
+        },
+        "Failed to validate external Iceberg storage",
+        /* readOnly= */ false,
+        Optional.of(Connection.TRANSACTION_READ_COMMITTED));
+  }
+
+  /**
    * Creates a new staging table in the specified schema.
    *
    * <p>A staging table is a temporary location used during managed table creation. It provides a
@@ -75,6 +101,8 @@ public class StagingTableRepository {
    * location is automatically generated and must be committed before the table becomes permanent.
    *
    * @param createStagingTable the request containing catalog name, schema name, and table name
+   * @param extent the files the table's format stores under the staging location, which have to fit
+   *     there, such as {@link StorageLimits.Extent#MANAGED_DELTA_TABLE} for a Delta table
    * @return StagingTableInfo containing the created staging table details including the staging
    *     location
    * @throws BaseException with ErrorCode.ALREADY_EXISTS if a regular table with the same name
@@ -82,7 +110,8 @@ public class StagingTableRepository {
    * @throws BaseException with ErrorCode.CATALOG_NOT_FOUND or ErrorCode.SCHEMA_NOT_FOUND if the
    *     specified catalog or schema does not exist
    */
-  public StagingTableInfo createStagingTable(CreateStagingTable createStagingTable) {
+  public StagingTableInfo createStagingTable(
+      CreateStagingTable createStagingTable, StorageLimits.Extent extent) {
     serverProperties.checkManagedTableEnabled();
     ValidationUtils.validateSqlObjectName(createStagingTable.getName());
     String callerId = IdentityUtils.findPrincipalEmailAddress();
@@ -91,6 +120,7 @@ public class StagingTableRepository {
     return TransactionManager.executeWithTransaction(
         sessionFactory,
         session -> {
+          ExternalLocationUtils.lockStorageAllocation(session);
           RepositoryUtils.CatalogAndSchemaDao catalogAndSchemaDao =
               RepositoryUtils.getCatalogAndSchemaDaoOrThrow(
                   session, createStagingTable.getCatalogName(), createStagingTable.getSchemaName());
@@ -100,6 +130,11 @@ public class StagingTableRepository {
           NormalizedURL stagingLocation =
               ExternalLocationUtils.getManagedLocationForTable(
                   parentStorageLocation, stagingTableId);
+          repositories
+              .getStorageLocationValidator()
+              .validateManagedLocation(
+                  session, stagingLocation, Constants.MAX_STORAGE_LOCATION_LENGTH, extent);
+          ExternalLocationUtils.validateNotOverlapWithRegisteredTables(session, stagingLocation);
           UUID schemaId = catalogAndSchemaDao.schemaInfoDAO().getId();
           validateIfAlreadyExists(session, schemaId, createStagingTable.getName(), stagingLocation);
 
@@ -118,7 +153,8 @@ public class StagingTableRepository {
               createStagingTable.getCatalogName(), createStagingTable.getSchemaName());
         },
         "Error creating table: " + getTableFullName(createStagingTable),
-        /* readOnly= */ false);
+        /* readOnly= */ false,
+        Optional.of(Connection.TRANSACTION_READ_COMMITTED));
   }
 
   /**

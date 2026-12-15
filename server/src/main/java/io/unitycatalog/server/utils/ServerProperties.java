@@ -365,7 +365,8 @@ public class ServerProperties {
             false,
             S3CompatibleStaticKeyVending.ENDPOINT_ONLY.value(),
             S3CompatibleStaticKeyVending.STATIC_KEY.value())),
-    INCLUDE_STACK_TRACE_IN_ERROR("server.include-stacktrace-in-error", "false", BOOLEAN_VALIDATOR);
+    INCLUDE_STACK_TRACE_IN_ERROR("server.include-stacktrace-in-error", "false", BOOLEAN_VALIDATOR),
+    OPENSHARING_ENABLED("server.opensharing.enabled", "false", BOOLEAN_VALIDATOR);
     // The is not an exhaustive list. Some property keys like s3.bucketPath.0 with a numbering
     // suffix is not included. They are only accessed internally from functions like
     // getS3Configurations.
@@ -878,7 +879,7 @@ public class ServerProperties {
    * ErrorCode.INVALID_ARGUMENT if it's disabled.
    */
   public void checkManagedTableEnabled() {
-    if (!isTrueOrEnable(get(Property.MANAGED_TABLE_ENABLED))) {
+    if (!isManagedTableEnabled()) {
       throw new BaseException(
           ErrorCode.INVALID_ARGUMENT,
           "MANAGED table is an is currently disabled. To enable it, set "
@@ -901,6 +902,11 @@ public class ServerProperties {
 
   public boolean isIcebergTableEnabled() {
     return isTrueOrEnable(get(Property.ICEBERG_TABLE_ENABLED));
+  }
+
+  /** Whether managed table operations are enabled. */
+  public boolean isManagedTableEnabled() {
+    return isTrueOrEnable(get(Property.MANAGED_TABLE_ENABLED));
   }
 
   /**
@@ -1071,5 +1077,9 @@ public class ServerProperties {
       return List.of();
     }
     return Arrays.stream(value.split(",")).map(String::trim).filter(s -> !s.isEmpty()).toList();
+  }
+
+  public boolean isOpenSharingEnabled() {
+    return isTrueOrEnable(get(Property.OPENSHARING_ENABLED));
   }
 }

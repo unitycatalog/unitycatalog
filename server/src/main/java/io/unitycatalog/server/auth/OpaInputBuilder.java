@@ -34,6 +34,11 @@ class OpaInputBuilder {
 
   /** Builds an input envelope that must be bound to a privilege before it is sent. */
   ObjectNode build(UUID principalId, SecurableType resourceType, UUID resourceId) {
+    return build(principalId, resourceType, resourceId, null);
+  }
+
+  ObjectNode build(
+      UUID principalId, SecurableType resourceType, UUID resourceId, TableHierarchy table) {
     return TransactionManager.executeWithTransaction(
         sessionFactory,
         session -> {
@@ -48,7 +53,11 @@ class OpaInputBuilder {
           if (user.getExternalId() != null) {
             principal.put("external_id", user.getExternalId());
           }
-          input.set("resource", resource(session, resourceType, resourceId));
+          input.set(
+              "resource",
+              table != null && resourceType != SecurableType.METASTORE
+                  ? capturedResource(table, resourceType, resourceId)
+                  : resource(session, resourceType, resourceId));
           return request;
         },
         "Could not build OPA authorization input",
@@ -107,6 +116,27 @@ class OpaInputBuilder {
     };
   }
 
+  /** Reconstructs the same OPA resource shape from the table lookup's canonical metadata. */
+  private ObjectNode capturedResource(TableHierarchy table, SecurableType type, UUID id) {
+    ObjectNode catalog = describe(SecurableType.CATALOG, table.catalogId(), table.catalogName());
+    ObjectNode resource =
+        switch (type) {
+          case CATALOG -> withParents(catalog);
+          case SCHEMA -> withParents(describe(type, table.schemaId(), table.schemaName()), catalog);
+          case TABLE ->
+              withParents(
+                  describe(type, table.tableId(), table.tableName()),
+                  describe(SecurableType.SCHEMA, table.schemaId(), table.schemaName()),
+                  catalog);
+          default ->
+              throw new IllegalArgumentException("Unexpected resource in table hierarchy: " + type);
+        };
+    if (!id.toString().equals(resource.get("id").textValue())) {
+      throw new IllegalArgumentException("Resource ID does not match the captured table hierarchy");
+    }
+    return resource;
+  }
+
   private ObjectNode dataResource(
       Session session, SecurableType type, IdentifiableDAO resource, UUID schemaId) {
     SchemaInfoDAO schema = required(session, SchemaInfoDAO.class, schemaId);
@@ -120,7 +150,10 @@ class OpaInputBuilder {
 
   private ObjectNode withParents(
       SecurableType type, IdentifiableDAO resource, ObjectNode... parents) {
-    ObjectNode result = describe(type, resource);
+    return withParents(describe(type, resource), parents);
+  }
+
+  private ObjectNode withParents(ObjectNode result, ObjectNode... parents) {
     ArrayNode parentNodes = result.putArray("parents");
     for (ObjectNode parent : parents) {
       parentNodes.add(parent);
@@ -129,11 +162,15 @@ class OpaInputBuilder {
   }
 
   private ObjectNode describe(SecurableType type, IdentifiableDAO resource) {
+    return describe(type, resource.getId(), resource.getName());
+  }
+
+  private ObjectNode describe(SecurableType type, UUID id, String name) {
     return JsonUtils.getInstance()
         .createObjectNode()
-        .put("id", resource.getId().toString())
+        .put("id", id.toString())
         .put("type", type.name())
-        .put("name", resource.getName());
+        .put("name", name);
   }
 
   private <T> T required(Session session, Class<T> type, UUID id) {
