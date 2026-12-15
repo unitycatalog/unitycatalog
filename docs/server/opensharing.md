@@ -6,8 +6,8 @@ authentication, authorization, table metadata and storage credentials. OpenShari
 what is in them.
 
 !!! note "What is served so far"
-    Unity Catalog serves only the part of OpenSharing that manages shares. Recipients, their
-    activation links and reading the tables in a share are not served yet.
+    Unity Catalog serves the part of OpenSharing that manages shares and recipients. A recipient's
+    activation link can't be opened yet, and recipients can't read the tables in a share yet.
 
 Embedded OpenSharing is **off by default**. To turn it on, set the following in
 `etc/conf/server.properties`:
@@ -67,7 +67,7 @@ owner of a share can always cut a recipient off. Share and recipient names are n
 | `CREATE SHARE` | Metastore | Creating shares |
 | `USE SHARE` | Metastore | Listing and reading every share, not only the caller's own |
 | `CREATE RECIPIENT` | Metastore | Creating recipients |
-| `USE RECIPIENT` | Metastore | Listing and reading every recipient, and granting shares to recipients the caller does not own |
+| `USE RECIPIENT` | Metastore | Listing and reading every recipient, with its activation link, and granting shares to recipients the caller does not own |
 
 The metastore owner holds all of them. Grant them like any other privilege, with the permissions API or
 `bin/uc permission create`.
@@ -75,6 +75,10 @@ The metastore owner holds all of them. Grant them like any other privilege, with
 Putting a table in a share takes the access Unity Catalog asks for before it vends the table's read
 credentials: `USE CATALOG` on its catalog, `USE SCHEMA` on its schema and `SELECT` on the table, or
 owning them. Only Delta tables with a storage location can be shared.
+
+Reading a recipient returns its activation link until the link has been used, and whoever opens a
+link first receives the recipient's token. So `USE RECIPIENT` lets a user act as any recipient that
+hasn't activated yet: grant it as carefully as access to the shares themselves.
 
 An owner can't give a share or recipient away, but the metastore owner can transfer it to another
 user with `ownerId`, the id of an enabled Unity Catalog user. When the owner of a share or recipient
