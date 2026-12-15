@@ -542,8 +542,8 @@ jobs:
           GET|lookupfail@example.com|lookup failed
           POST|fail@example.com|create failed
           CASES
-          # With the real jwt-cli, every key the server accepts signs a token that verifies against it, and
-          # private_key.pem wins over private_key.der.
+          # With the real jwt-cli, a PKCS #8 DER key and PKCS #1 or PKCS #8 PEM keys, also as private_key.der, sign a
+          # token that verifies against the key, and private_key.pem wins over private_key.der.
           mkdir "$dir/no-stubs"
           openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048 -out "$dir/pkcs8.pem"
           openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048 -out "$dir/other.pem"
@@ -566,6 +566,8 @@ jobs:
             cut -d. -f2 <<<"$token" | b64url_decode | jq -e '.sub == "admin" and .iss == "internal"'
           done <<'CASES'
           - pkcs8.der
+          - pkcs8.pem
+          - pkcs1.pem
           pkcs8.pem -
           pkcs1.pem -
           pkcs8.pem other.der
