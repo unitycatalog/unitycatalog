@@ -95,5 +95,5 @@ def test_generate_function_info_non_string_map_key_is_rejected(parameters, name)
     ("name", "strict"),
     [("xs", True), ("grid", True), ("weights", False), ("days", False)],
 )
-def test_generate_function_info_strictness_follows_element_type(parameters, name, strict):
+def test_generate_function_info_strictness(parameters, name, strict):
     assert param_info_to_pydantic_type(parameters[name], strict=True).strict is strict

@@ -92,7 +92,10 @@ class UCFunctionToolkit(BaseModel):
         else:
             raise ValueError("Either function_name or function_info should be provided.")
 
-        generated_model = generate_function_input_params_schema(function_info).pydantic_model
+        function_input_params_schema = generate_function_input_params_schema(
+            function_info, strict=True
+        )
+        generated_model = function_input_params_schema.pydantic_model
 
         if generated_model == BaseModel:
             # NB: Pydantic BaseModel.schema(), which is used by LiteLLM, requires a subclass
@@ -107,6 +110,7 @@ class UCFunctionToolkit(BaseModel):
             name=get_tool_name(function_name),
             description=function_info.comment or "",
         )
+        tool["function"]["strict"] = function_input_params_schema.strict
 
         return dict(
             name=get_tool_name(function_name),

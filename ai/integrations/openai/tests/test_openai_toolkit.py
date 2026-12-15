@@ -560,11 +560,10 @@ def test_function_definition_is_strict_only_when_every_object_disallows_extra_ke
 
     function = function_definition["function"]
     assert function["strict"] is strict
-    if strict:
-        assert all(
-            schema.get("additionalProperties") is False
-            for schema in object_schemas(function["parameters"])
-        )
+    assert strict is all(
+        schema.get("additionalProperties") is False
+        for schema in object_schemas(function["parameters"])
+    )
 
 
 @pytest.mark.parametrize(

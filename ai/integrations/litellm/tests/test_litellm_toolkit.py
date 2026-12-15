@@ -1,3 +1,4 @@
+import json
 import os
 from contextlib import contextmanager
 from unittest.mock import MagicMock, patch
@@ -103,6 +104,80 @@ def test_uc_function_to_litellm_tool(function_info, client):
             function_name=function_name, client=client
         )
         assert tool["name"] == function_name.replace(".", "__")
+
+
+def object_schemas(schema):
+    if isinstance(schema, dict):
+        if schema.get("type") == "object":
+            yield schema
+        for value in schema.values():
+            yield from object_schemas(value)
+    elif isinstance(schema, list):
+        for value in schema:
+            yield from object_schemas(value)
+
+
+@pytest.mark.parametrize(
+    ("type_text", "type_json", "strict"),
+    [
+        (
+            "map<string,bigint>",
+            {"type": "map", "keyType": "string", "valueType": "long", "valueContainsNull": True},
+            False,
+        ),
+        (
+            "array<map<string,string>>",
+            {
+                "type": "array",
+                "elementType": {
+                    "type": "map",
+                    "keyType": "string",
+                    "valueType": "string",
+                    "valueContainsNull": False,
+                },
+                "containsNull": True,
+            },
+            False,
+        ),
+        (
+            "array<bigint>",
+            {"type": "array", "elementType": "long", "containsNull": True},
+            True,
+        ),
+    ],
+)
+def test_litellm_tool_is_strict_only_when_every_object_disallows_extra_keys(
+    type_text, type_json, strict, client
+):
+    function_info = FunctionInfo(
+        catalog_name="catalog",
+        schema_name="schema",
+        name="test",
+        full_name="catalog.schema.test",
+        input_params=FunctionParameterInfos(
+            parameters=[
+                FunctionParameterInfo(
+                    name="x",
+                    type_text=type_text,
+                    type_json=json.dumps(
+                        {"name": "x", "type": type_json, "nullable": False, "metadata": {}}
+                    ),
+                    type_name=type_text.split("<")[0].upper(),
+                    position=0,
+                    parameter_type="PARAM",
+                )
+            ]
+        ),
+    )
+
+    tool = UCFunctionToolkit.uc_function_to_litellm_tool(function_info=function_info, client=client)
+
+    function = tool["tool"]["function"]
+    assert function["strict"] is strict
+    assert strict is all(
+        schema.get("additionalProperties") is False
+        for schema in object_schemas(function["parameters"])
+    )
 
 
 @pytest.mark.parametrize(
