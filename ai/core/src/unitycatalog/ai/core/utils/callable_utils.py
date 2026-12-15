@@ -240,7 +240,7 @@ def _bound_names(statement: ast.stmt) -> set[str]:
     if isinstance(statement, ast.ImportFrom):
         return {alias.asname or alias.name for alias in statement.names}
     if isinstance(statement, ast.AnnAssign) and statement.value is None:
-        return set()
+        return _walrus_names(statement.annotation)
     names = set()
     nodes = list(ast.iter_child_nodes(statement))
     while nodes:
@@ -248,7 +248,7 @@ def _bound_names(statement: ast.stmt) -> set[str]:
         if isinstance(node, ast.stmt):
             names |= _bound_names(node)
         elif isinstance(node, ast.excepthandler):
-            nodes += node.body
+            nodes += [*node.body, *([node.type] if node.type else [])]
         elif isinstance(node, ast.pattern):
             names |= _capture_names(node)
         elif isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store):
@@ -278,7 +278,7 @@ def _local_names(statements: list[ast.stmt]) -> set[str]:
             declared.update(node.names)
         elif isinstance(node, ast.excepthandler):
             names |= {node.name} if node.name else set()
-            nodes += node.body
+            nodes += [*node.body, *([node.type] if node.type else [])]
         elif isinstance(node, ast.pattern):
             names |= _capture_names(node)
         elif isinstance(node, ast.Name) and isinstance(node.ctx, (ast.Store, ast.Del)):
@@ -449,7 +449,7 @@ def _annotations_to_quote(
             found += _annotations_to_quote(statement.body, outer, outer, in_class=True)
         elif isinstance(statement, ast.AnnAssign):
             # With a value, Python stores the target before it evaluates the annotation.
-            bound = _stored_names(statement.target) if statement.value is not None else set()
+            bound = _stored_names(statement.target) | _walrus_names(statement.value)
             if in_class and _uses_missing_name(statement.annotation, names | bound):
                 found.append(statement.annotation)
         else:
@@ -460,14 +460,19 @@ def _annotations_to_quote(
             header = _header_names(statement)
             blocks = [(statement.body, header)] if hasattr(statement, "body") else []
             blocks += [
-                (handler.body, {handler.name} if handler.name else set())
+                (
+                    handler.body,
+                    ({handler.name} if handler.name else set()) | _walrus_names(handler.type),
+                )
                 for handler in getattr(statement, "handlers", [])
             ]
             blocks += [(getattr(statement, field, []), header) for field in ("orelse", "finalbody")]
-            blocks += [
-                (case.body, header | _capture_names(case.pattern) | _walrus_names(case.guard))
-                for case in getattr(statement, "cases", [])
-            ]
+            # A guard's walrus stays bound when the guard fails, so later cases see it too.
+            guards = set()
+            for case in getattr(statement, "cases", []):
+                case_names = _capture_names(case.pattern) | _walrus_names(case.guard)
+                blocks.append((case.body, header | guards | case_names))
+                guards |= case_names
             sequential = not isinstance(statement, (ast.If, ast.Match))
             earlier = set()
             for block, bound in blocks:

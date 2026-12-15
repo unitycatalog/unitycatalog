@@ -202,6 +202,30 @@ def test_quote_annotations_keeps_names_bound_by_walruses_in_annotations():
     assert _quote_annotations(source, {"int"}) == (source, {"convert", "Kind", "later"})
 
 
+def test_quote_annotations_keeps_names_bound_by_walruses_in_class_statements():
+    # Only parsed, since Python 3.14 rejects the walrus in the first annotation.
+    source = textwrap.dedent("""\
+        class Converters:
+            bare: (BareKind := int)
+            value: ValueKind = (ValueKind := int)
+            match 0:
+                case _ if (GuardKind := str) is int:
+                    pass
+                case _:
+                    def from_later_case(self) -> GuardKind:
+                        return 0
+            try:
+                raise ValueError
+            except (HandlerKind := ValueError):
+                def from_handler(self) -> HandlerKind:
+                    return 0
+            def from_annotations(self) -> BareKind | ValueKind | HandlerKind:
+                return 0
+        """)
+
+    assert _quote_annotations(source, {"int", "str"}) == (source, {"Converters"})
+
+
 @pytest.mark.skipif(sys.version_info < (3, 12), reason="Type aliases need Python 3.12")
 def test_quote_annotations_keeps_type_alias_names():
     source = textwrap.dedent("""\
@@ -813,6 +837,49 @@ def test_annotations_using_walrus_names_or_deferred_names_stay_real_values():
     assert _run_stored_bodies(walrus_and_deferred_annotation_types, helpers) == [expected] * 2
 
 
+def returns_as_is(func):
+    return func
+
+
+class FallThroughGuardConverter:
+    match 0:
+        case _ if (GuardKind := str) is int:
+            pass
+        case _:
+
+            @returns_as_is
+            def from_later_case(self, value) -> GuardKind:
+                return value
+
+    value: ValueKind = (ValueKind := int)
+
+    @returns_as_is
+    def from_annotated_value(self, value) -> ValueKind:
+        return value
+
+
+def fall_through_guard_annotation_types() -> list:
+    """
+    Returns the types of annotations that use names bound by a failed guard or an assigned walrus.
+    """
+    c = FallThroughGuardConverter
+    annotations = [c.from_later_case.__annotations__["return"]]
+    annotations += [c.from_annotated_value.__annotations__["return"], c.__annotations__["value"]]
+    return [type(annotation).__name__ for annotation in annotations]
+
+
+def test_annotations_using_names_from_failed_guards_or_assigned_walruses_stay_real_types():
+    helpers = [returns_as_is, FallThroughGuardConverter]
+
+    assert (
+        "'"
+        not in generate_wrapped_function_info(
+            fall_through_guard_annotation_types, helpers
+        ).routine_definition
+    )
+    assert _run_stored_bodies(fall_through_guard_annotation_types, helpers) == [["type"] * 3] * 2
+
+
 def list_length(values: list[int]) -> int:
     return len(values)
 
@@ -880,6 +947,21 @@ def shadows_list_in_comprehension(values: list) -> int:
     return result + len(list)
 
 
+def shadows_list_in_except_type(values: list) -> int:
+    """
+    Calls a helper annotated with `list`, and then assigns `list` with a walrus in an `except` type.
+
+    Args:
+        values: The values to count.
+    """
+    result = list_length(values)
+    try:
+        raise ValueError
+    except (list := ValueError):  # noqa: A001, B030
+        pass
+    return result + 1
+
+
 @pytest.mark.parametrize(
     "primary",
     [
@@ -888,6 +970,7 @@ def shadows_list_in_comprehension(values: list) -> int:
         shadows_list_with_annotation,
         shadows_list_with_del,
         shadows_list_in_comprehension,
+        shadows_list_in_except_type,
     ],
 )
 def test_built_in_names_that_the_primary_makes_local_are_quoted(primary):
