@@ -599,7 +599,9 @@ public class UnityCatalogServer implements AutoCloseable {
     OpenSharingLifecycle openSharing =
         OpenSharingLifecycle.start(serverProperties, repositories, authorizer);
     armeriaServerBuilder.annotate("opensharing/provider", openSharing.providerService());
-    armeriaServerBuilder.selfAuthenticated(openSharing::mountRecipientApi);
+    armeriaServerBuilder
+        .selfAuthenticated(openSharing::mountRecipientApi)
+        .credentialPath(openSharing.activationPath());
   }
 
   private void addSecurityDecorators(

@@ -32,8 +32,15 @@ import java.util.Map;
 import java.util.Properties;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
+import org.apache.logging.log4j.Level;
+import org.apache.logging.log4j.LogManager;
+import org.apache.logging.log4j.core.LogEvent;
+import org.apache.logging.log4j.core.Logger;
+import org.apache.logging.log4j.core.appender.AbstractAppender;
+import org.apache.logging.log4j.core.config.Configurator;
 import org.hibernate.Session;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -42,8 +49,8 @@ import org.junit.jupiter.params.provider.CsvSource;
 
 /**
  * Embedded OpenSharing on a UC server with authorization on, driven over HTTP. Reading table data
- * takes cloud storage, which OpenSharing vends credentials for, so these cover the API down to
- * resolving the shared table.
+ * takes cloud storage that UC vends temporary credentials for, so these cover the API down to
+ * resolving the shared table, and pin that a table on the test's local storage can't be read.
  */
 public class OpenSharingEmbeddedTest extends BaseAuthCRUDTest {
 
@@ -708,11 +715,94 @@ public class OpenSharingEmbeddedTest extends BaseAuthCRUDTest {
     // The protocol refuses a UC access token too.
     expect(401, alice, HttpMethod.GET, PROTOCOL + "/shares", null);
 
+    // Reading takes temporary credentials for the table's storage. UC vends none for the local
+    // storage this table is on, so the catalog fails the requests that read it.
+    for (String read : List.of("/query", "/temporary-table-credentials")) {
+      JsonNode unread = expect(502, token, HttpMethod.POST, tables + "/orders" + read, "{}");
+      assertThat(unread.path("errorCode").asText()).as(read).isEqualTo("CATALOG_ERROR");
+    }
+
     // The table is resolved with the share owner's access, so a recipient loses it with them. To
-    // the recipient it is gone, as if dropped.
+    // the recipient it is gone, as if dropped, and nothing is vended for it.
     revoke("table", "main.sales.orders", "SELECT");
     // The recipient then gets a 404 for the table.
     expect(404, token, HttpMethod.GET, tables + "/orders", null);
+    for (String read : List.of("/query", "/temporary-table-credentials")) {
+      expect(404, token, HttpMethod.POST, tables + "/orders" + read, "{}");
+    }
+    // The listing shows what was shared, so it still names the table.
+    assertThat(names(expect(200, token, HttpMethod.GET, tables, null))).containsExactly("orders");
+  }
+
+  @Test
+  public void recipientLosesSharedTableOnceShareOwnerIsDisabled() {
+    // Alice shares main.sales.orders with her recipient acme.
+    JsonNode acme = aliceSharesOrdersWithAcme();
+    String activation = URI.create(acme.path("activationUrl").asText()).getPath();
+    // Acme activates its link and keeps the profile's token.
+    String token = expect(200, null, HttpMethod.GET, activation, null).path("bearerToken").asText();
+    String orders = PROTOCOL + "/shares/sales/schemas/sales/tables/orders";
+    // The recipient can read the table while alice can.
+    expect(200, token, HttpMethod.GET, orders, null);
+
+    // Deactivating alice keeps her privileges, SELECT on the table among them.
+    String aliceId =
+        expect(200, alice, HttpMethod.GET, CONTROL + "/scim2/Me", null).path("id").asText();
+    expect(200, admin, HttpMethod.PATCH, CONTROL + "/scim2/Users/" + aliceId, DEACTIVATE);
+    JsonNode privileges =
+        expect(200, admin, HttpMethod.GET, UC + "/permissions/table/main.sales.orders", null);
+    assertThat(privileges.findValuesAsText("principal")).contains(ALICE);
+    // A disabled owner can't read the table, so the recipient gets a 404 for it.
+    expect(404, token, HttpMethod.GET, orders, null);
+  }
+
+  @Test
+  public void useRecipientReadsAndRedeemsAnotherOwnersActivationLink() throws IOException {
+    // Alice shares main.sales.orders with her recipient acme, which hasn't activated.
+    String link = aliceSharesOrdersWithAcme().path("activationUrl").asText();
+    createEnabledUserReturningId("bob@example.com");
+    String bob = securityContext.createAccessToken("bob@example.com", Duration.ofHours(1));
+
+    // Without USE RECIPIENT, bob can't read alice's recipient, nor its link.
+    expectDenied(bob, HttpMethod.GET, PROVIDER + "/recipients/acme", null);
+    // USE RECIPIENT reads every recipient with its activation link, and whoever has a link can
+    // open it. So bob gets acme's token, and with it what acme is granted.
+    expect(
+        200,
+        admin,
+        HttpMethod.PATCH,
+        UC + "/permissions/metastore/metastore",
+        "{\"changes\": [{\"principal\": \"bob@example.com\", \"add\": [\"USE RECIPIENT\"]}]}");
+    assertThat(
+            expect(200, bob, HttpMethod.GET, PROVIDER + "/recipients/acme", null)
+                .path("activationUrl")
+                .asText())
+        .isEqualTo(link);
+    String activation = URI.create(link).getPath();
+    String token = expect(200, null, HttpMethod.GET, activation, null).path("bearerToken").asText();
+    assertThat(names(expect(200, token, HttpMethod.GET, PROTOCOL + "/shares", null)))
+        .containsExactly("sales");
+    // The link is used up, and the recipient no longer comes with one.
+    expect(404, null, HttpMethod.GET, activation, null);
+    assertThat(
+            expect(200, alice, HttpMethod.GET, PROVIDER + "/recipients/acme", null)
+                .has("activationUrl"))
+        .isFalse();
+  }
+
+  @Test
+  public void requestLogLeavesActivationCodesOut() {
+    // Alice shares main.sales.orders with her recipient acme.
+    String activation =
+        URI.create(aliceSharesOrdersWithAcme().path("activationUrl").asText()).getPath();
+    String code = activation.substring(activation.lastIndexOf('/') + 1);
+
+    // Whoever has the code gets the recipient's token, so UC's request log records the request
+    // without it.
+    List<String> logged = requestLog(() -> expect(200, null, HttpMethod.GET, activation, null));
+
+    assertThat(logged).containsExactly("GET " + PROTOCOL + "/activations/<redacted>");
+    assertThat(logged).noneMatch(line -> line.contains(code));
   }
 
   @Test
@@ -733,6 +823,45 @@ public class OpenSharingEmbeddedTest extends BaseAuthCRUDTest {
     expect(200, admin, HttpMethod.DELETE, CONTROL + "/scim2/Users/" + aliceId, null);
     // The recipient then gets a 404 for the table.
     expect(404, token, HttpMethod.GET, orders, null);
+  }
+
+  /** What UC's request log records while {@code request} runs. */
+  private static List<String> requestLog(Runnable request) {
+    // ArmeriaServerBuilder's request logger.
+    Logger logger = (Logger) LogManager.getLogger("io.unitycatalog.server.request");
+    RequestLogAppender appender = new RequestLogAppender();
+    Level previous = logger.getLevel();
+    // The test JVM may not find the Log4j config and fall back to ERROR.
+    Configurator.setLevel(logger.getName(), Level.INFO);
+    appender.start();
+    logger.addAppender(appender);
+    try {
+      request.run();
+    } finally {
+      logger.removeAppender(appender);
+      appender.stop();
+      Configurator.setLevel(logger.getName(), previous);
+    }
+    return appender.lines;
+  }
+
+  private static final class RequestLogAppender extends AbstractAppender {
+
+    private final List<String> lines = new CopyOnWriteArrayList<>();
+
+    private RequestLogAppender() {
+      super(
+          "OpenSharingEmbeddedTest",
+          null,
+          null,
+          true,
+          org.apache.logging.log4j.core.config.Property.EMPTY_ARRAY);
+    }
+
+    @Override
+    public void append(LogEvent event) {
+      lines.add(event.getMessage().getFormattedMessage());
+    }
   }
 
   /** Alice, given the privileges to, shares main.sales.orders as sales.orders with acme. */

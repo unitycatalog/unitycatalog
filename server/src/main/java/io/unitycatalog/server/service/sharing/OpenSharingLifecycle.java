@@ -76,4 +76,12 @@ public final class OpenSharingLifecycle {
   public void mountRecipientApi(VirtualHostBuilder host) {
     OpenSharingRecipientApi.mount(host, openSharing);
   }
+
+  /**
+   * The path activation links are served under. The activation code follows it, and whoever has the
+   * code gets the recipient's token, so the code must stay out of logs.
+   */
+  public String activationPath() {
+    return openSharing.activationBasePath();
+  }
 }

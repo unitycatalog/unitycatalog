@@ -50,6 +50,7 @@ import io.unitycatalog.server.service.iceberg.IcebergObjectMapper;
 import io.unitycatalog.server.service.sharing.OpenSharingProviderService;
 import io.unitycatalog.server.utils.ServerProperties;
 import java.lang.reflect.ParameterizedType;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Objects;
 import java.util.function.Consumer;
@@ -126,6 +127,8 @@ public class ArmeriaServerBuilder {
   private final ObjectMapper deltaMapper;
   private final JacksonResponseConverterFunction deltaResponseConverter;
   private final JacksonResponseConverterFunction openSharingResponseConverter;
+  // Path prefixes followed by a credential, which the request log leaves out.
+  private final List<String> credentialPathPrefixes = new ArrayList<>();
 
   ArmeriaServerBuilder(
       int port,
@@ -232,6 +235,15 @@ public class ArmeriaServerBuilder {
   }
 
   /**
+   * Keeps what follows {@code pathPrefix} out of the request log, for paths that end in a
+   * credential, such as the code of an OpenSharing activation link.
+   */
+  ArmeriaServerBuilder credentialPath(String pathPrefix) {
+    credentialPathPrefixes.add(pathPrefix.endsWith("/") ? pathPrefix : pathPrefix + "/");
+    return this;
+  }
+
+  /**
    * Wires the access and authentication decorators onto the API path prefixes. The caller owns the
    * decision of whether to enable authorization (and simply skips calling this when it is
    * disabled); this method only knows how to attach the decorators it is given -- path prefixes,
@@ -283,10 +295,20 @@ public class ArmeriaServerBuilder {
   ArmeriaServerBuilder withRequestLogging() {
     apiVirtualHost.decorator(
         (delegate, ctx, req) -> {
-          REQUEST_LOGGER.info("{} {}", ctx.method(), ctx.path());
+          REQUEST_LOGGER.info("{} {}", ctx.method(), loggedPath(ctx.path()));
           return delegate.serve(ctx, req);
         });
     return this;
+  }
+
+  /** The request's path, without the credential that follows a {@link #credentialPath} prefix. */
+  private String loggedPath(String path) {
+    for (String prefix : credentialPathPrefixes) {
+      if (path.startsWith(prefix)) {
+        return prefix + "<redacted>";
+      }
+    }
+    return path;
   }
 
   /** Adds the dedicated observability listener, isolated from the API virtual host. */
