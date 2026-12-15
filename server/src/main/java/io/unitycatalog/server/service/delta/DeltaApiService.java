@@ -49,6 +49,7 @@ import io.unitycatalog.server.service.credential.CredentialContext;
 import io.unitycatalog.server.service.credential.CredentialUse;
 import io.unitycatalog.server.service.credential.StorageCredentialVendor;
 import io.unitycatalog.server.utils.NormalizedURL;
+import io.unitycatalog.server.utils.ObjectName;
 import io.unitycatalog.server.utils.ServerProperties;
 import java.util.List;
 import java.util.Set;
@@ -111,8 +112,10 @@ public class DeltaApiService extends AuthorizedService implements RegisteredServ
   @AuthorizeExpression(AuthorizeExpressions.GET_CATALOG)
   @AuthorizeResourceKey(METASTORE)
   public DeltaCatalogConfig getConfig(
-      @Param("catalog") @AuthorizeResourceKey(CATALOG) String catalog,
+      @Param("catalog") @AuthorizeResourceKey(CATALOG) ObjectName catalogParam,
       @Param("protocol-versions") String protocolVersions) {
+    // Armeria binds an empty or absent query value to null, not to an ObjectName of "".
+    String catalog = catalogParam == null ? null : catalogParam.value();
     if (catalog == null || catalog.isEmpty()) {
       throw new BaseException(
           ErrorCode.INVALID_ARGUMENT, "Must supply a proper catalog in catalog parameter.");
@@ -137,9 +140,12 @@ public class DeltaApiService extends AuthorizedService implements RegisteredServ
   @AuthorizeExpression(AuthorizeExpressions.GET_TABLE)
   @AuthorizeResourceKey(METASTORE)
   public DeltaLoadTableResponse loadTable(
-      @Param("catalog") @AuthorizeResourceKey(CATALOG) String catalog,
-      @Param("schema") @AuthorizeResourceKey(SCHEMA) String schema,
-      @Param("table") @AuthorizeResourceKey(TABLE) String table) {
+      @Param("catalog") @AuthorizeResourceKey(CATALOG) ObjectName catalogParam,
+      @Param("schema") @AuthorizeResourceKey(SCHEMA) ObjectName schemaParam,
+      @Param("table") @AuthorizeResourceKey(TABLE) ObjectName tableParam) {
+    String catalog = catalogParam.value();
+    String schema = schemaParam.value();
+    String table = tableParam.value();
     return tableRepository.loadTableForDelta(catalog, schema, table);
   }
 
@@ -147,9 +153,12 @@ public class DeltaApiService extends AuthorizedService implements RegisteredServ
   @AuthorizeExpression(AuthorizeExpressions.GET_TABLE)
   @AuthorizeResourceKey(METASTORE)
   public HttpResponse tableExists(
-      @Param("catalog") @AuthorizeResourceKey(CATALOG) String catalog,
-      @Param("schema") @AuthorizeResourceKey(SCHEMA) String schema,
-      @Param("table") @AuthorizeResourceKey(TABLE) String table) {
+      @Param("catalog") @AuthorizeResourceKey(CATALOG) ObjectName catalogParam,
+      @Param("schema") @AuthorizeResourceKey(SCHEMA) ObjectName schemaParam,
+      @Param("table") @AuthorizeResourceKey(TABLE) ObjectName tableParam) {
+    String catalog = catalogParam.value();
+    String schema = schemaParam.value();
+    String table = tableParam.value();
     tableRepository.findTableOrThrow(catalog, schema, table);
     return HttpResponse.of(HttpStatus.NO_CONTENT);
   }
@@ -167,9 +176,12 @@ public class DeltaApiService extends AuthorizedService implements RegisteredServ
   @Delete("/delta/v1/catalogs/{catalog}/schemas/{schema}/tables/{table}")
   @AuthorizeExpression(AuthorizeExpressions.DELETE_TABLE)
   public HttpResponse deleteTable(
-      @Param("catalog") @AuthorizeResourceKey(CATALOG) String catalog,
-      @Param("schema") @AuthorizeResourceKey(SCHEMA) String schema,
-      @Param("table") @AuthorizeResourceKey(TABLE) String table) {
+      @Param("catalog") @AuthorizeResourceKey(CATALOG) ObjectName catalogParam,
+      @Param("schema") @AuthorizeResourceKey(SCHEMA) ObjectName schemaParam,
+      @Param("table") @AuthorizeResourceKey(TABLE) ObjectName tableParam) {
+    String catalog = catalogParam.value();
+    String schema = schemaParam.value();
+    String table = tableParam.value();
     TableInfoDAO deleted = tableRepository.deleteTableForDelta(catalog, schema, table);
     removeHierarchicalAuthorizations(deleted.getId().toString(), deleted.getSchemaId().toString());
     return HttpResponse.of(HttpStatus.NO_CONTENT);
@@ -190,9 +202,11 @@ public class DeltaApiService extends AuthorizedService implements RegisteredServ
   @ProducesJson
   @AuthorizeExpression(AuthorizeExpressions.CREATE_STAGING_TABLE)
   public DeltaStagingTableResponse createStagingTable(
-      @Param("catalog") @AuthorizeResourceKey(CATALOG) String catalog,
-      @Param("schema") @AuthorizeResourceKey(SCHEMA) String schema,
+      @Param("catalog") @AuthorizeResourceKey(CATALOG) ObjectName catalogParam,
+      @Param("schema") @AuthorizeResourceKey(SCHEMA) ObjectName schemaParam,
       DeltaCreateStagingTableRequest request) {
+    String catalog = catalogParam.value();
+    String schema = schemaParam.value();
     if (request == null || request.getName() == null || request.getName().isBlank()) {
       throw new BaseException(ErrorCode.INVALID_ARGUMENT, "Staging table name is required.");
     }
@@ -236,11 +250,13 @@ public class DeltaApiService extends AuthorizedService implements RegisteredServ
   @ProducesJson
   @AuthorizeExpression(AuthorizeExpressions.CREATE_TABLE)
   public DeltaLoadTableResponse createTable(
-      @Param("catalog") @AuthorizeResourceKey(CATALOG) String catalog,
-      @Param("schema") @AuthorizeResourceKey(SCHEMA) String schema,
+      @Param("catalog") @AuthorizeResourceKey(CATALOG) ObjectName catalogParam,
+      @Param("schema") @AuthorizeResourceKey(SCHEMA) ObjectName schemaParam,
       @AuthorizeResourceKey(value = EXTERNAL_LOCATION, key = "location")
           @AuthorizeKey(key = "table-type")
           DeltaCreateTableRequest request) {
+    String catalog = catalogParam.value();
+    String schema = schemaParam.value();
     DeltaCreateTableMapper.Result mapped =
         DeltaCreateTableMapper.toCreateTable(catalog, schema, request, serverProperties);
     DeltaLoadTableResponse response =
@@ -272,10 +288,13 @@ public class DeltaApiService extends AuthorizedService implements RegisteredServ
   @ProducesJson
   @AuthorizeExpression(AuthorizeExpressions.UPDATE_TABLE)
   public DeltaLoadTableResponse updateTable(
-      @Param("catalog") @AuthorizeResourceKey(CATALOG) String catalog,
-      @Param("schema") @AuthorizeResourceKey(SCHEMA) String schema,
-      @Param("table") @AuthorizeResourceKey(TABLE) String table,
+      @Param("catalog") @AuthorizeResourceKey(CATALOG) ObjectName catalogParam,
+      @Param("schema") @AuthorizeResourceKey(SCHEMA) ObjectName schemaParam,
+      @Param("table") @AuthorizeResourceKey(TABLE) ObjectName tableParam,
       DeltaUpdateTableRequest request) {
+    String catalog = catalogParam.value();
+    String schema = schemaParam.value();
+    String table = tableParam.value();
     return tableRepository.updateTableForDelta(catalog, schema, table, request);
   }
 
@@ -289,10 +308,13 @@ public class DeltaApiService extends AuthorizedService implements RegisteredServ
   @Post("/delta/v1/catalogs/{catalog}/schemas/{schema}/tables/{table}/rename")
   @AuthorizeExpression(AuthorizeExpressions.RENAME_TABLE)
   public HttpResponse renameTable(
-      @Param("catalog") @AuthorizeResourceKey(CATALOG) String catalog,
-      @Param("schema") @AuthorizeResourceKey(SCHEMA) String schema,
-      @Param("table") @AuthorizeResourceKey(TABLE) String table,
+      @Param("catalog") @AuthorizeResourceKey(CATALOG) ObjectName catalogParam,
+      @Param("schema") @AuthorizeResourceKey(SCHEMA) ObjectName schemaParam,
+      @Param("table") @AuthorizeResourceKey(TABLE) ObjectName tableParam,
       DeltaRenameTableRequest request) {
+    String catalog = catalogParam.value();
+    String schema = schemaParam.value();
+    String table = tableParam.value();
     if (request == null || request.getNewName() == null || request.getNewName().isBlank()) {
       throw new BaseException(ErrorCode.INVALID_ARGUMENT, "New table name is required.");
     }
@@ -312,10 +334,13 @@ public class DeltaApiService extends AuthorizedService implements RegisteredServ
   @Post("/delta/v1/catalogs/{catalog}/schemas/{schema}/tables/{table}/metrics")
   @AuthorizeExpression(AuthorizeExpressions.UPDATE_TABLE)
   public HttpResponse reportMetrics(
-      @Param("catalog") @AuthorizeResourceKey(CATALOG) String catalog,
-      @Param("schema") @AuthorizeResourceKey(SCHEMA) String schema,
-      @Param("table") @AuthorizeResourceKey(TABLE) String table,
+      @Param("catalog") @AuthorizeResourceKey(CATALOG) ObjectName catalogParam,
+      @Param("schema") @AuthorizeResourceKey(SCHEMA) ObjectName schemaParam,
+      @Param("table") @AuthorizeResourceKey(TABLE) ObjectName tableParam,
       DeltaReportMetricsRequest request) {
+    String catalog = catalogParam.value();
+    String schema = schemaParam.value();
+    String table = tableParam.value();
     if (request == null || request.getTableId() == null) {
       throw new BaseException(ErrorCode.INVALID_ARGUMENT, "table-id is required.");
     }
@@ -342,10 +367,13 @@ public class DeltaApiService extends AuthorizedService implements RegisteredServ
   @ProducesJson
   @AuthorizeExpression(AuthorizeExpressions.VEND_TABLE_CREDENTIAL)
   public DeltaCredentialsResponse getTableCredentials(
-      @Param("catalog") @AuthorizeResourceKey(CATALOG) String catalog,
-      @Param("schema") @AuthorizeResourceKey(SCHEMA) String schema,
-      @Param("table") @AuthorizeResourceKey(TABLE) String table,
+      @Param("catalog") @AuthorizeResourceKey(CATALOG) ObjectName catalogParam,
+      @Param("schema") @AuthorizeResourceKey(SCHEMA) ObjectName schemaParam,
+      @Param("table") @AuthorizeResourceKey(TABLE) ObjectName tableParam,
       @Param("operation") @AuthorizeKey DeltaCredentialOperation operation) {
+    String catalog = catalogParam.value();
+    String schema = schemaParam.value();
+    String table = tableParam.value();
     NormalizedURL storageLocation = tableRepository.getTableStorageLocation(catalog, schema, table);
     TemporaryCredentials credentials =
         storageCredentialVendor.vendCredential(

@@ -8,6 +8,8 @@ import com.linecorp.armeria.common.HttpStatus;
 import com.linecorp.armeria.common.MediaType;
 import io.unitycatalog.client.ApiException;
 import io.unitycatalog.client.api.TemporaryCredentialsApi;
+import io.unitycatalog.client.model.CreateExternalLocation;
+import io.unitycatalog.client.model.ExternalLocationInfo;
 import io.unitycatalog.client.model.GenerateTemporaryPathCredential;
 import io.unitycatalog.client.model.PathOperation;
 import io.unitycatalog.client.model.S3CompatibleSettings;
@@ -22,15 +24,18 @@ import io.unitycatalog.server.base.schema.SchemaOperations;
 import io.unitycatalog.server.base.table.TableOperations;
 import io.unitycatalog.server.base.volume.VolumeOperations;
 import io.unitycatalog.server.exception.ErrorCode;
+import io.unitycatalog.server.persist.dao.ExternalLocationDAO;
 import io.unitycatalog.server.sdk.catalog.SdkCatalogOperations;
 import io.unitycatalog.server.sdk.schema.SdkSchemaOperations;
 import io.unitycatalog.server.sdk.storagecredential.SdkCredentialOperations;
 import io.unitycatalog.server.sdk.tables.SdkTableOperations;
 import io.unitycatalog.server.sdk.volume.SdkVolumeOperations;
 import io.unitycatalog.server.service.credential.aws.S3BucketRegions;
+import io.unitycatalog.server.testdatabase.TestDatabase;
 import io.unitycatalog.server.utils.TestUtils;
 import java.util.List;
 import java.util.Optional;
+import java.util.UUID;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
@@ -184,5 +189,66 @@ public class SdkExternalLocationCRUDTest extends BaseExternalLocationCRUDTest {
     return new TemporaryCredentialsApi(TestUtils.createApiClient(serverConfig))
         .generateTemporaryPathCredentials(
             new GenerateTemporaryPathCredential().url(path).operation(PathOperation.PATH_READ));
+  }
+
+  @Test
+  public void testMixedCaseNamesAreLowercased() throws ApiException {
+    ExternalLocationInfo created =
+        externalLocationOperations.createExternalLocation(
+            new CreateExternalLocation()
+                .name("Lake_A")
+                .url("s3://bucket/lake-a")
+                .credentialName(credentialInfo.getName().toUpperCase()));
+    externalLocationsToDelete.add("lake_a");
+    assertThat(created.getName()).isEqualTo("lake_a");
+    assertThat(created.getCredentialName()).isEqualTo(credentialInfo.getName());
+    assertThat(externalLocationOperations.getExternalLocation("LAKE_A").getName())
+        .isEqualTo("lake_a");
+    ExternalLocationInfo updated =
+        externalLocationOperations.updateExternalLocation(
+            "Lake_A",
+            new UpdateExternalLocation()
+                .newName("Lake_B")
+                .credentialName(anotherCredentialInfo.getName().toUpperCase()));
+    externalLocationsToDelete.remove("lake_a");
+    externalLocationsToDelete.add("lake_b");
+    assertThat(updated.getName()).isEqualTo("lake_b");
+    assertThat(updated.getCredentialName()).isEqualTo(anotherCredentialInfo.getName());
+    externalLocationOperations.deleteExternalLocation("LAKE_B", Optional.empty());
+    externalLocationsToDelete.remove("lake_b");
+  }
+
+  @Test
+  public void testLosingARaceToTheSameNameIsAlreadyExists() throws Exception {
+    ExternalLocationInfo first = create("first", "s3://bucket/first");
+    create("second", "s3://bucket/second");
+    assertLosesNameRace(
+        ExternalLocationDAO.class,
+        session ->
+            session.persist(
+                ExternalLocationDAO.builder()
+                    .id(UUID.randomUUID())
+                    .name("raced")
+                    .url("s3://bucket/competitor")
+                    .credentialId(UUID.fromString(credentialInfo.getId()))
+                    .build()),
+        () -> create("raced", "s3://bucket/raced"),
+        ErrorCode.EXTERNAL_LOCATION_ALREADY_EXISTS);
+    assertLosesNameRace(
+        ExternalLocationDAO.class,
+        session ->
+            TestDatabase.setColumn(
+                session,
+                ExternalLocationDAO.class,
+                UUID.fromString(first.getId()),
+                "name",
+                "renamed"),
+        () ->
+            externalLocationOperations.updateExternalLocation(
+                "second", new UpdateExternalLocation().newName("renamed")),
+        ErrorCode.EXTERNAL_LOCATION_ALREADY_EXISTS);
+    // The competing write renamed the first location, which the teardown deletes by name.
+    externalLocationsToDelete.remove("first");
+    externalLocationsToDelete.add("renamed");
   }
 }

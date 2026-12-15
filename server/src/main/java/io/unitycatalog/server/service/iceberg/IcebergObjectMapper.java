@@ -27,7 +27,12 @@ import com.fasterxml.jackson.core.JsonFactory;
 import com.fasterxml.jackson.databind.DeserializationFeature;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.PropertyNamingStrategies;
+import com.fasterxml.jackson.databind.module.SimpleModule;
+import org.apache.iceberg.catalog.TableIdentifier;
 import org.apache.iceberg.rest.RESTSerializers;
+import org.apache.iceberg.rest.requests.CreateNamespaceRequest;
+import org.apache.iceberg.rest.requests.CreateTableRequest;
+import org.apache.iceberg.rest.requests.RegisterTableRequest;
 
 public class IcebergObjectMapper {
   private static final JsonFactory FACTORY = new JsonFactory();
@@ -44,6 +49,17 @@ public class IcebergObjectMapper {
           MAPPER.configure(DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES, false);
           MAPPER.setPropertyNamingStrategy(new PropertyNamingStrategies.KebabCaseStrategy());
           RESTSerializers.registerAll(MAPPER);
+          // Names are stored lower-case, so every name that a request carries is lower-cased as
+          // it is read, before authorization sees it.
+          MAPPER.addMixIn(CreateTableRequest.class, LowercaseNameMixin.class);
+          MAPPER.addMixIn(CreateNamespaceRequest.class, LowercaseNamespaceMixin.class);
+          // Iceberg reads these two with parsers of its own, which field mixins do not reach.
+          MAPPER.registerModule(
+              new SimpleModule()
+                  .addDeserializer(
+                      RegisterTableRequest.class, new LowercaseRegisterTableDeserializer())
+                  .addDeserializer(
+                      TableIdentifier.class, new LowercaseTableIdentifierDeserializer()));
           isInitialized = true;
         }
       }

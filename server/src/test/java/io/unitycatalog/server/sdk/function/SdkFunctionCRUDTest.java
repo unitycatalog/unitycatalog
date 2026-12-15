@@ -24,6 +24,7 @@ import io.unitycatalog.server.base.function.BaseFunctionCRUDTest;
 import io.unitycatalog.server.base.function.FunctionOperations;
 import io.unitycatalog.server.base.schema.SchemaOperations;
 import io.unitycatalog.server.exception.ErrorCode;
+import io.unitycatalog.server.persist.dao.FunctionInfoDAO;
 import io.unitycatalog.server.sdk.catalog.SdkCatalogOperations;
 import io.unitycatalog.server.sdk.schema.SdkSchemaOperations;
 import io.unitycatalog.server.testdatabase.SupportedDatabase;
@@ -470,5 +471,43 @@ public class SdkFunctionCRUDTest extends BaseFunctionCRUDTest {
     assertThat(countPropertyRows(deletedWithCatalog)).isEqualTo(2);
     catalogOperations.deleteCatalog(CATALOG_NAME, Optional.of(true));
     assertThat(countPropertyRows(deletedWithCatalog)).isZero();
+  }
+
+  @Test
+  public void testMixedCaseNamesAreLowercased() throws ApiException {
+    createCommonResources();
+    assertThat(createFunction("Calc", null).getFullName())
+        .isEqualTo(CATALOG_NAME + "." + SCHEMA_NAME + ".calc");
+    String upper = (CATALOG_NAME + "." + SCHEMA_NAME + ".Calc").toUpperCase();
+    assertThat(functionOperations.getFunction(upper).getName()).isEqualTo("calc");
+    assertThat(
+            functionOperations.listFunctions(
+                CATALOG_NAME.toUpperCase(), SCHEMA_NAME.toUpperCase(), Optional.empty()))
+        .extracting(FunctionInfo::getName)
+        .containsExactly("calc");
+    functionOperations.deleteFunction(upper, true);
+    assertThat(functionOperations.listFunctions(CATALOG_NAME, SCHEMA_NAME, Optional.empty()))
+        .isEmpty();
+  }
+
+  @Test
+  public void testLosingARaceToTheSameNameIsAlreadyExists() throws Exception {
+    createCommonResources();
+    UUID schemaId =
+        UUID.fromString(
+            new SdkSchemaOperations(TestUtils.createApiClient(serverConfig))
+                .getSchema(CATALOG_NAME + "." + SCHEMA_NAME)
+                .getSchemaId());
+    assertLosesNameRace(
+        FunctionInfoDAO.class,
+        session ->
+            session.persist(
+                FunctionInfoDAO.builder()
+                    .id(UUID.randomUUID())
+                    .name("raced")
+                    .schemaId(schemaId)
+                    .build()),
+        () -> createFunction("raced", null),
+        ErrorCode.RESOURCE_ALREADY_EXISTS);
   }
 }

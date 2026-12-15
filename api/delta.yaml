@@ -65,6 +65,7 @@ paths:
       parameters:
         - name: catalog
           in: query
+          x-lowercase-name: true
           description: Catalog name
           required: true
           schema:
@@ -524,6 +525,7 @@ components:
     catalog:
       name: catalog
       in: path
+      x-lowercase-name: true
       description: Catalog name
       required: true
       schema:
@@ -531,6 +533,7 @@ components:
     schema:
       name: schema
       in: path
+      x-lowercase-name: true
       description: Schema name
       required: true
       schema:
@@ -538,6 +541,7 @@ components:
     table:
       name: table
       in: path
+      x-lowercase-name: true
       description: Table name
       required: true
       schema:
@@ -690,6 +694,7 @@ components:
       type: object
       properties:
         name:
+          x-lowercase-name: true
           type: string
           description: The table name
       required:
@@ -755,6 +760,7 @@ components:
       type: object
       properties:
         name:
+          x-lowercase-name: true
           type: string
           description: The table name
         location:
@@ -924,6 +930,7 @@ components:
       type: object
       properties:
         new-name:
+          x-lowercase-name: true
           type: string
           description: New table name
       required:

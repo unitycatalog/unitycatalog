@@ -138,16 +138,16 @@ public class SdkExternalLocationAccessControlTest extends SdkAccessControlBaseCR
     assertCreateSuccess(adminApi, adminLocation);
 
     // UserA cannot create (has metastore permission but no credential permission)
-    String userALocation = "userA_location";
+    String userALocation = "usera_location";
     assertCreateFailure(userAApi, userALocation);
 
     // UserB cannot create (has credential permission but no permission on metastore)
-    String userBLocation = "userB_location";
+    String userBLocation = "userb_location";
     assertCreateFailure(userBApi, userBLocation);
 
     // UserC can create (has permission on both metastore and credential).
-    String userCLocation = "userC_location";
-    String userCLocation2 = "userC_location2";
+    String userCLocation = "userc_location";
+    String userCLocation2 = "userc_location2";
     assertCreateSuccess(userCApi, userCLocation);
     assertCreateSuccess(userCApi, userCLocation2);
 

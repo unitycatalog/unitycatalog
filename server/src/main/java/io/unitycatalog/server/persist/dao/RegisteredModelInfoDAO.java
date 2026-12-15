@@ -5,6 +5,7 @@ import jakarta.persistence.Column;
 import jakarta.persistence.Entity;
 import jakarta.persistence.Index;
 import jakarta.persistence.Table;
+import jakarta.persistence.UniqueConstraint;
 import java.util.Date;
 import java.util.UUID;
 import lombok.AllArgsConstructor;
@@ -20,6 +21,11 @@ import org.hibernate.annotations.DynamicUpdate;
 @DynamicUpdate
 @Table(
     name = "uc_registered_models",
+    uniqueConstraints = {
+      @UniqueConstraint(
+          name = "uc_registered_models_schema_id_name_key",
+          columnNames = {"schema_id", "name"})
+    },
     indexes = {
       @Index(name = "uc_registered_models_name_idx", columnList = "name"),
     })

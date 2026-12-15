@@ -693,4 +693,24 @@ public class SdkTableCRUDTest extends BaseTableCRUDTest {
             ex -> assertThat(ex.getCode()).isEqualTo(ErrorCode.NOT_FOUND.getHttpStatus().code()))
         .withMessageContaining("not found");
   }
+
+  @Test
+  public void testLosingARaceToTheSameNameIsAlreadyExists() throws Exception {
+    assertLosesNameRace(
+        TableInfoDAO.class,
+        session ->
+            session.persist(
+                TableInfoDAO.builder()
+                    .id(UUID.randomUUID())
+                    .name("raced")
+                    .schemaId(UUID.fromString(schemaId))
+                    .build()),
+        () ->
+            createTestingTable(
+                "raced",
+                TableType.EXTERNAL,
+                Optional.of(Files.createTempDirectory(testDirectoryRoot, "raced").toString()),
+                tableOperations),
+        ErrorCode.TABLE_ALREADY_EXISTS);
+  }
 }

@@ -46,6 +46,7 @@ import io.unitycatalog.server.service.credential.StorageCredentialVendor;
 import io.unitycatalog.server.service.credential.aws.S3StorageConfig;
 import io.unitycatalog.server.service.delta.DeltaConsts.TableFeature;
 import io.unitycatalog.server.service.delta.DeltaPropertyMapper;
+import io.unitycatalog.server.utils.Names;
 import io.unitycatalog.server.utils.NormalizedURL;
 import io.unitycatalog.server.utils.ServerProperties;
 import java.time.Instant;
@@ -132,7 +133,8 @@ public final class UnityCatalogCatalogConnector implements CatalogConnector {
 
   /** Resolves a table the caller may read the data of. Shares hold only tables. */
   @Override
-  public ResolvedAsset resolveAsset(Asset asset, AuthContext auth) {
+  public ResolvedAsset resolveAsset(Asset requested, AuthContext auth) {
+    Asset asset = new Asset(requested.type(), Names.lower(requested.fullName()));
     if (asset.type() != AssetType.TABLE) {
       throw new UnsupportedAssetTypeException(
           "the Unity Catalog connector resolves TABLE, not " + asset.type());
@@ -166,7 +168,7 @@ public final class UnityCatalogCatalogConnector implements CatalogConnector {
       throw new CatalogException(
           "the Unity Catalog connector vends read-only credentials, not " + request.operation());
     }
-    Asset asset = new Asset(request.assetType(), request.assetFullName());
+    Asset asset = new Asset(request.assetType(), Names.lower(request.assetFullName()));
     if (asset.type() != AssetType.TABLE) {
       throw new UnsupportedAssetTypeException(
           "the Unity Catalog connector vends credentials for TABLE, not " + asset.type());

@@ -87,7 +87,15 @@ public enum SchemaTrack {
     return this == UNITY_CATALOG
         ? new JavaMigration[] {
           new V25__drop_old_function_data_type_check(),
-          new V27__drop_old_function_param_type_name_check()
+          new V27__drop_old_function_param_type_name_check(),
+          new V33__lowercase_and_unique_catalog_names(),
+          new V34__lowercase_and_unique_credential_names(),
+          new V35__lowercase_and_unique_external_location_names(),
+          new V36__lowercase_and_unique_schema_names(),
+          new V37__lowercase_and_unique_table_names(),
+          new V38__lowercase_and_unique_volume_names(),
+          new V39__lowercase_and_unique_function_names(),
+          new V40__lowercase_and_unique_registered_model_names()
         }
         : new JavaMigration[0];
   }

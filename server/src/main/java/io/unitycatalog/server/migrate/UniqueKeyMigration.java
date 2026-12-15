@@ -1,5 +1,6 @@
 package io.unitycatalog.server.migrate;
 
+import io.unitycatalog.server.utils.Names;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
@@ -7,7 +8,6 @@ import java.sql.SQLException;
 import java.sql.Statement;
 import java.util.ArrayList;
 import java.util.List;
-import java.util.Locale;
 import java.util.Objects;
 import java.util.regex.Pattern;
 import java.util.stream.Collectors;
@@ -193,7 +193,7 @@ abstract class UniqueKeyMigration extends BaseJavaMigration {
    * does.
    */
   static String lowercase(String value) {
-    return value == null ? null : value.toLowerCase(Locale.ROOT);
+    return Names.lower(value);
   }
 
   /**

@@ -24,6 +24,7 @@ import io.unitycatalog.server.persist.utils.PagedListingHelper;
 import io.unitycatalog.server.persist.utils.RepositoryUtils;
 import io.unitycatalog.server.persist.utils.RepositoryUtils.CatalogAndSchemaNames;
 import io.unitycatalog.server.persist.utils.TransactionManager;
+import io.unitycatalog.server.persist.utils.UniqueViolations;
 import io.unitycatalog.server.utils.Constants;
 import io.unitycatalog.server.utils.IdentityUtils;
 import io.unitycatalog.server.utils.NormalizedURL;
@@ -97,6 +98,7 @@ public class SchemaRepository {
           PropertyDAO.from(schemaInfo.getProperties(), schemaInfoDAO.getId(), Constants.SCHEMA)
               .forEach(session::persist);
           session.persist(schemaInfoDAO);
+          flushNameKey(session, createSchema.getName());
           repositories
               .getOwnershipRepository()
               .initializeOwner(session, schemaInfoDAO.getId(), callerId, catalogDAO.getId());
@@ -330,6 +332,7 @@ public class SchemaRepository {
           schemaInfoDAO.setUpdatedAt(new Date());
           schemaInfoDAO.setUpdatedBy(callerId);
           session.merge(schemaInfoDAO);
+          flushNameKey(session, updateSchema.getNewName());
           return convertFromDAO(session, schemaInfoDAO, fullName);
         },
         "Failed to update schema",
@@ -567,5 +570,18 @@ public class SchemaRepository {
     String[] namespace =
         ValidationUtils.splitFullName(fullName, 2, "Invalid schema full name: " + fullName);
     return new CatalogAndSchemaNames(namespace[0], namespace[1]);
+  }
+
+  /**
+   * Writes the pending changes now, so that losing a race to the unique name (two requests that
+   * pass the name check together) is a conflict, not a failed commit.
+   */
+  private static void flushNameKey(Session session, String name) {
+    UniqueViolations.flushOrAlreadyExists(
+        session,
+        Map.of(
+            "uc_schemas_catalog_id_name_key",
+            new UniqueViolations.Conflict(
+                ErrorCode.SCHEMA_ALREADY_EXISTS, "Schema already exists: " + name)));
   }
 }

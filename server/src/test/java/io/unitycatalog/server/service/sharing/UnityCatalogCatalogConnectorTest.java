@@ -144,6 +144,14 @@ public class UnityCatalogCatalogConnectorTest {
   }
 
   @Test
+  public void mixedCaseTableNameIsLowercasedBeforeLookup() {
+    ordersTable(/* maySelect= */ true);
+    ResolvedAsset resolved =
+        connector.resolveAsset(new Asset(AssetType.TABLE, "Main.SALES.Orders"), auth());
+    assertThat(resolved.fullName()).isEqualTo(ORDERS.fullName());
+  }
+
+  @Test
   public void tableTheUserMayNotReadIsDenied() {
     ordersTable(/* maySelect= */ false);
     assertThatThrownBy(() -> connector.resolveAsset(ORDERS, auth()))

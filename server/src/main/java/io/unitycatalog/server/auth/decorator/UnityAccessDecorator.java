@@ -26,6 +26,7 @@ import io.unitycatalog.server.model.SecurableType;
 import io.unitycatalog.server.persist.Repositories;
 import io.unitycatalog.server.persist.UserRepository;
 import io.unitycatalog.server.persist.utils.ExternalLocationUtils;
+import io.unitycatalog.server.utils.Names;
 import io.unitycatalog.server.utils.ServerProperties;
 import java.lang.reflect.Method;
 import java.lang.reflect.Parameter;
@@ -183,6 +184,9 @@ public class UnityAccessDecorator implements DecoratingHttpServiceFunction {
               ctx.pathParam(l.getKey()) != null
                   ? ctx.pathParam(l.getKey())
                   : ctx.queryParam(l.getKey());
+          if (l.isLowercase()) {
+            value = Names.lower(value);
+          }
           if (l.getType().isPresent()) {
             resourceKeys.put(l.getType().get(), value);
           } else {

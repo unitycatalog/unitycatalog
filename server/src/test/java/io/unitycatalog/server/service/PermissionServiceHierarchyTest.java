@@ -53,6 +53,7 @@ import io.unitycatalog.server.persist.TableRepository;
 import io.unitycatalog.server.persist.UserRepository;
 import io.unitycatalog.server.persist.VolumeRepository;
 import io.unitycatalog.server.utils.JsonUtils;
+import io.unitycatalog.server.utils.ObjectName;
 import io.unitycatalog.server.utils.ServerProperties;
 import java.util.Arrays;
 import java.util.List;
@@ -168,9 +169,12 @@ public class PermissionServiceHierarchyTest {
 
     HttpResponse response =
         switch (resourceType) {
-          case TABLE -> service.getTableAuthorization(names.get(TABLE), Optional.empty());
-          case SCHEMA -> service.getSchemaAuthorization(names.get(SCHEMA), Optional.empty());
-          case CATALOG -> service.getCatalogAuthorization(names.get(CATALOG), Optional.empty());
+          case TABLE ->
+              service.getTableAuthorization(ObjectName.of(names.get(TABLE)), Optional.empty());
+          case SCHEMA ->
+              service.getSchemaAuthorization(ObjectName.of(names.get(SCHEMA)), Optional.empty());
+          case CATALOG ->
+              service.getCatalogAuthorization(ObjectName.of(names.get(CATALOG)), Optional.empty());
           default ->
               throw new IllegalArgumentException("Unexpected test resource: " + resourceType);
         };
@@ -244,7 +248,9 @@ public class PermissionServiceHierarchyTest {
     stubGrantsAndCallerVisibility(CATALOG, canReadAllGrants);
     if (expectedError != null) {
       assertThatThrownBy(
-              () -> service.getCatalogAuthorization(names.get(CATALOG), Optional.of(principal)))
+              () ->
+                  service.getCatalogAuthorization(
+                      ObjectName.of(names.get(CATALOG)), Optional.of(principal)))
           .isInstanceOfSatisfying(
               BaseException.class, e -> assertThat(e.getErrorCode()).isEqualTo(expectedError));
       verify(authorizer, never()).listAuthorizations(any());
@@ -255,7 +261,7 @@ public class PermissionServiceHierarchyTest {
         Arrays.stream(expectedEmails.split(" ")).filter(e -> !e.isEmpty()).toList();
 
     HttpResponse response =
-        service.getCatalogAuthorization(names.get(CATALOG), Optional.of(principal));
+        service.getCatalogAuthorization(ObjectName.of(names.get(CATALOG)), Optional.of(principal));
     PermissionsList permissions =
         JsonUtils.getInstance()
             .readValue(response.aggregate().join().contentUtf8(), PermissionsList.class);

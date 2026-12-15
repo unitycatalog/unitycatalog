@@ -43,6 +43,7 @@ import io.unitycatalog.server.persist.Repositories;
 import io.unitycatalog.server.persist.model.Privileges;
 import io.unitycatalog.server.service.TableService;
 import io.unitycatalog.server.service.credential.CloudCredentialVendor;
+import io.unitycatalog.server.utils.ObjectName;
 import io.unitycatalog.server.utils.ServerProperties;
 import io.unitycatalog.server.utils.TestUtils;
 import java.lang.reflect.Field;
@@ -285,12 +286,13 @@ public class SdkTableExistsAccessControlTest extends SdkAccessControlBaseCRUDTes
     TableService service = new TableService(racing, repositories, properties);
     try (SafeCloseable ignored = context.push()) {
       if (hidden) {
-        assertThatThrownBy(() -> service.tableExists(TestUtils.TABLE_FULL_NAME))
+        assertThatThrownBy(() -> service.tableExists(ObjectName.of(TestUtils.TABLE_FULL_NAME)))
             .isInstanceOfSatisfying(
                 BaseException.class,
                 error -> assertThat(error.getErrorCode()).isEqualTo(ErrorCode.PERMISSION_DENIED));
       } else {
-        var response = service.tableExists(TestUtils.TABLE_FULL_NAME).aggregate().join();
+        var response =
+            service.tableExists(ObjectName.of(TestUtils.TABLE_FULL_NAME)).aggregate().join();
         assertThat(MAPPER.readTree(response.contentUtf8()).get("table_exists").asBoolean())
             .isEqualTo(replacement.equals("readable"));
       }

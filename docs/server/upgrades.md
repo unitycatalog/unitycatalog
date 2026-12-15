@@ -155,6 +155,30 @@ left: run this command again to fix them.` The renames already made stay, and th
 ends before every group is fixed or skipped, the command stops there with exit code 1 and the renames
 already made stay.
 
+### Object names become lower-case and unique
+
+Schema steps V33 to V40 make every object name lower-case and unique, as in Databricks Unity Catalog, one list per step:
+
+| Names | Unique within |
+|---|---|
+| catalogs, storage credentials, external locations | the metastore |
+| schemas | their catalog |
+| tables and views together, volumes, functions, registered models | their schema |
+
+A function and a registered model of one schema may share a name: each is unique among its own
+kind. The steps also lower-case the names that a view's dependencies and a staging table record,
+which need no key (two staging tables may share a name), and they keep the old plain indexes on
+the name columns.
+
+Names that differ only in case (`Orders` and `orders` in one schema) become the same name, so
+`--check-schema` and `--upgrade-schema` refuse while they exist, with a message like the one above
+that lists each key (`uc_schemas (catalog_id, name)`, `uc_tables (schema_id, name)`, and so on).
+Run `--fix-duplicates` to rename one row of each group, then run the upgrade again. Names that
+differ only in case in different catalogs or schemas are not duplicates, and need no change. After
+the upgrade the server stores and returns every name in lower-case, and a request that names an
+object in any case finds it. Column names, function parameter names, comments and storage paths
+keep their case. `owner`, `created_by` and `updated_by` keep the case they were stored with.
+
 ## The baseline release
 
 The first baseline release is 0.7.0: schema version 1 is its schema. A database without schema

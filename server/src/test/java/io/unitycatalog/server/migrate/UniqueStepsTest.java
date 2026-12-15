@@ -7,6 +7,7 @@ import io.unitycatalog.server.migrate.SchemaMigrator.DatabaseKind;
 import io.unitycatalog.server.migrate.UniqueKeyMigration.Key;
 import io.unitycatalog.server.testdatabase.TempDatabase;
 import io.unitycatalog.server.testdatabase.TestDatabase;
+import io.unitycatalog.server.utils.Names;
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.PrintStream;
@@ -19,6 +20,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
 import java.util.Properties;
+import java.util.regex.Pattern;
 import javax.sql.DataSource;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -312,6 +314,121 @@ class UniqueStepsTest {
     assertThat(table).contains("| two lines and " + "x".repeat(43) + "... |");
   }
 
+  /**
+   * V33 to V40, the shipped steps that lower-case and key the object-name lists, on rows that break
+   * all eight keys ({@code db/unique-fixtures/<database>/V33.sql} holds them for every step): the
+   * upgrade refuses, {@code --fix-duplicates} renames one row of each group, and the upgrade then
+   * lower-cases every name and keys the lists. The fixture also holds names that differ in case in
+   * different parents, a function and a model with one name, and staging tables with one name; none
+   * of them collide.
+   */
+  @Test
+  void namesAreLowercasedAndUnique() throws SQLException {
+    DatabaseKind kind = DatabaseKind.of(db.dataSource());
+    SchemaMigrator migrator = new SchemaMigrator(db.dataSource(), SchemaTrack.UNITY_CATALOG);
+    UpgradeTestUtils.migrateTo(db, migrator, "32");
+    UpgradeTestUtils.executeStatements(
+        db,
+        UpgradeTestUtils.resource(
+            UpgradeTestUtils.uniqueFixturesFolder(SchemaTrack.UNITY_CATALOG)
+                + "/"
+                + kind.folder()
+                + "/V33.sql"));
+
+    List<String> keys =
+        List.of(
+            "uc_catalogs (name)",
+            "uc_credentials (name)",
+            "uc_external_locations (name)",
+            "uc_schemas (catalog_id, name)",
+            "uc_tables (schema_id, name)",
+            "uc_volumes (schema_id, name)",
+            "uc_functions (schema_id, name)",
+            "uc_registered_models (schema_id, name)");
+    assertThatThrownBy(migrator::upgradeSchema)
+        .isInstanceOf(IllegalStateException.class)
+        .satisfies(
+            e ->
+                keys.forEach(
+                    k ->
+                        assertThat(e.getMessage())
+                            .containsPattern("\\| " + Pattern.quote(k) + " +\\| +1 \\| +2 \\|")))
+        .hasMessageNotContaining("uc_dependencies")
+        .hasMessageNotContaining("uc_staging_tables");
+
+    String answers = "2\nrenamed\n".repeat(keys.size());
+    assertThat(
+            migrator.fixDuplicates(
+                new ByteArrayInputStream(answers.getBytes(StandardCharsets.UTF_8)),
+                new PrintStream(new ByteArrayOutputStream(), true, StandardCharsets.UTF_8)))
+        .isZero();
+    migrator.upgradeSchema();
+    assertThat(migrator.state()).isEqualTo(SchemaMigrator.SchemaState.CURRENT);
+
+    String[][] lowercased = {
+      {"uc_catalogs", "name"},
+      {"uc_credentials", "name"},
+      {"uc_external_locations", "name"},
+      {"uc_schemas", "name"},
+      {"uc_tables", "name"},
+      {"uc_volumes", "name"},
+      {"uc_functions", "name"},
+      {"uc_registered_models", "name"},
+      {"uc_dependencies", "dependency_catalog"},
+      {"uc_dependencies", "dependency_schema"},
+      {"uc_dependencies", "dependency_name"},
+      {"uc_staging_tables", "name"}
+    };
+    for (String[] column : lowercased) {
+      assertThat(values(column[0], column[1]))
+          .as(column[0] + "." + column[1])
+          .isNotEmpty()
+          .allMatch(v -> v.equals(Names.lower(v)));
+    }
+    // Names that differ in case in different parents, and across functions and models, stay.
+    assertThat(values("uc_catalogs", "name")).containsExactlyInAnyOrder("renamed", "main", "other");
+    assertThat(values("uc_schemas", "name")).containsExactlyInAnyOrder("renamed", "sales", "sales");
+    assertThat(values("uc_tables", "name"))
+        .containsExactlyInAnyOrder("renamed", "orders", "orders");
+    assertThat(values("uc_functions", "name"))
+        .containsExactlyInAnyOrder("renamed", "calc", "shared");
+    assertThat(values("uc_registered_models", "name"))
+        .containsExactlyInAnyOrder("renamed", "model", "shared");
+    assertThat(values("uc_staging_tables", "name")).containsExactly("orders", "orders");
+
+    // Each list's key is on: the second of two rows of one scope cannot take the first's name.
+    int[][] pairs = {
+      {0x01, 0x02}, {0x11, 0x12}, {0x21, 0x22}, {0x31, 0x32},
+      {0x41, 0x42}, {0x51, 0x52}, {0x61, 0x62}, {0x71, 0x72}
+    };
+    String[] tables = {
+      "uc_catalogs",
+      "uc_credentials",
+      "uc_external_locations",
+      "uc_schemas",
+      "uc_tables",
+      "uc_volumes",
+      "uc_functions",
+      "uc_registered_models"
+    };
+    for (int i = 0; i < tables.length; i++) {
+      String rename = "UPDATE %s SET name = 'taken' WHERE id = %s";
+      UpgradeTestUtils.execute(db, rename.formatted(tables[i], fixtureId(kind, pairs[i][0])));
+      String clash = rename.formatted(tables[i], fixtureId(kind, pairs[i][1]));
+      assertThatThrownBy(() -> UpgradeTestUtils.execute(db, clash))
+          .as(tables[i])
+          .hasCauseInstanceOf(SQLException.class)
+          .satisfies(e -> assertThat(isUniqueViolation((SQLException) e.getCause())).isTrue());
+    }
+  }
+
+  /** The id that the V33 fixture gives its row {@code n}. */
+  private static String fixtureId(DatabaseKind kind, int n) {
+    return kind == DatabaseKind.MYSQL
+        ? "UNHEX('%08x000000000000000000000000')".formatted(n)
+        : "'%08x-0000-0000-0000-000000000000'".formatted(n);
+  }
+
   /** A UUID as the table's id column takes it: {@code binary(16)} on MySQL. */
   private static String id(DatabaseKind kind, int n) {
     return kind == DatabaseKind.MYSQL
@@ -325,6 +442,10 @@ class UniqueStepsTest {
   }
 
   private List<String> values(String column) throws SQLException {
+    return values(table, column);
+  }
+
+  private List<String> values(String table, String column) throws SQLException {
     List<String> values = new ArrayList<>();
     DataSource dataSource = db.dataSource();
     try (Connection connection = dataSource.getConnection();

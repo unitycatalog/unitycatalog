@@ -14,6 +14,7 @@ import io.unitycatalog.server.persist.secret.CredentialSecretStore;
 import io.unitycatalog.server.persist.utils.PagedListingHelper;
 import io.unitycatalog.server.persist.utils.RepositoryUtils;
 import io.unitycatalog.server.persist.utils.TransactionManager;
+import io.unitycatalog.server.persist.utils.UniqueViolations;
 import io.unitycatalog.server.utils.IdentityUtils;
 import io.unitycatalog.server.utils.ServerProperties;
 import io.unitycatalog.server.utils.ValidationUtils;
@@ -78,6 +79,7 @@ public class CredentialRepository {
                 "Storage credential already exists: " + createCredentialRequest.getName());
           }
           session.persist(dao);
+          flushNameKey(session, dao.getName());
           repositories.getOwnershipRepository().initializeOwner(session, dao.getId(), callerId);
           LOGGER.info("Added storage credential: {}", dao.getName());
           return dao.toCredentialInfo(getAwsS3MasterRoleArn());
@@ -223,6 +225,7 @@ public class CredentialRepository {
           existingCredential.setUpdatedBy(callerId);
 
           session.merge(existingCredential);
+          flushNameKey(session, existingCredential.getName());
           LOGGER.info("Updated storage credential: {}", name);
           return existingCredential.toCredentialInfo(getAwsS3MasterRoleArn());
         },
@@ -329,5 +332,19 @@ public class CredentialRepository {
 
   private Optional<String> getAwsS3MasterRoleArn() {
     return Optional.ofNullable(serverProperties.get(ServerProperties.Property.AWS_MASTER_ROLE_ARN));
+  }
+
+  /**
+   * Writes the pending changes now, so that losing a race to the unique name (two requests that
+   * pass the name check together) is a conflict, not a failed commit.
+   */
+  private static void flushNameKey(Session session, String name) {
+    UniqueViolations.flushOrAlreadyExists(
+        session,
+        Map.of(
+            "uc_credentials_name_key",
+            new UniqueViolations.Conflict(
+                ErrorCode.STORAGE_CREDENTIAL_ALREADY_EXISTS,
+                "Storage credential already exists: " + name)));
   }
 }

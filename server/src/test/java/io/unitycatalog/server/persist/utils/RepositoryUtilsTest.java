@@ -362,7 +362,9 @@ public class RepositoryUtilsTest {
   @ParameterizedTest
   @ValueSource(booleans = {false, true})
   public void lockByKeyReadsAChangeCommittedAfterTheFirstRead(boolean changedHere) {
-    UUID id = persistCatalog("lock_reread", "c");
+    // Each row has its own name: the catalogs of both rows share one database and a unique name.
+    String name = "lock_reread_" + changedHere;
+    UUID id = persistCatalog(name, "c");
     inTransaction(
         session -> {
           CatalogInfoDAO entity = session.get(CatalogInfoDAO.class, id);
@@ -376,12 +378,7 @@ public class RepositoryUtilsTest {
           }
           CatalogInfoDAO locked =
               RepositoryUtils.lockByKey(
-                  session,
-                  CatalogInfoDAO.class,
-                  id,
-                  Map.of("name", "lock_reread"),
-                  "catalog",
-                  NOT_FOUND);
+                  session, CatalogInfoDAO.class, id, Map.of("name", name), "catalog", NOT_FOUND);
           assertThat(locked.getOwner()).isEqualTo("other");
           assertThat(locked.getComment()).isEqualTo(changedHere ? "changed" : "c");
           return null;

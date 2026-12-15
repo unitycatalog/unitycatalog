@@ -48,6 +48,7 @@ import io.unitycatalog.server.testdatabase.SupportedDatabase;
 import io.unitycatalog.server.testdatabase.TempDatabase;
 import io.unitycatalog.server.testdatabase.TestDatabase;
 import io.unitycatalog.server.utils.NormalizedURL;
+import io.unitycatalog.server.utils.ObjectName;
 import io.unitycatalog.server.utils.ServerProperties;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -432,7 +433,9 @@ class ManagedTableCleanupTaskTest {
             cloudRepositories,
             serverProperties);
 
-    LoadTableResponse response = service.unregisterTable(CATALOG, SCHEMA, table.getName());
+    LoadTableResponse response =
+        service.unregisterTable(
+            ObjectName.of(CATALOG), ObjectName.of(SCHEMA), ObjectName.of(table.getName()));
 
     assertThat(response.metadataLocation()).isEqualTo(metadataLocation);
     assertThat(response.tableMetadata().uuid()).isEqualTo(metadata.uuid());
@@ -523,8 +526,8 @@ class ManagedTableCleanupTaskTest {
               cloudProperties);
       LoadTableResponse response =
           service.registerTable(
-              CATALOG,
-              SCHEMA,
+              ObjectName.of(CATALOG),
+              ObjectName.of(SCHEMA),
               ImmutableRegisterTableRequest.builder()
                   .name("registered")
                   .metadataLocation(metadataLocation)

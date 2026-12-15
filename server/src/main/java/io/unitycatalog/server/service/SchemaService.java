@@ -32,6 +32,7 @@ import io.unitycatalog.server.persist.MetastoreRepository;
 import io.unitycatalog.server.persist.Repositories;
 import io.unitycatalog.server.persist.SchemaRepository;
 import io.unitycatalog.server.persist.model.DeletedResource;
+import io.unitycatalog.server.utils.ObjectName;
 import io.unitycatalog.server.utils.ServerProperties;
 import java.util.List;
 import java.util.Optional;
@@ -91,10 +92,12 @@ public class SchemaService extends AuthorizedService implements UnityCatalogRest
   @ResponseAuthorizeFilter(browse = AuthorizeExpressions.BROWSE_CATALOG)
   @AuthorizeResourceKey(METASTORE)
   public HttpResponse listSchemas(
-      @Param("catalog_name") @AuthorizeResourceKey(CATALOG) String catalogName,
+      @Param("catalog_name") @AuthorizeResourceKey(CATALOG) ObjectName catalogNameParam,
       @Param("max_results") Optional<Integer> maxResults,
       @Param("page_token") Optional<String> pageToken,
       @Param("include_browse") Optional<Boolean> includeBrowse) {
+    String catalogName = catalogNameParam.value();
+
     ListSchemasResponse listSchemasResponse =
         schemaRepository.listSchemas(catalogName, maxResults, pageToken);
     applyResponseFilter(
@@ -107,8 +110,10 @@ public class SchemaService extends AuthorizedService implements UnityCatalogRest
   @ResponseAuthorizeFilter(mode = SINGLE, browse = AuthorizeExpressions.BROWSE_CATALOG)
   @AuthorizeResourceKey(METASTORE)
   public HttpResponse getSchema(
-      @Param("full_name") @AuthorizeResourceKey(SCHEMA) String fullName,
+      @Param("full_name") @AuthorizeResourceKey(SCHEMA) ObjectName fullNameParam,
       @Param("include_browse") Optional<Boolean> includeBrowse) {
+    String fullName = fullNameParam.value();
+
     return HttpResponse.ofJson(
         applyGetResponseFilter(
             SecurableType.SCHEMA,
@@ -132,12 +137,14 @@ public class SchemaService extends AuthorizedService implements UnityCatalogRest
           + "))")
   @AuthorizeResourceKey(METASTORE)
   public HttpResponse updateSchema(
-      @Param("full_name") @AuthorizeResourceKey(SCHEMA) String fullName,
+      @Param("full_name") @AuthorizeResourceKey(SCHEMA) ObjectName fullNameParam,
       @AuthorizeKey(key = "owner")
           @AuthorizeKey(key = "new_name")
           @AuthorizeKey(key = "comment")
           @AuthorizeKey(key = "properties")
           UpdateSchema updateSchema) {
+    String fullName = fullNameParam.value();
+
     SchemaInfo result =
         updateWithOwnerReload(
             updateSchema.getOwner(),
@@ -149,8 +156,10 @@ public class SchemaService extends AuthorizedService implements UnityCatalogRest
   @AuthorizeExpression(AuthorizeExpressions.DELETE_SCHEMA)
   @AuthorizeResourceKey(METASTORE)
   public HttpResponse deleteSchema(
-      @Param("full_name") @AuthorizeResourceKey(SCHEMA) String fullName,
+      @Param("full_name") @AuthorizeResourceKey(SCHEMA) ObjectName fullNameParam,
       @Param("force") Optional<Boolean> force) {
+    String fullName = fullNameParam.value();
+
     schemaRepository.getSchema(fullName);
     List<DeletedResource> deleted = schemaRepository.deleteSchema(fullName, force.orElse(false));
     clearDeletedResourceAuthorizations(deleted);

@@ -16,6 +16,7 @@ import io.unitycatalog.server.persist.utils.ExternalLocationUtils;
 import io.unitycatalog.server.persist.utils.PagedListingHelper;
 import io.unitycatalog.server.persist.utils.RepositoryUtils;
 import io.unitycatalog.server.persist.utils.TransactionManager;
+import io.unitycatalog.server.persist.utils.UniqueViolations;
 import io.unitycatalog.server.utils.Constants;
 import io.unitycatalog.server.utils.IdentityUtils;
 import io.unitycatalog.server.utils.NormalizedURL;
@@ -24,6 +25,7 @@ import java.sql.Connection;
 import java.util.ArrayList;
 import java.util.Date;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 import java.util.UUID;
 import org.hibernate.Session;
@@ -86,6 +88,7 @@ public class CatalogRepository {
           PropertyDAO.from(catalogInfo.getProperties(), catalogInfoDAO.getId(), Constants.CATALOG)
               .forEach(session::persist);
           session.persist(catalogInfoDAO);
+          flushNameKey(session, createCatalog.getName());
           repositories
               .getOwnershipRepository()
               .initializeOwner(session, catalogInfoDAO.getId(), callerId);
@@ -214,6 +217,7 @@ public class CatalogRepository {
           catalogInfoDAO.setUpdatedAt(new Date());
           catalogInfoDAO.setUpdatedBy(callerId);
           session.merge(catalogInfoDAO);
+          flushNameKey(session, updateCatalog.getNewName());
           CatalogInfo catalogInfo = catalogInfoDAO.toCatalogInfo();
           return RepositoryUtils.attachProperties(
               catalogInfo,
@@ -304,5 +308,18 @@ public class CatalogRepository {
         "Failed to delete catalog",
         /* readOnly= */ false,
         Optional.of(Connection.TRANSACTION_READ_COMMITTED));
+  }
+
+  /**
+   * Writes the catalog now, so that losing a race to the unique name (two requests that pass the
+   * name check together) is a conflict, not a failed commit.
+   */
+  private static void flushNameKey(Session session, String name) {
+    UniqueViolations.flushOrAlreadyExists(
+        session,
+        Map.of(
+            "uc_catalogs_name_key",
+            new UniqueViolations.Conflict(
+                ErrorCode.CATALOG_ALREADY_EXISTS, "Catalog already exists: " + name)));
   }
 }

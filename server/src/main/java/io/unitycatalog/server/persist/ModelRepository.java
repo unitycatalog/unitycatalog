@@ -20,6 +20,7 @@ import io.unitycatalog.server.persist.utils.FileOperations;
 import io.unitycatalog.server.persist.utils.PagedListingHelper;
 import io.unitycatalog.server.persist.utils.RepositoryUtils;
 import io.unitycatalog.server.persist.utils.TransactionManager;
+import io.unitycatalog.server.persist.utils.UniqueViolations;
 import io.unitycatalog.server.utils.IdentityUtils;
 import io.unitycatalog.server.utils.NormalizedURL;
 import io.unitycatalog.server.utils.ServerProperties;
@@ -28,6 +29,7 @@ import java.sql.Connection;
 import java.util.ArrayList;
 import java.util.Date;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 import java.util.UUID;
 import org.hibernate.Session;
@@ -260,6 +262,7 @@ public class ModelRepository {
           registeredModelInfoDAO.setSchemaId(schemaInfoDAO.getId());
           registeredModelInfoDAO.setMaxVersionNumber(0L);
           session.persist(registeredModelInfoDAO);
+          flushNameKey(session, fullName);
           repositories
               .getOwnershipRepository()
               .initializeOwner(
@@ -433,6 +436,10 @@ public class ModelRepository {
         origRegisteredModelInfoDAO.setUpdatedAt(new Date(updatedTime));
         origRegisteredModelInfoDAO.setUpdatedBy(callerId);
         session.persist(origRegisteredModelInfoDAO);
+        flushNameKey(
+            session,
+            getRegisteredModelFullName(
+                catalogName, schemaName, origRegisteredModelInfoDAO.getName()));
         registeredModelInfo = origRegisteredModelInfoDAO.toRegisteredModelInfo();
         registeredModelInfo.setCatalogName(catalogName);
         registeredModelInfo.setSchemaName(schemaName);
@@ -872,5 +879,18 @@ public class ModelRepository {
   private Optional<NormalizedURL> getDefaultModelsStorageRoot() {
     return Optional.ofNullable(serverProperties.get(ServerProperties.Property.MODEL_STORAGE_ROOT))
         .map(NormalizedURL::from);
+  }
+
+  /**
+   * Writes the pending changes now, so that losing a race to the unique name (two requests that
+   * pass the name check together) is a conflict, not a failed commit.
+   */
+  private static void flushNameKey(Session session, String name) {
+    UniqueViolations.flushOrAlreadyExists(
+        session,
+        Map.of(
+            "uc_registered_models_schema_id_name_key",
+            new UniqueViolations.Conflict(
+                ErrorCode.ALREADY_EXISTS, "Registered model already exists: " + name)));
   }
 }

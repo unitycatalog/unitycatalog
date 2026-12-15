@@ -4,6 +4,7 @@ import com.linecorp.armeria.server.annotation.Param;
 import io.unitycatalog.server.auth.annotation.AuthorizeKey;
 import io.unitycatalog.server.auth.annotation.AuthorizeResourceKey;
 import io.unitycatalog.server.model.SecurableType;
+import io.unitycatalog.server.utils.ObjectName;
 import java.lang.reflect.Parameter;
 import java.util.Map;
 import java.util.Optional;
@@ -47,6 +48,9 @@ public class AuthorizeKeyLocator {
   // For a resource key, the name of a non-resource variable that, when truthy, skips resolving this
   // key. Null/empty means always resolve. See AuthorizeResourceKey#skipWhen.
   private String skipWhen;
+
+  // True when the bound @Param is an ObjectName: the URL value is lowercased before authz.
+  private boolean lowercase;
 
   /**
    * Extracts the variable name from a key. For resources, returns their securable type as variable
@@ -163,6 +167,7 @@ public class AuthorizeKeyLocator {
           .type(type)
           .key(param.value())
           .skipWhen(skipWhen)
+          .lowercase(ObjectName.isNameParameter(parameter))
           .build();
     }
     // No @Param: the key names a request body field.

@@ -41,6 +41,7 @@ import io.unitycatalog.server.persist.TableRepository;
 import io.unitycatalog.server.persist.UserRepository;
 import io.unitycatalog.server.persist.VolumeRepository;
 import io.unitycatalog.server.persist.model.Privileges;
+import io.unitycatalog.server.utils.ObjectName;
 import io.unitycatalog.server.utils.ServerProperties;
 import java.util.HashSet;
 import java.util.List;
@@ -88,63 +89,75 @@ public class PermissionService implements UnityCatalogRestService {
   @Get("/metastore/{name}")
   @AuthorizeExpression(AuthorizeExpressions.GET_RESOURCE_AUTHORIZATION)
   public HttpResponse getMetastoreAuthorization(
-      @Param("name") String name, @Param("principal") Optional<String> principal) {
+      @Param("name") ObjectName nameParam, @Param("principal") Optional<String> principal) {
+    String name = nameParam.value();
     return getAuthorization(METASTORE, name, principal);
   }
 
   @Get("/catalog/{name}")
   @AuthorizeExpression(AuthorizeExpressions.GET_RESOURCE_AUTHORIZATION)
   public HttpResponse getCatalogAuthorization(
-      @Param("name") String name, @Param("principal") Optional<String> principal) {
+      @Param("name") ObjectName nameParam, @Param("principal") Optional<String> principal) {
+    String name = nameParam.value();
+
     return getAuthorization(CATALOG, name, principal);
   }
 
   @Get("/schema/{name}")
   @AuthorizeExpression(AuthorizeExpressions.GET_RESOURCE_AUTHORIZATION)
   public HttpResponse getSchemaAuthorization(
-      @Param("name") String name, @Param("principal") Optional<String> principal) {
+      @Param("name") ObjectName nameParam, @Param("principal") Optional<String> principal) {
+    String name = nameParam.value();
+
     return getAuthorization(SCHEMA, name, principal);
   }
 
   @Get("/table/{name}")
   @AuthorizeExpression(AuthorizeExpressions.GET_RESOURCE_AUTHORIZATION)
   public HttpResponse getTableAuthorization(
-      @Param("name") String name, @Param("principal") Optional<String> principal) {
+      @Param("name") ObjectName nameParam, @Param("principal") Optional<String> principal) {
+    String name = nameParam.value();
+
     return getAuthorization(TABLE, name, principal);
   }
 
   @Get("/function/{name}")
   @AuthorizeExpression(AuthorizeExpressions.GET_RESOURCE_AUTHORIZATION)
   public HttpResponse getFunctionAuthorization(
-      @Param("name") String name, @Param("principal") Optional<String> principal) {
+      @Param("name") ObjectName nameParam, @Param("principal") Optional<String> principal) {
+    String name = nameParam.value();
     return getAuthorization(FUNCTION, name, principal);
   }
 
   @Get("/volume/{name}")
   @AuthorizeExpression(AuthorizeExpressions.GET_RESOURCE_AUTHORIZATION)
   public HttpResponse getVolumeAuthorization(
-      @Param("name") String name, @Param("principal") Optional<String> principal) {
+      @Param("name") ObjectName nameParam, @Param("principal") Optional<String> principal) {
+    String name = nameParam.value();
     return getAuthorization(VOLUME, name, principal);
   }
 
   @Get("/registered_model/{name}")
   @AuthorizeExpression(AuthorizeExpressions.GET_RESOURCE_AUTHORIZATION)
   public HttpResponse getRegisteredModelAuthorization(
-      @Param("name") String name, @Param("principal") Optional<String> principal) {
+      @Param("name") ObjectName nameParam, @Param("principal") Optional<String> principal) {
+    String name = nameParam.value();
     return getAuthorization(REGISTERED_MODEL, name, principal);
   }
 
   @Get("/external_location/{name}")
   @AuthorizeExpression(AuthorizeExpressions.GET_RESOURCE_AUTHORIZATION)
   public HttpResponse getExternalLocationAuthorization(
-      @Param("name") String name, @Param("principal") Optional<String> principal) {
+      @Param("name") ObjectName nameParam, @Param("principal") Optional<String> principal) {
+    String name = nameParam.value();
     return getAuthorization(EXTERNAL_LOCATION, name, principal);
   }
 
   @Get("/credential/{name}")
   @AuthorizeExpression(AuthorizeExpressions.GET_RESOURCE_AUTHORIZATION)
   public HttpResponse getCredentialAuthorization(
-      @Param("name") String name, @Param("principal") Optional<String> principal) {
+      @Param("name") ObjectName nameParam, @Param("principal") Optional<String> principal) {
+    String name = nameParam.value();
     return getAuthorization(CREDENTIAL, name, principal);
   }
 
@@ -303,7 +316,10 @@ public class PermissionService implements UnityCatalogRestService {
           + " MANAGE)")
   @AuthorizeResourceKey(METASTORE)
   public HttpResponse updateCatalogAuthorization(
-      @Param("name") @AuthorizeResourceKey(CATALOG) String name, UpdatePermissions request) {
+      @Param("name") @AuthorizeResourceKey(CATALOG) ObjectName nameParam,
+      UpdatePermissions request) {
+    String name = nameParam.value();
+
     return updateAuthorization(CATALOG, name, request);
   }
 
@@ -312,7 +328,10 @@ public class PermissionService implements UnityCatalogRestService {
       "#authorize(#principal, #metastore, OWNER) || (" + AuthorizeExpressions.UPDATE_SCHEMA + ")")
   @AuthorizeResourceKey(METASTORE)
   public HttpResponse updateSchemaAuthorization(
-      @Param("name") @AuthorizeResourceKey(SCHEMA) String name, UpdatePermissions request) {
+      @Param("name") @AuthorizeResourceKey(SCHEMA) ObjectName nameParam,
+      UpdatePermissions request) {
+    String name = nameParam.value();
+
     return updateAuthorization(SCHEMA, name, request);
   }
 
@@ -321,7 +340,9 @@ public class PermissionService implements UnityCatalogRestService {
       "#authorize(#principal, #metastore, OWNER) || (" + AuthorizeExpressions.DELETE_TABLE + ")")
   @AuthorizeResourceKey(METASTORE)
   public HttpResponse updateTableAuthorization(
-      @Param("name") @AuthorizeResourceKey(TABLE) String name, UpdatePermissions request) {
+      @Param("name") @AuthorizeResourceKey(TABLE) ObjectName nameParam, UpdatePermissions request) {
+    String name = nameParam.value();
+
     return updateAuthorization(TABLE, name, request);
   }
 
@@ -330,7 +351,9 @@ public class PermissionService implements UnityCatalogRestService {
       "#authorize(#principal, #metastore, OWNER) || (" + AuthorizeExpressions.UPDATE_FUNCTION + ")")
   @AuthorizeResourceKey(METASTORE)
   public HttpResponse updateFunctionAuthorization(
-      @Param("name") @AuthorizeResourceKey(FUNCTION) String name, UpdatePermissions request) {
+      @Param("name") @AuthorizeResourceKey(FUNCTION) ObjectName nameParam,
+      UpdatePermissions request) {
+    String name = nameParam.value();
     return updateAuthorization(FUNCTION, name, request);
   }
 
@@ -339,7 +362,9 @@ public class PermissionService implements UnityCatalogRestService {
       "#authorize(#principal, #metastore, OWNER) || (" + AuthorizeExpressions.UPDATE_VOLUME + ")")
   @AuthorizeResourceKey(METASTORE)
   public HttpResponse updateVolumeAuthorization(
-      @Param("name") @AuthorizeResourceKey(VOLUME) String name, UpdatePermissions request) {
+      @Param("name") @AuthorizeResourceKey(VOLUME) ObjectName nameParam,
+      UpdatePermissions request) {
+    String name = nameParam.value();
     return updateAuthorization(VOLUME, name, request);
   }
 
@@ -350,8 +375,9 @@ public class PermissionService implements UnityCatalogRestService {
           + ")")
   @AuthorizeResourceKey(METASTORE)
   public HttpResponse updateRegisteredModelAuthorization(
-      @Param("name") @AuthorizeResourceKey(REGISTERED_MODEL) String name,
+      @Param("name") @AuthorizeResourceKey(REGISTERED_MODEL) ObjectName nameParam,
       UpdatePermissions request) {
+    String name = nameParam.value();
     return updateAuthorization(REGISTERED_MODEL, name, request);
   }
 
@@ -361,8 +387,9 @@ public class PermissionService implements UnityCatalogRestService {
           + " OWNER, MANAGE)")
   @AuthorizeResourceKey(METASTORE)
   public HttpResponse updateExternalLocationAuthorization(
-      @Param("name") @AuthorizeResourceKey(EXTERNAL_LOCATION) String name,
+      @Param("name") @AuthorizeResourceKey(EXTERNAL_LOCATION) ObjectName nameParam,
       UpdatePermissions request) {
+    String name = nameParam.value();
     return updateAuthorization(EXTERNAL_LOCATION, name, request);
   }
 
@@ -372,7 +399,9 @@ public class PermissionService implements UnityCatalogRestService {
           + " MANAGE)")
   @AuthorizeResourceKey(METASTORE)
   public HttpResponse updateCredentialAuthorization(
-      @Param("name") @AuthorizeResourceKey(CREDENTIAL) String name, UpdatePermissions request) {
+      @Param("name") @AuthorizeResourceKey(CREDENTIAL) ObjectName nameParam,
+      UpdatePermissions request) {
+    String name = nameParam.value();
     return updateAuthorization(CREDENTIAL, name, request);
   }
 

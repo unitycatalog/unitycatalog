@@ -41,6 +41,7 @@ import io.unitycatalog.server.persist.utils.ExternalLocationUtils.RegistrationSt
 import io.unitycatalog.server.persist.utils.PagedListingHelper;
 import io.unitycatalog.server.persist.utils.RepositoryUtils;
 import io.unitycatalog.server.persist.utils.TransactionManager;
+import io.unitycatalog.server.persist.utils.UniqueViolations;
 import io.unitycatalog.server.service.delta.DeltaConsts.TableProperties;
 import io.unitycatalog.server.service.delta.DeltaUniformUtils;
 import io.unitycatalog.server.service.delta.DeltaUpdateTableMapper;
@@ -1215,6 +1216,7 @@ public class TableRepository {
             CooperativeDeadline.checkRequestCancelled();
           }
           session.persist(tableInfoDAO);
+          flushNameKey(session, tableInfoDAO.getName());
           if (tableType != TableType.MANAGED || registrationStorage.isPresent()) {
             // Only staged managed creates already have a persisted owner grant.
             repositories
@@ -1750,9 +1752,23 @@ public class TableRepository {
           tableInfoDAO.setUpdatedAt(new Date());
           tableInfoDAO.setUpdatedBy(callerId);
           session.merge(tableInfoDAO);
+          flushNameKey(session, newName);
           return null;
         },
         "Failed to rename table " + catalog + "." + schema + "." + table,
         /* readOnly= */ false);
+  }
+
+  /**
+   * Writes the pending changes now, so that losing a race to the unique name (two requests that
+   * pass the name check together) is a conflict, not a failed commit.
+   */
+  private static void flushNameKey(Session session, String name) {
+    UniqueViolations.flushOrAlreadyExists(
+        session,
+        Map.of(
+            "uc_tables_schema_id_name_key",
+            new UniqueViolations.Conflict(
+                ErrorCode.TABLE_ALREADY_EXISTS, "Table already exists: " + name)));
   }
 }

@@ -31,6 +31,7 @@ import io.unitycatalog.server.persist.FunctionRepository;
 import io.unitycatalog.server.persist.MetastoreRepository;
 import io.unitycatalog.server.persist.Repositories;
 import io.unitycatalog.server.persist.SchemaRepository;
+import io.unitycatalog.server.utils.ObjectName;
 import io.unitycatalog.server.utils.ServerProperties;
 import java.util.Optional;
 import lombok.SneakyThrows;
@@ -83,11 +84,13 @@ public class FunctionService extends AuthorizedService implements UnityCatalogRe
   @ResponseAuthorizeFilter(browse = AuthorizeExpressions.BROWSE_CATALOG)
   @AuthorizeResourceKey(METASTORE)
   public HttpResponse listFunctions(
-      @Param("catalog_name") @AuthorizeResourceKey(CATALOG) String catalogName,
-      @Param("schema_name") @AuthorizeResourceKey(SCHEMA) String schemaName,
+      @Param("catalog_name") @AuthorizeResourceKey(CATALOG) ObjectName catalogNameParam,
+      @Param("schema_name") @AuthorizeResourceKey(SCHEMA) ObjectName schemaNameParam,
       @Param("max_results") Optional<Integer> maxResults,
       @Param("page_token") Optional<String> pageToken,
       @Param("include_browse") Optional<Boolean> includeBrowse) {
+    String catalogName = catalogNameParam.value();
+    String schemaName = schemaNameParam.value();
     ListFunctionsResponse listFunctionsResponse =
         functionRepository.listFunctions(catalogName, schemaName, maxResults, pageToken);
     applyResponseFilter(
@@ -102,8 +105,9 @@ public class FunctionService extends AuthorizedService implements UnityCatalogRe
   @AuthorizeExpression(AuthorizeExpressions.GET_FUNCTION)
   @ResponseAuthorizeFilter(mode = SINGLE, browse = AuthorizeExpressions.BROWSE_CATALOG)
   public HttpResponse getFunction(
-      @Param("name") @AuthorizeResourceKey(FUNCTION) String name,
+      @Param("name") @AuthorizeResourceKey(FUNCTION) ObjectName nameParam,
       @Param("include_browse") Optional<Boolean> includeBrowse) {
+    String name = nameParam.value();
     return HttpResponse.ofJson(
         applyGetResponseFilter(
             SecurableType.FUNCTION,
@@ -116,7 +120,9 @@ public class FunctionService extends AuthorizedService implements UnityCatalogRe
   @AuthorizeExpression(
       "#authorize(#principal, #metastore, OWNER) || (" + AuthorizeExpressions.UPDATE_FUNCTION + ")")
   public HttpResponse updateFunction(
-      @Param("name") @AuthorizeResourceKey(FUNCTION) String name, UpdateFunction updateFunction) {
+      @Param("name") @AuthorizeResourceKey(FUNCTION) ObjectName nameParam,
+      UpdateFunction updateFunction) {
+    String name = nameParam.value();
     validateOwnerTransfer(updateFunction.getOwner());
     FunctionInfo result =
         updateWithOwnerReload(
@@ -129,8 +135,9 @@ public class FunctionService extends AuthorizedService implements UnityCatalogRe
   @AuthorizeResourceKey(METASTORE)
   @AuthorizeExpression(AuthorizeExpressions.UPDATE_FUNCTION)
   public HttpResponse deleteFunction(
-      @Param("name") @AuthorizeResourceKey(FUNCTION) String name,
+      @Param("name") @AuthorizeResourceKey(FUNCTION) ObjectName nameParam,
       @Param("force") Optional<Boolean> force) {
+    String name = nameParam.value();
     FunctionInfo functionInfo = functionRepository.getFunction(name);
     functionRepository.deleteFunction(name, force.orElse(false));
 
