@@ -2,6 +2,10 @@
 
 **Associated Github issue for discussions: https://github.com/unitycatalog/unitycatalog/issues/2508**
 
+**Authors: [@danlunin](https://github.com/danlunin) and
+[@laskoviymishka](https://github.com/laskoviymishka). Builds on the free-form tags RFC in
+[#1941](https://github.com/unitycatalog/unitycatalog/pull/1941).**
+
 ## Overview
 
 A **tag** is a catalog-managed key/value annotation on a Unity Catalog securable or column.
@@ -22,15 +26,15 @@ This RFC proposes an API addition; it does not implement it.
 
 ## Non-Goals
 
-- **Governed tags.** Tag policies (allowed values, assignment control) are tracked in
-  [#2509](https://github.com/unitycatalog/unitycatalog/issues/2509). They add checks to
-  this API without changing it.
+- **Governed tags and tag-based access policies (ABAC).** Tag policies (allowed values,
+  assignment control) are tracked in
+  [#2509](https://github.com/unitycatalog/unitycatalog/issues/2509); they add checks to
+  this API without changing it. Access policies built on tags are a separate proposal. In
+  this RFC tags classify; they do not grant or deny access.
 - **Inheritance.** List returns assignments made directly on the entity. An effective tag
   set down the catalog -> schema -> table chain would be computed at read time from the
   stored assignments, so adding it later changes no stored data and no existing call.
 - **Finding objects by tag.** A reverse lookup over all assignments is out of scope.
-- **Tag-based access policies / ABAC.** Tags classify; they do not grant or deny access.
-  Enforcement built on tags is a separate proposal.
 - **Exposing tags as Iceberg REST `labels`.** Returning the tags of a table and its columns
   as `labels` in the Iceberg REST load-table response is a follow-up that builds on tag
   assignments.
@@ -43,8 +47,8 @@ Tags answer three recurring needs:
   every consumer of the metadata reads the same classification without runtime coordination.
 - **Discovery and AI.** `domain`, `tier`, `owner` let search, BI, and agents find the right
   table among thousands.
-- **A standalone lightweight catalog.** Free-form tags give Unity Catalog OSS a
-  classification layer that needs no policy engine.
+- **One client for both.** Databricks Unity Catalog has a public tag assignment API. A
+  client written against it has nothing to call on a Unity Catalog OSS server today.
 
 Unity Catalog already stores generic `properties` on securables. Tags are deliberately
 separate: properties are securable configuration, authored by the object's owner; tags are
@@ -56,8 +60,6 @@ and non-portable. Tags get their own resource.
 --------
 
 <!-- Proposed additions to api/all.yaml (Unity Catalog API) follow. -->
-
-> ***New "Tags" resource: tag assignments addressed uniformly on every supported entity.***
 
 ## Tags
 
@@ -71,8 +73,8 @@ change and the principal that made it.
 
 ### Entities
 
-`entity_type` takes one of the plural values below; `entity_name` is the fully qualified
-dotted name of the entity:
+`entity_type` takes one of the values below, plural as in the Databricks API;
+`entity_name` is the fully qualified dotted name of the entity:
 
 - `catalogs`: the catalog name, for example `main`.
 - `schemas`: `<catalog>.<schema>`.
