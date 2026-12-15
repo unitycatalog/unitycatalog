@@ -1,3 +1,4 @@
+import builtins
 import datetime
 import decimal
 import functools
@@ -3019,6 +3020,33 @@ def test_reconstructed_source_keeps_backslashes_and_quotes_in_descriptions(
     assert loaded("a") == "a!"
     assert inspect.getdoc(loaded) == (
         f"{description}\n\nArgs:\n    value: {param_comment}\n\nReturns:\n    str"
+    )
+
+
+def test_reconstructed_source_does_not_run_code_after_a_docstring_terminator():
+    # Unescaped, the quotes would end the docstring early and the statement would run on a call.
+    param_comment = 'x"""; import builtins; builtins.uc_injected = True; """'
+    function_info = SimpleNamespace(
+        name="test",
+        comment="Echoes the value.",
+        full_data_type="STRING",
+        routine_body="EXTERNAL",
+        routine_definition="return value + '!'",
+        input_params=SimpleNamespace(
+            parameters=[SimpleNamespace(name="value", type_text="STRING", comment=param_comment)]
+        ),
+    )
+
+    source = dynamically_construct_python_function(function_info)
+    loaded = load_function_from_string(source, register_function=False)
+
+    try:
+        assert loaded("a") == "a!"
+        assert not hasattr(builtins, "uc_injected")
+    finally:
+        vars(builtins).pop("uc_injected", None)
+    assert inspect.getdoc(loaded) == (
+        f"Echoes the value.\n\nArgs:\n    value: {param_comment}\n\nReturns:\n    str"
     )
 
 
