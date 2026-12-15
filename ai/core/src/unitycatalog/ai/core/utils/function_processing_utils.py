@@ -520,7 +520,7 @@ def _parse_doubled_quote_string(type_name: Any, default_str: str) -> Optional[st
     """
     Parses a STRING default that escapes a quote by doubling it, as SQL allows ('it''s').
     ast.literal_eval would read it as two adjacent strings and drop the quote. Returns None for
-    any other default.
+    any other default, and for one that still does not parse, so the caller keeps its raw text.
     """
     if (
         str(getattr(type_name, "value", type_name)).upper() != "STRING"
@@ -528,7 +528,17 @@ def _parse_doubled_quote_string(type_name: Any, default_str: str) -> Optional[st
         or "''" not in default_str[1:-1]
     ):
         return None
-    return ast.literal_eval("'" + default_str[1:-1].replace("''", "\\'") + "'")
+    # Keep escape pairs such as \' whole, so only a real doubled quote becomes an escaped quote.
+    body = re.sub(
+        r"\\.|''",
+        lambda m: "\\'" if m.group() == "''" else m.group(),
+        default_str[1:-1],
+        flags=re.DOTALL,
+    )
+    try:
+        return ast.literal_eval(f"'{body}'")
+    except (ValueError, SyntaxError):
+        return None
 
 
 @handle_pydantic_validation_errors

@@ -22,6 +22,7 @@ from databricks.sdk.service.catalog import (
     FunctionParameterInfos,
 )
 
+from unitycatalog.ai.core.client import _parameter_type, convert_json_argument
 from unitycatalog.ai.core.databricks import (
     DatabricksFunctionClient,
     dynamically_construct_python_function,
@@ -36,6 +37,7 @@ from unitycatalog.ai.core.utils.function_processing_utils import (
     get_function_credentials,
     get_function_environment,
     get_function_secrets,
+    process_function_parameter_defaults,
 )
 from unitycatalog.ai.core.utils.retry_utils import (
     SESSION_CHANGED_MESSAGE,
@@ -2268,6 +2270,48 @@ EMPTY = inspect.Parameter.empty
             {"day": EMPTY, "at": EMPTY, "s": "x"},
         ),
         ([("s", "string", ColumnTypeName.STRING, "'it''s'")], {"s": "it's"}),
+        (
+            [
+                ("path", "string", ColumnTypeName.STRING, "'C:\\Users\\it''s'"),
+                ("hex", "string", ColumnTypeName.STRING, "'\\x4''z'"),
+                ("lines", "string", ColumnTypeName.STRING, "'a\nb''c'"),
+                ("s", "string", ColumnTypeName.STRING, "'x'"),
+            ],
+            {"path": EMPTY, "hex": EMPTY, "lines": EMPTY, "s": "x"},
+        ),
+        ([("s", "string", ColumnTypeName.STRING, "'a\\'''b'")], {"s": "a''b"}),
+        (
+            [
+                ("amount", "decimal(10,2)", ColumnTypeName.DECIMAL, "'1.10'"),
+                ("blob", "binary", ColumnTypeName.BINARY, "'AQI='"),
+            ],
+            {"amount": Decimal("1.10"), "blob": b"\x01\x02"},
+        ),
+        (
+            [
+                (
+                    "st",
+                    "struct<day:date>",
+                    ColumnTypeName.STRUCT,
+                    "{'day': '2024-01-15'}",
+                    {
+                        "type": "struct",
+                        "fields": [
+                            {"name": "day", "type": "date", "nullable": False, "metadata": {}}
+                        ],
+                    },
+                ),
+                ("n", "int", ColumnTypeName.INT, "2"),
+            ],
+            {"st": EMPTY, "n": 2},
+        ),
+        (
+            [
+                ("at", "timestamp", ColumnTypeName.TIMESTAMP, "'2024-01-15T103000'"),
+                ("s", "string", ColumnTypeName.STRING, "'x'"),
+            ],
+            {"at": EMPTY, "s": "x"},
+        ),
     ],
 )
 def test_get_function_as_callable_keeps_literal_parameter_defaults(params, expected_defaults):
@@ -2288,11 +2332,14 @@ def test_get_function_as_callable_keeps_literal_parameter_defaults(params, expec
                         name=name,
                         type_text=type_text,
                         type_name=type_name,
+                        type_json=json.dumps({"name": name, "type": type_json[0]})
+                        if type_json
+                        else None,
                         parameter_default=parameter_default,
                         position=position,
                     )
-                    for position, (name, type_text, type_name, parameter_default) in enumerate(
-                        params
+                    for position, (name, type_text, type_name, parameter_default, *type_json) in (
+                        enumerate(params)
                     )
                 ]
             ),
@@ -2311,6 +2358,16 @@ def test_get_function_as_callable_keeps_literal_parameter_defaults(params, expec
         parameters = inspect.signature(func).parameters
         assert {name: p.default for name, p in parameters.items()} == expected_defaults
         assert func(**required) == repr(expected_locals)
+
+    # Each default in the signature is the value that execution passes for an omitted argument.
+    function_info = client.get_function.return_value
+    parsed = process_function_parameter_defaults(function_info)
+    executed = {
+        param.name: convert_json_argument(param.name, parsed[param.name], _parameter_type(param))
+        for param in function_info.input_params.parameters
+        if expected_defaults[param.name] is not EMPTY
+    }
+    assert executed == {name: d for name, d in expected_defaults.items() if d is not EMPTY}
 
 
 def test_local_execution_mode_warning(caplog):

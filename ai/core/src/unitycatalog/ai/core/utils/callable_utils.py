@@ -35,7 +35,6 @@ from unitycatalog.ai.core.utils.type_utils import (
     convert_timedelta_to_interval_str,
     python_type_to_sql_type,
 )
-from unitycatalog.ai.core.utils.validation_utils import parse_iso_datetime
 
 FORBIDDEN_PARAMS = ["self", "cls"]
 WRAPPED_INDENT = " " * 6
@@ -1355,7 +1354,7 @@ def _signature_defaults(
 
     values = process_function_parameter_defaults(function_info)
     defaults = [
-        _default_source(param_type, values[param.name])
+        _default_source(param, param_type, values[param.name])
         if param.parameter_default is not None
         and is_literal_default(param.parameter_default, values[param.name])
         else None
@@ -1365,9 +1364,12 @@ def _signature_defaults(
     return [None] * last_required + defaults[last_required:]
 
 
-# Python 3.11 and later also accept the basic ISO 8601 forms, such as 20240115, and 3.10 does
-# not, so a default must start with YYYY-MM-DD to give the same signature on every version.
+# Python 3.11 and later also accept the basic ISO 8601 forms, such as 20240115 or a time of
+# 103000, and 3.10 does not, so only the extended forms give the same signature on every version.
 _ISO_DATE_RE = re.compile(r"\d{4}-\d{2}-\d{2}")
+_ISO_DATETIME_RE = re.compile(
+    r"\d{4}-\d{2}-\d{2}([T ]\d{2}:\d{2}(:\d{2}(\.\d{1,6})?)?)?(Z|[+-]\d{2}:\d{2})?"
+)
 
 # Annotations of values that a parsed literal never holds: it reads a DECIMAL element as a float
 # and a DATE or TIMESTAMP element as a string.
@@ -1384,25 +1386,34 @@ def _has_non_finite(value: Any) -> bool:
     return False
 
 
-def _default_source(param_type: str, value: Any) -> Optional[str]:
+def _default_source(param: Any, param_type: str, value: Any) -> Optional[str]:
+    """
+    Returns the Python source of a parsed default, converted the way execution converts it, or
+    None when the signature should have no default for it.
+    """
+    from unitycatalog.ai.core.client import _parameter_type, convert_json_argument
+
     # repr of inf or nan is not valid source.
     if _has_non_finite(value):
         return None
-    if isinstance(value, (list, tuple, set, dict)):
-        # A container would keep elements that do not match the annotated element type.
-        return None if value and _NON_LITERAL_TYPE_RE.search(param_type) else repr(value)
-    if not isinstance(value, str):
-        return repr(value)
-    if param_type in ("datetime.date", "datetime.datetime") and not _ISO_DATE_RE.match(value):
+    is_container = isinstance(value, (list, tuple, set, dict))
+    if is_container and value and _NON_LITERAL_TYPE_RE.search(param_type):
+        # The parsed elements do not match the annotated element type.
+        return None
+    if isinstance(value, str) and (
+        (param_type == "datetime.date" and not _ISO_DATE_RE.fullmatch(value))
+        or (param_type == "datetime.datetime" and not _ISO_DATETIME_RE.fullmatch(value))
+    ):
         return None
     try:
-        if param_type == "datetime.date":
-            return repr(datetime.date.fromisoformat(value))
-        if param_type == "datetime.datetime":
-            return repr(parse_iso_datetime(value))
-    except ValueError:
+        converted = convert_json_argument(param.name, value, _parameter_type(param))
+    except (ValueError, TypeError):
         return None
-    return repr(value)
+    if is_container and converted != value:
+        # Execution would change elements, such as a DATE string in a STRUCT, that the literal
+        # cannot hold with the signature's imports.
+        return None
+    return repr(converted)
 
 
 def dynamically_construct_python_function(

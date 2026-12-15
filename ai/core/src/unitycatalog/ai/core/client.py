@@ -1335,13 +1335,15 @@ def validate_input_parameter(
 
 
 def _parameter_type(param: FunctionParameterInfo) -> Union[str, Dict[str, Any]]:
-    if param.type_name not in ("ARRAY", "MAP", "STRUCT"):
-        return param.type_name
+    # type_name is a str enum in the OSS client and a plain Enum in the Databricks SDK.
+    type_name = getattr(param.type_name, "value", param.type_name)
+    if type_name not in ("ARRAY", "MAP", "STRUCT"):
+        return type_name
     try:
         type_json = json.loads(param.type_json)["type"]
     except (TypeError, ValueError, KeyError):
-        return param.type_name
-    return type_json if _is_type_json(type_json) else param.type_name
+        return type_name
+    return type_json if _is_type_json(type_json) else type_name
 
 
 def _is_type_json(type_json: Any) -> bool:
