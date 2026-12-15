@@ -257,14 +257,17 @@ public class CredScopedFileSystem extends FilterFileSystem {
 
     private void releaseFromCleaner() {
       if (markReleased() && shared.releaseAndCheckClose()) {
-        // Log non-fatal close failures rather than swallowing them or sending them to a default
-        // uncaught exception handler (which in Spark exits the executor). Fatal Errors propagate.
+        // Log close failures rather than swallowing them or letting them reach a thread's
+        // uncaught exception handler (which in Spark can exit the executor).
+        // VirtualMachineError still propagates.
         CLOSER.execute(
             () -> {
               try {
-                CloseableUtils.closeQuietly(shared.fs);
-              } catch (RuntimeException e) {
-                LOG.warn("Failed to close evicted FileSystem after lease garbage collection", e);
+                shared.fs.close();
+              } catch (VirtualMachineError e) {
+                throw e;
+              } catch (Throwable t) {
+                LOG.warn("Failed to close evicted FileSystem after lease garbage collection", t);
               }
             });
       }
