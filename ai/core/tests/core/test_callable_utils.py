@@ -1684,6 +1684,18 @@ $$;
         (datetime.datetime(2024, 1, 15, 10, 30), "'2024-01-15T10:30:00'"),
         (datetime.datetime(2024, 1, 15, 10, 30, 5, 123456), "'2024-01-15T10:30:05.123456'"),
         (datetime.time(10, 30), "'10:30:00'"),
+        (datetime.timedelta(0), "INTERVAL '0 0:0:0.000000' DAY TO SECOND"),
+        (datetime.timedelta(hours=1), "INTERVAL '0 1:0:0.000000' DAY TO SECOND"),
+        (datetime.timedelta(hours=-1), "INTERVAL '-0 1:0:0.000000' DAY TO SECOND"),
+        (
+            datetime.timedelta(days=2, hours=3, minutes=4, seconds=5, microseconds=678),
+            "INTERVAL '2 3:4:5.000678' DAY TO SECOND",
+        ),
+        (
+            datetime.timedelta(days=-2, hours=-3, microseconds=-1),
+            "INTERVAL '-2 3:0:0.000001' DAY TO SECOND",
+        ),
+        (datetime.timedelta(microseconds=-1), "INTERVAL '-0 0:0:0.000001' DAY TO SECOND"),
         (b"", "X''"),
         (b"\x01", "X'01'"),
         (b"\x01\x02", "X'0102'"),
@@ -1810,6 +1822,90 @@ AS $$
 $$;
     """
     assert sql_body.strip() == expected_sql.strip()
+
+
+def test_function_with_default_timedelta_values():
+    def func_with_default_timedeltas(
+        pos: datetime.timedelta = datetime.timedelta(hours=1),
+        neg: datetime.timedelta = datetime.timedelta(hours=-1),
+    ) -> datetime.timedelta:
+        """
+        A function with optional timedelta parameters.
+
+        Args:
+            pos: Optional positive duration parameter.
+            neg: Optional negative duration parameter.
+
+        Returns:
+            datetime.timedelta: Sum of the two durations.
+        """
+        return pos + neg
+
+    sql_body = generate_sql_function_body(
+        func_with_default_timedeltas, "test_catalog", "test_schema"
+    )
+
+    expected_sql = """
+CREATE FUNCTION `test_catalog`.`test_schema`.`func_with_default_timedeltas`(pos INTERVAL DAY TO SECOND DEFAULT INTERVAL '0 1:0:0.000000' DAY TO SECOND COMMENT 'Optional positive duration parameter.', neg INTERVAL DAY TO SECOND DEFAULT INTERVAL '-0 1:0:0.000000' DAY TO SECOND COMMENT 'Optional negative duration parameter.')
+RETURNS INTERVAL DAY TO SECOND
+LANGUAGE PYTHON
+COMMENT 'A function with optional timedelta parameters.'
+AS $$
+    return pos + neg
+$$;
+    """
+    assert sql_body.strip() == expected_sql.strip()
+
+
+@pytest.mark.parametrize(
+    ("default", "stored"),
+    [
+        (datetime.timedelta(0), "INTERVAL '0 0:0:0.000000' DAY TO SECOND"),
+        (datetime.timedelta(hours=1), "INTERVAL '0 1:0:0.000000' DAY TO SECOND"),
+        (datetime.timedelta(hours=-1), "INTERVAL '-0 1:0:0.000000' DAY TO SECOND"),
+        (
+            datetime.timedelta(days=2, hours=3, minutes=4, seconds=5, microseconds=678),
+            "INTERVAL '2 3:4:5.000678' DAY TO SECOND",
+        ),
+        (
+            datetime.timedelta(days=-1, seconds=-1, microseconds=-1),
+            "INTERVAL '-1 0:0:1.000001' DAY TO SECOND",
+        ),
+    ],
+)
+def test_timedelta_default_round_trip(default, stored):
+    # The formatted default is stored as parameter metadata and parsed back
+    # when the function is executed with defaults; the INTERVAL '...' DAY TO SECOND
+    # form must parse back to the original timedelta, not stay a raw string.
+    def make_func(value: datetime.timedelta):
+        def func_with_default(delta: datetime.timedelta = value) -> datetime.timedelta:
+            """
+            A function with an optional timedelta parameter.
+
+            Args:
+                delta: Optional timedelta parameter.
+
+            Returns:
+                datetime.timedelta: The input value.
+            """
+            return delta
+
+        return func_with_default
+
+    definition = generate_function_info(make_func(default))
+    assert definition.parameters[0].parameter_default == stored
+
+    function_info = FunctionInfo(
+        catalog_name="test_catalog",
+        schema_name="test_schema",
+        name="func_with_default",
+        input_params=FunctionParameterInfos(parameters=definition.parameters),
+    )
+
+    result = process_function_parameter_defaults(function_info, {})
+
+    assert result["delta"] == default
+    assert isinstance(result["delta"], datetime.timedelta)
 
 
 def test_function_with_default_bytes_value():

@@ -465,6 +465,30 @@ paths:
           content:
             application/json:
               schema: {}
+  /tables/{full_name}/exists:
+    get:
+      tags:
+        - Tables
+      operationId: tableExists
+      summary: Check whether a table exists
+      description: >-
+        Checks whether a table exists in the specified catalog and schema.
+        See the [table REST API usage guide](https://docs.unitycatalog.io/usage/api/tables/#how-to-check-whether-a-table-exists)
+        for authorization and response behavior.
+      parameters:
+        - name: full_name
+          in: path
+          description: Full name of the table, in the form catalog.schema.table.
+          required: true
+          schema:
+            type: string
+      responses:
+        '200':
+          description: The table existence check completed.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TableExistsResponse'
   /volumes:
     post:
       tags:
@@ -2015,6 +2039,14 @@ components:
         - name
         - catalog_name
         - schema_name
+    TableExistsResponse:
+      type: object
+      required:
+        - table_exists
+      properties:
+        table_exists:
+          type: boolean
+          description: Whether the table exists.
     ListTablesResponse:
       type: object
       properties:
@@ -3612,7 +3644,7 @@ components:
           type: string
           description: |
             The timestamp that Delta finished conversion to produce the Iceberg metadata location.
-            The string must represent a valid instant in UTC with ISO 8601 format.
+            The string must represent a valid instant in UTC with ISO 8601 format from year 1000 to 9999.
             Example: 2025-01-04T03:13:11.423Z
         base_converted_delta_version:
           type: integer

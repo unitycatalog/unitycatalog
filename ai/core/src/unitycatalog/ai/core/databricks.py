@@ -1011,11 +1011,15 @@ def get_execute_function_sql_command(
                         else param_value
                     )
                     arg_clause += interval_str
+                elif param_info.type_name == ColumnTypeName.DECIMAL and isinstance(
+                    param_value, Decimal
+                ):
+                    # Bind the exact digits as text. A bound Decimal gets a literal type inferred
+                    # from its digits, which can exceed precision 38 before the cast to the
+                    # parameter's type.
+                    arg_clause += f"CAST(:{param_info.name} AS {param_info.type_text})"
+                    params_dict[param_info.name] = format(param_value, "f")
                 else:
-                    if param_info.type_name == ColumnTypeName.DECIMAL and isinstance(
-                        param_value, Decimal
-                    ):
-                        param_value = float(param_value)
                     arg_clause += f":{param_info.name}"
                     params_dict[param_info.name] = param_value
                 args.append(arg_clause)
@@ -1104,7 +1108,7 @@ def get_execute_function_sql_stmt(
                     if param_info.type_name == ColumnTypeName.DECIMAL and isinstance(
                         param_value, Decimal
                     ):
-                        param_value = float(param_value)
+                        param_value = format(param_value, "f")
                     arg_clause += f":{param_info.name}"
                     output_params.append(
                         StatementParameterListItem(

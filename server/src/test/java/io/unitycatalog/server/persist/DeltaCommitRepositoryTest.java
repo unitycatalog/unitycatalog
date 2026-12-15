@@ -11,9 +11,13 @@ import io.unitycatalog.server.delta.model.DeltaCreateTableRequest;
 import io.unitycatalog.server.delta.model.DeltaProtocol;
 import io.unitycatalog.server.exception.BaseException;
 import io.unitycatalog.server.exception.ErrorCode;
+import io.unitycatalog.server.model.ColumnInfo;
+import io.unitycatalog.server.model.ColumnInfos;
+import io.unitycatalog.server.model.ColumnTypeName;
 import io.unitycatalog.server.model.DeltaCommit;
 import io.unitycatalog.server.model.DeltaCommitInfo;
 import io.unitycatalog.server.model.DeltaCommitMetadataProperties;
+import io.unitycatalog.server.model.DeltaGetCommits;
 import io.unitycatalog.server.model.DeltaMetadata;
 import io.unitycatalog.server.persist.dao.CatalogInfoDAO;
 import io.unitycatalog.server.persist.dao.PropertyDAO;
@@ -32,61 +36,134 @@ import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Date;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.Properties;
 import java.util.UUID;
+import java.util.stream.Stream;
 import org.hibernate.SessionFactory;
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.Arguments;
+import org.junit.jupiter.params.provider.MethodSource;
 
 public class DeltaCommitRepositoryTest {
 
   @TempDir Path tempDir;
   @TempDatabase private TestDatabase testDatabase;
+  private Repositories repositories;
+  private UUID tableId;
+  private String tableUri;
+  private SafeCloseable requestContext;
 
-  /**
-   * Generated clients drop a null field, so only a hand-written request can send a properties
-   * object without its map. Before, such a commit deleted every stored property.
-   */
-  @Test
-  public void metadataCommitWithNullPropertiesMapIsRejected() {
+  @BeforeEach
+  public void setUp() {
     SessionFactory sessionFactory = testDatabase.sessionFactory();
     Properties serverProperties = new Properties();
     serverProperties.setProperty("server.env", "test");
-    Repositories repositories =
-        new Repositories(sessionFactory, new ServerProperties(serverProperties));
-    UUID tableId = UUID.randomUUID();
-    String tableUri = NormalizedURL.from(tempDir.resolve("t").toUri()).toString();
+    repositories = new Repositories(sessionFactory, new ServerProperties(serverProperties));
+    tableId = UUID.randomUUID();
+    tableUri = NormalizedURL.from(tempDir.resolve("t").toUri()).toString();
     Map<String, String> configuration =
         new HashMap<>(UcManagedDeltaContract.REQUIRED_FIXED_PROPERTIES);
     configuration.put(TableProperties.UC_TABLE_ID, tableId.toString());
     seedDeltaRestTable(sessionFactory, tableId, tableUri, configuration);
+    requestContext = ServiceRequestContext.of(HttpRequest.of(HttpMethod.POST, "/")).push();
+  }
 
-    TableRepository tables = repositories.getTableRepository();
-    try (SafeCloseable ignored =
-        ServiceRequestContext.of(HttpRequest.of(HttpMethod.POST, "/")).push()) {
-      Map<String, String> before = properties(tables);
-      DeltaCommit commit =
-          new DeltaCommit()
-              .tableId(tableId.toString())
-              .tableUri(tableUri)
-              .commitInfo(
-                  new DeltaCommitInfo()
-                      .version(1L)
-                      .timestamp(1001L)
-                      .fileName(String.format("%020d.%s.json", 1L, UUID.randomUUID()))
-                      .fileSize(10L)
-                      .fileModificationTimestamp(1001L))
-              .metadata(
-                  new DeltaMetadata()
-                      .description("commented")
-                      .properties(new DeltaCommitMetadataProperties().properties(null)));
-
-      assertThatThrownBy(() -> repositories.getDeltaCommitRepository().postCommit(commit))
-          .isInstanceOf(BaseException.class)
-          .hasFieldOrPropertyWithValue("errorCode", ErrorCode.INVALID_ARGUMENT);
-      assertThat(properties(tables)).isEqualTo(before);
+  @AfterEach
+  public void tearDown() {
+    if (requestContext != null) {
+      requestContext.close();
     }
+  }
+
+  /**
+   * Generated clients drop a null field, so only a hand-written request can send a properties
+   * object without its map.
+   */
+  @Test
+  public void metadataCommitWithNullPropertiesMapIsRejected() {
+    TableRepository tables = repositories.getTableRepository();
+    Map<String, String> before = properties(tables);
+    DeltaCommit commit =
+        commit(
+            1L,
+            new DeltaMetadata()
+                .description("commented")
+                .properties(new DeltaCommitMetadataProperties().properties(null)));
+
+    assertThatThrownBy(() -> repositories.getDeltaCommitRepository().postCommit(commit))
+        .isInstanceOf(BaseException.class)
+        .hasFieldOrPropertyWithValue("errorCode", ErrorCode.INVALID_ARGUMENT)
+        .hasMessageContaining(TableProperties.UC_TABLE_ID);
+    assertThat(properties(tables)).isEqualTo(before);
+  }
+
+  private static Stream<Arguments> invalidSchemaColumns() {
+    return Stream.of(
+        Arguments.of(null, "Column cannot be null."),
+        Arguments.of(column().name(null), "Column name is required."),
+        Arguments.of(column().name("   "), "Column name is required."),
+        Arguments.of(column().typeText(null), "type_text is required for column c."),
+        Arguments.of(column().typeJson(null), "type_json is required for column c."),
+        Arguments.of(column().typeName(null), "type_name is required for column c."),
+        Arguments.of(column().position(null), "position is required for column c."));
+  }
+
+  /** A schema column that ColumnInfoDAO cannot store is rejected before anything is written. */
+  @ParameterizedTest
+  @MethodSource("invalidSchemaColumns")
+  public void metadataCommitWithInvalidSchemaColumnIsRejected(ColumnInfo column, String message) {
+    DeltaCommitRepository commits = repositories.getDeltaCommitRepository();
+    commits.postCommit(commit(1L, new DeltaMetadata().schema(schema(column()))));
+    List<ColumnInfo> before = columns();
+    DeltaCommit invalid = commit(2L, new DeltaMetadata().schema(schema(column)));
+
+    assertThatThrownBy(() -> commits.postCommit(invalid))
+        .isInstanceOf(BaseException.class)
+        .hasFieldOrPropertyWithValue("errorCode", ErrorCode.INVALID_ARGUMENT)
+        .hasMessage(message);
+    assertThat(before).extracting(ColumnInfo::getName).containsExactly("c");
+    assertThat(columns()).isEqualTo(before);
+    DeltaGetCommits getCommits =
+        new DeltaGetCommits().tableId(tableId.toString()).tableUri(tableUri).startVersion(0L);
+    assertThat(commits.getCommits(getCommits).getLatestTableVersion()).isEqualTo(1L);
+  }
+
+  private DeltaCommit commit(long version, DeltaMetadata metadata) {
+    return new DeltaCommit()
+        .tableId(tableId.toString())
+        .tableUri(tableUri)
+        .commitInfo(
+            new DeltaCommitInfo()
+                .version(version)
+                .timestamp(1000L + version)
+                .fileName(String.format("%020d.%s.json", version, UUID.randomUUID()))
+                .fileSize(10L)
+                .fileModificationTimestamp(1000L + version))
+        .metadata(metadata);
+  }
+
+  private static ColumnInfo column() {
+    return new ColumnInfo()
+        .name("c")
+        .typeName(ColumnTypeName.STRING)
+        .typeText("string")
+        .typeJson("{\"type\":\"string\"}")
+        .position(0)
+        .nullable(true);
+  }
+
+  private static ColumnInfos schema(ColumnInfo column) {
+    return new ColumnInfos().addColumnsItem(column);
+  }
+
+  private List<ColumnInfo> columns() {
+    return repositories.getTableRepository().getTable("c.s.t").getColumns();
   }
 
   private static void seedDeltaRestTable(

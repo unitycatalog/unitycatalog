@@ -899,9 +899,9 @@ public class CliUtils {
     int start = 0;
     for (int i = 0; i < columnsString.length(); i++) {
       char c = columnsString.charAt(i);
-      if (c == '(' || c == '<') {
+      if (c == '(' || c == '<' || c == '[') {
         depth++;
-      } else if (c == ')' || c == '>') {
+      } else if (c == ')' || c == '>' || c == ']') {
         depth--;
       } else if (c == ',' && depth == 0) {
         specs.add(columnsString.substring(start, i).trim());
@@ -909,7 +909,8 @@ public class CliUtils {
       }
     }
     String last = columnsString.substring(start).trim();
-    // Accept one trailing comma, as before column definitions were checked.
+    // Drop the empty text after a final comma, unless it is the only definition, so parseColumns
+    // still rejects every other empty definition.
     if (specs.isEmpty() || !last.isEmpty()) {
       specs.add(last);
     }
