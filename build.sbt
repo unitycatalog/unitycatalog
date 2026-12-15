@@ -884,9 +884,6 @@ lazy val spark = (project in file("connectors/spark"))
       "com.fasterxml.jackson.dataformat" % "jackson-dataformat-xml" % sparkJacksonVersion,
       "org.antlr" % "antlr4-runtime" % "4.13.1",
       "org.antlr" % "antlr4" % "4.13.1",
-      "com.google.cloud.bigdataoss" % "util-hadoop" % "3.0.2" % Provided,
-      "org.apache.hadoop" % "hadoop-azure" % hadoopVersion % Provided,
-      "software.amazon.awssdk" % "auth" % awsSdkV2Version % Provided,
     ),
     libraryDependencies ++= Seq(
       // Test dependencies
@@ -898,6 +895,9 @@ lazy val spark = (project in file("connectors/spark"))
       "net.aichler" % "jupiter-interface" % JupiterKeys.jupiterVersion.value % Test,
       "org.apache.hadoop" % "hadoop-client-runtime" % hadoopVersion % Test,
       "org.apache.hadoop" % "hadoop-aws" % hadoopVersion % Test,
+      "org.apache.hadoop" % "hadoop-azure" % hadoopVersion % Test,
+      "com.google.cloud.bigdataoss" % "util-hadoop" % "3.0.2" % Test,
+      "software.amazon.awssdk" % "auth" % awsSdkV2Version % Test,
       "org.projectlombok" % "lombok" % lombokVersion % Test,
       "com.google.cloud.bigdataoss" % "gcs-connector" % "3.0.2" % Test classifier "shaded",
     ) ++ CrossSparkVersions.deltaSparkTestDeps(deltaVersion)
