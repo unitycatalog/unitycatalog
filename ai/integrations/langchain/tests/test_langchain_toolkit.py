@@ -494,11 +494,22 @@ async def test_tool_forwards_parameters_named_like_langchain_run_arguments(
 
 
 @pytest.mark.parametrize(
-    "arguments",
-    [{"q": "hello"}, {"q": "hello", "n": 3}, {"q": "hello", "n": 7}],
-    ids=["all_omitted", "later_given", "given_equal_to_default"],
+    ("default", "arguments"),
+    [
+        (default, arguments)
+        for default in ["current_date()", "NULL"]
+        for arguments in [{"q": "hello"}, {"q": "hello", "n": 3}, {"q": "hello", "n": 7}]
+    ]
+    # An explicit null is sent as given, unlike an omitted argument. The schema only
+    # accepts it for the NULL default, since current_date() makes x a non-null str.
+    + [("NULL", {"q": "hello", "x": None})],
+    ids=[
+        f"{default}-{case}"
+        for default in ["current_date", "NULL"]
+        for case in ["all_omitted", "later_given", "given_equal_to_default"]
+    ]
+    + ["NULL-explicit_null"],
 )
-@pytest.mark.parametrize("default", ["current_date()", "NULL"])
 @pytest.mark.parametrize("method", ["invoke", "ainvoke", "arun"])
 @pytest.mark.parametrize(
     "generate_info",
@@ -552,7 +563,7 @@ async def test_tool_keeps_omitted_nullable_struct_fields_as_none(method):
 
 @pytest.mark.parametrize("method", ["invoke", "ainvoke", "arun"])
 @pytest.mark.asyncio
-async def test_tool_still_runs_with_string_input(method):
+async def test_tool_call_does_not_fail_with_string_input(method):
     client, tool = _mock_client_and_tool(
         generate_function_info_with_params({"q": ("string", "string")})
     )

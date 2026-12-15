@@ -409,11 +409,22 @@ async def _call_tool(tool, method, arguments):
 
 
 @pytest.mark.parametrize(
-    "arguments",
-    [{"q": "hello"}, {"q": "hello", "n": 3}, {"q": "hello", "n": 7}],
-    ids=["all_omitted", "later_given", "given_equal_to_default"],
+    ("default", "arguments"),
+    [
+        (default, arguments)
+        for default in ["current_date()", "NULL"]
+        for arguments in [{"q": "hello"}, {"q": "hello", "n": 3}, {"q": "hello", "n": 7}]
+    ]
+    # An explicit null is sent as given, unlike an omitted argument. The schema only
+    # accepts it for the NULL default, since current_date() makes x a non-null str.
+    + [("NULL", {"q": "hello", "x": None})],
+    ids=[
+        f"{default}-{case}"
+        for default in ["current_date", "NULL"]
+        for case in ["all_omitted", "later_given", "given_equal_to_default"]
+    ]
+    + ["NULL-explicit_null"],
 )
-@pytest.mark.parametrize("default", ["current_date()", "NULL"])
 @pytest.mark.parametrize("method", ["run", "invoke", "ainvoke"])
 @pytest.mark.parametrize(
     "generate_info",
