@@ -210,6 +210,48 @@ def _convert_scalar_to_json_value(value: Any) -> Any:
     return value
 
 
+def encode_nested_bytes(value: Any) -> Any:
+    """
+    Return `value` with every `bytes` or `bytearray` value or dict key replaced by its base64 text,
+    which Spark SQL `from_json` reads back as BINARY. Lists and tuples become lists. Other values,
+    including base64 text, are returned unchanged.
+
+    Raises:
+        ValueError: If a container contains itself, or if two keys of one dict map to the same key.
+    """
+    return _encode_nested_bytes(value, frozenset())
+
+
+def _encode_nested_bytes(value: Any, ancestor_ids: frozenset[int]) -> Any:
+    if isinstance(value, (bytes, bytearray)):
+        return base64.b64encode(bytes(value)).decode("ascii")
+    if not isinstance(value, (list, tuple, dict)):
+        return value
+    if id(value) in ancestor_ids:
+        raise ValueError("Circular reference detected")
+    ancestor_ids = ancestor_ids | {id(value)}
+    if isinstance(value, dict):
+        return _encode_dict_bytes(value, ancestor_ids)
+    return [_encode_nested_bytes(item, ancestor_ids) for item in value]
+
+
+def _encode_dict_bytes(value: Dict[Any, Any], ancestor_ids: frozenset[int]) -> Dict[Any, Any]:
+    encoded: Dict[Any, Any] = {}
+    original_keys: Dict[Any, Any] = {}
+    for key, item in value.items():
+        encoded_key = (
+            base64.b64encode(bytes(key)).decode("ascii") if isinstance(key, bytes) else key
+        )
+        if encoded_key in original_keys:
+            raise ValueError(
+                f"Map keys {original_keys[encoded_key]!r} and {key!r} are both sent as "
+                f"{encoded_key!r}, because bytes are sent as their base64 text."
+            )
+        original_keys[encoded_key] = key
+        encoded[encoded_key] = _encode_nested_bytes(item, ancestor_ids)
+    return encoded
+
+
 def python_type_to_sql_type(py_type: Any) -> str:
     """
     Convert a Python type to its SQL equivalent. Handles nested types (e.g., List[Dict[str, int]])
