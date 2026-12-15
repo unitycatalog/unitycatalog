@@ -18,10 +18,22 @@ Unity Catalog tag assignment API. It reuses existing Unity Catalog conventions:
 the `/api/2.1/unity-catalog` endpoint root, dotted `full_name` addressing, bearer-token
 authentication, `snake_case` wire fields, and the standard error body.
 
-This RFC proposes an API addition; it does not implement it. A **governed** tag tier
-(allowed values, assignment control) is tracked separately in
-[#2509](https://github.com/unitycatalog/unitycatalog/issues/2509). Tag **inheritance** and
-tag-based access policies are non-goals here.
+This RFC proposes an API addition; it does not implement it.
+
+## Non-Goals
+
+- **Governed tags.** Tag policies (allowed values, assignment control) are tracked in
+  [#2509](https://github.com/unitycatalog/unitycatalog/issues/2509). They add checks to
+  this API without changing it.
+- **Inheritance.** List returns assignments made directly on the entity. An effective tag
+  set down the catalog -> schema -> table chain would be computed at read time from the
+  stored assignments, so adding it later changes no stored data and no existing call.
+- **Finding objects by tag.** A reverse lookup over all assignments is out of scope.
+- **Tag-based access policies / ABAC.** Tags classify; they do not grant or deny access.
+  Enforcement built on tags is a separate proposal.
+- **Exposing tags as Iceberg REST `labels`.** Returning the tags of a table and its columns
+  as `labels` in the Iceberg REST load-table response is a follow-up that builds on tag
+  assignments.
 
 ## Motivation
 
@@ -90,28 +102,37 @@ A column has no id of its own, so its tags are stored against its table's id and
 column's name. Unity Catalog OSS replaces a table's column list whenever an engine commits
 a new schema, on both the Iceberg and the Delta commit path. On such a commit the server
 keeps the tags of every column whose name is still in the new schema and deletes the tags
-of the columns that are gone. A renamed column therefore counts as a dropped column plus a
-new one, and its tags are deleted: a classification such as `pii` on that column is gone
-until it is assigned again. Recognizing a rename needs a stable column id, such as an
-Iceberg field id, which `ColumnInfo` does not carry today. Whether to add one is an
-[open question](#open-questions).
+of the columns that are gone.
+
+A renamed column keeps its tags when the commit identifies columns by a stable column id:
+the column mapping id or physical name on a Delta table with column mapping, or the field
+id on an Iceberg table. The server matches the columns of the old and the new schema by
+that id and moves the tags to the new name, so a classification such as `pii` stays on the
+column. A commit without such an id cannot express a rename: a name that is gone is a
+dropped column, and its tags are deleted.
 
 ### Keys, values and limits
 
-`tag_key` and `tag_value` are each at most 256 characters. A key **must not** contain any
-of `. , - = / :`. Neither keys nor values **may** have leading or trailing spaces. Keys are
-case sensitive: `Sales` and `sales` are two distinct tags. A server **must** reject a key
-or value that breaks these rules with `INVALID_ARGUMENT` (400).
+Keys and values:
 
-A server holds at most **50** tags per entity and at most **1,000** column tags per table
-across its columns. Exceeding either **must** fail with `INVALID_ARGUMENT` (400) without
-applying the request. The limits and the one-assignment-per-key rule hold under concurrent
-writes. These bounds follow the documented Databricks limits for tables and
-columns ([Apply tags](https://docs.databricks.com/aws/en/database-objects/tags)); this RFC
-applies the 50-tag bound to every supported entity type.
+- `tag_key` and `tag_value` are each at most 256 characters.
+- A key **must not** contain any of `. , - = / :`.
+- Neither keys nor values **may** have leading or trailing spaces.
+- Keys are case sensitive: `Sales` and `sales` are two distinct tags.
+- `tag_value` is optional on create; a key-only tag is stored and returned with
+  `tag_value` set to `""`.
 
-`tag_value` is optional on create; a key-only tag is stored and returned with `tag_value`
-set to `""`.
+Limits:
+
+- An entity holds at most **50** tags.
+- A table holds at most **1,000** column tags across its columns.
+
+A server **must** reject a key or value that breaks these rules, and a request that would
+exceed a limit, with `INVALID_ARGUMENT` (400). A rejected request is not applied. The
+limits and the one-assignment-per-key rule hold under concurrent writes. Both values follow
+the documented Databricks limits for tables and columns
+([Apply tags](https://docs.databricks.com/aws/en/database-objects/tags)); this RFC applies
+the 50-tag limit to every supported entity type.
 
 ### Authorization and preconditions
 
@@ -128,9 +149,8 @@ Creating a tag assignment checks these privileges on the entity it attaches to; 
 no new object in the securable hierarchy. An unknown or unsupported `entity_type` **must**
 fail closed with `INVALID_ARGUMENT` (400).
 
-Per the convention of the API, the Errors tables below list only endpoint-specific errors.
-Every endpoint may also return `UNAUTHENTICATED` (401), `PERMISSION_DENIED` (403), and
-`INTERNAL` (500). Errors use the standard Unity Catalog REST error body
+Every endpoint may also return `UNAUTHENTICATED` (401) and `INTERNAL` (500), which the
+Errors tables below do not repeat. Errors use the standard Unity Catalog REST error body
 (`error_code`, `message`, `details`).
 
 ### Create Tag Assignment
@@ -149,8 +169,8 @@ Field Name | Data Type | Description | Optional/Required
 -|-|-|-
 entity_type | string | The entity type: `catalogs`, `schemas`, `tables`, `columns` or `volumes`. | required
 entity_name | string | The fully qualified name of the entity, as listed under [Entities](#entities). | required
-tag_key | string | The tag key. | required
-tag_value | string | The tag value. Omit for a key-only tag. | optional
+tag_key | string | The tag key: at most 256 characters, none of `. , - = / :`. | required
+tag_value | string | The tag value: at most 256 characters. Omit for a key-only tag. | optional
 
 #### Responses
 
@@ -183,6 +203,7 @@ A key-only create omits `tag_value`; the response returns it as `""`.
 Error Type | HTTP Status | Description
 -|-|-
 INVALID_ARGUMENT | 400 | A required field is missing, the key or value breaks the rules above, the per-entity or per-table limit would be exceeded, or the `entity_type` is unknown or unsupported.
+PERMISSION_DENIED | 403 | The caller lacks the access this call requires; see [Authorization and preconditions](#authorization-and-preconditions).
 NOT_FOUND | 404 | The entity does not exist.
 ALREADY_EXISTS | 409 | The entity already has an assignment with this key.
 
@@ -214,6 +235,7 @@ Response:
 Error Type | HTTP Status | Description
 -|-|-
 INVALID_ARGUMENT | 400 | The `entity_type` is unknown or unsupported.
+PERMISSION_DENIED | 403 | The caller lacks the access this call requires; see [Authorization and preconditions](#authorization-and-preconditions).
 NOT_FOUND | 404 | The entity does not exist, or has no assignment with this key.
 
 ### Update Tag Assignment
@@ -224,7 +246,9 @@ PATCH /api/2.1/unity-catalog/entity-tag-assignments/{entity_type}/{entity_name}/
 
 Updates one assignment's value, and returns the updated assignment with the same fields as
 the Create response. Fails with `NOT_FOUND` (404) when the assignment does not exist. The
-field mask is a query parameter, as in the Databricks API.
+field mask is a required query parameter, as in the Databricks API. `tag_value` is the only
+updatable field today; the mask is kept so that the same client call works against both
+Unity Catalog OSS and Databricks.
 
 #### Query parameters
 
@@ -239,7 +263,7 @@ Field Name | Data Type | Description | Optional/Required
 entity_type | string | Must equal the path's `entity_type`. | optional
 entity_name | string | Must equal the path's `entity_name`. | optional
 tag_key | string | Must equal the path's `tag_key`. | optional
-tag_value | string | The new value. Use `""` to make the tag key-only. | required
+tag_value | string | The new value: at most 256 characters. Use `""` to make the tag key-only. | required
 
 The identity fields identify the assignment through the path; when present in the body they
 **must** equal the path values, and a mismatch fails with `INVALID_ARGUMENT` (400).
@@ -268,6 +292,7 @@ Response:
 Error Type | HTTP Status | Description
 -|-|-
 INVALID_ARGUMENT | 400 | The value breaks the rules above, `update_mask` is missing or names a field that is not updatable, or the `entity_type` is unknown or unsupported.
+PERMISSION_DENIED | 403 | The caller lacks the access this call requires; see [Authorization and preconditions](#authorization-and-preconditions).
 NOT_FOUND | 404 | The entity does not exist, or has no assignment with this key.
 
 ### Delete Tag Assignment
@@ -289,6 +314,7 @@ Deletes one assignment. **Not idempotent**: deleting an absent key fails with `N
 Error Type | HTTP Status | Description
 -|-|-
 INVALID_ARGUMENT | 400 | The `entity_type` is unknown or unsupported.
+PERMISSION_DENIED | 403 | The caller lacks the access this call requires; see [Authorization and preconditions](#authorization-and-preconditions).
 NOT_FOUND | 404 | The entity does not exist, or has no assignment with this key.
 
 ### List Tag Assignments
@@ -345,6 +371,7 @@ Response:
 Error Type | HTTP Status | Description
 -|-|-
 INVALID_ARGUMENT | 400 | `max_results` is negative, or the `entity_type` is unknown or unsupported.
+PERMISSION_DENIED | 403 | The caller lacks the access this call requires; see [Authorization and preconditions](#authorization-and-preconditions).
 NOT_FOUND | 404 | The entity does not exist.
 
 ## Compatibility with Databricks Unity Catalog
@@ -370,33 +397,9 @@ Where the Databricks documentation is silent, this RFC specifies:
 - The Delete response body: an empty JSON object.
 - Whether the 50-tag limit covers entities other than tables and columns: here it covers
   every supported entity type.
-
-## Open questions
-
-- **Column renames.** In this proposal a rename made through an engine commit drops the
-  column's tags. Should the server instead carry a stable column id in `ColumnInfo` (an
-  Iceberg field id, a Delta column mapping id) and move the tags to the new name?
-
-## Non-Goals
-
-- **Governed tags.** Tag policies (allowed values, assignment control) are tracked in
-  [#2509](https://github.com/unitycatalog/unitycatalog/issues/2509). They add checks to
-  this API without changing it.
-- **Inheritance.** List returns assignments made directly on the entity. Resolving an
-  effective tag set down the catalog -> schema -> table chain is a follow-up.
-- **Finding objects by tag.** A reverse lookup over all assignments is out of scope.
-- **Tag-based access policies / ABAC.** Tags classify; they do not grant or deny access.
-  Enforcement built on tags is a separate proposal.
-- **Exposing tags as Iceberg REST `labels`.** A separate follow-up discussion.
-
-## Follow-up PRs
-
-If the shape looks right, in this order:
-
-1. The `api/all.yaml` additions (tag assignment models and endpoints, `APPLY TAG` appended
-   to the `Privilege` enum) with the regenerated reference docs.
-2. Storage: a tag DAO mirroring `PropertyDAO`, a tag repository and the schema migration.
-3. The service handlers with authorization, for catalogs, schemas, tables and volumes.
-4. Column tags and lifecycle: tags removed when an entity is deleted, and the column
-   cleanup on the Iceberg and Delta commit paths.
-5. The documentation under `docs/`.
+- What happens to an entity's tags when the entity is deleted: here they are deleted with
+  it.
+- What happens to a column's tags when the column is renamed: here they follow the column
+  when the commit carries a stable column id.
+- How `max_results` of zero or below is handled on list: here it is handled as on the other
+  list endpoints of this API.
