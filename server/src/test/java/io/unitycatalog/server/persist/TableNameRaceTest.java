@@ -36,7 +36,6 @@ import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import org.hibernate.Session;
 import org.junit.jupiter.api.BeforeEach;
-import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 
@@ -140,11 +139,12 @@ class TableNameRaceTest {
     assertThat(tableNames()).containsExactly("src");
   }
 
-  /** A rename through {@code updateTable} that waits for a drop of its table finds no table. */
-  @Test
-  void updateTableRenameWaitingForADropIsNotFound() throws Exception {
+  /** A rename that waits for a drop of its table finds no table. */
+  @ParameterizedTest
+  @ValueSource(strings = {"rename", "updateTable"})
+  void renameWaitingForADropIsNotFound(String change) throws Exception {
     UUID schemaId = repositories.getSchemaRepository().getSchemaIdOrThrow(CATALOG, SCHEMA);
-    Callable<Object> racing = racingChange("updateTable", tablesWithLockTimeout(30_000));
+    Callable<Object> racing = racingChange(change, tablesWithLockTimeout(30_000));
     assertThatThrownBy(
             () ->
                 testDatabase.runBlockedByHeldWrite(
@@ -167,7 +167,7 @@ class TableNameRaceTest {
                     tables.renameTable(CATALOG, SCHEMA, "src", "t");
                     return null;
                   });
-      default ->
+      case "updateTable" ->
           () ->
               inRequest(
                   HttpMethod.PATCH,
@@ -177,6 +177,7 @@ class TableNameRaceTest {
                           new UpdateTable().newName("t"),
                           /* canTransferViewToRecipient= */ true,
                           () -> {}));
+      default -> throw new IllegalArgumentException("Unknown change: " + change);
     };
   }
 

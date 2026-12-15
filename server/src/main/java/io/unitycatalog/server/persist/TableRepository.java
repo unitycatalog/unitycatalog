@@ -1814,10 +1814,8 @@ public class TableRepository {
         session -> {
           UUID schemaId =
               repositories.getSchemaRepository().lockSchemaIdOrThrow(session, catalog, schema);
-          TableInfoDAO tableInfoDAO = findBySchemaIdAndName(session, schemaId, table);
-          if (tableInfoDAO == null) {
-            throw new BaseException(ErrorCode.TABLE_NOT_FOUND, "Table not found: " + table);
-          }
+          TableInfoDAO tableInfoDAO =
+              lockTable(session, schemaId, table, () -> tableNotFound(table));
           check.accept(tableInfoDAO);
           // Do the no-op check after the table lookup. A missing table must still return
           // TABLE_NOT_FOUND rather than succeed as a no-op.
