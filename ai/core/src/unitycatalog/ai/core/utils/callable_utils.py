@@ -3,6 +3,7 @@ import datetime
 import functools
 import inspect
 import json
+import math
 import re
 import warnings
 from dataclasses import dataclass
@@ -1348,27 +1349,27 @@ def _signature_defaults(
     that parameter and every parameter before it get no default, which keeps the signature valid.
     """
     from unitycatalog.ai.core.utils.function_processing_utils import (
+        is_literal_default,
         process_function_parameter_defaults,
     )
 
     values = process_function_parameter_defaults(function_info)
     defaults = [
-        _default_source(param, param_type, values)
+        _default_source(param_type, values[param.name])
+        if param.parameter_default is not None
+        and is_literal_default(param.parameter_default, values[param.name])
+        else None
         for param, param_type in zip(params, param_types, strict=True)
     ]
     last_required = max((i for i, default in enumerate(defaults) if default is None), default=0)
     return [None] * last_required + defaults[last_required:]
 
 
-def _default_source(param: Any, param_type: str, values: dict[str, Any]) -> Optional[str]:
-    if param.parameter_default is None:
+def _default_source(param_type: str, value: Any) -> Optional[str]:
+    if isinstance(value, float) and not math.isfinite(value):
         return None
-    value = values[param.name]
     if not isinstance(value, str):
         return repr(value)
-    # An unparsable default comes back as its own source text.
-    if value == param.parameter_default.strip():
-        return None
     try:
         if param_type == "datetime.date":
             return repr(datetime.date.fromisoformat(value))

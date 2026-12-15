@@ -584,6 +584,15 @@ def process_function_parameter_defaults(
     return defaults | parameters
 
 
+def is_literal_default(parameter_default: str, value: Any) -> bool:
+    """
+    Returns whether process_function_parameter_defaults parsed a parameter default into the
+    Python value given. A default it cannot parse, such as current_date(), comes back as its
+    own source text.
+    """
+    return value != parameter_default.strip()
+
+
 def extract_function_name(sql_body: str) -> str:
     """
     Extract function name from the sql body.

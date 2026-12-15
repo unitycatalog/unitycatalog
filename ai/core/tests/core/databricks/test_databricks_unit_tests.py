@@ -2219,6 +2219,20 @@ EMPTY = inspect.Parameter.empty
             ],
             {"day": EMPTY, "s": "x"},
         ),
+        (
+            [
+                ("day", "date", ColumnTypeName.DATE, "DATE'2024-01-15'"),
+                ("s", "string", ColumnTypeName.STRING, "'x'"),
+            ],
+            {"day": EMPTY, "s": "x"},
+        ),
+        (
+            [
+                ("x", "double", ColumnTypeName.DOUBLE, "Infinity"),
+                ("y", "double", ColumnTypeName.DOUBLE, "NaN"),
+            ],
+            {"x": EMPTY, "y": EMPTY},
+        ),
         ([("s", "string", ColumnTypeName.STRING, " null ")], {"s": None}),
     ],
 )
