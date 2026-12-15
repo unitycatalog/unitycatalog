@@ -50,6 +50,9 @@ lazy val armeriaVersion = "1.41.1"
 lazy val micrometerVersion = "1.17.0"
 lazy val nettyVersion = "4.2.18.Final"
 lazy val nettyTcnativeVersion = "2.0.84.Final"
+// parquet-hadoop (via delta-kernel-defaults) brings 1.1.10.7, which has CVE-2026-93451,
+// CVE-2026-108106 and CVE-2026-116590.
+lazy val snappyJavaVersion = "1.1.10.12"
 lazy val postgresqlVersion = "42.7.14"
 lazy val flywayVersion = "13.10.3"
 // Keep in step with the Caffeine version iceberg-core depends on (3.2.4 in Iceberg 1.12.0).
@@ -570,6 +573,7 @@ lazy val server = (project in file("server"))
       "org.apache.hadoop" % "hadoop-client-runtime" % hadoopVersion,
       "org.apache.hadoop" % "hadoop-aws" % hadoopVersion,
       "org.apache.hadoop" % "hadoop-azure" % hadoopVersion,
+      "org.xerial.snappy" % "snappy-java" % snappyJavaVersion,
     ),
 
     Compile / sourceGenerators += Def.task {
