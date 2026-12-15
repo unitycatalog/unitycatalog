@@ -1118,7 +1118,7 @@ public class SdkUpdateTableTest extends DeltaBaseTableCRUDTestEnv {
                                       .convertedDeltaVersion(2L)
                                       .convertedDeltaTimestamp(1700000001L)))),
           DeltaErrorType.INVALID_PARAMETER_VALUE_EXCEPTION,
-          "converted-delta-version");
+          "uniform.iceberg.converted-delta-version (2) must equal commit version (1)");
     }
 
     // -------- set-latest-backfilled-version alone on a table with prior commits --------
@@ -1215,7 +1215,41 @@ public class SdkUpdateTableTest extends DeltaBaseTableCRUDTestEnv {
                                       .convertedDeltaVersion(1L)
                                       .convertedDeltaTimestamp(1700000001L)))),
           DeltaErrorType.INVALID_PARAMETER_VALUE_EXCEPTION,
-          "must be a subpath");
+          "uniform.iceberg.metadata-location ('s3://test-bucket0/elsewhere/v1.json') must be a"
+              + " subpath");
+    }
+
+    // -------- add-commit + uniform with converted-delta-timestamp outside years 1000..9999 ------
+    {
+      Handle h = createDeltaManaged("tbl_uniform_ts_oob", Map.of());
+      for (long outOfRangeTimestamp : new long[] {-30610224000001L, 253402300800000L}) {
+        TestUtils.assertDeltaApiException(
+            () ->
+                updateTable(
+                    h,
+                    new DeltaSetPropertiesUpdate()
+                        .updates(Map.of("delta.universalFormat.enabledFormats", "iceberg")),
+                    new DeltaAddCommitUpdate()
+                        .commit(
+                            new DeltaCommit()
+                                .version(1L)
+                                .timestamp(1700000001L)
+                                .fileName("00000001.json")
+                                .fileSize(1024L)
+                                .fileModificationTimestamp(1700000001L))
+                        .uniform(
+                            new DeltaUniformMetadata()
+                                .iceberg(
+                                    new DeltaUniformMetadataIceberg()
+                                        .metadataLocation("s3://test-bucket0/path/v1.json")
+                                        .convertedDeltaVersion(1L)
+                                        .convertedDeltaTimestamp(outOfRangeTimestamp)))),
+            DeltaErrorType.INVALID_PARAMETER_VALUE_EXCEPTION,
+            "uniform.iceberg.converted-delta-timestamp must be epoch milliseconds from year 1000 to"
+                + " 9999 (-30610224000000 to 253402300799999), but was "
+                + outOfRangeTimestamp
+                + ".");
+      }
     }
 
     // -------- add-commit + uniform block on a table without iceberg enabled is rejected --------

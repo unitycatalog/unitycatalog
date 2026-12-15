@@ -3620,7 +3620,7 @@ components:
           type: string
           description: |
             The timestamp that Delta finished conversion to produce the Iceberg metadata location.
-            The string must represent a valid instant in UTC with ISO 8601 format.
+            The string must represent a valid instant in UTC with ISO 8601 format from year 1000 to 9999.
             Example: 2025-01-04T03:13:11.423Z
         base_converted_delta_version:
           type: integer
