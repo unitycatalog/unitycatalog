@@ -110,6 +110,8 @@ class UCFunctionToolkit(BaseModel):
             name=get_tool_name(function_name),
             description=function_info.comment or "",
         )
+        # pydantic_function_tool always sets strict; use what the schema supports, as the
+        # OpenAI toolkit does.
         tool["function"]["strict"] = function_input_params_schema.strict
 
         return dict(

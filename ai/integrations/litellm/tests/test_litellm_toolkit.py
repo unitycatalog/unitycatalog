@@ -1,4 +1,3 @@
-import json
 import os
 from contextlib import contextmanager
 from unittest.mock import MagicMock, patch
@@ -23,6 +22,7 @@ from unitycatalog.ai.test_utils.client_utils import (
 from unitycatalog.ai.test_utils.function_utils import (
     CATALOG,
     create_function_and_cleanup,
+    generate_function_info_with_params,
     mock_schema_with_inaccessible_function,
 )
 
@@ -140,44 +140,36 @@ def object_schemas(schema):
             False,
         ),
         (
+            "struct<a:string>",
+            {
+                "type": "struct",
+                "fields": [{"name": "a", "type": "string", "nullable": True, "metadata": {}}],
+            },
+            False,
+        ),
+        ("date", "date", False),
+        (
             "array<bigint>",
             {"type": "array", "elementType": "long", "containsNull": True},
             True,
         ),
+        ("string", "string", True),
     ],
 )
-def test_litellm_tool_is_strict_only_when_every_object_disallows_extra_keys(
+def test_litellm_tool_is_strict_only_for_supported_parameter_types(
     type_text, type_json, strict, client
 ):
-    function_info = FunctionInfo(
-        catalog_name="catalog",
-        schema_name="schema",
-        name="test",
-        full_name="catalog.schema.test",
-        input_params=FunctionParameterInfos(
-            parameters=[
-                FunctionParameterInfo(
-                    name="x",
-                    type_text=type_text,
-                    type_json=json.dumps(
-                        {"name": "x", "type": type_json, "nullable": False, "metadata": {}}
-                    ),
-                    type_name=type_text.split("<")[0].upper(),
-                    position=0,
-                    parameter_type="PARAM",
-                )
-            ]
-        ),
-    )
+    function_info = generate_function_info_with_params({"x": (type_text, type_json)})
 
     tool = UCFunctionToolkit.uc_function_to_litellm_tool(function_info=function_info, client=client)
 
     function = tool["tool"]["function"]
     assert function["strict"] is strict
-    assert strict is all(
-        schema.get("additionalProperties") is False
-        for schema in object_schemas(function["parameters"])
-    )
+    if strict:
+        assert all(
+            schema.get("additionalProperties") is False
+            for schema in object_schemas(function["parameters"])
+        )
 
 
 @pytest.mark.parametrize(
