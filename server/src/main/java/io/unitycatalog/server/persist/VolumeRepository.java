@@ -151,6 +151,8 @@ public class VolumeRepository {
   }
 
   public VolumeInfo getVolumeById(String volumeId) {
+    // Parsed outside the transaction on purpose: inside it, the IllegalArgumentException for a
+    // malformed id would be wrapped as INTERNAL instead of mapping to INVALID_ARGUMENT.
     UUID volumeUuid = UUID.fromString(volumeId);
     return TransactionManager.executeWithTransaction(
         sessionFactory,

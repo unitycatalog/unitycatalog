@@ -105,6 +105,7 @@ public class SdkTemporaryTableCredentialTest extends BaseCRUDTestWithMockCredent
       delimiter = '|',
       value = {
         "{\"table_id\":\"not-a-uuid\",\"operation\":\"READ\"} | Invalid UUID string: not-a-uuid",
+        "{\"table_id\":\"\",\"operation\":\"READ\"} | Table ID is required.",
         "{\"table_id\":null,\"operation\":\"READ\"} | Table ID is required.",
         "{\"operation\":\"READ\"} | Table ID is required.",
         "{} | Table ID is required.",

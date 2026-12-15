@@ -24,6 +24,8 @@ import java.util.List;
 import java.util.Optional;
 import lombok.SneakyThrows;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 
 /**
  * SDK-based access control tests for Catalog CRUD operations.
@@ -355,6 +357,31 @@ public class SdkCatalogAccessControlCRUDTest extends SdkAccessControlBaseCRUDTes
             adminConfig, CATALOGS_PATH, "{\"name\":\"cat_chunked\"}", "application/json");
     assertThat(chunked.statusCode()).isEqualTo(200);
     assertThat(chunked.body()).contains("cat_chunked");
+  }
+
+  @ParameterizedTest
+  @CsvSource(
+      delimiter = '|',
+      value = {
+        "temporary-table-credentials | {} | Table ID is required.",
+        "temporary-table-credentials | {\"operation\":\"READ\"} | Table ID is required.",
+        "temporary-table-credentials | {\"table_id\":null,\"operation\":\"READ\"} | Table ID"
+            + " is required.",
+        "temporary-table-credentials | {\"table_id\":\"\",\"operation\":\"READ\"} | Table ID"
+            + " is required.",
+        "temporary-volume-credentials | {} | Volume ID is required.",
+        "temporary-volume-credentials | {\"volume_id\":null,\"operation\":\"READ_VOLUME\"} |"
+            + " Volume ID is required."
+      })
+  public void missingCredentialTargetIdIsRejectedAtThePayloadAuthorizationGate(
+      String endpoint, String body, String message) throws Exception {
+    // The table or volume key is resolved before the handler runs, so a missing id has to be
+    // rejected there, as INVALID_ARGUMENT rather than an NPE, and before any lookup.
+    assertHttpApiException(
+        TestUtils.sendRawJsonPost(
+            adminConfig, "/api/2.1/unity-catalog/" + endpoint, body, "application/json"),
+        ErrorCode.INVALID_ARGUMENT,
+        message);
   }
 
   @Test

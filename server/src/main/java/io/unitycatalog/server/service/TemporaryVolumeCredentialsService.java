@@ -38,9 +38,9 @@ public class TemporaryVolumeCredentialsService implements UnityCatalogRestServic
   public HttpResponse generateTemporaryVolumeCredential(
       @AuthorizeResourceKey(value = VOLUME, key = "volume_id") @AuthorizeKey(key = "operation")
           GenerateTemporaryVolumeCredential generateTemporaryVolumeCredential) {
-    String volumeId = generateTemporaryVolumeCredential.getVolumeId();
-    ValidationUtils.checkArgument(
-        volumeId != null && !volumeId.isEmpty(), "Volume ID is required.");
+    String volumeId =
+        ValidationUtils.checkNotEmpty(
+            generateTemporaryVolumeCredential.getVolumeId(), "Volume ID is required.");
     VolumeOperation operation =
         ValidationUtils.checkNotNull(
             generateTemporaryVolumeCredential.getOperation(), "operation is required.");

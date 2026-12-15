@@ -44,7 +44,7 @@ public class TemporaryTableCredentialsService implements UnityCatalogRestService
       @AuthorizeResourceKey(value = TABLE, key = "table_id") @AuthorizeKey(key = "operation")
           GenerateTemporaryTableCredential generateTemporaryTableCredential) {
     String tableId =
-        ValidationUtils.checkNotNull(
+        ValidationUtils.checkNotEmpty(
             generateTemporaryTableCredential.getTableId(), "Table ID is required.");
     TableOperation operation =
         ValidationUtils.checkNotNull(
