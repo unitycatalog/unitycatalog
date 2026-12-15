@@ -528,4 +528,202 @@ class ResultFilterTest {
         .hasRootCauseInstanceOf(IllegalStateException.class)
         .hasRootCauseMessage("Authorization failed");
   }
+
+  @Test
+  void listFilteringMasksAuthorizerServerError() throws Exception {
+    UnityCatalogAuthorizer authorizer = mock(UnityCatalogAuthorizer.class);
+    UUID principal = UUID.randomUUID();
+    UUID catalogId = UUID.randomUUID();
+    CatalogInfo catalog = new CatalogInfo().name("catalog").id(catalogId.toString());
+    BaseException original = new BaseException(ErrorCode.INTERNAL, "secret backend details");
+    when(authorizer.authorize(principal, CATALOG, catalogId, OWNER)).thenThrow(original);
+    ResultFilter filter =
+        new ResultFilter(
+            new UnityAccessEvaluator(authorizer, true),
+            principal,
+            "#authorize(#principal, #catalog, OWNER)",
+            "",
+            Map.of(METASTORE, UUID.randomUUID()),
+            Map.of(),
+            mock(KeyMapper.class));
+
+    assertThatThrownBy(() -> filter.filter(CATALOG, new ArrayList<>(List.of(catalog))))
+        .isInstanceOfSatisfying(
+            BaseException.class,
+            error -> assertThat(error.getErrorCode()).isEqualTo(ErrorCode.INTERNAL))
+        .hasMessage("Failed to authorize list items")
+        .hasCause(original);
+  }
+
+  @Test
+  void listFilteringMasksDirectServerError() throws Exception {
+    UnityCatalogAuthorizer authorizer = mock(UnityCatalogAuthorizer.class);
+    KeyMapper keyMapper = mock(KeyMapper.class);
+    UUID principal = UUID.randomUUID();
+    UUID catalogId = UUID.randomUUID();
+    CatalogInfo catalog = new CatalogInfo().name("catalog").id(catalogId.toString());
+    when(authorizer.authorize(principal, CATALOG, catalogId, BROWSE)).thenReturn(true);
+    BaseException projectionFailure =
+        new BaseException(ErrorCode.DATA_LOSS, "corrupt projection state");
+    ResultFilter catalogFilter =
+        new ResultFilter(
+            new UnityAccessEvaluator(authorizer, true),
+            principal,
+            "false",
+            "#authorize(#principal, #catalog, BROWSE)",
+            Map.of(METASTORE, UUID.randomUUID()),
+            Map.of(),
+            keyMapper);
+
+    assertThatThrownBy(
+            () ->
+                catalogFilter.filter(
+                    CATALOG,
+                    new ArrayList<>(List.of(catalog)),
+                    item -> {
+                      throw projectionFailure;
+                    }))
+        .isInstanceOfSatisfying(
+            BaseException.class,
+            error -> assertThat(error.getErrorCode()).isEqualTo(ErrorCode.DATA_LOSS))
+        .hasMessage("Failed to authorize list items")
+        .hasCause(projectionFailure);
+
+    RegisteredModelInfo model =
+        new RegisteredModelInfo()
+            .id(UUID.randomUUID().toString())
+            .catalogName("catalog")
+            .schemaName("schema");
+    BaseException keyMapperFailure =
+        new BaseException(ErrorCode.DATA_LOSS, "corrupt key store state");
+    when(keyMapper.mapResourceKeys(
+            Map.of(CATALOG, model.getCatalogName(), SCHEMA, model.getSchemaName())))
+        .thenThrow(keyMapperFailure);
+    ResultFilter modelFilter =
+        new ResultFilter(
+            new UnityAccessEvaluator(authorizer, true),
+            principal,
+            "#authorize(#principal, #registered_model, OWNER)",
+            "",
+            Map.of(),
+            Map.of(),
+            keyMapper);
+
+    assertThatThrownBy(() -> modelFilter.filter(REGISTERED_MODEL, new ArrayList<>(List.of(model))))
+        .isInstanceOfSatisfying(
+            BaseException.class,
+            error -> assertThat(error.getErrorCode()).isEqualTo(ErrorCode.DATA_LOSS))
+        .hasMessage("Failed to authorize list items")
+        .hasCause(keyMapperFailure);
+  }
+
+  @Test
+  void listFilteringPreservesUnavailableError() throws Exception {
+    UnityCatalogAuthorizer authorizer = mock(UnityCatalogAuthorizer.class);
+    KeyMapper keyMapper = mock(KeyMapper.class);
+    UUID principal = UUID.randomUUID();
+    UUID catalogId = UUID.randomUUID();
+    CatalogInfo catalog = new CatalogInfo().name("catalog").id(catalogId.toString());
+    BaseException opaFailure =
+        new BaseException(
+            ErrorCode.UNAVAILABLE, "Could not get an authorization decision from OPA");
+    when(authorizer.authorize(principal, CATALOG, catalogId, OWNER)).thenThrow(opaFailure);
+    ResultFilter catalogFilter =
+        new ResultFilter(
+            new UnityAccessEvaluator(authorizer, true),
+            principal,
+            "#authorize(#principal, #catalog, OWNER)",
+            "",
+            Map.of(METASTORE, UUID.randomUUID()),
+            Map.of(),
+            keyMapper);
+
+    assertThatThrownBy(() -> catalogFilter.filter(CATALOG, new ArrayList<>(List.of(catalog))))
+        .isSameAs(opaFailure)
+        .hasMessage("Could not get an authorization decision from OPA");
+
+    RegisteredModelInfo model =
+        new RegisteredModelInfo()
+            .id(UUID.randomUUID().toString())
+            .catalogName("catalog")
+            .schemaName("schema");
+    BaseException parentLookupFailure =
+        new BaseException(ErrorCode.UNAVAILABLE, "OPA returned HTTP 503");
+    when(keyMapper.mapResourceKeys(
+            Map.of(CATALOG, model.getCatalogName(), SCHEMA, model.getSchemaName())))
+        .thenThrow(parentLookupFailure);
+    ResultFilter modelFilter =
+        new ResultFilter(
+            new UnityAccessEvaluator(authorizer, true),
+            principal,
+            "#authorize(#principal, #registered_model, OWNER)",
+            "",
+            Map.of(),
+            Map.of(),
+            keyMapper);
+
+    assertThatThrownBy(() -> modelFilter.filter(REGISTERED_MODEL, new ArrayList<>(List.of(model))))
+        .isSameAs(parentLookupFailure)
+        .hasMessage("OPA returned HTTP 503");
+  }
+
+  @Test
+  void listFilteringRemovesItemsOnClientError() throws Exception {
+    UnityCatalogAuthorizer authorizer = mock(UnityCatalogAuthorizer.class);
+    KeyMapper keyMapper = mock(KeyMapper.class);
+    UUID principal = UUID.randomUUID();
+    UUID missingId = UUID.randomUUID();
+    UUID allowedId = UUID.randomUUID();
+    CatalogInfo missing = new CatalogInfo().name("missing").id(missingId.toString());
+    CatalogInfo allowed = new CatalogInfo().name("allowed").id(allowedId.toString());
+    when(authorizer.authorize(principal, CATALOG, missingId, OWNER))
+        .thenThrow(new BaseException(ErrorCode.NOT_FOUND, "catalog missing"));
+    when(authorizer.authorize(principal, CATALOG, allowedId, OWNER)).thenReturn(true);
+    ResultFilter catalogFilter =
+        new ResultFilter(
+            new UnityAccessEvaluator(authorizer, true),
+            principal,
+            "#authorize(#principal, #catalog, OWNER)",
+            "",
+            Map.of(METASTORE, UUID.randomUUID()),
+            Map.of(),
+            keyMapper);
+
+    List<CatalogInfo> catalogs = new ArrayList<>(List.of(missing, allowed));
+    catalogFilter.filter(CATALOG, catalogs);
+    assertThat(catalogs).containsExactly(allowed);
+
+    UUID missingModelId = UUID.randomUUID();
+    UUID allowedModelId = UUID.randomUUID();
+    UUID resolvedCatalogId = UUID.randomUUID();
+    UUID resolvedSchemaId = UUID.randomUUID();
+    RegisteredModelInfo missingParentModel =
+        new RegisteredModelInfo()
+            .id(missingModelId.toString())
+            .catalogName("catalog")
+            .schemaName("missing_schema");
+    RegisteredModelInfo allowedModel =
+        new RegisteredModelInfo()
+            .id(allowedModelId.toString())
+            .catalogName("catalog")
+            .schemaName("allowed_schema");
+    when(keyMapper.mapResourceKeys(Map.of(CATALOG, "catalog", SCHEMA, "missing_schema")))
+        .thenThrow(new BaseException(ErrorCode.NOT_FOUND, "schema missing"));
+    when(keyMapper.mapResourceKeys(Map.of(CATALOG, "catalog", SCHEMA, "allowed_schema")))
+        .thenReturn(Map.of(CATALOG, resolvedCatalogId, SCHEMA, resolvedSchemaId));
+    when(authorizer.authorize(principal, REGISTERED_MODEL, allowedModelId, OWNER)).thenReturn(true);
+    ResultFilter modelFilter =
+        new ResultFilter(
+            new UnityAccessEvaluator(authorizer, true),
+            principal,
+            "#authorize(#principal, #registered_model, OWNER)",
+            "",
+            Map.of(),
+            Map.of(),
+            keyMapper);
+
+    List<RegisteredModelInfo> models = new ArrayList<>(List.of(missingParentModel, allowedModel));
+    modelFilter.filter(REGISTERED_MODEL, models);
+    assertThat(models).containsExactly(allowedModel);
+  }
 }
