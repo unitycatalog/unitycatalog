@@ -5,6 +5,7 @@ import static org.assertj.core.api.Assertions.assertThatCode;
 import static org.assertj.core.api.Assertions.assertThatExceptionOfType;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.assertj.core.api.Assertions.catchThrowable;
+import static org.assertj.core.api.Assertions.catchThrowableOfType;
 import static org.assertj.core.api.Assertions.fail;
 import static org.assertj.core.api.Assertions.tuple;
 import static org.mockito.AdditionalAnswers.delegatesTo;
@@ -735,6 +736,70 @@ public class OwnershipRepositoryTest {
   }
 
   @Test
+  void volumeTransferLosingToRenameKeepsOwnerAndPolicy() throws Exception {
+    UUID schemaId = UUID.randomUUID();
+    UUID volumeId = UUID.randomUUID();
+    sessionFactory.inTransaction(
+        session -> {
+          session.persist(
+              SchemaInfoDAO.builder()
+                  .id(schemaId)
+                  .name("schema")
+                  .catalogId(resourceId)
+                  .owner(FIRST_OWNER)
+                  .createdAt(new Date())
+                  .build());
+          session.persist(
+              VolumeInfoDAO.builder()
+                  .id(volumeId)
+                  .name("target")
+                  .schemaId(schemaId)
+                  .owner(FIRST_OWNER)
+                  .createdAt(new Date())
+                  .storageLocation("s3://test-bucket/volume")
+                  .volumeType("EXTERNAL")
+                  .build());
+        });
+    authorizer.grantAuthorization(firstId, volumeId, Privileges.OWNER);
+
+    // The transfer takes the row lock by ID, so it waits behind the rename and then finds the
+    // volume gone under its old name; the whole transaction, policy change included, rolls back.
+    BaseException e =
+        catchThrowableOfType(
+            BaseException.class,
+            () ->
+                database.runBlockedByHeldWrite(
+                    held ->
+                        TestDatabase.setColumn(
+                            held, VolumeInfoDAO.class, volumeId, "name", "renamed"),
+                    () -> {
+                      try (SafeCloseable ignored =
+                          ServiceRequestContext.of(HttpRequest.of(HttpMethod.PATCH, "/")).push()) {
+                        return repositories
+                            .getVolumeRepository()
+                            .updateVolume(
+                                CATALOG + ".schema.target",
+                                new UpdateVolumeRequestContent().owner(SECOND_OWNER));
+                      }
+                    }));
+
+    assertThat(e).isNotNull();
+    assertThat(e.getErrorCode()).isEqualTo(ErrorCode.NOT_FOUND);
+    String storedOwner =
+        sessionFactory.fromSession(
+            session ->
+                session
+                    .createSelectionQuery(
+                        "select owner from VolumeInfoDAO where id = :id", String.class)
+                    .setParameter("id", volumeId)
+                    .getSingleResult());
+    assertThat(storedOwner).isEqualTo(FIRST_OWNER);
+    authorizer.reloadAuthorizations();
+    assertThat(authorizer.listAuthorizations(firstId, volumeId)).containsExactly(Privileges.OWNER);
+    assertThat(authorizer.listAuthorizations(secondId, volumeId)).isEmpty();
+  }
+
+  @Test
   void functionTransferKeepsProperties() {
     UUID schemaId = UUID.randomUUID();
     UUID functionId = UUID.randomUUID();
@@ -877,6 +942,63 @@ public class OwnershipRepositoryTest {
         .isEqualTo("concurrent metadata");
   }
 
+  @ParameterizedTest
+  @EnumSource(OwnedSecurable.class)
+  void transferWritesOwnerAndPolicy(OwnedSecurable securable) {
+    UUID id = securable.create(sessionFactory, resourceId);
+    authorizer.grantAuthorization(firstId, id, Privileges.OWNER);
+
+    securable.update(repositories, sessionFactory, SECOND_OWNER, "changed");
+    assertTransferred(securable, id, secondId, SECOND_OWNER, "changed");
+
+    securable.update(repositories, sessionFactory, THIRD_OWNER, /* comment= */ null);
+    assertTransferred(securable, id, thirdId, THIRD_OWNER, "changed");
+  }
+
+  @ParameterizedTest
+  @EnumSource(OwnedSecurable.class)
+  void transferWritesOwnerWhenTheLockReadCannotFlush(OwnedSecurable securable) {
+    UUID id = securable.create(sessionFactory, resourceId);
+    authorizer.grantAuthorization(firstId, id, Privileges.OWNER);
+
+    securable.update(repositories, commitFlushSessionFactory(), SECOND_OWNER, "changed");
+
+    assertTransferred(securable, id, secondId, SECOND_OWNER, "changed");
+  }
+
+  /**
+   * A session factory on the test database whose sessions flush only at commit, so a query does not
+   * flush pending changes first: a lock read then refreshes the row without them, and only what the
+   * update writes itself is stored.
+   */
+  private SessionFactory commitFlushSessionFactory() {
+    Properties commitFlush = database.hibernateProperties();
+    commitFlush.setProperty("org.hibernate.flushMode", "COMMIT");
+    return database.openHibernateConfigurator(commitFlush).getSessionFactory();
+  }
+
+  /** The stored owner and comment of {@code id}, and its only OWNER grant, after a transfer. */
+  private void assertTransferred(
+      OwnedSecurable securable, UUID id, UUID ownerId, String owner, String comment) {
+    Object[] stored =
+        sessionFactory.fromSession(
+            session ->
+                session
+                    .createSelectionQuery(
+                        "select owner, comment from "
+                            + securable.type.getSimpleName()
+                            + " where id = :id",
+                        Object[].class)
+                    .setParameter("id", id)
+                    .getSingleResult());
+    assertThat(stored).containsExactly(owner, comment);
+    authorizer.reloadAuthorizations();
+    for (UUID principal : List.of(firstId, secondId, thirdId)) {
+      assertThat(authorizer.listAuthorizations(principal, id))
+          .isEqualTo(principal.equals(ownerId) ? List.of(Privileges.OWNER) : List.of());
+    }
+  }
+
   private void assertOwnership(String email, UUID principal) {
     assertThat(repositories.getCatalogRepository().getCatalog(CATALOG).getOwner()).isEqualTo(email);
     for (UUID id : List.of(firstId, secondId, thirdId)) {
@@ -895,5 +1017,112 @@ public class OwnershipRepositoryTest {
                   .getResultList())
           .containsExactly(principal.toString());
     }
+  }
+
+  /** A securable whose update transfers its owner, in the catalog the test sets up. */
+  enum OwnedSecurable {
+    CATALOG(CatalogInfoDAO.class) {
+      @Override
+      UUID create(SessionFactory sessionFactory, UUID catalogId) {
+        UUID id = UUID.randomUUID();
+        sessionFactory.inTransaction(
+            session ->
+                session.persist(
+                    CatalogInfoDAO.builder()
+                        .id(id)
+                        .name("owned")
+                        .owner(FIRST_OWNER)
+                        .comment("original")
+                        .createdAt(new Date())
+                        .build()));
+        return id;
+      }
+
+      @Override
+      void update(
+          Repositories repositories, SessionFactory sessionFactory, String owner, String comment) {
+        new CatalogRepository(repositories, sessionFactory)
+            .updateCatalog("owned", new UpdateCatalog().owner(owner).comment(comment));
+      }
+    },
+    SCHEMA(SchemaInfoDAO.class) {
+      @Override
+      UUID create(SessionFactory sessionFactory, UUID catalogId) {
+        UUID id = UUID.randomUUID();
+        sessionFactory.inTransaction(
+            session ->
+                session.persist(
+                    SchemaInfoDAO.builder()
+                        .id(id)
+                        .name("owned")
+                        .catalogId(catalogId)
+                        .owner(FIRST_OWNER)
+                        .comment("original")
+                        .createdAt(new Date())
+                        .build()));
+        return id;
+      }
+
+      @Override
+      void update(
+          Repositories repositories, SessionFactory sessionFactory, String owner, String comment) {
+        new SchemaRepository(repositories, sessionFactory)
+            .updateSchema(
+                OwnershipRepositoryTest.CATALOG + ".owned",
+                new UpdateSchema().owner(owner).comment(comment));
+      }
+    },
+    VOLUME(VolumeInfoDAO.class) {
+      @Override
+      UUID create(SessionFactory sessionFactory, UUID catalogId) {
+        UUID schemaId = UUID.randomUUID();
+        UUID id = UUID.randomUUID();
+        sessionFactory.inTransaction(
+            session -> {
+              session.persist(
+                  SchemaInfoDAO.builder()
+                      .id(schemaId)
+                      .name("volume_parent")
+                      .catalogId(catalogId)
+                      .owner(FIRST_OWNER)
+                      .createdAt(new Date())
+                      .build());
+              session.persist(
+                  VolumeInfoDAO.builder()
+                      .id(id)
+                      .name("owned")
+                      .schemaId(schemaId)
+                      .owner(FIRST_OWNER)
+                      .comment("original")
+                      .createdAt(new Date())
+                      .storageLocation("s3://test-bucket/volume")
+                      .volumeType("EXTERNAL")
+                      .build());
+            });
+        return id;
+      }
+
+      @Override
+      void update(
+          Repositories repositories, SessionFactory sessionFactory, String owner, String comment) {
+        new VolumeRepository(repositories, sessionFactory)
+            .updateVolume(
+                OwnershipRepositoryTest.CATALOG + ".volume_parent.owned",
+                new UpdateVolumeRequestContent().owner(owner).comment(comment));
+      }
+    };
+
+    final Class<? extends IdentifiableDAO> type;
+
+    OwnedSecurable(Class<? extends IdentifiableDAO> type) {
+      this.type = type;
+    }
+
+    /** Stores a new securable owned by {@code FIRST_OWNER} with comment "original". */
+    abstract UUID create(SessionFactory sessionFactory, UUID catalogId);
+
+    /** Updates the securable through its repository on {@code sessionFactory}. */
+    abstract void update(
+        Repositories repositories, SessionFactory sessionFactory, String owner, String comment);
   }
 }
