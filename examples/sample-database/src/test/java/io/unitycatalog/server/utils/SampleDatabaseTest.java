@@ -181,7 +181,10 @@ public class SampleDatabaseTest {
     } finally {
       System.setOut(out);
     }
-    return exitCode[0] == -128 && !parser.isCheckSchema() && !parser.isUpgradeSchema();
+    return exitCode[0] == -128
+        && !parser.isCheckSchema()
+        && !parser.isUpgradeSchema()
+        && !parser.isFixDuplicates();
   }
 
   // Every spelling the option parser takes for a command line, started in a source checkout with
@@ -206,6 +209,8 @@ public class SampleDatabaseTest {
         "--che",
         "-c",
         "--upgrade-schema",
+        "--fix-duplicates",
+        "--fix",
         "-v",
         "--help",
         "-he",
@@ -293,6 +298,7 @@ public class SampleDatabaseTest {
             "null/obs-port",
             "null/check-schema",
             "null/upgrade-schema",
+            "null/fix-duplicates",
             "v/version",
             "h/help");
   }
