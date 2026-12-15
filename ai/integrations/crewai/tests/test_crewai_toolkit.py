@@ -4,6 +4,8 @@ import os
 from unittest import mock
 
 import pytest
+from crewai.tools.tool_calling import ToolCalling
+from crewai.tools.tool_usage import ToolUsage
 from databricks.sdk.service.catalog import (
     ColumnTypeName,
     FunctionInfo,
@@ -398,3 +400,44 @@ def test_tool_rejects_missing_argument_without_default(function_info):
     assert isinstance(cause, ValidationError)
     assert [(e["type"], e["loc"]) for e in cause.errors()] == [("missing", ("a",))]
     client.execute_function.assert_not_called()
+
+
+@pytest.mark.parametrize("use_async", [False, True])
+@pytest.mark.parametrize(
+    ("function_info", "arguments"),
+    [
+        (
+            generate_function_info_with_params({"a": ("int", "integer"), "b": ("int", "integer")}),
+            {"a": 1, "b": 2},
+        ),
+        (
+            generate_function_info_with_params_oss(
+                {"a": ("int", "integer"), "b": ("int", "integer")}
+            ),
+            {"a": 1, "b": 2},
+        ),
+        (generate_function_info_with_params({}), {}),
+    ],
+    ids=["databricks", "oss", "no_params"],
+)
+@pytest.mark.asyncio
+async def test_agent_tool_call_ignores_crewai_security_context(
+    function_info, arguments, use_async, monkeypatch
+):
+    monkeypatch.setenv("CREWAI_DISABLE_TELEMETRY", "true")
+    client = mock.create_autospec(BaseFunctionClient, instance=True)
+    client.get_function.return_value = function_info
+    client.to_dict.return_value = {}
+    client.execute_function.return_value = FunctionExecutionResult(format="SCALAR", value="3")
+    toolkit = UCFunctionToolkit(function_names=[function_info.full_name], client=client)
+    tool = toolkit.tools[0].to_structured_tool()
+    tool_usage = ToolUsage(tools_handler=None, tools=[tool], task=None, function_calling_llm=None)
+    calling = ToolCalling(tool_name=tool.name, arguments=arguments)
+
+    if use_async:
+        result = await tool_usage.ause(calling, "")
+    else:
+        result = tool_usage.use(calling, "")
+
+    assert json.loads(result) == {"format": "SCALAR", "value": "3"}
+    assert client.execute_function.call_args.kwargs["parameters"] == arguments
