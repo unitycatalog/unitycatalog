@@ -61,11 +61,11 @@ public final class DeltaPropertyMapper {
    * from {@code protocol}, {@code domain-metadata} and {@code last-commit-timestamp-ms}.
    *
    * <p>Client-sent synthetic keys ({@link UcManagedDeltaContract#isSyntheticPropertyKey}) are
-   * dropped, not persisted: the server derives them only from the structured request fields, so a
-   * stray client entry can neither override a projection nor store a key with no source (e.g. an
-   * unlisted {@code delta.feature.<name>} or a {@code clusteringColumns} without clustering domain
-   * metadata). Other client properties (e.g. {@code delta.rowTracking.materializedRowIdColumnName})
-   * flow through untouched.
+   * dropped, not persisted: the server sets them itself, from the structured request fields and its
+   * commit bookkeeping, so a stray client entry can neither override a projection nor store a key
+   * with no source (e.g. an unlisted {@code delta.feature.<name>} or a {@code clusteringColumns}
+   * without clustering domain metadata). Other client properties (e.g. {@code
+   * delta.rowTracking.materializedRowIdColumnName}) flow through untouched.
    */
   public static Map<String, String> buildStoredProperties(DeltaCreateTableRequest req) {
     Map<String, String> merged = new HashMap<>();
