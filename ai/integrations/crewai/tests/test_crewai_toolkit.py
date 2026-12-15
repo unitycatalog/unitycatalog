@@ -1,3 +1,4 @@
+import asyncio
 import base64
 import json
 import os
@@ -6,6 +7,7 @@ from unittest import mock
 import pytest
 from crewai.tools.tool_calling import ToolCalling
 from crewai.tools.tool_usage import ToolUsage
+from crewai.utilities.agent_utils import convert_tools_to_openai_schema
 from databricks.sdk.service.catalog import (
     ColumnTypeName,
     FunctionInfo,
@@ -402,6 +404,15 @@ def test_tool_rejects_missing_argument_without_default(function_info):
     client.execute_function.assert_not_called()
 
 
+def make_tool(function_info):
+    client = mock.create_autospec(BaseFunctionClient, instance=True)
+    client.get_function.return_value = function_info
+    client.to_dict.return_value = {}
+    client.execute_function.return_value = FunctionExecutionResult(format="SCALAR", value="3")
+    toolkit = UCFunctionToolkit(function_names=[function_info.full_name], client=client)
+    return client, toolkit.tools[0]
+
+
 @pytest.mark.parametrize("use_async", [False, True])
 @pytest.mark.parametrize(
     ("function_info", "arguments"),
@@ -417,27 +428,35 @@ def test_tool_rejects_missing_argument_without_default(function_info):
             {"a": 1, "b": 2},
         ),
         (generate_function_info_with_params({}), {}),
+        (
+            generate_function_info_with_params({"security_context": ("string", "string")}),
+            {"security_context": "abc"},
+        ),
     ],
-    ids=["databricks", "oss", "no_params"],
+    ids=["databricks", "oss", "no_params", "security_context_param"],
 )
-@pytest.mark.asyncio
-async def test_agent_tool_call_ignores_crewai_security_context(
-    function_info, arguments, use_async, monkeypatch
-):
-    monkeypatch.setenv("CREWAI_DISABLE_TELEMETRY", "true")
-    client = mock.create_autospec(BaseFunctionClient, instance=True)
-    client.get_function.return_value = function_info
-    client.to_dict.return_value = {}
-    client.execute_function.return_value = FunctionExecutionResult(format="SCALAR", value="3")
-    toolkit = UCFunctionToolkit(function_names=[function_info.full_name], client=client)
-    tool = toolkit.tools[0].to_structured_tool()
+def test_tool_usage_call_ignores_crewai_security_context(function_info, arguments, use_async):
+    client, crewai_tool = make_tool(function_info)
+    tool = crewai_tool.to_structured_tool()
     tool_usage = ToolUsage(tools_handler=None, tools=[tool], task=None, function_calling_llm=None)
     calling = ToolCalling(tool_name=tool.name, arguments=arguments)
 
-    if use_async:
-        result = await tool_usage.ause(calling, "")
-    else:
-        result = tool_usage.use(calling, "")
+    result = asyncio.run(tool_usage.ause(calling, "")) if use_async else tool_usage.use(calling, "")
 
     assert json.loads(result) == {"format": "SCALAR", "value": "3"}
     assert client.execute_function.call_args.kwargs["parameters"] == arguments
+
+
+def test_native_tool_call_rejects_unknown_argument():
+    client, tool = make_tool(
+        generate_function_info_with_params({"a": ("int", "integer"), "b": ("int", "integer")})
+    )
+    _, available_functions = convert_tools_to_openai_schema([tool])
+    (run_tool,) = available_functions.values()
+
+    with pytest.raises(ValueError) as exc_info:
+        run_tool(a=1, b=2, c=3)
+
+    errors = exc_info.value.__cause__.errors()
+    assert [(e["type"], e["loc"]) for e in errors] == [("extra_forbidden", ("c",))]
+    client.execute_function.assert_not_called()

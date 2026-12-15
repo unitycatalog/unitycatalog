@@ -2,7 +2,7 @@ import importlib
 import logging
 from typing import Any, Callable, Dict, List, Optional
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, create_model, model_validator
 
 from unitycatalog.ai.core.base import BaseFunctionClient
 from unitycatalog.ai.core.utils.client_utils import validate_or_set_default_client
@@ -22,6 +22,13 @@ else:
     CrewAIBaseTool = importlib.import_module("crewai_tools").BaseTool
 
 _logger = logging.getLogger(__name__)
+
+
+def _drop_crewai_security_context(cls: type[BaseModel], data: Any) -> Any:
+    # CrewAI's ToolUsage adds this argument to tool calls that it runs, such as ReAct agent calls.
+    if isinstance(data, dict) and "security_context" not in cls.model_fields:
+        return {key: value for key, value in data.items() if key != "security_context"}
+    return data
 
 
 class UnityCatalogTool(CrewAIBaseTool):
@@ -172,11 +179,15 @@ class UCFunctionToolkit(BaseModel):
             return result.to_json()
 
         generated_model = generate_function_input_params_schema(function_info).pydantic_model
-        # CrewAI agents add a `security_context` argument to every tool call.
-        args_schema = type(
+        args_schema = create_model(
             generated_model.__name__,
-            (generated_model,),
-            {"model_config": ConfigDict(extra="ignore")},
+            __base__=generated_model,
+            __module__=__name__,
+            __validators__={
+                "drop_crewai_security_context": model_validator(mode="before")(
+                    _drop_crewai_security_context
+                )
+            },
         )
 
         return UnityCatalogTool(
