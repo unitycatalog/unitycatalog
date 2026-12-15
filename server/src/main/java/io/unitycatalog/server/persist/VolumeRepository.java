@@ -151,10 +151,11 @@ public class VolumeRepository {
   }
 
   public VolumeInfo getVolumeById(String volumeId) {
+    UUID volumeUuid = UUID.fromString(volumeId);
     return TransactionManager.executeWithTransaction(
         sessionFactory,
         session -> {
-          VolumeInfoDAO volumeInfoDAO = session.get(VolumeInfoDAO.class, UUID.fromString(volumeId));
+          VolumeInfoDAO volumeInfoDAO = session.get(VolumeInfoDAO.class, volumeUuid);
           if (volumeInfoDAO == null) {
             throw new BaseException(ErrorCode.NOT_FOUND, "Volume not found: " + volumeId);
           }

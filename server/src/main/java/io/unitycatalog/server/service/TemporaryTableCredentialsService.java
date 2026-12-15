@@ -19,6 +19,7 @@ import io.unitycatalog.server.service.credential.CredentialContext;
 import io.unitycatalog.server.service.credential.CredentialUse;
 import io.unitycatalog.server.service.credential.StorageCredentialVendor;
 import io.unitycatalog.server.utils.ServerProperties;
+import io.unitycatalog.server.utils.ValidationUtils;
 import java.util.Collections;
 import java.util.Set;
 import java.util.UUID;
@@ -42,7 +43,12 @@ public class TemporaryTableCredentialsService implements UnityCatalogRestService
   public HttpResponse generateTemporaryTableCredential(
       @AuthorizeResourceKey(value = TABLE, key = "table_id") @AuthorizeKey(key = "operation")
           GenerateTemporaryTableCredential generateTemporaryTableCredential) {
-    String tableId = generateTemporaryTableCredential.getTableId();
+    String tableId =
+        ValidationUtils.checkNotNull(
+            generateTemporaryTableCredential.getTableId(), "Table ID is required.");
+    TableOperation operation =
+        ValidationUtils.checkNotNull(
+            generateTemporaryTableCredential.getOperation(), "operation is required.");
     TableStorageLocationInfo info =
         tableRepository.getStorageLocationForTableOrStagingTable(UUID.fromString(tableId));
     serverProperties.checkDeltaApiOnlyForManagedTable(
@@ -51,9 +57,7 @@ public class TemporaryTableCredentialsService implements UnityCatalogRestService
             + " (or /delta/v1/staging-tables/{table_id}/credentials for unfinalized staging)");
     return HttpResponse.ofJson(
         storageCredentialVendor.vendCredential(
-            info.url(),
-            tableOperationToPrivileges(generateTemporaryTableCredential.getOperation()),
-            CredentialUse.CLIENT));
+            info.url(), tableOperationToPrivileges(operation), CredentialUse.CLIENT));
   }
 
   private Set<CredentialContext.Privilege> tableOperationToPrivileges(

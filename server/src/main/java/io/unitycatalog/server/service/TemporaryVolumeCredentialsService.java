@@ -10,8 +10,6 @@ import io.unitycatalog.server.auth.AuthorizeExpressions;
 import io.unitycatalog.server.auth.annotation.AuthorizeExpression;
 import io.unitycatalog.server.auth.annotation.AuthorizeKey;
 import io.unitycatalog.server.auth.annotation.AuthorizeResourceKey;
-import io.unitycatalog.server.exception.BaseException;
-import io.unitycatalog.server.exception.ErrorCode;
 import io.unitycatalog.server.model.GenerateTemporaryVolumeCredential;
 import io.unitycatalog.server.model.VolumeInfo;
 import io.unitycatalog.server.model.VolumeOperation;
@@ -21,6 +19,7 @@ import io.unitycatalog.server.service.credential.CredentialContext;
 import io.unitycatalog.server.service.credential.CredentialUse;
 import io.unitycatalog.server.service.credential.StorageCredentialVendor;
 import io.unitycatalog.server.utils.NormalizedURL;
+import io.unitycatalog.server.utils.ValidationUtils;
 import java.util.Collections;
 import java.util.Set;
 
@@ -40,14 +39,16 @@ public class TemporaryVolumeCredentialsService implements UnityCatalogRestServic
       @AuthorizeResourceKey(value = VOLUME, key = "volume_id") @AuthorizeKey(key = "operation")
           GenerateTemporaryVolumeCredential generateTemporaryVolumeCredential) {
     String volumeId = generateTemporaryVolumeCredential.getVolumeId();
-    if (volumeId.isEmpty()) {
-      throw new BaseException(ErrorCode.INVALID_ARGUMENT, "Volume ID is required.");
-    }
+    ValidationUtils.checkArgument(
+        volumeId != null && !volumeId.isEmpty(), "Volume ID is required.");
+    VolumeOperation operation =
+        ValidationUtils.checkNotNull(
+            generateTemporaryVolumeCredential.getOperation(), "operation is required.");
     VolumeInfo volumeInfo = volumeRepository.getVolumeById(volumeId);
     return HttpResponse.ofJson(
         storageCredentialVendor.vendCredential(
             NormalizedURL.from(volumeInfo.getStorageLocation()),
-            volumeOperationToPrivileges(generateTemporaryVolumeCredential.getOperation()),
+            volumeOperationToPrivileges(operation),
             CredentialUse.CLIENT));
   }
 
