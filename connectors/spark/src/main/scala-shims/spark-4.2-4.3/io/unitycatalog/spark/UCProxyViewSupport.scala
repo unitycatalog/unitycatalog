@@ -180,10 +180,12 @@ trait UCProxyViewSupport extends RelationCatalog { self: UCProxy =>
     // none to derive, and a plain view's may name a dropped source table.
     // The same query text under another schema names other tables, so compare the lineage sent
     // (Spark's, or derived from the query text) with the stored one. Null means it could not be
-    // derived, and then the stored lineage stays.
+    // derived, and then the stored lineage stays. So does none: a view created without lineage
+    // has nothing to compare with.
     val definitionChanged = ct.getViewDefinition != existing.getViewDefinition
-    val dependenciesChanged = ct.getViewDependencies != null &&
-      dependencyNames(ct.getViewDependencies) != dependencyNames(existing.getViewDependencies)
+    val storedDependencies = dependencyNames(existing.getViewDependencies)
+    val dependenciesChanged = ct.getViewDependencies != null && storedDependencies.nonEmpty &&
+      dependencyNames(ct.getViewDependencies) != storedDependencies
     if (definitionChanged || dependenciesChanged) {
       update.viewDefinition(ct.getViewDefinition).viewDependencies(ct.getViewDependencies)
     }

@@ -205,9 +205,9 @@ public class TableService extends AuthorizedService implements UnityCatalogRestS
 
   /**
    * Transfers ownership, renames a table within its schema, and updates a view's definition,
-   * dependencies, columns, comment and properties. A metastore admin can make any
-   * update. Otherwise a rename needs {@link AuthorizeExpressions#RENAME_TABLE} and other updates
-   * need {@link AuthorizeExpressions#DELETE_TABLE}.
+   * dependencies, columns, comment and properties. A metastore admin can make any update. Otherwise
+   * a rename needs {@link AuthorizeExpressions#RENAME_TABLE} and other updates need {@link
+   * AuthorizeExpressions#DELETE_TABLE}.
    */
   @Patch("/{full_name}")
   @AuthorizeExpression(

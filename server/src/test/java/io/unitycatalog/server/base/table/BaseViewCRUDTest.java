@@ -46,6 +46,9 @@ public abstract class BaseViewCRUDTest extends BaseTableCRUDTestEnv {
   protected static final String VIEW_NAME = "uc_test_view";
   protected static final String VIEW_FULL_NAME =
       TestUtils.CATALOG_NAME + "." + TestUtils.SCHEMA_NAME + "." + VIEW_NAME;
+  private static final String RENAMED_VIEW_NAME = "uc_test_view_renamed";
+  private static final String RENAMED_VIEW_FULL_NAME =
+      TestUtils.CATALOG_NAME + "." + TestUtils.SCHEMA_NAME + "." + RENAMED_VIEW_NAME;
   protected static final String SOURCE_TABLE_FULL_NAME =
       TestUtils.CATALOG_NAME + "." + TestUtils.SCHEMA_NAME + ".source_events";
 
@@ -121,6 +124,29 @@ public abstract class BaseViewCRUDTest extends BaseTableCRUDTestEnv {
         .extracting(dep -> dep.getTable().getTableFullName())
         .containsExactly(replacementDependency);
     assertThat(tableOperations.getTable(VIEW_FULL_NAME)).isEqualTo(updated);
+  }
+
+  @Test
+  public void testUpdateViewRenamesAndReplacesDefinitionTogether() throws Exception {
+    createSourceTable();
+    TableInfo created = tableOperations.createTable(validViewRequest());
+
+    TableInfo updated =
+        viewOperations.updateTable(
+            VIEW_FULL_NAME,
+            new UpdateTable()
+                .newName(RENAMED_VIEW_NAME)
+                .viewDefinition("SELECT 1")
+                .comment("renamed"));
+
+    assertThat(updated.getTableId()).isEqualTo(created.getTableId());
+    assertThat(updated.getName()).isEqualTo(RENAMED_VIEW_NAME);
+    assertThat(updated.getViewDefinition()).isEqualTo("SELECT 1");
+    assertThat(updated.getViewDependencies().getDependencies()).isEmpty();
+    assertThat(updated.getComment()).isEqualTo("renamed");
+    assertThat(tableOperations.getTable(RENAMED_VIEW_FULL_NAME)).isEqualTo(updated);
+    assertApiException(
+        () -> tableOperations.getTable(VIEW_FULL_NAME), ErrorCode.TABLE_NOT_FOUND, VIEW_NAME);
   }
 
   @Test
@@ -303,7 +329,22 @@ public abstract class BaseViewCRUDTest extends BaseTableCRUDTestEnv {
                 .viewDefinition("SELECT 1")
                 .viewDependencies(makeDependencyList(VIEW_FULL_NAME.toUpperCase())),
             ErrorCode.INVALID_ARGUMENT,
-            "view_dependencies must not reference the view itself"));
+            "view_dependencies must not reference the view itself"),
+        // A rename in the same request makes the new name the view's own.
+        Arguments.of(
+            "dependency on its new name",
+            new UpdateTable()
+                .newName(RENAMED_VIEW_NAME)
+                .viewDependencies(makeDependencyList(RENAMED_VIEW_FULL_NAME)),
+            ErrorCode.INVALID_ARGUMENT,
+            "view_dependencies must not reference the view itself"),
+        Arguments.of(
+            "dependency on its old name",
+            new UpdateTable()
+                .newName(RENAMED_VIEW_NAME)
+                .viewDependencies(makeDependencyList(VIEW_FULL_NAME)),
+            ErrorCode.NOT_FOUND,
+            "View dependency table does not exist"));
   }
 
   @ParameterizedTest(name = "updateTable rejects view with {0} and leaves it unchanged")

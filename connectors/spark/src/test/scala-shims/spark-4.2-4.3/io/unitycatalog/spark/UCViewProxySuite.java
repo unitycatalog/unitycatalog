@@ -790,6 +790,33 @@ public class UCViewProxySuite {
         .containsExactly("test_catalog.test_schema.orders");
   }
 
+  /**
+   * A view created without lineage stores none, so a property-only change must not send the
+   * lineage derived from its unchanged query: the server would re-check it against tables that
+   * may have been dropped since.
+   */
+  @Test
+  public void testReplaceViewDoesNotSendDerivedLineageOverEmptyStoredLineage() throws Exception {
+    // Lineage is derived only with an active session.
+    SparkSession spark = SparkSession.builder().master("local[1]").getOrCreate();
+    try {
+      TableInfo existing = plainViewRow().viewDefinition("SELECT * FROM t").viewDependencies(null);
+      stubGetTable("v1", existing);
+      when(mockTablesApi.updateTable(eq("test_catalog.test_schema.v1"), any(UpdateTable.class)))
+          .thenReturn(existing);
+
+      proxyViews.replaceView(
+          Identifier.of(NAMESPACE, "v1"),
+          plainViewBuilder().withQueryText("SELECT * FROM t").build());
+
+      UpdateTable update = captureUpdate("v1");
+      assertThat(update.getViewDefinition()).isNull();
+      assertThat(update.getViewDependencies()).isNull();
+    } finally {
+      spark.stop();
+    }
+  }
+
   /** A metric view with {@link #metricViewRow()}'s definition that depends on {@code table}. */
   private static View metricViewDependingOn(String table) {
     return new View.Builder()

@@ -1644,7 +1644,10 @@ public class TableRepository {
         && !(value instanceof Collection<?> collection && collection.isEmpty());
   }
 
-  /** Whether {@code update} sets a view field: definition, dependencies, columns, comment, properties. */
+  /**
+   * Whether {@code update} sets a view field: definition, dependencies, columns, comment,
+   * properties.
+   */
   public static boolean isViewUpdate(UpdateTable update) {
     return Stream.of(
             update.getViewDefinition(),
