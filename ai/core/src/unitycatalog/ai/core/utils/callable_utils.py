@@ -263,8 +263,9 @@ def _bound_names(statement: ast.stmt) -> set[str]:
 def _local_names(statements: list[ast.stmt]) -> set[str]:
     """
     Returns the names that a function body with `statements` makes local: those it binds,
-    including `except` clause names, annotation targets without a value and `del` targets,
-    minus those it declares `global` or `nonlocal`.
+    including `except` clause names, annotation targets without a value and `del` targets, and
+    those it declares `global` or `nonlocal`. A helper annotation that reads a declared name
+    before the declaration is a SyntaxError, so it has to be quoted too.
     """
     names = set()
     declared = set()
@@ -286,7 +287,7 @@ def _local_names(statements: list[ast.stmt]) -> set[str]:
             names |= _walrus_names(node)
         else:
             nodes += ast.iter_child_nodes(node)
-    return names - declared
+    return names | declared
 
 
 def _stored_names(target: Optional[ast.expr]) -> set[str]:

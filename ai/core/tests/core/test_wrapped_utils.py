@@ -910,7 +910,8 @@ def declares_list_global(values: list) -> int:
     return list_length(values)
 
 
-def test_built_in_names_that_the_primary_declares_global_are_not_quoted():
+def test_built_in_names_that_the_primary_declares_global_are_quoted():
     body = generate_wrapped_function_info(declares_list_global, [list_length]).routine_definition
 
-    assert "def list_length(values: list[int]) -> int:" in body
+    assert "def list_length(values: 'list[int]') -> int:" in body
+    assert _run_stored_bodies(declares_list_global, [list_length], [1, 2]) == [2, 2]
