@@ -9,9 +9,9 @@ features may move in/out of milestones pending available resources, priorities, 
 
 0.9 focuses on interoperability across engines and storage environments, with consistent identity and access management.
 
-### 1.0: Production operation and upgrades
+### 1.0: Governance and Administration
 
-1.0 focuses on reliable production operation and predictable upgrades.
+For 1.0, we plan to add tenant isolation and per-tenant configuration. We also plan to add row filters and column masks so data owners can set fine-grained access controls.
 
 ### 1.0+
 
