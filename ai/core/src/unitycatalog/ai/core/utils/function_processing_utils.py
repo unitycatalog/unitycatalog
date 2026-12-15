@@ -88,10 +88,9 @@ def uc_type_json_to_pydantic_type(
             key_type = uc_type_json["keyType"]
             if key_type != "string":
                 raise TypeError(f"Only support STRING key type for MAP but got {key_type}.")
-            value_pydantic_type = uc_type_json_to_pydantic_type(
-                uc_type_json["valueType"], strict=strict
-            )
-            strict = strict and value_pydantic_type.strict
+            value_pydantic_type = uc_type_json_to_pydantic_type(uc_type_json["valueType"])
+            # OpenAI strict mode needs additionalProperties false, which rules out free-form keys.
+            strict = False
             value_type = value_pydantic_type.pydantic_type
             if uc_type_json["valueContainsNull"]:
                 value_type = Optional[value_type]
