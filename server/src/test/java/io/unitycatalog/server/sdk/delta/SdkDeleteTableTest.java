@@ -38,6 +38,7 @@ import org.hibernate.Session;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.EnumSource;
 
 /**
@@ -169,14 +170,13 @@ public class SdkDeleteTableTest extends BaseServerTest {
 
   /**
    * A commit that replaces the table's column and property rows while the drop waits for the table
-   * lock (as Iceberg and Delta commits do) must not make the drop fail or leave rows behind.
+   * lock (as Iceberg and Delta commits do) must not make the drop fail or leave rows behind,
+   * whether the table is dropped directly or by a force drop of its schema.
    */
   @ParameterizedTest
-  @EnumSource(
-      value = TableType.class,
-      names = {"EXTERNAL", "MANAGED"})
-  public void dropWaitingBehindARewriteDeletesTheNewColumnsAndProperties(TableType type)
-      throws Exception {
+  @CsvSource({"EXTERNAL, false", "MANAGED, false", "EXTERNAL, true", "MANAGED, true"})
+  public void dropWaitingBehindARewriteDeletesTheNewColumnsAndProperties(
+      TableType type, boolean isForceSchemaDrop) throws Exception {
     TableInfo table =
         BaseTableCRUDTestEnv.createTestingTable(
             "tbl_drop_rewrite",
@@ -205,11 +205,15 @@ public class SdkDeleteTableTest extends BaseServerTest {
               .forEach(held::persist);
         },
         () -> {
-          assertThat(
-                  tablesApi
-                      .deleteTableWithHttpInfo(TestUtils.SCHEMA_FULL_NAME + ".tbl_drop_rewrite")
-                      .getStatusCode())
-              .isEqualTo(200);
+          if (isForceSchemaDrop) {
+            schemaOps.deleteSchema(TestUtils.SCHEMA_FULL_NAME, Optional.of(true));
+          } else {
+            assertThat(
+                    tablesApi
+                        .deleteTableWithHttpInfo(TestUtils.SCHEMA_FULL_NAME + ".tbl_drop_rewrite")
+                        .getStatusCode())
+                .isEqualTo(200);
+          }
           return null;
         });
     assertThat(columnRows(table.getTableId())).isZero();

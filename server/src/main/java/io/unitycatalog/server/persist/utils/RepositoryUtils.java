@@ -33,10 +33,10 @@ public class RepositoryUtils {
 
   /**
    * Acquires the table row lock shared by the Delta and Iceberg commit paths, so concurrent commits
-   * on the same table serialize; table deletion waits for them through {@link #lockByKey}. A
-   * lock-wait timeout or deadlock victim is reported as {@code lockContentionError} (rolling back
-   * only this transaction) rather than leaking the ORM exception; each caller passes the code whose
-   * client reaction is safe for it:
+   * on the same table serialize; table deletion and rename wait for them through {@link
+   * #lockByKey}. A lock-wait timeout or deadlock victim is reported as {@code lockContentionError}
+   * (rolling back only this transaction) rather than leaking the ORM exception; each caller passes
+   * the code whose client reaction is safe for it:
    *
    * <ul>
    *   <li><b>Delta</b> passes {@code COMMIT_STATE_UNKNOWN} (500). Failing to acquire the lock does
@@ -195,6 +195,36 @@ public class RepositoryUtils {
   }
 
   /**
+   * Sets the {@code set} attributes (and no others) on the {@code locked} row, identified by its id
+   * and {@code key}, then refreshes {@code locked}. Attribute names must be code constants.
+   *
+   * @throws BaseException {@code notFound} if no row matches
+   */
+  public static void updateByKey(
+      Session session,
+      UuidEntity locked,
+      Map<String, Object> key,
+      Map<String, Object> set,
+      Supplier<BaseException> notFound) {
+    String assignments =
+        set.keySet().stream().map(a -> a + " = :set_" + a).collect(Collectors.joining(", "));
+    MutationQuery update =
+        session.createMutationQuery(
+            "update "
+                + session.getEntityName(locked)
+                + " set "
+                + assignments
+                + " where "
+                + predicate(key));
+    bindKey(update, locked.getId(), key);
+    set.forEach((attribute, value) -> update.setParameter("set_" + attribute, value));
+    if (update.executeUpdate() == 0) {
+      throw notFound.get();
+    }
+    session.refresh(locked, LockMode.PESSIMISTIC_WRITE);
+  }
+
+  /**
    * Re-reads {@code entity} with a locking read once a query that selects only its id has locked
    * its row. On MySQL's default REPEATABLE READ a plain read returns the snapshot the transaction
    * took at its first read, which can be from before a commit that held the lock. Hibernate makes
@@ -233,6 +263,31 @@ public class RepositoryUtils {
     session.detach(locked);
   }
 
+  /** Whether any {@code type} row has {@code parentId} as its {@code parentAttribute}. */
+  public static boolean hasChildren(
+      Session session, Class<?> type, String parentAttribute, UUID parentId) {
+    return !session
+        .createSelectionQuery(
+            "select id from " + type.getSimpleName() + " where " + parentAttribute + " = :parentId",
+            UUID.class)
+        .setParameter("parentId", parentId)
+        .setMaxResults(1)
+        .getResultList()
+        .isEmpty();
+  }
+
+  /** The error for a change that raced this request: the request did nothing and can be retried. */
+  public static BaseException concurrentModification(String description) {
+    return concurrentModification(description, null);
+  }
+
+  private static BaseException concurrentModification(String description, Throwable cause) {
+    return new BaseException(
+        ErrorCode.UNAVAILABLE,
+        "Concurrent modification in progress on " + description + "; retry the request.",
+        cause);
+  }
+
   /**
    * Runs a locking operation; a lock timeout or deadlock victim becomes {@code UNAVAILABLE} (503).
    * The caller must roll back its transaction before retrying. The Iceberg REST spec lists 503, not
@@ -245,10 +300,7 @@ public class RepositoryUtils {
       if (!isLockFailure(e) && !isLockFailure(e.getCause())) {
         throw e;
       }
-      throw new BaseException(
-          ErrorCode.UNAVAILABLE,
-          "Concurrent modification in progress on " + description + "; retry the request.",
-          e);
+      throw concurrentModification(description, e);
     }
   }
 
