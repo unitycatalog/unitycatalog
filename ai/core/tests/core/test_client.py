@@ -1,3 +1,4 @@
+import threading
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
 from typing import Any, Callable, Dict, List, Optional
@@ -148,3 +149,49 @@ def test_set_function_info(client):
         futures = [executor.submit(client_check, MockClient(id=i)) for i in range(5)]
         for future in as_completed(futures):
             future.result()
+
+
+def test_get_uc_function_client_does_not_overwrite_concurrent_explicit_client():
+    auto_client = MockClient(id="auto")
+    explicit_client = MockClient(id="explicit")
+    entered = threading.Event()
+    release = threading.Event()
+    result: list[Optional[BaseFunctionClient]] = []
+    errors: list[BaseException] = []
+
+    def slow_auto_client() -> MockClient:
+        entered.set()
+        assert release.wait(timeout=5)
+        return auto_client
+
+    def run_get_client() -> None:
+        try:
+            result.append(get_uc_function_client())
+        except BaseException as exc:
+            errors.append(exc)
+
+    set_uc_function_client(None)
+    thread = threading.Thread(target=run_get_client)
+    with (
+        patch("unitycatalog.ai.core.base._is_databricks_client_available", return_value=True),
+        patch(
+            "unitycatalog.ai.core.databricks.DatabricksFunctionClient",
+            side_effect=slow_auto_client,
+        ),
+    ):
+        try:
+            thread.start()
+            assert entered.wait(timeout=5)
+            set_uc_function_client(explicit_client)
+            release.set()
+            thread.join(timeout=5)
+            assert not thread.is_alive()
+            assert not errors
+            assert len(result) == 1
+            assert result[0] is explicit_client
+            assert get_uc_function_client() is explicit_client
+        finally:
+            release.set()
+            if thread.is_alive():
+                thread.join()
+            set_uc_function_client(None)
