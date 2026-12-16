@@ -1,5 +1,6 @@
 package io.unitycatalog.server.migrate;
 
+import io.unitycatalog.server.migrate.SchemaMigrator.DatabaseKind;
 import io.unitycatalog.server.migrate.UniqueKeyMigration.Key;
 import io.unitycatalog.server.utils.ValidationUtils;
 import java.io.IOException;
@@ -8,12 +9,15 @@ import java.io.InputStreamReader;
 import java.io.UncheckedIOException;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Statement;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
@@ -35,6 +39,9 @@ import java.util.stream.Collectors;
 final class UniqueKeys {
 
   private UniqueKeys() {}
+
+  /** How many rows a streamed read fetches at a time. */
+  private static final int FETCH_SIZE = 1000;
 
   /** A key that a running step adds, with the primary key of its table (empty if it has none). */
   record Target(String step, Key key, List<String> primaryKey) {}
@@ -143,14 +150,15 @@ final class UniqueKeys {
                 + ".");
       }
       try {
-        keys.add(
+        Key key =
             new Key(
                 table,
                 columns,
                 List.of(),
                 fix,
                 validator,
-                declarations.getProperty(prefix + "describe")));
+                declarations.getProperty(prefix + "describe"));
+        keys.add(key);
       } catch (IllegalArgumentException e) {
         throw new IllegalStateException(
             "Schema step "
@@ -224,19 +232,34 @@ final class UniqueKeys {
       }
       return groups;
     }
+    // Pass 1 counts the rows per hash of the key value; pass 2 keeps only the rows whose hash is
+    // shared, grouped by exact value so that two values with one hash do not merge.
+    Map<Long, Integer> perHash = new HashMap<>();
+    stream(
+        connection,
+        "SELECT %s FROM %s WHERE %s"
+            .formatted(String.join(", ", key.columns()), key.table(), notNull(key, "")),
+        null,
+        rs -> {
+          perHash.merge(hash(keyValue(key, rs, 1)), 1, Integer::sum);
+          return true;
+        });
     Map<List<Object>, List<Row>> byValue = new LinkedHashMap<>();
-    String sql =
+    int fix = key.columns().indexOf(key.fix()) + 2;
+    stream(
+        connection,
         "SELECT %s, %s FROM %s WHERE %s ORDER BY %s"
-            .formatted(pk, String.join(", ", key.columns()), key.table(), notNull(key, ""), pk);
-    try (PreparedStatement statement = connection.prepareStatement(sql);
-        ResultSet rs = statement.executeQuery()) {
-      int fix = key.columns().indexOf(key.fix()) + 2;
-      while (rs.next()) {
-        byValue
-            .computeIfAbsent(keyValue(key, rs), v -> new ArrayList<>())
-            .add(new Row(rs.getObject(1), rs.getString(fix)));
-      }
-    }
+            .formatted(pk, String.join(", ", key.columns()), key.table(), notNull(key, ""), pk),
+        null,
+        rs -> {
+          List<Object> value = keyValue(key, rs);
+          if (perHash.getOrDefault(hash(value), 0) > 1) {
+            byValue
+                .computeIfAbsent(value, v -> new ArrayList<>())
+                .add(new Row(rs.getObject(1), rs.getString(fix)));
+          }
+          return true;
+        });
     byValue.values().stream().filter(rows -> rows.size() > 1).forEach(groups::add);
     return groups;
   }
@@ -247,7 +270,14 @@ final class UniqueKeys {
    */
   static boolean isTaken(Connection connection, Target target, Object id, String value)
       throws SQLException {
-    Key key = target.key();
+    return isTaken(connection, target, id, value, target.key().fix());
+  }
+
+  /** As {@link #isTaken(Connection, Target, Object, String)}, for a change of {@code column}. */
+  static boolean isTaken(
+      Connection connection, Target target, Object id, String value, String column)
+      throws SQLException {
+    Key key = target.key().fixing(column);
     String pk = singlePrimaryKey(target);
     if (key.lowercase().isEmpty()) {
       try (PreparedStatement statement = connection.prepareStatement(takenSql(key, pk))) {
@@ -274,19 +304,80 @@ final class UniqueKeys {
     if (mine.contains(null)) {
       return false;
     }
-    try (PreparedStatement statement =
-        connection.prepareStatement(
-            "SELECT %s FROM %s WHERE %s <> ?".formatted(columns, key.table(), pk))) {
-      bindId(statement, 1, id);
-      try (ResultSet rs = statement.executeQuery()) {
-        while (rs.next()) {
-          if (keyValue(key, rs, 1).equals(mine)) {
-            return true;
+    boolean[] taken = {false};
+    stream(
+        connection,
+        "SELECT %s FROM %s WHERE %s <> ?".formatted(columns, key.table(), pk),
+        id,
+        rs -> {
+          taken[0] = keyValue(key, rs, 1).equals(mine);
+          return !taken[0];
+        });
+    return taken[0];
+  }
+
+  /** What a row of a streamed query is handed to; returns false to stop reading. */
+  @FunctionalInterface
+  private interface RowHandler {
+    boolean next(ResultSet rs) throws SQLException;
+  }
+
+  /**
+   * Reads the rows of {@code sql} (with {@code id} bound to its one {@code ?}, when not null) one
+   * at a time instead of all into memory: PostgreSQL's driver streams only with a fetch size and
+   * auto-commit off, MySQL's only with a fetch size of {@link Integer#MIN_VALUE}, and while it
+   * does, no other statement may run on the connection.
+   */
+  private static void stream(Connection connection, String sql, Object id, RowHandler handler)
+      throws SQLException {
+    DatabaseKind kind = DatabaseKind.of(connection);
+    boolean autoCommit = connection.getAutoCommit();
+    boolean transaction = kind == DatabaseKind.POSTGRESQL && autoCommit;
+    if (transaction) {
+      connection.setAutoCommit(false);
+    }
+    try {
+      try (PreparedStatement statement =
+          connection.prepareStatement(
+              sql, ResultSet.TYPE_FORWARD_ONLY, ResultSet.CONCUR_READ_ONLY)) {
+        statement.setFetchSize(kind == DatabaseKind.MYSQL ? Integer.MIN_VALUE : FETCH_SIZE);
+        if (id != null) {
+          bindId(statement, 1, id);
+        }
+        try (ResultSet rs = statement.executeQuery()) {
+          while (rs.next() && handler.next(rs)) {
+            // each row is handled
           }
         }
       }
+    } finally {
+      if (transaction) {
+        connection.setAutoCommit(true);
+      }
     }
-    return false;
+  }
+
+  /** A 64-bit hash of a key value: the first 8 bytes of its SHA-256. */
+  private static long hash(List<Object> value) {
+    MessageDigest digest = sha256();
+    for (Object each : value) {
+      byte[] bytes =
+          each instanceof ByteBuffer buffer
+              ? buffer.array()
+              : String.valueOf(each).getBytes(StandardCharsets.UTF_8);
+      // The length first, so that ("ab", "c") and ("a", "bc") hash differently.
+      digest.update(ByteBuffer.allocate(Integer.BYTES).putInt(bytes.length).array());
+      digest.update(bytes);
+    }
+    return ByteBuffer.wrap(digest.digest()).getLong();
+  }
+
+  private static MessageDigest sha256() {
+    try {
+      return MessageDigest.getInstance("SHA-256");
+    } catch (NoSuchAlgorithmException e) {
+      throw new IllegalStateException(e);
+    }
   }
 
   private static String singlePrimaryKey(Target target) {

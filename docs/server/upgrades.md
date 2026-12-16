@@ -71,7 +71,8 @@ exit with 0 when they succeed, and with 1 and the reasons when they refuse (see
 
 A schema step can make columns unique together, and lower-case some of them first. Rows that are
 already in the database can break such a step, so `--check-schema` and `--upgrade-schema` look for
-them before they run any step, and refuse when they find some, changing nothing:
+them before they run any step, and refuse when they find some, changing nothing. For example, for
+a step V33 that makes schema names unique:
 
 ```
 Schema: version 32 -> 33 (1 pending step)
@@ -109,9 +110,9 @@ OpenSharing's where `server.opensharing.enabled` is set) are checked in that tra
 the row you pick. It asks on the terminal, so it needs one. It takes the same lock as
 `--upgrade-schema`, so stop every server first. It only renames: delete a duplicate through the API
 after the upgrade. The new value must be valid for the column and not taken by another row of the
-same key; where the step lower-cases the column, the value is stored lower-case. A step lower-cases
-as the server does, with Java's `toLowerCase(Locale.ROOT)`, so `JOSÉ` becomes `josé` on every
-database, whatever its collation or locale, and two values that differ only in case are duplicates.
+same key; where the step lower-cases the column, the value is stored lower-case. Two values that
+differ only in case, including non-ASCII letters such as `JOSÉ` and `josé`, are duplicates on every
+database.
 With `server.opensharing.enabled` set, the command goes through Unity Catalog's track and then
 OpenSharing's, and stops at the first track that still has a group left.
 
@@ -119,12 +120,12 @@ OpenSharing's, and stops at the first track that still has a group left.
 $ bin/start-uc-server --fix-duplicates
 Group 1 of 1 - uc_schemas (catalog_id, name) - unity
 
-  +---+----------+--------+------------------------+-------------------------+
-  | # | id       | schema | comment                | created                 |
-  +---+----------+--------+------------------------+-------------------------+
-  | 1 | 7c41e0a2 | Sales  | made by bob later      | 2026-12-15 02:27:05.406 |
-  | 2 | 3f9b12d8 | Sales  | made by alice in March | 2026-12-15 02:27:05.352 |
-  +---+----------+--------+------------------------+-------------------------+
+  +---+----------+-------+------------------------+-------------------------+
+  | # | id       | name  | comment                | created                 |
+  +---+----------+-------+------------------------+-------------------------+
+  | 1 | 7c41e0a2 | Sales | made by bob later      | 2026-12-15 02:27:05.406 |
+  | 2 | 3f9b12d8 | Sales | made by alice in March | 2026-12-15 02:27:05.352 |
+  +---+----------+-------+------------------------+-------------------------+
 
 Change name of which row (1-2), or s to skip: 2
 
@@ -148,16 +149,11 @@ New name: Sales_Alice
   * redeploy with Helm (its upgrade-schema init container runs it)
 ```
 
-The id column shows the row's primary key: its first 8 characters for a UUID or another key over 12
-characters, otherwise all of it, and all of it for every row where two rows of the group would
-show the same.
-
 Run `--upgrade-schema` when no group is left. A group you skip is left as it is (`Group N skipped:
 left as it is.`), and the command goes on to the next group. At the end it prints `N group(s) are
-left: run this command again to fix them.` The renames already made stay, and the command exits with
-1. If the input
-ends before every group is fixed or skipped, the command stops there with exit code 1 and the renames
-already made stay.
+left: run this command again to fix them.` and exits with 1. If the input ends before every group
+is fixed or skipped, the command stops there and exits with 1. Ctrl-C also stops the command. In
+every case the renames already made stay.
 
 ## The baseline release
 

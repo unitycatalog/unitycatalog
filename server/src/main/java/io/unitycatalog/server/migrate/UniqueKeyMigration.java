@@ -30,8 +30,8 @@ abstract class UniqueKeyMigration extends BaseJavaMigration {
   /** PostgreSQL cuts a longer identifier (MySQL allows 64), and would then name it wrongly. */
   private static final int MAX_CONSTRAINT_NAME = 63;
 
-  /** How many rows one batch of the lower-casing UPDATE holds. */
-  private static final int BATCH_SIZE = 1000;
+  /** How many rows one page of the lower-casing reads, and one batch of its UPDATE writes. */
+  private static final int PAGE_SIZE = 1000;
 
   /**
    * A unique key and what {@code --fix-duplicates} needs to repair rows that break it.
@@ -44,12 +44,10 @@ abstract class UniqueKeyMigration extends BaseJavaMigration {
    *     UniqueKeys#validate}
    * @param describe optional query that shows a row to the operator, with one {@code ?} for the
    *     row's primary key: its first column labels the group, the others describe the row; or null
-   * @param unique whether the columns are also made unique. Without it the declaration only
-   *     lower-cases its columns and adds no key, so it has no check of its own. Lower-casing can
-   *     still make rows collide in a unique index that covers a lower-cased column (one that
-   *     exists, or one a step adds before or after), and those are checked and repaired by this
-   *     declaration's fix column and validator, which {@link #fixing} sets; without them such an
-   *     index is refused
+   * @param unique whether the columns are also made unique; if not, the declaration only
+   *     lower-cases them and adds no key. A unique index that covers a lower-cased column
+   *     (existing, or added by a step before or after) is still checked, under this declaration's
+   *     fix column and validator, and refused when it has none
    */
   record Key(
       String table,
@@ -81,8 +79,16 @@ abstract class UniqueKeyMigration extends BaseJavaMigration {
         throw new IllegalArgumentException(
             "The lowercase and fix columns must be key columns of " + table + ": " + columns);
       }
-      String name = constraintName(table, columns);
-      if (unique && name.length() > MAX_CONSTRAINT_NAME) {
+    }
+
+    /**
+     * Refuses a key whose constraint name PostgreSQL would cut. Only a key that a Java step creates
+     * has to pass: a key that stands for an existing index, or that a SQL step declares (it names
+     * its own index), never has its name used.
+     */
+    void requireNameThatFits() {
+      String name = constraintName();
+      if (name.length() > MAX_CONSTRAINT_NAME) {
         throw new IllegalArgumentException(
             "The constraint name " + name + " is over " + MAX_CONSTRAINT_NAME + " characters");
       }
@@ -105,13 +111,13 @@ abstract class UniqueKeyMigration extends BaseJavaMigration {
           table, List.of(columns), List.of(columns), null, null, null, /* unique= */ false);
     }
 
-    /** This declaration with its fix column and validator, which a lowercase-only one may need. */
-    Key fixing(String fix, String validator) {
+    /** This key with {@code lowercase} as its lower-cased columns. */
+    Key lowercasing(List<String> lowercase) {
       return new Key(table, columns, lowercase, fix, validator, describe, unique);
     }
 
-    /** This key with {@code lowercase} as its lower-cased columns. */
-    Key lowercasing(List<String> lowercase) {
+    /** This key with {@code fix} as the column that is changed, for checking a value of it. */
+    Key fixing(String fix) {
       return new Key(table, columns, lowercase, fix, validator, describe, unique);
     }
 
@@ -138,6 +144,7 @@ abstract class UniqueKeyMigration extends BaseJavaMigration {
 
   UniqueKeyMigration(Key... keys) {
     this.keys = List.of(keys);
+    uniqueKeys().forEach(Key::requireNameThatFits);
   }
 
   List<Key> keys() {
@@ -208,42 +215,51 @@ abstract class UniqueKeyMigration extends BaseJavaMigration {
       throw new IllegalStateException(
           "The table " + key.table() + " has no single-column primary key to lower-case rows by.");
     }
-    List<Object> ids = new ArrayList<>();
-    List<List<String>> lowered = new ArrayList<>();
-    try (PreparedStatement select =
-            connection.prepareStatement(
-                "SELECT %s, %s FROM %s"
-                    .formatted(pk.get(0), String.join(", ", key.lowercase()), key.table()));
-        ResultSet rs = select.executeQuery()) {
-      while (rs.next()) {
-        boolean changed = false;
-        List<String> values = new ArrayList<>();
-        for (int i = 0; i < key.lowercase().size(); i++) {
-          String value = rs.getString(i + 2);
-          values.add(lowercase(value));
-          changed |= !Objects.equals(value, values.get(i));
-        }
-        if (changed) {
-          ids.add(rs.getObject(1));
-          lowered.add(values);
-        }
-      }
-    }
+    String columns = String.join(", ", key.lowercase());
+    String select =
+        "SELECT %s, %s FROM %s %%s ORDER BY %s LIMIT %d"
+            .formatted(pk.get(0), columns, key.table(), pk.get(0), PAGE_SIZE);
     String set = key.lowercase().stream().map(c -> c + " = ?").collect(Collectors.joining(", "));
     try (PreparedStatement update =
         connection.prepareStatement(
             "UPDATE %s SET %s WHERE %s = ?".formatted(key.table(), set, pk.get(0)))) {
-      for (int row = 0; row < ids.size(); row++) {
-        for (int i = 0; i < key.lowercase().size(); i++) {
-          update.setString(i + 1, lowered.get(row).get(i));
+      // Page by primary key, and write each page's changes before reading the next.
+      Object last = null;
+      int rows;
+      do {
+        rows = 0;
+        String where = last == null ? "" : "WHERE " + pk.get(0) + " > ?";
+        try (PreparedStatement page = connection.prepareStatement(select.formatted(where))) {
+          if (last != null) {
+            UniqueKeys.bindId(page, 1, last);
+          }
+          try (ResultSet rs = page.executeQuery()) {
+            while (rs.next()) {
+              rows++;
+              last = rs.getObject(1);
+              addIfChanged(update, key, rs);
+            }
+          }
         }
-        UniqueKeys.bindId(update, key.lowercase().size() + 1, ids.get(row));
-        update.addBatch();
-        if ((row + 1) % BATCH_SIZE == 0) {
-          update.executeBatch();
-        }
-      }
-      update.executeBatch();
+        update.executeBatch();
+      } while (rows == PAGE_SIZE);
+    }
+  }
+
+  /** Adds the update of the row {@code rs} is on to {@code update}, when a column changes. */
+  private static void addIfChanged(PreparedStatement update, Key key, ResultSet rs)
+      throws SQLException {
+    boolean changed = false;
+    int count = key.lowercase().size();
+    for (int i = 0; i < count; i++) {
+      String value = rs.getString(i + 2);
+      String lowered = lowercase(value);
+      changed |= !Objects.equals(value, lowered);
+      update.setString(i + 1, lowered);
+    }
+    if (changed) {
+      UniqueKeys.bindId(update, count + 1, rs.getObject(1));
+      update.addBatch();
     }
   }
 }

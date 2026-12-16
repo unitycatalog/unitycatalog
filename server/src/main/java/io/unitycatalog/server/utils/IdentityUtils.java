@@ -8,7 +8,11 @@ import io.unitycatalog.server.service.AuthDecorator;
 
 public class IdentityUtils {
   public static String findPrincipalEmailAddress() {
-    ServiceRequestContext ctx = ServiceRequestContext.current();
+    return principalEmailAddress(ServiceRequestContext.current());
+  }
+
+  /** The caller of {@code ctx}, lower-cased as emails are stored, or null without a token. */
+  public static String principalEmailAddress(ServiceRequestContext ctx) {
     DecodedJWT decodedJWT = ctx.attr(AuthDecorator.DECODED_JWT_ATTR);
     // TODO: if/when authorization becomes mandatory, maybe just throw an exception here?
     if (decodedJWT != null) {

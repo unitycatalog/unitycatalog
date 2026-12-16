@@ -129,6 +129,16 @@ class AuditorTest {
       audited.vendCredential(clientPath, CredentialContext.READ_ONLY, CredentialUse.CLIENT);
     }
     assertThat(CapturingAuditSink.RECORDS.get(2).getUser()).isEqualTo("bob@example.com");
+    // Emails are stored lower-case, so a mixed-case subject is recorded lower-cased.
+    DecodedJWT mixedCase =
+        JWT.decode(JWT.create().withSubject("Alice@Example.com").sign(Algorithm.HMAC256("secret")));
+    ServiceRequestContext mixedCaseRequest =
+        ServiceRequestContext.of(HttpRequest.of(HttpMethod.GET, "/"));
+    mixedCaseRequest.setAttr(AuthDecorator.DECODED_JWT_ATTR, mixedCase);
+    try (SafeCloseable ignored = mixedCaseRequest.push()) {
+      audited.vendCredential(clientPath, CredentialContext.READ_ONLY, CredentialUse.CLIENT);
+    }
+    assertThat(CapturingAuditSink.RECORDS.get(3).getUser()).isEqualTo("alice@example.com");
     // ABFS keeps its container@account authority.
     assertThat(auditor.sanitizeLocation("abfss://my-ctr@acct.dfs.core.windows.net/p?sv=x"))
         .isEqualTo("abfss://my-ctr@acct.dfs.core.windows.net/p");

@@ -5,6 +5,7 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import io.unitycatalog.server.migrate.SchemaMigrator;
 import java.io.IOException;
+import java.io.InputStream;
 import java.io.OutputStream;
 import java.io.PrintStream;
 import java.io.UncheckedIOException;
@@ -52,7 +53,10 @@ public class SampleDatabaseTest {
             + "hibernate.hbm2ddl.auto=none\n");
     assertThat(
             SchemaMigrator.runCommand(
-                false, conf, new PrintStream(OutputStream.nullOutputStream())))
+                SchemaMigrator.Command.CHECK,
+                conf,
+                InputStream.nullInputStream(),
+                new PrintStream(OutputStream.nullOutputStream())))
         .isZero();
     String url = "jdbc:h2:file:" + file.resolveSibling("h2db").toAbsolutePath();
     try (Connection connection = DriverManager.getConnection(url, "", "")) {

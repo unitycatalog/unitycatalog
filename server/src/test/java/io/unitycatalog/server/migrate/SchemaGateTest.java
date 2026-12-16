@@ -16,6 +16,7 @@ import io.unitycatalog.server.testdatabase.TestDatabase;
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
+import java.io.InputStream;
 import java.io.OutputStream;
 import java.io.PrintStream;
 import java.nio.file.Files;
@@ -70,18 +71,16 @@ public class SchemaGateTest {
     writeConfiguration(conf, db.jdbcUrl());
     SchemaMigrator openSharing = new SchemaMigrator(db.dataSource(), SchemaTrack.OPENSHARING);
 
-    assertThat(SchemaMigrator.runCommand(true, conf, new PrintStream(new ByteArrayOutputStream())))
-        .isZero();
+    assertThat(runCommand(true, conf, new PrintStream(new ByteArrayOutputStream()))).isZero();
     assertThat(new SchemaMigrator(db.dataSource()).state()).isEqualTo(SchemaState.CURRENT);
     assertThat(openSharing.state()).isEqualTo(SchemaState.EMPTY);
 
     writeConfiguration(conf, db.jdbcUrl(), "server.opensharing.enabled=true\n");
     ByteArrayOutputStream out = new ByteArrayOutputStream();
-    assertThat(SchemaMigrator.runCommand(true, conf, new PrintStream(out, true, UTF_8))).isZero();
+    assertThat(runCommand(true, conf, new PrintStream(out, true, UTF_8))).isZero();
     assertThat(out.toString(UTF_8)).contains("Unity Catalog's schema:", "OpenSharing's schema:");
     assertThat(openSharing.state()).isEqualTo(SchemaState.CURRENT);
-    assertThat(SchemaMigrator.runCommand(false, conf, new PrintStream(new ByteArrayOutputStream())))
-        .isZero();
+    assertThat(runCommand(false, conf, new PrintStream(new ByteArrayOutputStream()))).isZero();
   }
 
   /**
@@ -95,7 +94,7 @@ public class SchemaGateTest {
     writeConfiguration(conf, db.jdbcUrl(), "server.opensharing.enabled=true\n");
     ByteArrayOutputStream out = new ByteArrayOutputStream();
 
-    assertThat(SchemaMigrator.runCommand(false, conf, new PrintStream(out, true, UTF_8))).isOne();
+    assertThat(runCommand(false, conf, new PrintStream(out, true, UTF_8))).isOne();
     String output = out.toString(UTF_8);
     assertThat(output)
         .contains("Unity Catalog's schema:", "unexpected table uc_other", "OpenSharing's schema:");
@@ -182,12 +181,10 @@ public class SchemaGateTest {
         "\nhibernate.hikari.maximumPoolSize=1\nhibernate.hikari.connectionTimeout=1000\n",
         StandardOpenOption.APPEND);
 
-    assertThat(SchemaMigrator.runCommand(true, conf, new PrintStream(new ByteArrayOutputStream())))
-        .isZero();
+    assertThat(runCommand(true, conf, new PrintStream(new ByteArrayOutputStream()))).isZero();
     assertThat(new SchemaMigrator(db.dataSource()).state()).isEqualTo(SchemaState.CURRENT);
     // On H2 the check opens the file that now exists, with IFEXISTS=TRUE added to its URL.
-    assertThat(SchemaMigrator.runCommand(false, conf, new PrintStream(new ByteArrayOutputStream())))
-        .isZero();
+    assertThat(runCommand(false, conf, new PrintStream(new ByteArrayOutputStream()))).isZero();
     // Nothing pending breaks a unique key, so there is nothing to fix and no question to answer.
     ByteArrayOutputStream fixed = new ByteArrayOutputStream();
     assertThat(
@@ -254,7 +251,7 @@ public class SchemaGateTest {
 
     for (boolean upgrade : List.of(false, true)) {
       ByteArrayOutputStream out = new ByteArrayOutputStream();
-      assertThat(SchemaMigrator.runCommand(upgrade, conf, new PrintStream(out, true, UTF_8)))
+      assertThat(runCommand(upgrade, conf, new PrintStream(out, true, UTF_8)))
           .isEqualTo(upgrade ? 0 : 1);
       assertThat(out.toString(UTF_8))
           .contains("The database is in memory: the server sets it up itself when it starts")
@@ -287,8 +284,7 @@ public class SchemaGateTest {
 
     for (boolean upgrade : List.of(false, true)) {
       ByteArrayOutputStream out = new ByteArrayOutputStream();
-      assertThat(SchemaMigrator.runCommand(upgrade, conf, new PrintStream(out, true, UTF_8)))
-          .isOne();
+      assertThat(runCommand(upgrade, conf, new PrintStream(out, true, UTF_8))).isOne();
       assertThat(out.toString(UTF_8)).contains(message);
     }
     assertThat(new SchemaMigrator(db.dataSource()).state()).isEqualTo(SchemaState.EMPTY);
@@ -320,7 +316,7 @@ public class SchemaGateTest {
     }
     ByteArrayOutputStream out = new ByteArrayOutputStream();
 
-    assertThat(SchemaMigrator.runCommand(false, conf, new PrintStream(out, true, UTF_8))).isOne();
+    assertThat(runCommand(false, conf, new PrintStream(out, true, UTF_8))).isOne();
 
     assertThat(out.toString(UTF_8)).contains("is not found").contains("etc/conf");
     // --fix-duplicates reads the database too, and doesn't create it either.
@@ -339,6 +335,15 @@ public class SchemaGateTest {
   }
 
   /** An empty {@code server.properties}, and {@code hibernate.properties} for {@code url}. */
+  /** {@code --upgrade-schema} or {@code --check-schema}, with no answers to read. */
+  private static int runCommand(boolean upgrade, Path conf, PrintStream out) {
+    return SchemaMigrator.runCommand(
+        upgrade ? SchemaMigrator.Command.UPGRADE : SchemaMigrator.Command.CHECK,
+        conf,
+        InputStream.nullInputStream(),
+        out);
+  }
+
   private void writeConfiguration(Path conf, String url) throws IOException {
     writeConfiguration(conf, url, "\n");
   }

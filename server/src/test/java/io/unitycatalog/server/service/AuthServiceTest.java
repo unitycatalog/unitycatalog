@@ -718,6 +718,24 @@ public class AuthServiceTest extends BaseAuthCRUDTest {
   public void testScimConcurrentDuplicateUsersAreConflicts() throws Exception {
     // The same address in different cases, sent together: the unique key decides the race, and the
     // loser gets the conflict that a sequential duplicate gets.
+    assertOneOfConcurrentCreatesWins(
+        i -> scimUserJson(i % 2 == 0 ? "Scim-Race@Test.com" : "scim-race@test.com"));
+  }
+
+  @Test
+  public void testScimConcurrentUsersWithOneExternalIdAreConflicts() throws Exception {
+    // Different emails with one external id, sent together: the external id's key decides the race.
+    assertOneOfConcurrentCreatesWins(
+        i ->
+            "{\"displayName\":\"test\",\"externalId\":\"race-external-id\",\"emails\":[{\"value\":"
+                + "\"scim-ext-race-"
+                + i
+                + "@test.com\",\"primary\":true}]}");
+  }
+
+  /** Sends the SCIM creates of {@code body} together; exactly one wins and the others conflict. */
+  private void assertOneOfConcurrentCreatesWins(java.util.function.IntFunction<String> body)
+      throws Exception {
     RequestHeaders headers = scimHeaders(HttpMethod.POST, "/api/1.0/unity-control/scim2/Users");
     int requests = 16;
     ExecutorService executor = Executors.newFixedThreadPool(requests);
@@ -725,16 +743,12 @@ public class AuthServiceTest extends BaseAuthCRUDTest {
       CountDownLatch start = new CountDownLatch(1);
       List<Future<HttpStatus>> responses = new ArrayList<>();
       for (int i = 0; i < requests; i++) {
-        String email = i % 2 == 0 ? "Scim-Race@Test.com" : "scim-race@test.com";
+        String json = body.apply(i);
         responses.add(
             executor.submit(
                 () -> {
                   start.await();
-                  return client
-                      .execute(headers, HttpData.ofUtf8(scimUserJson(email)))
-                      .aggregate()
-                      .join()
-                      .status();
+                  return client.execute(headers, HttpData.ofUtf8(json)).aggregate().join().status();
                 }));
       }
       start.countDown();

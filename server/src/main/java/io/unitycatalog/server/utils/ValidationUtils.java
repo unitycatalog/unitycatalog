@@ -14,7 +14,8 @@ public class ValidationUtils {
   private static final Integer MAX_NAME_LENGTH = 255;
   // A user's email is whatever the IdP sends (the bootstrap admin's is the plain "admin"), so the
   // only rule is that it can be compared: no whitespace or control characters.
-  private static final Pattern VALID_EMAIL = Pattern.compile("[^\\s\\p{Cntrl}]+");
+  private static final Pattern VALID_EMAIL =
+      Pattern.compile("[^\\s\\p{Cntrl}]+", Pattern.UNICODE_CHARACTER_CLASS);
 
   public static void validateSqlObjectName(String name) {
     if (name == null || name.isEmpty()) {
