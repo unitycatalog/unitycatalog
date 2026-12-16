@@ -122,7 +122,11 @@ class CredentialRepositoryTest {
 
     assertThat(withoutKey.getCredential("compat").getS3CompatibleAccessKey().getAccessKeyId())
         .isEqualTo("key-id");
-    assertThat(withoutKey.listCredentials(Optional.empty(), Optional.empty()).getCredentials())
+    assertThat(
+            withoutKey
+                .listCredentials(
+                    Optional.of(CredentialPurpose.STORAGE), Optional.empty(), Optional.empty())
+                .getCredentials())
         .extracting(CredentialInfo::getName)
         .contains("compat");
     CredentialInfo renamed =
@@ -174,7 +178,7 @@ class CredentialRepositoryTest {
     }
     assertThat(
             credentialRepository
-                .listCredentials(Optional.empty(), Optional.empty())
+                .listCredentials(Optional.empty(), Optional.empty(), Optional.empty())
                 .getCredentials())
         .isEmpty();
   }

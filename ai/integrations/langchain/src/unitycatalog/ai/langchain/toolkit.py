@@ -1,5 +1,5 @@
 import logging
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Union
 
 from langchain_core.runnables.config import run_in_executor
 from langchain_core.tools import StructuredTool
@@ -40,6 +40,15 @@ class UnityCatalogTool(StructuredTool):
         # run_in_executor keeps the blocking call off the event loop and passes the caller's
         # context to the worker thread.
         return await run_in_executor(None, self._run, *args, **kwargs)
+
+    # Schema defaults are the stored default text, so only passed arguments are forwarded.
+    def _parse_input(
+        self, tool_input: Union[str, Dict[str, Any]], tool_call_id: Optional[str]
+    ) -> Union[str, Dict[str, Any]]:
+        parsed = super()._parse_input(tool_input, tool_call_id)
+        if isinstance(tool_input, str):
+            return parsed
+        return {name: value for name, value in parsed.items() if name in tool_input}
 
 
 class UCFunctionToolkit(BaseModel):
@@ -109,10 +118,18 @@ class UCFunctionToolkit(BaseModel):
                 return None
             raise e
 
+        args_schema = generate_function_input_params_schema(function_info).pydantic_model
+        param_names = list(args_schema.model_fields)
+
         def func(*args: Any, **kwargs: Any) -> str:
+            # LangChain passes a string tool input positionally and without type coercion.
+            parameters = {**dict(zip(param_names, args, strict=False)), **kwargs}
+            if args:
+                validated = args_schema.model_validate(parameters)
+                parameters = {name: getattr(validated, name) for name in parameters}
             result = client.execute_function(
                 function_name=function_name,
-                parameters=to_tool_call_parameters(kwargs),
+                parameters=to_tool_call_parameters(parameters),
                 enable_retriever_tracing=mlflow_tracing_enabled("langchain"),
             )
             return result.to_json()
@@ -121,7 +138,7 @@ class UCFunctionToolkit(BaseModel):
             name=get_tool_name(function_name),
             description=function_info.comment or "",
             func=func,
-            args_schema=generate_function_input_params_schema(function_info).pydantic_model,
+            args_schema=args_schema,
             uc_function_name=function_name,
             client_config=client.to_dict(),
         )

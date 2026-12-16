@@ -4,14 +4,19 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import io.unitycatalog.client.model.AwsCredentials;
+import io.unitycatalog.client.model.ColumnInfo;
+import io.unitycatalog.client.model.ColumnTypeName;
 import io.unitycatalog.client.model.ExternalLocationSettings;
 import io.unitycatalog.client.model.S3CompatibleSettings;
 import io.unitycatalog.client.model.TemporaryCredentials;
 import java.net.URI;
+import java.nio.file.Path;
 import java.util.Arrays;
 import java.util.List;
+import java.util.Map;
 import org.apache.hadoop.conf.Configuration;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
 
 public class DeltaKernelUtilsTest {
   private static final String COMPAT_TABLE = "s3://bucket/t";
@@ -133,5 +138,47 @@ public class DeltaKernelUtilsTest {
           .isInstanceOf(IllegalArgumentException.class)
           .hasMessage(c.error());
     }
+  }
+
+  @Test
+  public void testCreateCatalogManagedDeltaTablePreservesRequiredAndUserProperties(
+      @TempDir Path tempDir) {
+    List<ColumnInfo> columns = List.of(new ColumnInfo().name("id").typeName(ColumnTypeName.INT));
+
+    for (Map<String, String> emptyProps : Arrays.<Map<String, String>>asList(null, Map.of())) {
+      String tableId = emptyProps == null ? "uc-table-null-props" : "uc-table-empty-props";
+      Path tableDir = tempDir.resolve(tableId);
+      Map<String, String> props =
+          DeltaKernelUtils.createDeltaTable(
+              tableDir.toUri().toString(),
+              columns,
+              null,
+              tableId,
+              "http://localhost:8080",
+              null,
+              emptyProps);
+      assertThat(props)
+          .containsEntry("delta.feature.catalogManaged", "supported")
+          .containsEntry("delta.feature.vacuumProtocolCheck", "supported")
+          .containsEntry("io.unitycatalog.tableId", tableId);
+    }
+
+    String customTableId = "uc-table-custom-props";
+    Path customTableDir = tempDir.resolve(customTableId);
+    Map<String, String> customProps =
+        DeltaKernelUtils.createDeltaTable(
+            customTableDir.toUri().toString(),
+            columns,
+            null,
+            customTableId,
+            "http://localhost:8080",
+            null,
+            Map.of("custom.prop", "custom-value", "delta.enableRowTracking", "true"));
+    assertThat(customProps)
+        .containsEntry("delta.feature.catalogManaged", "supported")
+        .containsEntry("delta.feature.vacuumProtocolCheck", "supported")
+        .containsEntry("io.unitycatalog.tableId", customTableId)
+        .containsEntry("custom.prop", "custom-value")
+        .containsEntry("delta.enableRowTracking", "true");
   }
 }
