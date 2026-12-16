@@ -41,6 +41,9 @@ tags:
   - name: DeltaCommits
     description: |
       "Delta commits" is a Delta tables feature that allows Delta tables to designate a coordinator to coordinate commits. This is Unity Catalog's API to allow Unity Catalog be the commit coordinator for managed tables. (See https://github.com/delta-io/delta/blob/master/protocol_rfcs/catalog-managed.md for more details)
+  - name: EntityTagAssignments
+    description: |
+      A tag assignment attaches a key and an optional value to a catalog, schema, table, column or volume, to classify it. Tags are catalog metadata: they are not part of a table's own metadata or history.
 paths:
   /catalogs:
     post:
@@ -1599,6 +1602,189 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/ExternalLocationInfo"
+  /entity-tag-assignments:
+    post:
+      tags:
+        - EntityTagAssignments
+      operationId: createEntityTagAssignment
+      summary: Create a tag assignment
+      description: |
+        Assigns a tag to an entity. Fails with ALREADY_EXISTS when the entity already has an assignment with this key; change its value with updateEntityTagAssignment instead.
+        Output-only fields in the request are ignored.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/EntityTagAssignment'
+      responses:
+        '200':
+          description: The tag assignment was successfully created.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/EntityTagAssignment'
+        '400':
+          description: |
+            Invalid Argument. A required field is missing, the key or value breaks the tag rules, the entity would exceed its tag limit, or the entity_type is unknown or unsupported.
+        '403':
+          description: Permission Denied. The caller lacks the access this call requires.
+        '404':
+          description: Not Found. The entity does not exist.
+        '409':
+          description: Already Exists. The entity already has an assignment with this key.
+  /entity-tag-assignments/{entity_type}/{entity_name}/tags:
+    parameters:
+      - name: entity_type
+        in: path
+        description: |
+          The type of the entity: catalogs, schemas, tables, columns or volumes.
+        required: true
+        schema:
+          type: string
+      - name: entity_name
+        in: path
+        description: |
+          The fully qualified name of the entity. A column is named by its table's full name and the column name, for example main.default.customer_data.phone.
+        required: true
+        schema:
+          type: string
+    get:
+      tags:
+        - EntityTagAssignments
+      parameters:
+        - name: max_results
+          in: query
+          description: |
+            Maximum number of tag assignments to return.
+            - when set to a value greater than 0, the page length is the minimum of this value and a server configured value;
+            - when set to 0, the page length is set to a server configured value;
+            - when set to a value less than 0, an invalid parameter error is returned;
+          schema:
+            type: integer
+            format: int32
+            maximum: 1000
+          required: false
+        - name: page_token
+          in: query
+          description: |
+            Opaque pagination token to go to next page based on previous query.
+          schema:
+            type: string
+          required: false
+      operationId: listEntityTagAssignments
+      summary: List tag assignments
+      description: |
+        Lists the tag assignments made directly on an entity; the tags of its parents are not included. A page may be empty while next_page_token is present: read pages until next_page_token is absent. There is no guarantee of a specific ordering of the elements in the list.
+      responses:
+        '200':
+          description: The tag assignment list was successfully retrieved.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ListEntityTagAssignmentsResponse'
+        '400':
+          description: Invalid Argument. max_results is negative, or the entity_type is unknown or unsupported.
+        '403':
+          description: Permission Denied. The caller lacks the access this call requires.
+        '404':
+          description: Not Found. The entity does not exist.
+  /entity-tag-assignments/{entity_type}/{entity_name}/tags/{tag_key}:
+    parameters:
+      - name: entity_type
+        in: path
+        description: |
+          The type of the entity: catalogs, schemas, tables, columns or volumes.
+        required: true
+        schema:
+          type: string
+      - name: entity_name
+        in: path
+        description: |
+          The fully qualified name of the entity. A column is named by its table's full name and the column name, for example main.default.customer_data.phone.
+        required: true
+        schema:
+          type: string
+      - name: tag_key
+        in: path
+        description: The key of the tag.
+        required: true
+        schema:
+          type: string
+    get:
+      tags:
+        - EntityTagAssignments
+      operationId: getEntityTagAssignment
+      summary: Get a tag assignment
+      description: |
+        Gets the assignment of a tag key on an entity.
+      responses:
+        '200':
+          description: The tag assignment was successfully retrieved.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/EntityTagAssignment'
+        '400':
+          description: Invalid Argument. The entity_type is unknown or unsupported.
+        '403':
+          description: Permission Denied. The caller lacks the access this call requires.
+        '404':
+          description: Not Found. The entity does not exist, or has no assignment with this key.
+    patch:
+      tags:
+        - EntityTagAssignments
+      parameters:
+        - name: update_mask
+          in: query
+          description: |
+            Comma-separated names of the fields to update, without spaces. Only tag_value is updatable; * replaces all updatable fields.
+          required: true
+          schema:
+            type: string
+      operationId: updateEntityTagAssignment
+      summary: Update a tag assignment
+      description: |
+        Updates the value of a tag assignment. The path identifies the assignment: entity_type, entity_name and tag_key in the body, when present, must equal the path values. Set tag_value to "" to make the tag key-only. Output-only fields in the body are ignored.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/EntityTagAssignment'
+      responses:
+        '200':
+          description: The tag assignment was successfully updated.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/EntityTagAssignment'
+        '400':
+          description: |
+            Invalid Argument. The value breaks the tag rules, update_mask is missing or names a field that is not updatable, a body identity field differs from the path, or the entity_type is unknown or unsupported.
+        '403':
+          description: Permission Denied. The caller lacks the access this call requires.
+        '404':
+          description: Not Found. The entity does not exist, or has no assignment with this key.
+    delete:
+      tags:
+        - EntityTagAssignments
+      operationId: deleteEntityTagAssignment
+      summary: Delete a tag assignment
+      description: |
+        Deletes the assignment of a tag key on an entity. Deleting a key the entity does not have fails with NOT_FOUND.
+      responses:
+        '200':
+          description: The tag assignment was successfully deleted.
+          content:
+            application/json:
+              schema: {}
+        '400':
+          description: Invalid Argument. The entity_type is unknown or unsupported.
+        '403':
+          description: Permission Denied. The caller lacks the access this call requires.
+        '404':
+          description: Not Found. The entity does not exist, or has no assignment with this key.
   /delta/preview/commits:
     get:
       operationId: getCommits
@@ -3013,6 +3199,7 @@ components:
         - WRITE VOLUME
         - CREATE MODEL VERSION
         - READ METADATA
+        - APPLY TAG
       # NOTE: When adding a new enum, always add a new enum to the end of enum list, and
       #  corresponding description at the end of the description list. Both list must have the same
       #  order.
@@ -3041,6 +3228,7 @@ components:
         - 'WRITE VOLUME: Permits creating, changing, and deleting files in volumes; also requires READ VOLUME and parent usage privileges.'
         - 'CREATE MODEL VERSION: Allows publishing versions of registered models with USE CATALOG and USE SCHEMA.'
         - 'READ METADATA: Permits reading full metadata and grants without data access or permission changes.'
+        - 'APPLY TAG: Allows creating, changing and deleting tag assignments on an object; also requires USE CATALOG and USE SCHEMA on its parents.'
     UpdatePermissions:
       type: object
       properties:
@@ -3095,6 +3283,55 @@ components:
       required:
         - principal
         - privileges
+    EntityTagAssignment:
+      description: |
+        The assignment of a tag to an entity. An entity has at most one assignment per tag key. Keys are case sensitive.
+      type: object
+      properties:
+        entity_type:
+          description: |
+            The type of the entity: catalogs, schemas, tables, columns or volumes.
+          type: string
+        entity_name:
+          description: |
+            The fully qualified name of the entity. A column is named by its table's full name and the column name, for example main.default.customer_data.phone.
+          type: string
+        tag_key:
+          description: |
+            The key of the tag. At most 256 characters. It cannot contain any of the characters . , - = / : and cannot start or end with a space.
+          type: string
+          maxLength: 256
+        tag_value:
+          description: |
+            The value of the tag. At most 256 characters. It cannot start or end with a space. Omit it on create for a key-only tag, which is returned with the value "".
+          type: string
+          maxLength: 256
+        update_time:
+          description: |
+            Output only. The time of the assignment's last change, as an RFC 3339 timestamp in UTC.
+          type: string
+        updated_by:
+          description: Output only. The principal that made the assignment's last change.
+          type: string
+      required:
+        - entity_type
+        - entity_name
+        - tag_key
+    ListEntityTagAssignmentsResponse:
+      type: object
+      properties:
+        tag_assignments:
+          description: The tag assignments in this page.
+          type: array
+          items:
+            $ref: '#/components/schemas/EntityTagAssignment'
+        next_page_token:
+          type: string
+          description: |
+            Opaque token to retrieve the next page of results. Absent if there are no more pages.
+            __page_token__ should be set to this value for the next request (for the next page of results).
+      required:
+        - tag_assignments
     GetMetastoreSummaryResponse:
       type: object
       properties:

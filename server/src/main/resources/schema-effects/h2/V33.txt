@@ -1,0 +1,15 @@
++ column uc_entity_tag_assignments.column_name type=character varying size=255 nullable=NO default=null
++ column uc_entity_tag_assignments.entity_id type=uuid size=16 nullable=NO default=null
++ column uc_entity_tag_assignments.entity_type type=character varying size=32 nullable=NO default=null
++ column uc_entity_tag_assignments.id type=uuid size=16 nullable=NO default=null
++ column uc_entity_tag_assignments.tag_key type=character varying size=256 nullable=NO default=null
++ column uc_entity_tag_assignments.tag_value type=character varying size=256 nullable=NO default=null
++ column uc_entity_tag_assignments.updated_at type=timestamp size=26 nullable=YES default=null
++ column uc_entity_tag_assignments.updated_by type=character varying size=255 nullable=YES default=null
++ index uc_entity_tag_assignments.primary_key_* unique=true column=id#1
++ index uc_entity_tag_assignments.uc_entity_tag_assignments_key_index_* unique=true column=column_name#3
++ index uc_entity_tag_assignments.uc_entity_tag_assignments_key_index_* unique=true column=entity_id#1
++ index uc_entity_tag_assignments.uc_entity_tag_assignments_key_index_* unique=true column=entity_type#2
++ index uc_entity_tag_assignments.uc_entity_tag_assignments_key_index_* unique=true column=tag_key#4
++ pk uc_entity_tag_assignments.id#1
++ table uc_entity_tag_assignments

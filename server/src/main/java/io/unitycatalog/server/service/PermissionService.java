@@ -497,6 +497,8 @@ public class PermissionService implements UnityCatalogRestService {
               case EXECUTE -> Set.of(CATALOG, SCHEMA, FUNCTION, REGISTERED_MODEL);
               case CREATE_MODEL_VERSION -> Set.of(CATALOG, SCHEMA, REGISTERED_MODEL);
               case READ_VOLUME, WRITE_VOLUME -> Set.of(CATALOG, SCHEMA, VOLUME);
+              // The securables a tag can be assigned to; a column is checked on its table.
+              case APPLY_TAG -> Set.of(CATALOG, SCHEMA, TABLE, VOLUME);
               case CREATE_EXTERNAL_LOCATION -> Set.of(METASTORE, CREDENTIAL);
               case READ_FILES, WRITE_FILES, CREATE_EXTERNAL_TABLE ->
                   Set.of(EXTERNAL_LOCATION, CREDENTIAL);

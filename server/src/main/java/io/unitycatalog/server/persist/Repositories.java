@@ -52,6 +52,7 @@ public class Repositories {
   private final DependencyRepository dependencyRepository;
   private final CleanupTaskRepository storageCleanupTaskRepository;
   private final TokenRevocationRepository tokenRevocationRepository;
+  private final EntityTagAssignmentRepository entityTagAssignmentRepository;
 
   private final KeyMapper keyMapper;
 
@@ -159,6 +160,7 @@ public class Repositories {
     CleanupTaskRepository cleanupTasks = new StorageCleanupTaskRepository(sessionFactory);
     this.storageCleanupTaskRepository = auditor.map(a -> a.wrap(cleanupTasks)).orElse(cleanupTasks);
     this.tokenRevocationRepository = new TokenRevocationRepository(sessionFactory);
+    this.entityTagAssignmentRepository = new EntityTagAssignmentRepository(this, sessionFactory);
 
     // KeyMapper uses all the repositories above.
     this.keyMapper = new KeyMapper(this);
