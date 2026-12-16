@@ -4,6 +4,7 @@ import io.unitycatalog.server.exception.BaseException;
 import io.unitycatalog.server.exception.ErrorCode;
 import io.unitycatalog.server.model.CreateCredentialRequest;
 import io.unitycatalog.server.model.CredentialInfo;
+import io.unitycatalog.server.model.CredentialPurpose;
 import io.unitycatalog.server.model.ListCredentialsResponse;
 import io.unitycatalog.server.model.UpdateCredentialRequest;
 import io.unitycatalog.server.persist.dao.CredentialDAO;
@@ -127,12 +128,20 @@ public class CredentialRepository {
   }
 
   public ListCredentialsResponse listCredentials(
-      Optional<Integer> maxResults, Optional<String> pageToken) {
+      Optional<CredentialPurpose> purpose,
+      Optional<Integer> maxResults,
+      Optional<String> pageToken) {
     return TransactionManager.executeWithTransaction(
         sessionFactory,
         session -> {
           List<CredentialDAO> daoList =
-              LISTING_HELPER.listEntity(session, maxResults, pageToken, /* parentEntityId= */ null);
+              LISTING_HELPER.listEntity(
+                  session,
+                  maxResults,
+                  pageToken,
+                  /* parentEntityId= */ null,
+                  purpose.map(
+                      p -> root -> session.getCriteriaBuilder().equal(root.get("purpose"), p)));
           String nextPageToken = LISTING_HELPER.getNextPageToken(daoList, maxResults);
           List<CredentialInfo> results = new ArrayList<>();
           for (CredentialDAO dao : daoList) {

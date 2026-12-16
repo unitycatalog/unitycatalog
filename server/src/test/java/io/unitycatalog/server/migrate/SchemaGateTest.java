@@ -4,9 +4,12 @@ import static java.nio.charset.StandardCharsets.UTF_8;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
+import com.zaxxer.hikari.HikariConfig;
+import com.zaxxer.hikari.HikariDataSource;
 import io.unitycatalog.client.ApiException;
 import io.unitycatalog.client.api.CatalogsApi;
 import io.unitycatalog.server.migrate.SchemaMigrator.SchemaState;
+import io.unitycatalog.server.persist.utils.HibernateConfigurator;
 import io.unitycatalog.server.testdatabase.TempDatabase;
 import io.unitycatalog.server.testdatabase.TestDatabase;
 import java.io.ByteArrayOutputStream;
@@ -22,6 +25,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
+import org.junit.jupiter.params.provider.ValueSource;
 
 public class SchemaGateTest {
 
@@ -54,6 +58,116 @@ public class SchemaGateTest {
                   .listCatalogs(null, null, /* includeBrowse= */ false)
                   .getCatalogs())
           .isEmpty();
+    }
+  }
+
+  /** OpenSharing's tables come only with server.opensharing.enabled, at any later upgrade. */
+  @Test
+  void upgradeSchemaCommandSetsUpOpenSharingsSchemaOnlyWhereItIsEnabled(@TempDir Path conf)
+      throws IOException {
+    writeConfiguration(conf, db.jdbcUrl());
+    SchemaMigrator openSharing = new SchemaMigrator(db.dataSource(), SchemaTrack.OPENSHARING);
+
+    assertThat(SchemaMigrator.runCommand(true, conf, new PrintStream(new ByteArrayOutputStream())))
+        .isZero();
+    assertThat(new SchemaMigrator(db.dataSource()).state()).isEqualTo(SchemaState.CURRENT);
+    assertThat(openSharing.state()).isEqualTo(SchemaState.EMPTY);
+
+    writeConfiguration(conf, db.jdbcUrl(), "server.opensharing.enabled=true\n");
+    ByteArrayOutputStream out = new ByteArrayOutputStream();
+    assertThat(SchemaMigrator.runCommand(true, conf, new PrintStream(out, true, UTF_8))).isZero();
+    assertThat(out.toString(UTF_8)).contains("Unity Catalog's schema:", "OpenSharing's schema:");
+    assertThat(openSharing.state()).isEqualTo(SchemaState.CURRENT);
+    assertThat(SchemaMigrator.runCommand(false, conf, new PrintStream(new ByteArrayOutputStream())))
+        .isZero();
+  }
+
+  /**
+   * A check goes through every enabled track, so a difference in Unity Catalog's schema doesn't
+   * hide OpenSharing's state. OpenSharing's steps would run, so its part allows the upgrade.
+   */
+  @Test
+  void checkSchemaCommandReportsEveryTrack(@TempDir Path conf) throws IOException {
+    new SchemaMigrator(db.dataSource()).upgradeSchema();
+    UpgradeTestUtils.execute(db, "CREATE TABLE uc_other (x INT)");
+    writeConfiguration(conf, db.jdbcUrl(), "server.opensharing.enabled=true\n");
+    ByteArrayOutputStream out = new ByteArrayOutputStream();
+
+    assertThat(SchemaMigrator.runCommand(false, conf, new PrintStream(out, true, UTF_8))).isOne();
+    String output = out.toString(UTF_8);
+    assertThat(output)
+        .contains("Unity Catalog's schema:", "unexpected table uc_other", "OpenSharing's schema:");
+    assertThat(output.substring(output.indexOf("OpenSharing's schema:")))
+        .contains("Pending steps:", "The schema allows the upgrade");
+  }
+
+  /** The server's entities have to match the tracks it checks. */
+  @ParameterizedTest
+  @ValueSource(booleans = {false, true})
+  void refusesAConfiguratorThatDoesNotMatchTheOpenSharingSetting(boolean openSharingEnabled) {
+    new SchemaMigrator(db.dataSource()).upgradeSchema();
+    new SchemaMigrator(db.dataSource(), SchemaTrack.OPENSHARING).upgradeSchema();
+    HibernateConfigurator mismatched =
+        db.openHibernateConfigurator(db.hibernateProperties(), !openSharingEnabled);
+
+    assertThatThrownBy(
+            () ->
+                TestServer.start(mismatched, openSharingEnabled, storageRoot, configurationFolder))
+        .isInstanceOf(IllegalArgumentException.class)
+        .hasMessageContaining(
+            "maps OpenSharing's entities only when server.opensharing.enabled is set");
+  }
+
+  @Test
+  void refusesToStartWithOpenSharingEnabledBeforeItsSchemaIsSetUp() {
+    new SchemaMigrator(db.dataSource()).upgradeSchema();
+
+    assertThatThrownBy(
+            () ->
+                TestServer.start(
+                    db, db.hibernateProperties(), true, storageRoot, configurationFolder))
+        .hasMessageContaining(
+            "The database has no OpenSharing schema yet (server.opensharing.enabled needs it)")
+        .hasMessageContaining("bin/start-uc-server --upgrade-schema");
+  }
+
+  /** Turned off again, OpenSharing's tables stay, and the server does not check or use them. */
+  @Test
+  void startsWithOpenSharingOffOnADatabaseThatHasItsTables() throws ApiException {
+    new SchemaMigrator(db.dataSource()).upgradeSchema();
+    new SchemaMigrator(db.dataSource(), SchemaTrack.OPENSHARING).upgradeSchema();
+    try (TestServer server =
+        TestServer.start(db, db.hibernateProperties(), true, storageRoot, configurationFolder)) {
+      new CatalogsApi(server.apiClient()).listCatalogs(null, null, /* includeBrowse= */ false);
+    }
+    // A table of OpenSharing's that the steps don't build would stop a server that checks them.
+    UpgradeTestUtils.execute(db, "CREATE TABLE os_other (x INT)");
+
+    try (TestServer server = TestServer.start(db, storageRoot, configurationFolder)) {
+      assertThat(
+              new CatalogsApi(server.apiClient())
+                  .listCatalogs(null, null, /* includeBrowse= */ false)
+                  .getCatalogs())
+          .isEmpty();
+    }
+  }
+
+  @Test
+  void setsUpOpenSharingsSchemaOfAnInMemoryDatabaseAtStart() {
+    Properties inMemory = db.hibernateProperties();
+    inMemory.setProperty("hibernate.connection.driver_class", "org.h2.Driver");
+    inMemory.setProperty("hibernate.connection.url", "jdbc:h2:mem:gate-sharing;DB_CLOSE_DELAY=-1");
+
+    try (TestServer server =
+        TestServer.start(db, inMemory, true, storageRoot, configurationFolder)) {
+      HikariConfig config = new HikariConfig();
+      config.setJdbcUrl("jdbc:h2:mem:gate-sharing;DB_CLOSE_DELAY=-1");
+      config.setUsername(inMemory.getProperty("hibernate.connection.username"));
+      config.setPassword(inMemory.getProperty("hibernate.connection.password"));
+      try (HikariDataSource memory = new HikariDataSource(config)) {
+        assertThat(new SchemaMigrator(memory, SchemaTrack.OPENSHARING).state())
+            .isEqualTo(SchemaState.CURRENT);
+      }
     }
   }
 
@@ -171,7 +285,13 @@ public class SchemaGateTest {
 
   /** An empty {@code server.properties}, and {@code hibernate.properties} for {@code url}. */
   private void writeConfiguration(Path conf, String url) throws IOException {
-    Files.writeString(conf.resolve("server.properties"), "\n");
+    writeConfiguration(conf, url, "\n");
+  }
+
+  /** The same, with {@code serverProperties} as the text of {@code server.properties}. */
+  private void writeConfiguration(Path conf, String url, String serverProperties)
+      throws IOException {
+    Files.writeString(conf.resolve("server.properties"), serverProperties);
     Properties hibernate = db.hibernateProperties();
     hibernate.setProperty("hibernate.connection.url", url);
     if (url.startsWith("jdbc:h2:")) {

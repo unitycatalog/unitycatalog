@@ -20,6 +20,7 @@ import java.time.Duration;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.UUID;
 import java.util.concurrent.atomic.AtomicReference;
 import org.hibernate.SessionFactory;
@@ -91,19 +92,34 @@ public class OpaAuthorizer implements UnityCatalogAuthorizer, AutoCloseable {
   @Override
   public boolean authorizeAny(
       UUID principal, SecurableType resourceType, UUID resource, Privileges... actions) {
-    return authorizePrivileges(principal, resourceType, resource, /* requireAll= */ false, actions);
+    return authorizePrivileges(
+        principal, resourceType, resource, null, /* requireAll= */ false, actions);
   }
 
   @Override
   public boolean authorizeAll(
       UUID principal, SecurableType resourceType, UUID resource, Privileges... actions) {
-    return authorizePrivileges(principal, resourceType, resource, /* requireAll= */ true, actions);
+    return authorizePrivileges(
+        principal, resourceType, resource, null, /* requireAll= */ true, actions);
+  }
+
+  @Override
+  public Optional<Boolean> authorizeResolvedTable(
+      UUID principal,
+      SecurableType resourceType,
+      UUID resource,
+      TableHierarchy table,
+      boolean requireAll,
+      Privileges... actions) {
+    return Optional.of(
+        authorizePrivileges(principal, resourceType, resource, table, requireAll, actions));
   }
 
   private boolean authorizePrivileges(
       UUID principal,
       SecurableType resourceType,
       UUID resource,
+      TableHierarchy table,
       boolean requireAll,
       Privileges... actions) {
     if (actions.length == 0) {
@@ -111,7 +127,7 @@ public class OpaAuthorizer implements UnityCatalogAuthorizer, AutoCloseable {
     }
     ObjectNode input;
     try {
-      input = inputBuilder.build(principal, resourceType, resource);
+      input = inputBuilder.build(principal, resourceType, resource, table);
     } catch (RuntimeException e) {
       ErrorCode code =
           e instanceof BaseException failure ? failure.getErrorCode() : ErrorCode.INTERNAL;

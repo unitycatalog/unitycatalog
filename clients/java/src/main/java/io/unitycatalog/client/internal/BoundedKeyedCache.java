@@ -30,7 +30,9 @@ public final class BoundedKeyedCache<K, V> {
    * @param maxSize greatest number of entries retained; the least recently used entry is evicted
    *     once a put would exceed it.
    * @param evictionListener notified for each value dropped by eviction, replacement or {@link
-   *     #clear}; use {@link #noOpListener()} when evicted values need no disposal.
+   *     #clear}; use {@link #noOpListener()} when evicted values need no disposal. Called on the
+   *     thread that dropped the value, after this cache has released its locks, so a slow listener
+   *     does not block other callers.
    * @param isFresh applied by {@link #getOrLoad} to a cached value; one it rejects is treated as a
    *     miss and reloaded. Must be a pure function of the value. Use {@link #alwaysFresh()} to keep
    *     every cached value usable until it is evicted.
@@ -82,18 +84,26 @@ public final class BoundedKeyedCache<K, V> {
     if (cached != null && isFresh.test(cached)) {
       return cached;
     }
+    V loaded;
+    List<V> evicted;
     try (IdLockMap<K>.IdLock ignored = keyLocks.acquire(key)) {
       V lockedCached = getIfPresent(key);
       if (lockedCached != null && isFresh.test(lockedCached)) {
         return lockedCached;
       }
-      V loaded = Objects.requireNonNull(loader.get(), "loader returned null");
-      put(key, loaded);
-      return loaded;
+      loaded = Objects.requireNonNull(loader.get(), "loader returned null");
+      evicted = putReturningEvicted(key, loaded);
     }
+    evicted.forEach(evictionListener);
+    return loaded;
   }
 
   public void put(K key, V value) {
+    putReturningEvicted(key, value).forEach(evictionListener);
+  }
+
+  /** Caches {@code value} and returns the values it dropped, which the caller must dispose of. */
+  private List<V> putReturningEvicted(K key, V value) {
     Objects.requireNonNull(key, "key cannot be null");
     Objects.requireNonNull(value, "value cannot be null");
     List<V> evicted = new ArrayList<>();
@@ -108,7 +118,7 @@ public final class BoundedKeyedCache<K, V> {
         evicted.add(eldest.getValue());
       }
     }
-    evicted.forEach(evictionListener);
+    return evicted;
   }
 
   public void clear() {
