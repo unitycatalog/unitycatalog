@@ -18,6 +18,7 @@ import io.unitycatalog.server.model.GcpServiceAccountKeyResponse;
 import io.unitycatalog.server.persist.dao.CredentialDAO;
 import io.unitycatalog.server.persist.secret.CredentialSecretStore;
 import io.unitycatalog.server.service.credential.CredentialContext;
+import io.unitycatalog.server.service.credential.StorageLimits;
 import io.unitycatalog.server.utils.GcpServiceAccountKeys;
 import io.unitycatalog.server.utils.NormalizedURL;
 import io.unitycatalog.server.utils.ServerProperties;
@@ -225,6 +226,101 @@ public class GcpCredentialVendor {
     return literal.append('"').toString();
   }
 
+  /**
+   * Builds the credential access boundary condition that limits a downscoped credential to a
+   * location and everything under it.
+   *
+   * @param location a gs:// location
+   * @return the CEL condition, which Google limits to {@link #MAX_CONDITION_LENGTH} characters
+   */
+  private static String accessBoundaryCondition(NormalizedURL location) {
+    URI locationUri = location.toUri();
+    String path = CharMatcher.is('/').trimLeadingFrom(locationUri.getPath());
+
+    // Not getHost(): it is null for a bucket name with an underscore.
+    String bucket = locationUri.getRawAuthority();
+
+    // Read the path itself or anything under path/. A list must use a prefix under path/:
+    // listing with the bare path as the prefix would return sibling names such as path_archive.
+    String dirPrefix = path.isEmpty() ? "" : path + "/";
+    String objectsPrefix = format("projects/_/buckets/%s/objects/", bucket);
+
+    // for reading/writing objects
+    String objectStartsWithExpr =
+        format("resource.name.startsWith(%s)", celStringLiteral(objectsPrefix + dirPrefix));
+
+    // for listing objects
+    String listStartsWithExpr =
+        format(
+            "api.getAttribute('storage.googleapis.com/objectListPrefix', '').startsWith(%s)",
+            celStringLiteral(dirPrefix));
+
+    // At a bucket root the startsWith clauses already match everything.
+    return path.isEmpty()
+        ? objectStartsWithExpr + " || " + listStartsWithExpr
+        : format(
+            "resource.name == %s || %s || %s",
+            celStringLiteral(objectsPrefix + path), objectStartsWithExpr, listStartsWithExpr);
+  }
+
+  /**
+   * Checks the GCS limits that a vend for this context, or storing objects under its locations,
+   * would hit, without calling GCS: the object name limit of 1,024 bytes, and the access boundary
+   * condition limit when the vend builds one, which is for a storage credential and for a
+   * configured bucket without a custom credential generator.
+   *
+   * @return why the locations can't be used on GCS, or empty
+   */
+  public Optional<String> limitViolation(CredentialContext context, StorageLimits.Extent extent) {
+    return objectNameViolation(context, extent).or(() -> accessBoundaryViolation(context));
+  }
+
+  /**
+   * Checks the GCS object name limit of 1,024 bytes, which does not depend on the storage
+   * credential.
+   *
+   * @return why no object fits at one of the locations, or empty
+   */
+  public Optional<String> objectNameViolation(
+      CredentialContext context, StorageLimits.Extent extent) {
+    return StorageLimits.objectNameViolation(
+        context.getLocations(), "GCS object", StorageLimits.Unit.UTF8_BYTES, extent);
+  }
+
+  /**
+   * Checks the access boundary condition limit, the one GCS limit that depends on the storage
+   * credential: the vend builds an access boundary only for a location without one.
+   *
+   * @return why the access boundary for the locations is too long, or empty
+   */
+  public Optional<String> accessBoundaryViolation(CredentialContext context) {
+    return buildsAccessBoundary(context)
+        ? context.getLocations().stream()
+            .map(location -> conditionViolation(accessBoundaryCondition(location)))
+            .flatMap(Optional::stream)
+            .findFirst()
+        : Optional.empty();
+  }
+
+  private boolean buildsAccessBoundary(CredentialContext context) {
+    if (context.getCredentialDAO().isPresent()) {
+      return context.getCredentialDAO().get().getCredentialType()
+          == CredentialDAO.CredentialType.GCP_SERVICE_ACCOUNT_KEY;
+    }
+    GcsStorageConfig config = gcsConfigurations.get(context.getStorageBase());
+    return config != null
+        && (config.getCredentialGenerator() == null || config.getCredentialGenerator().isEmpty());
+  }
+
+  private static Optional<String> conditionViolation(String condition) {
+    return condition.length() <= MAX_CONDITION_LENGTH
+        ? Optional.empty()
+        : Optional.of(
+            format(
+                "its GCS access boundary condition is %d characters, and the limit is %d",
+                condition.length(), MAX_CONDITION_LENGTH));
+  }
+
   OAuth2Credentials downscopeGcpCreds(GoogleCredentials credentials, CredentialContext context) {
     CredentialAccessBoundary.Builder boundaryBuilder = CredentialAccessBoundary.newBuilder();
     List<String> roles = resolvePrivilegesToRoles(context.getPrivileges());
@@ -234,48 +330,21 @@ public class GcpCredentialVendor {
         .forEach(
             location -> {
               URI locationUri = location.toUri();
-              String path = CharMatcher.is('/').trimLeadingFrom(locationUri.getPath());
-
               // Not getHost(): it is null for a bucket name with an underscore.
-              String bucket = locationUri.getRawAuthority();
-              String resource = format("//storage.googleapis.com/projects/_/buckets/%s", bucket);
-
-              // Read the path itself or anything under path/. A list must use a prefix under path/:
-              // listing with the bare path as the prefix would return sibling names such as
-              // path_archive.
-              String dirPrefix = path.isEmpty() ? "" : path + "/";
-              String objectsPrefix = format("projects/_/buckets/%s/objects/", bucket);
-
-              // for reading/writing objects
-              String objectStartsWithExpr =
+              String resource =
                   format(
-                      "resource.name.startsWith(%s)", celStringLiteral(objectsPrefix + dirPrefix));
-
-              // for listing objects
-              String listStartsWithExpr =
-                  format(
-                      "api.getAttribute('storage.googleapis.com/objectListPrefix',"
-                          + " '').startsWith(%s)",
-                      celStringLiteral(dirPrefix));
-
-              // At a bucket root the startsWith clauses already match everything.
-              String combinedExpr =
-                  path.isEmpty()
-                      ? objectStartsWithExpr + " || " + listStartsWithExpr
-                      : format(
-                          "resource.name == %s || %s || %s",
-                          celStringLiteral(objectsPrefix + path),
-                          objectStartsWithExpr,
-                          listStartsWithExpr);
-
-              if (combinedExpr.length() > MAX_CONDITION_LENGTH) {
-                throw new BaseException(
-                    ErrorCode.INVALID_ARGUMENT,
-                    format(
-                        "GCS location %s is too long for a downscoped credential: its access"
-                            + " boundary condition is %d characters, and the limit is %d.",
-                        location, combinedExpr.length(), MAX_CONDITION_LENGTH));
-              }
+                      "//storage.googleapis.com/projects/_/buckets/%s",
+                      locationUri.getRawAuthority());
+              String combinedExpr = accessBoundaryCondition(location);
+              conditionViolation(combinedExpr)
+                  .ifPresent(
+                      violation -> {
+                        throw new BaseException(
+                            ErrorCode.INVALID_ARGUMENT,
+                            format(
+                                "GCS location %s is too long for a downscoped credential: %s.",
+                                location, violation));
+                      });
 
               boundaryBuilder.addRule(
                   CredentialAccessBoundary.AccessBoundaryRule.newBuilder()

@@ -1,5 +1,7 @@
+import base64
 import datetime
 import decimal
+import json
 from typing import Any, Dict, get_args, get_origin
 
 from unitycatalog.ai.core.types import Variant
@@ -144,6 +146,94 @@ def convert_timedelta_to_interval_str(time_val: datetime.timedelta) -> str:
     minutes, seconds = divmod(remainder, 60)
     microseconds = time_val.microseconds
     return f"INTERVAL '{sign}{days} {hours}:{minutes}:{seconds}.{microseconds:06d}' DAY TO SECOND"
+
+
+def convert_to_json_value(value: Any) -> Any:
+    """
+    Convert a function's return value to the form that is sent to an LLM as JSON. DATE and
+    TIMESTAMP values become ISO 8601 strings, DECIMAL values become strings so that no precision
+    is lost, BINARY values become base64 strings and day-time INTERVAL values become
+    `INTERVAL '...' DAY TO SECOND` strings. Values inside lists, tuples and dicts, and dict keys
+    that are such values, are converted too, and tuples become lists. Other values, including dict
+    keys of other types such as tuples, are returned unchanged.
+
+    Raises:
+        ValueError: If the value contains itself, or if two keys of a dict would be written as the
+            same JSON key, such as `Decimal("0.1")` and `0.1`, or `1` and `"1"`.
+    """
+    return _convert_to_json_value(value, frozenset())
+
+
+def _convert_to_json_value(value: Any, ancestor_ids: frozenset[int]) -> Any:
+    if not isinstance(value, (list, tuple, dict)):
+        return _convert_scalar_to_json_value(value)
+    if id(value) in ancestor_ids:
+        raise ValueError("Circular reference detected")
+    ancestor_ids = ancestor_ids | {id(value)}
+    if isinstance(value, dict):
+        _raise_key_collision(value)
+        return {
+            _convert_scalar_to_json_value(k): _convert_to_json_value(v, ancestor_ids)
+            for k, v in value.items()
+        }
+    return [_convert_to_json_value(item, ancestor_ids) for item in value]
+
+
+def _raise_key_collision(value: dict) -> None:
+    keys_by_json_key = {}
+    for key in value:
+        json_key = _json_key_text(key)
+        if json_key in keys_by_json_key:
+            raise ValueError(
+                f"The dict keys {keys_by_json_key[json_key]!r} and {key!r} both convert "
+                f"to the key {json_key!r}, so the dict can't be converted to JSON"
+            )
+        keys_by_json_key[json_key] = key
+
+
+def _json_key_text(key: Any) -> Any:
+    converted = _convert_scalar_to_json_value(key)
+    if converted is None or isinstance(converted, (bool, int, float)):
+        return json.dumps(converted)
+    return converted
+
+
+def _convert_scalar_to_json_value(value: Any) -> Any:
+    if isinstance(value, datetime.date):
+        return value.isoformat()
+    if isinstance(value, datetime.timedelta):
+        return convert_timedelta_to_interval_str(value)
+    if isinstance(value, decimal.Decimal):
+        return str(value)
+    if isinstance(value, (bytes, bytearray)):
+        return base64.b64encode(value).decode("ascii")
+    return value
+
+
+def encode_nested_bytes(value: Any) -> Any:
+    """
+    Return `value` with every `bytes` or `bytearray` value replaced by its base64 text, which
+    Spark SQL `from_json` reads back as BINARY. Lists and tuples become lists, and dict values
+    are encoded recursively while dict keys are kept unchanged. Other values, including base64
+    text, are returned unchanged.
+
+    Raises:
+        ValueError: If a container contains itself.
+    """
+    return _encode_nested_bytes(value, frozenset())
+
+
+def _encode_nested_bytes(value: Any, ancestor_ids: frozenset[int]) -> Any:
+    if isinstance(value, (bytes, bytearray)):
+        return base64.b64encode(value).decode("ascii")
+    if not isinstance(value, (list, tuple, dict)):
+        return value
+    if id(value) in ancestor_ids:
+        raise ValueError("Circular reference detected")
+    ancestor_ids = ancestor_ids | {id(value)}
+    if isinstance(value, dict):
+        return {key: _encode_nested_bytes(item, ancestor_ids) for key, item in value.items()}
+    return [_encode_nested_bytes(item, ancestor_ids) for item in value]
 
 
 def python_type_to_sql_type(py_type: Any) -> str:
