@@ -46,7 +46,7 @@ def retry_on_session_expiration(func):
     """
     Decorator to retry a method upon session expiration errors with exponential backoff.
     """
-    max_attempts = UCAI_DATABRICKS_SESSION_RETRY_MAX_ATTEMPTS.get()
+    max_attempts = max(1, UCAI_DATABRICKS_SESSION_RETRY_MAX_ATTEMPTS.get())
 
     @functools.wraps(func)
     def wrapper(self, *args, **kwargs):
