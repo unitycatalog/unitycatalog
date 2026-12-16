@@ -96,3 +96,65 @@ def _helper() -> Decimal:
         assert test_namespace["scaled_one"] is func
     else:
         assert "scaled_one" not in test_namespace
+
+
+@pytest.mark.parametrize("register_function", [True, False])
+def test_load_function_self_recursion(register_function):
+    ns = {}
+    func = load_function_from_string(
+        "def fact(n: int) -> int:\n    return 1 if n <= 1 else n * fact(n - 1)\n",
+        register_function=register_function,
+        namespace=ns,
+    )
+    assert func(5) == 120
+    assert "__builtins__" not in ns
+
+
+def test_load_function_live_fallback_namespace():
+    ns = {}
+    load_function_from_string(
+        "def caller() -> int:\n    return callee() + 1\n",
+        register_function=True,
+        namespace=ns,
+    )
+    load_function_from_string(
+        "def callee() -> int:\n    return 41\n",
+        register_function=True,
+        namespace=ns,
+    )
+    assert ns["caller"]() == 42
+
+    rebind_ns = {"scale": 2}
+    scaled = load_function_from_string(
+        "def scaled(value: int) -> int:\n    return value * scale\n",
+        register_function=False,
+        namespace=rebind_ns,
+    )
+    assert scaled(3) == 6
+    rebind_ns["scale"] = 10
+    assert scaled(3) == 30
+
+    global_ns = {"counter": 0}
+    inc = load_function_from_string(
+        "def inc() -> int:\n    global counter\n    counter += 1\n    return counter\n",
+        register_function=False,
+        namespace=global_ns,
+    )
+    assert inc() == 1
+    assert inc() == 2
+    assert global_ns["counter"] == 0
+
+    restricted_ns = {"__builtins__": {"len": len}}
+    ok_func = load_function_from_string(
+        "def check_len(items):\n    return len(items)\n",
+        register_function=False,
+        namespace=restricted_ns,
+    )
+    bad_func = load_function_from_string(
+        "def call_abs(x):\n    return abs(x)\n",
+        register_function=False,
+        namespace=restricted_ns,
+    )
+    assert ok_func([1, 2]) == 2
+    with pytest.raises(NameError):
+        bad_func(-1)

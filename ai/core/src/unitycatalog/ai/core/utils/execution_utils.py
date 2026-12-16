@@ -46,6 +46,27 @@ class ExecutionModeDatabricks(str, Enum):
             ) from e
 
 
+class _ExecNamespace(dict):
+    """Execution globals backed by a live fallback namespace without writing back to it."""
+
+    def __init__(self, fallback: dict):
+        super().__init__()
+        self._fallback = fallback
+        if "__builtins__" in fallback:
+            self["__builtins__"] = fallback["__builtins__"]
+
+    def __missing__(self, key):
+        return self._fallback[key]
+
+    def __contains__(self, key):
+        return super().__contains__(key) or key in self._fallback
+
+    def get(self, key, default=None):
+        if super().__contains__(key):
+            return super().__getitem__(key)
+        return self._fallback.get(key, default)
+
+
 def load_function_from_string(
     func_def_str: str, register_function: bool = True, namespace: dict = None
 ) -> callable:
@@ -172,7 +193,10 @@ def load_function_from_string(
 
     func_name = func_def_node.name
     code_obj = compile(module_ast, filename="<ast>", mode="exec")
-    exec_namespace = dict(namespace)
+    # Use one dict as both globals and locals so module-level names resolve through
+    # __globals__; fall back to namespace for live reads without writing module names or
+    # __builtins__ back into it.
+    exec_namespace = _ExecNamespace(namespace)
     exec(code_obj, exec_namespace, exec_namespace)
     func_obj = exec_namespace[func_name]
 
