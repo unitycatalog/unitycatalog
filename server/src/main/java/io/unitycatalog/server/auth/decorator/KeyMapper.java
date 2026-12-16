@@ -29,6 +29,7 @@ import io.unitycatalog.server.persist.TableRepository;
 import io.unitycatalog.server.persist.VolumeRepository;
 import io.unitycatalog.server.persist.utils.ExternalLocationUtils;
 import io.unitycatalog.server.utils.NormalizedURL;
+import io.unitycatalog.server.utils.ValidationUtils;
 import java.util.HashMap;
 import java.util.Map;
 import java.util.UUID;
@@ -166,7 +167,9 @@ public class KeyMapper {
     if (!resourceKeys.containsKey(CATALOG)
         && !resourceKeys.containsKey(SCHEMA)
         && resourceKeys.containsKey(TABLE)) {
-      String fullName = (String) resourceKeys.get(TABLE);
+      // A request body can leave the key out or null; reject it before any lookup.
+      String fullName =
+          ValidationUtils.checkNotEmpty((String) resourceKeys.get(TABLE), "Table ID is required.");
       // If the full name contains a dot, we assume it's a full name, otherwise we assume it's an id
       boolean isTableName = fullName.contains(".");
 
@@ -213,7 +216,10 @@ public class KeyMapper {
     if (!resourceKeys.containsKey(CATALOG)
         && !resourceKeys.containsKey(SCHEMA)
         && resourceKeys.containsKey(VOLUME)) {
-      String fullName = (String) resourceKeys.get(VOLUME);
+      // A request body can leave the key out or null; reject it before any lookup.
+      String fullName =
+          ValidationUtils.checkNotEmpty(
+              (String) resourceKeys.get(VOLUME), "Volume ID is required.");
       // If the full name contains a dot, we assume it's a full name, otherwise we assume it's an id
       VolumeInfo volume =
           (fullName.contains("."))
