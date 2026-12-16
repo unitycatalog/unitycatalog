@@ -47,12 +47,14 @@ def uc_type_json_to_pydantic_type(
 
     Args:
         uc_type_json: The Unity Catalog function input parameter type json.
-        strict: Whether the type strictly follows the JSON schema type. This is used for OpenAI only.
+        strict: Whether the type strictly follows the JSON schema type.
+            Used for the OpenAI and LiteLLM strict flag.
 
     Returns:
         PydanticType:
             pydantic_type: The python type or Pydantic type.
-            strict: Whether the type strictly follows the JSON schema type. This is used for OpenAI only.
+            strict: Whether the type strictly follows the JSON schema type.
+                Used for the OpenAI and LiteLLM strict flag.
     """
     if isinstance(uc_type_json, str):
         type_name = uc_type_json.upper()
@@ -89,10 +91,9 @@ def uc_type_json_to_pydantic_type(
             key_type = uc_type_json["keyType"]
             if key_type != "string":
                 raise TypeError(f"Only support STRING key type for MAP but got {key_type}.")
-            value_pydantic_type = uc_type_json_to_pydantic_type(
-                uc_type_json["valueType"], strict=strict
-            )
-            strict = strict and value_pydantic_type.strict
+            value_pydantic_type = uc_type_json_to_pydantic_type(uc_type_json["valueType"])
+            # OpenAI strict mode needs additionalProperties false, which rules out free-form keys.
+            strict = False
             value_type = value_pydantic_type.pydantic_type
             if uc_type_json["valueContainsNull"]:
                 value_type = Optional[value_type]
@@ -233,7 +234,8 @@ def param_info_to_pydantic_type(param_info: Any, strict: bool = False) -> Pydant
         param_info: The Unity Catalog function parameter information.
             It must be either databricks.sdk.service.catalog.FunctionParameterInfo or
             unitycatalog.types.function_info.InputParamsParameter object.
-        strict: Whether the type strictly follows the JSON schema type. This is used for OpenAI only.
+        strict: Whether the type strictly follows the JSON schema type.
+            Used for the OpenAI and LiteLLM strict flag.
     """
     if not isinstance(param_info, supported_param_info_types()):
         raise TypeError(f"Unsupported parameter info type: {type(param_info)}")
@@ -277,12 +279,14 @@ def generate_function_input_params_schema(
         function_info: The Unity Catalog function information.
             It must either be databricks.sdk.service.catalog.FunctionInfo or
             unitycatalog.types.function_info.FunctionInfo object.
-        strict: Whether the type strictly follows the JSON schema type. This is used for OpenAI only.
+        strict: Whether the type strictly follows the JSON schema type.
+            Used for the OpenAI and LiteLLM strict flag.
 
     Returns:
         PydanticFunctionInputParams:
             pydantic_model: The Pydantic model representing the function input parameters.
-            strict: Whether the type strictly follows the JSON schema type. This is used for OpenAI only.
+            strict: Whether the type strictly follows the JSON schema type.
+                Used for the OpenAI and LiteLLM strict flag.
     """
     if not isinstance(function_info, supported_function_info_types()):
         raise TypeError(f"Unsupported function info type: {type(function_info)}")
