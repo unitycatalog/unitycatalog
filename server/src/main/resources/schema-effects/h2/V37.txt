@@ -1,0 +1,1 @@
++ index uc_pages.idx_pages_domain unique=false column=domain_id#1

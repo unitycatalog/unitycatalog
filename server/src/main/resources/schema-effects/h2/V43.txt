@@ -1,0 +1,1 @@
++ index uc_page_asset_links.idx_page_links_page unique=false column=page_id#1

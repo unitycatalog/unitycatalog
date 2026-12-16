@@ -3,6 +3,7 @@ package io.unitycatalog.server.persist;
 import io.unitycatalog.server.audit.Auditor;
 import io.unitycatalog.server.auth.decorator.KeyMapper;
 import io.unitycatalog.server.observability.UnityCatalogMetrics;
+import io.unitycatalog.server.persist.knowledge.PageRepository;
 import io.unitycatalog.server.persist.utils.ExternalLocationUtils;
 import io.unitycatalog.server.persist.utils.FileOperations;
 import io.unitycatalog.server.persist.utils.FileOperationsImpl;
@@ -49,6 +50,7 @@ public class Repositories {
 
   private final TagRepository tagRepository;
   private final DomainRepository domainRepository;
+  private final PageRepository pageRepository;
 
   private final KeyMapper keyMapper;
 
@@ -153,6 +155,7 @@ public class Repositories {
     this.tokenRevocationRepository = new TokenRevocationRepository(sessionFactory);
     this.tagRepository = new TagRepository(sessionFactory);
     this.domainRepository = new DomainRepository(this, sessionFactory, serverProperties);
+    this.pageRepository = new PageRepository(this, sessionFactory);
 
     // KeyMapper uses all the repositories above.
     this.keyMapper = new KeyMapper(this);

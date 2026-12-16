@@ -125,8 +125,6 @@ class OpaInputBuilder {
       }
       case EXTERNAL_LOCATION -> withParents(type, required(session, ExternalLocationDAO.class, id));
       case CREDENTIAL -> withParents(type, required(session, CredentialDAO.class, id));
-      case DOMAIN ->
-          throw new IllegalArgumentException("Unsupported authorization resource: " + type);
     };
   }
 
