@@ -462,8 +462,8 @@ lazy val server = (project in file("server"))
       "com.azure" % "azure-storage-file-datalake" % "12.28.1",
 
       // For GCS Access
-      "com.google.cloud" % "google-cloud-storage" % "2.73.0",
-      "com.google.auth" % "google-auth-library-oauth2-http" % "1.52.0",
+      "com.google.cloud" % "google-cloud-storage" % "2.79.0",
+      "com.google.auth" % "google-auth-library-oauth2-http" % "1.58.0",
 
       //For s3 access
       "com.amazonaws" % "aws-java-sdk-s3" % awsSdkV1Version,
@@ -517,7 +517,7 @@ lazy val server = (project in file("server"))
       "org.postgresql" % "postgresql" % postgresqlVersion,
       "org.springframework" % "spring-expression" % "6.2.19",
       "com.auth0" % "java-jwt" % "4.6.1",
-      "com.auth0" % "jwks-rsa" % "0.24.1",
+      "com.auth0" % "jwks-rsa" % "0.24.2",
 
       // Test dependencies
       "org.junit.jupiter" % "junit-jupiter" % junitJupiterVersion % Test,
