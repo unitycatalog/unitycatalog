@@ -21,6 +21,9 @@ import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
+import io.opensharing.recipient.AuthenticationType;
+import io.opensharing.recipient.RecipientResponse;
+import io.opensharing.share.ShareResponse;
 import io.unitycatalog.server.auth.AuthorizeExpressions;
 import io.unitycatalog.server.auth.TableHierarchy;
 import io.unitycatalog.server.auth.UnityCatalogAuthorizer;
@@ -180,6 +183,56 @@ class ResultFilterTest {
     verify(authorizer, times(1)).authorize(principal, SCHEMA, schema, USE_SCHEMA);
     verify(authorizer, times(includeBrowse ? 1 : 0)).authorize(principal, CATALOG, catalog, BROWSE);
     verifyNoInteractions(keyMapper);
+  }
+
+  /** A share or recipient is kept by the id in OpenSharing's own response for it. */
+  @Test
+  void listFilteringReadsTheIdsOfSharesAndRecipients() throws Exception {
+    UnityCatalogAuthorizer authorizer = mock(UnityCatalogAuthorizer.class);
+    UUID principal = UUID.randomUUID();
+    UUID allowedShare = UUID.randomUUID();
+    UUID deniedShare = UUID.randomUUID();
+    UUID allowedRecipient = UUID.randomUUID();
+    UUID deniedRecipient = UUID.randomUUID();
+    when(authorizer.authorize(principal, SecurableType.SHARE, allowedShare, OWNER))
+        .thenReturn(true);
+    when(authorizer.authorize(principal, SecurableType.RECIPIENT, allowedRecipient, OWNER))
+        .thenReturn(true);
+    List<ShareResponse> shares = new ArrayList<>(List.of(share(allowedShare), share(deniedShare)));
+    List<RecipientResponse> recipients =
+        new ArrayList<>(List.of(recipient(allowedRecipient), recipient(deniedRecipient)));
+
+    listFilter(authorizer, principal, "#authorize(#principal, #share, OWNER)")
+        .filter(SecurableType.SHARE, shares);
+    listFilter(authorizer, principal, "#authorize(#principal, #recipient, OWNER)")
+        .filter(SecurableType.RECIPIENT, recipients);
+
+    assertThat(shares).extracting(ShareResponse::id).containsExactly(allowedShare.toString());
+    assertThat(recipients)
+        .extracting(RecipientResponse::id)
+        .containsExactly(allowedRecipient.toString());
+  }
+
+  private static ResultFilter listFilter(
+      UnityCatalogAuthorizer authorizer, UUID principal, String expression) throws Exception {
+    return new ResultFilter(
+        new UnityAccessEvaluator(authorizer, true),
+        principal,
+        expression,
+        "",
+        new HashMap<>(),
+        Map.of(),
+        mock(KeyMapper.class));
+  }
+
+  private static ShareResponse share(UUID id) {
+    return new ShareResponse(
+        id.toString(), "share_" + id, null, null, Map.of(), List.of(), "owner");
+  }
+
+  private static RecipientResponse recipient(UUID id) {
+    return new RecipientResponse(
+        id.toString(), "recipient_" + id, null, AuthenticationType.TOKEN, null, "owner");
   }
 
   @ParameterizedTest
