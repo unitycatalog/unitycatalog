@@ -201,9 +201,9 @@ response = requests.patch(URL, json=data)
 response.json()
 ```
 
-The update keeps the view's ID, owner, creation metadata, and grants. The server does not yet
-support renames, or changing the comment, properties, or columns of a table that is not a view, and
-rejects those requests with `UNIMPLEMENTED`. A metric view needs at least one entry in
+The update keeps the view's ID, owner, creation metadata, and grants. Renames within the same schema
+are supported. Changing the comment, properties, or columns of a table that is not a view fails with
+`UNIMPLEMENTED`. A metric view needs at least one entry in
 `view_dependencies` whenever its definition is set, and a null entry in the list is rejected with
 `INVALID_ARGUMENT`.
 

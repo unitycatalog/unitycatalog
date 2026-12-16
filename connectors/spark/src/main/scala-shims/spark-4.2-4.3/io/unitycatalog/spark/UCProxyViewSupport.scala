@@ -27,6 +27,7 @@ import org.apache.spark.sql.catalyst.analysis.{
 }
 import org.apache.spark.sql.catalyst.catalog.CatalogTable
 import org.apache.spark.sql.connector.catalog.{
+  Column,
   Dependency,
   DependencyList,
   Identifier,
@@ -315,8 +316,16 @@ trait UCProxyViewSupport extends RelationCatalog { self: UCProxy =>
     // non-Spark client), mirroring the `Option(t.getProperties)` handling below and the per-column
     // `type_json` guard in `parseColumnJson` -- so a missing list degrades to an empty schema
     // rather than NPE-ing out of `loadView` / `loadRelation`.
+    // A REST client may set a column comment only in `ColumnInfo.comment`, so prefer it over the
+    // one in `type_json`; otherwise a property-only `ALTER VIEW` writes the columns back without it.
     val columns = Option(t.getColumns).map(_.asScala).getOrElse(Seq.empty).map { col =>
-      UCColumnConversions.parseColumnJson(col.getTypeJson)
+      val parsed = UCColumnConversions.parseColumnJson(col.getTypeJson)
+      Column.create(
+        parsed.name(),
+        parsed.dataType(),
+        parsed.nullable(),
+        Option(col.getComment).getOrElse(parsed.comment()),
+        parsed.metadataInJSON())
     }.toArray
 
     val props = new util.HashMap[String, String]()

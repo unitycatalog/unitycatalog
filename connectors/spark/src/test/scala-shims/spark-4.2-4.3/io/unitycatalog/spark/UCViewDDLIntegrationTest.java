@@ -8,6 +8,8 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import io.unitycatalog.client.model.ColumnInfo;
+import io.unitycatalog.client.model.ColumnTypeName;
+import io.unitycatalog.client.model.CreateTable;
 import io.unitycatalog.client.model.TableInfo;
 import io.unitycatalog.client.model.TableType;
 import java.util.List;
@@ -196,6 +198,49 @@ public class UCViewDDLIntegrationTest extends AbstractViewReadIntegrationTest {
     assertThat(sql("SELECT id FROM %s", VIEW_FULL_NAME))
         .extracting(row -> row.getInt(0))
         .containsExactly(42);
+  }
+
+  /**
+   * A REST client may set a column comment only in {@code ColumnInfo.comment}, not in {@code
+   * type_json}; a property-only change keeps it.
+   */
+  @Test
+  @SneakyThrows
+  public void testAlterViewPropertiesKeepsColumnCommentOfRestCreatedView() {
+    createSessionAndView();
+    String restViewFullName = CATALOG_NAME + "." + SCHEMA_NAME + ".rest_view";
+    tableOperations.createTable(
+        new CreateTable()
+            .name("rest_view")
+            .catalogName(CATALOG_NAME)
+            .schemaName(SCHEMA_NAME)
+            .tableType(TableType.VIEW)
+            .viewDefinition("SELECT id FROM " + EMPLOYEES_TABLE_FULL_NAME)
+            .columns(
+                List.of(
+                    new ColumnInfo()
+                        .name("id")
+                        .typeName(ColumnTypeName.INT)
+                        .typeText("int")
+                        // No comment in the metadata here.
+                        .typeJson(
+                            "{\"name\":\"id\",\"type\":\"integer\",\"nullable\":true,"
+                                + "\"metadata\":{}}")
+                        .nullable(true)
+                        .position(0)
+                        .comment("employee id"))));
+
+    sql("ALTER VIEW %s SET TBLPROPERTIES ('k' = 'v')", restViewFullName);
+    assertThat(getServerTable(restViewFullName).getColumns())
+        .extracting(ColumnInfo::getComment)
+        .containsExactly("employee id");
+
+    sql("ALTER VIEW %s UNSET TBLPROPERTIES ('k')", restViewFullName);
+    TableInfo after = getServerTable(restViewFullName);
+    assertThat(after.getProperties()).doesNotContainKey("k");
+    assertThat(after.getColumns())
+        .extracting(ColumnInfo::getComment)
+        .containsExactly("employee id");
   }
 
   @Test
