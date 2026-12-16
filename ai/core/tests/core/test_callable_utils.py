@@ -2970,7 +2970,9 @@ def test_reconstructed_source_loads_variant_sql_aliases_and_year_month_interval(
         routine_definition="return None",
         input_params=SimpleNamespace(
             parameters=[
-                SimpleNamespace(name=name, type_text=type_text, comment=None)
+                SimpleNamespace(
+                    name=name, type_text=type_text, comment=None, parameter_default=None
+                )
                 for name, type_text in params
             ]
         ),
@@ -3012,7 +3014,11 @@ def test_reconstructed_source_keeps_backslashes_and_quotes_in_descriptions(
         routine_body="EXTERNAL",
         routine_definition="return value + '!'",
         input_params=SimpleNamespace(
-            parameters=[SimpleNamespace(name="value", type_text="STRING", comment=param_comment)]
+            parameters=[
+                SimpleNamespace(
+                    name="value", type_text="STRING", comment=param_comment, parameter_default=None
+                )
+            ]
         ),
     )
 

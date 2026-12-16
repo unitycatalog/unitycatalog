@@ -513,6 +513,34 @@ def _parse_decimal_default(type_name: Any, default_str: str) -> Optional[decimal
     return parsed if parsed.is_finite() else None
 
 
+_DOUBLED_QUOTE_STRING_RE = re.compile(r"'(?:[^'\\]|\\.|'')*'", re.DOTALL)
+
+
+def _parse_doubled_quote_string(type_name: Any, default_str: str) -> Optional[str]:
+    """
+    Parses a STRING default that escapes a quote by doubling it, as SQL allows ('it''s').
+    ast.literal_eval would read it as two adjacent strings and drop the quote. Returns None for
+    any other default, and for one that still does not parse, so the caller keeps its raw text.
+    """
+    if (
+        str(getattr(type_name, "value", type_name)).upper() != "STRING"
+        or not _DOUBLED_QUOTE_STRING_RE.fullmatch(default_str)
+        or "''" not in default_str[1:-1]
+    ):
+        return None
+    # Keep escape pairs such as \' whole, so only a real doubled quote becomes an escaped quote.
+    body = re.sub(
+        r"\\.|''",
+        lambda m: "\\'" if m.group() == "''" else m.group(),
+        default_str[1:-1],
+        flags=re.DOTALL,
+    )
+    try:
+        return ast.literal_eval(f"'{body}'")
+    except (ValueError, SyntaxError):
+        return None
+
+
 @handle_pydantic_validation_errors
 def process_function_parameter_defaults(
     function_info: "FunctionInfo", parameters: Optional[dict[str, Any]] = None
@@ -570,6 +598,10 @@ def process_function_parameter_defaults(
                     decimal_default := _parse_decimal_default(param.type_name, default_str)
                 ) is not None:
                     defaults[param.name] = decimal_default
+                elif (
+                    quoted_default := _parse_doubled_quote_string(param.type_name, default_str)
+                ) is not None:
+                    defaults[param.name] = quoted_default
                 else:
                     try:
                         defaults[param.name] = ast.literal_eval(default_str)
@@ -582,6 +614,15 @@ def process_function_parameter_defaults(
     if parameters is None:
         parameters = {}
     return defaults | parameters
+
+
+def is_literal_default(parameter_default: str, value: Any) -> bool:
+    """
+    Returns whether process_function_parameter_defaults parsed a parameter default into the
+    Python value given. A default it cannot parse, such as current_date(), comes back as its
+    own source text. This check relies on that fallback, so a parser change must keep it.
+    """
+    return value != parameter_default.strip()
 
 
 def extract_function_name(sql_body: str) -> str:
