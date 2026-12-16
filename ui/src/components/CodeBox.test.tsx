@@ -1,0 +1,37 @@
+import React from 'react';
+import { render, screen } from '@testing-library/react';
+import CodeBox from './CodeBox';
+
+const exactNormalizer = (text: string) => text;
+
+describe('CodeBox', () => {
+  test('preserves newlines, indentation, and inner escaped newline literals in multi-line definitions', () => {
+    const definition = 'def format_lines(items):\n    return "\\n".join(items)';
+
+    render(<CodeBox definition={definition} />);
+
+    const code = screen.getByText(definition, { normalizer: exactNormalizer });
+    expect(code).toBeInTheDocument();
+    expect(code).toHaveTextContent(definition, { normalizeWhitespace: false });
+  });
+
+  test('expands legacy single-line escaped newline definitions onto separate lines', () => {
+    render(<CodeBox definition={'g = s.lower()\\nreturn g'} />);
+
+    const code = screen.getByText('g = s.lower()\nreturn g', {
+      normalizer: exactNormalizer,
+    });
+    expect(code).toBeInTheDocument();
+    expect(code).toHaveTextContent('g = s.lower()\nreturn g', {
+      normalizeWhitespace: false,
+    });
+  });
+
+  test('applies whiteSpace pre-wrap on the code container', () => {
+    render(<CodeBox definition="return 1" />);
+
+    expect(screen.getByText('return 1')).toHaveStyle({
+      whiteSpace: 'pre-wrap',
+    });
+  });
+});
