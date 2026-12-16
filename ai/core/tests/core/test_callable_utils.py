@@ -1,4 +1,3 @@
-import builtins
 import datetime
 import decimal
 import functools
@@ -2998,11 +2997,9 @@ def test_reconstructed_source_loads_variant_sql_aliases_and_year_month_interval(
         ('Wraps text in """ quotes.', 'Four quotes """" and six """"""'),
         ('Says "hi" and \\""" here.', 'Ends with a quote "'),
         ("Plain text with ünïcödé.", "Plain value."),
-        # Unescaped, the quotes would end the docstring early and the statement would run.
-        (
-            'x"""; import builtins; builtins.uc_injected = True; """',
-            'x"""; import builtins; builtins.uc_injected = True; """',
-        ),
+        # Unescaped, the quotes would end the docstring early and the call would raise.
+        ('x"""; raise RuntimeError("description executed"); """', "Plain value."),
+        ("Plain description.", 'x"""; raise RuntimeError("parameter description executed"); """'),
     ],
 )
 def test_reconstructed_source_keeps_backslashes_and_quotes_in_descriptions(
@@ -3022,11 +3019,7 @@ def test_reconstructed_source_keeps_backslashes_and_quotes_in_descriptions(
     source = dynamically_construct_python_function(function_info)
     loaded = load_function_from_string(source, register_function=False)
 
-    try:
-        assert loaded("a") == "a!"
-        assert not hasattr(builtins, "uc_injected")
-    finally:
-        vars(builtins).pop("uc_injected", None)
+    assert loaded("a") == "a!"
     assert inspect.getdoc(loaded) == (
         f"{description}\n\nArgs:\n    value: {param_comment}\n\nReturns:\n    str"
     )
