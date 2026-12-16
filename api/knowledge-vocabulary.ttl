@@ -1,0 +1,58 @@
+# SPDX-License-Identifier: Apache-2.0
+# Unity Catalog knowledge export vocabulary.
+@prefix uc: <https://unitycatalog.io/ns/knowledge#> .
+@prefix rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#> .
+@prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .
+
+uc:Domain a rdfs:Class ; rdfs:comment "A knowledge domain." .
+uc:Page a rdfs:Class ; rdfs:comment "A knowledge page." .
+uc:Table a rdfs:Class ; rdfs:comment "A table, view or metric view." .
+uc:ExportPage a rdfs:Class ; rdfs:comment "The completion marker for one export response." .
+uc:LinkCategory a rdfs:Class ; rdfs:comment "The role of an asset link." .
+uc:AssetType a rdfs:Class ; rdfs:comment "The type of a linked asset." .
+uc:State a rdfs:Class ; rdfs:comment "The publication state of a page." .
+uc:PageType a rdfs:Class ; rdfs:comment "The type of a knowledge page." .
+uc:Cardinality a rdfs:Class ; rdfs:comment "The cardinality of a relationship." .
+
+uc:assetLink a rdf:Property ; rdfs:comment "A blank node preserving a link's content fields." .
+uc:asset a rdf:Property ; rdfs:comment "The IRI of the linked asset." .
+uc:category a rdf:Property ; rdfs:comment "The link category, a uc:LinkCategory." .
+uc:assetType a rdf:Property ; rdfs:comment "The type of linked asset, a uc:AssetType." .
+uc:assetScopeId a rdf:Property ; rdfs:comment "The link's asset scope identifier." .
+uc:tagKey a rdf:Property ; rdfs:comment "The tag key bound to a domain." .
+uc:draft a rdf:Property ; rdfs:comment "Whether a domain is a draft." .
+uc:subtitle a rdf:Property ; rdfs:comment "A domain subtitle." .
+uc:icon a rdf:Property ; rdfs:comment "A blank node containing domain icon fields." .
+uc:name a rdf:Property ; rdfs:comment "The icon name." .
+uc:color a rdf:Property ; rdfs:comment "The icon color." .
+uc:ownerId a rdf:Property ; rdfs:comment "The identifier of an owner." .
+uc:state a rdf:Property ; rdfs:comment "The publication state of a page." .
+uc:pageType a rdf:Property ; rdfs:range uc:PageType ; rdfs:comment "The API page type." .
+uc:cardinality a rdf:Property ; rdfs:comment "A relationship cardinality." .
+uc:fullName a rdf:Property ; rdfs:comment "The current full name of a catalog asset." .
+uc:nextPageToken a rdf:Property ; rdfs:comment "The opaque token for the next export page." .
+uc:mapsTo a rdf:Property ; rdfs:comment "The catalog asset to which a typed page is mapped." .
+uc:mapsToColumn a rdf:Property ; rdfs:comment "The catalog column to which a property is mapped." .
+uc:axioms a rdf:Property ; rdfs:comment "Additional relationship axioms carried as literal text." .
+
+uc:SourceLink a uc:LinkCategory .
+uc:RelatedAssets a uc:LinkCategory .
+uc:DataMapping a uc:LinkCategory .
+uc:ChildOf a uc:LinkCategory .
+uc:EquivalentTo a uc:LinkCategory .
+uc:Replaces a uc:LinkCategory .
+uc:ChildRelationshipOf a uc:LinkCategory .
+uc:EquivalentRelationship a uc:LinkCategory .
+uc:UcTable a uc:AssetType .
+uc:ExternalUrl a uc:AssetType .
+uc:AccountPage a uc:AssetType .
+uc:DraftState a uc:State .
+uc:Published a uc:State .
+uc:DefaultPage a uc:PageType .
+uc:ClassPage a uc:PageType .
+uc:PropertyPage a uc:PageType .
+uc:RelationshipPage a uc:PageType .
+uc:ManyToOne a uc:Cardinality .
+uc:OneToMany a uc:Cardinality .
+uc:OneToOne a uc:Cardinality .
+uc:ManyToMany a uc:Cardinality .

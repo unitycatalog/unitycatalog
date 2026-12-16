@@ -20,6 +20,7 @@ import io.unitycatalog.server.cleanup.StorageCleanupWorker;
 import io.unitycatalog.server.exception.BaseException;
 import io.unitycatalog.server.exception.BaseExceptionHandler;
 import io.unitycatalog.server.exception.ErrorCode;
+import io.unitycatalog.server.mcp.ServerKnowledgeAccess;
 import io.unitycatalog.server.migrate.SchemaMigrator;
 import io.unitycatalog.server.migrate.SchemaTrack;
 import io.unitycatalog.server.observability.DbReadinessChecker;
@@ -542,6 +543,10 @@ public class UnityCatalogServer implements AutoCloseable {
         .annotate(
             "", new TagService(authorizer, repositories, serverProperties, knowledgeReadFilter))
         .annotate("domains", new DomainService(authorizer, repositories, serverProperties))
+        .annotate(
+            "mcp/ontology",
+            ServerKnowledgeAccess.createService(
+                authorizer, repositories, serverProperties, knowledgeReadFilter))
         .annotate(
             "temporary-table-credentials",
             new TemporaryTableCredentialsService(
