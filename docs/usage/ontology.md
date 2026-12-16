@@ -1,90 +1,101 @@
 # Ontology
 
-The ontology is a knowledge layer in Unity Catalog. Domains group catalog assets, such as schemas and tables, by a free-form tag key. Pages hold curated knowledge, and typed pages (classes, properties and relationships) model an ontology on top of them. Snippets are raw knowledge that a sync brings in from a source, which an admin reviews and promotes to a page. Agents read all of it through an MCP endpoint, as the caller, and can save drafts back.
+An agent answers a business question with whatever context it can find. That context is usually spread across Jira tickets, Slack and Teams threads, slide decks, wikis and data catalogs. The agent rarely sees most of it, so it guesses. Ask two agents how many customers churned last month and one may count test accounts while the other leaves them out. Only one of them matches what the business means.
 
-![Browsing a domain graph and class page, viewing the domain's Pages tab, and opening an admin snippet](../assets/images/ontology/ontology-tour.gif)
+The rule that settles the question usually exists. It sits in a wiki the agent never opened, or in a glossary that nobody linked to the table it is asking about.
 
-The tour follows Customer's Places relationship to Order, opens Order's class page from the graph, and uses its Domain link to open the domain's pages. It ends on a snippet that an admin can promote to a draft page.
+![Browsing the demo's ontology-demo domain graph and a class page, opening the domain's pages, and viewing a snippet](../assets/images/ontology/ontology-tour.gif)
 
-## What this adds
+## What the ontology is
 
-| Piece | What it does |
-|---|---|
-| Domains on free-form tags | A domain binds an immutable tag key. Catalogs, schemas, tables (views and metric views included) and functions belong to the domain when they carry that key, directly or through their schema or catalog. |
-| Pages and asset links | Markdown pages in a domain, in `DRAFT` or `PUBLISHED` state, linked to tables, account pages and external URLs. |
-| Typed pages | Pages with `page_type` `CLASS`, `PROPERTY` or `RELATIONSHIP`, with their fields, filters and link categories. |
-| Snippets and knowledge sources | Admin-only sources that sync snippets in batches, and admin-only snippet reads. |
-| Ontology MCP endpoint | Streamable HTTP, with five tools: `ontology_search`, `ontology_get_asset_info`, `ontology_create_page`, `ontology_submit_feedback` and `ontology_list_domains`. |
-| Turtle export | Admin-only export of domains, pages and page links as Turtle. |
-| RDF import connector | Imports OWL Turtle as typed pages through the Pages and links APIs. It never writes snippets. |
-| Python package (`ai/knowledge`) | The REST client, the connector framework and the `uc-knowledge` CLI, a test kit, the `markdown_folder` and `csv_glossary` connectors, the snippet generator and ontology derivation. |
-| Ontology Manager UI | Domains, pages, drafts, search and table knowledge panels for everyone. Snippets and Sources views for metastore admins. |
+The ontology is a context layer for agents and people. The Unity Catalog server stores it, governs it and serves it over MCP. It holds what a term means, which rule applies, how two things relate, and where the data behind them lives. The knowledge does not have to be about Unity Catalog assets (catalogs, schemas, tables and functions). A travel policy, the definition of churn for a warehouse outside Unity Catalog, or a link to a dashboard in another tool all belong here. Linking knowledge to a table is optional.
 
-## How the pieces fit
+The ontology has two layers of knowledge, and domains group both of them:
+
+- **Pages form the modeled knowledge layer, the gold layer.** A page is curated, governed knowledge: an authoritative definition of one business concept, such as a term, an entity, an acronym or a rule. Curators review it before it is published.
+- **Snippets form the learned knowledge layer, the bronze layer.** A snippet is bite-sized knowledge that a sync brings in from a wiki, a glossary or a folder of Markdown files. It has a shorter lifecycle than a page. Nobody curates or edits a snippet, and each sync replaces the snippets from its source.
+
+Knowledge moves from the learned layer into the modeled layer by promotion. Today an admin promotes a snippet by hand, as [How knowledge flows](#how-knowledge-flows) describes. More ways to promote knowledge, including automatic promotion, are planned.
+
+## Concepts
+
+### Domains
+
+A domain is a business area, such as *finance*, *marketing* or *customers*, and it acts as the knowledge container for that area. A domain has an ID and a tag key. You can choose the ID, a lowercase name such as `finance`, or let the server assign one. A subtitle, description, icon and draft flag are optional. Domains are flat, so there are no subdomains. Every page belongs to exactly one domain.
+
+A domain can also collect assets. An asset belongs to a domain when it carries a tag whose key matches the domain's tag key. The tag's value does not matter, and a tag on a schema counts for every table in it. A table can belong to several domains.
+
+The demo tags the whole `acme.sales` schema with the *finance* tag key, so every table in it is in finance. It tags only the `acme.sales.customers` table with *marketing*, so that one table is in both domains.
+
+### Pages
+
+A page is a governed, authoritative definition of a business concept. It has a title, a description, a Markdown body, and optional synonyms (other names for the same thing) and owners. Its state is `DRAFT` or `PUBLISHED`. A new page is a draft until a curator publishes it. A page with no type is a default page.
+
+Anyone who is signed in can write a draft they own. A curator, meaning anyone with `MODIFY` or `MANAGE` on the domain, reviews drafts and publishes them.
+
+The demo's *Churn* page is a published default page in the *customers* domain. Its body reads "Measured on the first of each month against the last order date; test accounts are excluded." Its synonym is *attrition*.
+
+### Typed pages
+
+Typed pages describe how the business is put together, in the shape that formal ontologies use: classes, properties and relationships. That shape lets the ontology support open ontology formats. RDF and OWL import and export work today, and Ossie and OKF are planned. There are three kinds of typed page, and each has fields the others don't.
+
+- **Class.** A kind of thing, such as Customer or Order. A class can map to the table that holds its rows.
+- **Property.** A fact about a class. *Test account* is a boolean property of Customer that maps to the `is_test` column of `acme_enterprise.sales.customers`.
+- **Relationship.** A link between two classes, with a cardinality. *placed by* runs from Order to Customer and is `MANY_TO_ONE`: many orders can belong to one customer, but each order has one customer.
+
+![The customers domain graph](../assets/images/ontology/customers-graph.png)
+
+Every domain can be viewed as a graph of its classes, properties, relationships, pages and tables. This one is the demo's *customers* domain.
+
+### Snippets
+
+A snippet is a short piece of knowledge that a connector reads from a source. A connector is a small Python class that turns one kind of source, such as a wiki export or a glossary file, into snippets. A snippet has a title, a body, optional synonyms and links to tables or URLs. It also records where it came from and when the source last changed it.
+
+A sync replaces everything that a source sent before, and an item the source no longer sends is removed. Each sync is checked before it finishes. If one sync would remove more than 10 of a source's snippets and more than 75% of them, the server refuses to finish and removes nothing. An admin who has checked the change can rerun the sync with `--force`. The 75% share is a server setting, listed under [Learn more](#learn-more).
+
+The demo wiki has a file, `data-quality/amounts-in-cents.md`, with the front matter `headline = "Amounts in cents"` and the tables `acme.sales.orders` and `acme.sales.refunds`. Its body says that every amount column holds integer cents and must be divided by 100 to report dollars. The connector turns it into one snippet linked to both tables.
+
+## How access works
+
+Access depends on the object, and the rules are these:
+
+- **Domains.** Anyone can read a domain, except that a draft domain is visible only to metastore admins. Creating a domain needs `CREATE DOMAIN` on the metastore, or the admin role. Changing or deleting one needs `MANAGE` on it.
+- **Pages.** A published page can be read by any signed-in user who can see its domain. A draft is visible to its owner, to the domain's curators and to metastore admins, and admins can read every page. A page's read rule depends only on its domain and its state.
+- **Links on a page.** Each link is filtered for the reader. A link to a table is hidden from a reader who cannot read that table. A link to another page follows that page's read rule. A link to a URL always shows. Pages are not filtered by tables. Only their links are.
+- **Snippets.** Only metastore admins can list or read snippets directly. Through MCP search, a snippet shows only to a caller who can read every table it links. A snippet with no table links shows to any signed-in user.
+- **Sources, syncs and export.** These need a metastore admin.
+- **Agents.** Every MCP tool runs as the caller. No tool changes or publishes an existing page.
+
+With authorization off, every call is allowed. For the permission behind each endpoint, see the operation descriptions in [api/all.yaml](../../api/all.yaml).
+
+## How knowledge flows
 
 ```mermaid
 flowchart LR
-  Assets["Catalogs, schemas, tables"]
-  Tags["Free-form tags"]
-  Domains["Domains"]
-  Pages["Pages: draft or published, typed"]
-  Links["Page asset links"]
-  Sources["Knowledge sources"]
-  Snippets["Snippets"]
-  Export["Turtle export"]
-  MCP["Ontology MCP endpoint"]
-  Agents["Agents"]
-  Curators["Curators"]
-  Admins["Metastore admins"]
-
-  Tags -->|"tag key bound to domain"| Domains
-  Tags -->|"tagged asset"| Assets
-  Assets -->|"member of"| Domains
-  Pages -->|"in domain"| Domains
-  Pages --> Links
-  Links -->|"table or URL"| Assets
-  Admins -->|"run sync"| Sources
-  Sources --> Snippets
-  Snippets -->|"table links"| Assets
-  Admins -->|"promote to draft"| Pages
-  Curators -->|"review and publish"| Pages
-  Agents -->|"search, read, create drafts"| MCP
-  MCP --> Snippets
-  MCP --> Pages
-  Admins -->|"export"| Export
-  Export --> Pages
+  W["Wiki, glossary or Markdown folder"] -->|connector and sync| S["Snippets: learned layer"]
+  S -->|promote| D["Draft page"]
+  F["RDF or OWL file"] -->|import| D
+  D -->|curator publishes| P["Published page: modeled layer"]
+  P -->|export| T["Turtle, with OWL for typed pages"]
+  S -->|search| A["Agents and readers"]
+  P -->|search and read| A
 ```
 
-Tag reads return direct tags only. Domain membership includes tags on the enclosing schema or catalog.
+Knowledge starts in a source, which a connector reads. The sync stores the result as snippets, in the learned layer. An admin can promote a useful snippet to a draft page, which starts with the snippet's content and links. A curator reviews the draft and publishes it, and the published page becomes the authoritative answer in the modeled layer. Automatic promotion from the learned layer to the modeled layer is planned.
 
-## Quickstart
+Formal ontologies go straight into the modeled layer. `uc-knowledge-import-rdf` imports an RDF or OWL file as pages, and the export writes domains and pages back out as Turtle, with OWL for typed pages. Ossie and OKF support is planned.
 
-The demo runs a server, a UI bridge and a web app. Run these commands from `examples/knowledge-demo`. You need a JDK, Rust with cargo, Bun, uv and buf (the UI code generation and the bridge build run buf). If your network needs a Maven mirror for the server build, set `MAVEN_PROXY_URL`; the README's build section describes it.
+Agents search both layers, and they are asked to prefer a published page when a snippet says something different.
 
-```sh
-./run_demo.sh up
-./run_demo.sh showcase
+## Agents and MCP
+
+Agents connect over MCP, the Model Context Protocol, at one endpoint:
+
+```
+http://localhost:8080/api/2.1/unity-catalog/mcp/ontology
 ```
 
-`up` builds and starts the server on port 8080, the UI bridge on 8081 and the web app on 5173. It loads a retail catalog, `acme.sales`. The first run takes a while. Use `up --server-only` to skip the UI bridge and web app (Rust and Bun are then not needed).
-
-`showcase` loads a larger catalog, `acme_enterprise`, with five domains, glossary snippets and curated pages. It needs a running server. Run it again without harm.
-
-To turn on authorization, run `./run_demo.sh up --auth` instead of `up`. It creates an analyst who can read `orders` and `customers` but not `refunds`, and writes the analyst's token to `.data/analyst.token`. Run `./run_demo.sh reset` before you switch between the two modes.
-
-On an authorization-enabled server, set `UC_TOKEN` to the admin's token for `showcase`, `generate`, `typed-pages-ui`, `ontology`, `derive-ontology`, `sync` and `export`. Read the admin token from the server's home directory:
-
-```sh
-UC_TOKEN="$(cd .data/home && ../../../../bin/uc-admin-token)"
-export UC_TOKEN
-./run_demo.sh showcase
-```
-
-Open the UI at http://localhost:5173. On an authorization-enabled server, sign in with the analyst's token or the admin's token.
-
-### Connect an agent to the MCP endpoint
-
-The endpoint is `http://localhost:8080/api/2.1/unity-catalog/mcp/ontology`. It speaks MCP over Streamable HTTP, with JSON-RPC 2.0 and `application/json` responses. Send the caller's bearer token in the `Authorization` header. A generic client configuration looks like this:
+The endpoint uses Streamable HTTP, the MCP transport in which the client sends each JSON-RPC 2.0 message as an HTTP POST and reads an `application/json` response. Send the user's token in an `Authorization: Bearer` header. A client that supports HTTP servers can be configured like this:
 
 ```json
 {
@@ -93,241 +104,113 @@ The endpoint is `http://localhost:8080/api/2.1/unity-catalog/mcp/ontology`. It s
       "type": "http",
       "url": "http://localhost:8080/api/2.1/unity-catalog/mcp/ontology",
       "headers": {
-        "Authorization": "Bearer <token from the UC_TOKEN environment variable>"
+        "Authorization": "Bearer <your token>"
       }
     }
   }
 }
 ```
 
-Keep the token out of files you commit. Your client may need the token value filled in from `$UC_TOKEN` at start-up. With authorization off, the default demo server, no token is needed and the `Authorization` header is ignored.
+The endpoint offers five tools:
 
-### Sync a Markdown folder
+| Tool | What it does |
+|---|---|
+| `ontology_search` | Finds pages and snippets by keyword, for the caller |
+| `ontology_get_asset_info` | Reads a Unity Catalog asset: a table with its columns, or a catalog or schema with its children, tags and domains. It also returns a page's full body and links |
+| `ontology_create_page` | Saves a draft page for a curator to review. It never publishes |
+| `ontology_submit_feedback` | Records which results helped. The server logs it and stores nothing |
+| `ontology_list_domains` | Lists the domains the caller can see |
 
-The `ai/knowledge` package provides the `uc-knowledge` command. Install it with `uv sync --all-extras` in `ai/knowledge`. Then run:
+A `tools/list` request returns each tool's parameters. The tool descriptions ask agents to prefer published pages when sources disagree, to cite what they use, and to send feedback once.
+
+## A worked agent session
+
+Suppose a user asks an agent, "How many customers churned last month?" With the demo loaded, the agent can work like this:
+
+1. **Search.** It calls `ontology_search` with `churn`. The *Churn* page comes back, with its description.
+2. **Read.** It calls `ontology_get_asset_info` on the page. The body adds that test accounts are excluded.
+3. **Check the model.** It searches for `test account` and finds the property that maps to `is_test`. Then it calls `ontology_get_asset_info` on the customers table to see its columns.
+4. **Find the join.** It searches for `orders customers` and gets the join snippet. Searches take one to three keywords, and every keyword must match.
+5. **Query.** It writes SQL that leaves out test accounts and runs it with its own SQL tool.
+6. **Report back.** It calls `ontology_submit_feedback` once.
+7. **Save a rule.** If the user explains a rule the ontology lacks, it saves a draft with `ontology_create_page`, and a curator reviews it.
+
+Here is a real result from the demo for another search, `net revenue`, trimmed. The body is cut after its first sentence, the SQL example is left out, and the link list keeps only the orders table and the SOURCE link:
+
+```json
+{"kind": "snippet", "title": "Net revenue", "rank": 1,
+ "domains": ["domains/finance", "domains/marketing"],
+ "body": "Net revenue for a period is the sum of `orders.amount` over `COMPLETED` orders placed in the period by non-test customers, minus all refunds on those orders, divided by 100 (USD). ...",
+ "links": [
+   {"category": "RELATED_ASSETS", "asset_type": "ASSET_TYPE_UC_TABLE", "asset_id": "acme.sales.orders"},
+   {"category": "SOURCE", "asset_type": "ASSET_TYPE_EXTERNAL_URL", "asset_id": "https://wiki.acme.example/metrics/net-revenue"}
+ ]}
+```
+
+The body excludes test accounts and divides cents by 100, the same rule as the *Amounts in cents* snippet.
+
+## Try it
+
+The demo needs a JDK, Rust with cargo, Bun, uv and buf. With `up --server-only`, Rust and Bun are not needed. If your network needs a Maven mirror for the server build, set `MAVEN_PROXY_URL`, as the repository README describes. Run these commands from `examples/knowledge-demo`, in order:
+
+```sh
+./run_demo.sh up
+./run_demo.sh sync
+./run_demo.sh showcase
+./run_demo.sh ontology
+```
+
+- `up` starts the server on port 8080, the UI bridge on 8081 and the web app on 5173. The first `up` compiles the server, so it is the slowest run. It loads a small catalog, `acme.sales`, and creates the *finance* and *marketing* domains.
+- `sync` loads the demo wiki into a source called *Acme wiki*.
+- `showcase` loads a larger catalog, `acme_enterprise`, with more domains, snippets and curated pages.
+- `ontology` imports `ontology/acme-enterprise.ttl`, a Turtle file (a text format for linked data), into the *customers* domain and publishes it. It adds five classes, such as Customer, Order and Product, with their properties and relationships, and the *Churn* page.
+- `typed-pages-ui`, after `showcase`, adds the invented *ontology-demo* domain, with typed pages over the `acme_enterprise` tables.
+
+The web app at http://localhost:5173 lets you explore domains, pages and each domain's graph, and lets metastore admins review snippets and sources.
+
+To try authorization, run `./run_demo.sh reset`, then `./run_demo.sh up --auth`. This creates an analyst who can read `orders` and `customers` but not `refunds`, and writes the analyst's token to `.data/analyst.token`. Set the admin's token for admin commands such as `sync`, `showcase` and `ontology`, and send it as a bearer token:
+
+```sh
+UC_TOKEN="$(cd .data/home && ../../../../bin/uc-admin-token)"
+curl -s http://localhost:8080/api/2.1/unity-catalog/domains -H "Authorization: Bearer $UC_TOKEN"
+```
+
+Every command, its options and the eval that compares agents with and without the ontology are in the [demo README](../../examples/knowledge-demo/README.md). The [walkthrough](../../examples/knowledge-demo/WALKTHROUGH.md) goes through the same steps in order.
+
+## Bringing in knowledge
+
+You can load the demo wiki with `./run_demo.sh sync`. To sync a folder of your own, install the `uc-knowledge` command with `uv sync --all-extras` in `ai/knowledge` (it lands in `ai/knowledge/.venv/bin`), then run:
 
 ```sh
 uc-knowledge sync markdown_folder \
-  --create-source "Acme wiki" \
-  --option root=./wiki \
-  --option base_url=https://wiki.acme.example \
+  --create-source "Team wiki" \
+  --option root=./team-wiki \
+  --option base_url=https://wiki.example.com \
   --uri http://localhost:8080
 ```
 
-Pass `--source sources/<id>` in place of `--create-source` to sync to a source that already exists. Add `--dry-run` to print the snippets' IDs and titles without sending them. The token comes from `UC_TOKEN` or `--token`. Options are repeatable with `--option key=value`. `markdown_folder` takes `root` (required), `base_url` and `backtick_tables` (`true` by default). List the installed connectors with `uc-knowledge connectors list`.
+Each `##` section of a Markdown file becomes one snippet, and a file with no sections becomes one snippet. TOML front matter between `+++` lines can set a title, the tables a file is about, and synonyms. `base_url` makes each snippet link back to its page. Set `UC_TOKEN` to the admin's token when authorization is on. The built-in connectors are `markdown_folder` and `csv_glossary`, which reads one snippet per row of a glossary CSV. Write your own by copying `ai/knowledge/connectors/template.py`; the [connector guide](../../ai/knowledge/CONTRIBUTING-connectors.md) walks through it.
 
-## UI tour
+To import a formal ontology, `uc-knowledge-import-rdf --file F [--domain D] [--dry-run] [--publish]` reads Turtle, N-Triples, RDF/XML or JSON-LD into pages. OWL classes and properties become typed pages, and SKOS concepts become default pages. New pages are drafts unless you pass `--publish`. To export domains and pages, a metastore admin calls `GET /knowledge/export?format=TURTLE`.
 
-The Knowledge navigation has Domains, Pages and Search. Metastore admins also see Snippets and Sources.
+## FAQ
 
-### Domains
+**Do I need Unity Catalog tables to use the ontology?** No. Pages and snippets stand on their own, and a travel policy needs no table. Table links add context and help an agent find the data behind a concept.
 
-![The domains list](../assets/images/ontology/domains.png)
+**Can a table permission hide a page?** No. A table a reader cannot see only hides the link to that table. The page stays visible.
 
-The Domains list shows each domain. Create a domain from here. The tag key defaults to the domain ID and can be changed before you create the domain.
+**Can an agent publish a page?** No. An agent can save a draft, and a curator decides whether to publish it.
 
-### Domain members
+**What happens when the wiki drops a page?** The next sync removes its snippet, unless that sync would remove too many snippets at once. The rule is in [Snippets](#snippets).
 
-![A domain's members](../assets/images/ontology/domain-members.png)
+**Can I edit a snippet?** No. Change the source and sync again, or promote the snippet to a draft page and edit that page.
 
-The Assets tab lists the assets that carry the domain's tag key. Tagged schemas expand to their tables. The Pages tab lists the domain's pages.
+## Learn more
 
-![Tagging a schema adds its tables to the domain](../assets/images/ontology/tag-schema-members.gif)
-
-### Domain graph
-
-![Selecting Customer in the domain graph, following Places, and previewing the related Order class](../assets/images/ontology/graph-browse.gif)
-
-Select the Customer class node to see its details, follow the Places relationship edge to its page, then select the destination class, Order, to preview its details. Browsing the graph does not change its assets or pages.
-
-### Page editor
-
-![The page editor](../assets/images/ontology/page-editor.png)
-
-Edit the title, synonyms, body and asset links of a page. Any signed-in user can create a draft they own. Publishing needs domain curation rights.
-
-### Typed pages
-
-![Typed pages, with a class and its properties](../assets/images/ontology/typed-pages.png)
-
-A typed page is a `CLASS`, `PROPERTY` or `RELATIONSHIP`. A class page lists its properties and relationships. A property maps to a table column, and a relationship has an origin class, a destination class and a cardinality. The page type is fixed when the page is created.
-
-![Creating Shipment and Warehouse classes, adding a Tracking number property and a Ships from relationship, then viewing the domain graph](../assets/images/ontology/typed-pages-build.gif)
-
-### Drafts
-
-![The drafts view](../assets/images/ontology/drafts.png)
-
-The Pages link opens the drafts view, which lists pages in `DRAFT` state. Curators review drafts here and publish them.
-
-### Snippets (admin)
-
-![Admin snippets, filtered to a source](../assets/images/ontology/snippets-admin.png)
-
-Admins filter snippets by source, domain and table. The detail panel shows the body, asset links, domains and provenance. Promote a snippet to a draft page from this view.
-
-### Sources (admin)
-
-![Admin knowledge sources](../assets/images/ontology/sources.png)
-
-Each source shows its latest sync run, with the counts for each outcome.
-
-### Table knowledge
-
-![The Knowledge tab on a table](../assets/images/ontology/table-knowledge.png)
-
-A table's Knowledge tab lists the published pages linked to the table. The API has no reverse filter from a table to its pages, so the panel checks ten pages at a time. Select "Check more pages" to continue the scan.
-
-### Promote a snippet
-
-![Promoting a snippet to a draft page](../assets/images/ontology/promote-publish.gif)
-
-Promote a snippet to a draft page, then publish the draft.
-
-## API at a glance
-
-Paths are relative to `/api/2.1/unity-catalog`. The full definitions are in [api/all.yaml](../../api/all.yaml). The "Who may call" column comes from the server's authorization annotations.
-
-| Method | Path | Who may call |
-|---|---|---|
-| PUT | `/catalogs/{full_name}/tags/{tag_key}` (also `schemas`, `tables`, `functions`) | Metastore admin, or the owner of the asset, or `APPLY_TAG` on it |
-| DELETE | `/catalogs/{full_name}/tags/{tag_key}` (also `schemas`, `tables`, `functions`) | Same as PUT |
-| GET | `/catalogs/{full_name}/tags` (also `schemas`, `tables`, `functions`) | Anyone who can read the asset |
-| GET | `/tags` | Any caller; results limited to assets the caller can read |
-| POST | `/domains` | Metastore admin, or `CREATE_DOMAIN` on the metastore |
-| GET | `/domains`, `/domains/{domain_id}` | Any caller; draft domains only to metastore admins |
-| PATCH, DELETE | `/domains/{domain_id}` | Metastore admin, or `MANAGE` on the domain |
-| POST | `/knowledge/pages` | Any caller. A published page, or one owned by someone else, needs `MODIFY` or `MANAGE` on the domain |
-| GET | `/knowledge/pages`, `/knowledge/pages/{page_id}` | Any caller, limited by the read rule for pages |
-| PATCH, DELETE | `/knowledge/pages/{page_id}` | The owner of a draft they own, to keep it a draft. Anyone else needs `MODIFY` or `MANAGE` on the domain |
-| POST, DELETE | `/knowledge/pages/{page_id}/asset-link-categories/{category}/asset-links[/{link_id}]` | Same rule as editing the page |
-| GET | `/knowledge/pages/{page_id}/asset-link-categories/{category}/asset-links[/{link_id}]` | Anyone who can read the page |
-| POST | `/knowledge/sources` | Metastore admin |
-| GET | `/knowledge/sources`, `/knowledge/sources/{source_id}` | Metastore admin |
-| PATCH, DELETE | `/knowledge/sources/{source_id}` | Metastore admin |
-| POST | `/knowledge/sources/{source_id}/runs` | Metastore admin |
-| POST | `/knowledge/sources/{source_id}/merge` | Metastore admin |
-| POST | `/knowledge/sources/{source_id}/runs/{run_id}/finish` | Metastore admin |
-| GET | `/knowledge/snippets` | Metastore admin |
-| GET | `/knowledge/snippets/{snippet_id}` | Metastore admin |
-| GET | `/knowledge/export?format=TURTLE` | Metastore admin |
-| POST | `/mcp/ontology` | Any authenticated caller; each tool runs as the caller |
-| GET, DELETE | `/mcp/ontology` | Returns 405. The endpoint has no SSE stream and no sessions |
-
-A metastore admin is the owner of the metastore. With authorization off, every call is allowed.
-
-The MCP endpoint is not in `api/all.yaml`. Its contract is in this page and in the server's `mcp` package.
-
-## MCP tools
-
-All five tools run as the caller. Each one returns `structuredContent` and the same JSON as a text block. A failed tool call returns a result with `isError: true` and a text message.
-
-| Tool | Parameters | Returns |
-|---|---|---|
-| `ontology_search` | `search_query` (required, at most 1000 characters); `user_question` (optional, at most 2000, does not affect ranking); `max_results` (1 to 10, default 5) | `results`, ranked across the snippets and pages the caller can read. Each result has `kind` (`snippet` or `page`), `id`, `title`, `rank` and `domains`. A snippet adds `body`, `synonyms`, `source` and `links`. A page adds `description`, `synonyms`, `state` and `page_type`, but not its body. `partial` is true when the candidate cap cut the search short. Every term must match. Send 1 to 3 keywords (the key nouns, not a sentence). When nothing matches, the result carries a `hint` to retry with fewer or broader keywords. |
-| `ontology_get_asset_info` | `asset_type` (`catalog`, `schema`, `table` or `knowledge_page`); `asset_id`; `page_offset` (0 to 10000, default 0); `page_size` (1 to 100, default 50) | For a page: `name`, `display_name`, `description`, `synonyms`, `body`, `state`, `page_type`, typed fields, `domain`, `owner_ids` and `asset_links` (each with `asset_scope_id`, the metastore ID). For a table: `full_name`, `table_type`, `comment`, `columns` (`name`, `type`, `comment`), `tags` (`tag_key`, `tag_value`) and `domains`. For a catalog or schema: `comment`, `tags`, `domains` and a page of `children`, with `next_page_offset` or `truncated`. Snippets are not readable here. |
-| `ontology_create_page` | `title` (required, 1 to 200 UTF-16 code units); `content` (required, Markdown, at most 1 MiB); `domain` (required); `description` (at most 4096 UTF-16 code units); `synonyms` (at most 50, each 1 to 200); `linked_assets` (at most 20; `asset_type` `table`, `url` or `page`; `asset_id`; `category` `RELATED_ASSETS` by default or `SOURCE`); `request_id` (a UUID v4, for retries) | `name`, `display_name`, `state` (always `DRAFT`), `domain` and `asset_link_errors`. Link errors are reported per link. The tool never publishes. |
-| `ontology_submit_feedback` | `user_question`, `search_query`, `citations` (at most 50, each with `id`, `kind`, `rank`, optional `usefulness_score` from 0 to 1 and optional `category`), `feedback` (at most 50, each with `id`, `kind`, `rating` `positive` or `negative`, and `reason` of at most 2000 characters), and `outcome` (a free string of 1 to 200 characters) | `{"accepted": true}`. The server validates the input and writes one log line on the logger `io.unitycatalog.server.mcp.feedback`. Nothing is stored. |
-| `ontology_list_domains` | `page_token` (optional); `page_size` (1 to 100, default 50) | `domains`, each with `name`, `tag_key`, `subtitle` and `description`, and `next_page_token`. Lists only the domains the caller can see. |
-
-Protocol behavior:
-
-- `initialize` answers with protocol version `2025-06-18` or `2025-03-26` when the client asks for one of them. Otherwise it answers with `2025-06-18`.
-- Requests without an `id` (notifications) return `202` with no body.
-- A parse error, an invalid request or a JSON-RPC batch returns HTTP 400 with `-32700` or `-32600`.
-- An unknown method returns `-32601`. Invalid parameters return `-32602`, with a message naming the field and its limit (for example `Invalid params: max_results must be an integer from 1 to 10`); `error.data` repeats the detail.
-- GET and DELETE return 405 (there is no SSE stream).
-- The server is stateless and issues no `Mcp-Session-Id`.
-- A request with an `Origin` header is accepted only from a loopback origin (`localhost`, `127.0.0.0/8` or `[::1]`) and is otherwise refused with 403. Clients that don't send `Origin`, such as CLI and server-side agents, are unaffected.
-
-Example `tools/call` request:
-
-```json
-{
-  "jsonrpc": "2.0",
-  "id": 1,
-  "method": "tools/call",
-  "params": {
-    "name": "ontology_search",
-    "arguments": {
-      "search_query": "net revenue",
-      "max_results": 2
-    }
-  }
-}
-```
-
-The result from the demo stack, trimmed to two of the snippet's table links:
-
-```json
-{
-  "jsonrpc": "2.0",
-  "id": 1,
-  "result": {
-    "structuredContent": {
-      "results": [
-        {
-          "kind": "snippet",
-          "id": "snippets/8d582a35-4b77-42f2-bcd2-ebda9613b127",
-          "title": "Net invoiced revenue",
-          "rank": 1,
-          "domains": ["domains/customers", "domains/revenue", "domains/supply-chain"],
-          "body": "Net invoiced revenue is invoice amounts due, less refunds on the same orders. Invoices in VOID status are excluded before the subtraction.",
-          "synonyms": [],
-          "source": "Acme enterprise wiki",
-          "links": [
-            {"category": "RELATED_ASSETS", "asset_type": "ASSET_TYPE_UC_TABLE", "asset_id": "acme_enterprise.sales.invoices"},
-            {"category": "RELATED_ASSETS", "asset_type": "ASSET_TYPE_UC_TABLE", "asset_id": "acme_enterprise.sales.returns"},
-            {"category": "SOURCE", "asset_type": "ASSET_TYPE_EXTERNAL_URL", "asset_id": "https://wiki.acme-enterprise.example/metrics/net-invoiced-revenue"}
-          ]
-        }
-      ],
-      "partial": false
-    },
-    "content": [
-      {"type": "text", "text": "{\"results\":[...],\"partial\":false}"}
-    ]
-  }
-}
-```
-
-The same results come back twice: as `structuredContent`, and as JSON text in `content` for clients that read only text. This search returned one result, although the call allowed two.
-
-## Writing a connector
-
-A connector turns a source document into `SnippetItem`s, and the framework syncs them. Read [CONTRIBUTING-connectors.md](../../ai/knowledge/CONTRIBUTING-connectors.md) for the steps: write, test and register. Start from the copyable template in `ai/knowledge/connectors/template.py`. The two built-in connectors are `markdown_folder`, which emits one snippet per Markdown section plus one for each document's preamble, and `csv_glossary`, which emits one snippet per CSV row with `term`, `definition`, `synonyms` and `tables` columns. Test a connector without a server by using the in-memory fake in `unitycatalog.knowledge.testing`.
-
-## Authorization
-
-- **Tags.** Writing a tag needs `APPLY_TAG` on the asset, ownership of it, or a metastore admin. Reads return direct tags only.
-- **Domains.** Creating a domain needs `CREATE_DOMAIN` on the metastore, or a metastore admin. Changing or deleting a domain needs `MANAGE` on it, or a metastore admin. Any caller can read domains, and only metastore admins see draft domains.
-- **Pages.** Any signed-in user can create a draft they own. Publishing, unpublishing, assigning another owner, or changing someone else's page needs `MODIFY` or `MANAGE` on the domain. Readers see published pages. Drafts are visible to their owner and to the domain's curators.
-- **Snippets and sources.** Sources, source runs, snippet reads and the export need a metastore admin.
-- **MCP.** Every tool runs as the caller, so the caller's grants decide what it sees. A snippet with table links is readable only when the caller can read every linked table. A snippet with no table links is readable by any signed-in user.
-
-With authorization off, every call is allowed.
-
-## Known limitations
-
-- Verified on H2 only. The PostgreSQL and MySQL schema-effect files for migrations V33 and later are missing, so the server refuses to start on those databases.
-- No subdomains. Domains are flat.
-- Draft domains are visible only to metastore admins, not to all of the domain's MANAGE holders.
-- No function links. Page links and snippet links accept tables, account pages and external URLs. Function tags still work.
-- Domain membership covers catalogs, schemas, tables (views and metric views included) and functions. Volumes and registered models can't carry tags and aren't members, though the Assets tab lists them under an expanded tagged schema.
-- The MCP feedback tool only logs. Nothing is stored.
-- Tag reads return direct tags only, so a table does not list its schema's tags.
-- The domain count is capped by `server.domains.max-count`, which defaults to 100.
-- The table Knowledge panel checks pages in batches of ten, because there is no reverse filter from a table to its pages.
-- The page list takes a `filter` parameter holding a filter expression, for example `filter=page_type = "CLASS"` (URL-encode the expression in a query string). The expression supports `domain`, `state` and `page_type`, plus the typed-field terms `applies_to`, `origin` and `destination`, joined with AND.
-- Sync brings in snippets only. Pages come from the Pages API, the RDF import and ontology derivation.
-- The domain graph is read-only.
-- The UI doesn't edit or delete domains, and doesn't remove page links. Use the API for those (PATCH and DELETE /domains/{domain_id}, and DELETE on a page's asset link).
-- The OKF and Apache Ossie converters are not built.
-
-## Next steps
-
-- Governed tags, which are out of scope for this branch. The governed-tags code lives on its own branch.
-- Subdomains.
-- Function links for pages, mappings and snippets.
-- Persisted MCP feedback, in place of the log line.
-- The OKF and Apache Ossie converters.
+| Topic | Where |
+|---|---|
+| Running the demo, every command and the eval | [Demo README](../../examples/knowledge-demo/README.md), [walkthrough](../../examples/knowledge-demo/WALKTHROUGH.md) |
+| The Python package and its commands | [ai/knowledge README](../../ai/knowledge/README.md) |
+| Writing a connector | [Connector guide](../../ai/knowledge/CONTRIBUTING-connectors.md) |
+| Every REST operation, with its permissions | [api/all.yaml](../../api/all.yaml) |
+| Server settings, such as `server.knowledge.fail-safe-share` and `server.knowledge.search-candidate-cap` | [Server configuration](../server/configuration.md) |
