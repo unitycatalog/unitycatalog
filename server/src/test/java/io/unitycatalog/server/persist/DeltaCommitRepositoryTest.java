@@ -118,10 +118,21 @@ public class DeltaCommitRepositoryTest {
   @ParameterizedTest
   @MethodSource("invalidSchemaColumns")
   public void metadataCommitWithInvalidSchemaColumnIsRejected(ColumnInfo column, String message) {
+    assertInvalidSchemaCommitRejected(schema(column), "metadata.schema.columns[0]: " + message);
+  }
+
+  @Test
+  public void metadataCommitWithInvalidSecondSchemaColumnIncludesIndex() {
+    assertInvalidSchemaCommitRejected(
+        schema(column(), column().name(null).position(1)),
+        "metadata.schema.columns[1]: Column name is required.");
+  }
+
+  private void assertInvalidSchemaCommitRejected(ColumnInfos invalidSchema, String message) {
     DeltaCommitRepository commits = repositories.getDeltaCommitRepository();
     commits.postCommit(commit(1L, new DeltaMetadata().schema(schema(column()))));
     List<ColumnInfo> before = columns();
-    DeltaCommit invalid = commit(2L, new DeltaMetadata().schema(schema(column)));
+    DeltaCommit invalid = commit(2L, new DeltaMetadata().schema(invalidSchema));
 
     assertThatThrownBy(() -> commits.postCommit(invalid))
         .isInstanceOf(BaseException.class)
@@ -158,8 +169,12 @@ public class DeltaCommitRepositoryTest {
         .nullable(true);
   }
 
-  private static ColumnInfos schema(ColumnInfo column) {
-    return new ColumnInfos().addColumnsItem(column);
+  private static ColumnInfos schema(ColumnInfo... columns) {
+    ColumnInfos schema = new ColumnInfos();
+    for (ColumnInfo column : columns) {
+      schema.addColumnsItem(column);
+    }
+    return schema;
   }
 
   private List<ColumnInfo> columns() {

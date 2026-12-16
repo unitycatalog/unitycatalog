@@ -108,8 +108,17 @@ public class ResultFilter {
    * <p>Each item supplies its own ID. The request normally supplies the parent IDs. Registered
    * model lists without parent filters resolve those IDs from the model's catalog and schema names.
    *
-   * <p>Explicit denials and 4xx {@link BaseException}s filter out the item. Unexpected errors fail
-   * the request so a failed authorization check cannot look like a successful list.
+   * <p>Explicit denials filter out the item. Errors fail the request so a failed authorization
+   * check cannot look like a successful list:
+   *
+   * <ul>
+   *   <li>A 4xx {@link BaseException} filters out the item.
+   *   <li>An {@code UNAVAILABLE} {@link BaseException} is rethrown unchanged. Callers receive its
+   *       message as written, so it must not carry backend details.
+   *   <li>Any other error is rethrown as a {@link BaseException} with the message {@code Failed to
+   *       authorize list items}. It keeps the error code of a {@link BaseException} ({@code
+   *       INTERNAL} otherwise) and the original error as its cause.
+   * </ul>
    *
    * @param securableType The type of resources being filtered (TABLE, VOLUME, FUNCTION, etc.)
    * @param items The list of items to filter in-place. This list is modified by removing
@@ -169,7 +178,12 @@ public class ResultFilter {
           throw new BaseException(ErrorCode.INTERNAL, "Failed to authorize list items", e);
         }
         if (!baseException.getErrorCode().getHttpStatus().isClientError()) {
-          throw baseException;
+          // Keep UNAVAILABLE details (such as OPA outage messages); mask other server errors.
+          if (baseException.getErrorCode() == ErrorCode.UNAVAILABLE) {
+            throw baseException;
+          }
+          throw new BaseException(
+              baseException.getErrorCode(), "Failed to authorize list items", baseException);
         }
         LOGGER.warn("Error evaluating authorization for item, filtering out: {}", e.getMessage());
         iterator.remove();
@@ -285,13 +299,9 @@ public class ResultFilter {
         && !preResolvedIds.containsKey(CATALOG)
         && !preResolvedIds.containsKey(SCHEMA)) {
       RegisteredModelInfo model = (RegisteredModelInfo) item;
-      try {
-        combined.putAll(
-            keyMapper.mapResourceKeys(
-                Map.of(CATALOG, model.getCatalogName(), SCHEMA, model.getSchemaName())));
-      } catch (BaseException e) {
-        throw new BaseException(e.getErrorCode(), "Failed to authorize list items", e);
-      }
+      combined.putAll(
+          keyMapper.mapResourceKeys(
+              Map.of(CATALOG, model.getCatalogName(), SCHEMA, model.getSchemaName())));
     }
     return combined;
   }

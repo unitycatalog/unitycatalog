@@ -457,27 +457,49 @@ class ResultFilterTest {
   void listFilteringPropagatesParentResolutionFailures() throws Exception {
     UnityCatalogAuthorizer authorizer = mock(UnityCatalogAuthorizer.class);
     KeyMapper keyMapper = mock(KeyMapper.class);
+    UUID principal = UUID.randomUUID();
+    UUID allowedModelId = UUID.randomUUID();
+    RegisteredModelInfo missingParentModel =
+        new RegisteredModelInfo()
+            .id(UUID.randomUUID().toString())
+            .catalogName("catalog")
+            .schemaName("missing_schema");
+    RegisteredModelInfo allowedModel =
+        new RegisteredModelInfo()
+            .id(allowedModelId.toString())
+            .catalogName("catalog")
+            .schemaName("allowed_schema");
     RegisteredModelInfo model =
         new RegisteredModelInfo()
             .id(UUID.randomUUID().toString())
             .catalogName("catalog")
             .schemaName("schema");
+    when(keyMapper.mapResourceKeys(Map.of(CATALOG, "catalog", SCHEMA, "missing_schema")))
+        .thenThrow(
+            new BaseException(ErrorCode.NOT_FOUND, "Schema not found: catalog.missing_schema"));
+    when(keyMapper.mapResourceKeys(Map.of(CATALOG, "catalog", SCHEMA, "allowed_schema")))
+        .thenReturn(Map.of(CATALOG, UUID.randomUUID(), SCHEMA, UUID.randomUUID()));
+    when(authorizer.authorize(principal, REGISTERED_MODEL, allowedModelId, OWNER)).thenReturn(true);
+    BaseException unavailableFailure =
+        new BaseException(ErrorCode.UNAVAILABLE, "Catalog metadata is temporarily unavailable");
     BaseException failure =
         new BaseException(ErrorCode.INTERNAL, "Failed to load model parents: private-db-detail");
     RuntimeException unexpectedFailure =
         new IllegalStateException("Failed to open database session");
-    when(keyMapper.mapResourceKeys(
-            Map.of(CATALOG, model.getCatalogName(), SCHEMA, model.getSchemaName())))
-        .thenThrow(failure, unexpectedFailure);
+    when(keyMapper.mapResourceKeys(Map.of(CATALOG, "catalog", SCHEMA, "schema")))
+        .thenThrow(unavailableFailure, failure, unexpectedFailure);
     ResultFilter filter =
         new ResultFilter(
             new UnityAccessEvaluator(authorizer, true),
-            UUID.randomUUID(),
+            principal,
             "#authorize(#principal, #registered_model, OWNER)",
             "",
             Map.of(),
             Map.of(),
             keyMapper);
+
+    assertThatThrownBy(() -> filter.filter(REGISTERED_MODEL, new ArrayList<>(List.of(model))))
+        .isSameAs(unavailableFailure);
 
     assertThatThrownBy(() -> filter.filter(REGISTERED_MODEL, new ArrayList<>(List.of(model))))
         .isInstanceOf(BaseException.class)
@@ -493,6 +515,10 @@ class ResultFilterTest {
         .extracting(error -> ((BaseException) error).getErrorCode())
         .isEqualTo(ErrorCode.INTERNAL);
     verifyNoInteractions(authorizer);
+
+    List<RegisteredModelInfo> models = new ArrayList<>(List.of(missingParentModel, allowedModel));
+    filter.filter(REGISTERED_MODEL, models);
+    assertThat(models).containsExactly(allowedModel);
   }
 
   @Test
@@ -527,5 +553,39 @@ class ResultFilterTest {
         .hasMessage("Failed to authorize resource")
         .hasRootCauseInstanceOf(IllegalStateException.class)
         .hasRootCauseMessage("Authorization failed");
+  }
+
+  @Test
+  void listFilteringMasksBrowseProjectionServerError() throws Exception {
+    UnityCatalogAuthorizer authorizer = mock(UnityCatalogAuthorizer.class);
+    UUID principal = UUID.randomUUID();
+    UUID catalogId = UUID.randomUUID();
+    CatalogInfo catalog = new CatalogInfo().name("catalog").id(catalogId.toString());
+    when(authorizer.authorize(principal, CATALOG, catalogId, BROWSE)).thenReturn(true);
+    BaseException projectionFailure =
+        new BaseException(ErrorCode.DATA_LOSS, "corrupt projection state");
+    ResultFilter filter =
+        new ResultFilter(
+            new UnityAccessEvaluator(authorizer, true),
+            principal,
+            "false",
+            "#authorize(#principal, #catalog, BROWSE)",
+            Map.of(METASTORE, UUID.randomUUID()),
+            Map.of(),
+            mock(KeyMapper.class));
+
+    assertThatThrownBy(
+            () ->
+                filter.filter(
+                    CATALOG,
+                    new ArrayList<>(List.of(catalog)),
+                    item -> {
+                      throw projectionFailure;
+                    }))
+        .isInstanceOfSatisfying(
+            BaseException.class,
+            error -> assertThat(error.getErrorCode()).isEqualTo(ErrorCode.DATA_LOSS))
+        .hasMessage("Failed to authorize list items")
+        .hasCause(projectionFailure);
   }
 }

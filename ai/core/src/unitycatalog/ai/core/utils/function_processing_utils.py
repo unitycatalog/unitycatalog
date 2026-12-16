@@ -26,6 +26,7 @@ from unitycatalog.ai.core.utils.pydantic_utils import (
 from unitycatalog.ai.core.utils.type_utils import (
     UC_DEFAULT_VALUE_TO_PYTHON_EQUIVALENT_MAPPING,
     UC_TYPE_JSON_MAPPING,
+    encode_nested_bytes,
 )
 from unitycatalog.ai.core.utils.validation_utils import FullFunctionName
 
@@ -46,12 +47,14 @@ def uc_type_json_to_pydantic_type(
 
     Args:
         uc_type_json: The Unity Catalog function input parameter type json.
-        strict: Whether the type strictly follows the JSON schema type. This is used for OpenAI only.
+        strict: Whether the type strictly follows the JSON schema type.
+            Used for the OpenAI and LiteLLM strict flag.
 
     Returns:
         PydanticType:
             pydantic_type: The python type or Pydantic type.
-            strict: Whether the type strictly follows the JSON schema type. This is used for OpenAI only.
+            strict: Whether the type strictly follows the JSON schema type.
+                Used for the OpenAI and LiteLLM strict flag.
     """
     if isinstance(uc_type_json, str):
         type_name = uc_type_json.upper()
@@ -69,7 +72,7 @@ def uc_type_json_to_pydantic_type(
             pydantic_type = Annotated[
                 pydantic_type,
                 BeforeValidator(_decode_base64_text),
-                PlainSerializer(_encode_bytes, return_type=str, when_used="json"),
+                PlainSerializer(encode_nested_bytes, return_type=str, when_used="json"),
             ]
         if type_name not in JSON_SCHEMA_TYPE:
             strict = False
@@ -88,10 +91,9 @@ def uc_type_json_to_pydantic_type(
             key_type = uc_type_json["keyType"]
             if key_type != "string":
                 raise TypeError(f"Only support STRING key type for MAP but got {key_type}.")
-            value_pydantic_type = uc_type_json_to_pydantic_type(
-                uc_type_json["valueType"], strict=strict
-            )
-            strict = strict and value_pydantic_type.strict
+            value_pydantic_type = uc_type_json_to_pydantic_type(uc_type_json["valueType"])
+            # OpenAI strict mode needs additionalProperties false, which rules out free-form keys.
+            strict = False
             value_type = value_pydantic_type.pydantic_type
             if uc_type_json["valueContainsNull"]:
                 value_type = Optional[value_type]
@@ -232,7 +234,8 @@ def param_info_to_pydantic_type(param_info: Any, strict: bool = False) -> Pydant
         param_info: The Unity Catalog function parameter information.
             It must be either databricks.sdk.service.catalog.FunctionParameterInfo or
             unitycatalog.types.function_info.InputParamsParameter object.
-        strict: Whether the type strictly follows the JSON schema type. This is used for OpenAI only.
+        strict: Whether the type strictly follows the JSON schema type.
+            Used for the OpenAI and LiteLLM strict flag.
     """
     if not isinstance(param_info, supported_param_info_types()):
         raise TypeError(f"Unsupported parameter info type: {type(param_info)}")
@@ -276,12 +279,14 @@ def generate_function_input_params_schema(
         function_info: The Unity Catalog function information.
             It must either be databricks.sdk.service.catalog.FunctionInfo or
             unitycatalog.types.function_info.FunctionInfo object.
-        strict: Whether the type strictly follows the JSON schema type. This is used for OpenAI only.
+        strict: Whether the type strictly follows the JSON schema type.
+            Used for the OpenAI and LiteLLM strict flag.
 
     Returns:
         PydanticFunctionInputParams:
             pydantic_model: The Pydantic model representing the function input parameters.
-            strict: Whether the type strictly follows the JSON schema type. This is used for OpenAI only.
+            strict: Whether the type strictly follows the JSON schema type.
+                Used for the OpenAI and LiteLLM strict flag.
     """
     if not isinstance(function_info, supported_function_info_types()):
         raise TypeError(f"Unsupported function info type: {type(function_info)}")
@@ -318,27 +323,17 @@ def _decode_base64_text(value: Any) -> Any:
 
 def to_tool_call_parameters(arguments: Dict[str, Any]) -> Dict[str, Any]:
     """
-    Returns the JSON values to send to `execute_function` for the arguments of a tool call. Bytes,
-    also inside lists, tuples and dicts, become base64 text, the form that a model sends for a
-    BINARY value. Other values are converted with `to_jsonable_python`, falling back to their string
-    form, so a pydantic model is sent in its JSON form, where the BINARY fields of a tool's schema
-    are base64 text too. A `bytes` field of another pydantic model is sent as pydantic serializes it,
-    which is UTF-8 text, so bytes that are not UTF-8 raise a `UnicodeDecodeError`.
+    Returns the JSON values to send to `execute_function` for the arguments of a tool call. Bytes
+    and bytearrays, also inside lists, tuples and dicts, become base64 text, the form that a model
+    sends for a BINARY value. Other values are converted with `to_jsonable_python`, falling back to
+    their string form, so a pydantic model is sent in its JSON form, where the BINARY fields of a
+    tool's schema are base64 text too. A `bytes` field of another pydantic model is sent as pydantic
+    serializes it, which is UTF-8 text, so bytes that are not UTF-8 raise a `UnicodeDecodeError`.
     """
     return {
-        name: to_jsonable_python(_encode_bytes(value), fallback=str)
+        name: to_jsonable_python(encode_nested_bytes(value), fallback=str)
         for name, value in arguments.items()
     }
-
-
-def _encode_bytes(value: Any) -> Any:
-    if isinstance(value, bytes):
-        return base64.b64encode(value).decode("ascii")
-    if isinstance(value, dict):
-        return {key: _encode_bytes(item) for key, item in value.items()}
-    if isinstance(value, (list, tuple)):
-        return [_encode_bytes(item) for item in value]
-    return value
 
 
 def supported_param_info_types():

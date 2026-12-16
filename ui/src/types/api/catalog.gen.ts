@@ -204,8 +204,7 @@ export interface paths {
      * @description Partially updates a table or view. Omitted fields remain unchanged. Renames stay within
      *     the same schema. Comment, properties, and columns apply to views and non-Delta tables;
      *     Delta tables change them through the UC Delta API. View definition and dependencies apply
-     *     only to views. The server currently supports only owner updates and rejects requests that
-     *     set other fields.
+     *     only to views. The server supports owner and `new_name` updates and rejects other fields.
      */
     patch: operations['updateTable'];
     trace?: never;
