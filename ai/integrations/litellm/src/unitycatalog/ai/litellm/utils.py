@@ -12,13 +12,17 @@ from unitycatalog.ai.core.utils.function_processing_utils import (
 
 
 def _is_tool_call(tool_call: Any) -> bool:
+    """Whether tool_call has the shape of an OpenAI-style function tool call."""
     if isinstance(tool_call, ChatCompletionMessageToolCall):
-        return True
+        tool_call = tool_call.model_dump()
+    if not isinstance(tool_call, dict) or not isinstance(tool_call.get("function"), dict):
+        return False
+    function = tool_call["function"]
     return (
-        isinstance(tool_call, dict)
-        and isinstance(tool_call.get("id"), str)
-        and isinstance(tool_call.get("function"), dict)
-        and isinstance(tool_call["function"].get("name"), str)
+        isinstance(tool_call.get("id"), str)
+        and tool_call.get("type") == "function"
+        and isinstance(function.get("name"), str)
+        and isinstance(function.get("arguments"), str)
     )
 
 

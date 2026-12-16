@@ -442,6 +442,22 @@ def test_generate_tool_call_messages_accepts_assistant_tool_call_message(
         {"role": "assistant", "tool_calls": [None]},
         {"role": "assistant", "tool_calls": [{}]},
         {"role": "assistant", "tool_calls": [{"id": "call_1", "function": {}}]},
+        {
+            "role": "assistant",
+            "tool_calls": [{"id": "call_1", "type": "function", "function": {"name": "tool"}}],
+        },
+        {
+            "role": "assistant",
+            "tool_calls": [
+                {"id": "call_1", "type": "bogus", "function": {"name": "tool", "arguments": "{}"}}
+            ],
+        },
+        {
+            "role": "assistant",
+            "tool_calls": [
+                {"id": "call_1", "type": "function", "function": {"name": "tool", "arguments": {}}}
+            ],
+        },
     ],
 )
 def test_generate_tool_call_messages_invalid_history(
