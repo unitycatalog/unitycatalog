@@ -42,13 +42,27 @@ private[spark] object AlterTableAtomicity {
     if (changes.length <= 1) return
     val groups = changes.map(changeGroup).toSet
     if (groups.size == 1) return
-    if (groups == Set("delete_column", "add_column") &&
-      isAtomicReplaceColumns(changes, tableColumnNames)) {
+    val isDropAndAdd = groups == Set("delete_column", "add_column")
+    if (isDropAndAdd && isAtomicReplaceColumns(changes, tableColumnNames)) {
       return
     }
+    val kinds = changes.map(changeKindName).distinct.mkString(", ")
+    val replaceHint =
+      if (isDropAndAdd) {
+        s" For REPLACE COLUMNS, set $ReplaceColumnsSafeKey=true."
+      } else {
+        ""
+      }
     throw new UnsupportedOperationException(
-      "UCSingleCatalog.alterTable does not support combining multiple TableChange groups in a " +
-        "single call because they cannot be applied atomically")
+      s"Cannot apply $kinds in one ALTER TABLE: Delta commits each kind of change separately, " +
+        "so a failure could leave the table partly changed. " +
+        s"Apply each kind in its own ALTER TABLE.$replaceHint")
+  }
+
+  private def changeKindName(change: TableChange): String = change match {
+    case sp: TableChange.SetProperty if sp.property() == TableCatalog.PROP_LOCATION =>
+      "SetProperty(location)"
+    case other => other.getClass.getSimpleName
   }
 
   private def changeGroup(change: TableChange): Any = change match {
@@ -71,11 +85,13 @@ private[spark] object AlterTableAtomicity {
   private def isAtomicReplaceColumns(
       changes: Array[TableChange],
       tableColumnNames: => Array[String]): Boolean = {
-    val safeReplaceEnabled = SparkSession.getActiveSession.forall(
-      _.sessionState.conf.getConfString(ReplaceColumnsSafeKey, "true").toBoolean)
+    val safeReplaceEnabled = SparkSession.getActiveSession
+      .orElse(SparkSession.getDefaultSession)
+      .exists(_.sessionState.conf.getConfString(ReplaceColumnsSafeKey, "true").toBoolean)
+    if (!safeReplaceEnabled) return false
     val deleted = changes.collect {
       case d: TableChange.DeleteColumn if d.fieldNames().length == 1 => d.fieldNames().head
     }.toSet
-    safeReplaceEnabled && tableColumnNames.forall(deleted.contains)
+    tableColumnNames.forall(deleted.contains)
   }
 }

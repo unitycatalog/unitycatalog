@@ -7,6 +7,7 @@ import static org.assertj.core.api.Assertions.catchThrowable;
 
 import java.util.List;
 import java.util.stream.Collectors;
+import org.apache.spark.sql.SparkSession;
 import org.apache.spark.sql.connector.catalog.Identifier;
 import org.apache.spark.sql.connector.catalog.TableCatalog;
 import org.apache.spark.sql.connector.catalog.TableChange;
@@ -42,9 +43,13 @@ public class DeltaAlterTableAtomicityTest extends BaseSparkIntegrationTest {
     TableChange appendOnly = TableChange.setProperty("delta.appendOnly", "true");
     // Each second change fails in Delta: STRING cannot become INT, and column `i` exists.
     assertRejectedWithoutChange(
-        appendOnly, TableChange.updateColumnType(new String[] {"s"}, DataTypes.IntegerType));
+        "SetProperty, UpdateColumnType",
+        appendOnly,
+        TableChange.updateColumnType(new String[] {"s"}, DataTypes.IntegerType));
     assertRejectedWithoutChange(
-        appendOnly, TableChange.addColumn(new String[] {"i"}, DataTypes.IntegerType));
+        "SetProperty, AddColumn",
+        appendOnly,
+        TableChange.addColumn(new String[] {"i"}, DataTypes.IntegerType));
   }
 
   @Test
@@ -56,15 +61,25 @@ public class DeltaAlterTableAtomicityTest extends BaseSparkIntegrationTest {
 
     // With the setting off, Delta runs the drops and the adds as two separate commands.
     session.conf().set(REPLACE_COLUMNS_SAFE, "false");
-    assertRejectedWithoutChange(
-        TableChange.deleteColumn(new String[] {"i"}, false),
-        TableChange.deleteColumn(new String[] {"s"}, false),
-        TableChange.deleteColumn(new String[] {"n"}, false),
-        TableChange.addColumn(new String[] {"x"}, DataTypes.IntegerType));
+    TableChange[] replaceChanges = {
+      TableChange.deleteColumn(new String[] {"i"}, false),
+      TableChange.deleteColumn(new String[] {"s"}, false),
+      TableChange.deleteColumn(new String[] {"n"}, false),
+      TableChange.addColumn(new String[] {"x"}, DataTypes.IntegerType)
+    };
+    assertRejectedWithoutChange(REPLACE_COLUMNS_SAFE + "=true", replaceChanges);
+
+    // Clearing the thread-local active session still reads safe replace from the default session.
+    SparkSession.clearActiveSession();
+    try {
+      assertRejectedWithoutChange(REPLACE_COLUMNS_SAFE + "=true", replaceChanges);
+    } finally {
+      SparkSession.setActiveSession(session);
+    }
   }
 
   /** Asserts the call is rejected and leaves the table's properties and schema as they were. */
-  private void assertRejectedWithoutChange(TableChange... changes) {
+  private void assertRejectedWithoutChange(String expectedMessagePart, TableChange... changes) {
     StructType schemaBefore = session.table(FULL_NAME).schema();
     List<String> propertiesBefore = tableProperties();
 
@@ -75,7 +90,8 @@ public class DeltaAlterTableAtomicityTest extends BaseSparkIntegrationTest {
     assertThat(session.table(FULL_NAME).schema()).isEqualTo(schemaBefore);
     assertThat(thrown)
         .isInstanceOf(UnsupportedOperationException.class)
-        .hasMessageContaining("cannot be applied atomically");
+        .hasMessageContaining("Apply each kind in its own ALTER TABLE.")
+        .hasMessageContaining(expectedMessagePart);
   }
 
   private List<String> tableProperties() {
