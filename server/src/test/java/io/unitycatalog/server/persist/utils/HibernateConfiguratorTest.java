@@ -7,7 +7,9 @@ import io.opensharing.runtime.OpenSharing;
 import io.unitycatalog.server.persist.dao.CatalogInfoDAO;
 import io.unitycatalog.server.utils.ServerProperties;
 import jakarta.persistence.metamodel.EntityType;
+import java.io.IOException;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
@@ -16,6 +18,7 @@ import java.util.Set;
 import java.util.UUID;
 import java.util.stream.Collectors;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 
@@ -221,6 +224,32 @@ class HibernateConfiguratorTest {
             HibernateConfigurator.setupHibernateProperties(withPassword)
                 .getProperty("hibernate.connection.password"))
         .isEqualTo("env-password");
+  }
+
+  /** server.env is validated without regard to case, so every casing of test must act the same. */
+  @ParameterizedTest
+  @ValueSource(strings = {"test", "TEST", "Test", "dev"})
+  void usesAnInMemoryDatabaseOnlyForTheTestEnvironment(String env, @TempDir Path dir)
+      throws IOException {
+    String fileUrl = "jdbc:h2:file:./etc/db/h2db";
+    Path file =
+        Files.writeString(
+            dir.resolve("hibernate.properties"), "hibernate.connection.url=" + fileUrl);
+    Properties serverProperties = new Properties();
+    serverProperties.setProperty("server.env", env);
+
+    Properties result =
+        HibernateConfigurator.setupHibernateProperties(
+            new ServerProperties(serverProperties), file);
+
+    String url = result.getProperty("hibernate.connection.url");
+    if (env.equalsIgnoreCase("test")) {
+      assertThat(url).startsWith("jdbc:h2:mem:");
+      assertThat(HibernateConfigurator.ownTestDatabaseUrl(result)).isEqualTo(url);
+    } else {
+      assertThat(url).isEqualTo(fileUrl);
+      assertThat(HibernateConfigurator.ownTestDatabaseUrl(result)).isNull();
+    }
   }
 
   private static Properties h2Properties() {

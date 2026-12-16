@@ -588,7 +588,7 @@ export interface paths {
       query?: never;
       header?: never;
       path: {
-        /** @description Type of securable. */
+        /** @description Type of securable. This endpoint does not support shares or recipients. */
         securable_type: components['schemas']['SecurableType'];
         /** @description Full name of securable. */
         full_name: string;
@@ -1707,7 +1707,7 @@ export interface components {
      */
     PrincipalType: PrincipalType;
     /**
-     * @description The type of the resource.
+     * @description The type of the resource. Nothing can be granted on a share or a recipient; the share and recipient privileges are granted on the metastore.
      * @enum {string}
      */
     SecurableType: SecurableType;
@@ -3379,7 +3379,7 @@ export interface operations {
       };
       header?: never;
       path: {
-        /** @description Type of securable. */
+        /** @description Type of securable. This endpoint does not support shares or recipients. */
         securable_type: components['schemas']['SecurableType'];
         /** @description Full name of securable. */
         full_name: string;
@@ -3404,7 +3404,7 @@ export interface operations {
       query?: never;
       header?: never;
       path: {
-        /** @description Type of securable. */
+        /** @description Type of securable. This endpoint does not support shares or recipients. */
         securable_type: components['schemas']['SecurableType'];
         /** @description Full name of securable. */
         full_name: string;
@@ -3992,6 +3992,8 @@ export enum SecurableType {
   registered_model = 'registered_model',
   external_location = 'external_location',
   credential = 'credential',
+  share = 'share',
+  recipient = 'recipient',
 }
 export enum Privilege {
   // CREATE CATALOG: Enables users to create new catalogs in a metastore.
@@ -4042,6 +4044,14 @@ export enum Privilege {
   CREATE_MODEL_VERSION = 'CREATE MODEL VERSION',
   // READ METADATA: Permits reading full metadata and grants without data access or permission changes.
   READ_METADATA = 'READ METADATA',
+  // CREATE SHARE: Required privilege on the metastore to create an OpenSharing share.
+  CREATE_SHARE = 'CREATE SHARE',
+  // USE SHARE: Required privilege on the metastore to list and read every share, not only the shares the user owns.
+  USE_SHARE = 'USE SHARE',
+  // CREATE RECIPIENT: Required privilege on the metastore to create an OpenSharing recipient.
+  CREATE_RECIPIENT = 'CREATE RECIPIENT',
+  // USE RECIPIENT: Required privilege on the metastore to list and read every recipient, not only the recipients the user owns.
+  USE_RECIPIENT = 'USE RECIPIENT',
 }
 export enum CredentialPurpose {
   STORAGE = 'STORAGE',
