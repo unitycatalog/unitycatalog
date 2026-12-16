@@ -68,7 +68,10 @@ impl ModelService for UiRpc {
         if let Some(comment) = request.comment {
             body["comment"] = json!(comment);
         }
-        let value = self.upstream.post(&ctx, "/models", body).await?;
+        let value = self
+            .upstream
+            .post(&ctx, "/models", Vec::new(), body)
+            .await?;
         Ok(Response::new(CreateRegisteredModelResponse {
             model: mapping::model_info(&value)?.into(),
             ..Default::default()
@@ -93,6 +96,7 @@ impl ModelService for UiRpc {
             .patch(
                 &ctx,
                 &format!("/models/{}", path_segment(&name)),
+                Vec::new(),
                 Value::Object(body),
             )
             .await?;
@@ -176,7 +180,10 @@ impl ModelService for UiRpc {
         if let Some(comment) = request.comment {
             body["comment"] = json!(comment);
         }
-        let value = self.upstream.post(&ctx, "/models/versions", body).await?;
+        let value = self
+            .upstream
+            .post(&ctx, "/models/versions", Vec::new(), body)
+            .await?;
         Ok(Response::new(CreateModelVersionResponse {
             model_version: mapping::model_version_info(&value)?.into(),
             ..Default::default()
@@ -193,6 +200,7 @@ impl ModelService for UiRpc {
             .patch(
                 &ctx,
                 &version_path(&request.model_version),
+                Vec::new(),
                 json!({ "comment": request.comment }),
             )
             .await?;
@@ -213,6 +221,7 @@ impl ModelService for UiRpc {
             .patch(
                 &ctx,
                 &format!("{}/finalize", version_path(&request.model_version)),
+                Vec::new(),
                 json!({
                     "full_name": model,
                     "version": request.model_version.version,

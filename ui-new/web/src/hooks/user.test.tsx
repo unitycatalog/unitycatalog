@@ -1,4 +1,5 @@
 import { describe, expect, it, vi, beforeEach, type Mock } from "vitest";
+import { Code, ConnectError } from "@connectrpc/connect";
 import { waitFor } from "@testing-library/react";
 
 vi.mock("@/lib/transport", () => ({
@@ -33,11 +34,14 @@ describe("useGetCurrentUser", () => {
     expect(call.mock.calls[0][0].path).toBe("/api/1.0/unity-control/scim2/Me");
   });
 
-  it("resolves to null on 401 (unauthenticated)", async () => {
+  it("returns a typed authentication error on 401", async () => {
     call.mockResolvedValue({ httpStatus: 401, ok: false, body: "" });
     const { result } = renderHookWithProviders(() => useGetCurrentUser(true));
-    await waitFor(() => expect(result.current.isSuccess).toBe(true));
-    expect(result.current.data).toBeNull();
+    await waitFor(() => expect(result.current.isError).toBe(true));
+    expect(result.current.error).toBeInstanceOf(ConnectError);
+    expect((result.current.error as ConnectError).code).toBe(
+      Code.Unauthenticated,
+    );
   });
 
   it("is disabled when not enabled", () => {

@@ -16,6 +16,7 @@ mod proxy;
 mod services;
 #[cfg(test)]
 mod test_logs;
+mod typed_pages;
 mod upstream;
 
 pub mod proto {

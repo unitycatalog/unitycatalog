@@ -1,0 +1,75 @@
+syntax = "proto3";
+
+package uc.v1;
+
+import "buf/validate/validate.proto";
+import "uc/v1/common.proto";
+
+// AssetLink identifies content a snippet was extracted from or describes.
+message AssetLink {
+  reserved 5, 6, 7;
+  string category = 1;
+  string asset_type = 2;
+  string asset_scope_id = 3;
+  string asset_id = 4;
+}
+
+// Snippet is an immutable knowledge record produced by a source.
+// RFC 3339 times are passed through unchanged.
+message Snippet {
+  reserved 2, 3, 6, 8, 9, 10, 11, 16;
+  string name = 1;
+  string body = 4;
+  repeated string synonyms = 5;
+  repeated AssetLink asset_links = 7;
+  string source = 12;
+  string external_id = 13;
+  string source_update_time = 14;
+  string content_hash = 15;
+  string create_time = 17;
+  repeated string domains = 18;
+  string display_name = 19;
+}
+
+// SnippetFilter contains equality predicates combined in field order with AND.
+message SnippetFilter {
+  reserved 2, 3, 5, 7, 8;
+  // The resource name of a domain, domains/{domain_id}.
+  optional string domain = 1;
+  optional string table = 4;
+  optional string source = 6;
+}
+
+// ListSnippetsRequest selects one page of snippets.
+message ListSnippetsRequest {
+  option (buf.validate.message).cel = {
+    id: "list_snippets.page_size"
+    message: "page size must be at most 100"
+    expression: "!has(this.page) || !has(this.page.max_results) || this.page.max_results <= 100"
+  };
+
+  SnippetFilter filter = 1;
+  PageRequest page = 2;
+}
+
+// ListSnippetsResponse contains a page of complete snippets.
+message ListSnippetsResponse {
+  repeated Snippet snippets = 1;
+  PageResponse page = 2;
+}
+
+// GetSnippetRequest selects a snippet by its ID, not its resource name.
+message GetSnippetRequest {
+  string snippet_id = 1 [(buf.validate.field).string.min_len = 1];
+}
+
+// GetSnippetResponse contains a complete snippet.
+message GetSnippetResponse {
+  Snippet snippet = 1 [(buf.validate.field).required = true];
+}
+
+// SnippetService provides read-only access to snippets.
+service SnippetService {
+  rpc ListSnippets(ListSnippetsRequest) returns (ListSnippetsResponse);
+  rpc GetSnippet(GetSnippetRequest) returns (GetSnippetResponse);
+}

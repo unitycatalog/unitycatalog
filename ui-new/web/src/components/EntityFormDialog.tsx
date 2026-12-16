@@ -1,6 +1,7 @@
 import { useRef, useState, type FormEvent, type ReactNode } from "react";
 import { Plus } from "lucide-react";
 import { toast } from "sonner";
+import { describeError } from "@/lib/errors";
 import { Button } from "@/components/ui/button";
 import {
   Dialog,
@@ -43,7 +44,7 @@ export default function EntityFormDialog({
       toast.success(`${title} complete`);
       if (openSequence.current === sequence) setOpen(false);
     } catch (error) {
-      toast.error(error instanceof Error ? error.message : `${title} failed`);
+      toast.error(describeError(error, `${title} failed`));
     } finally {
       setSaving(false);
     }

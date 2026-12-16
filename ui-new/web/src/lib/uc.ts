@@ -110,3 +110,26 @@ export function formatTimestamp(value?: Timestamp): string {
     Number(value.seconds) * 1000 + value.nanos / 1_000_000,
   ).toLocaleString();
 }
+
+// formatRfc3339 formats an RFC 3339 string, as the domain and knowledge RPCs
+// return times; an unset value renders as a dash.
+export function formatRfc3339(value?: string): string {
+  return value ? new Date(value).toLocaleString() : "—";
+}
+
+// Only scalar URL values are accepted; router search parsing may produce numbers or booleans.
+export function searchParamString(value: unknown): string | undefined {
+  if (
+    typeof value !== "string" &&
+    typeof value !== "number" &&
+    typeof value !== "boolean"
+  )
+    return undefined;
+  return String(value).trim() || undefined;
+}
+
+// A route to a schema object requires all three name parts.
+export function isFullName(value: string): boolean {
+  const parts = value.split(".");
+  return parts.length === 3 && parts.every((part) => part.trim() !== "");
+}

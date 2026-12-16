@@ -31,10 +31,11 @@ export default function CatalogDetails({ catalog }: { catalog: string }) {
 
   return (
     <div>
+      {/* No catalog prop: this page is the catalog, so the trail ends at the
+          name instead of repeating it as an ancestor crumb. */}
       <EntityHeader
         name={catalog}
         Icon={Notebook}
-        catalog={catalog}
         badges={["CATALOG"]}
         actions={
           <>

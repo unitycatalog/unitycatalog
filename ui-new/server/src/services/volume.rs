@@ -79,7 +79,7 @@ impl VolumeService for UiRpc {
         }
         let value = self
             .upstream
-            .post(&ctx, "/volumes", Value::Object(body))
+            .post(&ctx, "/volumes", Vec::new(), Value::Object(body))
             .await?;
         Ok(Response::new(CreateVolumeResponse {
             volume: mapping::volume_info(&value)?.into(),
@@ -105,6 +105,7 @@ impl VolumeService for UiRpc {
             .patch(
                 &ctx,
                 &format!("/volumes/{}", path_segment(&name)),
+                Vec::new(),
                 Value::Object(body),
             )
             .await?;

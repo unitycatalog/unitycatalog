@@ -45,18 +45,23 @@ beforeEach(() => {
 });
 
 describe("Login", () => {
-  it("shows a no-providers message when nothing is enabled", () => {
+  it("shows only token sign-in when no providers are enabled", () => {
     render(<Login />);
+    expect(screen.queryByText("Login")).not.toBeInTheDocument();
+    expect(screen.getByText("Paste a token")).toBeInTheDocument();
+    expect(screen.getByLabelText("JWT access token")).toBeInTheDocument();
     expect(
-      screen.getByText(/No auth providers are enabled/),
-    ).toBeInTheDocument();
+      screen.queryByText(/No auth providers are enabled/),
+    ).not.toBeInTheDocument();
   });
 
-  it("advertises Okta and Keycloak when enabled", () => {
+  it("shows the provider card before token sign-in when providers are enabled", () => {
     appConfig.current = { oktaEnabled: true, keycloakEnabled: true };
     render(<Login />);
+    expect(screen.getByText("Login")).toBeInTheDocument();
     expect(screen.getByText(/Okta sign-in is enabled/)).toBeInTheDocument();
     expect(screen.getByText(/Keycloak sign-in is enabled/)).toBeInTheDocument();
+    expect(screen.getByText("Or paste a token")).toBeInTheDocument();
   });
 
   it("shows progress while the authenticated session is refreshed", () => {
@@ -101,6 +106,32 @@ describe("Login", () => {
       await screen.findByText(/Unity Catalog server is unavailable/),
     ).toBeInTheDocument();
     expect(navigateMock).not.toHaveBeenCalled();
+  });
+
+  it("announces a rejected token and keeps focus in the input after Enter", async () => {
+    signInWithAccessToken.mockRejectedValueOnce(new Error("Token rejected"));
+    render(<Login />);
+
+    const input = screen.getByLabelText("JWT access token");
+    await userEvent.type(input, "jwt-abc{Enter}");
+    const alert = await screen.findByRole("alert");
+    expect(alert).toHaveTextContent("Unable to sign in: Token rejected");
+    await waitFor(() => expect(input).toHaveFocus());
+  });
+
+  it("returns focus to the token input after a rejected button submit", async () => {
+    signInWithAccessToken.mockRejectedValueOnce(new Error("Token rejected"));
+    render(<Login />);
+
+    const input = screen.getByLabelText("JWT access token");
+    await userEvent.type(input, "jwt-abc");
+    const button = screen.getByRole("button", { name: "Use token & continue" });
+    button.focus();
+    await userEvent.keyboard("{Enter}");
+
+    const alert = await screen.findByRole("alert");
+    expect(alert).toHaveTextContent("Unable to sign in: Token rejected");
+    await waitFor(() => expect(input).toHaveFocus());
   });
 
   it("ignores Enter while a pasted token is being verified", async () => {

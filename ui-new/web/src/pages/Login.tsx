@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useNavigate } from "@tanstack/react-router";
 import { useAppConfig } from "@/lib/appConfig";
 import { useAuth } from "@/context/auth-context";
@@ -15,6 +15,7 @@ export default function Login() {
   const { authenticating, currentUser, loginWithToken, signInWithAccessToken } =
     useAuth();
   const [error, setError] = useState<string | null>(null);
+  const tokenInputRef = useRef<HTMLInputElement>(null);
   const [pastedToken, setPastedToken] = useState("");
   const [isVerifyingToken, setIsVerifyingToken] = useState(false);
 
@@ -23,6 +24,9 @@ export default function Login() {
       void navigate({ to: "/" });
     }
   }, [currentUser, navigate]);
+  useEffect(() => {
+    if (error && !isVerifyingToken) tokenInputRef.current?.focus();
+  }, [error, isVerifyingToken]);
 
   const onGoogleCredential = async (idToken: string) => {
     setError(null);
@@ -70,72 +74,82 @@ export default function Login() {
           <p className="text-sm text-white/70">Sign in to Unity Catalog</p>
         </div>
 
-        <Card>
-          <CardHeader>
-            <CardTitle className="text-base">
-              {authenticating ? "Authenticating" : "Login"}
-            </CardTitle>
-          </CardHeader>
-          <CardContent className="space-y-4">
-            {authenticating ? (
-              <div
-                className="flex flex-col items-center gap-3 py-5 text-muted-foreground"
-                role="status"
-                aria-live="polite"
-              >
-                <div className="flex gap-2" aria-hidden="true">
-                  <span className="h-2 w-2 animate-bounce rounded-full bg-current [animation-delay:-0.3s] motion-reduce:animate-none" />
-                  <span className="h-2 w-2 animate-bounce rounded-full bg-current [animation-delay:-0.15s] motion-reduce:animate-none" />
-                  <span className="h-2 w-2 animate-bounce rounded-full bg-current motion-reduce:animate-none" />
-                </div>
-                <p className="text-sm">Refreshing your session…</p>
-              </div>
-            ) : (
-              <>
-                {googleClientId && (
-                  <div className="flex justify-center">
-                    <GoogleAuthButton
-                      clientId={googleClientId}
-                      onCredential={onGoogleCredential}
-                    />
+        {(anyProvider || authenticating) && (
+          <Card>
+            <CardHeader>
+              <CardTitle className="text-base">
+                {authenticating ? "Authenticating" : "Login"}
+              </CardTitle>
+            </CardHeader>
+            <CardContent className="space-y-4">
+              {authenticating ? (
+                <div
+                  className="flex flex-col items-center gap-3 py-5 text-muted-foreground"
+                  role="status"
+                  aria-live="polite"
+                >
+                  <div className="flex gap-2" aria-hidden="true">
+                    <span className="h-2 w-2 animate-bounce rounded-full bg-current [animation-delay:-0.3s] motion-reduce:animate-none" />
+                    <span className="h-2 w-2 animate-bounce rounded-full bg-current [animation-delay:-0.15s] motion-reduce:animate-none" />
+                    <span className="h-2 w-2 animate-bounce rounded-full bg-current motion-reduce:animate-none" />
                   </div>
-                )}
-                {appConfig?.oktaEnabled && (
-                  <p className="text-sm text-muted-foreground">
-                    Okta sign-in is enabled on the server. Complete the Okta
-                    flow, then return here.
-                  </p>
-                )}
-                {appConfig?.keycloakEnabled && (
-                  <p className="text-sm text-muted-foreground">
-                    Keycloak sign-in is enabled on the server. Complete the
-                    Keycloak flow, then return here.
-                  </p>
-                )}
-                {!anyProvider && (
-                  <p className="text-sm text-muted-foreground">
-                    No auth providers are enabled. Set them in the server
-                    configuration.
-                  </p>
-                )}
-                {error && (
-                  <p className="rounded-md bg-destructive/10 px-3 py-2 text-sm text-destructive">
-                    {error}
-                  </p>
-                )}
-              </>
-            )}
-          </CardContent>
-        </Card>
+                  <p className="text-sm">Refreshing your session…</p>
+                </div>
+              ) : (
+                <>
+                  {googleClientId && (
+                    <div className="flex justify-center">
+                      <GoogleAuthButton
+                        clientId={googleClientId}
+                        onCredential={onGoogleCredential}
+                      />
+                    </div>
+                  )}
+                  {appConfig?.oktaEnabled && (
+                    <p className="text-sm text-muted-foreground">
+                      Okta sign-in is enabled on the server. Complete the Okta
+                      flow, then return here.
+                    </p>
+                  )}
+                  {appConfig?.keycloakEnabled && (
+                    <p className="text-sm text-muted-foreground">
+                      Keycloak sign-in is enabled on the server. Complete the
+                      Keycloak flow, then return here.
+                    </p>
+                  )}
+                  {error && (
+                    <p
+                      role="alert"
+                      className="rounded-md bg-destructive/10 px-3 py-2 text-sm text-destructive"
+                    >
+                      {error}
+                    </p>
+                  )}
+                </>
+              )}
+            </CardContent>
+          </Card>
+        )}
 
         <Card>
           <CardHeader>
-            <CardTitle className="text-base">Or paste a token</CardTitle>
+            <CardTitle className="text-base">
+              {anyProvider ? "Or paste a token" : "Paste a token"}
+            </CardTitle>
           </CardHeader>
           <CardContent className="space-y-3">
+            {!anyProvider && error && (
+              <p
+                role="alert"
+                className="rounded-md bg-destructive/10 px-3 py-2 text-sm text-destructive"
+              >
+                {error}
+              </p>
+            )}
             <div className="space-y-1.5">
               <Label htmlFor="jwt">JWT access token</Label>
               <Input
+                ref={tokenInputRef}
                 id="jwt"
                 placeholder="eyJ..."
                 value={pastedToken}

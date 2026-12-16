@@ -8,17 +8,22 @@ use crate::proto::uc::v1::__buffa::view::{
     ColumnInputView, DependencyView, PageRequestView, PropertiesView, SchemaObjectRefView,
 };
 use crate::proto::uc::v1::{
-    dependency, CatalogServiceExt, ColumnTypeName, DataSourceFormat, FunctionServiceExt,
-    ModelServiceExt, SchemaServiceExt, TableServiceExt, TableType, UnityProxyServiceExt,
+    dependency, CatalogServiceExt, ColumnTypeName, DataSourceFormat, DomainServiceExt,
+    FunctionServiceExt, KnowledgeServiceExt, ModelServiceExt, PageServiceExt, PageState,
+    SchemaServiceExt, SnippetServiceExt, TableServiceExt, TableType, UnityProxyServiceExt,
     ViewServiceExt, VolumeServiceExt, VolumeType,
 };
 use crate::upstream::{path_segment, Upstream};
 use crate::AppState;
 
 mod catalog;
+mod domain;
 mod function;
+mod knowledge;
 mod model;
+mod page;
 mod schema;
+mod snippet;
 mod table;
 mod view;
 mod volume;
@@ -167,6 +172,10 @@ pub(crate) fn router(state: AppState) -> Router {
     let router = FunctionServiceExt::register(service.clone(), router);
     let router = ModelServiceExt::register(service.clone(), router);
     let router = ViewServiceExt::register(service.clone(), router);
+    let router = SnippetServiceExt::register(service.clone(), router);
+    let router = KnowledgeServiceExt::register(service.clone(), router);
+    let router = DomainServiceExt::register(service.clone(), router);
+    let router = PageServiceExt::register(service.clone(), router);
     UnityProxyServiceExt::register(service, router)
 }
 
@@ -179,6 +188,24 @@ fn page_query(page: &PageRequestView<'_>) -> Vec<(&'static str, String)> {
         query.push(("page_token", page.page_token.to_string()));
     }
     query
+}
+
+/// Knowledge endpoints call the shared page size `page_size`, not `max_results`.
+fn knowledge_page_query(page: &PageRequestView<'_>) -> Vec<(&'static str, String)> {
+    let mut query = Vec::new();
+    if let Some(page_size) = page.max_results {
+        query.push(("page_size", page_size.to_string()));
+    }
+    if !page.page_token.is_empty() {
+        query.push(("page_token", page.page_token.to_string()));
+    }
+    query
+}
+
+/// Quotes one equality predicate without allowing values to introduce clauses.
+pub(crate) fn knowledge_filter_clause(field: &str, value: &str) -> String {
+    let escaped = value.replace('\\', "\\\\").replace('"', "\\\"");
+    format!("{field} = \"{escaped}\"")
 }
 
 fn object_full_name(reference: &SchemaObjectRefView<'_>) -> String {
@@ -219,6 +246,14 @@ fn volume_type(value: EnumValue<VolumeType>) -> Result<&'static str, ConnectErro
         Some(VolumeType::Managed) => Ok("MANAGED"),
         Some(VolumeType::External) => Ok("EXTERNAL"),
         _ => Err(ConnectError::invalid_argument("Unsupported volume type")),
+    }
+}
+
+fn page_state_name(value: EnumValue<PageState>) -> Result<&'static str, ConnectError> {
+    match value.as_known() {
+        Some(PageState::Draft) => Ok("DRAFT"),
+        Some(PageState::Published) => Ok("PUBLISHED"),
+        _ => Err(ConnectError::invalid_argument("Unsupported page state")),
     }
 }
 

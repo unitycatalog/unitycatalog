@@ -68,7 +68,7 @@ impl CatalogService for UiRpc {
         }
         let value = self
             .upstream
-            .post(&ctx, "/catalogs", Value::Object(body))
+            .post(&ctx, "/catalogs", Vec::new(), Value::Object(body))
             .await?;
         Ok(Response::new(CreateCatalogResponse {
             catalog: mapping::catalog_info(&value)?.into(),
@@ -99,6 +99,7 @@ impl CatalogService for UiRpc {
             .patch(
                 &ctx,
                 &format!("/catalogs/{}", path_segment(request.catalog.name)),
+                Vec::new(),
                 Value::Object(body),
             )
             .await?;

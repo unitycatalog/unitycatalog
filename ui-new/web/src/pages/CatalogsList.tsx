@@ -45,7 +45,7 @@ export default function CatalogsList() {
           </FormField>
         </EntityFormDialog>
       </div>
-      <QueryState isLoading={isLoading} error={error}>
+      <QueryState className="space-y-4" isLoading={isLoading} error={error}>
         {catalogs.length === 0 ? (
           <p className="text-sm text-muted-foreground">No catalogs yet.</p>
         ) : (

@@ -12,6 +12,7 @@ import PermissionsPanel from "@/components/PermissionsPanel";
 import DeleteAction from "@/components/DeleteAction";
 import ColumnsTable from "@/components/ColumnsTable";
 import { Card, CardContent } from "@/components/ui/card";
+import KnowledgePanel from "@/components/KnowledgePanel";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 
 export default function TableDetails({
@@ -68,6 +69,7 @@ export default function TableDetails({
             <TabsList>
               <TabsTrigger value="overview">Overview</TabsTrigger>
               <TabsTrigger value="details">Details</TabsTrigger>
+              <TabsTrigger value="knowledge">Knowledge</TabsTrigger>
               <TabsTrigger value="permissions">Permissions</TabsTrigger>
             </TabsList>
 
@@ -112,6 +114,10 @@ export default function TableDetails({
                 </CardContent>
               </Card>
               <PropertiesCard properties={data?.properties?.values} />
+            </TabsContent>
+
+            <TabsContent value="knowledge">
+              <KnowledgePanel fullName={fullName} />
             </TabsContent>
 
             <TabsContent value="permissions">

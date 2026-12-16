@@ -55,6 +55,20 @@ export function useGetTable(fullName: string) {
   );
 }
 
+export function useResolveTableType(fullName: string) {
+  const [catalogName, schemaName, name] = splitFullName(fullName);
+  return useQuery(
+    TableService.method.resolveTableType,
+    { table: { catalogName, schemaName, name } },
+    {
+      enabled: !!catalogName && !!schemaName && !!name,
+      staleTime: 0,
+      refetchOnMount: "always",
+      select: (response) => response.tableType,
+    },
+  );
+}
+
 export function useCreateTable() {
   const invalidateList = useInvalidateMethod(TableService.method.listTables);
   return useMutation(TableService.method.createTable, {

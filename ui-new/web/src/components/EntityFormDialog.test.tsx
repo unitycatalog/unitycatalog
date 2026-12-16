@@ -1,4 +1,5 @@
 import { expect, it, vi } from "vitest";
+import { Code, ConnectError } from "@connectrpc/connect";
 import { act, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 const { toastError } = vi.hoisted(() => ({ toastError: vi.fn() }));
@@ -63,6 +64,32 @@ it("keeps the dialog open and reports a failed save", async () => {
   await waitFor(() => expect(toastError).toHaveBeenCalledWith("save failed"));
   expect(screen.getByRole("dialog")).toBeInTheDocument();
   expect(screen.getByRole("button", { name: "Create" })).toBeEnabled();
+});
+
+it("explains permission-denied refusals in the create dialog", async () => {
+  toastError.mockClear();
+  render(
+    <EntityFormDialog
+      title="Create catalog"
+      triggerLabel="Create catalog"
+      onSubmit={vi
+        .fn()
+        .mockRejectedValue(
+          new ConnectError("Access denied.", Code.PermissionDenied),
+        )}
+    >
+      <input aria-label="Name" name="name" />
+    </EntityFormDialog>,
+  );
+
+  await userEvent.click(screen.getByRole("button", { name: "Create catalog" }));
+  await userEvent.click(screen.getByRole("button", { name: "Create" }));
+
+  await waitFor(() =>
+    expect(toastError).toHaveBeenCalledWith(
+      "You don't have permission to do this.",
+    ),
+  );
 });
 
 it("keeps focus in the form and returns it to the trigger on Escape", async () => {
