@@ -135,10 +135,11 @@ def check_conf_stamps(run_tests) -> None:
     assert before[files[2]] != after[files[2]], f"editing {files[2]} did not change its stamp"
 
 
-def check_stop_process_group(run_tests) -> None:
+def check_stop_process_group(run_tests, interrupt: bool = False) -> None:
     # Like a test JVM that outlives sbt: the leader exits on SIGTERM, while another member of the
     # same process group ignores SIGTERM. Both are direct children so this test owns reaping the
-    # member instead of relying on the host init or subreaper.
+    # member instead of relying on the host init or subreaper. With interrupt, a second Ctrl-C
+    # arrives during the SIGTERM wait.
     leader_code = "import os, time; os.setpgid(0, 0); print('ready', flush=True); time.sleep(60)"
     member_code = (
         "import os, signal, sys, time\n"
@@ -147,6 +148,7 @@ def check_stop_process_group(run_tests) -> None:
         "print('ready', flush=True)\n"
         "time.sleep(60)\n")
     saved = getattr(run_tests, "TERM_TIMEOUT_SECONDS", None)
+    saved_wait = run_tests.wait_for_process_group
     proc = subprocess.Popen([sys.executable, "-c", leader_code],
                             stdout=subprocess.PIPE, text=True)
     member = None
@@ -158,19 +160,36 @@ def check_stop_process_group(run_tests) -> None:
         assert member.stdout.readline() == "ready\n", "the group member did not join"
         reaper = threading.Thread(target=member.wait, daemon=True)
         reaper.start()
+        if interrupt:
+            def interrupted_wait(proc, timeout):
+                raise KeyboardInterrupt
+            run_tests.wait_for_process_group = interrupted_wait
+            try:
+                run_tests.stop_process_group(proc)
+            except KeyboardInterrupt:
+                pass
+            else:
+                raise AssertionError("stop_process_group() swallowed KeyboardInterrupt")
+            reaper.join(timeout=1)
+            assert member.returncode == -signal.SIGKILL, f"member exit code {member.returncode}"
+            return
         run_tests.TERM_TIMEOUT_SECONDS = 0.2
-        run_tests.stop_process_group(proc)
-        reaper.join(timeout=1)
-        assert proc.returncode == -signal.SIGTERM, f"leader exit code {proc.returncode}"
-        assert member.returncode == -signal.SIGKILL, f"member exit code {member.returncode}"
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            run_tests.stop_process_group(proc)
+        assert out.getvalue() == "", f"unexpected output: {out.getvalue()!r}"
         try:
-            os.kill(member.pid, 0)
+            os.killpg(proc.pid, 0)
         except ProcessLookupError:
             pass
         else:
-            raise AssertionError(f"member {member.pid} outlived stop_process_group()")
+            raise AssertionError(f"process group {proc.pid} outlived stop_process_group()")
+        reaper.join(timeout=1)
+        assert proc.returncode == -signal.SIGTERM, f"leader exit code {proc.returncode}"
+        assert member.returncode == -signal.SIGKILL, f"member exit code {member.returncode}"
     finally:
         run_tests.TERM_TIMEOUT_SECONDS = saved
+        run_tests.wait_for_process_group = saved_wait
         with contextlib.suppress(ProcessLookupError, PermissionError):
             os.killpg(proc.pid, signal.SIGKILL)
         if member is not None:
@@ -239,6 +258,7 @@ def main() -> None:
     check_cgroup_memory(run_tests)
     check_conf_stamps(run_tests)
     check_stop_process_group(run_tests)
+    check_stop_process_group(run_tests, interrupt=True)
     check_concurrency_limit()
     check_parallel_run()
     print("PASS: dev/run-tests.py validates its arguments and runs client/test in 2 test JVMs")
