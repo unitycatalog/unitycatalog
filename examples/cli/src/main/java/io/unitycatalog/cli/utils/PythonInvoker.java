@@ -15,7 +15,6 @@ import java.nio.file.Paths;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.stream.Collectors;
-import org.json.JSONArray;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -74,7 +73,15 @@ public class PythonInvoker {
         if (param.getTypeName().equals(ColumnTypeName.INT)) {
           argValues.add(Integer.parseInt(argument));
         } else if (param.getTypeName().equals(ColumnTypeName.DOUBLE)) {
-          argValues.add(Double.parseDouble(argument));
+          double value = Double.parseDouble(argument);
+          if (!Double.isFinite(value)) {
+            throw new ApiException(
+                "Invalid non-finite double argument for parameter '"
+                    + param.getName()
+                    + "': "
+                    + argument);
+          }
+          argValues.add(value);
         } else if (param.getTypeName().equals(ColumnTypeName.STRING)) {
           argValues.add(argument);
         } else {
@@ -85,7 +92,7 @@ public class PythonInvoker {
 
       // Add parameter names and values
       argsList.add(String.join(", ", paramNames));
-      argsList.add(new JSONArray(argValues).toString());
+      argsList.add(CliUtils.getObjectMapper().writeValueAsString(argValues));
 
       // Send stderr to a file, so that a full stderr pipe cannot block the script while stdout is
       // read.

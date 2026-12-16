@@ -20,6 +20,7 @@ import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.MethodSource;
+import org.junit.jupiter.params.provider.ValueSource;
 
 public class PythonInvokerTest {
 
@@ -186,17 +187,48 @@ public class PythonInvokerTest {
     assertThat(directory).exists();
   }
 
+  @ParameterizedTest
+  @ValueSource(strings = {"2.0", "2.5"})
+  public void testDoubleArgumentPreservesFloatType(String argument) throws ApiException {
+    assertThat(
+            PythonInvoker.invokePython(
+                    function("return int(isinstance(a, float))", ColumnTypeName.DOUBLE),
+                    PYTHON_ENGINE,
+                    argument)
+                .strip())
+        .isEqualTo("1");
+  }
+
+  @Test
+  public void testIntArgumentPassesPythonInt() throws ApiException {
+    assertThat(
+            PythonInvoker.invokePython(intFunction("return type(a).__name__"), PYTHON_ENGINE, "2")
+                .strip())
+        .isEqualTo("\"int\"");
+  }
+
+  @ParameterizedTest
+  @ValueSource(strings = {"NaN", "Infinity", "-Infinity"})
+  public void testNonFiniteDoubleArgumentIsRejected(String argument) {
+    assertThatThrownBy(
+            () ->
+                PythonInvoker.invokePython(
+                    function("return a", ColumnTypeName.DOUBLE), PYTHON_ENGINE, argument))
+        .isInstanceOf(ApiException.class)
+        .hasMessageContaining(argument);
+  }
+
   private static FunctionInfo intFunction(String body) {
+    return function(body, ColumnTypeName.INT);
+  }
+
+  private static FunctionInfo function(String body, ColumnTypeName typeName) {
     return new FunctionInfo()
         .name("f")
         .routineDefinition(body)
         .inputParams(
             new FunctionParameterInfos()
                 .parameters(
-                    List.of(
-                        new FunctionParameterInfo()
-                            .name("a")
-                            .typeName(ColumnTypeName.INT)
-                            .position(0))));
+                    List.of(new FunctionParameterInfo().name("a").typeName(typeName).position(0))));
   }
 }
