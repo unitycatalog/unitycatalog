@@ -51,6 +51,14 @@ Unity Catalog is proud to be hosted by the LF AI & Data Foundation.
   <img src="./docs/assets/images/lfaidata-project-badge-sandbox-color.png" width="200px" />
 </a>
 
+## Ontology
+
+Domains group catalog assets by a free-form tag key. Curated pages hold the business knowledge, and typed pages (classes, properties and relationships) model an ontology. Snippets are raw knowledge that a sync brings in, and an admin promotes them to draft pages. Agents read it all through the Ontology MCP endpoint, as the caller.
+
+<img src="docs/assets/images/ontology/ontology-tour.gif" width="600" alt="Browsing classes and a relationship in a domain graph, opening a class page and its domain's Pages tab, then viewing an admin snippet with the option to promote it to a draft" />
+
+[The ontology page](docs/usage/ontology.md) covers the quickstart, the UI, the API, the MCP tools and the known limitations.
+
 ## Quickstart - Hello UC!
 
 Let's take Unity Catalog for spin. In this guide, we are going to do the following:

@@ -100,6 +100,20 @@ The server config file is at the location `etc/conf/server.properties` (relative
 - `server.iceberg-table.enabled`: Turns on the write endpoints of the [Iceberg REST catalog](../usage/api/iceberg.md),
     such as creating, committing to, renaming and dropping tables. Defaults to `true`. Set it to `false` to reject
     namespace and table changes through the Iceberg REST catalog. Tables that were already created stay readable.
+- `server.knowledge.max-merge-items`: The most items one merge into a knowledge source accepts, reported as the
+    source's `max_merge_items`. Defaults to `1000`; keep it at most `1000`. A merge with more items fails with `400`.
+- `server.knowledge.merge-time-budget`: How long one merge into a knowledge source works on its items. Defaults to
+    `PT8S`, under the 10-second request timeout. Items left when it runs out come back `NOT_ATTEMPTED`, for the
+    connector to send again.
+- `server.knowledge.run-expiry`: How long a knowledge source's sync run may go without a merge before it expires.
+    Defaults to `PT24H`. A merge into an expired run fails with `400 FAILED_PRECONDITION`; start a new run.
+- `server.knowledge.fail-safe-share`: The share of a knowledge source's records that one finish of a sync run may
+    drop, above 10 records, before it refuses. The default is `0.75`, a number in `(0, 1]`. A refused run ends as
+    `FAILED_SAFE`; its owner can finish a new run with `force=true`.
+- `server.knowledge.search-candidate-cap`: The most matching records a knowledge search examines. Defaults to `2000`.
+    A search that reaches the cap returns `partial=true`, so more readable records may match.
+- `server.knowledge.export-page-size`: The most records one page of a knowledge export holds. Domains, sources,
+    snippets and pages count; a page's `asset_link` lines don't. Defaults to `1000`.
 - `server.managed-table.enabled`: Enables managed table operations. Defaults to `true`. Iceberg table
     registration requires this setting and `server.iceberg-table.enabled` to be `true`.
 

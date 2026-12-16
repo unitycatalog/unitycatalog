@@ -1,0 +1,72 @@
+# The scripted backend's baseline replies: one naive SQL per question, so the
+# eval harness is tested without a model and every trap is shown to bite.
+# Each query knows the dates in its question but none of the wiki's rules: no
+# cents conversion beyond /100, no test-account, status or fiscal rules, and
+# no refund pre-aggregation.
+
+[q1]
+sql = """
+SELECT round(sum(o.amount) / 100.0, 2)
+FROM acme.sales.orders o
+WHERE o.order_ts >= TIMESTAMP '2026-11-01'
+  AND o.order_ts < TIMESTAMP '2026-12-01'
+"""
+
+[q2]
+sql = """
+SELECT round(sum(o.amount) / 100.0, 2)
+FROM acme.sales.orders o
+WHERE o.order_ts >= TIMESTAMP '2026-10-01'
+  AND o.order_ts < TIMESTAMP '2026-11-01'
+"""
+
+[q3]
+sql = """
+SELECT round(sum(o.amount) / 100.0, 2)
+FROM acme.sales.orders o
+WHERE o.order_ts >= TIMESTAMP '2026-07-01'
+  AND o.order_ts < TIMESTAMP '2026-10-01'
+"""
+
+[q4]
+sql = """
+SELECT round(sum(r.amount) / sum(o.amount) * 100, 2)
+FROM acme.sales.orders o
+JOIN acme.sales.refunds r USING (order_id)
+WHERE o.order_ts >= TIMESTAMP '2026-07-01'
+  AND o.order_ts < TIMESTAMP '2026-10-01'
+"""
+
+[q5]
+sql = """
+SELECT count(DISTINCT o.customer_id)
+FROM acme.sales.orders o
+WHERE o.order_ts >= TIMESTAMP '2026-09-02'
+  AND o.order_ts < TIMESTAMP '2026-12-01'
+"""
+
+[q6]
+sql = """
+SELECT count(*)
+FROM acme.sales.orders o
+WHERE o.order_ts >= TIMESTAMP '2026-11-01'
+  AND o.order_ts < TIMESTAMP '2026-12-01'
+"""
+
+[q7]
+sql = """
+SELECT count(*)
+FROM acme.sales.customers c
+WHERE c.is_test
+"""
+
+[q8]
+sql = """
+SELECT o.channel
+FROM acme.sales.orders o
+WHERE o.order_ts >= TIMESTAMP '2026-02-01'
+  AND o.order_ts < TIMESTAMP '2026-12-01'
+GROUP BY o.channel
+ORDER BY sum(o.amount) DESC, o.channel
+LIMIT 1
+"""
