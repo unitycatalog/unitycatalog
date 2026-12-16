@@ -18,6 +18,7 @@ import io.unitycatalog.client.model.ListTablesResponse;
 import io.unitycatalog.client.model.StagingTableInfo;
 import io.unitycatalog.client.model.TableInfo;
 import io.unitycatalog.client.model.TableType;
+import io.unitycatalog.client.model.UpdateTable;
 import io.unitycatalog.client.model.VolumeType;
 import io.unitycatalog.server.base.ServerConfig;
 import io.unitycatalog.server.base.catalog.CatalogOperations;
@@ -692,5 +693,69 @@ public class SdkTableCRUDTest extends BaseTableCRUDTest {
         .satisfies(
             ex -> assertThat(ex.getCode()).isEqualTo(ErrorCode.NOT_FOUND.getHttpStatus().code()))
         .withMessageContaining("not found");
+  }
+
+  @Test
+  public void testRenameTableThroughUpdateTable() throws Exception {
+    String prefix = TestUtils.CATALOG_NAME + "." + TestUtils.SCHEMA_NAME + ".";
+    TableInfo delta =
+        createTestingTable("rename_delta", TableType.MANAGED, Optional.empty(), tableOperations);
+    TableInfo parquet =
+        createTestingTable(
+            "rename_parquet",
+            TableType.EXTERNAL,
+            Optional.of(Files.createTempDirectory(testDirectoryRoot, "parquet").toString()),
+            DataSourceFormat.PARQUET,
+            tableOperations);
+    TableInfo view =
+        localTablesApi.createTable(
+            new CreateTable()
+                .name("rename_view")
+                .catalogName(TestUtils.CATALOG_NAME)
+                .schemaName(TestUtils.SCHEMA_NAME)
+                .columns(columns)
+                .tableType(TableType.VIEW)
+                .viewDefinition("SELECT 1 AS test_column"));
+
+    // Any table type or format is renamed in place: same id and location under the new name.
+    for (TableInfo source : List.of(delta, parquet, view)) {
+      String newName = source.getName() + "_renamed";
+      TableInfo renamed =
+          localTablesApi.updateTable(prefix + source.getName(), new UpdateTable().newName(newName));
+      assertThat(renamed.getName()).isEqualTo(newName);
+      assertThat(renamed.getUpdatedAt()).isNotNull();
+      TableInfo fetched = tableOperations.getTable(prefix + newName);
+      assertThat(fetched.getTableId()).isEqualTo(source.getTableId());
+      assertThat(fetched.getTableType()).isEqualTo(source.getTableType());
+      assertThat(fetched.getStorageLocation()).isEqualTo(source.getStorageLocation());
+      TestUtils.assertApiException(
+          () -> tableOperations.getTable(prefix + source.getName()),
+          ErrorCode.TABLE_NOT_FOUND,
+          "Table not found");
+    }
+
+    String deltaName = prefix + "rename_delta_renamed";
+    TableInfo before = tableOperations.getTable(deltaName);
+    // Renaming to the current name changes nothing.
+    assertThat(
+            localTablesApi
+                .updateTable(deltaName, new UpdateTable().newName("rename_delta_renamed"))
+                .getUpdatedAt())
+        .isEqualTo(before.getUpdatedAt());
+    TestUtils.assertApiException(
+        () ->
+            localTablesApi.updateTable(
+                deltaName, new UpdateTable().newName("rename_parquet_renamed")),
+        ErrorCode.TABLE_ALREADY_EXISTS,
+        "Table already exists: rename_parquet_renamed");
+    TestUtils.assertApiException(
+        () -> localTablesApi.updateTable(deltaName, new UpdateTable().newName("bad.name")),
+        ErrorCode.INVALID_ARGUMENT,
+        "Name cannot contain a period");
+    TestUtils.assertApiException(
+        () -> localTablesApi.updateTable(prefix + "missing", new UpdateTable().newName("x")),
+        ErrorCode.TABLE_NOT_FOUND,
+        "Table not found");
+    assertThat(tableOperations.getTable(deltaName)).isEqualTo(before);
   }
 }

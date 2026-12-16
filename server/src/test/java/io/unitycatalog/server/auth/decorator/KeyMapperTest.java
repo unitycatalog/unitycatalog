@@ -25,6 +25,8 @@ import java.util.UUID;
 import org.hibernate.SessionFactory;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 
 /**
  * Tests how {@link KeyMapper} merges ids derived from an EXTERNAL_LOCATION path with ids resolved
@@ -126,6 +128,28 @@ public class KeyMapperTest {
         .isInstanceOf(BaseException.class)
         .extracting(e -> ((BaseException) e).getErrorCode())
         .isEqualTo(ErrorCode.CATALOG_NOT_FOUND);
+  }
+
+  @ParameterizedTest
+  @CsvSource(
+      delimiter = '|',
+      nullValues = "NULL",
+      value = {
+        "TABLE | NULL | Table ID is required.",
+        "TABLE | '' | Table ID is required.",
+        "VOLUME | NULL | Volume ID is required.",
+        "VOLUME | '' | Volume ID is required."
+      })
+  void missingTableOrVolumeKeyIsAnInvalidArgument(SecurableType type, String key, String message) {
+    // A request body can leave table_id or volume_id out or null; it is rejected before any lookup.
+    Map<SecurableType, Object> keys = new HashMap<>();
+    keys.put(type, key);
+
+    assertThatThrownBy(() -> repositories.getKeyMapper().mapResourceKeys(keys))
+        .isInstanceOf(BaseException.class)
+        .hasMessage(message)
+        .extracting(e -> ((BaseException) e).getErrorCode())
+        .isEqualTo(ErrorCode.INVALID_ARGUMENT);
   }
 
   @Test

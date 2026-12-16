@@ -5,6 +5,7 @@ import static java.sql.Connection.TRANSACTION_REPEATABLE_READ;
 import io.unitycatalog.server.exception.BaseException;
 import io.unitycatalog.server.exception.ErrorCode;
 import io.unitycatalog.server.exception.TransactionRollbackException;
+import io.unitycatalog.server.model.ColumnInfo;
 import io.unitycatalog.server.model.ColumnInfos;
 import io.unitycatalog.server.model.DataSourceFormat;
 import io.unitycatalog.server.model.DeltaCommit;
@@ -24,6 +25,7 @@ import io.unitycatalog.server.persist.utils.TransactionManager;
 import io.unitycatalog.server.service.delta.DeltaLocations;
 import io.unitycatalog.server.service.delta.DeltaUniformUtils;
 import io.unitycatalog.server.service.delta.UcManagedDeltaContract;
+import io.unitycatalog.server.utils.ColumnUtils;
 import io.unitycatalog.server.utils.Constants;
 import io.unitycatalog.server.utils.IdentityUtils;
 import io.unitycatalog.server.utils.NormalizedURL;
@@ -667,7 +669,9 @@ public class DeltaCommitRepository {
     uniformFields.ifPresent(
         uf ->
             DeltaUniformUtils.requireMetadataLocationSubpath(
-                uf.metadataLocation(), NormalizedURL.from(dao.getUrl())));
+                uf.metadataLocation(),
+                NormalizedURL.from(dao.getUrl()),
+                DeltaUniformUtils.FieldNames.DELTA_REST));
     if (newestCommits.isEmpty()) {
       // Same per-field commit-info check as the UC REST validateCommit path.
       commitInfoOpt.ifPresent(DeltaCommitRepository::validateCommitInfo);
@@ -1375,6 +1379,7 @@ public class DeltaCommitRepository {
    *   <li>If metadata is present: ensures at least one of description, properties, or schema is set
    *   <li>If metadata properties are present: validates that table ID property matches the commit's
    *       table ID
+   *   <li>If a schema is present: every column passes {@link ColumnUtils#validateRequiredFields}
    *   <li>If commit info is absent: ensures this is a valid backfill-only commit with backfilled
    *       version set and no metadata or uniform
    * </ul>
@@ -1417,6 +1422,17 @@ public class DeltaCommitRepository {
         if (metadata.getProperties() != null) {
           UcManagedDeltaContract.validateTableIdProperty(
               metadata.getProperties().getProperties(), commit.getTableId());
+        }
+        if (hasSchema) {
+          List<ColumnInfo> columns = metadata.getSchema().getColumns();
+          for (int i = 0; i < columns.size(); i++) {
+            try {
+              ColumnUtils.validateRequiredFields(columns.get(i));
+            } catch (BaseException e) {
+              throw new BaseException(
+                  e.getErrorCode(), "metadata.schema.columns[" + i + "]: " + e.getMessage(), e);
+            }
+          }
         }
       }
     } else {
@@ -1536,7 +1552,9 @@ public class DeltaCommitRepository {
         commit.getTableUri(),
         tableInfoDAO.getUrl());
     uniformFields.ifPresent(
-        uf -> DeltaUniformUtils.requireMetadataLocationSubpath(uf.metadataLocation(), tableUri));
+        uf ->
+            DeltaUniformUtils.requireMetadataLocationSubpath(
+                uf.metadataLocation(), tableUri, DeltaUniformUtils.FieldNames.UC_REST));
     // validateCommit has already rejected a uniform block on a request without a commit.
     if (commit.getCommitInfo() != null) {
       validateUniformMetadataPresence(session, commit, tableInfoDAO);

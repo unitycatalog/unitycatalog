@@ -276,3 +276,7 @@ bun run test:coverage    # vitest run --coverage (enforces the 80% thresholds)
 
 cd ../server && cargo test   # bridge unit/integration tests
 ```
+
+For local browser testing with auth disabled, see the
+[Console Bug Bash Skill](../.agents/skills/bug-bash/SKILL.md) and
+[conformance suite index](tests/conformance-tests/README.md).

@@ -15,6 +15,7 @@ import io.unitycatalog.server.persist.utils.ExternalLocationUtils;
 import io.unitycatalog.server.persist.utils.PagedListingHelper;
 import io.unitycatalog.server.persist.utils.RepositoryUtils;
 import io.unitycatalog.server.persist.utils.TransactionManager;
+import io.unitycatalog.server.utils.Constants;
 import io.unitycatalog.server.utils.IdentityUtils;
 import io.unitycatalog.server.utils.NormalizedURL;
 import io.unitycatalog.server.utils.ValidationUtils;
@@ -64,6 +65,14 @@ public class ExternalLocationRepository {
           ErrorCode.INVALID_ARGUMENT, "Credential not of type storage: " + credentialName);
     }
     return credentialDAO;
+  }
+
+  /** Checks that an external location URL fits its column and the cloud limits of its storage. */
+  private void validateUrlLimits(String url, Optional<CredentialDAO> credentialDAO) {
+    repositories
+        .getStorageLocationValidator()
+        .validateExternalLocationUrl(
+            NormalizedURL.from(url), Constants.MAX_EXTERNAL_LOCATION_URL_LENGTH, credentialDAO);
   }
 
   // A bucket name that is also a host name label, which virtual-hosted requests put in the host;
@@ -199,6 +208,7 @@ public class ExternalLocationRepository {
           String endpoint = normalizeEndpoint(createExternalLocation.getEndpoint());
           validateForCredential(
               url.toString(), endpoint, createExternalLocation.getPathStyleAccess(), credentialDAO);
+          validateUrlLimits(url.toString(), Optional.of(credentialDAO));
           UUID externalLocationId = UUID.randomUUID();
           ExternalLocationDAO externalLocationDAO =
               ExternalLocationDAO.builder()
@@ -429,6 +439,17 @@ public class ExternalLocationRepository {
                 existingLocation.getEndpoint(),
                 existingLocation.getPathStyleAccess(),
                 credentialDAO);
+            if (updateExternalLocation.getUrl() != null) {
+              validateUrlLimits(existingLocation.getUrl(), Optional.of(credentialDAO));
+            } else {
+              // A URL an earlier release stored that no longer parses can still move.
+              storedUrlToCheck(existingLocation.getUrl())
+                  .ifPresent(
+                      url ->
+                          repositories
+                              .getStorageLocationValidator()
+                              .validateExternalLocationCredential(url, credentialDAO));
+            }
           } else {
             // Keep the current credential. Locked on its first read in this session: a lock taken
             // on an entity already loaded does not refresh it, so a concurrent type change could go
@@ -443,6 +464,9 @@ public class ExternalLocationRepository {
                 existingLocation.getEndpoint(),
                 existingLocation.getPathStyleAccess(),
                 current);
+            if (updateExternalLocation.getUrl() != null) {
+              validateUrlLimits(existingLocation.getUrl(), Optional.ofNullable(current));
+            }
           }
 
           existingLocation.setUpdatedAt(new Date());
