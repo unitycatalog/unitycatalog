@@ -5,6 +5,7 @@ import static java.sql.Connection.TRANSACTION_REPEATABLE_READ;
 import io.unitycatalog.server.exception.BaseException;
 import io.unitycatalog.server.exception.ErrorCode;
 import io.unitycatalog.server.exception.TransactionRollbackException;
+import io.unitycatalog.server.model.ColumnInfo;
 import io.unitycatalog.server.model.ColumnInfos;
 import io.unitycatalog.server.model.DataSourceFormat;
 import io.unitycatalog.server.model.DeltaCommit;
@@ -1422,7 +1423,15 @@ public class DeltaCommitRepository {
               metadata.getProperties().getProperties(), commit.getTableId());
         }
         if (hasSchema) {
-          metadata.getSchema().getColumns().forEach(ColumnUtils::validateRequiredFields);
+          List<ColumnInfo> columns = metadata.getSchema().getColumns();
+          for (int i = 0; i < columns.size(); i++) {
+            try {
+              ColumnUtils.validateRequiredFields(columns.get(i));
+            } catch (BaseException e) {
+              throw new BaseException(
+                  e.getErrorCode(), "metadata.schema.columns[" + i + "]: " + e.getMessage(), e);
+            }
+          }
         }
       }
     } else {
