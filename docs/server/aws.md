@@ -93,15 +93,17 @@ Follow the same process described on [this page](https://docs.databricks.com/aws
 
 ```sh
 bin/uc credential create --name my_aws_cred --aws_iam_role_arn arn:aws:iam::987654321:role/UCDbRole-EXAMPLE
-┌────────────────────┬──────────────────────────────────────────────────────────────────────────────────────────┐
-│        KEY         │                                          VALUE                                           │
-├────────────────────┼──────────────────────────────────────────────────────────────────────────────────────────┤
-│NAME                │my_aws_cred                                                                               │
-├────────────────────┼──────────────────────────────────────────────────────────────────────────────────────────┤
-│AWS_IAM_ROLE        │{"role_arn":"arn:aws:iam::987654321:role/UCDbRole-EXAMPLE","unity_catalog_iam_arn":"arn:aw│
-│                    │s:iam::1234567:role/UCMasterRole-EXAMPLE","external_id":"1862cf4e-5e90-4f96-9125-8ea8928cc│
-│                    │405"}                                                                                     │
-├────────────────────┼────────────────────────────────────────────────...
+┌──────────────┬──────────────────────────────────────────────────────────────────────┐
+│     KEY      │                                VALUE                                 │
+├──────────────┼──────────────────────────────────────────────────────────────────────┤
+│NAME          │my_aws_cred                                                           │
+├──────────────┼──────────────────────────────────────────────────────────────────────┤
+│AWS_IAM_ROLE  │{"role_arn":"arn:aws:iam::987654321:role/UCDbRole-EXAMPLE","unity_cata│
+│              │log_iam_arn":"arn:aws:iam::1234567:role/UCMasterRole-EXAMPLE","externa│
+│              │l_id":"1862cf4e-5e90-4f96-9125-8ea8928cc405"}                         │
+├──────────────┼──────────────────────────────────────────────────────────────────────┤
+│...           │...                                                                   │
+└──────────────┴──────────────────────────────────────────────────────────────────────┘
 ```
 
 Note that master role and external ID are returned in the response. Follow [the instruction](https://docs.databricks.com/aws/en/connect/unity-catalog/cloud-storage/s3/s3-external-location-manual) to update the trust relationship of the storage role to include the external ID. The updated trust relationship should look like this:
