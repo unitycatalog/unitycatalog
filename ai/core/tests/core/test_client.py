@@ -195,3 +195,20 @@ def test_get_uc_function_client_does_not_overwrite_concurrent_explicit_client():
             if thread.is_alive():
                 thread.join()
             set_uc_function_client(None)
+
+
+def test_get_uc_function_client_installs_default_client_once():
+    auto_client = MockClient(id="auto")
+    set_uc_function_client(None)
+    with (
+        patch("unitycatalog.ai.core.base._is_databricks_client_available", return_value=True),
+        patch(
+            "unitycatalog.ai.core.databricks.DatabricksFunctionClient", return_value=auto_client
+        ) as constructor,
+    ):
+        try:
+            assert get_uc_function_client() is auto_client
+            assert get_uc_function_client() is auto_client
+            constructor.assert_called_once_with()
+        finally:
+            set_uc_function_client(None)
