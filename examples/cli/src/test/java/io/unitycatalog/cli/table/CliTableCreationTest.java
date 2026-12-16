@@ -56,6 +56,7 @@ import java.io.IOException;
 import java.net.URI;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.Paths;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -575,6 +576,54 @@ public class CliTableCreationTest extends BaseServerTest {
           .hasMessageContaining("Failed to create Delta table at " + location)
           .hasRootCauseMessage("Unsupported URI scheme: " + URI.create(location).getScheme());
     }
+    assertThatThrownBy(() -> tableOperations.getTable(TABLE_FULL_NAME))
+        .isInstanceOf(ApiException.class);
+  }
+
+  @Test
+  public void testCreateExternalParquetTableWithSpacesInLocalPath()
+      throws IOException, ApiException {
+    Path tableDir = testDirectoryRoot.resolve("sales data");
+    Files.createDirectory(tableDir);
+    String localPath = tableDir.toString();
+
+    TableInfo created =
+        tableOperations.createTable(
+            new CreateTable()
+                .catalogName(CATALOG_NAME)
+                .schemaName(SCHEMA_NAME)
+                .name(TABLE_NAME)
+                .tableType(TableType.EXTERNAL)
+                .dataSourceFormat(DataSourceFormat.PARQUET)
+                .storageLocation(localPath)
+                .columns(COLUMNS));
+
+    String expectedUri = Paths.get(localPath).toUri().toString();
+    assertThat(expectedUri).endsWith("/");
+    expectedUri = expectedUri.substring(0, expectedUri.length() - 1);
+
+    assertThat(created.getStorageLocation()).isEqualTo(expectedUri);
+    assertThat(tableOperations.getTable(TABLE_FULL_NAME).getStorageLocation())
+        .isEqualTo(expectedUri);
+  }
+
+  @Test
+  public void testCreateExternalTableWithMalformedCloudUriFails() {
+    String malformedUri = "s3://bad bucket/data";
+    assertThatThrownBy(
+            () ->
+                tableOperations.createTable(
+                    new CreateTable()
+                        .catalogName(CATALOG_NAME)
+                        .schemaName(SCHEMA_NAME)
+                        .name(TABLE_NAME)
+                        .tableType(TableType.EXTERNAL)
+                        .dataSourceFormat(DataSourceFormat.PARQUET)
+                        .storageLocation(malformedUri)
+                        .columns(COLUMNS)))
+        .isInstanceOf(CliException.class)
+        .hasMessageContaining(
+            "Storage location must be a valid URL or local filesystem path: " + malformedUri);
     assertThatThrownBy(() -> tableOperations.getTable(TABLE_FULL_NAME))
         .isInstanceOf(ApiException.class);
   }

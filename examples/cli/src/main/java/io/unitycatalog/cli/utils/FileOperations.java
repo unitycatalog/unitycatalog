@@ -2,6 +2,8 @@ package io.unitycatalog.cli.utils;
 
 import java.net.URI;
 import java.net.URISyntaxException;
+import java.nio.file.InvalidPathException;
+import java.nio.file.Path;
 import java.nio.file.Paths;
 
 public class FileOperations {
@@ -18,6 +20,16 @@ public class FileOperations {
       uriString = "file://" + uriString.substring(5);
     }
     return URI.create(uriString);
+  }
+
+  private static String toLocalUri(Path path, String inputPath) {
+    String localUri = path.toUri().toString();
+    if (!inputPath.endsWith("/") && localUri.endsWith("/")) {
+      // A special case where the local inputPath is a directory already exist, generated localUri
+      // will have an extra trailing slash. Remove it to make it consistent.
+      localUri = localUri.substring(0, localUri.length() - 1);
+    }
+    return localUri;
   }
 
   /**
@@ -55,6 +67,14 @@ public class FileOperations {
    * </pre>
    */
   public static String toStandardizedURIString(String inputPath) {
+    try {
+      Path path = Paths.get(inputPath);
+      if (path.isAbsolute()) {
+        return toLocalUri(path, inputPath);
+      }
+    } catch (InvalidPathException ignored) {
+      // Fall through to URI parsing for inputs that are not valid local filesystem paths.
+    }
     // Check if the path is already a URI with a valid scheme
     URI uri;
     try {
@@ -73,12 +93,6 @@ public class FileOperations {
         throw new CliException("Unsupported URI scheme: " + uri.getScheme());
       }
     }
-    String localUri = Paths.get(inputPath).toUri().toString();
-    if (!inputPath.endsWith("/") && localUri.endsWith("/")) {
-      // A special case where the local inputPath is a directory already exist, generated localUri
-      // will have an extra trailing slash. Remove it to make it consistent.
-      localUri = localUri.substring(0, localUri.length() - 1);
-    }
-    return localUri;
+    return toLocalUri(Paths.get(inputPath), inputPath);
   }
 }
