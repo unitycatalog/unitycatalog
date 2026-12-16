@@ -78,6 +78,31 @@ $$
     )
 
 
+def function_with_nested_binary_input(func_name: str) -> FunctionInputOutput:
+    sql_body = f"""CREATE FUNCTION {func_name}(s ARRAY<STRUCT<b: BINARY, tags: MAP<STRING, BINARY>>>)
+RETURNS STRING
+LANGUAGE PYTHON
+AS $$
+  parts = []
+  for item in s:
+    b_hex = bytes(item['b']).hex() if item['b'] is not None else 'null'
+    tags = ','.join(
+      str(k) + '=' + bytes(v).hex() for k, v in sorted((item['tags'] or dict()).items())
+    )
+    parts.append(b_hex + '|' + tags)
+  return ';'.join(parts)
+$$
+"""
+    return FunctionInputOutput(
+        sql_body=sql_body,
+        inputs=[
+            {"s": [{"b": b"\xff\x00", "tags": {"t": bytearray(b"hi")}}, {"b": None, "tags": {}}]},
+            {"s": [{"b": "/wA=", "tags": {"t": "aGk="}}, {"b": None, "tags": {}}]},
+        ],
+        output="ff00|t=6869;null|",
+    )
+
+
 def function_with_interval_input(func_name: str) -> FunctionInputOutput:
     sql_body = f"""CREATE FUNCTION {func_name}(s INTERVAL DAY TO SECOND)
 RETURNS STRING

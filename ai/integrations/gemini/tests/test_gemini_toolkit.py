@@ -11,7 +11,11 @@ from databricks.sdk.service.catalog import (
 )
 from google.generativeai import GenerativeModel, protos
 from google.generativeai import client as generativeai_client
-from google.generativeai.types import CallableFunctionDeclaration, GenerateContentResponse
+from google.generativeai.types import (
+    CallableFunctionDeclaration,
+    GenerateContentResponse,
+    content_types,
+)
 from pydantic import ValidationError
 
 from unitycatalog.ai.core.base import BaseFunctionClient
@@ -31,6 +35,8 @@ from unitycatalog.ai.test_utils.client_utils import (
 from unitycatalog.ai.test_utils.function_utils import (
     BINARY_ARGUMENTS,
     CATALOG,
+    JSON_ARGUMENT_PARAMS,
+    JSON_ARGUMENTS,
     create_function_and_cleanup,
     create_table_function_and_cleanup,
     generate_function_info_with_params,
@@ -230,6 +236,20 @@ def test_convert_to_gemini_schema_with_valid_function_info():
     assert result_schema == expected_schema, (
         "The generated schema does not match the expected output."
     )
+
+
+@pytest.mark.parametrize(
+    "generate", [generate_function_info_with_params, generate_function_info_with_params_oss]
+)
+def test_convert_to_gemini_schema_marks_null_default_param_nullable(generate):
+    function_info = generate({"name": ("string", "string"), "nick": ("string", "string")})
+    function_info.input_params.parameters[1].parameter_default = "NULL"
+
+    parameters = UCFunctionToolkit.convert_to_gemini_schema(function_info)["parameters"]
+
+    assert parameters["properties"]["nick"].get("nullable") is True
+    assert parameters["properties"]["name"].get("nullable") is not True
+    assert parameters["required"] == ["name"]
 
 
 def test_uc_function_to_gemini_tool(client):
@@ -638,41 +658,12 @@ def test_mixed_case_function_name_is_declared_as_the_tool_name(generate):
     )
 
 
-# Unlike JSON_ARGUMENT_PARAMS, these have no DATE, TIMESTAMP or DECIMAL parameter and no nullable
-# struct field, since a Gemini function schema accepts no union type and no default.
-PLACE_TYPE_JSON = {
-    "type": "struct",
-    "fields": [
-        {"name": "city", "type": "string", "nullable": False, "metadata": {}},
-        {"name": "country", "type": "string", "nullable": False, "metadata": {}},
-    ],
-}
-
-GEMINI_JSON_ARGUMENT_PARAMS = {
-    "address": ("struct<city:string,country:string>", PLACE_TYPE_JSON),
-    "stops": (
-        "array<struct<city:string,country:string>>",
-        {"type": "array", "elementType": PLACE_TYPE_JSON, "containsNull": False},
-    ),
-    "by_name": (
-        "map<string,struct<city:string,country:string>>",
-        {
-            "type": "map",
-            "keyType": "string",
-            "valueType": PLACE_TYPE_JSON,
-            "valueContainsNull": False,
-        },
-    ),
-    "data": ("binary", "binary"),
-}
-
-
 @pytest.mark.parametrize("encoded", BINARY_ARGUMENTS)
 @pytest.mark.parametrize(
     "function_info",
     [
-        generate_function_info_with_params(GEMINI_JSON_ARGUMENT_PARAMS),
-        generate_function_info_with_params_oss(GEMINI_JSON_ARGUMENT_PARAMS),
+        generate_function_info_with_params(JSON_ARGUMENT_PARAMS),
+        generate_function_info_with_params_oss(JSON_ARGUMENT_PARAMS),
     ],
     ids=["databricks", "oss"],
 )
@@ -683,15 +674,293 @@ def test_function_call_sends_arguments_as_json_values(function_info, encoded):
     client.execute_function.return_value = FunctionExecutionResult(format="SCALAR", value="ok")
     toolkit = UCFunctionToolkit(function_names=[function_info.full_name], client=client)
     declaration = toolkit.generate_callable_tool_list()[0]
-    arguments = {
-        "address": {"city": "Oslo", "country": "NO"},
-        "stops": [{"city": "Bergen", "country": "NO"}, {"city": "Lund", "country": "SE"}],
-        "by_name": {"home": {"city": "Oslo", "country": "NO"}},
-        "data": encoded,
-    }
+    arguments = {**JSON_ARGUMENTS, "data": encoded}
 
+    declaration.to_proto()
     declaration(protos.FunctionCall(name=declaration.name, args=arguments))
 
+    assert client.execute_function.call_args.kwargs["parameters"] == arguments
+
+
+TEMPORAL_AND_DECIMAL_PARAMS = [
+    ("date", "date", {"type": "string"}, "2024-02-03"),
+    ("timestamp", "timestamp", {"type": "string"}, "2024-02-03T10:00:00Z"),
+    ("timestamp_ntz", "timestamp_ntz", {"type": "string"}, "2024-02-03T10:00:00"),
+    (
+        "interval day to second",
+        "interval day to second",
+        {"type": "string"},
+        "INTERVAL '1 02:03:04' DAY TO SECOND",
+    ),
+    ("decimal(10,2)", "decimal(10,2)", {"type": "number"}, 1.25),
+    (
+        "array<date>",
+        {"type": "array", "elementType": "date", "containsNull": False},
+        {"type": "array", "items": {"type": "string"}},
+        ["2024-02-03", "2024-02-04"],
+    ),
+    (
+        "map<string,timestamp>",
+        {"type": "map", "keyType": "string", "valueType": "timestamp", "valueContainsNull": False},
+        {"type": "object"},
+        {"start": "2024-02-03T10:00:00Z"},
+    ),
+    (
+        "struct<day:date,amount:decimal(10,2)>",
+        {
+            "type": "struct",
+            "fields": [
+                {"name": "day", "type": "date", "nullable": False, "metadata": {}},
+                {"name": "amount", "type": "decimal(10,2)", "nullable": False, "metadata": {}},
+            ],
+        },
+        {
+            "type": "object",
+            "properties": {"day": {"type": "string"}, "amount": {"type": "number"}},
+        },
+        {"day": "2024-02-03", "amount": 1.25},
+    ),
+]
+
+
+@pytest.mark.parametrize(
+    "generate",
+    [generate_function_info_with_params, generate_function_info_with_params_oss],
+    ids=["databricks", "oss"],
+)
+@pytest.mark.parametrize(
+    ("type_text", "type_json", "declared", "argument"),
+    TEMPORAL_AND_DECIMAL_PARAMS,
+    ids=[param[0] for param in TEMPORAL_AND_DECIMAL_PARAMS],
+)
+def test_temporal_and_decimal_parameters_are_declared_as_json_types(
+    generate, type_text, type_json, declared, argument
+):
+    function_info = generate({"x": (type_text, type_json)})
+    client = mock_client_for({"catalog.schema.test": function_info})
+    toolkit = UCFunctionToolkit(function_names=["catalog.schema.test"], client=client)
+    declaration = toolkit.generate_callable_tool_list()[0]
+
+    declaration.to_proto()
+    parameter = toolkit.tools[0].schema["parameters"]["properties"]["x"]
+    assert {key: value for key, value in parameter.items() if key != "description"} == declared
+
+    declaration(protos.FunctionCall(name=declaration.name, args={"x": argument}))
+
+    client.execute_function.assert_called_once_with(
+        function_name="catalog.schema.test",
+        parameters={"x": argument},
+        enable_retriever_tracing=False,
+    )
+
+
+@pytest.mark.parametrize(
+    ("type_text", "type_json", "comment", "description"),
+    [
+        ("date", "date", "The day.", "The day. (type: date)"),
+        ("date", "date", None, "(type: date)"),
+        (
+            "interval day to second",
+            "interval day to second",
+            "The wait.",
+            "The wait. (type: interval day to second, "
+            "for example INTERVAL '1 02:03:04.5' DAY TO SECOND)",
+        ),
+        (
+            "struct<interval_start:date>",
+            {
+                "type": "struct",
+                "fields": [
+                    {"name": "interval_start", "type": "date", "nullable": False, "metadata": {}}
+                ],
+            },
+            None,
+            "(type: struct<interval_start:date>)",
+        ),
+        (
+            "array<interval day to second>",
+            {"type": "array", "elementType": "interval day to second", "containsNull": False},
+            None,
+            "(type: array<interval day to second>)",
+        ),
+    ],
+)
+def test_temporal_parameter_description_names_its_type(type_text, type_json, comment, description):
+    function_info = generate_function_info_with_params({"x": (type_text, type_json)})
+    function_info.input_params.parameters[0].comment = comment
+    client = mock_client_for({"catalog.schema.test": function_info})
+
+    toolkit = UCFunctionToolkit(function_names=["catalog.schema.test"], client=client)
+
+    parameter = toolkit.tools[0].schema["parameters"]["properties"]["x"]
+    assert parameter["description"] == description
+
+
+def test_toolkit_strips_additional_properties_without_the_sdk_helper(monkeypatch):
+    # google-generativeai before 0.8.5 has no content_types.strip_additional_properties.
+    monkeypatch.delattr(content_types, "strip_additional_properties", raising=False)
+    type_json = {
+        "type": "map",
+        "keyType": "string",
+        "valueType": "timestamp",
+        "valueContainsNull": False,
+    }
+    function_info = generate_function_info_with_params({"x": ("map<string,timestamp>", type_json)})
+    client = mock_client_for({"catalog.schema.test": function_info})
+
+    toolkit = UCFunctionToolkit(function_names=["catalog.schema.test"], client=client)
+
+    toolkit.generate_callable_tool_list()[0].to_proto()
+    assert "additionalProperties" not in toolkit.tools[0].schema["parameters"]["properties"]["x"]
+
+
+def test_wildcard_toolkit_includes_functions_with_temporal_and_decimal_parameters():
+    function_infos = {
+        f"catalog.schema.{name}": dataclasses.replace(
+            generate_function_info_with_params({"x": (type_text, type_text)}),
+            name=name,
+            full_name=f"catalog.schema.{name}",
+        )
+        for name, type_text in [("echo", "string"), ("day", "date"), ("price", "decimal(10,2)")]
+    }
+    client = mock_client_for(function_infos)
+    client.list_functions.return_value = PagedList(list(function_infos.values()), None)
+
+    toolkit = UCFunctionToolkit(function_names=["catalog.schema.*"], client=client)
+
+    assert [tool.name for tool in toolkit.tools] == [
+        "catalog__schema__echo",
+        "catalog__schema__day",
+        "catalog__schema__price",
+    ]
+
+
+DAY_STRUCT_TYPE_JSON = {
+    "type": "struct",
+    "fields": [
+        {"name": "day", "type": "date", "nullable": True, "metadata": {}},
+        {"name": "n", "type": "integer", "nullable": True, "metadata": {}},
+    ],
+}
+DAY_STRUCT_SCHEMA = {
+    "type": "object",
+    "nullable": True,
+    "properties": {
+        "day": {"type": "string", "nullable": True},
+        "n": {"type": "integer", "nullable": True},
+    },
+}
+
+
+@pytest.mark.parametrize(
+    "generate",
+    [generate_function_info_with_params, generate_function_info_with_params_oss],
+    ids=["databricks", "oss"],
+)
+@pytest.mark.parametrize(
+    ("type_text", "type_json", "declared", "argument"),
+    [
+        (
+            "array<struct<day:date,n:int>>",
+            {"type": "array", "elementType": DAY_STRUCT_TYPE_JSON, "containsNull": True},
+            {"type": "array", "items": DAY_STRUCT_SCHEMA},
+            [{"day": "2024-02-03", "n": 1}, None],
+        ),
+        (
+            "array<array<struct<day:date,n:int>>>",
+            {
+                "type": "array",
+                "elementType": {
+                    "type": "array",
+                    "elementType": DAY_STRUCT_TYPE_JSON,
+                    "containsNull": True,
+                },
+                "containsNull": False,
+            },
+            {"type": "array", "items": {"type": "array", "items": DAY_STRUCT_SCHEMA}},
+            [[{"day": None, "n": 2}, None]],
+        ),
+        (
+            "struct<items:array<struct<day:date,n:int>>>",
+            {
+                "type": "struct",
+                "fields": [
+                    {
+                        "name": "items",
+                        "type": {
+                            "type": "array",
+                            "elementType": DAY_STRUCT_TYPE_JSON,
+                            "containsNull": True,
+                        },
+                        "nullable": False,
+                        "metadata": {},
+                    }
+                ],
+            },
+            {
+                "type": "object",
+                "properties": {"items": {"type": "array", "items": DAY_STRUCT_SCHEMA}},
+            },
+            {"items": [{"day": "2024-02-03", "n": None}]},
+        ),
+    ],
+    ids=["array", "array-of-array", "struct-field"],
+)
+def test_nullable_struct_elements_are_declared_with_their_fields(
+    generate, type_text, type_json, declared, argument
+):
+    function_info = generate({"x": (type_text, type_json)})
+    client = mock_client_for({"catalog.schema.test": function_info})
+    toolkit = UCFunctionToolkit(function_names=["catalog.schema.test"], client=client)
+    declaration = toolkit.generate_callable_tool_list()[0]
+
+    declaration.to_proto()
+    parameter = toolkit.tools[0].schema["parameters"]["properties"]["x"]
+    assert {key: value for key, value in parameter.items() if key != "description"} == declared
+
+    declaration(protos.FunctionCall(name=declaration.name, args={"x": argument}))
+
+    assert client.execute_function.call_args.kwargs["parameters"] == {"x": argument}
+
+
+@pytest.mark.parametrize("parameter_default", [None, "NULL"])
+@pytest.mark.parametrize("contains_null", [False, True])
+@pytest.mark.parametrize("field_nullable", [False, True])
+@pytest.mark.parametrize(
+    "generate", [generate_function_info_with_params, generate_function_info_with_params_oss]
+)
+def test_generate_callable_tool_list_with_array_of_structs(
+    generate, field_nullable, contains_null, parameter_default
+):
+    place_type_json = {
+        "type": "struct",
+        "fields": [{"name": "city", "type": "string", "nullable": field_nullable, "metadata": {}}],
+    }
+    function_info = generate(
+        {
+            "stops": (
+                "array<struct<city:string>>",
+                {"type": "array", "elementType": place_type_json, "containsNull": contains_null},
+            )
+        }
+    )
+    function_info.input_params.parameters[0].parameter_default = parameter_default
+    client = mock.create_autospec(BaseFunctionClient, instance=True)
+    client.get_function.return_value = function_info
+    client.to_dict.return_value = {}
+    client.execute_function.return_value = FunctionExecutionResult(format="SCALAR", value="ok")
+    toolkit = UCFunctionToolkit(function_names=[function_info.full_name], client=client)
+
+    declaration = toolkit.generate_callable_tool_list()[0]
+
+    stops = declaration.to_proto().parameters.properties["stops"]
+    assert stops.nullable is (parameter_default == "NULL")
+    assert stops.items.type_ == protos.Type.OBJECT
+    assert stops.items.nullable is contains_null
+    assert stops.items.properties["city"].type_ == protos.Type.STRING
+    assert stops.items.properties["city"].nullable is field_nullable
+    arguments = {"stops": [{"city": "Oslo"}]}
+    declaration(protos.FunctionCall(name=declaration.name, args=arguments))
     assert client.execute_function.call_args.kwargs["parameters"] == arguments
 
 

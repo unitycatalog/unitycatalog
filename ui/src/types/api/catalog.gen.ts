@@ -200,10 +200,36 @@ export interface paths {
     options?: never;
     head?: never;
     /**
-     * Update a table owner
-     * @description Transfers ownership of a table or view to an existing user.
+     * Update a table
+     * @description Partially updates a table or view. Omitted fields remain unchanged. Renames stay within
+     *     the same schema. Comment, properties, and columns apply to views and non-Delta tables;
+     *     Delta tables change them through the UC Delta API. View definition and dependencies apply
+     *     only to views.
+     *     An empty properties map or columns list counts as omitted.
+     *     Setting view_definition also replaces view_dependencies; omitted ones are then cleared.
+     *     Setting view_definition or view_dependencies on a non-view fails with FAILED_PRECONDITION.
      */
     patch: operations['updateTable'];
+    trace?: never;
+  };
+  '/tables/{full_name}/exists': {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    /**
+     * Check whether a table exists
+     * @description Checks whether a table exists in the specified catalog and schema. See the [table REST API usage guide](https://docs.unitycatalog.io/usage/api/tables/#how-to-check-whether-a-table-exists) for authorization and response behavior.
+     */
+    get: operations['tableExists'];
+    put?: never;
+    post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
     trace?: never;
   };
   '/volumes': {
@@ -565,7 +591,7 @@ export interface paths {
       query?: never;
       header?: never;
       path: {
-        /** @description Type of securable. */
+        /** @description Type of securable. This endpoint does not support shares or recipients. */
         securable_type: components['schemas']['SecurableType'];
         /** @description Full name of securable. */
         full_name: string;
@@ -1057,6 +1083,10 @@ export interface components {
       /** @description Name of parent schema relative to its parent catalog. */
       schema_name: string;
     };
+    TableExistsResponse: {
+      /** @description Whether the table exists. */
+      table_exists: boolean;
+    };
     ListTablesResponse: {
       /** @description An array of table information objects. */
       tables?: components['schemas']['TableInfo'][];
@@ -1261,8 +1291,21 @@ export interface components {
       owner: string;
     };
     UpdateTable: {
+      /** @description New name for the table or view. */
+      new_name?: string;
+      /** @description User-provided free-form text description. */
+      comment?: string;
+      /** @description A map of key-value properties attached to the securable. */
+      properties?: {
+        [key: string]: string;
+      };
+      /** @description The array of __ColumnInfo__ definitions of the table's columns. */
+      columns?: components['schemas']['ColumnInfo'][];
+      /** @description Definition text for the view. */
+      view_definition?: string;
+      view_dependencies?: components['schemas']['DependencyList'];
       /** @description Username of the new owner. Only a metastore admin can transfer a view to another user. */
-      owner: string;
+      owner?: string;
     };
     /** @description A function that is dependent on a SQL object. */
     FunctionDependency: {
@@ -1667,7 +1710,7 @@ export interface components {
      */
     PrincipalType: PrincipalType;
     /**
-     * @description The type of the resource.
+     * @description The type of the resource. Nothing can be granted on a share or a recipient; the share and recipient privileges are granted on the metastore.
      * @enum {string}
      */
     SecurableType: SecurableType;
@@ -2603,13 +2646,36 @@ export interface operations {
       };
     };
     responses: {
-      /** @description The table owner was successfully updated. */
+      /** @description The table was successfully updated. */
       200: {
         headers: {
           [name: string]: unknown;
         };
         content: {
           'application/json': components['schemas']['TableInfo'];
+        };
+      };
+    };
+  };
+  tableExists: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        /** @description Full name of the table, in the form catalog.schema.table. */
+        full_name: string;
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description The table existence check completed. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          'application/json': components['schemas']['TableExistsResponse'];
         };
       };
     };
@@ -3311,13 +3377,12 @@ export interface operations {
   get: {
     parameters: {
       query?: {
-        /** @description If provided, only the permissions for the specified principal, a user's email, are returned. Grants to groups are not supported yet. A principal that names no user, or an empty one, returns NOT_FOUND, and a caller who can only see their own grants gets PERMISSION_DENIED for another principal.
-         *      */
+        /** @description If provided, only the permissions for the specified principal, a user's email, are returned. Grants to groups are not supported yet. A principal that names no user, or an empty one, returns NOT_FOUND, and a caller who can only see their own grants gets PERMISSION_DENIED for another principal. */
         principal?: string;
       };
       header?: never;
       path: {
-        /** @description Type of securable. */
+        /** @description Type of securable. This endpoint does not support shares or recipients. */
         securable_type: components['schemas']['SecurableType'];
         /** @description Full name of securable. */
         full_name: string;
@@ -3342,7 +3407,7 @@ export interface operations {
       query?: never;
       header?: never;
       path: {
-        /** @description Type of securable. */
+        /** @description Type of securable. This endpoint does not support shares or recipients. */
         securable_type: components['schemas']['SecurableType'];
         /** @description Full name of securable. */
         full_name: string;
@@ -3930,6 +3995,8 @@ export enum SecurableType {
   registered_model = 'registered_model',
   external_location = 'external_location',
   credential = 'credential',
+  share = 'share',
+  recipient = 'recipient',
 }
 export enum Privilege {
   // CREATE CATALOG: Enables users to create new catalogs in a metastore.
@@ -3980,6 +4047,14 @@ export enum Privilege {
   CREATE_MODEL_VERSION = 'CREATE MODEL VERSION',
   // READ METADATA: Permits reading full metadata and grants without data access or permission changes.
   READ_METADATA = 'READ METADATA',
+  // CREATE SHARE: Required privilege on the metastore to create an OpenSharing share.
+  CREATE_SHARE = 'CREATE SHARE',
+  // USE SHARE: Required privilege on the metastore to list and read every share, not only the shares the user owns.
+  USE_SHARE = 'USE SHARE',
+  // CREATE RECIPIENT: Required privilege on the metastore to create an OpenSharing recipient.
+  CREATE_RECIPIENT = 'CREATE RECIPIENT',
+  // USE RECIPIENT: Required privilege on the metastore to list and read every recipient, not only the recipients the user owns.
+  USE_RECIPIENT = 'USE RECIPIENT',
 }
 export enum CredentialPurpose {
   STORAGE = 'STORAGE',
