@@ -1,7 +1,7 @@
 import json
 from typing import Any, Optional, Union
 
-from pydantic import BaseModel, ConfigDict, Field, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 
 from litellm.types.utils import ChatCompletionMessageToolCall, Choices, Message
 from unitycatalog.ai.core.client import BaseFunctionClient
@@ -23,6 +23,19 @@ class ConversationMessage(BaseModel):
         description="The content of the message, e.g. original user question or an assistant response. "
         "It is None for an assistant message that only requests tool calls.",
     )
+
+    @model_validator(mode="before")
+    @classmethod
+    def _default_omitted_assistant_tool_call_content(cls, data: Any) -> Any:
+        if (
+            isinstance(data, dict)
+            and "content" not in data
+            and data.get("role") == "assistant"
+            and isinstance(data.get("tool_calls"), list)
+            and len(data["tool_calls"]) > 0
+        ):
+            return {**data, "content": None}
+        return data
 
     def to_dict(self) -> dict[str, Any]:
         return self.model_dump()

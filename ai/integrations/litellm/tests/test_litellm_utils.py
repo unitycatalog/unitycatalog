@@ -389,6 +389,45 @@ def test_generate_tool_call_messages_accepts_previous_round_as_history(
     ]
 
 
+@pytest.mark.parametrize("exclude_none", [True, False])
+def test_generate_tool_call_messages_accepts_assistant_tool_call_message(
+    mock_single_tool, mock_message_single_tool, mock_client, dummy_history, exclude_none
+):
+    history_row = Message(
+        role="assistant",
+        content=None,
+        tool_calls=mock_single_tool,
+    ).model_dump(exclude_none=exclude_none)
+    if exclude_none:
+        assert "content" not in history_row
+    else:
+        assert history_row["content"] is None
+
+    tool_result_message = {
+        "role": "tool",
+        "tool_call_id": mock_single_tool[0].id,
+        "name": "main.default.get_current_weather",
+        "content": "65 degrees",
+    }
+
+    result = generate_tool_call_messages(
+        response=mock_message_single_tool,
+        conversation_history=[dummy_history, history_row, tool_result_message],
+        client=mock_client,
+    )
+
+    if exclude_none:
+        assert "content" not in history_row
+    assert result[0] == dummy_history
+    assert result[1]["role"] == "assistant"
+    assert result[1]["content"] is None
+    assert [tc["id"] for tc in result[1]["tool_calls"]] == [mock_single_tool[0].id]
+    assert [tc["function"]["arguments"] for tc in result[1]["tool_calls"]] == [
+        mock_single_tool[0].function.arguments
+    ]
+    assert result[2] == tool_result_message
+
+
 @pytest.mark.parametrize(
     "conversation_history",
     [
@@ -396,6 +435,10 @@ def test_generate_tool_call_messages_accepts_previous_round_as_history(
         {"role": "user", "content": 123},
         {"role": "user"},
         {"role": "user", "contnet": "typo in the content key"},
+        {"role": "assistant"},
+        {"role": "assistant", "tool_calls": []},
+        {"role": "assistant", "tool_calls": "not-a-list"},
+        {"role": "assistant", "tool_calls": {"id": "call_1"}},
     ],
 )
 def test_generate_tool_call_messages_invalid_history(
