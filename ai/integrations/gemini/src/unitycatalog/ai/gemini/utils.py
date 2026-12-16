@@ -61,6 +61,16 @@ def generate_tool_call_messages(
     if function_calls == []:
         return updated_history, None
 
+    for fc in function_calls:
+        try:
+            declaration = tools_lib[fc]
+        except KeyError as e:
+            raise ValueError(
+                f"Function declaration '{fc.name}' is not registered in model tools."
+            ) from e
+        if not callable(declaration):
+            raise ValueError(f"Function declaration '{fc.name}' is not callable.")
+
     function_response_parts: list[protos.Part] = []
     for fc in function_calls:
         fr = tools_lib(fc)
