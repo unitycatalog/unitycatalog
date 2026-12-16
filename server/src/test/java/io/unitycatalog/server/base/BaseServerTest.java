@@ -133,7 +133,10 @@ public abstract class BaseServerTest {
       setUpProperties();
       ServerProperties initServerProperties = new ServerProperties(serverProperties);
       setUpCredentialOperations(initServerProperties);
-      hibernateConfigurator = testDatabase.hibernateConfigurator();
+      hibernateConfigurator =
+          initServerProperties.isOpenSharingEnabled()
+              ? testDatabase.openSharingHibernateConfigurator()
+              : testDatabase.hibernateConfigurator();
       copySigningKeys(configurationFolder);
       startServerOnFreePorts(initServerProperties);
     }

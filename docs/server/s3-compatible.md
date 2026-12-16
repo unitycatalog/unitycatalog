@@ -1,0 +1,149 @@
+# S3-compatible storage
+
+This page explains how to set up S3-compatible object storage, such as MinIO, Ceph, Garage, SeaweedFS or
+RustFS, with the Unity Catalog server. AWS S3 itself is configured separately: see [Deploy for AWS](aws.md).
+Here's a quick overview:
+
+* The server stores the secret of an `s3_compatible_access_key` storage credential encrypted, so it needs a
+  credential encryption key.
+* An external location points at an `s3://` path and carries the S3 API endpoint of the storage.
+* Engines ask the server for temporary credentials for a path, and receive short-lived STS sessions, the
+  location's settings, or the credential's key pair, depending on how the credential and the server are
+  configured.
+
+# Prerequisites
+
+* Unity Catalog server version \>= 0.8.0
+* An S3-compatible storage reachable at its S3 API endpoint, with an access key pair for the server
+* `CREATE STORAGE CREDENTIAL` and `CREATE EXTERNAL LOCATION` privileges, or metastore ownership, for the user
+  who creates them:
+
+  ```sh
+  bin/uc permission create --securable_type metastore --name metastore --principal some_user@some-host --privilege "CREATE STORAGE CREDENTIAL"
+  bin/uc permission create --securable_type metastore --name metastore --principal some_user@some-host --privilege "CREATE EXTERNAL LOCATION"
+  ```
+
+# Set the credential encryption key
+
+The server encrypts the secret access key of every `s3_compatible_access_key` credential with AES-256-GCM before
+it stores it in its database. The key comes from `server.credential-encryption-key`, preferably through the
+`UC_SERVER_CREDENTIAL_ENCRYPTION_KEY` environment variable (see [Secrets](configuration.md#secrets)):
+
+```sh
+(umask 077; openssl rand -base64 32 > uc-credential-encryption.key)   # once; store it like any other secret
+export UC_SERVER_CREDENTIAL_ENCRYPTION_KEY="$(cat uc-credential-encryption.key)"
+```
+
+The subshell's `umask 077` creates the file readable only by its owner; make a key file created before it was
+protected the same way with `chmod 600 uc-credential-encryption.key`. The server reads the key when it starts, so
+start or restart it with the variable set, and every server instance that shares the database needs the same key.
+
+The key must be 32 bytes encoded in base64; a malformed one stops the server at startup. Keep the same key for as
+long as `s3_compatible_access_key` credentials exist. Each stored secret is checked against the key it was
+encrypted with, so with a different or lost key the server cannot read the secrets it stored and fails with
+`Cannot read the stored value of storage credential ...`. An affected credential can then be updated with its key
+pair again, which stores its secret with the current key. The update replaces the credential's whole
+`s3_compatible_access_key` object rather than merging into it, so repeat `--s3_role_arn` if the credential has
+one, and `--s3_sts_endpoint` if it has one; a credential without a role must be updated without `--s3_role_arn`,
+or it starts using STS:
+
+```sh
+bin/uc credential update \
+  --name my_s3compat_cred \
+  --s3_access_key_id <access_key_id> \
+  --s3_secret_access_key <secret_access_key> \
+  [--s3_role_arn <arn>] # repeat it only if the credential has one
+```
+
+Without a key the server refuses to create an
+`s3_compatible_access_key` credential, and it cannot read the secret of an existing one, so it can neither use
+the credential for its own storage access nor vend its keys; an `endpoint-only` vend, which reads no secret,
+still works.
+
+# Create a storage credential
+
+Create an `s3_compatible_access_key` credential with the access key pair and a role to assume:
+
+```sh
+bin/uc credential create \
+  --name my_s3compat_cred \
+  --s3_access_key_id <access_key_id> \
+  --s3_secret_access_key <secret_access_key> \
+  --s3_role_arn <arn>
+```
+
+Responses never return the secret access key.
+
+With `--s3_role_arn`, the server vends short-lived STS sessions narrowed to the requested path, so engines never
+receive the long-lived key pair: it assumes the role at the storage's STS, signing each request with the
+credential's own key pair, and narrows each session by a session policy, when the storage enforces session
+policies. Use a role whenever the storage has an STS service. Some storage, such as MinIO and RustFS, ignores the
+role: its STS gives the session the key's own permissions, still narrowed by the session policy, but it needs an
+ARN-shaped value all the same. Add `--s3_sts_endpoint <url>` only if the storage serves STS somewhere other than
+the endpoint of the external location covering the path.
+
+Omit `--s3_role_arn` only for storage without an STS service, such as Garage. Clients then get the location's
+settings but no keys by default, or the key pair itself, which is not scoped to the path, when the server sets
+`server.s3-compatible-storage.static-key-vending=static-key`: see
+[What clients receive](#what-clients-receive) and its warning on that mode.
+
+# Create an external location
+
+Create an external location on the storage, with its S3 API endpoint:
+
+```sh
+bin/uc external_location create \
+  --name my_s3compat_loc \
+  --url s3://my-bucket/path \
+  --credential_name my_s3compat_cred \
+  --endpoint https://minio.example.com:9000 \
+  --path_style_access true
+```
+
+* The URL must be an `s3://` path, and the endpoint is required with an `s3_compatible_access_key` credential
+  (and refused with any other). It takes the form `http[s]://host[:port]` without a path.
+* `path_style_access` says whether requests name the bucket in the path (`true`) rather than in the host name
+  (`false`, the default). Virtual-hosted requests put the bucket in the host, so the bucket name must be a host
+  name label: 3 to 63 lowercase letters, digits and hyphens, starting and ending with a letter or digit. For any
+  other bucket name, set `path_style_access` to `true`.
+
+The location can then back external tables, volumes, and managed storage of catalogs and schemas, just like an
+S3 location (see [Deploy for AWS](aws.md#create-catalog-or-schema-with-storage-location)).
+
+# What clients receive
+
+When an engine, such as Spark, reads or writes a path covered by the location, it asks the server for temporary
+credentials for that path. What the server vends depends on the credential and the server configuration:
+
+* **With a role on the credential, the recommended setup:** a short-lived STS session from the storage's STS, one
+  hour by default. The session gets the role's permissions, or, on storage that ignores the role, such as MinIO
+  and RustFS, the key's own, narrowed to the requested path by a session policy. Storage that does not enforce
+  session policies does not narrow the session.
+* **Without a role, by default (`endpoint-only`):** no keys, only the location's settings: the endpoint, the
+  bucket's region, and the addressing style. The engine uses its own keys. The server asks the storage for the
+  bucket's region, and uses `us-east-1` if the storage does not report one.
+* **Without a role, with `server.s3-compatible-storage.static-key-vending=static-key`:** the credential's key
+  pair itself, valid until it is rotated at the storage and not scoped to the requested path. The response's
+  `expiration_time`, an hour ahead, is only when clients fetch it again. The setting applies to the server, so
+  it selects this mode for every `s3_compatible_access_key` credential without a role.
+
+    !!! warning
+        Every client the server vends to, for any path under a location of such a credential, receives the
+        credential's long-lived key pair itself, not a session. The key pair reaches everything the storage user
+        can reach, not only the requested path or table, so Unity Catalog's per-table and per-path privileges no
+        longer limit what those clients can do on the storage. The keys do not expire after an hour: they keep
+        working until they are rotated at the storage. Use this mode only for storage without an STS service where
+        every client may hold those keys. Otherwise prefer a role, or the default `endpoint-only` with clients' own
+        keys.
+
+In every mode the vended credentials carry the endpoint, region and addressing style of the location, so engines
+send their requests to the storage instead of AWS S3. The server's own access to the storage, for example for
+managed storage cleanup, always gets usable credentials: it assumes the role like a client when the credential
+has one, and otherwise uses the key pair, even in `endpoint-only` mode, where clients get no keys.
+
+# Kubernetes
+
+With the [Helm chart](helm.md), the encryption key is passed to the server from a Kubernetes Secret: see the
+chart's
+[Storage credentials that need an encryption key](https://github.com/unitycatalog/unitycatalog/blob/main/helm/README.md#storage-credentials-that-need-an-encryption-key)
+section.
