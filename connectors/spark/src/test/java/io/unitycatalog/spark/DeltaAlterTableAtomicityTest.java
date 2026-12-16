@@ -1,0 +1,102 @@
+package io.unitycatalog.spark;
+
+import static io.unitycatalog.server.utils.TestUtils.CATALOG_NAME;
+import static io.unitycatalog.server.utils.TestUtils.SCHEMA_NAME;
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.catchThrowable;
+
+import java.util.List;
+import java.util.stream.Collectors;
+import org.apache.spark.sql.SparkSession;
+import org.apache.spark.sql.connector.catalog.Identifier;
+import org.apache.spark.sql.connector.catalog.TableCatalog;
+import org.apache.spark.sql.connector.catalog.TableChange;
+import org.apache.spark.sql.types.DataTypes;
+import org.apache.spark.sql.types.StructType;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+
+/**
+ * Checks that one {@link UCSingleCatalog#alterTable} call on a managed Delta table either applies
+ * all of its changes or none of them. Delta runs each kind of change as its own commit, so a call
+ * that mixes kinds must be rejected before any of them is committed.
+ */
+public class DeltaAlterTableAtomicityTest extends BaseSparkIntegrationTest {
+
+  private static final String TABLE = "alter_atomicity";
+  private static final String FULL_NAME = CATALOG_NAME + "." + SCHEMA_NAME + "." + TABLE;
+  private static final Identifier IDENT = Identifier.of(new String[] {SCHEMA_NAME}, TABLE);
+  private static final String REPLACE_COLUMNS_SAFE =
+      "spark.databricks.delta.alter.replaceColumns.safe.enabled";
+
+  private TableCatalog catalog;
+
+  @BeforeEach
+  public void createTable() {
+    session = createSparkSessionWithCatalogs(CATALOG_NAME);
+    sql("CREATE TABLE %s (i INT, s STRING) USING delta", FULL_NAME);
+    catalog = (TableCatalog) session.sessionState().catalogManager().catalog(CATALOG_NAME);
+  }
+
+  @Test
+  public void testMixedChangesAreRejectedWithoutPartialCommit() {
+    TableChange appendOnly = TableChange.setProperty("delta.appendOnly", "true");
+    // Each second change fails in Delta: STRING cannot become INT, and column `i` exists.
+    assertRejectedWithoutChange(
+        "SetProperty, UpdateColumnType",
+        appendOnly,
+        TableChange.updateColumnType(new String[] {"s"}, DataTypes.IntegerType));
+    assertRejectedWithoutChange(
+        "SetProperty, AddColumn",
+        appendOnly,
+        TableChange.addColumn(new String[] {"i"}, DataTypes.IntegerType));
+  }
+
+  @Test
+  public void testReplaceColumnsRunsAtomicallyOnlyWhenDeltaReplacesInOneCommit() {
+    // Delta registers this key and defaults it to true; a misspelled key would read as unset.
+    assertThat(session.conf().get(REPLACE_COLUMNS_SAFE)).isEqualTo("true");
+    sql("ALTER TABLE %s REPLACE COLUMNS (i INT, s STRING, n INT)", FULL_NAME);
+    assertThat(session.table(FULL_NAME).schema().fieldNames()).containsExactly("i", "s", "n");
+
+    // With the setting off, Delta runs the drops and the adds as two separate commands.
+    session.conf().set(REPLACE_COLUMNS_SAFE, "false");
+    TableChange[] replaceChanges = {
+      TableChange.deleteColumn(new String[] {"i"}, false),
+      TableChange.deleteColumn(new String[] {"s"}, false),
+      TableChange.deleteColumn(new String[] {"n"}, false),
+      TableChange.addColumn(new String[] {"x"}, DataTypes.IntegerType)
+    };
+    assertRejectedWithoutChange(REPLACE_COLUMNS_SAFE + "=true", replaceChanges);
+
+    // Clearing the thread-local active session still reads safe replace from the default session.
+    SparkSession.clearActiveSession();
+    try {
+      assertRejectedWithoutChange(REPLACE_COLUMNS_SAFE + "=true", replaceChanges);
+    } finally {
+      SparkSession.setActiveSession(session);
+    }
+  }
+
+  /** Asserts the call is rejected and leaves the table's properties and schema as they were. */
+  private void assertRejectedWithoutChange(String expectedMessagePart, TableChange... changes) {
+    StructType schemaBefore = session.table(FULL_NAME).schema();
+    List<String> propertiesBefore = tableProperties();
+
+    Throwable thrown = catchThrowable(() -> catalog.alterTable(IDENT, changes));
+
+    // Check the table first, so a partial commit is what a failure reports.
+    assertThat(tableProperties()).isEqualTo(propertiesBefore);
+    assertThat(session.table(FULL_NAME).schema()).isEqualTo(schemaBefore);
+    assertThat(thrown)
+        .isInstanceOf(UnsupportedOperationException.class)
+        .hasMessageContaining("Apply each kind in its own ALTER TABLE.")
+        .hasMessageContaining(expectedMessagePart);
+  }
+
+  private List<String> tableProperties() {
+    return sql("SHOW TBLPROPERTIES %s", FULL_NAME).stream()
+        .map(row -> row.getString(0) + "=" + row.getString(1))
+        .collect(Collectors.toList());
+  }
+}

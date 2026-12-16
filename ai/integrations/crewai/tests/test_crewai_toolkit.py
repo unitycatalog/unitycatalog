@@ -1,3 +1,4 @@
+import asyncio
 import base64
 import json
 import os
@@ -12,12 +13,15 @@ from databricks.sdk.service.catalog import (
 )
 from pydantic import ValidationError
 
-from src.unitycatalog.ai.crewai.toolkit import UCFunctionToolkit
+from src.unitycatalog.ai.crewai.toolkit import CrewAIBaseTool, UCFunctionToolkit
 from unitycatalog.ai.core.base import (
     BaseFunctionClient,
     FunctionExecutionResult,
 )
 from unitycatalog.ai.core.utils.execution_utils import ExecutionModeDatabricks
+from unitycatalog.ai.core.utils.function_processing_utils import (
+    generate_function_input_params_schema,
+)
 from unitycatalog.ai.test_utils.client_utils import (
     TEST_IN_DATABRICKS,
     client,  # noqa: F401
@@ -398,6 +402,88 @@ def test_tool_rejects_missing_argument_without_default(function_info):
     assert isinstance(cause, ValidationError)
     assert [(e["type"], e["loc"]) for e in cause.errors()] == [("missing", ("a",))]
     client.execute_function.assert_not_called()
+
+
+def make_tool(function_info):
+    client = mock.create_autospec(BaseFunctionClient, instance=True)
+    client.get_function.return_value = function_info
+    client.to_dict.return_value = {}
+    client.execute_function.return_value = FunctionExecutionResult(format="SCALAR", value="3")
+    toolkit = UCFunctionToolkit(function_names=[function_info.full_name], client=client)
+    return client, toolkit.tools[0]
+
+
+@pytest.mark.parametrize("use_async", [False, True])
+@pytest.mark.parametrize(
+    ("function_info", "arguments"),
+    [
+        (
+            generate_function_info_with_params({"a": ("int", "integer"), "b": ("int", "integer")}),
+            {"a": 1, "b": 2},
+        ),
+        (
+            generate_function_info_with_params_oss(
+                {"a": ("int", "integer"), "b": ("int", "integer")}
+            ),
+            {"a": 1, "b": 2},
+        ),
+        (generate_function_info_with_params({}), {}),
+        (
+            generate_function_info_with_params({"security_context": ("string", "string")}),
+            {"security_context": "abc"},
+        ),
+    ],
+    ids=["databricks", "oss", "no_params", "security_context_param"],
+)
+def test_tool_usage_call_ignores_crewai_security_context(function_info, arguments, use_async):
+    ToolCalling = pytest.importorskip("crewai.tools.tool_calling").ToolCalling
+    ToolUsage = pytest.importorskip("crewai.tools.tool_usage").ToolUsage
+    if use_async and not hasattr(ToolUsage, "ause"):
+        pytest.skip("ToolUsage.ause was added in CrewAI 1.7.0")
+    client, crewai_tool = make_tool(function_info)
+    tool = crewai_tool.to_structured_tool()
+    tool_usage = ToolUsage(tools_handler=None, tools=[tool], task=None, function_calling_llm=None)
+    calling = ToolCalling(tool_name=tool.name, arguments=arguments)
+
+    result = asyncio.run(tool_usage.ause(calling, "")) if use_async else tool_usage.use(calling, "")
+
+    assert json.loads(result) == {"format": "SCALAR", "value": "3"}
+    assert client.execute_function.call_args.kwargs["parameters"] == arguments
+
+
+def test_native_tool_call_rejects_unknown_argument():
+    agent_utils = pytest.importorskip("crewai.utilities.agent_utils")
+    if not hasattr(agent_utils, "convert_tools_to_openai_schema"):
+        pytest.skip("convert_tools_to_openai_schema was added in CrewAI 1.9.0")
+    if not hasattr(CrewAIBaseTool, "_validate_kwargs"):
+        pytest.skip("BaseTool.run validates against args_schema from CrewAI 1.10.0")
+    client, tool = make_tool(
+        generate_function_info_with_params({"a": ("int", "integer"), "b": ("int", "integer")})
+    )
+    _, available_functions = agent_utils.convert_tools_to_openai_schema([tool])
+    (run_tool,) = available_functions.values()
+
+    with pytest.raises(ValueError) as exc_info:
+        run_tool(a=1, b=2, c=3, security_context={})
+
+    errors = exc_info.value.__cause__.errors()
+    assert [(e["type"], e["loc"]) for e in errors] == [("extra_forbidden", ("c",))]
+    client.execute_function.assert_not_called()
+
+
+def test_args_schema_keeps_parameter_named_like_the_security_context_validator():
+    function_info = generate_function_info_with_params(
+        {"drop_crewai_security_context": ("int", "integer")}
+    )
+    generated_model = generate_function_input_params_schema(function_info).pydantic_model
+    _, tool = make_tool(function_info)
+
+    assert tool.args_schema.model_json_schema() == generated_model.model_json_schema()
+    with pytest.raises(ValidationError) as exc_info:
+        tool.args_schema.model_validate({})
+    assert [(e["type"], e["loc"]) for e in exc_info.value.errors()] == [
+        ("missing", ("drop_crewai_security_context",))
+    ]
 
 
 async def _call_tool(tool, method, arguments):

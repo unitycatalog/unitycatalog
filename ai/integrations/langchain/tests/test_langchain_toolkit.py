@@ -408,6 +408,23 @@ async def test_tool_sends_arguments_as_json_values(function_info, encoded, use_a
     assert client.execute_function.call_args.kwargs["parameters"] == expected
 
 
+@pytest.mark.parametrize("use_async", [False, True])
+@pytest.mark.parametrize("value", [{"a": [1, None]}, [1, "x"], "text", 7, 2.5, True])
+@pytest.mark.asyncio
+async def test_tool_sends_variant_argument_unchanged(value, use_async):
+    client, tool = _mock_client_and_tool(
+        generate_function_info_with_params({"payload": ("variant", "variant")})
+    )
+
+    if use_async:
+        await tool.ainvoke({"payload": value})
+    else:
+        tool.invoke({"payload": value})
+
+    sent = client.execute_function.call_args.kwargs["parameters"]
+    assert json.dumps(sent) == json.dumps({"payload": value})
+
+
 @pytest.mark.parametrize(
     "function_info",
     [
@@ -493,6 +510,37 @@ async def test_tool_forwards_parameters_named_like_langchain_run_arguments(
     }
 
 
+@pytest.mark.parametrize("method", ["invoke", "ainvoke", "run", "arun"])
+@pytest.mark.parametrize(
+    "generate_info",
+    [generate_function_info_with_params, generate_function_info_with_params_oss],
+    ids=["databricks", "oss"],
+)
+@pytest.mark.parametrize(
+    ("param_type", "tool_input", "expected"),
+    [
+        (("string", "string"), "Oslo", "Oslo"),
+        (("long", "long"), "5", 5),
+        (("boolean", "boolean"), "false", False),
+        (("double", "double"), "1.5", 1.5),
+    ],
+    ids=["string", "long", "boolean", "double"],
+)
+@pytest.mark.asyncio
+async def test_tool_binds_string_input_to_its_parameter(
+    generate_info, method, param_type, tool_input, expected
+):
+    client, tool = _mock_client_and_tool(generate_info({"x": param_type}))
+
+    output = getattr(tool, method)(tool_input)
+    if asyncio.iscoroutine(output):
+        await asyncio.wait_for(output, timeout=30)
+
+    parameters = client.execute_function.call_args.kwargs["parameters"]
+    assert parameters == {"x": expected}
+    assert type(parameters["x"]) is type(expected)
+
+
 @pytest.mark.parametrize(
     ("default", "arguments"),
     [
@@ -559,18 +607,6 @@ async def test_tool_keeps_omitted_nullable_struct_fields_as_none(method):
         "s": {"a": 1, "b": None},
         "l": [{"a": 2, "b": None}],
     }
-
-
-@pytest.mark.parametrize("method", ["invoke", "ainvoke", "arun"])
-@pytest.mark.asyncio
-async def test_tool_call_does_not_fail_with_string_input(method):
-    client, tool = _mock_client_and_tool(
-        generate_function_info_with_params({"q": ("string", "string")})
-    )
-
-    await _call_tool(tool, method, "hello")
-
-    client.execute_function.assert_called_once()
 
 
 class _ToolEventRecorder(BaseCallbackHandler):

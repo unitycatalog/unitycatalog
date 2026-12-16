@@ -46,9 +46,10 @@ with open(sys.argv[-1], "rb") as f:
     print(hashlib.sha256(f.read()).hexdigest() + "  " + sys.argv[-1])
 """
 JAVA_STUB = """
-import os, sys
+import json, os, sys
 with open(os.environ["STUB_LOG"], "a") as log:
     log.write("java " + " ".join(sys.argv[1:]) + "\\n")
+    log.write("argv " + json.dumps(sys.argv[1:]) + "\\n")
 """
 CONCURRENT_CURL_STUB = """
 import os, sys, time
@@ -213,7 +214,11 @@ def check(case: Case) -> None:
 
         calls = log.read_text().splitlines()
         fetches = [line.removeprefix("fetch ") for line in calls if line.startswith("fetch ")]
-        java_jars = [line.split(" -jar ")[1].split()[0] for line in calls if " -jar " in line]
+        java_jars = [
+            line.split(" -jar ")[1].split()[0]
+            for line in calls
+            if line.startswith("java ") and " -jar " in line
+        ]
         jar = work / JAR_PATH
         actual = {
             "exit": result.returncode,
@@ -308,12 +313,73 @@ def check_concurrent_downloads() -> None:
         )
 
 
+def check_java_args_quoting() -> None:
+    """Verify each JVM flag reaches java as one argument, not split or glob expanded."""
+    scenarios = [
+        (
+            ("-Dprop.with.spaces=hello world", "-Dprop.with.glob=*", "-ivy", "dir with spaces",
+             "-J-Djvm.arg=two words", "compile"),
+            ["-Dprop.with.spaces=hello world", "-Dprop.with.glob=*",
+             "-Dsbt.ivy.home=dir with spaces", "-Djvm.arg=two words"],
+        ),
+        (
+            ("-no-share", "compile"),
+            ["-Dsbt.global.base=project/.sbtboot", "-Dsbt.boot.directory=project/.boot",
+             "-Dsbt.ivy.home=project/.ivy"],
+        ),
+        (
+            ("-J", "compile"),
+            [],
+        ),
+        (
+            ("-J", "-J-Xmx512m", "-J", "compile"),
+            ["-Xmx512m"],
+        ),
+    ]
+    for args, flags in scenarios:
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            make_checkout(work, Case("quoting", 0, JAR_PATH, cached=GOOD))
+            # These match the glob flag, so an unquoted expansion would replace it with them.
+            for name in ("-Dprop.with.glob=a", "-Dprop.with.glob=b"):
+                (work / name).touch()
+            log = work / "stub.log"
+            log.touch()
+            result = subprocess.run(
+                [shutil.which("bash"), "build/sbt", *args],
+                cwd=work,
+                env={
+                    "PATH": str(work / "bin"),
+                    "HOME": str(work),
+                    "JAVA_HOME": str(work),
+                    "STUB_LOG": str(log),
+                },
+                capture_output=True, text=True, check=False,
+            )
+
+            argvs = [
+                json.loads(line.removeprefix("argv "))
+                for line in log.read_text().splitlines()
+                if line.startswith("argv ")
+            ]
+            # Compare only the end of argv: the flags from SBT_OPTS before it hold temp paths.
+            expected = [*flags, "-jar", JAR_PATH, "compile"]
+            actual = argvs[0][-len(expected):] if argvs else None
+            assert result.returncode == 0 and argvs and "" not in argvs[0] and actual == expected, (
+                f"java args for {args}\nexpected: {expected}\nactual:   {actual}\n"
+                f"full argv: {argvs[0] if argvs else None}\n"
+                f"stdout:\n{result.stdout}\nstderr:\n{result.stderr}"
+            )
+
+
 def main() -> None:
     for case in CASES:
         check(case)
         print(f"ok - {case.name}")
     check_concurrent_downloads()
     print("ok - concurrent downloads do not overwrite each other before move")
+    check_java_args_quoting()
+    print("ok - each java arg stays one argument")
 
 
 if __name__ == "__main__":
