@@ -407,6 +407,15 @@ lazy val server = (project in file("server"))
     javaOnlyReleaseSettings,
     javafmtCheckSettings(),
     javaCheckstyleSettings("dev/checkstyle-config.xml"),
+    // The server reads the name markers of the API specs at startup.
+    Compile / resourceGenerators += Def.task {
+      val target = (Compile / resourceManaged).value / "api"
+      Seq("all.yaml", "delta.yaml").map { spec =>
+        val copy = target / spec
+        IO.copyFile(baseDirectory.value.getParentFile / "api" / spec, copy)
+        copy
+      }
+    }.taskValue,
     Compile / compile / javacOptions ++= Seq(
       "-processor",
       "lombok.launch.AnnotationProcessorHider$AnnotationProcessor"
@@ -604,12 +613,9 @@ lazy val serverModels = (project in file("server") / "target" / "models")
     skipReleaseSettings,
     (Compile / compile) := ((Compile / compile) dependsOn generate).value,
     Compile / compile / javacOptions ++= javacRelease17,
-    // The name lowercasing helper, shared by the server and (through templates) the generated models.
-    Compile / unmanagedSourceDirectories += baseDirectory.value.getParentFile.getParentFile / "model-support" / "java",
     libraryDependencies ++= Seq(
       "jakarta.annotation" % "jakarta.annotation-api" % "3.0.0" % Provided,
       "com.fasterxml.jackson.core" % "jackson-annotations" % jacksonVersion,
-      "com.fasterxml.jackson.core" % "jackson-databind" % jacksonVersion,
     ),
     // Generate model codes from both all.yaml and delta.yaml into the same output directory.
     // Both use "resteasy" for minimal server-side models (no client SDK dependencies).
@@ -628,14 +634,12 @@ lazy val serverModels = (project in file("server") / "target" / "models")
           OpenApiSpec(
             inputSpec = (file(".") / "api" / "all.yaml").toString,
             modelPackage = s"$orgName.server.model",
-            templateDir = (file(".") / "build" / "templates-server").getAbsolutePath,
             additionalProperties = commonProps,
             globalProperties = Map("models" -> "")
           ),
           OpenApiSpec(
             inputSpec = (file(".") / "api" / "delta.yaml").toString,
             modelPackage = s"$orgName.server.delta.model",
-            templateDir = (file(".") / "build" / "templates-server").getAbsolutePath,
             additionalProperties = commonProps,
             globalProperties = Map("models" -> ""),
           )

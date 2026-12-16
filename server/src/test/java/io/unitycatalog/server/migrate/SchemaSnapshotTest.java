@@ -96,8 +96,6 @@ public class SchemaSnapshotTest {
     assertThat(schema.hasColumns("uc_t", List.of("a", "b"))).isTrue();
     assertThat(schema.hasColumns("uc_t", List.of("a", "c"))).isFalse();
     assertThat(schema.hasColumns("uc_t3", List.of())).isFalse();
-    assertThat(schema.column("uc_t", "b")).endsWith("default=0");
-    assertThat(schema.column("uc_t", "c")).isNull();
   }
 
   @Test

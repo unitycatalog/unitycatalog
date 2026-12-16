@@ -193,12 +193,6 @@ public final class SchemaMigrator implements AutoCloseable {
     }
   }
 
-  /** Runs {@code command} on the database of the configuration in {@code configurationFolder}. */
-  public static int runCommand(boolean upgrade, Path configurationFolder, PrintStream out) {
-    return runCommand(
-        upgrade ? Command.UPGRADE : Command.CHECK, configurationFolder, System.in, out);
-  }
-
   /**
    * Runs {@code bin/start-uc-server --check-schema}, {@code --upgrade-schema} or {@code
    * --fix-duplicates} (which reads the operator's answers from {@code in}) on the database that the
@@ -780,20 +774,18 @@ public final class SchemaMigrator implements AutoCloseable {
 
   /**
    * The unique keys that the running steps {@code runningSteps} add or lower-case under, and that
-   * existing rows can break: those on a table and columns the database has now, so a key on what an
-   * earlier pending step creates is left out (a new column has no value that collides, and CI
-   * refuses a default that does). That filter comes before a SQL step's key is required to have a
-   * declaration: a step that creates a table with a unique key needs none. The first step, the
-   * 0.7.0 baseline, is left out too: it creates every table.
+   * existing rows can break.
    *
-   * <p>A step that lower-cases a column does so before every later key, so each key is judged by
-   * the lower-cased value of the columns that the running steps lower-case up to it, in step order
-   * and, inside a declared step, in key order ({@link UniqueKeyMigration#migrate} lower-cases a key
-   * before it adds it). That includes a unique index that is already there, or that an earlier step
-   * or key adds: lower-casing a column it covers can make its rows collide, so it is checked as a
-   * key of the lower-casing declaration, which repairs it by its fix column. A declaration with no
-   * fix column in such an index is refused, naming the index. This is the way the keys that
-   * lower-case their own columns are already grouped, in {@link UniqueKeys#groups}.
+   * <ul>
+   *   <li>Only a table and columns the database has now count: a key on what an earlier pending
+   *       step creates is left out, before a SQL step's key is required to have a declaration. The
+   *       0.7.0 baseline is left out too.
+   *   <li>Each key is judged by the columns that the running steps lower-case up to it, in step
+   *       order and, inside a declared step, in key order.
+   *   <li>That includes a unique index that is already there or that an earlier step or key adds:
+   *       it is checked under the lower-casing declaration's fix column, and refused, naming the
+   *       index, when the declaration has none. See {@link UniqueKeys#groups}.
+   * </ul>
    */
   private List<UniqueKeys.Target> uniqueKeys(List<String> runningSteps) {
     SchemaSnapshot current = SchemaSnapshot.of(dataSource, track);

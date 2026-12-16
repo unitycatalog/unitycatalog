@@ -23,7 +23,6 @@ import io.unitycatalog.server.exception.ErrorCode;
 import io.unitycatalog.server.persist.Repositories;
 import io.unitycatalog.server.persist.model.Privileges;
 import io.unitycatalog.server.sdk.access.SdkAccessControlBaseCRUDTest;
-import io.unitycatalog.server.utils.ObjectName;
 import io.unitycatalog.server.utils.ServerProperties;
 import io.unitycatalog.server.utils.TestUtils;
 import java.util.ArrayList;
@@ -188,7 +187,7 @@ public class PermissionServiceTest extends SdkAccessControlBaseCRUDTest {
 
       new PermissionService(authorizer, repositories, properties)
           .updateSchemaAuthorization(
-              ObjectName.of(SCHEMA_FULL_NAME),
+              SCHEMA_FULL_NAME,
               new io.unitycatalog.server.model.UpdatePermissions()
                   .changes(
                       List.of(

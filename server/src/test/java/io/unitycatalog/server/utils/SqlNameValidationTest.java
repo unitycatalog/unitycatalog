@@ -6,15 +6,24 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.dataformat.yaml.YAMLFactory;
+import com.linecorp.armeria.common.HttpMethod;
+import com.linecorp.armeria.server.ServiceConfig;
+import com.linecorp.armeria.server.VirtualHost;
+import io.unitycatalog.server.base.BaseServerTest;
 import io.unitycatalog.server.exception.BaseException;
 import io.unitycatalog.server.exception.ErrorCode;
 import java.io.IOException;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Set;
+import java.util.TreeSet;
+import java.util.regex.Matcher;
 import java.util.regex.Pattern;
+import java.util.stream.Stream;
+import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
@@ -128,6 +137,157 @@ public class SqlNameValidationTest {
                 }
               });
       node.elements().forEachRemaining(child -> visit(child, schema, unclassified));
+    }
+  }
+
+  // ---------------------------------------------------------------------------------------------
+  // The front door: its map of names and its body rewrite.
+
+  /** The route parameters named like an object name that are not one, as {@code pattern name}. */
+  private static final Set<String> NOT_OBJECT_NAME_PARAMS = Set.of();
+
+  /** The routes that the real server registers, with the front door's entry for each. */
+  @Nested
+  class RegisteredRoutes extends BaseServerTest {
+    @Test
+    public void everyRouteWithANameParameterIsInTheFrontDoor() {
+      NameFrontDoor frontDoor = new NameFrontDoor();
+      List<String> missing = new ArrayList<>();
+      Set<String> lowercased = new TreeSet<>();
+      for (VirtualHost host : unityCatalogServer.armeriaServer().config().virtualHosts()) {
+        for (ServiceConfig service : host.serviceConfigs()) {
+          String pattern = service.route().patternString();
+          for (HttpMethod method : service.route().methods()) {
+            NameFrontDoor.Entry entry = frontDoor.entry(method.name(), pattern);
+            if (entry != null) {
+              lowercased.addAll(entry.pathParams());
+              lowercased.addAll(entry.queryParams());
+            }
+            for (String param : NameFrontDoor.pathParamNames(pattern)) {
+              if (NAME_FIELD.matcher(param).matches()
+                  && !NOT_OBJECT_NAME_PARAMS.contains(method + " " + pattern + " " + param)
+                  && (entry == null || !entry.pathParams().contains(param))) {
+                missing.add(method + " " + pattern + " " + param);
+              }
+            }
+          }
+        }
+      }
+      assertThat(missing).as("path parameters that no entry lowercases").isEmpty();
+      // A query parameter is not part of the route, so check the handlers' names against the map.
+      Pattern param = Pattern.compile("@Param\\(\"([^\"]+)\"\\)");
+      List<String> unmapped = new ArrayList<>();
+      for (String source : sources("server/src/main/java/io/unitycatalog/server/service")) {
+        Matcher matcher = param.matcher(source);
+        while (matcher.find()) {
+          String name = matcher.group(1);
+          if (NAME_FIELD.matcher(name).matches() && !lowercased.contains(name)) {
+            unmapped.add(name);
+          }
+        }
+      }
+      assertThat(unmapped).as("@Param names that no entry lowercases").isEmpty();
+    }
+  }
+
+  /** Nothing outside the front door reads a name from the original request. */
+  @Test
+  public void nothingReadsANameAroundTheFrontDoor() throws IOException {
+    Pattern aroundTheFrontDoor =
+        Pattern.compile(
+            "ServiceRequestContext\\s*\\.\\s*current\\(\\)\\s*\\.\\s*"
+                + "(pathParams?|queryParams?|query|path|request)\\s*\\(");
+    List<Path> offenders = new ArrayList<>();
+    try (Stream<Path> files = Files.walk(Path.of("server/src/main/java"))) {
+      for (Path file : files.filter(f -> f.toString().endsWith(".java")).toList()) {
+        if (!file.getFileName().toString().equals("NameFrontDoor.java")
+            && aroundTheFrontDoor.matcher(Files.readString(file)).find()) {
+          offenders.add(file);
+        }
+      }
+    }
+    assertThat(offenders).isEmpty();
+  }
+
+  private static List<String> sources(String directory) {
+    try (Stream<Path> files = Files.walk(Path.of(directory))) {
+      return files
+          .filter(f -> f.toString().endsWith(".java"))
+          .map(
+              f -> {
+                try {
+                  return Files.readString(f);
+                } catch (IOException e) {
+                  throw new java.io.UncheckedIOException(e);
+                }
+              })
+          .toList();
+    } catch (IOException e) {
+      throw new java.io.UncheckedIOException(e);
+    }
+  }
+
+  @Test
+  public void theFrontDoorKnowsTheNamesOfTheSpecsAndOfIceberg() {
+    NameFrontDoor frontDoor = new NameFrontDoor();
+    String base = "/api/2.1/unity-catalog";
+    // The spec's markers: a path parameter, a query parameter, a body field, a nested array field.
+    assertThat(frontDoor.entry("GET", base + "/catalogs/:name").pathParams())
+        .containsExactly("name");
+    assertThat(frontDoor.entry("GET", base + "/schemas").queryParams()).contains("catalog_name");
+    assertThat(frontDoor.entry("POST", base + "/catalogs").bodyFields()).contains(List.of("name"));
+    // The spec names the path parameter full_name; the route calls it name.
+    assertThat(frontDoor.entry("GET", base + "/permissions/:securable_type/:name").pathParams())
+        .containsExactly("name");
+    assertThat(
+            frontDoor
+                .entry(
+                    "POST",
+                    base + "/delta/v1/catalogs/:catalog/schemas/:schema/tables/:table/rename")
+                .bodyFields())
+        .containsExactly(List.of("new-name"));
+    // Iceberg, which no spec describes.
+    NameFrontDoor.Entry rename =
+        frontDoor.entry("POST", base + "/iceberg/v1/catalogs/:catalog/tables/rename");
+    assertThat(rename.pathParams()).containsExactly("catalog");
+    assertThat(rename.bodyFields())
+        .contains(List.of("source", "namespace", "[]"), List.of("destination", "name"));
+    assertThat(frontDoor.entry("GET", base + "/iceberg/v1/config").queryParams())
+        .contains("warehouse");
+    assertThat(frontDoor.entry("GET", base + "/metastore_summary")).isNull();
+  }
+
+  @Test
+  public void bodyRewriteChangesOnlyTheNameValues() {
+    Set<List<String>> fields = Set.of(List.of("name"), List.of("ns", "[]"));
+    String[][] cases = {
+      // Only the name fields change: numbers, spacing and the field order stay as sent.
+      {
+        "{\"name\":\"Sales\",\"n\":1.50,\"big\":123456789012345678901234567890,\"e\":1E+400}",
+        "{\"name\":\"sales\",\"n\":1.50,\"big\":123456789012345678901234567890,\"e\":1E+400}"
+      },
+      {
+        "{ \"name\" : \"Sales\" ,\n  \"comment\": \"Keep Case\" }",
+        "{ \"name\" : \"sales\" ,\n  \"comment\": \"Keep Case\" }"
+      },
+      // A name that is already lowercase keeps its escapes; others are written as UTF-8.
+      {
+        "{\"name\":\"caf\\u00e9\",\"x\":\"\\u00c9\"}", "{\"name\":\"caf\\u00e9\",\"x\":\"\\u00c9\"}"
+      },
+      {"{\"name\":\"\\u00c9T\\u00c9\"}", "{\"name\":\"été\"}"},
+      {"{\"name\":\"CafÉ\",\"x\":\"X\"}", "{\"name\":\"café\",\"x\":\"X\"}"},
+      // Only the marked paths: a nested name and a name inside a list of objects are not touched.
+      {
+        "{\"name\":null,\"inner\":{\"name\":\"In\"},\"l\":[{\"name\":\"A\"}],\"ns\":[\"Ab\",\"Cd\"]}",
+        "{\"name\":null,\"inner\":{\"name\":\"In\"},\"l\":[{\"name\":\"A\"}],\"ns\":[\"ab\",\"cd\"]}"
+      },
+      // Not JSON: left for the handler to reject.
+      {"{\"name\":\"Sa", "{\"name\":\"Sa"},
+    };
+    for (String[] pair : cases) {
+      byte[] rewritten =
+          NameFrontDoor.lowerFields(pair[0].getBytes(StandardCharsets.UTF_8), fields);
+      assertThat(new String(rewritten, StandardCharsets.UTF_8)).isEqualTo(pair[1]);
     }
   }
 }

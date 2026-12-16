@@ -28,7 +28,6 @@ import io.unitycatalog.server.persist.CatalogRepository;
 import io.unitycatalog.server.persist.MetastoreRepository;
 import io.unitycatalog.server.persist.Repositories;
 import io.unitycatalog.server.persist.model.DeletedResource;
-import io.unitycatalog.server.utils.ObjectName;
 import io.unitycatalog.server.utils.ServerProperties;
 import java.util.List;
 import java.util.Optional;
@@ -104,10 +103,8 @@ public class CatalogService extends AuthorizedService implements UnityCatalogRes
   @ResponseAuthorizeFilter(mode = SINGLE, browse = AuthorizeExpressions.BROWSE_CATALOG)
   @AuthorizeResourceKey(METASTORE)
   public HttpResponse getCatalog(
-      @Param("name") @AuthorizeResourceKey(CATALOG) ObjectName nameParam,
+      @Param("name") @AuthorizeResourceKey(CATALOG) String name,
       @Param("include_browse") Optional<Boolean> includeBrowse) {
-    String name = nameParam.value();
-
     return HttpResponse.ofJson(
         applyGetResponseFilter(
             SecurableType.CATALOG,
@@ -128,14 +125,12 @@ public class CatalogService extends AuthorizedService implements UnityCatalogRes
           """)
   @AuthorizeResourceKey(METASTORE)
   public HttpResponse updateCatalog(
-      @Param("name") @AuthorizeResourceKey(CATALOG) ObjectName nameParam,
+      @Param("name") @AuthorizeResourceKey(CATALOG) String name,
       @AuthorizeKey(key = "owner")
           @AuthorizeKey(key = "new_name")
           @AuthorizeKey(key = "comment")
           @AuthorizeKey(key = "properties")
           UpdateCatalog updateCatalog) {
-    String name = nameParam.value();
-
     CatalogInfo result =
         updateWithOwnerReload(
             updateCatalog.getOwner(),
@@ -151,10 +146,8 @@ public class CatalogService extends AuthorizedService implements UnityCatalogRes
       """)
   @AuthorizeResourceKey(METASTORE)
   public HttpResponse deleteCatalog(
-      @Param("name") @AuthorizeResourceKey(CATALOG) ObjectName nameParam,
+      @Param("name") @AuthorizeResourceKey(CATALOG) String name,
       @Param("force") Optional<Boolean> force) {
-    String name = nameParam.value();
-
     List<DeletedResource> deleted = catalogRepository.deleteCatalog(name, force.orElse(false));
     clearDeletedResourceAuthorizations(deleted);
     return HttpResponse.of(HttpStatus.OK);

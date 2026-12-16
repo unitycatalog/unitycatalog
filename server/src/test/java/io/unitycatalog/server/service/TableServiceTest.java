@@ -26,7 +26,6 @@ import io.unitycatalog.server.exception.BaseException;
 import io.unitycatalog.server.exception.ErrorCode;
 import io.unitycatalog.server.persist.Repositories;
 import io.unitycatalog.server.persist.TableRepository;
-import io.unitycatalog.server.utils.ObjectName;
 import io.unitycatalog.server.utils.ServerProperties;
 import java.util.Optional;
 import java.util.UUID;
@@ -50,8 +49,7 @@ class TableServiceTest {
     when(tables.findTableHierarchy("catalog", "schema", "table")).thenThrow(failure);
     TableService service = newService(false);
 
-    assertThatThrownBy(() -> service.tableExists(ObjectName.of("catalog.schema.table")))
-        .isSameAs(failure);
+    assertThatThrownBy(() -> service.tableExists("catalog.schema.table")).isSameAs(failure);
   }
 
   @Test
@@ -60,12 +58,7 @@ class TableServiceTest {
         .thenReturn(Optional.of(newHierarchy()));
     TableService service = newService(false);
 
-    assertThat(
-            service
-                .tableExists(ObjectName.of("catalog.schema.table"))
-                .aggregate()
-                .join()
-                .contentUtf8())
+    assertThat(service.tableExists("catalog.schema.table").aggregate().join().contentUtf8())
         .isEqualTo("{\"table_exists\":true}");
     verify(tables).findTableHierarchy("catalog", "schema", "table");
   }
@@ -83,9 +76,7 @@ class TableServiceTest {
     TableService service = newService(true);
     try (SafeCloseable ignored = pushResponseFilter()) {
       BaseException failure =
-          assertThrows(
-              BaseException.class,
-              () -> service.tableExists(ObjectName.of("catalog.schema.table")));
+          assertThrows(BaseException.class, () -> service.tableExists("catalog.schema.table"));
       assertThat(failure.getErrorCode()).isEqualTo(ErrorCode.UNAVAILABLE);
       assertThat(failure).hasMessage("Table changed while checking existence; retry the request.");
       ServiceRequestContext context = ServiceRequestContext.current();
@@ -116,12 +107,7 @@ class TableServiceTest {
     TableService service = newService(true);
 
     try (SafeCloseable ignored = pushResponseFilter()) {
-      assertThat(
-              service
-                  .tableExists(ObjectName.of("catalog.schema.table"))
-                  .aggregate()
-                  .join()
-                  .contentUtf8())
+      assertThat(service.tableExists("catalog.schema.table").aggregate().join().contentUtf8())
           .isEqualTo("{\"table_exists\":true}");
     }
     verify(filter).authorizeResolved(original);
@@ -144,8 +130,7 @@ class TableServiceTest {
         .authorizeResolved(any(TableHierarchy.class));
     TableService service = newService(true);
     try (SafeCloseable ignored = pushResponseFilter()) {
-      assertThatThrownBy(() -> service.tableExists(ObjectName.of("catalog.schema.table")))
-          .isSameAs(failure);
+      assertThatThrownBy(() -> service.tableExists("catalog.schema.table")).isSameAs(failure);
     }
   }
 
@@ -161,8 +146,7 @@ class TableServiceTest {
     TableService service = newService(true);
 
     try (SafeCloseable ignored = pushResponseFilter()) {
-      assertThatThrownBy(() -> service.tableExists(ObjectName.of("catalog.schema.table")))
-          .isSameAs(failure);
+      assertThatThrownBy(() -> service.tableExists("catalog.schema.table")).isSameAs(failure);
     }
     verify(tables).findTableHierarchy("catalog", "schema", "table");
     verify(filter, never()).completeAbsentResult();
@@ -187,8 +171,7 @@ class TableServiceTest {
     TableService service = newService(true);
 
     try (SafeCloseable ignored = pushResponseFilter()) {
-      assertThatThrownBy(() -> service.tableExists(ObjectName.of("catalog.schema.table")))
-          .isSameAs(denial);
+      assertThatThrownBy(() -> service.tableExists("catalog.schema.table")).isSameAs(denial);
     }
     verify(filter).authorizeResolved(original);
     verify(filter).authorizeResolved(replacement);
@@ -222,7 +205,7 @@ class TableServiceTest {
 
     try (SafeCloseable ignored = pushResponseFilter()) {
       AggregatedHttpResponse response =
-          service.tableExists(ObjectName.of("catalog.schema.table")).aggregate().join();
+          service.tableExists("catalog.schema.table").aggregate().join();
       assertThat(response.status()).isEqualTo(HttpStatus.OK);
       assertThat(response.contentUtf8()).isEqualTo("{\"table_exists\":false}");
     }
@@ -248,7 +231,7 @@ class TableServiceTest {
 
     try (SafeCloseable ignored = pushResponseFilter()) {
       AggregatedHttpResponse response =
-          service.tableExists(ObjectName.of("catalog.schema." + legacyName)).aggregate().join();
+          service.tableExists("catalog.schema." + legacyName).aggregate().join();
       assertThat(response.status()).isEqualTo(HttpStatus.OK);
       assertThat(response.contentUtf8()).isEqualTo("{\"table_exists\":false}");
     }
@@ -264,7 +247,7 @@ class TableServiceTest {
     TableService service = newService(true);
 
     try (SafeCloseable ignored = pushResponseFilter()) {
-      assertThatThrownBy(() -> service.tableExists(ObjectName.of("catalog.schema." + legacyName)))
+      assertThatThrownBy(() -> service.tableExists("catalog.schema." + legacyName))
           .isInstanceOfSatisfying(
               BaseException.class,
               error -> assertThat(error.getErrorCode()).isEqualTo(ErrorCode.INVALID_ARGUMENT));

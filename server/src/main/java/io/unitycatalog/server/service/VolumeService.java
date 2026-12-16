@@ -33,7 +33,6 @@ import io.unitycatalog.server.persist.MetastoreRepository;
 import io.unitycatalog.server.persist.Repositories;
 import io.unitycatalog.server.persist.SchemaRepository;
 import io.unitycatalog.server.persist.VolumeRepository;
-import io.unitycatalog.server.utils.ObjectName;
 import io.unitycatalog.server.utils.ServerProperties;
 import java.util.Optional;
 import lombok.SneakyThrows;
@@ -128,13 +127,11 @@ public class VolumeService extends AuthorizedService implements UnityCatalogRest
   @ResponseAuthorizeFilter(browse = AuthorizeExpressions.BROWSE_CATALOG)
   @AuthorizeResourceKey(METASTORE)
   public HttpResponse listVolumes(
-      @Param("catalog_name") @AuthorizeResourceKey(CATALOG) ObjectName catalogNameParam,
-      @Param("schema_name") @AuthorizeResourceKey(SCHEMA) ObjectName schemaNameParam,
+      @Param("catalog_name") @AuthorizeResourceKey(CATALOG) String catalogName,
+      @Param("schema_name") @AuthorizeResourceKey(SCHEMA) String schemaName,
       @Param("max_results") Optional<Integer> maxResults,
       @Param("page_token") Optional<String> pageToken,
       @Param("include_browse") Optional<Boolean> includeBrowse) {
-    String catalogName = catalogNameParam.value();
-    String schemaName = schemaNameParam.value();
     ListVolumesResponseContent listVolumesResponse =
         volumeRepository.listVolumes(catalogName, schemaName, maxResults, pageToken);
     applyResponseFilter(
@@ -147,9 +144,8 @@ public class VolumeService extends AuthorizedService implements UnityCatalogRest
   @ResponseAuthorizeFilter(mode = SINGLE, browse = AuthorizeExpressions.BROWSE_CATALOG)
   @AuthorizeResourceKey(METASTORE)
   public HttpResponse getVolume(
-      @Param("full_name") @AuthorizeResourceKey(VOLUME) ObjectName fullNameParam,
+      @Param("full_name") @AuthorizeResourceKey(VOLUME) String fullName,
       @Param("include_browse") Optional<Boolean> includeBrowse) {
-    String fullName = fullNameParam.value();
     return HttpResponse.ofJson(
         applyGetResponseFilter(
             SecurableType.VOLUME,
@@ -179,10 +175,9 @@ public class VolumeService extends AuthorizedService implements UnityCatalogRest
           """)
   @AuthorizeResourceKey(METASTORE)
   public HttpResponse updateVolume(
-      @Param("full_name") @AuthorizeResourceKey(VOLUME) ObjectName fullNameParam,
+      @Param("full_name") @AuthorizeResourceKey(VOLUME) String fullName,
       @AuthorizeKey(key = "new_name") @AuthorizeKey(key = "owner") @AuthorizeKey(key = "comment")
           UpdateVolumeRequestContent updateVolumeRequest) {
-    String fullName = fullNameParam.value();
     VolumeInfo result =
         updateWithOwnerReload(
             updateVolumeRequest.getOwner(),
@@ -195,8 +190,7 @@ public class VolumeService extends AuthorizedService implements UnityCatalogRest
   @AuthorizeExpression(AuthorizeExpressions.UPDATE_VOLUME)
   @AuthorizeResourceKey(METASTORE)
   public HttpResponse deleteVolume(
-      @Param("full_name") @AuthorizeResourceKey(VOLUME) ObjectName fullNameParam) {
-    String fullName = fullNameParam.value();
+      @Param("full_name") @AuthorizeResourceKey(VOLUME) String fullName) {
     VolumeInfo volumeInfo = volumeRepository.getVolume(fullName);
     volumeRepository.deleteVolume(fullName);
 

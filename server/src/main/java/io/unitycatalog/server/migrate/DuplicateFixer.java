@@ -67,7 +67,7 @@ final class DuplicateFixer {
           // An earlier key's renames may have fixed this group, or changed its rows.
           group = current(connection, group);
         }
-        if (group != null && !fixGroup(connection, group, i + 1, groups.size())) {
+        if (group != null && !fixGroup(connection, group, i + 1, groups.size(), targets)) {
           skipped++;
         }
       }
@@ -95,7 +95,8 @@ final class DuplicateFixer {
   }
 
   /** Returns whether the group has no duplicates left. */
-  private boolean fixGroup(Connection connection, Group group, int number, int total)
+  private boolean fixGroup(
+      Connection connection, Group group, int number, int total, List<Target> pending)
       throws SQLException {
     Key key = group.target().key();
     List<Row> rows = new ArrayList<>(group.rows());
@@ -143,8 +144,7 @@ final class DuplicateFixer {
         continue;
       }
       Row row = rows.get(picked - 1);
-      NewValue value = newValue(connection, group.target(), row);
-      update(connection, group.target(), row, value.stored());
+      NewValue value = newValue(connection, group.target(), row, pending);
       rows.set(picked - 1, new Row(row.id(), value.stored()));
       open.remove(Integer.valueOf(picked));
       String id = ids(rows).get(picked - 1);
@@ -197,8 +197,13 @@ final class DuplicateFixer {
   /** What the operator typed, and the value the column stores for it. */
   private record NewValue(String typed, String stored) {}
 
-  /** Asks for a new value until it is valid and free. */
-  private NewValue newValue(Connection connection, Target target, Row row) throws SQLException {
+  /**
+   * Asks for a new value until it is valid, free in the group's key and in every other pending key
+   * of the table that covers the fix column (a rename could break such a key, whose groups this run
+   * does not walk again), and stored.
+   */
+  private NewValue newValue(Connection connection, Target target, Row row, List<Target> pending)
+      throws SQLException {
     Key key = target.key();
     while (true) {
       out.println();
@@ -215,8 +220,46 @@ final class DuplicateFixer {
         out.println("  " + style.error() + " " + stored + " is taken in this group's key");
         continue;
       }
+      Key takenIn = takenInAnotherKey(connection, target, row, pending, stored);
+      if (takenIn != null) {
+        out.println("  " + style.error() + " " + stored + " is taken in key " + takenIn.label());
+        continue;
+      }
+      try {
+        update(connection, target, row, stored);
+      } catch (SQLException e) {
+        if (!isUniqueViolation(e)) {
+          throw e;
+        }
+        // A unique constraint that no pending key knows; the update was rolled back.
+        out.println(
+            "  " + style.error() + " " + stored + " breaks a unique constraint: " + e.getMessage());
+        continue;
+      }
       return new NewValue(value, stored);
     }
+  }
+
+  /** PostgreSQL and H2 report 23505, MySQL 1062 (state 23000, shared with foreign keys). */
+  private static boolean isUniqueViolation(SQLException e) {
+    return "23505".equals(e.getSQLState()) || e.getErrorCode() == 1062;
+  }
+
+  /** The first other pending key that {@code value} would break for {@code row}, or null. */
+  private static Key takenInAnotherKey(
+      Connection connection, Target target, Row row, List<Target> pending, String value)
+      throws SQLException {
+    Key key = target.key();
+    for (Target other : pending) {
+      Key otherKey = other.key();
+      if (other != target
+          && otherKey.table().equals(key.table())
+          && otherKey.columns().contains(key.fix())
+          && UniqueKeys.isTaken(connection, other, row.id(), value, key.fix())) {
+        return otherKey;
+      }
+    }
+    return null;
   }
 
   /**
@@ -305,24 +348,22 @@ final class DuplicateFixer {
   private record View(String label, String table) {}
 
   /**
-   * The rows as a table: their number, id and then the describe query's columns after its first,
-   * which is the group's label; without a describe query, the fix column. Empty values are blank.
+   * The rows as a table: their number, id, the fix column, and then the describe query's columns
+   * after its first, which is the group's label. Empty values are blank.
    */
   private View view(Connection connection, Key key, List<Row> rows) throws SQLException {
     List<String> ids = ids(rows);
-    List<String> headers = new ArrayList<>(List.of("#", "id"));
+    List<String> headers = new ArrayList<>(List.of("#", "id", key.fix()));
     List<List<String>> cells = new ArrayList<>();
     String label = null;
     boolean described = false;
-    if (key.describe() == null) {
-      headers.add(key.fix());
-    }
     for (int i = 0; i < rows.size(); i++) {
       Row row = rows.get(i);
-      List<String> cell = new ArrayList<>(List.of(String.valueOf(i + 1), ids.get(i)));
-      if (key.describe() == null) {
-        cell.add(row.fixValue() == null ? "" : row.fixValue());
-      } else {
+      List<String> cell =
+          new ArrayList<>(
+              List.of(
+                  String.valueOf(i + 1), ids.get(i), row.fixValue() == null ? "" : row.fixValue()));
+      if (key.describe() != null) {
         try (PreparedStatement statement = connection.prepareStatement(key.describe())) {
           UniqueKeys.bindId(statement, 1, row.id());
           try (ResultSet rs = statement.executeQuery()) {

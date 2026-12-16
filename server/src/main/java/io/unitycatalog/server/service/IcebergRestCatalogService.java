@@ -70,7 +70,6 @@ import io.unitycatalog.server.service.iceberg.TableConfigService;
 import io.unitycatalog.server.utils.Constants;
 import io.unitycatalog.server.utils.CooperativeDeadline;
 import io.unitycatalog.server.utils.NormalizedURL;
-import io.unitycatalog.server.utils.ObjectName;
 import io.unitycatalog.server.utils.ServerProperties;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
@@ -200,8 +199,7 @@ public class IcebergRestCatalogService extends AuthorizedService implements Regi
   @AuthorizeExpression(AuthorizeExpressions.GET_CATALOG)
   @AuthorizeResourceKey(METASTORE)
   public ConfigResponse config(
-      @Param("warehouse") @AuthorizeResourceKey(CATALOG) Optional<ObjectName> catalogOptParam) {
-    Optional<String> catalogOpt = catalogOptParam.map(ObjectName::value);
+      @Param("warehouse") @AuthorizeResourceKey(CATALOG) Optional<String> catalogOpt) {
     String catalog =
         catalogOpt.orElseThrow(
             () -> new BadRequestException("Must supply a proper catalog in warehouse property."));
@@ -233,12 +231,10 @@ public class IcebergRestCatalogService extends AuthorizedService implements Regi
   @ResponseAuthorizeFilter
   @AuthorizeResourceKey(METASTORE)
   public ListNamespacesResponse listNamespaces(
-      @Param("catalog") @AuthorizeResourceKey(CATALOG) ObjectName catalogParam,
-      @Param("parent") Optional<ObjectName> parentParam,
+      @Param("catalog") @AuthorizeResourceKey(CATALOG) String catalog,
+      @Param("parent") Optional<String> parent,
       @Param("pageToken") Optional<String> pageToken,
       @Param("pageSize") Optional<String> pageSize) {
-    String catalog = catalogParam.value();
-    Optional<String> parent = parentParam.map(ObjectName::value);
     if (parent.isPresent() && !parent.get().isEmpty()) {
       // Nested namespaces are not supported, so a parent yields no child namespaces. The parent is
       // still resolved rather than assumed: per the REST spec, listing under a namespace that does
@@ -273,10 +269,8 @@ public class IcebergRestCatalogService extends AuthorizedService implements Regi
   @AuthorizeExpression(AuthorizeExpressions.GET_SCHEMA)
   @AuthorizeResourceKey(METASTORE)
   public HttpResponse namespaceExists(
-      @Param("catalog") @AuthorizeResourceKey(CATALOG) ObjectName catalogParam,
-      @Param("namespace") @AuthorizeResourceKey(SCHEMA) ObjectName namespaceParam) {
-    String catalog = catalogParam.value();
-    String namespace = namespaceParam.value();
+      @Param("catalog") @AuthorizeResourceKey(CATALOG) String catalog,
+      @Param("namespace") @AuthorizeResourceKey(SCHEMA) String namespace) {
     // Without a route of its own, this HEAD was served by the GET below, which answered 200 and
     // described a body a HEAD response must not carry. The REST spec answers it with 204.
     schemaRepository.getSchema(String.join(".", catalog, namespace));
@@ -288,10 +282,8 @@ public class IcebergRestCatalogService extends AuthorizedService implements Regi
   @AuthorizeExpression(AuthorizeExpressions.GET_SCHEMA)
   @AuthorizeResourceKey(METASTORE)
   public GetNamespaceResponse getNamespace(
-      @Param("catalog") @AuthorizeResourceKey(CATALOG) ObjectName catalogParam,
-      @Param("namespace") @AuthorizeResourceKey(SCHEMA) ObjectName namespaceParam) {
-    String catalog = catalogParam.value();
-    String namespace = namespaceParam.value();
+      @Param("catalog") @AuthorizeResourceKey(CATALOG) String catalog,
+      @Param("namespace") @AuthorizeResourceKey(SCHEMA) String namespace) {
     String schemaFullName = String.join(".", catalog, namespace);
     SchemaInfo schemaInfo = schemaRepository.getSchema(schemaFullName);
     return GetNamespaceResponse.builder()
@@ -305,10 +297,8 @@ public class IcebergRestCatalogService extends AuthorizedService implements Regi
   @AuthorizeExpression(AuthorizeExpressions.CREATE_SCHEMA)
   @AuthorizeResourceKey(METASTORE)
   public CreateNamespaceResponse createNamespace(
-      @Param("catalog") @AuthorizeResourceKey(CATALOG) ObjectName catalogParam,
+      @Param("catalog") @AuthorizeResourceKey(CATALOG) String catalog,
       CreateNamespaceRequest request) {
-    String catalog = catalogParam.value();
-
     serverProperties.checkIcebergTableEnabled();
     request.validate();
     if (request.namespace().levels().length != 1) {
@@ -332,10 +322,8 @@ public class IcebergRestCatalogService extends AuthorizedService implements Regi
   @AuthorizeExpression(AuthorizeExpressions.DELETE_SCHEMA)
   @AuthorizeResourceKey(METASTORE)
   public HttpResponse dropNamespace(
-      @Param("catalog") @AuthorizeResourceKey(CATALOG) ObjectName catalogParam,
-      @Param("namespace") @AuthorizeResourceKey(SCHEMA) ObjectName namespaceParam) {
-    String catalog = catalogParam.value();
-    String namespace = namespaceParam.value();
+      @Param("catalog") @AuthorizeResourceKey(CATALOG) String catalog,
+      @Param("namespace") @AuthorizeResourceKey(SCHEMA) String namespace) {
     serverProperties.checkIcebergTableEnabled();
     List<DeletedResource> deleted;
     try {
@@ -357,11 +345,9 @@ public class IcebergRestCatalogService extends AuthorizedService implements Regi
   @AuthorizeExpression(AuthorizeExpressions.UPDATE_SCHEMA)
   @AuthorizeResourceKey(METASTORE)
   public UpdateNamespacePropertiesResponse updateNamespaceProperties(
-      @Param("catalog") @AuthorizeResourceKey(CATALOG) ObjectName catalogParam,
-      @Param("namespace") @AuthorizeResourceKey(SCHEMA) ObjectName namespaceParam,
+      @Param("catalog") @AuthorizeResourceKey(CATALOG) String catalog,
+      @Param("namespace") @AuthorizeResourceKey(SCHEMA) String namespace,
       UpdateNamespacePropertiesRequest request) {
-    String catalog = catalogParam.value();
-    String namespace = namespaceParam.value();
     serverProperties.checkIcebergTableEnabled();
     // Iceberg's own request rejects a key asked to be both set and removed.
     request.validate();
@@ -383,12 +369,9 @@ public class IcebergRestCatalogService extends AuthorizedService implements Regi
   @AuthorizeExpression(AuthorizeExpressions.GET_TABLE)
   @AuthorizeResourceKey(METASTORE)
   public HttpResponse tableExists(
-      @Param("catalog") @AuthorizeResourceKey(CATALOG) ObjectName catalogParam,
-      @Param("namespace") @AuthorizeResourceKey(SCHEMA) ObjectName namespaceParam,
-      @Param("table") @AuthorizeResourceKey(TABLE) ObjectName tableParam) {
-    String catalog = catalogParam.value();
-    String namespace = namespaceParam.value();
-    String table = tableParam.value();
+      @Param("catalog") @AuthorizeResourceKey(CATALOG) String catalog,
+      @Param("namespace") @AuthorizeResourceKey(SCHEMA) String namespace,
+      @Param("table") @AuthorizeResourceKey(TABLE) String table) {
     TableRepository.IcebergTableState state =
         tableRepository.getIcebergTableState(catalog, namespace, table);
     if (state.metadataLocation() == null) {
@@ -404,15 +387,11 @@ public class IcebergRestCatalogService extends AuthorizedService implements Regi
   @AuthorizeExpression(AuthorizeExpressions.GET_TABLE)
   @AuthorizeResourceKey(METASTORE)
   public HttpResult<LoadTableResponse> loadTable(
-      @Param("catalog") @AuthorizeResourceKey(CATALOG) ObjectName catalogParam,
-      @Param("namespace") @AuthorizeResourceKey(SCHEMA) ObjectName namespaceParam,
-      @Param("table") @AuthorizeResourceKey(TABLE) ObjectName tableParam,
+      @Param("catalog") @AuthorizeResourceKey(CATALOG) String catalog,
+      @Param("namespace") @AuthorizeResourceKey(SCHEMA) String namespace,
+      @Param("table") @AuthorizeResourceKey(TABLE) String table,
       @Param(RESTCatalogProperties.SNAPSHOTS_QUERY_PARAMETER) Optional<String> snapshots,
       @Header("if-none-match") Optional<String> ifNoneMatch) {
-    String catalog = catalogParam.value();
-    String namespace = namespaceParam.value();
-    String table = tableParam.value();
-
     TableRepository.IcebergTableState state =
         tableRepository.getIcebergTableState(catalog, namespace, table);
     if (state.metadataLocation() == null) {
@@ -460,12 +439,9 @@ public class IcebergRestCatalogService extends AuthorizedService implements Regi
   @AuthorizeExpression(AuthorizeExpressions.VEND_ICEBERG_TABLE_CREDENTIAL)
   @AuthorizeResourceKey(METASTORE)
   public LoadCredentialsResponse loadCredentials(
-      @Param("catalog") @AuthorizeResourceKey(CATALOG) ObjectName catalogParam,
-      @Param("namespace") @AuthorizeResourceKey(SCHEMA) ObjectName namespaceParam,
-      @Param("table") @AuthorizeResourceKey(TABLE) ObjectName tableParam) {
-    String catalog = catalogParam.value();
-    String namespace = namespaceParam.value();
-    String table = tableParam.value();
+      @Param("catalog") @AuthorizeResourceKey(CATALOG) String catalog,
+      @Param("namespace") @AuthorizeResourceKey(SCHEMA) String namespace,
+      @Param("table") @AuthorizeResourceKey(TABLE) String table) {
     TableRepository.IcebergTableState state =
         tableRepository.getIcebergTableState(catalog, namespace, table);
     if (state.metadataLocation() == null) {
@@ -574,14 +550,11 @@ public class IcebergRestCatalogService extends AuthorizedService implements Regi
   @AuthorizeExpression(AuthorizeExpressions.CREATE_TABLE)
   @AuthorizeResourceKey(METASTORE)
   public LoadTableResponse createTable(
-      @Param("catalog") @AuthorizeResourceKey(CATALOG) ObjectName catalogParam,
-      @Param("namespace") @AuthorizeResourceKey(SCHEMA) ObjectName namespaceParam,
+      @Param("catalog") @AuthorizeResourceKey(CATALOG) String catalog,
+      @Param("namespace") @AuthorizeResourceKey(SCHEMA) String namespace,
       @AuthorizeResourceKey(value = EXTERNAL_LOCATION, key = "location")
           @AuthorizeKey(key = "table_type", extractor = IcebergCreateTableTypeExtractor.class)
           CreateTableRequest request) {
-    String catalog = catalogParam.value();
-    String namespace = namespaceParam.value();
-
     serverProperties.checkIcebergTableEnabled();
     request.validate();
     Map<String, String> properties = request.properties() == null ? Map.of() : request.properties();
@@ -650,12 +623,9 @@ public class IcebergRestCatalogService extends AuthorizedService implements Regi
   @AuthorizeExpression(AuthorizeExpressions.CREATE_STAGING_TABLE)
   @AuthorizeResourceKey(METASTORE)
   public LoadTableResponse registerTable(
-      @Param("catalog") @AuthorizeResourceKey(CATALOG) ObjectName catalogParam,
-      @Param("namespace") @AuthorizeResourceKey(SCHEMA) ObjectName namespaceParam,
+      @Param("catalog") @AuthorizeResourceKey(CATALOG) String catalog,
+      @Param("namespace") @AuthorizeResourceKey(SCHEMA) String namespace,
       RegisterTableRequest request) {
-    String catalog = catalogParam.value();
-    String namespace = namespaceParam.value();
-
     serverProperties.checkIcebergTableEnabled();
     serverProperties.checkManagedTableEnabled();
     request.validate();
@@ -786,21 +756,17 @@ public class IcebergRestCatalogService extends AuthorizedService implements Regi
   @AuthorizeExpression(AuthorizeExpressions.UPDATE_ICEBERG_TABLE)
   @AuthorizeResourceKey(METASTORE)
   public LoadTableResponse updateTable(
-      @Param("catalog") @AuthorizeResourceKey(CATALOG) ObjectName catalogParam,
-      @Param("namespace") @AuthorizeResourceKey(SCHEMA) ObjectName namespaceParam,
+      @Param("catalog") @AuthorizeResourceKey(CATALOG) String catalog,
+      @Param("namespace") @AuthorizeResourceKey(SCHEMA) String namespace,
       // TABLE is skipped for a staged-create commit (skipWhen below): no table row exists yet, so
       // resolving it would 404. See UPDATE_ICEBERG_TABLE for how the two commit shapes authorize.
-      @Param("table") @AuthorizeResourceKey(value = TABLE, skipWhen = "staged_create")
-          ObjectName tableParam,
+      @Param("table") @AuthorizeResourceKey(value = TABLE, skipWhen = "staged_create") String table,
       @AuthorizeResourceKey(
               value = EXTERNAL_LOCATION,
               extractor = IcebergCommitLocationExtractor.class)
           @AuthorizeKey(key = "table_type", extractor = IcebergCommitTableTypeExtractor.class)
           @AuthorizeKey(key = "staged_create", extractor = IcebergStagedCreateExtractor.class)
           UpdateTableRequest request) {
-    String catalog = catalogParam.value();
-    String namespace = namespaceParam.value();
-    String table = tableParam.value();
     serverProperties.checkIcebergTableEnabled();
     // Enforced during authorization by IcebergCommitLocationExtractor; re-checked here as a
     // backstop for when authorization is disabled, so a commit never sets the location more than
@@ -970,12 +936,9 @@ public class IcebergRestCatalogService extends AuthorizedService implements Regi
   @AuthorizeExpression(AuthorizeExpressions.DELETE_TABLE)
   @AuthorizeResourceKey(METASTORE)
   public LoadTableResponse unregisterTable(
-      @Param("catalog") @AuthorizeResourceKey(CATALOG) ObjectName catalogParam,
-      @Param("namespace") @AuthorizeResourceKey(SCHEMA) ObjectName namespaceParam,
-      @Param("table") @AuthorizeResourceKey(TABLE) ObjectName tableParam) {
-    String catalog = catalogParam.value();
-    String namespace = namespaceParam.value();
-    String table = tableParam.value();
+      @Param("catalog") @AuthorizeResourceKey(CATALOG) String catalog,
+      @Param("namespace") @AuthorizeResourceKey(SCHEMA) String namespace,
+      @Param("table") @AuthorizeResourceKey(TABLE) String table) {
     serverProperties.checkIcebergTableEnabled();
     TableRepository.IcebergTableState state =
         tableRepository.getManagedIcebergTableState(catalog, namespace, table);
@@ -996,13 +959,10 @@ public class IcebergRestCatalogService extends AuthorizedService implements Regi
   @AuthorizeExpression(AuthorizeExpressions.DELETE_TABLE)
   @AuthorizeResourceKey(METASTORE)
   public HttpResponse dropTable(
-      @Param("catalog") @AuthorizeResourceKey(CATALOG) ObjectName catalogParam,
-      @Param("namespace") @AuthorizeResourceKey(SCHEMA) ObjectName namespaceParam,
-      @Param("table") @AuthorizeResourceKey(TABLE) ObjectName tableParam,
+      @Param("catalog") @AuthorizeResourceKey(CATALOG) String catalog,
+      @Param("namespace") @AuthorizeResourceKey(SCHEMA) String namespace,
+      @Param("table") @AuthorizeResourceKey(TABLE) String table,
       @Param("purgeRequested") Optional<String> purgeRequested) {
-    String catalog = catalogParam.value();
-    String namespace = namespaceParam.value();
-    String table = tableParam.value();
     serverProperties.checkIcebergTableEnabled();
     // Bound as a String rather than a Boolean so the spelling a client actually sends is accepted;
     // still validated, so a value that is not a boolean at all remains a clear 400.
@@ -1110,7 +1070,7 @@ public class IcebergRestCatalogService extends AuthorizedService implements Regi
   @AuthorizeExpression(AuthorizeExpressions.RENAME_TABLE)
   @AuthorizeResourceKey(METASTORE)
   public HttpResponse renameTable(
-      @Param("catalog") @AuthorizeResourceKey(CATALOG) ObjectName catalogParam,
+      @Param("catalog") @AuthorizeResourceKey(CATALOG) String catalog,
       // The source table and schema come from the request body; the URL has only the catalog.
       // KeyMapper combines the catalog param with the body schema and table names. The table name
       // is a plain nested field (source.name); the schema needs an extractor because
@@ -1119,7 +1079,6 @@ public class IcebergRestCatalogService extends AuthorizedService implements Regi
       @AuthorizeResourceKey(value = SCHEMA, extractor = IcebergRenameSourceSchemaExtractor.class)
           @AuthorizeResourceKey(value = TABLE, key = "source.name")
           RenameTableRequest request) {
-    String catalog = catalogParam.value();
     serverProperties.checkIcebergTableEnabled();
     // A request missing either identifier is a bad request, not the NPE reading it would raise.
     request.validate();
@@ -1158,12 +1117,9 @@ public class IcebergRestCatalogService extends AuthorizedService implements Regi
   @AuthorizeExpression(AuthorizeExpressions.GET_TABLE)
   @AuthorizeResourceKey(METASTORE)
   public LoadViewResponse loadView(
-      @Param("catalog") @AuthorizeResourceKey(CATALOG) ObjectName catalogParam,
-      @Param("namespace") @AuthorizeResourceKey(SCHEMA) ObjectName namespaceParam,
-      @Param("view") @AuthorizeResourceKey(TABLE) ObjectName viewParam) {
-    String catalog = catalogParam.value();
-    String namespace = namespaceParam.value();
-    String view = viewParam.value();
+      @Param("catalog") @AuthorizeResourceKey(CATALOG) String catalog,
+      @Param("namespace") @AuthorizeResourceKey(SCHEMA) String namespace,
+      @Param("view") @AuthorizeResourceKey(TABLE) String view) {
     // this is not supported yet, but Iceberg REST client tries to load
     // a table with given path name and then tries to load a view with that
     // name if it didn't find a table, so for now, let's just return a 404
@@ -1183,13 +1139,10 @@ public class IcebergRestCatalogService extends AuthorizedService implements Regi
   @AuthorizeExpression(AuthorizeExpressions.GET_TABLE)
   @AuthorizeResourceKey(METASTORE)
   public HttpResponse reportMetrics(
-      @Param("catalog") @AuthorizeResourceKey(CATALOG) ObjectName catalogParam,
-      @Param("namespace") @AuthorizeResourceKey(SCHEMA) ObjectName namespaceParam,
-      @Param("table") @AuthorizeResourceKey(TABLE) ObjectName tableParam,
+      @Param("catalog") @AuthorizeResourceKey(CATALOG) String catalog,
+      @Param("namespace") @AuthorizeResourceKey(SCHEMA) String namespace,
+      @Param("table") @AuthorizeResourceKey(TABLE) String table,
       ReportMetricsRequest request) {
-    String catalog = catalogParam.value();
-    String namespace = namespaceParam.value();
-    String table = tableParam.value();
     TableRepository.IcebergTableState state =
         tableRepository.getIcebergTableState(catalog, namespace, table);
     if (state.metadataLocation() == null) {
@@ -1206,12 +1159,10 @@ public class IcebergRestCatalogService extends AuthorizedService implements Regi
   @ResponseAuthorizeFilter
   @AuthorizeResourceKey(METASTORE)
   public ListTablesResponse listTables(
-      @Param("catalog") @AuthorizeResourceKey(CATALOG) ObjectName catalogParam,
-      @Param("namespace") @AuthorizeResourceKey(SCHEMA) ObjectName namespaceParam,
+      @Param("catalog") @AuthorizeResourceKey(CATALOG) String catalog,
+      @Param("namespace") @AuthorizeResourceKey(SCHEMA) String namespace,
       @Param("pageToken") Optional<String> pageToken,
       @Param("pageSize") Optional<String> pageSize) {
-    String catalog = catalogParam.value();
-    String namespace = namespaceParam.value();
     // Each page already carries only the tables with Iceberg metadata, so no listed table is
     // resolved a second time: doing that made a table dropped mid-listing fail the entire request.
     ListTablesResponse.Builder listed = ListTablesResponse.builder();

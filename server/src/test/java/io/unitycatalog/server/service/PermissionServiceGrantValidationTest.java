@@ -43,7 +43,6 @@ import io.unitycatalog.server.persist.UserRepository;
 import io.unitycatalog.server.persist.VolumeRepository;
 import io.unitycatalog.server.persist.model.Privileges;
 import io.unitycatalog.server.utils.JsonUtils;
-import io.unitycatalog.server.utils.ObjectName;
 import io.unitycatalog.server.utils.ServerProperties;
 import java.util.List;
 import java.util.Map;
@@ -126,16 +125,14 @@ public class PermissionServiceGrantValidationTest {
         JsonUtils.getInstance().readValue(json.replace('\'', '"'), UpdatePermissions.class);
     return switch (type) {
       case METASTORE -> service.updateMetastoreAuthorization(NAME, request);
-      case CATALOG -> service.updateCatalogAuthorization(ObjectName.of(NAME), request);
-      case SCHEMA -> service.updateSchemaAuthorization(ObjectName.of(NAME), request);
-      case TABLE -> service.updateTableAuthorization(ObjectName.of(NAME), request);
-      case FUNCTION -> service.updateFunctionAuthorization(ObjectName.of(NAME), request);
-      case VOLUME -> service.updateVolumeAuthorization(ObjectName.of(NAME), request);
-      case REGISTERED_MODEL ->
-          service.updateRegisteredModelAuthorization(ObjectName.of(NAME), request);
-      case EXTERNAL_LOCATION ->
-          service.updateExternalLocationAuthorization(ObjectName.of(NAME), request);
-      case CREDENTIAL -> service.updateCredentialAuthorization(ObjectName.of(NAME), request);
+      case CATALOG -> service.updateCatalogAuthorization(NAME, request);
+      case SCHEMA -> service.updateSchemaAuthorization(NAME, request);
+      case TABLE -> service.updateTableAuthorization(NAME, request);
+      case FUNCTION -> service.updateFunctionAuthorization(NAME, request);
+      case VOLUME -> service.updateVolumeAuthorization(NAME, request);
+      case REGISTERED_MODEL -> service.updateRegisteredModelAuthorization(NAME, request);
+      case EXTERNAL_LOCATION -> service.updateExternalLocationAuthorization(NAME, request);
+      case CREDENTIAL -> service.updateCredentialAuthorization(NAME, request);
     };
   }
 

@@ -26,7 +26,6 @@ import io.unitycatalog.server.persist.ExternalLocationRepository;
 import io.unitycatalog.server.persist.MetastoreRepository;
 import io.unitycatalog.server.persist.Repositories;
 import io.unitycatalog.server.persist.dao.ExternalLocationDAO;
-import io.unitycatalog.server.utils.ObjectName;
 import io.unitycatalog.server.utils.ServerProperties;
 import java.util.Optional;
 import lombok.SneakyThrows;
@@ -94,9 +93,8 @@ public class ExternalLocationService extends AuthorizedService implements UnityC
   @ResponseAuthorizeFilter(mode = SINGLE, browse = BROWSE_AUTH_EXPRESSION)
   @AuthorizeResourceKey(METASTORE)
   public HttpResponse getExternalLocation(
-      @Param("name") @AuthorizeResourceKey(EXTERNAL_LOCATION) ObjectName nameParam,
+      @Param("name") @AuthorizeResourceKey(EXTERNAL_LOCATION) String name,
       @Param("include_browse") Optional<Boolean> includeBrowse) {
-    String name = nameParam.value();
     return HttpResponse.ofJson(
         applyGetResponseFilter(
             SecurableType.EXTERNAL_LOCATION,
@@ -114,10 +112,9 @@ public class ExternalLocationService extends AuthorizedService implements UnityC
       """)
   @AuthorizeResourceKey(METASTORE)
   public HttpResponse updateExternalLocation(
-      @Param("name") @AuthorizeResourceKey(EXTERNAL_LOCATION) ObjectName nameParam,
+      @Param("name") @AuthorizeResourceKey(EXTERNAL_LOCATION) String name,
       @AuthorizeResourceKey(value = CREDENTIAL, key = "credential_name")
           UpdateExternalLocation updateRequest) {
-    String name = nameParam.value();
     ExternalLocationInfo result =
         updateWithOwnerReload(
             updateRequest.getOwner(),
@@ -135,9 +132,8 @@ public class ExternalLocationService extends AuthorizedService implements UnityC
       """)
   @AuthorizeResourceKey(METASTORE)
   public HttpResponse deleteExternalLocation(
-      @Param("name") @AuthorizeResourceKey(EXTERNAL_LOCATION) ObjectName nameParam,
+      @Param("name") @AuthorizeResourceKey(EXTERNAL_LOCATION) String name,
       @Param("force") Optional<Boolean> force) {
-    String name = nameParam.value();
     ExternalLocationDAO externalLocationDAO =
         externalLocationRepository.deleteExternalLocation(name, force.orElse(false));
     removeAuthorizations(externalLocationDAO.getId().toString());

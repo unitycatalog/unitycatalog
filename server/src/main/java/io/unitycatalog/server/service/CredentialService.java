@@ -23,7 +23,6 @@ import io.unitycatalog.server.model.UpdateCredentialRequest;
 import io.unitycatalog.server.persist.CredentialRepository;
 import io.unitycatalog.server.persist.MetastoreRepository;
 import io.unitycatalog.server.persist.Repositories;
-import io.unitycatalog.server.utils.ObjectName;
 import io.unitycatalog.server.utils.ServerProperties;
 import java.util.Optional;
 import java.util.UUID;
@@ -88,9 +87,7 @@ public class CredentialService extends AuthorizedService implements UnityCatalog
   @Get("/{name}")
   @AuthorizeExpression(LIST_AND_GET_AUTH_EXPRESSION)
   @AuthorizeResourceKey(METASTORE)
-  public HttpResponse getCredential(
-      @Param("name") @AuthorizeResourceKey(CREDENTIAL) ObjectName nameParam) {
-    String name = nameParam.value();
+  public HttpResponse getCredential(@Param("name") @AuthorizeResourceKey(CREDENTIAL) String name) {
     return HttpResponse.ofJson(credentialRepository.getCredential(name));
   }
 
@@ -102,9 +99,8 @@ public class CredentialService extends AuthorizedService implements UnityCatalog
       """)
   @AuthorizeResourceKey(METASTORE)
   public HttpResponse updateCredential(
-      @Param("name") @AuthorizeResourceKey(CREDENTIAL) ObjectName nameParam,
+      @Param("name") @AuthorizeResourceKey(CREDENTIAL) String name,
       UpdateCredentialRequest updateRequest) {
-    String name = nameParam.value();
     CredentialInfo result =
         updateWithOwnerReload(
             updateRequest.getOwner(),
@@ -121,9 +117,8 @@ public class CredentialService extends AuthorizedService implements UnityCatalog
       """)
   @AuthorizeResourceKey(METASTORE)
   public HttpResponse deleteCredential(
-      @Param("name") @AuthorizeResourceKey(CREDENTIAL) ObjectName nameParam,
+      @Param("name") @AuthorizeResourceKey(CREDENTIAL) String name,
       @Param("force") Optional<Boolean> force) {
-    String name = nameParam.value();
     UUID deletedCredentialId = credentialRepository.deleteCredential(name, force.orElse(false));
     removeAuthorizations(deletedCredentialId.toString());
     return HttpResponse.of(HttpStatus.OK);

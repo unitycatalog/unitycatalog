@@ -37,7 +37,6 @@ import io.unitycatalog.server.persist.Repositories;
 import io.unitycatalog.server.persist.SchemaRepository;
 import io.unitycatalog.server.persist.TableRepository;
 import io.unitycatalog.server.persist.dao.TableInfoDAO;
-import io.unitycatalog.server.utils.ObjectName;
 import io.unitycatalog.server.utils.ServerProperties;
 import io.unitycatalog.server.utils.ValidationUtils;
 import java.util.Collection;
@@ -116,10 +115,8 @@ public class TableService extends AuthorizedService implements UnityCatalogRestS
   @ResponseAuthorizeFilter(mode = SINGLE, browse = AuthorizeExpressions.BROWSE_CATALOG)
   @AuthorizeResourceKey(METASTORE)
   public HttpResponse getTable(
-      @Param("full_name") @AuthorizeResourceKey(TABLE) ObjectName fullNameParam,
+      @Param("full_name") @AuthorizeResourceKey(TABLE) String fullName,
       @Param("include_browse") Optional<Boolean> includeBrowse) {
-    String fullName = fullNameParam.value();
-
     assert fullName != null;
     TableInfo tableInfo = tableRepository.getTable(fullName);
     return HttpResponse.ofJson(
@@ -135,8 +132,7 @@ public class TableService extends AuthorizedService implements UnityCatalogRestS
   @AuthorizeExpression(AuthorizeExpressions.CHECK_TABLE_EXISTS)
   @ResponseAuthorizeFilter(mode = DEFERRED_SINGLE)
   @AuthorizeResourceKey(METASTORE)
-  public HttpResponse tableExists(@Param("full_name") ObjectName fullNameParam) {
-    String fullName = fullNameParam.value();
+  public HttpResponse tableExists(@Param("full_name") String fullName) {
     String[] parts = ValidationUtils.splitFullName(fullName, 3, "Invalid table name: " + fullName);
     Optional<TableHierarchy> table =
         tableRepository.findTableHierarchy(parts[0], parts[1], parts[2]);
@@ -187,15 +183,13 @@ public class TableService extends AuthorizedService implements UnityCatalogRestS
   @ResponseAuthorizeFilter(browse = AuthorizeExpressions.BROWSE_CATALOG)
   @AuthorizeResourceKey(METASTORE)
   public HttpResponse listTables(
-      @Param("catalog_name") @AuthorizeResourceKey(CATALOG) ObjectName catalogNameParam,
-      @Param("schema_name") @AuthorizeResourceKey(SCHEMA) ObjectName schemaNameParam,
+      @Param("catalog_name") @AuthorizeResourceKey(CATALOG) String catalogName,
+      @Param("schema_name") @AuthorizeResourceKey(SCHEMA) String schemaName,
       @Param("max_results") Optional<Integer> maxResults,
       @Param("page_token") Optional<String> pageToken,
       @Param("omit_properties") Optional<Boolean> omitProperties,
       @Param("omit_columns") Optional<Boolean> omitColumns,
       @Param("include_browse") Optional<Boolean> includeBrowse) {
-    String catalogName = catalogNameParam.value();
-    String schemaName = schemaNameParam.value();
 
     ListTablesResponse listTablesResponse =
         tableRepository.listTables(
@@ -216,10 +210,7 @@ public class TableService extends AuthorizedService implements UnityCatalogRestS
       "#authorize(#principal, #metastore, OWNER) || (" + AuthorizeExpressions.DELETE_TABLE + ")")
   @AuthorizeResourceKey(METASTORE)
   public HttpResponse updateTable(
-      @Param("full_name") @AuthorizeResourceKey(TABLE) ObjectName fullNameParam,
-      UpdateTable updateTable) {
-    String fullName = fullNameParam.value();
-
+      @Param("full_name") @AuthorizeResourceKey(TABLE) String fullName, UpdateTable updateTable) {
     rejectUnsupportedUpdate("new_name", updateTable.getNewName());
     rejectUnsupportedUpdate("comment", updateTable.getComment());
     rejectUnsupportedUpdate("properties", updateTable.getProperties());
@@ -253,9 +244,7 @@ public class TableService extends AuthorizedService implements UnityCatalogRestS
   @Delete("/{full_name}")
   @AuthorizeExpression(AuthorizeExpressions.DELETE_TABLE)
   public HttpResponse deleteTable(
-      @Param("full_name") @AuthorizeResourceKey(TABLE) ObjectName fullNameParam) {
-    String fullName = fullNameParam.value();
-
+      @Param("full_name") @AuthorizeResourceKey(TABLE) String fullName) {
     TableInfoDAO deleted = tableRepository.deleteTable(fullName);
     removeHierarchicalAuthorizations(deleted.getId().toString(), deleted.getSchemaId().toString());
     return HttpResponse.of(HttpStatus.OK);

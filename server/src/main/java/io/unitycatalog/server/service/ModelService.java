@@ -38,7 +38,6 @@ import io.unitycatalog.server.persist.MetastoreRepository;
 import io.unitycatalog.server.persist.ModelRepository;
 import io.unitycatalog.server.persist.Repositories;
 import io.unitycatalog.server.persist.SchemaRepository;
-import io.unitycatalog.server.utils.ObjectName;
 import io.unitycatalog.server.utils.ServerProperties;
 import java.util.Optional;
 import lombok.SneakyThrows;
@@ -107,13 +106,11 @@ public class ModelService extends AuthorizedService implements UnityCatalogRestS
   @ResponseAuthorizeFilter(browse = AuthorizeExpressions.BROWSE_CATALOG)
   @AuthorizeResourceKey(METASTORE)
   public HttpResponse listRegisteredModels(
-      @Param("catalog_name") Optional<ObjectName> catalogNameParam,
-      @Param("schema_name") Optional<ObjectName> schemaNameParam,
+      @Param("catalog_name") Optional<String> catalogName,
+      @Param("schema_name") Optional<String> schemaName,
       @Param("max_results") Optional<Integer> maxResults,
       @Param("page_token") Optional<String> pageToken,
       @Param("include_browse") Optional<Boolean> includeBrowse) {
-    Optional<String> catalogName = catalogNameParam.map(ObjectName::value);
-    Optional<String> schemaName = schemaNameParam.map(ObjectName::value);
     ListRegisteredModelsResponse listRegisteredModelsResponse =
         modelRepository.listRegisteredModels(catalogName, schemaName, maxResults, pageToken);
     applyResponseFilter(
@@ -128,9 +125,8 @@ public class ModelService extends AuthorizedService implements UnityCatalogRestS
   @ResponseAuthorizeFilter(mode = SINGLE, browse = AuthorizeExpressions.BROWSE_CATALOG)
   @AuthorizeResourceKey(METASTORE)
   public HttpResponse getRegisteredModel(
-      @Param("full_name") @AuthorizeResourceKey(REGISTERED_MODEL) ObjectName fullNameArgParam,
+      @Param("full_name") @AuthorizeResourceKey(REGISTERED_MODEL) String fullNameArg,
       @Param("include_browse") Optional<Boolean> includeBrowse) {
-    String fullNameArg = fullNameArgParam.value();
     assert fullNameArg != null;
     RegisteredModelInfo registeredModelInfo = modelRepository.getRegisteredModel(fullNameArg);
     return HttpResponse.ofJson(
@@ -162,10 +158,9 @@ public class ModelService extends AuthorizedService implements UnityCatalogRestS
           """)
   @AuthorizeResourceKey(METASTORE)
   public HttpResponse updateRegisteredModel(
-      @Param("full_name") @AuthorizeResourceKey(REGISTERED_MODEL) ObjectName fullNameParam,
+      @Param("full_name") @AuthorizeResourceKey(REGISTERED_MODEL) String fullName,
       @AuthorizeKey(key = "owner") @AuthorizeKey(key = "new_name") @AuthorizeKey(key = "comment")
           UpdateRegisteredModel updateRegisteredModel) {
-    String fullName = fullNameParam.value();
     assert updateRegisteredModel != null;
     validateOwnerTransfer(updateRegisteredModel.getOwner());
     RegisteredModelInfo updateRegisteredModelResponse =
@@ -181,9 +176,8 @@ public class ModelService extends AuthorizedService implements UnityCatalogRestS
   @AuthorizeExpression(AuthorizeExpressions.UPDATE_REGISTERED_MODEL)
   @AuthorizeResourceKey(METASTORE)
   public HttpResponse deleteRegisteredModel(
-      @Param("full_name") @AuthorizeResourceKey(REGISTERED_MODEL) ObjectName fullNameParam,
+      @Param("full_name") @AuthorizeResourceKey(REGISTERED_MODEL) String fullName,
       @Param("force") Optional<Boolean> force) {
-    String fullName = fullNameParam.value();
     RegisteredModelInfo registeredModelInfo = modelRepository.getRegisteredModel(fullName);
     modelRepository.deleteRegisteredModel(fullName, force.orElse(false));
 
@@ -218,10 +212,9 @@ public class ModelService extends AuthorizedService implements UnityCatalogRestS
   @AuthorizeExpression(LIST_AND_GET_AUTH_EXPRESSION)
   @AuthorizeResourceKey(METASTORE)
   public HttpResponse listModelVersions(
-      @Param("full_name") @AuthorizeResourceKey(REGISTERED_MODEL) ObjectName fullNameParam,
+      @Param("full_name") @AuthorizeResourceKey(REGISTERED_MODEL) String fullName,
       @Param("max_results") Optional<Integer> maxResults,
       @Param("page_token") Optional<String> pageToken) {
-    String fullName = fullNameParam.value();
     return HttpResponse.ofJson(modelRepository.listModelVersions(fullName, maxResults, pageToken));
   }
 
@@ -229,9 +222,8 @@ public class ModelService extends AuthorizedService implements UnityCatalogRestS
   @AuthorizeExpression(LIST_AND_GET_AUTH_EXPRESSION)
   @AuthorizeResourceKey(METASTORE)
   public HttpResponse getModelVersion(
-      @Param("full_name") @AuthorizeResourceKey(REGISTERED_MODEL) ObjectName fullNameParam,
+      @Param("full_name") @AuthorizeResourceKey(REGISTERED_MODEL) String fullName,
       @Param("version") Long version) {
-    String fullName = fullNameParam.value();
     assert fullName != null && version != null;
     ModelVersionInfo modelVersionInfo = modelRepository.getModelVersion(fullName, version);
     return HttpResponse.ofJson(modelVersionInfo);
@@ -241,10 +233,9 @@ public class ModelService extends AuthorizedService implements UnityCatalogRestS
   @AuthorizeExpression(AuthorizeExpressions.UPDATE_REGISTERED_MODEL)
   @AuthorizeResourceKey(METASTORE)
   public HttpResponse updateModelVersion(
-      @Param("full_name") @AuthorizeResourceKey(REGISTERED_MODEL) ObjectName fullNameParam,
+      @Param("full_name") @AuthorizeResourceKey(REGISTERED_MODEL) String fullName,
       @Param("version") Long version,
       UpdateModelVersion updateModelVersion) {
-    String fullName = fullNameParam.value();
     assert updateModelVersion != null;
     ModelVersionInfo updateModelVersionResponse =
         modelRepository.updateModelVersion(fullName, version, updateModelVersion);
@@ -255,9 +246,8 @@ public class ModelService extends AuthorizedService implements UnityCatalogRestS
   @AuthorizeExpression(AuthorizeExpressions.UPDATE_REGISTERED_MODEL)
   @AuthorizeResourceKey(METASTORE)
   public HttpResponse deleteModelVersion(
-      @Param("full_name") @AuthorizeResourceKey(REGISTERED_MODEL) ObjectName fullNameParam,
+      @Param("full_name") @AuthorizeResourceKey(REGISTERED_MODEL) String fullName,
       @Param("version") Long version) {
-    String fullName = fullNameParam.value();
     modelRepository.deleteModelVersion(fullName, version);
     return HttpResponse.of(HttpStatus.OK);
   }
@@ -266,10 +256,9 @@ public class ModelService extends AuthorizedService implements UnityCatalogRestS
   @AuthorizeExpression(AuthorizeExpressions.CREATE_MODEL_VERSION)
   @AuthorizeResourceKey(METASTORE)
   public HttpResponse finalizeModelVersion(
-      @Param("full_name") @AuthorizeResourceKey(REGISTERED_MODEL) ObjectName fullNameParam,
+      @Param("full_name") @AuthorizeResourceKey(REGISTERED_MODEL) String fullName,
       @Param("version") Long version,
       FinalizeModelVersion finalizeModelVersion) {
-    String fullName = fullNameParam.value();
     assert finalizeModelVersion != null;
     // Authorization is evaluated against the URL model version, but the mutation targets the one
     // named in the request body. Reject a mismatch so a caller authorized on the URL target cannot

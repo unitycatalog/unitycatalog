@@ -45,6 +45,7 @@ import io.unitycatalog.server.service.UnityCatalogRestService;
 import io.unitycatalog.server.service.delta.DeltaApiMappers;
 import io.unitycatalog.server.service.delta.DeltaApiService;
 import io.unitycatalog.server.service.iceberg.IcebergObjectMapper;
+import io.unitycatalog.server.utils.NameFrontDoor;
 import io.unitycatalog.server.utils.ServerProperties;
 import java.lang.reflect.ParameterizedType;
 import java.util.List;
@@ -97,6 +98,7 @@ public class ArmeriaServerBuilder {
 
   private final String basePath;
   private final String controlPath;
+  private boolean frontDoorInstalled;
 
   /**
    * Whether to install the PAYLOAD-source authorization gate in front of body binding. Tied to the
@@ -220,15 +222,12 @@ public class ArmeriaServerBuilder {
     // routeDecorator is outside annotatedService(), so useBlockingTaskExecutor does not cover it.
     // Auth and access do the user lookup and Casbin check; leaving them on the event loop stalls
     // every other stream on the same connection.
-    for (DecoratingHttpServiceFunction decorator : List.of(accessDecorator, authDecorator)) {
-      DecoratingHttpServiceFunction offLoop = offEventLoop(decorator);
-      apiVirtualHost.routeDecorator().pathPrefix(basePath).build(offLoop);
-      apiVirtualHost
-          .routeDecorator()
-          .pathPrefix(controlPath)
-          .exclude(controlPath + "auth/tokens")
-          .build(offLoop);
-    }
+    // Route decorators run in the reverse of their registration order, so registering the name
+    // front door between the two puts it after authentication, so that an unauthenticated caller
+    // cannot make it read a body, and before access, which must see the lowercase names.
+    attachToApi(accessDecorator);
+    installFrontDoor();
+    attachToApi(authDecorator);
 
     // On the API virtual host so it wraps the route decorators above and renders what they throw
     // (an auth failure as 401/403, not 500). It must be here rather than server-level: with a
@@ -237,6 +236,27 @@ public class ArmeriaServerBuilder {
     // instance carries no dialect: it finds the per-service one for the matched route.
     apiVirtualHost.decorator(GlobalExceptionHandlingDecorator::new);
     return this;
+  }
+
+  private void attachToApi(DecoratingHttpServiceFunction decorator) {
+    DecoratingHttpServiceFunction offLoop = offEventLoop(decorator);
+    apiVirtualHost.routeDecorator().pathPrefix(basePath).build(offLoop);
+    apiVirtualHost
+        .routeDecorator()
+        .pathPrefix(controlPath)
+        .exclude(controlPath + "auth/tokens")
+        .build(offLoop);
+  }
+
+  /**
+   * Lowercases every incoming object name before the access decorator and the handlers see it. It
+   * is not run off the event loop: it only aggregates a body when the route has name fields in it.
+   */
+  private void installFrontDoor() {
+    if (!frontDoorInstalled) {
+      apiVirtualHost.routeDecorator().pathPrefix(basePath).build(new NameFrontDoor());
+      frontDoorInstalled = true;
+    }
   }
 
   /** Adds the dedicated observability listener, isolated from the API virtual host. */
@@ -326,6 +346,8 @@ public class ArmeriaServerBuilder {
 
   /** Builds the Armeria {@link Server}. */
   Server build() {
+    // Without security decorators the front door still runs, so names are lowercased either way.
+    installFrontDoor();
     return armeriaServerBuilder.build();
   }
 

@@ -124,6 +124,11 @@ public class UnityCatalogServer implements AutoCloseable {
     Configurator.initialize(null, "etc/conf/server.log4j2.properties");
   }
 
+  /** The HTTP server, with its registered routes; for tests. */
+  public Server armeriaServer() {
+    return server;
+  }
+
   /** The context that signs and verifies this server's tokens; for tests. */
   SecurityContext securityContext() {
     return securityContext;

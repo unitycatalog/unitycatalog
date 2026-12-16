@@ -57,7 +57,6 @@ import io.unitycatalog.server.testdatabase.SupportedDatabase;
 import io.unitycatalog.server.testdatabase.TestDatabase;
 import io.unitycatalog.server.testdatabase.TestDatabases;
 import io.unitycatalog.server.utils.Constants;
-import io.unitycatalog.server.utils.ObjectName;
 import io.unitycatalog.server.utils.ServerProperties;
 import io.unitycatalog.server.utils.ServerProperties.Property;
 import java.time.Duration;
@@ -210,8 +209,7 @@ public class OwnershipRepositoryTest {
         .isThrownBy(
             () ->
                 service.updateCatalog(
-                    ObjectName.of(CATALOG),
-                    new UpdateCatalog().owner(SECOND_OWNER).newName("occupied")))
+                    CATALOG, new UpdateCatalog().owner(SECOND_OWNER).newName("occupied")))
         .extracting(BaseException::getErrorCode)
         .isEqualTo(ErrorCode.CATALOG_ALREADY_EXISTS);
     assertOwnership(FIRST_OWNER, firstId);
@@ -220,9 +218,7 @@ public class OwnershipRepositoryTest {
             .entrySet()) {
       assertThatExceptionOfType(BaseException.class)
           .isThrownBy(
-              () ->
-                  service.updateCatalog(
-                      ObjectName.of(CATALOG), new UpdateCatalog().owner(invalid.getKey())))
+              () -> service.updateCatalog(CATALOG, new UpdateCatalog().owner(invalid.getKey())))
           .extracting(BaseException::getErrorCode)
           .isEqualTo(invalid.getValue());
       assertThatExceptionOfType(BaseException.class)
@@ -247,8 +243,7 @@ public class OwnershipRepositoryTest {
         CasbinPolicyRefresher refresher =
             new CasbinPolicyRefresher(other::reloadAuthorizations, sessionFactory, Duration.ZERO)) {
       assertThat(refresher.checkAndReload()).isTrue();
-      service.updateCatalog(
-          ObjectName.of(CATALOG), new UpdateCatalog().owner(SECOND_OWNER).comment("changed"));
+      service.updateCatalog(CATALOG, new UpdateCatalog().owner(SECOND_OWNER).comment("changed"));
       assertThat(CapturingAuditSink.RECORDS)
           .extracting(
               AuditRecord::getAction,
@@ -320,9 +315,7 @@ public class OwnershipRepositoryTest {
 
       Throwable error =
           catchThrowable(
-              () ->
-                  service.updateCatalog(
-                      ObjectName.of(CATALOG), new UpdateCatalog().owner(SECOND_OWNER)));
+              () -> service.updateCatalog(CATALOG, new UpdateCatalog().owner(SECOND_OWNER)));
       if (commitFails) {
         assertThat(error).isInstanceOf(BaseException.class).hasCause(updateError);
       } else {
@@ -857,9 +850,7 @@ public class OwnershipRepositoryTest {
         };
 
     assertThatExceptionOfType(BaseException.class)
-        .isThrownBy(
-            () ->
-                service.updateTable(ObjectName.of(fullName), new UpdateTable().owner(SECOND_OWNER)))
+        .isThrownBy(() -> service.updateTable(fullName, new UpdateTable().owner(SECOND_OWNER)))
         .extracting(BaseException::getErrorCode)
         .isEqualTo(ErrorCode.PERMISSION_DENIED);
     String storedOwner =
@@ -876,7 +867,7 @@ public class OwnershipRepositoryTest {
       Transaction tx = stale.beginTransaction();
       CatalogInfoDAO staleCopy = stale.get(CatalogInfoDAO.class, resourceId);
       new CatalogService(authorizer, repositories, properties)
-          .updateCatalog(ObjectName.of(CATALOG), new UpdateCatalog().owner(SECOND_OWNER));
+          .updateCatalog(CATALOG, new UpdateCatalog().owner(SECOND_OWNER));
       staleCopy.setComment("concurrent metadata");
       tx.commit();
     }

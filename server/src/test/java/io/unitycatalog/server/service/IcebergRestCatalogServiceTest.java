@@ -41,7 +41,6 @@ import io.unitycatalog.server.persist.utils.FileOperations;
 import io.unitycatalog.server.service.iceberg.MetadataService;
 import io.unitycatalog.server.service.iceberg.TableConfigService;
 import io.unitycatalog.server.utils.NormalizedURL;
-import io.unitycatalog.server.utils.ObjectName;
 import io.unitycatalog.server.utils.ServerProperties;
 import io.unitycatalog.server.utils.TestUtils;
 import java.util.ArrayList;
@@ -172,8 +171,8 @@ public class IcebergRestCatalogServiceTest {
     assertThatThrownBy(
             () ->
                 service.registerTable(
-                    ObjectName.of("cat"),
-                    ObjectName.of("ns"),
+                    "cat",
+                    "ns",
                     ImmutableRegisterTableRequest.builder()
                         .name("t")
                         .metadataLocation(TABLE_LOCATION + "/metadata/v1.metadata.json")
@@ -205,8 +204,8 @@ public class IcebergRestCatalogServiceTest {
     assertThatThrownBy(
             () ->
                 service.registerTable(
-                    ObjectName.of("cat"),
-                    ObjectName.of("ns"),
+                    "cat",
+                    "ns",
                     ImmutableRegisterTableRequest.builder()
                         .name("t")
                         .metadataLocation(TABLE_LOCATION + "/metadata/v1.metadata.json")
@@ -255,8 +254,8 @@ public class IcebergRestCatalogServiceTest {
     assertThat(
             service
                 .registerTable(
-                    ObjectName.of("cat"),
-                    ObjectName.of("ns"),
+                    "cat",
+                    "ns",
                     ImmutableRegisterTableRequest.builder()
                         .name("t")
                         .metadataLocation(TABLE_LOCATION + "/metadata/v1.metadata.json")
@@ -277,8 +276,8 @@ public class IcebergRestCatalogServiceTest {
     assertThatThrownBy(
             () ->
                 service.registerTable(
-                    ObjectName.of("cat"),
-                    ObjectName.of("ns"),
+                    "cat",
+                    "ns",
                     ImmutableRegisterTableRequest.builder()
                         .name("t")
                         .metadataLocation(TABLE_LOCATION + "/metadata/v1.metadata.json")
@@ -303,8 +302,8 @@ public class IcebergRestCatalogServiceTest {
     assertThatThrownBy(
             () ->
                 service.registerTable(
-                    ObjectName.of("cat"),
-                    ObjectName.of("ns"),
+                    "cat",
+                    "ns",
                     ImmutableRegisterTableRequest.builder()
                         .name("t")
                         .metadataLocation(TABLE_LOCATION + "/" + suffix)
@@ -353,10 +352,7 @@ public class IcebergRestCatalogServiceTest {
             NormalizedURL.from(metadataLocation), NormalizedURL.from(TABLE_LOCATION)))
         .thenReturn(metadata);
 
-    assertThat(
-            service
-                .unregisterTable(ObjectName.of("cat"), ObjectName.of("ns"), ObjectName.of("tbl"))
-                .metadataLocation())
+    assertThat(service.unregisterTable("cat", "ns", "tbl").metadataLocation())
         .isEqualTo(metadataLocation);
 
     verify(authorizer).clearAuthorizationsForResource(id);
@@ -384,11 +380,7 @@ public class IcebergRestCatalogServiceTest {
           .thenThrow(failure);
     }
 
-    assertThatThrownBy(
-            () ->
-                service.unregisterTable(
-                    ObjectName.of("cat"), ObjectName.of("ns"), ObjectName.of("tbl")))
-        .isSameAs(failure);
+    assertThatThrownBy(() -> service.unregisterTable("cat", "ns", "tbl")).isSameAs(failure);
 
     verify(authorizer, never()).clearAuthorizationsForResource(any());
     verify(authorizer, never()).removeHierarchyChild(any(), any());
@@ -453,12 +445,12 @@ public class IcebergRestCatalogServiceTest {
   @Test
   public void configAdvertisesWritesOnlyWhenIcebergTableWritesAreEnabled() {
     when(serverProperties.isIcebergTableEnabled()).thenReturn(false);
-    ConfigResponse readOnly = service.config(java.util.Optional.of(ObjectName.of("catalog")));
+    ConfigResponse readOnly = service.config(java.util.Optional.of("catalog"));
     assertThat(readOnly.endpoints()).doesNotContain(Endpoint.V1_CREATE_TABLE);
     assertThat(readOnly.endpoints()).doesNotContain(Endpoint.V1_UPDATE_TABLE);
 
     when(serverProperties.isIcebergTableEnabled()).thenReturn(true);
-    ConfigResponse writable = service.config(java.util.Optional.of(ObjectName.of("catalog")));
+    ConfigResponse writable = service.config(java.util.Optional.of("catalog"));
     assertThat(writable.endpoints()).contains(Endpoint.V1_CREATE_TABLE, Endpoint.V1_UPDATE_TABLE);
   }
 
@@ -469,10 +461,7 @@ public class IcebergRestCatalogServiceTest {
     when(serverProperties.isIcebergTableEnabled()).thenReturn(icebergEnabled);
     when(serverProperties.isManagedTableEnabled()).thenReturn(managedEnabled);
     assertThat(
-            service
-                .config(Optional.of(ObjectName.of("catalog")))
-                .endpoints()
-                .contains(Endpoint.V1_REGISTER_TABLE))
+            service.config(Optional.of("catalog")).endpoints().contains(Endpoint.V1_REGISTER_TABLE))
         .isEqualTo(icebergEnabled && managedEnabled);
   }
 
@@ -480,7 +469,7 @@ public class IcebergRestCatalogServiceTest {
   public void configAdvertisesLoadCredentials() {
     // A client only looks for a refresh endpoint if the catalog says it serves this one.
     when(serverProperties.isIcebergTableEnabled()).thenReturn(false);
-    assertThat(service.config(java.util.Optional.of(ObjectName.of("catalog"))).endpoints())
+    assertThat(service.config(java.util.Optional.of("catalog")).endpoints())
         .contains(Endpoint.V1_TABLE_CREDENTIALS);
   }
 
@@ -501,8 +490,7 @@ public class IcebergRestCatalogServiceTest {
     when(tableConfigService.getTableConfig(any(), any(), any()))
         .thenReturn(Map.of(S3FileIOProperties.ACCESS_KEY_ID, "AKIA"));
 
-    LoadCredentialsResponse response =
-        service.loadCredentials(ObjectName.of("cat"), ObjectName.of("ns"), ObjectName.of("tbl"));
+    LoadCredentialsResponse response = service.loadCredentials("cat", "ns", "tbl");
 
     assertThat(response.credentials())
         .singleElement()
@@ -539,7 +527,7 @@ public class IcebergRestCatalogServiceTest {
     when(tableConfigService.getTableConfig(any(), any(), any()))
         .thenReturn(Map.of(S3FileIOProperties.ACCESS_KEY_ID, "AKIA"));
 
-    service.loadCredentials(ObjectName.of("cat"), ObjectName.of("ns"), ObjectName.of("tbl"));
+    service.loadCredentials("cat", "ns", "tbl");
 
     verify(tableConfigService).getTableConfig(any(), eq(READ_ONLY), any());
   }
@@ -576,10 +564,7 @@ public class IcebergRestCatalogServiceTest {
             principalId, SecurableType.SCHEMA, schemaId, Privileges.OWNER, Privileges.USE_SCHEMA))
         .thenReturn(true);
 
-    assertThatThrownBy(
-            () ->
-                service.loadCredentials(
-                    ObjectName.of("cat"), ObjectName.of("ns"), ObjectName.of("tbl")))
+    assertThatThrownBy(() -> service.loadCredentials("cat", "ns", "tbl"))
         .isInstanceOfSatisfying(
             BaseException.class,
             error -> assertThat(error.getErrorCode()).isEqualTo(ErrorCode.PERMISSION_DENIED));
@@ -591,11 +576,7 @@ public class IcebergRestCatalogServiceTest {
         new BaseException(ErrorCode.UNAVAILABLE, "Authorization service is unavailable");
     when(authorizer.authorizeAny(any(), any(), any(), any(Privileges[].class)))
         .thenThrow(unavailable);
-    assertThatThrownBy(
-            () ->
-                service.loadCredentials(
-                    ObjectName.of("cat"), ObjectName.of("ns"), ObjectName.of("tbl")))
-        .isSameAs(unavailable);
+    assertThatThrownBy(() -> service.loadCredentials("cat", "ns", "tbl")).isSameAs(unavailable);
 
     verifyNoInteractions(tableConfigService);
     verify(authorizer, never()).refreshAuthorizations(anyLong());
@@ -613,11 +594,7 @@ public class IcebergRestCatalogServiceTest {
                 "file:///tmp/table"));
     when(tableConfigService.getTableConfig(any(), any(), any())).thenReturn(Map.of());
 
-    assertThat(
-            service
-                .loadCredentials(ObjectName.of("cat"), ObjectName.of("ns"), ObjectName.of("tbl"))
-                .credentials())
-        .isEmpty();
+    assertThat(service.loadCredentials("cat", "ns", "tbl").credentials()).isEmpty();
   }
 
   @Test
@@ -627,10 +604,7 @@ public class IcebergRestCatalogServiceTest {
             new TableRepository.IcebergTableState(
                 UUID.randomUUID(), DataSourceFormat.ICEBERG, null, null));
 
-    assertThatThrownBy(
-            () ->
-                service.loadCredentials(
-                    ObjectName.of("cat"), ObjectName.of("ns"), ObjectName.of("tbl")))
+    assertThatThrownBy(() -> service.loadCredentials("cat", "ns", "tbl"))
         .isInstanceOf(NoSuchTableException.class)
         .hasMessageContaining("ns.tbl");
   }
@@ -708,13 +682,7 @@ public class IcebergRestCatalogServiceTest {
     BaseException exists = new BaseException(ErrorCode.TABLE_ALREADY_EXISTS, "exists");
     when(tableRepository.createTableForIceberg(any(), any())).thenThrow(exists);
 
-    assertThatThrownBy(
-            () ->
-                service.updateTable(
-                    ObjectName.of("cat"),
-                    ObjectName.of("ns"),
-                    ObjectName.of("tbl"),
-                    stagedCreateCommit()))
+    assertThatThrownBy(() -> service.updateTable("cat", "ns", "tbl", stagedCreateCommit()))
         .isInstanceOf(CommitFailedException.class)
         .hasMessage("Requirement failed: table already exists: ns.tbl");
     NormalizedURL written = writtenMetadataLocation();
@@ -727,13 +695,7 @@ public class IcebergRestCatalogServiceTest {
       RuntimeException failure) {
     when(tableRepository.createTableForIceberg(any(), any())).thenThrow(failure);
 
-    assertThatThrownBy(
-            () ->
-                service.updateTable(
-                    ObjectName.of("cat"),
-                    ObjectName.of("ns"),
-                    ObjectName.of("tbl"),
-                    stagedCreateCommit()))
+    assertThatThrownBy(() -> service.updateTable("cat", "ns", "tbl", stagedCreateCommit()))
         .isSameAs(failure);
     assertThat(writtenMetadataLocation().toString()).startsWith(TABLE_LOCATION + "/metadata/");
     verify(metadataService, never()).deleteTableMetadata(any(), any());
@@ -763,10 +725,7 @@ public class IcebergRestCatalogServiceTest {
                 new MetadataUpdate.AddSchema(withTimeColumn),
                 new MetadataUpdate.SetCurrentSchema(-1)));
 
-    assertThatThrownBy(
-            () ->
-                service.updateTable(
-                    ObjectName.of("cat"), ObjectName.of("ns"), ObjectName.of("tbl"), request))
+    assertThatThrownBy(() -> service.updateTable("cat", "ns", "tbl", request))
         .isInstanceOf(BadRequestException.class)
         .hasMessage("Iceberg type TIME is not supported by Unity Catalog");
     verify(metadataService, never()).writeTableMetadata(any(), any(), any());
@@ -800,10 +759,7 @@ public class IcebergRestCatalogServiceTest {
 
     ErrorResponse error =
         icebergErrorResponse(
-            catchThrowable(
-                () ->
-                    service.updateTable(
-                        ObjectName.of("cat"), ObjectName.of("ns"), ObjectName.of("tbl"), request)));
+            catchThrowable(() -> service.updateTable("cat", "ns", "tbl", request)));
 
     assertThat(error.code()).isEqualTo(409);
     assertThat(error.type()).isEqualTo("CommitFailedException");
@@ -846,10 +802,7 @@ public class IcebergRestCatalogServiceTest {
 
     ErrorResponse error =
         icebergErrorResponse(
-            catchThrowable(
-                () ->
-                    service.updateTable(
-                        ObjectName.of("cat"), ObjectName.of("ns"), ObjectName.of("tbl"), request)));
+            catchThrowable(() -> service.updateTable("cat", "ns", "tbl", request)));
 
     assertThat(error.code()).isEqualTo(400);
     assertThat(error.type()).isEqualTo("BadRequestException");
@@ -885,10 +838,7 @@ public class IcebergRestCatalogServiceTest {
 
     ErrorResponse error =
         icebergErrorResponse(
-            catchThrowable(
-                () ->
-                    service.updateTable(
-                        ObjectName.of("cat"), ObjectName.of("ns"), ObjectName.of("tbl"), request)));
+            catchThrowable(() -> service.updateTable("cat", "ns", "tbl", request)));
 
     assertThat(error.code()).isEqualTo(400);
     assertThat(error.type()).isEqualTo("BadRequestException");
@@ -926,9 +876,7 @@ public class IcebergRestCatalogServiceTest {
     CreateTableRequest request = stage ? builder.stageCreate().build() : builder.build();
 
     ErrorResponse error =
-        icebergErrorResponse(
-            catchThrowable(
-                () -> service.createTable(ObjectName.of("cat"), ObjectName.of("ns"), request)));
+        icebergErrorResponse(catchThrowable(() -> service.createTable("cat", "ns", request)));
 
     assertThat(error.code()).isEqualTo(400);
     assertThat(error.type()).isEqualTo("BadRequestException");
@@ -954,8 +902,7 @@ public class IcebergRestCatalogServiceTest {
             .stageCreate()
             .build();
 
-    TableMetadata staged =
-        service.createTable(ObjectName.of("cat"), ObjectName.of("ns"), request).tableMetadata();
+    TableMetadata staged = service.createTable("cat", "ns", request).tableMetadata();
 
     assertThat(staged.location()).isEqualTo(stagingLocation);
     assertThat(staged.properties()).containsEntry("k", "v");
@@ -979,13 +926,7 @@ public class IcebergRestCatalogServiceTest {
     ErrorResponse error =
         icebergErrorResponse(
             catchThrowable(
-                () ->
-                    service.loadTable(
-                        ObjectName.of("cat"),
-                        ObjectName.of("ns"),
-                        ObjectName.of("tbl"),
-                        Optional.empty(),
-                        Optional.empty())));
+                () -> service.loadTable("cat", "ns", "tbl", Optional.empty(), Optional.empty())));
 
     assertThat(error.code()).isEqualTo(500);
   }
@@ -1003,10 +944,7 @@ public class IcebergRestCatalogServiceTest {
 
     ErrorResponse error =
         icebergErrorResponse(
-            catchThrowable(
-                () ->
-                    service.updateTable(
-                        ObjectName.of("cat"), ObjectName.of("ns"), ObjectName.of("tbl"), request)));
+            catchThrowable(() -> service.updateTable("cat", "ns", "tbl", request)));
 
     assertThat(error.code()).isEqualTo(500);
     verifyNothingWritten();
@@ -1028,10 +966,7 @@ public class IcebergRestCatalogServiceTest {
 
     ErrorResponse error =
         icebergErrorResponse(
-            catchThrowable(
-                () ->
-                    service.updateTable(
-                        ObjectName.of("cat"), ObjectName.of("ns"), ObjectName.of("tbl"), request)));
+            catchThrowable(() -> service.updateTable("cat", "ns", "tbl", request)));
 
     assertThat(error.code()).isEqualTo(500);
     assertThat(error.type()).isEqualTo("ServiceFailureException");
@@ -1052,10 +987,7 @@ public class IcebergRestCatalogServiceTest {
 
     ErrorResponse error =
         icebergErrorResponse(
-            catchThrowable(
-                () ->
-                    service.updateTable(
-                        ObjectName.of("cat"), ObjectName.of("ns"), ObjectName.of("tbl"), request)));
+            catchThrowable(() -> service.updateTable("cat", "ns", "tbl", request)));
 
     assertThat(error.code()).isEqualTo(400);
     assertThat(error.type()).isEqualTo("BadRequestException");
@@ -1077,10 +1009,7 @@ public class IcebergRestCatalogServiceTest {
 
     ErrorResponse error =
         icebergErrorResponse(
-            catchThrowable(
-                () ->
-                    service.updateTable(
-                        ObjectName.of("cat"), ObjectName.of("ns"), ObjectName.of("tbl"), request)));
+            catchThrowable(() -> service.updateTable("cat", "ns", "tbl", request)));
 
     assertThat(error.code()).isEqualTo(400);
     assertThat(error.type()).isEqualTo("BadRequestException");
@@ -1224,11 +1153,7 @@ public class IcebergRestCatalogServiceTest {
             newTable(DELETE_AFTER_COMMIT_KEEPING_ONE), first, TrackingFileIO::new);
     String current = commitProperty(inMemory, "1");
 
-    inMemory.updateTable(
-        ObjectName.of("cat"),
-        ObjectName.of("ns"),
-        ObjectName.of("tbl"),
-        new UpdateTableRequest(List.of(), List.of()));
+    inMemory.updateTable("cat", "ns", "tbl", new UpdateTableRequest(List.of(), List.of()));
 
     assertThat(metadataPointer.get()).isEqualTo(current);
     assertThat(Stream.of(first, current).map(IN_MEMORY::fileExists).toList())
@@ -1469,9 +1394,9 @@ public class IcebergRestCatalogServiceTest {
   private String commitProperties(
       IcebergRestCatalogService icebergService, Map<String, String> properties) {
     icebergService.updateTable(
-        ObjectName.of("cat"),
-        ObjectName.of("ns"),
-        ObjectName.of("tbl"),
+        "cat",
+        "ns",
+        "tbl",
         new UpdateTableRequest(List.of(), List.of(new MetadataUpdate.SetProperties(properties))));
     return metadataPointer.get();
   }
@@ -1553,11 +1478,7 @@ public class IcebergRestCatalogServiceTest {
             List.of(new UpdateRequirement.AssertTableUUID(base.uuid())),
             List.of(new MetadataUpdate.SetProperties(Map.of("k", "v"))));
 
-    assertThatThrownBy(
-            () ->
-                service.updateTable(
-                    ObjectName.of("cat"), ObjectName.of("ns"), ObjectName.of("tbl"), request))
-        .isSameAs(failure);
+    assertThatThrownBy(() -> service.updateTable("cat", "ns", "tbl", request)).isSameAs(failure);
     return writtenMetadataLocation();
   }
 
@@ -1574,9 +1495,7 @@ public class IcebergRestCatalogServiceTest {
             .withLocation(TABLE_LOCATION)
             .build();
 
-    assertThatThrownBy(
-            () -> service.createTable(ObjectName.of("cat"), ObjectName.of("ns"), request))
-        .isSameAs(failure);
+    assertThatThrownBy(() -> service.createTable("cat", "ns", request)).isSameAs(failure);
     return writtenMetadataLocation();
   }
 
