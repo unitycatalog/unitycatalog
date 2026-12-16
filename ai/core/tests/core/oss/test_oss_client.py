@@ -3,6 +3,7 @@ import datetime
 import decimal
 import gc
 import importlib.util
+import inspect
 import json
 import logging
 import multiprocessing
@@ -3481,6 +3482,31 @@ async def test_multiline_string_literal_survives_get_function_as_callable(
     fetched = offline_uc_client.get_function_as_callable(f"{CATALOG}.{SCHEMA}.{func.__name__}")
 
     assert fetched(**params) == expected
+
+
+def read_size(path: str) -> int:
+    r"""
+    Reads a file under C:\Users\me.
+
+    Args:
+        path: a path such as D:\data\new.csv
+    """
+    return len(path)
+
+
+@pytest.mark.asyncio
+async def test_backslash_in_descriptions_survives_get_function_as_callable(offline_uc_client):
+    store_created_functions(offline_uc_client)
+    offline_uc_client.create_python_function(func=read_size, catalog=CATALOG, schema=SCHEMA)
+
+    fetched = offline_uc_client.get_function_as_callable(f"{CATALOG}.{SCHEMA}.read_size")
+
+    assert fetched(path="abc") == 3
+    assert inspect.getdoc(fetched) == (
+        "Reads a file under C:\\Users\\me.\n\n"
+        "Args:\n    path: a path such as D:\\data\\new.csv\n\n"
+        "Returns:\n    int"
+    )
 
 
 @pytest.mark.asyncio

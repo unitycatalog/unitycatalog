@@ -20,6 +20,7 @@ from unitycatalog.ai.core.utils.function_processing_utils import (
     param_info_to_pydantic_type,
     process_function_names,
     process_function_parameter_defaults,
+    to_tool_call_parameters,
     uc_type_json_to_pydantic_type,
 )
 from unitycatalog.ai.core.utils.type_utils import (
@@ -1168,3 +1169,14 @@ def test_process_function_names_wildcard_skips_functions_without_a_tool(inaccess
     )
 
     assert tools_dict == expected
+
+
+def test_to_tool_call_parameters_encodes_nested_bytearray_and_rejects_cycles():
+    assert to_tool_call_parameters(
+        {"a": [bytearray(b"\xff\x00")], "b": {"k": bytearray(b"hi")}}
+    ) == {"a": ["/wA="], "b": {"k": "aGk="}}
+
+    circular = [b"hi"]
+    circular.append(circular)
+    with pytest.raises(ValueError, match="Circular reference detected"):
+        to_tool_call_parameters({"x": circular})

@@ -493,6 +493,80 @@ def test_function_definition_lets_strict_null_default_param_be_null():
     assert {"type": "null"} in function["parameters"]["properties"]["nick"]["anyOf"]
 
 
+def object_schemas(schema):
+    if isinstance(schema, dict):
+        if schema.get("type") == "object":
+            yield schema
+        for value in schema.values():
+            yield from object_schemas(value)
+    elif isinstance(schema, list):
+        for value in schema:
+            yield from object_schemas(value)
+
+
+@pytest.mark.parametrize(
+    ("type_text", "type_json", "strict"),
+    [
+        (
+            "map<string,bigint>",
+            {"type": "map", "keyType": "string", "valueType": "long", "valueContainsNull": True},
+            False,
+        ),
+        (
+            "array<map<string,string>>",
+            {
+                "type": "array",
+                "elementType": {
+                    "type": "map",
+                    "keyType": "string",
+                    "valueType": "string",
+                    "valueContainsNull": False,
+                },
+                "containsNull": True,
+            },
+            False,
+        ),
+        (
+            "struct<a:string>",
+            {
+                "type": "struct",
+                "fields": [{"name": "a", "type": "string", "nullable": True, "metadata": {}}],
+            },
+            False,
+        ),
+        ("date", "date", False),
+        (
+            "array<bigint>",
+            {"type": "array", "elementType": "long", "containsNull": True},
+            True,
+        ),
+        ("string", "string", True),
+    ],
+)
+def test_function_definition_is_strict_only_for_supported_parameter_types(
+    type_text, type_json, strict
+):
+    client = get_client()
+    with set_default_client(client):
+        function_info = generate_function_info_with_params({"x": (type_text, type_json)})
+
+        with mock.patch(
+            "unitycatalog.ai.core.databricks.DatabricksFunctionClient.get_function",
+            return_value=function_info,
+        ):
+            function_definition = UCFunctionToolkit.uc_function_to_openai_function_definition(
+                function_name=function_info.full_name
+            )
+
+    function = function_definition["function"]
+    assert function["strict"] is strict
+    if strict:
+        assert all(
+            schema.get("additionalProperties") is False
+            for schema in object_schemas(function["parameters"])
+        )
+
+
 @pytest.mark.parametrize(
     "filter_accessible_functions",
     [True, False],

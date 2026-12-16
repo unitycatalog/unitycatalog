@@ -1253,7 +1253,8 @@ def _reconstruct_docstring(function_info: "FunctionInfo", max_width: int = 100) 
         return ""
 
     indented_doc = "\n".join(PRIMARY_INDENT + line for line in doc_lines)
-    return f'    """\n{indented_doc}\n    """\n'
+    escaped_doc = indented_doc.replace("\\", "\\\\").replace('"""', '\\"\\"\\"')
+    return f'    """\n{escaped_doc}\n    """\n'
 
 
 def _parse_routine_definition(routine_definition: str) -> str:
