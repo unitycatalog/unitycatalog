@@ -1,0 +1,12 @@
++ column uc_tags.create_time type=timestamp size=26 nullable=NO default=null
++ column uc_tags.id type=uuid size=16 nullable=NO default=null
++ column uc_tags.securable_id type=uuid size=16 nullable=NO default=null
++ column uc_tags.securable_type type=character varying size=32 nullable=NO default=null
++ column uc_tags.source type=character varying size=32 nullable=NO default=null
++ column uc_tags.tag_key type=character varying size=256 nullable=NO default=null
++ column uc_tags.tag_value type=character varying size=256 nullable=YES default=null
++ index uc_tags.primary_key_* unique=true column=id#1
++ index uc_tags.uq_tags_securable_key_index_* unique=true column=securable_id#1
++ index uc_tags.uq_tags_securable_key_index_* unique=true column=tag_key#2
++ pk uc_tags.id#1
++ table uc_tags

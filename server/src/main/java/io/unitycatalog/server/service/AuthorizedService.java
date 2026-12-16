@@ -61,13 +61,48 @@ public abstract class AuthorizedService {
 
   protected boolean canTransferOwnerTo(String newOwner) {
     return newOwner == null
-        || !serverProperties.isAuthorizationEnabled()
         || newOwner.equals(IdentityUtils.findPrincipalEmailAddress())
+        || isMetastoreAdmin();
+  }
+
+  /**
+   * Whether the caller is a metastore admin, meaning OWNER on the metastore. True when
+   * authorization is disabled. The answer is computed once per request and recorded on it, so the
+   * repositories the handler calls read the same answer.
+   */
+  protected boolean isMetastoreAdmin() {
+    ServiceRequestContext ctx = ServiceRequestContext.currentOrNull();
+    Boolean recorded = ctx == null ? null : ctx.attr(IdentityUtils.METASTORE_ADMIN_ATTR);
+    if (recorded != null) {
+      return recorded;
+    }
+    boolean admin =
+        !serverProperties.isAuthorizationEnabled()
+            || accessEvaluator.evaluate(
+                userRepository.findPrincipalId(),
+                "#authorize(#principal, #metastore, OWNER)",
+                Map.of(SecurableType.METASTORE, metastoreRepository.getMetastoreId()),
+                Map.of(),
+                IdentityUtils.requestOperationStart());
+    if (ctx != null) {
+      ctx.setAttr(IdentityUtils.METASTORE_ADMIN_ATTR, admin);
+    }
+    return admin;
+  }
+
+  /** Whether the caller may manage pages in an already-visible domain. */
+  protected boolean canManageDomainPages(UUID domainId) {
+    return isMetastoreAdmin()
         || accessEvaluator.evaluate(
             userRepository.findPrincipalId(),
-            "#authorize(#principal, #metastore, OWNER)",
-            Map.of(SecurableType.METASTORE, metastoreRepository.getMetastoreId()),
-            Map.of());
+            "#authorize(#principal, #domain, MODIFY) || #authorize(#principal, #domain, MANAGE)",
+            Map.of(SecurableType.DOMAIN, domainId),
+            Map.of(),
+            IdentityUtils.requestOperationStart());
+  }
+
+  protected UUID getMetastoreId() {
+    return metastoreRepository.getMetastoreId();
   }
 
   /** Checks resources discovered by the handler after the request decorator has run. */
