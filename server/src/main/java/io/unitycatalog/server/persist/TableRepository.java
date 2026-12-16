@@ -1191,7 +1191,8 @@ public class TableRepository {
               StagingTableDAO stagingTableDAO =
                   repositories
                       .getStagingTableRepository()
-                      .commitStagingTable(session, callerId, storageLocation);
+                      .commitStagingTable(
+                          session, callerId, storageLocation, schemaId, createTable.getName());
               tableUUID = stagingTableDAO.getId();
             }
             if (createTable.getDataSourceFormat() == DataSourceFormat.DELTA) {
