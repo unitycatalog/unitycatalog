@@ -110,6 +110,38 @@ def _without_schema_titles(schema):
             },
             id="nested-arrays-and-maps",
         ),
+        pytest.param(
+            "array<struct<m:map<string,variant>>>",
+            {
+                **STRUCT_ARRAY,
+                "elementType": {
+                    "type": "struct",
+                    "fields": [
+                        {
+                            "name": "m",
+                            "type": {
+                                "type": "map",
+                                "keyType": "string",
+                                "valueType": "variant",
+                                "valueContainsNull": False,
+                            },
+                            "nullable": False,
+                            "metadata": {},
+                        }
+                    ],
+                },
+            },
+            False,
+            {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "properties": {"m": {"type": "object", "additionalProperties": True}},
+                    "required": ["m"],
+                },
+            },
+            id="struct-with-variant-map",
+        ),
     ],
 )
 def test_tool_inlines_struct_definitions(

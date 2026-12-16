@@ -59,6 +59,7 @@ import io.unitycatalog.server.persist.utils.FileOperations;
 import io.unitycatalog.server.persist.utils.LocalStorageLocationValidator;
 import io.unitycatalog.server.persist.utils.PagedListingHelper;
 import io.unitycatalog.server.service.credential.CredentialContext;
+import io.unitycatalog.server.service.credential.StorageLimits;
 import io.unitycatalog.server.service.iceberg.IcebergCommitLocationExtractor;
 import io.unitycatalog.server.service.iceberg.IcebergCommitTableTypeExtractor;
 import io.unitycatalog.server.service.iceberg.IcebergCreateTableTypeExtractor;
@@ -578,7 +579,8 @@ public class IcebergRestCatalogService extends AuthorizedService implements Regi
               new CreateStagingTable()
                   .name(request.name())
                   .catalogName(catalog)
-                  .schemaName(namespace));
+                  .schemaName(namespace),
+              StorageLimits.Extent.ICEBERG_TABLE);
       initializeHierarchicalAuthorization(
           stagingTable.getId(), schemaRepository.getSchemaIdOrThrow(catalog, namespace).toString());
       tableType = TableType.MANAGED;
@@ -589,6 +591,7 @@ public class IcebergRestCatalogService extends AuthorizedService implements Regi
       // Validate before the server creates a directory or writes metadata there.
       LocalStorageLocationValidator.validateLocalLocation(
           location, serverProperties, externalLocationUtils);
+      tableRepository.validateExternalTableLocation(location, DataSourceFormat.ICEBERG);
     }
     // The first build validated everything but the location, which setLocation only records.
     TableMetadata tableMetadata =
@@ -1048,8 +1051,10 @@ public class IcebergRestCatalogService extends AuthorizedService implements Regi
       // metadata.
       stagingTableRepository.requireOwnedStagingTable(NormalizedURL.from(tableMetadata.location()));
     } else {
+      NormalizedURL location = NormalizedURL.from(tableMetadata.location());
       LocalStorageLocationValidator.validateLocalLocation(
-          NormalizedURL.from(tableMetadata.location()), serverProperties, externalLocationUtils);
+          location, serverProperties, externalLocationUtils);
+      tableRepository.validateExternalTableLocation(location, DataSourceFormat.ICEBERG);
     }
     return finalizeIcebergTableCreation(catalog, namespace, table, tableType, tableMetadata, true);
   }

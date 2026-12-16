@@ -149,6 +149,17 @@ public class ValidationUtils {
   }
 
   /**
+   * Checks that {@code value} is neither null nor empty. Otherwise, throws a BaseException with
+   * INVALID_ARGUMENT error code and the specified message.
+   *
+   * @return {@code value}, guaranteed non-null and non-empty
+   */
+  public static String checkNotEmpty(String value, String message) {
+    checkArgument(value != null && !value.isEmpty(), message);
+    return value;
+  }
+
+  /**
    * Splits a dotted full name into exactly {@code expectedParts} non-empty parts. Throws {@code
    * INVALID_ARGUMENT} with {@code errorMessage} otherwise, including when any part is empty (such
    * as {@code a..b} or a trailing dot).
