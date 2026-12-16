@@ -56,10 +56,17 @@ def _encode_tzinfo(tz):
         name = None if tz.tzname(None) == datetime.timezone(offset).tzname(None) else tz.tzname(None)
         return {"kind": "offset", "seconds": offset.days * 86400 + offset.seconds,
                 "microseconds": offset.microseconds, "name": name}
-    if isinstance(tz, zoneinfo.ZoneInfo) and tz.key is not None:
+    if isinstance(tz, zoneinfo.ZoneInfo) and tz.key is not None and _is_keyed_zone(tz):
         return {"kind": "zone", "key": tz.key}
     raise TypeError(f"Cannot return a datetime with time zone {tz!r}; only datetime.timezone and "
-                    "ZoneInfo with a key are supported")
+                    "ZoneInfo(key) are supported")
+
+def _is_keyed_zone(tz):
+    # A zone built by from_file or no_cache can share a key with different rules.
+    try:
+        return zoneinfo.ZoneInfo(tz.key) is tz
+    except zoneinfo.ZoneInfoNotFoundError:
+        return False
 
 def prepare_result(value, active=()):
     if isinstance(value, datetime.datetime):

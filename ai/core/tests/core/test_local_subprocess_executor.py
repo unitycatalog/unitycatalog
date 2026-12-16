@@ -694,6 +694,15 @@ def test_zoneinfo_datetimes_keep_their_rules(key):
         "import datetime\n    class Tz(datetime.tzinfo):\n"
         "        def utcoffset(self, dt):\n            return datetime.timedelta(0)\n"
         "    return datetime.datetime(2024, 1, 2, tzinfo=Tz())",
+    ]
+    + [
+        # A zone loaded from a file is not the zone the caller would load for the same key.
+        "import datetime, io, struct, zoneinfo\n"
+        "    data = (b'TZif' + bytes(16) + struct.pack('>6l', 0, 0, 0, 0, 1, 4)\n"
+        "            + struct.pack('>lBB', 3600, 0, 0) + b'XYZ\\0')\n"
+        f"    tz = zoneinfo.ZoneInfo.from_file(io.BytesIO(data), key={key})\n"
+        "    return datetime.datetime(2024, 1, 2, tzinfo=tz)"
+        for key in ("'UTC'", "'No/Such_Zone'", "None")
     ],
 )
 def test_unencodable_results_fail_the_call(body):
