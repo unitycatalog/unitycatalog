@@ -23,10 +23,15 @@ import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 import java.util.UUID;
+import java.util.concurrent.CompletableFuture;
+import java.util.stream.Stream;
 import org.hibernate.Session;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 /** Embedded OpenSharing on a UC server with authorization on, driven over HTTP. */
 public class OpenSharingEmbeddedTest extends BaseAuthCRUDTest {
@@ -286,24 +291,27 @@ public class OpenSharingEmbeddedTest extends BaseAuthCRUDTest {
     expectDenied(alice, HttpMethod.PATCH, path, COMMENT);
   }
 
-  @Test
-  public void transferWaitsForTheOneBeforeItAndReplacesItsOwner() throws Exception {
+  @ParameterizedTest
+  @ValueSource(booleans = {false, true})
+  public void transferWaitsForTheOneBeforeItAndReplacesItsOwner(boolean backToAlice)
+      throws Exception {
     // CREATE SHARE on the metastore lets alice create a share.
     grant("metastore", "metastore", "CREATE SHARE");
     // Alice creates her share.
-    UUID shareId =
-        UUID.fromString(
-            expect(201, alice, HttpMethod.POST, PROVIDER + "/shares", share("alice_share"))
-                .path("id")
-                .asText());
+    JsonNode created =
+        expect(201, alice, HttpMethod.POST, PROVIDER + "/shares", share("alice_share"));
+    UUID shareId = UUID.fromString(created.path("id").asText());
+    String aliceId = created.path("ownerId").asText();
     String bob = createEnabledUserReturningId("bob@example.com");
-    String bobToken = securityContext.createAccessToken("bob@example.com", Duration.ofHours(1));
     String carol = createEnabledUserReturningId("carol@example.com");
-    String carolToken = securityContext.createAccessToken("carol@example.com", Duration.ofHours(1));
+    Map<String, String> tokens =
+        Map.of(aliceId, alice, bob, token("bob@example.com"), carol, token("carol@example.com"));
+    String newOwner = backToAlice ? aliceId : carol;
     String path = PROVIDER + "/shares/alice_share";
 
-    // A transfer to bob that hasn't committed holds the share's row. The transfer to carol reads
-    // alice as the owner, waits for the row, and then replaces bob, the owner it finds.
+    // A transfer to bob that hasn't committed holds the share's row. The admin's transfer waits
+    // for the row and then replaces bob, the owner it finds: also when it gives the share back
+    // to alice, its owner when the transfer arrived.
     JsonNode transferred =
         runBlockedByHeldWrite(
             session -> {
@@ -316,13 +324,46 @@ public class OpenSharingEmbeddedTest extends BaseAuthCRUDTest {
               assertThat(moved).isEqualTo(1);
               JCasbinAuthorizer.replaceOwner(session, shareId, UUID.fromString(bob));
             },
-            () -> expect(200, admin, HttpMethod.PATCH, path, transfer(carol)));
+            () -> expect(200, admin, HttpMethod.PATCH, path, transfer(newOwner)));
 
-    assertThat(transferred.path("ownerId").asText()).isEqualTo(carol);
-    assertThat(authorizerRecords(shareId.toString())).containsExactly(carol + " OWNER");
-    expect(200, carolToken, HttpMethod.PATCH, path, COMMENT);
-    for (String token : List.of(alice, bobToken)) {
-      expectDenied(token, HttpMethod.PATCH, path, COMMENT);
+    assertThat(transferred.path("ownerId").asText()).isEqualTo(newOwner);
+    expectOwner(shareId.toString(), path, newOwner, tokens);
+  }
+
+  @Test
+  public void concurrentTransfersLeaveBothSidesWithTheSameOwner() throws IOException {
+    // CREATE SHARE on the metastore lets alice create a share.
+    grant("metastore", "metastore", "CREATE SHARE");
+    // Alice creates her share.
+    JsonNode created =
+        expect(201, alice, HttpMethod.POST, PROVIDER + "/shares", share("alice_share"));
+    String shareId = created.path("id").asText();
+    String bob = createEnabledUserReturningId("bob@example.com");
+    String carol = createEnabledUserReturningId("carol@example.com");
+    Map<String, String> tokens =
+        Map.of(
+            created.path("ownerId").asText(),
+            alice,
+            bob,
+            token("bob@example.com"),
+            carol,
+            token("carol@example.com"));
+    String path = PROVIDER + "/shares/alice_share";
+
+    for (int round = 0; round < 20; round++) {
+      // Admin transfers the share to bob and to carol at the same time.
+      List<CompletableFuture<AggregatedHttpResponse>> transfers =
+          Stream.of(bob, carol)
+              .map(owner -> send(admin, HttpMethod.PATCH, path, transfer(owner)))
+              .toList();
+      for (CompletableFuture<AggregatedHttpResponse> transfer : transfers) {
+        AggregatedHttpResponse response = transfer.join();
+        assertThat(response.status().code()).as(response.contentUtf8()).isEqualTo(200);
+      }
+      // Whichever transfer ran last, both sides name its owner.
+      String owner = expect(200, admin, HttpMethod.GET, path, null).path("ownerId").asText();
+      assertThat(owner).as("round %s", round).isIn(bob, carol);
+      expectOwner(shareId, path, owner, tokens);
     }
   }
 
@@ -392,6 +433,28 @@ public class OpenSharingEmbeddedTest extends BaseAuthCRUDTest {
 
   private static String transfer(Object ownerId) {
     return "{\"ownerId\": \"" + ownerId + "\"}";
+  }
+
+  private String token(String email) {
+    return securityContext.createAccessToken(email, Duration.ofHours(1));
+  }
+
+  /**
+   * Expects OpenSharing and UC's authorizer to both name {@code owner} as the share's owner, so
+   * that of the users in {@code tokens}, keyed by id, only the owner can change the share.
+   */
+  private void expectOwner(String shareId, String path, String owner, Map<String, String> tokens) {
+    assertThat(expect(200, admin, HttpMethod.GET, path, null).path("ownerId").asText())
+        .isEqualTo(owner);
+    assertThat(authorizerRecords(shareId)).containsExactly(owner + " OWNER");
+    tokens.forEach(
+        (id, token) -> {
+          if (id.equals(owner)) {
+            expect(200, token, HttpMethod.PATCH, path, COMMENT);
+          } else {
+            expectDenied(token, HttpMethod.PATCH, path, COMMENT);
+          }
+        });
   }
 
   /** Creates an ENABLED user and returns the id UC assigned it. */
@@ -468,15 +531,21 @@ public class OpenSharingEmbeddedTest extends BaseAuthCRUDTest {
   }
 
   private AggregatedHttpResponse call(String token, HttpMethod method, String path, String body) {
+    return send(token, method, path, body).join();
+  }
+
+  /** Sends a request without waiting for its response. */
+  private CompletableFuture<AggregatedHttpResponse> send(
+      String token, HttpMethod method, String path, String body) {
     RequestHeadersBuilder headers = RequestHeaders.builder(method, path);
     if (token != null) {
       headers.add(HttpHeaderNames.AUTHORIZATION, "Bearer " + token);
     }
     if (body == null) {
-      return client.execute(headers.build()).aggregate().join();
+      return client.execute(headers.build()).aggregate();
     }
     headers.contentType(MediaType.JSON);
-    return client.execute(headers.build(), HttpData.ofUtf8(body)).aggregate().join();
+    return client.execute(headers.build(), HttpData.ofUtf8(body)).aggregate();
   }
 
   private static List<String> names(JsonNode page) {

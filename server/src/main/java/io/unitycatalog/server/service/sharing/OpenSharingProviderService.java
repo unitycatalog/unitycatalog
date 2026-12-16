@@ -14,12 +14,14 @@ import com.linecorp.armeria.server.annotation.Patch;
 import com.linecorp.armeria.server.annotation.Post;
 import com.linecorp.armeria.server.annotation.ProducesJson;
 import com.linecorp.armeria.server.annotation.StatusCode;
+import io.opensharing.ObjectNames;
 import io.opensharing.auth.Ownership;
 import io.opensharing.auth.UserContext;
 import io.opensharing.http.ApiException;
 import io.opensharing.http.ListResponse;
 import io.opensharing.runtime.OpenSharing;
 import io.opensharing.share.CreateShareRequest;
+import io.opensharing.share.ShareEntity;
 import io.opensharing.share.ShareResponse;
 import io.opensharing.share.ShareService;
 import io.opensharing.share.UpdateShareRequest;
@@ -34,11 +36,12 @@ import io.unitycatalog.server.persist.MetastoreRepository;
 import io.unitycatalog.server.persist.OwnershipRepository;
 import io.unitycatalog.server.persist.Repositories;
 import io.unitycatalog.server.persist.model.Privileges;
-import io.unitycatalog.server.persist.utils.TransactionManager;
 import io.unitycatalog.server.service.AuthorizedService;
 import io.unitycatalog.server.service.RegisteredService;
 import io.unitycatalog.server.utils.IdentityUtils;
 import io.unitycatalog.server.utils.ServerProperties;
+import jakarta.persistence.EntityManager;
+import jakarta.persistence.LockModeType;
 import java.sql.Connection;
 import java.util.ArrayList;
 import java.util.List;
@@ -102,11 +105,14 @@ public final class OpenSharingProviderService extends AuthorizedService
   @AuthorizeExpression("#authorizeAny(#principal, #metastore, OWNER, CREATE_SHARE)")
   @AuthorizeResourceKey(METASTORE)
   public ShareResponse createShare(CreateShareRequest request) {
+    // Looked up before the transaction, which would otherwise hold its connection while the lookup
+    // takes others from the pool.
+    UserContext caller = user();
     ShareResponse created =
         transactions.inTransaction(
             false,
             session -> {
-              ShareResponse share = shares.create(user(), request);
+              ShareResponse share = shares.create(caller, request);
               ownership.initializeOwner(
                   session.unwrap(Session.class),
                   UUID.fromString(share.id()),
@@ -172,7 +178,11 @@ public final class OpenSharingProviderService extends AuthorizedService
             request.updates(),
             newOwner.getId());
     return transferOwnership(
-        newOwner, () -> shares.update(caller, share, transfer), ShareResponse::id);
+        newOwner,
+        ShareEntity.class,
+        share,
+        () -> shares.update(caller, share, transfer),
+        ShareResponse::id);
   }
 
   /**
@@ -243,32 +253,45 @@ public final class OpenSharingProviderService extends AuthorizedService
 
   /**
    * Runs OpenSharing's transfer and moves the OWNER record in UC's authorizer to the new owner in
-   * one transaction, then reloads the authorizer, as UC's own owner changes do. OpenSharing locks
-   * the object's row for the transfer, so transfers of one object take turns, and each replaces
-   * whichever owner the one before it left.
+   * one transaction, then reloads the authorizer, as UC's own owner changes do. The transaction
+   * starts by locking the object's row, so transfers of one object take turns, and each replaces
+   * whichever owner the one before it left, on both sides.
    *
+   * @param entity OpenSharing's entity of the object
+   * @param name the object's name
    * @param transfer OpenSharing's update, with the new owner's id
    * @param id the id of the object {@code transfer} returns
    */
-  private <T> T transferOwnership(User newOwner, Supplier<T> transfer, Function<T, String> id) {
+  private <T> T transferOwnership(
+      User newOwner, Class<?> entity, String name, Supplier<T> transfer, Function<T, String> id) {
     return updateWithOwnerReload(
         newOwner.getEmail(),
         commitAttempted ->
+            // UC's owner changes run at READ COMMITTED, where replacing the OWNER grants takes no
+            // gap locks on MySQL.
             transactions.inTransaction(
                 false,
+                Connection.TRANSACTION_READ_COMMITTED,
                 em -> {
-                  Session session = em.unwrap(Session.class);
-                  // UC's owner changes run at READ COMMITTED, where replacing the OWNER grants
-                  // takes no gap locks on MySQL.
-                  TransactionManager.setIsolationLevel(
-                      session, Connection.TRANSACTION_READ_COMMITTED);
+                  // OpenSharing reads the object before it locks the row. In one transaction it
+                  // would keep that read through the wait for the lock, and not write a new owner
+                  // that equals the owner it read, while the OWNER record here still moved.
+                  lock(em, entity, name);
                   T transferred = transfer.get();
                   ownership.updateOwner(
-                      session,
+                      em.unwrap(Session.class),
                       UUID.fromString(id.apply(transferred)),
                       newOwner.getEmail(),
                       commitAttempted);
                   return transferred;
                 }));
+  }
+
+  /** Locks the row of the object called {@code name}, when there is one, as OpenSharing does. */
+  private static void lock(EntityManager em, Class<?> entity, String name) {
+    em.createQuery("select e from " + entity.getSimpleName() + " e where e.name = :name", entity)
+        .setParameter("name", ObjectNames.normalize(name))
+        .setLockMode(LockModeType.PESSIMISTIC_WRITE)
+        .getResultList();
   }
 }
