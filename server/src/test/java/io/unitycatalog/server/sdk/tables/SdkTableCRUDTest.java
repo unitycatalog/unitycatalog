@@ -37,15 +37,13 @@ import io.unitycatalog.server.persist.dao.VolumeInfoDAO;
 import io.unitycatalog.server.sdk.catalog.SdkCatalogOperations;
 import io.unitycatalog.server.sdk.schema.SdkSchemaOperations;
 import io.unitycatalog.server.service.delta.DeltaConsts.TableProperties;
+import io.unitycatalog.server.testdatabase.TestDatabase;
 import io.unitycatalog.server.utils.TestUtils;
 import java.nio.file.Files;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.UUID;
-import java.util.concurrent.CompletableFuture;
-import java.util.concurrent.TimeUnit;
-import org.hibernate.LockMode;
 import org.hibernate.Session;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -484,28 +482,20 @@ public class SdkTableCRUDTest extends BaseTableCRUDTest {
                 .catalogName(TestUtils.CATALOG_NAME)
                 .schemaName(TestUtils.SCHEMA_NAME)
                 .name("committing"));
-    CompletableFuture<Void> delete;
-    try (Session session = hibernateConfigurator.getSessionFactory().openSession()) {
-      // Commit the staging table the way TableRepository.createTable does, holding its row lock.
-      session.beginTransaction();
-      StagingTableDAO row =
-          session.find(
-              StagingTableDAO.class, UUID.fromString(staging.getId()), LockMode.PESSIMISTIC_WRITE);
-      row.setStageCommitted(true);
-      session.flush();
-      delete =
-          CompletableFuture.runAsync(
-              () -> {
-                try {
-                  schemaOperations.deleteSchema(TestUtils.SCHEMA_FULL_NAME, Optional.of(true));
-                } catch (ApiException e) {
-                  throw new RuntimeException(e);
-                }
-              });
-      Thread.sleep(500);
-      session.getTransaction().commit();
-    }
-    delete.get(30, TimeUnit.SECONDS);
+    // Commit the staging table the way TableRepository.createTable does, holding its row lock
+    // until the schema delete waits for it.
+    runBlockedByHeldWrite(
+        held ->
+            TestDatabase.setColumn(
+                held,
+                StagingTableDAO.class,
+                UUID.fromString(staging.getId()),
+                "stageCommitted",
+                true),
+        () -> {
+          schemaOperations.deleteSchema(TestUtils.SCHEMA_FULL_NAME, Optional.of(true));
+          return null;
+        });
 
     assertThat(getStagingTable(staging.getId())).isNull();
     assertThat(getCleanupTask(staging.getId())).isNull();
