@@ -428,6 +428,26 @@ def test_generate_tool_call_messages_accepts_assistant_tool_call_message(
     assert result[2] == tool_result_message
 
 
+def test_generate_tool_call_messages_accepts_custom_tool_calls_without_content(
+    mock_message_single_tool, mock_client, dummy_history
+):
+    function_call = {
+        "id": "call_1",
+        "type": "function",
+        "function": {"name": "tool", "arguments": "{}"},
+    }
+    custom_call = {"id": "call_2", "type": "custom", "custom": {"name": "fmt", "input": "hi"}}
+    history_row = {"role": "assistant", "tool_calls": [function_call, custom_call]}
+
+    result = generate_tool_call_messages(
+        response=mock_message_single_tool,
+        conversation_history=[dummy_history, history_row],
+        client=mock_client,
+    )
+
+    assert result[1] == {**history_row, "content": None}
+
+
 @pytest.mark.parametrize(
     "conversation_history",
     [
@@ -442,6 +462,7 @@ def test_generate_tool_call_messages_accepts_assistant_tool_call_message(
         {"role": "assistant", "tool_calls": [None]},
         {"role": "assistant", "tool_calls": [{}]},
         {"role": "assistant", "tool_calls": [{"id": "call_1", "function": {}}]},
+        {"role": "assistant", "tool_calls": [{"id": "call_1", "type": "custom", "custom": {}}]},
         {
             "role": "assistant",
             "tool_calls": [{"id": "call_1", "type": "function", "function": {"name": "tool"}}],

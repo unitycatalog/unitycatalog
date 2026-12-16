@@ -10,19 +10,20 @@ from unitycatalog.ai.core.utils.function_processing_utils import (
     construct_original_function_name,
 )
 
+# The text fields of each OpenAI tool call type: a function call, or a custom tool call.
+_TOOL_CALL_FIELDS = {"function": ("name", "arguments"), "custom": ("name", "input")}
+
 
 def _is_tool_call(tool_call: Any) -> bool:
-    """Whether tool_call has the shape of an OpenAI-style function tool call."""
+    """Whether tool_call has the shape of an OpenAI function or custom tool call."""
     if isinstance(tool_call, ChatCompletionMessageToolCall):
         tool_call = tool_call.model_dump()
-    if not isinstance(tool_call, dict) or not isinstance(tool_call.get("function"), dict):
+    if not isinstance(tool_call, dict) or not isinstance(tool_call.get("id"), str):
         return False
-    function = tool_call["function"]
-    return (
-        isinstance(tool_call.get("id"), str)
-        and tool_call.get("type") == "function"
-        and isinstance(function.get("name"), str)
-        and isinstance(function.get("arguments"), str)
+    call_type = tool_call.get("type")
+    body = tool_call.get(call_type) if call_type in _TOOL_CALL_FIELDS else None
+    return isinstance(body, dict) and all(
+        isinstance(body.get(field), str) for field in _TOOL_CALL_FIELDS[call_type]
     )
 
 
