@@ -1,0 +1,96 @@
+[project]
+name = "unitycatalog-knowledge"
+version = "0.1.0.dev0"
+description = "Client and sync helpers for the Unity Catalog knowledge layer"
+readme = "README.md"
+license = { text = "Apache-2.0" }
+requires-python = ">=3.11"
+dependencies = [
+  "httpx>=0.28,<0.30",
+]
+keywords = ["unitycatalog", "knowledge", "snippets"]
+classifiers = [
+  "License :: OSI Approved :: Apache Software License",
+  "Operating System :: OS Independent",
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3.11",
+  "Programming Language :: Python :: 3.12",
+  "Topic :: Scientific/Engineering :: Artificial Intelligence",
+]
+
+[project.urls]
+homepage = "https://www.unitycatalog.io/"
+issues = "https://github.com/unitycatalog/unitycatalog/issues"
+repository = "https://github.com/unitycatalog/unitycatalog"
+
+[project.optional-dependencies]
+demo = [
+  "duckdb==2.0.1",
+]
+rdf = [
+  "rdflib==7.6.0",
+  "pyparsing==3.3.3",
+]
+anthropic = [
+  "anthropic>=2.17,<3",
+]
+dev = [
+  "pytest>=9.2,<10",
+  "ruff>=0.17.6,<0.18",
+]
+
+[project.scripts]
+uc-knowledge = "unitycatalog.knowledge.cli:main"
+uc-knowledge-import-rdf = "unitycatalog.knowledge.connectors.rdf:main"
+uc-knowledge-generate = "unitycatalog.knowledge.generators.catalog_metadata:main"
+uc-knowledge-derive-ontology = "unitycatalog.knowledge.generators.derive_ontology:main"
+
+[project.entry-points."unitycatalog.knowledge.connectors"]
+markdown_folder = "unitycatalog.knowledge.connectors.markdown_folder:MarkdownFolderConnector"
+csv_glossary = "unitycatalog.knowledge.connectors.csv_glossary:CsvGlossaryConnector"
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+sources = ["src"]
+only-include = ["src/unitycatalog/knowledge"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py311"
+
+[tool.ruff.lint]
+select = [
+  # isort
+  "I",
+  # bugbear rules
+  "B",
+  # remove unused imports
+  "F401",
+  # bare except statements
+  "E722",
+  # print statements
+  "T201",
+  "T203",
+  # misuse of typing.TYPE_CHECKING
+  "TC004",
+  # import rules
+  "TID251",
+  # undefined-local-with-import-star
+  "F403",
+]
+
+[tool.ruff.format]
+docstring-code-format = true
+docstring-code-line-length = 88
+
+[tool.ruff.lint.pydocstyle]
+convention = "google"
+
+[tool.uv]
+exclude-newer = "2026-12-11T00:00:00Z"
+
+[tool.pytest.ini_options]
+pythonpath = ["src"]

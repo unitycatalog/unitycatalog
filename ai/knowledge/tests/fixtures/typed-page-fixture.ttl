@@ -1,0 +1,114 @@
+# Hand-written fixture for the published typed-page shape; not server output.
+# A typed-page mapping in the export vocabulary.
+@prefix uc: <https://unitycatalog.io/ns/knowledge#> .
+@prefix skos: <http://www.w3.org/2004/02/skos/core#> .
+@prefix dcterms: <http://purl.org/dc/terms/> .
+@prefix dcat: <http://www.w3.org/ns/dcat#> .
+@prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .
+@prefix owl: <http://www.w3.org/2002/07/owl#> .
+@prefix xsd: <http://www.w3.org/2001/XMLSchema#> .
+
+<urn:unitycatalog:00000000-0000-4000-8000-000000000001:domains/operations>
+  a skos:ConceptScheme, uc:Domain ; skos:prefLabel "operations" ; uc:tagKey "operations" ; uc:draft false .
+
+<urn:unitycatalog:00000000-0000-4000-8000-000000000001:pages/11111111-1111-4111-8111-111111111111>
+  a skos:Concept, uc:Page, owl:Class ;
+  skos:inScheme <urn:unitycatalog:00000000-0000-4000-8000-000000000001:domains/operations> ;
+  skos:prefLabel "Order" ; rdfs:label "Order" ; skos:definition "A customer order." ;
+  rdfs:comment "A customer order." ; skos:scopeNote "An order placed by a customer." ;
+  uc:state uc:Published ;
+  uc:mapsTo <urn:unitycatalog:00000000-0000-4000-8000-000000000001:tables/aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa> ;
+  rdfs:subClassOf <urn:unitycatalog:00000000-0000-4000-8000-000000000001:pages/22222222-2222-4222-8222-222222222222> ;
+  owl:equivalentClass <urn:unitycatalog:00000000-0000-4000-8000-000000000001:pages/bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb> ;
+  dcterms:replaces <urn:unitycatalog:00000000-0000-4000-8000-000000000001:pages/cccccccc-cccc-4ccc-8ccc-cccccccccccc> ;
+  uc:assetLink [ uc:asset <urn:unitycatalog:00000000-0000-4000-8000-000000000001:tables/aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa> ; uc:category uc:DataMapping ; uc:assetType uc:UcTable ; uc:assetScopeId "00000000-0000-4000-8000-000000000001" ] ;
+  uc:assetLink [ uc:asset <urn:unitycatalog:00000000-0000-4000-8000-000000000001:pages/22222222-2222-4222-8222-222222222222> ; uc:category uc:ChildOf ; uc:assetType uc:PageAsset ; uc:assetScopeId "00000000-0000-4000-8000-000000000001" ] ;
+  uc:assetLink [ uc:asset <urn:unitycatalog:00000000-0000-4000-8000-000000000001:pages/bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb> ; uc:category uc:EquivalentTo ; uc:assetType uc:PageAsset ; uc:assetScopeId "00000000-0000-4000-8000-000000000001" ] ;
+  uc:assetLink [ uc:asset <urn:unitycatalog:00000000-0000-4000-8000-000000000001:pages/cccccccc-cccc-4ccc-8ccc-cccccccccccc> ; uc:category uc:Replaces ; uc:assetType uc:PageAsset ; uc:assetScopeId "00000000-0000-4000-8000-000000000001" ] .
+
+<urn:unitycatalog:00000000-0000-4000-8000-000000000001:pages/22222222-2222-4222-8222-222222222222>
+  a skos:Concept, uc:Page, owl:Class ;
+  skos:inScheme <urn:unitycatalog:00000000-0000-4000-8000-000000000001:domains/operations> ;
+  skos:prefLabel "Business event" ; rdfs:label "Business event" ;
+  skos:definition "A recorded business event." ; rdfs:comment "A recorded business event." ; uc:state uc:Published .
+
+<urn:unitycatalog:00000000-0000-4000-8000-000000000001:pages/33333333-3333-4333-8333-333333333333>
+  a skos:Concept, uc:Page, owl:Class ;
+  skos:inScheme <urn:unitycatalog:00000000-0000-4000-8000-000000000001:domains/operations> ;
+  skos:prefLabel "Customer" ; rdfs:label "Customer" ;
+  skos:definition "A customer account." ; rdfs:comment "A customer account." ; uc:state uc:Published .
+
+<urn:unitycatalog:00000000-0000-4000-8000-000000000001:pages/bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb>
+  a skos:Concept, uc:Page, owl:Class ;
+  skos:inScheme <urn:unitycatalog:00000000-0000-4000-8000-000000000001:domains/operations> ;
+  skos:prefLabel "Purchase" ; rdfs:label "Purchase" ;
+  skos:definition "A customer purchase." ; rdfs:comment "A customer purchase." ; uc:state uc:Published .
+
+<urn:unitycatalog:00000000-0000-4000-8000-000000000001:pages/cccccccc-cccc-4ccc-8ccc-cccccccccccc>
+  a skos:Concept, uc:Page, owl:Class ;
+  skos:inScheme <urn:unitycatalog:00000000-0000-4000-8000-000000000001:domains/operations> ;
+  skos:prefLabel "Legacy order" ; rdfs:label "Legacy order" ;
+  skos:definition "An earlier order concept." ; rdfs:comment "An earlier order concept." ; uc:state uc:Published .
+
+<urn:unitycatalog:00000000-0000-4000-8000-000000000001:pages/44444444-4444-4444-8444-444444444444>
+  a skos:Concept, uc:Page, owl:DatatypeProperty ;
+  skos:inScheme <urn:unitycatalog:00000000-0000-4000-8000-000000000001:domains/operations> ;
+  skos:prefLabel "Customer ID" ; rdfs:label "Customer ID" ;
+  skos:definition "The ordering customer's ID." ; rdfs:comment "The ordering customer's ID." ;
+  rdfs:domain <urn:unitycatalog:00000000-0000-4000-8000-000000000001:pages/11111111-1111-4111-8111-111111111111> ; rdfs:range xsd:integer ;
+  uc:mapsTo <urn:unitycatalog:00000000-0000-4000-8000-000000000001:tables/aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa> ;
+  uc:mapsToColumn <urn:unitycatalog:00000000-0000-4000-8000-000000000001:tables/aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa/columns/customer_id> ; uc:state uc:Published .
+
+<urn:unitycatalog:00000000-0000-4000-8000-000000000001:pages/55555555-5555-4555-8555-555555555555>
+  a skos:Concept, uc:Page, owl:ObjectProperty, owl:FunctionalProperty ;
+  skos:inScheme <urn:unitycatalog:00000000-0000-4000-8000-000000000001:domains/operations> ;
+  skos:prefLabel "Placed by" ; rdfs:label "Placed by" ;
+  skos:definition "The customer that placed an order." ; rdfs:comment "The customer that placed an order." ;
+  uc:cardinality uc:ManyToOne ;
+  rdfs:domain <urn:unitycatalog:00000000-0000-4000-8000-000000000001:pages/11111111-1111-4111-8111-111111111111> ;
+  rdfs:range <urn:unitycatalog:00000000-0000-4000-8000-000000000001:pages/33333333-3333-4333-8333-333333333333> ;
+  rdfs:subPropertyOf <urn:unitycatalog:00000000-0000-4000-8000-000000000001:pages/99999999-9999-4999-8999-999999999999> ;
+  owl:equivalentProperty <urn:unitycatalog:00000000-0000-4000-8000-000000000001:pages/99999999-9999-4999-8999-999999999999> ;
+  uc:assetLink [ uc:asset <urn:unitycatalog:00000000-0000-4000-8000-000000000001:pages/99999999-9999-4999-8999-999999999999> ; uc:category uc:ChildRelationshipOf ; uc:assetType uc:PageAsset ; uc:assetScopeId "00000000-0000-4000-8000-000000000001" ] ;
+  uc:assetLink [ uc:asset <urn:unitycatalog:00000000-0000-4000-8000-000000000001:pages/99999999-9999-4999-8999-999999999999> ; uc:category uc:EquivalentRelationship ; uc:assetType uc:PageAsset ; uc:assetScopeId "00000000-0000-4000-8000-000000000001" ] ;
+  uc:axioms "<urn:unitycatalog:00000000-0000-4000-8000-000000000001:pages/55555555-5555-4555-8555-555555555555> a <http://www.w3.org/2002/07/owl#TransitiveProperty> ." ; uc:state uc:Published .
+
+<urn:unitycatalog:00000000-0000-4000-8000-000000000001:pages/66666666-6666-4666-8666-666666666666>
+  a skos:Concept, uc:Page, owl:ObjectProperty, owl:InverseFunctionalProperty ;
+  skos:inScheme <urn:unitycatalog:00000000-0000-4000-8000-000000000001:domains/operations> ;
+  skos:prefLabel "Places" ; rdfs:label "Places" ;
+  skos:definition "An order placed by a customer." ; rdfs:comment "An order placed by a customer." ;
+  uc:cardinality uc:OneToMany ;
+  rdfs:domain <urn:unitycatalog:00000000-0000-4000-8000-000000000001:pages/33333333-3333-4333-8333-333333333333> ;
+  rdfs:range <urn:unitycatalog:00000000-0000-4000-8000-000000000001:pages/11111111-1111-4111-8111-111111111111> ; uc:state uc:Published .
+
+<urn:unitycatalog:00000000-0000-4000-8000-000000000001:pages/77777777-7777-4777-8777-777777777777>
+  a skos:Concept, uc:Page, owl:ObjectProperty, owl:FunctionalProperty, owl:InverseFunctionalProperty ;
+  skos:inScheme <urn:unitycatalog:00000000-0000-4000-8000-000000000001:domains/operations> ;
+  skos:prefLabel "Primary order" ; rdfs:label "Primary order" ;
+  skos:definition "One primary order per customer." ; rdfs:comment "One primary order per customer." ;
+  uc:cardinality uc:OneToOne ;
+  rdfs:domain <urn:unitycatalog:00000000-0000-4000-8000-000000000001:pages/33333333-3333-4333-8333-333333333333> ;
+  rdfs:range <urn:unitycatalog:00000000-0000-4000-8000-000000000001:pages/11111111-1111-4111-8111-111111111111> ; uc:state uc:Published .
+
+<urn:unitycatalog:00000000-0000-4000-8000-000000000001:pages/88888888-8888-4888-8888-888888888888>
+  a skos:Concept, uc:Page, owl:ObjectProperty ;
+  skos:inScheme <urn:unitycatalog:00000000-0000-4000-8000-000000000001:domains/operations> ;
+  skos:prefLabel "Associated with" ; rdfs:label "Associated with" ;
+  skos:definition "An unconstrained association." ; rdfs:comment "An unconstrained association." ;
+  uc:cardinality uc:ManyToMany ;
+  rdfs:domain <urn:unitycatalog:00000000-0000-4000-8000-000000000001:pages/33333333-3333-4333-8333-333333333333> ;
+  rdfs:range <urn:unitycatalog:00000000-0000-4000-8000-000000000001:pages/11111111-1111-4111-8111-111111111111> ; uc:state uc:Published .
+
+<urn:unitycatalog:00000000-0000-4000-8000-000000000001:pages/99999999-9999-4999-8999-999999999999>
+  a skos:Concept, uc:Page, owl:ObjectProperty ;
+  skos:inScheme <urn:unitycatalog:00000000-0000-4000-8000-000000000001:domains/operations> ;
+  skos:prefLabel "Order owner" ; rdfs:label "Order owner" ;
+  skos:definition "A customer related to an order." ; rdfs:comment "A customer related to an order." ;
+  rdfs:domain <urn:unitycatalog:00000000-0000-4000-8000-000000000001:pages/11111111-1111-4111-8111-111111111111> ;
+  rdfs:range <urn:unitycatalog:00000000-0000-4000-8000-000000000001:pages/33333333-3333-4333-8333-333333333333> ; uc:state uc:Published .
+
+<urn:unitycatalog:00000000-0000-4000-8000-000000000001:tables/aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa>
+  a uc:Table, dcat:Dataset ; rdfs:label "acme_enterprise.sales.orders" ; uc:fullName "acme_enterprise.sales.orders" .
+
+[] a uc:ExportPage .
