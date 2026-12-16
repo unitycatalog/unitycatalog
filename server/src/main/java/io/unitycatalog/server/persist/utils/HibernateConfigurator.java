@@ -378,7 +378,7 @@ public class HibernateConfigurator implements AutoCloseable {
     applyPasswordOverride(
         hibernateProperties, serverProperties.getEnv(DB_PASSWORD_KEY), hibernatePropertiesPath);
 
-    if ("test".equals(serverProperties.get(Property.SERVER_ENV))) {
+    if ("test".equalsIgnoreCase(serverProperties.get(Property.SERVER_ENV))) {
       useOwnTestDatabase(hibernateProperties);
       LOGGER.debug("Hibernate configuration set for testing");
     }
