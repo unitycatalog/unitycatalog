@@ -29,10 +29,22 @@ SYSTEM_TOOLS = (
     "awk", "basename", "cat", "chmod", "dirname", "grep", "mktemp", "mv", "readlink", "rm", "sed",
 )
 
-# Stands in for curl and wget; both are called with the URL last and write the body to stdout.
+# Stands in for curl ("curl --fail --location --silent <url>") and wget ("wget --quiet -O - <url>"):
+# the URL is last and the body goes to stdout. The stub enforces the flags the launcher depends on:
+# wget needs -O - so the body lands on stdout for the launcher to redirect into the jar, and curl
+# needs --fail so an HTTP error is not downloaded as a body. A missing flag exits non-zero here.
 DOWNLOAD_STUB = """
 import json, os, sys
+tool = os.path.basename(sys.argv[0])
 url = sys.argv[-1]
+if tool == "wget":
+    if sys.argv[-3:-1] != ["-O", "-"]:
+        sys.exit("wget must be called with -O - right before the URL so the body goes to stdout")
+elif tool == "curl":
+    if "--fail" not in sys.argv[1:-1]:
+        sys.exit("curl must be called with --fail so HTTP errors are not downloaded as a body")
+else:
+    sys.exit(f"unexpected downloader executable: {tool}")
 with open(os.environ["STUB_LOG"], "a") as log:
     log.write(f"fetch {url}\\n")
 body = json.loads(os.environ["STUB_DOWNLOADS"]).get(url)
