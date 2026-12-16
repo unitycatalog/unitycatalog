@@ -1,8 +1,17 @@
+import re
 from dataclasses import dataclass
 from enum import Enum
 from typing import Optional
 
 PLACEHOLDER = "..."
+
+_RST_PARAM_PATTERN = re.compile(
+    r"^:(?:param|parameter|arg|argument|key|keyword)\s+([^:\s][^:]*):(.*)$"
+)
+_RST_RETURN_PATTERN = re.compile(r"^:returns?:(.*)$")
+_RST_IGNORED_DIRECTIVE_PATTERN = re.compile(
+    r"^:(?:type\s+[^:]+|rtype|raises?(?:\s+[^:]+)?|except(?:ion)?(?:\s+[^:]+)?):"
+)
 
 
 @dataclass
@@ -50,8 +59,8 @@ def parse_docstring(docstring: str) -> DocstringInfo:
 def _split_docstring_sections(docstring: str) -> dict[str, list[str]]:
     """Splits the docstring into sections: description, args, and returns."""
     lines = docstring.strip().splitlines()
-    sections = {"description": [], "args": [], "returns": []}
-    current_section = "description"
+    sections: dict[str, list[str]] = {"description": [], "args": [], "returns": []}
+    current_section: Optional[str] = "description"
     section_titles = {"Args:": "args", "Arguments:": "args", "Returns:": "returns"}
 
     for line in lines:
@@ -67,7 +76,31 @@ def _split_docstring_sections(docstring: str) -> dict[str, list[str]]:
                 break
         if matched_section:
             continue
-        sections[current_section].append(line)
+
+        if param_match := _RST_PARAM_PATTERN.match(stripped_line):
+            current_section = "args"
+            leading_ws = line[: len(line) - len(line.lstrip())]
+            param_name = param_match.group(1).split()[-1]
+            desc = param_match.group(2).strip()
+            formatted = (
+                f"{leading_ws}{param_name}: {desc}" if desc else f"{leading_ws}{param_name}:"
+            )
+            sections["args"].append(formatted)
+            continue
+
+        if return_match := _RST_RETURN_PATTERN.match(stripped_line):
+            current_section = "returns"
+            content = return_match.group(1).strip()
+            if content:
+                sections["returns"].append(content)
+            continue
+
+        if _RST_IGNORED_DIRECTIVE_PATTERN.match(stripped_line):
+            current_section = None
+            continue
+
+        if current_section is not None:
+            sections[current_section].append(line)
     return sections
 
 

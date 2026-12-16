@@ -301,3 +301,99 @@ def test_parse_docstring_single_line_invalid_structured_comments():
     )
     result = parse_docstring(docstring)
     assert result == expected
+
+
+def test_parse_docstring_rst_style():
+    docstring = """
+    Calculate the sum of two numbers.
+
+    :param a: The first number.
+    :type a: int
+    :param b: The second number.
+    :type b: int
+    :returns: The sum of a and b.
+    :rtype: int
+    """
+    expected = DocstringInfo(
+        description="Calculate the sum of two numbers.",
+        params={"a": "The first number.", "b": "The second number."},
+        returns="The sum of a and b.",
+    )
+    result = parse_docstring(docstring)
+    assert result == expected
+
+
+def test_parse_docstring_rst_typed_params_and_return():
+    docstring = """
+    Configure and compute a value.
+
+    :param int count: Number of items.
+    :param dict[str, int] config: Mapping of option names to values.
+    :return: The computed score.
+    :raises ValueError: If count is negative.
+    """
+    expected = DocstringInfo(
+        description="Configure and compute a value.",
+        params={
+            "count": "Number of items.",
+            "config": "Mapping of option names to values.",
+        },
+        returns="The computed score.",
+    )
+    result = parse_docstring(docstring)
+    assert result == expected
+
+
+def test_parse_docstring_rst_multiline_directives():
+    docstring = """
+    Add two inputs together.
+
+    :param x: The first value.
+        For example: 4
+    :type x: int or
+        float
+    :param y:
+        The second value
+        spanning two lines.
+    :returns:
+        The combined result
+        of x and y.
+    :rtype: float
+    """
+    expected = DocstringInfo(
+        description="Add two inputs together.",
+        params={
+            "x": "The first value. For example: 4",
+            "y": "The second value spanning two lines.",
+        },
+        returns="The combined result of x and y.",
+    )
+    result = parse_docstring(docstring)
+    assert result == expected
+
+
+def test_parse_docstring_rst_empty_param_and_type_only():
+    docstring = """
+    Process data.
+
+    :type data: dict
+    :param data:
+    :param config: Configuration map.
+    :rtype: bool
+    """
+    expected = DocstringInfo(
+        description="Process data.",
+        params={"data": None, "config": "Configuration map."},
+        returns=None,
+    )
+    result = parse_docstring(docstring)
+    assert result == expected
+
+
+def test_parse_docstring_rst_missing_description():
+    docstring = """
+    :param x: The input value.
+    :returns: The output value.
+    """
+    with pytest.raises(ValueError, match="Function description is missing"):
+        parse_docstring(docstring)
