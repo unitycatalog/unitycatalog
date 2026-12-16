@@ -22,6 +22,7 @@ import io.unitycatalog.server.utils.ServerProperties.Property;
 import io.unitycatalog.server.utils.TestUtils;
 import java.net.http.HttpResponse;
 import java.nio.file.Files;
+import java.time.Duration;
 import java.util.List;
 import java.util.Locale;
 import java.util.Optional;
@@ -86,8 +87,10 @@ public class ObservabilityEndpointsIntegrationTest extends DeltaBaseTableCRUDTes
     assertThat(apiRoot.body()).contains("Hello, Unity Catalog!");
     // The root request's metric is recorded after its response is sent; wait for it to land.
     List<String> before = httpRequestMetrics();
-    for (int i = 0; i < 200 && before.stream().noneMatch(l -> l.contains("method=\"GET\"")); i++) {
-      Thread.sleep(50);
+    long deadline = System.nanoTime() + Duration.ofSeconds(10).toNanos();
+    while (before.stream().noneMatch(l -> l.contains("method=\"GET\""))
+        && System.nanoTime() < deadline) {
+      Thread.sleep(20);
       before = httpRequestMetrics();
     }
     assertThat(before).isNotEmpty();

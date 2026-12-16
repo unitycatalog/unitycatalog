@@ -27,6 +27,7 @@ import java.nio.charset.StandardCharsets;
 import java.security.KeyPairGenerator;
 import java.security.NoSuchAlgorithmException;
 import java.time.Clock;
+import java.time.Duration;
 import java.time.Instant;
 import java.time.InstantSource;
 import java.time.ZoneOffset;
@@ -38,7 +39,6 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.concurrent.Flow;
-import java.util.concurrent.TimeUnit;
 import java.util.function.Supplier;
 import org.apache.iceberg.Snapshot;
 import org.apache.iceberg.SnapshotParser;
@@ -566,7 +566,7 @@ public class TestUtils {
             + "\"} "
             + count;
     // Armeria records a request's metric after the response is sent, so the scrape can run first.
-    long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
+    long deadline = System.nanoTime() + Duration.ofSeconds(10).toNanos();
     List<String> httpRequestMetrics;
     do {
       String scrape = sendRawGet(observabilityConfig, "/metrics").body();
@@ -575,7 +575,7 @@ public class TestUtils {
       if (httpRequestMetrics.contains(expected)) {
         return;
       }
-      Thread.sleep(50);
+      Thread.sleep(20);
     } while (System.nanoTime() < deadline);
     assertThat(httpRequestMetrics).contains(expected);
   }

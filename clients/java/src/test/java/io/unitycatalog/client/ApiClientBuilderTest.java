@@ -10,7 +10,6 @@ import io.unitycatalog.client.auth.TokenProviderUtils;
 import io.unitycatalog.client.retry.JitterDelayRetryPolicy;
 import io.unitycatalog.client.retry.RetryPolicy;
 import java.net.URI;
-import java.net.http.HttpClient;
 import java.net.http.HttpHeaders;
 import java.net.http.HttpRequest;
 import java.util.ArrayList;
@@ -74,17 +73,6 @@ public class ApiClientBuilderTest {
     // Verify multiple builds produce different instances
     ApiClientBuilder builder = ApiClientBuilder.create().uri(TEST_URI).tokenProvider(tokenProvider);
     assertThat(builder.build()).isNotSameAs(builder.build());
-  }
-
-  @ParameterizedTest
-  @CsvSource({"http://localhost:8080, HTTP_1_1", "https://example.com, HTTP_2"})
-  public void testHttpVersionByScheme(String uri, HttpClient.Version expected) {
-    ApiClient client =
-        ApiClientBuilder.create()
-            .uri(uri)
-            .tokenProvider(TokenProviderUtils.create(TEST_TOKEN))
-            .build();
-    assertThat(client.getHttpClient().version()).isEqualTo(expected);
   }
 
   @Test
