@@ -1,0 +1,1 @@
++ index uc_snippet_asset_links.idx_snippet_links_asset unique=false column=asset_uuid#1

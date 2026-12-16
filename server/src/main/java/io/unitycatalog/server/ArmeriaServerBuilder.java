@@ -37,6 +37,7 @@ import io.unitycatalog.server.exception.ErrorCode;
 import io.unitycatalog.server.exception.GlobalExceptionHandlingDecorator;
 import io.unitycatalog.server.exception.ServiceExceptionHandlingDecorator;
 import io.unitycatalog.server.exception.UnroutedIcebergRequestHandler;
+import io.unitycatalog.server.exception.UnroutedUnityCatalogRequestHandler;
 import io.unitycatalog.server.service.AuthService;
 import io.unitycatalog.server.service.IcebergRestCatalogService;
 import io.unitycatalog.server.service.RegisteredService;
@@ -156,10 +157,12 @@ public class ArmeriaServerBuilder {
     this.basePath = basePath;
     this.controlPath = controlPath;
     // Renders the 404s and 405s Armeria answers before a service is reached as Iceberg error
-    // documents, for the Iceberg API's paths only. Server-level, so it applies to unrouted requests
-    // on any virtual host.
+    // documents, for the Iceberg API's paths only, and the 400s it answers for the Unity Catalog
+    // API's paths, or for a request target it cannot parse, as the Unity Catalog error body.
+    // Server-level, so it applies to unrouted requests on any virtual host.
     this.armeriaServerBuilder.errorHandler(
-        new UnroutedIcebergRequestHandler(basePath + ICEBERG_RELATIVE_PATH + "/"));
+        new UnroutedIcebergRequestHandler(basePath + ICEBERG_RELATIVE_PATH + "/")
+            .orElse(new UnroutedUnityCatalogRequestHandler(basePath)));
     this.authorizationEnabled = serverProperties.isAuthorizationEnabled();
     this.ucMapper =
         JsonMapper.builder().disable(DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES).build();

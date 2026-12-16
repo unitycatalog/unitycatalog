@@ -10,17 +10,27 @@ import io.unitycatalog.server.persist.dao.ColumnInfoDAO;
 import io.unitycatalog.server.persist.dao.CredentialDAO;
 import io.unitycatalog.server.persist.dao.DeltaCommitDAO;
 import io.unitycatalog.server.persist.dao.DependencyDAO;
+import io.unitycatalog.server.persist.dao.DomainDAO;
 import io.unitycatalog.server.persist.dao.ExternalLocationDAO;
 import io.unitycatalog.server.persist.dao.FunctionInfoDAO;
 import io.unitycatalog.server.persist.dao.FunctionParameterInfoDAO;
+import io.unitycatalog.server.persist.dao.KnowledgeSourceDAO;
+import io.unitycatalog.server.persist.dao.KnowledgeTermDAO;
 import io.unitycatalog.server.persist.dao.MetastoreDAO;
 import io.unitycatalog.server.persist.dao.ModelVersionInfoDAO;
+import io.unitycatalog.server.persist.dao.PageAssetLinkDAO;
+import io.unitycatalog.server.persist.dao.PageDAO;
 import io.unitycatalog.server.persist.dao.PropertyDAO;
 import io.unitycatalog.server.persist.dao.RegisteredModelInfoDAO;
 import io.unitycatalog.server.persist.dao.SchemaInfoDAO;
+import io.unitycatalog.server.persist.dao.SnippetAssetLinkDAO;
+import io.unitycatalog.server.persist.dao.SnippetDAO;
 import io.unitycatalog.server.persist.dao.StagingTableDAO;
 import io.unitycatalog.server.persist.dao.StorageCleanupTaskDAO;
+import io.unitycatalog.server.persist.dao.SyncKeyDAO;
+import io.unitycatalog.server.persist.dao.SyncRunDAO;
 import io.unitycatalog.server.persist.dao.TableInfoDAO;
+import io.unitycatalog.server.persist.dao.TagDAO;
 import io.unitycatalog.server.persist.dao.TokenRevocationDAO;
 import io.unitycatalog.server.persist.dao.UserDAO;
 import io.unitycatalog.server.persist.dao.VolumeInfoDAO;
@@ -338,6 +348,16 @@ public class HibernateConfigurator implements AutoCloseable {
       if (openSharingEnabled) {
         OpenSharing.entities().forEach(configuration::addAnnotatedClass);
       }
+      configuration.addAnnotatedClass(KnowledgeSourceDAO.class);
+      configuration.addAnnotatedClass(SyncRunDAO.class);
+      configuration.addAnnotatedClass(SyncKeyDAO.class);
+      configuration.addAnnotatedClass(SnippetDAO.class);
+      configuration.addAnnotatedClass(SnippetAssetLinkDAO.class);
+      configuration.addAnnotatedClass(PageDAO.class);
+      configuration.addAnnotatedClass(PageAssetLinkDAO.class);
+      configuration.addAnnotatedClass(KnowledgeTermDAO.class);
+      configuration.addAnnotatedClass(TagDAO.class);
+      configuration.addAnnotatedClass(DomainDAO.class);
 
       ServiceRegistry serviceRegistry =
           new StandardServiceRegistryBuilder().applySettings(configuration.getProperties()).build();

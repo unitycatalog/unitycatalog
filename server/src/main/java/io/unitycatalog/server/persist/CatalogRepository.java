@@ -289,9 +289,10 @@ public class CatalogRepository {
             } while (nextPageToken != null);
           }
 
-          // Delete properties
+          // Delete properties and tags
           PropertyRepository.findProperties(session, catalogInfo.getId(), Constants.CATALOG)
               .forEach(session::remove);
+          repositories.getTagRepository().deleteForSecurable(session, catalogInfo.getId());
 
           deleted.add(
               new DeletedResource(SecurableType.CATALOG, catalogInfo.getId().toString(), null));

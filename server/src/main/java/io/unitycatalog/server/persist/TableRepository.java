@@ -1687,6 +1687,7 @@ public class TableRepository {
     }
     PropertyRepository.findProperties(session, tableInfoDAO.getId(), Constants.TABLE)
         .forEach(session::remove);
+    repositories.getTagRepository().deleteForSecurable(session, tableInfoDAO.getId());
     // Delete the columns with one statement, not through the session's cascade. A commit can
     // replace the column rows while this drop waits for the lock; a DELETE reads the latest rows,
     // while the cascade first loads the columns with a plain read, which on MySQL REPEATABLE READ

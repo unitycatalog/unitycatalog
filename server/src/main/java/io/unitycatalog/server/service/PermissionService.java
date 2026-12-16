@@ -32,6 +32,7 @@ import io.unitycatalog.server.model.SecurableType;
 import io.unitycatalog.server.model.UpdatePermissions;
 import io.unitycatalog.server.persist.CatalogRepository;
 import io.unitycatalog.server.persist.CredentialRepository;
+import io.unitycatalog.server.persist.DomainRepository;
 import io.unitycatalog.server.persist.ExternalLocationRepository;
 import io.unitycatalog.server.persist.FunctionRepository;
 import io.unitycatalog.server.persist.MetastoreRepository;
@@ -52,7 +53,7 @@ import java.util.Set;
 import java.util.UUID;
 import java.util.stream.Collectors;
 
-public class PermissionService implements UnityCatalogRestService {
+public class PermissionService extends AuthorizedService implements UnityCatalogRestService {
 
   private final UnityCatalogAuthorizer authorizer;
   private final boolean strictPrivilegeChecks;
@@ -66,11 +67,13 @@ public class PermissionService implements UnityCatalogRestService {
   private final ModelRepository modelRepository;
   private final ExternalLocationRepository externalLocationRepository;
   private final CredentialRepository credentialRepository;
+  private final DomainRepository domainRepository;
 
   public PermissionService(
       UnityCatalogAuthorizer authorizer,
       Repositories repositories,
       ServerProperties serverProperties) {
+    super(authorizer, repositories, serverProperties);
     this.authorizer = authorizer;
     this.strictPrivilegeChecks = serverProperties.isStrictPrivilegeChecksEnabled();
     this.metastoreRepository = repositories.getMetastoreRepository();
@@ -83,6 +86,7 @@ public class PermissionService implements UnityCatalogRestService {
     this.modelRepository = repositories.getModelRepository();
     this.externalLocationRepository = repositories.getExternalLocationRepository();
     this.credentialRepository = repositories.getCredentialRepository();
+    this.domainRepository = repositories.getDomainRepository();
   }
 
   // TODO: Refactor these endpoints to use a common method with dynamic resource id lookup
@@ -91,6 +95,14 @@ public class PermissionService implements UnityCatalogRestService {
   public HttpResponse getMetastoreAuthorization(
       @Param("name") String name, @Param("principal") Optional<String> principal) {
     return getAuthorization(METASTORE, name, principal);
+  }
+
+  @Get("/domain/{name}")
+  @AuthorizeExpression(AuthorizeExpressions.GET_RESOURCE_AUTHORIZATION)
+  public HttpResponse getDomainAuthorization(
+      @Param("name") String name, @Param("principal") Optional<String> principal) {
+    isMetastoreAdmin();
+    return getAuthorization(DOMAIN, name, principal);
   }
 
   @Get("/catalog/{name}")
@@ -300,6 +312,18 @@ public class PermissionService implements UnityCatalogRestService {
     return updateAuthorization(METASTORE, name, request);
   }
 
+  @Patch("/domain/{name}")
+  @AuthorizeExpression(AuthorizeExpressions.GET_RESOURCE_AUTHORIZATION)
+  public HttpResponse updateDomainAuthorization(
+      @Param("name") String name, UpdatePermissions request) {
+    isMetastoreAdmin();
+    UUID domain = getResourceId(DOMAIN, name);
+    authorizeOrThrow(
+        "#authorize(#principal, #metastore, OWNER) || #authorize(#principal, #domain, MANAGE)",
+        Map.of(METASTORE, metastoreRepository.getMetastoreId(), DOMAIN, domain));
+    return updateAuthorization(DOMAIN, domain, request);
+  }
+
   @Patch("/catalog/{name}")
   @AuthorizeExpression(
       "#authorize(#principal, #metastore, OWNER) || #authorizeAny(#principal, #catalog, OWNER,"
@@ -381,7 +405,11 @@ public class PermissionService implements UnityCatalogRestService {
 
   private HttpResponse updateAuthorization(
       SecurableType securableType, String name, UpdatePermissions request) {
-    UUID resourceId = getResourceId(securableType, name);
+    return updateAuthorization(securableType, getResourceId(securableType, name), request);
+  }
+
+  private HttpResponse updateAuthorization(
+      SecurableType securableType, UUID resourceId, UpdatePermissions request) {
     List<PermissionsChange> changes = validateChanges(request);
     validateAddedPrivileges(securableType, changes, strictPrivilegeChecks);
     // Every principal is resolved before the first grant is written, so a rejected request changes
@@ -476,7 +504,11 @@ public class PermissionService implements UnityCatalogRestService {
       SecurableType securableType, List<PermissionsChange> changes, boolean strictPrivilegeChecks) {
     for (PermissionsChange change : changes) {
       for (Privilege privilege : change.getAdd()) {
-        if (!strictPrivilegeChecks && privilege != Privilege.MANAGE) {
+        if (!strictPrivilegeChecks
+            && privilege != Privilege.MANAGE
+            && privilege != Privilege.CREATE_DOMAIN
+            && privilege != Privilege.APPLY_TAG
+            && securableType != DOMAIN) {
           continue;
         }
         Set<SecurableType> validTypes =
@@ -493,12 +525,14 @@ public class PermissionService implements UnityCatalogRestService {
                       FUNCTION,
                       REGISTERED_MODEL,
                       EXTERNAL_LOCATION,
-                      CREDENTIAL);
+                      CREDENTIAL,
+                      DOMAIN);
               case CREATE_CATALOG, CREATE_STORAGE_CREDENTIAL -> Set.of(METASTORE);
               case USE_CATALOG, CREATE_SCHEMA -> Set.of(CATALOG);
               case USE_SCHEMA, CREATE_TABLE, CREATE_FUNCTION, CREATE_VOLUME, CREATE_MODEL ->
                   Set.of(CATALOG, SCHEMA);
-              case SELECT, MODIFY -> Set.of(CATALOG, SCHEMA, TABLE);
+              case SELECT -> Set.of(CATALOG, SCHEMA, TABLE);
+              case MODIFY -> Set.of(CATALOG, SCHEMA, TABLE, DOMAIN);
               case EXECUTE -> Set.of(CATALOG, SCHEMA, FUNCTION, REGISTERED_MODEL);
               case CREATE_MODEL_VERSION -> Set.of(CATALOG, SCHEMA, REGISTERED_MODEL);
               case READ_VOLUME, WRITE_VOLUME -> Set.of(CATALOG, SCHEMA, VOLUME);
@@ -535,6 +569,11 @@ public class PermissionService implements UnityCatalogRestService {
     String resourceId =
         switch (securableType) {
           case METASTORE -> metastoreRepository.getMetastoreId().toString();
+          case DOMAIN ->
+              domainRepository
+                  .readableUuid(name)
+                  .orElseThrow(() -> new BaseException(ErrorCode.NOT_FOUND, "Domain not found"))
+                  .toString();
           case CATALOG -> catalogRepository.getCatalog(name).getId();
           case SCHEMA -> schemaRepository.getSchema(name).getSchemaId();
           case TABLE -> tableRepository.getTable(name).getTableId();

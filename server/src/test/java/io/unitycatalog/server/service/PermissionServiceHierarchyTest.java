@@ -2,6 +2,7 @@ package io.unitycatalog.server.service;
 
 import static io.unitycatalog.server.model.SecurableType.CATALOG;
 import static io.unitycatalog.server.model.SecurableType.CREDENTIAL;
+import static io.unitycatalog.server.model.SecurableType.DOMAIN;
 import static io.unitycatalog.server.model.SecurableType.EXTERNAL_LOCATION;
 import static io.unitycatalog.server.model.SecurableType.FUNCTION;
 import static io.unitycatalog.server.model.SecurableType.METASTORE;
@@ -43,6 +44,7 @@ import io.unitycatalog.server.model.TableInfo;
 import io.unitycatalog.server.model.VolumeInfo;
 import io.unitycatalog.server.persist.CatalogRepository;
 import io.unitycatalog.server.persist.CredentialRepository;
+import io.unitycatalog.server.persist.DomainRepository;
 import io.unitycatalog.server.persist.ExternalLocationRepository;
 import io.unitycatalog.server.persist.FunctionRepository;
 import io.unitycatalog.server.persist.MetastoreRepository;
@@ -95,7 +97,8 @@ public class PermissionServiceHierarchyTest {
           VOLUME, "analytics.reports.files",
           REGISTERED_MODEL, "analytics.reports.forecast",
           EXTERNAL_LOCATION, "landing",
-          CREDENTIAL, "landing_role");
+          CREDENTIAL, "landing_role",
+          DOMAIN, "finance");
   private PermissionService service;
 
   @BeforeEach
@@ -110,6 +113,7 @@ public class PermissionServiceHierarchyTest {
     ModelRepository models = mock();
     ExternalLocationRepository externalLocations = mock();
     CredentialRepository credentials = mock();
+    DomainRepository domains = mock();
     when(repositories.getUserRepository()).thenReturn(users);
     when(repositories.getMetastoreRepository()).thenReturn(metastores);
     when(repositories.getCatalogRepository()).thenReturn(catalogs);
@@ -120,6 +124,8 @@ public class PermissionServiceHierarchyTest {
     when(repositories.getModelRepository()).thenReturn(models);
     when(repositories.getExternalLocationRepository()).thenReturn(externalLocations);
     when(repositories.getCredentialRepository()).thenReturn(credentials);
+    when(repositories.getDomainRepository()).thenReturn(domains);
+    when(domains.readableUuid(names.get(DOMAIN))).thenReturn(Optional.of(resources.get(DOMAIN)));
     when(users.findPrincipalId()).thenReturn(principalId);
     when(users.getUser(principalId.toString())).thenReturn(new User().email(ALICE));
     when(users.getUser(otherPrincipalId.toString())).thenReturn(new User().email(BOB));

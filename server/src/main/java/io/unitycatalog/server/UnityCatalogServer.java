@@ -13,6 +13,7 @@ import io.unitycatalog.server.auth.AllowingAuthorizer;
 import io.unitycatalog.server.auth.JCasbinAuthorizer;
 import io.unitycatalog.server.auth.OpaAuthorizer;
 import io.unitycatalog.server.auth.UnityCatalogAuthorizer;
+import io.unitycatalog.server.auth.decorator.KnowledgeReadFilter;
 import io.unitycatalog.server.auth.decorator.UnityAccessDecorator;
 import io.unitycatalog.server.auth.decorator.UnityAccessUtil;
 import io.unitycatalog.server.cleanup.StorageCleanupWorker;
@@ -34,6 +35,7 @@ import io.unitycatalog.server.service.AuthService;
 import io.unitycatalog.server.service.CatalogService;
 import io.unitycatalog.server.service.CredentialService;
 import io.unitycatalog.server.service.DeltaCommitsService;
+import io.unitycatalog.server.service.DomainService;
 import io.unitycatalog.server.service.ExternalLocationService;
 import io.unitycatalog.server.service.FunctionService;
 import io.unitycatalog.server.service.IcebergRestCatalogService;
@@ -45,6 +47,7 @@ import io.unitycatalog.server.service.Scim2SelfService;
 import io.unitycatalog.server.service.Scim2UserService;
 import io.unitycatalog.server.service.StagingTableService;
 import io.unitycatalog.server.service.TableService;
+import io.unitycatalog.server.service.TagService;
 import io.unitycatalog.server.service.TemporaryModelVersionCredentialsService;
 import io.unitycatalog.server.service.TemporaryPathCredentialsService;
 import io.unitycatalog.server.service.TemporaryTableCredentialsService;
@@ -55,6 +58,10 @@ import io.unitycatalog.server.service.credential.StorageCredentialVendor;
 import io.unitycatalog.server.service.delta.DeltaApiService;
 import io.unitycatalog.server.service.iceberg.MetadataService;
 import io.unitycatalog.server.service.iceberg.TableConfigService;
+import io.unitycatalog.server.service.knowledge.KnowledgeExportService;
+import io.unitycatalog.server.service.knowledge.KnowledgeSourceService;
+import io.unitycatalog.server.service.knowledge.PageService;
+import io.unitycatalog.server.service.knowledge.SnippetService;
 import io.unitycatalog.server.utils.OptionParser;
 import io.unitycatalog.server.utils.ServerProperties;
 import io.unitycatalog.server.utils.VersionUtils;
@@ -510,6 +517,10 @@ public class UnityCatalogServer implements AutoCloseable {
     FileOperations fileOperations = repositories.getFileOperations();
 
     SchemaService schemaService = new SchemaService(authorizer, repositories, serverProperties);
+    // One read filter for the server: it holds the evaluator the knowledge reads and tag reads
+    // share.
+    KnowledgeReadFilter knowledgeReadFilter =
+        new KnowledgeReadFilter(authorizer, repositories, serverProperties);
 
     // Each annotate call registers one service. Order is not significant (Armeria routes by path
     // specificity); relative paths are resolved against the protocol's base path ("" mounts at the
@@ -528,6 +539,9 @@ public class UnityCatalogServer implements AutoCloseable {
         .annotate("functions", new FunctionService(authorizer, repositories, serverProperties))
         .annotate("models", new ModelService(authorizer, repositories, serverProperties))
         .annotate("", new MetastoreService(repositories))
+        .annotate(
+            "", new TagService(authorizer, repositories, serverProperties, knowledgeReadFilter))
+        .annotate("domains", new DomainService(authorizer, repositories, serverProperties))
         .annotate(
             "temporary-table-credentials",
             new TemporaryTableCredentialsService(
@@ -548,7 +562,19 @@ public class UnityCatalogServer implements AutoCloseable {
             new DeltaCommitsService(authorizer, repositories, serverProperties))
         .annotate(
             "external-locations",
-            new ExternalLocationService(authorizer, repositories, serverProperties));
+            new ExternalLocationService(authorizer, repositories, serverProperties))
+        .annotate(
+            "knowledge", new KnowledgeSourceService(authorizer, repositories, serverProperties))
+        .annotate(
+            "knowledge",
+            new PageService(authorizer, repositories, serverProperties, knowledgeReadFilter))
+        .annotate(
+            "knowledge",
+            new SnippetService(authorizer, repositories, serverProperties, knowledgeReadFilter))
+        .annotate(
+            "knowledge",
+            new KnowledgeExportService(
+                authorizer, repositories, serverProperties, knowledgeReadFilter));
     addIcebergApiServices(
         armeriaServerBuilder, authorizer, repositories, fileOperations, serverProperties);
     addDeltaApiServices(

@@ -32,6 +32,7 @@ import io.unitycatalog.server.model.UpdatePermissions;
 import io.unitycatalog.server.model.VolumeInfo;
 import io.unitycatalog.server.persist.CatalogRepository;
 import io.unitycatalog.server.persist.CredentialRepository;
+import io.unitycatalog.server.persist.DomainRepository;
 import io.unitycatalog.server.persist.ExternalLocationRepository;
 import io.unitycatalog.server.persist.FunctionRepository;
 import io.unitycatalog.server.persist.MetastoreRepository;
@@ -46,6 +47,7 @@ import io.unitycatalog.server.utils.JsonUtils;
 import io.unitycatalog.server.utils.ServerProperties;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
 import java.util.stream.Stream;
@@ -84,6 +86,7 @@ public class PermissionServiceGrantValidationTest {
     ModelRepository models = mock();
     ExternalLocationRepository externalLocations = mock();
     CredentialRepository credentials = mock();
+    DomainRepository domains = mock();
     when(repositories.getUserRepository()).thenReturn(users);
     when(repositories.getMetastoreRepository()).thenReturn(metastores);
     when(repositories.getCatalogRepository()).thenReturn(catalogs);
@@ -94,6 +97,8 @@ public class PermissionServiceGrantValidationTest {
     when(repositories.getModelRepository()).thenReturn(models);
     when(repositories.getExternalLocationRepository()).thenReturn(externalLocations);
     when(repositories.getCredentialRepository()).thenReturn(credentials);
+    when(repositories.getDomainRepository()).thenReturn(domains);
+    when(domains.readableUuid(NAME)).thenReturn(Optional.of(resourceId));
     String id = resourceId.toString();
     when(metastores.getMetastoreId()).thenReturn(resourceId);
     when(catalogs.getCatalog(NAME)).thenReturn(new CatalogInfo().id(id));
@@ -133,7 +138,7 @@ public class PermissionServiceGrantValidationTest {
       case REGISTERED_MODEL -> service.updateRegisteredModelAuthorization(NAME, request);
       case EXTERNAL_LOCATION -> service.updateExternalLocationAuthorization(NAME, request);
       case CREDENTIAL -> service.updateCredentialAuthorization(NAME, request);
-      case DOMAIN -> throw new IllegalArgumentException("Unsupported securable type: " + type);
+      case DOMAIN -> service.updateDomainAuthorization(NAME, request);
     };
   }
 
@@ -208,13 +213,18 @@ public class PermissionServiceGrantValidationTest {
   @ParameterizedTest
   @EnumSource(SecurableType.class)
   public void everyHandlerValidatesThenAppliesChangesInOrder(SecurableType type) throws Exception {
+    String validAdd = type == SecurableType.DOMAIN ? "MANAGE" : "READ METADATA";
+    String aliceGrant =
+        type == SecurableType.DOMAIN ? GRANT_ALICE.replace("READ METADATA", validAdd) : GRANT_ALICE;
     assertThatThrownBy(
             () ->
                 update(
                     type,
                     "{'changes': ["
-                        + GRANT_ALICE
-                        + ", {'principal': 'typo@example.com', 'add': ['READ METADATA']}]}"))
+                        + aliceGrant
+                        + ", {'principal': 'typo@example.com', 'add': ['"
+                        + validAdd
+                        + "']}]}"))
         .hasMessage("User not found: typo@example.com");
     verify(authorizer, never()).grantAuthorization(any(), any(), any());
 
@@ -231,12 +241,19 @@ public class PermissionServiceGrantValidationTest {
     HttpResponse response =
         update(
             type,
-            "{'changes': [{'principal': 'alice@example.com', 'add': ['READ METADATA']},"
+            "{'changes': [{'principal': 'alice@example.com', 'add': ['"
+                + validAdd
+                + "']},"
                 + " {'principal': 'bob@example.com', 'remove': ['SELECT']},"
                 + " {'principal': 'alice@example.com', 'remove': ['MODIFY']}]}");
 
     InOrder order = inOrder(authorizer);
-    order.verify(authorizer).grantAuthorization(aliceId, resourceId, Privileges.READ_METADATA);
+    order
+        .verify(authorizer)
+        .grantAuthorization(
+            aliceId,
+            resourceId,
+            type == SecurableType.DOMAIN ? Privileges.MANAGE : Privileges.READ_METADATA);
     order.verify(authorizer).revokeAuthorization(bobId, resourceId, Privileges.SELECT);
     order.verify(authorizer).revokeAuthorization(aliceId, resourceId, Privileges.MODIFY);
     PermissionsList permissions =
@@ -253,12 +270,12 @@ public class PermissionServiceGrantValidationTest {
   public void additionsRequireAValidObjectType(SecurableType type) {
     Set<Privilege> validPrivileges =
         switch (type) {
-          case DOMAIN -> Set.of(Privilege.MODIFY, Privilege.MANAGE);
           case METASTORE ->
               Set.of(
                   Privilege.CREATE_CATALOG,
                   Privilege.CREATE_STORAGE_CREDENTIAL,
-                  Privilege.CREATE_EXTERNAL_LOCATION);
+                  Privilege.CREATE_EXTERNAL_LOCATION,
+                  Privilege.CREATE_DOMAIN);
           case CATALOG ->
               Set.of(
                   Privilege.BROWSE,
@@ -275,7 +292,8 @@ public class PermissionServiceGrantValidationTest {
                   Privilege.READ_VOLUME,
                   Privilege.WRITE_VOLUME,
                   Privilege.CREATE_MODEL,
-                  Privilege.CREATE_MODEL_VERSION);
+                  Privilege.CREATE_MODEL_VERSION,
+                  Privilege.APPLY_TAG);
           case SCHEMA ->
               Set.of(
                   Privilege.MANAGE,
@@ -289,9 +307,12 @@ public class PermissionServiceGrantValidationTest {
                   Privilege.READ_VOLUME,
                   Privilege.WRITE_VOLUME,
                   Privilege.CREATE_MODEL,
-                  Privilege.CREATE_MODEL_VERSION);
-          case TABLE -> Set.of(Privilege.SELECT, Privilege.MODIFY, Privilege.MANAGE);
-          case FUNCTION -> Set.of(Privilege.EXECUTE, Privilege.MANAGE);
+                  Privilege.CREATE_MODEL_VERSION,
+                  Privilege.APPLY_TAG);
+          case TABLE ->
+              Set.of(Privilege.SELECT, Privilege.MODIFY, Privilege.MANAGE, Privilege.APPLY_TAG);
+          case FUNCTION -> Set.of(Privilege.EXECUTE, Privilege.MANAGE, Privilege.APPLY_TAG);
+          case DOMAIN -> Set.of(Privilege.MODIFY, Privilege.MANAGE);
           case REGISTERED_MODEL ->
               Set.of(Privilege.EXECUTE, Privilege.CREATE_MODEL_VERSION, Privilege.MANAGE);
           case VOLUME -> Set.of(Privilege.READ_VOLUME, Privilege.WRITE_VOLUME, Privilege.MANAGE);
@@ -316,7 +337,9 @@ public class PermissionServiceGrantValidationTest {
     for (Privilege privilege : Privilege.values()) {
       List<PermissionsChange> changes =
           List.of(new PermissionsChange().principal("reader").add(List.of(privilege)));
-      if (privilege == Privilege.READ_METADATA || validPrivileges.contains(privilege)) {
+      // Domain reads need no grant.
+      if ((privilege == Privilege.READ_METADATA && type != SecurableType.DOMAIN)
+          || validPrivileges.contains(privilege)) {
         assertThatCode(() -> PermissionService.validateAddedPrivileges(type, changes))
             .doesNotThrowAnyException();
       } else {

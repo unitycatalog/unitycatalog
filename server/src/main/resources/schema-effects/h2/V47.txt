@@ -1,0 +1,14 @@
++ column uc_knowledge_sync_keys.content_hash type=character varying size=64 nullable=YES default=null
++ column uc_knowledge_sync_keys.external_id type=character varying size=512 nullable=NO default=null
++ column uc_knowledge_sync_keys.id type=uuid size=16 nullable=NO default=null
++ column uc_knowledge_sync_keys.last_outcome type=character varying size=16 nullable=NO default=null
++ column uc_knowledge_sync_keys.last_seen_run_id type=bigint size=64 nullable=NO default=null
++ column uc_knowledge_sync_keys.record_id type=uuid size=16 nullable=YES default=null
++ column uc_knowledge_sync_keys.record_type type=character varying size=8 nullable=YES default=null
++ column uc_knowledge_sync_keys.source_id type=uuid size=16 nullable=NO default=null
++ column uc_knowledge_sync_keys.source_update_time type=timestamp size=26 nullable=YES default=null
++ index uc_knowledge_sync_keys.primary_key_* unique=true column=id#1
++ index uc_knowledge_sync_keys.uq_sync_keys_source_external_index_* unique=true column=external_id#2
++ index uc_knowledge_sync_keys.uq_sync_keys_source_external_index_* unique=true column=source_id#1
++ pk uc_knowledge_sync_keys.id#1
++ table uc_knowledge_sync_keys
