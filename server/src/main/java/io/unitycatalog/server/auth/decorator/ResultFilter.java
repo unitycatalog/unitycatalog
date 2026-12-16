@@ -164,12 +164,18 @@ public class ResultFilter {
         }
       } catch (Exception e) {
         // SpEL wraps client errors from privilege checks.
-        Throwable failure = e instanceof SpelEvaluationException ? e.getCause() : e;
+        Throwable failure =
+            e instanceof SpelEvaluationException && e.getCause() != null ? e.getCause() : e;
         if (!(failure instanceof BaseException baseException)) {
           throw new BaseException(ErrorCode.INTERNAL, "Failed to authorize list items", e);
         }
         if (!baseException.getErrorCode().getHttpStatus().isClientError()) {
-          throw baseException;
+          // Keep UNAVAILABLE details (such as OPA outage messages); mask other server errors.
+          if (baseException.getErrorCode() == ErrorCode.UNAVAILABLE) {
+            throw baseException;
+          }
+          throw new BaseException(
+              baseException.getErrorCode(), "Failed to authorize list items", baseException);
         }
         LOGGER.warn("Error evaluating authorization for item, filtering out: {}", e.getMessage());
         iterator.remove();
@@ -285,13 +291,9 @@ public class ResultFilter {
         && !preResolvedIds.containsKey(CATALOG)
         && !preResolvedIds.containsKey(SCHEMA)) {
       RegisteredModelInfo model = (RegisteredModelInfo) item;
-      try {
-        combined.putAll(
-            keyMapper.mapResourceKeys(
-                Map.of(CATALOG, model.getCatalogName(), SCHEMA, model.getSchemaName())));
-      } catch (BaseException e) {
-        throw new BaseException(e.getErrorCode(), "Failed to authorize list items", e);
-      }
+      combined.putAll(
+          keyMapper.mapResourceKeys(
+              Map.of(CATALOG, model.getCatalogName(), SCHEMA, model.getSchemaName())));
     }
     return combined;
   }

@@ -153,7 +153,7 @@ class UnityAccessEvaluatorTest {
     ResultFilter filter =
         new ResultFilter(
             evaluator, principal, expression, "", Map.of(), Map.of(), mock(KeyMapper.class));
-    assertThatThrownBy(() -> filter.filter(TABLE, items)).isSameAs(failure);
+    assertListFilterFailure(() -> filter.filter(TABLE, items), failure);
     verify(authorizer, never()).refreshAuthorizations(anyLong());
   }
 
@@ -285,7 +285,20 @@ class UnityAccessEvaluatorTest {
             Map.of(),
             mock(KeyMapper.class));
 
-    assertThatThrownBy(() -> filter.filter(TABLE, items)).isSameAs(failure);
+    assertListFilterFailure(() -> filter.filter(TABLE, items), failure);
+  }
+
+  private static void assertListFilterFailure(Runnable call, BaseException expected) {
+    if (expected.getErrorCode() == ErrorCode.UNAVAILABLE) {
+      assertThatThrownBy(call::run).isSameAs(expected);
+    } else {
+      assertThatThrownBy(call::run)
+          .isInstanceOfSatisfying(
+              BaseException.class,
+              error -> assertThat(error.getErrorCode()).isEqualTo(expected.getErrorCode()))
+          .hasMessage("Failed to authorize list items")
+          .hasCause(expected);
+    }
   }
 
   @ParameterizedTest
