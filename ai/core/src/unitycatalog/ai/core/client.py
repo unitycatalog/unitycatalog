@@ -865,7 +865,7 @@ class UnitycatalogFunctionClient(BaseFunctionClient):
         Create a wrapped function in Unity Catalog asynchronously. The primary
         function is the interface function that will be called by the user. The wrapped
         function that are supplied via the functions argument will be in-lined into the
-        primary function's definition, above its body contents.
+        primary function's definition, after the imports that start its body.
 
         Args:
             primary_func: The primary function to create in Unity Catalog.
@@ -924,7 +924,7 @@ class UnitycatalogFunctionClient(BaseFunctionClient):
         Create a wrapped function in Unity Catalog. The primary
         function is the interface function that will be called by the user. The wrapped
         functions that are supplied via the `functions` argument will be in-lined into the
-        primary function's definition, above its body contents.
+        primary function's definition, after the imports that start its body.
 
         For example:
 
