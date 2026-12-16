@@ -8,15 +8,25 @@ import {
   type Mock,
 } from "vitest";
 import type { ReactNode } from "react";
-import { act, renderHook, waitFor } from "@testing-library/react";
+import { Code, ConnectError } from "@connectrpc/connect";
+import {
+  act,
+  render,
+  renderHook,
+  screen,
+  waitFor,
+} from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
 
 vi.mock("@/lib/transport", () => ({ proxyClient: { call: vi.fn() } }));
+vi.mock("@tanstack/react-router", () => import("@/test/tanstack-router-mock"));
 
 import { proxyClient } from "@/lib/transport";
 import { makeQueryClient, Providers } from "@/test/providers";
 import { AuthProvider, useAuth } from "@/context/auth-context";
 import { getToken, setToken } from "@/lib/session";
 import { CURRENT_USER_QUERY_KEY } from "@/hooks/user";
+import Layout from "@/components/Layout";
 
 const call = proxyClient.call as unknown as Mock;
 
@@ -89,6 +99,64 @@ function fakeCookieUc() {
 
 beforeEach(() => call.mockReset());
 afterEach(() => vi.restoreAllMocks());
+
+describe("token logout warning", () => {
+  it("preserves a pasted token and skips the logout request when cancelled from either control", async () => {
+    stubConfig({ authEnabled: true });
+    setToken("shared-token");
+    call.mockResolvedValue(ADA);
+    const confirm = vi.spyOn(window, "confirm").mockReturnValue(false);
+    render(<Layout>Page content</Layout>, { wrapper });
+    await screen.findByRole("button", { name: "Account" });
+    await userEvent.click(screen.getByRole("button", { name: "Log out" }));
+    expect(confirm).toHaveBeenCalledWith(
+      "Log out revokes this token for everyone using it. Continue?",
+    );
+    expect(getToken()).toBe("shared-token");
+    expect(
+      call.mock.calls.some(([input]) => input.path.endsWith("/auth/logout")),
+    ).toBe(false);
+    await userEvent.click(screen.getByRole("button", { name: "Account" }));
+    await userEvent.click(
+      await screen.findByRole("menuitem", { name: /Log out/ }),
+    );
+    expect(confirm).toHaveBeenCalledTimes(2);
+    expect(getToken()).toBe("shared-token");
+    expect(
+      call.mock.calls.some(([input]) => input.path.endsWith("/auth/logout")),
+    ).toBe(false);
+  });
+
+  it("confirms and revokes a token when accepted", async () => {
+    stubConfig({ authEnabled: true });
+    setToken("shared-token");
+    call.mockResolvedValue(ADA);
+    const confirm = vi.spyOn(window, "confirm").mockReturnValue(true);
+    render(<Layout>Page content</Layout>, { wrapper });
+    await screen.findByRole("button", { name: "Account" });
+    await userEvent.click(screen.getByRole("button", { name: "Log out" }));
+    expect(confirm).toHaveBeenCalledOnce();
+    await waitFor(() => expect(getToken()).toBe(""));
+    expect(
+      call.mock.calls.some(([input]) => input.path.endsWith("/auth/logout")),
+    ).toBe(true);
+  });
+
+  it("does not warn for a cookie session", async () => {
+    stubConfig({ authEnabled: true });
+    call.mockResolvedValue(ADA);
+    const confirm = vi.spyOn(window, "confirm").mockReturnValue(false);
+    render(<Layout>Page content</Layout>, { wrapper });
+    await screen.findByRole("button", { name: "Account" });
+    await userEvent.click(screen.getByRole("button", { name: "Log out" }));
+    await waitFor(() =>
+      expect(
+        call.mock.calls.some(([input]) => input.path.endsWith("/auth/logout")),
+      ).toBe(true),
+    );
+    expect(confirm).not.toHaveBeenCalled();
+  });
+});
 
 describe("AuthProvider", () => {
   it("auth-disabled: no SCIM call, no current user", async () => {
@@ -204,6 +272,23 @@ describe("AuthProvider", () => {
     expect(getToken()).toBe("");
   });
 
+  it("keeps a pasted token when current-user validation hits an unavailable server", async () => {
+    stubConfig({ authEnabled: true });
+    call.mockRejectedValue(
+      new ConnectError("server unavailable", Code.Unavailable),
+    );
+
+    const { result } = renderHook(() => useAuth(), { wrapper });
+    await waitFor(() => expect(result.current.loading).toBe(false));
+
+    await act(async () => {
+      await expect(
+        result.current.signInWithAccessToken("valid-jwt"),
+      ).rejects.toThrow("Unity Catalog server is unavailable");
+    });
+    expect(getToken()).toBe("valid-jwt");
+  });
+
   it("replaces a leftover pasted token when signing in with a provider", async () => {
     stubConfig({ authEnabled: true });
     // UC checks a Bearer token before the session cookie, so the current user
@@ -298,6 +383,35 @@ describe("AuthProvider", () => {
       await result.current.logout();
     });
     expect(getToken()).toBe("");
+  });
+
+  it("logout with auth disabled revokes the pasted token on the server", async () => {
+    stubConfig({ authEnabled: false });
+    // With the bearer token the SCIM user still resolves, and /auth/logout
+    // revokes the token's jti even though the UI's auth flag is off.
+    call.mockResolvedValue({
+      httpStatus: 200,
+      ok: true,
+      body: JSON.stringify({ displayName: "Ada" }),
+    });
+    setToken("jwt-xyz");
+    const { result } = renderHook(() => useAuth(), { wrapper });
+    await waitFor(() =>
+      expect(result.current.currentUser?.displayName).toBe("Ada"),
+    );
+
+    await act(async () => {
+      await result.current.logout();
+    });
+    expect(getToken()).toBe("");
+    expect(result.current.currentUser).toBeNull();
+    expect(
+      call.mock.calls.some(
+        (input) =>
+          typeof (input[0] as { path?: string })?.path === "string" &&
+          (input[0] as { path: string }).path.endsWith("/auth/logout"),
+      ),
+    ).toBe(true);
   });
 
   it("clears cached catalog data when the identity changes", async () => {

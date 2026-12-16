@@ -4,8 +4,9 @@ use connectrpc::ConnectError;
 use serde_json::Value;
 
 use crate::proto::uc::v1::*;
+use crate::typed_pages;
 
-type MappingResult<T> = Result<T, ConnectError>;
+pub(crate) type MappingResult<T> = Result<T, ConnectError>;
 
 pub(crate) fn catalog_summary(value: &Value) -> MappingResult<CatalogSummary> {
     Ok(CatalogSummary {
@@ -243,6 +244,158 @@ pub(crate) fn model_version_info(value: &Value) -> MappingResult<ModelVersionInf
     })
 }
 
+pub(crate) fn snippet_info(value: &Value) -> MappingResult<Snippet> {
+    Ok(Snippet {
+        name: required_string(value, "name")?,
+        // The API requires display_name; the UI's name fallback is defensive.
+        display_name: string(value, "display_name"),
+        body: string(value, "body"),
+        synonyms: strings(value, "synonyms"),
+        asset_links: array(value, "asset_links")
+            .iter()
+            .map(asset_link)
+            .collect::<MappingResult<_>>()?,
+        source: string(value, "source"),
+        external_id: string(value, "external_id"),
+        source_update_time: string(value, "source_update_time"),
+        content_hash: string(value, "content_hash"),
+        create_time: string(value, "create_time"),
+        domains: strings(value, "domains"),
+        ..Default::default()
+    })
+}
+
+pub(crate) fn asset_link(value: &Value) -> MappingResult<AssetLink> {
+    Ok(AssetLink {
+        category: required_string(value, "category")?,
+        asset_type: required_string(value, "asset_type")?,
+        asset_scope_id: string(value, "asset_scope_id"),
+        asset_id: required_string(value, "asset_id")?,
+        ..Default::default()
+    })
+}
+
+pub(crate) fn domain_info(value: &Value) -> MappingResult<Domain> {
+    Ok(Domain {
+        name: required_string(value, "name")?,
+        domain_id: required_string(value, "domain_id")?,
+        tag_key: required_string(value, "tag_key")?,
+        effective_draft: value
+            .get("effective_draft")
+            .and_then(Value::as_bool)
+            .unwrap_or_default(),
+        icon_name: value
+            .get("icon")
+            .and_then(|icon| icon.get("name"))
+            .and_then(Value::as_str)
+            .map(ToString::to_string),
+        icon_color: value
+            .get("icon")
+            .and_then(|icon| icon.get("color"))
+            .and_then(Value::as_str)
+            .map(ToString::to_string),
+        subtitle: optional_string(value, "subtitle"),
+        description: optional_string(value, "description"),
+        create_time: string(value, "create_time"),
+        update_time: string(value, "update_time"),
+        ..Default::default()
+    })
+}
+
+pub(crate) fn domain_asset(value: &Value) -> MappingResult<DomainAsset> {
+    Ok(DomainAsset {
+        securable_type: required_string(value, "securable_type")?,
+        full_name: required_string(value, "full_name")?,
+        ..Default::default()
+    })
+}
+
+pub(crate) fn page_info(value: &Value) -> MappingResult<Page> {
+    let mut page = Page {
+        name: required_string(value, "name")?,
+        domain: required_string(value, "domain")?,
+        display_name: required_string(value, "display_name")?,
+        body: string(value, "body"),
+        synonyms: strings(value, "synonyms"),
+        description: string(value, "description"),
+        state: page_state(value.get("state").and_then(Value::as_str)),
+        owner_ids: strings(value, "owner_ids"),
+        create_time: string(value, "create_time"),
+        update_time: string(value, "update_time"),
+        ..Default::default()
+    };
+    typed_pages::read_page_fields(value, &mut page)?;
+    Ok(page)
+}
+
+pub(crate) fn page_summary(value: &Value) -> MappingResult<PageSummary> {
+    let mut page = PageSummary {
+        name: required_string(value, "name")?,
+        domain: required_string(value, "domain")?,
+        display_name: required_string(value, "display_name")?,
+        state: page_state(value.get("state").and_then(Value::as_str)),
+        update_time: string(value, "update_time"),
+        description: string(value, "description"),
+        synonyms: strings(value, "synonyms"),
+        ..Default::default()
+    };
+    typed_pages::read_summary_fields(value, &mut page)?;
+    Ok(page)
+}
+
+pub(crate) fn page_asset_link(value: &Value) -> MappingResult<PageAssetLink> {
+    Ok(PageAssetLink {
+        name: required_string(value, "name")?,
+        asset_type: required_string(value, "asset_type")?,
+        asset_scope_id: string(value, "asset_scope_id"),
+        asset_id: required_string(value, "asset_id")?,
+        create_time: string(value, "create_time"),
+        ..Default::default()
+    })
+}
+
+pub(crate) fn knowledge_source(value: &Value) -> MappingResult<KnowledgeSource> {
+    Ok(KnowledgeSource {
+        name: required_string(value, "name")?,
+        display_name: string(value, "display_name"),
+        description: string(value, "description"),
+        max_merge_items: int32(value, "max_merge_items").unwrap_or_default(),
+        latest_run: value
+            .get("latest_run")
+            .filter(|value| !value.is_null())
+            .map(sync_run)
+            .transpose()?
+            .into(),
+        create_time: string(value, "create_time"),
+        update_time: string(value, "update_time"),
+        ..Default::default()
+    })
+}
+
+pub(crate) fn sync_run(value: &Value) -> MappingResult<SyncRun> {
+    Ok(SyncRun {
+        name: required_string(value, "name")?,
+        run_id: required_string(value, "run_id")?,
+        state: string(value, "state"),
+        created_count: int32(value, "created_count").unwrap_or_default(),
+        replaced_count: int32(value, "replaced_count").unwrap_or_default(),
+        unchanged_count: int32(value, "unchanged_count").unwrap_or_default(),
+        failed_count: int32(value, "failed_count").unwrap_or_default(),
+        dropped_count: int32(value, "dropped_count").unwrap_or_default(),
+        create_time: string(value, "create_time"),
+        finish_time: string(value, "finish_time"),
+        ..Default::default()
+    })
+}
+
+fn strings(value: &Value, key: &str) -> Vec<String> {
+    array(value, key)
+        .iter()
+        .filter_map(Value::as_str)
+        .map(ToString::to_string)
+        .collect()
+}
+
 pub(crate) fn page(value: &Value) -> PageResponse {
     PageResponse {
         next_page_token: string(value, "next_page_token"),
@@ -380,6 +533,15 @@ fn volume_type(value: Option<&str>) -> EnumValue<VolumeType> {
     .into()
 }
 
+pub(crate) fn page_state(value: Option<&str>) -> EnumValue<PageState> {
+    match value {
+        Some("DRAFT") => PageState::Draft,
+        Some("PUBLISHED") => PageState::Published,
+        _ => PageState::Unspecified,
+    }
+    .into()
+}
+
 fn model_version_status(value: Option<&str>) -> EnumValue<ModelVersionStatus> {
     match value {
         Some("UNKNOWN" | "MODEL_VERSION_STATUS_UNKNOWN") => ModelVersionStatus::Unknown,
@@ -446,7 +608,7 @@ fn int64(value: &Value, key: &str) -> Option<i64> {
     })
 }
 
-fn optional_string(value: &Value, key: &str) -> Option<String> {
+pub(crate) fn optional_string(value: &Value, key: &str) -> Option<String> {
     value
         .get(key)
         .and_then(Value::as_str)
@@ -457,7 +619,7 @@ fn string(value: &Value, key: &str) -> String {
     optional_string(value, key).unwrap_or_default()
 }
 
-fn required_string(value: &Value, key: &str) -> MappingResult<String> {
+pub(crate) fn required_string(value: &Value, key: &str) -> MappingResult<String> {
     optional_string(value, key)
         .filter(|value| !value.is_empty())
         .ok_or_else(|| invalid_response(&format!("missing or invalid {key}")))

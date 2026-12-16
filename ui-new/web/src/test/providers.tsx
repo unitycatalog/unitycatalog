@@ -15,6 +15,10 @@ import { VolumeService } from "@/gen/uc/v1/volume_pb";
 import { FunctionService } from "@/gen/uc/v1/function_pb";
 import { ModelService } from "@/gen/uc/v1/model_pb";
 import { ViewService } from "@/gen/uc/v1/view_pb";
+import { SnippetService } from "@/gen/uc/v1/snippet_pb";
+import { KnowledgeService } from "@/gen/uc/v1/knowledge_pb";
+import { DomainService } from "@/gen/uc/v1/domain_pb";
+import { PageService } from "@/gen/uc/v1/page_pb";
 import { createQueryClient } from "@/lib/queryClient";
 import { ThemeProvider } from "@/lib/theme";
 
@@ -35,6 +39,10 @@ export type RpcHandlers = {
   functions?: Partial<ServiceImpl<typeof FunctionService>>;
   models?: Partial<ServiceImpl<typeof ModelService>>;
   views?: Partial<ServiceImpl<typeof ViewService>>;
+  snippets?: Partial<ServiceImpl<typeof SnippetService>>;
+  knowledge?: Partial<ServiceImpl<typeof KnowledgeService>>;
+  domains?: Partial<ServiceImpl<typeof DomainService>>;
+  pages?: Partial<ServiceImpl<typeof PageService>>;
 };
 
 const okAll: UcHandler = () => ({ httpStatus: 200, body: "{}", ok: true });
@@ -68,6 +76,13 @@ const mutationDefaults = {
     deleteModelVersion: succeed,
   },
   views: { createView: succeed, deleteView: succeed },
+  pages: {
+    createPage: succeed,
+    updatePage: succeed,
+    deletePage: succeed,
+    createPageAssetLink: succeed,
+    deletePageAssetLink: succeed,
+  },
 } satisfies RpcHandlers;
 
 export function makeTransport(
@@ -101,6 +116,10 @@ export function makeTransport(
     });
     service(ModelService, { ...mutationDefaults.models, ...rpc.models });
     service(ViewService, { ...mutationDefaults.views, ...rpc.views });
+    service(SnippetService, { ...rpc.snippets });
+    service(KnowledgeService, { ...rpc.knowledge });
+    service(DomainService, { ...rpc.domains });
+    service(PageService, { ...mutationDefaults.pages, ...rpc.pages });
   });
 }
 

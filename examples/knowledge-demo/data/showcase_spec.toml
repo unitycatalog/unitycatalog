@@ -1,0 +1,668 @@
+# Static content for the showcase dataset, read by generate_showcase.py.
+# Tables, pools, domains, snippets, join hints, metric SQL and pages. One
+# table per block; snippet, join and page entries are inline tables, one per line.
+
+snippets = [
+  { folder = "metrics", display_name = "Gross order value", tables = ["O", "OL"], body = "Gross order value is the sum of line totals on orders placed in the period, before order-level discounts and refunds. It is the starting point for every revenue bridge." },
+  { folder = "metrics", display_name = "Net invoiced revenue", tables = ["INV", "RET", "O", "PAY"], body = "Net invoiced revenue is invoice amounts due, less refunds on the same orders. Invoices in VOID status are excluded before the subtraction." },
+  { folder = "metrics", display_name = "Promotion uplift", tables = ["OL", "PROMO", "O"], body = "Promotion uplift compares units sold on promoted lines with the average weekly units for the same product over the four weeks before the promotion." },
+  { folder = "metrics", display_name = "Recognized revenue", tables = ["RR", "INV", "LED"], body = "Recognized revenue sums recognized_cents over the revenue_recognition rows whose recognized_on date falls in the reporting period." },
+  { folder = "metrics", display_name = "Cash collected", tables = ["PAY", "INV", "O"], body = "Cash collected sums payments with a SETTLED gateway status, in the month the payment was captured." },
+  { folder = "metrics", display_name = "Refund rate", tables = ["RET", "O", "OL"], body = "Refund rate is the share of orders with at least one return, counted over the period." },
+  { folder = "glossary", display_name = "Booking", tables = ["O"], body = "A booking is an order that reached PAID, SHIPPED or COMPLETED status. Bookings count when they are placed, before fulfilment." },
+  { folder = "glossary", display_name = "Invoice status", tables = ["INV"], body = "An invoice moves from OPEN to PAID, or to VOID when it is cancelled. Only PAID invoices count toward cash collected." },
+  { folder = "glossary", display_name = "Recognition schedule", tables = ["RR"], body = "A recognition schedule spreads an invoice's revenue over the periods in which the service is delivered." },
+  { folder = "glossary", display_name = "Settlement", tables = ["PAY", "LED"], body = "Settlement is the point at which the gateway confirms a payment and it is posted to the general ledger." },
+  { folder = "table-semantics", display_name = "Orders table", tables = ["O", "OL"], body = "One row per customer order, with its status, channel and total in cents. Order lines hold the products on each order." },
+  { folder = "table-semantics", display_name = "Order lines table", tables = ["OL", "O", "PROMO"], body = "One row per product on an order. Line totals already include the line's share of any promotion." },
+  { folder = "table-semantics", display_name = "Invoices table", tables = ["INV", "O", "PAY"], body = "One row per invoice. An order can have several invoices, and each invoice can have several payments." },
+  { folder = "table-semantics", display_name = "Returns table", tables = ["RET", "O", "OL"], body = "One row per returned product. A return always belongs to an order, and the reason is recorded at receipt." },
+  { folder = "table-semantics", display_name = "Promotions table", tables = ["PROMO", "OL"], body = "One row per promotion. The discount percentage applies to the list price of the lines it covers." },
+  { folder = "table-semantics", display_name = "Ledger entries table", tables = ["LED", "INV"], body = "One row per ledger line. Each line carries the account, the cost center and the amount in cents." },
+  { folder = "table-semantics", display_name = "Revenue recognition table", tables = ["RR", "INV"], body = "One row per recognition period for an invoice. The schedule sums to the invoice amount once it has run in full." },
+  { folder = "table-semantics", display_name = "Payments table", tables = ["PAY", "INV"], body = "One row per captured payment. Failed captures are kept with a FAILED gateway status." },
+  { folder = "rules", display_name = "Cancelled orders", tables = ["O"], body = "Exclude orders with status CANCELLED from any revenue or booking measure." },
+  { folder = "rules", display_name = "Voided invoices", tables = ["INV", "PAY"], body = "Exclude invoices in VOID status, and the payments that settle them, from cash and revenue measures." },
+  { folder = "rules", display_name = "Expired promotions", tables = ["PROMO", "OL"], body = "A promotion whose ends_on date is before the order date does not apply to that order." },
+  { folder = "rules", display_name = "Period close cut-off", tables = ["LED", "RR"], body = "Ledger entries posted after the close cut-off belong to the next fiscal period. Recognition runs before the cut-off, so the two stay aligned." },
+  { folder = "data-quality", display_name = "Line totals reconcile to order totals", tables = ["OL", "O"], body = "The sum of line totals for an order equals its order_total_cents plus its discount_cents. A mismatch fails the nightly reconciliation." },
+  { folder = "data-quality", display_name = "Debits and credits balance", tables = ["LED"], body = "Each journal entry carries equal debit and credit totals. Unbalanced entries are held out of the trial balance." },
+  { folder = "data-quality", display_name = "Payments reference a known invoice", tables = ["PAY", "INV"], body = "Every payment's invoice_id exists in the invoices table. Orphaned payments go to the suspense queue." },
+  { folder = "examples", display_name = "Top promotions by discount", tables = ["OL", "PROMO"], body = "A query that ranks promotion codes by the total discount given on their lines in the last quarter." },
+  { folder = "metrics", display_name = "Active customer count", tables = ["CUS", "O", "WEB"], body = "Active customers have at least one completed order or web session in the trailing 90 days. Count distinct customer_id for the number." },
+  { folder = "metrics", display_name = "Customer acquisition cost", tables = ["SPEND", "LEAD", "CUS"], body = "Acquisition cost is campaign spend divided by the number of leads that converted to a customer account in the same quarter." },
+  { folder = "metrics", display_name = "Lead conversion rate", tables = ["LEAD", "CUS"], body = "Conversion rate is converted leads divided by all leads created in the period. A lead is converted when its customer_id is set." },
+  { folder = "metrics", display_name = "Email click-through rate", tables = ["EMAIL", "CAMP"], body = "Click-through rate is clicked events divided by delivered events for each campaign." },
+  { folder = "metrics", display_name = "Cost per click", tables = ["SPEND", "CAMP"], body = "Cost per click is the spend in cents divided by the clicks, summed over the campaign's spend rows." },
+  { folder = "metrics", display_name = "Repeat purchase rate", tables = ["O", "CUS"], body = "Repeat purchase rate is the share of customers with two or more orders in the period." },
+  { folder = "metrics", display_name = "Web session conversion", tables = ["WEB", "O", "CUS"], body = "A session converts when its customer places an order within thirty minutes of the session start." },
+  { folder = "glossary", display_name = "Active customer", tables = ["CUS", "O", "WEB"], body = "An active customer has transacted or visited in the last 90 days. Use this definition for every customer count on a dashboard." },
+  { folder = "glossary", display_name = "Lead", tables = ["LEAD", "CAMP"], body = "A lead is a contact that a campaign captured before it is linked to a customer account." },
+  { folder = "glossary", display_name = "Customer segment", tables = ["SEG", "CUS"], body = "A segment is a named group of customers assigned by a rule. A customer can belong to several segments." },
+  { folder = "glossary", display_name = "Campaign", tables = ["CAMP", "SPEND"], body = "A campaign is a time-boxed marketing push with one objective, and its spend rows draw down the budget." },
+  { folder = "glossary", display_name = "Opt-in", tables = ["EMAIL", "CUS"], body = "An opt-in is a recorded consent to marketing email. Engagement events for customers without an opt-in are excluded." },
+  { folder = "table-semantics", display_name = "Customers table", tables = ["CUS", "SEG"], body = "One row per customer account. Segment assignments live in the customer segments table, and test accounts are flagged in is_test." },
+  { folder = "table-semantics", display_name = "Leads table", tables = ["LEAD", "CUS"], body = "One row per captured lead. A lead converts when customer_id is set." },
+  { folder = "table-semantics", display_name = "Customer segments table", tables = ["SEG", "CUS", "O"], body = "One row per customer and segment assignment, with the date the rule assigned it." },
+  { folder = "table-semantics", display_name = "Web sessions table", tables = ["WEB", "CAMP"], body = "One row per web visit, with the landing page, the device and the campaign that referred the visit." },
+  { folder = "table-semantics", display_name = "Email engagements table", tables = ["EMAIL", "CUS"], body = "One row per email event: sent, delivered, opened, clicked or unsubscribed." },
+  { folder = "table-semantics", display_name = "Campaigns table", tables = ["CAMP", "SPEND"], body = "One row per campaign, with its channel, objective and date range." },
+  { folder = "table-semantics", display_name = "Campaign spend table", tables = ["SPEND", "CAMP", "LEAD"], body = "Daily spend and delivery counts per campaign. Spend is in cents." },
+  { folder = "rules", display_name = "Test accounts", tables = ["CUS", "O"], body = "Exclude customers flagged is_test, and their orders, from every customer and revenue measure." },
+  { folder = "rules", display_name = "Campaign attribution window", tables = ["CAMP", "SPEND"], body = "A web session is attributed to the campaign that referred it for seven days. Later sessions count as organic." },
+  { folder = "data-quality", display_name = "Segment members exist", tables = ["SEG", "CUS"], body = "Every customer_id in the customer segments table exists in the customers table. Rows that fail are held back from the segment refresh." },
+  { folder = "data-quality", display_name = "Lead score range", tables = ["LEAD", "CAMP"], body = "A lead_score is between 0 and 100. Scores outside that range are clamped and logged." },
+  { folder = "data-quality", display_name = "Unsubscribe events", tables = ["EMAIL", "CUS"], body = "An unsubscribed event stops every later email event for that customer until a new opt-in is recorded." },
+  { folder = "metrics", display_name = "On-time delivery rate", tables = ["SHIP", "WH", "FUL", "CC"], body = "On-time delivery rate is the share of delivered shipments that arrived within three days of shipping." },
+  { folder = "metrics", display_name = "Fulfillment cycle time", tables = ["FUL", "WH", "TICK"], body = "Cycle time is the hours from the picked event to the delivered event for each order, averaged by warehouse." },
+  { folder = "metrics", display_name = "First response time", tables = ["TICK", "SLA", "FUL", "WH"], body = "First response time is the hours from opened_at to the first agent reply, compared with the response target of the ticket's SLA." },
+  { folder = "metrics", display_name = "Ticket resolution rate", tables = ["TICK", "SLA", "FUL", "EMP"], body = "Resolution rate is tickets closed within the resolution target, divided by tickets closed in the period." },
+  { folder = "metrics", display_name = "Warehouse utilization", tables = ["WH", "SHIP", "CC", "FUL"], body = "Utilization is the units shipped from a warehouse in the period, divided by its capacity_units." },
+  { folder = "metrics", display_name = "Cost per shipment", tables = ["CC", "SHIP", "WH", "FUL"], body = "Cost per shipment divides the cost center's operating spend by the shipments it dispatched in the period." },
+  { folder = "glossary", display_name = "Fulfillment event", tables = ["FUL", "WH", "SHIP", "SLA"], body = "A fulfillment event is one stage in the life of an order at a warehouse: picked, packed, shipped, delivered or exception." },
+  { folder = "glossary", display_name = "Service level", tables = ["SLA", "TICK", "FUL", "WH"], body = "A service level sets the response and resolution targets for a ticket priority, effective from a given date." },
+  { folder = "glossary", display_name = "Cost center", tables = ["CC", "SHIP", "WH", "FUL"], body = "A cost center is the accounting unit that owns a warehouse's operating spend and receives its shipping charges." },
+  { folder = "glossary", display_name = "Exception", tables = ["FUL", "SHIP", "WH", "TICK"], body = "An exception is a fulfillment event that stops the normal flow, such as a damaged parcel or a failed delivery attempt." },
+  { folder = "table-semantics", display_name = "Warehouses table", tables = ["WH", "FUL", "SHIP", "CC"], body = "One row per fulfilment warehouse, with its region, capacity and opening date." },
+  { folder = "table-semantics", display_name = "Service SLAs table", tables = ["SLA", "TICK", "FUL"], body = "One row per ticket priority and SLA version, with response and resolution targets in hours." },
+  { folder = "table-semantics", display_name = "Support tickets table", tables = ["TICK", "FUL", "SLA", "WH"], body = "One row per customer support ticket. A ticket can name an order, so it can be joined to fulfilment." },
+  { folder = "table-semantics", display_name = "Shipments table", tables = ["SHIP", "WH", "FUL", "TICK"], body = "One row per parcel shipment, with its carrier, weight and delivery timestamps." },
+  { folder = "rules", display_name = "Closed tickets only", tables = ["TICK", "SLA", "FUL", "WH"], body = "Resolution measures use tickets with status CLOSED. Open and pending tickets are excluded." },
+  { folder = "rules", display_name = "Delivery confirmation", tables = ["SHIP", "FUL", "WH"], body = "A shipment is delivered when a delivered fulfillment event exists for its order. The shipment's delivered_at column is the record of truth." },
+  { folder = "data-quality", display_name = "Shipments reference an active warehouse", tables = ["SHIP", "WH", "FUL"], body = "Every shipment's warehouse_id exists in the warehouses table, and that warehouse is not closed." },
+  { folder = "data-quality", display_name = "Event times are ordered", tables = ["FUL", "WH", "SHIP"], body = "Within one order, event_at increases from picked to delivered. Out-of-order events are flagged for review." },
+  { folder = "examples", display_name = "Warehouse backlog", tables = ["FUL", "WH", "SHIP", "EMP"], body = "A query that counts orders picked but not yet shipped, grouped by warehouse and day." },
+  { folder = "metrics", display_name = "Headcount versus plan", tables = ["HC", "EMP", "DEPT", "BUD"], body = "Headcount versus plan compares active employees in a department with the approved planned headcount for the quarter." },
+  { folder = "metrics", display_name = "Attrition rate", tables = ["EMP", "DEPT", "HC", "BUD"], body = "Attrition rate is the number of leavers in the period divided by the average headcount of the department." },
+  { folder = "metrics", display_name = "Time off days taken", tables = ["TO", "EMP", "DEPT", "BUD"], body = "Time off days taken sums the days of approved requests that fall in the period, per employee." },
+  { folder = "metrics", display_name = "Budget burn rate", tables = ["BUD", "CC", "EMP"], body = "Budget burn rate is the spend booked against a cost center divided by the planned spend in its budget line." },
+  { folder = "metrics", display_name = "Span of control", tables = ["EMP", "DEPT", "TO", "HC"], body = "Span of control is the number of direct reports for each manager, counted by department." },
+  { folder = "metrics", display_name = "Cost per head", tables = ["BUD", "EMP", "CC", "HC"], body = "Cost per head divides the planned spend of a cost center by the employees paid from it." },
+  { folder = "glossary", display_name = "Planned headcount", tables = ["HC", "DEPT", "EMP"], body = "Planned headcount is the number of roles a department is funded to hold in a quarter." },
+  { folder = "glossary", display_name = "Employment type", tables = ["EMP", "DEPT", "TO", "HC"], body = "Employment type is full time, part time or contractor. Contractors count toward spend but not toward headcount." },
+  { folder = "glossary", display_name = "Department head", tables = ["DEPT", "EMP", "HC"], body = "The department head is the employee named in head_employee_id. A department always has exactly one head." },
+  { folder = "glossary", display_name = "Leave type", tables = ["TO", "EMP", "DEPT", "BUD"], body = "A leave type is annual, sick, parental or unpaid. Only annual and parental leave reduce the planned capacity." },
+  { folder = "glossary", display_name = "Cost center owner", tables = ["CC", "EMP", "BUD"], body = "The cost center owner is the employee who approves spend against the cost center's budget line." },
+  { folder = "glossary", display_name = "Fiscal budget", tables = ["BUD", "DEPT", "EMP"], body = "A fiscal budget is the planned spend a department holds for one fiscal year, split by cost center." },
+  { folder = "table-semantics", display_name = "Employees table", tables = ["EMP", "DEPT", "HC"], body = "One row per employee, with the department, the cost center that pays them and the employment type." },
+  { folder = "table-semantics", display_name = "Departments table", tables = ["DEPT", "HC", "TO"], body = "One row per department. A department can have a parent department and always has a head." },
+  { folder = "table-semantics", display_name = "Headcount plans table", tables = ["HC", "BUD", "TO"], body = "One row per department and quarter, with the planned headcount and the approval flag." },
+  { folder = "table-semantics", display_name = "Time off requests table", tables = ["TO", "EMP", "DEPT"], body = "One row per leave request, with the dates and the approval status." },
+  { folder = "table-semantics", display_name = "Budgets table", tables = ["BUD", "CC", "EMP"], body = "One row per budget line: a cost center, a department, a fiscal year and the planned spend in cents." },
+  { folder = "rules", display_name = "Contractors excluded", tables = ["EMP", "DEPT", "BUD"], body = "Headcount measures exclude employees with a contractor employment type." },
+  { folder = "rules", display_name = "Approved leave only", tables = ["TO", "EMP", "DEPT"], body = "Only requests whose status is CLOSED count toward leave taken. Pending requests are excluded." },
+  { folder = "rules", display_name = "Plan approval cycle", tables = ["HC", "BUD", "EMP"], body = "A headcount plan is final once it is approved. A budget line is refreshed from the approved plan at the start of each quarter." },
+  { folder = "data-quality", display_name = "Every employee has a department", tables = ["EMP", "DEPT", "BUD"], body = "Each employee's department_id names a row in the departments table. Employees without one are reported to People Operations." },
+  { folder = "data-quality", display_name = "Budget totals are positive", tables = ["BUD", "DEPT", "EMP"], body = "Each budget line has a positive planned amount. A zero line is allowed only for a department that has closed." },
+  { folder = "dimensions", display_name = "Employee location", tables = ["EMP", "TO", "DEPT"], body = "The region an employee works from. Leave requests use the same region for public holiday calendars." },
+  { folder = "examples", display_name = "Headcount by department", tables = ["HC", "DEPT", "EMP", "TO"], body = "A query that compares the approved plan with active employees for each department in the current quarter." },
+  { folder = "metrics", display_name = "Supplier receipt rate", tables = ["PO", "SUP", "STK", "PROD"], body = "Supplier receipt rate is the purchase orders in RECEIVED status as a share of the non-cancelled purchase orders for each supplier, counted over the period." },
+  { folder = "metrics", display_name = "Inventory turns", tables = ["STK", "PROD", "PO", "SUP"], body = "Inventory turns are the cost of goods sold divided by the average on-hand stock value of a product over the trailing year." },
+  { folder = "metrics", display_name = "Return rate by product", tables = ["RET", "PROD", "STK", "PO"], body = "Return rate is the returned units divided by the shipped units for each product over the period." },
+  { folder = "metrics", display_name = "Stock cover days", tables = ["STK", "PO", "PROD", "SUP"], body = "Stock cover is the on-hand units divided by the average daily units sold, counting only confirmed purchase orders as incoming supply." },
+  { folder = "metrics", display_name = "Landed unit cost", tables = ["PO", "PROD", "SUP", "STK"], body = "Landed unit cost is the purchase price plus freight and duty on a purchase order, divided by the units received." },
+  { folder = "glossary", display_name = "Reorder point", tables = ["STK", "PROD", "PO"], body = "The reorder point is the on-hand level at which a replenishment order should be placed for a product." },
+  { folder = "glossary", display_name = "Purchase order", tables = ["PO", "SUP", "PROD"], body = "A purchase order is a committed order for units from one supplier at an agreed unit cost and delivery date." },
+  { folder = "glossary", display_name = "Supplier risk tier", tables = ["SUP", "PO", "PROD"], body = "A supplier's risk tier ranks its delivery and financial reliability from A (lowest risk) to D." },
+  { folder = "glossary", display_name = "Carrier", tables = ["SHIP", "RET", "WH", "FUL"], body = "A carrier is the transport company that moved a parcel. Returns use the same carriers as outbound shipments." },
+  { folder = "table-semantics", display_name = "Suppliers table", tables = ["SUP", "PROD", "PO"], body = "One row per supplier, with its country, payment terms and risk tier." },
+  { folder = "table-semantics", display_name = "Products table", tables = ["PROD", "SUP", "STK"], body = "One row per sellable product and SKU, with its category and list price in cents." },
+  { folder = "table-semantics", display_name = "Purchase orders table", tables = ["PO", "PROD", "SUP"], body = "One row per purchase order line, with the order date, quantity and status." },
+  { folder = "table-semantics", display_name = "Inventory levels table", tables = ["STK", "PROD", "SUP"], body = "One daily on-hand snapshot per product and warehouse." },
+  { folder = "rules", display_name = "Preferred supplier list", tables = ["SUP", "PROD", "STK", "PO"], body = "A product with more than one active supplier names a preferred supplier. The preferred supplier takes the first purchase order for a new product." },
+  { folder = "data-quality", display_name = "Snapshot per product per day", tables = ["STK", "PROD", "SUP", "PO"], body = "Inventory has at most one snapshot per product, warehouse and day. Duplicates are rejected at load time." },
+  { folder = "data-quality", display_name = "Returns reference a shipment", tables = ["RET", "SHIP", "WH"], body = "Every return belongs to an order that has a shipment. Returns without one go to the review queue." },
+  { folder = "examples", display_name = "Stock cover by product", tables = ["STK", "PROD", "PO", "SUP"], body = "A query that lists products whose stock cover is below fourteen days, including confirmed incoming units." },
+]
+
+joins = [
+  { left = "O", right = "OL", keys = ["order_id", "order_id"], cardinality = "ONE_TO_MANY", label = "Orders to order lines", note = "Each order has one or more lines, so sum the lines before comparing with the order total." },
+  { left = "O", right = "INV", keys = ["order_id", "order_id"], cardinality = "ONE_TO_MANY", label = "Orders to invoices", note = "An order can be invoiced in parts, so invoice amounts need not match one order total." },
+  { left = "O", right = "RET", keys = ["order_id", "order_id"], cardinality = "ONE_TO_MANY", label = "Orders to returns", note = "Aggregate returns per order before joining, or an order with several returns is counted once per return." },
+  { left = "OL", right = "PROMO", keys = ["promotion_id", "promotion_id"], cardinality = "MANY_TO_ONE", label = "Order lines to promotions", note = "Lines with no promotion have a null promotion_id, so use a left join." },
+  { left = "INV", right = "LED", keys = ["invoice_id", "invoice_id"], cardinality = "ONE_TO_MANY", label = "Invoices to ledger entries", note = "Each invoice posts several ledger lines, one per account." },
+  { left = "INV", right = "RR", keys = ["invoice_id", "invoice_id"], cardinality = "ONE_TO_MANY", label = "Invoices to recognition schedules", note = "An invoice can spread over several recognition periods." },
+  { left = "INV", right = "PAY", keys = ["invoice_id", "invoice_id"], cardinality = "ONE_TO_MANY", label = "Invoices to payments", note = "An invoice can be paid in instalments, and each instalment is one payment row." },
+  { left = "PAY", right = "LED", keys = ["invoice_id", "invoice_id"], cardinality = "MANY_TO_MANY", label = "Payments to ledger entries", note = "Settlement and invoice lines both carry invoice_id, so filter by account before joining." },
+  { left = "OL", right = "RET", keys = ["product_id", "product_id"], cardinality = "MANY_TO_MANY", label = "Order lines to returns by product", note = "Join on product only for product-level return rates, and use the order key for order-level questions." },
+  { left = "OL", right = "INV", keys = ["order_id", "order_id"], cardinality = "MANY_TO_MANY", label = "Order lines to invoices", note = "Joining on order_id fans out, so aggregate invoice amounts per order first." },
+  { left = "O", right = "CUS", keys = ["customer_id", "customer_id"], cardinality = "MANY_TO_ONE", label = "Orders to customers", note = "Many orders belong to one customer account, so join customers only when a question needs their attributes." },
+  { left = "LEAD", right = "CUS", keys = ["customer_id", "customer_id"], cardinality = "MANY_TO_ONE", label = "Leads to customers", note = "Only converted leads have a customer_id, so an inner join keeps converted leads only." },
+  { left = "SEG", right = "CUS", keys = ["customer_id", "customer_id"], cardinality = "MANY_TO_ONE", label = "Customer segments to customers", note = "A customer can sit in several segments, so count distinct customer_id for segment sizes." },
+  { left = "WEB", right = "CUS", keys = ["customer_id", "customer_id"], cardinality = "MANY_TO_ONE", label = "Web sessions to customers", note = "Anonymous visits have no customer_id, so keep them with a left join." },
+  { left = "EMAIL", right = "CUS", keys = ["customer_id", "customer_id"], cardinality = "MANY_TO_ONE", label = "Email engagements to customers", note = "Every engagement event belongs to one customer account." },
+  { left = "LEAD", right = "CAMP", keys = ["campaign_id", "campaign_id"], cardinality = "MANY_TO_ONE", label = "Leads to campaigns", note = "The campaign that captured the lead; leads from partners carry no campaign." },
+  { left = "SPEND", right = "CAMP", keys = ["campaign_id", "campaign_id"], cardinality = "MANY_TO_ONE", label = "Campaign spend to campaigns", note = "Spend is daily, so sum spend_cents per campaign before joining to a per-lead measure." },
+  { left = "WEB", right = "CAMP", keys = ["campaign_id", "campaign_id"], cardinality = "MANY_TO_ONE", label = "Web sessions to campaigns", note = "Sessions with a null campaign_id are direct or organic traffic." },
+  { left = "EMAIL", right = "CAMP", keys = ["campaign_id", "campaign_id"], cardinality = "MANY_TO_ONE", label = "Email engagements to campaigns", note = "Engagement events carry the campaign that sent the message." },
+  { left = "LEAD", right = "EMAIL", keys = ["customer_id", "customer_id"], cardinality = "MANY_TO_MANY", label = "Leads to email engagements", note = "Both sides hold several rows for one customer, so compare at the customer level." },
+  { left = "FUL", right = "WH", keys = ["warehouse_id", "warehouse_id"], cardinality = "MANY_TO_ONE", label = "Fulfillment events to warehouses", note = "Every event is recorded at one warehouse." },
+  { left = "SHIP", right = "WH", keys = ["warehouse_id", "warehouse_id"], cardinality = "MANY_TO_ONE", label = "Shipments to warehouses", note = "Each shipment leaves from one warehouse." },
+  { left = "TICK", right = "SLA", keys = ["sla_id", "sla_id"], cardinality = "MANY_TO_ONE", label = "Support tickets to service SLAs", note = "The SLA version that applied when the ticket was opened." },
+  { left = "FUL", right = "SHIP", keys = ["order_id", "order_id"], cardinality = "MANY_TO_MANY", label = "Fulfillment events to shipments", note = "An order can ship in several parcels and have several events, so compare per order." },
+  { left = "TICK", right = "FUL", keys = ["order_id", "order_id"], cardinality = "MANY_TO_MANY", label = "Support tickets to fulfillment events", note = "Tickets that name an order can be matched to its fulfillment history." },
+  { left = "TICK", right = "SHIP", keys = ["order_id", "order_id"], cardinality = "MANY_TO_MANY", label = "Support tickets to shipments", note = "Use shipments for delivery questions raised in a ticket." },
+  { left = "EMP", right = "DEPT", keys = ["department_id", "department_id"], cardinality = "MANY_TO_ONE", label = "Employees to departments", note = "Every employee belongs to one department, and contractors belong to one too." },
+  { left = "HC", right = "DEPT", keys = ["department_id", "department_id"], cardinality = "MANY_TO_ONE", label = "Headcount plans to departments", note = "A department has one plan line per quarter." },
+  { left = "TO", right = "EMP", keys = ["employee_id", "employee_id"], cardinality = "MANY_TO_ONE", label = "Time off requests to employees", note = "A request is always raised by one employee." },
+  { left = "BUD", right = "DEPT", keys = ["department_id", "department_id"], cardinality = "MANY_TO_ONE", label = "Budgets to departments", note = "Budget lines are set per department and fiscal year." },
+  { left = "BUD", right = "EMP", keys = ["cost_center_id", "cost_center_id"], cardinality = "MANY_TO_MANY", label = "Budgets to employees by cost center", note = "Join through the cost center, not the employee, when comparing budget to payroll." },
+  { left = "DEPT", right = "EMP", keys = ["head_employee_id", "employee_id"], cardinality = "MANY_TO_ONE", label = "Departments to their heads", note = "A department's head_employee_id names one employee." },
+  { left = "PROD", right = "SUP", keys = ["supplier_id", "supplier_id"], cardinality = "MANY_TO_ONE", label = "Products to suppliers", note = "Each product names its preferred supplier." },
+  { left = "PO", right = "SUP", keys = ["supplier_id", "supplier_id"], cardinality = "MANY_TO_ONE", label = "Purchase orders to suppliers", note = "Every purchase order names one supplier." },
+  { left = "PO", right = "PROD", keys = ["product_id", "product_id"], cardinality = "MANY_TO_ONE", label = "Purchase orders to products", note = "A purchase order line orders one product." },
+  { left = "STK", right = "PROD", keys = ["product_id", "product_id"], cardinality = "MANY_TO_ONE", label = "Inventory levels to products", note = "Each snapshot counts one product in one warehouse." },
+  { left = "RET", right = "PROD", keys = ["product_id", "product_id"], cardinality = "MANY_TO_ONE", label = "Returns to products", note = "Returned products link back to the catalogue for return-rate measures." },
+  { left = "RET", right = "SHIP", keys = ["order_id", "order_id"], cardinality = "MANY_TO_ONE", label = "Returns to shipments", note = "A return references the order's outbound shipment." },
+  { left = "EMP", right = "CC", keys = ["cost_center_id", "cost_center_id"], cardinality = "MANY_TO_ONE", label = "Employees to cost centers", note = "Payroll for each employee lands on one cost center." },
+  { left = "BUD", right = "CC", keys = ["cost_center_id", "cost_center_id"], cardinality = "MANY_TO_ONE", label = "Budgets to cost centers", note = "Each budget line holds money for one cost center." },
+]
+
+# Standalone pages created through the Pages API in operations.
+standalone_pages = [
+  { display_name = "Support handover policy", folder = "handbook", body = "Hand open tickets over at shift change with the order reference, the last customer message and the next action. Nothing stays unowned across a handover." },
+  { display_name = "Refund approval guide", folder = "handbook", body = "Refunds under the threshold are approved by the support lead. Larger refunds need a second approver from finance before the refund is issued." },
+  { display_name = "Peak season staffing plan", folder = "handbook", body = "Plan extra shifts from the forecast order volume, not the prior year. Confirm agency labour two weeks before the peak and keep a standby list." },
+  { display_name = "Data access requests", folder = "handbook", body = "Access to customer data is granted by the data owner for a named purpose and a fixed period. Requests without a purpose are declined." },
+  { display_name = "Expense policy overview", folder = "handbook", body = "Book travel through the travel desk and submit receipts within thirty days of the trip. Ask finance before any trip longer than two weeks." },
+  { display_name = "Cycle time review cadence", folder = "handbook", body = "Review fulfilment cycle time every Monday by warehouse. Bring any warehouse above the agreed target with a corrective plan." },
+  { display_name = "Warehouse safety rules", folder = "handbook", body = "Keep aisles clear, report damaged racking the same shift and never stand under a load being moved by forklift." },
+  { display_name = "Dock scheduling rules", folder = "handbook", body = "Book inbound dock slots in fifteen minute blocks. Priority goes to chilled and time-critical loads." },
+]
+
+# Curated pages: created through the page API in their domain, each linking its tables.
+curated_pages = [
+  { domain = "revenue", display_name = "Month-end revenue close playbook", tables = ["LED", "RR", "INV"], body = "Run the close in this order: freeze ledger postings at the cut-off, confirm every recognition schedule has run, then reconcile the invoice totals to the ledger. Post any gap as an adjustment with a reason code." },
+  { domain = "revenue", display_name = "Refund dispute playbook", tables = ["RET", "O"], body = "When a customer disputes a refund, check the return reason against the shipment record before answering. Confirm the order total and the refund amount agree, then reply with the reference number." },
+  { domain = "revenue", display_name = "Promotion review runbook", tables = ["PROMO", "OL"], body = "Review each promotion two weeks after it ends. Compare the discount given with the uplift in units, and retire codes that cost more margin than they bring in." },
+  { domain = "revenue", display_name = "Cash application runbook", tables = ["PAY", "INV"], body = "Match each settled payment to its invoice before the daily cut. Payments that do not match go to the suspense queue with the gateway reference attached." },
+  { domain = "customers", display_name = "Lead handoff playbook", tables = ["LEAD", "CUS"], body = "Hand a qualified lead to sales within one business day. Set the lead status to converted only once the customer account exists and the duplicate check has run." },
+  { domain = "customers", display_name = "Campaign close-out runbook", tables = ["CAMP", "SPEND"], body = "When a campaign ends, close its spend lines, record the final cost per click, and note the objective result. Campaigns with open spend lines stay out of the quarterly acquisition report." },
+  { domain = "customers", display_name = "Consent audit runbook", tables = ["EMAIL", "CUS"], body = "Once a quarter, check that every customer who received marketing email has a recorded opt-in. Remove the others from the send list and log the removals for the privacy team." },
+  { domain = "customers", display_name = "Segment refresh runbook", tables = ["SEG", "CUS"], body = "Refresh customer segments on the first day of each month. Compare the member counts with the prior month and hold the refresh if any segment moves by more than twenty percent." },
+  { domain = "operations", display_name = "Late parcel playbook", tables = ["SHIP", "FUL"], body = "For a parcel that is two days late, check its last fulfilment event, then open a carrier case with the tracking number. Tell the customer the new date before the promised date passes." },
+  { domain = "operations", display_name = "Support escalation runbook", tables = ["TICK", "SLA"], body = "Escalate a ticket to the duty lead when it reaches seventy percent of its resolution target. Record the reason in the ticket so the SLA report explains any breach." },
+  { domain = "operations", display_name = "Warehouse cycle count runbook", tables = ["WH"], body = "Count the high-value aisles of each warehouse every week. Post adjustments only after a second person has checked the count sheet against the system." },
+  { domain = "operations", display_name = "Cost center review runbook", tables = ["CC", "SHIP"], body = "Review each cost center's shipping charges every quarter. Challenge any cost per shipment that rises more than fifteen percent without a change in volume." },
+  { domain = "people", display_name = "Hiring request playbook", tables = ["HC", "DEPT"], body = "A hiring request needs an approved headcount plan line for the department and quarter. Recruiting opens the role only after the plan line and the cost center are both confirmed." },
+  { domain = "people", display_name = "Leave cover runbook", tables = ["TO", "EMP"], body = "Before approving leave longer than two weeks, confirm who covers the role. The team lead records the cover in the request and in the handover note." },
+  { domain = "people", display_name = "Budget variance playbook", tables = ["BUD"], body = "Each month, review budget lines whose spend has moved more than ten percent from plan. Each variance needs a reason code and a forecast for the rest of the year." },
+  { domain = "people", display_name = "New starter runbook", tables = ["EMP"], body = "Set up the account, the equipment and the cost center on the first working day. Confirm the department head has the start date before the person arrives." },
+  { domain = "supply-chain", display_name = "Supplier onboarding playbook", tables = ["SUP"], body = "Collect the bank details, the tax form and the quality certificates before the first purchase order. Set the risk tier after the first quarterly review." },
+  { domain = "supply-chain", display_name = "Replenishment runbook", tables = ["STK", "PO"], body = "Place a replenishment order when on-hand units fall to the reorder point. Check confirmed purchase orders first so the same units are not ordered twice." },
+  { domain = "supply-chain", display_name = "Recall response playbook", tables = ["PROD", "STK"], body = "Identify the affected lots from the product records, hold the stock in every warehouse, and notify the supplier the same day. Release stock only after quality sign-off." },
+  { domain = "supply-chain", display_name = "Return inspection runbook", tables = ["RET", "PROD"], body = "Grade each returned product as restock, refurbish or write off. Record the reason from the customer's form, not the inspector's guess." },
+]
+
+[pools]
+COMPANIES = ["Quellmont Retail", "Varnley Outfitters", "Ostrelle Home Goods", "Pellbrook Market", "Tarnwick Foods", "Corvane Electronics", "Elmshade Stores", "Fennick Supply", "Drewcastle Travel Shop", "Lindqvale Bikes", "Marrowgate Insurance", "Sorrelby Trading", "Wexmoor Outdoor", "Ambergast Research", "Thistlecombe Goods", "Haddleton Apparel"]
+COUNTRIES = ["US", "GB", "DE", "FR", "JP", "BR", "IN", "CA", "AU", "NL"]
+SEGMENTS = ["consumer", "small_business", "mid_market", "enterprise"]
+CHANNELS = ["web", "store", "partner", "marketplace"]
+ORDER_STATUS = ["PLACED", "PAID", "SHIPPED", "COMPLETED", "CANCELLED"]
+CURRENCIES = ["USD", "GBP", "EUR", "JPY"]
+INVOICE_STATUS = ["OPEN", "PAID", "VOID"]
+RETURN_REASONS = ["damaged", "late_delivery", "wrong_item", "not_as_described", "changed_mind"]
+CAMPAIGN_CHANNELS = ["paid_search", "social", "email", "events", "partner"]
+CAMPAIGN_NAMES = ["Spring launch", "Winter clearance", "Loyalty refresh", "Back to work", "Summer outdoors", "Holiday bundle", "Partner roadshow", "Renewal reminder", "Trade show follow-up", "Referral push"]
+OBJECTIVES = ["acquisition", "retention", "awareness", "reactivation"]
+LEAD_STATUS = ["NEW", "QUALIFIED", "CONVERTED", "DISQUALIFIED"]
+DEVICES = ["desktop", "mobile", "tablet", "bot"]
+LANDING_PAGES = ["/home", "/pricing", "/product/spring", "/blog/guide", "/checkout"]
+EMAIL_EVENTS = ["sent", "delivered", "opened", "clicked", "unsubscribed"]
+FULFILLMENT_EVENTS = ["picked", "packed", "shipped", "delivered", "exception"]
+WAREHOUSES = ["Rotterdam DC", "Dallas hub", "Osaka depot", "Leeds fulfilment", "Pune hub"]
+REGIONS = ["north_america", "europe", "asia_pacific", "latin_america"]
+PRIORITIES = ["P1", "P2", "P3", "P4"]
+TICKET_STATUS = ["OPEN", "PENDING", "CLOSED"]
+FULL_NAMES = ["Ada Okafor", "Ben Lindqvist", "Carla Mendes", "Dev Raman", "Elif Sahin", "Farid Nasser", "Grace Tanaka", "Hugo Laurent", "Ines Almeida", "Jun Park", "Kara Osei", "Liam Brennan"]
+JOB_TITLES = ["analyst", "engineer", "account manager", "team lead", "specialist", "director"]
+EMP_TYPES = ["full_time", "part_time", "contractor"]
+DEPARTMENTS = ["Finance", "Sales", "Operations", "People", "Marketing", "Supply", "Product", "Support"]
+LEAVE_TYPES = ["annual", "sick", "parental", "unpaid"]
+QUARTERS = ["2026-Q1", "2026-Q2", "2026-Q3", "2026-Q4"]
+SUPPLIERS = ["Quarrow Components", "Vellicott Textiles", "Ormsfield Packaging", "Pruddock Metals", "Sallowmere Plastics", "Trevane Electronics", "Brackwell Chemicals", "Fenmarch Paper"]
+PRODUCT_NAMES = ["Trail jacket", "Insulated bottle", "Canvas tote", "Rain shell", "Field notebook", "Desk lamp", "Cargo pant", "Wool beanie", "Carry case", "Folding stool"]
+CATEGORIES = ["apparel", "outdoor", "home", "accessories", "office"]
+PO_STATUS = ["DRAFT", "CONFIRMED", "RECEIVED", "CANCELLED"]
+RISK_TIERS = ["A", "B", "C", "D"]
+CARRIERS = ["Regional Post", "Cobbleway Freight", "Parcelwick", "Tallowby Courier"]
+ACCOUNT_CODES = ["1100", "1200", "2100", "4000", "5100", "6200"]
+RECOGNITION_METHODS = ["straight_line", "milestone", "usage"]
+PAYMENT_METHODS = ["card", "bank_transfer", "wallet", "invoice_terms"]
+GATEWAY_STATUS = ["SETTLED", "PENDING", "FAILED"]
+COST_CENTERS = ["Distribution", "Customer care", "Field sales", "Digital", "Shared services", "Logistics"]
+
+[shorts]
+O = "sales.orders"
+OL = "sales.order_lines"
+INV = "sales.invoices"
+RET = "sales.returns"
+PROMO = "sales.promotions"
+CUS = "sales.customers"
+LED = "finance.ledger_entries"
+RR = "finance.revenue_recognition"
+PAY = "finance.payments"
+CC = "finance.cost_centers"
+BUD = "finance.budgets"
+CAMP = "marketing.campaigns"
+SPEND = "marketing.campaign_spend"
+LEAD = "marketing.leads"
+SEG = "marketing.customer_segments"
+WEB = "marketing.web_sessions"
+EMAIL = "marketing.email_engagements"
+FUL = "operations.fulfillment_events"
+WH = "operations.warehouses"
+SLA = "operations.service_slas"
+TICK = "operations.support_tickets"
+EMP = "people.employees"
+DEPT = "people.departments"
+HC = "people.headcount_plans"
+TO = "people.time_off_requests"
+SUP = "supply_chain.suppliers"
+PROD = "supply_chain.products"
+PO = "supply_chain.purchase_orders"
+STK = "supply_chain.inventory_levels"
+SHIP = "supply_chain.shipments"
+
+[domains]
+"revenue" = ["O", "OL", "INV", "RET", "PROMO", "LED", "RR", "PAY"]
+"customers" = ["CUS", "O", "LEAD", "SEG", "WEB", "EMAIL", "CAMP", "SPEND"]
+"operations" = ["FUL", "WH", "SLA", "TICK", "CC", "SHIP"]
+"people" = ["EMP", "DEPT", "HC", "TO", "BUD"]
+"supply-chain" = ["SUP", "PROD", "PO", "STK", "RET", "SHIP"]
+
+[[tables]]
+name = "sales.customers"
+comment = "Customer accounts across all channels"
+rows = 60
+columns = [
+  ["customer_id", "LONG", "Customer identifier", ["pk"]],
+  ["customer_name", "STRING", "Customer or company name", ["pool", "COMPANIES"]],
+  ["email", "STRING", "Primary contact email", ["email"]],
+  ["country", "STRING", "ISO 3166-1 alpha-2 country code", ["pool", "COUNTRIES"]],
+  ["segment", "STRING", "Account segment", ["pool", "SEGMENTS"]],
+  ["is_test", "BOOLEAN", "Internal test account flag", ["bool"]],
+  ["created_at", "TIMESTAMP", "Account creation time", ["ts"]],
+]
+
+[[tables]]
+name = "sales.orders"
+comment = "Customer orders placed through every channel"
+rows = 120
+columns = [
+  ["order_id", "LONG", "Order identifier", ["pk"]],
+  ["customer_id", "LONG", "Ordering customer", ["fk", "sales.customers"]],
+  ["order_ts", "TIMESTAMP", "Order placement time", ["ts"]],
+  ["order_status", "STRING", "Order lifecycle status", ["pool", "ORDER_STATUS"]],
+  ["channel", "STRING", "Sales channel", ["pool", "CHANNELS"]],
+  ["currency_code", "STRING", "ISO currency code of the order", ["pool", "CURRENCIES"]],
+  ["order_total_cents", "LONG", "Order total in minor currency units", ["cents", 900, 90000]],
+  ["discount_cents", "LONG", "Discount applied to the order in minor units", ["cents", 0, 4000]],
+]
+
+[[tables]]
+name = "sales.order_lines"
+comment = "One row per product on a customer order"
+rows = 240
+columns = [
+  ["order_line_id", "LONG", "Order line identifier", ["pk"]],
+  ["order_id", "LONG", "Parent order", ["fk", "sales.orders"]],
+  ["line_number", "INT", "Position of the line within the order", ["int", 1, 6]],
+  ["product_id", "LONG", "Ordered product", ["fk", "supply_chain.products"]],
+  ["promotion_id", "LONG", "Promotion applied to the line, if any", ["fk", "sales.promotions"]],
+  ["quantity", "INT", "Units ordered on the line", ["int", 1, 9]],
+  ["unit_price_cents", "LONG", "Unit price in minor units", ["cents", 300, 25000]],
+  ["line_total_cents", "LONG", "Line total in minor units after promotion", ["cents", 300, 90000]],
+]
+
+[[tables]]
+name = "sales.invoices"
+comment = "Invoices issued against customer orders"
+rows = 110
+columns = [
+  ["invoice_id", "LONG", "Invoice identifier", ["pk"]],
+  ["order_id", "LONG", "Invoiced order", ["fk", "sales.orders"]],
+  ["invoice_date", "DATE", "Invoice issue date", ["date"]],
+  ["invoice_status", "STRING", "Invoice status", ["pool", "INVOICE_STATUS"]],
+  ["amount_due_cents", "LONG", "Amount due in minor units", ["cents", 300, 90000]],
+  ["tax_cents", "LONG", "Tax on the invoice in minor units", ["cents", 0, 9000]],
+]
+
+[[tables]]
+name = "sales.returns"
+comment = "Customer returns of shipped products"
+rows = 30
+columns = [
+  ["return_id", "LONG", "Return identifier", ["pk"]],
+  ["order_id", "LONG", "Order the return belongs to", ["fk", "sales.orders"]],
+  ["product_id", "LONG", "Returned product", ["fk", "supply_chain.products"]],
+  ["returned_at", "TIMESTAMP", "Time the return was received", ["ts"]],
+  ["reason", "STRING", "Return reason", ["pool", "RETURN_REASONS"]],
+  ["refund_cents", "LONG", "Refund amount in minor units", ["cents", 300, 60000]],
+]
+
+[[tables]]
+name = "sales.promotions"
+comment = "Promotions that discount order lines"
+rows = 12
+columns = [
+  ["promotion_id", "LONG", "Promotion identifier", ["pk"]],
+  ["promotion_code", "STRING", "Human-readable code", ["code", "PROMO"]],
+  ["discount_percent", "INT", "Percentage off the list price", ["int", 5, 30]],
+  ["starts_on", "DATE", "First day the promotion applies", ["date"]],
+  ["ends_on", "DATE", "Last day the promotion applies", ["date"]],
+  ["channel", "STRING", "Channel the promotion runs in", ["pool", "CHANNELS"]],
+]
+
+[[tables]]
+name = "finance.ledger_entries"
+comment = "General ledger lines posted from invoices and settlements"
+rows = 150
+columns = [
+  ["entry_id", "LONG", "Ledger line identifier", ["pk"]],
+  ["invoice_id", "LONG", "Source invoice", ["fk", "sales.invoices"]],
+  ["account_code", "STRING", "General ledger account", ["pool", "ACCOUNT_CODES"]],
+  ["cost_center_id", "LONG", "Cost center that owns the line", ["fk", "finance.cost_centers"]],
+  ["posted_on", "DATE", "Posting date", ["date"]],
+  ["debit_cents", "LONG", "Debit amount in minor units", ["cents", 0, 90000]],
+  ["credit_cents", "LONG", "Credit amount in minor units", ["cents", 0, 90000]],
+]
+
+[[tables]]
+name = "finance.revenue_recognition"
+comment = "Schedules that spread invoice revenue over service periods"
+rows = 110
+columns = [
+  ["schedule_id", "LONG", "Recognition schedule line identifier", ["pk"]],
+  ["invoice_id", "LONG", "Invoice being recognized", ["fk", "sales.invoices"]],
+  ["recognized_on", "DATE", "Period end the amount is recognized in", ["date"]],
+  ["recognized_cents", "LONG", "Recognized amount in minor units", ["cents", 100, 90000]],
+  ["method", "STRING", "Recognition method", ["pool", "RECOGNITION_METHODS"]],
+]
+
+[[tables]]
+name = "finance.payments"
+comment = "Payments received against invoices"
+rows = 115
+columns = [
+  ["payment_id", "LONG", "Payment identifier", ["pk"]],
+  ["invoice_id", "LONG", "Invoice the payment settles", ["fk", "sales.invoices"]],
+  ["paid_at", "TIMESTAMP", "Time the payment was captured", ["ts"]],
+  ["payment_method", "STRING", "How the customer paid", ["pool", "PAYMENT_METHODS"]],
+  ["amount_cents", "LONG", "Amount captured in minor units", ["cents", 100, 90000]],
+  ["gateway_status", "STRING", "Gateway settlement status", ["pool", "GATEWAY_STATUS"]],
+]
+
+[[tables]]
+name = "finance.cost_centers"
+comment = "Accounting units that own operating spend"
+rows = 12
+columns = [
+  ["cost_center_id", "LONG", "Cost center identifier", ["pk"]],
+  ["cost_center_name", "STRING", "Cost center name", ["pool", "COST_CENTERS"]],
+  ["region", "STRING", "Region the cost center reports into", ["pool", "REGIONS"]],
+  ["is_active", "BOOLEAN", "Whether the cost center accepts new spend", ["bool"]],
+]
+
+[[tables]]
+name = "finance.budgets"
+comment = "Annual budget lines by department and cost center"
+rows = 16
+columns = [
+  ["budget_id", "LONG", "Budget line identifier", ["pk"]],
+  ["cost_center_id", "LONG", "Cost center that holds the budget", ["fk", "finance.cost_centers"]],
+  ["department_id", "LONG", "Department the budget funds", ["fk", "people.departments"]],
+  ["fiscal_year", "INT", "Fiscal year of the budget", ["int", 2026, 2026]],
+  ["planned_cents", "LONG", "Planned spend in minor units", ["cents", 500000, 9000000]],
+]
+
+[[tables]]
+name = "marketing.campaigns"
+comment = "Time-boxed marketing campaigns"
+rows = 10
+columns = [
+  ["campaign_id", "LONG", "Campaign identifier", ["pk"]],
+  ["campaign_name", "STRING", "Campaign name", ["pool", "CAMPAIGN_NAMES"]],
+  ["channel", "STRING", "Primary channel", ["pool", "CAMPAIGN_CHANNELS"]],
+  ["objective", "STRING", "Campaign objective", ["pool", "OBJECTIVES"]],
+  ["starts_on", "DATE", "First day of the campaign", ["date"]],
+  ["ends_on", "DATE", "Last day of the campaign", ["date"]],
+]
+
+[[tables]]
+name = "marketing.campaign_spend"
+comment = "Daily spend and delivery counts per campaign"
+rows = 40
+columns = [
+  ["spend_id", "LONG", "Spend line identifier", ["pk"]],
+  ["campaign_id", "LONG", "Campaign the spend belongs to", ["fk", "marketing.campaigns"]],
+  ["spend_date", "DATE", "Day the spend was incurred", ["date"]],
+  ["spend_cents", "LONG", "Spend in minor units", ["cents", 1000, 400000]],
+  ["impressions", "LONG", "Impressions served that day", ["int", 1000, 90000]],
+  ["clicks", "LONG", "Clicks recorded that day", ["int", 10, 4000]],
+]
+
+[[tables]]
+name = "marketing.leads"
+comment = "Leads captured by campaigns before they become customers"
+rows = 80
+columns = [
+  ["lead_id", "LONG", "Lead identifier", ["pk"]],
+  ["campaign_id", "LONG", "Campaign that captured the lead", ["fk", "marketing.campaigns"]],
+  ["customer_id", "LONG", "Customer account once the lead converts", ["fk", "sales.customers"]],
+  ["created_at", "TIMESTAMP", "Time the lead was captured", ["ts"]],
+  ["lead_status", "STRING", "Lead status", ["pool", "LEAD_STATUS"]],
+  ["lead_score", "INT", "Score from 0 to 100", ["int", 0, 100]],
+]
+
+[[tables]]
+name = "marketing.customer_segments"
+comment = "Segment assignments for customer accounts"
+rows = 60
+columns = [
+  ["assignment_id", "LONG", "Assignment identifier", ["pk"]],
+  ["customer_id", "LONG", "Customer assigned to the segment", ["fk", "sales.customers"]],
+  ["segment_code", "STRING", "Segment the customer belongs to", ["pool", "SEGMENTS"]],
+  ["assigned_on", "DATE", "Date the segment rule assigned the customer", ["date"]],
+]
+
+[[tables]]
+name = "marketing.web_sessions"
+comment = "Web visits with their landing page and referring campaign"
+rows = 150
+columns = [
+  ["session_id", "LONG", "Session identifier", ["pk"]],
+  ["customer_id", "LONG", "Known customer, if signed in", ["fk", "sales.customers"]],
+  ["campaign_id", "LONG", "Campaign that referred the visit", ["fk", "marketing.campaigns"]],
+  ["started_at", "TIMESTAMP", "Session start time", ["ts"]],
+  ["landing_page", "STRING", "First page of the session", ["pool", "LANDING_PAGES"]],
+  ["device_type", "STRING", "Device class", ["pool", "DEVICES"]],
+  ["duration_seconds", "INT", "Session length in seconds", ["int", 10, 1800]],
+]
+
+[[tables]]
+name = "marketing.email_engagements"
+comment = "Email events for customers and campaigns"
+rows = 120
+columns = [
+  ["engagement_id", "LONG", "Engagement event identifier", ["pk"]],
+  ["customer_id", "LONG", "Customer who received the email", ["fk", "sales.customers"]],
+  ["campaign_id", "LONG", "Campaign that sent the email", ["fk", "marketing.campaigns"]],
+  ["event_type", "STRING", "Email event type", ["pool", "EMAIL_EVENTS"]],
+  ["event_at", "TIMESTAMP", "Time of the event", ["ts"]],
+]
+
+[[tables]]
+name = "operations.fulfillment_events"
+comment = "Stage events for orders at fulfilment warehouses"
+rows = 150
+columns = [
+  ["event_id", "LONG", "Event identifier", ["pk"]],
+  ["order_id", "LONG", "Order being fulfilled", ["fk", "sales.orders"]],
+  ["warehouse_id", "LONG", "Warehouse that recorded the event", ["fk", "operations.warehouses"]],
+  ["event_type", "STRING", "Fulfilment stage", ["pool", "FULFILLMENT_EVENTS"]],
+  ["event_at", "TIMESTAMP", "Time of the event", ["ts"]],
+  ["stage_hours", "INT", "Hours spent in the stage before this event", ["int", 1, 72]],
+]
+
+[[tables]]
+name = "operations.warehouses"
+comment = "Fulfilment warehouses and their capacity"
+rows = 6
+columns = [
+  ["warehouse_id", "LONG", "Warehouse identifier", ["pk"]],
+  ["warehouse_name", "STRING", "Warehouse name", ["pool", "WAREHOUSES"]],
+  ["region", "STRING", "Region the warehouse serves", ["pool", "REGIONS"]],
+  ["capacity_units", "LONG", "Storage capacity in units", ["int", 5000, 60000]],
+  ["opened_on", "DATE", "Date the warehouse opened", ["date"]],
+]
+
+[[tables]]
+name = "operations.service_slas"
+comment = "Response and resolution targets per ticket priority"
+rows = 5
+columns = [
+  ["sla_id", "LONG", "SLA version identifier", ["pk"]],
+  ["ticket_priority", "STRING", "Ticket priority the SLA covers", ["pool", "PRIORITIES"]],
+  ["response_target_hours", "INT", "First response target in hours", ["int", 1, 24]],
+  ["resolution_target_hours", "INT", "Resolution target in hours", ["int", 12, 240]],
+  ["effective_from", "DATE", "First day the SLA applies", ["date"]],
+]
+
+[[tables]]
+name = "operations.support_tickets"
+comment = "Customer support tickets"
+rows = 60
+columns = [
+  ["ticket_id", "LONG", "Ticket identifier", ["pk"]],
+  ["customer_id", "LONG", "Customer who opened the ticket", ["fk", "sales.customers"]],
+  ["order_id", "LONG", "Order the ticket is about, if any", ["fk", "sales.orders"]],
+  ["sla_id", "LONG", "SLA version that applies", ["fk", "operations.service_slas"]],
+  ["opened_at", "TIMESTAMP", "Time the ticket was opened", ["ts"]],
+  ["priority", "STRING", "Ticket priority", ["pool", "PRIORITIES"]],
+  ["status", "STRING", "Ticket status", ["pool", "TICKET_STATUS"]],
+]
+
+[[tables]]
+name = "people.employees"
+comment = "Employees with their department and cost center"
+rows = 50
+columns = [
+  ["employee_id", "LONG", "Employee identifier", ["pk"]],
+  ["full_name", "STRING", "Employee name", ["pool", "FULL_NAMES"]],
+  ["department_id", "LONG", "Department the employee belongs to", ["fk", "people.departments"]],
+  ["cost_center_id", "LONG", "Cost center that pays the employee", ["fk", "finance.cost_centers"]],
+  ["job_title", "STRING", "Job title", ["pool", "JOB_TITLES"]],
+  ["employment_type", "STRING", "Employment type", ["pool", "EMP_TYPES"]],
+  ["hire_date", "DATE", "Start date", ["date"]],
+  ["location", "STRING", "Work region", ["pool", "REGIONS"]],
+]
+
+[[tables]]
+name = "people.departments"
+comment = "Departments and their heads"
+rows = 8
+columns = [
+  ["department_id", "LONG", "Department identifier", ["pk"]],
+  ["department_name", "STRING", "Department name", ["pool", "DEPARTMENTS"]],
+  ["parent_department_id", "LONG", "Parent department, if any", ["int", 1, 8]],
+  ["head_employee_id", "LONG", "Employee who leads the department", ["fk", "people.employees"]],
+]
+
+[[tables]]
+name = "people.headcount_plans"
+comment = "Quarterly planned headcount by department"
+rows = 24
+columns = [
+  ["plan_id", "LONG", "Plan line identifier", ["pk"]],
+  ["department_id", "LONG", "Department the plan covers", ["fk", "people.departments"]],
+  ["fiscal_quarter", "STRING", "Fiscal quarter", ["pool", "QUARTERS"]],
+  ["planned_headcount", "INT", "Planned headcount for the quarter", ["int", 3, 60]],
+  ["approved", "BOOLEAN", "Whether the plan is approved", ["bool"]],
+]
+
+[[tables]]
+name = "people.time_off_requests"
+comment = "Time-off requests raised by employees"
+rows = 60
+columns = [
+  ["request_id", "LONG", "Request identifier", ["pk"]],
+  ["employee_id", "LONG", "Employee who raised the request", ["fk", "people.employees"]],
+  ["leave_type", "STRING", "Leave type", ["pool", "LEAVE_TYPES"]],
+  ["starts_on", "DATE", "First day of leave", ["date"]],
+  ["ends_on", "DATE", "Last day of leave", ["date"]],
+  ["status", "STRING", "Approval status", ["pool", "TICKET_STATUS"]],
+]
+
+[[tables]]
+name = "supply_chain.suppliers"
+comment = "Suppliers of components and finished goods"
+rows = 15
+columns = [
+  ["supplier_id", "LONG", "Supplier identifier", ["pk"]],
+  ["supplier_name", "STRING", "Supplier name", ["pool", "SUPPLIERS"]],
+  ["country", "STRING", "Country of registration", ["pool", "COUNTRIES"]],
+  ["payment_terms_days", "INT", "Payment terms in days", ["int", 15, 90]],
+  ["risk_tier", "STRING", "Risk tier from A to D", ["pool", "RISK_TIERS"]],
+]
+
+[[tables]]
+name = "supply_chain.products"
+comment = "Sellable products and their list prices"
+rows = 30
+columns = [
+  ["product_id", "LONG", "Product identifier", ["pk"]],
+  ["sku", "STRING", "Stock keeping unit", ["sku"]],
+  ["product_name", "STRING", "Product name", ["pool", "PRODUCT_NAMES"]],
+  ["category", "STRING", "Product category", ["pool", "CATEGORIES"]],
+  ["list_price_cents", "LONG", "List price in minor units", ["cents", 500, 40000]],
+  ["supplier_id", "LONG", "Preferred supplier", ["fk", "supply_chain.suppliers"]],
+]
+
+[[tables]]
+name = "supply_chain.purchase_orders"
+comment = "Purchase order lines sent to suppliers"
+rows = 40
+columns = [
+  ["po_id", "LONG", "Purchase order line identifier", ["pk"]],
+  ["supplier_id", "LONG", "Supplier the order was sent to", ["fk", "supply_chain.suppliers"]],
+  ["product_id", "LONG", "Product ordered", ["fk", "supply_chain.products"]],
+  ["ordered_on", "DATE", "Order date", ["date"]],
+  ["quantity", "INT", "Units ordered", ["int", 10, 500]],
+  ["po_status", "STRING", "Purchase order status", ["pool", "PO_STATUS"]],
+]
+
+[[tables]]
+name = "supply_chain.inventory_levels"
+comment = "Daily on-hand stock per product and warehouse"
+rows = 60
+columns = [
+  ["snapshot_id", "LONG", "Snapshot identifier", ["pk"]],
+  ["product_id", "LONG", "Product counted", ["fk", "supply_chain.products"]],
+  ["warehouse_id", "LONG", "Warehouse holding the stock", ["fk", "operations.warehouses"]],
+  ["snapshot_date", "DATE", "Day of the snapshot", ["date"]],
+  ["on_hand_units", "INT", "Units on hand", ["int", 0, 900]],
+  ["reorder_point", "INT", "Units at which to reorder", ["int", 10, 200]],
+]
+
+[[tables]]
+name = "supply_chain.shipments"
+comment = "Parcel shipments of customer orders"
+rows = 80
+columns = [
+  ["shipment_id", "LONG", "Shipment identifier", ["pk"]],
+  ["order_id", "LONG", "Order shipped", ["fk", "sales.orders"]],
+  ["warehouse_id", "LONG", "Warehouse the parcel left from", ["fk", "operations.warehouses"]],
+  ["carrier", "STRING", "Carrier that moved the parcel", ["pool", "CARRIERS"]],
+  ["shipped_at", "TIMESTAMP", "Time the parcel left the warehouse", ["ts"]],
+  ["delivered_at", "TIMESTAMP", "Time the parcel was delivered", ["after", "shipped_at", 1, 5]],
+  ["weight_grams", "INT", "Parcel weight in grams", ["int", 80, 25000]],
+]
+
+[sql_metrics]
+"Gross order value" = "SELECT SUM(ol.line_total_cents) / 100.0 AS gross_order_value\nFROM acme_enterprise.sales.order_lines ol\nJOIN acme_enterprise.sales.orders o ON o.order_id = ol.order_id\nWHERE o.order_ts >= :start AND o.order_ts < :end AND o.order_status <> 'CANCELLED'"
+"Cash collected" = "SELECT SUM(p.amount_cents) / 100.0 AS cash_collected\nFROM acme_enterprise.finance.payments p\nWHERE p.gateway_status = 'SETTLED' AND p.paid_at >= :start AND p.paid_at < :end"
+"Refund rate" = "SELECT CAST(COUNT(DISTINCT r.order_id) AS DOUBLE)\n  / NULLIF(COUNT(DISTINCT o.order_id), 0) AS refund_rate\nFROM acme_enterprise.sales.orders o\nLEFT JOIN acme_enterprise.sales.returns r ON r.order_id = o.order_id\nWHERE o.order_ts >= :start AND o.order_ts < :end"
+"On-time delivery rate" = "SELECT AVG(CASE WHEN s.delivered_at <= s.shipped_at + INTERVAL 3 DAY THEN 1.0 ELSE 0.0 END)\n  AS on_time_rate\nFROM acme_enterprise.supply_chain.shipments s\nWHERE s.delivered_at IS NOT NULL"
+

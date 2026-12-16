@@ -1,5 +1,7 @@
+import { Code, ConnectError } from "@connectrpc/connect";
 import { useMutation, useQuery } from "@tanstack/react-query";
-import { ucCall, ucJson, UC_AUTH_API_PREFIX } from "@/lib/uc";
+import { isAuthenticationError } from "@/lib/errors";
+import { ucCall, ucJson, UC_AUTH_API_PREFIX, type RawResult } from "@/lib/uc";
 
 // A SCIM 2.0 user resource, as returned by GET /scim2/Me. Typed to just the
 // fields the UI renders; the endpoint returns more.
@@ -14,15 +16,32 @@ export interface UserInterface {
 export const CURRENT_USER_QUERY_KEY = ["getCurrentUser"] as const;
 
 export async function fetchCurrentUser(): Promise<UserInterface | null> {
-  const res = await ucCall("GET", `${UC_AUTH_API_PREFIX}/scim2/Me`);
-  if (res.httpStatus === 401) return null;
+  let res: RawResult;
+  try {
+    res = await ucCall("GET", `${UC_AUTH_API_PREFIX}/scim2/Me`);
+  } catch (error) {
+    if (isAuthenticationError(error)) throw error;
+    throw new ConnectError(
+      "Unity Catalog server is unavailable",
+      Code.Unavailable,
+    );
+  }
+  if (res.httpStatus === 401)
+    throw new ConnectError("No authorization found.", Code.Unauthenticated);
+  if (res.httpStatus === 403)
+    throw new ConnectError("No authorization found.", Code.PermissionDenied);
+  if (res.httpStatus >= 500)
+    throw new ConnectError(
+      "Unity Catalog server is unavailable",
+      Code.Unavailable,
+    );
   if (!res.ok) throw new Error(`Failed to fetch user (HTTP ${res.httpStatus})`);
   return res.body ? (JSON.parse(res.body) as UserInterface) : null;
 }
 
 // useGetCurrentUser fetches the caller's identity from the control-plane SCIM
-// endpoint. A 401 means "not signed in" and resolves to null (not an error) so
-// the auth gate can redirect to /login without surfacing a failure.
+// endpoint. Authentication failures stay typed so the gate can redirect, while
+// server/network failures remain visible in the signed-in app shell.
 export function useGetCurrentUser(enabled = true) {
   return useQuery<UserInterface | null>({
     queryKey: CURRENT_USER_QUERY_KEY,

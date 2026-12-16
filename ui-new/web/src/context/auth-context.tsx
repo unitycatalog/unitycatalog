@@ -2,6 +2,7 @@ import {
   createContext,
   useCallback,
   useContext,
+  useEffect,
   useMemo,
   useRef,
   useState,
@@ -9,6 +10,7 @@ import {
 import type { ReactNode } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import { APP_CONFIG_QUERY_KEY, useAppConfig } from "@/lib/appConfig";
+import { isAuthenticationError } from "@/lib/errors";
 import { clearToken, setToken, useToken } from "@/lib/session";
 import {
   CURRENT_USER_QUERY_KEY,
@@ -26,6 +28,8 @@ interface AuthContextValue {
   // Resolving auth state (config, queued session changes, or current user).
   loading: boolean;
   currentUser: UserInterface | null;
+  currentUserError: Error | null;
+  retryCurrentUser: () => Promise<void>;
   // Whether a pasted bearer token is active for this session.
   hasAccessToken: boolean;
   // The provider exchange succeeded and the resulting session is being verified.
@@ -68,9 +72,22 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   // provider). Auth-disabled mode with no token skips the SCIM round-trip.
   // While session changes are queued the query waits, so it cannot cache the
   // user of a session that a queued change is about to replace.
-  const { data: currentUser, isLoading: userLoading } = useGetCurrentUser(
+  const {
+    data: currentUser,
+    error: currentUserError,
+    isLoading: userLoading,
+    refetch: refetchCurrentUser,
+  } = useGetCurrentUser(
     (authEnabled || token.length > 0) && queuedChanges === 0,
   );
+
+  useEffect(() => {
+    if (token && isAuthenticationError(currentUserError)) clearToken();
+  }, [token, currentUserError]);
+
+  const retryCurrentUser = useCallback(async () => {
+    await refetchCurrentUser();
+  }, [refetchCurrentUser]);
 
   const loginMutation = useLoginWithToken();
   const logoutMutation = useLogoutCurrentUser();
@@ -115,7 +132,16 @@ export function AuthProvider({ children }: { children: ReactNode }) {
           // verifies and publishes its own user.
           if (!isLatest()) return;
           setAuthenticating(true);
-          const user = await fetchCurrentUser();
+          let user: UserInterface | null;
+          try {
+            user = await fetchCurrentUser();
+          } catch (error) {
+            if (isAuthenticationError(error))
+              throw new Error(
+                "Login succeeded, but the session could not be verified.",
+              );
+            throw error;
+          }
           if (!isLatest()) return;
           if (!user) {
             throw new Error(
@@ -148,10 +174,15 @@ export function AuthProvider({ children }: { children: ReactNode }) {
             queryClient.setQueryData(CURRENT_USER_QUERY_KEY, user);
           }
         } catch (error) {
-          // No queued change has run yet, so the rejected token is still ours.
-          clearToken();
+          // Keep a token that could not be verified because the server is down.
+          const rejected = isAuthenticationError(error);
+          if (rejected) clearToken();
           clearIdentityQueries();
-          if (isLatest()) throw error;
+          if (isLatest()) {
+            if (rejected)
+              throw new Error("Unity Catalog rejected this access token.");
+            throw error;
+          }
         }
       });
     },
@@ -182,6 +213,8 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         configLoading ||
         ((authEnabled || token.length > 0) && userLoading),
       currentUser: queuedChanges > 0 ? null : (currentUser ?? null),
+      currentUserError,
+      retryCurrentUser,
       hasAccessToken: token.length > 0,
       authenticating,
       loginWithToken,
@@ -194,6 +227,8 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       queuedChanges,
       userLoading,
       currentUser,
+      currentUserError,
+      retryCurrentUser,
       token,
       authenticating,
       loginWithToken,

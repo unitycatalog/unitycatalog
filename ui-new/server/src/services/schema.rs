@@ -72,7 +72,7 @@ impl SchemaService for UiRpc {
         }
         let value = self
             .upstream
-            .post(&ctx, "/schemas", Value::Object(body))
+            .post(&ctx, "/schemas", Vec::new(), Value::Object(body))
             .await?;
         Ok(Response::new(CreateSchemaResponse {
             schema: mapping::schema_info(&value)?.into(),
@@ -104,6 +104,7 @@ impl SchemaService for UiRpc {
             .patch(
                 &ctx,
                 &format!("/schemas/{}", path_segment(&full_name)),
+                Vec::new(),
                 Value::Object(body),
             )
             .await?;

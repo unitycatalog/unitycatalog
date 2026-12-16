@@ -10,6 +10,7 @@ import {
   useUpdateModelVersion,
 } from "@/hooks/models";
 import { formatTimestamp } from "@/lib/uc";
+import { describeError } from "@/lib/errors";
 import { ModelVersionStatus } from "@/gen/uc/v1/model_pb";
 import EntityHeader from "@/components/EntityHeader";
 import { QueryState } from "@/components/QueryState";
@@ -96,7 +97,9 @@ export default function ModelVersionDetails({
                         { modelVersion },
                         {
                           onError: (error) =>
-                            toast.error(`Finalize failed: ${error.message}`),
+                            toast.error(
+                              `Finalize failed: ${describeError(error)}`,
+                            ),
                         },
                       )
                     }
@@ -121,6 +124,7 @@ export default function ModelVersionDetails({
       />
       <div className="space-y-4 p-6">
         <QueryState
+          className="space-y-4"
           isLoading={parsedVersion !== undefined && isLoading}
           error={
             parsedVersion === undefined

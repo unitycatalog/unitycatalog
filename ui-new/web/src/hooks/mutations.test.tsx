@@ -4,6 +4,7 @@ import type { DescMessage, DescMethodUnary } from "@bufbuild/protobuf";
 import type { QueryClient, QueryKey } from "@tanstack/react-query";
 import { createConnectQueryKey } from "@connectrpc/connect-query";
 import { createRouterTransport } from "@connectrpc/connect";
+import { PageState } from "@/gen/uc/v1/page_pb";
 import { CatalogService } from "@/gen/uc/v1/catalog_pb";
 import { FunctionService } from "@/gen/uc/v1/function_pb";
 import { ModelService } from "@/gen/uc/v1/model_pb";
@@ -41,6 +42,13 @@ import {
   useUpdateModel,
   useUpdateModelVersion,
 } from "@/hooks/models";
+import {
+  useListPages,
+  useCreatePage,
+  useUpdatePage,
+  useDeletePage,
+  useCreatePageAssetLink,
+} from "@/hooks/pages";
 import { useCreateView, useDeleteView } from "@/hooks/views";
 import { usePermissions, type SecurableType } from "@/hooks/permissions";
 import {
@@ -688,4 +696,56 @@ describe("domain mutation hooks", () => {
       expect(reads).toBe(2);
     },
   );
+});
+
+describe("page mutations and lists", () => {
+  it("refetches active page lists after each page change", async () => {
+    let reads = 0;
+    const { result } = renderHookWithProviders(
+      () => ({
+        pages: useListPages({}),
+        create: useCreatePage(),
+        update: useUpdatePage(),
+        remove: useDeletePage(),
+        link: useCreatePageAssetLink(),
+      }),
+      {
+        rpc: {
+          pages: {
+            listPages: () => {
+              reads++;
+              return { pages: [] };
+            },
+          },
+        },
+      },
+    );
+    await waitFor(() => expect(reads).toBe(1));
+    const mutations = [
+      () =>
+        result.current.create.mutateAsync({
+          displayName: "Revenue",
+          domain: "domains/finance",
+        }),
+      () =>
+        result.current.update.mutateAsync({
+          pageId: "revenue",
+          state: PageState.PUBLISHED,
+        }),
+      () => result.current.remove.mutateAsync({ pageId: "revenue" }),
+      () =>
+        result.current.link.mutateAsync({
+          pageId: "revenue",
+          category: "RELATED_ASSETS",
+          assetType: "ASSET_TYPE_UC_TABLE",
+          assetId: "main.sales.orders",
+        }),
+    ];
+    for (const [i, mutate] of mutations.entries()) {
+      await act(async () => {
+        await mutate();
+      });
+      await waitFor(() => expect(reads).toBe(i + 2));
+    }
+  });
 });

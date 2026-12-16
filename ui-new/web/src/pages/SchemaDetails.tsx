@@ -94,11 +94,12 @@ export default function SchemaDetails({
 
   return (
     <div>
+      {/* No schema prop: this page is the schema, so the trail ends at the
+          name instead of repeating it as an ancestor crumb. */}
       <EntityHeader
         name={schema}
         Icon={Database}
         catalog={catalog}
-        schema={schema}
         badges={["SCHEMA"]}
         actions={
           <>

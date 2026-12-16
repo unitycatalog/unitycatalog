@@ -109,7 +109,10 @@ impl ViewService for UiRpc {
         if request.properties.is_set() {
             body["properties"] = properties_value(&request.properties);
         }
-        let value = self.upstream.post(&ctx, "/tables", body).await?;
+        let value = self
+            .upstream
+            .post(&ctx, "/tables", Vec::new(), body)
+            .await?;
         Ok(Response::new(CreateViewResponse {
             view: mapping::metric_view_info(&value)?.into(),
             ..Default::default()

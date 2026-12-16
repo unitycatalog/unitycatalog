@@ -97,7 +97,12 @@ impl FunctionService for UiRpc {
         }
         let value = self
             .upstream
-            .post(&ctx, "/functions", json!({ "function_info": body }))
+            .post(
+                &ctx,
+                "/functions",
+                Vec::new(),
+                json!({ "function_info": body }),
+            )
             .await?;
         Ok(Response::new(CreateFunctionResponse {
             function: mapping::function_info(&value)?.into(),

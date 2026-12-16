@@ -29,6 +29,7 @@
     "@tanstack/react-router": "^1.135.0",
     "class-variance-authority": "^0.7.1",
     "clsx": "^2.1.1",
+    "d3-force": "3.0.1",
     "lucide-react": "^0.545.0",
     "radix-ui": "^1.6.7",
     "react": "^19.2.0",

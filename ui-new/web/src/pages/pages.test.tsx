@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { ReactElement } from "react";
-import { screen, waitFor } from "@testing-library/react";
+import { screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { Code, ConnectError, createRouterTransport } from "@connectrpc/connect";
 import { ModelService, ModelVersionStatus } from "@/gen/uc/v1/model_pb";
@@ -183,6 +183,13 @@ async function clickTabs() {
   );
 }
 
+// The crumb texts of the page's breadcrumb trail, in order.
+function crumbTexts() {
+  return within(screen.getByRole("navigation", { name: "breadcrumb" }))
+    .getAllByRole("listitem")
+    .map((item) => item.textContent);
+}
+
 describe("CatalogsList", () => {
   it("lists catalogs", async () => {
     renderWithProviders(<CatalogsList />, options);
@@ -230,6 +237,32 @@ describe("SchemaDetails", () => {
   });
 });
 
+describe("detail page crumbs", () => {
+  it("ends the catalog trail at the catalog", async () => {
+    renderWithProviders(<CatalogDetails catalog="main" />, options);
+    await screen.findByRole("heading", { name: "main" });
+    expect(crumbTexts()).toEqual(["Catalog", "main"]);
+  });
+
+  it("ends the schema trail at the schema", async () => {
+    renderWithProviders(
+      <SchemaDetails catalog="main" schema="default" />,
+      options,
+    );
+    await screen.findByRole("heading", { name: "default" });
+    expect(crumbTexts()).toEqual(["Catalog", "main", "default"]);
+  });
+
+  it("keeps a table crumb that repeats its schema's name", async () => {
+    renderWithProviders(
+      <TableDetails catalog="main" schema="default" table="default" />,
+      options,
+    );
+    await screen.findByRole("heading", { name: "default" });
+    expect(crumbTexts()).toEqual(["Catalog", "main", "default", "default"]);
+  });
+});
+
 describe("TableDetails", () => {
   it("renders columns and metadata", async () => {
     renderWithProviders(
@@ -245,6 +278,144 @@ describe("TableDetails", () => {
     expect(screen.getByText("id")).toBeInTheDocument();
     await clickTabs();
     await waitFor(() => expect(screen.getByText("ada")).toBeInTheDocument());
+  });
+});
+
+// The Knowledge panel lists linked pages, so a
+// property or relationship page shows its class there too, wherever a
+// PROPERTY or RELATIONSHIP appears outside its class's page.
+describe("table Knowledge panel page names", () => {
+  const classRow = (id: string, displayName: string) => ({
+    name: `pages/${id}`,
+    domain: "domains/finance",
+    displayName,
+    pageType: "CLASS",
+  });
+  const knowledgeRpc = (
+    results: { record: { value: Record<string, unknown> } }[],
+    pages: RpcHandlers["pages"],
+  ) => ({
+    ...rpc,
+    pages: {
+      ...pages,
+      listPages: (
+        request: Parameters<
+          NonNullable<NonNullable<RpcHandlers["pages"]>["listPages"]>
+        >[0],
+      ) =>
+        request.pageType === "CLASS"
+          ? pages!.listPages!(request)
+          : { pages: results.map((result) => result.record.value) },
+      listPageAssetLinks: () => ({
+        assetLinks: [
+          {
+            name: "links/1",
+            assetType: "ASSET_TYPE_UC_TABLE",
+            assetId: "main.default.events",
+          },
+        ],
+      }),
+    },
+  });
+  const pageResult = (value: Record<string, unknown>) => ({
+    record: { case: "page", value },
+    excerpt: "",
+  });
+
+  it("shows the class beside property and relationship names, from one cached class listing", async () => {
+    const classReads: { pageType?: string; state?: unknown }[] = [];
+    const pageGets: string[] = [];
+    renderWithProviders(
+      <TableDetails catalog="main" schema="default" table="events" />,
+      {
+        handler,
+        rpc: knowledgeRpc(
+          [
+            pageResult({
+              displayName: "id",
+              pageType: "PROPERTY",
+              appliesTo: "pages/customer",
+              domain: "domains/finance",
+              name: "pages/id-1",
+            }),
+            pageResult({
+              displayName: "places",
+              pageType: "RELATIONSHIP",
+              origin: "pages/customer",
+              destination: "pages/order",
+              name: "pages/places",
+            }),
+          ],
+          {
+            listPages: (request) => {
+              if (request.pageType === "CLASS") {
+                classReads.push({
+                  pageType: request.pageType,
+                  state: request.state,
+                });
+              }
+              return {
+                pages: [
+                  classRow("customer", "Customer"),
+                  classRow("order", "Order"),
+                ],
+              };
+            },
+            getPage: (request) => {
+              pageGets.push(request.pageId);
+              throw new ConnectError("no page reads expected");
+            },
+          },
+        ),
+      },
+    );
+    await userEvent.click(
+      await screen.findByRole("tab", { name: "Knowledge" }),
+    );
+    expect(
+      await screen.findByRole("link", { name: "id · Customer" }),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByRole("link", { name: "places · Customer → Order" }),
+    ).toBeInTheDocument();
+    expect(screen.getByText("· finance")).toBeInTheDocument();
+    // One class listing with no state filter serves the panel — the same
+    // cached, fully paged read the other surfaces use — and no page is read
+    // per row.
+    expect(classReads).toEqual([{ pageType: "CLASS", state: undefined }]);
+    expect(pageGets).toEqual([]);
+  });
+
+  it("shows the name alone while the class list is loading", async () => {
+    renderWithProviders(
+      <TableDetails catalog="main" schema="default" table="events" />,
+      {
+        handler,
+        rpc: knowledgeRpc(
+          [
+            pageResult({
+              displayName: "id",
+              pageType: "PROPERTY",
+              appliesTo: "pages/customer",
+              name: "pages/id-1",
+            }),
+          ],
+          {
+            listPages: (request) =>
+              request.pageType === "CLASS"
+                ? new Promise(() => {})
+                : { pages: [] },
+          },
+        ),
+      },
+    );
+    await userEvent.click(
+      await screen.findByRole("tab", { name: "Knowledge" }),
+    );
+    expect(await screen.findByRole("link", { name: "id" })).toBeInTheDocument();
+    await waitFor(() =>
+      expect(screen.queryByText(/·/)).not.toBeInTheDocument(),
+    );
   });
 });
 
@@ -311,9 +482,7 @@ describe("delete on a table or metric view page", () => {
     "keeps the $kind delete available but reports a refused other kind",
     async ({ kind, page, mismatch, rpc }) => {
       renderWithProviders(page, { handler, rpc });
-      expect(
-        await screen.findByText(`[not_found] ${mismatch}`),
-      ).toBeInTheDocument();
+      expect(await screen.findByText(mismatch)).toBeInTheDocument();
 
       await userEvent.click(
         screen.getByRole("button", { name: `Delete ${kind}` }),
@@ -331,7 +500,7 @@ describe("delete on a table or metric view page", () => {
 
       await waitFor(() =>
         expect(toastError).toHaveBeenCalledWith(
-          `[failed_precondition] ${mismatch}; nothing was deleted`,
+          `${mismatch}; nothing was deleted`,
         ),
       );
       expect(screen.getByRole("dialog")).toBeInTheDocument();
@@ -418,9 +587,7 @@ describe("object lists", () => {
         rpc: { ...rpc, ...list.failing },
       });
 
-      expect(
-        await screen.findByText("[unavailable] list failed"),
-      ).toBeInTheDocument();
+      expect(await screen.findByText("list failed")).toBeInTheDocument();
     },
   );
 });
@@ -461,7 +628,7 @@ describe("ModelVersionDetails", () => {
         updateModelVersion,
         finalizeModelVersion: () => {
           throw new ConnectError(
-            "only the creator can finalize",
+            "Only model version creator can finalize model version",
             Code.PermissionDenied,
           );
         },
@@ -557,7 +724,7 @@ describe("ModelVersionDetails", () => {
 
     await waitFor(() =>
       expect(toastError).toHaveBeenCalledWith(
-        "Finalize failed: [permission_denied] only the creator can finalize",
+        "Finalize failed: Only model version creator can finalize model version",
       ),
     );
     expect(finalize).toBeEnabled();

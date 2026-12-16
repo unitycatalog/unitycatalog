@@ -11,6 +11,7 @@ import PropertiesCard from "@/components/PropertiesCard";
 import DeleteAction from "@/components/DeleteAction";
 import ColumnsTable from "@/components/ColumnsTable";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
+import KnowledgePanel from "@/components/KnowledgePanel";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 
 export default function MetricViewDetails({
@@ -59,6 +60,7 @@ export default function MetricViewDetails({
             <TabsList>
               <TabsTrigger value="overview">Overview</TabsTrigger>
               <TabsTrigger value="details">Details</TabsTrigger>
+              <TabsTrigger value="knowledge">Knowledge</TabsTrigger>
               <TabsTrigger value="permissions">Permissions</TabsTrigger>
             </TabsList>
 
@@ -103,6 +105,10 @@ export default function MetricViewDetails({
                 </CardContent>
               </Card>
               <PropertiesCard properties={data?.properties?.values} />
+            </TabsContent>
+
+            <TabsContent value="knowledge">
+              <KnowledgePanel fullName={fullName} />
             </TabsContent>
 
             <TabsContent value="permissions">

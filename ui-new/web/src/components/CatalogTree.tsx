@@ -19,6 +19,7 @@ import { useListSchemas } from "@/hooks/schemas";
 import { useListTables } from "@/hooks/tables";
 import { useListViews } from "@/hooks/views";
 import { useListVolumes } from "@/hooks/volumes";
+import { isUnauthenticatedError } from "@/components/QueryState";
 import { cn } from "@/lib/utils";
 
 type RouteParams = {
@@ -47,6 +48,14 @@ export default function CatalogTree() {
       {!!catalogs.error && (
         <p className="px-2 py-1 text-xs text-destructive">
           {catalogs.error.message}
+          {isUnauthenticatedError(catalogs.error) && (
+            <>
+              {" "}
+              <Link to="/login" className="underline hover:no-underline">
+                Sign in
+              </Link>
+            </>
+          )}
         </p>
       )}
       {catalogs.isSuccess && (catalogs.data.catalogs ?? []).length === 0 && (

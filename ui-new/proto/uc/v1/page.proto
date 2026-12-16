@@ -1,0 +1,305 @@
+syntax = "proto3";
+
+package uc.v1;
+
+import "buf/validate/validate.proto";
+import "uc/v1/common.proto";
+
+// PageState is the review state of a page.
+enum PageState {
+  PAGE_STATE_UNSPECIFIED = 0;
+  PAGE_STATE_DRAFT = 1;
+  PAGE_STATE_PUBLISHED = 2;
+}
+
+// PageDataMapping names the asset a PROPERTY page is grounded to.
+message PageDataMapping {
+  // ASSET_TYPE_UC_TABLE. Open string: unknown values
+  // from a newer server are passed through.
+  string asset_type = 1;
+  // The table's full name or UUID.
+  string asset_id = 2;
+}
+
+// Page is a curated document about one business concept, policy or process.
+// Every page lives in one domain. RFC 3339 times are passed through unchanged.
+// Typed fields are open strings so values a newer server adds are preserved;
+// the server decides which fields a page's type carries.
+message Page {
+  // The resource name, pages/{page_id}.
+  string name = 1;
+  // The resource name of the page's domain, domains/{domain_id}.
+  string domain = 2;
+  string display_name = 3;
+  // The markdown body.
+  string body = 4;
+  repeated string synonyms = 5;
+  string description = 6;
+  PageState state = 7;
+  reserved 8;
+  repeated string owner_ids = 9;
+  string create_time = 10;
+  string update_time = 11;
+  // DEFAULT, CLASS, PROPERTY or RELATIONSHIP; DEFAULT for a page without one.
+  string page_type = 12;
+  // PROPERTY only: STRING, INT, DECIMAL, FLOAT, BOOLEAN, DATE, DATETIME or URI.
+  optional string datatype = 13;
+  // PROPERTY only: the CLASS page, pages/{page_id}, the property belongs to.
+  optional string applies_to = 14;
+  // PROPERTY only: the table the property is grounded to.
+  PageDataMapping data_mapping = 15;
+  // PROPERTY only, with a table data_mapping: a column of that table.
+  optional string column = 16;
+  // RELATIONSHIP only: the origin CLASS page, pages/{page_id}.
+  optional string origin = 17;
+  // RELATIONSHIP only: the destination CLASS page, pages/{page_id}.
+  optional string destination = 18;
+  // RELATIONSHIP only: MANY_TO_ONE, ONE_TO_ONE, ONE_TO_MANY or MANY_TO_MANY.
+  optional string cardinality = 19;
+  // RELATIONSHIP only: additional OWL or SHACL statements in Turtle, unparsed.
+  optional string axioms = 20;
+}
+
+// PageSummary is the list shape of a page: everything but its content, plus
+// its description and typed fields.
+message PageSummary {
+  // The resource name, pages/{page_id}.
+  string name = 1;
+  // The resource name of the page's domain, domains/{domain_id}.
+  string domain = 2;
+  string display_name = 3;
+  PageState state = 4;
+  string update_time = 5;
+  // See Page.page_type.
+  string page_type = 6;
+  // See Page.datatype.
+  optional string datatype = 7;
+  // See Page.applies_to.
+  optional string applies_to = 8;
+  // See Page.data_mapping.
+  PageDataMapping data_mapping = 9;
+  // See Page.column.
+  optional string column = 10;
+  // See Page.origin.
+  optional string origin = 11;
+  // See Page.destination.
+  optional string destination = 12;
+  // See Page.cardinality.
+  optional string cardinality = 13;
+  // See Page.axioms.
+  optional string axioms = 14;
+  string description = 15;
+  reserved 16;
+  repeated string synonyms = 17;
+}
+
+// PageAssetLink connects a page to a table, another page or a URL. Links are
+// immutable; creating one that already exists returns the existing link.
+message PageAssetLink {
+  // The resource name,
+  // pages/{page_id}/asset-link-categories/{category}/asset-links/{link_id}.
+  string name = 1;
+  string asset_type = 2;
+  string asset_scope_id = 3;
+  string asset_id = 4;
+  string create_time = 5;
+}
+
+// PageSynonyms wraps a synonym list so an update can tell "replace the list"
+// from "leave the list alone".
+message PageSynonyms {
+  repeated string values = 1;
+}
+
+// ListPagesRequest selects one page of pages, optionally in one domain or one
+// state.
+message ListPagesRequest {
+  option (buf.validate.message).cel = {
+    id: "list_pages.page_size"
+    message: "page size must be at most 100"
+    expression: "!has(this.page) || !has(this.page.max_results) || this.page.max_results <= 100"
+  };
+
+  // The resource name of a domain, domains/{domain_id}.
+  optional string domain = 1;
+  optional PageState state = 2 [(buf.validate.field).enum = {
+    defined_only: true
+    not_in: 0
+  }];
+  PageRequest page = 3;
+  // DEFAULT, CLASS, PROPERTY or RELATIONSHIP.
+  optional string page_type = 4;
+  // A CLASS page resource name, pages/{page_id}.
+  optional string applies_to = 5;
+  // A CLASS page resource name, pages/{page_id}.
+  optional string origin = 6;
+  // A CLASS page resource name, pages/{page_id}.
+  optional string destination = 7;
+}
+
+// ListPagesResponse contains a page of page summaries.
+message ListPagesResponse {
+  repeated PageSummary pages = 1;
+  PageResponse page = 2;
+}
+
+// GetPageRequest selects a page by its ID, not its resource name.
+message GetPageRequest {
+  string page_id = 1 [(buf.validate.field).string.min_len = 1];
+}
+
+// GetPageResponse contains a complete page.
+message GetPageResponse {
+  Page page = 1 [(buf.validate.field).required = true];
+}
+
+// CreatePageRequest creates a page in a domain. An unset `state` defaults to
+// PAGE_STATE_DRAFT on the server.
+message CreatePageRequest {
+  // The resource name of the domain, domains/{domain_id}.
+  string domain = 1 [(buf.validate.field).string.min_len = 1];
+  string display_name = 2 [(buf.validate.field).string = {
+    min_len: 1
+    max_len: 200
+  }];
+  optional string body = 3 [(buf.validate.field).string.max_len = 1048576];
+  repeated string synonyms = 4 [(buf.validate.field).repeated.max_items = 50];
+  optional string description = 5 [(buf.validate.field).string.max_len = 4096];
+  optional PageState state = 6 [(buf.validate.field).enum = {
+    defined_only: true
+    not_in: 0
+  }];
+  // A UUID that makes the create safe to retry.
+  optional string request_id = 7;
+  // DEFAULT, CLASS, PROPERTY or RELATIONSHIP; DEFAULT when unset. Immutable.
+  optional string page_type = 8;
+  // PROPERTY only, required there.
+  optional string datatype = 9;
+  // PROPERTY only, required there: pages/{page_id} of the CLASS page.
+  optional string applies_to = 10;
+  // PROPERTY only, optional.
+  PageDataMapping data_mapping = 11;
+  // PROPERTY only, optional, with a table data_mapping.
+  optional string column = 12;
+  // RELATIONSHIP only, required there: pages/{page_id} of the origin CLASS.
+  optional string origin = 13;
+  // RELATIONSHIP only, required there: pages/{page_id} of the destination CLASS.
+  optional string destination = 14;
+  // RELATIONSHIP only, optional.
+  optional string cardinality = 15;
+  // RELATIONSHIP only, optional, at most 65536 UTF-8 bytes.
+  optional string axioms = 16;
+}
+
+// CreatePageResponse contains the created page.
+message CreatePageResponse {
+  Page page = 1 [(buf.validate.field).required = true];
+}
+
+// UpdatePageRequest changes the fields that are set; the bridge derives the
+// update mask from them. Setting `synonyms` replaces the whole list, including
+// with an empty one. A page's type is immutable, so it is not updatable here.
+message UpdatePageRequest {
+  option (buf.validate.message).cel = {
+    id: "update_page.field_required"
+    message: "at least one field must be set or cleared"
+    expression: "has(this.display_name) || has(this.body) || has(this.synonyms) || has(this.description) || has(this.state) || has(this.datatype) || has(this.applies_to) || has(this.data_mapping) || has(this.column) || has(this.origin) || has(this.destination) || has(this.cardinality) || has(this.axioms) || size(this.clear_fields) > 0"
+  };
+
+  string page_id = 1 [(buf.validate.field).string.min_len = 1];
+  optional string display_name = 2 [(buf.validate.field).string = {
+    min_len: 1
+    max_len: 200
+  }];
+  optional string body = 3 [(buf.validate.field).string.max_len = 1048576];
+  optional PageSynonyms synonyms = 4;
+  optional string description = 5 [(buf.validate.field).string.max_len = 4096];
+  optional PageState state = 6 [(buf.validate.field).enum = {
+    defined_only: true
+    not_in: 0
+  }];
+  // The typed fields, set on a page of their type. See Page.
+  optional string datatype = 7;
+  optional string applies_to = 8;
+  PageDataMapping data_mapping = 9;
+  optional string column = 10;
+  optional string origin = 11;
+  optional string destination = 12;
+  optional string cardinality = 13;
+  optional string axioms = 14;
+  // Typed fields to clear: data_mapping, column, cardinality or axioms. A field
+  // may not be both set and cleared.
+  repeated string clear_fields = 15;
+}
+
+// UpdatePageResponse contains the updated page.
+message UpdatePageResponse {
+  Page page = 1 [(buf.validate.field).required = true];
+}
+
+// DeletePageRequest deletes a page and its asset links.
+message DeletePageRequest {
+  string page_id = 1 [(buf.validate.field).string.min_len = 1];
+}
+
+message DeletePageResponse {}
+
+// ListPageAssetLinksRequest selects one page of a page's links in one category.
+message ListPageAssetLinksRequest {
+  option (buf.validate.message).cel = {
+    id: "list_page_asset_links.page_size"
+    message: "page size must be at most 100"
+    expression: "!has(this.page) || !has(this.page.max_results) || this.page.max_results <= 100"
+  };
+
+  string page_id = 1 [(buf.validate.field).string.min_len = 1];
+  // SOURCE or RELATED_ASSETS.
+  string category = 2 [(buf.validate.field).string.min_len = 1];
+  PageRequest page = 3;
+}
+
+// ListPageAssetLinksResponse contains a page of asset links.
+message ListPageAssetLinksResponse {
+  repeated PageAssetLink asset_links = 1;
+  PageResponse page = 2;
+}
+
+// CreatePageAssetLinkRequest creates a link in one category.
+message CreatePageAssetLinkRequest {
+  string page_id = 1 [(buf.validate.field).string.min_len = 1];
+  // SOURCE or RELATED_ASSETS.
+  string category = 2 [(buf.validate.field).string.min_len = 1];
+  string asset_type = 3 [(buf.validate.field).string.min_len = 1];
+  // The metastore ID; filled by the bridge from the metastore summary when empty.
+  optional string asset_scope_id = 4;
+  // A table full name or ID, a page ID, or an absolute URL, per `asset_type`.
+  string asset_id = 5 [(buf.validate.field).string.min_len = 1];
+}
+
+// CreatePageAssetLinkResponse contains the created or existing link.
+message CreatePageAssetLinkResponse {
+  PageAssetLink asset_link = 1 [(buf.validate.field).required = true];
+}
+
+// DeletePageAssetLinkRequest deletes one link.
+message DeletePageAssetLinkRequest {
+  string page_id = 1 [(buf.validate.field).string.min_len = 1];
+  // SOURCE or RELATED_ASSETS.
+  string category = 2 [(buf.validate.field).string.min_len = 1];
+  string link_id = 3 [(buf.validate.field).string.min_len = 1];
+}
+
+message DeletePageAssetLinkResponse {}
+
+// PageService curates pages and their asset links. Every RPC takes the page by
+// its bare ID, not by its `pages/{id}` resource name, as GetSnippet does.
+service PageService {
+  rpc ListPages(ListPagesRequest) returns (ListPagesResponse);
+  rpc GetPage(GetPageRequest) returns (GetPageResponse);
+  rpc CreatePage(CreatePageRequest) returns (CreatePageResponse);
+  rpc UpdatePage(UpdatePageRequest) returns (UpdatePageResponse);
+  rpc DeletePage(DeletePageRequest) returns (DeletePageResponse);
+  rpc ListPageAssetLinks(ListPageAssetLinksRequest) returns (ListPageAssetLinksResponse);
+  rpc CreatePageAssetLink(CreatePageAssetLinkRequest) returns (CreatePageAssetLinkResponse);
+  rpc DeletePageAssetLink(DeletePageAssetLinkRequest) returns (DeletePageAssetLinkResponse);
+}

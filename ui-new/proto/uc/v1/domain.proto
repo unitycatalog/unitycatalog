@@ -1,0 +1,93 @@
+syntax = "proto3";
+
+package uc.v1;
+
+import "buf/validate/validate.proto";
+import "uc/v1/common.proto";
+
+// Domain organizes knowledge and assets by business area. It is bound to a
+// tag key, and an asset belongs to it when the asset carries that tag
+// directly. RFC 3339 times are passed through unchanged.
+message Domain {
+  // The resource name, domains/{domain_id}.
+  string name = 1;
+  string domain_id = 2;
+  // The key of the tag the domain is bound to. Immutable.
+  string tag_key = 3;
+  // Field 4 is reserved for the input-only `draft` flag: the API does not
+  // return it, it reports `effective_draft` instead.
+  bool effective_draft = 5;
+  optional string icon_name = 6;
+  optional string icon_color = 7;
+  optional string subtitle = 8;
+  optional string description = 9;
+  string create_time = 10;
+  string update_time = 11;
+}
+
+// DomainAsset is one asset that belongs to a domain through its tag.
+message DomainAsset {
+  // The upstream spelling is passed through unchanged: lowercase per the
+  // `SecurableType` enum in api/all.yaml (`table`, `function`, ...). Views and
+  // metric views are reported as `table`, because UC serves views from its
+  // table resource.
+  string securable_type = 1;
+  string full_name = 2;
+
+}
+
+// CreateDomainRequest binds a free-form tag key to a new domain.
+message CreateDomainRequest {
+  string domain_id = 1;
+  string tag_key = 2 [(buf.validate.field).string = {min_len: 1 max_len: 256}];
+}
+
+message CreateDomainResponse {
+  Domain domain = 1 [(buf.validate.field).required = true];
+}
+
+// ListDomainsRequest selects one page of domains. Domains are flat.
+message ListDomainsRequest {
+  option (buf.validate.message).cel = {
+    id: "list_domains.page_size"
+    message: "page size must be at most 100"
+    expression: "!has(this.page) || !has(this.page.max_results) || this.page.max_results <= 100"
+  };
+
+  PageRequest page = 1;
+}
+
+// ListDomainsResponse contains a page of domains.
+message ListDomainsResponse {
+  repeated Domain domains = 1;
+  PageResponse page = 2;
+}
+
+// GetDomainRequest selects a domain by its ID, not its resource name.
+message GetDomainRequest {
+  string domain_id = 1 [(buf.validate.field).string.min_len = 1];
+}
+
+// GetDomainResponse contains a domain.
+message GetDomainResponse {
+  Domain domain = 1 [(buf.validate.field).required = true];
+}
+
+// ListDomainAssetsRequest lists a domain's directly tagged assets. The
+// bridge drains the tag-assignment list, so the response is not paged.
+message ListDomainAssetsRequest {
+  string domain_id = 1 [(buf.validate.field).string.min_len = 1];
+}
+
+// ListDomainAssetsResponse contains the domain's directly tagged assets.
+message ListDomainAssetsResponse {
+  repeated DomainAsset assets = 1;
+}
+
+// DomainService reads domains and their member assets.
+service DomainService {
+  rpc CreateDomain(CreateDomainRequest) returns (CreateDomainResponse);
+  rpc ListDomains(ListDomainsRequest) returns (ListDomainsResponse);
+  rpc GetDomain(GetDomainRequest) returns (GetDomainResponse);
+  rpc ListDomainAssets(ListDomainAssetsRequest) returns (ListDomainAssetsResponse);
+}

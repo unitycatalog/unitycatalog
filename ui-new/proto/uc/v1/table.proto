@@ -88,6 +88,16 @@ message GetTableResponse {
   TableInfo table = 1 [(buf.validate.field).required = true];
 }
 
+// ResolveTableTypeRequest identifies a table resource, including metric views.
+message ResolveTableTypeRequest {
+  SchemaObjectRef table = 1 [(buf.validate.field).required = true];
+}
+
+// ResolveTableTypeResponse reports the resource's known table type.
+message ResolveTableTypeResponse {
+  TableType table_type = 1 [(buf.validate.field).enum = {defined_only: true not_in: 0}];
+}
+
 // CreateTableRequest creates an EXTERNAL table through the native UC API.
 //
 // The bridge supplies table_type=EXTERNAL, assigns column positions, and derives
@@ -140,6 +150,7 @@ message DeleteTableResponse {}
 service TableService {
   rpc ListTables(ListTablesRequest) returns (ListTablesResponse);
   rpc GetTable(GetTableRequest) returns (GetTableResponse);
+  rpc ResolveTableType(ResolveTableTypeRequest) returns (ResolveTableTypeResponse);
   rpc CreateTable(CreateTableRequest) returns (CreateTableResponse);
   rpc DeleteTable(DeleteTableRequest) returns (DeleteTableResponse);
 }

@@ -40,9 +40,10 @@ impl Upstream {
         &self,
         ctx: &RequestContext,
         path: &str,
+        query: Vec<(&str, String)>,
         body: Value,
     ) -> Result<Value, ConnectError> {
-        self.request(ctx, Method::POST, path, Vec::new(), Some(body))
+        self.request(ctx, Method::POST, path, query, Some(body))
             .await
     }
 
@@ -50,9 +51,10 @@ impl Upstream {
         &self,
         ctx: &RequestContext,
         path: &str,
+        query: Vec<(&str, String)>,
         body: Value,
     ) -> Result<Value, ConnectError> {
-        self.request(ctx, Method::PATCH, path, Vec::new(), Some(body))
+        self.request(ctx, Method::PATCH, path, query, Some(body))
             .await
     }
 

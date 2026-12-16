@@ -17,6 +17,10 @@ const PROTO_FILES: &[&str] = &[
     "uc/v1/model.proto",
     "uc/v1/view.proto",
     "uc/v1/proxy.proto",
+    "uc/v1/snippet.proto",
+    "uc/v1/knowledge.proto",
+    "uc/v1/domain.proto",
+    "uc/v1/page.proto",
 ];
 
 fn main() -> Result<()> {

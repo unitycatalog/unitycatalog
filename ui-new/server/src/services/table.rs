@@ -3,7 +3,7 @@ use serde_json::{json, Map, Value};
 
 use super::{
     column_value, data_source_format, object_full_name, page_query, properties_value, rows_of_kind,
-    TableKind, UiRpc,
+    table_path, TableKind, UiRpc,
 };
 use crate::mapping;
 use crate::proto::uc::v1::*;
@@ -54,6 +54,26 @@ impl TableService for UiRpc {
         }))
     }
 
+    async fn resolve_table_type(
+        &self,
+        ctx: RequestContext,
+        request: ServiceRequest<'_, ResolveTableTypeRequest>,
+    ) -> ServiceResult<ResolveTableTypeResponse> {
+        let full_name = object_full_name(&request.table);
+        let value = self
+            .upstream
+            .get(&ctx, &table_path(&full_name), Vec::new())
+            .await?;
+        let table_type = mapping::table_type(value.get("table_type").and_then(Value::as_str));
+        if matches!(table_type.as_known(), None | Some(TableType::Unspecified)) {
+            return Err(mapping::invalid_response("missing or unknown table_type"));
+        }
+        Ok(Response::new(ResolveTableTypeResponse {
+            table_type,
+            ..Default::default()
+        }))
+    }
+
     async fn create_table(
         &self,
         ctx: RequestContext,
@@ -93,7 +113,7 @@ impl TableService for UiRpc {
         }
         let value = self
             .upstream
-            .post(&ctx, "/tables", Value::Object(body))
+            .post(&ctx, "/tables", Vec::new(), Value::Object(body))
             .await?;
         Ok(Response::new(CreateTableResponse {
             table: mapping::table_info(&value)?.into(),

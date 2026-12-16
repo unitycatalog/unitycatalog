@@ -1,0 +1,66 @@
+syntax = "proto3";
+
+package uc.v1;
+
+import "buf/validate/validate.proto";
+import "uc/v1/common.proto";
+
+// SyncRun describes a source's latest snapshot and its item counts.
+message SyncRun {
+  string name = 1;
+  string run_id = 2;
+  string state = 3;
+  int32 created_count = 4;
+  int32 replaced_count = 5;
+  int32 unchanged_count = 6;
+  int32 failed_count = 7;
+  int32 dropped_count = 8;
+  string create_time = 9;
+  string finish_time = 10;
+}
+
+// KnowledgeSource describes the connector target that produces knowledge.
+message KnowledgeSource {
+  string name = 1;
+  string display_name = 2;
+  string description = 3;
+  reserved 4, 5, 6, 7;
+  int32 max_merge_items = 8;
+  SyncRun latest_run = 9;
+  string create_time = 10;
+  string update_time = 11;
+}
+
+// ListKnowledgeSourcesRequest selects one page of sources.
+message ListKnowledgeSourcesRequest {
+  option (buf.validate.message).cel = {
+    id: "list_knowledge_sources.page_size"
+    message: "page size must be at most 100"
+    expression: "!has(this.page) || !has(this.page.max_results) || this.page.max_results <= 100"
+  };
+
+  reserved 1;
+  PageRequest page = 2;
+}
+
+// ListKnowledgeSourcesResponse contains sources and their latest runs.
+message ListKnowledgeSourcesResponse {
+  repeated KnowledgeSource sources = 1;
+  PageResponse page = 2;
+}
+
+// GetKnowledgeSourceRequest selects a source by its ID, not its resource name.
+message GetKnowledgeSourceRequest {
+  string source_id = 1 [(buf.validate.field).string.min_len = 1];
+}
+
+// GetKnowledgeSourceResponse contains source details and its latest run.
+message GetKnowledgeSourceResponse {
+  KnowledgeSource source = 1 [(buf.validate.field).required = true];
+}
+
+// KnowledgeService reads source status.
+service KnowledgeService {
+  rpc ListKnowledgeSources(ListKnowledgeSourcesRequest) returns (ListKnowledgeSourcesResponse);
+  rpc GetKnowledgeSource(GetKnowledgeSourceRequest) returns (GetKnowledgeSourceResponse);
+}
