@@ -2,12 +2,13 @@
 
 Use the `/tables` endpoint to work with tables.
 
-| Method | Description                           | Endpoint                     |
-| ------ | ------------------------------------- | ---------------------------- |
-| GET    | Retrieve a list of tables             | /tables                      |
-| GET    | Retrieve metadata of a specific table | /tables/catalog.schema.table |
-| POST   | Create a new table                    | /tables                      |
-| DELETE | Remove a table                        | /tables/catalog.schema.table |
+| Method | Description                            | Endpoint                           |
+| ------ | -------------------------------------- | ---------------------------------- |
+| GET    | Retrieve a list of tables              | /tables                            |
+| GET    | Retrieve metadata of a specific table  | /tables/catalog.schema.table       |
+| GET    | Check whether a table exists           | /tables/catalog.schema.table/exists |
+| POST   | Create a new table                     | /tables                            |
+| DELETE | Remove a table                         | /tables/catalog.schema.table       |
 
 The following sections show how to use each of these methods. Examples are demonstrated using Python and the `requests` library.
 
@@ -87,6 +88,48 @@ This will return all available metadata for the specified table:
    'type_json': '{"name":"marks","type":"integer","nullable":true,"metadata":{}}',
    ...
 ```
+
+## How to check whether a table exists
+
+Send a GET request with the three-part table name to check its existence.
+
+```python
+import os
+import requests
+
+BASE_URL = "http://localhost:8080/api/2.1/unity-catalog"
+token = os.environ.get("UC_TOKEN")
+headers = {"Authorization": f"Bearer {token}"} if token else {}
+response = requests.get(
+    f"{BASE_URL}/tables/unity.default.marksheet/exists", headers=headers
+)
+response.raise_for_status()
+print(response.text)
+```
+
+```json
+{"table_exists":true}
+```
+
+The response covers registered tables, views and metric views. It contains `false` for a
+missing catalog, schema or table, or a staging-only table. Use three nonempty name parts.
+If the initial lookup finds a table, the request accepts its stored name. If the lookup finds
+no table, each name part must satisfy current naming rules.
+
+On a secured server, the example sends the bearer token in the `Authorization` header. You can
+also send a valid session cookie with `requests.get(url, cookies={"UC_TOKEN": token})`.
+With the Python SDK, pass `header_name="Authorization", header_value=f"Bearer {token}"`
+or `cookie=f"UC_TOKEN={token}"` when constructing `ApiClient`.
+
+Callers need metadata access or `BROWSE` on the parent catalog. Catalog `BROWSE` applies
+without an `include_browse` parameter. Missing credentials return
+HTTP 401. If the server accepts the caller’s identity, a valid name that does not exist
+returns HTTP 200 with `{"table_exists": false}`. An existing table the caller lacks permission
+to see returns HTTP 403. An authenticated caller can distinguish an inaccessible table from a
+missing name by the response status. The server can also return HTTP 403 before looking up the name,
+for example when the caller’s account is inactive. An invalid name returns HTTP 400. If the
+requested name keeps changing during authorization or the authorization provider is unavailable,
+the server can return HTTP 503. Retry the request in that case.
 
 ## How to create a table
 

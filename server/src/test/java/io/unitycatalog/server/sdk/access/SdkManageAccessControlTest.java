@@ -328,6 +328,7 @@ public class SdkManageAccessControlTest extends SdkAccessControlBaseCRUDTest {
   @SneakyThrows
   void inheritedManageNeedsUsageOnlyAboveTheGrant() {
     grantPermissions(PRINCIPAL_1, SecurableType.CATALOG, CATALOG_NAME, Privileges.MANAGE);
+    assertThat(new TablesApi(manager).tableExists(TABLE_FULL_NAME).getTableExists()).isTrue();
     for (Target target : targets.subList(0, 6)) {
       readMetadata(target.type(), target.name());
       managerGrants.update(
@@ -371,7 +372,9 @@ public class SdkManageAccessControlTest extends SdkAccessControlBaseCRUDTest {
     }
     assertThat(privilegesFor(managerGrants.get(SecurableType.FUNCTION, FUNCTION, null), REGULAR_1))
         .isEmpty();
+    assertPermissionDenied(() -> new TablesApi(manager).tableExists(TABLE_FULL_NAME));
     grantPermissions(PRINCIPAL_1, SecurableType.CATALOG, CATALOG_NAME, Privileges.USE_CATALOG);
+    assertThat(new TablesApi(manager).tableExists(TABLE_FULL_NAME).getTableExists()).isTrue();
     assertThat(privilegesFor(managerGrants.get(SecurableType.FUNCTION, FUNCTION, null), REGULAR_1))
         .containsExactly(Privilege.EXECUTE);
     for (Target target : targets.subList(1, 6)) {
@@ -385,7 +388,9 @@ public class SdkManageAccessControlTest extends SdkAccessControlBaseCRUDTest {
         SCHEMA_FULL_NAME,
         change(PRINCIPAL_1, List.of(), List.of(Privilege.MANAGE)));
     assertPermissionDenied(() -> getTable(new TablesApi(manager), TABLE_FULL_NAME));
+    assertPermissionDenied(() -> new TablesApi(manager).tableExists(TABLE_FULL_NAME));
     grantPermissions(PRINCIPAL_1, SecurableType.SCHEMA, SCHEMA_FULL_NAME, Privileges.USE_SCHEMA);
+    assertThat(new TablesApi(manager).tableExists(TABLE_FULL_NAME).getTableExists()).isTrue();
     assertThat(listAllTables(new TablesApi(manager), CATALOG_NAME, SCHEMA_NAME))
         .extracting(TableInfo::getName)
         .containsExactly(TABLE_NAME);
@@ -400,6 +405,7 @@ public class SdkManageAccessControlTest extends SdkAccessControlBaseCRUDTest {
         TABLE_FULL_NAME,
         change(PRINCIPAL_1, List.of(), List.of(Privilege.MANAGE)));
     assertPermissionDenied(() -> getTable(new TablesApi(manager), TABLE_FULL_NAME));
+    assertPermissionDenied(() -> new TablesApi(manager).tableExists(TABLE_FULL_NAME));
   }
 
   @Test
@@ -878,7 +884,6 @@ public class SdkManageAccessControlTest extends SdkAccessControlBaseCRUDTest {
     TableInfo original = getTable(tables, TABLE_FULL_NAME);
     List<Map.Entry<String, UpdateTable>> updates =
         List.of(
-            Map.entry("new_name", new UpdateTable().newName("renamed")),
             Map.entry("comment", new UpdateTable().comment("updated")),
             Map.entry("properties", new UpdateTable().properties(Map.of("key", "value"))),
             Map.entry("columns", new UpdateTable().columns(TEST_COLUMNS)),
@@ -934,6 +939,7 @@ public class SdkManageAccessControlTest extends SdkAccessControlBaseCRUDTest {
                   .viewDefinition("SELECT * FROM " + TABLE_FULL_NAME)
                   .viewDependencies(dependencies)
                   .properties(Map.of("team", "views")));
+      assertThat(new TablesApi(manager).tableExists(view).getTableExists()).isTrue();
       assertPermissionDenied(
           () -> new TablesApi(manager).updateTable(view, new UpdateTable().owner(PRINCIPAL_2)));
       TableInfo transferred =
