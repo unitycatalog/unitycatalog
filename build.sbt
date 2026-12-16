@@ -231,7 +231,7 @@ lazy val client = (project in file("clients/java"))
     commonSettings,
     javaOnlyReleaseSettings,
     Compile / compile / javacOptions ++= javacRelease11,
-    javaCheckstyleTestOnlySettings("dev/checkstyle-config.xml"),
+    javaCheckstyleSettings("dev/checkstyle-config.xml"),
     // Include generated OpenAPI sources (from both all.yaml and delta.yaml, same output dir)
     Compile / unmanagedSourceDirectories += baseDirectory.value / "target" / "src" / "main" / "java",
     libraryDependencies ++= Seq(

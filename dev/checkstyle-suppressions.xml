@@ -27,7 +27,6 @@
 
 <suppressions>
     <suppress checks=".*" files="[\\/]org[\\/]opencatalog[\\/]model[\\/]" />
-    <suppress checks=".*" files="^clients[\\/]java" />
     <suppress id="ConnectorAwsImports"
               files="^(?!.*connectors[\\/](?:spark|hadoop)[\\/]src[\\/]main[\\/]).*" />
     <suppress id="ConnectorAzureImports"
