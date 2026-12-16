@@ -22,8 +22,9 @@ def test_retry_always_calls_method_once(monkeypatch, max_attempts):
     operation.assert_called_once_with()
 
 
-def test_expired_session_with_zero_attempts_does_not_refresh(monkeypatch):
-    monkeypatch.setenv("UCAI_DATABRICKS_SESSION_RETRY_MAX_ATTEMPTS", "0")
+@pytest.mark.parametrize("max_attempts", ["0", "-1"])
+def test_expired_session_with_zero_attempts_does_not_refresh(monkeypatch, max_attempts):
+    monkeypatch.setenv("UCAI_DATABRICKS_SESSION_RETRY_MAX_ATTEMPTS", max_attempts)
     client = SimpleNamespace(_is_default_client=True, refresh_client_and_session=Mock())
     operation = Mock(
         side_effect=retry_utils.SessionExpirationException(retry_utils.SESSION_EXPIRED_MESSAGE)
