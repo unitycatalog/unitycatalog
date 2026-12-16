@@ -1946,7 +1946,7 @@ $$;
 
 def test_decimal_default_is_written_as_plain_sql_literal():
     def func_with_decimal_default(
-        x: decimal.Decimal = decimal.Decimal("12345678901234567890").normalize(),
+        x: decimal.Decimal = decimal.Decimal("12345678901234567890").normalize(),  # noqa: B008
     ) -> decimal.Decimal:
         """
         A function with a decimal default.
