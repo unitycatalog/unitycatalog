@@ -2,7 +2,6 @@ package io.unitycatalog.server.persist;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
-import static org.assertj.core.api.Assertions.fail;
 import static org.assertj.core.api.Assertions.tuple;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.doAnswer;
@@ -24,7 +23,6 @@ import io.unitycatalog.server.model.SecurableType;
 import io.unitycatalog.server.model.UpdateExternalLocation;
 import io.unitycatalog.server.persist.dao.MetastoreDAO;
 import io.unitycatalog.server.persist.utils.ExternalLocationUtils;
-import io.unitycatalog.server.testdatabase.SupportedDatabase;
 import io.unitycatalog.server.testdatabase.TempDatabase;
 import io.unitycatalog.server.testdatabase.TestDatabase;
 import io.unitycatalog.server.utils.NormalizedURL;
@@ -120,7 +118,7 @@ class ExternalLocationRepositoryTest {
           executor.submit(() -> create(pausedLocations, "parent", "s3://bucket/a", "role"));
       assertThat(paused.await(30, TimeUnit.SECONDS)).isTrue();
       Future<ExternalLocationInfo> racing = executor.submit(racingChange);
-      awaitLockWaitOrDone(racing);
+      testDatabase.awaitLockWaitOrDone(racing);
       resume.countDown();
 
       String parentId = parent.get(30, TimeUnit.SECONDS).getId();
@@ -235,15 +233,7 @@ class ExternalLocationRepositoryTest {
 
   /** An external location repository whose row lock waits time out after {@code millis}. */
   private ExternalLocationRepository locationsWithLockTimeout(int millis) {
-    Properties properties = testDatabase.hibernateProperties();
-    properties.setProperty(
-        "hibernate.connection.url",
-        testDatabase.jdbcUrl()
-            + switch (SupportedDatabase.selected()) {
-              case H2 -> ";LOCK_TIMEOUT=" + millis;
-              case POSTGRES_18 -> "?options=-c%20lock_timeout%3D" + millis;
-              case MYSQL_8 -> "?sessionVariables=innodb_lock_wait_timeout=" + (millis + 999) / 1000;
-            });
+    Properties properties = testDatabase.hibernatePropertiesWithLockTimeout(millis);
     return new ExternalLocationRepository(
         repositories, testDatabase.openHibernateConfigurator(properties).getSessionFactory());
   }
@@ -263,17 +253,6 @@ class ExternalLocationRepositoryTest {
       } finally {
         transaction.rollback();
       }
-    }
-  }
-
-  /** Waits until a connection waits for a row lock, or {@code racing} is done without waiting. */
-  private void awaitLockWaitOrDone(Future<?> racing) throws InterruptedException {
-    long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(30);
-    while (!racing.isDone() && !testDatabase.hasLockWaiter()) {
-      if (System.nanoTime() > deadline) {
-        fail("The racing change neither finished nor waited for a lock");
-      }
-      Thread.sleep(100);
     }
   }
 
