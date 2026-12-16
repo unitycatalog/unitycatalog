@@ -1,3 +1,5 @@
+from decimal import Decimal
+
 import pytest
 
 from unitycatalog.ai.core.utils.execution_utils import load_function_from_string
@@ -50,3 +52,47 @@ def greet(name: str) -> str:
     assert func.__name__ == "greet"
     assert func("Alice") == "Hello, Alice!"
     assert globals().get("greet") is None
+
+
+@pytest.mark.parametrize("register_function", [True, False])
+def test_load_function_with_module_level_import(register_function):
+    func_str = """
+from decimal import Decimal
+
+def one() -> Decimal:
+    return Decimal(1)
+"""
+    test_namespace = {}
+    func = load_function_from_string(
+        func_str, register_function=register_function, namespace=test_namespace
+    )
+    assert func() == Decimal(1)
+    assert "Decimal" not in test_namespace
+    if register_function:
+        assert test_namespace["one"] is func
+    else:
+        assert "one" not in test_namespace
+
+
+@pytest.mark.parametrize("register_function", [True, False])
+def test_load_function_with_module_level_helper_and_namespace_binding(register_function):
+    func_str = """
+from decimal import Decimal
+
+def scaled_one() -> Decimal:
+    return _helper() * scale
+
+def _helper() -> Decimal:
+    return Decimal(1)
+"""
+    test_namespace = {"scale": Decimal("2")}
+    func = load_function_from_string(
+        func_str, register_function=register_function, namespace=test_namespace
+    )
+    assert func() == Decimal("2")
+    assert "Decimal" not in test_namespace
+    assert "_helper" not in test_namespace
+    if register_function:
+        assert test_namespace["scaled_one"] is func
+    else:
+        assert "scaled_one" not in test_namespace

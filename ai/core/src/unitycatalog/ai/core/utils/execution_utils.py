@@ -172,9 +172,9 @@ def load_function_from_string(
 
     func_name = func_def_node.name
     code_obj = compile(module_ast, filename="<ast>", mode="exec")
-    temp_namespace = {}
-    exec(code_obj, namespace, temp_namespace)
-    func_obj = temp_namespace[func_name]
+    exec_namespace = dict(namespace)
+    exec(code_obj, exec_namespace, exec_namespace)
+    func_obj = exec_namespace[func_name]
 
     if register_function:
         namespace[func_name] = func_obj
