@@ -3,14 +3,19 @@ package io.unitycatalog.spark;
 import static io.unitycatalog.spark.UCProxyTestFixture.CATALOG_NAME;
 import static io.unitycatalog.spark.UCProxyTestFixture.NAMESPACE;
 import static io.unitycatalog.spark.UCProxyTestFixture.SCHEMA_NAME;
+import static io.unitycatalog.spark.UCProxyTestFixture.catalogWithDelegate;
 import static io.unitycatalog.spark.UCProxyTestFixture.routeToProxy;
 import static io.unitycatalog.spark.UCProxyTestFixture.sessionWithCatalog;
+import static io.unitycatalog.spark.UCProxyTestFixture.setCatalogField;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyBoolean;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.ArgumentMatchers.isNull;
+import static org.mockito.Mockito.doReturn;
+import static org.mockito.Mockito.doThrow;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
@@ -28,10 +33,12 @@ import io.unitycatalog.client.model.SchemaInfo;
 import io.unitycatalog.client.model.TableDependency;
 import io.unitycatalog.client.model.TableInfo;
 import io.unitycatalog.client.model.TableType;
-import java.lang.reflect.Field;
+import io.unitycatalog.client.model.UpdateTable;
+import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.atomic.AtomicReference;
+import org.apache.spark.sql.AnalysisException;
 import org.apache.spark.sql.SparkSession;
 import org.apache.spark.sql.catalyst.analysis.NoSuchNamespaceException;
 import org.apache.spark.sql.catalyst.analysis.NoSuchTableException;
@@ -50,6 +57,8 @@ import org.apache.spark.sql.connector.catalog.ViewCatalog;
 import org.apache.spark.sql.types.DataTypes;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.ArgumentCaptor;
 
 /**
@@ -427,6 +436,104 @@ public class UCViewProxySuite {
   }
 
   @Test
+  public void testDropTableReturnsFalseForPlainViewAndDoesNotDelete() throws Exception {
+    TableInfo ucView =
+        new TableInfo()
+            .catalogName(CATALOG_NAME)
+            .schemaName(SCHEMA_NAME)
+            .name("v1")
+            .tableType(TableType.VIEW)
+            .viewDefinition("SELECT 1 AS c");
+    when(mockTablesApi.getTable(
+            eq("test_catalog.test_schema.v1"), eq(true), eq(true), /* includeBrowse= */ eq(false)))
+        .thenReturn(ucView);
+
+    boolean dropped = proxy.dropTable(Identifier.of(NAMESPACE, "v1"));
+
+    assertThat(dropped).isFalse();
+    verify(mockTablesApi, org.mockito.Mockito.never())
+        .deleteTable(org.mockito.ArgumentMatchers.anyString());
+  }
+
+  @ParameterizedTest(name = "deltaRestApi={0}")
+  @ValueSource(booleans = {false, true})
+  public void testTableExistsWithDeltaRestApiHidesViews(boolean deltaRestApiEnabled)
+      throws Exception {
+    stubPlainView();
+    Identifier ident = Identifier.of(NAMESPACE, "v1");
+    // Delta's UC client, used when the Delta REST API is on, reports a view row as a table.
+    TableCatalog delegate = org.mockito.Mockito.mock(TableCatalog.class);
+    when(delegate.tableExists(eq(ident))).thenReturn(true);
+    UCSingleCatalog catalog = catalogWithDelegate(delegate, proxyRelations, deltaRestApiEnabled);
+
+    assertThat(catalog.tableExists(ident)).isEqualTo(!deltaRestApiEnabled);
+  }
+
+  /** A UC schema may be named like Delta's or Iceberg's path namespace. */
+  @ParameterizedTest(name = "{0}")
+  @ValueSource(strings = {"delta", "iceberg"})
+  public void testTableExistsWithDeltaRestApiHidesViewsInPathNamedSchemas(String schema)
+      throws Exception {
+    when(mockTablesApi.getTable(
+            eq("test_catalog." + schema + ".v1"), eq(true), eq(true), eq(false)))
+        .thenReturn(
+            new TableInfo()
+                .catalogName(CATALOG_NAME)
+                .schemaName(schema)
+                .name("v1")
+                .tableType(TableType.VIEW)
+                .viewDefinition("SELECT 1 AS c"));
+    Identifier ident = Identifier.of(new String[] {schema}, "v1");
+    TableCatalog delegate = org.mockito.Mockito.mock(TableCatalog.class);
+    when(delegate.tableExists(eq(ident))).thenReturn(true);
+
+    assertThat(catalogWithDelegate(delegate, proxyRelations, true).tableExists(ident)).isFalse();
+  }
+
+  @Test
+  public void testTableExistsWithDeltaRestApiKeepsPathTables() throws Exception {
+    Identifier ident = Identifier.of(new String[] {"delta"}, "/tmp/uc/t1");
+    TableCatalog delegate = org.mockito.Mockito.mock(TableCatalog.class);
+    when(delegate.tableExists(eq(ident))).thenReturn(true);
+
+    assertThat(catalogWithDelegate(delegate, proxyRelations, true).tableExists(ident)).isTrue();
+    verifyNoInteractions(mockTablesApi);
+  }
+
+  /**
+   * With the Delta REST API on, {@code tableExists} must still be false for a view, or Spark runs
+   * {@code dropTable}, which returns false for views, and reports DROP TABLE as successful.
+   */
+  @Test
+  public void testDropTableSqlOnPlainViewWithDeltaRestApiFails() throws Exception {
+    stubPlainView();
+    SparkSession spark = sessionWithCatalog(CATALOG_NAME);
+    try {
+      routeToProxy(spark, CATALOG_NAME, (UCProxy) fixture.proxyObj);
+      UCSingleCatalog catalog =
+          (UCSingleCatalog) spark.sessionState().catalogManager().catalog(CATALOG_NAME);
+      // Stand in for Delta's UC client, which reports the view row as a table.
+      TableCatalog delegate = org.mockito.Mockito.spy(catalog.delegate());
+      org.mockito.Mockito.doReturn(true).when(delegate).tableExists(any());
+      setCatalogField(catalog, "delegate", delegate);
+      setCatalogField(catalog, "deltaRestApiEnabled", true);
+
+      String view = "test_catalog.test_schema.v1";
+      for (String drop : List.of("DROP TABLE ", "DROP TABLE IF EXISTS ")) {
+        assertThatThrownBy(() -> spark.sql(drop + view))
+            .as(drop)
+            .isInstanceOfSatisfying(
+                AnalysisException.class,
+                e -> assertThat(e.getCondition()).isEqualTo("WRONG_COMMAND_FOR_OBJECT_TYPE"));
+      }
+      verify(mockTablesApi, org.mockito.Mockito.never())
+          .deleteTable(org.mockito.ArgumentMatchers.anyString());
+    } finally {
+      spark.stop();
+    }
+  }
+
+  @Test
   public void testDropViewReturnsFalseForRegularTableAndDoesNotDelete() throws Exception {
     TableInfo ucTable =
         new TableInfo()
@@ -496,28 +603,456 @@ public class UCViewProxySuite {
   }
 
   @Test
-  public void testReplaceViewThrowsUnsupportedOperation() throws Exception {
+  public void testReplaceViewSendsUpdateAndReturnsView() throws Exception {
     View view =
         new View.Builder()
             .withColumns(new Column[] {Column.create("c", DataTypes.StringType, true)})
             .withProperties(
-                Map.of(TableCatalog.PROP_TABLE_TYPE, TableSummary.METRIC_VIEW_TABLE_TYPE))
+                Map.of(
+                    TableCatalog.PROP_TABLE_TYPE,
+                    TableSummary.METRIC_VIEW_TABLE_TYPE,
+                    TableCatalog.PROP_COMMENT,
+                    "Replaced metric view",
+                    "refresh",
+                    "hourly"))
             .withQueryText("version: \"0.1\"")
+            .withCurrentCatalog(CATALOG_NAME)
+            .withCurrentNamespace(NAMESPACE)
+            .withViewDependencies(
+                org.apache.spark.sql.connector.catalog.DependencyList.of(
+                    new org.apache.spark.sql.connector.catalog.Dependency[] {
+                      org.apache.spark.sql.connector.catalog.Dependency.table(
+                          new String[] {CATALOG_NAME, SCHEMA_NAME, "events"})
+                    }))
+            .build();
+    TableInfo existing = metricViewRow().viewDefinition("version: \"0.0\"");
+    stubGetTable("mv1", existing);
+    TableInfo replaced = metricViewRow();
+    when(mockTablesApi.updateTable(eq("test_catalog.test_schema.mv1"), any(UpdateTable.class)))
+        .thenReturn(replaced);
+
+    View result = proxyViews.replaceView(Identifier.of(NAMESPACE, "mv1"), view);
+
+    UpdateTable update = captureUpdate("mv1");
+    assertThat(update.getOwner()).isNull();
+    assertThat(update.getViewDefinition()).isEqualTo("version: \"0.1\"");
+    assertThat(update.getColumns()).extracting(ColumnInfo::getName).containsExactly("c");
+    assertThat(update.getComment()).isEqualTo("Replaced metric view");
+    assertThat(update.getProperties()).containsEntry("refresh", "hourly");
+    assertThat(update.getViewDependencies().getDependencies())
+        .extracting(dependency -> dependency.getTable().getTableFullName())
+        .containsExactly("test_catalog.test_schema.events");
+    assertThat(result.queryText()).isEqualTo("version: \"0.1\"");
+  }
+
+  /**
+   * `CREATE OR REPLACE VIEW` takes the comment from the statement: without one it sends an empty
+   * comment over an old one, since an omitted comment would keep it, and none if there was none.
+   */
+  @Test
+  public void testReplaceViewWithoutCommentClearsOnlyAnExistingComment() throws Exception {
+    when(mockTablesApi.updateTable(eq("test_catalog.test_schema.v1"), any(UpdateTable.class)))
+        .thenReturn(plainViewRow());
+
+    stubGetTable("v1", plainViewRow().comment("old"));
+    proxyViews.replaceView(Identifier.of(NAMESPACE, "v1"), plainViewBuilder().build());
+    assertThat(captureUpdate("v1").getComment()).isEmpty();
+
+    org.mockito.Mockito.clearInvocations(mockTablesApi);
+    stubGetTable("v1", plainViewRow());
+    proxyViews.replaceView(Identifier.of(NAMESPACE, "v1"), plainViewBuilder().build());
+    assertThat(captureUpdate("v1").getComment()).isNull();
+  }
+
+  /**
+   * `ALTER VIEW ... SET TBLPROPERTIES` on a plain view: the derived dependencies, which may name a
+   * dropped source table, and the unchanged columns are left out, so the server keeps its own.
+   */
+  @Test
+  public void testReplacePlainViewWithUnchangedDefinitionSendsOnlyProperties() throws Exception {
+    stubGetTable("v1", plainViewRow());
+    when(mockTablesApi.updateTable(eq("test_catalog.test_schema.v1"), any(UpdateTable.class)))
+        .thenReturn(plainViewRow());
+
+    proxyViews.replaceView(Identifier.of(NAMESPACE, "v1"), plainViewBuilder().build());
+
+    UpdateTable update = captureUpdate("v1");
+    assertThat(update.getViewDefinition()).isNull();
+    assertThat(update.getViewDependencies()).isNull();
+    assertThat(update.getColumns()).isNullOrEmpty();
+  }
+
+  /** A replace with the same query but a new column comment still sends the columns. */
+  @Test
+  public void testReplaceViewWithUnchangedDefinitionSendsChangedColumns() throws Exception {
+    stubGetTable("v1", plainViewRow());
+    when(mockTablesApi.updateTable(eq("test_catalog.test_schema.v1"), any(UpdateTable.class)))
+        .thenReturn(plainViewRow());
+    View view =
+        plainViewBuilder()
+            .withColumns(
+                new Column[] {Column.create("c", DataTypes.IntegerType, true, "new comment", null)})
+            .build();
+
+    proxyViews.replaceView(Identifier.of(NAMESPACE, "v1"), view);
+
+    UpdateTable update = captureUpdate("v1");
+    assertThat(update.getViewDefinition()).isNull();
+    assertThat(update.getColumns())
+        .extracting(ColumnInfo::getComment)
+        .containsExactly("new comment");
+  }
+
+  /** A replace with the same query but new column metadata, which only `typeJson` holds. */
+  @Test
+  public void testReplaceViewSendsColumnsWhenOnlyTypeJsonChanges() throws Exception {
+    stubGetTable("v1", plainViewRow());
+    when(mockTablesApi.updateTable(eq("test_catalog.test_schema.v1"), any(UpdateTable.class)))
+        .thenReturn(plainViewRow());
+    View view =
+        plainViewBuilder()
+            .withColumns(
+                new Column[] {
+                  Column.create("c", DataTypes.IntegerType, true, null, "{\"k\":\"v\"}")
+                })
+            .build();
+
+    proxyViews.replaceView(Identifier.of(NAMESPACE, "v1"), view);
+
+    UpdateTable update = captureUpdate("v1");
+    assertThat(update.getViewDefinition()).isNull();
+    assertThat(update.getColumns())
+        .singleElement()
+        .satisfies(c -> assertThat(c.getTypeJson()).contains("\"k\":\"v\""));
+  }
+
+  /**
+   * `ALTER VIEW ... SET TBLPROPERTIES` on a metric view: Spark 4.2 passes the stored definition but
+   * no dependencies, so the update leaves the definition and dependencies alone.
+   */
+  @Test
+  public void testReplaceViewWithUnchangedDefinitionAndNoDependenciesKeepsThem() throws Exception {
+    TableInfo existing = metricViewRow();
+    stubGetTable("mv1", existing);
+    when(mockTablesApi.updateTable(eq("test_catalog.test_schema.mv1"), any(UpdateTable.class)))
+        .thenReturn(existing);
+    View view =
+        new View.Builder()
+            .withColumns(new Column[] {Column.create("c", DataTypes.StringType, true)})
+            .withProperties(
+                Map.of(
+                    TableCatalog.PROP_TABLE_TYPE, TableSummary.METRIC_VIEW_TABLE_TYPE, "k", "v"))
+            .withQueryText(existing.getViewDefinition())
             .withCurrentCatalog(CATALOG_NAME)
             .withCurrentNamespace(NAMESPACE)
             .build();
 
-    assertThatThrownBy(() -> proxyViews.replaceView(Identifier.of(NAMESPACE, "mv1"), view))
-        .isInstanceOf(UnsupportedOperationException.class);
+    proxyViews.replaceView(Identifier.of(NAMESPACE, "mv1"), view);
+
+    UpdateTable update = captureUpdate("mv1");
+    assertThat(update.getViewDefinition()).isNull();
+    assertThat(update.getViewDependencies()).isNull();
+    assertThat(update.getColumns()).isNullOrEmpty();
+    assertThat(update.getProperties()).containsEntry("k", "v");
+  }
+
+  /**
+   * `ALTER VIEW ... SET TBLPROPERTIES` on Spark 4.3 passes the stored dependencies back, so the
+   * update leaves them alone; a replace with the same definition but other dependencies sends them.
+   */
+  @Test
+  public void testReplaceViewSendsDependenciesOnlyWhenTheyChange() throws Exception {
+    TableInfo existing =
+        metricViewRow()
+            .viewDependencies(
+                new DependencyList()
+                    .dependencies(
+                        List.of(
+                            new Dependency()
+                                .table(
+                                    new TableDependency()
+                                        .tableFullName("test_catalog.test_schema.events")))));
+    stubGetTable("mv1", existing);
+    when(mockTablesApi.updateTable(eq("test_catalog.test_schema.mv1"), any(UpdateTable.class)))
+        .thenReturn(existing);
+
+    proxyViews.replaceView(Identifier.of(NAMESPACE, "mv1"), metricViewDependingOn("events"));
+    UpdateTable unchanged = captureUpdate("mv1");
+    assertThat(unchanged.getViewDefinition()).isNull();
+    assertThat(unchanged.getViewDependencies()).isNull();
+
+    org.mockito.Mockito.clearInvocations(mockTablesApi);
+    proxyViews.replaceView(Identifier.of(NAMESPACE, "mv1"), metricViewDependingOn("orders"));
+    UpdateTable changed = captureUpdate("mv1");
+    assertThat(changed.getViewDefinition()).isEqualTo(existing.getViewDefinition());
+    assertThat(changed.getViewDependencies().getDependencies())
+        .extracting(dependency -> dependency.getTable().getTableFullName())
+        .containsExactly("test_catalog.test_schema.orders");
+  }
+
+  /**
+   * A view created without lineage stores none, so a property-only change must not send the
+   * lineage derived from its unchanged query: the server would re-check it against tables that
+   * may have been dropped since.
+   */
+  @Test
+  public void testReplaceViewDoesNotSendDerivedLineageOverEmptyStoredLineage() throws Exception {
+    // Lineage is derived only with an active session.
+    SparkSession spark = SparkSession.builder().master("local[1]").getOrCreate();
+    try {
+      TableInfo existing = plainViewRow().viewDefinition("SELECT * FROM t").viewDependencies(null);
+      stubGetTable("v1", existing);
+      when(mockTablesApi.updateTable(eq("test_catalog.test_schema.v1"), any(UpdateTable.class)))
+          .thenReturn(existing);
+
+      proxyViews.replaceView(
+          Identifier.of(NAMESPACE, "v1"),
+          plainViewBuilder().withQueryText("SELECT * FROM t").build());
+
+      UpdateTable update = captureUpdate("v1");
+      assertThat(update.getViewDefinition()).isNull();
+      assertThat(update.getViewDependencies()).isNull();
+    } finally {
+      spark.stop();
+    }
+  }
+
+  /** A metric view with {@link #metricViewRow()}'s definition that depends on {@code table}. */
+  private static View metricViewDependingOn(String table) {
+    return new View.Builder()
+        .withColumns(new Column[] {Column.create("c", DataTypes.StringType, true)})
+        .withProperties(Map.of(TableCatalog.PROP_TABLE_TYPE, TableSummary.METRIC_VIEW_TABLE_TYPE))
+        .withQueryText(metricViewRow().getViewDefinition())
+        .withCurrentCatalog(CATALOG_NAME)
+        .withCurrentNamespace(NAMESPACE)
+        .withViewDependencies(
+            org.apache.spark.sql.connector.catalog.DependencyList.of(
+                new org.apache.spark.sql.connector.catalog.Dependency[] {
+                  org.apache.spark.sql.connector.catalog.Dependency.table(
+                      new String[] {CATALOG_NAME, SCHEMA_NAME, table})
+                }))
+        .build();
   }
 
   @Test
-  public void testRenameViewThrowsUnsupportedOperation() throws Exception {
+  public void testReplaceViewRejectsTypeChange() throws Exception {
+    stubGetTable("v1", plainViewRow());
+    View metricView =
+        plainViewBuilder()
+            .withProperties(
+                Map.of(TableCatalog.PROP_TABLE_TYPE, TableSummary.METRIC_VIEW_TABLE_TYPE))
+            .build();
+
+    assertThatThrownBy(() -> proxyViews.replaceView(Identifier.of(NAMESPACE, "v1"), metricView))
+        .isInstanceOf(UnsupportedOperationException.class)
+        .hasMessageContaining("Cannot replace the VIEW")
+        .hasMessageContaining("with a METRIC_VIEW");
+    verify(mockTablesApi, never()).updateTable(any(), any());
+  }
+
+  /**
+   * A missing view or a non-view becomes NoSuchViewException, so Spark's default
+   * createOrReplaceView falls back to createView, also when the table changes after the read.
+   */
+  @Test
+  public void testReplaceMissingViewOrNonViewMapsToNoSuchView() throws Exception {
+    View view = plainViewBuilder().build();
+    doThrow(new ApiException(404, "not found"))
+        .when(mockTablesApi)
+        .getTable(
+            eq("test_catalog.test_schema.v1"), eq(true), eq(true), /* includeBrowse= */ eq(false));
+    assertThatThrownBy(() -> proxyViews.replaceView(Identifier.of(NAMESPACE, "v1"), view))
+        .isInstanceOf(NoSuchViewException.class);
+
+    stubGetTable("v1", plainViewRow().tableType(TableType.EXTERNAL));
+    assertThatThrownBy(() -> proxyViews.replaceView(Identifier.of(NAMESPACE, "v1"), view))
+        .isInstanceOf(NoSuchViewException.class);
+    verify(mockTablesApi, never()).updateTable(any(), any());
+
+    stubGetTable("v1", plainViewRow());
+    doThrow(new ApiException(404, "not found", null, "{\"error_code\":\"TABLE_NOT_FOUND\"}"))
+        .when(mockTablesApi)
+        .updateTable(eq("test_catalog.test_schema.v1"), any(UpdateTable.class));
+    assertThatThrownBy(() -> proxyViews.replaceView(Identifier.of(NAMESPACE, "v1"), view))
+        .isInstanceOf(NoSuchViewException.class);
+  }
+
+  /**
+   * A table that replaces the view after the read makes the update fail with FAILED_PRECONDITION or
+   * UNIMPLEMENTED. The re-read then shows a table, so both become NoSuchViewException.
+   */
+  @Test
+  public void testReplaceViewReplacedByTableAfterReadMapsToNoSuchView() throws Exception {
+    View view = plainViewBuilder().build();
+    for (ApiException error :
+        List.of(
+            new ApiException(400, "bad request", null, "{\"error_code\":\"FAILED_PRECONDITION\"}"),
+            new ApiException(
+                501, "not implemented", null, "{\"error_code\":\"UNIMPLEMENTED\"}"))) {
+      doReturn(plainViewRow())
+          .doReturn(plainViewRow().tableType(TableType.EXTERNAL))
+          .when(mockTablesApi)
+          .getTable(
+              eq("test_catalog.test_schema.v1"),
+              eq(true),
+              eq(true),
+              /* includeBrowse= */ eq(false));
+      doThrow(error)
+          .when(mockTablesApi)
+          .updateTable(eq("test_catalog.test_schema.v1"), any(UpdateTable.class));
+
+      assertThatThrownBy(() -> proxyViews.replaceView(Identifier.of(NAMESPACE, "v1"), view))
+          .isInstanceOf(NoSuchViewException.class);
+    }
+  }
+
+  /** A FAILED_PRECONDITION on an object that is still a view is not a missing view. */
+  @Test
+  public void testReplaceViewRethrowsFailedPreconditionWhenStillAView() throws Exception {
+    stubPlainView();
+    ApiException error =
+        new ApiException(400, "bad request", null, "{\"error_code\":\"FAILED_PRECONDITION\"}");
+    doThrow(error)
+        .when(mockTablesApi)
+        .updateTable(eq("test_catalog.test_schema.v1"), any(UpdateTable.class));
+
+    View view = plainViewBuilder().build();
+    assertThatThrownBy(() -> proxyViews.replaceView(Identifier.of(NAMESPACE, "v1"), view))
+        .isSameAs(error);
+  }
+
+  /** A server that does not support view updates yet answers 501 UNIMPLEMENTED. */
+  @Test
+  public void testReplaceViewOnOlderServerIsUnsupported() throws Exception {
+    stubPlainView();
+    ApiException error =
+        new ApiException(501, "not implemented", null, "{\"error_code\":\"UNIMPLEMENTED\"}");
+    doThrow(error)
+        .when(mockTablesApi)
+        .updateTable(eq("test_catalog.test_schema.v1"), any(UpdateTable.class));
+
+    View view = plainViewBuilder().build();
+    assertThatThrownBy(() -> proxyViews.replaceView(Identifier.of(NAMESPACE, "v1"), view))
+        .isInstanceOf(UnsupportedOperationException.class)
+        .hasMessage("Replacing the view needs a newer Unity Catalog server")
+        .hasCause(error);
+  }
+
+  /**
+   * Every other error reaches the caller unchanged: absent or malformed bodies and other
+   * *_NOT_FOUND codes (e.g. a missing dependency) must not be mistaken for a missing view.
+   */
+  @Test
+  public void testReplaceViewPreservesOtherErrors() throws Exception {
+    stubPlainView();
+    View view = plainViewBuilder().build();
+    for (ApiException error :
+        List.of(
+            notFound(null),
+            notFound(""),
+            notFound("null"),
+            notFound("{}"),
+            notFound("not JSON"),
+            notFound("{\"error_code\":\"NOT_FOUND\",\"message\":\"View dependency missing\"}"),
+            notFound("{\"error_code\":\"SCHEMA_NOT_FOUND\"}"),
+            new ApiException(
+                400, "bad request", null, "{\"error_code\":\"INVALID_ARGUMENT\"}"))) {
+      doThrow(error)
+          .when(mockTablesApi)
+          .updateTable(eq("test_catalog.test_schema.v1"), any(UpdateTable.class));
+
+      assertThatThrownBy(() -> proxyViews.replaceView(Identifier.of(NAMESPACE, "v1"), view))
+          .isSameAs(error);
+    }
+  }
+
+  private static ApiException notFound(String body) {
+    return new ApiException(404, "not found", null, body);
+  }
+
+  /** Stubs {@code getTable} with {@code doReturn}, so it can replace a stub that throws. */
+  private void stubGetTable(String name, TableInfo row) throws Exception {
+    doReturn(row)
+        .when(mockTablesApi)
+        .getTable(
+            eq("test_catalog.test_schema." + name),
+            eq(true),
+            eq(true),
+            /* includeBrowse= */ eq(false));
+  }
+
+  private UpdateTable captureUpdate(String name) throws Exception {
+    ArgumentCaptor<UpdateTable> captor = ArgumentCaptor.forClass(UpdateTable.class);
+    verify(mockTablesApi).updateTable(eq("test_catalog.test_schema." + name), captor.capture());
+    return captor.getValue();
+  }
+
+  private static TableInfo metricViewRow() {
+    return new TableInfo()
+        .catalogName(CATALOG_NAME)
+        .schemaName(SCHEMA_NAME)
+        .name("mv1")
+        .tableType(TableType.METRIC_VIEW)
+        .viewDefinition("version: \"0.1\"")
+        .columns(
+            List.of(
+                new ColumnInfo()
+                    .name("c")
+                    .typeName(ColumnTypeName.STRING)
+                    .typeText("string")
+                    .typeJson(
+                        "{\"name\":\"c\",\"type\":\"string\",\"nullable\":true,\"metadata\":{}}")
+                    .nullable(true)
+                    .position(0)));
+  }
+
+  @Test
+  public void testRenameViewUpdatesNameInSameSchema() throws Exception {
+    proxyViews.renameView(Identifier.of(NAMESPACE, "mv1"), Identifier.of(NAMESPACE, "mv2"));
+    verify(mockTablesApi)
+        .updateTable("test_catalog.test_schema.mv1", new UpdateTable().newName("mv2"));
+  }
+
+  @Test
+  public void testRenameViewMapsServerErrors() throws Exception {
+    Identifier source = Identifier.of(NAMESPACE, "mv1");
+    Identifier target = Identifier.of(NAMESPACE, "mv2");
+    ApiException notFound = new ApiException(404, "Not Found");
+    ApiException alreadyExists =
+        new ApiException(
+            400,
+            "Bad Request",
+            null,
+            "{\"error_code\":\"TABLE_ALREADY_EXISTS\",\"message\":\"m\"}");
+    when(mockTablesApi.updateTable(any(), any())).thenThrow(notFound).thenThrow(alreadyExists);
+    // Spark's view exceptions take no cause, so the server's error is kept as suppressed.
+    assertThatThrownBy(() -> proxyViews.renameView(source, target))
+        .isInstanceOf(NoSuchViewException.class)
+        .hasMessageContaining("mv1")
+        .satisfies(t -> assertThat(t.getSuppressed()).containsExactly(notFound));
+    assertThatThrownBy(() -> proxyViews.renameView(source, target))
+        .isInstanceOf(ViewAlreadyExistsException.class)
+        .hasMessageContaining("mv2")
+        .satisfies(t -> assertThat(t.getSuppressed()).containsExactly(alreadyExists));
+  }
+
+  @Test
+  public void testRenameViewRejectsTargetInOtherSchema() {
     assertThatThrownBy(
             () ->
                 proxyViews.renameView(
-                    Identifier.of(NAMESPACE, "mv1"), Identifier.of(NAMESPACE, "mv2")))
-        .isInstanceOf(UnsupportedOperationException.class);
+                    Identifier.of(NAMESPACE, "mv1"), Identifier.of(new String[] {"other"}, "mv2")))
+        .isInstanceOf(UnsupportedOperationException.class)
+        .hasMessageContaining("another catalog or schema");
+    verifyNoInteractions(mockTablesApi);
+  }
+
+  @Test
+  public void testRenameViewRejectsPathStyleSourceWithoutRpc() {
+    Identifier pathSource = Identifier.of(NAMESPACE, "/tmp/foo");
+    assertThatThrownBy(() -> proxyViews.renameView(pathSource, Identifier.of(NAMESPACE, "mv2")))
+        .isInstanceOf(NoSuchViewException.class);
+    verifyNoInteractions(mockTablesApi);
   }
 
   @Test
@@ -583,6 +1118,46 @@ public class UCViewProxySuite {
 
     assertThatThrownBy(() -> proxyViews.createView(Identifier.of(NAMESPACE, "mv1"), view))
         .isInstanceOf(ViewAlreadyExistsException.class);
+  }
+
+  /**
+   * The UC REST API reports a name collision as 400 TABLE_ALREADY_EXISTS (legacy status). Mapping
+   * it lets `CREATE OR REPLACE VIEW` over a table surface Spark's table-is-not-a-view error.
+   */
+  @Test
+  public void testCreateViewMapsLegacyTableAlreadyExistsToViewAlreadyExistsException()
+      throws Exception {
+    when(mockTablesApi.createTable(any(CreateTable.class)))
+        .thenThrow(
+            new ApiException(
+                400, "bad request", null, "{\"error_code\":\"TABLE_ALREADY_EXISTS\"}"));
+
+    assertThatThrownBy(
+            () -> proxyViews.createView(Identifier.of(NAMESPACE, "v1"), plainViewBuilder().build()))
+        .isInstanceOf(ViewAlreadyExistsException.class);
+  }
+
+  @Test
+  public void testCreateViewPreservesOtherBadRequestErrors() throws Exception {
+    // Explicit (empty) dependencies skip query-text derivation, which needs an active session.
+    View view =
+        plainViewBuilder()
+            .withViewDependencies(
+                org.apache.spark.sql.connector.catalog.DependencyList.of(
+                    new org.apache.spark.sql.connector.catalog.Dependency[0]))
+            .build();
+    for (String body :
+        Arrays.asList(
+            null,
+            "not JSON",
+            "{\"error_code\":\"INVALID_ARGUMENT\",\"message\":\"Invalid name:"
+                + " TABLE_ALREADY_EXISTS\"}")) {
+      ApiException error = new ApiException(400, "bad request", null, body);
+      doThrow(error).when(mockTablesApi).createTable(any(CreateTable.class));
+
+      assertThatThrownBy(() -> proxyViews.createView(Identifier.of(NAMESPACE, "v1"), view))
+          .isSameAs(error);
+    }
   }
 
   @Test
@@ -1019,13 +1594,4 @@ public class UCViewProxySuite {
                         .position(0)));
   }
 
-  private static void setCatalogField(UCSingleCatalog catalog, String fieldName, Object value) {
-    try {
-      Field field = UCSingleCatalog.class.getDeclaredField(fieldName);
-      field.setAccessible(true);
-      field.set(catalog, value);
-    } catch (ReflectiveOperationException e) {
-      throw new RuntimeException(e);
-    }
-  }
 }

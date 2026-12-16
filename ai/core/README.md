@@ -66,6 +66,21 @@ Before using the UC functions client, ensure that your environment meets the fol
     pip install unitycatalog-client unitycatalog-ai
     ```
 
+  When developing from a source checkout, the AI packages depend on the Python client generated from the same checkout, not on a PyPI release. Generating it needs JDK 17. From the repository root:
+
+    ```sh
+    build/sbt pythonClient/generate
+    uv sync --project ai/core --extra dev
+    ```
+
+  `uv` resolves the generated client through `[tool.uv.sources]`. `pip` ignores that setting, so with `pip` install the generated client explicitly:
+
+    ```sh
+    python -m pip install ./clients/python/target -e "./ai/core[dev]"
+    ```
+
+  Published packages depend on the matching client release from PyPI, which is published before the AI packages.
+
 - **Unity Catalog Server**: Ensure that you have access to a running instance of the open-source Unity Catalog server. Follow the [Unity Catalog Installation Guide](https://docs.unitycatalog.io/quickstart/) to set up your server if you haven't already.
 
 #### Client Initialization
@@ -163,6 +178,8 @@ function_info = uc_client.create_wrapped_function(
 )
 ```
 
+The helpers are defined in the stored function body after the `import` and `from ... import` statements that start the primary function's body, each on a line of its own, and before the rest of the body. A helper's decorators, default values, base classes, class-level assignments and annotations run when the helper is defined, so they can use built-in names that the primary function does not bind, delete or declare `global`, such as with an assignment, an annotation or `except ... as`, the names those imports bind, the primary function's parameters and the helpers listed before it. An annotation that runs when the helper is defined and uses any other name, such as a name the primary function imports later in its body, is stored as a string, as with `from __future__ import annotations`, so that the helper can still be defined. A decorator that reads such an annotation when the helper is defined gets the string, and `typing.get_type_hints` needs that name passed in `localns`, on every Python version including 3.14. Import the types a helper uses at the start of the primary function to keep them as real types.
+
 #### Retrieving a UC Function
 
 To retrieve details of a specific UC function, use the get_function method with the full function name in the format `<catalog>.<schema>.<function_name>`:
@@ -252,13 +269,17 @@ The following imports are not permitted:
 - `socket`
 - `importlib`
 - `pickle`
-- `marshall`
+- `marshal`
 - `shutil`
 
 If you want to customize the allowed package imports, you can override the entire list by submitting a list of standard package names to the
 environment variable `EXECUTOR_DISALLOWED_MODULES` (must be a list[str]).
 
 In addition, callables executed within the sandbox environment do not have access to the built-in file `open` command.
+
+These restrictions block direct imports and direct calls to the built-in `open` in your callable's own code only. Libraries that
+your callable imports, such as `statistics`, `gzip`, `numpy` or `pandas`, can still import these modules and open files, also on
+your callable's behalf. These Python-level checks are not a security boundary for untrusted code.
 
 If your function requires access to these modules or needs to have access to the local operating system's file store, use the `"local"` mode of
 execution instead.
@@ -270,7 +291,7 @@ process in which you are calling the `execute_function` API.
 
 Local execution mode has no restrictions regarding allowable imports or the ability to access local file system directories and files, unlike the
 `"sandbox"` option. However, the sandbox mode is recommended in order to gain the stability benefits of isolated process execution, CPU and memory
-limits for callable execution, and the inability to use potentially dangerous libraries within function calls (i.e., `sys`, `shutil`, `marshall`, `subprocess`)
+limits for callable execution, and a best-effort check on direct imports of the restricted modules (i.e., `sys`, `shutil`, `marshal`, `subprocess`). The check looks through decorators that set `__wrapped__`, such as those using `functools.wraps`, and through `functools.partial`, but not through other wrappers, so the body of a function wrapped that way is not checked.
 
 Read the notes above about security considerations for unknown code execution before calling this API.
 
@@ -588,7 +609,7 @@ The returned value from the `get_function_source` API will be the same as the or
 
 - `tuple` types will be cast to `list` due to the inability to express a Python `tuple` within Unity Catalog
 - The docstring of the original function will be stripped out. Unity Catalog persists the docstring information in the logged function and it is available in the return of the `get_function` API call if needed.
-- `DATE` parameters are annotated as `datetime.date`, `TIMESTAMP` and `TIMESTAMP_NTZ` as `datetime.datetime`, day-time `INTERVAL` as `datetime.timedelta` and `DECIMAL` as `Decimal`, also inside `ARRAY` and `MAP` types and in the return type. The definition then starts with the `import datetime` or `from decimal import Decimal` statement that these annotations need. The imports cover the annotations only, so a function body that uses `datetime` or `Decimal` still needs its own import, as it does for `execute_function`. The annotations describe the parameter types, not what `execute_function` passes. `UnitycatalogFunctionClient` converts only top-level `DATE`, `TIMESTAMP`, `TIMESTAMP_NTZ`, `DECIMAL` and `BINARY` arguments, so these values inside an `ARRAY` or a `MAP` reach the function as their JSON values, and it accepts an `INTERVAL` argument only as a `datetime.timedelta`. The `local` execution mode of `DatabricksFunctionClient` converts no arguments, so a `DATE` string reaches the function as a string.
+- `DATE` parameters are annotated as `datetime.date`, `TIMESTAMP`, `TIMESTAMP_NTZ` and `TIMESTAMP_LTZ` as `datetime.datetime`, day-time `INTERVAL` as `datetime.timedelta`, year-month `INTERVAL` as `str`, `DECIMAL` as `Decimal` and `VARIANT` as `Variant`, also inside `ARRAY` and `MAP` types and in the return type. The definition then starts with the `import datetime`, `from decimal import Decimal` or `from unitycatalog.ai.core.types import Variant` statement that these annotations need. The imports cover the annotations only, so a function body that uses `datetime`, `Decimal` or `Variant` still needs its own import, as it does for `execute_function`. The annotations describe the parameter types, not what `execute_function` passes. `UnitycatalogFunctionClient` converts `DATE`, `TIMESTAMP`, `TIMESTAMP_NTZ`, `DECIMAL` and `BINARY` arguments from their JSON values, also inside `ARRAY`, `MAP` and `STRUCT` arguments, and it accepts an `INTERVAL` argument only as a `datetime.timedelta`. The `local` execution mode of `DatabricksFunctionClient` converts no arguments, so a `DATE` string reaches the function as a string.
 
 The result of calling the `get_function_source` API on the `sample_python_func` registered function will be (when printed):
 
@@ -754,10 +775,10 @@ To manage the function execution behavior using Databricks client under differen
 
 | Environment Variable                                                | Description                                                                                                                                                                     | Default Value |
 |---------------------------------------------------------------------|---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|---------------|
-| `UCAI_DATABRICKS_SESSION_RETRY_MAX_ATTEMPTS`                        | Maximum number of attempts to retry refreshing the session client in case of token expiry.                                                               | 5           |
+| `UCAI_DATABRICKS_SESSION_RETRY_MAX_ATTEMPTS`                        | Total number of attempts when the session token expires, including the first. Values below 1 are treated as 1.                                           | 5           |
 | `UCAI_DATABRICKS_SERVERLESS_EXECUTION_RESULT_ROW_LIMIT`             | Maximum number of rows when executing functions using serverless compute with `databricks-connect`.                                                                              | 100           |
                          | 100           |
 
 #### Reminders
 
-- If the function contains a `DECIMAL` type parameter, it is converted to python `float` for execution, and this conversion may lose precision.
+- A `Decimal` argument, and a `DECIMAL` default that the client fills in for an omitted argument, reach the function as an exact `Decimal`. A `float` argument is still a float, and so is the default shown in a tool schema, so a `DECIMAL` value with more than 15 significant digits that reaches the client as a `float` is already rounded.
