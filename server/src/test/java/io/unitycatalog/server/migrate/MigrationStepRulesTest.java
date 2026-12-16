@@ -78,6 +78,14 @@ public class MigrationStepRulesTest {
   private static final Path RESOURCES = Path.of("server/src/main/resources");
 
   /** The folder of {@code track}'s steps, with a folder per database. */
+  /** The entry of {@code table.column} in {@code schema}, or null when it has no such column. */
+  private static String columnEntry(SchemaSnapshot schema, String table, String column) {
+    return schema.entries().stream()
+        .filter(e -> e.startsWith("column " + table + "." + column + " "))
+        .findFirst()
+        .orElse(null);
+  }
+
   private static Path steps(SchemaTrack track) {
     return RESOURCES.resolve(track.stepsFolder());
   }
@@ -428,7 +436,33 @@ public class MigrationStepRulesTest {
         "H2|ALTER TABLE t2 DROP CONSTRAINT \"CONSTRAINT_1\"|",
         "POSTGRESQL|ALTER TABLE t2 DROP CONSTRAINT \"t2_r_check\"|",
         "MYSQL|ALTER TABLE t2 DROP CHECK `t2_chk_1`|",
-        "H2|ALTER TABLE t DROP CONSTRAINT \"CONSTRAINT_1\"|is not an allowed change"
+        "H2|ALTER TABLE t DROP CONSTRAINT \"CONSTRAINT_1\"|is not an allowed change",
+        // H2 names an unnamed unique constraint CONSTRAINT_INDEX_<hex>, and two of them on one
+        // table look like one key to the check, so a created table names every unique constraint.
+        "H2|CREATE TABLE n (id INT PRIMARY KEY, a VARCHAR(10), UNIQUE (a))|creates a unique"
+            + " constraint without a name",
+        "POSTGRESQL|CREATE TABLE n (id INT PRIMARY KEY, a VARCHAR(10), UNIQUE (a))|creates a"
+            + " unique constraint without a name",
+        "MYSQL|CREATE TABLE n (id INT PRIMARY KEY, a VARCHAR(10), UNIQUE KEY (a))|creates a"
+            + " unique constraint without a name",
+        "H2|CREATE TABLE n (id INT PRIMARY KEY, a VARCHAR(10) UNIQUE)|creates a unique"
+            + " constraint without a name",
+        "POSTGRESQL|CREATE TABLE n (id INT PRIMARY KEY, a VARCHAR(10) UNIQUE)|creates a unique"
+            + " constraint without a name",
+        "MYSQL|CREATE TABLE n (id INT PRIMARY KEY, a VARCHAR(10) UNIQUE)|creates a unique"
+            + " constraint without a name",
+        // H2 and PostgreSQL name the index of a column's CONSTRAINT <name> UNIQUE as they do for
+        // the
+        // table-level form. MySQL has no such column form (a syntax error), so it stays refused.
+        "H2|CREATE TABLE n (id INT PRIMARY KEY, a VARCHAR(10) CONSTRAINT n_a_key UNIQUE)|",
+        "POSTGRESQL|CREATE TABLE n (id INT PRIMARY KEY, a VARCHAR(10) CONSTRAINT n_a_key UNIQUE)|",
+        "MYSQL|CREATE TABLE n (id INT PRIMARY KEY, a VARCHAR(10) CONSTRAINT n_a_key UNIQUE)|creates"
+            + " a unique constraint without a name",
+        "H2|CREATE TABLE n (id INT PRIMARY KEY, a VARCHAR(10), CONSTRAINT n_a_key UNIQUE (a))|",
+        "POSTGRESQL|CREATE TABLE n (id INT PRIMARY KEY, a VARCHAR(10), CONSTRAINT n_a_key UNIQUE"
+            + " (a))|",
+        "MYSQL|CREATE TABLE n (id INT PRIMARY KEY, a VARCHAR(10), CONSTRAINT n_a_key UNIQUE (a))|",
+        "H2|CREATE TABLE n (id INT PRIMARY KEY, a VARCHAR(10), b INT)|"
       })
   void laterStepsOnlyMakeChangesRowsCannotFail(DatabaseKind kind, String sql, String refusal) {
     SchemaSnapshot before =
@@ -563,9 +597,9 @@ public class MigrationStepRulesTest {
       SchemaSnapshot before = migrator.expected(steps.get(earlier - 1));
       SchemaSnapshot after = migrator.expected(steps.get(earlier));
       for (String column : key.columns()) {
-        String line = after.column(key.table(), column);
+        String line = columnEntry(after, key.table(), column);
         if (line != null
-            && before.column(key.table(), column) == null
+            && columnEntry(before, key.table(), column) == null
             && before.hasColumns(key.table(), List.of())
             && !line.contains(" default=null")) {
           problems.add(
@@ -873,6 +907,44 @@ public class MigrationStepRulesTest {
     return null;
   }
 
+  /**
+   * Why a created table may not be, or {@code null}: H2 names an unnamed unique constraint {@code
+   * CONSTRAINT_INDEX_<hex>}, and the schema check then takes two of them on one table for one key.
+   */
+  private static String unnamedUnique(CreateTable table, DatabaseKind kind) {
+    boolean unnamedInTable =
+        table.getIndexes() != null
+            && table.getIndexes().stream()
+                .anyMatch(
+                    index ->
+                        index.getType() != null
+                            && index.getType().toUpperCase(Locale.ROOT).startsWith("UNIQUE")
+                            && index.getName() == null);
+    boolean inColumn =
+        table.getColumnDefinitions() != null
+            && table.getColumnDefinitions().stream()
+                .anyMatch(
+                    column ->
+                        column.getColumnSpecs() != null
+                            && unnamedInColumn(column.getColumnSpecs(), kind));
+    return unnamedInTable || inColumn ? "creates a unique constraint without a name" : null;
+  }
+
+  /**
+   * Whether a column's {@code specs} hold a UNIQUE that no {@code CONSTRAINT <name>} precedes.
+   * MySQL has no such column form, so there every UNIQUE counts.
+   */
+  private static boolean unnamedInColumn(List<String> specs, DatabaseKind kind) {
+    for (int i = 0; i < specs.size(); i++) {
+      boolean named =
+          kind != DatabaseKind.MYSQL && i >= 2 && specs.get(i - 2).equalsIgnoreCase("CONSTRAINT");
+      if (specs.get(i).equalsIgnoreCase("UNIQUE") && !named) {
+        return true;
+      }
+    }
+    return false;
+  }
+
   /** Why a step may not send {@code sql}, or {@code null} when it may. */
   private static String refusalOfSent(
       String sql, DatabaseKind kind, boolean firstStep, SchemaSnapshot before) {
@@ -894,7 +966,9 @@ public class MigrationStepRulesTest {
   private static String refusal(
       Statement statement, DatabaseKind kind, boolean firstStep, SchemaSnapshot before) {
     if (statement instanceof CreateTable table) {
-      return table.getSelect() == null ? null : "creates a table from a query";
+      return table.getSelect() != null
+          ? "creates a table from a query"
+          : unnamedUnique(table, kind);
     }
     if (statement instanceof CreateIndex index) {
       if (index.toString().toUpperCase(Locale.ROOT).contains(" CONCURRENTLY ")) {

@@ -161,11 +161,6 @@ record SchemaSnapshot(List<String> entries) {
         && columns.stream().allMatch(c -> entries.stream().anyMatch(e -> isColumn(e, table, c)));
   }
 
-  /** The entry of {@code table.column}, or null when it has no such column. */
-  String column(String table, String column) {
-    return entries.stream().filter(e -> isColumn(e, table, column)).findFirst().orElse(null);
-  }
-
   private static boolean isColumn(String entry, String table, String column) {
     return entry.startsWith("column " + table + "." + column + " ");
   }
