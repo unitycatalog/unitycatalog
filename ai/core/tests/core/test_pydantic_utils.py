@@ -65,13 +65,13 @@ def test_friendly_validation_error_sql_null_is_scoped_per_field():
 
     friendly_msg = convert_pydantic_exception_to_readable(exc_info.value)
 
-    assert friendly_msg.count("SQL NULL values should be handled as Python None") == 1
-    assert (
-        "Could not parse value for 'data'. SQL NULL values should be handled as Python None."
-        in friendly_msg
+    assert friendly_msg == (
+        "Validation errors:\n"
+        "- Could not parse value for 'data'. SQL NULL values should be handled as Python None.\n"
+        "- Field 'count' has incorrect type. Input should be a valid integer, "
+        "unable to parse string as an integer\n"
+        "- Missing required field: 'label'"
     )
-    assert "Field 'count' has incorrect type" in friendly_msg
-    assert "Missing required field: 'label'" in friendly_msg
 
 
 def test_friendly_validation_error_substring_null_not_treated_as_sql_null():
@@ -84,6 +84,9 @@ def test_friendly_validation_error_substring_null_not_treated_as_sql_null():
 
     friendly_msg = convert_pydantic_exception_to_readable(exc_info.value)
 
-    assert "SQL NULL" not in friendly_msg
-    assert "Could not parse value for 'data'. Input should be a valid dictionary." in friendly_msg
-    assert "Field 'count' has incorrect type" in friendly_msg
+    assert friendly_msg == (
+        "Validation errors:\n"
+        "- Could not parse value for 'data'. Input should be a valid dictionary.\n"
+        "- Field 'count' has incorrect type. Input should be a valid integer, "
+        "unable to parse string as an integer"
+    )
