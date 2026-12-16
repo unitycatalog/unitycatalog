@@ -104,7 +104,7 @@ Strong bias toward fewer lines:
 
 When reviewing code changes:
 
-1. **Understand the intent** -- What is this PR trying to accomplish? Check the PR description and title format (conventional commits: `feat`, `fix`, `refactor`, `chore`, `docs`, `perf`, `test`, `ci`).
+1. **Understand the intent** -- What is this PR trying to accomplish? Check the PR description and the `[Component]` title prefix (see "PR scope and diff hygiene" in CODE_REVIEW.md).
 
 2. **API & spec check** -- Does this touch any API surface? If so, verify against the OpenAPI spec. Cite specific spec sections when raising concerns.
 
