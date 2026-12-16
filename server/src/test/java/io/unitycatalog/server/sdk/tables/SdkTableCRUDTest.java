@@ -43,6 +43,9 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.UUID;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.TimeUnit;
+import org.hibernate.LockMode;
 import org.hibernate.Session;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -470,6 +473,42 @@ public class SdkTableCRUDTest extends BaseTableCRUDTest {
       assertThat(getCleanupTask(committed.get().getId()).getResourceType())
           .isEqualTo(ManagedResourceType.TABLE);
     }
+  }
+
+  /** A schema delete waits for a staging table commit in progress and keeps its location. */
+  @Test
+  public void testDeleteSchemaWaitsForStagingTableCommit() throws Exception {
+    StagingTableInfo staging =
+        localTablesApi.createStagingTable(
+            new CreateStagingTable()
+                .catalogName(TestUtils.CATALOG_NAME)
+                .schemaName(TestUtils.SCHEMA_NAME)
+                .name("committing"));
+    CompletableFuture<Void> delete;
+    try (Session session = hibernateConfigurator.getSessionFactory().openSession()) {
+      // Commit the staging table the way TableRepository.createTable does, holding its row lock.
+      session.beginTransaction();
+      StagingTableDAO row =
+          session.find(
+              StagingTableDAO.class, UUID.fromString(staging.getId()), LockMode.PESSIMISTIC_WRITE);
+      row.setStageCommitted(true);
+      session.flush();
+      delete =
+          CompletableFuture.runAsync(
+              () -> {
+                try {
+                  schemaOperations.deleteSchema(TestUtils.SCHEMA_FULL_NAME, Optional.of(true));
+                } catch (ApiException e) {
+                  throw new RuntimeException(e);
+                }
+              });
+      Thread.sleep(500);
+      session.getTransaction().commit();
+    }
+    delete.get(30, TimeUnit.SECONDS);
+
+    assertThat(getStagingTable(staging.getId())).isNull();
+    assertThat(getCleanupTask(staging.getId())).isNull();
   }
 
   private StorageCleanupTaskDAO getCleanupTask(String resourceId) {

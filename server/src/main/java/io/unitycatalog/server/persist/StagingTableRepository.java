@@ -24,6 +24,7 @@ import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.UUID;
+import org.hibernate.LockMode;
 import org.hibernate.Session;
 import org.hibernate.SessionFactory;
 import org.hibernate.query.Query;
@@ -263,11 +264,19 @@ public class StagingTableRepository {
    */
   List<DeletedResource> deleteStagingTables(Session session, UUID schemaId) {
     List<DeletedResource> deleted = new ArrayList<>();
-    Query<StagingTableDAO> query =
-        session.createQuery(
-            "FROM StagingTableDAO WHERE schemaId = :schemaId", StagingTableDAO.class);
-    query.setParameter("schemaId", schemaId);
-    for (StagingTableDAO stagingTableDAO : query.list()) {
+    // Locking the rows waits for a commit of one of them that is in progress, so a row committed
+    // to a table, possibly in another schema, is not queued for cleanup as uncommitted.
+    List<StagingTableDAO> stagingTables =
+        RepositoryUtils.unavailableOnLockFailure(
+            "staging tables of schema " + schemaId,
+            () ->
+                session
+                    .createSelectionQuery(
+                        "FROM StagingTableDAO WHERE schemaId = :schemaId", StagingTableDAO.class)
+                    .setParameter("schemaId", schemaId)
+                    .setHibernateLockMode(LockMode.PESSIMISTIC_WRITE)
+                    .list());
+    for (StagingTableDAO stagingTableDAO : stagingTables) {
       if (!stagingTableDAO.isStageCommitted()) {
         repositories
             .getStorageCleanupTaskRepository()
