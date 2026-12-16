@@ -592,6 +592,8 @@ class UCSingleCatalog
       throw new UnsupportedOperationException(
         "ALTER TABLE RENAME COLUMN is not supported for Unity Catalog tables yet")
     }
+    AlterTableAtomicity.validateAtomicTableChanges(
+      changes.toArray, loadTable(ident).columns().map(_.name()))
     delegate.alterTable(ident, changes: _*)
   }
 

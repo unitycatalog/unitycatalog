@@ -20,6 +20,7 @@ from unitycatalog.ai.core.utils.function_processing_utils import (
     param_info_to_pydantic_type,
     process_function_names,
     process_function_parameter_defaults,
+    to_tool_call_parameters,
     uc_type_json_to_pydantic_type,
 )
 from unitycatalog.ai.core.utils.type_utils import (
@@ -574,6 +575,7 @@ def scalar_param(name: str, type_name: str) -> Dict:
         (["DATE", "STRING"], True, False),
         (["STRING", "DATE"], True, False),
         (["STRING", "LONG"], True, True),
+        (["STRING", "VARIANT"], True, False),
         ([], True, True),
         (["STRING"], False, False),
     ],
@@ -1051,6 +1053,74 @@ def test_uc_type_json_to_pydantic_type_decodes_base64_binary_in_struct_fields():
     }
 
 
+@pytest.mark.parametrize("value", [{"a": [1, None]}, [1, "x"], "text", 7, 2.5, True, None])
+@pytest.mark.parametrize(
+    ("uc_type_json", "wrap"),
+    [
+        ("variant", lambda value: value),
+        ("VARIANT", lambda value: value),
+        (
+            {"type": "array", "elementType": "variant", "containsNull": False},
+            lambda value: [value],
+        ),
+        (
+            {
+                "type": "map",
+                "keyType": "string",
+                "valueType": "variant",
+                "valueContainsNull": False,
+            },
+            lambda value: {"k": value},
+        ),
+    ],
+)
+def test_uc_type_json_to_pydantic_type_accepts_any_json_value_for_variant(
+    uc_type_json, wrap, value
+):
+    pydantic_type = uc_type_json_to_pydantic_type(uc_type_json).pydantic_type
+    adapter = TypeAdapter(pydantic_type)
+
+    assert json.dumps(adapter.validate_python(wrap(value))) == json.dumps(wrap(value))
+    assert json.dumps(adapter.validate_json(json.dumps(wrap(value)))) == json.dumps(wrap(value))
+
+
+def test_uc_type_json_to_pydantic_type_accepts_variant_struct_field():
+    struct_type = {
+        "type": "struct",
+        "fields": [{"name": "v", "type": "variant", "nullable": False, "metadata": {}}],
+    }
+    model = uc_type_json_to_pydantic_type(struct_type).pydantic_type
+
+    assert model(v={"a": [1]}).v == {"a": [1]}
+    assert model.model_json_schema()["properties"]["v"] == {"title": "V"}
+
+
+@pytest.mark.parametrize(
+    ("value", "message"),
+    [
+        ({1: "x"}, "VARIANT dictionary keys must be strings."),
+        ({"a": {1, 2}}, "Unsupported type for VARIANT: <class 'set'>"),
+        (b"raw", "Unsupported type for VARIANT: <class 'bytes'>"),
+    ],
+)
+def test_uc_type_json_to_pydantic_type_rejects_values_variant_cannot_hold(value, message):
+    adapter = TypeAdapter(uc_type_json_to_pydantic_type("variant").pydantic_type)
+
+    with pytest.raises(ValidationError, match=re.escape(message)):
+        adapter.validate_python(value)
+
+
+def test_generate_function_input_params_schema_declares_variant_as_any_value():
+    function_info = generate_function_info([scalar_param("payload", "VARIANT")])
+    model = generate_function_input_params_schema(function_info).pydantic_model
+
+    assert model.model_json_schema()["properties"]["payload"] == {
+        "description": "",
+        "title": "Payload",
+    }
+    assert model(payload={"a": 1}).payload == {"a": 1}
+
+
 class PagedFunctionClient:
     def __init__(self, pages):
         self.pages = pages
@@ -1099,3 +1169,14 @@ def test_process_function_names_wildcard_skips_functions_without_a_tool(inaccess
     )
 
     assert tools_dict == expected
+
+
+def test_to_tool_call_parameters_encodes_nested_bytearray_and_rejects_cycles():
+    assert to_tool_call_parameters(
+        {"a": [bytearray(b"\xff\x00")], "b": {"k": bytearray(b"hi")}}
+    ) == {"a": ["/wA="], "b": {"k": "aGk="}}
+
+    circular = [b"hi"]
+    circular.append(circular)
+    with pytest.raises(ValueError, match="Circular reference detected"):
+        to_tool_call_parameters({"x": circular})

@@ -42,6 +42,7 @@ from unitycatalog.ai.core.utils.retry_utils import retry_on_session_expiration
 from unitycatalog.ai.core.utils.type_utils import (
     column_type_to_python_type,
     convert_timedelta_to_interval_str,
+    encode_nested_bytes,
     is_time_type,
     is_value_of_column_type,
 )
@@ -989,7 +990,7 @@ def get_execute_function_sql_command(
                     ColumnTypeName.MAP,
                     ColumnTypeName.STRUCT,
                 ):
-                    json_value_str = json.dumps(param_value)
+                    json_value_str = json.dumps(encode_nested_bytes(param_value))
                     arg_clause += f"from_json('{json_value_str}', '{param_info.type_text}')"
                 elif param_info.type_name == ColumnTypeName.VARIANT:
                     json_value_str = json.dumps(param_value)
@@ -1066,7 +1067,7 @@ def get_execute_function_sql_stmt(
                     ColumnTypeName.MAP,
                     ColumnTypeName.STRUCT,
                 ):
-                    json_value_str = json.dumps(param_value)
+                    json_value_str = json.dumps(encode_nested_bytes(param_value))
                     arg_clause += f"from_json(:{param_info.name}, :{param_info.name}_type)"
                     output_params.append(
                         StatementParameterListItem(name=param_info.name, value=json_value_str)
