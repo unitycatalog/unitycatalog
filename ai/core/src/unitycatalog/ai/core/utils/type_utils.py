@@ -210,6 +210,32 @@ def _convert_scalar_to_json_value(value: Any) -> Any:
     return value
 
 
+def encode_nested_bytes(value: Any) -> Any:
+    """
+    Return `value` with every `bytes` or `bytearray` value replaced by its base64 text, which
+    Spark SQL `from_json` reads back as BINARY. Lists and tuples become lists, and dict values
+    are encoded recursively while dict keys are kept unchanged. Other values, including base64
+    text, are returned unchanged.
+
+    Raises:
+        ValueError: If a container contains itself.
+    """
+    return _encode_nested_bytes(value, frozenset())
+
+
+def _encode_nested_bytes(value: Any, ancestor_ids: frozenset[int]) -> Any:
+    if isinstance(value, (bytes, bytearray)):
+        return base64.b64encode(value).decode("ascii")
+    if not isinstance(value, (list, tuple, dict)):
+        return value
+    if id(value) in ancestor_ids:
+        raise ValueError("Circular reference detected")
+    ancestor_ids = ancestor_ids | {id(value)}
+    if isinstance(value, dict):
+        return {key: _encode_nested_bytes(item, ancestor_ids) for key, item in value.items()}
+    return [_encode_nested_bytes(item, ancestor_ids) for item in value]
+
+
 def python_type_to_sql_type(py_type: Any) -> str:
     """
     Convert a Python type to its SQL equivalent. Handles nested types (e.g., List[Dict[str, int]])

@@ -20,6 +20,7 @@ from unitycatalog.ai.core.utils.function_processing_utils import (
     param_info_to_pydantic_type,
     process_function_names,
     process_function_parameter_defaults,
+    to_tool_call_parameters,
     uc_type_json_to_pydantic_type,
 )
 from unitycatalog.ai.core.utils.type_utils import (
@@ -214,7 +215,6 @@ def test_convert_to_json_value_rejects_circular_references():
             },
             {"a": 123, "b": {"key": 123.0}, "c": 123},
         ),
-        ("binary", bytes),
         ("interval day to second", Union[datetime.timedelta, str]),
         ("timestamp", Union[str, datetime.datetime]),
         ("timestamp_ntz", Union[str, datetime.datetime]),
@@ -575,6 +575,7 @@ def scalar_param(name: str, type_name: str) -> Dict:
         (["DATE", "STRING"], True, False),
         (["STRING", "DATE"], True, False),
         (["STRING", "LONG"], True, True),
+        (["STRING", "VARIANT"], True, False),
         ([], True, True),
         (["STRING"], False, False),
     ],
@@ -846,6 +847,152 @@ def test_process_function_parameter_defaults_with_binary_literal(parameter_defau
     assert isinstance(result["bytes_param"], type(expected))
 
 
+@pytest.mark.parametrize(
+    ("parameter_default", "expected"),
+    [
+        # Valid DAY TO SECOND interval literals parse back to datetime.timedelta
+        ("INTERVAL '0 0:0:0.000000' DAY TO SECOND", datetime.timedelta(0)),
+        ("INTERVAL '0 1:0:0.000000' DAY TO SECOND", datetime.timedelta(hours=1)),
+        ("INTERVAL '-0 1:0:0.000000' DAY TO SECOND", datetime.timedelta(hours=-1)),
+        ("INTERVAL '+0 1:0:0.000000' DAY TO SECOND", datetime.timedelta(hours=1)),
+        ("INTERVAL -'0 1:0:0.000000' DAY TO SECOND", datetime.timedelta(hours=-1)),
+        ("INTERVAL +'0 1:0:0.000000' DAY TO SECOND", datetime.timedelta(hours=1)),
+        (
+            "INTERVAL '2 3:4:5.000678' DAY TO SECOND",
+            datetime.timedelta(days=2, hours=3, minutes=4, seconds=5, microseconds=678),
+        ),
+        (
+            "INTERVAL '-1 2:30:0.000000' DAY TO SECOND",
+            -datetime.timedelta(days=1, hours=2, minutes=30),
+        ),
+        ("INTERVAL '-0 0:0:0.000001' DAY TO SECOND", datetime.timedelta(microseconds=-1)),
+        # Optional fractional seconds and shorter fractions (1-6 digits)
+        ("INTERVAL '1 3:00:00' DAY TO SECOND", datetime.timedelta(days=1, hours=3)),
+        ("INTERVAL '0 0:0:1.5' DAY TO SECOND", datetime.timedelta(seconds=1, microseconds=500000)),
+        ("INTERVAL '0 0:0:0.005' DAY TO SECOND", datetime.timedelta(milliseconds=5)),
+        # Case-insensitive keywords and flexible whitespace
+        (
+            "interval '1 02:03:04.000005' day to second",
+            datetime.timedelta(days=1, hours=2, minutes=3, seconds=4, microseconds=5),
+        ),
+        # Double sign is rejected and falls back to the raw string
+        ("INTERVAL -'-0 1:0:0.000000' DAY TO SECOND", "INTERVAL -'-0 1:0:0.000000' DAY TO SECOND"),
+        # Out-of-range time components fall back to the raw string
+        ("INTERVAL '0 24:0:0' DAY TO SECOND", "INTERVAL '0 24:0:0' DAY TO SECOND"),
+        ("INTERVAL '0 0:60:0' DAY TO SECOND", "INTERVAL '0 0:60:0' DAY TO SECOND"),
+        ("INTERVAL '0 0:0:60' DAY TO SECOND", "INTERVAL '0 0:0:60' DAY TO SECOND"),
+        # Sub-microsecond precision (>6 digits) and dangling decimal point fall back
+        ("INTERVAL '0 0:0:1.1234567' DAY TO SECOND", "INTERVAL '0 0:0:1.1234567' DAY TO SECOND"),
+        ("INTERVAL '0 0:0:1.' DAY TO SECOND", "INTERVAL '0 0:0:1.' DAY TO SECOND"),
+        # Overflow beyond datetime.timedelta bounds falls back to the raw string
+        ("INTERVAL '9999999999 0:0:0' DAY TO SECOND", "INTERVAL '9999999999 0:0:0' DAY TO SECOND"),
+        (
+            "INTERVAL '-999999999 23:59:59.999999' DAY TO SECOND",
+            "INTERVAL '-999999999 23:59:59.999999' DAY TO SECOND",
+        ),
+        # Non-DAY-TO-SECOND qualifiers and malformed strings stay raw strings
+        ("INTERVAL '1-2' YEAR TO MONTH", "INTERVAL '1-2' YEAR TO MONTH"),
+        ("INTERVAL 'not an interval' DAY TO SECOND", "INTERVAL 'not an interval' DAY TO SECOND"),
+        # A quoted string literal that looks like an interval still parses as str
+        (
+            "'INTERVAL \\'0 1:0:0.000000\\' DAY TO SECOND'",
+            "INTERVAL '0 1:0:0.000000' DAY TO SECOND",
+        ),
+    ],
+)
+def test_process_function_parameter_defaults_with_interval_literal(parameter_default, expected):
+    func_info = FunctionInfo(
+        catalog_name="catalog",
+        schema_name="schema",
+        name="test_func",
+        input_params=FunctionParameterInfos(
+            parameters=[
+                FunctionParameterInfo(
+                    name="interval_param",
+                    type_name="INTERVAL",
+                    type_text="interval day to second",
+                    position=0,
+                    parameter_default=parameter_default,
+                ),
+            ]
+        ),
+    )
+
+    result = process_function_parameter_defaults(func_info, {})
+
+    assert result["interval_param"] == expected
+    assert isinstance(result["interval_param"], type(expected))
+
+
+def decimal_default_function_info(
+    parameter_default: str, type_name: str = "DECIMAL", type_text: str = "decimal(10,2)"
+) -> FunctionInfo:
+    return FunctionInfo(
+        catalog_name="catalog",
+        schema_name="schema",
+        name="test_func",
+        input_params=FunctionParameterInfos(
+            parameters=[
+                FunctionParameterInfo(
+                    name="amount",
+                    type_name=type_name,
+                    type_text=type_text,
+                    position=0,
+                    parameter_default=parameter_default,
+                ),
+            ]
+        ),
+    )
+
+
+@pytest.mark.parametrize(
+    ("type_name", "type_text", "parameter_default", "expected"),
+    [
+        (
+            "DECIMAL",
+            "decimal(38,2)",
+            "12345678901234567.89",
+            decimal.Decimal("12345678901234567.89"),
+        ),
+        ("DECIMAL", "decimal(38,18)", "1E-18", decimal.Decimal("1E-18")),
+        ("DECIMAL", "decimal(38,18)", "-0.000000000000000001", decimal.Decimal("-1E-18")),
+        ("decimal", "DECIMAL(10, 2)", "0.10", decimal.Decimal("0.10")),
+        ("DOUBLE", "double", "12345678901234567.89", 12345678901234567.89),
+        # The decision follows type_name, as the argument conversion does, not type_text.
+        ("DOUBLE", "decimal(38,2)", "12345678901234567.89", 12345678901234567.89),
+    ],
+)
+def test_process_function_parameter_defaults_keeps_decimal_exact(
+    type_name, type_text, parameter_default, expected
+):
+    func_info = decimal_default_function_info(parameter_default, type_name, type_text)
+
+    result = process_function_parameter_defaults(func_info, {})
+
+    assert type(result["amount"]) is type(expected)
+    assert str(result["amount"]) == str(expected)
+
+
+@pytest.mark.parametrize("parameter_default", ["NaN", "-Infinity", "sNaN"])
+def test_process_function_parameter_defaults_does_not_read_non_finite_decimal(
+    parameter_default,
+):
+    result = process_function_parameter_defaults(decimal_default_function_info(parameter_default))
+
+    assert not isinstance(result["amount"], decimal.Decimal)
+
+
+@pytest.mark.parametrize(("parameter_default", "expected"), [("0.10", "0.10"), ("1 + 1", "1 + 1")])
+def test_process_function_parameter_defaults_without_decimal_traps(parameter_default, expected):
+    # Without the InvalidOperation trap, Decimal() returns NaN for text it cannot parse.
+    with decimal.localcontext(decimal.ExtendedContext):
+        result = process_function_parameter_defaults(
+            decimal_default_function_info(parameter_default)
+        )
+
+    assert str(result["amount"]) == expected
+
+
 @pytest.mark.parametrize("type_name", ["binary", "BINARY"])
 def test_param_info_to_pydantic_type_decodes_base64_binary_in_any_case(type_name):
     param_info = FunctionParameterInfo(
@@ -861,6 +1008,117 @@ def test_param_info_to_pydantic_type_decodes_base64_binary_in_any_case(type_name
     field_type = param_info_to_pydantic_type(param_info).pydantic_type
 
     assert TypeAdapter(field_type).validate_python("YWJjZA==") == b"abcd"
+
+
+@pytest.mark.parametrize(
+    ("uc_type_json", "value", "expected"),
+    [
+        ("binary", "YWJjZA==", b"abcd"),
+        ("binary", b"YWJjZA==", b"YWJjZA=="),
+        (
+            {"type": "array", "elementType": "binary", "containsNull": True},
+            ["YWJjZA==", None, b"\xff"],
+            [b"abcd", None, b"\xff"],
+        ),
+        (
+            {"type": "map", "keyType": "string", "valueType": "BINARY", "valueContainsNull": False},
+            {"k": "/wA="},
+            {"k": b"\xff\x00"},
+        ),
+    ],
+)
+def test_uc_type_json_to_pydantic_type_decodes_base64_binary_at_any_depth(
+    uc_type_json, value, expected
+):
+    pydantic_type = uc_type_json_to_pydantic_type(uc_type_json).pydantic_type
+
+    assert TypeAdapter(pydantic_type).validate_python(value) == expected
+
+
+def test_uc_type_json_to_pydantic_type_decodes_base64_binary_in_struct_fields():
+    struct_type = {
+        "type": "struct",
+        "fields": [{"name": "b", "type": "binary", "nullable": False, "metadata": {}}],
+    }
+    model = uc_type_json_to_pydantic_type(struct_type).pydantic_type
+
+    assert model(b="YWJjZA==").b == b"abcd"
+    assert model.model_json_schema()["properties"]["b"] == {
+        "title": "B",
+        **TypeAdapter(bytes).json_schema(),
+    }
+    assert model.model_json_schema(mode="serialization")["properties"]["b"] == {
+        "title": "B",
+        "type": "string",
+    }
+
+
+@pytest.mark.parametrize("value", [{"a": [1, None]}, [1, "x"], "text", 7, 2.5, True, None])
+@pytest.mark.parametrize(
+    ("uc_type_json", "wrap"),
+    [
+        ("variant", lambda value: value),
+        ("VARIANT", lambda value: value),
+        (
+            {"type": "array", "elementType": "variant", "containsNull": False},
+            lambda value: [value],
+        ),
+        (
+            {
+                "type": "map",
+                "keyType": "string",
+                "valueType": "variant",
+                "valueContainsNull": False,
+            },
+            lambda value: {"k": value},
+        ),
+    ],
+)
+def test_uc_type_json_to_pydantic_type_accepts_any_json_value_for_variant(
+    uc_type_json, wrap, value
+):
+    pydantic_type = uc_type_json_to_pydantic_type(uc_type_json).pydantic_type
+    adapter = TypeAdapter(pydantic_type)
+
+    assert json.dumps(adapter.validate_python(wrap(value))) == json.dumps(wrap(value))
+    assert json.dumps(adapter.validate_json(json.dumps(wrap(value)))) == json.dumps(wrap(value))
+
+
+def test_uc_type_json_to_pydantic_type_accepts_variant_struct_field():
+    struct_type = {
+        "type": "struct",
+        "fields": [{"name": "v", "type": "variant", "nullable": False, "metadata": {}}],
+    }
+    model = uc_type_json_to_pydantic_type(struct_type).pydantic_type
+
+    assert model(v={"a": [1]}).v == {"a": [1]}
+    assert model.model_json_schema()["properties"]["v"] == {"title": "V"}
+
+
+@pytest.mark.parametrize(
+    ("value", "message"),
+    [
+        ({1: "x"}, "VARIANT dictionary keys must be strings."),
+        ({"a": {1, 2}}, "Unsupported type for VARIANT: <class 'set'>"),
+        (b"raw", "Unsupported type for VARIANT: <class 'bytes'>"),
+    ],
+)
+def test_uc_type_json_to_pydantic_type_rejects_values_variant_cannot_hold(value, message):
+    adapter = TypeAdapter(uc_type_json_to_pydantic_type("variant").pydantic_type)
+
+    with pytest.raises(ValidationError, match=re.escape(message)):
+        adapter.validate_python(value)
+
+
+def test_generate_function_input_params_schema_declares_variant_as_any_value():
+    function_info = generate_function_info([scalar_param("payload", "VARIANT")])
+    model = generate_function_input_params_schema(function_info).pydantic_model
+
+    assert model.model_json_schema()["properties"]["payload"] == {
+        "description": "",
+        "title": "Payload",
+    }
+    assert model(payload={"a": 1}).payload == {"a": 1}
 
 
 class PagedFunctionClient:
@@ -911,3 +1169,14 @@ def test_process_function_names_wildcard_skips_functions_without_a_tool(inaccess
     )
 
     assert tools_dict == expected
+
+
+def test_to_tool_call_parameters_encodes_nested_bytearray_and_rejects_cycles():
+    assert to_tool_call_parameters(
+        {"a": [bytearray(b"\xff\x00")], "b": {"k": bytearray(b"hi")}}
+    ) == {"a": ["/wA="], "b": {"k": "aGk="}}
+
+    circular = [b"hi"]
+    circular.append(circular)
+    with pytest.raises(ValueError, match="Circular reference detected"):
+        to_tool_call_parameters({"x": circular})

@@ -7,10 +7,22 @@ on:
     paths:
       - ai/**
       - .github/workflows/ucai-*.yml
+      - .github/actions/generate-python-client/**
+      - api/**
+      - clients/python/**
+      - build.sbt
+      - project/**
+      - version.sbt
   pull_request:
     paths:
       - ai/**
       - .github/workflows/ucai-*.yml
+      - .github/actions/generate-python-client/**
+      - api/**
+      - clients/python/**
+      - build.sbt
+      - project/**
+      - version.sbt
 
 env:
   UV_EXCLUDE_NEWER: "2026-03-10T00:00:00Z"
@@ -29,6 +41,8 @@ jobs:
     steps:
       - name: Checkout code
         uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+      - name: Generate the Python client
+        uses: ./.github/actions/generate-python-client
       - name: Set up Python
         uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
         with:
@@ -63,12 +77,12 @@ jobs:
           SDIST_PATH: ${{ steps.build-dist.outputs.sdist-path }}
         run: |
           unset UV_EXCLUDE_NEWER  # locally built artifact, not from PyPI
-          uv pip install --system "$SDIST_PATH"
+          uv pip install --system "$SDIST_PATH" "$GITHUB_WORKSPACE/clients/python/target"
           python -c "import unitycatalog.ai.core; print(unitycatalog.ai.core.__version__)"
       - name: Test installation from wheel
         env:
           WHEEL_PATH: ${{ steps.build-dist.outputs.wheel-path }}
         run: |
           unset UV_EXCLUDE_NEWER  # locally built artifact, not from PyPI
-          uv pip install --system --reinstall "$WHEEL_PATH"
+          uv pip install --system --reinstall "$WHEEL_PATH" "$GITHUB_WORKSPACE/clients/python/target"
           python -c "import unitycatalog.ai.core; print(unitycatalog.ai.core.__version__)"

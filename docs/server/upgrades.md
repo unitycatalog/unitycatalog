@@ -6,6 +6,15 @@ Unity Catalog uses [Flyway](https://flywaydb.org/) to manage the schema of its d
 release ships the schema steps it needs, and each step is applied once and recorded in the
 `uc_schema_history` table.
 
+Embedded OpenSharing's tables, whose names start with `os_`, have steps of their own, recorded in
+the `os_schema_history` table and numbered on their own. They run only where
+`server.opensharing.enabled` is set: `--upgrade-schema` and `--check-schema` then go through Unity
+Catalog's steps first, then OpenSharing's, and the server checks both when it starts. So sharing can
+be turned on at any release, by setting the property and running `--upgrade-schema` again. Turned
+off again, its tables stay, and nothing checks or uses them. Where it is enabled, the `os_` prefix
+is OpenSharing's, as `uc_` is Unity Catalog's: another table whose name starts with it stops the
+upgrade and the start.
+
 Hibernate no longer changes the schema. If your `etc/conf/hibernate.properties` still sets
 `hibernate.hbm2ddl.auto` (for example to `update`), the server ignores it and logs a warning. You can delete the
 line. It refuses to start when any other Hibernate setting asks for a schema action other than `none`:
@@ -300,13 +309,26 @@ Messages that the server prints when it refuses to start, and that `--check-sche
 : The server refuses to start on a database without Unity Catalog tables, such as a new one. Run
   `bin/start-uc-server --upgrade-schema` with this release, then start the server.
 
-`The database schema is at version <n>, and this release needs version <m>. Stop every server of the previous release, run bin/start-uc-server --upgrade-schema with this release, then start the server.`
-: The server refuses to start on a database that is not at its release's schema version: `none`
-  for a database without schema history, such as one from the baseline release. Follow
-  [Upgrading to a new release](#upgrading-to-a-new-release).
+`The database has no OpenSharing schema yet (server.opensharing.enabled needs it). Set it up with bin/start-uc-server --upgrade-schema, then start the server.`
+: `server.opensharing.enabled` is set, but `--upgrade-schema` has not run since. Run it with the
+  same `server.properties` as the server, then start the server. `--check-schema` exits with 0 on
+  such a database, since `--upgrade-schema` would set it up.
+
+  With `server.opensharing.enabled` set, `--check-schema` and `--upgrade-schema` print
+  `Unity Catalog's schema:` and then `OpenSharing's schema:`, each followed by that track's
+  messages, so the messages below can be about either. `--check-schema` reports both tracks.
+  `--upgrade-schema` stops at the first one it can't bring up to date.
+
+`The database's <track> schema is at version <n>, and this release needs version <m>. Stop every server of the previous release, run bin/start-uc-server --upgrade-schema with this release, then start the server.`
+: The server refuses to start on a database that is not at its release's schema version, for Unity
+  Catalog's or OpenSharing's steps: `none` for a database without schema history, such as one from
+  the baseline release. Follow [Upgrading to a new release](#upgrading-to-a-new-release). When the
+  database has the track's tables but not its schema history, the message adds that
+  `--check-schema` shows what the upgrade would do with them: an `os_*` table of another
+  application, for instance, is listed there.
 
   After a failed `--upgrade-schema`, fix the cause it printed and run it again. Do not edit
-  `uc_schema_history` by hand.
+  `uc_schema_history` or `os_schema_history` by hand.
 
 `The database schema is neither the schema of version <n-1> nor that of version <n>, so schema step <n> can't run. It differs from version <v> in:`
 : Followed by one line per difference (`missing ...` or `unexpected ...`). Repair the differences or
@@ -317,15 +339,17 @@ Messages that the server prints when it refuses to start, and that `--check-sche
   changes made outside Unity Catalog's steps: undo them.
 
 `Schema step <n> creates a table, index or constraint named <name>, but the <object> <name> ... already has that name`
-: An object that is not Unity Catalog's holds a name that the step needs, in a namespace that the
+: An object that is not the track's (Unity Catalog's or OpenSharing's) holds a name that the step needs, in a namespace that the
   database shares between tables: on H2 the index names and the constraint names of a schema, and
   the names of its tables, views and synonyms; on PostgreSQL the names of a schema's tables
   (also partitioned ones), views, sequences and indexes, and its types (for a table's name); on MySQL
   the foreign key and `CHECK` constraint names of a database, and the names of its tables
   and views.
-  A view, a sequence or an index on another application's table never counts as Unity Catalog's,
-  even when its name starts with `uc_`. The step did not run. Rename that object, or give Unity
-  Catalog a schema of its own, then run the command again.
+  A view, a sequence or an index on a table that is not one of the running track's never counts
+  as the track's, even when its name starts with `uc_` or `os_`: during an OpenSharing step, Unity
+  Catalog's own `uc_*` tables are not the track's either. The step did not run. Rename that object,
+  then run the command again. When the object is not on a `uc_*` or `os_*` table, giving Unity
+  Catalog a schema of its own works too, and the message says so.
 
 `Schema step <n> creates the constraint <name> on table <table>, which already has a constraint of that name`
 : A `uc_*` table already has a constraint with the name that step `<n>` creates (for example, after
@@ -357,8 +381,10 @@ Messages that the server prints when it refuses to start, and that `--check-sche
   end with a note that another table's index already has that name: on PostgreSQL and H2, index
   names are unique within a schema, so the step skipped Unity Catalog's index but is recorded as
   applied. Renaming the other index and running the command again does not create it; follow the
-  note: restore the backup (on a new install, drop the `uc_*` tables and `uc_schema_history`),
-  rename the other index or give Unity Catalog its own schema, then run the command again.
+  note: restore the backup (on a new install, drop the `uc_*` tables and `uc_schema_history`, or
+  for an OpenSharing step the `os_*` tables and `os_schema_history`), then rename the other index
+  and run the command again. When the other index is not on a `uc_*` or `os_*` table, the note
+  also offers giving Unity Catalog its own schema instead.
 
 `The database is in memory: the server sets it up itself when it starts, so there is nothing to upgrade.`
 : `--upgrade-schema` prints this and exits with 0 for an in-memory database, so a deployment that runs it
@@ -373,11 +399,11 @@ Messages that the server prints when it refuses to start, and that `--check-sche
   with `bin/start-uc-server` when `build/sbt` is there.
 
 `The database's schema history does not match this release's schema steps: <reasons>`
-: Flyway's check of `uc_schema_history` failed, for example because a recorded step differs from
+: Flyway's check of `uc_schema_history`, or of `os_schema_history`, failed, for example because a recorded step differs from
   this release's step of the same version (its checksum), or this release lacks a recorded step.
   `<reasons>` may advise Flyway's `repair` command, which Unity Catalog doesn't have. `--upgrade-schema`
   and `--check-schema` refuse the same history, so neither is the way out: run the release that applied the
-  steps, or restore the backup. Do not edit `uc_schema_history` by hand.
+  steps, or restore the backup. Do not edit `uc_schema_history` or `os_schema_history` by hand.
 
 `<setting>=<value> is not supported: the schema steps manage the schema. Set it to none.`
 : A Hibernate setting asks Hibernate to create, update or validate the schema itself:

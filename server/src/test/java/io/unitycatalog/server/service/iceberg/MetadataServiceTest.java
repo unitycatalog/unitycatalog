@@ -506,7 +506,9 @@ public class MetadataServiceTest {
     for (String suffix : List.of("?version=one", "#fragment", "?redirect=/metadata/file.json")) {
       NormalizedURL pointer = NormalizedURL.from(file + suffix);
       io.unitycatalog.server.service.delta.DeltaUniformUtils.requireMetadataLocationSubpath(
-          pointer, NormalizedURL.from(table));
+          pointer,
+          NormalizedURL.from(table),
+          io.unitycatalog.server.service.delta.DeltaUniformUtils.FieldNames.DELTA_REST);
       assertThat(metadataService.readTableMetadata(pointer, NormalizedURL.from(table)).uuid())
           .isEqualTo(original.uuid());
       assertThatThrownBy(() -> MetadataService.registrationMetadataLocation(pointer.toString()))

@@ -39,8 +39,8 @@ should see:
 
 !!! note "Server version string"
     `<version>` is the version you are running. Released builds display the release version (for
-    example `v0.7.0`), while builds from the `main` branch append `-SNAPSHOT` (for example
-    `v0.8.0-SNAPSHOT`).
+    example `v0.8.0`), while builds from the `main` branch append `-SNAPSHOT` (for example
+    `v0.9.0-SNAPSHOT`).
 
 The server can be started by issuing the below command from the project root directory:
 
@@ -62,10 +62,13 @@ bin/start-uc-server
 
 The server config file is at the location `etc/conf/server.properties` (relative to the project root).
 
-- `server.env`: The environment in which the server is running. This can be set to `dev` or `test`. When set to `test`
-    the server will instantiate an empty in-memory h2 database for storing metadata. If set to `dev`, the server will
-    use the file `etc/db/h2db.mv.db` as the metadata store. Any changes made to the metadata will be persisted in this
-    file.
+- `server.env`: The environment in which the server is running. Accepted values are `dev`, `prod`, or `test` (default `dev`).
+    - `dev` and `prod` load database properties from `etc/conf/hibernate.properties` (which defaults to the local H2
+      file `etc/db/h2db.mv.db`, or connects to PostgreSQL or MySQL as configured in
+      [Deployment](deployment.md#configuring-the-database)), falling back to an in-memory H2 database with a warning
+      only if `etc/conf/hibernate.properties` is missing.
+    - `test` ignores the database URL in `etc/conf/hibernate.properties` and starts an isolated in-memory H2 database
+      for the lifetime of the server instance.
 - `server.external-local-roots`: A comma-separated list of local directories (plain paths or `file:` URLs) under
     which external Iceberg tables may be created through the Iceberg REST catalog without an external location. The
     server creates these tables' directories and writes their metadata itself
@@ -206,6 +209,48 @@ complete example.
   `DB_PASSWORD`. A container added through `extraInitContainers` or `extraContainers` that needs the password must
   read it from the Secret named by the database's `passwordSecretName`. In a `server.db.overrideConfig`
   template, remove the line `hibernate.connection.password=${DB_PASSWORD}`.
+
+## Storage location limits
+
+The server rejects a location with `INVALID_ARGUMENT` when its database column or its cloud storage can't hold it:
+
+- Column widths: catalog and schema storage roots, table and volume locations, and model version sources are stored in
+  columns of 2,048 characters, registered model and model version locations in 4,096, and external location URLs in
+  255. A location given in a request is checked against its column in characters, counted the way the database counts
+  them.
+- Storage roots: a location the server builds, such as a managed table location, is checked against its column in
+  UTF-8 bytes. Managed table and volume locations are built under a catalog or schema storage root, so a catalog storage
+  root can be at most 1,942 bytes in UTF-8 and a schema storage root at most 1,943.
+- Object names: a location that holds files has to leave room for one under it: a storage root, an external location, a
+  volume, and a Delta or Iceberg table. An external Delta table has to leave room for its first commit
+  (`_delta_log/00000000000000000000.json`, 37 characters and 2 path segments more), which every Delta table has. A
+  managed Delta table uses V2 checkpoints, so it has to leave room for the temporary file of a checkpoint sidecar
+  (`_delta_log/_sidecars/.<version>.checkpoint.<part>.<parts>.<uuid>.parquet.<uuid>.tmp`, 162 characters and 3 path
+  segments more). An Iceberg table has to leave room for the manifest list each commit writes
+  (`metadata/snap-<snapshot id>-<attempt>-<uuid>.avro`, 78 characters and 2 path segments more with a 19 digit
+  snapshot id on the first attempt). A table in another format, such as CSV, may be a single file. On Azure an object
+  name is at most 1,024 characters and 254 path segments, and on GCS at most 1,024 bytes, whatever the server is
+  configured with. On S3 it is at most 1,024 bytes for a location whose storage credential is an `aws_iam_role`, or on a
+  bucket the server is configured for without a custom credential generator. S3-compatible storage is not checked. A
+  client may write a path as given or decode its percent escapes, so an escape counts as the three characters it is
+  written with, and an escaped slash (`%2F`) starts a new path segment.
+- Vended credentials: for those same S3 locations, the AWS STS session policy the server sends has to fit 2,048
+  characters when it assumes a role. Every location can be vended credentials to write to it, so managed locations,
+  external locations, external tables and external volumes are all checked with the read and write policy. On a GCS
+  bucket the server is configured for without a custom credential generator,
+  the access boundary it builds has to fit its limit.
+- When an S3 or GCS location is covered by an external location whose storage credential was force-deleted, the checks
+  that depend on the credential are skipped, since a vend then fails on the missing credential: the S3 object key and
+  session policy limits, and the GCS access boundary. The column width and the GCS object name limit are still
+  checked. A location that no external location covers still gets the applicable cloud checks.
+- Changing only the storage credential of an external location checks only the limits that depend on the credential,
+  the AWS STS session policy of an S3 location on AWS. The column width and object name limits depend on the URL
+  alone, so they aren't checked again.
+
+On an Azure storage account with a hierarchical namespace, a path has at most 63 segments, counting the account and
+container. Nothing the server is given says whether an account has one, so it doesn't check that limit. Under a
+catalog or schema storage root, a managed table location adds 5 segments and a managed model version location adds 7,
+before the names of the files in it.
 
 ## Local file system storage
 
@@ -358,6 +403,22 @@ the oldest archives once all archives together exceed 1GB.
 With the default log4j2 config, each log line names the host that wrote it. A line written while serving a request
 also carries an ID the server generates for that request, as `request_id=<id>`, so all the lines one request writes
 can be found together. To add them to a log format of your own, use `${hostName}` and `%X{request_id}`.
+
+At `INFO` level, the server logs the HTTP method and path (for example, `GET /api/2.1/unity-catalog/catalogs`) when
+each request on the API port starts, including requests that are rejected or match no endpoint, with that
+`request_id`. The query string, headers, and body are not logged; paths can include catalog, schema, table, and volume
+names. In the default distribution, these lines share the rotation limits of `server.log`. With the Helm chart they
+go to the console with the other server logs and follow `server.logLevel`. Requests to the observability port are not
+logged.
+
+These lines are written by the logger `io.unitycatalog.server.request`. In the default distribution, to reduce or
+silence them without changing the level of other server logs, set its level in `etc/conf/server.log4j2.properties`
+(`warn` drops them; `off` turns the logger off):
+
+```properties
+logger.request.name = io.unitycatalog.server.request
+logger.request.level = warn
+```
 
 ## Authentication and Authorization
 

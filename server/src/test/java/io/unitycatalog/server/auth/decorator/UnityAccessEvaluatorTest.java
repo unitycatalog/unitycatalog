@@ -23,6 +23,7 @@ import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
 import io.unitycatalog.server.auth.AuthorizeExpressions;
+import io.unitycatalog.server.auth.TableHierarchy;
 import io.unitycatalog.server.auth.UnityCatalogAuthorizer;
 import io.unitycatalog.server.exception.BaseException;
 import io.unitycatalog.server.exception.ErrorCode;
@@ -37,6 +38,7 @@ import java.util.EnumSet;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
 import java.util.stream.Stream;
@@ -85,6 +87,48 @@ class UnityAccessEvaluatorTest {
         .authorizeAll(principal, type, resource, Privileges.SELECT, Privileges.MODIFY);
   }
 
+  @Test
+  void resolvedTableDecisionsPreserveQuantifierFallbackAndCache() throws Exception {
+    UnityCatalogAuthorizer authorizer = mock(UnityCatalogAuthorizer.class);
+    UUID principal = UUID.randomUUID();
+    UUID table = UUID.randomUUID();
+    TableHierarchy hierarchy =
+        new TableHierarchy(
+            UUID.randomUUID(), "catalog", UUID.randomUUID(), "schema", table, "table");
+    when(authorizer.authorizeResolvedTable(
+            principal, TABLE, table, hierarchy, false, Privileges.SELECT, Privileges.MODIFY))
+        .thenReturn(Optional.empty());
+    when(authorizer.authorizeAny(principal, TABLE, table, Privileges.SELECT, Privileges.MODIFY))
+        .thenReturn(true);
+    when(authorizer.authorizeResolvedTable(
+            principal, TABLE, table, hierarchy, true, Privileges.SELECT, Privileges.MODIFY))
+        .thenReturn(Optional.of(false));
+    UnityAccessEvaluator evaluator = new UnityAccessEvaluator(authorizer, true);
+
+    assertThat(
+            evaluator.evaluateTable(
+                principal,
+                """
+                #authorizeAny(#principal, #table, SELECT, MODIFY) &&
+                #authorizeAny(#principal, #table, SELECT, MODIFY) &&
+                !#authorizeAll(#principal, #table, SELECT, MODIFY) &&
+                !#authorizeAll(#principal, #table, SELECT, MODIFY)
+                """,
+                Map.of(TABLE, table),
+                Map.of(),
+                hierarchy))
+        .isTrue();
+    verify(authorizer)
+        .authorizeResolvedTable(
+            principal, TABLE, table, hierarchy, false, Privileges.SELECT, Privileges.MODIFY);
+    verify(authorizer)
+        .authorizeResolvedTable(
+            principal, TABLE, table, hierarchy, true, Privileges.SELECT, Privileges.MODIFY);
+    verify(authorizer).authorizeAny(principal, TABLE, table, Privileges.SELECT, Privileges.MODIFY);
+    verify(authorizer, never())
+        .authorizeAll(principal, TABLE, table, Privileges.SELECT, Privileges.MODIFY);
+  }
+
   @ParameterizedTest
   @MethodSource("authorizationServerFailures")
   void serverFailuresPropagateWithoutRefresh(String expression, ErrorCode errorCode)
@@ -109,7 +153,7 @@ class UnityAccessEvaluatorTest {
     ResultFilter filter =
         new ResultFilter(
             evaluator, principal, expression, "", Map.of(), Map.of(), mock(KeyMapper.class));
-    assertThatThrownBy(() -> filter.filter(TABLE, items)).isSameAs(failure);
+    assertListFilterFailure(() -> filter.filter(TABLE, items), failure);
     verify(authorizer, never()).refreshAuthorizations(anyLong());
   }
 
@@ -241,7 +285,20 @@ class UnityAccessEvaluatorTest {
             Map.of(),
             mock(KeyMapper.class));
 
-    assertThatThrownBy(() -> filter.filter(TABLE, items)).isSameAs(failure);
+    assertListFilterFailure(() -> filter.filter(TABLE, items), failure);
+  }
+
+  private static void assertListFilterFailure(Runnable call, BaseException expected) {
+    if (expected.getErrorCode() == ErrorCode.UNAVAILABLE) {
+      assertThatThrownBy(call::run).isSameAs(expected);
+    } else {
+      assertThatThrownBy(call::run)
+          .isInstanceOfSatisfying(
+              BaseException.class,
+              error -> assertThat(error.getErrorCode()).isEqualTo(expected.getErrorCode()))
+          .hasMessage("Failed to authorize list items")
+          .hasCause(expected);
+    }
   }
 
   @ParameterizedTest

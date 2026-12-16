@@ -12,10 +12,11 @@ its repositories. The release managers are the owners of `/helm/` in
 
 The chart's helper images are pinned by digest in `helm/values.yaml`, so a release always runs the same images: Alpine
 for the config init container and the create-users job, and busybox for the UI init container and the `helm test` pod.
-Before each release, update both to their latest stable release in a pull request, and merge it before you create the
-release tag so the tagged chart carries the new digests. Inspect the exact tags you pin, for example
-`docker buildx imagetools inspect alpine:3.24.2` and `docker buildx imagetools inspect busybox:1.37.0`, not floating
-tags such as `alpine:3`, which can move to a newer release than the tag you write in `values.yaml`.
+Before you cut the release branch, update both to their latest stable release in a pull request to `main`, and merge it
+first so the branch, its release candidates, and the final tag all carry the same digests. Don't bump them on the
+release branch, which would change a dependency after the release candidates were tested. Inspect the exact tags you
+pin, for example `docker buildx imagetools inspect alpine:3.24.2` and `docker buildx imagetools inspect busybox:1.37.0`,
+not floating tags such as `alpine:3`, which can move to a newer release than the tag you write in `values.yaml`.
 
 ## Publish the images
 
@@ -33,16 +34,19 @@ gh workflow run release-images.yml --repo unitycatalog/unitycatalog -f tag=vX.Y.
 ```
 
 When the run passes, download the archives and push them unchanged, so Docker Hub serves the images the run tested.
-`skopeo` uses your `docker login`.
+Before publishing, authenticate with `skopeo login docker.io`.
 
 ```sh
 gh run download <run-id> --repo unitycatalog/unitycatalog --dir release-images
 cd release-images
-for image in unitycatalog unitycatalog-ui; do
-  (cd "$image-oci" && shasum -a 256 -c "$image.oci.tar.sha256")
-  skopeo copy --all --preserve-digests "oci-archive:$image-oci/$image.oci.tar" \
-    "docker://docker.io/unitycatalog/$image:vX.Y.Z"
-done
+(
+  set -e
+  for image in unitycatalog unitycatalog-ui; do
+    (cd "$image-oci" && shasum -a 256 -c "$image.oci.tar.sha256")
+    skopeo copy --all --preserve-digests "oci-archive:$image-oci/$image.oci.tar" \
+      "docker://docker.io/unitycatalog/$image:vX.Y.Z"
+  done
+)
 ```
 
 The run summary lists each image's digest, and `docker buildx imagetools inspect unitycatalog/<image>:vX.Y.Z` must

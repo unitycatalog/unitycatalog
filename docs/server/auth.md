@@ -120,6 +120,14 @@ have a catalog parent. Catalogs, external locations, credentials, and the metast
 parent arrays. The metastore has no name. Staging table IDs use resource type `TABLE`.
 UC sends no native grants, owner fields, or cloud credentials.
 
+For the table existence check, UC uses the stored table, schema, and catalog names and IDs
+from the same lookup when building OPA input for those resources. If the lookup finds no
+matching table, UC skips the OPA privilege checks for the request.
+
+Authorizer wrappers that delegate to an implementation that uses captured names, such as
+`OpaAuthorizer`, must forward `UnityCatalogAuthorizer.authorizeResolvedTable` to preserve
+those names in policy input.
+
 OPA must return a boolean `result.allow`:
 
 ```json
@@ -486,7 +494,9 @@ the matching creation permission. This applies even when strict privilege checks
 
 Catalog `BROWSE` lets a user discover the catalog and its schemas, tables, views, functions,
 registered models, and volumes without usage grants. External location `BROWSE` applies only to
-that location. Native get and list APIs require `include_browse=true` to use these grants.
+that location. Native metadata get and list APIs require `include_browse=true` to use these
+grants. The [table existence check](../usage/api/tables.md#how-to-check-whether-a-table-exists)
+always honors catalog `BROWSE`.
 
 Ordinary access returns full metadata. Otherwise, BROWSE returns `browse_only=true` and the
 object's discovery fields. Catalogs and schemas keep their properties and storage paths.
@@ -499,8 +509,11 @@ Lists can mix full and browse-only objects. A filtered page can be empty and sti
 
 ### Ownership transfer
 
-Set `owner` in an object's PATCH request to transfer ownership to an existing user. Table and
-function PATCH requests support only ownership changes. For views, functions, and models, a user
+Set `owner` in an object's PATCH request to transfer ownership to an existing user. Function PATCH
+requests support only ownership changes, and table PATCH requests support ownership changes and
+`new_name`. Renaming a table or view needs permission to drop it and to create a table in its
+schema, as with the Delta and Iceberg rename endpoints. Through PATCH, a metastore admin can
+also rename any table. For views, functions, and models, a user
 can transfer ownership to themselves; a metastore admin can transfer to another user.
 
 Omit `owner` when updating other fields. In v0.3.0, credential and external location PATCH
@@ -803,7 +816,7 @@ export UC_TOKEN=$token
 
 bin/spark-sql --name "local-uc-test" \
     --master "local[*]" \
-    --packages "io.delta:delta-spark_4.2_2.13:4.4.1,io.unitycatalog:unitycatalog-spark_4.2_2.13:0.7.0" \
+    --packages "io.delta:delta-spark_4.2_2.13:4.5.0,io.unitycatalog:unitycatalog-spark_4.2_2.13:0.8.0" \
     --conf "spark.sql.extensions=io.delta.sql.DeltaSparkSessionExtension" \
     --conf "spark.sql.catalog.spark_catalog=org.apache.spark.sql.delta.catalog.DeltaCatalog" \
     --conf "spark.sql.catalog.$CATALOG_NAME=io.unitycatalog.spark.UCSingleCatalog" \
