@@ -22,7 +22,6 @@ from databricks.sdk.service.catalog import (
     FunctionParameterInfos,
 )
 
-from unitycatalog.ai.core.client import _parameter_type, convert_json_argument
 from unitycatalog.ai.core.databricks import (
     DatabricksFunctionClient,
     dynamically_construct_python_function,
@@ -39,6 +38,7 @@ from unitycatalog.ai.core.utils.function_processing_utils import (
     get_function_secrets,
     process_function_parameter_defaults,
 )
+from unitycatalog.ai.core.utils.json_argument_utils import _parameter_type, convert_json_argument
 from unitycatalog.ai.core.utils.retry_utils import (
     SESSION_CHANGED_MESSAGE,
     SESSION_EXPIRED_MESSAGE,
@@ -2176,6 +2176,7 @@ def test_get_function_as_callable_sql_alias_and_year_month_interval(
 
 
 EMPTY = inspect.Parameter.empty
+_DECIMAL_AMT_FIELD = {"name": "amt", "type": "decimal(10,2)", "nullable": False, "metadata": {}}
 
 
 @pytest.mark.parametrize(
@@ -2249,7 +2250,7 @@ EMPTY = inspect.Parameter.empty
                 ("m", "map<string,int>", ColumnTypeName.MAP, "{[1]: 2}"),
                 ("n", "int", ColumnTypeName.INT, "2"),
             ],
-            {"m": EMPTY, "n": 2},
+            {"m": EMPTY, "n": EMPTY},
         ),
         (
             [
@@ -2312,6 +2313,43 @@ EMPTY = inspect.Parameter.empty
             ],
             {"at": EMPTY, "s": "x"},
         ),
+        (
+            [
+                ("at", "timestamp", ColumnTypeName.TIMESTAMP, "'2024-01-15T10:30:00.5'"),
+                ("s", "string", ColumnTypeName.STRING, "'x'"),
+            ],
+            {"at": EMPTY, "s": "x"},
+        ),
+        (
+            [
+                ("day", "timestamp", ColumnTypeName.TIMESTAMP, "'2024-01-15Z'"),
+                ("at", "timestamp", ColumnTypeName.TIMESTAMP, "'2024-01-15T10:30:00.123'"),
+            ],
+            {"day": EMPTY, "at": datetime.datetime(2024, 1, 15, 10, 30, 0, 123000)},
+        ),
+        (
+            [
+                (
+                    "st",
+                    "struct<amt:decimal(10,2)>",
+                    ColumnTypeName.STRUCT,
+                    "{'amt': 1}",
+                    {"type": "struct", "fields": [_DECIMAL_AMT_FIELD]},
+                ),
+                (
+                    "sts",
+                    "array<struct<amt:decimal(10,2)>>",
+                    ColumnTypeName.ARRAY,
+                    "[{'amt': 1.5}]",
+                    {
+                        "type": "array",
+                        "elementType": {"type": "struct", "fields": [_DECIMAL_AMT_FIELD]},
+                        "containsNull": True,
+                    },
+                ),
+            ],
+            {"st": {"amt": Decimal("1")}, "sts": [{"amt": Decimal("1.5")}]},
+        ),
     ],
 )
 def test_get_function_as_callable_keeps_literal_parameter_defaults(params, expected_defaults):
@@ -2360,14 +2398,18 @@ def test_get_function_as_callable_keeps_literal_parameter_defaults(params, expec
         assert func(**required) == repr(expected_locals)
 
     # Each default in the signature is the value that execution passes for an omitted argument.
-    function_info = client.get_function.return_value
-    parsed = process_function_parameter_defaults(function_info)
-    executed = {
-        param.name: convert_json_argument(param.name, parsed[param.name], _parameter_type(param))
-        for param in function_info.input_params.parameters
-        if expected_defaults[param.name] is not EMPTY
-    }
-    assert executed == {name: d for name, d in expected_defaults.items() if d is not EMPTY}
+    kept = {name: d for name, d in expected_defaults.items() if d is not EMPTY}
+    if kept:
+        function_info = client.get_function.return_value
+        parsed = process_function_parameter_defaults(function_info)
+        executed = {
+            param.name: convert_json_argument(
+                param.name, parsed[param.name], _parameter_type(param)
+            )
+            for param in function_info.input_params.parameters
+            if param.name in kept
+        }
+        assert executed == kept
 
 
 def test_local_execution_mode_warning(caplog):

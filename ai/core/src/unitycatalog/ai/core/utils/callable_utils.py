@@ -30,6 +30,7 @@ from unitycatalog.ai.core.utils.code_layout import (
     to_databricks_body,
 )
 from unitycatalog.ai.core.utils.docstring_utils import DocstringInfo, parse_docstring
+from unitycatalog.ai.core.utils.json_argument_utils import _parameter_type, convert_json_argument
 from unitycatalog.ai.core.utils.type_utils import (
     SQL_TYPE_TO_PYTHON_TYPE_MAPPING,
     convert_timedelta_to_interval_str,
@@ -1322,18 +1323,18 @@ def _parse_routine_definition(routine_definition: str) -> str:
     return "\n".join(normalized_lines)
 
 
-def _signature_imports(annotations: list[str]) -> str:
+def _signature_imports(sources: list[str]) -> str:
     """
-    Returns the import statements that the annotations of a signature need.
+    Returns the import statements that the annotations and defaults of a signature need.
     """
-    annotation_text = " ".join(annotations)
+    source_text = " ".join(sources)
     stdlib_imports = []
-    if "datetime." in annotation_text:
+    if "datetime." in source_text:
         stdlib_imports.append("import datetime")
-    if "Decimal" in annotation_text:
+    if "Decimal" in source_text:
         stdlib_imports.append("from decimal import Decimal")
     package_imports = []
-    if re.search(r"\bVariant\b", annotation_text):
+    if re.search(r"\bVariant\b", source_text):
         package_imports.append("from unitycatalog.ai.core.types import Variant")
     groups = ["\n".join(group) for group in (stdlib_imports, package_imports) if group]
     return "\n\n".join(groups) + "\n" if groups else ""
@@ -1347,12 +1348,17 @@ def _signature_defaults(
     default. A default that is a SQL expression, such as current_date(), has no Python value, so
     that parameter and every parameter before it get no default, which keeps the signature valid.
     """
+    # Imported here since function_processing_utils imports this module.
     from unitycatalog.ai.core.utils.function_processing_utils import (
         is_literal_default,
         process_function_parameter_defaults,
     )
 
-    values = process_function_parameter_defaults(function_info)
+    try:
+        values = process_function_parameter_defaults(function_info)
+    except TypeError:
+        # A default that cannot be read, such as an unhashable MAP key, makes execution fail too.
+        return [None] * len(params)
     defaults = [
         _default_source(param, param_type, values[param.name])
         if param.parameter_default is not None
@@ -1365,10 +1371,11 @@ def _signature_defaults(
 
 
 # Python 3.11 and later also accept the basic ISO 8601 forms, such as 20240115 or a time of
-# 103000, and 3.10 does not, so only the extended forms give the same signature on every version.
+# 103000, and a fraction of any length up to 6 digits, while 3.10 reads only the extended forms
+# with a fraction of 3 or 6 digits, so only those give the same signature on every version.
 _ISO_DATE_RE = re.compile(r"\d{4}-\d{2}-\d{2}")
 _ISO_DATETIME_RE = re.compile(
-    r"\d{4}-\d{2}-\d{2}([T ]\d{2}:\d{2}(:\d{2}(\.\d{1,6})?)?)?(Z|[+-]\d{2}:\d{2})?"
+    r"\d{4}-\d{2}-\d{2}([T ]\d{2}:\d{2}(:\d{2}(\.(\d{3}|\d{6}))?)?(Z|[+-]\d{2}:\d{2})?)?"
 )
 
 # Annotations of values that a parsed literal never holds: it reads a DECIMAL element as a float
@@ -1391,8 +1398,6 @@ def _default_source(param: Any, param_type: str, value: Any) -> Optional[str]:
     Returns the Python source of a parsed default, converted the way execution converts it, or
     None when the signature should have no default for it.
     """
-    from unitycatalog.ai.core.client import _parameter_type, convert_json_argument
-
     # repr of inf or nan is not valid source.
     if _has_non_finite(value):
         return None
@@ -1450,7 +1455,7 @@ def dynamically_construct_python_function(
     ]
     return_type = _parse_sql_data_type(function_info.full_data_type)
     function_head = f"{function_info.name}({', '.join(param_names)}) -> {return_type}"
-    func_def = _signature_imports([*param_types, return_type])
+    func_def = _signature_imports([*param_types, return_type, *filter(None, defaults)])
     if func_def:
         func_def += "\n\n"
     func_def += f"def {function_head}:\n"

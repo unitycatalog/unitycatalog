@@ -605,8 +605,7 @@ def process_function_parameter_defaults(
                 else:
                     try:
                         defaults[param.name] = ast.literal_eval(default_str)
-                    # TypeError: an unhashable MAP key, such as {[1]: 2}.
-                    except (ValueError, SyntaxError, TypeError):
+                    except (ValueError, SyntaxError):
                         try:
                             defaults[param.name] = json.loads(default_str)
                         except json.JSONDecodeError:
@@ -621,7 +620,7 @@ def is_literal_default(parameter_default: str, value: Any) -> bool:
     """
     Returns whether process_function_parameter_defaults parsed a parameter default into the
     Python value given. A default it cannot parse, such as current_date(), comes back as its
-    own source text.
+    own source text. This check relies on that fallback, so a parser change must keep it.
     """
     return value != parameter_default.strip()
 
