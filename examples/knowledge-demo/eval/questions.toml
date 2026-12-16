@@ -1,0 +1,152 @@
+# The knowledge demo's eval questions. `question` is the only text the model
+# sees: it holds no gold value and no parenthesized hint. The gold SQL applies
+# the wiki's definitions (net revenue, gross bookings, refund rate, active
+# customer, test accounts, the fiscal calendar); gold values are computed at
+# eval time, and the SQL is never shown to the model.
+
+[[question]]
+id = "q1"
+kind = "money"
+question = "What was Acme's net revenue in November 2026?"
+gold_sql = """
+WITH in_window AS (
+  SELECT o.order_id, o.amount
+  FROM acme.sales.orders o
+  JOIN acme.sales.customers c ON c.customer_id = o.customer_id
+  WHERE o.status = 'COMPLETED'
+    AND o.order_ts >= TIMESTAMP '2026-11-01'
+    AND o.order_ts < TIMESTAMP '2026-12-01'
+    AND NOT (c.is_test OR c.email LIKE '%@acme-test.internal')
+), refunds_per_order AS (
+  SELECT order_id, sum(amount) AS refund_total
+  FROM acme.sales.refunds
+  GROUP BY order_id
+)
+SELECT round((sum(i.amount) - coalesce(sum(r.refund_total), 0)) / 100.0, 2) AS net_revenue
+FROM in_window i
+LEFT JOIN refunds_per_order r ON r.order_id = i.order_id
+"""
+
+[[question]]
+id = "q2"
+kind = "money"
+question = "What were Acme's gross bookings in October 2026?"
+gold_sql = """
+SELECT round(sum(o.amount) / 100.0, 2) AS gross_bookings
+FROM acme.sales.orders o
+JOIN acme.sales.customers c ON c.customer_id = o.customer_id
+WHERE o.status = 'COMPLETED'
+  AND o.order_ts >= TIMESTAMP '2026-10-01'
+  AND o.order_ts < TIMESTAMP '2026-11-01'
+  AND NOT (c.is_test OR c.email LIKE '%@acme-test.internal')
+"""
+
+[[question]]
+id = "q3"
+kind = "money"
+question = "What was net revenue in fiscal Q3 of FY2026?"
+gold_sql = """
+WITH in_window AS (
+  SELECT o.order_id, o.amount
+  FROM acme.sales.orders o
+  JOIN acme.sales.customers c ON c.customer_id = o.customer_id
+  WHERE o.status = 'COMPLETED'
+    AND o.order_ts >= TIMESTAMP '2026-08-01'
+    AND o.order_ts < TIMESTAMP '2026-11-01'
+    AND NOT (c.is_test OR c.email LIKE '%@acme-test.internal')
+), refunds_per_order AS (
+  SELECT order_id, sum(amount) AS refund_total
+  FROM acme.sales.refunds
+  GROUP BY order_id
+)
+SELECT round((sum(i.amount) - coalesce(sum(r.refund_total), 0)) / 100.0, 2) AS net_revenue
+FROM in_window i
+LEFT JOIN refunds_per_order r ON r.order_id = i.order_id
+"""
+
+[[question]]
+id = "q4"
+kind = "percent"
+question = "What was the refund rate in fiscal Q3 of FY2026?"
+gold_sql = """
+WITH in_window AS (
+  SELECT o.order_id, o.amount
+  FROM acme.sales.orders o
+  JOIN acme.sales.customers c ON c.customer_id = o.customer_id
+  WHERE o.status = 'COMPLETED'
+    AND o.order_ts >= TIMESTAMP '2026-08-01'
+    AND o.order_ts < TIMESTAMP '2026-11-01'
+    AND NOT (c.is_test OR c.email LIKE '%@acme-test.internal')
+), refunds_per_order AS (
+  SELECT order_id, sum(amount) AS refund_total
+  FROM acme.sales.refunds
+  GROUP BY order_id
+)
+SELECT round(100.0 * coalesce(sum(r.refund_total), 0) / sum(i.amount), 2) AS refund_rate
+FROM in_window i
+LEFT JOIN refunds_per_order r ON r.order_id = i.order_id
+"""
+
+[[question]]
+id = "q5"
+kind = "count"
+question = "How many active customers did Acme have on 2026-11-30?"
+gold_sql = """
+SELECT count(DISTINCT o.customer_id) AS active_customers
+FROM acme.sales.orders o
+JOIN acme.sales.customers c ON c.customer_id = o.customer_id
+WHERE o.status = 'COMPLETED'
+  AND o.order_ts >= TIMESTAMP '2026-09-02'
+  AND o.order_ts < TIMESTAMP '2026-12-01'
+  AND NOT (c.is_test OR c.email LIKE '%@acme-test.internal')
+"""
+
+[[question]]
+id = "q6"
+kind = "count"
+question = "How many completed orders did real customers place in November 2026?"
+gold_sql = """
+SELECT count(*) AS completed_orders
+FROM acme.sales.orders o
+JOIN acme.sales.customers c ON c.customer_id = o.customer_id
+WHERE o.status = 'COMPLETED'
+  AND o.order_ts >= TIMESTAMP '2026-11-01'
+  AND o.order_ts < TIMESTAMP '2026-12-01'
+  AND NOT (c.is_test OR c.email LIKE '%@acme-test.internal')
+"""
+
+[[question]]
+id = "q7"
+kind = "count"
+question = "How many test accounts are there?"
+gold_sql = """
+SELECT count(*) AS test_accounts
+FROM acme.sales.customers
+WHERE is_test OR email LIKE '%@acme-test.internal'
+"""
+
+[[question]]
+id = "q8"
+kind = "text"
+question = "Which sales channel had the highest net revenue in FY2026 so far?"
+gold_sql = """
+WITH in_window AS (
+  SELECT o.order_id, o.amount, o.channel
+  FROM acme.sales.orders o
+  JOIN acme.sales.customers c ON c.customer_id = o.customer_id
+  WHERE o.status = 'COMPLETED'
+    AND o.order_ts >= TIMESTAMP '2026-02-01'
+    AND o.order_ts < TIMESTAMP '2026-12-01'
+    AND NOT (c.is_test OR c.email LIKE '%@acme-test.internal')
+), refunds_per_order AS (
+  SELECT order_id, sum(amount) AS refund_total
+  FROM acme.sales.refunds
+  GROUP BY order_id
+)
+SELECT i.channel
+FROM in_window i
+LEFT JOIN refunds_per_order r ON r.order_id = i.order_id
+GROUP BY i.channel
+ORDER BY sum(i.amount - coalesce(r.refund_total, 0)) DESC, i.channel
+LIMIT 1
+"""

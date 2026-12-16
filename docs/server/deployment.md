@@ -135,6 +135,12 @@ in [Upgrading the database schema](upgrades.md).
   works). Unity Catalog runs several writes at READ COMMITTED, including dropping a table, and
   MySQL rejects them with error 1665 under `STATEMENT`.
 
+- Set `max_allowed_packet` to at least 4M; 64M is recommended, and is the MySQL 8.4 default. A knowledge
+  page body may be 1 MiB, and the insert sends the body together with the rest of the row in one packet.
+  With the rest of the row, that can exceed a 1M limit (for example 1,049,130 bytes against 1,048,576),
+  and the driver fails with `PacketTooBigException`. Check the value with `SELECT @@max_allowed_packet;`
+  and set it in `my.cnf` (`max_allowed_packet = 64M`) or with `--max-allowed-packet=64M`.
+
 - Modify the `etc/conf/hibernate.properties` file with your MySQL connection details:
 
     ```properties

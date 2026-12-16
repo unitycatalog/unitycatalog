@@ -32,6 +32,7 @@ nav:
       - Functions: usage/functions.md
       - Models: usage/models.md
       - Metric Views: usage/metric-views.md
+      - Ontology: usage/ontology.md
   - Server:
       - Configuration: server/configuration.md
       - Auth: server/auth.md

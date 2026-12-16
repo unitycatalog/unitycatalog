@@ -1,0 +1,3 @@
+term,definition,synonyms,tables
+Warehouse dispatch,The release of a shipment from a warehouse.,dispatch;shipment dispatch,acme_enterprise.supply_chain.shipments
+Approved staffing plan,A headcount plan with its approval flag set.,staffing plan,acme_enterprise.people.headcount_plans

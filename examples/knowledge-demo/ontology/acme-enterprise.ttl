@@ -1,0 +1,158 @@
+# A sample enterprise ontology for the knowledge demo, invented for the
+# example and grounded to the acme_enterprise showcase catalog. Import it
+# with `run_demo.sh ontology` (after `run_demo.sh showcase`); one deliberate
+# owl:Restriction shows the report's drop.
+
+@prefix ex:      <https://ontology.acme-enterprise.example/> .
+@prefix cat:     <https://catalog.acme-enterprise.example/uc/> .
+@prefix dom:     <https://ontology.acme-enterprise.example/domains/> .
+@prefix owl:     <http://www.w3.org/2002/07/owl#> .
+@prefix rdf:     <http://www.w3.org/1999/02/22-rdf-syntax-ns#> .
+@prefix rdfs:    <http://www.w3.org/2000/01/rdf-schema#> .
+@prefix skos:    <http://www.w3.org/2004/02/skos/core#> .
+@prefix dcterms: <http://purl.org/dc/terms/> .
+@prefix sh:      <http://www.w3.org/ns/shacl#> .
+@prefix xsd:     <http://www.w3.org/2001/XMLSchema#> .
+@prefix uc:      <https://unitycatalog.io/ns/knowledge#> .
+
+# The grounding: the showcase tables the ontology describes.
+
+<https://catalog.acme-enterprise.example/uc/tables/sales-customers> a uc:Table ;
+  uc:fullName "acme_enterprise.sales.customers" .
+
+<https://catalog.acme-enterprise.example/uc/tables/sales-orders> a uc:Table ;
+  rdfs:label "acme_enterprise.sales.orders" .
+
+<https://catalog.acme-enterprise.example/uc/tables/products> a uc:Table ;
+  uc:fullName "acme_enterprise.supply_chain.products" .
+
+<https://catalog.acme-enterprise.example/uc/tables/suppliers> a uc:Table ;
+  uc:fullName "acme_enterprise.supply_chain.suppliers" .
+
+# Classes.
+
+ex:Customer a owl:Class ;
+  rdfs:label "Customer" ;
+  skos:altLabel "Client", "Account" ;
+  skos:definition "A person or company that buys goods through any channel." ;
+  dcterms:description "Customers span the web store, the phone desk and the partner channel. A lead becomes a customer once its first order is placed." ;
+  skos:inScheme dom:customers ;
+  uc:mapsTo <https://catalog.acme-enterprise.example/uc/tables/sales-customers> ;
+  # Deliberately unsupported: the report shows this restriction as a drop.
+  rdfs:subClassOf [
+    a owl:Restriction ;
+    owl:onProperty ex:placedBy ;
+    owl:someValuesFrom ex:Order
+  ] .
+
+ex:RetailCustomer a owl:Class ;
+  rdfs:label "Retail customer" ;
+  skos:definition "A customer who buys through the web store or the phone desk." ;
+  skos:inScheme dom:customers ;
+  rdfs:subClassOf ex:Customer .
+
+ex:Order a owl:Class ;
+  rdfs:label "Order" ;
+  skos:definition "A customer's request to buy goods in one session." ;
+  dcterms:description "An order carries its channel, currency and totals in minor units; its lines hold the products." ;
+  skos:inScheme dom:customers ;
+  uc:mapsTo <https://catalog.acme-enterprise.example/uc/tables/sales-orders> .
+
+ex:Product a owl:Class ;
+  rdfs:label "Product" ;
+  skos:definition "A sellable good with a stock keeping unit and a list price." ;
+  skos:inScheme dom:customers ;
+  uc:mapsTo <https://catalog.acme-enterprise.example/uc/tables/products> .
+
+ex:Supplier a owl:Class ;
+  rdfs:label "Supplier" ;
+  skos:definition "A company that supplies components or finished goods." ;
+  skos:inScheme dom:customers ;
+  uc:mapsTo <https://catalog.acme-enterprise.example/uc/tables/suppliers> .
+
+# Properties, each scoped to one class and mapped to a column.
+
+ex:accountTier a owl:DatatypeProperty ;
+  rdfs:label "Account tier" ;
+  skos:definition "The revenue band the customer's account sits in." ;
+  rdfs:domain ex:Customer ;
+  rdfs:range xsd:string ;
+  uc:mapsTo <https://catalog.acme-enterprise.example/uc/tables/sales-customers> ;
+  uc:mapsToColumn "segment" .
+
+ex:testAccount a owl:DatatypeProperty ;
+  rdfs:label "Test account" ;
+  skos:definition "Whether the account exists only for internal testing." ;
+  rdfs:domain ex:Customer ;
+  rdfs:range xsd:boolean ;
+  uc:mapsTo <https://catalog.acme-enterprise.example/uc/tables/sales-customers> ;
+  uc:mapsToColumn "is_test" .
+
+ex:orderTotal a owl:DatatypeProperty ;
+  rdfs:label "Order total" ;
+  skos:definition "The order's total in minor currency units." ;
+  rdfs:domain ex:Order ;
+  rdfs:range xsd:integer ;
+  uc:mapsTo <https://catalog.acme-enterprise.example/uc/tables/sales-orders> ;
+  uc:mapsToColumn "order_total_cents" .
+
+ex:listPrice a owl:DatatypeProperty ;
+  rdfs:label "List price" ;
+  skos:definition "The product's list price in minor currency units." ;
+  rdfs:domain ex:Product ;
+  rdfs:range xsd:integer ;
+  uc:mapsTo <https://catalog.acme-enterprise.example/uc/tables/products> ;
+  uc:mapsToColumn "list_price_cents" .
+
+ex:riskTier a owl:DatatypeProperty ;
+  rdfs:label "Risk tier" ;
+  skos:definition "The supplier's risk tier, A through D." ;
+  rdfs:domain ex:Supplier ;
+  rdfs:range xsd:string ;
+  uc:mapsTo <https://catalog.acme-enterprise.example/uc/tables/suppliers> ;
+  uc:mapsToColumn "risk_tier" .
+
+# Relationships, with cardinality.
+
+ex:placedBy a owl:ObjectProperty, owl:FunctionalProperty ;
+  rdfs:label "placed by" ;
+  skos:definition "The customer who placed the order." ;
+  rdfs:domain ex:Order ;
+  rdfs:range ex:Customer ;
+  owl:inverseOf ex:placed .
+
+ex:supplies a owl:ObjectProperty, owl:InverseFunctionalProperty ;
+  rdfs:label "supplies" ;
+  skos:definition "The supplier a product is bought from." ;
+  rdfs:domain ex:Supplier ;
+  rdfs:range ex:Product .
+
+ex:featuredOn a owl:ObjectProperty ;
+  rdfs:label "featured on" ;
+  skos:definition "The one order a product is currently featured on." ;
+  rdfs:domain ex:Product ;
+  rdfs:range ex:Order ;
+  sh:maxCount 1 .
+
+ex:orderedBy a owl:ObjectProperty ;
+  rdfs:label "ordered by" ;
+  skos:definition "The customer the order was placed by, as the fulfillment system records it." ;
+  rdfs:domain ex:Order ;
+  rdfs:range ex:Customer ;
+  rdfs:subPropertyOf ex:placedBy .
+
+ex:boughtBy a owl:ObjectProperty ;
+  rdfs:label "bought by" ;
+  skos:definition "The customer of an order, as the finance system records it." ;
+  rdfs:domain ex:Order ;
+  rdfs:range ex:Customer ;
+  owl:equivalentProperty ex:placedBy .
+
+# A freeform concept page.
+
+ex:Churn a skos:Concept ;
+  skos:prefLabel "Churn" ;
+  skos:altLabel "attrition" ;
+  skos:definition "Customers who placed no order in the trailing ninety days." ;
+  skos:scopeNote "Measured on the first of each month against the last order date; test accounts are excluded." ;
+  skos:inScheme dom:customers .
