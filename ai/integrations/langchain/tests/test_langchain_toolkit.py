@@ -408,6 +408,23 @@ async def test_tool_sends_arguments_as_json_values(function_info, encoded, use_a
     assert client.execute_function.call_args.kwargs["parameters"] == expected
 
 
+@pytest.mark.parametrize("use_async", [False, True])
+@pytest.mark.parametrize("value", [{"a": [1, None]}, [1, "x"], "text", 7, 2.5, True])
+@pytest.mark.asyncio
+async def test_tool_sends_variant_argument_unchanged(value, use_async):
+    client, tool = _mock_client_and_tool(
+        generate_function_info_with_params({"payload": ("variant", "variant")})
+    )
+
+    if use_async:
+        await tool.ainvoke({"payload": value})
+    else:
+        tool.invoke({"payload": value})
+
+    sent = client.execute_function.call_args.kwargs["parameters"]
+    assert json.dumps(sent) == json.dumps({"payload": value})
+
+
 @pytest.mark.parametrize(
     "function_info",
     [

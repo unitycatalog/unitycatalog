@@ -2,7 +2,7 @@ import importlib
 import logging
 from typing import Any, Callable, Dict, List, Optional
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, create_model, model_validator
 
 from unitycatalog.ai.core.base import BaseFunctionClient
 from unitycatalog.ai.core.utils.client_utils import validate_or_set_default_client
@@ -22,6 +22,13 @@ else:
     CrewAIBaseTool = importlib.import_module("crewai_tools").BaseTool
 
 _logger = logging.getLogger(__name__)
+
+
+def _drop_crewai_security_context(cls: type[BaseModel], data: Any) -> Any:
+    # CrewAI's ToolUsage adds this argument to tool calls that it runs, such as ReAct agent calls.
+    if isinstance(data, dict) and "security_context" not in cls.model_fields:
+        return {key: value for key, value in data.items() if key != "security_context"}
+    return data
 
 
 class UnityCatalogTool(CrewAIBaseTool):
@@ -172,14 +179,18 @@ class UCFunctionToolkit(BaseModel):
             return result.to_json()
 
         generated_model = generate_function_input_params_schema(function_info).pydantic_model
-
-        if generated_model == BaseModel:
-            # NB: Pydantic BaseModel.schema(), which is used by CrewAI, requires a subclass
-            # of BaseClass. When function_info.input_params is None, we return a BaseModel as the
-            # pydantic_model
-            class _BaseModelWrapper(generated_model): ...
-
-            generated_model = _BaseModelWrapper
+        args_schema = create_model(
+            generated_model.__name__,
+            __base__=generated_model,
+            __module__=__name__,
+            __validators__={
+                # Pydantic fields cannot start with an underscore, so this name cannot
+                # shadow a function parameter.
+                "_drop_crewai_security_context": model_validator(mode="before")(
+                    _drop_crewai_security_context
+                )
+            },
+        )
 
         return UnityCatalogTool(
             # UnityCatalogTool params
@@ -188,7 +199,7 @@ class UCFunctionToolkit(BaseModel):
             # CrewAI params from UC
             name=get_tool_name(function_name),
             description=function_info.comment or "",
-            args_schema=generated_model,
+            args_schema=args_schema,
             # CrewAI params from user
             description_updated=description_updated,
             cache_function=cache_function,
