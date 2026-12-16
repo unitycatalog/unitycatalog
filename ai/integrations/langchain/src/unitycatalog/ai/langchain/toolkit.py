@@ -1,5 +1,5 @@
 import logging
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Union
 
 from langchain_core.runnables.config import run_in_executor
 from langchain_core.tools import StructuredTool
@@ -40,6 +40,15 @@ class UnityCatalogTool(StructuredTool):
         # run_in_executor keeps the blocking call off the event loop and passes the caller's
         # context to the worker thread.
         return await run_in_executor(None, self._run, *args, **kwargs)
+
+    # Schema defaults are the stored default text, so only passed arguments are forwarded.
+    def _parse_input(
+        self, tool_input: Union[str, Dict[str, Any]], tool_call_id: Optional[str]
+    ) -> Union[str, Dict[str, Any]]:
+        parsed = super()._parse_input(tool_input, tool_call_id)
+        if isinstance(tool_input, str):
+            return parsed
+        return {name: value for name, value in parsed.items() if name in tool_input}
 
 
 class UCFunctionToolkit(BaseModel):

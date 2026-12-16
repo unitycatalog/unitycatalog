@@ -24,6 +24,12 @@ else:
 _logger = logging.getLogger(__name__)
 
 
+# CrewAI dumps every field, so omitted arguments would get their stored default text.
+def _dump_passed_arguments(self: BaseModel, **kwargs: Any) -> Dict[str, Any]:
+    dumped = BaseModel.model_dump(self, **kwargs)
+    return {name: value for name, value in dumped.items() if name in self.model_fields_set}
+
+
 def _drop_crewai_security_context(cls: type[BaseModel], data: Any) -> Any:
     # CrewAI's ToolUsage adds this argument to tool calls that it runs, such as ReAct agent calls.
     if isinstance(data, dict) and "security_context" not in cls.model_fields:
@@ -181,7 +187,11 @@ class UCFunctionToolkit(BaseModel):
         generated_model = generate_function_input_params_schema(function_info).pydantic_model
         args_schema = create_model(
             generated_model.__name__,
-            __base__=generated_model,
+            __base__=type(
+                generated_model.__name__,
+                (generated_model,),
+                {"model_dump": _dump_passed_arguments},
+            ),
             __module__=__name__,
             __validators__={
                 # Pydantic fields cannot start with an underscore, so this name cannot
