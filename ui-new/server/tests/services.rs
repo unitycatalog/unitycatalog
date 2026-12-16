@@ -523,7 +523,7 @@ async fn table_and_view_lists_keep_only_their_own_kind() {
     };
     let unclassified = vec![
         row("future", Some("SOME_NEW_TYPE")),
-        // `FOREIGN` is a table type outside the OSS `TableType` enum.
+        // `FOREIGN` is a table type outside the `TableType` enum.
         row("foreign", Some("FOREIGN")),
         row("empty", Some("")),
         row("untyped", None),
