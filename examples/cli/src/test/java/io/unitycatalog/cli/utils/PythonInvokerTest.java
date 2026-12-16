@@ -188,15 +188,24 @@ public class PythonInvokerTest {
   }
 
   @ParameterizedTest
-  @ValueSource(strings = {"2.0", "2.5"})
+  @ValueSource(strings = {"2.0", "2.5", "-0.0"})
   public void testDoubleArgumentPreservesFloatType(String argument) throws ApiException {
     assertThat(
             PythonInvoker.invokePython(
-                    function("return int(isinstance(a, float))", ColumnTypeName.DOUBLE),
+                    function("return [type(a).__name__, a]", ColumnTypeName.DOUBLE),
                     PYTHON_ENGINE,
                     argument)
                 .strip())
-        .isEqualTo("1");
+        .isEqualTo("[\"float\", " + argument + "]");
+  }
+
+  @Test
+  public void testStringArgumentRoundTrip() throws IOException, ApiException {
+    String argument = "quote\" backslash\\ newline\né </script>";
+    String result =
+        PythonInvoker.invokePython(
+            function("return a", ColumnTypeName.STRING), PYTHON_ENGINE, argument);
+    assertThat(CliUtils.getObjectMapper().readValue(result, String.class)).isEqualTo(argument);
   }
 
   @Test
@@ -215,7 +224,7 @@ public class PythonInvokerTest {
                 PythonInvoker.invokePython(
                     function("return a", ColumnTypeName.DOUBLE), PYTHON_ENGINE, argument))
         .isInstanceOf(ApiException.class)
-        .hasMessageContaining(argument);
+        .hasMessage("Invalid non-finite double argument for parameter 'a': " + argument);
   }
 
   private static FunctionInfo intFunction(String body) {
