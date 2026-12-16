@@ -1,0 +1,298 @@
+@prefix skos: <http://www.w3.org/2004/02/skos/core#> .
+@prefix dcterms: <http://purl.org/dc/terms/> .
+@prefix dcat: <http://www.w3.org/ns/dcat#> .
+@prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .
+@prefix xsd: <http://www.w3.org/2001/XMLSchema#> .
+@prefix uc: <https://unitycatalog.io/ns/knowledge#> .
+
+<urn:unitycatalog:ef7a852c-ef8e-4b73-9614-f2857196e854:domains/finance> a skos:ConceptScheme, uc:Domain ;
+  skos:prefLabel "finance" ;
+  uc:tagKey "finance" ;
+  uc:draft false ;
+  dcterms:created "2026-12-13T01:37:01.392Z"^^xsd:dateTime ;
+  dcterms:modified "2026-12-13T01:37:01.392Z"^^xsd:dateTime .
+<urn:unitycatalog:ef7a852c-ef8e-4b73-9614-f2857196e854:domains/marketing> a skos:ConceptScheme, uc:Domain ;
+  skos:prefLabel "marketing" ;
+  uc:tagKey "marketing" ;
+  uc:draft false ;
+  dcterms:created "2026-12-13T01:37:01.410Z"^^xsd:dateTime ;
+  dcterms:modified "2026-12-13T01:37:01.410Z"^^xsd:dateTime .
+<urn:unitycatalog:ef7a852c-ef8e-4b73-9614-f2857196e854:sources/07534036-87e3-4349-9513-f7a08e82c9ac> a uc:KnowledgeSource ;
+  skos:prefLabel "Acme wiki" ;
+  skos:inScheme <urn:unitycatalog:ef7a852c-ef8e-4b73-9614-f2857196e854:domains/finance> ;
+  uc:origin uc:Imported ;
+  uc:initialState uc:DraftState ;
+  uc:maxMergeItems 1000 ;
+  uc:latestRun [ uc:runName "sources/07534036-87e3-4349-9513-f7a08e82c9ac/runs/1" ; uc:runId "1" ; uc:state uc:Finished ; uc:createdCount 15 ; uc:replacedCount 0 ; uc:unchangedCount 0 ; uc:failedCount 0 ; uc:droppedCount 0 ; dcterms:created "2026-12-13T01:37:01.812Z"^^xsd:dateTime ; uc:finishTime "2026-12-13T01:37:02.133Z"^^xsd:dateTime ] ;
+  dcterms:created "2026-12-13T01:37:01.635Z"^^xsd:dateTime ;
+  dcterms:modified "2026-12-13T01:37:01.635Z"^^xsd:dateTime .
+<urn:unitycatalog:ef7a852c-ef8e-4b73-9614-f2857196e854:snippets/00921174-5e70-4d04-9798-c049a962f468> a uc:Snippet ;
+  skos:prefLabel "Net revenue" ;
+  dcterms:description "Net revenue for a period is the sum of `orders.amount` over `COMPLETED` orders placed in the period by non-test customers, minus all refunds on those orders, divided by 100 (USD). Periods are half-open: `order_ts >= start AND order_ts < end`.\n\nUse this definition for every revenue question. Gross bookings and refund rate are built from the same orders." ;
+  skos:inScheme <urn:unitycatalog:ef7a852c-ef8e-4b73-9614-f2857196e854:domains/finance> ;
+  skos:inScheme <urn:unitycatalog:ef7a852c-ef8e-4b73-9614-f2857196e854:domains/marketing> ;
+  dcterms:subject <urn:unitycatalog:ef7a852c-ef8e-4b73-9614-f2857196e854:tables/86422ca0-e686-4f05-823c-c96ce07df366> ;
+  uc:assetLink [ uc:asset <urn:unitycatalog:ef7a852c-ef8e-4b73-9614-f2857196e854:tables/86422ca0-e686-4f05-823c-c96ce07df366> ; uc:category uc:RelatedAssets ; uc:assetType uc:UcTable ; uc:columns () ] ;
+  dcterms:subject <urn:unitycatalog:ef7a852c-ef8e-4b73-9614-f2857196e854:tables/93e3f80a-c1ef-4488-96b9-172feb99b428> ;
+  uc:assetLink [ uc:asset <urn:unitycatalog:ef7a852c-ef8e-4b73-9614-f2857196e854:tables/93e3f80a-c1ef-4488-96b9-172feb99b428> ; uc:category uc:RelatedAssets ; uc:assetType uc:UcTable ; uc:columns () ] ;
+  dcterms:subject <urn:unitycatalog:ef7a852c-ef8e-4b73-9614-f2857196e854:tables/e9534b99-1200-4825-839e-dce7c6e2359a> ;
+  uc:assetLink [ uc:asset <urn:unitycatalog:ef7a852c-ef8e-4b73-9614-f2857196e854:tables/e9534b99-1200-4825-839e-dce7c6e2359a> ; uc:category uc:RelatedAssets ; uc:assetType uc:UcTable ; uc:columns () ] ;
+  dcterms:source <https://wiki.acme.example/metrics/net-revenue> ;
+  uc:assetLink [ uc:asset <https://wiki.acme.example/metrics/net-revenue> ; uc:category uc:SourceLink ; uc:assetType uc:ExternalUrl ; uc:displayName "Net revenue" ; uc:updateTime "2026-11-30T00:00:00.000Z"^^xsd:dateTime ; uc:columns () ] ;
+  uc:sql [ uc:expression "WITH period_orders AS (\n  SELECT o.order_id, o.amount\n  FROM acme.sales.orders o\n  JOIN acme.sales.customers c ON c.customer_id = o.customer_id\n  WHERE o.status = 'COMPLETED'\n    AND o.order_ts >= :start AND o.order_ts < :end\n    AND NOT (<test accounts filter from rules/test-accounts, on c>)\n)\nSELECT (\n  (SELECT SUM(amount) FROM period_orders)\n  - (SELECT COALESCE(SUM(r.amount), 0) FROM acme.sales.refunds r\n     WHERE r.order_id IN (SELECT order_id FROM period_orders))\n) / 100 AS net_revenue\n" ; uc:alias "net_revenue" ] ;
+  uc:kind uc:MetricDefinition ;
+  uc:origin uc:Imported ;
+  uc:source <urn:unitycatalog:ef7a852c-ef8e-4b73-9614-f2857196e854:sources/07534036-87e3-4349-9513-f7a08e82c9ac> ;
+  uc:externalId "metrics/net-revenue" ;
+  uc:sourceUpdateTime "2026-11-30T00:00:00.000Z"^^xsd:dateTime ;
+  uc:contentHash "cc1bdfd7ecc7fda05383928594fea8ef6950fa832f7b8298635da69c66da3a61" ;
+  dcterms:created "2026-12-13T01:37:02.065Z"^^xsd:dateTime .
+<urn:unitycatalog:ef7a852c-ef8e-4b73-9614-f2857196e854:snippets/14b02520-b7fe-47e0-b08e-da39c24b3ef4> a uc:Snippet ;
+  skos:prefLabel "Refunds to orders" ;
+  dcterms:description "`refunds.order_id = orders.order_id`, `MANY_TO_ONE`. Aggregate refunds per order before joining, or a refund-heavy order is counted once for every refund row." ;
+  skos:inScheme <urn:unitycatalog:ef7a852c-ef8e-4b73-9614-f2857196e854:domains/finance> ;
+  dcterms:subject <urn:unitycatalog:ef7a852c-ef8e-4b73-9614-f2857196e854:tables/86422ca0-e686-4f05-823c-c96ce07df366> ;
+  uc:assetLink [ uc:asset <urn:unitycatalog:ef7a852c-ef8e-4b73-9614-f2857196e854:tables/86422ca0-e686-4f05-823c-c96ce07df366> ; uc:category uc:RelatedAssets ; uc:assetType uc:UcTable ; uc:columns () ] ;
+  dcterms:subject <urn:unitycatalog:ef7a852c-ef8e-4b73-9614-f2857196e854:tables/e9534b99-1200-4825-839e-dce7c6e2359a> ;
+  uc:assetLink [ uc:asset <urn:unitycatalog:ef7a852c-ef8e-4b73-9614-f2857196e854:tables/e9534b99-1200-4825-839e-dce7c6e2359a> ; uc:category uc:RelatedAssets ; uc:assetType uc:UcTable ; uc:columns () ] ;
+  dcterms:source <https://wiki.acme.example/joins/refunds-to-orders> ;
+  uc:assetLink [ uc:asset <https://wiki.acme.example/joins/refunds-to-orders> ; uc:category uc:SourceLink ; uc:assetType uc:ExternalUrl ; uc:displayName "Refunds to orders" ; uc:updateTime "2026-11-30T00:00:00.000Z"^^xsd:dateTime ; uc:columns () ] ;
+  uc:join [ uc:left <urn:unitycatalog:ef7a852c-ef8e-4b73-9614-f2857196e854:tables/86422ca0-e686-4f05-823c-c96ce07df366> ; uc:right <urn:unitycatalog:ef7a852c-ef8e-4b73-9614-f2857196e854:tables/e9534b99-1200-4825-839e-dce7c6e2359a> ; uc:key _:j9b8b58fdf061a5874fa3accf7873641ec5f9e51515d4145c55fe4773ee265e23_0 ; uc:keys ( _:j9b8b58fdf061a5874fa3accf7873641ec5f9e51515d4145c55fe4773ee265e23_0 ) ; uc:cardinality uc:ManyToOne ] ;
+  uc:kind uc:JoinHint ;
+  uc:origin uc:Imported ;
+  uc:source <urn:unitycatalog:ef7a852c-ef8e-4b73-9614-f2857196e854:sources/07534036-87e3-4349-9513-f7a08e82c9ac> ;
+  uc:externalId "joins/refunds-to-orders" ;
+  uc:sourceUpdateTime "2026-11-30T00:00:00.000Z"^^xsd:dateTime ;
+  uc:contentHash "25b4aec6ecd1e8d562790e0a50bdc0b7a12b16911e9b7e736dfe6a1e608a031a" ;
+  dcterms:created "2026-12-13T01:37:02.039Z"^^xsd:dateTime .
+<urn:unitycatalog:ef7a852c-ef8e-4b73-9614-f2857196e854:snippets/2977218e-189c-4110-aee8-c62c2e80c5b4> a uc:Snippet ;
+  skos:prefLabel "Refund rate" ;
+  dcterms:description "Refunds on those orders divided by their amount, as a percentage.\n\n\"Those orders\" are the `COMPLETED` orders from non-test customers placed in the period, as in [Net revenue](/metrics/net-revenue)." ;
+  skos:inScheme <urn:unitycatalog:ef7a852c-ef8e-4b73-9614-f2857196e854:domains/finance> ;
+  skos:inScheme <urn:unitycatalog:ef7a852c-ef8e-4b73-9614-f2857196e854:domains/marketing> ;
+  dcterms:subject <urn:unitycatalog:ef7a852c-ef8e-4b73-9614-f2857196e854:tables/86422ca0-e686-4f05-823c-c96ce07df366> ;
+  uc:assetLink [ uc:asset <urn:unitycatalog:ef7a852c-ef8e-4b73-9614-f2857196e854:tables/86422ca0-e686-4f05-823c-c96ce07df366> ; uc:category uc:RelatedAssets ; uc:assetType uc:UcTable ; uc:columns () ] ;
+  dcterms:subject <urn:unitycatalog:ef7a852c-ef8e-4b73-9614-f2857196e854:tables/93e3f80a-c1ef-4488-96b9-172feb99b428> ;
+  uc:assetLink [ uc:asset <urn:unitycatalog:ef7a852c-ef8e-4b73-9614-f2857196e854:tables/93e3f80a-c1ef-4488-96b9-172feb99b428> ; uc:category uc:RelatedAssets ; uc:assetType uc:UcTable ; uc:columns () ] ;
+  dcterms:subject <urn:unitycatalog:ef7a852c-ef8e-4b73-9614-f2857196e854:tables/e9534b99-1200-4825-839e-dce7c6e2359a> ;
+  uc:assetLink [ uc:asset <urn:unitycatalog:ef7a852c-ef8e-4b73-9614-f2857196e854:tables/e9534b99-1200-4825-839e-dce7c6e2359a> ; uc:category uc:RelatedAssets ; uc:assetType uc:UcTable ; uc:columns () ] ;
+  dcterms:source <https://wiki.acme.example/metrics/refund-rate> ;
+  uc:assetLink [ uc:asset <https://wiki.acme.example/metrics/refund-rate> ; uc:category uc:SourceLink ; uc:assetType uc:ExternalUrl ; uc:displayName "Refund rate" ; uc:updateTime "2026-11-30T00:00:00.000Z"^^xsd:dateTime ; uc:columns () ] ;
+  uc:kind uc:MetricDefinition ;
+  uc:origin uc:Imported ;
+  uc:source <urn:unitycatalog:ef7a852c-ef8e-4b73-9614-f2857196e854:sources/07534036-87e3-4349-9513-f7a08e82c9ac> ;
+  uc:externalId "metrics/refund-rate" ;
+  uc:sourceUpdateTime "2026-11-30T00:00:00.000Z"^^xsd:dateTime ;
+  uc:contentHash "d7febe4e303feb86f4741e2385670013a3796de6752e2c6a392b04426e138112" ;
+  dcterms:created "2026-12-13T01:37:02.073Z"^^xsd:dateTime .
+<urn:unitycatalog:ef7a852c-ef8e-4b73-9614-f2857196e854:snippets/3102dfc1-be40-425f-91a3-5d1b217c262e> a uc:Snippet ;
+  a skos:Concept ;
+  skos:prefLabel "Fiscal calendar" ;
+  dcterms:description "Fiscal year FY*N* runs from Feb 1 of *N* to Jan 31 of *N*+1. Each fiscal quarter is three months: Q1 is Feb–Apr, Q2 May–Jul, Q3 Aug–Oct and Q4 Nov–Jan.\n\nReport calendar questions in fiscal terms only when the question says so; `order_ts` is always UTC." ;
+  skos:inScheme <urn:unitycatalog:ef7a852c-ef8e-4b73-9614-f2857196e854:domains/finance> ;
+  dcterms:subject <urn:unitycatalog:ef7a852c-ef8e-4b73-9614-f2857196e854:tables/e9534b99-1200-4825-839e-dce7c6e2359a> ;
+  uc:assetLink [ uc:asset <urn:unitycatalog:ef7a852c-ef8e-4b73-9614-f2857196e854:tables/e9534b99-1200-4825-839e-dce7c6e2359a> ; uc:category uc:RelatedAssets ; uc:assetType uc:UcTable ; uc:columns () ] ;
+  dcterms:source <https://wiki.acme.example/glossary/fiscal-calendar> ;
+  uc:assetLink [ uc:asset <https://wiki.acme.example/glossary/fiscal-calendar> ; uc:category uc:SourceLink ; uc:assetType uc:ExternalUrl ; uc:displayName "Fiscal calendar" ; uc:updateTime "2026-11-30T00:00:00.000Z"^^xsd:dateTime ; uc:columns () ] ;
+  uc:kind uc:BusinessTerm ;
+  uc:origin uc:Imported ;
+  uc:source <urn:unitycatalog:ef7a852c-ef8e-4b73-9614-f2857196e854:sources/07534036-87e3-4349-9513-f7a08e82c9ac> ;
+  uc:externalId "glossary/fiscal-calendar" ;
+  uc:sourceUpdateTime "2026-11-30T00:00:00.000Z"^^xsd:dateTime ;
+  uc:contentHash "28d2a277f85ab605f791c17b604092c52f968f6195fbebb8b457c5fa9fdeeb15" ;
+  dcterms:created "2026-12-13T01:37:02.011Z"^^xsd:dateTime .
+<urn:unitycatalog:ef7a852c-ef8e-4b73-9614-f2857196e854:snippets/46971ed9-690c-4bf1-ac9e-5966eada7bbf> a uc:Snippet ;
+  skos:prefLabel "Gross bookings" ;
+  dcterms:description "The same sum before refunds, divided by 100.\n\nGross bookings count every `COMPLETED` order from a non-test customer, so they are always at least net revenue for the same period." ;
+  skos:inScheme <urn:unitycatalog:ef7a852c-ef8e-4b73-9614-f2857196e854:domains/finance> ;
+  skos:inScheme <urn:unitycatalog:ef7a852c-ef8e-4b73-9614-f2857196e854:domains/marketing> ;
+  dcterms:subject <urn:unitycatalog:ef7a852c-ef8e-4b73-9614-f2857196e854:tables/93e3f80a-c1ef-4488-96b9-172feb99b428> ;
+  uc:assetLink [ uc:asset <urn:unitycatalog:ef7a852c-ef8e-4b73-9614-f2857196e854:tables/93e3f80a-c1ef-4488-96b9-172feb99b428> ; uc:category uc:RelatedAssets ; uc:assetType uc:UcTable ; uc:columns () ] ;
+  dcterms:subject <urn:unitycatalog:ef7a852c-ef8e-4b73-9614-f2857196e854:tables/e9534b99-1200-4825-839e-dce7c6e2359a> ;
+  uc:assetLink [ uc:asset <urn:unitycatalog:ef7a852c-ef8e-4b73-9614-f2857196e854:tables/e9534b99-1200-4825-839e-dce7c6e2359a> ; uc:category uc:RelatedAssets ; uc:assetType uc:UcTable ; uc:columns () ] ;
+  dcterms:source <https://wiki.acme.example/metrics/gross-bookings> ;
+  uc:assetLink [ uc:asset <https://wiki.acme.example/metrics/gross-bookings> ; uc:category uc:SourceLink ; uc:assetType uc:ExternalUrl ; uc:displayName "Gross bookings" ; uc:updateTime "2026-11-30T00:00:00.000Z"^^xsd:dateTime ; uc:columns () ] ;
+  uc:kind uc:MetricDefinition ;
+  uc:origin uc:Imported ;
+  uc:source <urn:unitycatalog:ef7a852c-ef8e-4b73-9614-f2857196e854:sources/07534036-87e3-4349-9513-f7a08e82c9ac> ;
+  uc:externalId "metrics/gross-bookings" ;
+  uc:sourceUpdateTime "2026-11-30T00:00:00.000Z"^^xsd:dateTime ;
+  uc:contentHash "4f142168b06dbcdf37adf1e14796396d03b18aff6f2a9ebfbdf0ae05b97f5ee3" ;
+  dcterms:created "2026-12-13T01:37:02.057Z"^^xsd:dateTime .
+<urn:unitycatalog:ef7a852c-ef8e-4b73-9614-f2857196e854:snippets/511184da-3403-4002-8891-ecd382e2ee83> a uc:Snippet ;
+  a skos:Concept ;
+  skos:prefLabel "Sales channel" ;
+  dcterms:description "`web` is the online store, `store` is retail, and `partner` is resellers.\n\nThe channel is recorded on each order in `orders.channel`." ;
+  skos:inScheme <urn:unitycatalog:ef7a852c-ef8e-4b73-9614-f2857196e854:domains/finance> ;
+  dcterms:subject <urn:unitycatalog:ef7a852c-ef8e-4b73-9614-f2857196e854:tables/e9534b99-1200-4825-839e-dce7c6e2359a> ;
+  uc:assetLink [ uc:asset <urn:unitycatalog:ef7a852c-ef8e-4b73-9614-f2857196e854:tables/e9534b99-1200-4825-839e-dce7c6e2359a> ; uc:category uc:RelatedAssets ; uc:assetType uc:UcTable ; uc:columns () ] ;
+  dcterms:source <https://wiki.acme.example/glossary/sales-channel> ;
+  uc:assetLink [ uc:asset <https://wiki.acme.example/glossary/sales-channel> ; uc:category uc:SourceLink ; uc:assetType uc:ExternalUrl ; uc:displayName "Sales channel" ; uc:updateTime "2026-11-30T00:00:00.000Z"^^xsd:dateTime ; uc:columns () ] ;
+  uc:kind uc:BusinessTerm ;
+  uc:origin uc:Imported ;
+  uc:source <urn:unitycatalog:ef7a852c-ef8e-4b73-9614-f2857196e854:sources/07534036-87e3-4349-9513-f7a08e82c9ac> ;
+  uc:externalId "glossary/sales-channel" ;
+  uc:sourceUpdateTime "2026-11-30T00:00:00.000Z"^^xsd:dateTime ;
+  uc:contentHash "5a7d5597befab4a47aad2720db5cea161a6194d6a0d010ff87fe3699d1892b1e" ;
+  dcterms:created "2026-12-13T01:37:02.021Z"^^xsd:dateTime .
+<urn:unitycatalog:ef7a852c-ef8e-4b73-9614-f2857196e854:snippets/6850ebd9-c046-42e4-96e7-16af914e4477> a uc:Snippet ;
+  skos:prefLabel "Test accounts" ;
+  dcterms:description "Exclude these. Internal test accounts carry the `is_test` flag, and the email domain catches accounts that were created before the flag existed." ;
+  skos:inScheme <urn:unitycatalog:ef7a852c-ef8e-4b73-9614-f2857196e854:domains/finance> ;
+  skos:inScheme <urn:unitycatalog:ef7a852c-ef8e-4b73-9614-f2857196e854:domains/marketing> ;
+  dcterms:subject <urn:unitycatalog:ef7a852c-ef8e-4b73-9614-f2857196e854:tables/93e3f80a-c1ef-4488-96b9-172feb99b428> ;
+  uc:assetLink [ uc:asset <urn:unitycatalog:ef7a852c-ef8e-4b73-9614-f2857196e854:tables/93e3f80a-c1ef-4488-96b9-172feb99b428> ; uc:category uc:RelatedAssets ; uc:assetType uc:UcTable ; uc:columns () ] ;
+  dcterms:source <https://wiki.acme.example/rules/test-accounts> ;
+  uc:assetLink [ uc:asset <https://wiki.acme.example/rules/test-accounts> ; uc:category uc:SourceLink ; uc:assetType uc:ExternalUrl ; uc:displayName "Test accounts" ; uc:updateTime "2026-11-30T00:00:00.000Z"^^xsd:dateTime ; uc:columns () ] ;
+  uc:sql [ uc:expression "is_test OR email LIKE '%@acme-test.internal'" ] ;
+  uc:kind uc:Filter ;
+  uc:origin uc:Imported ;
+  uc:source <urn:unitycatalog:ef7a852c-ef8e-4b73-9614-f2857196e854:sources/07534036-87e3-4349-9513-f7a08e82c9ac> ;
+  uc:externalId "rules/test-accounts" ;
+  uc:sourceUpdateTime "2026-11-30T00:00:00.000Z"^^xsd:dateTime ;
+  uc:contentHash "451ac45583368a87c763c14b59bc172a958ec7ce29acab27d3b6dcdd6374aec2" ;
+  dcterms:created "2026-12-13T01:37:02.084Z"^^xsd:dateTime .
+<urn:unitycatalog:ef7a852c-ef8e-4b73-9614-f2857196e854:snippets/aab605e6-338a-4440-9f3d-3d1590303008> a uc:Snippet ;
+  skos:prefLabel "Amounts in cents" ;
+  dcterms:description "Every amount column holds integer cents. Divide the sum by 100 to report dollars, and never add an amount to a value that is already in dollars." ;
+  skos:inScheme <urn:unitycatalog:ef7a852c-ef8e-4b73-9614-f2857196e854:domains/finance> ;
+  dcterms:subject <urn:unitycatalog:ef7a852c-ef8e-4b73-9614-f2857196e854:tables/86422ca0-e686-4f05-823c-c96ce07df366> ;
+  uc:assetLink [ uc:asset <urn:unitycatalog:ef7a852c-ef8e-4b73-9614-f2857196e854:tables/86422ca0-e686-4f05-823c-c96ce07df366> ; uc:category uc:RelatedAssets ; uc:assetType uc:UcTable ; uc:columns () ] ;
+  dcterms:subject <urn:unitycatalog:ef7a852c-ef8e-4b73-9614-f2857196e854:tables/e9534b99-1200-4825-839e-dce7c6e2359a> ;
+  uc:assetLink [ uc:asset <urn:unitycatalog:ef7a852c-ef8e-4b73-9614-f2857196e854:tables/e9534b99-1200-4825-839e-dce7c6e2359a> ; uc:category uc:RelatedAssets ; uc:assetType uc:UcTable ; uc:columns () ] ;
+  dcterms:source <https://wiki.acme.example/data-quality/amounts-in-cents> ;
+  uc:assetLink [ uc:asset <https://wiki.acme.example/data-quality/amounts-in-cents> ; uc:category uc:SourceLink ; uc:assetType uc:ExternalUrl ; uc:displayName "Amounts in cents" ; uc:updateTime "2026-11-30T00:00:00.000Z"^^xsd:dateTime ; uc:columns () ] ;
+  uc:kind uc:DataQuality ;
+  uc:origin uc:Imported ;
+  uc:source <urn:unitycatalog:ef7a852c-ef8e-4b73-9614-f2857196e854:sources/07534036-87e3-4349-9513-f7a08e82c9ac> ;
+  uc:externalId "data-quality/amounts-in-cents" ;
+  uc:sourceUpdateTime "2026-11-30T00:00:00.000Z"^^xsd:dateTime ;
+  uc:contentHash "813f00e508fcd702f849ac4b405fdf08281f342d916cdada91becf174bed5023" ;
+  dcterms:created "2026-12-13T01:37:01.959Z"^^xsd:dateTime .
+<urn:unitycatalog:ef7a852c-ef8e-4b73-9614-f2857196e854:snippets/b5d1a67a-7c9b-444f-984d-995e95b0bc36> a uc:Snippet ;
+  a skos:Concept ;
+  skos:prefLabel "Active customer" ;
+  dcterms:description "A non-test customer with at least one `COMPLETED` order in the 90 days ending on the reporting date: `order_ts >= <date> - 89 days AND order_ts < <date> + 1 day`.\n\nA customer whose last order is older than that window is not active, even if the account is still open." ;
+  skos:inScheme <urn:unitycatalog:ef7a852c-ef8e-4b73-9614-f2857196e854:domains/finance> ;
+  skos:inScheme <urn:unitycatalog:ef7a852c-ef8e-4b73-9614-f2857196e854:domains/marketing> ;
+  dcterms:subject <urn:unitycatalog:ef7a852c-ef8e-4b73-9614-f2857196e854:tables/93e3f80a-c1ef-4488-96b9-172feb99b428> ;
+  uc:assetLink [ uc:asset <urn:unitycatalog:ef7a852c-ef8e-4b73-9614-f2857196e854:tables/93e3f80a-c1ef-4488-96b9-172feb99b428> ; uc:category uc:RelatedAssets ; uc:assetType uc:UcTable ; uc:columns () ] ;
+  dcterms:subject <urn:unitycatalog:ef7a852c-ef8e-4b73-9614-f2857196e854:tables/e9534b99-1200-4825-839e-dce7c6e2359a> ;
+  uc:assetLink [ uc:asset <urn:unitycatalog:ef7a852c-ef8e-4b73-9614-f2857196e854:tables/e9534b99-1200-4825-839e-dce7c6e2359a> ; uc:category uc:RelatedAssets ; uc:assetType uc:UcTable ; uc:columns () ] ;
+  dcterms:source <https://wiki.acme.example/glossary/active-customer> ;
+  uc:assetLink [ uc:asset <https://wiki.acme.example/glossary/active-customer> ; uc:category uc:SourceLink ; uc:assetType uc:ExternalUrl ; uc:displayName "Active customer" ; uc:updateTime "2026-11-30T00:00:00.000Z"^^xsd:dateTime ; uc:columns () ] ;
+  uc:kind uc:BusinessTerm ;
+  uc:origin uc:Imported ;
+  uc:source <urn:unitycatalog:ef7a852c-ef8e-4b73-9614-f2857196e854:sources/07534036-87e3-4349-9513-f7a08e82c9ac> ;
+  uc:externalId "glossary/active-customer" ;
+  uc:sourceUpdateTime "2026-11-30T00:00:00.000Z"^^xsd:dateTime ;
+  uc:contentHash "92a5e2ef23594afa5aab8e6872a282d3fc8bc2573e21384a6fe12b8c37a6310e" ;
+  dcterms:created "2026-12-13T01:37:01.990Z"^^xsd:dateTime .
+<urn:unitycatalog:ef7a852c-ef8e-4b73-9614-f2857196e854:snippets/bf497bf9-3fb0-4f8e-b4ee-e46aa5325351> a uc:Snippet ;
+  skos:prefLabel "Completed orders only" ;
+  dcterms:description "Cancelled and pending orders never count toward revenue. Apply this filter before any sum over `orders.amount`." ;
+  skos:inScheme <urn:unitycatalog:ef7a852c-ef8e-4b73-9614-f2857196e854:domains/finance> ;
+  dcterms:subject <urn:unitycatalog:ef7a852c-ef8e-4b73-9614-f2857196e854:tables/e9534b99-1200-4825-839e-dce7c6e2359a> ;
+  uc:assetLink [ uc:asset <urn:unitycatalog:ef7a852c-ef8e-4b73-9614-f2857196e854:tables/e9534b99-1200-4825-839e-dce7c6e2359a> ; uc:category uc:RelatedAssets ; uc:assetType uc:UcTable ; uc:columns () ] ;
+  dcterms:source <https://wiki.acme.example/rules/cancelled-orders> ;
+  uc:assetLink [ uc:asset <https://wiki.acme.example/rules/cancelled-orders> ; uc:category uc:SourceLink ; uc:assetType uc:ExternalUrl ; uc:displayName "Completed orders only" ; uc:updateTime "2026-11-30T00:00:00.000Z"^^xsd:dateTime ; uc:columns () ] ;
+  uc:sql [ uc:expression "status = 'COMPLETED'" ] ;
+  uc:kind uc:Filter ;
+  uc:origin uc:Imported ;
+  uc:source <urn:unitycatalog:ef7a852c-ef8e-4b73-9614-f2857196e854:sources/07534036-87e3-4349-9513-f7a08e82c9ac> ;
+  uc:externalId "rules/cancelled-orders" ;
+  uc:sourceUpdateTime "2026-11-30T00:00:00.000Z"^^xsd:dateTime ;
+  uc:contentHash "9a330010bfdcd69bc93e313413e9c2e46a450b86468613fffad38385d2d791d6" ;
+  dcterms:created "2026-12-13T01:37:02.079Z"^^xsd:dateTime .
+<urn:unitycatalog:ef7a852c-ef8e-4b73-9614-f2857196e854:snippets/cc76ab15-e245-4fae-a08d-46f7812af3b9> a uc:Snippet ;
+  skos:prefLabel "Customers table" ;
+  dcterms:description "One row per customer account. `country` is an ISO 3166-1 alpha-2 code.\n\nTest accounts are marked in this table; filter them out with the test accounts rule." ;
+  skos:inScheme <urn:unitycatalog:ef7a852c-ef8e-4b73-9614-f2857196e854:domains/finance> ;
+  skos:inScheme <urn:unitycatalog:ef7a852c-ef8e-4b73-9614-f2857196e854:domains/marketing> ;
+  dcterms:subject <urn:unitycatalog:ef7a852c-ef8e-4b73-9614-f2857196e854:tables/93e3f80a-c1ef-4488-96b9-172feb99b428> ;
+  uc:assetLink [ uc:asset <urn:unitycatalog:ef7a852c-ef8e-4b73-9614-f2857196e854:tables/93e3f80a-c1ef-4488-96b9-172feb99b428> ; uc:category uc:RelatedAssets ; uc:assetType uc:UcTable ; uc:columns () ] ;
+  dcterms:source <https://wiki.acme.example/table-semantics/customers> ;
+  uc:assetLink [ uc:asset <https://wiki.acme.example/table-semantics/customers> ; uc:category uc:SourceLink ; uc:assetType uc:ExternalUrl ; uc:displayName "Customers table" ; uc:updateTime "2026-11-30T00:00:00.000Z"^^xsd:dateTime ; uc:columns () ] ;
+  uc:kind uc:TableSemantics ;
+  uc:origin uc:Imported ;
+  uc:source <urn:unitycatalog:ef7a852c-ef8e-4b73-9614-f2857196e854:sources/07534036-87e3-4349-9513-f7a08e82c9ac> ;
+  uc:externalId "table-semantics/customers" ;
+  uc:sourceUpdateTime "2026-11-30T00:00:00.000Z"^^xsd:dateTime ;
+  uc:contentHash "7d4c1030452169523cc10ccb9c6156b753c36a5e493790fa52e0b2c122957c69" ;
+  dcterms:created "2026-12-13T01:37:02.089Z"^^xsd:dateTime .
+<urn:unitycatalog:ef7a852c-ef8e-4b73-9614-f2857196e854:snippets/dabf17e0-7ba0-45fe-b9b5-d8fc0c38674e> a uc:Snippet ;
+  a skos:Concept ;
+  skos:prefLabel "Customer segment" ;
+  dcterms:description "`segment` is `SMB`, `MID` or `ENT`, set at signup and never changed.\n\nBecause the value is fixed, a segment report can compare customers over time without re-classifying them." ;
+  skos:inScheme <urn:unitycatalog:ef7a852c-ef8e-4b73-9614-f2857196e854:domains/finance> ;
+  skos:inScheme <urn:unitycatalog:ef7a852c-ef8e-4b73-9614-f2857196e854:domains/marketing> ;
+  dcterms:subject <urn:unitycatalog:ef7a852c-ef8e-4b73-9614-f2857196e854:tables/93e3f80a-c1ef-4488-96b9-172feb99b428> ;
+  uc:assetLink [ uc:asset <urn:unitycatalog:ef7a852c-ef8e-4b73-9614-f2857196e854:tables/93e3f80a-c1ef-4488-96b9-172feb99b428> ; uc:category uc:RelatedAssets ; uc:assetType uc:UcTable ; uc:columns () ] ;
+  dcterms:source <https://wiki.acme.example/glossary/customer-segment> ;
+  uc:assetLink [ uc:asset <https://wiki.acme.example/glossary/customer-segment> ; uc:category uc:SourceLink ; uc:assetType uc:ExternalUrl ; uc:displayName "Customer segment" ; uc:updateTime "2026-11-30T00:00:00.000Z"^^xsd:dateTime ; uc:columns () ] ;
+  uc:kind uc:BusinessTerm ;
+  uc:origin uc:Imported ;
+  uc:source <urn:unitycatalog:ef7a852c-ef8e-4b73-9614-f2857196e854:sources/07534036-87e3-4349-9513-f7a08e82c9ac> ;
+  uc:externalId "glossary/customer-segment" ;
+  uc:sourceUpdateTime "2026-11-30T00:00:00.000Z"^^xsd:dateTime ;
+  uc:contentHash "3133716810738682f46f442f9450a5fb2c9b763bd8680d46944fffea4af5a053" ;
+  dcterms:created "2026-12-13T01:37:02.003Z"^^xsd:dateTime .
+<urn:unitycatalog:ef7a852c-ef8e-4b73-9614-f2857196e854:snippets/e89785c3-34a3-4698-8e11-a35a8ddb1b6a> a uc:Snippet ;
+  skos:prefLabel "Average order value" ;
+  dcterms:description "Net revenue divided by the number of `COMPLETED` orders from non-test customers in the same period.\n\nBoth halves use the same filters as net revenue, so a test account cannot raise the average." ;
+  skos:inScheme <urn:unitycatalog:ef7a852c-ef8e-4b73-9614-f2857196e854:domains/finance> ;
+  skos:inScheme <urn:unitycatalog:ef7a852c-ef8e-4b73-9614-f2857196e854:domains/marketing> ;
+  dcterms:subject <urn:unitycatalog:ef7a852c-ef8e-4b73-9614-f2857196e854:tables/93e3f80a-c1ef-4488-96b9-172feb99b428> ;
+  uc:assetLink [ uc:asset <urn:unitycatalog:ef7a852c-ef8e-4b73-9614-f2857196e854:tables/93e3f80a-c1ef-4488-96b9-172feb99b428> ; uc:category uc:RelatedAssets ; uc:assetType uc:UcTable ; uc:columns () ] ;
+  dcterms:subject <urn:unitycatalog:ef7a852c-ef8e-4b73-9614-f2857196e854:tables/e9534b99-1200-4825-839e-dce7c6e2359a> ;
+  uc:assetLink [ uc:asset <urn:unitycatalog:ef7a852c-ef8e-4b73-9614-f2857196e854:tables/e9534b99-1200-4825-839e-dce7c6e2359a> ; uc:category uc:RelatedAssets ; uc:assetType uc:UcTable ; uc:columns () ] ;
+  dcterms:source <https://wiki.acme.example/metrics/average-order-value> ;
+  uc:assetLink [ uc:asset <https://wiki.acme.example/metrics/average-order-value> ; uc:category uc:SourceLink ; uc:assetType uc:ExternalUrl ; uc:displayName "Average order value" ; uc:updateTime "2026-11-30T00:00:00.000Z"^^xsd:dateTime ; uc:columns () ] ;
+  uc:kind uc:MetricDefinition ;
+  uc:origin uc:Imported ;
+  uc:source <urn:unitycatalog:ef7a852c-ef8e-4b73-9614-f2857196e854:sources/07534036-87e3-4349-9513-f7a08e82c9ac> ;
+  uc:externalId "metrics/average-order-value" ;
+  uc:sourceUpdateTime "2026-11-30T00:00:00.000Z"^^xsd:dateTime ;
+  uc:contentHash "6f026c37c038850190fb134a3f36d60d00abb794038d325285e9ed69502b1b87" ;
+  dcterms:created "2026-12-13T01:37:02.050Z"^^xsd:dateTime .
+<urn:unitycatalog:ef7a852c-ef8e-4b73-9614-f2857196e854:snippets/f494aa79-0a2d-4fc0-96cc-34702406c97c> a uc:Snippet ;
+  skos:prefLabel "Orders to customers" ;
+  dcterms:description "`orders.customer_id = customers.customer_id`, `MANY_TO_ONE`. Many orders belong to one customer, so join the customer table only when a question needs its columns." ;
+  skos:inScheme <urn:unitycatalog:ef7a852c-ef8e-4b73-9614-f2857196e854:domains/finance> ;
+  skos:inScheme <urn:unitycatalog:ef7a852c-ef8e-4b73-9614-f2857196e854:domains/marketing> ;
+  dcterms:subject <urn:unitycatalog:ef7a852c-ef8e-4b73-9614-f2857196e854:tables/93e3f80a-c1ef-4488-96b9-172feb99b428> ;
+  uc:assetLink [ uc:asset <urn:unitycatalog:ef7a852c-ef8e-4b73-9614-f2857196e854:tables/93e3f80a-c1ef-4488-96b9-172feb99b428> ; uc:category uc:RelatedAssets ; uc:assetType uc:UcTable ; uc:columns () ] ;
+  dcterms:subject <urn:unitycatalog:ef7a852c-ef8e-4b73-9614-f2857196e854:tables/e9534b99-1200-4825-839e-dce7c6e2359a> ;
+  uc:assetLink [ uc:asset <urn:unitycatalog:ef7a852c-ef8e-4b73-9614-f2857196e854:tables/e9534b99-1200-4825-839e-dce7c6e2359a> ; uc:category uc:RelatedAssets ; uc:assetType uc:UcTable ; uc:columns () ] ;
+  dcterms:source <https://wiki.acme.example/joins/orders-to-customers> ;
+  uc:assetLink [ uc:asset <https://wiki.acme.example/joins/orders-to-customers> ; uc:category uc:SourceLink ; uc:assetType uc:ExternalUrl ; uc:displayName "Orders to customers" ; uc:updateTime "2026-11-30T00:00:00.000Z"^^xsd:dateTime ; uc:columns () ] ;
+  uc:join [ uc:left <urn:unitycatalog:ef7a852c-ef8e-4b73-9614-f2857196e854:tables/e9534b99-1200-4825-839e-dce7c6e2359a> ; uc:right <urn:unitycatalog:ef7a852c-ef8e-4b73-9614-f2857196e854:tables/93e3f80a-c1ef-4488-96b9-172feb99b428> ; uc:key _:j41253afcda2d86540983e3cb979b5c209266a314a230779c0458de14e9c896d1_0 ; uc:keys ( _:j41253afcda2d86540983e3cb979b5c209266a314a230779c0458de14e9c896d1_0 ) ; uc:cardinality uc:ManyToOne ] ;
+  uc:kind uc:JoinHint ;
+  uc:origin uc:Imported ;
+  uc:source <urn:unitycatalog:ef7a852c-ef8e-4b73-9614-f2857196e854:sources/07534036-87e3-4349-9513-f7a08e82c9ac> ;
+  uc:externalId "joins/orders-to-customers" ;
+  uc:sourceUpdateTime "2026-11-30T00:00:00.000Z"^^xsd:dateTime ;
+  uc:contentHash "cdb5d3031c5a9159c7bcf7c193aec4ea29ec8fbcbd06fcf3184552b474554a20" ;
+  dcterms:created "2026-12-13T01:37:02.031Z"^^xsd:dateTime .
+<urn:unitycatalog:ef7a852c-ef8e-4b73-9614-f2857196e854:pages/ab4604ed-1d78-45d8-8655-23a6675e78ef> a skos:Concept, uc:Page ;
+  skos:inScheme <urn:unitycatalog:ef7a852c-ef8e-4b73-9614-f2857196e854:domains/finance> ;
+  skos:prefLabel "Travel policy" ;
+  skos:scopeNote "Book flights through the travel desk and submit receipts within 30 days of the trip. Ask finance before booking a trip longer than two weeks." ;
+  uc:source <urn:unitycatalog:ef7a852c-ef8e-4b73-9614-f2857196e854:sources/07534036-87e3-4349-9513-f7a08e82c9ac> ;
+  uc:state uc:DraftState ;
+  dcterms:created "2026-12-13T01:37:02.095Z"^^xsd:dateTime ;
+  dcterms:modified "2026-12-13T01:37:02.095Z"^^xsd:dateTime .
+<urn:unitycatalog:ef7a852c-ef8e-4b73-9614-f2857196e854:pages/ab4604ed-1d78-45d8-8655-23a6675e78ef> dcterms:source <https://wiki.acme.example/handbook/travel-policy> .
+<urn:unitycatalog:ef7a852c-ef8e-4b73-9614-f2857196e854:pages/ab4604ed-1d78-45d8-8655-23a6675e78ef> uc:assetLink [ uc:asset <https://wiki.acme.example/handbook/travel-policy> ; uc:category uc:SourceLink ; uc:assetType uc:ExternalUrl ; uc:assetScopeId "ef7a852c-ef8e-4b73-9614-f2857196e854" ] .
+<urn:unitycatalog:ef7a852c-ef8e-4b73-9614-f2857196e854:tables/86422ca0-e686-4f05-823c-c96ce07df366> a uc:Table, dcat:Dataset ;
+  rdfs:label "acme.sales.refunds" ;
+  uc:fullName "acme.sales.refunds" .
+<urn:unitycatalog:ef7a852c-ef8e-4b73-9614-f2857196e854:tables/93e3f80a-c1ef-4488-96b9-172feb99b428> a uc:Table, dcat:Dataset ;
+  rdfs:label "acme.sales.customers" ;
+  uc:fullName "acme.sales.customers" .
+<urn:unitycatalog:ef7a852c-ef8e-4b73-9614-f2857196e854:tables/e9534b99-1200-4825-839e-dce7c6e2359a> a uc:Table, dcat:Dataset ;
+  rdfs:label "acme.sales.orders" ;
+  uc:fullName "acme.sales.orders" .
+_:j9b8b58fdf061a5874fa3accf7873641ec5f9e51515d4145c55fe4773ee265e23_0 uc:leftColumn "order_id" ; uc:rightColumn "order_id" .
+_:j41253afcda2d86540983e3cb979b5c209266a314a230779c0458de14e9c896d1_0 uc:leftColumn "customer_id" ; uc:rightColumn "customer_id" .
+[] a uc:ExportPage .
