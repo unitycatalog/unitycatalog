@@ -43,6 +43,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.condition.EnabledIfEnvironmentVariable;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
+import org.junit.jupiter.params.provider.EnumSource;
 
 /**
  * The rules every schema step keeps, so that {@code --upgrade-schema} can tell from the schema
@@ -72,9 +73,17 @@ import org.junit.jupiter.params.provider.CsvSource;
 @EnabledIfEnvironmentVariable(named = "UC_TEST_MIGRATION_CHECKS", matches = "true")
 public class MigrationStepRulesTest {
 
-  private static final Path STEPS = Path.of("server/src/main/resources/db/migration");
+  private static final Path RESOURCES = Path.of("server/src/main/resources");
 
-  private static final Path EFFECTS = Path.of("server/src/main/resources/schema-effects");
+  /** The folder of {@code track}'s steps, with a folder per database. */
+  private static Path steps(SchemaTrack track) {
+    return RESOURCES.resolve(track.stepsFolder());
+  }
+
+  /** The folder of {@code track}'s effect files, with a folder per database. */
+  private static Path effects(SchemaTrack track) {
+    return RESOURCES.resolve(track.effectsFolder());
+  }
 
   private static final Pattern STEP_FILE = Pattern.compile("V(\\d+)__\\w+\\.sql");
 
@@ -147,16 +156,17 @@ public class MigrationStepRulesTest {
    * UC_UPDATE_SCHEMA_EFFECTS=true} ({@code build/sbt updateSchemaDumps}) the test writes the files
    * instead.
    */
-  @Test
-  void eachStepHasItsEffectFile() throws IOException {
-    SchemaMigrator migrator = new SchemaMigrator(db.dataSource());
+  @ParameterizedTest
+  @EnumSource(SchemaTrack.class)
+  void eachStepHasItsEffectFile(SchemaTrack track) throws IOException {
+    SchemaMigrator migrator = new SchemaMigrator(db.dataSource(), track);
     DatabaseKind kind = DatabaseKind.of(db.dataSource());
-    Path folder = EFFECTS.resolve(kind.folder());
+    Path folder = effects(track).resolve(kind.folder());
     List<String> problems = new ArrayList<>();
     SchemaSnapshot before = SchemaSnapshot.NONE;
     for (String step : migrator.steps()) {
-      UpgradeTestUtils.migrateTo(db, step);
-      SchemaSnapshot after = SchemaSnapshot.of(db.dataSource());
+      UpgradeTestUtils.migrateTo(db, track, step);
+      SchemaSnapshot after = SchemaSnapshot.of(db.dataSource(), track);
       String expected = String.join("\n", before.changesTo(after)) + "\n";
       Path file = folder.resolve("V" + step + ".txt");
       if (WRITES_EFFECTS) {
@@ -169,7 +179,7 @@ public class MigrationStepRulesTest {
                 + expected);
       }
       // A step that shows no change cannot be told from one that did not run.
-      Optional<Path> sqlFile = stepFile(kind, step);
+      Optional<Path> sqlFile = stepFile(track, kind, step);
       if (before.equals(after)
           && (sqlFile.isEmpty() || !parse(Files.readString(sqlFile.get())).isEmpty())) {
         problems.add("step " + step + " changes nothing the schema snapshot shows");
@@ -183,20 +193,21 @@ public class MigrationStepRulesTest {
    * Each step after the first is one allowed statement, or none, as Flyway sends it to this
    * database.
    */
-  @Test
-  void eachStepIsOneAllowedStatement() throws IOException {
+  @ParameterizedTest
+  @EnumSource(SchemaTrack.class)
+  void eachStepIsOneAllowedStatement(SchemaTrack track) throws IOException {
     assumeFalse(WRITES_EFFECTS, "checks the effect files on the next test run");
     DatabaseKind kind = DatabaseKind.of(db.dataSource());
     List<String> problems = new ArrayList<>();
-    Map<String, List<String>> sentByStep = UpgradeTestUtils.sentStatements(db);
+    Map<String, List<String>> sentByStep = UpgradeTestUtils.sentStatements(db, track);
     String first = sentByStep.keySet().iterator().next();
-    SchemaMigrator migrator = new SchemaMigrator(db.dataSource());
+    SchemaMigrator migrator = new SchemaMigrator(db.dataSource(), track);
     String previous = null;
     for (Map.Entry<String, List<String>> entry : sentByStep.entrySet()) {
       String step = entry.getKey();
       SchemaSnapshot before = previous == null ? SchemaSnapshot.NONE : migrator.expected(previous);
       previous = step;
-      String stepLabel = stepFile(kind, step).map(Path::toString).orElse("step V" + step);
+      String stepLabel = stepFile(track, kind, step).map(Path::toString).orElse("step V" + step);
       List<String> sent = entry.getValue();
       if (!step.equals(first) && sent.size() > 1) {
         problems.add(
@@ -396,12 +407,13 @@ public class MigrationStepRulesTest {
   }
 
   /** Every step is a versioned SQL file, and exists for all three databases. */
-  @Test
-  void everyStepExistsForEveryDatabase() throws IOException {
+  @ParameterizedTest
+  @EnumSource(SchemaTrack.class)
+  void everyStepExistsForEveryDatabase(SchemaTrack track) throws IOException {
     Map<String, Set<String>> versions = new TreeMap<>();
     List<String> problems = new ArrayList<>();
     for (DatabaseKind kind : DatabaseKind.values()) {
-      try (Stream<Path> files = Files.list(STEPS.resolve(kind.folder()))) {
+      try (Stream<Path> files = Files.list(steps(track).resolve(kind.folder()))) {
         for (Path file : files.toList()) {
           Matcher name = STEP_FILE.matcher(file.getFileName().toString());
           if (name.matches()) {
@@ -426,12 +438,13 @@ public class MigrationStepRulesTest {
    * A step that changes a column (its effect file has a {@code -} and a {@code +} line for it)
    * widens its type and does not make it NOT NULL: rows already in the database would not fit.
    */
-  @Test
-  void typeChangesWiden() throws IOException {
+  @ParameterizedTest
+  @EnumSource(SchemaTrack.class)
+  void typeChangesWiden(SchemaTrack track) throws IOException {
     assumeFalse(WRITES_EFFECTS, "checks the effect files on the next test run");
     List<String> problems = new ArrayList<>();
     for (DatabaseKind kind : DatabaseKind.values()) {
-      try (Stream<Path> files = Files.list(EFFECTS.resolve(kind.folder()))) {
+      try (Stream<Path> files = Files.list(effects(track).resolve(kind.folder()))) {
         for (Path file : files.toList()) {
           for (String problem : narrowedColumns(kind, Files.readAllLines(file))) {
             problems.add(file + ": " + problem);
@@ -1294,8 +1307,9 @@ public class MigrationStepRulesTest {
   }
 
   /** The SQL file of step {@code version} for {@code kind}, if it is a SQL step. */
-  private static Optional<Path> stepFile(DatabaseKind kind, String version) throws IOException {
-    try (Stream<Path> files = Files.list(STEPS.resolve(kind.folder()))) {
+  private static Optional<Path> stepFile(SchemaTrack track, DatabaseKind kind, String version)
+      throws IOException {
+    try (Stream<Path> files = Files.list(steps(track).resolve(kind.folder()))) {
       return files
           .filter(f -> f.getFileName().toString().startsWith("V" + version + "__"))
           .findFirst();
