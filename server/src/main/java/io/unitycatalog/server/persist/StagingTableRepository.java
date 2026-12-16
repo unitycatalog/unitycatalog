@@ -3,9 +3,11 @@ package io.unitycatalog.server.persist;
 import io.unitycatalog.server.exception.BaseException;
 import io.unitycatalog.server.exception.ErrorCode;
 import io.unitycatalog.server.model.CreateStagingTable;
+import io.unitycatalog.server.model.SecurableType;
 import io.unitycatalog.server.model.StagingTableInfo;
 import io.unitycatalog.server.persist.dao.StagingTableDAO;
 import io.unitycatalog.server.persist.dao.TableInfoDAO;
+import io.unitycatalog.server.persist.model.DeletedResource;
 import io.unitycatalog.server.persist.utils.ExternalLocationUtils;
 import io.unitycatalog.server.persist.utils.RepositoryUtils;
 import io.unitycatalog.server.persist.utils.TransactionManager;
@@ -16,7 +18,9 @@ import io.unitycatalog.server.utils.NormalizedURL;
 import io.unitycatalog.server.utils.ServerProperties;
 import io.unitycatalog.server.utils.ValidationUtils;
 import java.sql.Connection;
+import java.util.ArrayList;
 import java.util.Date;
+import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.UUID;
@@ -245,6 +249,41 @@ public class StagingTableRepository {
               + storageLocation);
     }
     return stagingTableDAO;
+  }
+
+  /**
+   * Deletes the staging tables of a schema in the schema delete transaction. An uncommitted staging
+   * table's location gets a storage cleanup task, since the client may have written files there,
+   * and its id is returned so its grants are removed. A committed staging table only loses its row:
+   * its table is deleted with the schema, which cleans up the same location and grants.
+   *
+   * @param session the Hibernate session of the schema delete
+   * @param schemaId the id of the schema being deleted
+   * @return the uncommitted staging tables, as tables of the schema
+   */
+  List<DeletedResource> deleteStagingTables(Session session, UUID schemaId) {
+    List<DeletedResource> deleted = new ArrayList<>();
+    Query<StagingTableDAO> query =
+        session.createQuery(
+            "FROM StagingTableDAO WHERE schemaId = :schemaId", StagingTableDAO.class);
+    query.setParameter("schemaId", schemaId);
+    for (StagingTableDAO stagingTableDAO : query.list()) {
+      if (!stagingTableDAO.isStageCommitted()) {
+        repositories
+            .getStorageCleanupTaskRepository()
+            .create(
+                session,
+                ManagedResourceType.STAGING_TABLE,
+                stagingTableDAO.getId(),
+                stagingTableDAO.getName(),
+                stagingTableDAO.getStagingLocation());
+        deleted.add(
+            new DeletedResource(
+                SecurableType.TABLE, stagingTableDAO.getId().toString(), schemaId.toString()));
+      }
+      session.remove(stagingTableDAO);
+    }
+    return deleted;
   }
 
   /**

@@ -26,10 +26,12 @@ import io.unitycatalog.server.base.schema.SchemaOperations;
 import io.unitycatalog.server.base.table.BaseTableCRUDTest;
 import io.unitycatalog.server.base.table.TableOperations;
 import io.unitycatalog.server.exception.ErrorCode;
+import io.unitycatalog.server.persist.ManagedResourceType;
 import io.unitycatalog.server.persist.dao.CatalogInfoDAO;
 import io.unitycatalog.server.persist.dao.RegisteredModelInfoDAO;
 import io.unitycatalog.server.persist.dao.SchemaInfoDAO;
 import io.unitycatalog.server.persist.dao.StagingTableDAO;
+import io.unitycatalog.server.persist.dao.StorageCleanupTaskDAO;
 import io.unitycatalog.server.persist.dao.TableInfoDAO;
 import io.unitycatalog.server.persist.dao.VolumeInfoDAO;
 import io.unitycatalog.server.sdk.catalog.SdkCatalogOperations;
@@ -415,6 +417,65 @@ public class SdkTableCRUDTest extends BaseTableCRUDTest {
         .singleElement()
         .extracting(TableInfo::getColumns)
         .isEqualTo(columns);
+  }
+
+  /**
+   * Deleting a schema, or its catalog, removes the schema's staging tables. An uncommitted staging
+   * table's location is queued for storage cleanup; a committed one is cleaned up as its table.
+   */
+  @ParameterizedTest
+  @CsvSource({"false, false", "true, false", "true, true"})
+  public void testDeleteSchemaRemovesItsStagingTables(boolean force, boolean deleteCatalog)
+      throws Exception {
+    StagingTableInfo uncommitted =
+        localTablesApi.createStagingTable(
+            new CreateStagingTable()
+                .catalogName(TestUtils.CATALOG_NAME)
+                .schemaName(TestUtils.SCHEMA_NAME)
+                .name("uncommitted"));
+    // A committed table blocks a delete without force, so only the force cases commit one.
+    Optional<StagingTableInfo> committed = Optional.empty();
+    if (force) {
+      StagingTableInfo staging =
+          localTablesApi.createStagingTable(
+              new CreateStagingTable()
+                  .catalogName(TestUtils.CATALOG_NAME)
+                  .schemaName(TestUtils.SCHEMA_NAME)
+                  .name("committed"));
+      localTablesApi.createTable(
+          new CreateTable()
+              .name("committed")
+              .catalogName(TestUtils.CATALOG_NAME)
+              .schemaName(TestUtils.SCHEMA_NAME)
+              .columns(columns)
+              .tableType(TableType.MANAGED)
+              .dataSourceFormat(DataSourceFormat.DELTA)
+              .storageLocation(staging.getStagingLocation())
+              .properties(Map.of(TableProperties.UC_TABLE_ID, staging.getId())));
+      committed = Optional.of(staging);
+    }
+
+    if (deleteCatalog) {
+      catalogOperations.deleteCatalog(TestUtils.CATALOG_NAME, Optional.of(force));
+    } else {
+      schemaOperations.deleteSchema(TestUtils.SCHEMA_FULL_NAME, Optional.of(force));
+    }
+
+    assertThat(getStagingTable(uncommitted.getId())).isNull();
+    StorageCleanupTaskDAO task = getCleanupTask(uncommitted.getId());
+    assertThat(task.getResourceType()).isEqualTo(ManagedResourceType.STAGING_TABLE);
+    assertThat(task.getStorageLocation()).isEqualTo(uncommitted.getStagingLocation());
+    if (committed.isPresent()) {
+      assertThat(getStagingTable(committed.get().getId())).isNull();
+      assertThat(getCleanupTask(committed.get().getId()).getResourceType())
+          .isEqualTo(ManagedResourceType.TABLE);
+    }
+  }
+
+  private StorageCleanupTaskDAO getCleanupTask(String resourceId) {
+    try (Session session = hibernateConfigurator.getSessionFactory().openSession()) {
+      return session.get(StorageCleanupTaskDAO.class, UUID.fromString(resourceId));
+    }
   }
 
   /**
