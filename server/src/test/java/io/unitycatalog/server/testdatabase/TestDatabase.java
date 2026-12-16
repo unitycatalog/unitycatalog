@@ -162,8 +162,9 @@ public final class TestDatabase implements AutoCloseable {
           case POSTGRES_18 ->
               "SELECT COUNT(*) FROM pg_stat_activity"
                   + " WHERE datname = current_database() AND wait_event_type = 'Lock'";
-          case MYSQL_8 ->
-              "SELECT COUNT(*) FROM information_schema.innodb_trx WHERE trx_state = 'LOCK WAIT'";
+          // Not information_schema.innodb_trx: it is cached for up to 100 ms, so a poll right
+          // after a release can still report the previous wait.
+          case MYSQL_8 -> "SELECT COUNT(*) FROM performance_schema.data_lock_waits";
         };
     try (Connection connection = DriverManager.getConnection(url, user, password);
         Statement statement = connection.createStatement();

@@ -8,6 +8,7 @@ import io.unitycatalog.cli.utils.CliUtils;
 import io.unitycatalog.client.ApiClient;
 import io.unitycatalog.client.ApiException;
 import java.net.URI;
+import java.net.http.HttpClient;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
@@ -251,9 +252,20 @@ public class UnityCatalogCli {
     return "";
   }
 
+  // On plain http, HTTP/1.1 skips the JDK's h2c upgrade, which intermittently corrupts large
+  // responses; https still negotiates HTTP/2.
+  private static HttpClient.Builder httpClientBuilder(String baseUri) {
+    HttpClient.Builder builder = HttpClient.newBuilder();
+    return "http".equalsIgnoreCase(URI.create(baseUri).getScheme())
+        ? builder.version(HttpClient.Version.HTTP_1_1)
+        : builder;
+  }
+
   private static ApiClient getApiClient(CommandLine cmd) {
     ApiClient apiClient = new ApiClient();
-    apiClient.updateBaseUri(getBaseUri(cmd, UC_BASE_PATH));
+    String baseUri = getBaseUri(cmd, UC_BASE_PATH);
+    apiClient.setHttpClientBuilder(httpClientBuilder(baseUri));
+    apiClient.updateBaseUri(baseUri);
     String customAuthToken = loadProperty(CliUtils.AUTH_TOKEN, cmd);
     if (!customAuthToken.isEmpty()) {
       apiClient.setRequestInterceptor(
@@ -266,7 +278,9 @@ public class UnityCatalogCli {
 
   private static io.unitycatalog.control.ApiClient getControlClient(CommandLine cmd) {
     io.unitycatalog.control.ApiClient controlClient = new io.unitycatalog.control.ApiClient();
-    controlClient.updateBaseUri(getBaseUri(cmd, CONTROL_BASE_PATH));
+    String baseUri = getBaseUri(cmd, CONTROL_BASE_PATH);
+    controlClient.setHttpClientBuilder(httpClientBuilder(baseUri));
+    controlClient.updateBaseUri(baseUri);
     String customAuthToken = loadProperty(CliUtils.AUTH_TOKEN, cmd);
     if (!customAuthToken.isEmpty()) {
       controlClient.setRequestInterceptor(

@@ -8,6 +8,7 @@ import io.unitycatalog.client.internal.RetryingApiClient;
 import io.unitycatalog.client.retry.JitterDelayRetryPolicy;
 import io.unitycatalog.client.retry.RetryPolicy;
 import java.net.URI;
+import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.util.LinkedHashMap;
 import java.util.Map;
@@ -184,6 +185,10 @@ public class ApiClientBuilder {
     ObjectMapper mapper = apiClient.getObjectMapper();
     mapper.registerModule(new DeltaDataTypeModule());
     apiClient.setObjectMapper(mapper);
+    // Plain http would use the JDK's h2c upgrade, which intermittently corrupts large responses.
+    if ("http".equalsIgnoreCase(uri.getScheme())) {
+      apiClient.setHttpClientBuilder(HttpClient.newBuilder().version(HttpClient.Version.HTTP_1_1));
+    }
     apiClient.setScheme(uri.getScheme());
     apiClient.setHost(uri.getHost());
     apiClient.setPort(uri.getPort());

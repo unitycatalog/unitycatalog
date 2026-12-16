@@ -84,7 +84,12 @@ public class ObservabilityEndpointsIntegrationTest extends DeltaBaseTableCRUDTes
     HttpResponse<String> apiRoot = sendRawGet(serverConfig, "/");
     assertThat(apiRoot.statusCode()).isEqualTo(200);
     assertThat(apiRoot.body()).contains("Hello, Unity Catalog!");
+    // The root request's metric is recorded after its response is sent; wait for it to land.
     List<String> before = httpRequestMetrics();
+    for (int i = 0; i < 200 && before.stream().noneMatch(l -> l.contains("method=\"GET\"")); i++) {
+      Thread.sleep(50);
+      before = httpRequestMetrics();
+    }
     assertThat(before).isNotEmpty();
 
     // The synchronous startup probe has already checked the H2 database.
