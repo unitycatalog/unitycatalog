@@ -42,6 +42,7 @@ import java.util.Optional;
 import java.util.stream.IntStream;
 import org.apache.hadoop.conf.Configuration;
 import org.apache.hadoop.fs.FileSystem;
+import org.apache.hadoop.fs.Path;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -110,7 +111,7 @@ public class DeltaKernelUtils {
         // commit() throws on failure, so no explicit version check is needed.
         commitResult =
             TableManager.buildCreateTableTransaction(
-                    substituteSchemeForS3(tablePath), tableSchema, ENGINE_INFO)
+                    toKernelPath(tablePath), tableSchema, ENGINE_INFO)
                 .build(engine)
                 .commit(engine, CloseableIterable.emptyIterable() /* dataActions */);
         LOGGER.info(
@@ -149,6 +150,16 @@ public class DeltaKernelUtils {
 
   public static String substituteSchemeForS3(String tablePath) {
     return tablePath.replace("s3://", "s3a://");
+  }
+
+  /**
+   * Converts a storage location URI, as Unity Catalog stores it, to the path Delta Kernel takes.
+   * Kernel parses a path string as a Hadoop path, which does not decode it, so a location such as
+   * {@code file:///tmp/sales%20data} must be passed decoded or the log lands in a directory named
+   * {@code sales%20data}.
+   */
+  public static String toKernelPath(String storageLocation) {
+    return substituteSchemeForS3(new Path(URI.create(storageLocation)).toString());
   }
 
   public static Engine getEngine(URI tablePathUri, TemporaryCredentials temporaryCredentials) {
@@ -277,7 +288,7 @@ public class DeltaKernelUtils {
   public static Snapshot loadLatestSnapshot(
       Engine engine, TableInfo table, String serverUrl, String authToken) {
     if (!isCatalogManaged(table)) {
-      return Table.forPath(engine, substituteSchemeForS3(table.getStorageLocation()))
+      return Table.forPath(engine, toKernelPath(table.getStorageLocation()))
           .getLatestSnapshot(engine);
     }
     // Unity Catalog takes the table's own s3:// URI; fs.s3.impl serves it.

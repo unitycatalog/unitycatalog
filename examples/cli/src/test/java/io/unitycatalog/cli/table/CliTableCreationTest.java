@@ -66,6 +66,7 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.EnumSource;
 
 public class CliTableCreationTest extends BaseServerTest {
@@ -605,6 +606,38 @@ public class CliTableCreationTest extends BaseServerTest {
     assertThat(created.getStorageLocation()).isEqualTo(expectedUri);
     assertThat(tableOperations.getTable(TABLE_FULL_NAME).getStorageLocation())
         .isEqualTo(expectedUri);
+  }
+
+  @ParameterizedTest
+  @CsvSource({"sales data, false", "sales data, true", "100% sales, false"})
+  public void testDeltaTableWithSpecialCharactersInLocalPathWritesAtRegisteredLocation(
+      String dirName, boolean asEncodedUri) throws IOException, ApiException {
+    Path tableDir = testDirectoryRoot.resolve(dirName);
+    String location = asEncodedUri ? tableDir.toUri().toString() : tableDir.toString();
+
+    TableInfo created =
+        tableOperations.execute(
+            TableInfo.class,
+            "create",
+            List.of(
+                "--full_name",
+                TABLE_FULL_NAME,
+                "--columns",
+                "id INT, name STRING",
+                "--storage_location",
+                location,
+                "--format",
+                "DELTA"));
+    tableOperations.writeTable(TABLE_FULL_NAME);
+
+    assertThat(Paths.get(URI.create(created.getStorageLocation()))).isEqualTo(tableDir);
+    assertThat(tableDir.resolve("_delta_log").resolve("00000000000000000001.json")).isRegularFile();
+    assertThat(listFileNames(tableDir)).anyMatch(name -> name.endsWith(".parquet"));
+    // Nothing was written to a sibling named after the encoded location, such as sales%20data.
+    String encodedName = Paths.get(tableDir.toUri().getRawPath()).getFileName().toString();
+    assertThat(encodedName).isNotEqualTo(dirName);
+    assertThat(testDirectoryRoot.resolve(encodedName)).doesNotExist();
+    assertThat(readTableRowCount(TABLE_FULL_NAME)).isEqualTo(15);
   }
 
   @Test
