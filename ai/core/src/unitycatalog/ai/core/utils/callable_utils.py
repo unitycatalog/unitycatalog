@@ -1323,18 +1323,20 @@ def _parse_routine_definition(routine_definition: str) -> str:
     return "\n".join(normalized_lines)
 
 
-def _signature_imports(sources: list[str]) -> str:
+def _signature_imports(annotations: list[str], defaults: list[str]) -> str:
     """
-    Returns the import statements that the annotations and defaults of a signature need.
+    Returns the import statements that the annotations and defaults of a signature need. Only
+    the annotations can need the package's `Variant`, so a default's text does not add it.
     """
-    source_text = " ".join(sources)
+    annotation_text = " ".join(annotations)
+    source_text = " ".join([*annotations, *defaults])
     stdlib_imports = []
     if "datetime." in source_text:
         stdlib_imports.append("import datetime")
     if "Decimal" in source_text:
         stdlib_imports.append("from decimal import Decimal")
     package_imports = []
-    if re.search(r"\bVariant\b", source_text):
+    if re.search(r"\bVariant\b", annotation_text):
         package_imports.append("from unitycatalog.ai.core.types import Variant")
     groups = ["\n".join(group) for group in (stdlib_imports, package_imports) if group]
     return "\n\n".join(groups) + "\n" if groups else ""
@@ -1356,16 +1358,16 @@ def _signature_defaults(
 
     try:
         values = process_function_parameter_defaults(function_info)
-    except TypeError:
-        # A default that cannot be read, such as an unhashable MAP key, makes execution fail too.
+        defaults = [
+            _default_source(param, param_type, values[param.name])
+            if param.parameter_default is not None
+            and is_literal_default(param.parameter_default, values[param.name])
+            else None
+            for param, param_type in zip(params, param_types, strict=True)
+        ]
+    except (TypeError, RecursionError, MemoryError):
+        # An unreadable or unrenderable default, such as an unhashable MAP key, gives no default.
         return [None] * len(params)
-    defaults = [
-        _default_source(param, param_type, values[param.name])
-        if param.parameter_default is not None
-        and is_literal_default(param.parameter_default, values[param.name])
-        else None
-        for param, param_type in zip(params, param_types, strict=True)
-    ]
     last_required = max((i for i, default in enumerate(defaults) if default is None), default=0)
     return [None] * last_required + defaults[last_required:]
 
@@ -1455,7 +1457,7 @@ def dynamically_construct_python_function(
     ]
     return_type = _parse_sql_data_type(function_info.full_data_type)
     function_head = f"{function_info.name}({', '.join(param_names)}) -> {return_type}"
-    func_def = _signature_imports([*param_types, return_type, *filter(None, defaults)])
+    func_def = _signature_imports([*param_types, return_type], [*filter(None, defaults)])
     if func_def:
         func_def += "\n\n"
     func_def += f"def {function_head}:\n"

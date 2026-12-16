@@ -2350,6 +2350,14 @@ _DECIMAL_AMT_FIELD = {"name": "amt", "type": "decimal(10,2)", "nullable": False,
             ],
             {"st": {"amt": Decimal("1")}, "sts": [{"amt": Decimal("1.5")}]},
         ),
+        ([("s", "string", ColumnTypeName.STRING, "'Variant'")], {"s": "Variant"}),
+        (
+            [
+                ("xs", "array<int>", ColumnTypeName.ARRAY, "[" * 2000 + "]" * 2000),
+                ("n", "int", ColumnTypeName.INT, "2"),
+            ],
+            {"xs": EMPTY, "n": EMPTY},
+        ),
     ],
 )
 def test_get_function_as_callable_keeps_literal_parameter_defaults(params, expected_defaults):
@@ -2385,8 +2393,11 @@ def test_get_function_as_callable_keeps_literal_parameter_defaults(params, expec
     )
 
     fetched = client.get_function_as_callable("catalog.schema.test", register_function=False)
+    source = client.get_function_source("catalog.schema.test")
+    # No parameter is a VARIANT, so the source loads where unitycatalog-ai is not installed.
+    assert "unitycatalog" not in source
     standalone = {}
-    exec(compile(client.get_function_source("catalog.schema.test"), "<source>", "exec"), standalone)
+    exec(compile(source, "<source>", "exec"), standalone)
     required = {name: name for name, default in expected_defaults.items() if default is EMPTY}
     expected_locals = {
         name: required.get(name, default) for name, default in expected_defaults.items()
