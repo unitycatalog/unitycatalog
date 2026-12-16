@@ -153,13 +153,25 @@ public class DeltaKernelUtils {
   }
 
   /**
-   * Converts a storage location URI, as Unity Catalog stores it, to the path Delta Kernel takes.
-   * Kernel parses a path string as a Hadoop path, which does not decode it, so a location such as
-   * {@code file:///tmp/sales%20data} must be passed decoded or the log lands in a directory named
-   * {@code sales%20data}.
+   * Converts a storage location URI to the path Delta Kernel takes, mapping S3 to {@code s3a}.
+   *
+   * @param storageLocation the stored location URI
+   * @return the Hadoop path used by Kernel
    */
   public static String toKernelPath(String storageLocation) {
-    return substituteSchemeForS3(new Path(URI.create(storageLocation)).toString());
+    return substituteSchemeForS3(decodeLocalFileUri(storageLocation));
+  }
+
+  /**
+   * Decodes a local file URI for Hadoop, leaving other URIs unchanged. Hadoop otherwise treats URI
+   * escapes as literal path characters.
+   *
+   * @param location the location URI
+   * @return the decoded local path or the unchanged URI
+   */
+  static String decodeLocalFileUri(String location) {
+    URI uri = URI.create(location);
+    return "file".equalsIgnoreCase(uri.getScheme()) ? new Path(uri).toString() : location;
   }
 
   public static Engine getEngine(URI tablePathUri, TemporaryCredentials temporaryCredentials) {

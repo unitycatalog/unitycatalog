@@ -153,7 +153,7 @@ public class DeltaKernelWriteUtils {
             .getParquetHandler()
             .writeParquetFiles(
                 // The target directory is a URI; the default handler reads it as a Hadoop path.
-                DeltaKernelUtils.toKernelPath(writeContext.getTargetDirectory()),
+                DeltaKernelUtils.decodeLocalFileUri(writeContext.getTargetDirectory()),
                 physicalData,
                 writeContext.getStatisticsColumns());
     // Now convert the data file status to data actions that needs to be written to the Delta
