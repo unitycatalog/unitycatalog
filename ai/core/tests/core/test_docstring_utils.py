@@ -477,6 +477,22 @@ def test_parse_docstring_rst_missing_description():
                 returns="The value.",
             ),
         ),
+        (
+            # Field-like lines in an indented block of the description stay description.
+            """
+            Render this template::
+
+                :param example: Example value.
+
+            Args:
+                text: Template text.
+            """,
+            DocstringInfo(
+                description="Render this template:: :param example: Example value.",
+                params={"text": "Template text."},
+                returns=None,
+            ),
+        ),
     ],
 )
 def test_parse_docstring_rst_field_boundaries(docstring, expected):

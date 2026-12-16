@@ -64,6 +64,8 @@ def _split_docstring_sections(docstring: str) -> dict[str, list[str]]:
     current_section: Optional[str] = "description"
     in_google_section = False
     field_indent: Optional[int] = None
+    # Indentation of the docstring body, as `inspect.cleandoc` computes it.
+    base_indent = min((len(x) - len(x.lstrip()) for x in lines[1:] if x.strip()), default=0)
     section_titles = {"Args:": "args", "Arguments:": "args", "Returns:": "returns"}
 
     for line in lines:
@@ -89,6 +91,10 @@ def _split_docstring_sections(docstring: str) -> dict[str, list[str]]:
         is_field = _RST_FIELD_PATTERN.match(stripped_line) is not None
         if field_indent is not None and stripped_line and indent <= field_indent and not is_field:
             current_section, field_indent = "description", None
+        if field_indent is None and indent > base_indent:
+            # An indented block in the description, such as a literal block, holds no fields.
+            sections["description"].append(line)
+            continue
 
         if param_match := _RST_PARAM_PATTERN.match(stripped_line):
             current_section, field_indent = "args", indent
