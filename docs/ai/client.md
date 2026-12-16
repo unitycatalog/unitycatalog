@@ -138,7 +138,7 @@ and the existing schema's metadata will be returned.
 In order to make a Python callable recognizable to the Unity Catalog functions data model, there are a few requirements that need to be met in the authoring of your functions:
 
 1. The function must use type hints in both the signature and the return of the function.
-2. A Google-style docstring must be used. A description of the function is required and descriptions of the parameters are strongly recommended for proper use by GenAI agents.
+2. A Google-style or reStructuredText (reST) field-list docstring must be used. A description of the function is required and descriptions of the parameters are strongly recommended for proper use by GenAI agents.
 3. Dependent libraries must be imported within the body of the function. Imports outside of the function will not be resolvable when executing otherwise.
 4. The function you register must be a regular `def`. An `async def` function, or a `functools.wraps` wrapper around an `async def`, is rejected when you create it. This rule is about the function you register, not the client. The async client methods such as `create_python_function_async` still take a regular `def`.
 
@@ -364,7 +364,7 @@ client = DatabricksFunctionClient()
 
 - **Type Annotations**: When creating functions from Python code, all parameters and return types must have type annotations.
 - **Supported Types**: Not all Python types are supported in SQL. Refer to the [Python to SQL Compatibility Matrix](usage.md#python-to-sql-compatibility-matrix) for supported types.
-- **Docstrings**: Use Google-style docstrings to provide metadata for functions. This enhances function discoverability and usability in GenAI applications.
+- **Docstrings**: Use Google-style or reST field-list docstrings to provide metadata for functions. This enhances function discoverability and usability in GenAI applications.
 
 ---
 
@@ -382,7 +382,7 @@ parsing the contents of your function definition and extracting the relevant inf
 - **type hints in collections**: If you are using a collection (`tuple`, `list`, or `dict`), all internal types **must be defined**. Generic collections are not permitted.
 - **generics**: the `Any` type is not supported. All types must be concrete.
 - **defaults**: Default values that are defined in your function signature will be extracted as UC function `DEFAULT` entries in your function. Ensure that the default values are valid for your function and that your type hints are correct (using `Optional[<type>]`).
-- **docstring formatting**: In order for relevant information to be extracted from the docstring, the syntax of your docstring must match the [Google Docstring](https://sphinxcontrib-napoleon.readthedocs.io/en/latest/example_google.html) conventions. `reST`, `Epytext` and `Numpydoc` style docstrings are **not supported**.
+- **docstring formatting**: In order for relevant information to be extracted from the docstring, the syntax of your docstring must match the [Google Docstring](https://sphinxcontrib-napoleon.readthedocs.io/en/latest/example_google.html) conventions or use reST field lists. From reST fields, `:param`, `:parameter`, `:arg`, `:argument`, `:key` and `:keyword` are read as parameter descriptions and `:returns:` or `:return:` as the return description; `:type`, `:rtype:`, `:raises` and other fields are ignored. `Epytext` and `Numpydoc` style docstrings are **not supported**.
 - **external dependencies**: There is limited library support within the function execution environment. The list of supported available libraries [can be seen here](https://docs.databricks.com/en/sql/language-manual/sql-ref-syntax-ddl-create-sql-function.html#supported-libraries-in-python-udfs) and is subject to change over time.
 - **overwriting functions**: To replace an existing function, specify the argument `replace=True` when calling `create_python_function`.
 

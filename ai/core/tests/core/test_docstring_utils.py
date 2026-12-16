@@ -397,3 +397,87 @@ def test_parse_docstring_rst_missing_description():
     """
     with pytest.raises(ValueError, match="Function description is missing"):
         parse_docstring(docstring)
+
+
+@pytest.mark.parametrize(
+    ("docstring", "expected"),
+    [
+        (
+            # A field-like line inside a Google section stays part of the description.
+            """
+            Repeat a word.
+
+            Args:
+                word: The word. Example usage:
+                    :rtype: int
+                count: Number of repetitions.
+
+            Returns:
+                The repeated word.
+            """,
+            DocstringInfo(
+                description="Repeat a word.",
+                params={
+                    "word": "The word. Example usage: :rtype: int",
+                    "count": "Number of repetitions.",
+                },
+                returns="The repeated word.",
+            ),
+        ),
+        (
+            # Text after a metadata field and its indented body is kept.
+            """
+            Double a value.
+
+            :type x: int or
+                float
+
+            Only positive inputs are supported.
+
+            :param x: Input value.
+            :rtype: int
+
+            Results are cached.
+            """,
+            DocstringInfo(
+                description=(
+                    "Double a value. Only positive inputs are supported. Results are cached."
+                ),
+                params={"x": "Input value."},
+                returns=None,
+            ),
+        ),
+        (
+            # Other fields inside a field list are skipped.
+            """
+            Echo a mode.
+
+            :keyword mode: The mode.
+            :kwtype mode: str
+            :meta private:
+            """,
+            DocstringInfo(description="Echo a mode.", params={"mode": "The mode."}, returns=None),
+        ),
+        (
+            """
+            Compute a value.
+
+            :parameter a: First.
+            :arg b: Second.
+            :argument c: Third.
+            :key d: Fourth.
+            :raise: Whenever.
+            :except KeyError: Sometimes.
+            :exception ValueError: Rarely.
+            :returns: The value.
+            """,
+            DocstringInfo(
+                description="Compute a value.",
+                params={"a": "First.", "b": "Second.", "c": "Third.", "d": "Fourth."},
+                returns="The value.",
+            ),
+        ),
+    ],
+)
+def test_parse_docstring_rst_field_boundaries(docstring, expected):
+    assert parse_docstring(docstring) == expected

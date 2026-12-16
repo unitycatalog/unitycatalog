@@ -10,8 +10,9 @@ _RST_PARAM_PATTERN = re.compile(
 )
 _RST_RETURN_PATTERN = re.compile(r"^:returns?:(.*)$")
 _RST_IGNORED_DIRECTIVE_PATTERN = re.compile(
-    r"^:(?:type\s+[^:]+|rtype|raises?(?:\s+[^:]+)?|except(?:ion)?(?:\s+[^:]+)?):"
+    r"^:(?:type\s+[^:\s][^:]*|rtype|raises?(?:\s+[^:\s][^:]*)?|except(?:ion)?(?:\s+[^:\s][^:]*)?):"
 )
+_RST_FIELD_PATTERN = re.compile(r"^:[^:\s`][^:`]*:(?:\s|$)")
 
 
 @dataclass
@@ -61,6 +62,8 @@ def _split_docstring_sections(docstring: str) -> dict[str, list[str]]:
     lines = docstring.strip().splitlines()
     sections: dict[str, list[str]] = {"description": [], "args": [], "returns": []}
     current_section: Optional[str] = "description"
+    in_google_section = False
+    field_indent: Optional[int] = None
     section_titles = {"Args:": "args", "Arguments:": "args", "Returns:": "returns"}
 
     for line in lines:
@@ -75,11 +78,21 @@ def _split_docstring_sections(docstring: str) -> dict[str, list[str]]:
                 matched_section = True
                 break
         if matched_section:
+            in_google_section = True
+            continue
+        if in_google_section:
+            sections[current_section].append(line)
             continue
 
+        # A field ends at a line indented no deeper than it; later text is description.
+        indent = len(line) - len(line.lstrip())
+        is_field = _RST_FIELD_PATTERN.match(stripped_line) is not None
+        if field_indent is not None and stripped_line and indent <= field_indent and not is_field:
+            current_section, field_indent = "description", None
+
         if param_match := _RST_PARAM_PATTERN.match(stripped_line):
-            current_section = "args"
-            leading_ws = line[: len(line) - len(line.lstrip())]
+            current_section, field_indent = "args", indent
+            leading_ws = line[:indent]
             param_name = param_match.group(1).split()[-1]
             desc = param_match.group(2).strip()
             formatted = (
@@ -89,14 +102,17 @@ def _split_docstring_sections(docstring: str) -> dict[str, list[str]]:
             continue
 
         if return_match := _RST_RETURN_PATTERN.match(stripped_line):
-            current_section = "returns"
+            current_section, field_indent = "returns", indent
             content = return_match.group(1).strip()
             if content:
                 sections["returns"].append(content)
             continue
 
-        if _RST_IGNORED_DIRECTIVE_PATTERN.match(stripped_line):
-            current_section = None
+        # Skip metadata fields, and any other field inside a field list, with their bodies.
+        if _RST_IGNORED_DIRECTIVE_PATTERN.match(stripped_line) or (
+            field_indent is not None and is_field
+        ):
+            current_section, field_indent = None, indent
             continue
 
         if current_section is not None:
