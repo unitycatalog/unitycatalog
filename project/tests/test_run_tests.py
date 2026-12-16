@@ -6,9 +6,11 @@ import importlib.util
 import io
 import os
 import re
+import signal
 import subprocess
 import sys
 import tempfile
+import threading
 from pathlib import Path
 from xml.etree import ElementTree
 
@@ -133,6 +135,55 @@ def check_conf_stamps(run_tests) -> None:
     assert before[files[2]] != after[files[2]], f"editing {files[2]} did not change its stamp"
 
 
+def check_stop_process_group(run_tests) -> None:
+    # Like a test JVM that outlives sbt: the leader exits on SIGTERM, while another member of the
+    # same process group ignores SIGTERM. Both are direct children so this test owns reaping the
+    # member instead of relying on the host init or subreaper.
+    leader_code = "import os, time; os.setpgid(0, 0); print('ready', flush=True); time.sleep(60)"
+    member_code = (
+        "import os, signal, sys, time\n"
+        "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+        "os.setpgid(0, int(sys.argv[1]))\n"
+        "print('ready', flush=True)\n"
+        "time.sleep(60)\n")
+    saved = getattr(run_tests, "TERM_TIMEOUT_SECONDS", None)
+    proc = subprocess.Popen([sys.executable, "-c", leader_code],
+                            stdout=subprocess.PIPE, text=True)
+    member = None
+    reaper = None
+    try:
+        assert proc.stdout.readline() == "ready\n", "the leader did not start"
+        member = subprocess.Popen([sys.executable, "-c", member_code, str(proc.pid)],
+                                  stdout=subprocess.PIPE, text=True)
+        assert member.stdout.readline() == "ready\n", "the group member did not join"
+        reaper = threading.Thread(target=member.wait, daemon=True)
+        reaper.start()
+        run_tests.TERM_TIMEOUT_SECONDS = 0.2
+        run_tests.stop_process_group(proc)
+        reaper.join(timeout=1)
+        assert proc.returncode == -signal.SIGTERM, f"leader exit code {proc.returncode}"
+        assert member.returncode == -signal.SIGKILL, f"member exit code {member.returncode}"
+        try:
+            os.kill(member.pid, 0)
+        except ProcessLookupError:
+            pass
+        else:
+            raise AssertionError(f"member {member.pid} outlived stop_process_group()")
+    finally:
+        run_tests.TERM_TIMEOUT_SECONDS = saved
+        with contextlib.suppress(ProcessLookupError, PermissionError):
+            os.killpg(proc.pid, signal.SIGKILL)
+        if member is not None:
+            with contextlib.suppress(ProcessLookupError, PermissionError):
+                os.kill(member.pid, signal.SIGKILL)
+            member.wait()
+            member.stdout.close()
+        if reaper is not None:
+            reaper.join(timeout=1)
+        proc.wait()
+        proc.stdout.close()
+
+
 def check_concurrency_limit() -> None:
     command = [str(UC_ROOT / "build" / "sbt"), "-no-colors", "-batch",
                "show Global / concurrentRestrictions"]
@@ -187,6 +238,7 @@ def main() -> None:
     check_durations_file(run_tests)
     check_cgroup_memory(run_tests)
     check_conf_stamps(run_tests)
+    check_stop_process_group(run_tests)
     check_concurrency_limit()
     check_parallel_run()
     print("PASS: dev/run-tests.py validates its arguments and runs client/test in 2 test JVMs")
