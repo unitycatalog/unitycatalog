@@ -160,7 +160,9 @@ spec:
       {{- end }}
       {{- /* The server does not change a persistent database's schema at start. This container
       brings it up to date first, after extraInitContainers so that a database proxy run as a native sidecar is up. For an
-      in-memory database it does nothing: the server sets that database up itself. */}}
+      in-memory database it does nothing: the server sets that database up itself. It reads the server's server.properties
+      (the shared config volume), so server.opensharing.enabled, set in server.config.extraProperties, adds OpenSharing's
+      steps for both containers. */}}
         - name: upgrade-schema
           {{- with .Values.server.deployment.securityContext }}
           securityContext: {{- toYaml . | nindent 12 }}

@@ -8,7 +8,7 @@ using the [Helm](https://github.com/helm/helm) package manager.
 - Helm 3.8+
 
 ## Features
-- Deploys Unity Catalog server and UI
+- Deploys Unity Catalog server, and optionally the UI (`ui.enabled: true`)
 - Supports OAuth authentication
 - Supports file H2DB, PostgreSQL and MySQL as a database
 - Customizable configuration for server and UI using Helm values
@@ -21,7 +21,7 @@ To install release X.Y.Z with the release name `unitycatalog`:
 helm install unitycatalog oci://registry-1.docker.io/unitycatalog/unitycatalog-chart --version X.Y.Z
 ```
 
-Chart version X.Y.Z runs the server image `unitycatalog/unitycatalog:vX.Y.Z` and the UI image `unitycatalog/unitycatalog-ui:vX.Y.Z`.
+Chart version X.Y.Z runs the server image `unitycatalog/unitycatalog:vX.Y.Z` and, with `ui.enabled: true`, the UI image `unitycatalog/unitycatalog-ui:vX.Y.Z`.
 
 ## Uninstalling the Chart
 To uninstall the `unitycatalog` chart:
@@ -1846,7 +1846,7 @@ not set
 			<td>ui.enabled</td>
 			<td>bool</td>
 			<td><pre lang="json">
-true
+false
 </pre>
 </td>
 			<td>Enable the UI</td>

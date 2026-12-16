@@ -386,12 +386,16 @@ public class SdkReadMetadataAccessControlTest extends SdkAccessControlBaseCRUDTe
       if (scope == SecurableType.SCHEMA || scope == SecurableType.TABLE) {
         assertDeltaPermissionDenied(() -> deltaConfig.getConfig(CATALOG_NAME, "1.0"));
         assertDeltaPermissionDenied(() -> delta.loadTable(CATALOG_NAME, SCHEMA_NAME, TABLE));
+        assertPermissionDenied(
+            () -> new TablesApi(reader).tableExists(SCHEMA_FULL_NAME + "." + TABLE));
         assertIcebergApiException(
             () -> iceberg.loadTable(CATALOG_NAME, SCHEMA_NAME, icebergTable), 403, "Access denied");
         grantPermissions(REGULAR_1, SecurableType.CATALOG, CATALOG_NAME, Privileges.USE_CATALOG);
       }
       if (scope == SecurableType.TABLE) {
         assertDeltaPermissionDenied(() -> delta.loadTable(CATALOG_NAME, SCHEMA_NAME, TABLE));
+        assertPermissionDenied(
+            () -> new TablesApi(reader).tableExists(SCHEMA_FULL_NAME + "." + TABLE));
         assertIcebergApiException(
             () -> iceberg.loadTable(CATALOG_NAME, SCHEMA_NAME, icebergTable), 403, "Access denied");
         grantPermissions(REGULAR_1, SecurableType.SCHEMA, SCHEMA_FULL_NAME, Privileges.USE_SCHEMA);
@@ -413,6 +417,8 @@ public class SdkReadMetadataAccessControlTest extends SdkAccessControlBaseCRUDTe
                   .getMetadata());
       assertThat(delta.tableExistsWithHttpInfo(CATALOG_NAME, SCHEMA_NAME, TABLE).getStatusCode())
           .isEqualTo(204);
+      assertThat(new TablesApi(reader).tableExists(SCHEMA_FULL_NAME + "." + TABLE).getTableExists())
+          .isTrue();
       assertThat(
               iceberg
                   .loadTable(CATALOG_NAME, SCHEMA_NAME, icebergTable)
