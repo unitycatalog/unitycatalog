@@ -50,6 +50,9 @@ lazy val armeriaVersion = "1.41.1"
 lazy val micrometerVersion = "1.17.0"
 lazy val nettyVersion = "4.2.18.Final"
 lazy val nettyTcnativeVersion = "2.0.84.Final"
+// parquet-hadoop (via delta-kernel-defaults) brings an older snappy-java with decompression
+// advisories fixed in 1.1.10.9 and 1.1.10.10. Drop this once parquet-hadoop brings 1.1.10.12 or later.
+lazy val snappyJavaVersion = "1.1.10.12"
 lazy val postgresqlVersion = "42.7.14"
 lazy val flywayVersion = "13.10.3"
 // Keep in step with the Caffeine version iceberg-core depends on (3.2.4 in Iceberg 1.12.0).
@@ -508,6 +511,9 @@ lazy val server = (project in file("server"))
       // Also a direct dependency so the published POM carries the Failsafe pin from
       // dependencyOverrides below; see the TODO there.
       "dev.failsafe" % "failsafe" % "3.2.3",
+      // Also a direct dependency so the published POM carries the snappy-java pin from
+      // dependencyOverrides below.
+      "org.xerial.snappy" % "snappy-java" % snappyJavaVersion,
       "org.postgresql" % "postgresql" % postgresqlVersion,
       "org.springframework" % "spring-expression" % "6.2.19",
       "com.auth0" % "java-jwt" % "4.6.1",
@@ -570,6 +576,7 @@ lazy val server = (project in file("server"))
       "org.apache.hadoop" % "hadoop-client-runtime" % hadoopVersion,
       "org.apache.hadoop" % "hadoop-aws" % hadoopVersion,
       "org.apache.hadoop" % "hadoop-azure" % hadoopVersion,
+      "org.xerial.snappy" % "snappy-java" % snappyJavaVersion,
     ),
 
     Compile / sourceGenerators += Def.task {
@@ -715,6 +722,9 @@ lazy val cli = (project in file("examples") / "cli")
       "org.junit.platform" % "junit-platform-launcher" % junitPlatformVersion % Test,
       "net.aichler" % "jupiter-interface" % JupiterKeys.jupiterVersion.value % Test,
     ),
+    // The server's dependencyOverrides do not reach this project, and its jars ship in the
+    // tarball and the Docker image.
+    dependencyOverrides += "org.xerial.snappy" % "snappy-java" % snappyJavaVersion,
     Test / forkOptions := (Test / forkOptions).value.withWorkingDirectory((ThisBuild / baseDirectory).value),
   )
 
