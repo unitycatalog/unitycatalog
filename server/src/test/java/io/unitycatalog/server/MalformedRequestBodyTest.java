@@ -164,9 +164,9 @@ public class MalformedRequestBodyTest extends BaseServerTest {
                 Surface.AUTH,
                 HttpMethod.POST,
                 AUTH_TOKENS_PATH,
-                "{\"grant_type\":\"a\",\"grant_type\":\"b\"}",
-                // The token endpoint reads its body in its own form converter.
-                MSG_WRONG_STRUCTURE),
+                "{\"grant_type\":\"urn:ietf:params:oauth:grant-type:token-exchange\","
+                    + "\"grant_type\":\"urn:ietf:params:oauth:grant-type:token-exchange\"}",
+                MSG_INVALID_JSON),
             new Case(
                 Surface.SCIM,
                 HttpMethod.POST,
