@@ -1,3 +1,4 @@
+import dataclasses
 import json
 import os
 from typing import Dict, List
@@ -13,6 +14,7 @@ from databricks.sdk.service.catalog import (
 from openai.types.chat.chat_completion_message_tool_call import Function
 
 from tests.helper_functions import mock_chat_completion_response, mock_choice
+from unitycatalog.ai.core.paged_list import PagedList
 from unitycatalog.ai.core.utils.execution_utils import ExecutionModeDatabricks
 from unitycatalog.ai.core.utils.function_processing_utils import get_tool_name
 from unitycatalog.ai.core.utils.validation_utils import has_retriever_signature
@@ -611,3 +613,34 @@ def test_toolkit_with_wildcard_skips_inaccessible_functions():
         )
 
     assert [tool["function"]["name"] for tool in toolkit.tools] == ["catalog__schema__accessible"]
+
+
+def test_toolkit_with_wildcard_builds_tool_for_variant_param():
+    client = get_client()
+    function_infos = {
+        f"catalog.schema.{name}": dataclasses.replace(
+            generate_function_info_with_params({param: (type_text, type_text)}),
+            name=name,
+            full_name=f"catalog.schema.{name}",
+        )
+        for name, param, type_text in [("text", "x", "string"), ("event", "payload", "variant")]
+    }
+    with (
+        mock.patch.object(
+            client, "list_functions", return_value=PagedList(list(function_infos.values()), None)
+        ),
+        mock.patch.object(
+            client,
+            "get_function",
+            side_effect=lambda function_name, **_: function_infos[function_name],
+        ),
+    ):
+        toolkit = UCFunctionToolkit(function_names=["catalog.schema.*"], client=client)
+
+    functions = {tool["function"]["name"]: tool["function"] for tool in toolkit.tools}
+    assert list(functions) == ["catalog__schema__text", "catalog__schema__event"]
+    assert functions["catalog__schema__event"]["strict"] is False
+    assert functions["catalog__schema__event"]["parameters"]["properties"]["payload"] == {
+        "description": "",
+        "title": "Payload",
+    }
