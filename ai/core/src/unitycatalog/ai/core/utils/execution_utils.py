@@ -47,13 +47,16 @@ class ExecutionModeDatabricks(str, Enum):
 
 
 class _ExecNamespace(dict):
-    """Execution globals backed by a live fallback namespace without writing back to it."""
+    """Execution globals where reads by subscript, `in` and `get` fall through to
+    the fallback namespace; iteration and `copy()` see only locally written names."""
 
     def __init__(self, fallback: dict):
         super().__init__()
         self._fallback = fallback
-        if "__builtins__" in fallback:
-            self["__builtins__"] = fallback["__builtins__"]
+        # CPython reads these from the globals dict directly, skipping __missing__.
+        for key in ("__builtins__", "__name__", "__package__", "__spec__"):
+            if key in fallback:
+                self[key] = fallback[key]
 
     def __missing__(self, key):
         return self._fallback[key]
@@ -74,8 +77,9 @@ def load_function_from_string(
     Convert a function definition string into a callable using the ast module.
 
     This function parses the string into an AST, finds the first function definition,
-    compiles the AST into a code object, executes it in a temporary namespace,
-    and optionally registers the function in the global namespace.
+    compiles the AST into a code object, executes it in a private namespace whose reads fall through to `namespace`
+    while its writes (module-level names and `global` assignments) stay private,
+    and optionally registers the function in `namespace`.
 
     Example usage:
 
@@ -168,7 +172,9 @@ def load_function_from_string(
             `namespace` entry or, if `namespace` is not specified, the global namespace.
             If False, the function is not registered and is only accessible via the
             returned callable function object.
-        namespace: Optional dictionary to execute the function in a specific namespace.
+        namespace: Optional dictionary the function reads unresolved globals from, live, at
+            call time. Defaults to this module's globals. Names the loaded source defines or
+            assigns with `global` are not written back to it.
 
     Returns:
         callable: The function object created from the string.
@@ -202,4 +208,6 @@ def load_function_from_string(
 
     if register_function:
         namespace[func_name] = func_obj
+        # Resolve the function's own name through namespace so later rebindings are seen.
+        del exec_namespace[func_name]
     return func_obj

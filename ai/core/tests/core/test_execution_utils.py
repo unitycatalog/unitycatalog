@@ -158,3 +158,47 @@ def test_load_function_live_fallback_namespace():
     assert ok_func([1, 2]) == 2
     with pytest.raises(NameError):
         bad_func(-1)
+
+
+def test_load_function_recursion_uses_rebound_name():
+    ns = {}
+    fib = load_function_from_string(
+        "def fib(n: int) -> int:\n    return n if n < 2 else fib(n - 1) + fib(n - 2)\n",
+        register_function=True,
+        namespace=ns,
+    )
+    calls = []
+
+    def counting(n):
+        calls.append(n)
+        return fib(n)
+
+    ns["fib"] = counting
+    assert fib(5) == 5
+    assert len(calls) == 14
+
+
+def test_load_function_default_namespace_metadata_and_isolation():
+    import unitycatalog.ai.core.utils.execution_utils as execution_utils
+
+    before = set(vars(execution_utils))
+    func = load_function_from_string(
+        "import fractions\n\ndef half(x: int) -> float:\n    return float(fractions.Fraction(x, 2))\n"
+    )
+    try:
+        assert func(3) == 1.5
+        assert func.__module__ == "unitycatalog.ai.core.utils.execution_utils"
+        assert set(vars(execution_utils)) - before == {"half"}
+    finally:
+        vars(execution_utils).pop("half", None)
+
+
+def test_load_function_module_level_code_reads_namespace():
+    ns = {"BASE": 10}
+    func = load_function_from_string(
+        "OFFSET = BASE + 1\n\ndef add_offset(x: int) -> int:\n    return x + OFFSET\n",
+        register_function=False,
+        namespace=ns,
+    )
+    assert func(1) == 12
+    assert "OFFSET" not in ns
