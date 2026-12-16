@@ -370,7 +370,7 @@ public class TagServiceTest extends BaseServerTest {
   }
 
   @Test
-  public void control_character_tag_key_is_a_json_invalid_argument() throws Exception {
+  public void control_character_tag_key_gets_the_standard_invalid_path_400() throws Exception {
     java.net.http.HttpClient http = java.net.http.HttpClient.newHttpClient();
     String url =
         serverConfig.getServerUrl()
@@ -389,13 +389,11 @@ public class TagServiceTest extends BaseServerTest {
                       : java.net.http.HttpRequest.BodyPublishers.ofString(body))
               .build();
       var response = http.send(request, java.net.http.HttpResponse.BodyHandlers.ofString());
+      // Armeria rejects the encoded control character before routing, with its standard response.
       assertThat(response.statusCode()).as(method).isEqualTo(400);
-      assertThat(response.headers().firstValue("Content-Type").orElse(""))
+      assertThat(response.body())
           .as(method)
-          .startsWith("application/json");
-      var json = new com.fasterxml.jackson.databind.ObjectMapper().readTree(response.body());
-      assertThat(json.path("error_code").asText()).as(method).isEqualTo("INVALID_ARGUMENT");
-      assertThat(json.path("message").asText()).as(method).isNotEmpty();
+          .isEqualTo("Status: 400\nDescription: Invalid request path\n");
     }
     // Positive control: the same catalog takes a valid key.
     tagsApi.setCatalogTag(CATALOG_NAME, KEY, new CreateTag());

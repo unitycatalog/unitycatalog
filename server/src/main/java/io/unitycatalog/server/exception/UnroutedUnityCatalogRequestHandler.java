@@ -14,16 +14,15 @@ import com.linecorp.armeria.server.ServiceRequestContext;
 import lombok.SneakyThrows;
 
 /**
- * Renders the status-only 400 responses Armeria produces before a request reaches a service, such
- * as a request target it rejects as malformed, as the Unity Catalog error body. Without this the
- * client gets plain text ("Status: 400"), not the {@code error_code} document every other error
- * from the API carries.
+ * Renders the status-only 400 responses Armeria produces before a request reaches a service as the
+ * Unity Catalog error body. Without this the client gets plain text ("Status: 400"), not the {@code
+ * error_code} document every other error from the API carries.
  *
- * <p>A 400 for a request under the Unity Catalog base path is rendered. Armeria passes no headers
- * for a request target it cannot parse, such as an invalid percent-encoding, so no path is known
- * and that 400 is rendered whatever the path. Service exceptions are left to their own handlers,
- * and every other status, including unrouted 404s and 405s, stays with Armeria or the Iceberg
- * handler.
+ * <p>A 400 for a request under the Unity Catalog base path is rendered. A request target Armeria
+ * cannot parse, such as an encoded control character, reaches this handler with no headers; its
+ * standard "Invalid request path" 400 is left as Armeria renders it. Service exceptions are left to
+ * their own handlers, and every other status, including unrouted 404s and 405s, stays with Armeria
+ * or the Iceberg handler.
  */
 public final class UnroutedUnityCatalogRequestHandler implements ServerErrorHandler {
 
@@ -67,12 +66,9 @@ public final class UnroutedUnityCatalogRequestHandler implements ServerErrorHand
         bodyOf(GlobalExceptionHandler.errorBody(ErrorCode.INVALID_ARGUMENT, message)));
   }
 
-  /**
-   * Whether the response is one of ours: a request under the base path, or a request target with no
-   * path to match on, which Armeria reports with null headers.
-   */
+  /** Whether the response is one of ours: a request whose path is under the base path. */
   private boolean isRendered(@Nullable RequestHeaders headers) {
-    return headers == null || headers.path().startsWith(basePath);
+    return headers != null && headers.path().startsWith(basePath);
   }
 
   @SneakyThrows(JsonProcessingException.class)
