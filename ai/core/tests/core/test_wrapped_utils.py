@@ -1,3 +1,4 @@
+import importlib.util
 import inspect
 import numbers
 import re
@@ -67,6 +68,10 @@ Thanks.
     )
 
 
+@pytest.mark.skipif(
+    sys.version_info >= (3, 14),
+    reason="Python 3.14 evaluates annotations lazily, so only built-in names are quoted there",
+)
 def test_quote_annotations_quotes_names_that_are_not_bound_where_the_annotation_runs():
     source = textwrap.dedent("""\
         class Shape:
@@ -130,6 +135,10 @@ def test_quote_annotations_quotes_names_that_are_not_bound_where_the_annotation_
     )
 
 
+@pytest.mark.skipif(
+    sys.version_info >= (3, 14),
+    reason="Python 3.14 evaluates annotations lazily, so only built-in names are quoted there",
+)
 @pytest.mark.skipif(sys.version_info < (3, 12), reason="Type parameters need Python 3.12")
 def test_quote_annotations_keeps_type_parameters():
     source = textwrap.dedent("""\
@@ -154,6 +163,10 @@ def test_quote_annotations_keeps_type_parameters():
     )
 
 
+@pytest.mark.skipif(
+    sys.version_info >= (3, 14),
+    reason="Python 3.14 evaluates annotations lazily, so only built-in names are quoted there",
+)
 def test_quote_annotations_keeps_names_bound_by_block_headers():
     source = textwrap.dedent("""\
         class Converters:
@@ -253,6 +266,10 @@ def test_extract_wrapped_functions_keeps_annotation_of_lambda_assignment():
     assert extract_wrapped_functions([square]) == "square: Callable[[int], int] = lambda x: x * x\n"
 
 
+@pytest.mark.skipif(
+    sys.version_info >= (3, 14),
+    reason="Python 3.14 evaluates annotations lazily, so only built-in names are quoted there",
+)
 def test_extract_wrapped_functions_keeps_names_of_earlier_helpers_and_given_names():
     class Point:
         x: int
@@ -488,6 +505,10 @@ def test_async_helper_run_by_regular_primary_is_stored_and_runs():
     assert _run_stored_bodies(run_async_helper, [async_int_func], 1) == [11, 11]
 
 
+@pytest.mark.skipif(
+    sys.version_info >= (3, 14),
+    reason="Python 3.14 evaluates annotations lazily, so only built-in names are quoted there",
+)
 def test_helpers_with_annotations_are_stored_after_leading_imports():
     assert generate_wrapped_function_info(
         wrap_typed_helpers, TYPED_HELPERS
@@ -629,6 +650,10 @@ def halve_after_semicolon(a: float, precision: int) -> float:
 # fmt: on
 
 
+@pytest.mark.skipif(
+    sys.version_info >= (3, 14),
+    reason="Python 3.14 evaluates annotations lazily, so only built-in names are quoted there",
+)
 @pytest.mark.parametrize(
     ("primary", "expected_body"),
     [
@@ -902,6 +927,77 @@ def test_annotations_using_names_from_failed_guards_or_assigned_walruses_stay_re
         ).routine_definition
     )
     assert _run_stored_bodies(fall_through_guard_annotation_types, helpers) == [["type"] * 3] * 2
+
+
+CLASS_BODY_MODULE = """\
+def reads(func):
+    return func
+
+
+class C:
+{body}
+
+
+def return_type() -> str:
+    \"\"\"
+    Returns the type name of the return annotation of C.m.
+    \"\"\"
+    return type(C.m.__annotations__["return"]).__name__
+"""
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        # A walrus in a quoted annotation never runs, so the later annotation still needs `Kind`.
+        pytest.param(
+            """\
+    x0: ((Kind := type), Kind)[1]
+
+    @reads
+    def m(self, v) -> Kind:
+        return v""",
+            marks=pytest.mark.skipif(
+                sys.version_info >= (3, 14), reason="A walrus in an annotation is a SyntaxError"
+            ),
+            id="walrus_in_class_annotation",
+        ),
+        # The next iteration of the loop runs the body with `Kind` bound.
+        pytest.param(
+            """\
+    for index in range(2):
+        if index:
+            @reads
+            def m(self, v) -> Kind:
+                return v
+        Kind = int""",
+            id="bound_later_in_loop_body",
+        ),
+        # Python 3.14 evaluates the annotation when it is first read, after `Kind` is bound.
+        pytest.param(
+            """\
+    @reads
+    def m(self, v) -> Kind:
+        return v
+
+    Kind = int""",
+            marks=pytest.mark.skipif(
+                sys.version_info < (3, 14), reason="Python 3.14 evaluates annotations lazily"
+            ),
+            id="bound_later_in_class_body",
+        ),
+    ],
+)
+def test_class_body_annotations_keep_their_real_type(body, tmp_path, monkeypatch):
+    path = tmp_path / "class_body_helpers.py"
+    path.write_text(CLASS_BODY_MODULE.format(body=body))
+    spec = importlib.util.spec_from_file_location("class_body_helpers", path)
+    module = importlib.util.module_from_spec(spec)
+    monkeypatch.setitem(sys.modules, "class_body_helpers", module)
+    spec.loader.exec_module(module)
+
+    assert module.return_type() == "type"
+    assert _run_stored_bodies(module.return_type, [module.reads, module.C]) == ["type", "type"]
 
 
 def list_length(values: list[int]) -> int:

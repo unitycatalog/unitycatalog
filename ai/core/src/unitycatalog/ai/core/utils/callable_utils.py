@@ -6,6 +6,7 @@ import inspect
 import itertools
 import json
 import re
+import sys
 import warnings
 from dataclasses import dataclass
 from textwrap import fill
@@ -413,7 +414,39 @@ def _free_names_of(nodes: Iterable[ast.AST]) -> set[str]:
 
 
 def _uses_missing_name(annotation: Optional[ast.expr], names: set[str]) -> bool:
-    return annotation is not None and not _free_names(annotation) <= names
+    if annotation is None:
+        return False
+    missing = _free_names(annotation) - names
+    if sys.version_info >= (3, 14):
+        # Annotations are evaluated when they are first read, so only a built-in that the body
+        # rebinds (and so would be read from the body) needs quoting.
+        missing &= set(dir(builtins))
+    return bool(missing)
+
+
+def _target_names(statement: ast.AnnAssign) -> set[str]:
+    """
+    Returns the names that an annotated assignment binds before its annotation runs: its target
+    when it has a value, and the walruses in its value. A bare annotation binds nothing.
+    """
+    bound = _stored_names(statement.target) if statement.value is not None else set()
+    return bound | _walrus_names(statement.value)
+
+
+def _statement_names(statement: ast.stmt, names: set[str], in_class: bool) -> set[str]:
+    """
+    Returns the names that `statement` binds. The walruses in a class-body annotation count only
+    when Python evaluates that annotation: a quoted annotation never runs, so its walruses bind
+    nothing. `names` are the names bound before the statement.
+    """
+    if not isinstance(statement, ast.AnnAssign):
+        return _bound_names(statement)
+    bound = _target_names(statement)
+    if in_class and _uses_missing_name(
+        statement.annotation, names | bound | _walrus_names(statement.annotation)
+    ):
+        return bound
+    return bound | _walrus_names(statement.annotation)
 
 
 def _annotations_to_quote(
@@ -448,12 +481,10 @@ def _annotations_to_quote(
                 )
             found += _annotations_to_quote(statement.body, outer, outer, in_class=True)
         elif isinstance(statement, ast.AnnAssign):
-            # With a value, Python stores the target before it evaluates the annotation. A bare
-            # annotation binds nothing.
-            bound = (
-                _stored_names(statement.target) if statement.value is not None else set()
-            ) | _walrus_names(statement.value)
-            if in_class and _uses_missing_name(statement.annotation, names | bound):
+            if in_class and _uses_missing_name(
+                statement.annotation,
+                names | _target_names(statement) | _walrus_names(statement.annotation),
+            ):
                 found.append(statement.annotation)
         else:
             # Each block with the names that may be bound before it runs besides `names`: those of
@@ -461,6 +492,9 @@ def _annotations_to_quote(
             # of a `try`, `for` or `while` statement run one after another, so each also sees the
             # names the blocks before it may bind, and a `for` target counts in the `else` block.
             header = _header_names(statement)
+            if isinstance(statement, (ast.For, ast.AsyncFor, ast.While)):
+                # A later statement of the body binds its names before the next iteration runs the body.
+                header |= set().union(*map(_bound_names, statement.body))
             blocks = [(statement.body, header)] if hasattr(statement, "body") else []
             blocks += [
                 (
@@ -483,8 +517,12 @@ def _annotations_to_quote(
                     block, names | bound | earlier, function_names, in_class
                 )
                 if sequential:
-                    earlier |= {name for child in block for name in _bound_names(child)}
-        names = names | _bound_names(statement)
+                    earlier |= {
+                        name
+                        for child in block
+                        for name in _statement_names(child, names | bound, in_class)
+                    }
+        names = names | _statement_names(statement, names, in_class)
     return found
 
 
