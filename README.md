@@ -53,11 +53,11 @@ Unity Catalog is proud to be hosted by the LF AI & Data Foundation.
 
 ## Ontology
 
-Domains group catalog assets by a free-form tag key. Curated pages hold the business knowledge, and typed pages (classes, properties and relationships) model an ontology. Snippets are raw knowledge that a sync brings in, and an admin promotes them to draft pages. Agents read it all through the Ontology MCP endpoint, as the caller.
+The ontology is a context layer for every agent, wherever the data it describes lives. Pages form its modeled knowledge layer: curated, governed knowledge, with typed pages that support formal ontology formats such as RDF and OWL. Snippets form its learned knowledge layer: bite-sized knowledge that each sync replaces, and that can be promoted into the modeled layer.
 
-<img src="docs/assets/images/ontology/ontology-tour.gif" width="600" alt="Browsing classes and a relationship in a domain graph, opening a class page and its domain's Pages tab, then viewing an admin snippet with the option to promote it to a draft" />
+<img src="docs/assets/images/ontology/ontology-tour.gif" width="600" alt="Browsing the demo's ontology-demo domain graph and a class page, opening the domain's pages, and viewing a snippet" />
 
-[The ontology page](docs/usage/ontology.md) covers the quickstart, the UI, the API, the MCP tools and the known limitations.
+[The ontology page](docs/usage/ontology.md) explains the concepts, the MCP tools and how to run the demo.
 
 ## Quickstart - Hello UC!
 

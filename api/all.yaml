@@ -43,20 +43,20 @@ tags:
       "Delta commits" is a Delta tables feature that allows Delta tables to designate a coordinator to coordinate commits. This is Unity Catalog's API to allow Unity Catalog be the commit coordinator for managed tables. (See https://github.com/delta-io/delta/blob/master/protocol_rfcs/catalog-managed.md for more details)
   - name: KnowledgeSources
     description: |
-      OSS extension: a knowledge source is the target of one connector: one external system,
+      A knowledge source is the target of one connector: one external system,
       or one part of one, whose knowledge is synced into Unity Catalog. A source's output is
       written through sync runs, and finishing a run replaces the source's earlier output.
       Sources are admin-only: every /knowledge/sources* endpoint needs a metastore admin;
       with authorization off, every call is allowed.
   - name: Snippets
     description: |
-      OSS extension: a snippet is a small, immutable unit of knowledge an agent applies
+      A snippet is a small, immutable unit of knowledge an agent applies
       directly, such as a metric definition, a join hint, a filter or a business term.
       Snippets are produced by knowledge sources, are linked to the assets they were
       extracted from and describe, and are read only by metastore admins.
   - name: KnowledgeExport
     description: |
-      OSS extension: admin-only export of the knowledge catalog as RDF Turtle: domains,
+      Admin-only export of the knowledge catalog as RDF Turtle: domains,
       pages (typed pages with their OWL mapping) and page asset links.
   - name: Tags
     description: |
@@ -1911,7 +1911,7 @@ paths:
           schema:
             type: string
           description: |
-            Filter by domain and state, joined with AND. OSS extension: also by page_type,
+            Filter by domain, state, page_type,
             applies_to, origin and destination, joined with AND, such as
             filter=page_type = "PROPERTY" AND applies_to = "pages/{page_id}".
             applies_to, origin and destination take a page resource name, pages/{page_id}, so a
@@ -2036,7 +2036,7 @@ paths:
       operationId: listPageAssetLinks
       summary: List a page's asset links in a category
       description: |
-        OSS extension: lists the page's asset links in the category.
+        Lists the page's asset links in the category.
       parameters:
         - name: page_size
           in: query
@@ -4962,7 +4962,7 @@ components:
       type: string
       enum: [DEFAULT, CLASS, PROPERTY, RELATIONSHIP]
       description: |
-        OSS extension: the type of a page. DEFAULT is a freeform page; CLASS is a business
+        The type of a page. DEFAULT is a freeform page; CLASS is a business
         concept (owl:Class); PROPERTY is a typed attribute of one class
         (owl:DatatypeProperty); RELATIONSHIP is a directed edge from an origin class to a
         destination class (owl:ObjectProperty). Set on create, DEFAULT when omitted, and
@@ -5037,17 +5037,17 @@ components:
         page_type:
           $ref: '#/components/schemas/PageType'
         datatype:
-          description: "OSS extension: PROPERTY only, required there."
+          description: "PROPERTY pages only; required there."
           allOf:
             - $ref: '#/components/schemas/PropertyDatatype'
         applies_to:
           type: string
           description: |
-            OSS extension: PROPERTY only, required there: the CLASS page the property belongs to, pages/{page_id}.
+            PROPERTY pages only; required there: the CLASS page the property belongs to, pages/{page_id}.
             Absent on read when the caller can't read the referenced page, or it is not served.
         data_mapping:
           description: |
-            OSS extension: PROPERTY only, optional: one of the DATA_MAPPING links of the
+            PROPERTY pages only; optional: one of the DATA_MAPPING links of the
             applies_to class. Absent on read when the caller can't read the mapped asset.
           allOf:
             - $ref: '#/components/schemas/PageDataMapping'
@@ -5055,27 +5055,27 @@ components:
           type: string
           maxLength: 255
           description: |
-            OSS extension: PROPERTY only, optional, and only with a table data_mapping: a column
+            PROPERTY pages only; optional, and only with a table data_mapping: a column
             name of that table, checked against the table's columns. Absent on read when data_mapping is.
         origin:
           type: string
           description: |
-            OSS extension: RELATIONSHIP only, required there; the origin CLASS page,
+            RELATIONSHIP pages only; required there: the origin CLASS page,
             pages/{page_id}. Absent on read when the caller can't read the referenced page, or it is not served.
         destination:
           type: string
           description: |
-            OSS extension: RELATIONSHIP only, required there; the destination CLASS page,
+            RELATIONSHIP pages only; required there: the destination CLASS page,
             pages/{page_id}. Absent on read when the caller can't read the referenced page, or it is not served.
         cardinality:
-          description: "OSS extension: RELATIONSHIP only, optional."
+          description: "RELATIONSHIP pages only; optional."
           allOf:
             - $ref: '#/components/schemas/RelationshipCardinality'
         axioms:
           type: string
           maxLength: 65536
           description: |
-            OSS extension: RELATIONSHIP only, optional: additional OWL or SHACL statements in
+            RELATIONSHIP pages only; optional: additional OWL or SHACL statements in
             Turtle, stored as text and not parsed by the server, at most 64 KiB in UTF-8.
         state:
           $ref: '#/components/schemas/PageState'
@@ -5190,7 +5190,7 @@ components:
         - EQUIVALENT_RELATIONSHIP
       description: |
         Whether a link is what the content was extracted from (SOURCE) or what it describes or
-        names (RELATED_ASSETS). Snippets accept only these two. OSS extension: pages also have
+        names (RELATED_ASSETS). Snippets accept only these two. Pages also have
         typed categories, each rejected with an invalid parameter error outside its rule:
         - DATA_MAPPING: from a CLASS page to a table (ASSET_TYPE_UC_TABLE, including views and
           metric views) the class is grounded to.

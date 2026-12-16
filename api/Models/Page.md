@@ -10,14 +10,14 @@
 | **synonyms** | **List** | Alternate names, trimmed, de-duplicated and sorted. | [optional] [default to null] |
 | **description** | **String** | Optional for DEFAULT, PROPERTY and RELATIONSHIP pages; required, and not blank, for a CLASS page. | [optional] [default to null] |
 | **page\_type** | [**PageType**](PageType.md) |  | [optional] [default to null] |
-| **datatype** | [**PropertyDatatype**](PropertyDatatype.md) | OSS extension: PROPERTY only, required there. | [optional] [default to null] |
-| **applies\_to** | **String** | OSS extension: PROPERTY only, required there: the CLASS page the property belongs to, pages/{page_id}. Absent on read when the caller can&#39;t read the referenced page, or it is not served.  | [optional] [default to null] |
-| **data\_mapping** | [**PageDataMapping**](PageDataMapping.md) | OSS extension: PROPERTY only, optional: one of the DATA_MAPPING links of the applies_to class. Absent on read when the caller can&#39;t read the mapped asset.  | [optional] [default to null] |
-| **column** | **String** | OSS extension: PROPERTY only, optional, and only with a table data_mapping: a column name of that table, checked against the table&#39;s columns. Absent on read when data_mapping is.  | [optional] [default to null] |
-| **origin** | **String** | OSS extension: RELATIONSHIP only, required there; the origin CLASS page, pages/{page_id}. Absent on read when the caller can&#39;t read the referenced page, or it is not served.  | [optional] [default to null] |
-| **destination** | **String** | OSS extension: RELATIONSHIP only, required there; the destination CLASS page, pages/{page_id}. Absent on read when the caller can&#39;t read the referenced page, or it is not served.  | [optional] [default to null] |
-| **cardinality** | [**RelationshipCardinality**](RelationshipCardinality.md) | OSS extension: RELATIONSHIP only, optional. | [optional] [default to null] |
-| **axioms** | **String** | OSS extension: RELATIONSHIP only, optional: additional OWL or SHACL statements in Turtle, stored as text and not parsed by the server, at most 64 KiB in UTF-8.  | [optional] [default to null] |
+| **datatype** | [**PropertyDatatype**](PropertyDatatype.md) | PROPERTY pages only; required there. | [optional] [default to null] |
+| **applies\_to** | **String** | PROPERTY pages only; required there: the CLASS page the property belongs to, pages/{page_id}. Absent on read when the caller can&#39;t read the referenced page, or it is not served.  | [optional] [default to null] |
+| **data\_mapping** | [**PageDataMapping**](PageDataMapping.md) | PROPERTY pages only; optional: one of the DATA_MAPPING links of the applies_to class. Absent on read when the caller can&#39;t read the mapped asset.  | [optional] [default to null] |
+| **column** | **String** | PROPERTY pages only; optional, and only with a table data_mapping: a column name of that table, checked against the table&#39;s columns. Absent on read when data_mapping is.  | [optional] [default to null] |
+| **origin** | **String** | RELATIONSHIP pages only; required there: the origin CLASS page, pages/{page_id}. Absent on read when the caller can&#39;t read the referenced page, or it is not served.  | [optional] [default to null] |
+| **destination** | **String** | RELATIONSHIP pages only; required there: the destination CLASS page, pages/{page_id}. Absent on read when the caller can&#39;t read the referenced page, or it is not served.  | [optional] [default to null] |
+| **cardinality** | [**RelationshipCardinality**](RelationshipCardinality.md) | RELATIONSHIP pages only; optional. | [optional] [default to null] |
+| **axioms** | **String** | RELATIONSHIP pages only; optional: additional OWL or SHACL statements in Turtle, stored as text and not parsed by the server, at most 64 KiB in UTF-8.  | [optional] [default to null] |
 | **state** | [**PageState**](PageState.md) |  | [optional] [default to null] |
 | **owner\_ids** | **List** | Principal email; defaults to the caller on create and accepts one existing user on update. | [optional] [default to null] |
 | **create\_time** | **Date** | Output only. The page&#39;s creation time. | [optional] [default to null] |

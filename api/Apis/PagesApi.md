@@ -190,7 +190,7 @@ No authorization required
 
 List a page&#39;s asset links in a category
 
-    OSS extension: lists the page&#39;s asset links in the category. 
+    Lists the page&#39;s asset links in the category. 
 
 ### Parameters
 
@@ -228,7 +228,7 @@ List knowledge pages
 |------------- | ------------- | ------------- | -------------|
 | **page\_size** | **Integer**| From 1 to 100; omitted uses the default of 50. 0, a negative value, or one above 100 is rejected with an invalid parameter error. | [optional] [default to 50] |
 | **page\_token** | **String**|  | [optional] [default to null] |
-| **filter** | **String**| Filter by domain and state, joined with AND. OSS extension: also by page_type, applies_to, origin and destination, joined with AND, such as filter&#x3D;page_type &#x3D; \&quot;PROPERTY\&quot; AND applies_to &#x3D; \&quot;pages/{page_id}\&quot;. applies_to, origin and destination take a page resource name, pages/{page_id}, so a class&#39;s properties are applies_to &#x3D; its name, and its relationships are origin &#x3D; its name plus destination &#x3D; its name.  | [optional] [default to null] |
+| **filter** | **String**| Filter by domain, state, page_type, applies_to, origin and destination, joined with AND, such as filter&#x3D;page_type &#x3D; \&quot;PROPERTY\&quot; AND applies_to &#x3D; \&quot;pages/{page_id}\&quot;. applies_to, origin and destination take a page resource name, pages/{page_id}, so a class&#39;s properties are applies_to &#x3D; its name, and its relationships are origin &#x3D; its name plus destination &#x3D; its name.  | [optional] [default to null] |
 
 ### Return type
 
