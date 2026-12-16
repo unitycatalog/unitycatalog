@@ -1,2 +1,2 @@
-- column uc_storage_cleanup_tasks.resource_type type=enum('MODEL_VERSION', 'REGISTERED_MODEL', 'STAGING_TABLE', 'TABLE', 'VOLUME') size=16 nullable=NO default=null
-+ column uc_storage_cleanup_tasks.resource_type type=enum('MODEL_VERSION', 'REGISTERED_MODEL', 'REGISTERED_TABLE', 'STAGING_TABLE', 'TABLE', 'VOLUME') size=16 nullable=NO default=null
+- column uc_credentials.credential_type type=enum('AWS_IAM_ROLE', 'S3_COMPATIBLE') size=13 nullable=NO default=null
++ column uc_credentials.credential_type type=enum('AWS_IAM_ROLE', 'GCP_SERVICE_ACCOUNT_KEY', 'S3_COMPATIBLE') size=23 nullable=NO default=null

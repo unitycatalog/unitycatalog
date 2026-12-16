@@ -1,5 +1,6 @@
 import ast
 import base64
+import datetime
 import decimal
 import inspect
 import json
@@ -11,7 +12,7 @@ from hashlib import md5
 from io import StringIO
 from typing import Annotated, Any, Callable, Dict, List, Optional, Tuple, Union
 
-from pydantic import BeforeValidator, Field, create_model
+from pydantic import BeforeValidator, Field, PlainSerializer, create_model
 from pydantic_core import to_jsonable_python
 
 from unitycatalog.ai.core.utils.callable_utils import ServiceCredential
@@ -25,6 +26,7 @@ from unitycatalog.ai.core.utils.pydantic_utils import (
 from unitycatalog.ai.core.utils.type_utils import (
     UC_DEFAULT_VALUE_TO_PYTHON_EQUIVALENT_MAPPING,
     UC_TYPE_JSON_MAPPING,
+    encode_nested_bytes,
 )
 from unitycatalog.ai.core.utils.validation_utils import FullFunctionName
 
@@ -49,12 +51,14 @@ def uc_type_json_to_pydantic_type(
 
     Args:
         uc_type_json: The Unity Catalog function input parameter type json.
-        strict: Whether the type strictly follows the JSON schema type. This is used for OpenAI only.
+        strict: Whether the type strictly follows the JSON schema type.
+            Used for the OpenAI and LiteLLM strict flag.
 
     Returns:
         PydanticType:
             pydantic_type: The python type or Pydantic type.
-            strict: Whether the type strictly follows the JSON schema type. This is used for OpenAI only.
+            strict: Whether the type strictly follows the JSON schema type.
+                Used for the OpenAI and LiteLLM strict flag.
     """
     if isinstance(uc_type_json, str):
         type_name = uc_type_json.upper()
@@ -73,6 +77,12 @@ def uc_type_json_to_pydantic_type(
                 f"Type {uc_type_json} is not supported. Supported "
                 f"types are: {UC_TYPE_JSON_MAPPING.keys()}"
             )
+        if type_name == "BINARY":
+            pydantic_type = Annotated[
+                pydantic_type,
+                BeforeValidator(_decode_base64_text),
+                PlainSerializer(encode_nested_bytes, return_type=str, when_used="json"),
+            ]
         if type_name not in JSON_SCHEMA_TYPE:
             strict = False
     elif isinstance(uc_type_json, dict):
@@ -92,10 +102,9 @@ def uc_type_json_to_pydantic_type(
                 raise UnsupportedTypeError(
                     f"Only support STRING key type for MAP but got {key_type}."
                 )
-            value_pydantic_type = uc_type_json_to_pydantic_type(
-                uc_type_json["valueType"], strict=strict
-            )
-            strict = strict and value_pydantic_type.strict
+            value_pydantic_type = uc_type_json_to_pydantic_type(uc_type_json["valueType"])
+            # OpenAI strict mode needs additionalProperties false, which rules out free-form keys.
+            strict = False
             value_type = value_pydantic_type.pydantic_type
             if uc_type_json["valueContainsNull"]:
                 value_type = Optional[value_type]
@@ -225,6 +234,13 @@ def process_function_names(
     return tools_dict
 
 
+def is_null_default(parameter_default: Optional[str]) -> bool:
+    """
+    Returns whether a parameter default is the SQL NULL literal, in any case and with any padding.
+    """
+    return parameter_default is not None and parameter_default.strip().upper() == "NULL"
+
+
 def param_info_to_pydantic_type(param_info: Any, strict: bool = False) -> PydanticField:
     """
     Convert Unity Catalog function parameter information to Pydantic type.
@@ -233,7 +249,8 @@ def param_info_to_pydantic_type(param_info: Any, strict: bool = False) -> Pydant
         param_info: The Unity Catalog function parameter information.
             It must be either databricks.sdk.service.catalog.FunctionParameterInfo or
             unitycatalog.types.function_info.InputParamsParameter object.
-        strict: Whether the type strictly follows the JSON schema type. This is used for OpenAI only.
+        strict: Whether the type strictly follows the JSON schema type.
+            Used for the OpenAI and LiteLLM strict flag.
     """
     if not isinstance(param_info, supported_param_info_types()):
         raise TypeError(f"Unsupported parameter info type: {type(param_info)}")
@@ -243,14 +260,13 @@ def param_info_to_pydantic_type(param_info: Any, strict: bool = False) -> Pydant
     nullable = type_json.get("nullable")
     pydantic_type = uc_type_json_to_pydantic_type(type_json["type"], strict=strict)
     pydantic_field_type = pydantic_type.pydantic_type
-    if str(type_json["type"]).lower() == "binary":
-        pydantic_field_type = Annotated[pydantic_field_type, BeforeValidator(_decode_base64_text)]
     default = None
     description = param_info.comment or ""
     if param_info.parameter_default:
         # Note: DEFAULT is supported for LANGUAGE SQL only.
-        if param_info.parameter_default.strip().upper() == "NULL":
+        if is_null_default(param_info.parameter_default):
             default = None
+            pydantic_field_type = Optional[pydantic_field_type]
         else:
             try:
                 default = json.loads(param_info.parameter_default)
@@ -278,12 +294,14 @@ def generate_function_input_params_schema(
         function_info: The Unity Catalog function information.
             It must either be databricks.sdk.service.catalog.FunctionInfo or
             unitycatalog.types.function_info.FunctionInfo object.
-        strict: Whether the type strictly follows the JSON schema type. This is used for OpenAI only.
+        strict: Whether the type strictly follows the JSON schema type.
+            Used for the OpenAI and LiteLLM strict flag.
 
     Returns:
         PydanticFunctionInputParams:
             pydantic_model: The Pydantic model representing the function input parameters.
-            strict: Whether the type strictly follows the JSON schema type. This is used for OpenAI only.
+            strict: Whether the type strictly follows the JSON schema type.
+                Used for the OpenAI and LiteLLM strict flag.
     """
     if not isinstance(function_info, supported_function_info_types()):
         raise TypeError(f"Unsupported function info type: {type(function_info)}")
@@ -321,13 +339,14 @@ def _decode_base64_text(value: Any) -> Any:
 def to_tool_call_parameters(arguments: Dict[str, Any]) -> Dict[str, Any]:
     """
     Returns the JSON values to send to `execute_function` for the arguments of a tool call. Bytes
-    become base64 text, which the function clients decode for a BINARY parameter. Other values are
-    converted with `to_jsonable_python`, falling back to their string form.
+    and bytearrays, also inside lists, tuples and dicts, become base64 text, the form that a model
+    sends for a BINARY value. Other values are converted with `to_jsonable_python`, falling back to
+    their string form, so a pydantic model is sent in its JSON form, where the BINARY fields of a
+    tool's schema are base64 text too. A `bytes` field of another pydantic model is sent as pydantic
+    serializes it, which is UTF-8 text, so bytes that are not UTF-8 raise a `UnicodeDecodeError`.
     """
     return {
-        name: base64.b64encode(value).decode("ascii")
-        if isinstance(value, bytes)
-        else to_jsonable_python(value, fallback=str)
+        name: to_jsonable_python(encode_nested_bytes(value), fallback=str)
         for name, value in arguments.items()
     }
 
@@ -446,6 +465,69 @@ def _execute_uc_function_with_retriever_tracing(
         return _execute_uc_function(function_info, parameters, **kwargs)
 
 
+_DAY_TIME_INTERVAL_LITERAL_RE = re.compile(
+    r"""
+    INTERVAL\s+
+    (?:(?P<outer_sign>[+-])\s*)?
+    '\s*(?P<inner_sign>[+-])?
+    (?P<days>\d+)\s+
+    (?P<hours>\d{1,2}):(?P<minutes>\d{1,2}):(?P<seconds>\d{1,2})
+    (?:\.(?P<fraction>\d{1,6}))?
+    \s*'
+    \s+DAY\s+TO\s+SECOND
+    """,
+    re.IGNORECASE | re.VERBOSE,
+)
+
+
+def _parse_day_time_interval_literal(value: str) -> Optional[datetime.timedelta]:
+    """
+    Parse a Spark SQL `INTERVAL '[+|-]d h:m:s[.ffffff]' DAY TO SECOND` literal into a
+    `datetime.timedelta`, returning `None` when the text is not a valid day-time interval literal.
+    """
+    match = _DAY_TIME_INTERVAL_LITERAL_RE.fullmatch(value)
+    if match is None:
+        return None
+    outer_sign = match.group("outer_sign")
+    inner_sign = match.group("inner_sign")
+    if outer_sign and inner_sign:
+        return None
+    days = int(match.group("days"))
+    hours = int(match.group("hours"))
+    minutes = int(match.group("minutes"))
+    seconds = int(match.group("seconds"))
+    if hours > 23 or minutes > 59 or seconds > 59:
+        return None
+    fraction = match.group("fraction")
+    microseconds = int(fraction.ljust(6, "0")) if fraction is not None else 0
+    try:
+        delta = datetime.timedelta(
+            days=days,
+            hours=hours,
+            minutes=minutes,
+            seconds=seconds,
+            microseconds=microseconds,
+        )
+        if (outer_sign or inner_sign) == "-":
+            delta = -delta
+    except OverflowError:
+        return None
+    return delta
+
+
+def _parse_decimal_default(type_name: Any, default_str: str) -> Optional[decimal.Decimal]:
+    # ast.literal_eval would read a DECIMAL default as a float and round away digits.
+    # type_name is a str enum in the OSS client and a plain Enum in the Databricks SDK.
+    if str(getattr(type_name, "value", type_name)).upper() != "DECIMAL":
+        return None
+    try:
+        parsed = decimal.Decimal(default_str)
+    except decimal.InvalidOperation:
+        return None
+    # NaN and Infinity fall through to the float parsing, so the finite check still rejects them.
+    return parsed if parsed.is_finite() else None
+
+
 @handle_pydantic_validation_errors
 def process_function_parameter_defaults(
     function_info: "FunctionInfo", parameters: Optional[dict[str, Any]] = None
@@ -491,6 +573,18 @@ def process_function_parameter_defaults(
                         defaults[param.name] = bytes.fromhex(hex_str)
                     except ValueError:
                         defaults[param.name] = default_str
+                elif (
+                    upper_str.startswith("INTERVAL")
+                    and (interval := _parse_day_time_interval_literal(default_str)) is not None
+                ):
+                    # Spark SQL day-time interval literal (INTERVAL '...' DAY TO SECOND),
+                    # the form format_default_value writes for timedelta defaults;
+                    # ast.literal_eval and json.loads cannot parse it.
+                    defaults[param.name] = interval
+                elif (
+                    decimal_default := _parse_decimal_default(param.type_name, default_str)
+                ) is not None:
+                    defaults[param.name] = decimal_default
                 else:
                     try:
                         defaults[param.name] = ast.literal_eval(default_str)
