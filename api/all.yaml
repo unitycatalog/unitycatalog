@@ -41,6 +41,32 @@ tags:
   - name: DeltaCommits
     description: |
       "Delta commits" is a Delta tables feature that allows Delta tables to designate a coordinator to coordinate commits. This is Unity Catalog's API to allow Unity Catalog be the commit coordinator for managed tables. (See https://github.com/delta-io/delta/blob/master/protocol_rfcs/catalog-managed.md for more details)
+  - name: KnowledgeSources
+    description: |
+      OSS extension: a knowledge source is the target of one connector: one external system,
+      or one part of one, whose knowledge is synced into Unity Catalog. A source's output is
+      written through sync runs, and finishing a run replaces the source's earlier output.
+      Sources are admin-only: every /knowledge/sources* endpoint needs a metastore admin;
+      with authorization off, every call is allowed.
+  - name: Snippets
+    description: |
+      OSS extension: a snippet is a small, immutable unit of knowledge an agent applies
+      directly, such as a metric definition, a join hint, a filter or a business term.
+      Snippets are produced by knowledge sources, are linked to the assets they were
+      extracted from and describe, and are read only by metastore admins.
+  - name: KnowledgeExport
+    description: |
+      OSS extension: admin-only export of the knowledge catalog as RDF Turtle: domains,
+      pages (typed pages with their OWL mapping) and page asset links.
+  - name: Tags
+    description: |
+      Tags are free-form key/value pairs assigned to catalogs, schemas, tables and functions.
+      Reads return direct tags only; inheritance is a non-goal.
+  - name: Domains
+    description: |
+      Domains, each bound to one free-form tag key. An asset belongs to a domain when it
+      carries a tag with that key, with any value or none, directly or on its schema or
+      catalog.
 paths:
   /catalogs:
     post:
@@ -1600,6 +1626,1094 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/ExternalLocationInfo"
+  /knowledge/sources:
+    post:
+      tags:
+        - KnowledgeSources
+      operationId: createKnowledgeSource
+      summary: Create a knowledge source
+      description: |
+        Creates a knowledge source, the target of one connector that syncs snippets into
+        the catalog. Needs a metastore admin; with authorization off, it is allowed.
+      parameters:
+        - name: request_id
+          in: query
+          description: |
+            Idempotency key for the request. A UUID. Repeating the request with the same
+            request_id returns the original knowledge source instead of creating a new one.
+          required: false
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/KnowledgeSource'
+      responses:
+        '200':
+          description: The knowledge source was successfully created.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/KnowledgeSource'
+    get:
+      tags:
+        - KnowledgeSources
+      operationId: listKnowledgeSources
+      summary: List knowledge sources
+      description: |
+        Lists the knowledge sources. Needs a metastore admin; with authorization off, it is
+        allowed.
+      parameters:
+        - name: page_size
+          in: query
+          description: |
+            Maximum number of sources to return, from 1 to 100. 0 or absent gives the default
+            of 50. A larger value is rejected with an invalid parameter error.
+          schema:
+            type: integer
+            format: int32
+            maximum: 100
+          required: false
+        - name: page_token
+          in: query
+          description: |
+            Opaque pagination token to go to next page based on previous query.
+          schema:
+            type: string
+          required: false
+      responses:
+        '200':
+          description: The knowledge source list was successfully retrieved.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ListKnowledgeSourcesResponse'
+  /knowledge/sources/{source_id}:
+    parameters:
+      - name: source_id
+        in: path
+        description: The ID of the knowledge source.
+        required: true
+        schema:
+          type: string
+    get:
+      tags:
+        - KnowledgeSources
+      operationId: getKnowledgeSource
+      summary: Get a knowledge source
+      description: |
+        Gets the specified knowledge source, including its most recent sync run. Needs a
+        metastore admin; with authorization off, it is allowed.
+      responses:
+        '200':
+          description: The knowledge source was successfully retrieved.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/KnowledgeSource'
+    patch:
+      tags:
+        - KnowledgeSources
+      operationId: updateKnowledgeSource
+      summary: Update a knowledge source
+      description: |
+        Updates the knowledge source that matches the supplied ID. The fields to change are
+        selected by the update_mask query parameter, which accepts display_name and
+        description. Needs a metastore admin; with authorization off, it is allowed.
+      parameters:
+        - name: update_mask
+          in: query
+          description: |
+            The fields to update, as a comma-separated list of field names.
+            Fields left out of the mask keep their stored values.
+          required: false
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/KnowledgeSource'
+      responses:
+        '200':
+          description: The knowledge source was successfully updated.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/KnowledgeSource'
+    delete:
+      tags:
+        - KnowledgeSources
+      operationId: deleteKnowledgeSource
+      summary: Delete a knowledge source
+      description: |
+        Deletes the knowledge source that matches the supplied ID, together with the
+        snippets the source's runs produced. Needs a metastore admin; with authorization
+        off, it is allowed.
+      responses:
+        '200':
+          description: The knowledge source was successfully deleted.
+          content:
+            application/json:
+              schema:
+                type: object
+  /knowledge/sources/{source_id}/merge:
+    parameters:
+      - name: source_id
+        in: path
+        description: The ID of the knowledge source.
+        required: true
+        schema:
+          type: string
+    post:
+      tags:
+        - KnowledgeSources
+      operationId: mergeKnowledgeSourceItems
+      summary: Merge knowledge items into a running sync run
+      description: |
+        Adds snippets to the source's running sync run, matched on the producer's external_id.
+        Needs a metastore admin; with authorization off, it is allowed. The response holds one
+        result per item, in request order; each item succeeds or fails on its own, while
+        checks on the request as a whole (its size, or a duplicate external_id) fail the whole
+        request. An item that links a UC table that doesn't exist fails alone, with NOT_FOUND.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/MergeKnowledgeSourceItemsRequest'
+      responses:
+        '200':
+          description: The merge was processed; check the per-item results.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MergeKnowledgeSourceItemsResponse'
+  /knowledge/sources/{source_id}/runs:
+    parameters:
+      - name: source_id
+        in: path
+        description: The ID of the knowledge source.
+        required: true
+        schema:
+          type: string
+    post:
+      tags:
+        - KnowledgeSources
+      operationId: startSyncRun
+      summary: Start a sync run
+      description: |
+        Starts a sync run for the knowledge source and supersedes its running run, if there
+        is one. Starting a run is safe to retry, because a newer run simply supersedes the
+        older one. Needs a metastore admin; with authorization off, it is allowed.
+      responses:
+        '200':
+          description: The sync run was successfully started.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SyncRun'
+  /knowledge/sources/{source_id}/runs/{run_id}/finish:
+    parameters:
+      - name: source_id
+        in: path
+        description: The ID of the knowledge source.
+        required: true
+        schema:
+          type: string
+      - name: run_id
+        in: path
+        description: The ID of the sync run to finish, a string holding an integer.
+        required: true
+        schema:
+          type: string
+    post:
+      tags:
+        - KnowledgeSources
+      operationId: finishSyncRun
+      summary: Finish a sync run
+      description: |
+        Finishes the sync run, replacing the source's earlier output with what the run sent:
+        snippets the run didn't send are no longer served. If the fail-safe refuses a drop,
+        finish returns 400 FAILED_PRECONDITION and the run ends FAILED_SAFE. A subsequent source
+        GET shows that state and its merge counts in latest_run. force=true skips the fail-safe
+        check. Needs a metastore admin; with authorization off, it is allowed.
+      parameters:
+        - name: force
+          in: query
+          description: Skip the fail-safe check on dropped records.
+          required: false
+          schema:
+            type: boolean
+      responses:
+        '200':
+          description: The sync run was successfully finished.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SyncRun'
+        '400':
+          description: The run cannot finish, including when the fail-safe refuses the drop (FAILED_PRECONDITION).
+  /knowledge/pages:
+    post:
+      tags: [Pages]
+      operationId: createPage
+      summary: Create a knowledge page
+      description: |
+        Creates a knowledge page. Any authenticated principal who can read the domain may
+        create a DRAFT page that they own. Creating a PUBLISHED page, or one owned by someone
+        else, needs MODIFY (page manager) or MANAGE (domain admin) on the domain.
+      parameters:
+        - name: request_id
+          in: query
+          schema:
+            type: string
+          description: A UUIDv4 identifying a retryable create request. Repeating the request with the same request_id returns the original page instead of creating a new one.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/Page'
+      responses:
+        '200':
+          description: The created page.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Page'
+    get:
+      tags: [Pages]
+      operationId: listPages
+      summary: List knowledge pages
+      description: |
+        A published page is readable by any authenticated principal; a draft by its owner and
+        the domain's curators.
+      parameters:
+        - name: page_size
+          in: query
+          description: From 1 to 100; omitted uses the default of 50. 0, a negative value, or one above 100 is rejected with an invalid parameter error.
+          schema:
+            type: integer
+            format: int32
+            minimum: 1
+            maximum: 100
+            default: 50
+        - name: page_token
+          in: query
+          schema:
+            type: string
+        - name: filter
+          in: query
+          schema:
+            type: string
+          description: |
+            Filter by domain and state, joined with AND. OSS extension: also by page_type,
+            applies_to, origin and destination, joined with AND, such as
+            filter=page_type = "PROPERTY" AND applies_to = "pages/{page_id}".
+            applies_to, origin and destination take a page resource name, pages/{page_id}, so a
+            class's properties are applies_to = its name, and its relationships are origin = its
+            name plus destination = its name.
+      responses:
+        '200':
+          description: The page list.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ListPagesResponse'
+  /knowledge/pages/{page_id}:
+    parameters:
+      - name: page_id
+        in: path
+        required: true
+        schema:
+          type: string
+    get:
+      tags: [Pages]
+      operationId: getPage
+      summary: Get a knowledge page
+      description: |
+        A published page is readable by any authenticated principal; a draft by its owner and
+        the domain's curators.
+      responses:
+        '200':
+          description: The page.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Page'
+    patch:
+      tags: [Pages]
+      operationId: updatePage
+      summary: Update a knowledge page
+      description: |
+        Updates the knowledge page that matches the supplied ID. An owner may edit their own
+        draft. Editing someone else's page, publishing or unpublishing needs MODIFY (page
+        manager) or MANAGE (domain admin) on the domain.
+      parameters:
+        - name: update_mask
+          in: query
+          required: true
+          schema:
+            type: string
+          description: |
+            Comma-separated field names to update; wildcards are not accepted. The accepted
+            paths are display_name, body, synonyms, description, state and owner_ids, plus the
+            typed fields (datatype, applies_to, data_mapping, column, origin, destination,
+            cardinality, axioms), which may be updated on a page of their type; the result must
+            still be valid. A mask naming page_type is rejected with an invalid parameter error
+            (400). A domain equal to the current domain is a no-op; other masked fields still
+            apply. A different domain returns 400 INVALID_ARGUMENT with the message
+            "moving a page to another domain isn't supported".
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/Page'
+      responses:
+        '200':
+          description: The updated page.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Page'
+    delete:
+      tags: [Pages]
+      operationId: deletePage
+      summary: Delete a knowledge page
+      description: |
+        Deletes the knowledge page that matches the supplied ID, with its asset links. An
+        owner may delete their own draft; anything else needs MODIFY (page manager) or MANAGE
+        (domain admin) on the domain.
+      responses:
+        '200':
+          description: The page was deleted.
+          content:
+            application/json:
+              schema:
+                type: object
+  /knowledge/pages/{page_id}/asset-link-categories/{category}/asset-links:
+    parameters:
+      - name: page_id
+        in: path
+        required: true
+        schema:
+          type: string
+      - name: category
+        in: path
+        required: true
+        schema:
+          $ref: '#/components/schemas/AssetLinkCategory'
+    post:
+      tags: [Pages]
+      operationId: createPageAssetLink
+      summary: Create a page asset link
+      description: |
+        Creates a link, following the page's edit rule: an owner may add links to their own
+        draft; otherwise MODIFY (page manager) or MANAGE (domain admin) on the domain is
+        needed. Links are immutable, and creating a duplicate returns the existing link.
+        Each page may have at most 200 links in each category. An additional non-duplicate link
+        returns 400 FAILED_PRECONDITION.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/PageAssetLink'
+      responses:
+        '200':
+          description: The created or existing link.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PageAssetLink'
+    get:
+      tags: [Pages]
+      operationId: listPageAssetLinks
+      summary: List a page's asset links in a category
+      description: |
+        OSS extension: lists the page's asset links in the category.
+      parameters:
+        - name: page_size
+          in: query
+          description: From 1 to 100; omitted or 0 uses the default of 50. A negative value or one above 100 is rejected with an invalid parameter error.
+          schema:
+            type: integer
+            format: int32
+        - name: page_token
+          in: query
+          schema:
+            type: string
+      responses:
+        '200':
+          description: The links.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ListPageAssetLinksResponse'
+  /knowledge/pages/{page_id}/asset-link-categories/{category}/asset-links/{link_id}:
+    parameters:
+      - name: page_id
+        in: path
+        required: true
+        schema:
+          type: string
+      - name: category
+        in: path
+        required: true
+        schema:
+          $ref: '#/components/schemas/AssetLinkCategory'
+      - name: link_id
+        in: path
+        required: true
+        schema:
+          type: string
+    get:
+      tags: [Pages]
+      operationId: getPageAssetLink
+      summary: Get a page asset link
+      description: |
+        Getting a link to a table needs access to the table, and the link returns the table's
+        current full name.
+      responses:
+        '200':
+          description: The link.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PageAssetLink'
+    delete:
+      tags: [Pages]
+      operationId: deletePageAssetLink
+      summary: Delete a page asset link
+      description: |
+        Deletes the link, following the page's edit rule: an owner may delete links of their
+        own draft; otherwise MODIFY (page manager) or MANAGE (domain admin) on the domain is
+        needed.
+      responses:
+        '200':
+          description: The link was deleted.
+          content:
+            application/json:
+              schema:
+                type: object
+  /knowledge/snippets:
+    get:
+      tags:
+        - Snippets
+      operationId: listSnippets
+      summary: List snippets
+      description: |
+        Lists snippets newest first, paged by creation time and name. Needs a metastore
+        admin; anyone else gets PERMISSION_DENIED (403). With authorization off, it is
+        allowed. The filter takes source, domain and table, joined with AND, such as
+        filter=source = "sources/finance-wiki" AND table = "main.sales.orders".
+      parameters:
+        - name: page_size
+          in: query
+          description: |
+            Maximum number of snippets to return, from 1 to 100. 0 or absent gives the default
+            of 50. A larger value is rejected with an invalid parameter error.
+          schema:
+            type: integer
+            format: int32
+            maximum: 100
+          required: false
+        - name: page_token
+          in: query
+          description: |
+            Opaque pagination token to go to next page based on previous query.
+          schema:
+            type: string
+          required: false
+        - name: filter
+          in: query
+          description: |
+            A filter over the snippets, by source, domain or table, such as
+            filter=domain = "domains/finance".
+          schema:
+            type: string
+          required: false
+      responses:
+        '200':
+          description: The snippet list was successfully retrieved.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ListSnippetsResponse'
+  /knowledge/snippets/{snippet_id}:
+    parameters:
+      - name: snippet_id
+        in: path
+        description: The ID of the snippet.
+        required: true
+        schema:
+          type: string
+    get:
+      tags:
+        - Snippets
+      operationId: getSnippet
+      summary: Get a snippet
+      description: |
+        Gets the specified snippet. Needs a metastore admin; anyone else gets
+        PERMISSION_DENIED (403). With authorization off, it is allowed.
+      responses:
+        '200':
+          description: The snippet was successfully retrieved.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Snippet'
+  /knowledge/export:
+    get:
+      tags:
+        - KnowledgeExport
+      operationId: exportKnowledge
+      summary: Export the knowledge catalog as Turtle
+      description: |
+        Exports the knowledge catalog as RDF Turtle (media type text/turtle). Needs a
+        metastore admin; with authorization off, it is allowed. The export covers domains,
+        pages (typed pages with their OWL mapping) and page asset links. Snippets and
+        sources are left out. The uc: vocabulary is https://unitycatalog.io/ns/knowledge#; its
+        RDFS definitions are in api/knowledge-vocabulary.ttl. The standard link predicates are
+        accompanied by uc:assetLink blank nodes, with uc:asset, uc:category, uc:assetType,
+        uc:assetScopeId and other link content fields. Typed pages use
+        OWL classes and properties, readable domain/range references and uc:mapsTo asset mappings.
+        Every known page type has a uc:pageType individual; typed pages also retain their OWL type.
+        If a typed reference is dropped (its page is gone), its predicate is omitted while the
+        rest of the page remains. Explicit relationship cardinality has a uc:cardinality
+        individual and applicable OWL characteristics; axioms are carried as a uc:axioms literal,
+        not inserted as graph syntax.
+        Page link IDs and creation times are not exported. The final uc:ExportPage
+        statement carries uc:nextPageToken when more remains. The server.knowledge.iri-base
+        setting defaults to urn:unitycatalog:{metastore_id}: when unset or blank. The server
+        expands {metastore_id} in configured values and validates at startup that the resulting
+        base is an absolute IRI ending with ':', '/' or '#'.
+      parameters:
+        - name: filter
+          in: query
+          description: |
+            A filter over the export, by domain or page_type, such as
+            domain = "domains/finance" AND page_type = "CLASS". page_type is DEFAULT, CLASS,
+            PROPERTY or RELATIONSHIP; an invalid page_type is INVALID_ARGUMENT.
+          schema:
+            type: string
+          required: false
+        - name: page_token
+          in: query
+          description: |
+            Opaque pagination token to the next page, from the ExportPage statement
+            of the previous page. A token is bound to the filter.
+          schema:
+            type: string
+          required: false
+        - name: format
+          in: query
+          description: |
+            The output format. TURTLE is the only format.
+          schema:
+            type: string
+            enum:
+              - TURTLE
+            default: TURTLE
+          required: false
+      responses:
+        '200':
+          description: The export page was successfully retrieved.
+          content:
+            text/turtle:
+              schema:
+                type: string
+  /catalogs/{full_name}/tags:
+    parameters:
+      - name: full_name
+        in: path
+        description: The name of the catalog.
+        required: true
+        schema:
+          type: string
+    get:
+      tags:
+        - Tags
+      operationId: getCatalogTags
+      summary: List the tags of a catalog
+      description: |
+        Lists the tags assigned to the catalog. Direct tags only; tags are not inherited.
+      responses:
+        '200':
+          description: The tag list was successfully retrieved.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ListTagsResponse'
+  /catalogs/{full_name}/tags/{tag_key}:
+    parameters:
+      - name: full_name
+        in: path
+        description: The name of the catalog.
+        required: true
+        schema:
+          type: string
+      - $ref: '#/components/parameters/TagKey'
+    put:
+      tags:
+        - Tags
+      operationId: setCatalogTag
+      summary: Assign a tag to a catalog
+      description: |
+        Assigns a tag to the catalog, or replaces the value of the key's existing assignment.
+        Idempotent. Writing a tag needs APPLY TAG on the catalog, or ownership of it.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CreateTag'
+      responses:
+        '200':
+          description: The tag was successfully assigned.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TagAssignment'
+    delete:
+      tags:
+        - Tags
+      operationId: deleteCatalogTag
+      summary: Remove a tag from a catalog
+      description: |
+        Removes the tag assignment. Idempotent: removing an absent key succeeds and does
+        nothing. Removing a tag needs APPLY TAG on the catalog, or ownership of it.
+      responses:
+        '200':
+          description: The tag was successfully removed.
+          content:
+            application/json:
+              schema:
+                type: object
+  /schemas/{full_name}/tags:
+    parameters:
+      - name: full_name
+        in: path
+        description: The full name of the schema.
+        required: true
+        schema:
+          type: string
+    get:
+      tags:
+        - Tags
+      operationId: getSchemaTags
+      summary: List the tags of a schema
+      description: |
+        Lists the tags assigned to the schema. Direct tags only; tags are not inherited.
+      responses:
+        '200':
+          description: The tag list was successfully retrieved.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ListTagsResponse'
+  /schemas/{full_name}/tags/{tag_key}:
+    parameters:
+      - name: full_name
+        in: path
+        description: The full name of the schema.
+        required: true
+        schema:
+          type: string
+      - $ref: '#/components/parameters/TagKey'
+    put:
+      tags:
+        - Tags
+      operationId: setSchemaTag
+      summary: Assign a tag to a schema
+      description: |
+        Assigns a tag to the schema, or replaces the value of the key's existing assignment.
+        Idempotent. Writing a tag needs APPLY TAG on the schema, or ownership of it.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CreateTag'
+      responses:
+        '200':
+          description: The tag was successfully assigned.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TagAssignment'
+    delete:
+      tags:
+        - Tags
+      operationId: deleteSchemaTag
+      summary: Remove a tag from a schema
+      description: |
+        Removes the tag assignment. Idempotent: removing an absent key succeeds and does
+        nothing. Removing a tag needs APPLY TAG on the schema, or ownership of it.
+      responses:
+        '200':
+          description: The tag was successfully removed.
+          content:
+            application/json:
+              schema:
+                type: object
+  /tables/{full_name}/tags:
+    parameters:
+      - name: full_name
+        in: path
+        description: The full name of the table.
+        required: true
+        schema:
+          type: string
+    get:
+      tags:
+        - Tags
+      operationId: getTableTags
+      summary: List the tags of a table
+      description: |
+        Lists the tags assigned to the table. Direct tags only; tags are not inherited.
+      responses:
+        '200':
+          description: The tag list was successfully retrieved.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ListTagsResponse'
+  /tables/{full_name}/tags/{tag_key}:
+    parameters:
+      - name: full_name
+        in: path
+        description: The full name of the table.
+        required: true
+        schema:
+          type: string
+      - $ref: '#/components/parameters/TagKey'
+    put:
+      tags:
+        - Tags
+      operationId: setTableTag
+      summary: Assign a tag to a table
+      description: |
+        Assigns a tag to the table, or replaces the value of the key's existing assignment.
+        Idempotent. Writing a tag needs APPLY TAG on the table, or ownership of it.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CreateTag'
+      responses:
+        '200':
+          description: The tag was successfully assigned.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TagAssignment'
+    delete:
+      tags:
+        - Tags
+      operationId: deleteTableTag
+      summary: Remove a tag from a table
+      description: |
+        Removes the tag assignment. Idempotent: removing an absent key succeeds and does
+        nothing. Removing a tag needs APPLY TAG on the table, or ownership of it.
+      responses:
+        '200':
+          description: The tag was successfully removed.
+          content:
+            application/json:
+              schema:
+                type: object
+  /functions/{full_name}/tags:
+    parameters:
+      - name: full_name
+        in: path
+        description: The full name of the function.
+        required: true
+        schema:
+          type: string
+    get:
+      tags:
+        - Tags
+      operationId: getFunctionTags
+      summary: List the tags of a function
+      description: |
+        Lists the tags assigned to the function. Direct tags only; tags are not inherited.
+      responses:
+        '200':
+          description: The tag list was successfully retrieved.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ListTagsResponse'
+  /functions/{full_name}/tags/{tag_key}:
+    parameters:
+      - name: full_name
+        in: path
+        description: The full name of the function.
+        required: true
+        schema:
+          type: string
+      - $ref: '#/components/parameters/TagKey'
+    put:
+      tags:
+        - Tags
+      operationId: setFunctionTag
+      summary: Assign a tag to a function
+      description: |
+        Assigns a tag to the function, or replaces the value of the key's existing assignment.
+        Idempotent. Writing a tag needs APPLY TAG on the function, or ownership of it.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CreateTag'
+      responses:
+        '200':
+          description: The tag was successfully assigned.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TagAssignment'
+    delete:
+      tags:
+        - Tags
+      operationId: deleteFunctionTag
+      summary: Remove a tag from a function
+      description: |
+        Removes the tag assignment. Idempotent: removing an absent key succeeds and does
+        nothing. Removing a tag needs APPLY TAG on the function, or ownership of it.
+      responses:
+        '200':
+          description: The tag was successfully removed.
+          content:
+            application/json:
+              schema:
+                type: object
+  /tags:
+    get:
+      tags:
+        - Tags
+      operationId: listTags
+      summary: Find tag assignments
+      description: |
+        Finds tag assignments. The request needs a tag_key, or a catalog_name or schema_name
+        scope. Only direct assignments are returned; tags are not inherited.
+      parameters:
+        - name: tag_key
+          in: query
+          description: The tag key to find. Optional.
+          required: false
+          schema:
+            type: string
+            maxLength: 256
+        - name: tag_value
+          in: query
+          description: The tag value to find. Optional.
+          required: false
+          schema:
+            type: string
+            maxLength: 256
+        - name: securable_type
+          in: query
+          description: Restricts the result to one securable type. Optional.
+          required: false
+          schema:
+            $ref: '#/components/schemas/SecurableType'
+        - name: catalog_name
+          in: query
+          description: Restricts the result to the catalog and the objects inside it. Optional.
+          required: false
+          schema:
+            type: string
+        - name: schema_name
+          in: query
+          description: The full name of the schema to restrict the result to, with the objects inside it. Optional.
+          required: false
+          schema:
+            type: string
+        - name: max_results
+          in: query
+          description: |
+            Maximum number of assignments to return.
+            - when set to a value greater than 0, the page length is the minimum of this value and a server configured value;
+            - when set to 0, the page length is set to a server configured value;
+            - when set to a value less than 0, an invalid parameter error is returned;
+          schema:
+            type: integer
+            format: int32
+            maximum: 1000
+          required: false
+        - name: page_token
+          in: query
+          description: |
+            Opaque pagination token to go to next page based on previous query.
+          schema:
+            type: string
+          required: false
+      responses:
+        '200':
+          description: The assignment list was successfully retrieved.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ListTagAssignmentsResponse'
+  /domains:
+    post:
+      tags: [Domains]
+      operationId: createDomain
+      summary: Create a domain
+      description: |
+        Creates a domain. The caller needs to be a metastore admin, or hold CREATE DOMAIN on
+        the metastore. There is no tag-side check, and creating a domain sets no tags: an
+        asset joins the domain when it carries a tag with the domain's tag_key, with any
+        value or none, directly or on its schema or catalog. There are no subdomains: a body
+        that sets parent_domain_id is rejected with INVALID_ARGUMENT (400) "subdomains aren't
+        supported". With authorization on, the caller gets MANAGE on the new domain. A draft
+        domain stays visible to metastore admins only, its creator included.
+      parameters:
+        - name: domain_id
+          in: query
+          required: false
+          description: Client-supplied ID matching ^[a-z]([a-z0-9-]{0,61}[a-z0-9])?$. When absent, a UUID is assigned.
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CreateDomain'
+      responses:
+        '200':
+          description: The created domain.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Domain'
+    get:
+      tags: [Domains]
+      operationId: listDomains
+      summary: List domains
+      description: |
+        Lists the domains the caller may see: a draft domain is visible only to a metastore
+        admin, and is left out for anyone else. There are no subdomains, so a request with a
+        parent_domain_id query parameter is rejected.
+      parameters:
+        - name: page_size
+          in: query
+          required: false
+          description: |
+            1–1000, default 1000 when omitted; values outside 1–1000 are 400.
+          schema:
+            type: integer
+            format: int32
+            minimum: 1
+            maximum: 1000
+            default: 1000
+        - name: page_token
+          in: query
+          required: false
+          schema:
+            type: string
+        - name: parent_domain_id
+          in: query
+          required: false
+          description: |
+            Not supported: there are no subdomains. A request that sends it, with any value,
+            is rejected with INVALID_ARGUMENT (400) "subdomains aren't supported".
+          schema:
+            type: string
+      responses:
+        '200':
+          description: A page of domains.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ListDomainsResponse'
+  /domains/{domain_id}:
+    parameters:
+      - name: domain_id
+        in: path
+        required: true
+        schema:
+          type: string
+    get:
+      tags: [Domains]
+      operationId: getDomain
+      summary: Get a domain
+      description: |
+        Reading a domain needs no privilege beyond authentication. A draft domain is visible
+        only to a metastore admin, and looks absent (NOT_FOUND) to anyone else.
+      responses:
+        '200':
+          description: The domain.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Domain'
+    patch:
+      tags: [Domains]
+      operationId: updateDomain
+      summary: Update a domain
+      parameters:
+        - name: update_mask
+          in: query
+          description: |
+            Comma-separated fields to change: icon, subtitle, description or draft.
+            A masked absent field is cleared. Naming tag_key, technical_owner_ids or
+            business_owner_ids fails with an invalid parameter error (400); the tag key is
+            immutable.
+          required: true
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/UpdateDomain'
+      responses:
+        '200':
+          description: The updated domain.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Domain'
+    delete:
+      tags: [Domains]
+      operationId: deleteDomain
+      summary: Delete a domain
+      description: >-
+        Without force, deleting a domain that holds pages fails with FAILED_PRECONDITION.
+        With force, it deletes the domain's pages and their asset links. If pages in another
+        domain reference pages in this domain, deletion fails with FAILED_PRECONDITION and
+        "Domain pages are referenced by N pages". Deleting a domain removes every grant on it.
+      parameters:
+        - name: force
+          in: query
+          description: |
+            Delete the pages the domain holds as well. Without force, deleting a domain that
+            holds pages fails with FAILED_PRECONDITION. With force, its pages (with their
+            asset links) are deleted. It also fails with FAILED_PRECONDITION when pages in
+            another domain reference pages in this domain.
+          required: false
+          schema:
+            type: boolean
+            default: false
+      responses:
+        '200':
+          description: The domain was deleted.
+          content:
+            application/json:
+              schema:
+                type: object
   /delta/preview/commits:
     get:
       operationId: getCommits
@@ -1694,6 +2808,17 @@ components:
       schema:
         type: boolean
         default: false
+    TagKey:
+      name: tag_key
+      in: path
+      description: |
+        The tag key: 1 to 256 UTF-16 code units (a supplementary character counts as 2),
+        case-sensitive, with no control characters and no leading or trailing whitespace. Keys
+        under system. and uc. are reserved.
+      required: true
+      schema:
+        type: string
+        maxLength: 256
   schemas:
     SecurablePropertiesMap:
       description: A map of key-value properties attached to the securable.
@@ -2967,6 +4092,7 @@ components:
         - registered_model
         - external_location
         - credential
+        - domain
       description: The type of the resource.
     Privilege:
       description: The privilege to grant.
@@ -2996,6 +4122,8 @@ components:
         - WRITE VOLUME
         - CREATE MODEL VERSION
         - READ METADATA
+        - CREATE DOMAIN
+        - APPLY TAG
       # NOTE: When adding a new enum, always add a new enum to the end of enum list, and
       #  corresponding description at the end of the description list. Both list must have the same
       #  order.
@@ -3006,7 +4134,7 @@ components:
         - 'USE SCHEMA: Required to interact with any object within a schema.'
         - 'CREATE TABLE: Allows creating tables or views in a schema.'
         - 'SELECT: Enables querying tables, views, materialized views.'
-        - 'MODIFY: Enables adding, updating, and deleting data within tables (requires SELECT privilege also).'
+        - 'MODIFY: Enables adding, updating, and deleting data within tables (requires SELECT privilege also). On a domain, it is the page-manager privilege: publishing, unpublishing, editing and deleting the domain''s pages, and assigning page owners.'
         - 'CREATE FUNCTION: Allows users to create functions or procedures within a schema.'
         - 'EXECUTE: Permits invoking user-defined functions or loading models for inference.'
         - 'CREATE VOLUME: Enables creating volumes in a schema.'
@@ -3020,10 +4148,12 @@ components:
         - 'CREATE MANAGED STORAGE: Allows designating managed storage locations at catalog or schema levels.'
         - 'CREATE STORAGE CREDENTIAL: Required privilege on the metastore to create storage credentials.'
         - 'BROWSE: Allows discovery of metadata for a catalog and its descendants, or an external location, without usage grants. Does not permit data access.'
-        - 'MANAGE: Allows full metadata and grant inspection, grant changes, supported metadata changes, and deletion. Managers can grant themselves other privileges, including data access. Data access, execution, and object creation still require their own privileges.'
+        - 'MANAGE: Allows full metadata and grant inspection, grant changes, supported metadata changes, and deletion. Managers can grant themselves other privileges, including data access. Data access, execution, and object creation still require their own privileges. On a domain, it is the domain-admin privilege: administering the domain and everything in it, and granting privileges on it.'
         - 'WRITE VOLUME: Permits creating, changing, and deleting files in volumes; also requires READ VOLUME and parent usage privileges.'
         - 'CREATE MODEL VERSION: Allows publishing versions of registered models with USE CATALOG and USE SCHEMA.'
         - 'READ METADATA: Permits reading full metadata and grants without data access or permission changes.'
+        - 'CREATE DOMAIN: Enables users to create domains in a metastore.'
+        - 'APPLY TAG: Allows assigning and removing tags on catalogs, schemas, tables and functions.'
     UpdatePermissions:
       type: object
       properties:
@@ -3684,6 +4814,761 @@ components:
       required:
         - commits
         - latest_table_version
+    KnowledgeSource:
+      type: object
+      description: |
+        A knowledge source is the target of one connector: one external system, or one part of
+        one, whose knowledge is synced into Unity Catalog as snippets. Each source's records
+        are keyed by external_id within the source, so one connector can't overwrite another's;
+        only metastore admins write through sources.
+      properties:
+        name:
+          type: string
+          description: |
+            The resource name of the source, sources/{source_id}, with a server-assigned UUID.
+            Output only.
+        display_name:
+          type: string
+          maxLength: 200
+          description: A display name for the source, at most 200 UTF-16 code units (a supplementary character counts as 2). Required.
+        description:
+          type: string
+          maxLength: 4096
+          description: A description of the source, at most 4096 UTF-16 code units (a supplementary character counts as 2). Optional.
+        max_merge_items:
+          type: integer
+          format: int32
+          description: The most items this server accepts in one merge, at most 1000. Output only.
+        latest_run:
+          $ref: '#/components/schemas/SyncRun'
+        create_time:
+          type: string
+          description: The creation time of the source, in RFC 3339 format. Output only.
+        update_time:
+          type: string
+          description: The last update time of the source, in RFC 3339 format. Output only.
+    SyncRun:
+      type: object
+      description: |
+        A sync run publishes a new snapshot of a knowledge source's output. While the run is
+        running it accepts merges; finishing it replaces the source's earlier output, so
+        snippets the run didn't send are no longer served.
+      properties:
+        name:
+          type: string
+          description: |
+            The resource name of the run, sources/{source_id}/runs/{run_id}. Output only.
+        run_id:
+          type: string
+          description: |
+            The run's identifier, a string holding an integer larger than any earlier run of
+            the source. Output only.
+        state:
+          $ref: '#/components/schemas/SyncRunState'
+        created_count:
+          type: integer
+          format: int32
+          description: The count of distinct external IDs the run created. Output only.
+        replaced_count:
+          type: integer
+          format: int32
+          description: The count of distinct external IDs the run replaced. Output only.
+        unchanged_count:
+          type: integer
+          format: int32
+          description: The count of distinct external IDs the run left unchanged. Output only.
+        failed_count:
+          type: integer
+          format: int32
+          description: The count of distinct external IDs whose items failed in the run. Output only.
+        dropped_count:
+          type: integer
+          format: int32
+          description: |
+            The count of the source's earlier records the run dropped because the run didn't
+            resend them. Output only.
+        create_time:
+          type: string
+          description: The creation time of the run, in RFC 3339 format. Output only.
+        finish_time:
+          type: string
+          description: The finish time of the run, in RFC 3339 format. Output only.
+    SyncRunState:
+      type: string
+      enum:
+        - RUNNING
+        - FINISHED
+        - SUPERSEDED
+        - EXPIRED
+        - FAILED_SAFE
+      description: |
+        The state of a sync run. Only a RUNNING run accepts merges. FINISHED means the run
+        replaced the source's earlier output. SUPERSEDED means a newer run replaced it.
+        EXPIRED means no merge arrived for 24 hours. FAILED_SAFE means finish refused to drop
+        a large share of the source's output.
+    MergeKnowledgeSourceItemsRequest:
+      type: object
+      description: |
+        A merge request: the snippet items to add to a running sync run, matched on the
+        producer's external_id. A request with more items than the source's max_merge_items,
+        with an external_id that appears twice, with a page item, or with an unknown field,
+        fails as a whole.
+      properties:
+        run_id:
+          type: string
+          description: The identifier of the running run to add the items to, a string holding an integer. Required.
+        items:
+          type: array
+          description: The items to merge. Required.
+          items:
+            $ref: '#/components/schemas/MergeItem'
+      required:
+        - run_id
+        - items
+    MergeItem:
+      type: object
+      description: |
+        One item of a merge request. It carries the producer's external_id, an optional
+        source_update_time, and the snippet content to store. An item with a page, or with
+        any unknown field, fails the whole request with INVALID_ARGUMENT. An item that links
+        a UC table that doesn't exist fails alone, with NOT_FOUND.
+      properties:
+        external_id:
+          type: string
+          minLength: 1
+          maxLength: 512
+          description: The producer's key for the item, at most 512 UTF-16 code units (a supplementary character counts as 2) and unique within the source. Required.
+        source_update_time:
+          type: string
+          description: When the content last changed at its source, in RFC 3339 format, as the producer reported. Optional.
+        snippet:
+          $ref: '#/components/schemas/SnippetContent'
+      required:
+        - external_id
+        - snippet
+    PageState:
+      type: string
+      enum: [DRAFT, PUBLISHED]
+      description: The page's publication state; defaults to DRAFT on create.
+    PageAssetType:
+      type: string
+      enum: [ASSET_TYPE_UC_TABLE, ASSET_TYPE_ACCOUNT_PAGE, ASSET_TYPE_EXTERNAL_URL]
+      description: |
+        The kind of asset a page links: tables, views and metric views
+        (ASSET_TYPE_UC_TABLE), account pages (ASSET_TYPE_ACCOUNT_PAGE) or an external URL
+        (ASSET_TYPE_EXTERNAL_URL). New types may be added, so clients should accept values
+        they don't know.
+    PageType:
+      type: string
+      enum: [DEFAULT, CLASS, PROPERTY, RELATIONSHIP]
+      description: |
+        OSS extension: the type of a page. DEFAULT is a freeform page; CLASS is a business
+        concept (owl:Class); PROPERTY is a typed attribute of one class
+        (owl:DatatypeProperty); RELATIONSHIP is a directed edge from an origin class to a
+        destination class (owl:ObjectProperty). Set on create, DEFAULT when omitted, and
+        immutable afterwards. Pages created before page types existed are DEFAULT.
+    PropertyDatatype:
+      type: string
+      enum: [STRING, INT, DECIMAL, FLOAT, BOOLEAN, DATE, DATETIME, URI]
+      description: The value type of a PROPERTY page; exported as xsd:string, xsd:integer, xsd:decimal, xsd:float, xsd:boolean, xsd:date, xsd:dateTime or xsd:anyURI.
+    RelationshipCardinality:
+      type: string
+      enum: [MANY_TO_ONE, ONE_TO_ONE, ONE_TO_MANY, MANY_TO_MANY]
+      description: How many destination instances an origin instance relates to, and the reverse.
+    PageDataMapping:
+      type: object
+      description: |
+        The asset a PROPERTY page is grounded to: one of the DATA_MAPPING links of the class it
+        applies to. On read, asset_id is the asset's current full name.
+      properties:
+        asset_type:
+          description: ASSET_TYPE_UC_TABLE.
+          allOf:
+            - $ref: '#/components/schemas/PageAssetType'
+        asset_id:
+          type: string
+          description: The table's full name or UUID.
+      required: [asset_type, asset_id]
+    Page:
+      type: object
+      description: |
+        A knowledge page in a domain. Its page_type decides which typed fields it carries: a
+        PROPERTY has datatype, applies_to, data_mapping and column; a RELATIONSHIP has origin,
+        destination, cardinality and axioms; DEFAULT and CLASS pages have none of them. A typed
+        field set on a page of another type is rejected with an invalid parameter error. A CLASS
+        page requires a description. A CLASS page's data mappings are its asset links in the
+        DATA_MAPPING category, and its relations to other pages are asset links in the
+        CHILD_OF, EQUIVALENT_TO and REPLACES categories (see AssetLinkCategory). Every page
+        response includes name, domain, display_name, state, create_time and update_time.
+        Creating a page requires domain and display_name; omitting either returns 400.
+      properties:
+        name:
+          type: string
+          description: Output only. Resource name, pages/{page_id}.
+        domain:
+          type: string
+          description: The page's domain, domains/{domain_id}; required on create and immutable.
+        display_name:
+          type: string
+          minLength: 1
+          maxLength: 200
+          description: |
+            Required on create; unique among published pages in the domain. DEFAULT and CLASS share
+            a scope; PROPERTY is scoped by applies_to; RELATIONSHIP by origin and destination. On
+            create or when updated, the name must not contain C0 control characters
+            (U+0000–U+001F) or U+007F.
+        body:
+          type: string
+          description: |
+            Markdown body, at most 1 MiB in UTF-8; omitted from page list items.
+            Retrieve it with GET /knowledge/pages/{page_id}.
+        synonyms:
+          type: array
+          maxItems: 50
+          description: Alternate names, trimmed, de-duplicated and sorted.
+          items:
+            type: string
+            minLength: 1
+            maxLength: 200
+        description:
+          type: string
+          maxLength: 4096
+          description: Optional for DEFAULT, PROPERTY and RELATIONSHIP pages; required, and not blank, for a CLASS page.
+        page_type:
+          $ref: '#/components/schemas/PageType'
+        datatype:
+          description: "OSS extension: PROPERTY only, required there."
+          allOf:
+            - $ref: '#/components/schemas/PropertyDatatype'
+        applies_to:
+          type: string
+          description: |
+            OSS extension: PROPERTY only, required there: the CLASS page the property belongs to, pages/{page_id}.
+            Absent on read when the caller can't read the referenced page, or it is not served.
+        data_mapping:
+          description: |
+            OSS extension: PROPERTY only, optional: one of the DATA_MAPPING links of the
+            applies_to class. Absent on read when the caller can't read the mapped asset.
+          allOf:
+            - $ref: '#/components/schemas/PageDataMapping'
+        column:
+          type: string
+          maxLength: 255
+          description: |
+            OSS extension: PROPERTY only, optional, and only with a table data_mapping: a column
+            name of that table, checked against the table's columns. Absent on read when data_mapping is.
+        origin:
+          type: string
+          description: |
+            OSS extension: RELATIONSHIP only, required there; the origin CLASS page,
+            pages/{page_id}. Absent on read when the caller can't read the referenced page, or it is not served.
+        destination:
+          type: string
+          description: |
+            OSS extension: RELATIONSHIP only, required there; the destination CLASS page,
+            pages/{page_id}. Absent on read when the caller can't read the referenced page, or it is not served.
+        cardinality:
+          description: "OSS extension: RELATIONSHIP only, optional."
+          allOf:
+            - $ref: '#/components/schemas/RelationshipCardinality'
+        axioms:
+          type: string
+          maxLength: 65536
+          description: |
+            OSS extension: RELATIONSHIP only, optional: additional OWL or SHACL statements in
+            Turtle, stored as text and not parsed by the server, at most 64 KiB in UTF-8.
+        state:
+          $ref: '#/components/schemas/PageState'
+        owner_ids:
+          type: array
+          maxItems: 1
+          description: Principal email; defaults to the caller on create and accepts one existing user on update.
+          items:
+            type: string
+        create_time:
+          type: string
+          format: date-time
+          description: Output only. The page's creation time.
+        update_time:
+          type: string
+          format: date-time
+          description: Output only. The page's last update time.
+    ListPagesResponse:
+      type: object
+      properties:
+        pages:
+          type: array
+          description: Page items omit body; retrieve it with GET /knowledge/pages/{page_id}.
+          items:
+            $ref: '#/components/schemas/Page'
+        next_page_token:
+          type: string
+    PageAssetLink:
+      type: object
+      description: An immutable link from a page to an asset.
+      properties:
+        name:
+          type: string
+          description: Output pages/{page_id}/asset-link-categories/{category}/asset-links/{link_id}.
+        asset_type:
+          $ref: '#/components/schemas/PageAssetType'
+        asset_scope_id:
+          type: string
+          description: The metastore ID.
+        asset_id:
+          type: string
+          description: |
+            A table's full name or UUID, an external URL, or for ASSET_TYPE_ACCOUNT_PAGE, the
+            page UUID or pages/{page_id}. On read, a table is returned by its current full name.
+        create_time:
+          type: string
+          format: date-time
+      required: [asset_type, asset_scope_id, asset_id]
+    ListPageAssetLinksResponse:
+      type: object
+      properties:
+        asset_links:
+          type: array
+          items:
+            $ref: '#/components/schemas/PageAssetLink'
+        next_page_token:
+          type: string
+    SnippetContent:
+      type: object
+      description: The content fields of a snippet.
+      properties:
+        display_name:
+          type: string
+          minLength: 1
+          maxLength: 200
+          description: |
+            The snippet's title, at most 200 UTF-16 code units (a supplementary character counts as 2). Required.
+            Trimmed; a single line with no control characters.
+        body:
+          type: string
+          maxLength: 32768
+          description: The body of the snippet, in Markdown, at most 32 KiB of UTF-8. Optional.
+        synonyms:
+          type: array
+          maxItems: 50
+          description: At most 50 alternate names, each 1-200 UTF-16 code units per value (a supplementary character counts as 2). Optional.
+          items:
+            type: string
+            minLength: 1
+            maxLength: 200
+        asset_links:
+          type: array
+          maxItems: 50
+          description: |
+            The assets the content was extracted from (SOURCE links) and describes
+            (RELATED_ASSETS links), from 0 to 50. A snippet may link no assets.
+          items:
+            $ref: '#/components/schemas/SnippetAssetLink'
+      required:
+        - display_name
+    SnippetAssetType:
+      type: string
+      enum:
+        - ASSET_TYPE_UC_TABLE
+        - ASSET_TYPE_EXTERNAL_URL
+      description: |
+        The type of a linked asset: tables, views and metric views (ASSET_TYPE_UC_TABLE), or
+        an external document (ASSET_TYPE_EXTERNAL_URL). Either asset type may pair with either
+        category. When a snippet is promoted to a draft page, its UC tables become
+        RELATED_ASSETS page links and its external URLs become SOURCE page links. New types
+        may be added, so clients should accept values they don't know.
+    AssetLinkCategory:
+      type: string
+      enum:
+        - SOURCE
+        - RELATED_ASSETS
+        - DATA_MAPPING
+        - CHILD_OF
+        - EQUIVALENT_TO
+        - REPLACES
+        - CHILD_RELATIONSHIP_OF
+        - EQUIVALENT_RELATIONSHIP
+      description: |
+        Whether a link is what the content was extracted from (SOURCE) or what it describes or
+        names (RELATED_ASSETS). Snippets accept only these two. OSS extension: pages also have
+        typed categories, each rejected with an invalid parameter error outside its rule:
+        - DATA_MAPPING: from a CLASS page to a table (ASSET_TYPE_UC_TABLE, including views and
+          metric views) the class is grounded to.
+        - CHILD_OF (rdfs:subClassOf), EQUIVALENT_TO (owl:equivalentClass) and REPLACES
+          (dcterms:replaces): from a CLASS page to another CLASS page
+          (ASSET_TYPE_ACCOUNT_PAGE).
+        - CHILD_RELATIONSHIP_OF (rdfs:subPropertyOf) and EQUIVALENT_RELATIONSHIP
+          (owl:equivalentProperty): from a RELATIONSHIP page to another RELATIONSHIP page
+          (ASSET_TYPE_ACCOUNT_PAGE).
+        A page link to a page is never to the page itself. New categories may be added, so
+        clients should accept values they don't know.
+    SnippetAssetLink:
+      type: object
+      description: An asset a snippet's content was extracted from, or describes.
+      properties:
+        category:
+          $ref: '#/components/schemas/AssetLinkCategory'
+        asset_type:
+          $ref: '#/components/schemas/SnippetAssetType'
+        asset_scope_id:
+          type: string
+          description: |
+            The metastore ID, for every asset type. Always set on output. A merge item may omit
+            it, and the server fills it in; a value other than this metastore's ID is
+            INVALID_ARGUMENT.
+        asset_id:
+          type: string
+          description: |
+            The linked asset. For UC tables, the full name or UUID on input and the current
+            full name on output; for external assets, an absolute http(s) URL of at most 2048
+            UTF-16 code units (a supplementary character counts as 2). Required.
+      required:
+        - category
+        - asset_type
+        - asset_id
+    MergeKnowledgeSourceItemsResponse:
+      type: object
+      description: The per-item results of a merge request, in request order.
+      properties:
+        results:
+          type: array
+          description: One result per item, in request order.
+          items:
+            $ref: '#/components/schemas/MergeResult'
+      required:
+        - results
+    MergeResult:
+      type: object
+      description: The result of merging one item of a merge request.
+      properties:
+        external_id:
+          type: string
+          minLength: 1
+          maxLength: 512
+          description: The producer's key of the item, at most 512 UTF-16 code units (a supplementary character counts as 2).
+        name:
+          type: string
+          description: |
+            The resource name of the created, replaced or unchanged snippet,
+            snippets/{snippet_id}. For a stale item, the currently stored snippet, whose
+            content_hash is returned too. Absent, with content_hash, when the item was not
+            attempted or failed.
+        content_hash:
+          type: string
+          description: The hash of the stored content fields.
+        outcome:
+          $ref: '#/components/schemas/MergeOutcome'
+        error_code:
+          type: string
+          description: The error code, when the outcome is FAILED.
+        message:
+          type: string
+          description: A message describing the failure, when the outcome is FAILED.
+    MergeOutcome:
+      type: string
+      enum:
+        - CREATED
+        - REPLACED
+        - UNCHANGED
+        - STALE
+        - NOT_ATTEMPTED
+        - FAILED
+      description: |
+        What a merge did with an item. CREATED and UNCHANGED store new and identical content.
+        REPLACED means the content changed, so a new snippet replaces the old one, which is no
+        longer served. STALE means the item's source_update_time was older than the stored
+        one, so the item was skipped. NOT_ATTEMPTED means the server stopped early, for
+        example at its time budget. FAILED means the item failed, with an error_code and a
+        message.
+    Snippet:
+      type: object
+      description: |
+        A snippet is a small, immutable unit of knowledge an agent applies directly, such as a
+        metric definition, a join hint, a filter or a business term. Snippets are produced by
+        knowledge sources; clients can't create, update or delete individual snippets. Snippet
+        reads need a metastore admin (GET /knowledge/snippets and
+        GET /knowledge/snippets/{snippet_id}); there is no other REST read.
+        Read rule: a snippet is readable when the caller can read every UC table it links, by
+        the normal metadata read check (BROWSE isn't enough); a snippet that links no UC table
+        is readable by any authenticated principal; with authorization off, everything is
+        readable. The read rule governs non-REST reads, such as the ontology MCP tools; REST
+        reads are admin-only.
+      properties:
+        name:
+          type: string
+          description: |
+            The resource name of the snippet, snippets/{snippet_id}, with a server-assigned
+            UUID. New content gets a new name. Output only.
+        display_name:
+          type: string
+          maxLength: 200
+          description: The snippet's title, at most 200 UTF-16 code units (a supplementary character counts as 2).
+        body:
+          type: string
+          maxLength: 32768
+          description: The body of the snippet, in Markdown, at most 32 KiB of UTF-8. Optional.
+        synonyms:
+          type: array
+          maxItems: 50
+          description: At most 50 alternate names, each 1-200 UTF-16 code units per value (a supplementary character counts as 2). Optional.
+          items:
+            type: string
+            minLength: 1
+            maxLength: 200
+        asset_links:
+          type: array
+          maxItems: 50
+          description: |
+            The assets the content was extracted from (SOURCE links) and describes
+            (RELATED_ASSETS links), from 0 to 50. A snippet may link no assets.
+          items:
+            $ref: '#/components/schemas/SnippetAssetLink'
+        domains:
+          type: array
+          description: |
+            The domains (domains/{domain_id}) that the snippet's linked tables are in.
+            Computed when read. Output only.
+          items:
+            type: string
+        source:
+          type: string
+          description: The knowledge source (sources/{source_id}) that produced the snippet. Output only.
+        external_id:
+          type: string
+          minLength: 1
+          maxLength: 512
+          description: The producer's key for the snippet, at most 512 UTF-16 code units (a supplementary character counts as 2). Output only.
+        source_update_time:
+          type: string
+          description: When the content last changed at its source, in RFC 3339 format, as the producer reported. Output only.
+        content_hash:
+          type: string
+          description: |
+            Lowercase hex SHA-256 of the RFC 8785 canonical JSON of the content fields
+            (display_name, body, synonyms and asset_links, the links in a canonical order).
+            UC table links are hashed by table UUID, so the hash survives a rename.
+            Output only.
+        create_time:
+          type: string
+          description: |
+            The creation time of the snippet, in RFC 3339 format. Snippets don't change, so
+            there is no update time. Output only.
+    ListKnowledgeSourcesResponse:
+      type: object
+      properties:
+        sources:
+          type: array
+          description: The knowledge sources on this page.
+          items:
+            $ref: '#/components/schemas/KnowledgeSource'
+        next_page_token:
+          description: |
+            Opaque token to retrieve the next page of results. Absent if there are no more pages.
+            __page_token__ should be set to this value for the next request to retrieve the next page of results.
+          type: string
+    ListSnippetsResponse:
+      type: object
+      properties:
+        snippets:
+          type: array
+          description: The snippets on this page, newest first.
+          items:
+            $ref: '#/components/schemas/Snippet'
+        next_page_token:
+          description: |
+            Opaque token to retrieve the next page of results. Absent if there are no more pages.
+            __page_token__ should be set to this value for the next request to retrieve the next page of results.
+          type: string
+    CreateTag:
+      type: object
+      description: |
+        The tag value to assign. Omit tag_value to assign a key-only tag.
+      properties:
+        tag_value:
+          type: string
+          maxLength: 256
+          description: The tag value, at most 256 UTF-16 code units (a supplementary character counts as 2). Optional.
+    TagSource:
+      type: string
+      readOnly: true
+      enum:
+        - manual
+      description: |
+        How the tag came to be on the securable. Always manual: tag reads return the tags
+        assigned directly on the securable, never inherited ones.
+    TagAssignment:
+      type: object
+      description: A tag assigned to a securable.
+      properties:
+        tag_key:
+          type: string
+          description: The tag key.
+        tag_value:
+          type: string
+          description: The value of the tag. Absent for a key-only tag.
+        source:
+          $ref: '#/components/schemas/TagSource'
+    ListTagsResponse:
+      type: object
+      description: The tags assigned to a securable.
+      properties:
+        tags:
+          type: array
+          description: The tags assigned to the securable, direct only.
+          items:
+            $ref: '#/components/schemas/TagAssignment'
+    SecurableTagAssignment:
+      type: object
+      description: A tag assignment, with the securable it is assigned to.
+      properties:
+        securable_type:
+          $ref: '#/components/schemas/SecurableType'
+        full_name:
+          type: string
+          description: The full name of the securable the tag is assigned to.
+        tag_key:
+          type: string
+          description: The tag key.
+        tag_value:
+          type: string
+          description: The value of the tag. Absent for a key-only tag.
+        source:
+          $ref: '#/components/schemas/TagSource'
+    ListTagAssignmentsResponse:
+      type: object
+      description: The tag assignments that matched a find-by-tag request.
+      properties:
+        assignments:
+          type: array
+          description: The assignments on this page, ordered by securable full name, then tag key.
+          items:
+            $ref: '#/components/schemas/SecurableTagAssignment'
+        next_page_token:
+          description: |
+            Opaque token to retrieve the next page of results. Absent if there are no more pages.
+            __page_token__ should be set to this value for the next request to retrieve the next page of results.
+          type: string
+    DomainIcon:
+      type: object
+      description: An icon name and color.
+      required: [name, color]
+      properties:
+        name:
+          type: string
+          description: One to 64 lowercase letters, digits or hyphens.
+        color:
+          type: string
+          description: 'Color in #RRGGBB form.'
+    CreateDomain:
+      type: object
+      description: |
+        A new domain. technical_owner_ids and business_owner_ids are accepted and ignored on
+        create.
+      required: [tag_key]
+      properties:
+        tag_key:
+          type: string
+          minLength: 1
+          maxLength: 256
+          description: |
+            The free-form tag key the domain binds: 1 to 256 UTF-16 code units (a supplementary
+            character counts as 2), case-sensitive, with no control characters and no leading
+            or trailing whitespace, no '/', and no reserved 'system.' or 'uc.' prefix. The key
+            need not be in use already; it is unique across domains and immutable. Creating the
+            domain sets no tags.
+        draft:
+          type: boolean
+          default: false
+        icon:
+          $ref: '#/components/schemas/DomainIcon'
+        subtitle:
+          type: string
+          maxLength: 280
+          description: At most 280 UTF-16 code units (a supplementary character counts as 2).
+        description:
+          type: string
+          maxLength: 4096
+          description: At most 4096 UTF-16 code units (a supplementary character counts as 2).
+        technical_owner_ids:
+          type: array
+          description: Accepted but ignored.
+          items:
+            type: integer
+            format: int64
+        business_owner_ids:
+          type: array
+          description: Accepted but ignored.
+          items:
+            type: integer
+            format: int64
+        parent_domain_id:
+          type: string
+          description: |
+            Not supported: there are no subdomains. A create that sets it is rejected with
+            INVALID_ARGUMENT (400) "subdomains aren't supported".
+    UpdateDomain:
+      type: object
+      properties:
+        draft:
+          type: boolean
+        icon:
+          $ref: '#/components/schemas/DomainIcon'
+        subtitle:
+          type: string
+          maxLength: 280
+          description: At most 280 UTF-16 code units (a supplementary character counts as 2).
+        description:
+          type: string
+          maxLength: 4096
+          description: At most 4096 UTF-16 code units (a supplementary character counts as 2).
+    Domain:
+      type: object
+      description: |
+        A domain, bound to one free-form tag key. An asset (a catalog, schema, table, or
+        function) belongs to the domain when it carries a tag with that key, with any value
+        or none, directly or on its schema or catalog. There are no subdomains.
+      properties:
+        name:
+          type: string
+          description: Resource name, domains/{domain_id}.
+        domain_id:
+          type: string
+        tag_key:
+          type: string
+          minLength: 1
+          maxLength: 256
+          description: |
+            The bound free-form tag key. Immutable, and unique across domains. See
+            CreateDomain.tag_key for the key's rules.
+        effective_draft:
+          type: boolean
+          description: The stored draft flag; domains have no subdomains.
+        icon:
+          $ref: '#/components/schemas/DomainIcon'
+        subtitle:
+          type: string
+          maxLength: 280
+          description: At most 280 UTF-16 code units (a supplementary character counts as 2).
+        description:
+          type: string
+          maxLength: 4096
+          description: At most 4096 UTF-16 code units (a supplementary character counts as 2).
+        create_time:
+          type: string
+          description: Creation time in RFC 3339 format.
+        update_time:
+          type: string
+          description: Update time in RFC 3339 format.
+    ListDomainsResponse:
+      type: object
+      properties:
+        domains:
+          type: array
+          items:
+            $ref: '#/components/schemas/Domain'
+        next_page_token:
+          type: string
+          description: Opaque token for the next page.
 info:
   title: Unity Catalog API
   version: '0.1'

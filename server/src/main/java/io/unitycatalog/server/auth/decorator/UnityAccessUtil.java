@@ -32,7 +32,7 @@ public class UnityAccessUtil {
     return switch (type) {
       case TABLE, VOLUME, FUNCTION, REGISTERED_MODEL -> SecurableType.SCHEMA;
       case SCHEMA -> SecurableType.CATALOG;
-      case METASTORE, CATALOG, EXTERNAL_LOCATION, CREDENTIAL -> null;
+      case METASTORE, CATALOG, EXTERNAL_LOCATION, CREDENTIAL, DOMAIN -> null;
     };
   }
 

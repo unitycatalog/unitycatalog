@@ -3,6 +3,7 @@ package io.unitycatalog.server.service;
 import static io.unitycatalog.server.auth.decorator.UnityAccessUtil.getHierarchyParentType;
 import static io.unitycatalog.server.model.SecurableType.CATALOG;
 import static io.unitycatalog.server.model.SecurableType.CREDENTIAL;
+import static io.unitycatalog.server.model.SecurableType.DOMAIN;
 import static io.unitycatalog.server.model.SecurableType.EXTERNAL_LOCATION;
 import static io.unitycatalog.server.model.SecurableType.FUNCTION;
 import static io.unitycatalog.server.model.SecurableType.METASTORE;
@@ -202,6 +203,8 @@ public class PermissionService implements UnityCatalogRestService {
                 Privileges.READ_METADATA)
             || switch (securableType) {
               case METASTORE -> false;
+              case DOMAIN ->
+                  authorizer.authorize(principalId, DOMAIN, resourceId, Privileges.MANAGE);
               case CATALOG, CREDENTIAL, EXTERNAL_LOCATION ->
                   authorizer.authorizeAny(
                       principalId,
@@ -479,6 +482,8 @@ public class PermissionService implements UnityCatalogRestService {
         Set<SecurableType> validTypes =
             switch (privilege) {
               case BROWSE -> Set.of(CATALOG, EXTERNAL_LOCATION);
+              case CREATE_DOMAIN -> Set.of(METASTORE);
+              case APPLY_TAG -> Set.of(CATALOG, SCHEMA, TABLE, FUNCTION);
               case MANAGE ->
                   Set.of(
                       CATALOG,
