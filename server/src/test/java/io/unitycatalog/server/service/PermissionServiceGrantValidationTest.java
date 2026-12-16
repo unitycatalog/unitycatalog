@@ -133,6 +133,7 @@ public class PermissionServiceGrantValidationTest {
       case REGISTERED_MODEL -> service.updateRegisteredModelAuthorization(NAME, request);
       case EXTERNAL_LOCATION -> service.updateExternalLocationAuthorization(NAME, request);
       case CREDENTIAL -> service.updateCredentialAuthorization(NAME, request);
+      case DOMAIN -> throw new IllegalArgumentException("Unsupported securable type: " + type);
     };
   }
 
@@ -252,6 +253,7 @@ public class PermissionServiceGrantValidationTest {
   public void additionsRequireAValidObjectType(SecurableType type) {
     Set<Privilege> validPrivileges =
         switch (type) {
+          case DOMAIN -> Set.of(Privilege.MODIFY, Privilege.MANAGE);
           case METASTORE ->
               Set.of(
                   Privilege.CREATE_CATALOG,
