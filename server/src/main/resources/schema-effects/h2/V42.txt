@@ -1,0 +1,11 @@
++ column uc_page_asset_links.asset_scope_id type=character varying size=64 nullable=YES default=null
++ column uc_page_asset_links.asset_type type=character varying size=32 nullable=NO default=null
++ column uc_page_asset_links.asset_url type=character varying size=2048 nullable=YES default=null
++ column uc_page_asset_links.asset_uuid type=uuid size=16 nullable=YES default=null
++ column uc_page_asset_links.category type=character varying size=32 nullable=NO default=null
++ column uc_page_asset_links.create_time type=timestamp size=26 nullable=NO default=null
++ column uc_page_asset_links.id type=uuid size=16 nullable=NO default=null
++ column uc_page_asset_links.page_id type=uuid size=16 nullable=NO default=null
++ index uc_page_asset_links.primary_key_* unique=true column=id#1
++ pk uc_page_asset_links.id#1
++ table uc_page_asset_links

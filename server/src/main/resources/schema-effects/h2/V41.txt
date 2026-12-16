@@ -1,0 +1,1 @@
++ index uc_pages.idx_pages_mapping_uuid unique=false column=mapping_uuid#1
