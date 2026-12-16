@@ -11,6 +11,17 @@ from unitycatalog.ai.core.utils.function_processing_utils import (
 )
 
 
+def _is_tool_call(tool_call: Any) -> bool:
+    if isinstance(tool_call, ChatCompletionMessageToolCall):
+        return True
+    return (
+        isinstance(tool_call, dict)
+        and isinstance(tool_call.get("id"), str)
+        and isinstance(tool_call.get("function"), dict)
+        and isinstance(tool_call["function"].get("name"), str)
+    )
+
+
 class ConversationMessage(BaseModel):
     # Keep fields such as `tool_calls`, `tool_call_id` and `name` so the history can be sent back as-is
     model_config = ConfigDict(extra="allow")
@@ -33,6 +44,7 @@ class ConversationMessage(BaseModel):
             and data.get("role") == "assistant"
             and isinstance(data.get("tool_calls"), list)
             and len(data["tool_calls"]) > 0
+            and all(_is_tool_call(tool_call) for tool_call in data["tool_calls"])
         ):
             return {**data, "content": None}
         return data

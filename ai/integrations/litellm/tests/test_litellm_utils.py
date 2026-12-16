@@ -439,12 +439,15 @@ def test_generate_tool_call_messages_accepts_assistant_tool_call_message(
         {"role": "assistant", "tool_calls": []},
         {"role": "assistant", "tool_calls": "not-a-list"},
         {"role": "assistant", "tool_calls": {"id": "call_1"}},
+        {"role": "assistant", "tool_calls": [None]},
+        {"role": "assistant", "tool_calls": [{}]},
+        {"role": "assistant", "tool_calls": [{"id": "call_1", "function": {}}]},
     ],
 )
 def test_generate_tool_call_messages_invalid_history(
     mock_message_single_tool, mock_client, conversation_history
 ):
-    with pytest.raises(ValueError, match="Invalid conversation history format"):
+    with pytest.raises(ValueError, match="^Invalid conversation history format$"):
         generate_tool_call_messages(
             response=mock_message_single_tool,
             conversation_history=conversation_history,
