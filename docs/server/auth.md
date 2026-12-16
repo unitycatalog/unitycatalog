@@ -509,8 +509,11 @@ Lists can mix full and browse-only objects. A filtered page can be empty and sti
 
 ### Ownership transfer
 
-Set `owner` in an object's PATCH request to transfer ownership to an existing user. Table and
-function PATCH requests support only ownership changes. For views, functions, and models, a user
+Set `owner` in an object's PATCH request to transfer ownership to an existing user. Function PATCH
+requests support only ownership changes, and table PATCH requests support ownership changes and
+`new_name`. Renaming a table or view needs permission to drop it and to create a table in its
+schema, as with the Delta and Iceberg rename endpoints. Through PATCH, a metastore admin can
+also rename any table. For views, functions, and models, a user
 can transfer ownership to themselves; a metastore admin can transfer to another user.
 
 Omit `owner` when updating other fields. In v0.3.0, credential and external location PATCH
@@ -569,11 +572,11 @@ bin/uc --auth_token "$(bin/uc-admin-token)" user list
 The output should look something like this
 
 ```console
-┌────────────────────────────────────┬─────────┬────────────────────────┬───────────┬───────┬───────────┬─────────────┬─────────────┐
-│                 ID                 │  NAME   │         EMAIL          │EXTERNAL_ID│ STATE │PICTURE_URL│ CREATED_AT  │ UPDATED_AT  │
-├────────────────────────────────────┼─────────┼────────────────────────┼───────────┼───────┼───────────┼─────────────┼─────────────┤
-│c6e354c9-ec27-4815-9212-4bdb4fdbfea4│Admin    │admin                   │null       │ENABLED│null       │1727198813231│1727220886536│
-├────────────────────────────────────┼─────────┼────────────────────────┼───────────┼───────┼───────────┼─────────────┼─────────────┤
+┌────────────────────────────────────┬───────┬───────┬───────┬─────┐
+│                 ID                 │  NAME │ EMAIL │ STATE │ ... │
+├────────────────────────────────────┼───────┼───────┼───────┼─────┤
+│c6e354c9-ec27-4815-9212-4bdb4fdbfea4│Admin  │admin  │ENABLED│ ... │
+└────────────────────────────────────┴───────┴───────┴───────┴─────┘
 ```
 
 ### Try to log in with no user in the local database

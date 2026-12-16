@@ -1,7 +1,9 @@
+import builtins
 import datetime
 import decimal
 import functools
 import importlib.util
+import inspect
 import re
 import sys
 import textwrap
@@ -2985,6 +2987,49 @@ def test_reconstructed_source_loads_variant_sql_aliases_and_year_month_interval(
     assert namespace["test"].__annotations__ == expected_annotations
     assert loaded(*(None for _ in params)) is None
     assert "timedelta" not in source
+
+
+@pytest.mark.parametrize(
+    ("description", "param_comment"),
+    [
+        (r"Reads a file under C:\Users\me.", r"A path such as D:\data\new.csv"),
+        (r"Splits text on the two characters \n.", r"A pattern such as \d+\s\N"),
+        ("Ends with a backslash \\", "Also ends with one \\"),
+        ('Wraps text in """ quotes.', 'Four quotes """" and six """"""'),
+        ('Says "hi" and \\""" here.', 'Ends with a quote "'),
+        ("Plain text with ünïcödé.", "Plain value."),
+        # Unescaped, the quotes would end the docstring early and the statement would run.
+        (
+            'x"""; import builtins; builtins.uc_injected = True; """',
+            'x"""; import builtins; builtins.uc_injected = True; """',
+        ),
+    ],
+)
+def test_reconstructed_source_keeps_backslashes_and_quotes_in_descriptions(
+    description, param_comment
+):
+    function_info = SimpleNamespace(
+        name="test",
+        comment=description,
+        full_data_type="STRING",
+        routine_body="EXTERNAL",
+        routine_definition="return value + '!'",
+        input_params=SimpleNamespace(
+            parameters=[SimpleNamespace(name="value", type_text="STRING", comment=param_comment)]
+        ),
+    )
+
+    source = dynamically_construct_python_function(function_info)
+    loaded = load_function_from_string(source, register_function=False)
+
+    try:
+        assert loaded("a") == "a!"
+        assert not hasattr(builtins, "uc_injected")
+    finally:
+        vars(builtins).pop("uc_injected", None)
+    assert inspect.getdoc(loaded) == (
+        f"{description}\n\nArgs:\n    value: {param_comment}\n\nReturns:\n    str"
+    )
 
 
 # ---------------------------

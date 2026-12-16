@@ -14,6 +14,8 @@ import io.unitycatalog.server.persist.utils.PagedListingHelper;
 import io.unitycatalog.server.persist.utils.RepositoryUtils;
 import io.unitycatalog.server.persist.utils.TransactionManager;
 import io.unitycatalog.server.persist.utils.UniqueViolations;
+import io.unitycatalog.server.service.credential.StorageLimits;
+import io.unitycatalog.server.utils.Constants;
 import io.unitycatalog.server.utils.IdentityUtils;
 import io.unitycatalog.server.utils.NormalizedURL;
 import io.unitycatalog.server.utils.ValidationUtils;
@@ -73,6 +75,13 @@ public class VolumeRepository {
                 ExternalLocationUtils.getManagedStorageLocation(catalogAndSchemaDao);
             storageLocation =
                 ExternalLocationUtils.getManagedLocationForVolume(parentStorageLocation, volumeId);
+            repositories
+                .getStorageLocationValidator()
+                .validateManagedLocation(
+                    session,
+                    storageLocation,
+                    Constants.MAX_STORAGE_LOCATION_LENGTH,
+                    StorageLimits.Extent.PREFIX);
           } else {
             // EXTERNAL volume.
             if (createVolumeRequest.getStorageLocation() == null) {
@@ -85,6 +94,13 @@ public class VolumeRepository {
                 "External volume storage location must include a non-empty path prefix: %s",
                 createVolumeRequest.getStorageLocation());
             ExternalLocationUtils.validateNotOverlapWithManagedStorage(session, storageLocation);
+            repositories
+                .getStorageLocationValidator()
+                .validateLocation(
+                    session,
+                    storageLocation,
+                    Constants.MAX_STORAGE_LOCATION_LENGTH,
+                    StorageLimits.Extent.PREFIX);
           }
           ExternalLocationUtils.validateNotOverlapWithRegisteredTables(session, storageLocation);
           Date now = new Date();
@@ -154,10 +170,13 @@ public class VolumeRepository {
   }
 
   public VolumeInfo getVolumeById(String volumeId) {
+    // Parsed outside the transaction on purpose: inside it, the IllegalArgumentException for a
+    // malformed id would be wrapped as INTERNAL instead of mapping to INVALID_ARGUMENT.
+    UUID volumeUuid = UUID.fromString(volumeId);
     return TransactionManager.executeWithTransaction(
         sessionFactory,
         session -> {
-          VolumeInfoDAO volumeInfoDAO = session.get(VolumeInfoDAO.class, UUID.fromString(volumeId));
+          VolumeInfoDAO volumeInfoDAO = session.get(VolumeInfoDAO.class, volumeUuid);
           if (volumeInfoDAO == null) {
             throw new BaseException(ErrorCode.NOT_FOUND, "Volume not found: " + volumeId);
           }

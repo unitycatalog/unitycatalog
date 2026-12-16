@@ -50,6 +50,9 @@ lazy val armeriaVersion = "1.41.1"
 lazy val micrometerVersion = "1.17.0"
 lazy val nettyVersion = "4.2.18.Final"
 lazy val nettyTcnativeVersion = "2.0.84.Final"
+// parquet-hadoop (via delta-kernel-defaults) brings an older snappy-java with decompression
+// advisories fixed in 1.1.10.9 and 1.1.10.10. Drop this once parquet-hadoop brings 1.1.10.12 or later.
+lazy val snappyJavaVersion = "1.1.10.12"
 lazy val postgresqlVersion = "42.7.14"
 lazy val flywayVersion = "13.10.3"
 // Keep in step with the Caffeine version iceberg-core depends on (3.2.4 in Iceberg 1.12.0).
@@ -228,7 +231,7 @@ lazy val client = (project in file("clients/java"))
     commonSettings,
     javaOnlyReleaseSettings,
     Compile / compile / javacOptions ++= javacRelease11,
-    javaCheckstyleTestOnlySettings("dev/checkstyle-config.xml"),
+    javaCheckstyleSettings("dev/checkstyle-config.xml"),
     // Include generated OpenAPI sources (from both all.yaml and delta.yaml, same output dir)
     Compile / unmanagedSourceDirectories += baseDirectory.value / "target" / "src" / "main" / "java",
     libraryDependencies ++= Seq(
@@ -468,8 +471,8 @@ lazy val server = (project in file("server"))
       "com.azure" % "azure-storage-file-datalake" % "12.28.1",
 
       // For GCS Access
-      "com.google.cloud" % "google-cloud-storage" % "2.73.0",
-      "com.google.auth" % "google-auth-library-oauth2-http" % "1.52.0",
+      "com.google.cloud" % "google-cloud-storage" % "2.79.0",
+      "com.google.auth" % "google-auth-library-oauth2-http" % "1.58.0",
 
       //For s3 access
       "com.amazonaws" % "aws-java-sdk-s3" % awsSdkV1Version,
@@ -517,10 +520,13 @@ lazy val server = (project in file("server"))
       // Also a direct dependency so the published POM carries the Failsafe pin from
       // dependencyOverrides below; see the TODO there.
       "dev.failsafe" % "failsafe" % "3.2.3",
+      // Also a direct dependency so the published POM carries the snappy-java pin from
+      // dependencyOverrides below.
+      "org.xerial.snappy" % "snappy-java" % snappyJavaVersion,
       "org.postgresql" % "postgresql" % postgresqlVersion,
       "org.springframework" % "spring-expression" % "6.2.19",
       "com.auth0" % "java-jwt" % "4.6.1",
-      "com.auth0" % "jwks-rsa" % "0.24.1",
+      "com.auth0" % "jwks-rsa" % "0.24.2",
 
       // Test dependencies
       "org.junit.jupiter" % "junit-jupiter" % junitJupiterVersion % Test,
@@ -579,6 +585,7 @@ lazy val server = (project in file("server"))
       "org.apache.hadoop" % "hadoop-client-runtime" % hadoopVersion,
       "org.apache.hadoop" % "hadoop-aws" % hadoopVersion,
       "org.apache.hadoop" % "hadoop-azure" % hadoopVersion,
+      "org.xerial.snappy" % "snappy-java" % snappyJavaVersion,
     ),
 
     Compile / sourceGenerators += Def.task {
@@ -724,6 +731,9 @@ lazy val cli = (project in file("examples") / "cli")
       "org.junit.platform" % "junit-platform-launcher" % junitPlatformVersion % Test,
       "net.aichler" % "jupiter-interface" % JupiterKeys.jupiterVersion.value % Test,
     ),
+    // The server's dependencyOverrides do not reach this project, and its jars ship in the
+    // tarball and the Docker image.
+    dependencyOverrides += "org.xerial.snappy" % "snappy-java" % snappyJavaVersion,
     Test / forkOptions := (Test / forkOptions).value.withWorkingDirectory((ThisBuild / baseDirectory).value),
   )
 
@@ -893,9 +903,6 @@ lazy val spark = (project in file("connectors/spark"))
       "com.fasterxml.jackson.dataformat" % "jackson-dataformat-xml" % sparkJacksonVersion,
       "org.antlr" % "antlr4-runtime" % "4.13.1",
       "org.antlr" % "antlr4" % "4.13.1",
-      "com.google.cloud.bigdataoss" % "util-hadoop" % "3.0.2" % Provided,
-      "org.apache.hadoop" % "hadoop-azure" % hadoopVersion % Provided,
-      "software.amazon.awssdk" % "auth" % awsSdkV2Version % Provided,
     ),
     libraryDependencies ++= Seq(
       // Test dependencies
@@ -907,6 +914,9 @@ lazy val spark = (project in file("connectors/spark"))
       "net.aichler" % "jupiter-interface" % JupiterKeys.jupiterVersion.value % Test,
       "org.apache.hadoop" % "hadoop-client-runtime" % hadoopVersion % Test,
       "org.apache.hadoop" % "hadoop-aws" % hadoopVersion % Test,
+      "org.apache.hadoop" % "hadoop-azure" % hadoopVersion % Test,
+      "com.google.cloud.bigdataoss" % "util-hadoop" % "3.0.2" % Test,
+      "software.amazon.awssdk" % "auth" % awsSdkV2Version % Test,
       "org.projectlombok" % "lombok" % lombokVersion % Test,
       "com.google.cloud.bigdataoss" % "gcs-connector" % "3.0.2" % Test classifier "shaded",
     ) ++ CrossSparkVersions.deltaSparkTestDeps(deltaVersion)
