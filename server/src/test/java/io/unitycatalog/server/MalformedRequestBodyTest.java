@@ -194,4 +194,26 @@ public class MalformedRequestBodyTest extends BaseServerTest {
       }
     }
   }
+
+  @Test
+  public void databaseErrorDoesNotLeakSqlOrSubmittedValue() {
+    String body =
+        "{\"name\":\"too_long_comment\",\"comment\":\"LEAKME123" + "x".repeat(300) + "\"}";
+    RequestHeaders headers =
+        RequestHeaders.builder()
+            .method(HttpMethod.POST)
+            .path("/api/2.1/unity-catalog/catalogs")
+            .contentType(MediaType.JSON)
+            .build();
+
+    AggregatedHttpResponse resp = client.execute(headers, HttpData.ofUtf8(body)).aggregate().join();
+
+    assertThat(resp.status().code()).isEqualTo(500);
+    assertThat(resp.contentUtf8())
+        .contains("\"error_code\":\"INTERNAL\"")
+        .contains("\"message\":\"Failed to add catalog\"")
+        .doesNotContainIgnoringCase("insert into")
+        .doesNotContainIgnoringCase("SQL statement")
+        .doesNotContainIgnoringCase("LEAKME123");
+  }
 }

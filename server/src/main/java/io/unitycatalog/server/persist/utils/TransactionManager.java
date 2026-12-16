@@ -190,6 +190,6 @@ public class TransactionManager {
       return StorageExceptions.toGeneralError(e);
     }
     ErrorCode errorCode = DatabaseErrors.errorCode(sessionFactory, e).orElse(ErrorCode.INTERNAL);
-    return new BaseException(errorCode, errorMessage + ": " + e.getMessage(), e);
+    return new BaseException(errorCode, errorMessage, e);
   }
 }
