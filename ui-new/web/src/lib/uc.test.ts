@@ -5,7 +5,14 @@ vi.mock("@/lib/transport", () => ({
 }));
 
 import { proxyClient } from "@/lib/transport";
-import { prettyJson, splitFullName, ucCall, ucJson, UCError } from "@/lib/uc";
+import {
+  enumLabel,
+  prettyJson,
+  splitFullName,
+  ucCall,
+  ucJson,
+  UCError,
+} from "@/lib/uc";
 import { setToken } from "@/lib/session";
 
 const call = proxyClient.call as unknown as Mock;
@@ -99,5 +106,18 @@ describe("helpers", () => {
   it("prettyJson pretty-prints valid JSON and passes through invalid", () => {
     expect(prettyJson('{"a":1}')).toBe('{\n  "a": 1\n}');
     expect(prettyJson("not json")).toBe("not json");
+  });
+
+  it("enumLabel omits UNSPECIFIED (0), undefined, and unknown values", () => {
+    const labels: Record<number, string> = {
+      0: "UNSPECIFIED",
+      1: "MANAGED",
+      6: "VIEW",
+    };
+    expect(enumLabel(labels, 0)).toBeUndefined();
+    expect(enumLabel(labels, undefined)).toBeUndefined();
+    expect(enumLabel(labels, 1)).toBe("MANAGED");
+    expect(enumLabel(labels, 6)).toBe("VIEW");
+    expect(enumLabel(labels, 99)).toBeUndefined();
   });
 });

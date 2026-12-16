@@ -110,3 +110,10 @@ export function formatTimestamp(value?: Timestamp): string {
     Number(value.seconds) * 1000 + value.nanos / 1_000_000,
   ).toLocaleString();
 }
+
+export function enumLabel(
+  labels: Record<number, string>,
+  value?: number,
+): string | undefined {
+  return value ? labels[value] : undefined;
+}
