@@ -202,8 +202,7 @@ public class ColumnUtilsTest {
       assertThatThrownBy(() -> ColumnUtils.toStructField(col("bad", typeJson)))
           .as("toStructField(%s)", typeJson)
           .isInstanceOf(IllegalStateException.class)
-          .hasMessageContaining("bad")
-          .hasMessageContaining("null typeJson");
+          .hasMessage("Column bad has typeJson null, expected a JSON object");
       for (DataSourceFormat format : List.of(DataSourceFormat.DELTA, DataSourceFormat.PARQUET)) {
         assertThatThrownBy(() -> ColumnUtils.validateTypeJson(col("bad", typeJson), format))
             .as("validateTypeJson(%s, %s)", typeJson, format)

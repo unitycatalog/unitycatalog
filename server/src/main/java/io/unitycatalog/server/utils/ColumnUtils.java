@@ -162,7 +162,8 @@ public class ColumnUtils {
     try {
       DeltaStructField field = TYPE_MAPPER.readValue(typeJson, DeltaStructField.class);
       if (field == null) {
-        throw new IllegalStateException("Column " + column.getName() + " has null typeJson");
+        throw new IllegalStateException(
+            "Column " + column.getName() + " has typeJson null, expected a JSON object");
       }
       return field;
     } catch (JsonProcessingException e) {
