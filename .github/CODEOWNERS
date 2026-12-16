@@ -19,7 +19,7 @@
 /.gitignore @tdas @yili-db @TimothyW553
 
 # API
-/api/control.yaml @tdas @yili-db @TimothyW553
+/api/ @tdas @yili-db @TimothyW553
 
 # Etc
 /etc/ @tdas @yili-db @TimothyW553
