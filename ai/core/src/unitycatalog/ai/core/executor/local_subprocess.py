@@ -68,7 +68,7 @@ def _is_keyed_zone(tz):
     except zoneinfo.ZoneInfoNotFoundError:
         return False
 
-def prepare_result(value, active=()):
+def _prepare_scalar(value):
     if isinstance(value, datetime.datetime):
         wall_clock = value.replace(tzinfo=None, fold=0).isoformat()
         return _tag("datetime", {"iso": wall_clock, "fold": value.fold,
@@ -79,17 +79,58 @@ def prepare_result(value, active=()):
         return _tag("timedelta", [value.days, value.seconds, value.microseconds])
     if isinstance(value, bytes):
         return _tag("bytes", base64.b64encode(value).decode("ascii"))
+    return value
+
+def _finish(container, out, changed):
+    # An unchanged container is passed through as is, so a plain result costs no extra copy.
+    if isinstance(container, dict):
+        if len(container) == 1 and _VALUE_KEY in container:
+            return _tag("dict", [[k, v] for k, v in out.items()])
+        return out if changed else container
+    return out if changed or not isinstance(container, list) else container
+
+def prepare_result(value):
+    # Walks containers with an explicit stack: recursion would lower the nesting depth a result can have.
     if not isinstance(value, (dict, list, tuple)):
-        return value
-    if id(value) in active:
-        raise ValueError("Circular reference detected in the function result")
-    active = active + (id(value),)
-    if isinstance(value, dict):
-        prepared = {k: prepare_result(v, active) for k, v in value.items()}
-        if len(value) == 1 and _VALUE_KEY in value:
-            return _tag("dict", [[k, v] for k, v in prepared.items()])
-        return prepared
-    return [prepare_result(v, active) for v in value]
+        return _prepare_scalar(value)
+    active = {id(value)}
+    # Each frame is [container, children iterator, prepared copy, whether a child changed].
+    stack = [[value, iter(value.items() if isinstance(value, dict) else value),
+              {} if isinstance(value, dict) else [], False]]
+    keys = []
+    while True:
+        frame = stack[-1]
+        container, children, out = frame[0], frame[1], frame[2]
+        is_dict = isinstance(container, dict)
+        for item in children:
+            key, child = item if is_dict else (None, item)
+            if isinstance(child, (dict, list, tuple)):
+                if id(child) in active:
+                    raise ValueError("Circular reference detected in the function result")
+                active.add(id(child))
+                stack.append([child, iter(child.items() if isinstance(child, dict) else child),
+                              {} if isinstance(child, dict) else [], False])
+                keys.append(key)
+                break
+            prepared = _prepare_scalar(child)
+            frame[3] = frame[3] or prepared is not child
+            if is_dict:
+                out[key] = prepared
+            else:
+                out.append(prepared)
+        else:
+            stack.pop()
+            active.discard(id(container))
+            result = _finish(container, out, frame[3])
+            if not stack:
+                return result
+            parent = stack[-1]
+            parent[3] = parent[3] or result is not container
+            if isinstance(parent[0], dict):
+                parent[2][keys.pop()] = result
+            else:
+                keys.pop()
+                parent[2].append(result)
 """
 )
 
@@ -236,9 +277,10 @@ def _decode_result_object(obj: dict[str, Any]) -> Any:
         return _decode_value(mark["type"], mark["value"])
     except zoneinfo.ZoneInfoNotFoundError as e:
         raise ValueError(f"Time zone {mark['value']['tz']['key']!r} is not available here") from e
-    except (ValueError, TypeError, KeyError, AttributeError, OverflowError):
-        # Not a valid mark: a dict that happens to look like one.
-        return obj
+    except (ValueError, TypeError, KeyError, AttributeError, OverflowError) as e:
+        # The runner wrote every mark in the file, and it escapes a function's own dict that looks
+        # like one, so a mark that does not decode is an error, not a result.
+        raise ValueError(f"Malformed result value tag: {e}") from e
 
 
 def _decode_decimal(obj: dict[str, Any]) -> Any:

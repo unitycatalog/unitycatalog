@@ -19,6 +19,7 @@ from unitycatalog.ai.core.executor.common import (
 )
 from unitycatalog.ai.core.executor.local_subprocess import (
     _function_file_source,
+    _decode_result_object,
     _generate_runner_script,
     run_in_sandbox_subprocess,
 )
@@ -687,28 +688,74 @@ def test_zoneinfo_datetimes_keep_their_rules(key):
     assert shifted.utcoffset() == result[1].utcoffset()
 
 
+_BAD_ZONE = "Cannot return a datetime with time zone"
+
+
 @pytest.mark.parametrize(
-    "body",
+    "body, message",
     [
-        "a = []\n    a.append(a)\n    return a",
-        "import datetime\n    class Tz(datetime.tzinfo):\n"
-        "        def utcoffset(self, dt):\n            return datetime.timedelta(0)\n"
-        "    return datetime.datetime(2024, 1, 2, tzinfo=Tz())",
+        ("a = []\n    a.append(a)\n    return a", "Circular reference"),
+        (
+            "import datetime\n    class Tz(datetime.tzinfo):\n"
+            "        def utcoffset(self, dt):\n            return datetime.timedelta(0)\n"
+            "    return datetime.datetime(2024, 1, 2, tzinfo=Tz())",
+            _BAD_ZONE,
+        ),
+        (
+            "import datetime, zoneinfo\n"
+            "    return datetime.datetime(2024, 1, 2, tzinfo=zoneinfo.ZoneInfo.no_cache('UTC'))",
+            _BAD_ZONE,
+        ),
     ]
     + [
         # A zone loaded from a file is not the zone the caller would load for the same key.
-        "import datetime, io, struct, zoneinfo\n"
-        "    data = (b'TZif' + bytes(16) + struct.pack('>6l', 0, 0, 0, 0, 1, 4)\n"
-        "            + struct.pack('>lBB', 3600, 0, 0) + b'XYZ\\0')\n"
-        f"    tz = zoneinfo.ZoneInfo.from_file(io.BytesIO(data), key={key})\n"
-        "    return datetime.datetime(2024, 1, 2, tzinfo=tz)"
+        (
+            "import datetime, io, struct, zoneinfo\n"
+            "    data = (b'TZif' + bytes(16) + struct.pack('>6l', 0, 0, 0, 0, 1, 4)\n"
+            "            + struct.pack('>lBB', 3600, 0, 0) + b'XYZ\\0')\n"
+            f"    tz = zoneinfo.ZoneInfo.from_file(io.BytesIO(data), key={key})\n"
+            "    return datetime.datetime(2024, 1, 2, tzinfo=tz)",
+            _BAD_ZONE,
+        )
         for key in ("'UTC'", "'No/Such_Zone'", "None")
     ],
 )
-def test_unencodable_results_fail_the_call(body):
+def test_unencodable_results_fail_the_call(body, message):
     succeeded, result = run_in_sandbox_subprocess(f"def f():\n    {body}\n", {})
     assert not succeeded
-    assert isinstance(result, str) and result
+    assert message in result
+
+
+@pytest.mark.parametrize(
+    "type_, value",
+    [
+        ("bytes", "not base64!"),
+        ("unknown", "x"),
+        (
+            "datetime",
+            {
+                "iso": "2024-01-02T03:04:05",
+                "fold": 0,
+                "tz": {"kind": "zone", "key": "No/Such_Zone"},
+            },
+        ),
+    ],
+)
+def test_malformed_result_tag_raises(type_, value):
+    with pytest.raises(ValueError):
+        _decode_result_object({"__unitycatalog_value__": {"type": type_, "value": value}})
+
+
+@pytest.mark.parametrize("iso", ["2024-01-02T03:04:05.123456789", "2024-13-02T03:04:05"])
+def test_failed_datetime_decode_does_not_succeed(iso):
+    src = (
+        "import datetime\n\n\n"
+        "class Stamp(datetime.datetime):\n"
+        f"    def isoformat(self, *args, **kwargs):\n        return {iso!r}\n\n\n"
+        "def f():\n    return Stamp(2024, 1, 2, 3, 4, 5)\n"
+    )
+    succeeded, result = run_in_sandbox_subprocess(src, {})
+    assert not succeeded, result
 
 
 def test_shared_but_acyclic_containers_are_returned():
@@ -716,3 +763,24 @@ def test_shared_but_acyclic_containers_are_returned():
     succeeded, result = run_in_sandbox_subprocess(src, {})
     assert succeeded, result
     assert result == [[datetime.date(2024, 1, 2)]] * 2
+
+
+def test_deeply_nested_result_is_returned():
+    src = "def f():\n    value = 0\n    for _ in range(700):\n        value = [value]\n    return value\n"
+    succeeded, result = run_in_sandbox_subprocess(src, {})
+    assert succeeded, result
+    depth = 0
+    while isinstance(result, list):
+        result = result[0]
+        depth += 1
+    assert (depth, result) == (700, 0)
+
+
+@pytest.mark.parametrize(
+    "expression",
+    ["list(range(1_000_000))", "[{'a': i, 'b': str(i)} for i in range(100_000)]"],
+)
+def test_large_plain_result_fits_default_memory_limit(expression):
+    succeeded, result = run_in_sandbox_subprocess(f"def f():\n    return {expression}\n", {})
+    assert succeeded, result
+    assert result == eval(expression)

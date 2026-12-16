@@ -1286,7 +1286,9 @@ public final class DeltaUpdateTableMapper {
   }
 
   private static void applySetTableComment(TableInfoDAO dao, DeltaSetTableCommentUpdate update) {
-    ValidationUtils.checkNotNull(update.getComment(), "set-table-comment requires a comment.");
+    ValidationUtils.checkNotNull(
+        update.getComment(),
+        "set-table-comment requires a comment; send an empty string to clear it.");
     dao.setComment(update.getComment());
   }
 
