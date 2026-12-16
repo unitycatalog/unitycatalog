@@ -13,6 +13,7 @@ import java.net.MalformedURLException;
 import java.net.URI;
 import java.net.URISyntaxException;
 import java.net.URL;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
@@ -113,6 +114,25 @@ public class ServerProperties {
         throw new BaseException(
             ErrorCode.INVALID_ARGUMENT,
             String.format("Invalid URL '%s' for property '%s': %s", value, key, e.getMessage()));
+      }
+    }
+  }
+
+  /** Validates an optional knowledge IRI base before server startup. */
+  private static class KnowledgeIriBaseValidator implements PropertyValidator {
+    @Override
+    public void validate(String key, String value) {
+      if (value.isBlank()) return;
+      String expanded = value.replace("{metastore_id}", "00000000-0000-0000-0000-000000000000");
+      try {
+        if (!(expanded.endsWith(":") || expanded.endsWith("/") || expanded.endsWith("#"))
+            || !StandardCharsets.UTF_8.newEncoder().canEncode(expanded)
+            || !URI.create(expanded).isAbsolute()) {
+          throw new IllegalArgumentException();
+        }
+      } catch (IllegalArgumentException e) {
+        throw new BaseException(
+            ErrorCode.INVALID_ARGUMENT, key + " must be an absolute IRI ending in ':', '/' or '#'");
       }
     }
   }
@@ -265,6 +285,27 @@ public class ServerProperties {
     }
   }
 
+  /** Validator for a share: a double greater than 0 and at most 1. */
+  private static class ShareValidator implements PropertyValidator {
+    @Override
+    public void validate(String key, String value) {
+      double share;
+      try {
+        share = Double.parseDouble(value);
+      } catch (NumberFormatException e) {
+        throw new BaseException(
+            ErrorCode.INVALID_ARGUMENT,
+            String.format("Invalid value '%s' for property '%s'. Expected a number", value, key));
+      }
+      if (!(share > 0 && share <= 1)) {
+        throw new BaseException(
+            ErrorCode.INVALID_ARGUMENT,
+            String.format(
+                "Invalid value '%s' for property '%s'. Expected a share in (0, 1]", value, key));
+      }
+    }
+  }
+
   /** No-op validator that accepts any value */
   private static class NoOpValidator implements PropertyValidator {
     @Override
@@ -284,9 +325,11 @@ public class ServerProperties {
   private static final DurationValidator DURATION_VALIDATOR = new DurationValidator();
   private static final PositiveDurationValidator POSITIVE_DURATION_VALIDATOR =
       new PositiveDurationValidator();
+  private static final ShareValidator SHARE_VALIDATOR = new ShareValidator();
 
   @Getter
   public enum Property {
+    DOMAINS_MAX_COUNT("server.domains.max-count", "100", POSITIVE_INTEGER_VALIDATOR),
     SERVER_ENV("server.env", "dev", new EnumValidator(true, "dev", "prod", "test")),
     AUTHORIZATION_ENABLED(
         "server.authorization", "disable", new EnumValidator(true, "enable", "disable")),
@@ -365,6 +408,26 @@ public class ServerProperties {
             false,
             S3CompatibleStaticKeyVending.ENDPOINT_ONLY.value(),
             S3CompatibleStaticKeyVending.STATIC_KEY.value())),
+    // The most items one knowledge source merge accepts, reported as max_merge_items.
+    KNOWLEDGE_MAX_MERGE_ITEMS(
+        "server.knowledge.max-merge-items",
+        "1000",
+        new IntegerValidator(i -> i > 0 && i <= 1000, "an integer between 1 and 1000")),
+    // How long one merge works on its items before it returns the rest as NOT_ATTEMPTED. Keep it
+    // under the 10 s request timeout.
+    KNOWLEDGE_MERGE_TIME_BUDGET("server.knowledge.merge-time-budget", "PT8S", DURATION_VALIDATOR),
+    // How long a sync run may go without a merge before it expires.
+    KNOWLEDGE_RUN_EXPIRY("server.knowledge.run-expiry", "PT24H", POSITIVE_DURATION_VALIDATOR),
+    // The share of a source's records a sync run finish may drop, above 10 of them, before it
+    // refuses to drop them without force.
+    KNOWLEDGE_FAIL_SAFE_SHARE("server.knowledge.fail-safe-share", "0.75", SHARE_VALIDATOR),
+    // The most matching records a knowledge search examines before it reports partial.
+    KNOWLEDGE_SEARCH_CANDIDATE_CAP(
+        "server.knowledge.search-candidate-cap", "2000", POSITIVE_INTEGER_VALIDATOR),
+    // The most records one knowledge export page holds; a page's asset link lines don't count.
+    KNOWLEDGE_EXPORT_PAGE_SIZE(
+        "server.knowledge.export-page-size", "1000", POSITIVE_INTEGER_VALIDATOR),
+    KNOWLEDGE_IRI_BASE("server.knowledge.iri-base", new KnowledgeIriBaseValidator()),
     INCLUDE_STACK_TRACE_IN_ERROR("server.include-stacktrace-in-error", "false", BOOLEAN_VALIDATOR),
     OPENSHARING_ENABLED("server.opensharing.enabled", "false", BOOLEAN_VALIDATOR);
     // The is not an exhaustive list. Some property keys like s3.bucketPath.0 with a numbering
@@ -857,6 +920,31 @@ public class ServerProperties {
 
   public boolean isIncludeStackTraceInError() {
     return isTrueOrEnable(get(Property.INCLUDE_STACK_TRACE_IN_ERROR));
+  }
+
+  /** How long one knowledge source merge works on its items. Defaults to 8 seconds. */
+  public Duration getKnowledgeMergeTimeBudget() {
+    return Duration.parse(get(Property.KNOWLEDGE_MERGE_TIME_BUDGET));
+  }
+
+  /** How long a knowledge sync run may go without a merge before it expires. */
+  public Duration getKnowledgeRunExpiry() {
+    return Duration.parse(get(Property.KNOWLEDGE_RUN_EXPIRY));
+  }
+
+  /** The share of a source's records a sync run finish may drop without force. Defaults to 0.75. */
+  public double getKnowledgeFailSafeShare() {
+    return Double.parseDouble(get(Property.KNOWLEDGE_FAIL_SAFE_SHARE));
+  }
+
+  /** The most matching records a knowledge search examines. Defaults to 2000. */
+  public int getKnowledgeSearchCandidateCap() {
+    return Integer.parseInt(get(Property.KNOWLEDGE_SEARCH_CANDIDATE_CAP));
+  }
+
+  /** The most records one knowledge export page holds. Defaults to 1000. */
+  public int getKnowledgeExportPageSize() {
+    return Integer.parseInt(get(Property.KNOWLEDGE_EXPORT_PAGE_SIZE));
   }
 
   /** Lifetime of UC access tokens issued by token exchange. Defaults to 24 hours. */

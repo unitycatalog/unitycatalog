@@ -7,6 +7,7 @@ import io.unitycatalog.server.exception.ErrorCode;
 import io.unitycatalog.server.model.SecurableType;
 import io.unitycatalog.server.persist.dao.CatalogInfoDAO;
 import io.unitycatalog.server.persist.dao.CredentialDAO;
+import io.unitycatalog.server.persist.dao.DomainDAO;
 import io.unitycatalog.server.persist.dao.ExternalLocationDAO;
 import io.unitycatalog.server.persist.dao.FunctionInfoDAO;
 import io.unitycatalog.server.persist.dao.IdentifiableDAO;
@@ -80,6 +81,17 @@ class OpaInputBuilder {
                 .put("type", type.name());
         metastore.putArray("parents");
         yield metastore;
+      }
+      case DOMAIN -> {
+        DomainDAO domain = required(session, DomainDAO.class, id);
+        ObjectNode result =
+            JsonUtils.getInstance()
+                .createObjectNode()
+                .put("id", id.toString())
+                .put("type", type.name())
+                .put("name", domain.getDomainId());
+        result.putArray("parents");
+        yield result;
       }
       case CATALOG -> withParents(type, required(session, CatalogInfoDAO.class, id));
       case SCHEMA -> {
