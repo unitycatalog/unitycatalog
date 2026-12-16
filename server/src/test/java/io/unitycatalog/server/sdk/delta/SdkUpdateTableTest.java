@@ -519,6 +519,11 @@ public class SdkUpdateTableTest extends DeltaBaseTableCRUDTestEnv {
           "set-domain-metadata requires at least one domain entry");
 
       TestUtils.assertDeltaApiException(
+          () -> updateTable(h, new DeltaSetTableCommentUpdate().comment(null)),
+          DeltaErrorType.INVALID_PARAMETER_VALUE_EXCEPTION,
+          "set-table-comment requires a comment; send an empty string to clear it");
+
+      TestUtils.assertDeltaApiException(
           () ->
               updateTable(
                   h, new DeltaRemoveDomainMetadataUpdate().domains(List.of("delta.unknown"))),
@@ -2383,47 +2388,39 @@ public class SdkUpdateTableTest extends DeltaBaseTableCRUDTestEnv {
   }
 
   @Test
-  public void testSetTableCommentWithoutCommentClearsTheComment() throws Exception {
+  public void testSetTableCommentWithEmptyStringClearsTheComment() throws Exception {
     Handle h = createDeltaManaged("tbl_clear_comment", Map.of());
     String fullName = TestUtils.CATALOG_NAME + "." + TestUtils.SCHEMA_NAME + "." + h.name();
 
-    // Set an initial comment and verify it is persisted.
     DeltaLoadTableResponse r1 =
         updateTable(h, new DeltaSetTableCommentUpdate().comment("initial comment"));
     assertThat(tableOperations.getTable(fullName).getComment()).isEqualTo("initial comment");
-    long t1 = r1.getMetadata().getUpdatedTime();
 
-    // Standalone set-table-comment with comment=null clears the stored comment and rolls the etag.
+    // An empty comment is the supported way to clear a comment: it replaces the stored comment,
+    // reads back as "" (not null), and rolls the etag.
     DeltaLoadTableResponse r2 =
         updateTable(
-            h.withEtag(r1.getMetadata().getEtag()), new DeltaSetTableCommentUpdate().comment(null));
-    assertThat(tableOperations.getTable(fullName).getComment()).isNull();
+            h.withEtag(r1.getMetadata().getEtag()), new DeltaSetTableCommentUpdate().comment(""));
+    assertThat(tableOperations.getTable(fullName).getComment()).isEmpty();
     assertThat(r2.getMetadata().getEtag()).isNotEqualTo(r1.getMetadata().getEtag());
-    assertThat(r2.getMetadata().getUpdatedTime()).isGreaterThan(t1);
 
-    // Clearing when no comment is set stays valid and still rolls the etag.
+    // The same holds inside a CREATE OR REPLACE TABLE-style commit (add-commit + set-columns +
+    // set-table-comment) when the replacing table has no comment.
     DeltaLoadTableResponse r3 =
-        updateTable(h.withEtag(r2.getMetadata().getEtag()), new DeltaSetTableCommentUpdate());
-    assertThat(tableOperations.getTable(fullName).getComment()).isNull();
-    assertThat(r3.getMetadata().getEtag()).isNotEqualTo(r2.getMetadata().getEtag());
-
-    // Restore a comment, then run a CREATE OR REPLACE TABLE-style atomic update (add-commit +
-    // set-columns + comment-less set-table-comment) and confirm the comment is cleared.
-    DeltaLoadTableResponse r4 =
         updateTable(
-            h.withEtag(r3.getMetadata().getEtag()),
+            h.withEtag(r2.getMetadata().getEtag()),
             new DeltaSetTableCommentUpdate().comment("before replace"));
     assertThat(tableOperations.getTable(fullName).getComment()).isEqualTo("before replace");
 
-    DeltaLoadTableResponse r5 =
+    DeltaLoadTableResponse r4 =
         updateTable(
-            h.withEtag(r4.getMetadata().getEtag()),
+            h.withEtag(r3.getMetadata().getEtag()),
             setColumns(fld("n", prim("integer"), true, null, null)),
-            new DeltaSetTableCommentUpdate(),
+            new DeltaSetTableCommentUpdate().comment(""),
             new DeltaAddCommitUpdate().commit(commit(1L, "00000001.json")));
-    assertThat(r5.getLatestTableVersion()).isEqualTo(1L);
-    assertThat(columnNames(r5)).containsExactly("n");
-    assertThat(tableOperations.getTable(fullName).getComment()).isNull();
+    assertThat(r4.getLatestTableVersion()).isEqualTo(1L);
+    assertThat(columnNames(r4)).containsExactly("n");
+    assertThat(tableOperations.getTable(fullName).getComment()).isEmpty();
   }
 
   // ---------------------------------------------------------------- helpers

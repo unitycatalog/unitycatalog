@@ -796,7 +796,7 @@ Action | Description | Key Fields
 `set-protocol` | Update the Delta protocol (e.g., to enable a new table feature). | `protocol` (DeltaProtocol, required): the new protocol. Same shape as `protocol` in [Create a Table](#create-a-table).
 `set-columns` | Replace the table's column definitions. | `columns` (DeltaStructType, required): new column definitions. Same shape as `columns` in [Create a Table](#create-a-table).
 `set-partition-columns` | Replace the partition column list. Only legal in a commit that also replaces the table's data files; see [REPLACE TABLE](#replace-table). | `partition-columns` (array of string, required): partition column names.
-`set-table-comment` | Set or clear the table comment. | `comment` (string, optional): new comment text; omit or pass `null` to clear the existing comment.
+`set-table-comment` | Update the table comment. | `comment` (string, required): new comment text.
 `set-domain-metadata` | Set domain metadata. Only domains present in `updates` are modified; absent domains are untouched. Used to set or update clustering columns (`delta.clustering`) and row-tracking high-water-mark (`delta.rowTracking`). | `updates` (object: string to object, required): a map of domain name to domain-specific metadata object. Each value's structure follows the corresponding [Delta protocol domain metadata](https://github.com/delta-io/delta/blob/master/PROTOCOL.md#domain-metadata) definition.
 `remove-domain-metadata` | Remove domain metadata for specific domains. | `domains` (array of string, required): domain names to remove.
 
@@ -818,8 +818,7 @@ REPLACE is expressed as a single ordinary commit, not as a drop-and-recreate (se
 - `set-columns` with the new schema;
 - `set-protocol` with the full new protocol when the protocol changes (the managed-table contract is re-validated against the post-apply state, so all required features must be carried);
 - `set-properties` for properties that change, and `remove-properties` enumerating every previously-set key that does not carry forward: `set-properties` merges and cannot clear, so omitting stale keys leaves them on the table. Synthetic property keys are never listed in either action, since the server derives them from `set-protocol` and `set-domain-metadata`, and `io.unitycatalog.tableId` and the required contract properties must always carry forward;
-- `set-partition-columns` when the partitioning changes (an empty list for an unpartitioned result), and `set-domain-metadata` / `remove-domain-metadata` for clustering or row-tracking state that changes;
-- `set-table-comment` when the table comment changes (with `comment` omitted or `null` to clear an existing comment when the replacing table has none).
+- `set-partition-columns` when the partitioning changes (an empty list for an unpartitioned result), and `set-domain-metadata` / `remove-domain-metadata` for clustering or row-tracking state that changes.
 
 Facets that the REPLACE leaves unchanged need no action: lockstep mirrors the changes the staged commit makes, not the full table state.
 

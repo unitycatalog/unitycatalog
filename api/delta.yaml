@@ -1082,16 +1082,17 @@ components:
     DeltaSetTableCommentUpdate:
       allOf:
         - $ref: '#/components/schemas/DeltaTableUpdate'
-      description: Set or clear the table comment
+      description: Set table comment
       properties:
         action:
           type: string
           const: "set-table-comment"
         comment:
-          type: ["string", "null"]
-          description: New table comment; omit or set to null to clear the existing comment
+          type: string
+          description: New table comment
       required:
         - action
+        - comment
 
     DeltaAddCommitUpdate:
       allOf:

@@ -1285,12 +1285,10 @@ public final class DeltaUpdateTableMapper {
     }
   }
 
-  /**
-   * Set or clear the table comment. Omitting {@code comment} (or sending {@code null}) clears the
-   * stored comment, matching the {@code CREATE OR REPLACE TABLE} flow when the replacing table has
-   * no comment.
-   */
   private static void applySetTableComment(TableInfoDAO dao, DeltaSetTableCommentUpdate update) {
+    ValidationUtils.checkNotNull(
+        update.getComment(),
+        "set-table-comment requires a comment; send an empty string to clear it.");
     dao.setComment(update.getComment());
   }
 
