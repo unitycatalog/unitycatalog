@@ -268,11 +268,13 @@ public final class OpenSharingProviderService extends AuthorizedService
   @AuthorizeExpression("#authorizeAny(#principal, #metastore, OWNER, CREATE_RECIPIENT)")
   @AuthorizeResourceKey(METASTORE)
   public RecipientResponse createRecipient(CreateRecipientRequest request) {
+    // Looked up before the transaction, as createShare does.
+    UserContext caller = user();
     RecipientResponse created =
         transactions.inTransaction(
             false,
             session -> {
-              RecipientResponse recipient = recipients.create(user(), request);
+              RecipientResponse recipient = recipients.create(caller, request);
               ownership.initializeOwner(
                   session.unwrap(Session.class),
                   UUID.fromString(recipient.id()),

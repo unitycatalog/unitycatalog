@@ -37,7 +37,7 @@ import org.hibernate.Session;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
-import org.junit.jupiter.params.provider.ValueSource;
+import org.junit.jupiter.params.provider.CsvSource;
 
 /** Embedded OpenSharing on a UC server with authorization on, driven over HTTP. */
 public class OpenSharingEmbeddedTest extends BaseAuthCRUDTest {
@@ -419,25 +419,31 @@ public class OpenSharingEmbeddedTest extends BaseAuthCRUDTest {
   }
 
   @ParameterizedTest
-  @ValueSource(booleans = {false, true})
-  public void transferWaitsForTheOneBeforeItAndReplacesItsOwner(boolean backToAlice)
-      throws Exception {
-    // CREATE SHARE on the metastore lets alice create a share.
-    grant("metastore", "metastore", "CREATE SHARE");
-    // Alice creates her share.
+  @CsvSource({"shares, false", "shares, true", "recipients, false", "recipients, true"})
+  public void transferWaitsForTheOneBeforeItAndReplacesItsOwner(
+      String collection, boolean backToAlice) throws Exception {
+    boolean share = collection.equals("shares");
+    // CREATE SHARE or CREATE RECIPIENT on the metastore lets alice create one.
+    grant("metastore", "metastore", share ? "CREATE SHARE" : "CREATE RECIPIENT");
+    // Alice creates her share or recipient.
     JsonNode created =
-        expect(201, alice, HttpMethod.POST, PROVIDER + "/shares", share("alice_share"));
-    UUID shareId = UUID.fromString(created.path("id").asText());
+        expect(
+            201,
+            alice,
+            HttpMethod.POST,
+            PROVIDER + "/" + collection,
+            share ? share("acme") : recipient("acme"));
+    UUID id = UUID.fromString(created.path("id").asText());
     String aliceId = created.path("ownerId").asText();
     String bob = createEnabledUserReturningId("bob@example.com");
     String carol = createEnabledUserReturningId("carol@example.com");
     Map<String, String> tokens =
         Map.of(aliceId, alice, bob, token("bob@example.com"), carol, token("carol@example.com"));
     String newOwner = backToAlice ? aliceId : carol;
-    String path = PROVIDER + "/shares/alice_share";
+    String path = PROVIDER + "/" + collection + "/acme";
 
-    // A transfer to bob that hasn't committed holds the share's row. The admin's transfer waits
-    // for the row and then replaces bob, the owner it finds: also when it gives the share back
+    // A transfer to bob that hasn't committed holds the object's row. The admin's transfer waits
+    // for the row and then replaces bob, the owner it finds: also when it gives the object back
     // to alice, its owner when the transfer arrived.
     JsonNode transferred =
         runBlockedByHeldWrite(
@@ -445,16 +451,16 @@ public class OpenSharingEmbeddedTest extends BaseAuthCRUDTest {
               int moved =
                   session
                       .createNativeMutationQuery(
-                          "UPDATE os_shares SET owner_id = :owner WHERE name = 'alice_share'")
+                          "UPDATE os_" + collection + " SET owner_id = :owner WHERE name = 'acme'")
                       .setParameter("owner", bob)
                       .executeUpdate();
               assertThat(moved).isEqualTo(1);
-              JCasbinAuthorizer.replaceOwner(session, shareId, UUID.fromString(bob));
+              JCasbinAuthorizer.replaceOwner(session, id, UUID.fromString(bob));
             },
             () -> expect(200, admin, HttpMethod.PATCH, path, transfer(newOwner)));
 
     assertThat(transferred.path("ownerId").asText()).isEqualTo(newOwner);
-    expectOwner(shareId.toString(), path, newOwner, tokens);
+    expectOwner(id.toString(), path, newOwner, tokens);
   }
 
   @Test
@@ -619,13 +625,14 @@ public class OpenSharingEmbeddedTest extends BaseAuthCRUDTest {
   }
 
   /**
-   * Expects OpenSharing and UC's authorizer to both name {@code owner} as the share's owner, so
-   * that of the users in {@code tokens}, keyed by id, only the owner can change the share.
+   * Expects OpenSharing and UC's authorizer to both name {@code owner} as the owner of the share or
+   * recipient at {@code path}, so that of the users in {@code tokens}, keyed by id, only the owner
+   * can change it.
    */
-  private void expectOwner(String shareId, String path, String owner, Map<String, String> tokens) {
+  private void expectOwner(String objectId, String path, String owner, Map<String, String> tokens) {
     assertThat(expect(200, admin, HttpMethod.GET, path, null).path("ownerId").asText())
         .isEqualTo(owner);
-    assertThat(authorizerRecords(shareId)).containsExactly(owner + " OWNER");
+    assertThat(authorizerRecords(objectId)).containsExactly(owner + " OWNER");
     tokens.forEach(
         (id, token) -> {
           if (id.equals(owner)) {
