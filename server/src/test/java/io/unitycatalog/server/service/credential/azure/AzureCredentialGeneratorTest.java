@@ -1120,26 +1120,29 @@ public class AzureCredentialGeneratorTest {
         new HttpRequest(HttpMethod.POST, "https://" + account + "/?comp=userdelegationkey");
     doThrow(
             new HttpResponseException(
-                "Unauthorized", mockHttpResponse(dummyRequest, 401, new HttpHeaders(), "")))
+                "Unauthorized " + TEST_SECRET,
+                mockHttpResponse(dummyRequest, 401, new HttpHeaders(), "")))
         .when(client)
         .getUserDelegationKey(any(), any());
     assertErrorCodeAndNoSecretLeak(generator, ctx, ErrorCode.FAILED_PRECONDITION);
 
     doThrow(
             new HttpResponseException(
-                "Service unavailable", mockHttpResponse(dummyRequest, 503, new HttpHeaders(), "")))
+                "Service unavailable " + TEST_SECRET,
+                mockHttpResponse(dummyRequest, 503, new HttpHeaders(), "")))
         .when(client)
         .getUserDelegationKey(any(), any());
     assertErrorCodeAndNoSecretLeak(generator, ctx, ErrorCode.UNAVAILABLE);
 
     doThrow(
             new HttpResponseException(
-                "Conflict", mockHttpResponse(dummyRequest, 409, new HttpHeaders(), "")))
+                "Conflict " + TEST_SECRET,
+                mockHttpResponse(dummyRequest, 409, new HttpHeaders(), "")))
         .when(client)
         .getUserDelegationKey(any(), any());
     assertErrorCodeAndNoSecretLeak(generator, ctx, ErrorCode.INTERNAL);
 
-    doThrow(new HttpResponseException("No response", null))
+    doThrow(new HttpResponseException("No response " + TEST_SECRET, null))
         .when(client)
         .getUserDelegationKey(any(), any());
     assertErrorCodeAndNoSecretLeak(generator, ctx, ErrorCode.INTERNAL);
@@ -1524,7 +1527,7 @@ public class AzureCredentialGeneratorTest {
     DataLakeStorageException ex = mock(DataLakeStorageException.class);
     when(ex.getStatusCode()).thenReturn(status);
     when(ex.getErrorCode()).thenReturn(errorCode);
-    when(ex.getMessage()).thenReturn("HTTP " + status + " " + errorCode);
+    when(ex.getMessage()).thenReturn("HTTP " + status + " " + errorCode + " " + TEST_SECRET);
     return ex;
   }
 }
