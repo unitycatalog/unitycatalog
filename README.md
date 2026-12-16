@@ -14,7 +14,7 @@ Unity Catalog is the industry’s only universal catalog for data and AI.
 
 The current roadmap is available at [Unity Catalog Roadmap](roadmap.md).
 
-![UC Hero Image](./docs/assets/images/uc.png)
+![UC Hero Image](./docs/assets/images/uc-hero-with-ontology.png)
 
 ### Vibrant ecosystem
 
