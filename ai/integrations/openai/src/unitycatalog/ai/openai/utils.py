@@ -36,8 +36,16 @@ def generate_tool_call_messages(
     tool_calls = message.tool_calls
     function_calls = []
     if tool_calls:
+        parsed_tool_calls = []
         for tool_call in tool_calls:
             arguments = json.loads(tool_call.function.arguments)
+            if not isinstance(arguments, dict):
+                raise ValueError(
+                    f"Tool call '{tool_call.id}' for function '{tool_call.function.name}' "
+                    f"must have JSON object arguments, got {type(arguments).__name__}."
+                )
+            parsed_tool_calls.append((tool_call, arguments))
+        for tool_call, arguments in parsed_tool_calls:
             func_name = construct_original_function_name(tool_call.function.name)
             result = client.execute_function(
                 func_name, arguments, enable_retriever_tracing=mlflow_tracing_enabled("openai")
