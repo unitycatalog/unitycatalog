@@ -1,5 +1,6 @@
 import ast
 import base64
+import datetime
 import decimal
 import json
 import logging
@@ -7,6 +8,7 @@ import os
 import subprocess
 import sys
 import tempfile
+import zoneinfo
 from typing import Any
 
 import cloudpickle
@@ -31,6 +33,58 @@ _MAX_STDERR_CHARS_IN_MESSAGE = 4096
 
 # Marks a Decimal in the result file, which the runner writes as JSON.
 _DECIMAL_KEY = "__unitycatalog_decimal__"
+
+# Marks a date, datetime, timedelta, bytes, or a dict that looks like such a mark, in the result
+# file. The value is {"type": ..., "value": ...}; see `_RESULT_ENCODER_SOURCE`.
+_VALUE_KEY = "__unitycatalog_value__"
+
+# Runs in the runner. A dict whose only key is `_VALUE_KEY` is written as its item pairs, so a
+# function's own dict can never be read back as a mark.
+_RESULT_ENCODER_SOURCE = (
+    "_VALUE_KEY = "
+    + repr(_VALUE_KEY)
+    + """
+
+def _tag(type_, value):
+    return {_VALUE_KEY: {"type": type_, "value": value}}
+
+def _encode_tzinfo(tz):
+    if tz is None:
+        return None
+    if isinstance(tz, datetime.timezone):
+        offset = tz.utcoffset(None)
+        name = None if tz.tzname(None) == datetime.timezone(offset).tzname(None) else tz.tzname(None)
+        return {"kind": "offset", "seconds": offset.days * 86400 + offset.seconds,
+                "microseconds": offset.microseconds, "name": name}
+    if isinstance(tz, zoneinfo.ZoneInfo) and tz.key is not None:
+        return {"kind": "zone", "key": tz.key}
+    raise TypeError(f"Cannot return a datetime with time zone {tz!r}; only datetime.timezone and "
+                    "ZoneInfo with a key are supported")
+
+def prepare_result(value, active=()):
+    if isinstance(value, datetime.datetime):
+        wall_clock = value.replace(tzinfo=None, fold=0).isoformat()
+        return _tag("datetime", {"iso": wall_clock, "fold": value.fold,
+                                 "tz": _encode_tzinfo(value.tzinfo)})
+    if isinstance(value, datetime.date):
+        return _tag("date", value.isoformat())
+    if isinstance(value, datetime.timedelta):
+        return _tag("timedelta", [value.days, value.seconds, value.microseconds])
+    if isinstance(value, bytes):
+        return _tag("bytes", base64.b64encode(value).decode("ascii"))
+    if not isinstance(value, (dict, list, tuple)):
+        return value
+    if id(value) in active:
+        raise ValueError("Circular reference detected in the function result")
+    active = active + (id(value),)
+    if isinstance(value, dict):
+        prepared = {k: prepare_result(v, active) for k, v in value.items()}
+        if len(value) == 1 and _VALUE_KEY in value:
+            return _tag("dict", [[k, v] for k, v in prepared.items()])
+        return prepared
+    return [prepare_result(v, active) for v in value]
+"""
+)
 
 
 def _extract_function_name(function_source: str) -> str:
@@ -59,7 +113,7 @@ def _generate_runner_script(
     function_source = dedent_code(function_source)
     function_name = _extract_function_name(function_source)
     script = f"""
-import sys, base64, cloudpickle, decimal, json, traceback, asyncio, os, types
+import sys, base64, cloudpickle, datetime, decimal, json, traceback, asyncio, os, types, zoneinfo
 
 try:
     import resource
@@ -81,6 +135,7 @@ def encode_decimal(value):
         return {{{_DECIMAL_KEY!r}: str(value)}}
     raise TypeError(f"Object of type {{type(value).__name__}} is not JSON serializable")
 
+{_RESULT_ENCODER_SOURCE}
 def limit_resources():
     if resource is None:
         return
@@ -104,7 +159,7 @@ def main():
             result = asyncio.run(result)
         if result is None:
             result = "{NO_OUTPUT_MESSAGE}"
-        output = json.dumps({{"success": True, "result": result}}, default=encode_decimal)
+        output = json.dumps({{"success": True, "result": prepare_result(result)}}, default=encode_decimal)
     except Exception:
         output = json.dumps({{"success": False, "error": traceback.format_exc()}})
     with open(result_path, "w", encoding="utf-8") as f:
@@ -128,12 +183,55 @@ def _read_result(result_path: str) -> tuple[dict[str, Any] | None, str | None]:
             output = f.read()
         if not output:
             return None, None
-        result_data = json.loads(output, object_hook=_decode_decimal)
+        result_data = json.loads(output, object_hook=_decode_result_object)
     except (OSError, ValueError, RecursionError) as e:
         return None, f"{type(e).__name__}: {e}"
     if not isinstance(result_data, dict):
         return None, f"expected a JSON object, got {type(result_data).__name__}"
     return result_data, None
+
+
+def _decode_tzinfo(tz: Any) -> datetime.tzinfo | None:
+    if tz is None:
+        return None
+    if tz.get("kind") == "offset":
+        offset = datetime.timedelta(seconds=tz["seconds"], microseconds=tz["microseconds"])
+        return (
+            datetime.timezone(offset)
+            if tz["name"] is None
+            else datetime.timezone(offset, tz["name"])
+        )
+    return zoneinfo.ZoneInfo(tz["key"])
+
+
+def _decode_value(type_: str, value: Any) -> Any:
+    """Rebuilds the value of a mark, or raises ValueError, TypeError, KeyError or AttributeError."""
+    if type_ == "date" and isinstance(value, str):
+        return datetime.date.fromisoformat(value)
+    if type_ == "datetime":
+        wall_clock = datetime.datetime.fromisoformat(value["iso"])
+        return wall_clock.replace(tzinfo=_decode_tzinfo(value["tz"]), fold=value["fold"])
+    if type_ == "timedelta":
+        days, seconds, microseconds = value
+        return datetime.timedelta(days=days, seconds=seconds, microseconds=microseconds)
+    if type_ == "bytes" and isinstance(value, str):
+        return base64.b64decode(value.encode("ascii"), validate=True)
+    if type_ == "dict" and isinstance(value, list):
+        return {key: item for key, item in value}
+    raise ValueError(type_)
+
+
+def _decode_result_object(obj: dict[str, Any]) -> Any:
+    mark = obj.get(_VALUE_KEY)
+    if obj.keys() != {_VALUE_KEY} or not isinstance(mark, dict) or mark.keys() != {"type", "value"}:
+        return _decode_decimal(obj)
+    try:
+        return _decode_value(mark["type"], mark["value"])
+    except zoneinfo.ZoneInfoNotFoundError as e:
+        raise ValueError(f"Time zone {mark['value']['tz']['key']!r} is not available here") from e
+    except (ValueError, TypeError, KeyError, AttributeError, OverflowError):
+        # Not a valid mark: a dict that happens to look like one.
+        return obj
 
 
 def _decode_decimal(obj: dict[str, Any]) -> Any:

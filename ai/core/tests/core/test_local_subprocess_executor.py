@@ -1,8 +1,10 @@
+import datetime
 import inspect
 import json
 import logging
 import sys
 import tempfile
+import zoneinfo
 from pathlib import Path
 
 import pytest
@@ -605,3 +607,103 @@ def test_function_can_use_the_modules_the_runner_imported_without_importing_them
 )
 def test_no_result_error_message(exit_code, read_error, memory_limit_scope, detail, expected):
     assert no_result_error_message(exit_code, read_error, memory_limit_scope, detail) == expected
+
+
+@pytest.mark.parametrize(
+    ("return_type", "expression"),
+    [
+        ("datetime.date", "datetime.date(2024, 1, 2)"),
+        ("datetime.datetime", "datetime.datetime(2024, 1, 2)"),
+        ("datetime.timedelta", "datetime.timedelta(days=1)"),
+        ("bytes", "b'ab'"),
+    ],
+)
+def test_supported_result_types_are_returned(return_type, expression):
+    src = f"import datetime\n\n\ndef f() -> {return_type}:\n    return {expression}\n"
+    succeeded, result = run_in_sandbox_subprocess(src, {})
+    assert succeeded, result
+    assert result == eval(expression)
+
+
+_ROUND_TRIP_RESULTS = [
+    "datetime.datetime(2024, 1, 2, 3, 4, 5, 678901)",
+    "datetime.datetime(2024, 11, 3, 1, 30, fold=1)",
+    "datetime.datetime(2024, 1, 2, tzinfo=datetime.timezone.utc)",
+    "datetime.datetime(2024, 1, 2, tzinfo=datetime.timezone(datetime.timedelta(hours=-5, minutes=-30)))",
+    "datetime.datetime(2024, 1, 2, tzinfo=datetime.timezone(datetime.timedelta(hours=1), 'CET'))",
+    "datetime.timedelta(days=-3, seconds=5, microseconds=7)",
+    "datetime.timedelta(days=999999999, seconds=86399, microseconds=999999)",
+    "b''",
+    "b'\\xff\\xfe\\x00'",
+    "decimal.Decimal('1.10')",
+    "{'when': [datetime.date(2024, 1, 2), (b'x', decimal.Decimal('2'))]}",
+    "{'__unitycatalog_value__': {'type': 'date', 'value': '2024-01-02'}}",
+    "{'__unitycatalog_value__': {'type': 'bytes', 'value': 'YWI='}}",
+    "{'__unitycatalog_value__': {'__unitycatalog_value__': {'type': 'date', 'value': 'x'}}}",
+    "{'__unitycatalog_value__': {'type': 'dict', 'value': [['a', 1]]}}",
+    "{'__unitycatalog_value__': 1, 'other': 2}",
+]
+
+
+@pytest.mark.parametrize("expression", _ROUND_TRIP_RESULTS)
+def test_result_values_round_trip_exactly(expression):
+    src = f"import datetime, decimal\n\n\ndef f():\n    return {expression}\n"
+    expected = eval(expression, {"datetime": datetime, "decimal": __import__("decimal")})
+    succeeded, result = run_in_sandbox_subprocess(src, {})
+    assert succeeded, result
+    if isinstance(expected, datetime.datetime):
+        assert type(result) is type(expected)
+        assert (result.isoformat(), result.fold, type(result.tzinfo)) == (
+            expected.isoformat(),
+            expected.fold,
+            type(expected.tzinfo),
+        )
+        assert result.tzname() == expected.tzname()
+    elif isinstance(expected, dict) and "when" in expected:
+        assert result == {"when": [datetime.date(2024, 1, 2), [b"x", expected["when"][1][1]]]}
+    else:
+        assert result == expected
+        assert type(result) is type(expected)
+
+
+@pytest.mark.parametrize("key", ["America/New_York", "Europe/London"])
+def test_zoneinfo_datetimes_keep_their_rules(key):
+    src = (
+        "import datetime, zoneinfo\n\n\ndef f():\n"
+        f"    tz = zoneinfo.ZoneInfo({key!r})\n"
+        "    before = datetime.datetime(2024, 3, 1, 12, tzinfo=tz)\n"
+        "    return [before, datetime.datetime(2024, 7, 1, 12, tzinfo=tz)]\n"
+    )
+    tz = zoneinfo.ZoneInfo(key)
+    succeeded, result = run_in_sandbox_subprocess(src, {})
+    assert succeeded, result
+    assert [r.tzinfo for r in result] == [tz, tz]
+    assert [r.utcoffset() for r in result] == [
+        datetime.datetime(2024, 3, 1, 12, tzinfo=tz).utcoffset(),
+        datetime.datetime(2024, 7, 1, 12, tzinfo=tz).utcoffset(),
+    ]
+    # Arithmetic across a daylight-saving change uses the rules, not a frozen offset.
+    shifted = result[0] + datetime.timedelta(days=120)
+    assert shifted.utcoffset() == result[1].utcoffset()
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        "a = []\n    a.append(a)\n    return a",
+        "import datetime\n    class Tz(datetime.tzinfo):\n"
+        "        def utcoffset(self, dt):\n            return datetime.timedelta(0)\n"
+        "    return datetime.datetime(2024, 1, 2, tzinfo=Tz())",
+    ],
+)
+def test_unencodable_results_fail_the_call(body):
+    succeeded, result = run_in_sandbox_subprocess(f"def f():\n    {body}\n", {})
+    assert not succeeded
+    assert isinstance(result, str) and result
+
+
+def test_shared_but_acyclic_containers_are_returned():
+    src = "import datetime\n\n\ndef f():\n    d = [datetime.date(2024, 1, 2)]\n    return [d, d]\n"
+    succeeded, result = run_in_sandbox_subprocess(src, {})
+    assert succeeded, result
+    assert result == [[datetime.date(2024, 1, 2)]] * 2
