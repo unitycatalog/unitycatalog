@@ -209,6 +209,16 @@ public class PythonInvokerTest {
   }
 
   @Test
+  public void testNonAsciiStringArgumentIsSentEscaped() throws IOException, ApiException {
+    // The argument list reaches Python as ASCII, whatever charset the JVM encodes arguments in.
+    String result =
+        PythonInvoker.invokePython(
+            function("import sys\nreturn sys.argv[-1]", ColumnTypeName.STRING), PYTHON_ENGINE, "€");
+    assertThat(CliUtils.getObjectMapper().readValue(result, String.class))
+        .isEqualTo("[\"\\u20AC\"]");
+  }
+
+  @Test
   public void testIntArgumentPassesPythonInt() throws ApiException {
     assertThat(
             PythonInvoker.invokePython(intFunction("return type(a).__name__"), PYTHON_ENGINE, "2")

@@ -1,5 +1,6 @@
 package io.unitycatalog.cli.utils;
 
+import com.fasterxml.jackson.core.json.JsonWriteFeature;
 import io.unitycatalog.client.ApiException;
 import io.unitycatalog.client.model.ColumnTypeName;
 import io.unitycatalog.client.model.FunctionInfo;
@@ -92,7 +93,13 @@ public class PythonInvoker {
 
       // Add parameter names and values
       argsList.add(String.join(", ", paramNames));
-      argsList.add(CliUtils.getObjectMapper().writeValueAsString(argValues));
+      // Escaping keeps non-ASCII strings intact when the JVM encodes process arguments in a charset
+      // that lacks them, such as US-ASCII.
+      argsList.add(
+          CliUtils.getObjectMapper()
+              .writer()
+              .with(JsonWriteFeature.ESCAPE_NON_ASCII)
+              .writeValueAsString(argValues));
 
       // Send stderr to a file, so that a full stderr pipe cannot block the script while stdout is
       // read.
