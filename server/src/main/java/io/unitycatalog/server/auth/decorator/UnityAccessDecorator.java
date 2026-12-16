@@ -120,6 +120,11 @@ public class UnityAccessDecorator implements DecoratingHttpServiceFunction {
 
     Method method = findServiceMethod(ctx.config().service());
     if (method == null) {
+      // Only Armeria's fallback may run without an annotated authorization expression.
+      // It produces the routing status, including 404 and 405, but executes no API handler.
+      if (ctx.config().route().isFallback()) {
+        return delegate.serve(ctx, req);
+      }
       throw new RuntimeException("Couldn't unwrap service.");
     }
 

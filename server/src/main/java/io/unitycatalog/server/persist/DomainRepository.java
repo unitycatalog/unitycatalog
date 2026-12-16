@@ -8,6 +8,7 @@ import io.unitycatalog.server.model.DomainIcon;
 import io.unitycatalog.server.model.ListDomainsResponse;
 import io.unitycatalog.server.model.UpdateDomain;
 import io.unitycatalog.server.persist.dao.DomainDAO;
+import io.unitycatalog.server.persist.knowledge.KnowledgeIndexRepository;
 import io.unitycatalog.server.persist.utils.TagKeys;
 import io.unitycatalog.server.persist.utils.TransactionManager;
 import io.unitycatalog.server.service.knowledge.KnowledgePageToken;
@@ -175,13 +176,52 @@ public class DomainRepository {
         false);
   }
 
-  /** Deletes a domain before pages and sources are exposed. */
+  /**
+   * Deletes a domain. With {@code force}, its pages and their links are deleted in the same
+   * transaction. Without it, a domain with pages is refused.
+   */
   public void delete(String id, UUID expectedId, boolean force) {
     TransactionManager.executeWithTransaction(
         sessionFactory,
         session -> {
           lockDomains(session);
           DomainDAO dao = getOrThrow(session, id, expectedId);
+          Long pageCount =
+              session
+                  .createSelectionQuery(
+                      "select count(*) from PageDAO where domainId = :domainId", Long.class)
+                  .setParameter("domainId", dao.getId())
+                  .getSingleResult();
+          if (pageCount > 0 && !force) {
+            throw new BaseException(
+                ErrorCode.FAILED_PRECONDITION,
+                "Domain has dependent records; retry with force=true to delete them with the"
+                    + " domain");
+          }
+          Long externalReferences =
+              session
+                  .createSelectionQuery(
+                      "select count(*) from PageDAO p where p.domainId <> :domainId and"
+                          + " (p.appliesTo in (select c.id from PageDAO c where c.domainId ="
+                          + " :domainId) or p.origin in (select c.id from PageDAO c where"
+                          + " c.domainId = :domainId) or p.destination in (select c.id from PageDAO"
+                          + " c where c.domainId = :domainId))",
+                      Long.class)
+                  .setParameter("domainId", dao.getId())
+                  .getSingleResult();
+          if (externalReferences > 0) {
+            throw new BaseException(
+                ErrorCode.FAILED_PRECONDITION,
+                "Domain pages are referenced by " + externalReferences + " pages");
+          }
+          List<UUID> remainingPages =
+              session
+                  .createSelectionQuery(
+                      "select id from PageDAO where domainId = :domainId", UUID.class)
+                  .setParameter("domainId", dao.getId())
+                  .getResultList();
+          KnowledgeIndexRepository index = new KnowledgeIndexRepository();
+          remainingPages.forEach(pageId -> index.deletePage(session, pageId));
           session.remove(dao);
           return null;
         },

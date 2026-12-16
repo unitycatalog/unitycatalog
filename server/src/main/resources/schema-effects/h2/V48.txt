@@ -1,0 +1,1 @@
++ index uc_knowledge_sync_keys.idx_sync_keys_record unique=false column=record_id#1

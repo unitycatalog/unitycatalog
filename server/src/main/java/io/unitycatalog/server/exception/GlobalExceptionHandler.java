@@ -35,18 +35,23 @@ public class GlobalExceptionHandler extends BaseExceptionHandler {
 
   @Override
   protected HttpResponse createErrorResponse(BaseException exception) {
-    Map<String, Object> response = new HashMap<>();
-    response.put("error_code", exception.getErrorCode().name());
-    response.put("message", exception.getErrorMessage());
+    Map<String, Object> response = errorBody(exception.getErrorCode(), exception.getErrorMessage());
     if (isIncludeStackTrace()) {
       response.put("stack_trace", Arrays.toString(getRelevantStackTrace(exception)));
     }
+    return HttpResponse.ofJson(httpStatus(exception), response);
+  }
+
+  /** The body of every error response: the error code, the message, and an ErrorInfo detail. */
+  static Map<String, Object> errorBody(ErrorCode errorCode, String message) {
+    Map<String, Object> response = new HashMap<>();
+    response.put("error_code", errorCode.name());
+    response.put("message", message);
 
     Map<String, Object> details = new HashMap<>();
     details.put("@type", "type.googleapis.com/google.rpc.ErrorInfo");
-    details.put("reason", exception.getErrorCode().name());
+    details.put("reason", errorCode.name());
     response.put("details", List.of(details));
-
-    return HttpResponse.ofJson(httpStatus(exception), response);
+    return response;
   }
 }

@@ -309,6 +309,7 @@ public class FunctionRepository {
     }
     PropertyRepository.findProperties(session, functionInfoDAO.getId(), Constants.FUNCTION)
         .forEach(session::remove);
+    repositories.getTagRepository().deleteForSecurable(session, functionInfoDAO.getId());
     session.remove(functionInfoDAO);
   }
 

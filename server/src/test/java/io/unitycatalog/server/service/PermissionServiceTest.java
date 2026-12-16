@@ -335,9 +335,7 @@ public class PermissionServiceTest extends SdkAccessControlBaseCRUDTest {
         serverConfig, observabilityServerConfig, fallbackService, "GET", 401, 1.0);
 
     var authenticatedResponse = TestUtils.sendRawGet(adminConfig, path);
-    // Authorization currently turns an unmatched authenticated route into 500. Allow 404 so a
-    // future routing fix does not change this test's metric-counting contract.
-    assertThat(authenticatedResponse.statusCode()).isIn(404, 500);
+    assertThat(authenticatedResponse.statusCode()).isEqualTo(404);
     TestUtils.assertHttpRequestMetric(
         serverConfig,
         observabilityServerConfig,

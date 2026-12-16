@@ -3,7 +3,12 @@ package io.unitycatalog.server.persist;
 import io.unitycatalog.server.audit.Auditor;
 import io.unitycatalog.server.auth.decorator.KeyMapper;
 import io.unitycatalog.server.observability.UnityCatalogMetrics;
+import io.unitycatalog.server.persist.knowledge.KnowledgeExportRepository;
+import io.unitycatalog.server.persist.knowledge.KnowledgeSearchRepository;
+import io.unitycatalog.server.persist.knowledge.KnowledgeSourceRepository;
 import io.unitycatalog.server.persist.knowledge.PageRepository;
+import io.unitycatalog.server.persist.knowledge.SnippetRepository;
+import io.unitycatalog.server.persist.knowledge.SyncRepository;
 import io.unitycatalog.server.persist.utils.ExternalLocationUtils;
 import io.unitycatalog.server.persist.utils.FileOperations;
 import io.unitycatalog.server.persist.utils.FileOperationsImpl;
@@ -47,10 +52,14 @@ public class Repositories {
   private final DependencyRepository dependencyRepository;
   private final CleanupTaskRepository storageCleanupTaskRepository;
   private final TokenRevocationRepository tokenRevocationRepository;
-
   private final TagRepository tagRepository;
+  private final KnowledgeSourceRepository knowledgeSourceRepository;
+  private final SyncRepository syncRepository;
+  private final SnippetRepository snippetRepository;
+  private final KnowledgeSearchRepository knowledgeSearchRepository;
   private final DomainRepository domainRepository;
   private final PageRepository pageRepository;
+  private final KnowledgeExportRepository knowledgeExportRepository;
 
   private final KeyMapper keyMapper;
 
@@ -154,8 +163,13 @@ public class Repositories {
     this.storageCleanupTaskRepository = auditor.map(a -> a.wrap(cleanupTasks)).orElse(cleanupTasks);
     this.tokenRevocationRepository = new TokenRevocationRepository(sessionFactory);
     this.tagRepository = new TagRepository(sessionFactory);
+    this.knowledgeSourceRepository = new KnowledgeSourceRepository(this, sessionFactory);
+    this.syncRepository = new SyncRepository(sessionFactory, serverProperties, this);
+    this.snippetRepository = new SnippetRepository(this, sessionFactory);
+    this.knowledgeSearchRepository = new KnowledgeSearchRepository(this, sessionFactory);
     this.domainRepository = new DomainRepository(this, sessionFactory, serverProperties);
     this.pageRepository = new PageRepository(this, sessionFactory);
+    this.knowledgeExportRepository = new KnowledgeExportRepository(this, sessionFactory);
 
     // KeyMapper uses all the repositories above.
     this.keyMapper = new KeyMapper(this);

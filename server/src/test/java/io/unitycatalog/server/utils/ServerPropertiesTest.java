@@ -82,6 +82,38 @@ public class ServerPropertiesTest {
   }
 
   @Test
+  public void knowledge_iri_base_validates_at_startup() {
+    for (String value :
+        List.of(
+            "",
+            "   ",
+            "urn:unitycatalog:{metastore_id}:",
+            "https://catalog.example.org/uc/",
+            "https://catalog.example.org/uc#")) {
+      testValidProperty(Property.KNOWLEDGE_IRI_BASE, value);
+    }
+    for (String value :
+        List.of(
+            "relative/",
+            "https://catalog.example.org/uc",
+            "urn:unitycatalog:missing-separator",
+            "https://bad host/",
+            "urn:catalog:" + (char) 0xd800 + ":")) {
+      testInvalidProperty(Property.KNOWLEDGE_IRI_BASE, value, "server.knowledge.iri-base");
+    }
+  }
+
+  @Test
+  public void knowledge_max_merge_items_is_limited_to_1000() {
+    testValidProperty(Property.KNOWLEDGE_MAX_MERGE_ITEMS, "1000");
+    testInvalidProperty(
+        Property.KNOWLEDGE_MAX_MERGE_ITEMS,
+        "1001",
+        "server.knowledge.max-merge-items",
+        "Expected an integer between 1 and 1000");
+  }
+
+  @Test
   public void testOpaAuthorizationConfiguration() {
     Properties props = new Properties();
     props.setProperty(Property.AUTHORIZATION_PROVIDER.getKey(), "OPA");
