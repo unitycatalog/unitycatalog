@@ -229,11 +229,11 @@ async def test_cancelling_async_execution_kills_sandbox_process(monkeypatch, aft
     stop_receiver, stop_sender = ctx.Pipe(duplex=False)
 
     def block_until_stopped():
-        # Killed even when SIGTERM is ignored.
+        # SIGTERM is caught and reported without stopping the process, so only SIGKILL ends it.
         signal.signal(signal.SIGTERM, lambda *_: pid_sender.send("terminated"))
         stop_sender.close()
         pid_sender.send(os.getpid())
-        stop_receiver.poll(5)
+        stop_receiver.poll(30)
         pid_sender.send("exited_normally")
 
     task = asyncio.create_task(run_in_sandbox_async(block_until_stopped, {}))
@@ -258,11 +258,27 @@ async def test_cancelling_async_execution_kills_sandbox_process(monkeypatch, aft
             task.cancel()
             try:
                 await task
-            except BaseException:
+            except asyncio.CancelledError:
                 pass
         pid_receiver.close()
         pid_sender.close()
         stop_receiver.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(not local_executor.is_sandbox_supported(), reason="Needs the fork start method")
+async def test_failed_async_execution_kills_sandbox_process(monkeypatch):
+    processes = []
+
+    def fail_to_receive(receiver, process):
+        processes.append(process)
+        raise RuntimeError("receive failed")
+
+    monkeypatch.setattr(local_executor, "_receive_result", fail_to_receive)
+    with pytest.raises(RuntimeError, match="receive failed"):
+        await run_in_sandbox_async(sleep_function, {"seconds": 30})
+
+    assert processes[0].exitcode == -signal.SIGKILL
 
 
 @pytest.mark.asyncio
