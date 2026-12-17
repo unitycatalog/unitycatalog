@@ -10,6 +10,7 @@ import io.opensharing.share.ShareEntity;
 import io.unitycatalog.server.testdatabase.TempDatabase;
 import io.unitycatalog.server.testdatabase.TestDatabase;
 import jakarta.persistence.EntityManager;
+import java.sql.Connection;
 import java.util.List;
 import java.util.UUID;
 import org.hibernate.Session;
@@ -181,6 +182,46 @@ public class HibernateTransactionsTest {
     assertThat(storedNames()).isEmpty();
   }
 
+  @Test
+  void runsTheWorkAtTheIsolationLevelGiven() {
+    int usual = transactions.inTransaction(true, HibernateTransactionsTest::isolationLevel);
+    assertThat(usual).isNotEqualTo(Connection.TRANSACTION_SERIALIZABLE);
+
+    UUID id =
+        transactions.inTransaction(
+            false,
+            Connection.TRANSACTION_SERIALIZABLE,
+            em -> {
+              assertThat(isolationLevel(em)).isEqualTo(Connection.TRANSACTION_SERIALIZABLE);
+              return persistShare(em, "sales");
+            });
+
+    assertThat(storedName(id)).isEqualTo("sales");
+    // The level was that transaction's alone.
+    assertThat(transactions.inTransaction(true, HibernateTransactionsTest::isolationLevel))
+        .isEqualTo(usual);
+  }
+
+  /** Setting a level ends the transaction a connection is in, and with it the outer work. */
+  @Test
+  void workAtAnIsolationLevelCannotJoinATransaction() {
+    UUID id =
+        transactions.inTransaction(
+            false,
+            outer -> {
+              UUID created = persistShare(outer, "sales");
+              assertThatThrownBy(
+                      () ->
+                          transactions.inTransaction(
+                              false, Connection.TRANSACTION_SERIALIZABLE, inner -> null))
+                  .isInstanceOf(IllegalStateException.class)
+                  .hasMessageContaining("cannot join");
+              return created;
+            });
+
+    assertThat(storedName(id)).isEqualTo("sales");
+  }
+
   /** Mocked because a real database's rollback doesn't fail on demand. */
   @Test
   void keepsTheWorksFailureWhenTheRollbackFailsToo() {
@@ -241,6 +282,10 @@ public class HibernateTransactionsTest {
     share.setOwnerId("owner");
     em.persist(share);
     return share.getId();
+  }
+
+  private static int isolationLevel(EntityManager em) {
+    return em.unwrap(Session.class).doReturningWork(Connection::getTransactionIsolation);
   }
 
   private String storedName(UUID id) {
