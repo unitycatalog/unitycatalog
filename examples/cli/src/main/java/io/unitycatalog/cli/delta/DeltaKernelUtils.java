@@ -200,8 +200,8 @@ public class DeltaKernelUtils {
     if (!new File(dir, "_delta_log").exists() && new File(encodedDir, "_delta_log").exists()) {
       throw new CliException(
           String.format(
-              "The table at %s has no Delta log, but %s has one, as earlier CLI releases wrote"
-                  + " local tables there. If %s holds this table's data, move it to %s.",
+              "The table at %s has no Delta log, but its percent-encoded path %s has one."
+                  + " If %s holds this table's data, move it to %s.",
               dir, encodedDir, encodedDir, dir));
     }
   }
