@@ -2247,6 +2247,13 @@ _DECIMAL_AMT_FIELD = {"name": "amt", "type": "decimal(10,2)", "nullable": False,
         ),
         (
             [
+                ("r", "double", ColumnTypeName.DOUBLE, "1e309+1j"),
+                ("k", "double", ColumnTypeName.DOUBLE, "1j"),
+            ],
+            {"r": EMPTY, "k": 1j},
+        ),
+        (
+            [
                 ("c", "double", ColumnTypeName.DOUBLE, "1e309j"),
                 ("cs", "array<double>", ColumnTypeName.ARRAY, "[1e309j]"),
                 ("k", "double", ColumnTypeName.DOUBLE, "1j"),
@@ -2279,8 +2286,12 @@ _DECIMAL_AMT_FIELD = {"name": "amt", "type": "decimal(10,2)", "nullable": False,
             {"day": EMPTY, "at": EMPTY, "s": "x"},
         ),
         ([("s", "string", ColumnTypeName.STRING, "'it''s'")], {"s": "it's"}),
-        # Only a top-level STRING reads a doubled quote as a quote.
+        # Known limitation: inside an ARRAY, MAP or STRUCT the doubled quote is still read as two strings.
         ([("ss", "array<string>", ColumnTypeName.ARRAY, "['it''s']")], {"ss": ["its"]}),
+        (
+            [("sm", "map<string,string>", ColumnTypeName.MAP, "{'k': 'it''s'}")],
+            {"sm": {"k": "its"}},
+        ),
         (
             [
                 ("path", "string", ColumnTypeName.STRING, "'C:\\Users\\it''s'"),
