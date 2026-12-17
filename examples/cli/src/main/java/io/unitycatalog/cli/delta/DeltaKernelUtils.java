@@ -153,7 +153,9 @@ public class DeltaKernelUtils {
   }
 
   /**
-   * Converts a storage location URI to the path Delta Kernel takes, mapping S3 to {@code s3a}.
+   * Converts a storage location URI to the path Delta Kernel takes. Local {@code file:} URIs are
+   * percent-decoded, because Kernel reads a path as a Hadoop path and does not decode it. Other
+   * URIs keep their escapes, and {@code s3} maps to {@code s3a}.
    *
    * @param storageLocation the stored location URI
    * @return the Hadoop path used by Kernel
