@@ -2,8 +2,10 @@ package io.unitycatalog.server.base;
 
 import com.linecorp.armeria.server.ServerPortBindException;
 import io.unitycatalog.server.UnityCatalogServer;
+import io.unitycatalog.server.persist.dao.StagingTableDAO;
 import io.unitycatalog.server.persist.utils.FileOperations;
 import io.unitycatalog.server.persist.utils.HibernateConfigurator;
+import io.unitycatalog.server.persist.utils.TransactionManager;
 import io.unitycatalog.server.security.SecurityConfiguration;
 import io.unitycatalog.server.service.credential.CloudCredentialVendor;
 import io.unitycatalog.server.testdatabase.TempDatabase;
@@ -16,6 +18,7 @@ import java.net.ServerSocket;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.Properties;
+import java.util.UUID;
 import java.util.concurrent.Callable;
 import java.util.concurrent.CompletionException;
 import java.util.function.Consumer;
@@ -223,6 +226,23 @@ public abstract class BaseServerTest {
       // Null out so tearDown is idempotent if a subclass @AfterEach also invokes it.
       unityCatalogServer = null;
     }
+  }
+
+  /** Points a staging row at a schema that does not exist, so it outlives its schema's delete. */
+  protected void orphanStagingTable(String stagingTableId) {
+    TransactionManager.executeWithTransaction(
+        hibernateConfigurator.getSessionFactory(),
+        session -> {
+          TestDatabase.setColumn(
+              session,
+              StagingTableDAO.class,
+              UUID.fromString(stagingTableId),
+              "schemaId",
+              UUID.randomUUID());
+          return null;
+        },
+        "Failed to orphan staging table",
+        /* readOnly= */ false);
   }
 
   /** Races {@code operation} against an uncommitted write; see {@link TestDatabase}. */

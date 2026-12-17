@@ -43,16 +43,17 @@ private[spark] object AlterTableAtomicity {
     val groups = changes.map(changeGroup).toSet
     if (groups.size == 1) return
     val isDropAndAdd = groups == Set("delete_column", "add_column")
-    if (isDropAndAdd && isAtomicReplaceColumns(changes, tableColumnNames)) {
-      return
-    }
-    val kinds = changes.map(changeKindName).distinct.mkString(", ")
     val replaceHint =
-      if (isDropAndAdd) {
-        s" For REPLACE COLUMNS, set $ReplaceColumnsSafeKey=true."
-      } else {
+      if (!isDropAndAdd) {
         ""
+      } else if (!isReplaceColumnsSafeEnabled) {
+        s" For REPLACE COLUMNS, set $ReplaceColumnsSafeKey=true."
+      } else if (dropsAllTopLevelColumns(changes, tableColumnNames)) {
+        return
+      } else {
+        " REPLACE COLUMNS is applied in one commit only when every top-level column is dropped."
       }
+    val kinds = changes.map(changeKindName).distinct.mkString(", ")
     throw new UnsupportedOperationException(
       s"Cannot apply $kinds in one ALTER TABLE: Delta commits each kind of change separately, " +
         "so a failure could leave the table partly changed. " +
@@ -78,20 +79,21 @@ private[spark] object AlterTableAtomicity {
     case _ => new Object
   }
 
-  /**
-   * True when Delta applies these column drops and adds in one commit, as it does for REPLACE
-   * COLUMNS: its safe replace setting is on and every top-level column of the table is dropped.
-   */
-  private def isAtomicReplaceColumns(
-      changes: Array[TableChange],
-      tableColumnNames: => Array[String]): Boolean = {
-    val safeReplaceEnabled = SparkSession.getActiveSession
+  private def isReplaceColumnsSafeEnabled: Boolean =
+    SparkSession.getActiveSession
       .orElse(SparkSession.getDefaultSession)
       .exists(_.sessionState.conf.getConfString(ReplaceColumnsSafeKey, "true").toBoolean)
-    if (!safeReplaceEnabled) return false
+
+  /**
+   * True when every top-level column of the table is dropped, which is what Delta requires to
+   * apply REPLACE COLUMNS in one commit when safe replace is enabled.
+   */
+  private def dropsAllTopLevelColumns(
+      changes: Array[TableChange],
+      tableColumnNames: => Array[String]): Boolean = {
     val deleted = changes.collect {
       case d: TableChange.DeleteColumn if d.fieldNames().length == 1 => d.fieldNames().head
     }.toSet
-    tableColumnNames.forall(deleted.contains)
+    deleted.nonEmpty && tableColumnNames.forall(deleted.contains)
   }
 }

@@ -1,7 +1,9 @@
 package io.unitycatalog.server.service.sharing;
 
 import io.opensharing.Transactions;
+import io.unitycatalog.server.persist.utils.TransactionManager;
 import jakarta.persistence.EntityManager;
+import java.util.Optional;
 import java.util.function.Function;
 import org.hibernate.Session;
 import org.hibernate.SessionFactory;
@@ -49,8 +51,31 @@ public final class HibernateTransactions implements Transactions {
         throw e;
       }
     }
+    return inNewTransaction(readOnly, Optional.empty(), work);
+  }
+
+  /**
+   * Like {@link #inTransaction(boolean, Function)}, in a transaction at {@code isolationLevel}, a
+   * {@link java.sql.Connection} constant. A transaction's level is set before it begins, so this
+   * work can't join a transaction the calling thread is already in.
+   *
+   * @throws IllegalStateException if the calling thread is already in a transaction
+   */
+  public <T> T inTransaction(
+      boolean readOnly, int isolationLevel, Function<EntityManager, T> work) {
+    if (current.get() != null) {
+      throw new IllegalStateException(
+          "work at an isolation level of its own cannot join a transaction");
+    }
+    return inNewTransaction(readOnly, Optional.of(isolationLevel), work);
+  }
+
+  private <T> T inNewTransaction(
+      boolean readOnly, Optional<Integer> isolationLevel, Function<EntityManager, T> work) {
     try (Session session = sessionFactory.openSession()) {
       session.setDefaultReadOnly(readOnly);
+      // The pool restores the connection's own level when the connection is returned.
+      isolationLevel.ifPresent(level -> TransactionManager.setIsolationLevel(session, level));
       Transaction tx = session.beginTransaction();
       current.set(session);
       try {

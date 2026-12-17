@@ -112,7 +112,7 @@ SCHEMA = "my_schema"
 
 You can create a UC function either by providing a Python callable or by submitting a `FunctionInfo` object. Below is an example (recommended) of using the `create_python_function` API that accepts a Python callable (function) as input.
 
-To create a UC function from a Python function, define your function with appropriate type hints and a Google-style docstring:
+To create a UC function from a Python function, define your function with appropriate type hints and a Google-style docstring (reST field lists such as `:param x:` and `:returns:` are also accepted):
 
 ```python
 def add_numbers(a: float, b: float) -> float:
@@ -177,6 +177,8 @@ function_info = uc_client.create_wrapped_function(
     replace=False,  # Set to True to overwrite if the function already exists
 )
 ```
+
+The helpers are defined in the stored function body after the `import` and `from ... import` statements that start the primary function's body, each on a line of its own, and before the rest of the body. A helper's decorators, default values, base classes, class-level assignments and annotations run when the helper is defined, so they can use built-in names that the primary function does not bind, delete or declare `global`, such as with an assignment, an annotation or `except ... as`, the names those imports bind, the primary function's parameters and the helpers listed before it. An annotation that runs when the helper is defined and uses any other name, such as a name the primary function imports later in its body, is stored as a string, as with `from __future__ import annotations`, so that the helper can still be defined. A decorator that reads such an annotation when the helper is defined gets the string, and `typing.get_type_hints` needs that name passed in `localns`, on every Python version including 3.14. Import the types a helper uses at the start of the primary function to keep them as real types.
 
 #### Retrieving a UC Function
 
@@ -608,6 +610,7 @@ The returned value from the `get_function_source` API will be the same as the or
 - `tuple` types will be cast to `list` due to the inability to express a Python `tuple` within Unity Catalog
 - The docstring of the original function will be stripped out. Unity Catalog persists the docstring information in the logged function and it is available in the return of the `get_function` API call if needed.
 - `DATE` parameters are annotated as `datetime.date`, `TIMESTAMP`, `TIMESTAMP_NTZ` and `TIMESTAMP_LTZ` as `datetime.datetime`, day-time `INTERVAL` as `datetime.timedelta`, year-month `INTERVAL` as `str`, `DECIMAL` as `Decimal` and `VARIANT` as `Variant`, also inside `ARRAY` and `MAP` types and in the return type. The definition then starts with the `import datetime`, `from decimal import Decimal` or `from unitycatalog.ai.core.types import Variant` statement that these annotations need. The imports cover the annotations only, so a function body that uses `datetime`, `Decimal` or `Variant` still needs its own import, as it does for `execute_function`. The annotations describe the parameter types, not what `execute_function` passes. `UnitycatalogFunctionClient` converts `DATE`, `TIMESTAMP`, `TIMESTAMP_NTZ`, `DECIMAL` and `BINARY` arguments from their JSON values, also inside `ARRAY`, `MAP` and `STRUCT` arguments, and it accepts an `INTERVAL` argument only as a `datetime.timedelta`. The `local` execution mode of `DatabricksFunctionClient` converts no arguments, so a `DATE` string reaches the function as a string.
+- Parameter defaults are kept, so an argument that the original function could leave out can be left out of the returned callable too. A `DEFAULT NULL` parameter gets `= None`, while its annotation is the plain type, such as `str` for an `Optional[str]` parameter. A default that has no Python value, such as the SQL expression `current_date()`, a typed literal such as `DATE'2024-01-15'`, a `DATE` or `TIMESTAMP` string that is not in the extended ISO 8601 form, such as `20240115`, `Infinity` and `NaN` for a `DOUBLE` parameter, also inside an `ARRAY` or `MAP`, a non-empty `ARRAY` or `MAP` of `DECIMAL`, `DATE` or `TIMESTAMP` values, or a container default whose elements execution would convert, such as a `DATE` string in a `STRUCT`, leaves that parameter without a default in the definition. It also leaves every parameter before it without one, because Python does not allow a parameter without a default after one with a default. A `DATE` default has to be `YYYY-MM-DD`, and a `TIMESTAMP` default the extended ISO 8601 form, such as `2024-01-15T10:30:00Z`, with a fraction of 3 or 6 digits if it has one. A default that the client cannot read at all, such as a `MAP` key that cannot be a dict key, leaves every parameter without a default. A `DECIMAL`, `BINARY`, `DATE` or `TIMESTAMP` default is converted the way `UnitycatalogFunctionClient` converts it for execution. In the `local` execution mode of `DatabricksFunctionClient`, an omitted `DATE` default reaches the function as a string and a `BINARY` default as its base64 text, while the returned callable gives a `datetime.date` and `bytes`.
 
 The result of calling the `get_function_source` API on the `sample_python_func` registered function will be (when printed):
 
@@ -773,7 +776,7 @@ To manage the function execution behavior using Databricks client under differen
 
 | Environment Variable                                                | Description                                                                                                                                                                     | Default Value |
 |---------------------------------------------------------------------|---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|---------------|
-| `UCAI_DATABRICKS_SESSION_RETRY_MAX_ATTEMPTS`                        | Maximum number of attempts to retry refreshing the session client in case of token expiry.                                                               | 5           |
+| `UCAI_DATABRICKS_SESSION_RETRY_MAX_ATTEMPTS`                        | Total number of attempts when the session token expires, including the first. Values below 1 are treated as 1.                                           | 5           |
 | `UCAI_DATABRICKS_SERVERLESS_EXECUTION_RESULT_ROW_LIMIT`             | Maximum number of rows when executing functions using serverless compute with `databricks-connect`.                                                                              | 100           |
                          | 100           |
 

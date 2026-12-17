@@ -13,12 +13,14 @@ import io.delta.kernel.internal.SnapshotImpl;
 // Kernel has no public JSON type deserializer for GeometryType/GeographyType yet.
 import io.delta.kernel.internal.types.DataTypeJsonSerDe;
 import io.delta.kernel.transaction.CreateTableTransactionBuilder;
+import io.delta.kernel.types.ArrayType;
 import io.delta.kernel.types.BasePrimitiveType;
 import io.delta.kernel.types.DataType;
 import io.delta.kernel.types.DecimalType;
 import io.delta.kernel.types.GeographyType;
 import io.delta.kernel.types.GeometryType;
 import io.delta.kernel.types.IntegerType;
+import io.delta.kernel.types.MapType;
 import io.delta.kernel.types.StructType;
 import io.delta.kernel.types.VariantType;
 import io.delta.kernel.unitycatalog.UCCatalogManagedClient;
@@ -381,7 +383,7 @@ public class DeltaKernelUtils {
       for (Row row : rowData) {
         Object[] rowValues =
             IntStream.range(0, schema.length)
-                .mapToObj(colOrdinal -> DeltaKernelReadUtils.getValue(row, colOrdinal))
+                .mapToObj(colOrdinal -> getCellValue(row, readSchema, colOrdinal))
                 .toArray();
         at.addRow(rowValues);
         at.addRule();
@@ -390,6 +392,20 @@ public class DeltaKernelUtils {
     } catch (Exception e) {
       throw new IllegalArgumentException("Failed to read Delta table", e);
     }
+  }
+
+  /**
+   * The value of a column as an {@link AsciiTable} cell. AsciiTable takes a null cell as a column
+   * span, so a null array, map or struct is shown as {@code null}.
+   */
+  private static String getCellValue(Row row, StructType readSchema, int colOrdinal) {
+    String value = DeltaKernelReadUtils.getValue(row, colOrdinal);
+    DataType type = readSchema.at(colOrdinal).getDataType();
+    if (value == null
+        && (type instanceof ArrayType || type instanceof MapType || type instanceof StructType)) {
+      return "null";
+    }
+    return value;
   }
 
   // TODO : INTERVAL, CHAR and NULL, ARRAY, MAP, STRUCT
