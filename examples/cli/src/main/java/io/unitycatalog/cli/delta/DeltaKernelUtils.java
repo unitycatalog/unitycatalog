@@ -65,8 +65,11 @@ import org.slf4j.LoggerFactory;
  */
 public class DeltaKernelUtils {
   private static final Logger LOGGER = LoggerFactory.getLogger(DeltaKernelUtils.class);
+  // A commit, or a classic, multi-part or V2 checkpoint, as Delta Kernel recognizes them.
   private static final Pattern DELTA_LOG_FILE =
-      Pattern.compile("\\d{20}\\.(json|checkpoint(\\.\\d+\\.\\d+|\\.[^.]+)?\\.parquet)");
+      Pattern.compile(
+          "\\d{20}\\.(json|checkpoint(\\.\\d+\\.\\d+)?\\.parquet"
+              + "|checkpoint\\.[^.]+\\.(parquet|json))");
   private static final String ENGINE_INFO = "UnityCatalogCli";
 
   public static Map<String, String> createDeltaTable(
