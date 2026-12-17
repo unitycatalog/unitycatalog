@@ -15,6 +15,10 @@ server.access-token-timeout={{ .Values.auth.accessTokenTimeout }}
 server.allowed-issuers={{ .Values.auth.allowedIssuers }}
 server.allowed-jwks-uris={{ .Values.auth.allowedJwksUris }}
 server.audiences={{ .Values.auth.audiences }}
+{{- /* Pods that share a database, as replicas or during a rolling update, must each see the grants and revokes made through the others. */}}
+{{- if ne .Values.server.db.type "file" }}
+server.authorization.policy-refresh=true
+{{- end }}
 {{- end }}
 
 storage-root.models={{ .Values.storage.modelStorageRoot }}
