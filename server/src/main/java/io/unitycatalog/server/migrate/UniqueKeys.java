@@ -47,7 +47,10 @@ final class UniqueKeys {
   record Target(String step, Key key, List<String> primaryKey) {}
 
   /** What {@link #count} found for a key. */
-  record Duplicates(Target target, long groups, long rows) {}
+  record Duplicates(Target target, long groups, long rows, List<List<Row>> examples) {}
+
+  /** How many groups of a key the check lists. */
+  static final int EXAMPLE_GROUPS = 10;
 
   /** One row of a group: its primary key, as the database returns it, and its fix column. */
   record Row(Object id, String fixValue) {}
@@ -202,13 +205,44 @@ final class UniqueKeys {
     Key key = target.key();
     if (!key.lowercase().isEmpty()) {
       List<List<Row>> groups = groups(connection, target);
-      return new Duplicates(target, groups.size(), groups.stream().mapToLong(List::size).sum());
+      return new Duplicates(
+          target,
+          groups.size(),
+          groups.stream().mapToLong(List::size).sum(),
+          groups.subList(0, Math.min(groups.size(), EXAMPLE_GROUPS)));
     }
     try (Statement statement = connection.createStatement();
         ResultSet rs = statement.executeQuery(countSql(key))) {
       rs.next();
-      return new Duplicates(target, rs.getLong(1), rs.getLong(2));
+      long groups = rs.getLong(1);
+      long rows = rs.getLong(2);
+      return new Duplicates(
+          target,
+          groups,
+          rows,
+          groups == 0 ? List.of() : sqlGroups(connection, target, EXAMPLE_GROUPS));
     }
+  }
+
+  /** The first {@code limit} groups, grouped by the database. */
+  private static List<List<Row>> sqlGroups(Connection connection, Target target, int limit)
+      throws SQLException {
+    List<List<Row>> groups = new ArrayList<>();
+    try (Statement statement = connection.createStatement();
+        ResultSet rs = statement.executeQuery(rowsSql(target.key(), singlePrimaryKey(target)))) {
+      long current = -1;
+      while (rs.next()) {
+        if (rs.getLong(1) != current) {
+          if (groups.size() == limit) {
+            break;
+          }
+          current = rs.getLong(1);
+          groups.add(new ArrayList<>());
+        }
+        groups.get(groups.size() - 1).add(new Row(rs.getObject(2), rs.getString(3)));
+      }
+    }
+    return groups;
   }
 
   /** The groups of rows that share a key value, each with its rows ordered by primary key. */
@@ -217,18 +251,7 @@ final class UniqueKeys {
     String pk = singlePrimaryKey(target);
     List<List<Row>> groups = new ArrayList<>();
     if (key.lowercase().isEmpty()) {
-      try (Statement statement = connection.createStatement();
-          ResultSet rs = statement.executeQuery(rowsSql(key, pk))) {
-        long current = -1;
-        while (rs.next()) {
-          if (rs.getLong(1) != current) {
-            current = rs.getLong(1);
-            groups.add(new ArrayList<>());
-          }
-          groups.get(groups.size() - 1).add(new Row(rs.getObject(2), rs.getString(3)));
-        }
-      }
-      return groups;
+      return sqlGroups(connection, target, Integer.MAX_VALUE);
     }
     // Pass 1 counts the rows per hash of the key value; pass 2 keeps only the rows whose hash is
     // shared, grouped by exact value so that two values with one hash do not merge.
