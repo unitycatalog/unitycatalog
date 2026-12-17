@@ -319,9 +319,9 @@ public class UnityAccessDecorator implements DecoratingHttpServiceFunction {
   /**
    * Splits {@code response} on {@code eventLoop}, subscribing there, and runs {@code verify} on the
    * loop once the headers arrive, only for a 2xx status. {@code verify} must not block. A {@link
-   * RuntimeException} from it aborts the body and fails the response. Package-private for tests.
+   * RuntimeException} from it aborts the body and fails the response.
    */
-  static HttpResponse checkResponse(
+  private static HttpResponse checkResponse(
       HttpResponse response, EventExecutor eventLoop, Runnable verify) {
     // Subscribe on the loop: RecoverableStreamMessage drops onSubscribe if onError comes first.
     return HttpResponse.of(() -> verifyResponse(response.split(eventLoop), verify), eventLoop);

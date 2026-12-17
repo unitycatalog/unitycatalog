@@ -2,22 +2,34 @@ package io.unitycatalog.server.auth.decorator;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.mockito.Mockito.CALLS_REAL_METHODS;
+import static org.mockito.Mockito.doReturn;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.when;
 
+import com.fasterxml.jackson.databind.ObjectMapper;
 import com.linecorp.armeria.common.AggregatedHttpResponse;
 import com.linecorp.armeria.common.HttpData;
+import com.linecorp.armeria.common.HttpMethod;
+import com.linecorp.armeria.common.HttpRequest;
 import com.linecorp.armeria.common.HttpResponse;
 import com.linecorp.armeria.common.HttpResponseWriter;
 import com.linecorp.armeria.common.HttpStatus;
 import com.linecorp.armeria.common.ResponseHeaders;
+import com.linecorp.armeria.common.util.SafeCloseable;
+import com.linecorp.armeria.server.HttpService;
+import com.linecorp.armeria.server.ServiceRequestContext;
+import com.linecorp.armeria.server.annotation.AnnotatedService;
 import io.netty.channel.DefaultEventLoop;
+import io.unitycatalog.server.auth.annotation.AuthorizeExpression;
+import io.unitycatalog.server.auth.annotation.AuthorizeKey;
 import io.unitycatalog.server.exception.BaseException;
 import io.unitycatalog.server.exception.ErrorCode;
-import java.util.List;
+import io.unitycatalog.server.persist.Repositories;
+import java.util.Map;
 import java.util.concurrent.CompletableFuture;
-import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
-import java.util.concurrent.atomic.AtomicBoolean;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -25,6 +37,12 @@ import org.junit.jupiter.params.provider.ValueSource;
 
 class UnityAccessDecoratorTest {
   private DefaultEventLoop eventLoop;
+
+  /** Authorizes on a body field, so the decorator checks the response of every request. */
+  static class Routes {
+    @AuthorizeExpression("true")
+    public void create(@AuthorizeKey(key = "name") Map<String, String> body) {}
+  }
 
   @AfterEach
   void shutDownEventLoop() throws Exception {
@@ -38,7 +56,7 @@ class UnityAccessDecoratorTest {
         new DefaultEventLoop() {
           @Override
           public void execute(Runnable task) {
-            // Failing the binding as Armeria (1.41.1) queues onSubscribe delivers onError first,
+            // Failing the binding as the old split path queues onSubscribe delivers onError first,
             // the order that hung requests in #2192.
             if (!binding.isDone()) {
               binding.completeExceptionally(new IllegalArgumentException("invalid parameter"));
@@ -47,50 +65,67 @@ class UnityAccessDecoratorTest {
           }
         };
     HttpResponse response =
-        HttpResponse.of(binding).recover(cause -> HttpResponse.of(HttpStatus.BAD_REQUEST));
-    AtomicBoolean verified = new AtomicBoolean();
-    HttpResponse checked =
-        UnityAccessDecorator.checkResponse(response, eventLoop, () -> verified.set(true));
-    assertThat(checked.aggregate(eventLoop).get(2, TimeUnit.SECONDS).status())
+        serve(
+            (ctx, req) ->
+                HttpResponse.of(binding).recover(cause -> HttpResponse.of(HttpStatus.BAD_REQUEST)));
+    // A checked failure would be a 403, so the 400 also shows the check skips failed responses.
+    assertThat(response.aggregate(eventLoop).get(2, TimeUnit.SECONDS).status())
         .isEqualTo(HttpStatus.BAD_REQUEST);
-    assertThat(verified).as("only successful responses are verified").isFalse();
   }
 
-  @ParameterizedTest(name = "deny={0}")
-  @ValueSource(booleans = {false, true})
-  void verifiesSuccessfulResponseOnEventLoop(boolean deny) throws Exception {
+  @ParameterizedTest(name = "authorized={0}")
+  @ValueSource(booleans = {true, false})
+  void checksSuccessfulResponse(boolean authorized) throws Exception {
     eventLoop = new DefaultEventLoop();
     ResponseHeaders headers = ResponseHeaders.of(HttpStatus.OK, "x-check", "kept");
     HttpResponseWriter writer = HttpResponse.streaming();
     writer.write(headers);
     writer.write(HttpData.ofUtf8("payload"));
     writer.close();
-    List<Boolean> verifyRanOnLoop = new CopyOnWriteArrayList<>();
     CompletableFuture<AggregatedHttpResponse> aggregated =
-        UnityAccessDecorator.checkResponse(
-                writer,
-                eventLoop,
-                () -> {
-                  verifyRanOnLoop.add(eventLoop.inEventLoop());
-                  if (deny) {
-                    throw new BaseException(ErrorCode.PERMISSION_DENIED, "denied");
+        serve(
+                (ctx, req) -> {
+                  if (authorized) {
+                    // What AuthorizationGateConverter does once the body is bound.
+                    ctx.attr(UnityAccessDecorator.PAYLOAD_AUTHORIZER)
+                        .authorize(Map.of("name", "x"), new ObjectMapper());
                   }
+                  return writer;
                 })
             .aggregate(eventLoop);
 
-    if (deny) {
-      assertThatThrownBy(() -> aggregated.get(2, TimeUnit.SECONDS))
-          .hasRootCauseInstanceOf(BaseException.class)
-          .rootCause()
-          .hasFieldOrPropertyWithValue("errorCode", ErrorCode.PERMISSION_DENIED);
-      // The body is aborted, not just left unread.
-      assertThatThrownBy(() -> writer.whenComplete().get(2, TimeUnit.SECONDS))
-          .isInstanceOf(ExecutionException.class);
-    } else {
+    if (authorized) {
       AggregatedHttpResponse result = aggregated.get(2, TimeUnit.SECONDS);
       assertThat(result.headers()).containsAll(headers);
       assertThat(result.contentUtf8()).isEqualTo("payload");
+    } else {
+      assertThatThrownBy(() -> aggregated.get(2, TimeUnit.SECONDS))
+          .hasRootCauseInstanceOf(BaseException.class)
+          .rootCause()
+          .hasFieldOrPropertyWithValue("errorCode", ErrorCode.PERMISSION_DENIED)
+          .hasMessage(UnityAccessDecorator.ERR_AUTH_NOT_EXECUTED);
+      // The body is aborted, not just left unread.
+      assertThatThrownBy(() -> writer.whenComplete().get(2, TimeUnit.SECONDS))
+          .isInstanceOf(ExecutionException.class);
     }
-    assertThat(verifyRanOnLoop).containsExactly(true);
+  }
+
+  /** Serves a request to {@link Routes#create} through the decorator, as the server does. */
+  private HttpResponse serve(HttpService delegate) throws Exception {
+    AnnotatedService route = mock(AnnotatedService.class, CALLS_REAL_METHODS);
+    doReturn(Routes.class.getMethod("create", Map.class)).when(route).method();
+    doReturn(Routes.class).when(route).serviceClass();
+    Repositories repositories = mock();
+    when(repositories.getKeyMapper()).thenReturn(mock());
+    when(repositories.getUserRepository()).thenReturn(mock());
+    UnityAccessDecorator decorator = new UnityAccessDecorator(mock(), repositories, mock());
+    ServiceRequestContext ctx =
+        ServiceRequestContext.builder(HttpRequest.of(HttpMethod.POST, "/"))
+            .service(route)
+            .eventLoop(eventLoop)
+            .build();
+    try (SafeCloseable ignored = ctx.push()) {
+      return decorator.serve(delegate, ctx, ctx.request());
+    }
   }
 }
