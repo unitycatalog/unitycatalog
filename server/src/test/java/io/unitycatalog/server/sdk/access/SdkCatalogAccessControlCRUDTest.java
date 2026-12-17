@@ -7,13 +7,17 @@ import static org.assertj.core.api.Assertions.assertThat;
 import io.unitycatalog.client.api.CatalogsApi;
 import io.unitycatalog.client.api.SchemasApi;
 import io.unitycatalog.client.api.TablesApi;
+import io.unitycatalog.client.api.VolumesApi;
 import io.unitycatalog.client.model.CatalogInfo;
 import io.unitycatalog.client.model.CreateCatalog;
 import io.unitycatalog.client.model.CreateSchema;
+import io.unitycatalog.client.model.CreateVolumeRequestContent;
 import io.unitycatalog.client.model.SchemaInfo;
 import io.unitycatalog.client.model.SecurableType;
 import io.unitycatalog.client.model.TableInfo;
 import io.unitycatalog.client.model.UpdateCatalog;
+import io.unitycatalog.client.model.VolumeInfo;
+import io.unitycatalog.client.model.VolumeType;
 import io.unitycatalog.server.auth.decorator.UnityAccessDecorator;
 import io.unitycatalog.server.base.ServerConfig;
 import io.unitycatalog.server.exception.ErrorCode;
@@ -24,6 +28,8 @@ import java.util.List;
 import java.util.Optional;
 import lombok.SneakyThrows;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 
 /**
  * SDK-based access control tests for Catalog CRUD operations.
@@ -355,6 +361,100 @@ public class SdkCatalogAccessControlCRUDTest extends SdkAccessControlBaseCRUDTes
             adminConfig, CATALOGS_PATH, "{\"name\":\"cat_chunked\"}", "application/json");
     assertThat(chunked.statusCode()).isEqualTo(200);
     assertThat(chunked.body()).contains("cat_chunked");
+  }
+
+  @ParameterizedTest
+  @CsvSource(
+      delimiter = '|',
+      value = {
+        "temporary-table-credentials | {} | Table ID is required.",
+        "temporary-table-credentials | {\"operation\":\"READ\"} | Table ID is required.",
+        "temporary-table-credentials | {\"table_id\":null,\"operation\":\"READ\"} | Table ID"
+            + " is required.",
+        "temporary-table-credentials | {\"table_id\":\"\",\"operation\":\"READ\"} | Table ID"
+            + " is required.",
+        "temporary-volume-credentials | {} | Volume ID is required.",
+        "temporary-volume-credentials | {\"volume_id\":null,\"operation\":\"READ_VOLUME\"} |"
+            + " Volume ID is required.",
+        // Without a dot the key is read as an id, so a malformed one fails to parse as a UUID.
+        "temporary-table-credentials | {\"table_id\":\"foo\",\"operation\":\"READ\"} | Invalid"
+            + " UUID string: foo",
+        "temporary-volume-credentials | {\"volume_id\":\"foo\",\"operation\":\"READ_VOLUME\"} |"
+            + " Invalid UUID string: foo"
+      })
+  public void missingCredentialTargetIdIsRejectedAtThePayloadAuthorizationGate(
+      String endpoint, String body, String message) throws Exception {
+    // The table or volume key is resolved before the handler runs, so a missing id has to be
+    // rejected there, as INVALID_ARGUMENT rather than an NPE, and before any lookup.
+    assertHttpApiException(
+        TestUtils.sendRawJsonPost(
+            adminConfig, "/api/2.1/unity-catalog/" + endpoint, body, "application/json"),
+        ErrorCode.INVALID_ARGUMENT,
+        message);
+  }
+
+  @Test
+  public void missingCredentialOperationIsDeniedOrRejectedForAnExistingTarget() throws Exception {
+    record Target(String endpoint, String id, String readOperation) {}
+    String schema = TestUtils.CATALOG_NAME + "." + TestUtils.SCHEMA_NAME;
+    TableInfo table =
+        createExternalTable(
+            new TablesApi(adminApiClient),
+            TestUtils.CATALOG_NAME,
+            TestUtils.SCHEMA_NAME,
+            "cred_table",
+            testDirectoryRoot.resolve("cred_table").toString());
+    VolumeInfo volume =
+        new VolumesApi(adminApiClient)
+            .createVolume(
+                new CreateVolumeRequestContent()
+                    .catalogName(TestUtils.CATALOG_NAME)
+                    .schemaName(TestUtils.SCHEMA_NAME)
+                    .name("cred_volume")
+                    .volumeType(VolumeType.EXTERNAL)
+                    .storageLocation(testDirectoryRoot.resolve("cred_volume").toString()));
+    createTestUser(REGULAR_1);
+    grantPermissions(
+        REGULAR_1, SecurableType.CATALOG, TestUtils.CATALOG_NAME, Privileges.USE_CATALOG);
+    grantPermissions(REGULAR_1, SecurableType.SCHEMA, schema, Privileges.USE_SCHEMA);
+    grantPermissions(REGULAR_1, SecurableType.TABLE, schema + ".cred_table", Privileges.SELECT);
+    grantPermissions(
+        REGULAR_1, SecurableType.VOLUME, schema + ".cred_volume", Privileges.READ_VOLUME);
+    ServerConfig readerConfig = createTestUserServerConfig(REGULAR_1);
+
+    for (Target target :
+        List.of(
+            new Target(
+                "temporary-table-credentials",
+                "\"table_id\":\"" + table.getTableId() + "\"",
+                "READ"),
+            new Target(
+                "temporary-volume-credentials",
+                "\"volume_id\":\"" + volume.getVolumeId() + "\"",
+                "READ_VOLUME"))) {
+      String path = "/api/2.1/unity-catalog/" + target.endpoint();
+      // The reader can read the target, so the denials below come from the operation alone.
+      assertThat(
+              TestUtils.sendRawJsonPost(
+                      readerConfig,
+                      path,
+                      "{" + target.id() + ",\"operation\":\"" + target.readOperation() + "\"}",
+                      "application/json")
+                  .statusCode())
+          .isEqualTo(200);
+      for (String body :
+          List.of("{" + target.id() + "}", "{" + target.id() + ",\"operation\":null}")) {
+        // A missing operation takes the write branch of the policy: a reader is denied, and the
+        // admin passes it and the handler rejects the request.
+        assertHttpApiException(
+            TestUtils.sendRawJsonPost(readerConfig, path, body, "application/json"),
+            ErrorCode.PERMISSION_DENIED);
+        assertHttpApiException(
+            TestUtils.sendRawJsonPost(adminConfig, path, body, "application/json"),
+            ErrorCode.INVALID_ARGUMENT,
+            "operation is required.");
+      }
+    }
   }
 
   @Test

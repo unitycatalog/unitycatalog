@@ -232,14 +232,14 @@ Concrete review expectations for this repository:
 
 ## Contribution workflow
 
-1. **Discuss first for anything non-trivial.** A "major feature" is any change over 100 lines altered (excluding tests) or any change to user-facing behavior. For those, open a GitHub issue and reach agreement before writing code; larger designs need a design document hosted in or linked from the issue. Small patches and bug fixes need no prior discussion. To claim an open issue, comment `take` on it.
+1. **Discuss first for anything non-trivial.** A "major feature" is any change over 100 lines altered (excluding tests) or any change to user-facing behavior. For those, open a GitHub issue and reach agreement before writing code; larger designs need a design document hosted in or linked from the issue. Small patches and bug fixes need no prior discussion. To claim an open issue, comment `take` on it. Use the issue form that fits: Bug report, Feature request, or Proposal for a major feature, which includes any REST API or spec change.
 2. **Branch and implement** following the principles and conventions above.
 3. **Sign off every commit.** A Developer Certificate of Origin sign-off with your real name is required (no pseudonyms). Use `git commit -s`:
    ```
    Signed-off-by: Jane Smith <jane.smith@email.com>
    ```
-4. **Title with a component prefix.** The project consistently uses `[Component]` prefixes that signal scope: `[Server]`, `[Spark]`, `[Hadoop]`, `[Python]`, `[UI]`, `[CLI]`, `[API]`, `[Docs]`, `[Build]`, `[Docker]`. Use the prefix for the primary area you touched.
-5. **Fill in the pull request template.** Checklist: a description of the changes is present; a related issue is linked; tests are added for a bug fix or new code; documentation under `docs/` is updated for a feature change.
+4. **Title with a component prefix.** The project consistently uses `[Component]` prefixes that signal scope: `[Server]`, `[Spark]`, `[Hadoop]`, `[Client]`, `[Python]`, `[UI]`, `[CLI]`, `[API]`, `[Helm]`, `[Docs]`, `[Build]`, `[Docker]`. Use the prefix for the primary area you touched.
+5. **Fill in the pull request template** (`.github/pull_request_template.md`): what changed, why (with the issue linked), any user-facing change, how it was tested, and its checklist.
 6. **Write a description that matches the diff.** State what changed and how it affects users. For anything beyond a trivial fix, include the motivation, a short list of the technical changes, the test commands you ran, and a note on backward compatibility or API changes. Reviewers check that the title and description match the actual change; a refactor PR that also changes behavior must say so.
 7. **Keep scope tight; run checks locally.** Do not fold in unrelated or cosmetic changes; pull a refactor into its own PR. Run format, tests, and generation locally before pushing (CI may not start until a maintainer approves the run, and must pass before merge; see the CI note under "Build, test, format"), and address any failures before expecting review.
 8. **Stacked PRs:** if you split dependent work into a stack, keep the stack listing in each PR description current, and say which PR depends on which.
@@ -276,6 +276,7 @@ A fast pre-push scan; each item is detailed in the sections above.
   - The reviewer files under `.github/omnigent/` (`reviewer/REVIEW.md` and each `reviewer/agents/*/REVIEW.md`) hold only an agent's scope, steps, and output format. Where they rely on a guideline, they name the `CODE_REVIEW.md` section by its heading instead of copying it.
   - When asked to add or update review guidelines (for example, from the last N PRs' review comments), edit `CODE_REVIEW.md`, not `.github/omnigent/`. Change a reviewer file only when an agent's scope or steps change, and replace any guideline text found there with a reference to the section.
 - `README.md` for the quickstart, build, and deployment details.
+- [Console Bug Bash Skill](.agents/skills/bug-bash/SKILL.md) and [conformance suite index](ui-new/tests/conformance-tests/README.md) for local browser testing with auth disabled.
 - `api/README.md` and `api/all.yaml` for the API specification.
 - `spec/protocols/` for protocol specifications.
 - `docs/` (served via `mkdocs.yml`) for user documentation.
