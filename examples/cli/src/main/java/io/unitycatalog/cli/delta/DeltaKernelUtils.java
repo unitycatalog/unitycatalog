@@ -277,11 +277,20 @@ public class DeltaKernelUtils {
       return files.anyMatch(
           file ->
               DELTA_LOG_FILE.matcher(file.getFileName().toString()).matches()
-                  && Files.isRegularFile(file));
+                  && isNonEmptyFile(file));
     } catch (NoSuchFileException e) {
       return false;
     } catch (IOException | UncheckedIOException e) {
       throw new CliException("Cannot list Delta log at " + log, e);
+    }
+  }
+
+  /** Delta Kernel ignores an empty checkpoint, and a table's first commit is never empty. */
+  private static boolean isNonEmptyFile(java.nio.file.Path file) {
+    try {
+      return Files.isRegularFile(file) && Files.size(file) > 0;
+    } catch (IOException e) {
+      throw new UncheckedIOException(e);
     }
   }
 

@@ -67,15 +67,23 @@ public class DeltaKernelUtilsTest {
     Files.createFile(encodedLog.resolve("_last_checkpoint"));
     DeltaKernelUtils.checkNoLogAtEncodedLocation(location);
 
-    Files.createFile(
-        encodedLog.resolve("00000000000000000010.checkpoint.0000000001.0000000002.parquet"));
+    Files.write(
+        encodedLog.resolve("00000000000000000010.checkpoint.0000000001.0000000002.parquet"),
+        new byte[] {1});
     assertThatThrownBy(() -> DeltaKernelUtils.checkNoLogAtEncodedLocation(location))
         .isInstanceOf(CliException.class)
         .hasMessageContaining("has no Delta log");
 
+    // Delta Kernel ignores an empty checkpoint, so it is not a log at the decoded location.
+    Path decodedLog = Files.createDirectories(decoded.resolve("_delta_log"));
     Files.createFile(
-        Files.createDirectories(decoded.resolve("_delta_log"))
-            .resolve("00000000000000000010.checkpoint.parquet"));
+        decodedLog.resolve(
+            "00000000000000000010.checkpoint.80a083e8-7026-4e79-81be-64bd76c43a11.json"));
+    assertThatThrownBy(() -> DeltaKernelUtils.checkNoLogAtEncodedLocation(location))
+        .isInstanceOf(CliException.class)
+        .hasMessageContaining("has no Delta log");
+
+    Files.write(decodedLog.resolve("00000000000000000010.checkpoint.parquet"), new byte[] {1});
     DeltaKernelUtils.checkNoLogAtEncodedLocation(location);
   }
 
