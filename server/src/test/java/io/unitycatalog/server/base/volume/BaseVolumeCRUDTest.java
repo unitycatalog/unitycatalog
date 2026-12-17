@@ -258,11 +258,11 @@ public abstract class BaseVolumeCRUDTest extends BaseVolumeCRUDTestEnv {
             volumeOperations.updateVolume(
                 VOLUME_FULL_NAME, new UpdateVolumeRequestContent().newName(VOLUME_NAME)))
         .isEqualTo(before);
-    VolumeInfo updated =
-        volumeOperations.updateVolume(
-            VOLUME_FULL_NAME,
-            new UpdateVolumeRequestContent().newName(VOLUME_NAME).comment(SCHEMA_NEW_COMMENT));
-    assertThat(updated.getFullName()).isEqualTo(VOLUME_FULL_NAME);
-    assertThat(updated.getComment()).isEqualTo(SCHEMA_NEW_COMMENT);
+    volumeOperations.updateVolume(
+        VOLUME_FULL_NAME,
+        new UpdateVolumeRequestContent().newName(VOLUME_NAME).comment("new volume comment"));
+    VolumeInfo updated = volumeOperations.getVolume(VOLUME_FULL_NAME);
+    assertThat(updated.getVolumeId()).isEqualTo(before.getVolumeId());
+    assertThat(updated.getComment()).isEqualTo("new volume comment");
   }
 }

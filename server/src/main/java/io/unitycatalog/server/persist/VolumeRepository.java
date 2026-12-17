@@ -246,8 +246,7 @@ public class VolumeRepository {
     String callerId = IdentityUtils.findPrincipalEmailAddress();
     String[] namespace = ValidationUtils.splitFullName(name, 3, "Invalid volume name: " + name);
     String catalog = namespace[0], schema = namespace[1], volume = namespace[2];
-    // Renaming to the current name changes nothing, as for tables.
-    boolean isRename = newName != null && !newName.equals(volume);
+    boolean isRename = ValidationUtils.isRename(volume, newName);
 
     return TransactionManager.executeWithTransaction(
         sessionFactory,

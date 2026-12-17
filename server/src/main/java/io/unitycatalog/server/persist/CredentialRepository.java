@@ -186,9 +186,7 @@ public class CredentialRepository {
           }
 
           // Update fields if provided
-          // Renaming to the current name changes nothing, as for tables.
-          if (updateCredential.getNewName() != null
-              && !updateCredential.getNewName().equals(name)) {
+          if (ValidationUtils.isRename(name, updateCredential.getNewName())) {
             ValidationUtils.validateSqlObjectName(updateCredential.getNewName());
             if (getCredentialDAO(session, updateCredential.getNewName()) != null) {
               throw new BaseException(

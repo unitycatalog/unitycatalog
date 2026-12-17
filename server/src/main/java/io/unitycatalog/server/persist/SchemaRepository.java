@@ -332,8 +332,7 @@ public class SchemaRepository {
       ValidationUtils.validateSqlObjectName(newName);
     }
     CatalogAndSchemaNames names = splitSchemaFullName(fullName);
-    // Renaming to the current name changes nothing, as for tables.
-    boolean isRename = newName != null && !newName.equals(names.schemaName());
+    boolean isRename = ValidationUtils.isRename(names.schemaName(), newName);
     String callerId = IdentityUtils.findPrincipalEmailAddress();
 
     return TransactionManager.executeWithTransaction(

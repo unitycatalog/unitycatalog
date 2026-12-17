@@ -399,10 +399,8 @@ public class ModelRepository {
       String registeredModelName = parts[2];
       tx = session.beginTransaction();
       try {
-        // Renaming to the current name changes nothing, as for tables.
         boolean isRename =
-            updateRegisteredModel.getNewName() != null
-                && !updateRegisteredModel.getNewName().equals(registeredModelName);
+            ValidationUtils.isRename(registeredModelName, updateRegisteredModel.getNewName());
         // Verify that the new model name does not already exist in the database
         if (isRename) {
           String newFullName =

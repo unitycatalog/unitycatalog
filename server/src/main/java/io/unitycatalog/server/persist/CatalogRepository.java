@@ -173,8 +173,7 @@ public class CatalogRepository {
     if (newName != null) {
       ValidationUtils.validateSqlObjectName(newName);
     }
-    // Renaming to the current name changes nothing, as for tables.
-    boolean isRename = newName != null && !newName.equals(name);
+    boolean isRename = ValidationUtils.isRename(name, newName);
     String callerId = IdentityUtils.findPrincipalEmailAddress();
 
     return TransactionManager.executeWithTransaction(
