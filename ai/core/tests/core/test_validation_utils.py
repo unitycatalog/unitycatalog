@@ -15,6 +15,7 @@ from databricks.sdk.service.catalog import (
 )
 from pydantic_core import to_jsonable_python
 
+from unitycatalog.ai.core.utils.type_utils import convert_timedelta_to_interval_str
 from unitycatalog.ai.core.utils.validation_utils import (
     check_function_info,
     has_retriever_signature,
@@ -267,6 +268,9 @@ def test_validate_param_rejects_non_iso_timestamp():
         ("INTERVAL '5' MONTH", "interval month"),
         ("INTERVAL '1 02:03:04.5' DAY TO SECOND", "interval day to second"),
         ("INTERVAL '1 02:03:04.5' DAY TO SECOND", "interval"),
+        ("INTERVAL '-3' DAY", "interval day"),
+        ('INTERVAL "3" DAY', "interval day"),
+        (convert_timedelta_to_interval_str(datetime.timedelta(hours=-1)), "interval day to second"),
     ],
 )
 def test_validate_param_accepts_interval_string_with_the_parameter_units(value, type_text):
@@ -281,8 +285,11 @@ def test_validate_param_accepts_interval_string_with_the_parameter_units(value, 
         ("INTERVAL '10-2' YEAR TO MONTH", "interval month"),
         ("INTERVAL '3' DAY", "interval"),
         ("3 DAY", "interval day"),
+        ("INTERVAL 'x' DAY", "interval day"),
+        ("INTERVAL '3' DAY; SELECT 1", "interval day"),
+        ("INTERVAL '3\" DAY", "interval day"),
     ],
 )
-def test_validate_param_rejects_interval_string_with_other_units(value, type_text):
+def test_validate_param_rejects_invalid_interval_string_or_other_units(value, type_text):
     with pytest.raises(ValueError, match="Invalid interval string"):
         validate_param(value, "INTERVAL", type_text)

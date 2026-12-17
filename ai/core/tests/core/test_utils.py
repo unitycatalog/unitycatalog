@@ -1217,14 +1217,52 @@ def test_function_input_params_schema_accepts_interval_and_char_types(type_name)
                 ),
                 "position": 1,
             },
+            {
+                "name": "c",
+                "type_name": "MAP",
+                "type_text": f"map<string,{type_name}>",
+                "type_json": json.dumps(
+                    {
+                        "name": "c",
+                        "type": {
+                            "type": "map",
+                            "keyType": "string",
+                            "valueType": type_name,
+                            "valueContainsNull": False,
+                        },
+                        "nullable": False,
+                    }
+                ),
+                "position": 2,
+            },
+            {
+                "name": "d",
+                "type_name": "STRUCT",
+                "type_text": f"struct<f:{type_name}>",
+                "type_json": json.dumps(
+                    {
+                        "name": "d",
+                        "type": {
+                            "type": "struct",
+                            "fields": [
+                                {"name": "f", "type": type_name, "nullable": False, "metadata": {}}
+                            ],
+                        },
+                        "nullable": False,
+                    }
+                ),
+                "position": 3,
+            },
         ]
     )
 
     model = generate_function_input_params_schema(function_info).pydantic_model
 
-    assert model(a="x", b=["y", "z"]).model_dump() == {"a": "x", "b": ["y", "z"]}
-    with pytest.raises(ValidationError):
-        model(a=1, b=["y"])
+    args = {"a": "x", "b": ["y", "z"], "c": {"k": "v"}, "d": {"f": "w"}}
+    assert model(**args).model_dump() == args
+    for name, value in [("a", 1), ("b", [1]), ("c", {"k": 1}), ("d", {"f": 1})]:
+        with pytest.raises(ValidationError):
+            model(**{**args, name: value})
 
 
 def test_process_function_names_wildcard_skips_functions_with_unsupported_types():
@@ -1258,6 +1296,7 @@ def test_process_function_names_wildcard_skips_functions_with_unsupported_types(
                                 "valueContainsNull": False,
                             },
                         ),
+                        ("udt", {"type": "udt", "class": "x", "sqlType": "string"}),
                         ("last", "interval day"),
                     ]
                 ],
@@ -1281,6 +1320,13 @@ def test_process_function_names_wildcard_skips_functions_with_unsupported_types(
     with pytest.raises(TypeError, match="some_new_type is not supported"):
         process_function_names(
             function_names=["catalog.schema.unknown"],
+            tools_dict={},
+            client=client,
+            uc_function_to_tool_func=to_tool,
+        )
+    with pytest.raises(TypeError, match="udt is not supported"):
+        process_function_names(
+            function_names=["catalog.schema.udt"],
             tools_dict={},
             client=client,
             uc_function_to_tool_func=to_tool,

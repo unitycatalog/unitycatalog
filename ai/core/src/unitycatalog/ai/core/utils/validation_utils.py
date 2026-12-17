@@ -79,15 +79,15 @@ def validate_param(param: Any, column_type: str, param_type_text: str) -> None:
                 f"Invalid interval type text: {param_type_text}, expecting 'interval day to second', "
                 "python timedelta can only be used for day-time interval."
             )
-        # rely on the SQL function for checking the interval value, only check its units
+        # the string must be one interval literal with the parameter's units
         elif isinstance(param, str):
             units = (
                 param_type_text.upper().removeprefix("INTERVAL").split() or "DAY TO SECOND".split()
             )
-            if not (
-                param.upper().startswith("INTERVAL")
-                and re.split("['\"]", param)[-1].upper().split() == units
-            ):
+            match = re.fullmatch(
+                r"INTERVAL\s+(['\"])[-+0-9 :.]*\1\s+([A-Z ]+)", param.strip(), re.IGNORECASE
+            )
+            if match is None or match.group(2).upper().split() != units:
                 raise ValueError(
                     f"Invalid interval string: {param}, expecting an interval literal like "
                     f"`INTERVAL '<value>' {' '.join(units)}`."

@@ -124,6 +124,8 @@ def uc_type_json_to_pydantic_type(
             uc_type_json_str = json.dumps(uc_type_json, sort_keys=True)
             type_hash = md5(uc_type_json_str.encode(), usedforsecurity=False).hexdigest()[:8]
             pydantic_type = create_model(f"Struct_{type_hash}", **fields)
+        else:
+            raise UnsupportedTypeError(f"Type {type_} is not supported.")
     else:
         raise TypeError(f"Unknown type {uc_type_json}.")
     return PydanticType(pydantic_type=pydantic_type, strict=strict)
