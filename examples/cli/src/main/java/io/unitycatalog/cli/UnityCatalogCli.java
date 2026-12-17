@@ -254,9 +254,9 @@ public class UnityCatalogCli {
 
   private static ApiClient getApiClient(CommandLine cmd) {
     ApiClient apiClient = new ApiClient();
-    // Avoid the JDK client's h2c upgrade path, which can corrupt large responses.
-    apiClient.setHttpClientBuilder(HttpClient.newBuilder().version(HttpClient.Version.HTTP_1_1));
-    apiClient.updateBaseUri(getBaseUri(cmd, UC_BASE_PATH));
+    String baseUri = getBaseUri(cmd, UC_BASE_PATH);
+    apiClient.setHttpClientBuilder(httpClientBuilder(baseUri));
+    apiClient.updateBaseUri(baseUri);
     String customAuthToken = loadProperty(CliUtils.AUTH_TOKEN, cmd);
     if (!customAuthToken.isEmpty()) {
       apiClient.setRequestInterceptor(
@@ -269,10 +269,9 @@ public class UnityCatalogCli {
 
   private static io.unitycatalog.control.ApiClient getControlClient(CommandLine cmd) {
     io.unitycatalog.control.ApiClient controlClient = new io.unitycatalog.control.ApiClient();
-    // Avoid the JDK client's h2c upgrade path, which can corrupt large responses.
-    controlClient.setHttpClientBuilder(
-        HttpClient.newBuilder().version(HttpClient.Version.HTTP_1_1));
-    controlClient.updateBaseUri(getBaseUri(cmd, CONTROL_BASE_PATH));
+    String baseUri = getBaseUri(cmd, CONTROL_BASE_PATH);
+    controlClient.setHttpClientBuilder(httpClientBuilder(baseUri));
+    controlClient.updateBaseUri(baseUri);
     String customAuthToken = loadProperty(CliUtils.AUTH_TOKEN, cmd);
     if (!customAuthToken.isEmpty()) {
       controlClient.setRequestInterceptor(
@@ -281,6 +280,18 @@ public class UnityCatalogCli {
           });
     }
     return controlClient;
+  }
+
+  /**
+   * Returns the HTTP client builder for a CLI client of {@code baseUri}. Over https it keeps the
+   * JDK default, which negotiates HTTP/2 if the server offers it. Otherwise it pins HTTP/1.1: on
+   * plain http the JDK client would try the h2c upgrade, which can corrupt large responses.
+   */
+  static HttpClient.Builder httpClientBuilder(String baseUri) {
+    HttpClient.Builder builder = HttpClient.newBuilder();
+    return "https".equalsIgnoreCase(URI.create(baseUri).getScheme())
+        ? builder
+        : builder.version(HttpClient.Version.HTTP_1_1);
   }
 
   /**
