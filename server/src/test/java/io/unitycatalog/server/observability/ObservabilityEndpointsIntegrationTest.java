@@ -93,7 +93,7 @@ public class ObservabilityEndpointsIntegrationTest extends DeltaBaseTableCRUDTes
       Thread.sleep(20);
       before = httpRequestMetrics();
     }
-    assertThat(before).isNotEmpty();
+    assertThat(before).as("the root request's metric").anyMatch(l -> l.contains("method=\"GET\""));
 
     // The synchronous startup probe has already checked the H2 database.
     for (String path : List.of("/livez", "/readyz")) {

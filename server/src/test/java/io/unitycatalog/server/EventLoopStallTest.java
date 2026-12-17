@@ -3,6 +3,7 @@ package io.unitycatalog.server;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
+import com.linecorp.armeria.client.HttpPreference;
 import com.linecorp.armeria.client.RequestOptions;
 import com.linecorp.armeria.client.SessionProtocolNegotiationCache;
 import com.linecorp.armeria.client.WebClient;
@@ -11,7 +12,6 @@ import com.linecorp.armeria.common.HttpMethod;
 import com.linecorp.armeria.common.HttpRequest;
 import com.linecorp.armeria.common.HttpResponse;
 import com.linecorp.armeria.common.HttpStatus;
-import com.linecorp.armeria.common.SessionProtocol;
 import com.linecorp.armeria.common.util.BlockingTaskExecutor;
 import com.linecorp.armeria.common.util.TimeoutMode;
 import com.linecorp.armeria.server.DecoratingHttpServiceFunction;
@@ -267,7 +267,7 @@ class EventLoopStallTest {
       try (ServerSocket socket = new ServerSocket(0)) {
         int port = socket.getLocalPort();
         if (!SessionProtocolNegotiationCache.isUnsupported(
-            new InetSocketAddress("127.0.0.1", port), SessionProtocol.H2C)) {
+            new InetSocketAddress("127.0.0.1", port), HttpPreference.HTTP2_REQUIRED)) {
           return port;
         }
       }
