@@ -200,8 +200,9 @@ public class ExternalLocationUtils {
   }
 
   /**
-   * Rejects cleanup reservations, registered-storage aliases, and conflicting Azure identities
-   * before credentials are vended, in either authorization mode.
+   * Rejects cleanup reservations, managed storage not owned by a data securable, registered-storage
+   * aliases, and conflicting Azure identities before credentials are vended, in either
+   * authorization mode.
    *
    * @param url the normalized request path
    */
@@ -210,6 +211,7 @@ public class ExternalLocationUtils {
         sessionFactory,
         session -> {
           validateNoCleanupReservation(session, url, /* includeSubdir= */ true);
+          validateNotUnownedManagedStorage(session, url);
           UriScheme scheme = UriScheme.fromURI(url.toUri());
           if ((scheme == UriScheme.S3 || scheme == UriScheme.GS)
               && hasStorageAlias(session, url, List.of(REGISTERED_TABLE_DAO_INFO), true)) {
@@ -222,6 +224,30 @@ public class ExternalLocationUtils {
         },
         "Failed to check storage cleanup reservations",
         /* readOnly= */ true);
+  }
+
+  /**
+   * Managed storage is reached only through the table, volume, or registered model that owns the
+   * path, never through the external location that holds it. This keeps catalog and schema roots
+   * and uncommitted staging tables out of reach of external location privileges.
+   */
+  private static void validateNotUnownedManagedStorage(Session session, NormalizedURL url) {
+    if (!getAllEntityDAOsWithURLOverlap(
+            session,
+            url,
+            DATA_SECURABLE_TYPES,
+            /* limit= */ 1,
+            /* includeParent= */ true,
+            /* includeSelf= */ true,
+            /* includeSubdir= */ false)
+        .isEmpty()) {
+      return;
+    }
+    try {
+      validateNotOverlapWithManagedStorage(session, url);
+    } catch (BaseException e) {
+      throw new BaseException(ErrorCode.PERMISSION_DENIED, e.getMessage(), e);
+    }
   }
 
   /** Checks the decoded Azure identity before a stored spelling can receive credentials. */

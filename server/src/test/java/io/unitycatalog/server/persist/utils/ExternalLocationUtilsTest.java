@@ -628,6 +628,85 @@ public class ExternalLocationUtilsTest {
         .containsEntry(SecurableType.EXTERNAL_LOCATION, externalLocation.getId());
   }
 
+  @Test
+  public void testPathAccessRejectsManagedStorageNotOwnedByDataSecurable() {
+    String root = "s3://bucket/external/root";
+    UUID catalogId = UUID.randomUUID();
+    UUID schemaId = UUID.randomUUID();
+    String catalogLocation = root + "/__unitystorage/catalogs/" + catalogId;
+    String schemaLocation = root + "/__unitystorage/schemas/" + schemaId;
+    String staging = schemaLocation + "/tables/" + UUID.randomUUID();
+    String table = catalogLocation + "/tables/" + UUID.randomUUID();
+    String orphanRoot = "s3://bucket/external/orphan";
+    session.beginTransaction();
+    session.persist(
+        ExternalLocationDAO.builder()
+            .id(UUID.randomUUID())
+            .name("external")
+            .url("s3://bucket/external")
+            .credentialId(createCredential())
+            .build());
+    session.persist(
+        CatalogInfoDAO.builder()
+            .id(catalogId)
+            .name("cat")
+            .storageLocation(catalogLocation)
+            .createdAt(new Date())
+            .build());
+    session.persist(
+        SchemaInfoDAO.builder()
+            .id(schemaId)
+            .catalogId(catalogId)
+            .name("sch")
+            .storageLocation(schemaLocation)
+            .createdAt(new Date())
+            .build());
+    session.persist(
+        TableInfoDAO.builder()
+            .id(UUID.randomUUID())
+            .schemaId(schemaId)
+            .name("managed")
+            .type("MANAGED")
+            .dataSourceFormat("DELTA")
+            .url(table)
+            .createdAt(new Date())
+            .build());
+    for (String location : List.of(staging, orphanRoot + "/tables/" + UUID.randomUUID())) {
+      StagingTableDAO stagingTable =
+          StagingTableDAO.builder()
+              .id(UUID.randomUUID())
+              .schemaId(schemaId)
+              .name("staging")
+              .stagingLocation(location)
+              .build();
+      stagingTable.setDefaultFields();
+      session.persist(stagingTable);
+    }
+    session.getTransaction().commit();
+
+    for (String path :
+        List.of(
+            root,
+            catalogLocation,
+            catalogLocation + "/tables",
+            schemaLocation,
+            staging,
+            staging + "/_delta_log",
+            root + "/__unitystorage",
+            orphanRoot)) {
+      assertThatThrownBy(() -> externalLocationUtils.validatePathAccess(NormalizedURL.from(path)))
+          .as(path)
+          .isInstanceOfSatisfying(
+              BaseException.class,
+              e -> assertThat(e.getErrorCode()).isEqualTo(ErrorCode.PERMISSION_DENIED))
+          .hasMessageContaining("Input path '" + path + "'");
+    }
+    // Paths owned by a managed table resolve to the table, and the rest of the location stays open.
+    for (String path : List.of(table, table + "/_delta_log", "s3://bucket/external/other")) {
+      externalLocationUtils.validatePathAccess(NormalizedURL.from(path));
+    }
+  }
+
   @ParameterizedTest
   @ValueSource(strings = {"TABLE", "VOLUME", "MODEL_VERSION"})
   public void pendingCleanupAllowsDisjointRawStorageRoot(String resourceType) {
