@@ -46,7 +46,9 @@ import org.apache.logging.log4j.core.config.Configurator;
 import org.apache.logging.log4j.core.layout.PatternLayout;
 import org.h2.api.TableEngine;
 import org.h2.command.ddl.CreateTableData;
+import org.h2.engine.SessionLocal;
 import org.h2.mvstore.db.MVTable;
+import org.h2.schema.Schema;
 import org.h2.table.Table;
 import org.hibernate.SessionFactory;
 import org.junit.jupiter.api.AfterEach;
@@ -360,8 +362,9 @@ public class JCasbinAuthorizerTest {
 
   /**
    * A reload that reads while an ownership transfer commits may see the old owner, but the reload
-   * after the commit must see the new one. H2 2.2 counted a commit as a table change before the
-   * commit was visible, so the adapter's next identical policy query got the old result back.
+   * after the commit must see the new one. H2 2.2 counted a commit as a table change only before
+   * the commit was visible, so the adapter's next identical policy query got the old result back;
+   * 2.4 counts it again once the commit is visible.
    */
   @Test
   void reloadReadsAnOwnerCommittedWhileTheLastReloadRan() throws Exception {
@@ -379,10 +382,10 @@ public class JCasbinAuthorizerTest {
     }
     CommitGate.entered = new CountDownLatch(1);
     CommitGate.release = new CountDownLatch(1);
+    CommitGate.timedOut = false;
     ExecutorService executor = Executors.newSingleThreadExecutor();
     try {
-      // H2 marks the tables a commit changed in the order the transaction wrote them, so the
-      // commit stops once casbin_rule is marked.
+      // The commit stops after it marks the tables it changed, before it is visible.
       Future<?> transfer =
           executor.submit(
               () ->
@@ -398,10 +401,10 @@ public class JCasbinAuthorizerTest {
       assertThat(CommitGate.entered.await(10, TimeUnit.SECONDS)).isTrue();
       // A reload while the transfer commits.
       authenticator.reloadAuthorizations();
-      // The reload ran while the commit was held, not after the gate timed out.
-      assertThat(transfer.isDone()).isFalse();
       CommitGate.release.countDown();
       transfer.get(10, TimeUnit.SECONDS);
+      // The gate held the commit until the release, so the reload above ran while it was held.
+      assertThat(CommitGate.timedOut).isFalse();
     } finally {
       CommitGate.release.countDown();
       executor.shutdownNow();
@@ -573,23 +576,30 @@ public class JCasbinAuthorizerTest {
 
   /**
    * An H2 table engine whose tables, once armed, hold the commit of a transaction that wrote them
-   * until released.
+   * until released, at the point where H2 2.2 left a reload stale: the tables the transaction wrote
+   * are marked as changed and the commit is not visible yet. H2 marks them in no set order, so the
+   * gate marks casbin_rule itself before it holds.
    */
   public static final class CommitGate implements TableEngine {
     static volatile CountDownLatch entered;
     static volatile CountDownLatch release;
+    static volatile boolean timedOut;
 
     @Override
     public Table createTable(CreateTableData data) {
-      return new MVTable(data, data.session.getDatabase().getStore()) {
+      Schema schema = data.schema;
+      SessionLocal session = data.session;
+      return new MVTable(data, session.getDatabase().getStore()) {
         @Override
-        public void afterCommit() {
-          super.afterCommit();
+        public void setModificationDataId(long nextModificationDataId) {
+          super.setModificationDataId(nextModificationDataId);
           CountDownLatch gate = release;
-          if (gate != null && gate.getCount() > 0) {
+          if (gate != null && entered.getCount() > 0) {
+            ((MVTable) schema.findTableOrView(session, "CASBIN_RULE"))
+                .setModificationDataId(nextModificationDataId);
             entered.countDown();
             try {
-              gate.await(10, TimeUnit.SECONDS);
+              timedOut = !gate.await(10, TimeUnit.SECONDS);
             } catch (InterruptedException e) {
               Thread.currentThread().interrupt();
             }
