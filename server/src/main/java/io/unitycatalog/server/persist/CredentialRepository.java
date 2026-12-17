@@ -199,8 +199,9 @@ public class CredentialRepository {
             }
             existingCredential.setName(updateCredential.getNewName());
           }
-          // A gcp_service_account_key credential reaches only gs:// paths, so it cannot become
-          // another type; the update API has no field to change its key.
+          // A gcp_service_account_key or azure_service_principal credential reaches only its own
+          // cloud's paths, so it cannot become another type; the update API has no field to change
+          // its secret.
           ValidationUtils.checkArgument(
               existingCredential.getCredentialType()
                       != CredentialDAO.CredentialType.GCP_SERVICE_ACCOUNT_KEY
@@ -208,6 +209,14 @@ public class CredentialRepository {
                       && updateCredential.getS3CompatibleAccessKey() == null),
               "Storage credential '%s' is a gcp_service_account_key credential, so aws_iam_role and"
                   + " s3_compatible_access_key cannot be set on it.",
+              name);
+          ValidationUtils.checkArgument(
+              existingCredential.getCredentialType()
+                      != CredentialDAO.CredentialType.AZURE_SERVICE_PRINCIPAL
+                  || (updateCredential.getAwsIamRole() == null
+                      && updateCredential.getS3CompatibleAccessKey() == null),
+              "Storage credential '%s' is an azure_service_principal credential, so aws_iam_role"
+                  + " and s3_compatible_access_key cannot be set on it.",
               name);
           // Every part of a credential can change while external locations use it, but not its
           // type: an s3_compatible_access_key credential's locations carry the storage's endpoint,
@@ -390,11 +399,7 @@ public class CredentialRepository {
         // In id order, so servers starting together lock the rows in the same order.
         .createQuery(
             "FROM CredentialDAO WHERE credentialType IN :types ORDER BY id", CredentialDAO.class)
-        .setParameterList(
-            "types",
-            List.of(
-                CredentialDAO.CredentialType.S3_COMPATIBLE,
-                CredentialDAO.CredentialType.GCP_SERVICE_ACCOUNT_KEY))
+        .setParameterList("types", CredentialDAO.CredentialType.withStoredSecret())
         .list();
   }
 

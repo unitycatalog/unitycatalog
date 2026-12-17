@@ -667,6 +667,44 @@ public class ExternalLocationUtilsTest {
   }
 
   @ParameterizedTest
+  @ValueSource(strings = {"abfs", "abfss"})
+  public void findCoveringCredentialRejectsAzurePathAlias(String storedScheme) {
+    String otherScheme = storedScheme.equals("abfs") ? "abfss" : "abfs";
+    String host = "://container@account.dfs.core.windows.net";
+    session.beginTransaction();
+    session.persist(
+        ExternalLocationDAO.builder()
+            .id(UUID.randomUUID())
+            .name("azure_loc")
+            .url(storedScheme + host + "/root-data")
+            .credentialId(createCredential())
+            .build());
+    session.getTransaction().commit();
+
+    assertThat(
+            externalLocationUtils.findCoveringCredential(
+                session, NormalizedURL.from(storedScheme + host + "/root-data/file.parquet")))
+        .isInstanceOf(CoveringCredential.Covered.class);
+    assertThat(
+            externalLocationUtils.findCoveringCredential(
+                session, NormalizedURL.from(otherScheme + host + "/root-other/file.parquet")))
+        .isInstanceOf(CoveringCredential.NotCovered.class);
+    for (String scheme : List.of(storedScheme, otherScheme)) {
+      assertThatThrownBy(
+              () ->
+                  externalLocationUtils.findCoveringCredential(
+                      session, NormalizedURL.from(scheme + host + "/root%2Ddata/file.parquet")))
+          .isInstanceOfSatisfying(
+              BaseException.class,
+              ex -> {
+                assertThat(ex.getErrorCode()).isEqualTo(ErrorCode.PERMISSION_DENIED);
+                assertThat(ex)
+                    .hasMessage("Azure path spelling resolves to a different storage resource.");
+              });
+    }
+  }
+
+  @ParameterizedTest
   @CsvSource({"abfs,abfss,", "abfs,abfss,/nested", "abfs,abfs,/nested", "abfss,abfss,/nested"})
   public void storedAzureOverlapsRequireReconciliationBeforeStartup(
       String firstScheme, String secondScheme, String nested) {

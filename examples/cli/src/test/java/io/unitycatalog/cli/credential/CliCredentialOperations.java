@@ -4,6 +4,7 @@ import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import io.unitycatalog.cli.BaseCliOperations;
 import io.unitycatalog.client.ApiException;
+import io.unitycatalog.client.model.AzureServicePrincipalRequest;
 import io.unitycatalog.client.model.CreateCredentialRequest;
 import io.unitycatalog.client.model.CredentialInfo;
 import io.unitycatalog.client.model.CredentialPurpose;
@@ -42,6 +43,7 @@ public class CliCredentialOperations extends BaseCliOperations implements Creden
       argsList.add(createCredentialRequest.getAwsIamRole().getRoleArn());
     }
     addS3CompatibleArgs(argsList, createCredentialRequest.getS3CompatibleAccessKey());
+    addAzureServicePrincipalArgs(argsList, createCredentialRequest.getAzureServicePrincipal());
     Path keyFile = null;
     try {
       if (createCredentialRequest.getGcpServiceAccountKey() != null) {
@@ -137,6 +139,24 @@ public class CliCredentialOperations extends BaseCliOperations implements Creden
     args.put("--s3_secret_access_key", s3Compatible.getSecretAccessKey());
     args.put("--s3_sts_endpoint", s3Compatible.getStsEndpoint());
     args.put("--s3_role_arn", s3Compatible.getRoleArn());
+    args.forEach(
+        (option, value) -> {
+          if (value != null) {
+            argsList.add(option);
+            argsList.add(value.toString());
+          }
+        });
+  }
+
+  private static void addAzureServicePrincipalArgs(
+      List<String> argsList, AzureServicePrincipalRequest sp) {
+    if (sp == null) {
+      return;
+    }
+    Map<String, Object> args = new LinkedHashMap<>();
+    args.put("--azure_directory_id", sp.getDirectoryId());
+    args.put("--azure_application_id", sp.getApplicationId());
+    args.put("--azure_client_secret", sp.getClientSecret());
     args.forEach(
         (option, value) -> {
           if (value != null) {
