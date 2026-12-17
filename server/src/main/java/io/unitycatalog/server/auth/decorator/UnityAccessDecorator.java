@@ -14,6 +14,7 @@ import com.linecorp.armeria.server.HttpService;
 import com.linecorp.armeria.server.ServiceRequestContext;
 import com.linecorp.armeria.server.annotation.AnnotatedService;
 import io.netty.util.AttributeKey;
+import io.netty.util.concurrent.EventExecutor;
 import io.unitycatalog.server.auth.UnityCatalogAuthorizer;
 import io.unitycatalog.server.auth.annotation.AuthorizeExpression;
 import io.unitycatalog.server.auth.annotation.AuthorizeKey;
@@ -224,7 +225,7 @@ public class UnityAccessDecorator implements DecoratingHttpServiceFunction {
     }
 
     // runAfterRequest confirms at response time that beforeRequest actually ran.
-    return evaluateAction.runAfterRequest(delegate.serve(ctx, req));
+    return evaluateAction.runAfterRequest(delegate.serve(ctx, req), ctx.eventLoop());
   }
 
   /**
@@ -289,42 +290,54 @@ public class UnityAccessDecorator implements DecoratingHttpServiceFunction {
      */
     protected abstract void successCheck();
 
-    final HttpResponse runAfterRequest(HttpResponse response) {
+    final HttpResponse runAfterRequest(HttpResponse response, EventExecutor eventLoop) {
       // Fast path: authorization already ran synchronously (PARAM/SYSTEM keys), and no subclass
       // wants a success-time check, so there is nothing left to verify. Return the response as-is
       // rather than splitting it, which would add a stream hop for a check whose answer is known.
       if (beforeRequestRan.get() && !needsSuccessCheck()) {
         return response;
       }
-      SplitHttpResponse split = response.split();
-      return HttpResponse.of(
-          split
-              .headers()
-              .thenApply(
-                  headers -> {
-                    if (headers.status().isSuccess()) {
-                      try {
-                        if (!beforeRequestRan.get()) {
-                          LOGGER.error(
-                              "SECURITY VIOLATION: Method {} produced a success response without "
-                                  + "running authorization; denying the request.",
-                              method.getName());
-                          throw new BaseException(
-                              ErrorCode.PERMISSION_DENIED, ERR_AUTH_NOT_EXECUTED);
-                        }
-                        if (needsSuccessCheck()) {
-                          successCheck();
-                        }
-                      } catch (RuntimeException e) {
-                        // Abort the not-yet-consumed body before failing closed so the handler's
-                        // response payload is never streamed to the client.
-                        split.body().abort();
-                        throw e;
-                      }
-                    }
-                    return HttpResponse.of(headers, split.body());
-                  }));
+      return checkResponse(response, eventLoop, this::verifyAuthorization);
     }
+
+    private void verifyAuthorization() {
+      if (!beforeRequestRan.get()) {
+        LOGGER.error(
+            "SECURITY VIOLATION: Method {} produced a success response without "
+                + "running authorization; denying the request.",
+            method.getName());
+        throw new BaseException(ErrorCode.PERMISSION_DENIED, ERR_AUTH_NOT_EXECUTED);
+      }
+      if (needsSuccessCheck()) {
+        successCheck();
+      }
+    }
+  }
+
+  static HttpResponse checkResponse(
+      HttpResponse response, EventExecutor eventLoop, Runnable verify) {
+    // Subscribe on the loop: RecoverableStreamMessage drops onSubscribe if onError comes first.
+    return HttpResponse.of(() -> verifyResponse(response.split(eventLoop), verify), eventLoop);
+  }
+
+  private static HttpResponse verifyResponse(SplitHttpResponse split, Runnable verify) {
+    return HttpResponse.of(
+        split
+            .headers()
+            .thenApply(
+                headers -> {
+                  if (headers.status().isSuccess()) {
+                    try {
+                      verify.run();
+                    } catch (RuntimeException e) {
+                      // Abort the not-yet-consumed body before failing closed so the handler's
+                      // response payload is never streamed to the client.
+                      split.body().abort();
+                      throw e;
+                    }
+                  }
+                  return HttpResponse.of(headers, split.body());
+                }));
   }
 
   private class RequestEvaluationAction extends EvaluationAction {
