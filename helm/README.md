@@ -1289,6 +1289,8 @@ not set
 </td>
 			<td>Server hibernate configuration template override
 
+**Deprecated:** use `server.db.overrideConfig`, which wins when both are set.
+
 Example:
 ```
 hibernate.dialect=org.hibernate.dialect.MySQLDialect

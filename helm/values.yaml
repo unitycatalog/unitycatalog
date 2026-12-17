@@ -424,6 +424,8 @@ server:
   # @default -- not set
   # @raw
   #
+  # **Deprecated:** use `server.db.overrideConfig`, which wins when both are set.
+  #
   # Example:
   # ```
   # hibernate.dialect=org.hibernate.dialect.MySQLDialect

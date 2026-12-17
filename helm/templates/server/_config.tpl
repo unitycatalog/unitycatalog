@@ -42,8 +42,10 @@ gcs.jsonKeyFilePath.{{ $index }}={{ include "unitycatalog.server.gcsKeyFilePath"
 {{- end }}
 
 {{- define "unitycatalog.server.hibernateConfigTemplate" -}}
-{{- if .Values.server.db.overrideConfig -}}
-{{ .Values.server.db.overrideConfig }}
+{{- /* server.hibernateConfigOverride is the deprecated name of server.db.overrideConfig. */}}
+{{- $override := .Values.server.db.overrideConfig | default .Values.server.hibernateConfigOverride }}
+{{- if $override -}}
+{{ $override }}
 {{- else if eq .Values.server.db.type "file" -}}
 hibernate.connection.driver_class=org.h2.Driver
 hibernate.connection.url=jdbc:h2:file:./etc/db/h2db;DB_CLOSE_ON_EXIT=FALSE;DB_CLOSE_DELAY=0
