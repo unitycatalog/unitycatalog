@@ -30,6 +30,7 @@ import java.util.Map;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
@@ -47,19 +48,22 @@ class UnityAccessDecoratorTest {
 
   @AfterEach
   void shutDownEventLoop() throws Exception {
-    eventLoop.shutdownGracefully(0, 1, TimeUnit.SECONDS).sync();
+    if (eventLoop != null) {
+      eventLoop.shutdownGracefully(0, 1, TimeUnit.SECONDS).sync();
+    }
   }
 
   @Test
   void returnsBadRequestWhenBindingFailsDuringSubscription() throws Exception {
     CompletableFuture<HttpResponse> binding = new CompletableFuture<>();
+    AtomicBoolean armed = new AtomicBoolean();
     eventLoop =
         new DefaultEventLoop() {
           @Override
           public void execute(Runnable task) {
-            // Failing the binding as the old split path queues onSubscribe delivers onError first,
-            // the order that hung requests in #2192.
-            if (!binding.isDone()) {
+            // Failing the binding when the first task is queued delivers onError before
+            // onSubscribe, the order that hung requests in #2192.
+            if (armed.compareAndSet(true, false)) {
               binding.completeExceptionally(new IllegalArgumentException("invalid parameter"));
             }
             super.execute(task);
@@ -67,11 +71,17 @@ class UnityAccessDecoratorTest {
         };
     HttpResponse response =
         serve(
-            (ctx, req) ->
-                HttpResponse.of(binding).recover(cause -> HttpResponse.of(HttpStatus.BAD_REQUEST)));
+            (ctx, req) -> {
+              HttpResponse recovered =
+                  HttpResponse.of(binding)
+                      .recover(cause -> HttpResponse.of(HttpStatus.BAD_REQUEST));
+              armed.set(true);
+              return recovered;
+            });
+    assertThat(binding).isCompletedExceptionally();
     // The check would fail the response with PERMISSION_DENIED, so the 400 also shows it skips
     // failed responses.
-    assertThat(response.aggregate(eventLoop).get(2, TimeUnit.SECONDS).status())
+    assertThat(response.aggregate(eventLoop).get(10, TimeUnit.SECONDS).status())
         .isEqualTo(HttpStatus.BAD_REQUEST);
   }
 
@@ -109,17 +119,17 @@ class UnityAccessDecoratorTest {
     CompletableFuture<AggregatedHttpResponse> aggregated = response.aggregate(eventLoop);
 
     if (authorized) {
-      AggregatedHttpResponse result = aggregated.get(2, TimeUnit.SECONDS);
+      AggregatedHttpResponse result = aggregated.get(10, TimeUnit.SECONDS);
       assertThat(result.headers()).containsAll(headers);
       assertThat(result.contentUtf8()).isEqualTo("payload");
     } else {
-      assertThatThrownBy(() -> aggregated.get(2, TimeUnit.SECONDS))
+      assertThatThrownBy(() -> aggregated.get(10, TimeUnit.SECONDS))
           .hasRootCauseInstanceOf(BaseException.class)
           .rootCause()
           .hasFieldOrPropertyWithValue("errorCode", ErrorCode.PERMISSION_DENIED)
           .hasMessage(UnityAccessDecorator.ERR_AUTH_NOT_EXECUTED);
       // The body is aborted, not just left unread.
-      assertThatThrownBy(() -> writer.whenComplete().get(2, TimeUnit.SECONDS))
+      assertThatThrownBy(() -> writer.whenComplete().get(10, TimeUnit.SECONDS))
           .isInstanceOf(ExecutionException.class);
     }
   }

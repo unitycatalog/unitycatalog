@@ -230,8 +230,8 @@ public class UnityAccessDecorator implements DecoratingHttpServiceFunction {
 
   /**
    * How a request is authorized. Subclasses implement {@link #beforeRequest}; {@link
-   * #runAfterRequest} is final because it must be the only caller of {@link #checkResponse}, so an
-   * action is never double-wrapped. It waits for headers only, to avoid buffering large LIST
+   * #runAfterRequest} is final because it must be the only place a response is split and checked,
+   * so an action is never double-wrapped. It waits for headers only, to avoid buffering large LIST
    * responses.
    *
    * <p>On success it confirms {@code beforeRequest} actually ran, catching a PAYLOAD method whose
@@ -281,14 +281,15 @@ public class UnityAccessDecorator implements DecoratingHttpServiceFunction {
 
     /**
      * Whether {@link #successCheck} has anything to check. Return false when it is a no-op, so the
-     * fast path can skip splitting the response. May run on the request event loop; must not block.
+     * fast path can skip splitting the response. May run on a blocking thread or the request event
+     * loop and must not block.
      */
     protected abstract boolean needsSuccessCheck();
 
     /**
      * Subclass-specific success check, run only after {@code beforeRequest} is confirmed to have
      * run, and only when {@link #needsSuccessCheck} is true. Throw a {@link BaseException} to deny.
-     * Runs on the request event loop; must not block.
+     * Always runs on the request event loop and must not block.
      */
     protected abstract void successCheck();
 
