@@ -4,7 +4,10 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import com.sun.net.httpserver.HttpServer;
+import java.io.BufferedReader;
 import java.io.IOException;
+import java.io.InputStreamReader;
+import java.io.OutputStream;
 import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.net.Socket;
@@ -51,7 +54,7 @@ public class Oauth2CliExchangeTest {
   }
 
   private HttpResponse<String> callback(String query) throws Exception {
-    URI uri = URI.create("http://127.0.0.1:" + server.getAddress().getPort() + "/" + query);
+    URI uri = URI.create("http://localhost:" + server.getAddress().getPort() + "/" + query);
     return httpClient.send(
         HttpRequest.newBuilder(uri).build(), HttpResponse.BodyHandlers.ofString());
   }
@@ -89,7 +92,7 @@ public class Oauth2CliExchangeTest {
   }
 
   @ParameterizedTest
-  @ValueSource(strings = {"?state=" + STATE, "?other=1&state=" + STATE})
+  @ValueSource(strings = {"?state=" + STATE, "?other=1&state=" + STATE, "?code&state=" + STATE})
   public void keepsWaitingOnARequestWithoutACode(String query) throws Exception {
     assertThat(callback(query).statusCode()).isEqualTo(400);
     assertThat(handler.value().isDone()).isFalse();
@@ -121,7 +124,8 @@ public class Oauth2CliExchangeTest {
         "?code=attacker-code&state=fedcba9876543210",
         "?code=attacker-code&state=" + STATE + "&state=fedcba9876543210",
         "?error=access_denied",
-        "?error=access_denied&state=fedcba9876543210"
+        "?error=access_denied&state=fedcba9876543210",
+        "?code&state"
       })
   public void rejectsACallbackWithoutTheExpectedStateAndKeepsWaiting(String query)
       throws Exception {
@@ -131,6 +135,29 @@ public class Oauth2CliExchangeTest {
     assertThat(handler.value().isDone()).isFalse();
 
     // The real callback can still complete the login afterwards.
+    assertThat(callback("?code=the-code&state=" + STATE).statusCode()).isEqualTo(200);
+    assertThat(handler.value().get(5, TimeUnit.SECONDS)).isEqualTo("the-code");
+  }
+
+  @Test
+  public void answersBadPercentEncodingWith400AndKeepsWaiting() throws Exception {
+    // The server rejects it before the handler runs. HttpClient won't send it, so write it by hand.
+    try (Socket socket =
+            new Socket(InetAddress.getLoopbackAddress(), server.getAddress().getPort());
+        OutputStream out = socket.getOutputStream();
+        BufferedReader in =
+            new BufferedReader(
+                new InputStreamReader(socket.getInputStream(), StandardCharsets.US_ASCII))) {
+      out.write(
+          ("GET /?code=attacker-code&state=%zz HTTP/1.1\r\n"
+                  + "Host: localhost\r\n"
+                  + "Connection: close\r\n\r\n")
+              .getBytes(StandardCharsets.US_ASCII));
+      out.flush();
+      assertThat(in.readLine()).startsWith("HTTP/1.1 400");
+    }
+    assertThat(handler.value().isDone()).isFalse();
+
     assertThat(callback("?code=the-code&state=" + STATE).statusCode()).isEqualTo(200);
     assertThat(handler.value().get(5, TimeUnit.SECONDS)).isEqualTo("the-code");
   }
@@ -188,7 +215,7 @@ public class Oauth2CliExchangeTest {
   private void send(int port, String query) {
     try {
       httpClient.send(
-          HttpRequest.newBuilder(URI.create("http://127.0.0.1:" + port + "/" + query)).build(),
+          HttpRequest.newBuilder(URI.create("http://localhost:" + port + "/" + query)).build(),
           HttpResponse.BodyHandlers.discarding());
     } catch (IOException | InterruptedException e) {
       throw new IllegalStateException(e);

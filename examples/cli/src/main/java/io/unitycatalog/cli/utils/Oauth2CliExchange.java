@@ -256,7 +256,8 @@ public class Oauth2CliExchange {
     @Override
     public void handle(HttpExchange exchange) throws IOException {
 
-      // Get request query parameters
+      // Get request query parameters, decoding each once. A parameter without "=" has an empty
+      // value.
       String query = exchange.getRequestURI().getRawQuery();
       Map<String, List<String>> parameters =
           Pattern.compile("&")
@@ -266,7 +267,9 @@ public class Oauth2CliExchange {
               .collect(
                   groupingBy(
                       s -> decode(s[0], StandardCharsets.UTF_8),
-                      mapping(s -> decode(s[1], StandardCharsets.UTF_8), toList())));
+                      mapping(
+                          s -> decode(s[1] == null ? "" : s[1], StandardCharsets.UTF_8),
+                          toList())));
 
       // Ignore a callback that doesn't carry the state this login sent: it was not started by it.
       List<String> states = parameters.get(OAuthAuthorizationInfo.JSON_PROPERTY_STATE);
@@ -293,7 +296,7 @@ public class Oauth2CliExchange {
 
       // Get the authorization flow code
       List<String> codes = parameters.get(OAuthAuthorizationInfo.JSON_PROPERTY_CODE);
-      if (codes == null) {
+      if (codes == null || codes.get(0).isEmpty()) {
         // Not a response from the identity provider: keep waiting for it.
         respond(exchange, HTTP_BAD_REQUEST, "No authorization code in the request.");
         return;
