@@ -275,10 +275,15 @@ async def test_failed_async_execution_kills_sandbox_process(monkeypatch):
         raise RuntimeError("receive failed")
 
     monkeypatch.setattr(local_executor, "_receive_result", fail_to_receive)
-    with pytest.raises(RuntimeError, match="receive failed"):
-        await run_in_sandbox_async(sleep_function, {"seconds": 30})
+    try:
+        with pytest.raises(RuntimeError, match="receive failed"):
+            await run_in_sandbox_async(sleep_function, {"seconds": 30})
 
-    assert processes[0].exitcode == -signal.SIGKILL
+        assert processes[0].exitcode == -signal.SIGKILL
+    finally:
+        if processes and processes[0].is_alive():
+            processes[0].kill()
+            processes[0].join()
 
 
 @pytest.mark.asyncio
