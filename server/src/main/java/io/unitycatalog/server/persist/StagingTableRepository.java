@@ -310,9 +310,9 @@ public class StagingTableRepository {
             .setParameter("schemaId", schemaId)
             .list();
     for (UUID id : ids) {
-      // The lock orders this delete with a commit of the row. A commit in progress finishes first,
-      // and the row is then committed, so its table keeps its grants and files. A commit that
-      // comes later finds no row and fails, and its create rolls back.
+      // The schema lock, which createTable also takes before committing, orders this delete with
+      // a commit. The row lock and the stageCommitted re-check are a backstop for a commit path
+      // that skips the schema lock: a committed row keeps its grants and files.
       StagingTableDAO stagingTableDAO =
           RepositoryUtils.getForUpdate(session, StagingTableDAO.class, id);
       if (stagingTableDAO == null) {

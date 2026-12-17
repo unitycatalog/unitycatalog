@@ -9,7 +9,9 @@ import io.unitycatalog.client.api.TablesApi;
 import io.unitycatalog.client.api.VolumesApi;
 import io.unitycatalog.client.model.ColumnInfo;
 import io.unitycatalog.client.model.ColumnTypeName;
+import io.unitycatalog.client.model.CreateCatalog;
 import io.unitycatalog.client.model.CreateRegisteredModel;
+import io.unitycatalog.client.model.CreateSchema;
 import io.unitycatalog.client.model.CreateStagingTable;
 import io.unitycatalog.client.model.CreateTable;
 import io.unitycatalog.client.model.CreateVolumeRequestContent;
@@ -454,6 +456,19 @@ public class SdkTableCRUDTest extends BaseTableCRUDTest {
               .properties(Map.of(TableProperties.UC_TABLE_ID, staging.getId())));
       committed = Optional.of(staging);
     }
+    // A staging table in another schema, in another catalog when the catalog is deleted.
+    String survivorCatalog = deleteCatalog ? TestUtils.CATALOG_NAME2 : TestUtils.CATALOG_NAME;
+    if (deleteCatalog) {
+      catalogOperations.createCatalog(new CreateCatalog().name(survivorCatalog));
+    }
+    schemaOperations.createSchema(
+        new CreateSchema().name(TestUtils.SCHEMA_NAME2).catalogName(survivorCatalog));
+    StagingTableInfo survivor =
+        localTablesApi.createStagingTable(
+            new CreateStagingTable()
+                .catalogName(survivorCatalog)
+                .schemaName(TestUtils.SCHEMA_NAME2)
+                .name("survivor"));
 
     if (deleteCatalog) {
       catalogOperations.deleteCatalog(TestUtils.CATALOG_NAME, Optional.of(force));
@@ -472,6 +487,8 @@ public class SdkTableCRUDTest extends BaseTableCRUDTest {
       assertThat(task).isNotNull();
       assertThat(task.getResourceType()).isEqualTo(ManagedResourceType.TABLE);
     }
+    assertThat(getStagingTable(survivor.getId())).isNotNull();
+    assertThat(getCleanupTask(survivor.getId())).isNull();
   }
 
   private StorageCleanupTaskDAO getCleanupTask(String resourceId) {

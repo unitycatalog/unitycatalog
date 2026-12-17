@@ -266,8 +266,12 @@ public class SdkSchemaAccessControlCRUDTest extends SdkAccessControlBaseCRUDTest
   }
 
   /**
-   * Deleting a schema, or its catalog, removes the grants of its uncommitted staging tables. A
-   * staging table whose commit is in progress keeps them and queues no cleanup of its files.
+   * Deleting a schema, or its catalog, removes the grants of its uncommitted staging tables.
+   *
+   * <p>The test also commits a staging row directly, without the schema lock that createTable
+   * takes, so the delete reaches the row while the commit holds it. Production cannot reach this
+   * state; it exercises the row-lock re-check in deleteStagingTables, which keeps the row's grants
+   * and queues no cleanup of its files.
    */
   @ParameterizedTest
   @ValueSource(booleans = {false, true})
@@ -281,8 +285,8 @@ public class SdkSchemaAccessControlCRUDTest extends SdkAccessControlBaseCRUDTest
     StagingTableInfo committing = createStagingTable(adminTablesApi, "committing");
     assertThat(countCasbinRulesReferencing(uncommitted.getId())).isPositive();
 
-    // Commit the staging table the way TableRepository.createTable does, holding its row lock
-    // until the schema delete waits for it.
+    // Commit the staging row, bypassing the schema lock on purpose, and hold its row lock until
+    // the schema delete waits for it.
     runBlockedByHeldWrite(
         held ->
             TestDatabase.setColumn(

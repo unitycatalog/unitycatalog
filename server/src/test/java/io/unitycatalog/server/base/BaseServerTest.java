@@ -228,9 +228,7 @@ public abstract class BaseServerTest {
     }
   }
 
-  /**
-   * Detaches a staging table from its schema, as servers that kept it after a schema delete did.
-   */
+  /** Points a staging row at a schema that does not exist, so it outlives its schema's delete. */
   protected void orphanStagingTable(String stagingTableId) {
     TransactionManager.executeWithTransaction(
         hibernateConfigurator.getSessionFactory(),

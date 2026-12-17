@@ -1255,8 +1255,8 @@ public abstract class BaseExternalLocationCRUDTest extends BaseCRUDTest {
   }
 
   /**
-   * An uncommitted staging table that an earlier server left behind when its schema was dropped
-   * doesn't keep the location in use, since such orphaned rows are never removed.
+   * An uncommitted staging row whose schema no longer exists doesn't keep the location in use,
+   * since such orphaned rows are never removed.
    */
   @Test
   public void testOrphanedStagingTableDoesNotKeepLocationInUse() throws ApiException {
