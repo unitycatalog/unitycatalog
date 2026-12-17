@@ -33,6 +33,8 @@ import org.slf4j.LoggerFactory;
 
 public class CredentialRepository {
   private static final Logger LOGGER = LoggerFactory.getLogger(CredentialRepository.class);
+  // Each attempt already waits up to the database's lock timeout.
+  private static final int REENCRYPT_ATTEMPTS = 3;
   private final Repositories repositories;
   private final SessionFactory sessionFactory;
   private final ServerProperties serverProperties;
@@ -271,9 +273,39 @@ public class CredentialRepository {
    * server.credential-encryption-key}, so the previous key can then be removed. A secret that does
    * not read is left as it is, for {@link #findUnreadableSecrets} to report.
    *
+   * <p>A row lock that is not acquired, such as while another server re-encrypts the same rows,
+   * retries the whole transaction. If it is still not acquired after three attempts, the secrets
+   * stay as they are, readable with the previous key, and a warning says so; a later start
+   * re-encrypts them.
+   *
    * @return how many secrets were encrypted again
    */
   public int reencryptOutdatedSecrets() {
+    for (int attempt = 1; ; attempt++) {
+      try {
+        return reencryptOutdatedSecretsOnce();
+      } catch (BaseException e) {
+        if (e.getErrorCode() != ErrorCode.UNAVAILABLE) {
+          throw e;
+        }
+        if (attempt == REENCRYPT_ATTEMPTS) {
+          LOGGER.warn(
+              "Could not lock the stored credential values to re-encrypt them after {} attempts;"
+                  + " those stored with a previous key stay as they are until the next start, so"
+                  + " keep {}",
+              REENCRYPT_ATTEMPTS,
+              ServerProperties.Property.CREDENTIAL_ENCRYPTION_PREVIOUS_KEYS.getKey());
+          return 0;
+        }
+        LOGGER.warn(
+            "Could not lock the stored credential values to re-encrypt them; retrying ({} of {})",
+            attempt,
+            REENCRYPT_ATTEMPTS);
+      }
+    }
+  }
+
+  private int reencryptOutdatedSecretsOnce() {
     return TransactionManager.executeWithTransaction(
         sessionFactory,
         session -> {

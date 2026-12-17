@@ -58,7 +58,7 @@ public class EncryptedCredentialSecretStoreTest {
     byte[] payload = Base64.getDecoder().decode(parts[2]);
     payload[payload.length - 1] ^= 1;
     String changed = parts[0] + ":" + parts[1] + ":" + Base64.getEncoder().encodeToString(payload);
-    assertCannotLoad(STORE, changed, CONTEXT, "does not decrypt");
+    assertCannotLoad(STORE, changed, CONTEXT, "does not decrypt with key " + parts[1]);
     // The failure keeps its cause for the logs.
     assertThatThrownBy(() -> STORE.load(changed, CONTEXT))
         .hasCauseInstanceOf(AEADBadTagException.class);
@@ -158,6 +158,7 @@ public class EncryptedCredentialSecretStoreTest {
     assertThat(rotated.isOutdated(stored)).isTrue();
     assertThat(rotated.isOutdated(restored)).isFalse();
     assertThat(STORE.isOutdated(stored)).isFalse();
+    assertThat(rotated.isOutdated(stored.replaceFirst("v1", "v2"))).isFalse();
 
     // Without the old key, the error names its id and where to add it.
     assertCannotLoad(
@@ -188,6 +189,20 @@ public class EncryptedCredentialSecretStoreTest {
         .isInstanceOf(IllegalArgumentException.class)
         .hasMessageContaining("server.credential-encryption-previous-keys is set without")
         .hasMessageNotContaining(TestUtils.CREDENTIAL_ENCRYPTION_KEY);
+    // The same key twice is allowed, as during a rotation; two different keys with one id are not.
+    storeFrom(newKey, newKey + "," + newKey);
+    String collidingKey = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAxJM=";
+    String otherCollidingKey = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA0/Q=";
+    for (String[] keys :
+        List.of(
+            new String[] {collidingKey, otherCollidingKey},
+            new String[] {newKey, collidingKey + "," + otherCollidingKey})) {
+      assertThatThrownBy(() -> storeFrom(keys[0], keys[1]))
+          .isInstanceOf(IllegalArgumentException.class)
+          .hasMessage(
+              "Two different credential encryption keys have the same key id 93613343;"
+                  + " replace one of them.");
+    }
   }
 
   @Test

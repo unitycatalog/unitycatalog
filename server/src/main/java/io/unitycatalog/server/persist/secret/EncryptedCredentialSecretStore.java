@@ -55,8 +55,8 @@ public class EncryptedCredentialSecretStore implements CredentialSecretStore {
   /**
    * @param base64Key the base64-encoded 256-bit key, or empty if none is configured
    * @param previousBase64Keys earlier keys, which values stored with them are still read with
-   * @throws IllegalArgumentException if a key is not a base64-encoded 256-bit key, or if there are
-   *     previous keys without a current one
+   * @throws IllegalArgumentException if a key is not a base64-encoded 256-bit key, if there are
+   *     previous keys without a current one, or if two different keys have the same key id
    */
   public EncryptedCredentialSecretStore(
       Optional<String> base64Key, List<String> previousBase64Keys) {
@@ -71,9 +71,21 @@ public class EncryptedCredentialSecretStore implements CredentialSecretStore {
     }
     for (String previous : previousBase64Keys) {
       SecretKey previousKey = parseKey(previous, Property.CREDENTIAL_ENCRYPTION_PREVIOUS_KEYS);
-      keysById.put(keyIdOf(previousKey), previousKey);
+      addKey(previousKey);
     }
-    key.ifPresent(k -> keysById.put(keyId.orElseThrow(), k));
+    key.ifPresent(this::addKey);
+  }
+
+  /** The same key may be listed twice, such as current and previous during a rotation. */
+  private void addKey(SecretKey secretKey) {
+    SecretKey existing = keysById.putIfAbsent(keyIdOf(secretKey), secretKey);
+    if (existing != null && !existing.equals(secretKey)) {
+      // The keys themselves are not part of the message.
+      throw new IllegalArgumentException(
+          "Two different credential encryption keys have the same key id "
+              + keyIdOf(secretKey)
+              + "; replace one of them.");
+    }
   }
 
   /**
@@ -199,7 +211,7 @@ public class EncryptedCredentialSecretStore implements CredentialSecretStore {
     } catch (GeneralSecurityException | IllegalArgumentException e) {
       // The cause names the failure, such as a tag mismatch or a malformed payload; it holds no
       // part of the value.
-      throw cannotLoad(context, "it does not decrypt with the server's key", e);
+      throw cannotLoad(context, "it does not decrypt with key " + parts[1], e);
     }
   }
 
@@ -208,6 +220,7 @@ public class EncryptedCredentialSecretStore implements CredentialSecretStore {
   public boolean isOutdated(String storedValue) {
     String[] parts = storedValue.split(":", 3);
     return parts.length == 3
+        && parts[0].equals(VERSION)
         && keysById.containsKey(parts[1])
         && !parts[1].equals(keyId.orElseThrow());
   }
