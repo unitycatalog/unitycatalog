@@ -233,24 +233,30 @@ final class UniqueKeys {
     }
   }
 
-  /** The first {@code limit} groups, grouped by the database. */
+  /**
+   * The first {@code limit} groups, grouped by the database. Streamed, so the driver does not
+   * buffer every duplicate row before the limit applies.
+   */
   private static List<List<Row>> sqlGroups(Connection connection, Target target, int limit)
       throws SQLException {
     List<List<Row>> groups = new ArrayList<>();
-    try (Statement statement = connection.createStatement();
-        ResultSet rs = statement.executeQuery(rowsSql(target.key(), singlePrimaryKey(target)))) {
-      long current = -1;
-      while (rs.next()) {
-        if (rs.getLong(1) != current) {
-          if (groups.size() == limit) {
-            break;
+    long[] current = {-1};
+    stream(
+        connection,
+        rowsSql(target.key(), singlePrimaryKey(target)),
+        null,
+        rs -> {
+          long group = rs.getLong(1);
+          if (group != current[0]) {
+            current[0] = group;
+            if (groups.size() == limit) {
+              return false;
+            }
+            groups.add(new ArrayList<>());
           }
-          current = rs.getLong(1);
-          groups.add(new ArrayList<>());
-        }
-        groups.get(groups.size() - 1).add(new Row(rs.getObject(2), rs.getString(3)));
-      }
-    }
+          groups.get(groups.size() - 1).add(new Row(rs.getObject(2), rs.getString(3)));
+          return true;
+        });
     return groups;
   }
 

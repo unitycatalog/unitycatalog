@@ -18,6 +18,7 @@ import io.unitycatalog.server.exception.ErrorCode;
 import io.unitycatalog.server.persist.dao.CatalogInfoDAO;
 import io.unitycatalog.server.testdatabase.TestDatabase;
 import io.unitycatalog.server.utils.TestUtils;
+import java.io.ByteArrayOutputStream;
 import java.nio.charset.StandardCharsets;
 import java.util.List;
 import java.util.Map;
@@ -93,6 +94,30 @@ public class SdkCatalogCRUDTest extends BaseCatalogCRUDTest {
     assertThat(new ObjectMapper().readTree(utf16.contentUtf8()).get("error_code").asText())
         .isEqualTo("INVALID_ARGUMENT");
     assertThat(catalogOperations.listCatalogs(Optional.empty())).hasSize(3);
+
+    // Invalid UTF-8 before the name is refused: the mapper would replace it and bind the name.
+    String key = "{\"comment\":\"";
+    String tail = "\",\"name\":\"MixA\"}";
+    for (byte[] body :
+        List.of(
+            malformed(key, new byte[] {(byte) 0xFF}, tail),
+            malformed(key, new byte[] {(byte) 0x80}, tail),
+            malformed(key, new byte[] {(byte) 0xC3}, tail),
+            malformed("{\"", new byte[] {(byte) 0xFF}, "\":\"x\",\"name\":\"MixA\"}"))) {
+      AggregatedHttpResponse malformed = post(client, "application/json", body);
+      assertThat(malformed.status().code()).isEqualTo(400);
+      assertThat(new ObjectMapper().readTree(malformed.contentUtf8()).get("error_code").asText())
+          .isEqualTo("INVALID_ARGUMENT");
+    }
+    assertThat(catalogOperations.listCatalogs(Optional.empty())).hasSize(3);
+  }
+
+  private static byte[] malformed(String before, byte[] bad, String after) {
+    ByteArrayOutputStream out = new ByteArrayOutputStream();
+    out.writeBytes(before.getBytes(StandardCharsets.UTF_8));
+    out.writeBytes(bad);
+    out.writeBytes(after.getBytes(StandardCharsets.UTF_8));
+    return out.toByteArray();
   }
 
   private static AggregatedHttpResponse post(WebClient client, String contentType, byte[] body) {

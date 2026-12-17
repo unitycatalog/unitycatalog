@@ -343,5 +343,19 @@ public class SqlNameValidationTest {
     // A UTF-8 byte order mark: the mapper skips it, so the body would not be rewritten.
     byte[] bom = new byte[] {(byte) 0xEF, (byte) 0xBB, (byte) 0xBF, '{', '}'};
     assertThat(NameFrontDoor.isUtf8Json(MediaType.JSON, bom)).isFalse();
+    // The whole body must be UTF-8: multi-byte text passes; an invalid byte anywhere does not.
+    assertThat(
+            NameFrontDoor.isUtf8Json(
+                MediaType.JSON, "{\"name\":\"Fé€\"}".getBytes(StandardCharsets.UTF_8)))
+        .isTrue();
+    for (String bad :
+        List.of(
+            "{\"c\":\"a\u00FFb\",\"name\":\"Foo\"}", // FF in the middle
+            "{\"c\":\"a\u00C0\u0080b\",\"name\":\"Foo\"}", // overlong C0 80
+            "{\"name\":\"Foo\"}\u00C3")) { // truncated sequence at the end
+      byte[] body = bad.getBytes(StandardCharsets.ISO_8859_1);
+      assertThat(NameFrontDoor.isUtf8Json(MediaType.JSON, body)).as(bad).isFalse();
+      assertThat(NameFrontDoor.isUtf8Json(MediaType.JSON_UTF_8, body)).as(bad).isFalse();
+    }
   }
 }

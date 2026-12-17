@@ -7,6 +7,7 @@ import com.fasterxml.jackson.core.JsonToken;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.dataformat.yaml.YAMLFactory;
+import com.google.common.base.Utf8;
 import com.linecorp.armeria.common.HttpData;
 import com.linecorp.armeria.common.HttpRequest;
 import com.linecorp.armeria.common.HttpResponse;
@@ -456,7 +457,7 @@ public final class NameFrontDoor implements DecoratingHttpServiceFunction {
         }
       }
     } catch (IOException e) {
-      // Not JSON from here on: the handler rejects it, and what was read before is rewritten.
+      // The body is UTF-8, so this is JSON the handler's mapper rejects too.
     }
     if (copied == 0) {
       return json;
@@ -470,7 +471,10 @@ public final class NameFrontDoor implements DecoratingHttpServiceFunction {
    * or ISO-8859-1 for an ASCII body, which reads the same), and the body does not start with a zero
    * byte (UTF-16, UTF-32) or a non-ASCII byte (a byte order mark), which no JSON text starts with.
    * Armeria decodes by the declared charset, and the mapper accepts the other encodings, so a body
-   * in one would reach the handler with its names as sent.
+   * in one would reach the handler with its names as sent. A body read as UTF-8 must be well-formed
+   * UTF-8 from the first byte to the last: the mapper replaces an invalid byte instead of failing,
+   * while {@link #lowerFields} stops reading at it, so a name after it would reach the handler as
+   * sent.
    */
   static boolean isUtf8Json(MediaType contentType, byte[] json) {
     Charset charset;
@@ -480,12 +484,12 @@ public final class NameFrontDoor implements DecoratingHttpServiceFunction {
       return false; // an unknown charset, or two different ones
     }
     boolean readsAsUtf8 =
-        charset == null
-            || charset.equals(StandardCharsets.UTF_8)
+        charset == null || charset.equals(StandardCharsets.UTF_8)
+            ? Utf8.isWellFormed(json)
             // These decode an ASCII body to the same text as UTF-8 does.
-            || ((charset.equals(StandardCharsets.US_ASCII)
+            : (charset.equals(StandardCharsets.US_ASCII)
                     || charset.equals(StandardCharsets.ISO_8859_1))
-                && isAscii(json));
+                && isAscii(json);
     return readsAsUtf8 && (json.length == 0 || json[0] > 0) && (json.length < 2 || json[1] != 0);
   }
 

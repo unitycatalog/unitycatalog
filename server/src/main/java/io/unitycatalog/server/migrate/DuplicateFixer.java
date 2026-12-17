@@ -13,7 +13,6 @@ import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.ResultSetMetaData;
 import java.sql.SQLException;
-import java.sql.Statement;
 import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.HexFormat;
@@ -67,7 +66,8 @@ final class DuplicateFixer {
       try {
         return walk(connection, walk, pending);
       } finally {
-        connection.setAutoCommit(autoCommit);
+        // Discards a connection it cannot restore, which covers one that an update discarded.
+        SchemaMigrator.RunLock.restoreAutoCommit(dataSource, connection, autoCommit);
       }
     } catch (SQLException e) {
       throw new IllegalStateException("Could not fix the duplicates: " + e.getMessage(), e);
@@ -289,18 +289,12 @@ final class DuplicateFixer {
     String pk = target.primaryKey().get(0);
     String sqlMode = null;
     boolean autoCommit = connection.getAutoCommit();
+    boolean discard = false;
     Exception failure = null;
     connection.setAutoCommit(false);
-    try (Statement statement = connection.createStatement()) {
-      if (kind == DatabaseKind.MYSQL) {
-        // Without a strict mode MySQL cuts a too long value silently.
-        try (ResultSet rs = statement.executeQuery("SELECT @@SESSION.sql_mode")) {
-          rs.next();
-          sqlMode = rs.getString(1);
-        }
-        statement.execute(
-            "SET SESSION sql_mode = CONCAT(@@SESSION.sql_mode, ',STRICT_ALL_TABLES')");
-      }
+    try {
+      // Without a strict mode MySQL cuts a too long value silently.
+      sqlMode = UniqueKeyMigration.strictSessionSqlMode(connection, kind);
       try (PreparedStatement update =
           connection.prepareStatement(
               "UPDATE %s SET %s = ? WHERE %s = ?".formatted(key.table(), key.fix(), pk))) {
@@ -324,16 +318,30 @@ final class DuplicateFixer {
       }
       connection.commit();
     } catch (SQLException | RuntimeException e) {
+      failure = e;
       try {
         connection.rollback();
       } catch (SQLException rollback) {
-        e.addSuppressed(rollback);
+        // The open transaction would be committed by restoring the auto-commit below, so the
+        // connection is discarded instead of returned to the pool. A new failure is thrown, not the
+        // original, which may be a unique violation that newValue answers by asking again, on a
+        // connection that is gone.
+        discard = true;
+        SchemaMigrator.RunLock.closeUnderlying(dataSource, connection);
+        SQLException discarded =
+            new SQLException(
+                "The rollback failed, so the connection was discarded; the update failed with: "
+                    + e.getMessage(),
+                e);
+        discarded.addSuppressed(rollback);
+        throw discarded;
       }
-      failure = e;
       throw e;
     } finally {
       try {
-        restore(connection, sqlMode, autoCommit);
+        if (!discard) {
+          restore(connection, sqlMode, autoCommit);
+        }
       } catch (SQLException | RuntimeException restoreFailure) {
         if (failure == null) {
           throw restoreFailure;
@@ -348,12 +356,7 @@ final class DuplicateFixer {
   private static void restore(Connection connection, String sqlMode, boolean autoCommit)
       throws SQLException {
     try {
-      if (sqlMode != null) {
-        try (PreparedStatement restore = connection.prepareStatement("SET SESSION sql_mode = ?")) {
-          restore.setString(1, sqlMode);
-          restore.execute();
-        }
-      }
+      UniqueKeyMigration.restoreSessionSqlMode(connection, sqlMode);
     } finally {
       connection.setAutoCommit(autoCommit);
     }

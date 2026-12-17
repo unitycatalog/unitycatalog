@@ -1,5 +1,6 @@
 package io.unitycatalog.server.migrate;
 
+import io.unitycatalog.server.migrate.SchemaMigrator.DatabaseKind;
 import io.unitycatalog.server.utils.Names;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
@@ -210,6 +211,60 @@ abstract class UniqueKeyMigration extends BaseJavaMigration {
     if (key.lowercase().isEmpty()) {
       return;
     }
+    // A lower-cased value can be longer than the one stored ("İ" becomes two characters). Without a
+    // strict mode MySQL would cut it, and the step would still be recorded as applied.
+    String sqlMode = strictSessionSqlMode(connection, DatabaseKind.of(connection));
+    Exception failure = null;
+    try {
+      lowercaseRows(connection, key);
+    } catch (SQLException | RuntimeException e) {
+      failure = e;
+      throw e;
+    } finally {
+      try {
+        restoreSessionSqlMode(connection, sqlMode);
+      } catch (SQLException | RuntimeException restoreFailure) {
+        if (failure == null) {
+          throw restoreFailure;
+        }
+        // The lower-casing's own failure is the one to report.
+        failure.addSuppressed(restoreFailure);
+      }
+    }
+  }
+
+  /**
+   * On MySQL, which cuts a too long value silently unless the session is strict, makes the session
+   * strict and returns the mode it had, for {@link #restoreSessionSqlMode}. Null, and nothing
+   * changed, on the databases that have no such mode.
+   */
+  static String strictSessionSqlMode(Connection connection, DatabaseKind kind) throws SQLException {
+    if (kind != DatabaseKind.MYSQL) {
+      return null;
+    }
+    try (Statement statement = connection.createStatement()) {
+      String sqlMode;
+      try (ResultSet rs = statement.executeQuery("SELECT @@SESSION.sql_mode")) {
+        rs.next();
+        sqlMode = rs.getString(1);
+      }
+      statement.execute("SET SESSION sql_mode = CONCAT(@@SESSION.sql_mode, ',STRICT_ALL_TABLES')");
+      return sqlMode;
+    }
+  }
+
+  /** Puts back the mode that {@link #strictSessionSqlMode} returned, where it returned one. */
+  static void restoreSessionSqlMode(Connection connection, String sqlMode) throws SQLException {
+    if (sqlMode == null) {
+      return;
+    }
+    try (PreparedStatement restore = connection.prepareStatement("SET SESSION sql_mode = ?")) {
+      restore.setString(1, sqlMode);
+      restore.execute();
+    }
+  }
+
+  private static void lowercaseRows(Connection connection, Key key) throws SQLException {
     List<String> pk = SchemaSnapshot.primaryKeyOf(connection, key.table());
     if (pk.size() != 1) {
       throw new IllegalStateException(
