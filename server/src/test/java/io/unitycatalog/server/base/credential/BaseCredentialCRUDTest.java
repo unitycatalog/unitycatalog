@@ -115,6 +115,32 @@ public abstract class BaseCredentialCRUDTest extends BaseCRUDTest {
     assertThat(updatedCredentialInfo.getAwsIamRole().getUnityCatalogIamArn())
         .isEqualTo(TEST_AWS_MASTER_ROLE_ARN);
 
+    // Repeating the role keeps the external ID that the role's trust policy names.
+    UpdateCredentialRequest sameRole =
+        new UpdateCredentialRequest().awsIamRole(new AwsIamRoleRequest().roleArn(NEW_ROLE_ARN));
+    assertThat(credentialOperations.updateCredential(NEW_CREDENTIAL_NAME, sameRole).getAwsIamRole())
+        .isEqualTo(updatedCredentialInfo.getAwsIamRole());
+
+    // A blank role_arn is refused, and the stored role is kept.
+    AwsIamRoleRequest blankRole = new AwsIamRoleRequest().roleArn("  ");
+    assertApiException(
+        () ->
+            credentialOperations.createCredential(
+                new CreateCredentialRequest()
+                    .name(CREDENTIAL_NAME)
+                    .purpose(CredentialPurpose.STORAGE)
+                    .awsIamRole(blankRole)),
+        ErrorCode.INVALID_ARGUMENT,
+        "aws_iam_role.role_arn is required.");
+    assertApiException(
+        () ->
+            credentialOperations.updateCredential(
+                NEW_CREDENTIAL_NAME, new UpdateCredentialRequest().awsIamRole(blankRole)),
+        ErrorCode.INVALID_ARGUMENT,
+        "aws_iam_role.role_arn is required.");
+    assertThat(credentialOperations.getCredential(NEW_CREDENTIAL_NAME).getAwsIamRole())
+        .isEqualTo(updatedCredentialInfo.getAwsIamRole());
+
     // Delete storage credential
     credentialOperations.deleteCredential(NEW_CREDENTIAL_NAME, Optional.empty());
     assertThatThrownBy(() -> credentialOperations.getCredential(NEW_CREDENTIAL_NAME))
