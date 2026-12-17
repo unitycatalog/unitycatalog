@@ -1,5 +1,6 @@
 package io.unitycatalog.server.service.sharing;
 
+import static io.unitycatalog.server.auth.annotation.ResponseAuthorizeFilter.Mode.SINGLE;
 import static io.unitycatalog.server.model.SecurableType.METASTORE;
 import static io.unitycatalog.server.model.SecurableType.RECIPIENT;
 import static io.unitycatalog.server.model.SecurableType.SHARE;
@@ -171,15 +172,17 @@ public final class OpenSharingProviderService extends AuthorizedService
 
   /**
    * {@code GET /shares/{share}}: gets a share by name in any case, with the tables in it when
-   * {@code include_shared_data} is true. Owner or USE SHARE.
+   * {@code include_shared_data} is true. Owner or USE SHARE. A share created under the name after
+   * that check is not returned.
    */
   @Get("/shares/{share}")
   @AuthorizeExpression(READ_SHARE)
+  @ResponseAuthorizeFilter(mode = SINGLE)
   @AuthorizeResourceKey(METASTORE)
   public ShareResponse getShare(
       @Param("share") @AuthorizeResourceKey(SHARE) String share,
       @Param("include_shared_data") @Default("false") boolean includeSharedData) {
-    return shares.get(user(), share, includeSharedData);
+    return applyGetResponseFilter(SHARE, shares.get(user(), share, includeSharedData));
   }
 
   /**
@@ -300,13 +303,17 @@ public final class OpenSharingProviderService extends AuthorizedService
     return visible(RECIPIENT, recipients.listAll(maxResults.orElse(null), pageToken.orElse(null)));
   }
 
-  /** {@code GET /recipients/{recipient}}: gets a recipient by name. Owner or USE RECIPIENT. */
+  /**
+   * {@code GET /recipients/{recipient}}: gets a recipient by name. Owner or USE RECIPIENT. A
+   * recipient created under the name after that check is not returned, nor its activation link.
+   */
   @Get("/recipients/{recipient}")
   @AuthorizeExpression(READ_RECIPIENT)
+  @ResponseAuthorizeFilter(mode = SINGLE)
   @AuthorizeResourceKey(METASTORE)
   public RecipientResponse getRecipient(
       @Param("recipient") @AuthorizeResourceKey(RECIPIENT) String recipient) {
-    return recipients.get(user(), recipient);
+    return applyGetResponseFilter(RECIPIENT, recipients.get(user(), recipient));
   }
 
   /**
