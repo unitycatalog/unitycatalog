@@ -1,3 +1,4 @@
+import base64
 import datetime
 import inspect
 import json
@@ -160,6 +161,11 @@ def _result_record_writing_source(record: str) -> str:
         f"        f.write({record!r})\n"
         "    os._exit(0)\n"
     )
+
+
+def _pickled_result_writing_source(pickled: bytes) -> str:
+    encoded = base64.b64encode(pickled).decode("ascii")
+    return _result_record_writing_source(json.dumps({"success": True, "result": encoded}))
 
 
 def deleted_result_function():
@@ -345,10 +351,50 @@ def test_function_killed_by_a_signal_reports_the_signal():
             _result_record_writing_source('{"success": true, "result": "anVuaw=="}'),
             "UnpicklingError: ",
         ),
-        # PROTO 5, EXT1 with code 1, STOP.
+        # PROTO 5, EXT1, EXT2 or EXT4 with code 1, STOP.
         (
-            _result_record_writing_source('{"success": true, "result": "gAWCAS4="}'),
+            _pickled_result_writing_source(b"\x80\x05\x82\x01."),
             "UnpicklingError: the result uses the EXT1 opcode",
+        ),
+        (
+            _pickled_result_writing_source(b"\x80\x05\x83\x01\x00."),
+            "UnpicklingError: the result uses the EXT2 opcode",
+        ),
+        (
+            _pickled_result_writing_source(b"\x80\x05\x84\x01\x00\x00\x00."),
+            "UnpicklingError: the result uses the EXT4 opcode",
+        ),
+        # PROTO 5, NONE, DUP, TUPLE2, STOP: a tuple that holds one value twice.
+        (
+            _pickled_result_writing_source(b"\x80\x05N2\x86."),
+            "UnpicklingError: the result uses the DUP opcode",
+        ),
+        # A list that holds one list twice, in protocol 5 and in protocol 2.
+        (
+            _pickled_result_writing_source(
+                b"\x80\x05\x95\x0c\x00\x00\x00\x00\x00\x00\x00]\x94(]\x94K\x01ah\x01e."
+            ),
+            "UnpicklingError: the result uses the MEMOIZE opcode",
+        ),
+        (
+            _pickled_result_writing_source(b"\x80\x02]q\x00(]q\x01K\x01ah\x01e."),
+            "UnpicklingError: the result uses the BINPUT opcode",
+        ),
+        # A list that contains itself.
+        (
+            _pickled_result_writing_source(
+                b"\x80\x05\x95\t\x00\x00\x00\x00\x00\x00\x00]\x94(K\x01h\x00e."
+            ),
+            "UnpicklingError: the result uses the MEMOIZE opcode",
+        ),
+        # The scan passes these, and loading them fails in find_class.
+        (
+            _pickled_result_writing_source(b"\x80\x02cos\nsystem\n."),
+            "UnpicklingError: the result references os.system; a result may hold only str, ",
+        ),
+        (
+            _pickled_result_writing_source(b"\x80\x02c" + b"m" * 300 + b"\nx\n."),
+            "UnpicklingError: the result references " + "m" * 97 + "....x; a result",
         ),
         (
             _result_record_writing_source('{"success": true}'),

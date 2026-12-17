@@ -44,9 +44,21 @@ _RESULT_CLASSES = {
     ("decimal", "Decimal"): decimal.Decimal,
 }
 
+_BUILTIN_RESULT_TYPES = (
+    "str, bytes, bytearray, int, float, bool, None, list, tuple, dict, set and frozenset values"
+)
+
 # Opcodes that load a value from the calling process's copyreg extension cache without calling
 # `find_class`.
 _EXTENSION_OPCODES = {"EXT1", "EXT2", "EXT4"}
+
+# Opcodes that reuse a value already loaded. The runner's fast-mode pickler never writes them, and
+# without them a result can't be cyclic or share values, which could make it far larger to traverse
+# than to load.
+_MEMO_OPCODES = {"DUP", "MEMOIZE", "GET", "BINGET", "LONG_BINGET", "PUT", "BINPUT", "LONG_BINPUT"}
+
+# The longest module or class name an error message repeats from the result.
+_MAX_NAME_CHARS_IN_MESSAGE = 100
 
 
 class _ResultUnpickler(pickle.Unpickler):
@@ -59,22 +71,33 @@ class _ResultUnpickler(pickle.Unpickler):
         try:
             return _RESULT_CLASSES[(module, name)]
         except KeyError:
+            allowed = ", ".join(f"{m}.{n}" for m, n in _RESULT_CLASSES)
             raise pickle.UnpicklingError(
-                f"the result references {module}.{name}; a result may hold only str, bytes, "
-                "bytearray, int, float, bool, None, list, tuple, dict, set, frozenset, datetime "
-                "date, datetime, time, timedelta and timezone values, and Decimal"
+                f"the result references {_shortened(module)}.{_shortened(name)}; a result may "
+                f"hold only {_BUILTIN_RESULT_TYPES}, and {allowed} values"
             ) from None
 
 
-def _reject_extension_codes(pickled_result: bytes) -> None:
+def _shortened(name: str) -> str:
+    if len(name) <= _MAX_NAME_CHARS_IN_MESSAGE:
+        return name
+    return name[: _MAX_NAME_CHARS_IN_MESSAGE - 3] + "..."
+
+
+def _reject_unchecked_opcodes(pickled_result: bytes) -> None:
     """
-    Raises for an extension-code opcode, which `_ResultUnpickler.find_class` can't check.
+    Raises for an opcode that the runner never writes and `_ResultUnpickler` can't check: one that
+    loads a copyreg extension without `find_class`, or one that reuses a loaded value.
     """
     try:
         for opcode, _, _ in pickletools.genops(pickled_result):
             if opcode.name in _EXTENSION_OPCODES:
                 raise pickle.UnpicklingError(
                     f"the result uses the {opcode.name} opcode, which loads a copyreg extension"
+                )
+            if opcode.name in _MEMO_OPCODES:
+                raise pickle.UnpicklingError(
+                    f"the result uses the {opcode.name} opcode, which reuses a loaded value"
                 )
     except ValueError as e:
         raise pickle.UnpicklingError(str(e)) from None
@@ -188,7 +211,7 @@ def _read_result(result_path: str) -> tuple[dict[str, Any] | None, str | None]:
             return None, f"expected the result as a string, got {type(encoded_result).__name__}"
         try:
             pickled_result = base64.b64decode(encoded_result, validate=True)
-            _reject_extension_codes(pickled_result)
+            _reject_unchecked_opcodes(pickled_result)
             result = _ResultUnpickler(io.BytesIO(pickled_result)).load()
         except Exception as e:
             return None, f"{type(e).__name__}: {e}"
