@@ -38,7 +38,17 @@ data stored in Unity Catalog through a controlled mechanism.
 !!! tip "SQL views and metric views"
     On Apache Spark 4.2 and later, the connector also supports Unity Catalog **SQL views** and
     **metric views** — the latter being reusable dimensions and measures defined over a source table
-    or SQL query. See [Metric Views](../usage/metric-views.md).
+    or SQL query. `CREATE OR REPLACE VIEW` replaces an existing view in place, preserving its identity,
+    owner, and grants, or creates it when it does not exist. The new definition, comment, and
+    properties come entirely from the statement: without a `COMMENT`, an existing comment is
+    replaced by an empty one, which Spark shows as none. The server stores an empty comment as sent,
+    as its other update APIs do. A new definition also replaces the view's lineage; when the
+    connector cannot derive the lineage from the query text, the view is stored with no
+    dependencies, as on create. Replacing a view, or changing it with `ALTER VIEW`,
+    requires `OWNER` or `MANAGE` on the view, its schema, or its catalog, with `USE_CATALOG` and
+    `USE_SCHEMA` on the levels above it, or metastore ownership. It also requires a Unity Catalog
+    server that supports view updates through `updateTable` (0.9.0 or later). See
+    [Metric Views](../usage/metric-views.md).
 
 ## Download and Configure Unity Catalog for Apache Spark
 
@@ -922,6 +932,33 @@ Merge Command
 1       test 1
 2       test 2
 ```
+
+Rename Table
+
+=== "Spark SQL"
+
+    ```sql
+    -- Rename a table within its schema
+    ALTER TABLE demo.mytable RENAME TO demo.mytable_renamed;
+
+    -- Check results
+    SHOW TABLES IN demo;
+    ```
+
+=== "PySpark"
+
+    ```python
+    # Rename a table within its schema
+    spark.sql("ALTER TABLE demo.mytable RENAME TO demo.mytable_renamed")
+
+    # Check results
+    spark.sql("SHOW TABLES IN demo").show()
+    ```
+
+!!! note
+    A table can only be renamed within its catalog and schema. The rename only changes the table's
+    name in UC: its ID, data, and storage location stay the same. On Spark 4.2 and later,
+    `ALTER VIEW ... RENAME TO` renames a view the same way.
 
 Drop Table
 

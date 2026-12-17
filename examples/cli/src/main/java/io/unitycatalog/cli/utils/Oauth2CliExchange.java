@@ -1,5 +1,6 @@
 package io.unitycatalog.cli.utils;
 
+import static java.net.HttpURLConnection.HTTP_BAD_REQUEST;
 import static java.net.HttpURLConnection.HTTP_OK;
 import static java.net.URLDecoder.decode;
 import static java.util.stream.Collectors.groupingBy;
@@ -22,6 +23,7 @@ import java.io.InputStream;
 import java.io.OutputStream;
 import java.io.PrintStream;
 import java.net.HttpURLConnection;
+import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.net.ServerSocket;
 import java.net.URL;
@@ -76,10 +78,15 @@ public class Oauth2CliExchange {
     // Find a random available port
     int port = findAvailablePort();
 
-    // Create HttpServer instance
-    HttpServer server = HttpServer.create(new InetSocketAddress(port), 0);
+    byte[] stateBytes = new byte[16];
+    new SecureRandom().nextBytes(stateBytes);
+    String state = Hex.encodeHexString(stateBytes);
 
-    AuthCallbackHandler authCallbackHandler = new AuthCallbackHandler();
+    // Listen on the loopback address only, so that other hosts can't send a code to the callback.
+    HttpServer server =
+        HttpServer.create(new InetSocketAddress(InetAddress.getLoopbackAddress(), port), 0);
+
+    AuthCallbackHandler authCallbackHandler = new AuthCallbackHandler(state);
     // Create a context for the root path "/"
     server.createContext("/", authCallbackHandler);
 
@@ -93,9 +100,6 @@ public class Oauth2CliExchange {
 
     String redirectUrl = "http://localhost:" + port;
 
-    byte[] stateBytes = new byte[16];
-    new SecureRandom().nextBytes(stateBytes);
-
     String authUrl =
         authorizationUrl
             + "?"
@@ -104,7 +108,7 @@ public class Oauth2CliExchange {
                 .clientId(clientId)
                 .redirectUri(redirectUrl)
                 .scope("openid profile email")
-                .state(Hex.encodeHexString(stateBytes))
+                .state(state)
                 .toUrlQueryString();
 
     System.out.println("Attempting to open the authorization page in your default browser.");
@@ -203,31 +207,49 @@ public class Oauth2CliExchange {
 
     CompletableFuture<String> futureValue = new CompletableFuture<>();
 
+    private final String expectedState;
+
+    AuthCallbackHandler(String expectedState) {
+      this.expectedState = expectedState;
+    }
+
     @Override
     public void handle(HttpExchange exchange) throws IOException {
 
       // Get request query parameters
+      String query = exchange.getRequestURI().getQuery();
       Map<String, List<String>> parameters =
           Pattern.compile("&")
-              .splitAsStream(exchange.getRequestURI().getQuery())
+              .splitAsStream(query == null ? "" : query)
+              .filter(s -> !s.isEmpty())
               .map(s -> Arrays.copyOf(s.split("=", 2), 2))
               .collect(
                   groupingBy(
                       s -> decode(s[0], StandardCharsets.UTF_8),
                       mapping(s -> decode(s[1], StandardCharsets.UTF_8), toList())));
 
+      // Ignore a callback that doesn't carry the state this login sent: it was not started by it.
+      List<String> states = parameters.get(OAuthAuthorizationInfo.JSON_PROPERTY_STATE);
+      if (states == null || !states.equals(List.of(expectedState))) {
+        respond(exchange, HTTP_BAD_REQUEST, "The state parameter does not match this login.");
+        return;
+      }
+
       // Get the authorization flow code
       String value = parameters.get(OAuthAuthorizationInfo.JSON_PROPERTY_CODE).get(0);
 
-      // Prepare response send to browser.
-      String response = "User validated with identity provider.";
-      exchange.sendResponseHeaders(HTTP_OK, response.getBytes().length);
-      OutputStream os = exchange.getResponseBody();
-      os.write(response.getBytes());
-      os.close();
+      respond(exchange, HTTP_OK, "User validated with identity provider.");
 
       // Set the response value
       futureValue.complete(value);
+    }
+
+    private static void respond(HttpExchange exchange, int status, String response)
+        throws IOException {
+      exchange.sendResponseHeaders(status, response.getBytes().length);
+      OutputStream os = exchange.getResponseBody();
+      os.write(response.getBytes());
+      os.close();
     }
 
     Future<String> value() {

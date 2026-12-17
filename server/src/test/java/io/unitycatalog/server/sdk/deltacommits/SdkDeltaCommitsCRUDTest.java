@@ -1534,7 +1534,7 @@ public class SdkDeltaCommitsCRUDTest extends BaseTableCRUDTestEnv {
     assertApiException(
         () -> deltaCommitsApi.commit(commit0), ErrorCode.INVALID_ARGUMENT, "iceberg");
 
-    // Test 1: Missing metadata-location
+    // Test 1: Missing metadata_location
     DeltaUniformIceberg invalidIceberg1 =
         new DeltaUniformIceberg()
             .convertedDeltaVersion(100L)
@@ -1544,7 +1544,9 @@ public class SdkDeltaCommitsCRUDTest extends BaseTableCRUDTestEnv {
         createCommitObject(tableInfo.getTableId(), 1L, tableInfo.getStorageLocation())
             .uniform(invalidUniform1);
     assertApiException(
-        () -> deltaCommitsApi.commit(commit1), ErrorCode.INVALID_ARGUMENT, "metadata-location");
+        () -> deltaCommitsApi.commit(commit1),
+        ErrorCode.INVALID_ARGUMENT,
+        "uniform.iceberg.metadata_location is required when uniform is set.");
 
     // Test 2: Missing converted_delta_version
     DeltaUniformIceberg invalidIceberg2 =
@@ -1558,7 +1560,7 @@ public class SdkDeltaCommitsCRUDTest extends BaseTableCRUDTestEnv {
     assertApiException(
         () -> deltaCommitsApi.commit(commit2),
         ErrorCode.INVALID_ARGUMENT,
-        "converted-delta-version");
+        "uniform.iceberg.converted_delta_version is required when uniform is set.");
 
     // Test 3: Missing converted_delta_timestamp
     DeltaUniformIceberg invalidIceberg3 =
@@ -1572,7 +1574,7 @@ public class SdkDeltaCommitsCRUDTest extends BaseTableCRUDTestEnv {
     assertApiException(
         () -> deltaCommitsApi.commit(commit3),
         ErrorCode.INVALID_ARGUMENT,
-        "converted-delta-timestamp");
+        "uniform.iceberg.converted_delta_timestamp is required when uniform is set.");
 
     // Test 4: Size exceeds limit
     // Create a very long metadata location that exceeds the maximum allowed size
@@ -1592,7 +1594,7 @@ public class SdkDeltaCommitsCRUDTest extends BaseTableCRUDTestEnv {
     assertApiException(
         () -> deltaCommitsApi.commit(commit4),
         ErrorCode.INVALID_ARGUMENT,
-        "exceeds the maximum allowed");
+        "uniform.iceberg.metadata_location length");
 
     // Test 5: converted_delta_version doesn't match commit version
     DeltaUniformIceberg invalidIceberg5 =
@@ -1607,9 +1609,9 @@ public class SdkDeltaCommitsCRUDTest extends BaseTableCRUDTestEnv {
     assertApiException(
         () -> deltaCommitsApi.commit(commit5),
         ErrorCode.INVALID_ARGUMENT,
-        "must equal commit version");
+        "uniform.iceberg.converted_delta_version (999) must equal commit version (1)");
 
-    // Test 6: metadata-location not a subpath of the table's storage root
+    // Test 6: metadata_location not a subpath of the table's storage root
     // Mirrors the create-time check (DeltaUniformUtils.requireMetadataLocationSubpath) so a
     // commit's Iceberg sidecar can't escape the table's storage tree -- otherwise table-level
     // credential vending and lifecycle (delete/rename) wouldn't cover it. The commit enables
@@ -1630,7 +1632,9 @@ public class SdkDeltaCommitsCRUDTest extends BaseTableCRUDTestEnv {
             .metadata(uniformEnablingMetadata)
             .uniform(invalidUniform6);
     assertApiException(
-        () -> deltaCommitsApi.commit(commit6), ErrorCode.INVALID_ARGUMENT, "must be a subpath");
+        () -> deltaCommitsApi.commit(commit6),
+        ErrorCode.INVALID_ARGUMENT,
+        "uniform.iceberg.metadata_location ('s3://elsewhere/iceberg/v1.json') must be a subpath");
 
     // Test 7: converted_delta_timestamp without the trailing Z
     DeltaUniformIceberg invalidIceberg7 =
