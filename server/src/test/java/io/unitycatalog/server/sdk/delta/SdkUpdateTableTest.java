@@ -1940,7 +1940,7 @@ public class SdkUpdateTableTest extends DeltaBaseTableCRUDTestEnv {
             IcebergObjectMapper.mapper()
                 .readValue(reloaded.contentUtf8(), LoadTableResponse.class)
                 .metadataLocation())
-        .endsWith("/_uniform/v2.json");
+        .endsWith("/_uniform/v2.metadata.json");
   }
 
   private static final Date SEEDED_UPDATED_AT = new Date(1_000_000_000_000L);
@@ -1969,7 +1969,9 @@ public class SdkUpdateTableTest extends DeltaBaseTableCRUDTestEnv {
             .replace(
                 "file:/tmp/uniform_iceberg_table", NormalizedURL.from(tableLocation).toString());
     writeTableFile(
-        tableLocation, "_uniform/v" + version + ".json", metadata.getBytes(StandardCharsets.UTF_8));
+        tableLocation,
+        "_uniform/v" + version + ".metadata.json",
+        metadata.getBytes(StandardCharsets.UTF_8));
   }
 
   @Test
@@ -2024,7 +2026,7 @@ public class SdkUpdateTableTest extends DeltaBaseTableCRUDTestEnv {
 
   private static DeltaUniformMetadataIceberg uniformIceberg(String tableLocation, long version) {
     return new DeltaUniformMetadataIceberg()
-        .metadataLocation(tableLocation + "/_uniform/v" + version + ".json")
+        .metadataLocation(tableLocation + "/_uniform/v" + version + ".metadata.json")
         .convertedDeltaVersion(version)
         .convertedDeltaTimestamp(1700000000000L + version);
   }
