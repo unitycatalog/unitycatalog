@@ -5,12 +5,14 @@ import com.azure.core.http.netty.NettyAsyncHttpClientBuilder;
 import io.unitycatalog.server.exception.BaseException;
 import io.unitycatalog.server.exception.ErrorCode;
 import io.unitycatalog.server.service.credential.CredentialContext;
+import io.unitycatalog.server.service.credential.StorageLimits;
 import io.unitycatalog.server.utils.NormalizedURL;
 import io.unitycatalog.server.utils.ServerProperties;
 import java.time.Clock;
 import java.time.Duration;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Optional;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.function.Supplier;
 import org.slf4j.Logger;
@@ -78,6 +80,18 @@ public class AzureCredentialVendor implements AutoCloseable {
     this.adlsConfigurations = Map.copyOf(serverProperties.getAdlsConfigurations());
     this.httpClientSupplier = Objects.requireNonNull(httpClientSupplier, "httpClientSupplier");
     this.clock = Objects.requireNonNull(clock, "clock");
+  }
+
+  /**
+   * Checks the Azure Blob Storage limits that objects at each location would hit: the blob name
+   * length and the number of path segments.
+   *
+   * @return why the locations can't be used on Azure, or empty
+   */
+  public Optional<String> limitViolation(CredentialContext ctx, StorageLimits.Extent extent) {
+    return StorageLimits.objectNameViolation(
+            ctx.getLocations(), "Azure blob", StorageLimits.Unit.UTF16_CODE_UNITS, extent)
+        .or(() -> StorageLimits.azurePathSegmentViolation(ctx.getLocations(), extent));
   }
 
   /**

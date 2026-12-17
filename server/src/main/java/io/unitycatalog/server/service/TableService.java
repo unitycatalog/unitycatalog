@@ -39,8 +39,6 @@ import io.unitycatalog.server.persist.TableRepository;
 import io.unitycatalog.server.persist.dao.TableInfoDAO;
 import io.unitycatalog.server.utils.ServerProperties;
 import io.unitycatalog.server.utils.ValidationUtils;
-import java.util.Collection;
-import java.util.Map;
 import java.util.Optional;
 import lombok.SneakyThrows;
 
@@ -205,19 +203,26 @@ public class TableService extends AuthorizedService implements UnityCatalogRestS
     return HttpResponse.ofJson(listTablesResponse);
   }
 
+  /**
+   * Transfers ownership, renames a table within its schema, and updates a view's definition,
+   * dependencies, columns, comment and properties. A metastore admin can make any update. Otherwise
+   * a rename needs {@link AuthorizeExpressions#RENAME_TABLE} and other updates need {@link
+   * AuthorizeExpressions#DELETE_TABLE}.
+   */
   @Patch("/{full_name}")
   @AuthorizeExpression(
-      "#authorize(#principal, #metastore, OWNER) || (" + AuthorizeExpressions.DELETE_TABLE + ")")
+      "#authorize(#principal, #metastore, OWNER) || (#new_name == null && ("
+          + AuthorizeExpressions.DELETE_TABLE
+          + ")) || (#new_name != null && ("
+          + AuthorizeExpressions.RENAME_TABLE
+          + "))")
   @AuthorizeResourceKey(METASTORE)
   public HttpResponse updateTable(
-      @Param("full_name") @AuthorizeResourceKey(TABLE) String fullName, UpdateTable updateTable) {
-    rejectUnsupportedUpdate("new_name", updateTable.getNewName());
-    rejectUnsupportedUpdate("comment", updateTable.getComment());
-    rejectUnsupportedUpdate("properties", updateTable.getProperties());
-    rejectUnsupportedUpdate("columns", updateTable.getColumns());
-    rejectUnsupportedUpdate("view_definition", updateTable.getViewDefinition());
-    rejectUnsupportedUpdate("view_dependencies", updateTable.getViewDependencies());
-    if (updateTable.getOwner() == null) {
+      @Param("full_name") @AuthorizeResourceKey(TABLE) String fullName,
+      @AuthorizeKey(key = "new_name") UpdateTable updateTable) {
+    if (updateTable.getOwner() == null
+        && updateTable.getNewName() == null
+        && !TableRepository.isViewUpdate(updateTable)) {
       return HttpResponse.ofJson(tableRepository.getTable(fullName));
     }
     boolean canTransferViewToRecipient = canTransferOwnerTo(updateTable.getOwner());
@@ -228,17 +233,6 @@ public class TableService extends AuthorizedService implements UnityCatalogRestS
                 tableRepository.updateTable(
                     fullName, updateTable, canTransferViewToRecipient, beforeCommit));
     return HttpResponse.ofJson(result);
-  }
-
-  /** Rejects a set field; an empty map or list counts as not set, as in the other update RPCs. */
-  private static void rejectUnsupportedUpdate(String field, Object value) {
-    boolean isEmpty =
-        (value instanceof Map<?, ?> map && map.isEmpty())
-            || (value instanceof Collection<?> collection && collection.isEmpty());
-    if (value != null && !isEmpty) {
-      throw new BaseException(
-          ErrorCode.UNIMPLEMENTED, "Updating '" + field + "' is not supported yet");
-    }
   }
 
   @Delete("/{full_name}")

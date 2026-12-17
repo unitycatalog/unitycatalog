@@ -1,9 +1,11 @@
 import json
 from copy import deepcopy
+from typing import Any
 from unittest import mock
 
 import dspy
 import pytest
+from pydantic import TypeAdapter
 
 from unitycatalog.ai.core.base import BaseFunctionClient
 from unitycatalog.ai.dspy.toolkit import UCFunctionToolkit, _inline_schema_refs
@@ -110,6 +112,38 @@ def _without_schema_titles(schema):
             },
             id="nested-arrays-and-maps",
         ),
+        pytest.param(
+            "array<struct<m:map<string,variant>>>",
+            {
+                **STRUCT_ARRAY,
+                "elementType": {
+                    "type": "struct",
+                    "fields": [
+                        {
+                            "name": "m",
+                            "type": {
+                                "type": "map",
+                                "keyType": "string",
+                                "valueType": "variant",
+                                "valueContainsNull": False,
+                            },
+                            "nullable": False,
+                            "metadata": {},
+                        }
+                    ],
+                },
+            },
+            False,
+            {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "properties": {"m": TypeAdapter(dict[str, Any]).json_schema()},
+                    "required": ["m"],
+                },
+            },
+            id="struct-with-variant-map",
+        ),
     ],
 )
 def test_tool_inlines_struct_definitions(
@@ -159,6 +193,20 @@ def test_inline_schema_refs_preserves_siblings_and_literal_data():
         ],
     }
     assert schema == original
+
+
+def test_inline_schema_refs_keeps_boolean_schemas():
+    # Pydantic before 2.11 leaves out "additionalProperties": true for a MAP of VARIANT values, so
+    # the toolkit test above does not reach a boolean schema on those versions.
+    variant_map = {"type": "object", "additionalProperties": True}
+    schema = {
+        "properties": {"point": {"$ref": "#/$defs/Point"}},
+        "$defs": {"Point": {"type": "object", "properties": {"m": variant_map}}},
+    }
+
+    assert _inline_schema_refs(schema) == {
+        "properties": {"point": {"type": "object", "properties": {"m": variant_map}}},
+    }
 
 
 def test_inline_schema_refs_isolates_shared_mutable_leaves():

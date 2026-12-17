@@ -6,7 +6,7 @@ from unitycatalog.ai.core.utils.callable_utils import (
     FunctionMetadata,
     _split_generic_types,
     extract_function_metadata,
-    extract_wrapped_functions,
+    inline_wrapped_functions,
 )
 from unitycatalog.ai.core.utils.code_layout import to_stored_body
 
@@ -81,13 +81,8 @@ def generate_wrapped_function_info(
         An object containing detailed information about the primary function and its wrapped functions.
     """
 
-    wrapped_function_content = extract_wrapped_functions(functions)
-
     primary_metadata = extract_function_metadata(primary_func)
-
-    primary_metadata.function_body = (
-        wrapped_function_content + "\n" + primary_metadata.function_body
-    )
+    primary_metadata.function_body = inline_wrapped_functions(functions, primary_metadata)
 
     parameters = create_parameter_info(primary_metadata)
 

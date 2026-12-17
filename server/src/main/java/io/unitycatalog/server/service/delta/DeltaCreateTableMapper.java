@@ -23,8 +23,9 @@ import java.util.Optional;
  * <p>Required-field checks (name, location, columns, protocol, table-type) apply to all tables. The
  * full UC catalog-managed contract ({@link UcManagedDeltaContract}) applies only to MANAGED tables;
  * EXTERNAL tables skip contract validation but still go through the same {@link
- * DeltaPropertyMapper} projection, so derived {@code delta.feature.*} and {@code clusteringColumns}
- * entries override any client-supplied values under those keys.
+ * DeltaPropertyMapper} projection, so client-supplied synthetic keys (such as {@code
+ * delta.feature.*} and {@code clusteringColumns}) are dropped and only the derived values are
+ * stored.
  */
 public final class DeltaCreateTableMapper {
 

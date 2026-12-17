@@ -29,10 +29,22 @@ SYSTEM_TOOLS = (
     "awk", "basename", "cat", "chmod", "dirname", "grep", "mktemp", "mv", "readlink", "rm", "sed",
 )
 
-# Stands in for curl and wget; both are called with the URL last and write the body to stdout.
+# Stands in for curl ("curl --fail --location --silent <url>") and wget ("wget --quiet -O - <url>"):
+# the URL is last and the body goes to stdout. The stub enforces the flags the launcher depends on:
+# wget needs -O - so the body lands on stdout for the launcher to redirect into the jar, and curl
+# needs --fail so an HTTP error is not downloaded as a body. A missing flag exits non-zero here.
 DOWNLOAD_STUB = """
 import json, os, sys
+tool = os.path.basename(sys.argv[0])
 url = sys.argv[-1]
+if tool == "wget":
+    if sys.argv[-3:-1] != ["-O", "-"]:
+        sys.exit("wget must be called with -O - right before the URL so the body goes to stdout")
+elif tool == "curl":
+    if "--fail" not in sys.argv[1:-1]:
+        sys.exit("curl must be called with --fail so HTTP errors are not downloaded as a body")
+else:
+    sys.exit(f"unexpected downloader executable: {tool}")
 with open(os.environ["STUB_LOG"], "a") as log:
     log.write(f"fetch {url}\\n")
 body = json.loads(os.environ["STUB_DOWNLOADS"]).get(url)
@@ -46,9 +58,10 @@ with open(sys.argv[-1], "rb") as f:
     print(hashlib.sha256(f.read()).hexdigest() + "  " + sys.argv[-1])
 """
 JAVA_STUB = """
-import os, sys
+import json, os, sys
 with open(os.environ["STUB_LOG"], "a") as log:
     log.write("java " + " ".join(sys.argv[1:]) + "\\n")
+    log.write("argv " + json.dumps(sys.argv[1:]) + "\\n")
 """
 CONCURRENT_CURL_STUB = """
 import os, sys, time
@@ -213,7 +226,11 @@ def check(case: Case) -> None:
 
         calls = log.read_text().splitlines()
         fetches = [line.removeprefix("fetch ") for line in calls if line.startswith("fetch ")]
-        java_jars = [line.split(" -jar ")[1].split()[0] for line in calls if " -jar " in line]
+        java_jars = [
+            line.split(" -jar ")[1].split()[0]
+            for line in calls
+            if line.startswith("java ") and " -jar " in line
+        ]
         jar = work / JAR_PATH
         actual = {
             "exit": result.returncode,
@@ -308,12 +325,73 @@ def check_concurrent_downloads() -> None:
         )
 
 
+def check_java_args_quoting() -> None:
+    """Verify each JVM flag reaches java as one argument, not split or glob expanded."""
+    scenarios = [
+        (
+            ("-Dprop.with.spaces=hello world", "-Dprop.with.glob=*", "-ivy", "dir with spaces",
+             "-J-Djvm.arg=two words", "compile"),
+            ["-Dprop.with.spaces=hello world", "-Dprop.with.glob=*",
+             "-Dsbt.ivy.home=dir with spaces", "-Djvm.arg=two words"],
+        ),
+        (
+            ("-no-share", "compile"),
+            ["-Dsbt.global.base=project/.sbtboot", "-Dsbt.boot.directory=project/.boot",
+             "-Dsbt.ivy.home=project/.ivy"],
+        ),
+        (
+            ("-J", "compile"),
+            [],
+        ),
+        (
+            ("-J", "-J-Xmx512m", "-J", "compile"),
+            ["-Xmx512m"],
+        ),
+    ]
+    for args, flags in scenarios:
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            make_checkout(work, Case("quoting", 0, JAR_PATH, cached=GOOD))
+            # These match the glob flag, so an unquoted expansion would replace it with them.
+            for name in ("-Dprop.with.glob=a", "-Dprop.with.glob=b"):
+                (work / name).touch()
+            log = work / "stub.log"
+            log.touch()
+            result = subprocess.run(
+                [shutil.which("bash"), "build/sbt", *args],
+                cwd=work,
+                env={
+                    "PATH": str(work / "bin"),
+                    "HOME": str(work),
+                    "JAVA_HOME": str(work),
+                    "STUB_LOG": str(log),
+                },
+                capture_output=True, text=True, check=False,
+            )
+
+            argvs = [
+                json.loads(line.removeprefix("argv "))
+                for line in log.read_text().splitlines()
+                if line.startswith("argv ")
+            ]
+            # Compare only the end of argv: the flags from SBT_OPTS before it hold temp paths.
+            expected = [*flags, "-jar", JAR_PATH, "compile"]
+            actual = argvs[0][-len(expected):] if argvs else None
+            assert result.returncode == 0 and argvs and "" not in argvs[0] and actual == expected, (
+                f"java args for {args}\nexpected: {expected}\nactual:   {actual}\n"
+                f"full argv: {argvs[0] if argvs else None}\n"
+                f"stdout:\n{result.stdout}\nstderr:\n{result.stderr}"
+            )
+
+
 def main() -> None:
     for case in CASES:
         check(case)
         print(f"ok - {case.name}")
     check_concurrent_downloads()
     print("ok - concurrent downloads do not overwrite each other before move")
+    check_java_args_quoting()
+    print("ok - each java arg stays one argument")
 
 
 if __name__ == "__main__":
