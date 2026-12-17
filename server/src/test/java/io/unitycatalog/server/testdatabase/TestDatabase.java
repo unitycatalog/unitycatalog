@@ -151,8 +151,8 @@ public final class TestDatabase implements AutoCloseable {
   /**
    * Whether some connection to this database is blocked waiting for a row lock that another
    * connection holds. Tests poll this to know a racing operation has reached its lock, instead of
-   * sleeping. On MySQL, {@code innodb_trx} covers the whole server, not only this database, so this
-   * holds only while server tests run one at a time.
+   * sleeping. On MySQL, {@code performance_schema.data_lock_waits} covers the whole server, not
+   * only this database, so this holds only while server tests run one at a time.
    */
   public boolean hasLockWaiter() {
     String query =
@@ -227,7 +227,7 @@ public final class TestDatabase implements AutoCloseable {
           }
           fail("The operation did not wait for the held write's lock");
         }
-        // Poll gently: on MySQL, reading innodb_trx every few milliseconds stalls the very
+        // Poll gently: on MySQL, reading the lock tables every few milliseconds stalls the very
         // statement being waited for.
         Thread.sleep(100);
       }

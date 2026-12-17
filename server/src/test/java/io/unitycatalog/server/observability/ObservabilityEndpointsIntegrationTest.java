@@ -85,15 +85,16 @@ public class ObservabilityEndpointsIntegrationTest extends DeltaBaseTableCRUDTes
     HttpResponse<String> apiRoot = sendRawGet(serverConfig, "/");
     assertThat(apiRoot.statusCode()).isEqualTo(200);
     assertThat(apiRoot.body()).contains("Hello, Unity Catalog!");
-    // The root request's metric is recorded after its response is sent; wait for it to land.
+    // A request's metric is recorded after its response is sent: wait for the root request's and
+    // those of setUp's creates to land.
+    List<String> methods = List.of("GET", "createCatalog", "createSchema");
     List<String> before = httpRequestMetrics();
     long deadline = System.nanoTime() + Duration.ofSeconds(10).toNanos();
-    while (before.stream().noneMatch(l -> l.contains("method=\"GET\""))
-        && System.nanoTime() < deadline) {
+    while (!hasMetricsFor(before, methods) && System.nanoTime() < deadline) {
       Thread.sleep(20);
       before = httpRequestMetrics();
     }
-    assertThat(before).as("the root request's metric").anyMatch(l -> l.contains("method=\"GET\""));
+    assertThat(hasMetricsFor(before, methods)).as("metrics for %s in %s", methods, before).isTrue();
 
     // The synchronous startup probe has already checked the H2 database.
     for (String path : List.of("/livez", "/readyz")) {
@@ -110,6 +111,11 @@ public class ObservabilityEndpointsIntegrationTest extends DeltaBaseTableCRUDTes
     for (String path : List.of("/livez", "/readyz", "/metrics")) {
       assertThat(sendRawGet(serverConfig, path).statusCode()).as(path).isEqualTo(404);
     }
+  }
+
+  private static boolean hasMetricsFor(List<String> lines, List<String> methods) {
+    return methods.stream()
+        .allMatch(m -> lines.stream().anyMatch(l -> l.contains("method=\"" + m + "\"")));
   }
 
   private List<String> httpRequestMetrics() throws Exception {
