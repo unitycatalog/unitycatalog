@@ -1,6 +1,9 @@
 import json
 from typing import Any
 
+from pydantic import GetCoreSchemaHandler
+from pydantic_core import core_schema
+
 
 class Variant:
     """
@@ -27,6 +30,24 @@ class Variant:
             return
         else:
             raise ValueError(f"Unsupported type for VARIANT: {type(value)}")
+
+    @classmethod
+    def __get_pydantic_core_schema__(
+        cls, source_type: Any, handler: GetCoreSchemaHandler
+    ) -> core_schema.CoreSchema:
+        """
+        Accepts any value and checks it with `validate`, so the JSON schema of a `Variant` field
+        accepts any JSON value and declares no type.
+        """
+        return core_schema.no_info_after_validator_function(
+            cls._validated, core_schema.any_schema()
+        )
+
+    @classmethod
+    def _validated(cls, value: Any) -> Any:
+        """Runs `validate` as an after-validator and returns the value unchanged."""
+        cls.validate(value)
+        return value
 
     @classmethod
     def to_serializable(cls, value: Any) -> Any:

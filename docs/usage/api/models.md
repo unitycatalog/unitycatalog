@@ -17,7 +17,7 @@ The following sections show how to use each of these methods. Examples are demon
 
 ## How to list models
 
-Use the `GET` command at the `/models` endpoint to retrieve a list of all available volumes on the server. You will need to specify the catalog and schema names.
+Use the `GET` command at the `/models` endpoint to retrieve a list of all available models on the server. You will need to specify the catalog and schema names.
 
 ```python
 BASE_URL = "http://localhost:8080/api/2.1/unity-catalog"
@@ -54,7 +54,7 @@ Use the `DELETE` command at the `/models/<full-model-name>` endpoint to delete a
 
 ```python
 BASE_URL = "http://localhost:8080/api/2.1/unity-catalog"
-ENDPOINT = "/functions/unity.default.lowercase"
+ENDPOINT = "/models/unity.default.model_name"
 URL = f"{BASE_URL}{ENDPOINT}"
 
 response = requests.delete(URL)
