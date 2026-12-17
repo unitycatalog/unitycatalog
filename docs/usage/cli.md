@@ -145,11 +145,16 @@ and `list` show only the `directory_id` and `application_id`.
 An external location that uses an Azure service principal credential must be an
 `abfss://<container>@<account>.dfs.core.windows.net/<path>` or
 `abfss://<container>@<account>.z<nn>.dfs.storage.azure.net/<path>` path with a lowercase host and no
-port, query, or fragment.
+port, query, or fragment. For these locations the stored service principal takes precedence over the
+`adls.*` server settings. To replace a client secret, create a new credential and update each
+affected external location's `credential_name` to use it.
 
-For now this only stores the service principal and binds external locations to it. Getting temporary
-SAS tokens from the stored credential is not supported yet: a request for access under such a
-location fails with `UNIMPLEMENTED` and does not fall back to `adls.*` settings.
+When a client asks for access to a path under such a location, the server signs in with the stored
+service principal and returns a User Delegation SAS token limited to that path and valid for up to
+50 minutes. Requests must use an `abfss://` path; an `abfs://` path fails with `INVALID_ARGUMENT`.
+Assign `Storage Blob Data Reader` for reads or `Storage Blob Data Contributor` for reads and writes.
+If that role is scoped only to a container, also assign `Storage Blob Delegator` at the
+storage-account scope or above.
 
 ### List Credentials
 
