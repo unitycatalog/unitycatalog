@@ -26,6 +26,7 @@ import java.util.Collections;
 import java.util.List;
 import java.util.Locale;
 import java.util.Properties;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import javax.sql.DataSource;
@@ -34,6 +35,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.EnumSource;
+import org.junit.jupiter.params.provider.ValueSource;
 
 /**
  * Unique-key steps end to end, on the test-only steps of {@code db/test-steps/unique}: V1001 makes
@@ -472,25 +474,7 @@ class UniqueStepsTest {
   void rollsBackAnUpdateThatTheDatabaseStoredDifferently() throws SQLException {
     DatabaseKind kind = DatabaseKind.of(db.dataSource());
     SchemaMigrator migrator = withBrokenKey(db.dataSource());
-    List<String> trigger =
-        switch (kind) {
-          case H2 ->
-              List.of(
-                  "CREATE TRIGGER uc_unique_rewrite BEFORE UPDATE ON uc_unique_test FOR EACH ROW"
-                      + " CALL \""
-                      + RewriteName.class.getName()
-                      + "\"");
-          case POSTGRESQL ->
-              List.of(
-                  "CREATE FUNCTION uc_unique_rewrite() RETURNS trigger AS $$ BEGIN NEW.name :="
-                      + " NEW.name || 'x'; RETURN NEW; END $$ LANGUAGE plpgsql",
-                  "CREATE TRIGGER uc_unique_rewrite BEFORE UPDATE ON uc_unique_test FOR EACH ROW"
-                      + " EXECUTE FUNCTION uc_unique_rewrite()");
-          case MYSQL ->
-              List.of(
-                  "CREATE TRIGGER uc_unique_rewrite BEFORE UPDATE ON uc_unique_test FOR EACH ROW"
-                      + " SET NEW.name = CONCAT(NEW.name, 'x')");
-        };
+    List<String> trigger = rewriteTrigger(kind);
     InputStream in =
         new ScriptedInput(
             List.of("1", "fresh"),
@@ -507,6 +491,125 @@ class UniqueStepsTest {
         .hasMessageContaining("The database stored name differently from fresh");
     assertThat(values("name"))
         .containsExactlyInAnyOrder("orders", "orders", "orders", "orders", "other");
+  }
+
+  /**
+   * The rollback of a failed update itself fails, as on a lost connection: restoring auto-commit on
+   * that connection would commit the update's open transaction, so the connection is discarded and
+   * the row keeps its name. The run ends with the update's failure, also when that is a unique
+   * violation, which the fixer would otherwise answer by asking again on the discarded connection.
+   */
+  @ParameterizedTest
+  @ValueSource(booleans = {false, true})
+  void discardsTheConnectionWhenTheRollbackOfAFailedUpdateFails(boolean uniqueViolation)
+      throws SQLException {
+    DatabaseKind kind = DatabaseKind.of(db.dataSource());
+    AtomicBoolean failRollback = new AtomicBoolean();
+    List<Connection> physical = new ArrayList<>();
+    // A pool of its own: on H2 a pool keeps a connection that was closed directly.
+    HikariConfig config = HibernateConfigurator.hikariConfig(db.hibernateProperties());
+    config.setMaximumPoolSize(3);
+    try (HikariDataSource real = new HikariDataSource(config)) {
+      DataSource failing =
+          UpgradeTestUtils.proxy(
+              DataSource.class,
+              (p, m, a) -> {
+                Object result = m.invoke(real, a);
+                if (!m.getName().equals("getConnection")) {
+                  return result;
+                }
+                Connection connection = (Connection) result;
+                return UpgradeTestUtils.proxy(
+                    Connection.class,
+                    (pp, mm, aa) -> {
+                      if (mm.getName().equals("rollback") && failRollback.getAndSet(false)) {
+                        physical.add(connection.unwrap(Connection.class));
+                        throw new SQLException("Test: the rollback fails");
+                      }
+                      return mm.invoke(connection, aa);
+                    });
+              });
+      SchemaMigrator migrator = withBrokenKey(failing);
+      List<String> trigger = rewriteTrigger(kind);
+      if (uniqueViolation) {
+        UpgradeTestUtils.execute(
+            db, "UPDATE uc_unique_test SET tag = 'A' WHERE id = " + id(kind, 1));
+        UpgradeTestUtils.execute(
+            db, "UPDATE uc_unique_test SET tag = 'T' WHERE id = " + id(kind, 2));
+        UpgradeTestUtils.execute(
+            db,
+            "INSERT INTO uc_unique_test (id, parent_id, name, tag) VALUES (%s, %s, 'x', 'T')"
+                .formatted(id(kind, 9), id(kind, 200)));
+      }
+      // The unique violation is one that no pending key knows: an index created while the fixer
+      // waits for the answer. The scripted "y" must stay unread.
+      ScriptedInput in =
+          new ScriptedInput(
+              uniqueViolation ? List.of("2", "x", "y") : List.of("1", "fresh"),
+              1,
+              () -> {
+                if (uniqueViolation) {
+                  UpgradeTestUtils.execute(
+                      db, "CREATE UNIQUE INDEX uc_unique_extra ON uc_unique_test (name, tag)");
+                } else {
+                  trigger.forEach(statement -> UpgradeTestUtils.execute(db, statement));
+                }
+                failRollback.set(true);
+              });
+
+      assertThatThrownBy(
+              () ->
+                  migrator.fixDuplicates(
+                      in,
+                      new PrintStream(new ByteArrayOutputStream(), true, StandardCharsets.UTF_8),
+                      new ConsoleTable(false)))
+          .hasMessageContaining("rollback failed")
+          .message()
+          .containsIgnoringCase(
+              uniqueViolation ? "uc_unique_extra" : "The database stored name differently");
+      assertThat(values("name"))
+          .containsExactlyInAnyOrder(
+              uniqueViolation
+                  ? new String[] {"orders", "orders", "orders", "orders", "other", "x"}
+                  : new String[] {"orders", "orders", "orders", "orders", "other"});
+      assertThat(in.next).isEqualTo(2);
+      // The pool's proxy is closed on every path; the physical connection only when discarded.
+      assertThat(physical).hasSize(1);
+      assertThat(physical.get(0).isClosed()).isTrue();
+    }
+  }
+
+  /**
+   * A lower-cased value can be longer than the one stored ("İ" lower-cases to two characters). On
+   * MySQL, without a strict mode, the database would cut it and the step would be recorded as
+   * applied, so the step fails instead and records nothing, under the server's own mode and under
+   * none.
+   */
+  @ParameterizedTest
+  @ValueSource(strings = {"the database's own", "none"})
+  void lowercasingAValueThatNoLongerFitsFailsOnMysql(String mode) throws SQLException {
+    assumeTrue(DatabaseKind.of(db.dataSource()) == DatabaseKind.MYSQL, "MySQL only");
+    HikariConfig config = HibernateConfigurator.hikariConfig(db.hibernateProperties());
+    if (mode.equals("none")) {
+      config.setConnectionInitSql("SET SESSION sql_mode = ''");
+    }
+    config.setAutoCommit(true);
+    config.setMaximumPoolSize(3);
+    try (HikariDataSource pool = new HikariDataSource(config)) {
+      table = "uc_unique_test";
+      SchemaMigrator migrator = UpgradeTestUtils.withUniqueTestSteps(pool);
+      UpgradeTestUtils.migrateTo(db, migrator, "1004");
+      UpgradeTestUtils.execute(db, "ALTER TABLE uc_unique_test MODIFY label VARCHAR(4)");
+      UpgradeTestUtils.execute(
+          db,
+          "INSERT INTO uc_unique_test (id, parent_id, label) VALUES (%s, %s, 'İİİ')"
+              .formatted(id(DatabaseKind.MYSQL, 1), id(DatabaseKind.MYSQL, 100)));
+
+      assertThatThrownBy(() -> UpgradeTestUtils.migrateTo(db, migrator, "1005"))
+          .hasStackTraceContaining("Data too long");
+      assertThat(values("label")).containsExactly("İİİ");
+      assertThat(migrator.recordedVersion()).isEqualTo("1004");
+    }
   }
 
   /**
@@ -1015,6 +1118,28 @@ class UniqueStepsTest {
         .doesNotContain("\u001b")
         .doesNotContain("\u009b")
         .doesNotContain("bad\n");
+  }
+
+  /** The statements that make the database append an "x" to every name an UPDATE sets. */
+  private static List<String> rewriteTrigger(DatabaseKind kind) {
+    return switch (kind) {
+      case H2 ->
+          List.of(
+              "CREATE TRIGGER uc_unique_rewrite BEFORE UPDATE ON uc_unique_test FOR EACH ROW"
+                  + " CALL \""
+                  + RewriteName.class.getName()
+                  + "\"");
+      case POSTGRESQL ->
+          List.of(
+              "CREATE FUNCTION uc_unique_rewrite() RETURNS trigger AS $$ BEGIN NEW.name :="
+                  + " NEW.name || 'x'; RETURN NEW; END $$ LANGUAGE plpgsql",
+              "CREATE TRIGGER uc_unique_rewrite BEFORE UPDATE ON uc_unique_test FOR EACH ROW"
+                  + " EXECUTE FUNCTION uc_unique_rewrite()");
+      case MYSQL ->
+          List.of(
+              "CREATE TRIGGER uc_unique_rewrite BEFORE UPDATE ON uc_unique_test FOR EACH ROW"
+                  + " SET NEW.name = CONCAT(NEW.name, 'x')");
+    };
   }
 
   /** A UUID as the table's id column takes it: {@code binary(16)} on MySQL. */

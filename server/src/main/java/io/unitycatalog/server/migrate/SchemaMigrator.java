@@ -2191,7 +2191,7 @@ public final class SchemaMigrator implements AutoCloseable {
      * fails, closes the schema migration's database connection underneath, so the pool does not
      * hand it out again with the wrong setting.
      */
-    private static void restoreAutoCommit(
+    static void restoreAutoCommit(
         DataSource dataSource, Connection connection, boolean autoCommit) {
       try {
         connection.setAutoCommit(autoCommit);
@@ -2266,7 +2266,7 @@ public final class SchemaMigrator implements AutoCloseable {
      * aborted, and closed directly when that left it open (a driver's abort may do nothing, as H2's
      * does).
      */
-    private static void closeUnderlying(DataSource dataSource, Connection connection) {
+    static void closeUnderlying(DataSource dataSource, Connection connection) {
       boolean evicted = false;
       try {
         // Hikari ignores an eviction of a connection that is not its own, so a wrapped connection
