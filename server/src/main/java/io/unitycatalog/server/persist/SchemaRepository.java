@@ -585,6 +585,7 @@ public class SchemaRepository {
     deleted.addAll(deleteChildVolumes(session, schemaId, catalogName, schemaName, force));
     deleted.addAll(deleteChildFunctions(session, schemaId, catalogName, schemaName, force));
     deleted.addAll(deleteChildModels(session, schemaId, catalogName, schemaName, force));
+    deleted.addAll(repositories.getStagingTableRepository().deleteStagingTables(session, schemaId));
     PropertyRepository.findProperties(session, schemaId, Constants.SCHEMA).forEach(session::remove);
     deleted.add(
         new DeletedResource(SecurableType.SCHEMA, schemaId.toString(), catalogId.toString()));
