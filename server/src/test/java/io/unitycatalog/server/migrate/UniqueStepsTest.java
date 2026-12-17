@@ -496,8 +496,9 @@ class UniqueStepsTest {
   /**
    * The rollback of a failed update itself fails, as on a lost connection: restoring auto-commit on
    * that connection would commit the update's open transaction, so the connection is discarded and
-   * the row keeps its name. The run ends with the update's failure, also when that is a unique
-   * violation, which the fixer would otherwise answer by asking again on the discarded connection.
+   * the row keeps its name. The run ends with a failure that reports the update's, also when that
+   * is a unique violation, which the fixer would otherwise answer by asking again on the discarded
+   * connection.
    */
   @ParameterizedTest
   @ValueSource(booleans = {false, true})
