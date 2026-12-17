@@ -1,5 +1,6 @@
 package io.unitycatalog.server.persist.utils;
 
+import com.zaxxer.hikari.HikariDataSource;
 import io.unitycatalog.server.exception.BaseException;
 import io.unitycatalog.server.exception.ErrorCode;
 import io.unitycatalog.server.model.DependencyList;
@@ -16,6 +17,7 @@ import io.unitycatalog.server.persist.dao.TableInfoDAO;
 import io.unitycatalog.server.persist.dao.UuidEntity;
 import io.unitycatalog.server.utils.ValidationUtils;
 import java.sql.ResultSet;
+import java.sql.SQLException;
 import java.sql.Statement;
 import java.util.List;
 import java.util.Map;
@@ -25,12 +27,14 @@ import java.util.function.BiConsumer;
 import java.util.function.IntFunction;
 import java.util.function.Supplier;
 import java.util.stream.Collectors;
+import javax.sql.DataSource;
 import org.hibernate.LockMode;
 import org.hibernate.Session;
 import org.hibernate.dialect.Dialect;
 import org.hibernate.dialect.H2Dialect;
 import org.hibernate.dialect.MySQLDialect;
 import org.hibernate.dialect.PostgreSQLDialect;
+import org.hibernate.engine.jdbc.connections.spi.ConnectionProvider;
 import org.hibernate.engine.spi.SessionFactoryImplementor;
 import org.hibernate.query.CommonQueryContract;
 import org.hibernate.query.MutationQuery;
@@ -246,7 +250,9 @@ public class RepositoryUtils {
    * {@code seconds}, instead of the database's own lock timeout, which by default is to wait
    * forever on PostgreSQL and 50 seconds on MySQL. The bound ends with {@code work}: PostgreSQL's
    * lasts to the end of the transaction, and MySQL's and H2's, which belong to the pooled
-   * connection, are set back. Other databases keep their own timeout.
+   * connection, are set back, even when {@code work} fails. If that fails, the pool closes the
+   * connection instead of lending it out with the bound, and the failure is thrown. Other databases
+   * keep their own timeout.
    */
   public static <R> R withLockTimeout(Session session, int seconds, Supplier<R> work) {
     Dialect dialect =
@@ -283,20 +289,44 @@ public class RepositoryUtils {
                 return result.getInt(1);
               }
             });
+    if (previous == bound) {
+      return work.get();
+    }
     execute(session, set.apply(bound));
     R result;
     try {
       result = work.get();
-    } catch (RuntimeException e) {
+    } catch (Throwable e) {
       try {
-        execute(session, set.apply(previous));
-      } catch (RuntimeException restoreFailure) {
-        e.addSuppressed(restoreFailure);
+        setBack(session, set.apply(previous));
+      } catch (RuntimeException setBackFailure) {
+        setBackFailure.addSuppressed(e);
+        throw setBackFailure;
       }
       throw e;
     }
-    execute(session, set.apply(previous));
+    setBack(session, set.apply(previous));
     return result;
+  }
+
+  /** Runs {@code sql}; if it fails, the pool closes the connection instead of lending it again. */
+  private static void setBack(Session session, String sql) {
+    session.doWork(
+        connection -> {
+          try (Statement statement = connection.createStatement()) {
+            statement.execute(sql);
+          } catch (SQLException | RuntimeException e) {
+            DataSource dataSource =
+                session
+                    .getSessionFactory()
+                    .unwrap(SessionFactoryImplementor.class)
+                    .getServiceRegistry()
+                    .requireService(ConnectionProvider.class)
+                    .unwrap(DataSource.class);
+            ((HikariDataSource) dataSource).evictConnection(connection);
+            throw e;
+          }
+        });
   }
 
   private static void execute(Session session, String sql) {

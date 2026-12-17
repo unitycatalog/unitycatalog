@@ -2,6 +2,7 @@ package io.unitycatalog.server.persist.utils;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.junit.jupiter.api.Assumptions.assumeTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.RETURNS_DEEP_STUBS;
 import static org.mockito.Mockito.RETURNS_SELF;
@@ -18,6 +19,7 @@ import io.unitycatalog.server.persist.dao.TableInfoDAO;
 import io.unitycatalog.server.testdatabase.SupportedDatabase;
 import io.unitycatalog.server.testdatabase.TempDatabase;
 import io.unitycatalog.server.testdatabase.TestDatabase;
+import java.sql.Connection;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Statement;
@@ -27,6 +29,7 @@ import java.util.Optional;
 import java.util.UUID;
 import java.util.function.Supplier;
 import java.util.stream.Stream;
+import org.hibernate.JDBCException;
 import org.hibernate.LockMode;
 import org.hibernate.LockOptions;
 import org.hibernate.Session;
@@ -201,27 +204,62 @@ public class RepositoryUtilsTest {
   public void withLockTimeoutDoesNotOutlastTheWork() {
     try (Session session = testDatabase.sessionFactory().openSession()) {
       String before = lockTimeout(session);
+      // Until the commit: PostgreSQL's bound lasts to the end of the transaction.
+      String afterWork =
+          SupportedDatabase.selected() == SupportedDatabase.POSTGRES_18 ? sevenSeconds() : before;
       Transaction transaction = session.beginTransaction();
-      String bound =
-          switch (SupportedDatabase.selected()) {
-            case H2 -> "7000";
-            case POSTGRES_18 -> "7s";
-            case MYSQL_8 -> "7";
-          };
       assertThat(RepositoryUtils.withLockTimeout(session, 7, () -> lockTimeout(session)))
-          .isEqualTo(bound);
+          .isEqualTo(sevenSeconds());
+      assertThat(lockTimeout(session)).isEqualTo(afterWork);
       assertThatThrownBy(
               () ->
                   RepositoryUtils.withLockTimeout(
                       session,
                       7,
                       () -> {
-                        throw new IllegalStateException("work failed");
+                        throw new Error("work failed");
                       }))
           .hasMessage("work failed");
+      assertThat(lockTimeout(session)).isEqualTo(afterWork);
       transaction.commit();
       assertThat(lockTimeout(session)).isEqualTo(before);
     }
+  }
+
+  /**
+   * A bound that is not set back, here because the work handed its connection back to the pool,
+   * fails the work, and the pool closes that connection instead of lending it out with the bound.
+   */
+  @Test
+  public void withLockTimeoutDropsAConnectionItCannotSetBack() {
+    assumeTrue(
+        SupportedDatabase.selected() != SupportedDatabase.POSTGRES_18,
+        "PostgreSQL's bound ends with the transaction");
+    try (Session session = testDatabase.sessionFactory().openSession()) {
+      session.beginTransaction();
+      assertThatThrownBy(
+              () ->
+                  RepositoryUtils.withLockTimeout(
+                      session,
+                      7,
+                      () -> {
+                        session.doWork(Connection::close);
+                        return null;
+                      }))
+          .isInstanceOf(JDBCException.class);
+    }
+    try (Session session = testDatabase.sessionFactory().openSession()) {
+      assertThat(lockTimeout(session)).isNotEqualTo(sevenSeconds());
+    }
+  }
+
+  /** A lock timeout of seven seconds, as {@link #lockTimeout} reads it. */
+  private static String sevenSeconds() {
+    return switch (SupportedDatabase.selected()) {
+      case H2 -> "7000";
+      case POSTGRES_18 -> "7s";
+      case MYSQL_8 -> "7";
+    };
   }
 
   private static String lockTimeout(Session session) {
