@@ -85,7 +85,7 @@ def validate_param(param: Any, column_type: str, param_type_text: str) -> None:
                 param_type_text.upper().removeprefix("INTERVAL").split() or "DAY TO SECOND".split()
             )
             match = re.fullmatch(
-                r"INTERVAL\s+(?:[-+]\s*)?(['\"])[-+0-9 :.]*\d[-+0-9 :.]*\1\s+([A-Z ]+)",
+                r"INTERVAL\s+(?:[-+]\s*)?(['\"])[-+ :.]*\d[-+0-9 :.]*\1\s+([A-Z ]+)",
                 param.strip(),
                 re.IGNORECASE | re.ASCII,
             )
