@@ -776,9 +776,9 @@ public class ExternalLocationUtils {
     // volumes, committed tables, and models are already checked by KeyMapper. Uncommitted staging
     // tables aren't yet.
     // In normal cases the staging tables are under catalogs or schemas so the above check already
-    // makes sure the input url doesn't cover any staging tables or tables. However, servers before
-    // staging tables were deleted with their catalog/schema left orphaned uncommited staging tables
-    // after the catalog/schema was gone. This check covers those rows.
+    // makes sure the input url doesn't cover any staging tables or tables. Servers before staging
+    // tables were deleted with their schema left orphaned uncommitted staging rows behind; this
+    // check covers those rows.
     if (generateEntitiesDAOsWithURLOverlapQuery(
             session,
             url,

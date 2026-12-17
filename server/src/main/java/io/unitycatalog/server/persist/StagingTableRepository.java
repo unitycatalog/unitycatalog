@@ -24,7 +24,6 @@ import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.UUID;
-import org.hibernate.LockMode;
 import org.hibernate.Session;
 import org.hibernate.SessionFactory;
 import org.hibernate.query.Query;
@@ -253,10 +252,10 @@ public class StagingTableRepository {
   }
 
   /**
-   * Deletes the staging tables of a schema in the schema delete transaction. The ids of uncommitted
-   * staging tables are returned so their grants are removed; a committed staging table's table is
-   * deleted with the schema, which removes its grants. Files under an uncommitted staging location
-   * are left in place.
+   * Deletes the staging tables of a schema in the schema delete transaction. An uncommitted staging
+   * table's location gets a storage cleanup task, since the client may have written files there,
+   * and its id is returned so its grants are removed. A committed staging table only loses its row;
+   * its table (same id) is handled by whichever schema contains it.
    *
    * @param session the Hibernate session of the schema delete
    * @param schemaId the id of the schema being deleted
@@ -264,20 +263,32 @@ public class StagingTableRepository {
    */
   List<DeletedResource> deleteStagingTables(Session session, UUID schemaId) {
     List<DeletedResource> deleted = new ArrayList<>();
-    // Locking the rows waits for a commit of one of them that is in progress, so the grants of a
-    // table just committed from it, possibly in another schema, are not removed.
-    List<StagingTableDAO> stagingTables =
-        RepositoryUtils.unavailableOnLockFailure(
-            "staging tables of schema " + schemaId,
-            () ->
-                session
-                    .createSelectionQuery(
-                        "FROM StagingTableDAO WHERE schemaId = :schemaId", StagingTableDAO.class)
-                    .setParameter("schemaId", schemaId)
-                    .setHibernateLockMode(LockMode.PESSIMISTIC_WRITE)
-                    .list());
-    for (StagingTableDAO stagingTableDAO : stagingTables) {
+    // schema_id has no index, so the rows are found without a lock and then locked by id, in id
+    // order.
+    List<UUID> ids =
+        session
+            .createSelectionQuery(
+                "SELECT id FROM StagingTableDAO WHERE schemaId = :schemaId ORDER BY id", UUID.class)
+            .setParameter("schemaId", schemaId)
+            .list();
+    for (UUID id : ids) {
+      // The lock orders this delete with a commit of the row. A commit in progress finishes first,
+      // and the row is then committed, so its table keeps its grants and files. A commit that
+      // comes later finds no row and fails, and its create rolls back.
+      StagingTableDAO stagingTableDAO =
+          RepositoryUtils.getForUpdate(session, StagingTableDAO.class, id);
+      if (stagingTableDAO == null) {
+        continue;
+      }
       if (!stagingTableDAO.isStageCommitted()) {
+        repositories
+            .getStorageCleanupTaskRepository()
+            .create(
+                session,
+                ManagedResourceType.STAGING_TABLE,
+                stagingTableDAO.getId(),
+                stagingTableDAO.getName(),
+                stagingTableDAO.getStagingLocation());
         deleted.add(
             new DeletedResource(
                 SecurableType.TABLE, stagingTableDAO.getId().toString(), schemaId.toString()));

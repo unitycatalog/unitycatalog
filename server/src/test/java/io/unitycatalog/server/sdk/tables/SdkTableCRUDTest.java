@@ -420,8 +420,8 @@ public class SdkTableCRUDTest extends BaseTableCRUDTest {
   }
 
   /**
-   * Deleting a schema, or its catalog, removes the schema's staging tables. A committed one is
-   * cleaned up as its table; an uncommitted one queues no storage cleanup.
+   * Deleting a schema, or its catalog, removes the schema's staging tables. An uncommitted staging
+   * table's location is queued for storage cleanup; a committed one is cleaned up as its table.
    */
   @ParameterizedTest
   @CsvSource({"false, false", "true, false", "true, true"})
@@ -462,11 +462,15 @@ public class SdkTableCRUDTest extends BaseTableCRUDTest {
     }
 
     assertThat(getStagingTable(uncommitted.getId())).isNull();
-    assertThat(getCleanupTask(uncommitted.getId())).isNull();
+    StorageCleanupTaskDAO uncommittedTask = getCleanupTask(uncommitted.getId());
+    assertThat(uncommittedTask).isNotNull();
+    assertThat(uncommittedTask.getResourceType()).isEqualTo(ManagedResourceType.STAGING_TABLE);
+    assertThat(uncommittedTask.getStorageLocation()).isEqualTo(uncommitted.getStagingLocation());
     if (committed.isPresent()) {
       assertThat(getStagingTable(committed.get().getId())).isNull();
-      assertThat(getCleanupTask(committed.get().getId()).getResourceType())
-          .isEqualTo(ManagedResourceType.TABLE);
+      StorageCleanupTaskDAO task = getCleanupTask(committed.get().getId());
+      assertThat(task).isNotNull();
+      assertThat(task.getResourceType()).isEqualTo(ManagedResourceType.TABLE);
     }
   }
 

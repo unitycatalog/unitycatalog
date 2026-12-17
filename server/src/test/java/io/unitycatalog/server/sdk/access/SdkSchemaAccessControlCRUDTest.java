@@ -17,13 +17,17 @@ import io.unitycatalog.client.model.TableInfo;
 import io.unitycatalog.client.model.UpdateSchema;
 import io.unitycatalog.server.base.ServerConfig;
 import io.unitycatalog.server.persist.dao.StagingTableDAO;
+import io.unitycatalog.server.persist.dao.StorageCleanupTaskDAO;
 import io.unitycatalog.server.persist.model.Privileges;
 import io.unitycatalog.server.testdatabase.TestDatabase;
 import io.unitycatalog.server.utils.TestUtils;
 import java.util.List;
 import java.util.UUID;
 import lombok.SneakyThrows;
+import org.hibernate.Session;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 /**
  * SDK-based access control tests for Schema CRUD operations.
@@ -262,12 +266,13 @@ public class SdkSchemaAccessControlCRUDTest extends SdkAccessControlBaseCRUDTest
   }
 
   /**
-   * Deleting a schema removes the grants of its uncommitted staging tables. A staging table whose
-   * commit is in progress keeps them, since its table may be in another schema.
+   * Deleting a schema, or its catalog, removes the grants of its uncommitted staging tables. A
+   * staging table whose commit is in progress keeps them and queues no cleanup of its files.
    */
-  @Test
+  @ParameterizedTest
+  @ValueSource(booleans = {false, true})
   @SneakyThrows
-  public void testDeleteSchemaClearsUncommittedStagingTableGrants() {
+  public void testDeleteSchemaClearsUncommittedStagingTableGrants(boolean deleteCatalog) {
     new CatalogsApi(adminApiClient).createCatalog(new CreateCatalog().name("staging_grants_cat"));
     new SchemasApi(adminApiClient)
         .createSchema(new CreateSchema().name("default").catalogName("staging_grants_cat"));
@@ -287,12 +292,20 @@ public class SdkSchemaAccessControlCRUDTest extends SdkAccessControlBaseCRUDTest
                 "stageCommitted",
                 true),
         () -> {
-          new SchemasApi(adminApiClient).deleteSchema("staging_grants_cat.default", true);
+          if (deleteCatalog) {
+            new CatalogsApi(adminApiClient).deleteCatalog("staging_grants_cat", true);
+          } else {
+            new SchemasApi(adminApiClient).deleteSchema("staging_grants_cat.default", true);
+          }
           return null;
         });
 
     assertThat(countCasbinRulesReferencing(uncommitted.getId())).isZero();
     assertThat(countCasbinRulesReferencing(committing.getId())).isPositive();
+    try (Session session = hibernateConfigurator.getSessionFactory().openSession()) {
+      assertThat(session.get(StorageCleanupTaskDAO.class, UUID.fromString(committing.getId())))
+          .isNull();
+    }
   }
 
   private StagingTableInfo createStagingTable(TablesApi tablesApi, String name)
