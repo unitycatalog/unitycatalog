@@ -713,8 +713,8 @@ def generate_type_hint_error_message(param_name: str, param_hint: Any, exception
 # Escapes for SQL string literals that Spark SQL and Python's ast.literal_eval
 # both decode back to the original character. Spark reads both \' and '' as an
 # escaped quote, but ast.literal_eval reads 'it''s' as two adjacent strings, so
-# a quote is written as \'. Control characters are escaped because a raw newline, carriage return
-# or NUL makes the stored default unparseable with ast.literal_eval.
+# a quote is written as \'. Control characters are escaped because a raw newline,
+# carriage return or NUL makes the stored default unparseable with ast.literal_eval.
 _SQL_STRING_ESCAPES = {
     **{code: f"\\u{code:04x}" for code in range(0x20)},
     ord("\t"): "\\t",
