@@ -235,8 +235,26 @@ public class CredentialDAO extends IdentifiableDAO {
     }
   }
 
+  /**
+   * Validates an {@code aws_iam_role} credential and stores it, replacing the stored credential.
+   * The role's trust policy names the external ID, so it stays the same while the role does and is
+   * new for a new role. A stored role without an external ID, as earlier releases could store, gets
+   * a new one.
+   *
+   * @param awsIamRole the credential to store
+   */
   public void setAwsIamRole(AwsIamRoleRequest awsIamRole) {
-    setCredential(CredentialType.AWS_IAM_ROLE, fromAwsIamRoleRequest(awsIamRole));
+    AwsIamRoleResponse stored =
+        credentialType == CredentialType.AWS_IAM_ROLE ? getAwsIamRoleResponse() : null;
+    String externalId =
+        stored != null
+                && stored.getExternalId() != null
+                && Objects.equals(awsIamRole.getRoleArn(), stored.getRoleArn())
+            ? stored.getExternalId()
+            : UUID.randomUUID().toString();
+    setCredential(
+        CredentialType.AWS_IAM_ROLE,
+        new AwsIamRoleResponse().roleArn(awsIamRole.getRoleArn()).externalId(externalId));
   }
 
   /**
@@ -330,12 +348,6 @@ public class CredentialDAO extends IdentifiableDAO {
       throw new IllegalArgumentException(
           "Failed to parse credential of " + inputCredential.getClass().getSimpleName(), e);
     }
-  }
-
-  private static AwsIamRoleResponse fromAwsIamRoleRequest(AwsIamRoleRequest awsIamRoleRequest) {
-    return new AwsIamRoleResponse()
-        .roleArn(awsIamRoleRequest.getRoleArn())
-        .externalId(UUID.randomUUID().toString());
   }
 
   private static S3CompatibleAccessKeyResponse fromS3CompatibleAccessKeyRequest(

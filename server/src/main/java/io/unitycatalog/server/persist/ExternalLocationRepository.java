@@ -380,7 +380,7 @@ public class ExternalLocationRepository {
           }
 
           // Update fields if provided
-          if (updateExternalLocation.getNewName() != null) {
+          if (ValidationUtils.isRename(name, updateExternalLocation.getNewName())) {
             ValidationUtils.validateSqlObjectName(updateExternalLocation.getNewName());
             if (getExternalLocationDAO(session, updateExternalLocation.getNewName()) != null) {
               throw new BaseException(
