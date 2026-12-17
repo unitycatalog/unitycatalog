@@ -13,6 +13,7 @@ import io.delta.kernel.defaults.internal.data.vector.DefaultLongVector;
 import io.delta.kernel.defaults.internal.data.vector.DefaultMapVector;
 import io.delta.kernel.defaults.internal.data.vector.DefaultStructVector;
 import io.delta.kernel.types.ArrayType;
+import io.delta.kernel.types.BinaryType;
 import io.delta.kernel.types.DataType;
 import io.delta.kernel.types.DateType;
 import io.delta.kernel.types.GeographyType;
@@ -117,7 +118,7 @@ public class DeltaKernelReadUtilsTest {
             Optional.of(new boolean[] {false, false, false, true}),
             new int[] {0, 1, 4, 4, 4},
             strings("a", "b", null, "c"));
-    assertThat(readColumn(vector)).containsExactly("[a]", "[b, null, c]", "[]", null);
+    assertThat(readColumn(vector)).containsExactly("[\"a\"]", "[\"b\", null, \"c\"]", "[]", null);
   }
 
   @Test
@@ -131,7 +132,8 @@ public class DeltaKernelReadUtilsTest {
             new int[] {0, 2, 2},
             strings("start", "end"),
             ints(DateType.DATE, 19723, null));
-    assertThat(readColumn(vector)).containsExactly("{start -> 2024-01-01, end -> null}", "{}");
+    assertThat(readColumn(vector))
+        .containsExactly("{\"start\" -> 2024-01-01, \"end\" -> null}", "{}");
   }
 
   @Test
@@ -143,7 +145,7 @@ public class DeltaKernelReadUtilsTest {
             type,
             Optional.of(new boolean[] {false, true}),
             new ColumnVector[] {ints(IntegerType.INTEGER, 1, 2), ints(DateType.DATE, null, 19723)});
-    assertThat(readColumn(vector)).containsExactly("{x: 1, d: null}", null);
+    assertThat(readColumn(vector)).containsExactly("{\"x\": 1, \"d\": null}", null);
   }
 
   @Test
@@ -170,7 +172,38 @@ public class DeltaKernelReadUtilsTest {
         new DefaultArrayVector(
             2, new ArrayType(structType, true), Optional.empty(), new int[] {0, 2, 3}, structs);
     assertThat(readColumn(vector))
-        .containsExactly("[{id: 1, tags: [a, b]}, null]", "[{id: 3, tags: [c]}]");
+        .containsExactly(
+            "[{\"id\": 1, \"tags\": [\"a\", \"b\"]}, null]", "[{\"id\": 3, \"tags\": [\"c\"]}]");
+  }
+
+  @Test
+  public void testNestedStringsBinaryAndFieldNamesPrintDistinctly() throws IOException {
+    // An empty array and an array holding an empty string, and strings with quotes or separators.
+    ColumnVector arrays =
+        new DefaultArrayVector(
+            4,
+            new ArrayType(StringType.STRING, true),
+            Optional.empty(),
+            new int[] {0, 0, 1, 2, 4},
+            strings("", "a, b", "\"q\"", "null"));
+    assertThat(readColumn(arrays))
+        .containsExactly("[]", "[\"\"]", "[\"a, b\"]", "[\"\\\"q\\\"\", \"null\"]");
+    // Binary values that are not valid UTF-8 are shown as hex.
+    ColumnVector binaries =
+        new DefaultArrayVector(
+            1,
+            new ArrayType(BinaryType.BINARY, true),
+            Optional.empty(),
+            new int[] {0, 3},
+            new DefaultBinaryVector(
+                BinaryType.BINARY, 3, new byte[][] {{(byte) 0xff}, {(byte) 0xfe}, null}));
+    assertThat(readColumn(binaries)).containsExactly("[0xff, 0xfe, null]");
+    // A field name holding the separators is quoted like a string.
+    StructType structType = new StructType().add("a: 1, b", IntegerType.INTEGER);
+    ColumnVector structs =
+        new DefaultStructVector(
+            1, structType, Optional.empty(), new ColumnVector[] {ints(IntegerType.INTEGER, 2)});
+    assertThat(readColumn(structs)).containsExactly("{\"a: 1, b\": 2}");
   }
 
   @Test
@@ -232,9 +265,9 @@ public class DeltaKernelReadUtilsTest {
             .withNewSchema(logicalSchema);
     try (CloseableIterator<Row> rows = batch.getRows()) {
       Row row = rows.next();
-      assertThat(DeltaKernelReadUtils.getValue(row, 0)).isEqualTo("{a: {b: 7}}");
-      assertThat(DeltaKernelReadUtils.getValue(row, 1)).isEqualTo("[{c: 1}]");
-      assertThat(DeltaKernelReadUtils.getValue(row, 2)).isEqualTo("{k -> {d: 2}}");
+      assertThat(DeltaKernelReadUtils.getValue(row, 0)).isEqualTo("{\"a\": {\"b\": 7}}");
+      assertThat(DeltaKernelReadUtils.getValue(row, 1)).isEqualTo("[{\"c\": 1}]");
+      assertThat(DeltaKernelReadUtils.getValue(row, 2)).isEqualTo("{\"k\" -> {\"d\": 2}}");
     }
   }
 }

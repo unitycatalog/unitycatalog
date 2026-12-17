@@ -2,6 +2,7 @@ package io.unitycatalog.cli.delta;
 
 import static io.delta.kernel.internal.util.Utils.singletonCloseableIterator;
 
+import com.fasterxml.jackson.core.io.JsonStringEncoder;
 import de.vandermeer.asciitable.AsciiTable;
 import io.delta.kernel.Scan;
 import io.delta.kernel.data.ArrayValue;
@@ -122,7 +123,7 @@ public class DeltaKernelReadUtils {
       return IntStream.range(0, structType.length())
           .mapToObj(
               i ->
-                  structType.at(i).getName()
+                  quoteNested(structType.at(i).getName())
                       + ": "
                       + getNestedValue(structType.at(i).getDataType(), cell.field(i)))
           .collect(Collectors.joining(", ", "{", "}"));
@@ -148,8 +149,26 @@ public class DeltaKernelReadUtils {
     }
   }
 
+  /**
+   * Renders a value inside an array, map or struct. Strings are quoted and binary values are shown
+   * as hex, so distinct values print distinctly: an empty array is {@code []} and an array holding
+   * an empty string is {@code [""]}.
+   */
   private static String getNestedValue(DataType dataType, Cell cell) {
-    return String.valueOf(getValue(dataType, cell));
+    if (cell.isNull()) {
+      return "null";
+    }
+    if (dataType instanceof StringType) {
+      return quoteNested(cell.getString());
+    }
+    if (dataType instanceof BinaryType) {
+      return "0x" + HexFormat.of().formatHex(cell.getBinary());
+    }
+    return getValue(dataType, cell);
+  }
+
+  private static String quoteNested(String value) {
+    return "\"" + new String(JsonStringEncoder.getInstance().quoteAsString(value)) + "\"";
   }
 
   /** One value inside a {@link Row} or a {@link ColumnVector}. */
