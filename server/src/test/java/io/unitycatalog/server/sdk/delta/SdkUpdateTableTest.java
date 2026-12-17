@@ -521,7 +521,7 @@ public class SdkUpdateTableTest extends DeltaBaseTableCRUDTestEnv {
       TestUtils.assertDeltaApiException(
           () -> updateTable(h, new DeltaSetTableCommentUpdate().comment(null)),
           DeltaErrorType.INVALID_PARAMETER_VALUE_EXCEPTION,
-          "set-table-comment requires a comment");
+          "set-table-comment requires a comment; send an empty string to clear it");
 
       TestUtils.assertDeltaApiException(
           () ->
@@ -1118,7 +1118,7 @@ public class SdkUpdateTableTest extends DeltaBaseTableCRUDTestEnv {
                                       .convertedDeltaVersion(2L)
                                       .convertedDeltaTimestamp(1700000001L)))),
           DeltaErrorType.INVALID_PARAMETER_VALUE_EXCEPTION,
-          "converted-delta-version");
+          "uniform.iceberg.converted-delta-version (2) must equal commit version (1)");
     }
 
     // -------- set-latest-backfilled-version alone on a table with prior commits --------
@@ -1215,7 +1215,41 @@ public class SdkUpdateTableTest extends DeltaBaseTableCRUDTestEnv {
                                       .convertedDeltaVersion(1L)
                                       .convertedDeltaTimestamp(1700000001L)))),
           DeltaErrorType.INVALID_PARAMETER_VALUE_EXCEPTION,
-          "must be a subpath");
+          "uniform.iceberg.metadata-location ('s3://test-bucket0/elsewhere/v1.json') must be a"
+              + " subpath");
+    }
+
+    // -------- add-commit + uniform with converted-delta-timestamp outside years 1000..9999 ------
+    {
+      Handle h = createDeltaManaged("tbl_uniform_ts_oob", Map.of());
+      for (long outOfRangeTimestamp : new long[] {-30610224000001L, 253402300800000L}) {
+        TestUtils.assertDeltaApiException(
+            () ->
+                updateTable(
+                    h,
+                    new DeltaSetPropertiesUpdate()
+                        .updates(Map.of("delta.universalFormat.enabledFormats", "iceberg")),
+                    new DeltaAddCommitUpdate()
+                        .commit(
+                            new DeltaCommit()
+                                .version(1L)
+                                .timestamp(1700000001L)
+                                .fileName("00000001.json")
+                                .fileSize(1024L)
+                                .fileModificationTimestamp(1700000001L))
+                        .uniform(
+                            new DeltaUniformMetadata()
+                                .iceberg(
+                                    new DeltaUniformMetadataIceberg()
+                                        .metadataLocation("s3://test-bucket0/path/v1.json")
+                                        .convertedDeltaVersion(1L)
+                                        .convertedDeltaTimestamp(outOfRangeTimestamp)))),
+            DeltaErrorType.INVALID_PARAMETER_VALUE_EXCEPTION,
+            "uniform.iceberg.converted-delta-timestamp must be epoch milliseconds from year 1000 to"
+                + " 9999 (-30610224000000 to 253402300799999), but was "
+                + outOfRangeTimestamp
+                + ".");
+      }
     }
 
     // -------- add-commit + uniform block on a table without iceberg enabled is rejected --------
@@ -2351,6 +2385,42 @@ public class SdkUpdateTableTest extends DeltaBaseTableCRUDTestEnv {
                 setColumns(fld("a", prim("long"), false, null, null))),
         DeltaErrorType.INVALID_PARAMETER_VALUE_EXCEPTION,
         "set-columns dropped column mapping metadata for column(s): a");
+  }
+
+  @Test
+  public void testSetTableCommentWithEmptyStringClearsTheComment() throws Exception {
+    Handle h = createDeltaManaged("tbl_clear_comment", Map.of());
+    String fullName = TestUtils.CATALOG_NAME + "." + TestUtils.SCHEMA_NAME + "." + h.name();
+
+    DeltaLoadTableResponse r1 =
+        updateTable(h, new DeltaSetTableCommentUpdate().comment("initial comment"));
+    assertThat(tableOperations.getTable(fullName).getComment()).isEqualTo("initial comment");
+
+    // An empty comment is the supported way to clear a comment: it replaces the stored comment,
+    // reads back as "" (not null), and rolls the etag.
+    DeltaLoadTableResponse r2 =
+        updateTable(
+            h.withEtag(r1.getMetadata().getEtag()), new DeltaSetTableCommentUpdate().comment(""));
+    assertThat(tableOperations.getTable(fullName).getComment()).isEmpty();
+    assertThat(r2.getMetadata().getEtag()).isNotEqualTo(r1.getMetadata().getEtag());
+
+    // The same holds inside a CREATE OR REPLACE TABLE-style commit (add-commit + set-columns +
+    // set-table-comment) when the replacing table has no comment.
+    DeltaLoadTableResponse r3 =
+        updateTable(
+            h.withEtag(r2.getMetadata().getEtag()),
+            new DeltaSetTableCommentUpdate().comment("before replace"));
+    assertThat(tableOperations.getTable(fullName).getComment()).isEqualTo("before replace");
+
+    DeltaLoadTableResponse r4 =
+        updateTable(
+            h.withEtag(r3.getMetadata().getEtag()),
+            setColumns(fld("n", prim("integer"), true, null, null)),
+            new DeltaSetTableCommentUpdate().comment(""),
+            new DeltaAddCommitUpdate().commit(commit(1L, "00000001.json")));
+    assertThat(r4.getLatestTableVersion()).isEqualTo(1L);
+    assertThat(columnNames(r4)).containsExactly("n");
+    assertThat(tableOperations.getTable(fullName).getComment()).isEmpty();
   }
 
   // ---------------------------------------------------------------- helpers

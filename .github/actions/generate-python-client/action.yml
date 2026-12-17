@@ -1,0 +1,30 @@
+name: Generate Python client
+description: >-
+  Set up JDK 17 and, unless disabled, generate the Python client with
+  `build/sbt pythonClient/generate`, so the AI packages can install it from
+  `clients/python/target`.
+  The calling job must run actions/checkout before invoking this local composite action.
+
+inputs:
+  generate:
+    description: >-
+      When 'false', only set up the JDK. Use it for jobs that run `dev/install_client.sh`,
+      which generates the client itself.
+    required: false
+    default: 'true'
+
+runs:
+  using: composite
+  steps:
+    - name: Set up JDK 17
+      uses: actions/setup-java@c1e323688fd81a25caa38c78aa6df2d33d3e20d9 # v4.8.0
+      with:
+        java-version: '17'
+        distribution: 'temurin'
+
+    - name: Generate the Python client
+      if: inputs.generate == 'true'
+      shell: bash
+      # Run from the repository root even when the job's default working directory is an AI package.
+      working-directory: ${{ github.workspace }}
+      run: build/sbt pythonClient/generate

@@ -11,6 +11,7 @@ import com.fasterxml.jackson.databind.exc.MismatchedInputException;
 import com.fasterxml.jackson.databind.json.JsonMapper;
 import com.linecorp.armeria.common.AggregatedHttpRequest;
 import com.linecorp.armeria.common.Http1HeaderNaming;
+import com.linecorp.armeria.common.HttpRequest;
 import com.linecorp.armeria.common.HttpResponse;
 import com.linecorp.armeria.common.SessionProtocol;
 import com.linecorp.armeria.common.metric.MeterIdPrefixFunction;
@@ -30,6 +31,7 @@ import com.linecorp.armeria.server.annotation.RequestConverterFunction;
 import com.linecorp.armeria.server.docs.DocService;
 import com.linecorp.armeria.server.metric.MetricCollectingService;
 import io.micrometer.core.instrument.MeterRegistry;
+import io.opensharing.http.ApiJson;
 import io.unitycatalog.server.auth.decorator.AuthorizationGateConverter;
 import io.unitycatalog.server.auth.decorator.UnityAccessDecorator;
 import io.unitycatalog.server.exception.BaseException;
@@ -45,10 +47,13 @@ import io.unitycatalog.server.service.UnityCatalogRestService;
 import io.unitycatalog.server.service.delta.DeltaApiMappers;
 import io.unitycatalog.server.service.delta.DeltaApiService;
 import io.unitycatalog.server.service.iceberg.IcebergObjectMapper;
+import io.unitycatalog.server.service.sharing.OpenSharingProviderService;
 import io.unitycatalog.server.utils.ServerProperties;
 import java.lang.reflect.ParameterizedType;
 import java.util.List;
 import java.util.Objects;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 /**
  * Wraps Armeria's {@link ServerBuilder} with Unity-Catalog-aware registration. Callers register
@@ -67,6 +72,11 @@ import java.util.Objects;
  * properties or security context.
  */
 public class ArmeriaServerBuilder {
+
+  /** Logger for request-start lines. Operators set its level by this name, so keep it stable. */
+  static final String REQUEST_LOGGER_NAME = "io.unitycatalog.server.request";
+
+  private static final Logger REQUEST_LOGGER = LoggerFactory.getLogger(REQUEST_LOGGER_NAME);
 
   /**
    * Relative path the Iceberg REST API is mounted at. Shared with the error handler that renders
@@ -114,6 +124,7 @@ public class ArmeriaServerBuilder {
   private final JacksonResponseConverterFunction icebergResponseConverter;
   private final ObjectMapper deltaMapper;
   private final JacksonResponseConverterFunction deltaResponseConverter;
+  private final JacksonResponseConverterFunction openSharingResponseConverter;
 
   ArmeriaServerBuilder(
       int port,
@@ -166,6 +177,7 @@ public class ArmeriaServerBuilder {
     this.icebergResponseConverter = new JacksonResponseConverterFunction(icebergMapper);
     this.deltaMapper = DeltaApiMappers.MAPPER;
     this.deltaResponseConverter = new JacksonResponseConverterFunction(deltaMapper);
+    this.openSharingResponseConverter = new JacksonResponseConverterFunction(ApiJson.MAPPER);
   }
 
   /** Registers a control-plane auth service at {@code controlPath + relativePath}. */
@@ -199,15 +211,24 @@ public class ArmeriaServerBuilder {
   }
 
   /**
+   * Registers embedded OpenSharing's provider API under the base path, with OpenSharing's own
+   * mapper and error dialect.
+   */
+  ArmeriaServerBuilder annotate(String relativePath, OpenSharingProviderService service) {
+    register(ServiceProtocol.OPENSHARING, relativePath, service);
+    return this;
+  }
+
+  /**
    * Wires the access and authentication decorators onto the API path prefixes. The caller owns the
    * decision of whether to enable authorization (and simply skips calling this when it is
    * disabled); this method only knows how to attach the decorators it is given -- path prefixes,
    * the {@code auth/tokens} exclusion, and that the exception handler must sit at the bottom of the
    * chain.
    *
-   * <p>Both decorators are attached to the same path prefixes. Armeria runs decorators in the
-   * reverse of their registration order, so {@code authDecorator} (authentication) runs before
-   * {@code accessDecorator} (authorization) at request time -- the opposite of the parameter order.
+   * <p>Both decorators guard the same path prefixes, combined into one decorator in which {@code
+   * authDecorator} (authentication) runs first and calls {@code accessDecorator} (authorization) as
+   * its next step.
    *
    * @param accessDecorator authorization decorator; runs second at request time
    * @param authDecorator authentication decorator; runs first at request time
@@ -220,15 +241,17 @@ public class ArmeriaServerBuilder {
     // routeDecorator is outside annotatedService(), so useBlockingTaskExecutor does not cover it.
     // Auth and access do the user lookup and Casbin check; leaving them on the event loop stalls
     // every other stream on the same connection.
-    for (DecoratingHttpServiceFunction decorator : List.of(accessDecorator, authDecorator)) {
-      DecoratingHttpServiceFunction offLoop = offEventLoop(decorator);
-      apiVirtualHost.routeDecorator().pathPrefix(basePath).build(offLoop);
-      apiVirtualHost
-          .routeDecorator()
-          .pathPrefix(controlPath)
-          .exclude(controlPath + "auth/tokens")
-          .build(offLoop);
-    }
+    // One pool task runs both checks; the handler then takes its own pool task, as before.
+    DecoratingHttpServiceFunction checks =
+        offEventLoop(
+            (delegate, ctx, req) ->
+                authDecorator.serve((c, r) -> accessDecorator.serve(delegate, c, r), ctx, req));
+    apiVirtualHost.routeDecorator().pathPrefix(basePath).build(checks);
+    apiVirtualHost
+        .routeDecorator()
+        .pathPrefix(controlPath)
+        .exclude(controlPath + "auth/tokens")
+        .build(checks);
 
     // On the API virtual host so it wraps the route decorators above and renders what they throw
     // (an auth failure as 401/403, not 500). It must be here rather than server-level: with a
@@ -236,6 +259,21 @@ public class ArmeriaServerBuilder {
     // rendering as 500 -- it did not wrap this port-based virtual host's route decorators. This
     // instance carries no dialect: it finds the per-service one for the matched route.
     apiVirtualHost.decorator(GlobalExceptionHandlingDecorator::new);
+    return this;
+  }
+
+  /**
+   * Attaches a request-start decorator on the API virtual host that logs the HTTP method and path
+   * without query string, headers, or body. Not attached to the observability virtual host so
+   * health probes and metrics scrapes add no noise. Register after the security decorators so
+   * rejected requests are logged too.
+   */
+  ArmeriaServerBuilder withRequestLogging() {
+    apiVirtualHost.decorator(
+        (delegate, ctx, req) -> {
+          REQUEST_LOGGER.info("{} {}", ctx.method(), ctx.path());
+          return delegate.serve(ctx, req);
+        });
     return this;
   }
 
@@ -296,32 +334,35 @@ public class ArmeriaServerBuilder {
   }
 
   /**
-   * Runs {@code blocking} on the blocking task executor when invoked from an event loop. Already
-   * off the event loop, it runs inline so the access decorator does not take a second pool thread
-   * while the auth decorator still holds one. A failure aborts the response, which {@link
-   * io.unitycatalog.server.exception.ExceptionHandlingDecorator} renders.
+   * Runs {@code blocking} on the blocking task executor, then calls the next step on the request's
+   * event loop, as Armeria's own {@code AuthService} does. Armeria subscribes to a response on the
+   * thread that calls it, and a handler failure racing a pool-thread subscription can be lost: the
+   * request then hangs until its timeout and gets a 500. A failure aborts the response, which
+   * {@link io.unitycatalog.server.exception.ExceptionHandlingDecorator} renders.
    */
   private static DecoratingHttpServiceFunction offEventLoop(
       DecoratingHttpServiceFunction blocking) {
     return (delegate, ctx, req) -> {
-      if (!ctx.eventLoop().inEventLoop()) {
-        return blocking.serve(delegate, ctx, req);
-      }
+      HttpService next =
+          (c, r) -> HttpResponse.of(() -> serveUnlessCancelled(delegate, c, r), c.eventLoop());
       return HttpResponse.of(
-          () -> {
-            // A request that timed out while queued has already been answered; running auth and
-            // the handler now could commit work the client was told failed.
-            if (ctx.isCancelled()) {
-              return Exceptions.throwUnsafely(ctx.cancellationCause());
-            }
-            try {
-              return blocking.serve(delegate, ctx, req);
-            } catch (Exception failure) {
-              return Exceptions.throwUnsafely(failure);
-            }
-          },
+          () -> serveUnlessCancelled((c, r) -> blocking.serve(next, c, r), ctx, req),
           ctx.blockingTaskExecutor());
     };
+  }
+
+  private static HttpResponse serveUnlessCancelled(
+      HttpService service, ServiceRequestContext ctx, HttpRequest req) {
+    // A request that timed out while queued has already been answered; running auth or the handler
+    // now could commit work the client was told failed.
+    if (ctx.isCancelled()) {
+      return Exceptions.throwUnsafely(ctx.cancellationCause());
+    }
+    try {
+      return service.serve(ctx, req);
+    } catch (Exception failure) {
+      return Exceptions.throwUnsafely(failure);
+    }
   }
 
   /** Builds the Armeria {@link Server}. */
@@ -338,7 +379,8 @@ public class ArmeriaServerBuilder {
     SCIM(true),
     UC(false),
     ICEBERG(false),
-    DELTA(false);
+    DELTA(false),
+    OPENSHARING(false);
 
     private final boolean underControlPath;
 
@@ -371,6 +413,11 @@ public class ArmeriaServerBuilder {
           case AUTH, UC, SCIM -> bodyConverter(ucMapper);
           case ICEBERG -> bodyConverter(icebergMapper);
           case DELTA -> bodyConverter(deltaMapper);
+          // OpenSharing's exception handler answers a body it can't read with OpenSharing's own
+          // error codes, without the body's text. UC's wrapper would hand it a UC error instead,
+          // which it answers as an internal error.
+          case OPENSHARING ->
+              bodyConverter(ApiJson.MAPPER, new JacksonRequestConverterFunction(ApiJson.MAPPER));
         };
     // Auth and UC services have no response converter; they return HttpResponse.ofJson directly.
     List<JacksonResponseConverterFunction> responseConverters =
@@ -379,6 +426,7 @@ public class ArmeriaServerBuilder {
           case SCIM -> List.of(scimResponseConverter);
           case ICEBERG -> List.of(icebergResponseConverter);
           case DELTA -> List.of(deltaResponseConverter);
+          case OPENSHARING -> List.of(openSharingResponseConverter);
         };
     // The service names its own dialect, so both paths use the same value: exceptionHandlers()
     // covers exceptions thrown inside the handler, the per-service decorator covers those thrown by
@@ -404,12 +452,20 @@ public class ArmeriaServerBuilder {
   /**
    * The request converter for a service's body parameters: Jackson wrapped in {@link
    * MalformedBodyRejectingConverter} so unreadable bodies never leak parser text or request tokens,
-   * plus the authorization gate when authorization is enabled. With authorization disabled nothing
-   * produces a {@code PayloadAuthorizer}, so a gate would wait on a value never produced.
+   * plus the authorization gate when authorization is enabled.
    */
   private RequestConverterFunction bodyConverter(ObjectMapper mapper) {
-    RequestConverterFunction body =
-        new MalformedBodyRejectingConverter(new JacksonRequestConverterFunction(mapper));
+    return bodyConverter(
+        mapper, new MalformedBodyRejectingConverter(new JacksonRequestConverterFunction(mapper)));
+  }
+
+  /**
+   * {@code body} behind the authorization gate when authorization is enabled. With authorization
+   * disabled nothing produces a {@code PayloadAuthorizer}, so a gate would wait on a value never
+   * produced.
+   */
+  private RequestConverterFunction bodyConverter(
+      ObjectMapper mapper, RequestConverterFunction body) {
     return authorizationEnabled ? new AuthorizationGateConverter(body, mapper) : body;
   }
 

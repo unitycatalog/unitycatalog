@@ -13,9 +13,14 @@ import com.linecorp.armeria.common.HttpStatus;
 import com.linecorp.armeria.common.util.BlockingTaskExecutor;
 import com.linecorp.armeria.common.util.TimeoutMode;
 import com.linecorp.armeria.server.DecoratingHttpServiceFunction;
+import com.linecorp.armeria.server.HttpService;
 import com.linecorp.armeria.server.Server;
 import com.linecorp.armeria.server.ServiceRequestContext;
+import com.linecorp.armeria.server.annotation.Decorator;
 import com.linecorp.armeria.server.annotation.Get;
+import io.netty.util.AttributeKey;
+import io.unitycatalog.server.exception.BaseException;
+import io.unitycatalog.server.exception.ErrorCode;
 import io.unitycatalog.server.service.UnityCatalogRestService;
 import io.unitycatalog.server.utils.ServerProperties;
 import io.unitycatalog.server.utils.ServerProperties.Property;
@@ -28,6 +33,7 @@ import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 import org.junit.jupiter.api.Test;
 
 /**
@@ -108,6 +114,49 @@ class EventLoopStallTest {
     Server server = builder.build();
     assertSecondStreamOverlaps(
         server, blockingTaskExecutor, entered, release, fastEntered, "the blocking handler");
+  }
+
+  @Test
+  void securityDecoratorsCallTheHandlerOnTheEventLoop() throws Exception {
+    // Armeria subscribes to the handler's response on the thread that calls the handler. From a
+    // pool thread, a handler failure could land while that was being set up and be lost, so the
+    // request hung until its timeout and was answered with a 500.
+    DecoratingHttpServiceFunction passThrough = (delegate, ctx, req) -> delegate.serve(ctx, req);
+    BlockingTaskExecutor blockingTaskExecutor =
+        BlockingTaskExecutor.builder().numThreads(1).build();
+    ArmeriaServerBuilder builder =
+        new ArmeriaServerBuilder(
+            findAvailablePort(),
+            "/api/",
+            "/control/",
+            new ServerProperties(new Properties()),
+            blockingTaskExecutor);
+    builder.withSecurityDecorators(passThrough, passThrough);
+    builder.annotate("probe", new ThreadProbe());
+
+    Server server = builder.build();
+    server.start().join();
+    try {
+      WebClient client = WebClient.of("h2c://127.0.0.1:" + server.activeLocalPort());
+      AggregatedHttpResponse response =
+          client.get("/api/probe/called-on").aggregate().get(WAIT_SECONDS, TimeUnit.SECONDS);
+      assertThat(response.status()).isEqualTo(HttpStatus.OK);
+      assertThat(response.contentUtf8()).isEqualTo("event loop");
+      // Sanity check of the failure path: a handler error still reaches the client as its 403.
+      assertThat(
+              client
+                  .get("/api/probe/denied")
+                  .aggregate()
+                  .get(WAIT_SECONDS, TimeUnit.SECONDS)
+                  .status())
+          .isEqualTo(HttpStatus.FORBIDDEN);
+    } finally {
+      try {
+        server.stop().join();
+      } finally {
+        blockingTaskExecutor.shutdown();
+      }
+    }
   }
 
   @Test
@@ -239,6 +288,72 @@ class EventLoopStallTest {
     }
   }
 
+  @Test
+  void requestCancelledDuringAuthDoesNotRunHandler() throws Exception {
+    CountDownLatch entered = new CountDownLatch(1);
+    CountDownLatch release = new CountDownLatch(1);
+    CountDownLatch handlerEntered = new CountDownLatch(1);
+    AtomicReference<ServiceRequestContext> heldCtx = new AtomicReference<>();
+
+    DecoratingHttpServiceFunction blockingAuth =
+        (delegate, ctx, req) -> {
+          heldCtx.set(ctx);
+          hold(ctx, entered, release);
+          return delegate.serve(ctx, req);
+        };
+    DecoratingHttpServiceFunction passThrough = (delegate, ctx, req) -> delegate.serve(ctx, req);
+
+    // One thread, so each drain below runs after every task queued before it.
+    BlockingTaskExecutor blockingTaskExecutor =
+        BlockingTaskExecutor.builder().numThreads(1).build();
+    ArmeriaServerBuilder builder =
+        new ArmeriaServerBuilder(
+            findAvailablePort(),
+            "/api/",
+            "/control/",
+            new ServerProperties(new Properties()),
+            blockingTaskExecutor);
+    builder.withSecurityDecorators(passThrough, blockingAuth);
+    builder.annotate("probe", new Probe(handlerEntered));
+
+    Server server = builder.build();
+    server.start().join();
+    try {
+      WebClient client =
+          WebClient.builder("h2c://127.0.0.1:" + server.activeLocalPort())
+              .responseTimeoutMillis(REQUEST_TIMEOUT.toMillis())
+              .build();
+      // The client aborts once auth holds the request and resets the stream, which cancels the
+      // request on the server. Aborting only then means cancellation cannot win before the hold.
+      HttpResponse response = client.get("/api/probe/fast");
+      CompletableFuture<AggregatedHttpResponse> cancelled = response.aggregate();
+      assertThat(entered.await(WAIT_SECONDS, TimeUnit.SECONDS)).isTrue();
+      response.abort();
+      assertThatThrownBy(() -> cancelled.get(WAIT_SECONDS, TimeUnit.SECONDS))
+          .isInstanceOf(ExecutionException.class);
+      // Answered on the event loop without the blocking pool, so once it returns the server has
+      // processed the reset sent before it.
+      assertThat(client.get("/unrouted").aggregate().get(WAIT_SECONDS, TimeUnit.SECONDS).status())
+          .isEqualTo(HttpStatus.NOT_FOUND);
+      assertThat(heldCtx.get().isCancelled()).isTrue();
+
+      release.countDown();
+      // Auth's pool task queues the next step on the event loop, which would queue the handler
+      // back on the pool: drain all three in order.
+      blockingTaskExecutor.submit(() -> {}).get(WAIT_SECONDS, TimeUnit.SECONDS);
+      heldCtx.get().eventLoop().submit(() -> {}).get(WAIT_SECONDS, TimeUnit.SECONDS);
+      blockingTaskExecutor.submit(() -> {}).get(WAIT_SECONDS, TimeUnit.SECONDS);
+      assertThat(handlerEntered.getCount()).isEqualTo(1);
+    } finally {
+      release.countDown();
+      try {
+        server.stop().join();
+      } finally {
+        blockingTaskExecutor.shutdown();
+      }
+    }
+  }
+
   /**
    * Marks the request as entered, then holds it until {@code release}. Raises the request's own
    * timeout first: Armeria's default of 10s would otherwise fail a request held that long.
@@ -349,6 +464,37 @@ class EventLoopStallTest {
     public HttpResponse fast() {
       fastEntered.countDown();
       return HttpResponse.of("fast");
+    }
+  }
+
+  /**
+   * Answers with the kind of thread that called it, which the decorator below records, or fails.
+   */
+  private static final class ThreadProbe implements UnityCatalogRestService {
+
+    @Get("/called-on")
+    @Decorator(RecordCallingThread.class)
+    public HttpResponse calledOn() {
+      return HttpResponse.of(ServiceRequestContext.current().attr(CALLED_ON));
+    }
+
+    @Get("/denied")
+    public HttpResponse denied() {
+      throw new BaseException(ErrorCode.PERMISSION_DENIED, "denied");
+    }
+  }
+
+  private static final AttributeKey<String> CALLED_ON =
+      AttributeKey.valueOf(EventLoopStallTest.class, "CALLED_ON");
+
+  /** Runs where the security decorators call the handler, before it moves to the pool. */
+  public static final class RecordCallingThread implements DecoratingHttpServiceFunction {
+
+    @Override
+    public HttpResponse serve(HttpService delegate, ServiceRequestContext ctx, HttpRequest req)
+        throws Exception {
+      ctx.setAttr(CALLED_ON, ctx.eventLoop().inEventLoop() ? "event loop" : "pool thread");
+      return delegate.serve(ctx, req);
     }
   }
 }
