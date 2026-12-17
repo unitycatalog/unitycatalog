@@ -37,7 +37,6 @@ import io.unitycatalog.server.persist.dao.VolumeInfoDAO;
 import io.unitycatalog.server.sdk.catalog.SdkCatalogOperations;
 import io.unitycatalog.server.sdk.schema.SdkSchemaOperations;
 import io.unitycatalog.server.service.delta.DeltaConsts.TableProperties;
-import io.unitycatalog.server.testdatabase.TestDatabase;
 import io.unitycatalog.server.utils.TestUtils;
 import java.nio.file.Files;
 import java.util.List;
@@ -421,8 +420,8 @@ public class SdkTableCRUDTest extends BaseTableCRUDTest {
   }
 
   /**
-   * Deleting a schema, or its catalog, removes the schema's staging tables. An uncommitted staging
-   * table's location is queued for storage cleanup; a committed one is cleaned up as its table.
+   * Deleting a schema, or its catalog, removes the schema's staging tables. A committed one is
+   * cleaned up as its table; an uncommitted one queues no storage cleanup.
    */
   @ParameterizedTest
   @CsvSource({"false, false", "true, false", "true, true"})
@@ -463,42 +462,12 @@ public class SdkTableCRUDTest extends BaseTableCRUDTest {
     }
 
     assertThat(getStagingTable(uncommitted.getId())).isNull();
-    StorageCleanupTaskDAO task = getCleanupTask(uncommitted.getId());
-    assertThat(task.getResourceType()).isEqualTo(ManagedResourceType.STAGING_TABLE);
-    assertThat(task.getStorageLocation()).isEqualTo(uncommitted.getStagingLocation());
+    assertThat(getCleanupTask(uncommitted.getId())).isNull();
     if (committed.isPresent()) {
       assertThat(getStagingTable(committed.get().getId())).isNull();
       assertThat(getCleanupTask(committed.get().getId()).getResourceType())
           .isEqualTo(ManagedResourceType.TABLE);
     }
-  }
-
-  /** A schema delete waits for a staging table commit in progress and keeps its location. */
-  @Test
-  public void testDeleteSchemaWaitsForStagingTableCommit() throws Exception {
-    StagingTableInfo staging =
-        localTablesApi.createStagingTable(
-            new CreateStagingTable()
-                .catalogName(TestUtils.CATALOG_NAME)
-                .schemaName(TestUtils.SCHEMA_NAME)
-                .name("committing"));
-    // Commit the staging table the way TableRepository.createTable does, holding its row lock
-    // until the schema delete waits for it.
-    runBlockedByHeldWrite(
-        held ->
-            TestDatabase.setColumn(
-                held,
-                StagingTableDAO.class,
-                UUID.fromString(staging.getId()),
-                "stageCommitted",
-                true),
-        () -> {
-          schemaOperations.deleteSchema(TestUtils.SCHEMA_FULL_NAME, Optional.of(true));
-          return null;
-        });
-
-    assertThat(getStagingTable(staging.getId())).isNull();
-    assertThat(getCleanupTask(staging.getId())).isNull();
   }
 
   private StorageCleanupTaskDAO getCleanupTask(String resourceId) {

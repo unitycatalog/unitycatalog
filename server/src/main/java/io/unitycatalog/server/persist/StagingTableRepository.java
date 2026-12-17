@@ -24,7 +24,6 @@ import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.UUID;
-import org.hibernate.LockMode;
 import org.hibernate.Session;
 import org.hibernate.SessionFactory;
 import org.hibernate.query.Query;
@@ -253,10 +252,10 @@ public class StagingTableRepository {
   }
 
   /**
-   * Deletes the staging tables of a schema in the schema delete transaction. An uncommitted staging
-   * table's location gets a storage cleanup task, since the client may have written files there,
-   * and its id is returned so its grants are removed. A committed staging table only loses its row:
-   * its table is deleted with the schema, which cleans up the same location and grants.
+   * Deletes the staging tables of a schema in the schema delete transaction. The ids of uncommitted
+   * staging tables are returned so their grants are removed; a committed staging table's table is
+   * deleted with the schema, which removes its grants. Files under an uncommitted staging location
+   * are left in place.
    *
    * @param session the Hibernate session of the schema delete
    * @param schemaId the id of the schema being deleted
@@ -264,28 +263,14 @@ public class StagingTableRepository {
    */
   List<DeletedResource> deleteStagingTables(Session session, UUID schemaId) {
     List<DeletedResource> deleted = new ArrayList<>();
-    // Locking the rows waits for a commit of one of them that is in progress, so a row committed
-    // to a table, possibly in another schema, is not queued for cleanup as uncommitted.
     List<StagingTableDAO> stagingTables =
-        RepositoryUtils.unavailableOnLockFailure(
-            "staging tables of schema " + schemaId,
-            () ->
-                session
-                    .createSelectionQuery(
-                        "FROM StagingTableDAO WHERE schemaId = :schemaId", StagingTableDAO.class)
-                    .setParameter("schemaId", schemaId)
-                    .setHibernateLockMode(LockMode.PESSIMISTIC_WRITE)
-                    .list());
+        session
+            .createSelectionQuery(
+                "FROM StagingTableDAO WHERE schemaId = :schemaId", StagingTableDAO.class)
+            .setParameter("schemaId", schemaId)
+            .list();
     for (StagingTableDAO stagingTableDAO : stagingTables) {
       if (!stagingTableDAO.isStageCommitted()) {
-        repositories
-            .getStorageCleanupTaskRepository()
-            .create(
-                session,
-                ManagedResourceType.STAGING_TABLE,
-                stagingTableDAO.getId(),
-                stagingTableDAO.getName(),
-                stagingTableDAO.getStagingLocation());
         deleted.add(
             new DeletedResource(
                 SecurableType.TABLE, stagingTableDAO.getId().toString(), schemaId.toString()));

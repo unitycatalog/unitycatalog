@@ -101,6 +101,7 @@ public class SdkManagedLocationTest extends BaseManagedLocationTest {
         ErrorCode.INVALID_ARGUMENT,
         "overlaps with managed storage");
 
+    orphanStagingTable(stagingTableInfo.getId());
     // Delete the first schema so that no schema managed storage exists. However, the staging
     // table still exists so external volume creation still fails
     schemaOperations.deleteSchema(SCHEMA_FULL_NAME, Optional.empty());
