@@ -115,6 +115,12 @@ public abstract class BaseCredentialCRUDTest extends BaseCRUDTest {
     assertThat(updatedCredentialInfo.getAwsIamRole().getUnityCatalogIamArn())
         .isEqualTo(TEST_AWS_MASTER_ROLE_ARN);
 
+    // Repeating the role keeps the external ID that the role's trust policy names.
+    UpdateCredentialRequest sameRole =
+        new UpdateCredentialRequest().awsIamRole(new AwsIamRoleRequest().roleArn(NEW_ROLE_ARN));
+    assertThat(credentialOperations.updateCredential(NEW_CREDENTIAL_NAME, sameRole).getAwsIamRole())
+        .isEqualTo(updatedCredentialInfo.getAwsIamRole());
+
     // Delete storage credential
     credentialOperations.deleteCredential(NEW_CREDENTIAL_NAME, Optional.empty());
     assertThatThrownBy(() -> credentialOperations.getCredential(NEW_CREDENTIAL_NAME))
