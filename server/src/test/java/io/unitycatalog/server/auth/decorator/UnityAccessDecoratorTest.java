@@ -30,6 +30,7 @@ import java.util.Map;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicReference;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -85,20 +86,25 @@ class UnityAccessDecoratorTest {
     writer.close();
     // The body binds after serve returns, as in the server, so the decorator checks the response.
     CompletableFuture<Void> bound = new CompletableFuture<>();
+    AtomicReference<HttpResponse> served = new AtomicReference<>();
     HttpResponse response =
         serve(
-            (ctx, req) ->
-                HttpResponse.of(
-                    bound.thenApply(
-                        unused -> {
-                          if (authorized) {
-                            // What AuthorizationGateConverter does with the bound body.
-                            ctx.attr(UnityAccessDecorator.PAYLOAD_AUTHORIZER)
-                                .authorize(Map.of("name", "x"), new ObjectMapper());
-                          }
-                          return writer;
-                        })));
-    assertThat(response).isNotSameAs(writer);
+            (ctx, req) -> {
+              served.set(
+                  HttpResponse.of(
+                      bound.thenApply(
+                          unused -> {
+                            if (authorized) {
+                              // What AuthorizationGateConverter does with the bound body.
+                              ctx.attr(UnityAccessDecorator.PAYLOAD_AUTHORIZER)
+                                  .authorize(Map.of("name", "x"), new ObjectMapper());
+                            }
+                            return writer;
+                          })));
+              return served.get();
+            });
+    // The decorator returns a checked response, not the delegate's.
+    assertThat(response).isNotSameAs(served.get());
     bound.complete(null);
     CompletableFuture<AggregatedHttpResponse> aggregated = response.aggregate(eventLoop);
 
