@@ -136,6 +136,8 @@ public class ArmeriaServerBuilder {
   private final JacksonResponseConverterFunction openSharingResponseConverter;
   // The segments of the path prefixes followed by a credential, which the request log leaves out.
   private final List<List<String>> credentialPaths = new ArrayList<>();
+  // The segments of the base paths of the APIs those prefixes are part of.
+  private final List<List<String>> credentialBasePaths = new ArrayList<>();
 
   ArmeriaServerBuilder(
       int port,
@@ -242,13 +244,22 @@ public class ArmeriaServerBuilder {
   }
 
   /**
-   * Keeps what follows {@code pathPrefix} out of the request log, for paths that end in a
-   * credential, such as the code of an OpenSharing activation link.
+   * Keeps a credential that is part of a path, such as the code of an OpenSharing activation link,
+   * out of the request log. The log leaves out what follows {@code pathPrefix}. For a request that
+   * finds no route, it leaves out what follows {@code basePath}: such a request may be {@code
+   * pathPrefix} misspelled, and its credential is then still valid.
+   *
+   * @param basePath the path of the API that {@code pathPrefix} is part of
+   * @param pathPrefix the path that a credential follows
    */
-  ArmeriaServerBuilder credentialPath(String pathPrefix) {
-    credentialPaths.add(
-        Arrays.stream(pathPrefix.split("/")).filter(segment -> !segment.isEmpty()).toList());
+  ArmeriaServerBuilder credentialPath(String basePath, String pathPrefix) {
+    credentialBasePaths.add(segments(basePath));
+    credentialPaths.add(segments(pathPrefix));
     return this;
+  }
+
+  private static List<String> segments(String path) {
+    return Arrays.stream(path.split("/")).filter(segment -> !segment.isEmpty()).toList();
   }
 
   /**
@@ -303,7 +314,7 @@ public class ArmeriaServerBuilder {
   ArmeriaServerBuilder withRequestLogging() {
     apiVirtualHost.decorator(
         (delegate, ctx, req) -> {
-          REQUEST_LOGGER.info("{} {}", ctx.method(), loggedPath(ctx.path()));
+          REQUEST_LOGGER.info("{} {}", ctx.method(), loggedPath(ctx));
           return delegate.serve(ctx, req);
         });
     return this;
@@ -312,10 +323,11 @@ public class ArmeriaServerBuilder {
   /**
    * The request's path, without the credential that follows a {@link #credentialPath} prefix. The
    * prefix also counts when it is written another way: in another case, percent-encoded, or with
-   * empty or {@code .} segments. Such a request may find no route, and its credential is then still
-   * valid.
+   * empty or {@code .} segments. A request that finds no route may carry a credential however its
+   * path is written, so under the base path of such a prefix only the base path is logged for it.
    */
-  private String loggedPath(String path) {
+  private String loggedPath(ServiceRequestContext ctx) {
+    String path = ctx.path();
     if (credentialPaths.isEmpty()) {
       return path;
     }
@@ -325,13 +337,22 @@ public class ArmeriaServerBuilder {
     } catch (IllegalArgumentException e) {
       decoded = path;
     }
-    for (List<String> credentialPath : credentialPaths) {
-      int credential = segmentAfter(decoded, credentialPath);
-      if (credential >= 0) {
-        return decoded.substring(0, credential) + "<redacted>";
+    String logged = withoutWhatFollows(credentialPaths, decoded);
+    if (logged == null && ctx.config().route().isFallback()) {
+      logged = withoutWhatFollows(credentialBasePaths, decoded);
+    }
+    return logged == null ? path : logged;
+  }
+
+  /** {@code path} without what follows the first of {@code prefixes} it begins with, or null. */
+  private static String withoutWhatFollows(List<List<String>> prefixes, String path) {
+    for (List<String> prefix : prefixes) {
+      int rest = segmentAfter(path, prefix);
+      if (rest >= 0) {
+        return path.substring(0, rest) + "<redacted>";
       }
     }
-    return path;
+    return null;
   }
 
   /**

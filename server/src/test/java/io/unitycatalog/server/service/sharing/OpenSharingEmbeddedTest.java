@@ -798,7 +798,8 @@ public class OpenSharingEmbeddedTest extends BaseAuthCRUDTest {
     String code = activation.substring(activation.lastIndexOf('/') + 1);
 
     // A link written another way finds no route, so its code is still unused. The request log
-    // leaves the code out of such a request too.
+    // leaves the code out of such a request too: it ends after the activation path when the
+    // request names it, and after the API's path otherwise.
     Map<String, String> misspelled =
         Map.of(
             PROTOCOL + "/ACTIVATIONS/" + code,
@@ -808,7 +809,13 @@ public class OpenSharingEmbeddedTest extends BaseAuthCRUDTest {
             PROTOCOL + "/./activations/" + code,
             PROTOCOL + "/./activations/<redacted>",
             PROTOCOL + "/activations%2F" + code,
-            PROTOCOL + "/activations/<redacted>");
+            PROTOCOL + "/activations/<redacted>",
+            PROTOCOL + "/activations%252F" + code,
+            PROTOCOL + "/<redacted>",
+            PROTOCOL + "/activation/" + code,
+            PROTOCOL + "/<redacted>",
+            PROTOCOL + "/activations%20/" + code,
+            PROTOCOL + "/<redacted>");
     misspelled.forEach(
         (path, loggedPath) -> {
           List<String> logged =
@@ -819,6 +826,14 @@ public class OpenSharingEmbeddedTest extends BaseAuthCRUDTest {
                           .isEqualTo(404));
           assertThat(logged).containsExactly("GET " + loggedPath);
         });
+    // Outside OpenSharing's API, a request that finds no route is logged as it was sent.
+    assertThat(
+            requestLog(
+                () ->
+                    assertThat(
+                            call(null, HttpMethod.GET, "/api/1.0/elsewhere", null).status().code())
+                        .isEqualTo(404)))
+        .containsExactly("GET /api/1.0/elsewhere");
 
     // Whoever has the code gets the recipient's token, so UC's request log records the request
     // without it.

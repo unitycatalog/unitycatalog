@@ -106,7 +106,8 @@ request finds no table, and nothing of the table is read or vended. The listings
 tables show what was shared, so they still name such a table.
 
 The server keeps activation codes out of its request log, because whoever has a code gets the
-recipient's token.
+recipient's token. A request under `/api/1.0/opensharing` that finds no route may be a misspelled
+activation link, so the log records only that base path for it.
 
 ## Storage credentials
 

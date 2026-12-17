@@ -78,6 +78,14 @@ public final class OpenSharingLifecycle {
   }
 
   /**
+   * The path the sharing protocol and activation links are served under. A request below it that
+   * finds no route may be a misspelled activation link.
+   */
+  public String recipientApiPath() {
+    return openSharing.protocolBasePath();
+  }
+
+  /**
    * The path activation links are served under. The activation code follows it, and whoever has the
    * code gets the recipient's token, so the code must stay out of logs.
    */
