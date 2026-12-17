@@ -180,15 +180,19 @@ public class DeltaKernelUtils {
 
   /**
    * Fails when a local table that is not catalog-managed has no Delta log in its directory, but the
-   * directory named after its percent-encoded location (such as {@code sales%20data}) has one. An
-   * earlier CLI wrote the table there, and a write would otherwise start a second table.
+   * directory named after its percent-encoded location (such as {@code sales%20data}) has one.
+   * Earlier CLI releases wrote local tables there, and a write would otherwise start a second
+   * table. The encoded directory may also hold an unrelated table, so it is never moved here.
    *
    * @param table the table, as Unity Catalog returns it
    * @throws CliException if the log is only at the encoded directory
    */
   public static void checkNoLogAtEncodedLocation(TableInfo table) {
     URI uri = URI.create(table.getStorageLocation());
-    if (isCatalogManaged(table) || !"file".equalsIgnoreCase(uri.getScheme())) {
+    // With no escape in the path there is no second directory to look for.
+    if (isCatalogManaged(table)
+        || !"file".equalsIgnoreCase(uri.getScheme())
+        || uri.getRawPath().equals(uri.getPath())) {
       return;
     }
     File dir = new File(uri.getPath());
@@ -196,8 +200,8 @@ public class DeltaKernelUtils {
     if (!new File(dir, "_delta_log").exists() && new File(encodedDir, "_delta_log").exists()) {
       throw new CliException(
           String.format(
-              "The Delta log of the table at %s is in %s, where an earlier CLI wrote it. Move %s to"
-                  + " %s to use the table.",
+              "The table at %s has no Delta log, but %s has one, as earlier CLI releases wrote"
+                  + " local tables there. If %s holds this table's data, move it to %s.",
               dir, encodedDir, encodedDir, dir));
     }
   }
