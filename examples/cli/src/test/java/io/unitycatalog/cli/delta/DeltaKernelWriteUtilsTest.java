@@ -44,7 +44,7 @@ import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
 
-/** Tests sample data writes on {@code s3a} paths, which {@code table write} uses for S3 tables. */
+/** Tests sample data writes on {@code s3a://} and {@code s3://} paths. */
 public class DeltaKernelWriteUtilsTest {
   private static final URI BUCKET = URI.create("s3a://test-bucket");
   private static final StructType SCHEMA = new StructType().add("id", IntegerType.INTEGER);

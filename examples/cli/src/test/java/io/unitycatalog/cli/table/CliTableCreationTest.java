@@ -70,7 +70,6 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.EnumSource;
-import org.junit.jupiter.params.provider.ValueSource;
 
 public class CliTableCreationTest extends BaseServerTest {
 
@@ -644,8 +643,15 @@ public class CliTableCreationTest extends BaseServerTest {
   }
 
   @ParameterizedTest
-  @ValueSource(strings = {"read", "write", "create", "create through .."})
-  public void testOperationFailsWhenLogIsAtEncodedLocation(String operation)
+  @CsvSource({
+    "read, false",
+    "write, false",
+    "create, false",
+    "create through .., false",
+    "write, true",
+    "create, true"
+  })
+  public void testOperationFailsWhenLogIsAtEncodedLocation(String operation, boolean emptyLog)
       throws IOException, ApiException {
     Path tableDir = testDirectoryRoot.resolve("sales data");
     List<String> createArgs =
@@ -662,6 +668,10 @@ public class CliTableCreationTest extends BaseServerTest {
     // The table's log is in the directory named after the encoded location.
     Path encodedDir = testDirectoryRoot.resolve("sales%20data");
     Files.move(tableDir, encodedDir);
+    Path decodedLog = tableDir.resolve("_delta_log");
+    if (emptyLog) {
+      Files.createDirectories(decodedLog);
+    }
 
     ThrowingCallable call =
         switch (operation) {
@@ -683,7 +693,11 @@ public class CliTableCreationTest extends BaseServerTest {
         .hasMessageContaining(encodedDir.toString())
         .hasMessageContaining(
             operation.startsWith("create") ? "Cannot create" : "has no Delta log");
-    assertThat(tableDir).doesNotExist();
+    if (emptyLog) {
+      assertThat(decodedLog).isEmptyDirectory();
+    } else {
+      assertThat(tableDir).doesNotExist();
+    }
     assertThat(encodedDir.resolve("_delta_log").resolve("00000000000000000001.json"))
         .doesNotExist();
   }

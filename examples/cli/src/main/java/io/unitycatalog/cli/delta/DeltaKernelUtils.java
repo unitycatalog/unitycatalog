@@ -38,11 +38,16 @@ import io.unitycatalog.client.model.TableInfo;
 import io.unitycatalog.client.model.TableType;
 import io.unitycatalog.client.model.TemporaryCredentials;
 import java.io.File;
+import java.io.IOException;
+import java.io.UncheckedIOException;
 import java.net.URI;
+import java.nio.file.Files;
+import java.nio.file.NoSuchFileException;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
+import java.util.regex.Pattern;
 import java.util.stream.IntStream;
 import org.apache.hadoop.conf.Configuration;
 import org.apache.hadoop.fs.FileSystem;
@@ -60,6 +65,8 @@ import org.slf4j.LoggerFactory;
  */
 public class DeltaKernelUtils {
   private static final Logger LOGGER = LoggerFactory.getLogger(DeltaKernelUtils.class);
+  private static final Pattern DELTA_LOG_FILE =
+      Pattern.compile("\\d{20}\\.(json|checkpoint(\\.\\d+\\.\\d+|\\.[^.]+)?\\.parquet)");
   private static final String ENGINE_INFO = "UnityCatalogCli";
 
   public static Map<String, String> createDeltaTable(
@@ -176,15 +183,20 @@ public class DeltaKernelUtils {
    * @return the Hadoop path for the local table, or the unchanged URI
    */
   static String decodeLocalFileUri(String location) {
-    URI uri = URI.create(location);
+    URI uri;
+    try {
+      uri = URI.create(location);
+    } catch (IllegalArgumentException e) {
+      throw new CliException("Invalid storage location: " + location, e);
+    }
     return "file".equalsIgnoreCase(uri.getScheme()) ? new Path(uri).toString() : location;
   }
 
   /**
    * Fails when a local table that is not catalog-managed has no Delta log in its directory, but the
    * directory named after its percent-encoded location (such as {@code sales%20data}) has one. A
-   * read, write or create there would otherwise use or start a second table. The encoded directory
-   * may also hold an unrelated table, so it is never moved here.
+   * read or write there would otherwise use or start a second table. The encoded directory may also
+   * hold an unrelated table, so it is never moved here.
    *
    * @param table the table, as Unity Catalog returns it
    * @throws CliException if the log is only at the encoded directory
@@ -235,8 +247,8 @@ public class DeltaKernelUtils {
   }
 
   /**
-   * Returns the decoded and the percent-encoded directory of a local location when only the encoded
-   * one has a Delta log, or null otherwise.
+   * Returns {@code {decoded, encoded}} when only the percent-encoded directory has a Delta log, or
+   * null otherwise.
    */
   private static File[] logOnlyAtEncodedLocation(String location) {
     URI uri;
@@ -253,9 +265,21 @@ public class DeltaKernelUtils {
     }
     File dir = new File(uri.getPath());
     File encodedDir = new File(uri.getRawPath());
-    return !new File(dir, "_delta_log").exists() && new File(encodedDir, "_delta_log").exists()
-        ? new File[] {dir, encodedDir}
-        : null;
+    return hasDeltaLog(encodedDir) && !hasDeltaLog(dir) ? new File[] {dir, encodedDir} : null;
+  }
+
+  private static boolean hasDeltaLog(File dir) {
+    File log = new File(dir, "_delta_log");
+    try (var files = Files.list(log.toPath())) {
+      return files.anyMatch(
+          file ->
+              DELTA_LOG_FILE.matcher(file.getFileName().toString()).matches()
+                  && Files.isRegularFile(file));
+    } catch (NoSuchFileException e) {
+      return false;
+    } catch (IOException | UncheckedIOException e) {
+      throw new CliException("Cannot list Delta log at " + log, e);
+    }
   }
 
   public static Engine getEngine(URI tablePathUri, TemporaryCredentials temporaryCredentials) {
