@@ -35,6 +35,7 @@ from unitycatalog.ai.core.utils.function_processing_utils import (
     extract_function_name,
     get_function_credentials,
     get_function_secrets,
+    is_literal_default,
     is_null_default,
     process_function_parameter_defaults,
 )
@@ -931,8 +932,7 @@ def _fill_literal_parameter_defaults(
         if param.name in parameters or param.parameter_default is None:
             continue
         default = param.parameter_default.strip()
-        # An unparsable default comes back as its own source text.
-        if arguments[param.name] == default:
+        if not is_literal_default(default, arguments[param.name]):
             raise ValueError(
                 f"Parameter '{param.name}' of function {function_info.full_name} was omitted and "
                 f"its default `{default}` is not a literal value, so local execution cannot "
