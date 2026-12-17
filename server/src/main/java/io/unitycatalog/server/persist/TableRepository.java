@@ -136,11 +136,11 @@ public class TableRepository {
           }
 
           LOGGER.debug("Getting storage location of staging table by id: {}", tableId);
-          StagingTableDAO stagingTableDAO = session.get(StagingTableDAO.class, tableId);
-          if (stagingTableDAO != null) {
+          Optional<StagingTableDAO> stagingTableDAO = findLiveStagingTable(session, tableId);
+          if (stagingTableDAO.isPresent()) {
             // Staging rows always become MANAGED Delta on finalize, so project them as MANAGED.
             return new TableStorageLocationInfo(
-                NormalizedURL.from(stagingTableDAO.getStagingLocation()), TableType.MANAGED);
+                NormalizedURL.from(stagingTableDAO.get().getStagingLocation()), TableType.MANAGED);
           }
           throw new BaseException(
               ErrorCode.TABLE_NOT_FOUND,
@@ -226,12 +226,13 @@ public class TableRepository {
         sessionFactory,
         session -> {
           LOGGER.debug("Getting storage location of staging table by id: {}", stagingTableId);
-          StagingTableDAO stagingTableDAO = session.get(StagingTableDAO.class, stagingTableId);
-          if (stagingTableDAO == null) {
-            throw new BaseException(
-                ErrorCode.TABLE_NOT_FOUND, "Staging table not found with id: " + stagingTableId);
-          }
-          return NormalizedURL.from(stagingTableDAO.getStagingLocation());
+          return findLiveStagingTable(session, stagingTableId)
+              .map(stagingTableDAO -> NormalizedURL.from(stagingTableDAO.getStagingLocation()))
+              .orElseThrow(
+                  () ->
+                      new BaseException(
+                          ErrorCode.TABLE_NOT_FOUND,
+                          "Staging table not found with id: " + stagingTableId));
         },
         "Failed to get storage location of staging table",
         /* readOnly= */ true);
@@ -263,13 +264,14 @@ public class TableRepository {
             schemaId = tableInfoDAO.getSchemaId();
           } else {
             // Table not found, try to find a staging table instead
-            StagingTableDAO stagingTableDAO = session.get(StagingTableDAO.class, tableId);
-            if (stagingTableDAO == null) {
-              throw new BaseException(
-                  ErrorCode.TABLE_NOT_FOUND,
-                  "Neither table nor staging table found with id: " + tableId);
-            }
-            schemaId = stagingTableDAO.getSchemaId();
+            schemaId =
+                findLiveStagingTable(session, tableId)
+                    .orElseThrow(
+                        () ->
+                            new BaseException(
+                                ErrorCode.TABLE_NOT_FOUND,
+                                "Neither table nor staging table found with id: " + tableId))
+                    .getSchemaId();
           }
 
           SchemaInfoDAO schemaInfoDAO = session.get(SchemaInfoDAO.class, schemaId);
@@ -282,6 +284,18 @@ public class TableRepository {
         },
         "Failed to get table or staging table by ID",
         /* readOnly= */ true);
+  }
+
+  /**
+   * Finds a staging table by ID. Once committed, a staging row shares its ID and location with the
+   * table it became, so it is skipped after that table is dropped.
+   */
+  private static Optional<StagingTableDAO> findLiveStagingTable(Session session, UUID tableId) {
+    return Optional.ofNullable(session.get(StagingTableDAO.class, tableId))
+        .filter(
+            stagingTableDAO ->
+                !stagingTableDAO.isStageCommitted()
+                    || session.get(TableInfoDAO.class, tableId) != null);
   }
 
   public TableInfo getTable(String fullName) {
@@ -1191,7 +1205,8 @@ public class TableRepository {
               StagingTableDAO stagingTableDAO =
                   repositories
                       .getStagingTableRepository()
-                      .commitStagingTable(session, callerId, storageLocation);
+                      .commitStagingTable(
+                          session, callerId, storageLocation, schemaId, createTable.getName());
               tableUUID = stagingTableDAO.getId();
             }
             if (createTable.getDataSourceFormat() == DataSourceFormat.DELTA) {
