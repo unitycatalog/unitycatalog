@@ -49,9 +49,10 @@ def generate_tool_call_messages(
               or None if no function calls were made.
 
     Raises:
-        ValueError: If a function call in the response names a tool that is not in the model's
-            tools, or a declaration without a Python callable. Every call is checked before any
-            runs, but a failure while running a call does not undo the calls that ran before it.
+        KeyError: If a function call in the response names a tool that is not in the model's tools.
+        ValueError: If a function call names a declaration without a Python callable. Every call
+            is checked before any runs, but a failure while running a call does not undo the calls
+            that ran before it.
     """
     if model._tools is None:
         return conversation_history, None
@@ -71,9 +72,7 @@ def generate_tool_call_messages(
         try:
             declaration = tools_lib[fc]
         except KeyError as e:
-            raise ValueError(
-                f"Function declaration '{fc.name}' is not registered in model tools."
-            ) from e
+            raise KeyError(f"Function '{fc.name}' is not registered in model tools.") from e
         if not callable(declaration):
             raise ValueError(f"Function declaration '{fc.name}' is not callable.")
 
