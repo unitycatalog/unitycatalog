@@ -7,8 +7,8 @@ import java.util.List;
  * OpenSharing stores are now written lower-case, and it finds an object by its exact stored name,
  * so one stored before is found only once it is lower-case too. It adds no key.
  */
-public final class V9__lowercase_shared_object_names extends UniqueKeyMigration {
-  public V9__lowercase_shared_object_names() {
+public final class V9__opensharing_lowercase_shared_object_names extends UniqueKeyMigration {
+  public V9__opensharing_lowercase_shared_object_names() {
     // No key is added, but a share's objects are unique by name: the declaration says how
     // --fix-duplicates repairs two objects of one share that differ only in case.
     super(

@@ -147,6 +147,40 @@ class CheckMigrationStepsScriptTest {
     assertThat(r.output()).contains("not above step 2, the highest of its track");
   }
 
+  /** An OpenSharing Java step is named V<n>__opensharing_*.java and is numbered on its own. */
+  @Test
+  void acceptsAnOpenSharingJavaStepAboveItsTracksStepsButBelowUnityCatalogs() throws Exception {
+    initBaseRepo();
+    write(JAVA_DIR + "V3__opensharing_x.java", "class V3__opensharing_x {}\n");
+    write(OS_EFFECTS + "V3.txt", "+ table os_x\n");
+    commit("add OpenSharing Java step");
+
+    Result r = runScript("base", "main");
+    assertThat(r.exitCode()).as(r.output()).isZero();
+  }
+
+  @Test
+  void refusesAnOpenSharingJavaStepNotAboveItsTracksSteps() throws Exception {
+    initBaseRepo();
+    write(JAVA_DIR + "V2__opensharing_x.java", "class V2__opensharing_x {}\n");
+    commit("add out-of-order OpenSharing Java step");
+
+    Result r = runScript("base", "main");
+    assertThat(r.exitCode()).isEqualTo(1);
+    assertThat(r.output()).contains("not above step 2, the highest of its track");
+  }
+
+  @Test
+  void refusesAUnityCatalogJavaStepBelowItsTracksSteps() throws Exception {
+    initBaseRepo();
+    write(JAVA_DIR + "V5__uc_x.java", "class V5__uc_x {}\n");
+    commit("add out-of-order Unity Catalog Java step");
+
+    Result r = runScript("base", "main");
+    assertThat(r.exitCode()).isEqualTo(1);
+    assertThat(r.output()).contains("not above step 20, the highest of its track");
+  }
+
   @Test
   void refusesEditingAMergedOpenSharingStep() throws Exception {
     initBaseRepo();

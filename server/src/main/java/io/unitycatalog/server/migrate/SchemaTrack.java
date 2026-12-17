@@ -97,7 +97,7 @@ public enum SchemaTrack {
           new V39__lowercase_and_unique_function_names(),
           new V40__lowercase_and_unique_registered_model_names()
         }
-        : new JavaMigration[] {new V9__lowercase_shared_object_names()};
+        : new JavaMigration[] {new V9__opensharing_lowercase_shared_object_names()};
   }
 
   /**

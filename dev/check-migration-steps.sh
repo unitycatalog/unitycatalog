@@ -8,6 +8,8 @@
 # Fails when a new step's version (SQL or Java) is not above every step of its track on
 # <base-ref>: databases already past it would never run it (Flyway refuses such a step). Unity
 # Catalog's steps and OpenSharing's are numbered on their own, each with its own schema history.
+# A Java step of the OpenSharing track is named V<n>__opensharing_<description>.java; any other
+# Java step belongs to the Unity Catalog track.
 # Also fails on any new step when <base-branch> is a release branch (branch-*): the step's number
 # could clash with a different step on main, and the next upgrade would break.
 #
@@ -32,6 +34,7 @@ os_steps_dir=server/src/main/resources/db/migration-opensharing
 os_effects_dir=server/src/main/resources/schema-effects-opensharing
 java_steps_dir=server/src/main/java/io/unitycatalog/server/migrate
 java_step_glob="$java_steps_dir/V*.java"
+os_java_step_glob="$java_steps_dir/V*__opensharing_*.java"
 # A SQL step's declaration of the unique keys it adds, a file per step: merged ones can't change.
 unique_keys_dirs=(
   server/src/main/resources/db/unique-keys server/src/main/resources/db/unique-keys-opensharing)
@@ -71,22 +74,31 @@ version_of_step() { basename "$1" | sed -n 's/^V\([0-9]*\)__.*/\1/p'; }
 version_of_effect() { basename "$1" | sed -n 's/^V\([0-9]*\)\.txt$/\1/p'; }
 
 # Highest step version on <base-ref> across a track's SQL steps, Java steps and effect files.
-# Arguments: <base-ref> <steps dir> <effects dir> [<Java step glob>]
+# Arguments: <base-ref> <steps dir> <effects dir> [<Java step glob> [<Java step glob to leave out>]]
 highest_on_base() {
   {
-    git ls-tree -r --name-only "$1" -- "$2/" ${4:+"$4"} \
+    git ls-tree -r --name-only "$1" -- "$2/" \
       | while read -r f; do version_of_step "$f"; done
+    if [[ -n "${4:-}" ]]; then
+      # git ls-tree takes no globs, so filter the Java step files here.
+      git ls-tree -r --name-only "$1" -- "$java_steps_dir/" \
+        | while read -r f; do
+            # shellcheck disable=SC2053
+            if [[ "$f" == $4 && ( -z "${5:-}" || "$f" != $5 ) ]]; then version_of_step "$f"; fi
+          done
+    fi
     git ls-tree -r --name-only "$1" -- "$3/" \
       | while read -r f; do version_of_effect "$f"; done
   } | awk '/^[0-9]+$/ { print $1 + 0 }' | sort -n | tail -n 1
 }
 
 # Fails unless each step a track adds is above the track's steps on <base-ref>.
-# Arguments: <steps dir> <effects dir> [<Java step glob>]
+# Arguments: <steps dir> <effects dir> [<Java step glob> [<Java step glob to leave out>]]
 check_new_versions() {
   local highest added_steps step version
   highest=$(highest_on_base "$base_ref" "$@")
-  added_steps=$(git diff --diff-filter=A --name-only "$merge_base" HEAD -- "$1" ${3:+"$3"})
+  added_steps=$(git diff --diff-filter=A --name-only "$merge_base" HEAD -- "$1" ${3:+"$3"} \
+    ${4:+":(exclude)$4"})
   for step in $added_steps; do
     version=$(version_of_step "$step")
     if [[ ! "$version" =~ ^[0-9]+$ ]]; then
@@ -105,5 +117,5 @@ check_new_versions() {
 }
 
 base_ref=$1
-check_new_versions "$steps_dir" "$effects_dir" "$java_step_glob"
-check_new_versions "$os_steps_dir" "$os_effects_dir"
+check_new_versions "$steps_dir" "$effects_dir" "$java_step_glob" "$os_java_step_glob"
+check_new_versions "$os_steps_dir" "$os_effects_dir" "$os_java_step_glob"
