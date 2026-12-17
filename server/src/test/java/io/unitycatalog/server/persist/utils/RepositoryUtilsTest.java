@@ -6,12 +6,14 @@ import static org.junit.jupiter.api.Assumptions.assumeTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.RETURNS_DEEP_STUBS;
 import static org.mockito.Mockito.RETURNS_SELF;
+import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
+import com.zaxxer.hikari.HikariDataSource;
 import io.unitycatalog.server.exception.BaseException;
 import io.unitycatalog.server.exception.ErrorCode;
 import io.unitycatalog.server.persist.dao.CatalogInfoDAO;
@@ -29,14 +31,21 @@ import java.util.Optional;
 import java.util.UUID;
 import java.util.function.Supplier;
 import java.util.stream.Stream;
+import javax.sql.DataSource;
 import org.hibernate.JDBCException;
 import org.hibernate.LockMode;
 import org.hibernate.LockOptions;
 import org.hibernate.Session;
+import org.hibernate.SessionFactory;
 import org.hibernate.Transaction;
+import org.hibernate.dialect.H2Dialect;
+import org.hibernate.engine.jdbc.connections.spi.ConnectionProvider;
+import org.hibernate.engine.spi.SessionFactoryImplementor;
 import org.hibernate.engine.spi.SharedSessionContractImplementor;
 import org.hibernate.internal.ExceptionConverterImpl;
+import org.hibernate.jdbc.Work;
 import org.hibernate.query.SelectionQuery;
+import org.hibernate.service.spi.ServiceRegistryImplementor;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.MethodSource;
@@ -271,6 +280,40 @@ public class RepositoryUtilsTest {
     try (Session session = testDatabase.sessionFactory().openSession()) {
       assertThat(lockTimeout(session)).isNotEqualTo(sevenSeconds());
     }
+  }
+
+  /** A failed eviction does not hide the failure of the setting that needed it. */
+  @Test
+  public void withLockTimeoutThrowsTheSettingsFailureWhenItCannotEvict() throws SQLException {
+    Session session = mock(Session.class);
+    SessionFactory sessionFactory = mock(SessionFactory.class);
+    SessionFactoryImplementor implementor =
+        mock(SessionFactoryImplementor.class, RETURNS_DEEP_STUBS);
+    ConnectionProvider provider = mock(ConnectionProvider.class);
+    DataSource dataSource = mock(DataSource.class);
+    when(session.getSessionFactory()).thenReturn(sessionFactory);
+    when(sessionFactory.unwrap(SessionFactoryImplementor.class)).thenReturn(implementor);
+    when(implementor.getJdbcServices().getDialect()).thenReturn(new H2Dialect());
+    ServiceRegistryImplementor registry = mock(ServiceRegistryImplementor.class);
+    when(implementor.getServiceRegistry()).thenReturn(registry);
+    when(registry.requireService(ConnectionProvider.class)).thenReturn(provider);
+    when(provider.unwrap(DataSource.class)).thenReturn(dataSource);
+    SQLException evictFailure = new SQLException("not a Hikari pool");
+    when(dataSource.unwrap(HikariDataSource.class)).thenThrow(evictFailure);
+    when(session.doReturningWork(any())).thenReturn(1000);
+    SQLException setFailure = new SQLException("set failed");
+    Connection connection = mock(Connection.class, RETURNS_DEEP_STUBS);
+    when(connection.createStatement().execute(any(String.class))).thenThrow(setFailure);
+    doAnswer(
+            invocation -> {
+              invocation.<Work>getArgument(0).execute(connection);
+              return null;
+            })
+        .when(session)
+        .doWork(any());
+    assertThatThrownBy(() -> RepositoryUtils.withLockTimeout(session, 7, () -> "work"))
+        .isSameAs(setFailure)
+        .satisfies(e -> assertThat(e.getSuppressed()).containsExactly(evictFailure));
   }
 
   /** A lock timeout of seven seconds, as {@link #lockTimeout} reads it. */

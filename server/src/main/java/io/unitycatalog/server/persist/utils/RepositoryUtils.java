@@ -248,9 +248,9 @@ public class RepositoryUtils {
   /**
    * Runs {@code work} in the transaction open on {@code session} with each row lock wait bounded by
    * {@code seconds}, instead of the database's own lock timeout, which by default is to wait
-   * forever on PostgreSQL and 50 seconds on MySQL. The bound ends with {@code work}: PostgreSQL's
-   * lasts to the end of the transaction, and MySQL's and H2's, which belong to the pooled
-   * connection, are set back, even when {@code work} fails. If that fails, the pool closes the
+   * forever on PostgreSQL and 50 seconds on MySQL. PostgreSQL's bound is {@code SET LOCAL}, so it
+   * ends with the transaction and is not set back. MySQL's and H2's belong to the pooled connection
+   * and are set back when {@code work} ends, even when it fails. If that fails, the pool closes the
    * connection instead of lending it out with the bound, and that failure is thrown, unless {@code
    * work} failed: its failure, such as a lock timeout, is thrown instead. Other databases keep
    * their own timeout.
@@ -321,14 +321,19 @@ public class RepositoryUtils {
           try (Statement statement = connection.createStatement()) {
             statement.execute(sql);
           } catch (SQLException | RuntimeException e) {
-            DataSource dataSource =
-                session
-                    .getSessionFactory()
-                    .unwrap(SessionFactoryImplementor.class)
-                    .getServiceRegistry()
-                    .requireService(ConnectionProvider.class)
-                    .unwrap(DataSource.class);
-            ((HikariDataSource) dataSource).evictConnection(connection);
+            try {
+              session
+                  .getSessionFactory()
+                  .unwrap(SessionFactoryImplementor.class)
+                  .getServiceRegistry()
+                  .requireService(ConnectionProvider.class)
+                  .unwrap(DataSource.class)
+                  .unwrap(HikariDataSource.class)
+                  .evictConnection(connection);
+            } catch (SQLException | RuntimeException evictFailure) {
+              // The setting's failure is the one to report.
+              e.addSuppressed(evictFailure);
+            }
             throw e;
           }
         });

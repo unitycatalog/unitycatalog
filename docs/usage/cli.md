@@ -107,7 +107,9 @@ bin/uc credential create \
 The server stores the `private_key` encrypted, so it needs the key set in the
 `UC_SERVER_CREDENTIAL_ENCRYPTION_KEY` environment variable (32 random bytes in base64, such as the
 output of `openssl rand -base64 32`); without it the request fails. Use the same key on every server
-instance and keep it as long as the credentials exist. The `private_key` is never returned: `get`
+instance. To change it, see
+[Rotate the credential encryption key](../server/s3-compatible.md#rotate-the-credential-encryption-key).
+The `private_key` is never returned: `get`
 and `list` show only the `email` and `private_key_id`.
 
 An external location that uses a Google Cloud Storage credential must be a `gs://` path. For these
