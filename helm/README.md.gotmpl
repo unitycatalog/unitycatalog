@@ -50,7 +50,9 @@ server:
 
 ## Storage credentials that need an encryption key
 `gcp_service_account_key` and `s3_compatible_access_key` storage credentials need a key that the
-server encrypts their secret values with in its database. Create the initial key and store it in a Secret:
+server encrypts their secret values with in its database. Values stored with a key cannot be read
+without it, so keep each key until no stored value uses it. Create the initial key and store it in
+a Secret:
 
 ```sh
 kubectl create secret generic uc-credential-encryption \
