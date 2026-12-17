@@ -3,19 +3,25 @@ package io.unitycatalog.server.sdk.access;
 import static io.unitycatalog.server.utils.TestUtils.assertPermissionDenied;
 import static org.assertj.core.api.Assertions.assertThat;
 
+import io.unitycatalog.client.ApiException;
 import io.unitycatalog.client.api.CatalogsApi;
 import io.unitycatalog.client.api.SchemasApi;
 import io.unitycatalog.client.api.TablesApi;
 import io.unitycatalog.client.model.CreateCatalog;
 import io.unitycatalog.client.model.CreateSchema;
+import io.unitycatalog.client.model.CreateStagingTable;
 import io.unitycatalog.client.model.SchemaInfo;
 import io.unitycatalog.client.model.SecurableType;
+import io.unitycatalog.client.model.StagingTableInfo;
 import io.unitycatalog.client.model.TableInfo;
 import io.unitycatalog.client.model.UpdateSchema;
 import io.unitycatalog.server.base.ServerConfig;
+import io.unitycatalog.server.persist.dao.StagingTableDAO;
 import io.unitycatalog.server.persist.model.Privileges;
+import io.unitycatalog.server.testdatabase.TestDatabase;
 import io.unitycatalog.server.utils.TestUtils;
 import java.util.List;
+import java.util.UUID;
 import lombok.SneakyThrows;
 import org.junit.jupiter.api.Test;
 
@@ -253,5 +259,48 @@ public class SdkSchemaAccessControlCRUDTest extends SdkAccessControlBaseCRUDTest
 
     assertThat(countCasbinRulesReferencing(schemaInfo.getSchemaId(), tableInfo.getTableId()))
         .isZero();
+  }
+
+  /**
+   * Deleting a schema removes the grants of its uncommitted staging tables. A staging table whose
+   * commit is in progress keeps them, since its table may be in another schema.
+   */
+  @Test
+  @SneakyThrows
+  public void testDeleteSchemaClearsUncommittedStagingTableGrants() {
+    new CatalogsApi(adminApiClient).createCatalog(new CreateCatalog().name("staging_grants_cat"));
+    new SchemasApi(adminApiClient)
+        .createSchema(new CreateSchema().name("default").catalogName("staging_grants_cat"));
+    TablesApi adminTablesApi = new TablesApi(adminApiClient);
+    StagingTableInfo uncommitted = createStagingTable(adminTablesApi, "uncommitted");
+    StagingTableInfo committing = createStagingTable(adminTablesApi, "committing");
+    assertThat(countCasbinRulesReferencing(uncommitted.getId())).isPositive();
+
+    // Commit the staging table the way TableRepository.createTable does, holding its row lock
+    // until the schema delete waits for it.
+    runBlockedByHeldWrite(
+        held ->
+            TestDatabase.setColumn(
+                held,
+                StagingTableDAO.class,
+                UUID.fromString(committing.getId()),
+                "stageCommitted",
+                true),
+        () -> {
+          new SchemasApi(adminApiClient).deleteSchema("staging_grants_cat.default", true);
+          return null;
+        });
+
+    assertThat(countCasbinRulesReferencing(uncommitted.getId())).isZero();
+    assertThat(countCasbinRulesReferencing(committing.getId())).isPositive();
+  }
+
+  private StagingTableInfo createStagingTable(TablesApi tablesApi, String name)
+      throws ApiException {
+    return tablesApi.createStagingTable(
+        new CreateStagingTable()
+            .catalogName("staging_grants_cat")
+            .schemaName("default")
+            .name(name));
   }
 }
