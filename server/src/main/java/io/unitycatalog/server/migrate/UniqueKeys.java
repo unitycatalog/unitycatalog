@@ -456,26 +456,16 @@ final class UniqueKeys {
 
   /**
    * The rows of every group, one query: the group's number, then the row's primary key and its fix
-   * column. A row is in a group when another row has the same key value.
+   * column. A row is in a group when another row has the same key value. One pass with window
+   * functions: a self-join per row would be quadratic on a key without an index.
    */
   private static String rowsSql(Key key, String pk) {
-    String same =
-        key.columns().stream()
-            .map(c -> "o." + c + " = r." + c)
-            .collect(Collectors.joining(" AND "));
-    return ("SELECT DENSE_RANK() OVER (ORDER BY %s) AS g, r.%s, r.%s FROM %s r WHERE %s AND EXISTS"
-            + " (SELECT 1 FROM %s o WHERE o.%s <> r.%s AND %s) ORDER BY g, r.%s")
+    String columns = String.join(", ", key.columns());
+    return ("SELECT g, %s, %s FROM (SELECT DENSE_RANK() OVER (ORDER BY %s) AS g,"
+            + " COUNT(*) OVER (PARTITION BY %s) AS n, %s, %s FROM %s WHERE %s) x"
+            + " WHERE n > 1 ORDER BY g, %s")
         .formatted(
-            key.columns().stream().map(c -> "r." + c).collect(Collectors.joining(", ")),
-            pk,
-            key.fix(),
-            key.table(),
-            notNull(key, "r."),
-            key.table(),
-            pk,
-            pk,
-            same,
-            pk);
+            pk, key.fix(), columns, columns, pk, key.fix(), key.table(), notNull(key, ""), pk);
   }
 
   /**

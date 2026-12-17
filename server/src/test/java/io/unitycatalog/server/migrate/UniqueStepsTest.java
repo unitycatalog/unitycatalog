@@ -2,6 +2,7 @@ package io.unitycatalog.server.migrate;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.assertj.core.api.Assertions.catchThrowable;
 import static org.junit.jupiter.api.Assumptions.assumeTrue;
 
 import com.zaxxer.hikari.HikariConfig;
@@ -509,6 +510,46 @@ class UniqueStepsTest {
   }
 
   /**
+   * While the fixer waits for the operator it holds no open transaction: on PostgreSQL an idle
+   * session in a transaction keeps its locks and is killed by idle_in_transaction_session_timeout.
+   */
+  @Test
+  void waitsForTheOperatorWithNoOpenTransaction() throws SQLException {
+    assumeTrue(DatabaseKind.of(db.dataSource()) == DatabaseKind.POSTGRESQL, "PostgreSQL only");
+    // The server's own pool: connections start with auto-commit off.
+    HikariConfig config = HibernateConfigurator.hikariConfig(db.hibernateProperties());
+    config.setMaximumPoolSize(3);
+    try (HikariDataSource pool = new HikariDataSource(config)) {
+      SchemaMigrator migrator = withBrokenKey(pool);
+      List<Integer> idleInTransaction = new ArrayList<>();
+      InputStream in =
+          new ScriptedInput(
+              List.of("s"),
+              0,
+              () -> {
+                try (Connection other = db.dataSource().getConnection();
+                    Statement statement = other.createStatement();
+                    ResultSet rs =
+                        statement.executeQuery(
+                            "SELECT count(*) FROM pg_stat_activity WHERE datname ="
+                                + " current_database() AND state = 'idle in transaction'")) {
+                  rs.next();
+                  idleInTransaction.add(rs.getInt(1));
+                } catch (SQLException e) {
+                  throw new IllegalStateException(e);
+                }
+              });
+
+      migrator.fixDuplicates(
+          in,
+          new PrintStream(new ByteArrayOutputStream(), true, StandardCharsets.UTF_8),
+          new ConsoleTable(false));
+
+      assertThat(idleInTransaction).containsExactly(0);
+    }
+  }
+
+  /**
    * MySQL cuts a too long value silently unless the session is strict, so the fixer makes it strict
    * for its update and restores the mode. The pool's connections start with no mode at all, and the
    * column is cut to 6 characters while the fixer waits for the answer.
@@ -719,6 +760,36 @@ class UniqueStepsTest {
   }
 
   /**
+   * The rows of the duplicate groups are read in one pass, whatever the table's size: a key without
+   * an index over 20000 rows, mostly unique, with three groups, is refused within seconds.
+   */
+  @Test
+  void findsTheGroupsOfAnUnindexedKeyOverManyRows() throws SQLException {
+    DatabaseKind kind = DatabaseKind.of(db.dataSource());
+    SchemaMigrator migrator = UpgradeTestUtils.withUniqueTestSteps(db.dataSource());
+    UpgradeTestUtils.migrateTo(db, migrator, "1001");
+    int rows = 20000;
+    for (int from = 1; from <= rows; from += 5000) {
+      List<String> tuples = new ArrayList<>();
+      for (int i = from; i < from + 5000; i++) {
+        String name = i <= 6 ? "dup" + (i % 3) : "name" + i;
+        tuples.add("(%s, %s, '%s')".formatted(id(kind, i), id(kind, 100), name));
+      }
+      UpgradeTestUtils.execute(
+          db,
+          "INSERT INTO uc_unique_test (id, parent_id, name) VALUES " + String.join(", ", tuples));
+    }
+
+    long start = System.nanoTime();
+    assertThatThrownBy(migrator::upgradeSchema)
+        .isInstanceOf(IllegalStateException.class)
+        .hasMessageContaining(
+            "| uc_unique_test (parent_id, name) |                3 |             6 |");
+    long millis = (System.nanoTime() - start) / 1_000_000;
+    assertThat(millis).isLessThan(10_000);
+  }
+
+  /**
    * {@code --check-schema} runs while old servers write: a row that appears between the two passes
    * over a lower-cased key has a value pass 1 never counted, and is no duplicate. The connection is
    * set up as the check sets it (no auto-commit, read-only), and a proxy inserts the row, through
@@ -922,6 +993,28 @@ class UniqueStepsTest {
     assertThat(message.lines().filter(l -> l.startsWith("    " + column + " ")).count())
         .isEqualTo(10);
     assertThat(message).containsPattern("    and \\d+ more groups");
+  }
+
+  /** A stored value with a line break or an escape stays on its example line, as in a cell. */
+  @Test
+  void refusalKeepsEachExampleOnOneLine() throws SQLException {
+    DatabaseKind kind = DatabaseKind.of(db.dataSource());
+    SchemaMigrator migrator = withBrokenKey(db.dataSource());
+    String hostile = "bad\nname\u001b[31m\u009b";
+    for (int row = 0; row < 2; row++) {
+      UpgradeTestUtils.execute(
+          db,
+          "INSERT INTO uc_unique_test (id, parent_id, name) VALUES (%s, %s, '%s')"
+              .formatted(id(kind, 900 + row), id(kind, 900), hostile));
+    }
+
+    String message = catchThrowable(migrator::upgradeSchema).getMessage();
+
+    assertThat(message)
+        .contains("bad name ")
+        .doesNotContain("\u001b")
+        .doesNotContain("\u009b")
+        .doesNotContain("bad\n");
   }
 
   /** A UUID as the table's id column takes it: {@code binary(16)} on MySQL. */

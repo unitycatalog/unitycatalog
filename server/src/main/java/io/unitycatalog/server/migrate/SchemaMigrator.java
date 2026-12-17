@@ -902,6 +902,9 @@ public final class SchemaMigrator implements AutoCloseable {
       readOnly = connection.isReadOnly();
       // PostgreSQL ignores setReadOnly in auto-commit mode, so the transaction comes first.
       connection.setAutoCommit(false);
+      // A pool that tests connections with its own query (hibernate.hikari.connectionTestQuery)
+      // hands this one out in a transaction, and PostgreSQL refuses setReadOnly inside one.
+      connection.rollback();
       connection.setReadOnly(true);
       for (UniqueKeys.Target target : targets) {
         UniqueKeys.Duplicates duplicates = UniqueKeys.count(connection, target);
@@ -995,7 +998,12 @@ public final class SchemaMigrator implements AutoCloseable {
         lines.append("    ").append(d.target().key().fix()).append(" ");
         lines.append(
             group.stream()
-                .map(row -> row.fixValue() + " (id " + DuplicateFixer.show(row.id()) + ")")
+                .map(
+                    row ->
+                        ConsoleTable.oneLine(row.fixValue())
+                            + " (id "
+                            + DuplicateFixer.show(row.id())
+                            + ")")
                 .collect(Collectors.joining(", ")));
         lines.append("\n");
       }

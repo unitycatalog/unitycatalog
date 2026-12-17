@@ -19,11 +19,15 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.io.PrintStream;
+import java.lang.reflect.InvocationTargetException;
+import java.lang.reflect.Proxy;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardOpenOption;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Properties;
+import javax.sql.DataSource;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -332,6 +336,72 @@ public class SchemaGateTest {
     try (var files = Files.list(data)) {
       assertThat(files).isEmpty();
     }
+  }
+
+  /**
+   * A pool that tests the connections it hands out with its own query leaves a transaction open on
+   * them, and the check, which reads in a read-only transaction, must cope: PostgreSQL refuses to
+   * go read-only inside one. Hikari skips the test for a connection used in the last 500 ms, so
+   * each borrow waits longer than that.
+   */
+  @Test
+  void checkReadsDuplicatesThroughAPoolThatTestsItsConnections(@TempDir Path conf)
+      throws Exception {
+    DatabaseKind kind = DatabaseKind.of(db.dataSource());
+    SchemaMigrator setup = UpgradeTestUtils.withUniqueTestSteps(db.dataSource());
+    UpgradeTestUtils.migrateTo(db, setup, "1001");
+    UpgradeTestUtils.executeStatements(
+        db,
+        UpgradeTestUtils.resource(
+            UpgradeTestUtils.uniqueFixturesFolder(SchemaTrack.UNITY_CATALOG)
+                + "/"
+                + kind.folder()
+                + "/V1002.sql"));
+    writeConfiguration(conf, db.jdbcUrl());
+    Files.writeString(
+        conf.resolve("hibernate.properties"),
+        "\nhibernate.hikari.connectionTestQuery=SELECT 1\n",
+        StandardOpenOption.APPEND);
+    ByteArrayOutputStream out = new ByteArrayOutputStream();
+    List<HikariDataSource> pools = new ArrayList<>();
+
+    int exit;
+    try {
+      exit =
+          SchemaMigrator.runCommand(
+              SchemaMigrator.Command.CHECK,
+              conf,
+              InputStream.nullInputStream(),
+              new PrintStream(out, true, UTF_8),
+              (properties, track) -> {
+                HikariDataSource pool =
+                    new HikariDataSource(HibernateConfigurator.hikariConfig(properties));
+                pools.add(pool);
+                DataSource slow =
+                    (DataSource)
+                        Proxy.newProxyInstance(
+                            DataSource.class.getClassLoader(),
+                            new Class<?>[] {DataSource.class},
+                            (proxy, method, args) -> {
+                              if (method.getName().equals("getConnection")) {
+                                Thread.sleep(700);
+                              }
+                              try {
+                                return method.invoke(pool, args);
+                              } catch (InvocationTargetException e) {
+                                throw e.getCause();
+                              }
+                            });
+                return UpgradeTestUtils.withUniqueTestSteps(slow, track);
+              });
+    } finally {
+      pools.forEach(HikariDataSource::close);
+    }
+
+    assertThat(out.toString(UTF_8))
+        .doesNotContain("Could not check")
+        .contains("| uc_unique_test (parent_id, name) |                1 |             2 |");
+    assertThat(exit).isOne();
   }
 
   /** An empty {@code server.properties}, and {@code hibernate.properties} for {@code url}. */
