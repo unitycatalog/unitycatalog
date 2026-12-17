@@ -271,6 +271,8 @@ def test_validate_param_rejects_non_iso_timestamp():
         ("INTERVAL '-3' DAY", "interval day"),
         ('INTERVAL "3" DAY', "interval day"),
         (convert_timedelta_to_interval_str(datetime.timedelta(hours=-1)), "interval day to second"),
+        ("INTERVAL -'0 1:0:0.000000' DAY TO SECOND", "interval day to second"),
+        ("INTERVAL +'3' DAY", "interval day"),
     ],
 )
 def test_validate_param_accepts_interval_string_with_the_parameter_units(value, type_text):
@@ -288,6 +290,8 @@ def test_validate_param_accepts_interval_string_with_the_parameter_units(value, 
         ("INTERVAL 'x' DAY", "interval day"),
         ("INTERVAL '3' DAY; SELECT 1", "interval day"),
         ("INTERVAL '3\" DAY", "interval day"),
+        ("INTERVAL '' DAY", "interval day"),
+        ("INTERVAL '::' DAY", "interval day"),
     ],
 )
 def test_validate_param_rejects_invalid_interval_string_or_other_units(value, type_text):
