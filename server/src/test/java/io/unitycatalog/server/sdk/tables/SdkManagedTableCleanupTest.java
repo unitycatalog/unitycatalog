@@ -3,6 +3,9 @@ package io.unitycatalog.server.sdk.tables;
 import static io.unitycatalog.server.utils.TestUtils.sendRawGet;
 import static org.assertj.core.api.Assertions.assertThat;
 
+import io.unitycatalog.client.api.TablesApi;
+import io.unitycatalog.client.model.CreateStagingTable;
+import io.unitycatalog.client.model.StagingTableInfo;
 import io.unitycatalog.client.model.TableInfo;
 import io.unitycatalog.client.model.TableType;
 import io.unitycatalog.server.base.ServerConfig;
@@ -76,6 +79,30 @@ public class SdkManagedTableCleanupTest extends BaseTableCRUDTestEnv {
       Thread.sleep(10);
     }
     assertThat(tableCleanupSuccesses()).isEqualTo(1.0);
+  }
+
+  @Test
+  public void testSchemaDeleteDeletesUncommittedStagingTableFiles() throws Exception {
+    StagingTableInfo staging =
+        new TablesApi(TestUtils.createApiClient(serverConfig))
+            .createStagingTable(
+                new CreateStagingTable()
+                    .catalogName(TestUtils.CATALOG_NAME)
+                    .schemaName(TestUtils.SCHEMA_NAME)
+                    .name("uncommitted"));
+    Path stagingDirectory = Path.of(URI.create(staging.getStagingLocation()));
+    Path marker = stagingDirectory.resolve("data/marker.txt");
+    Files.createDirectories(marker.getParent());
+    Files.writeString(marker, "data");
+
+    schemaOperations.deleteSchema(TestUtils.SCHEMA_FULL_NAME, Optional.of(true));
+
+    StorageCleanupTestSupport.awaitCleanup(
+        hibernateConfigurator.getSessionFactory(),
+        UUID.fromString(staging.getId()),
+        CLEANUP_DEADLINE,
+        marker,
+        stagingDirectory);
   }
 
   private double tableCleanupSuccesses() throws Exception {
