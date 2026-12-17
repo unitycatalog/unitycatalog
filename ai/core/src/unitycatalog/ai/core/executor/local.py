@@ -36,7 +36,6 @@ from unitycatalog.ai.core.executor.common import (
 _logger = logging.getLogger(__name__)
 
 _STATM_PATH = "/proc/self/statm"
-_TERMINATE_GRACE_SECONDS = 1.0
 
 
 def _limit_resources(cpu_time_limit: int, memory_limit: int):
@@ -205,9 +204,7 @@ def _sandboxed_wrapper(
 
 
 def _receive_result(
-    receiver: multiprocessing.connection.Connection,
-    process: multiprocessing.Process,
-    on_reaped: Optional[Callable[[], None]] = None,
+    receiver: multiprocessing.connection.Connection, process: multiprocessing.Process
 ) -> tuple[bool, Any]:
     """
     Waits for the sandboxed process to send its result or to exit, then reaps it.
@@ -230,8 +227,6 @@ def _receive_result(
         read_error = f"{type(e).__name__}: {e}"
     finally:
         process.join()
-        if on_reaped is not None:
-            on_reaped()
     result = None
     if payload is not None:
         try:
@@ -249,22 +244,6 @@ def is_sandbox_supported() -> bool:
     return "fork" in multiprocessing.get_all_start_methods()
 
 
-async def _terminate_process(
-    process: multiprocessing.Process,
-    reaped: asyncio.Event,
-) -> None:
-    process.terminate()
-    try:
-        await asyncio.wait_for(reaped.wait(), _TERMINATE_GRACE_SECONDS)
-    except asyncio.TimeoutError:
-        process.kill()
-        await reaped.wait()
-    except asyncio.CancelledError:
-        process.kill()
-        await reaped.wait()
-        raise
-
-
 async def run_in_sandbox_async(
     func: Callable[..., Any], params: dict[str, Any]
 ) -> tuple[bool, Any]:
@@ -274,10 +253,10 @@ async def run_in_sandbox_async(
     The function is executed with a timeout and resource limits for CPU and memory.
     The function's result, or a description of the failure, is returned.
 
-    On a timeout or cancellation, the process is terminated and the thread reading its result
-    finishes once the process is gone. Known limitation: if the process dies partway
-    through sending its result while another process forked from this one still holds
-    the sending end of the pipe, that thread stays blocked until the other process exits.
+    On a timeout the process is terminated, and on a cancellation it is killed. The thread
+    reading its result finishes once the process is gone. Known limitation: if the process
+    dies partway through sending its result while another process forked from this one still
+    holds the sending end of the pipe, that thread stays blocked until the other process exits.
 
     Parameters:
         func: The callable to execute.
@@ -303,23 +282,17 @@ async def run_in_sandbox_async(
     sender.close()
 
     loop = asyncio.get_event_loop()
-    reaped = asyncio.Event()
-
-    def _notify_reaped() -> None:
-        if not loop.is_closed():
-            try:
-                loop.call_soon_threadsafe(reaped.set)
-            except RuntimeError:
-                pass
-
-    receive_future = loop.run_in_executor(None, _receive_result, receiver, p, _notify_reaped)
     try:
-        return await asyncio.wait_for(asyncio.shield(receive_future), timeout)
+        return await asyncio.wait_for(
+            loop.run_in_executor(None, _receive_result, receiver, p), timeout
+        )
     except asyncio.TimeoutError:
-        await _terminate_process(p, reaped)
+        p.terminate()
+        await loop.run_in_executor(None, p.join)
         return False, TIMEOUT_ERROR_MESSAGE
     except asyncio.CancelledError:
-        await _terminate_process(p, reaped)
+        p.kill()
+        await loop.run_in_executor(None, p.join)
         raise
 
 

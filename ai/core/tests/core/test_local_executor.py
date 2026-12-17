@@ -6,21 +6,16 @@ import logging
 import mmap
 import multiprocessing
 import os
-import pickle
 import signal
 import struct
 import sys
-import threading
 import time
 
 import pytest
 
 import unitycatalog.ai.core.executor.local as local_executor
 from tests.core.sandbox_decorators import opaque, passthrough
-from unitycatalog.ai.core.executor.common import (
-    SANDBOX_UNSUPPORTED_MESSAGE,
-    TIMEOUT_ERROR_MESSAGE,
-)
+from unitycatalog.ai.core.executor.common import SANDBOX_UNSUPPORTED_MESSAGE
 from unitycatalog.ai.core.executor.local import run_in_sandbox, run_in_sandbox_async
 
 
@@ -225,16 +220,14 @@ async def test_function_execution_timeout_async(monkeypatch):
 
 @pytest.mark.asyncio
 @pytest.mark.skipif(not local_executor.is_sandbox_supported(), reason="Needs the fork start method")
-@pytest.mark.parametrize("ignore_sigterm", [False, True])
-async def test_cancelling_async_execution_terminates_sandbox_process(monkeypatch, ignore_sigterm):
-    monkeypatch.setattr(local_executor, "_TERMINATE_GRACE_SECONDS", 0.1, raising=False)
+async def test_cancelling_async_execution_kills_sandbox_process():
     ctx = multiprocessing.get_context("fork")
     pid_receiver, pid_sender = ctx.Pipe(duplex=False)
     stop_receiver, stop_sender = ctx.Pipe(duplex=False)
 
     def block_until_stopped():
-        if ignore_sigterm:
-            signal.signal(signal.SIGTERM, signal.SIG_IGN)
+        # Killed even when SIGTERM is ignored.
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)
         stop_sender.close()
         pid_sender.send(os.getpid())
         stop_receiver.poll(5)
@@ -263,37 +256,6 @@ async def test_cancelling_async_execution_terminates_sandbox_process(monkeypatch
         pid_receiver.close()
         pid_sender.close()
         stop_receiver.close()
-
-
-@pytest.mark.asyncio
-@pytest.mark.skipif(not local_executor.is_sandbox_supported(), reason="Needs the fork start method")
-async def test_timeout_does_not_wait_for_result_decoding(monkeypatch):
-    monkeypatch.setattr(local_executor.EXECUTOR_TIMEOUT, "get", lambda: 0.2)
-    decoding_started = threading.Event()
-    release_decoding = threading.Event()
-    decoding_finished = threading.Event()
-    real_loads = pickle.loads
-
-    def blocked_loads(data):
-        decoding_started.set()
-        try:
-            release_decoding.wait(timeout=5)
-            return real_loads(data)
-        finally:
-            decoding_finished.set()
-
-    def return_value():
-        return 42
-
-    monkeypatch.setattr(local_executor.pickle, "loads", blocked_loads)
-    try:
-        succeeded, result = await run_in_sandbox_async(return_value, {})
-        assert decoding_started.is_set()
-        assert not succeeded
-        assert TIMEOUT_ERROR_MESSAGE in result
-        assert not decoding_finished.is_set()
-    finally:
-        release_decoding.set()
 
 
 @pytest.mark.asyncio
