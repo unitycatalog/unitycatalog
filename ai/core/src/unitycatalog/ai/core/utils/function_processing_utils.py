@@ -10,7 +10,7 @@ import re
 from dataclasses import dataclass
 from hashlib import md5
 from io import StringIO
-from typing import Annotated, Any, Callable, Dict, List, Optional, Tuple, Union
+from typing import Annotated, Any, Callable, Dict, List, Optional, Set, Tuple, Union
 
 from pydantic import BaseModel, BeforeValidator, Field, PlainSerializer, create_model
 from pydantic_core import to_jsonable_python
@@ -38,18 +38,20 @@ _logger = logging.getLogger(__name__)
 FIELD_ALIAS_CONFIG = {"serialize_by_alias": True}
 
 
-def pydantic_field_name(name: str, names: List[str]) -> str:
+def pydantic_field_name(name: str, used: Set[str]) -> str:
     """
     Returns the pydantic field name for the parameter or STRUCT field `name`, which is its alias.
     Pydantic rejects names that start with an underscore and names of `BaseModel` members such
     as `model_dump`, and reads `model_config` as the model's configuration, so those fields get
-    another name that is not in `names`.
+    another name. The name is not in `used`, and it is added to `used`, so that two names do not
+    share a field.
     """
     if not name.startswith("_") and not (name.startswith("model_") and hasattr(BaseModel, name)):
         return name
     field_name = f"field_{name.lstrip('_')}"
-    while field_name in names or hasattr(BaseModel, field_name):
+    while field_name in used or hasattr(BaseModel, field_name):
         field_name += "_"
+    used.add(field_name)
     return field_name
 
 
@@ -120,7 +122,7 @@ def uc_type_json_to_pydantic_type(
             pydantic_type = Dict[str, value_type]
         elif type_ == "struct":
             fields = {}
-            names = [field["name"] for field in uc_type_json["fields"]]
+            names = {field["name"] for field in uc_type_json["fields"]}
             for field in uc_type_json["fields"]:
                 field_pydantic_type = uc_type_json_to_pydantic_type(field["type"])
                 strict = strict and field_pydantic_type.strict
@@ -325,7 +327,7 @@ def generate_function_input_params_schema(
     if param_infos is None:
         raise ValueError("Function input parameters are None.")
     fields = {}
-    names = [param_info.name for param_info in param_infos]
+    names = {param_info.name for param_info in param_infos}
     for param_info in param_infos:
         pydantic_field = param_info_to_pydantic_type(param_info, strict=strict)
         strict = strict and pydantic_field.strict

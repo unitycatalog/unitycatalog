@@ -355,7 +355,7 @@ class UCFunctionToolkit(BaseModel):
         if param_infos is None:
             raise ValueError("Function input parameters are None.")
 
-        names = [param_info.name for param_info in param_infos]
+        names = {param_info.name for param_info in param_infos}
         for param_info in param_infos:
             pydantic_field = param_info_to_pydantic_type(
                 _gemini_param_info(param_info), strict=strict
