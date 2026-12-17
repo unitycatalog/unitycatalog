@@ -27,7 +27,10 @@ def _inline_schema_refs(schema: Dict[str, Any]) -> Dict[str, Any]:
     if not defs:
         return deepcopy(schema)
 
-    def inline(node: Dict[str, Any]) -> Dict[str, Any]:
+    def inline(node: Any) -> Any:
+        # A boolean schema, such as "additionalProperties": true for a MAP of VARIANT values.
+        if not isinstance(node, dict):
+            return node
         result: Dict[str, Any] = {}
         for keyword, value in node.items():
             if keyword == "properties":

@@ -5,11 +5,15 @@ import static io.unitycatalog.server.model.SecurableType.CREDENTIAL;
 import static io.unitycatalog.server.model.SecurableType.EXTERNAL_LOCATION;
 import static io.unitycatalog.server.model.SecurableType.FUNCTION;
 import static io.unitycatalog.server.model.SecurableType.METASTORE;
+import static io.unitycatalog.server.model.SecurableType.RECIPIENT;
 import static io.unitycatalog.server.model.SecurableType.REGISTERED_MODEL;
 import static io.unitycatalog.server.model.SecurableType.SCHEMA;
+import static io.unitycatalog.server.model.SecurableType.SHARE;
 import static io.unitycatalog.server.model.SecurableType.TABLE;
 import static io.unitycatalog.server.model.SecurableType.VOLUME;
 
+import io.opensharing.recipient.RecipientStore;
+import io.opensharing.share.ShareStore;
 import io.unitycatalog.server.model.CatalogInfo;
 import io.unitycatalog.server.model.FunctionInfo;
 import io.unitycatalog.server.model.RegisteredModelInfo;
@@ -28,11 +32,14 @@ import io.unitycatalog.server.persist.SchemaRepository;
 import io.unitycatalog.server.persist.TableRepository;
 import io.unitycatalog.server.persist.VolumeRepository;
 import io.unitycatalog.server.persist.utils.ExternalLocationUtils;
+import io.unitycatalog.server.service.sharing.HibernateTransactions;
 import io.unitycatalog.server.utils.NormalizedURL;
+import io.unitycatalog.server.utils.ValidationUtils;
 import java.util.HashMap;
 import java.util.Map;
 import java.util.UUID;
 import org.apache.commons.lang3.tuple.Pair;
+import org.hibernate.SessionFactory;
 
 /**
  * Maps resource identifiers to internal UUIDs for authorization purposes.
@@ -65,6 +72,7 @@ import org.apache.commons.lang3.tuple.Pair;
  *   <li>REGISTERED_MODEL - ML model within a schema
  *   <li>EXTERNAL_LOCATION - External storage location
  *   <li>CREDENTIAL - Cloud storage credential
+ *   <li>SHARE, RECIPIENT - OpenSharing shares and recipients
  * </ul>
  *
  * <h2>Input Formats</h2>
@@ -125,6 +133,7 @@ public class KeyMapper {
   private final MetastoreRepository metastoreRepository;
   private final ExternalLocationRepository externalLocationRepository;
   private final CredentialRepository credentialRepository;
+  private final SessionFactory sessionFactory;
 
   public KeyMapper(Repositories repositories) {
     this.externalLocationUtils = repositories.getExternalLocationUtils();
@@ -137,6 +146,7 @@ public class KeyMapper {
     this.metastoreRepository = repositories.getMetastoreRepository();
     this.externalLocationRepository = repositories.getExternalLocationRepository();
     this.credentialRepository = repositories.getCredentialRepository();
+    this.sessionFactory = repositories.getSessionFactory();
   }
 
   public Map<SecurableType, UUID> mapResourceKeys(Map<SecurableType, Object> resourceKeys) {
@@ -166,7 +176,9 @@ public class KeyMapper {
     if (!resourceKeys.containsKey(CATALOG)
         && !resourceKeys.containsKey(SCHEMA)
         && resourceKeys.containsKey(TABLE)) {
-      String fullName = (String) resourceKeys.get(TABLE);
+      // A request body can leave the key out or null; reject it before any lookup.
+      String fullName =
+          ValidationUtils.checkNotEmpty((String) resourceKeys.get(TABLE), "Table ID is required.");
       // If the full name contains a dot, we assume it's a full name, otherwise we assume it's an id
       boolean isTableName = fullName.contains(".");
 
@@ -213,7 +225,10 @@ public class KeyMapper {
     if (!resourceKeys.containsKey(CATALOG)
         && !resourceKeys.containsKey(SCHEMA)
         && resourceKeys.containsKey(VOLUME)) {
-      String fullName = (String) resourceKeys.get(VOLUME);
+      // A request body can leave the key out or null; reject it before any lookup.
+      String fullName =
+          ValidationUtils.checkNotEmpty(
+              (String) resourceKeys.get(VOLUME), "Volume ID is required.");
       // If the full name contains a dot, we assume it's a full name, otherwise we assume it's an id
       VolumeInfo volume =
           (fullName.contains("."))
@@ -352,6 +367,21 @@ public class KeyMapper {
         String credentialId = credentialRepository.getCredential(name).getId();
         resourceIds.put(CREDENTIAL, UUID.fromString(credentialId));
       }
+    }
+
+    // Shares and recipients are referenced by name. A null key is one that an extractor found none
+    // for. Only the provider API of embedded OpenSharing has such keys, so nothing here reads
+    // OpenSharing's tables unless it is enabled, and a missing one's OpenSharing not-found error
+    // reaches that API's own exception handler.
+    if (resourceKeys.get(SHARE) instanceof String name) {
+      resourceIds.put(
+          SHARE,
+          new ShareStore(new HibernateTransactions(sessionFactory)).getOrThrow(name).getId());
+    }
+    if (resourceKeys.get(RECIPIENT) instanceof String name) {
+      resourceIds.put(
+          RECIPIENT,
+          new RecipientStore(new HibernateTransactions(sessionFactory)).getOrThrow(name).getId());
     }
 
     return resourceIds;
