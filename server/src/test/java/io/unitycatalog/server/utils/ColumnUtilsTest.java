@@ -13,8 +13,10 @@ import io.unitycatalog.server.delta.model.DeltaStructFieldMetadata;
 import io.unitycatalog.server.delta.model.DeltaStructType;
 import io.unitycatalog.server.delta.serde.DeltaDataTypeModule;
 import io.unitycatalog.server.exception.BaseException;
+import io.unitycatalog.server.exception.ErrorCode;
 import io.unitycatalog.server.model.ColumnInfo;
 import io.unitycatalog.server.model.ColumnTypeName;
+import io.unitycatalog.server.model.DataSourceFormat;
 import java.util.ArrayList;
 import java.util.List;
 import org.junit.jupiter.api.Test;
@@ -192,6 +194,26 @@ public class ColumnUtilsTest {
     assertThatThrownBy(() -> ColumnUtils.toStructField(col("bad", null)))
         .isInstanceOf(IllegalStateException.class)
         .hasMessageContaining("null/empty typeJson");
+  }
+
+  @Test
+  public void testJsonNullTypeJson() {
+    for (String typeJson : List.of("null", "  null  ")) {
+      assertThatThrownBy(() -> ColumnUtils.toStructField(col("bad", typeJson)))
+          .as("toStructField(%s)", typeJson)
+          .isInstanceOf(IllegalStateException.class)
+          .hasMessage("Column bad has typeJson null, expected a JSON object");
+      for (DataSourceFormat format : List.of(DataSourceFormat.DELTA, DataSourceFormat.PARQUET)) {
+        assertThatThrownBy(() -> ColumnUtils.validateTypeJson(col("bad", typeJson), format))
+            .as("validateTypeJson(%s, %s)", typeJson, format)
+            .isInstanceOfSatisfying(
+                BaseException.class,
+                e -> {
+                  assertThat(e.getErrorCode()).isEqualTo(ErrorCode.INVALID_ARGUMENT);
+                  assertThat(e.getMessage()).contains("bad");
+                });
+      }
+    }
   }
 
   @Test
