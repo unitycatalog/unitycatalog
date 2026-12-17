@@ -15,6 +15,7 @@ import static org.mockito.Mockito.verify;
 import com.zaxxer.hikari.HikariDataSource;
 import io.unitycatalog.server.persist.model.Privileges;
 import io.unitycatalog.server.persist.utils.HibernateConfigurator;
+import io.unitycatalog.server.persist.utils.TransactionManager;
 import io.unitycatalog.server.testdatabase.TempDatabase;
 import io.unitycatalog.server.testdatabase.TestDatabase;
 import io.unitycatalog.server.utils.ServerProperties;
@@ -27,12 +28,14 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.Properties;
 import java.util.UUID;
 import java.util.concurrent.Callable;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import org.apache.logging.log4j.Level;
@@ -349,6 +352,42 @@ public class JCasbinAuthorizerTest {
                     .setParameter("resource", resource.toString())
                     .getResultList());
     assertThat(storedPrivileges).containsExactlyInAnyOrder("OWNER", "SELECT");
+  }
+
+  /**
+   * The reload after an ownership change loads the new owner, also when the reload of another
+   * change ran while this one committed.
+   */
+  @Test
+  void reloadLoadsTheOwnerChangeCommittedBeforeIt() throws Exception {
+    SessionFactory sessionFactory = hibernateConfigurator.getSessionFactory();
+    Callable<Void> ownerChanges =
+        () -> {
+          UUID resource = UUID.randomUUID();
+          for (int change = 0; change < 1000; change++) {
+            UUID owner = UUID.randomUUID();
+            // At READ COMMITTED, as ownership changes run, MySQL takes no gap locks here.
+            TransactionManager.executeWithTransaction(
+                sessionFactory,
+                session -> JCasbinAuthorizer.replaceOwner(session, resource, owner),
+                "Failed to change the owner",
+                /* readOnly= */ false,
+                Optional.of(Connection.TRANSACTION_READ_COMMITTED));
+            authenticator.reloadAuthorizations();
+            assertThat(authenticator.authorize(owner, SCHEMA, resource, Privileges.OWNER))
+                .as("change %s", change)
+                .isTrue();
+          }
+          return null;
+        };
+    ExecutorService requests = Executors.newFixedThreadPool(2);
+    try {
+      for (Future<Void> request : requests.invokeAll(List.of(ownerChanges, ownerChanges))) {
+        request.get();
+      }
+    } finally {
+      requests.shutdownNow();
+    }
   }
 
   @Test
