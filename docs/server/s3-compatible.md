@@ -79,7 +79,8 @@ read. If step 5 does not pass, keep this version and its previous keys. The Helm
 every previous key that a stored secret may still use: the commands below add to the list rather than replace it.
 To rotate:
 
-1. Generate a new key: `(umask 077; openssl rand -base64 32 > uc-credential-encryption.new.key)`.
+1. Finish step 6 of any earlier rotation first, so that its new key is not overwritten. Generate a new key:
+   `(umask 077; set -o noclobber; openssl rand -base64 32 > uc-credential-encryption.new.key)`.
 2. If more than one server instance shares the database, first add the new key to the previous keys on every
    instance and restart them all, so each one can read secrets stored with it:
 
@@ -114,7 +115,12 @@ To rotate:
 
 Each previous key must be 32 bytes encoded in base64, and previous keys without a current key stop the server at
 startup. A secret encrypted with a key the server has neither as current nor previous fails with an error that names
-that key's id.
+that key's id. After restoring a database backup taken before step 5, add the archived key with that id to the
+previous keys and restart, which re-encrypts its values. To print the id of each key file:
+
+```sh
+for f in uc-credential-encryption*.key; do echo "$f $(openssl base64 -d -in "$f" | openssl dgst -sha256 -r | cut -c1-8)"; done
+```
 
 # Create a storage credential
 
