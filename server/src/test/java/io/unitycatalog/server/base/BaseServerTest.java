@@ -2,8 +2,10 @@ package io.unitycatalog.server.base;
 
 import com.linecorp.armeria.server.ServerPortBindException;
 import io.unitycatalog.server.UnityCatalogServer;
+import io.unitycatalog.server.persist.dao.StagingTableDAO;
 import io.unitycatalog.server.persist.utils.FileOperations;
 import io.unitycatalog.server.persist.utils.HibernateConfigurator;
+import io.unitycatalog.server.persist.utils.TransactionManager;
 import io.unitycatalog.server.security.SecurityConfiguration;
 import io.unitycatalog.server.service.credential.CloudCredentialVendor;
 import io.unitycatalog.server.testdatabase.TempDatabase;
@@ -134,7 +136,10 @@ public abstract class BaseServerTest {
       setUpProperties();
       ServerProperties initServerProperties = new ServerProperties(serverProperties);
       setUpCredentialOperations(initServerProperties);
-      hibernateConfigurator = testDatabase.hibernateConfigurator();
+      hibernateConfigurator =
+          initServerProperties.isOpenSharingEnabled()
+              ? testDatabase.openSharingHibernateConfigurator()
+              : testDatabase.hibernateConfigurator();
       copySigningKeys(configurationFolder);
       startServerOnFreePorts(initServerProperties);
     }
@@ -221,6 +226,23 @@ public abstract class BaseServerTest {
       // Null out so tearDown is idempotent if a subclass @AfterEach also invokes it.
       unityCatalogServer = null;
     }
+  }
+
+  /** Points a staging row at a schema that does not exist, so it outlives its schema's delete. */
+  protected void orphanStagingTable(String stagingTableId) {
+    TransactionManager.executeWithTransaction(
+        hibernateConfigurator.getSessionFactory(),
+        session -> {
+          TestDatabase.setColumn(
+              session,
+              StagingTableDAO.class,
+              UUID.fromString(stagingTableId),
+              "schemaId",
+              UUID.randomUUID());
+          return null;
+        },
+        "Failed to orphan staging table",
+        /* readOnly= */ false);
   }
 
   /** Races {@code operation} against an uncommitted write; see {@link TestDatabase}. */

@@ -5,6 +5,7 @@ import static java.sql.Connection.TRANSACTION_REPEATABLE_READ;
 import io.unitycatalog.server.exception.BaseException;
 import io.unitycatalog.server.exception.ErrorCode;
 import io.unitycatalog.server.exception.TransactionRollbackException;
+import io.unitycatalog.server.model.ColumnInfo;
 import io.unitycatalog.server.model.ColumnInfos;
 import io.unitycatalog.server.model.DataSourceFormat;
 import io.unitycatalog.server.model.DeltaCommit;
@@ -667,7 +668,9 @@ public class DeltaCommitRepository {
     uniformFields.ifPresent(
         uf ->
             DeltaUniformUtils.requireMetadataLocationSubpath(
-                uf.metadataLocation(), NormalizedURL.from(dao.getUrl())));
+                uf.metadataLocation(),
+                NormalizedURL.from(dao.getUrl()),
+                DeltaUniformUtils.FieldNames.DELTA_REST));
     if (newestCommits.isEmpty()) {
       // Same per-field commit-info check as the UC REST validateCommit path.
       commitInfoOpt.ifPresent(DeltaCommitRepository::validateCommitInfo);
@@ -1420,7 +1423,15 @@ public class DeltaCommitRepository {
               metadata.getProperties().getProperties(), commit.getTableId());
         }
         if (hasSchema) {
-          metadata.getSchema().getColumns().forEach(ColumnUtils::validateRequiredFields);
+          List<ColumnInfo> columns = metadata.getSchema().getColumns();
+          for (int i = 0; i < columns.size(); i++) {
+            try {
+              ColumnUtils.validateRequiredFields(columns.get(i));
+            } catch (BaseException e) {
+              throw new BaseException(
+                  e.getErrorCode(), "metadata.schema.columns[" + i + "]: " + e.getMessage(), e);
+            }
+          }
         }
       }
     } else {
@@ -1540,7 +1551,9 @@ public class DeltaCommitRepository {
         commit.getTableUri(),
         tableInfoDAO.getUrl());
     uniformFields.ifPresent(
-        uf -> DeltaUniformUtils.requireMetadataLocationSubpath(uf.metadataLocation(), tableUri));
+        uf ->
+            DeltaUniformUtils.requireMetadataLocationSubpath(
+                uf.metadataLocation(), tableUri, DeltaUniformUtils.FieldNames.UC_REST));
     // validateCommit has already rejected a uniform block on a request without a commit.
     if (commit.getCommitInfo() != null) {
       validateUniformMetadataPresence(session, commit, tableInfoDAO);
