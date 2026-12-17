@@ -287,11 +287,12 @@ re-read, so changing its role or external ID changes the cache lookup on the nex
 per-bucket configuration (any cloud), the cache lookup uses the location and privileges.
 
 For AWS storage credentials, UC includes the stored external ID in both the cache key and the
-`AssumeRole` request. Updating the IAM role on a UC storage credential generates a new external ID,
-even when the role ARN is unchanged. The next request uses the new binding and cannot reuse
-credentials cached under the previous external ID. Ensure the AWS role's trust policy allows the
-newly returned external ID before requesting new credentials. Temporary credentials already vended
-under the previous external ID stay valid until they expire. See [AWS credential setup](aws.md) for
+`AssumeRole` request. Updating a UC storage credential to a different IAM role ARN generates a new
+external ID, while an update that repeats the stored role ARN keeps the stored one. After a new
+external ID, the next request uses the new binding and cannot reuse credentials cached under the
+previous external ID. Ensure the AWS role's trust policy allows the newly returned external ID
+before requesting new credentials. Temporary credentials already vended under the previous external
+ID stay valid until they expire. See [AWS credential setup](aws.md) for
 configuring the external ID in the role's trust policy.
 
 The cache is controlled by these keys:
