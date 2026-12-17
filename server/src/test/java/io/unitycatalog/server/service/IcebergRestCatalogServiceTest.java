@@ -996,6 +996,27 @@ public class IcebergRestCatalogServiceTest {
   }
 
   @Test
+  public void stagedCreateCommitOfAManagedTableChecksItsStagingTableBeforeWritingMetadata() {
+    String stagingLocation = "s3://bucket/__unitystorage/tables/" + UUID.randomUUID();
+    BaseException stagedElsewhere =
+        new BaseException(ErrorCode.INVALID_ARGUMENT, "staged elsewhere");
+    when(stagingTableRepository.requireOwnedStagingTable(
+            "cat", "ns", "tbl", NormalizedURL.from(stagingLocation)))
+        .thenThrow(stagedElsewhere);
+    TableMetadata staged =
+        TableMetadata.newTableMetadata(
+            SCHEMA, PartitionSpec.unpartitioned(), stagingLocation, Map.of());
+    UpdateTableRequest commit =
+        new UpdateTableRequest(
+            List.of(new UpdateRequirement.AssertTableDoesNotExist()), staged.changes());
+
+    assertThatThrownBy(() -> service.updateTable("cat", "ns", "tbl", commit))
+        .isSameAs(stagedElsewhere);
+    verify(metadataService, never()).writeTableMetadata(any(), any(), any());
+    verify(tableRepository, never()).createTableForIceberg(any(), any());
+  }
+
+  @Test
   public void loadTableOfStoredMetadataIcebergRejectsIsAServerError() {
     when(tableRepository.getIcebergTableState("cat", "ns", "tbl"))
         .thenReturn(
