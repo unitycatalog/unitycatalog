@@ -1243,6 +1243,88 @@ public class IcebergRestCatalogTest extends BaseServerTest {
     }
   }
 
+  @Test
+  public void testStagedCreateCommittedAsAnotherTableIsRejected() throws ApiException, IOException {
+    createCatalogAndNamespace();
+    schemaOperations.createSchema(
+        new CreateSchema().catalogName(TestUtils.CATALOG_NAME).name(TestUtils.SCHEMA_NAME2));
+    Schema schema = new Schema(Types.NestedField.required(1, "id", Types.LongType.get()));
+    TableMetadata staged =
+        icebergClient
+            .createTable(
+                TestUtils.CATALOG_NAME,
+                TestUtils.SCHEMA_NAME,
+                CreateTableRequest.builder()
+                    .withName(TestUtils.TABLE_NAME)
+                    .withSchema(schema)
+                    .stageCreate()
+                    .build())
+            .tableMetadata();
+    UpdateTableRequest commit =
+        new UpdateTableRequest(
+            List.of(new UpdateRequirement.AssertTableDoesNotExist()),
+            List.of(
+                new MetadataUpdate.AssignUUID(staged.uuid()),
+                new MetadataUpdate.UpgradeFormatVersion(staged.formatVersion()),
+                new MetadataUpdate.AddSchema(staged.schema()),
+                new MetadataUpdate.SetCurrentSchema(-1),
+                new MetadataUpdate.AddPartitionSpec(staged.spec()),
+                new MetadataUpdate.SetDefaultPartitionSpec(-1),
+                new MetadataUpdate.AddSortOrder(staged.sortOrder()),
+                new MetadataUpdate.SetDefaultSortOrder(-1),
+                new MetadataUpdate.SetLocation(staged.location())));
+
+    // The pre-check rejects a commit under another schema or name before metadata is written.
+    for (List<String> schemaAndName :
+        List.of(
+            List.of(TestUtils.SCHEMA_NAME2, TestUtils.TABLE_NAME),
+            List.of(TestUtils.SCHEMA_NAME, "other_table"))) {
+      TestUtils.assertIcebergApiException(
+          () ->
+              icebergClient.updateTable(
+                  TestUtils.CATALOG_NAME, schemaAndName.get(0), schemaAndName.get(1), commit),
+          400,
+          BadRequestException.class,
+          "was created for a different catalog, schema or table name");
+      TestUtils.assertIcebergApiException(
+          () ->
+              icebergClient.loadTable(
+                  TestUtils.CATALOG_NAME, schemaAndName.get(0), schemaAndName.get(1)),
+          404);
+    }
+    StagingTableDAO stagingTable = getStagingTableByLocation(staged.location());
+    assertThat(stagingTable.isStageCommitted()).isFalse();
+
+    // A legacy staging row without a schema id is rejected the same way, not with a 500.
+    hibernateConfigurator
+        .getSessionFactory()
+        .inTransaction(
+            session -> session.get(StagingTableDAO.class, stagingTable.getId()).setSchemaId(null));
+    TestUtils.assertIcebergApiException(
+        () ->
+            icebergClient.updateTable(
+                TestUtils.CATALOG_NAME, TestUtils.SCHEMA_NAME, TestUtils.TABLE_NAME, commit),
+        400,
+        BadRequestException.class,
+        "was created for a different catalog, schema or table name");
+    hibernateConfigurator
+        .getSessionFactory()
+        .inTransaction(
+            session ->
+                session
+                    .get(StagingTableDAO.class, stagingTable.getId())
+                    .setSchemaId(stagingTable.getSchemaId()));
+
+    // The staging table can still be committed as the table it was staged for.
+    assertThat(
+            icebergClient
+                .updateTable(
+                    TestUtils.CATALOG_NAME, TestUtils.SCHEMA_NAME, TestUtils.TABLE_NAME, commit)
+                .tableMetadata()
+                .uuid())
+        .isEqualTo(staged.uuid());
+  }
+
   @Override
   protected void setUpProperties() {
     super.setUpProperties();
