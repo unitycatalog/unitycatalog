@@ -1286,7 +1286,9 @@ public final class DeltaUpdateTableMapper {
   }
 
   private static void applySetTableComment(TableInfoDAO dao, DeltaSetTableCommentUpdate update) {
-    ValidationUtils.checkNotNull(update.getComment(), "set-table-comment requires a comment.");
+    ValidationUtils.checkNotNull(
+        update.getComment(),
+        "set-table-comment requires a comment; send an empty string to clear it.");
     dao.setComment(update.getComment());
   }
 
@@ -1349,7 +1351,9 @@ public final class DeltaUpdateTableMapper {
       commitOpt = Optional.of(commit);
       uniformFields = DeltaUniformUtils.getUniformFields(addCommit.getUniform());
       uniformFields.ifPresent(
-          f -> DeltaUniformUtils.requireConvertedDeltaVersionEquals(f, commit.getVersion()));
+          f ->
+              DeltaUniformUtils.requireConvertedDeltaVersionEquals(
+                  f, commit.getVersion(), DeltaUniformUtils.FieldNames.DELTA_REST));
       DeltaUniformUtils.validateConsistency(properties.asMap(), uniformFields.isPresent());
       // For MANAGED tables, a metadata-changing add-commit advances the snapshot bookkeeping
       // properties. UC is the authoritative commit coordinator, so the client doesn't need to

@@ -1,16 +1,26 @@
 #!/usr/bin/env python3
+"""Sets the version of every AI package in ai/ to the given Python version.
+
+Usage: update-ai-versions.py <version> | --check-version <version>
+
+Updates, for each package, `version` in pyproject.toml, `VERSION` in version.py and the editable
+package entries in uv.lock. Also sets the `unitycatalog-ai` bound in each integration, the
+`unitycatalog-client` requirement in ai/core/pyproject.toml and the `unitycatalog-client` entry in
+each uv.lock to the same version, with the next minor version as the upper bound. All edits are
+validated before any file is written. `--check-version` only validates the version format.
+"""
 
 import re
 import sys
 from pathlib import Path
 
 
-def replace_once(path, pattern, replacement):
-    text = path.read_text()
+def replace_once(path, text, pattern, replacement):
+    """Returns text with the one match of pattern replaced, without writing anything."""
     updated, count = re.subn(pattern, replacement, text, flags=re.MULTILINE)
     if count != 1:
         raise ValueError(f"Expected one match in {path}, found {count}")
-    path.write_text(updated)
+    return updated
 
 
 def parse_version(version):
@@ -33,31 +43,40 @@ def main(version):
         *sorted(p.parent for p in (ai_dir / "integrations").glob("*/pyproject.toml")),
     ]
 
+    # Compute every edit first, so a failure leaves the checkout untouched.
+    edits = {}
     for package in packages:
         pyproject = package / "pyproject.toml"
         text = pyproject.read_text()
         name = re.search(r'^name = "([^"]+)"$', text, re.MULTILINE).group(1)
-        replace_once(pyproject, r'^version = "[^"]+"$', f'version = "{version}"')
+        text = replace_once(pyproject, text, r'^version = "[^"]+"$', f'version = "{version}"')
+        dependency = "unitycatalog-client" if package.name == "core" else "unitycatalog-ai"
+        text, count = re.subn(
+            rf"({dependency}(?:\[[^]]+\])?)>=[^,\"]+,\s*<[^\"]+",
+            lambda m: f"{m[1]}>={version},<{upper_bound}",
+            text,
+        )
+        if count == 0:
+            raise ValueError(f"No {dependency} dependency in {pyproject}")
+        edits[pyproject] = text
         version_file = package / "src" / "unitycatalog" / "ai" / package.name / "version.py"
-        replace_once(version_file, r'^VERSION = "[^"]+"$', f'VERSION = "{version}"')
-        if package.name != "core":
-            text = pyproject.read_text()
-            text, count = re.subn(
-                r"(unitycatalog-ai(?:\[[^]]+\])?)>=[^,\"]+,\s*<[^\"]+",
-                lambda m: f"{m[1]}>={version},<{upper_bound}",
-                text,
-            )
-            if count == 0:
-                raise ValueError(f"No unitycatalog-ai dependency in {pyproject}")
-            pyproject.write_text(text)
-        # Only the editable project versions change; the dependency resolution stays the same.
+        edits[version_file] = replace_once(
+            version_file, version_file.read_text(), r'^VERSION = "[^"]+"$', f'VERSION = "{version}"'
+        )
+        # Local project versions change without changing the dependency resolution.
         lock = package / "uv.lock"
-        for locked_name in {name, "unitycatalog-ai"}:
-            replace_once(
+        text = lock.read_text()
+        for locked_name in {name, "unitycatalog-ai", "unitycatalog-client"}:
+            text = replace_once(
                 lock,
+                text,
                 rf'(^name = "{re.escape(locked_name)}"\nversion = ")[^"]+("$)',
                 rf"\g<1>{version}\g<2>",
             )
+        edits[lock] = text
+
+    for path, text in edits.items():
+        path.write_text(text)
 
 
 if __name__ == "__main__":

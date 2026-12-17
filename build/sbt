@@ -97,7 +97,7 @@ export SBT_OPTS="${SBT_OPTS:-} -Dsbt.override.build.repos=true -Dsbt.repository.
 . "$(dirname "$(realpath "$0")")"/sbt-launch-lib.bash
 
 
-declare -r noshare_opts="-Dsbt.global.base=project/.sbtboot -Dsbt.boot.directory=project/.boot -Dsbt.ivy.home=project/.ivy"
+declare -ra noshare_opts=("-Dsbt.global.base=project/.sbtboot" "-Dsbt.boot.directory=project/.boot" "-Dsbt.ivy.home=project/.ivy")
 declare -r sbt_opts_file=".sbtopts"
 declare -r etc_sbt_opts_file="/etc/sbt/sbtopts"
 
@@ -146,10 +146,11 @@ EOM
 }
 
 process_my_args () {
+  local opt
   while [[ $# -gt 0 ]]; do
     case "$1" in
      -no-colors) addJava "-Dsbt.log.noformat=true" && shift ;;
-      -no-share) addJava "$noshare_opts" && shift ;;
+      -no-share) for opt in "${noshare_opts[@]}"; do addJava "$opt"; done && shift ;;
      -no-global) addJava "-Dsbt.global.base=$(pwd)/project/.sbtboot" && shift ;;
       -sbt-boot) require_arg path "$1" "$2" && addJava "-Dsbt.boot.directory=$2" && shift 2 ;;
        -sbt-dir) require_arg path "$1" "$2" && addJava "-Dsbt.global.base=$2" && shift 2 ;;

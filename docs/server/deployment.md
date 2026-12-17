@@ -60,8 +60,8 @@ in [Upgrading the database schema](upgrades.md).
 - The UC server can be configured by modifying the files in `etc/conf/`. This includes properties related to logging,
     server environment and the s3 configuration. Set secrets, including the database password, in environment
     variables instead; keeping them in these files is deprecated (see [Secrets](./configuration.md#secrets)).
-- Setting the server environment to `dev` will use properties located in `etc/conf/hibernate.properties` to configure
-    the backend database whereas `test` will spin up an in-memory database.
+- For database selection in `dev`, `prod`, and `test`, see
+    [`server.env`](configuration.md#configuration).
 - The `etc/data/` directory contains the data files that are used by the UC server. This includes the tables and volumes
     that are created.
 - If you configure local storage, the server reads and writes it with its own identity; see
