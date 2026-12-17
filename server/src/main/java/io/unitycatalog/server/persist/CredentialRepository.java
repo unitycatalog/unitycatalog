@@ -294,7 +294,8 @@ public class CredentialRepository {
                   + " those stored with a previous key stay as they are until the next start, so"
                   + " keep {}",
               REENCRYPT_ATTEMPTS,
-              ServerProperties.Property.CREDENTIAL_ENCRYPTION_PREVIOUS_KEYS.getKey());
+              ServerProperties.Property.CREDENTIAL_ENCRYPTION_PREVIOUS_KEYS.getKey(),
+              e);
           return 0;
         }
         LOGGER.warn(

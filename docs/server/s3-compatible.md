@@ -95,8 +95,8 @@ than replace it. To rotate:
 4. Once no instance runs with the old key as its current key, restart any one instance again with the same two
    variables. An instance still on the old key may have stored a secret with it during the rollout; this restart
    re-encrypts it. If it logs that it could not lock the stored values, restart it again.
-5. Remove the old key from `UC_SERVER_CREDENTIAL_ENCRYPTION_PREVIOUS_KEYS`, restart every instance, and check that
-   none logs an unreadable secret.
+5. Remove the old key, and the new key added in step 2, from `UC_SERVER_CREDENTIAL_ENCRYPTION_PREVIOUS_KEYS`,
+   restart every instance, and check that none logs an unreadable secret.
 6. Make the new key the one the next rotation starts from. Archive the old key under a name of its own, and keep it
    as long as any database backup taken before step 5 is kept, since such a backup holds secrets encrypted with it:
 

@@ -58,6 +58,7 @@ import java.util.function.Consumer;
 import java.util.stream.Collectors;
 import org.assertj.core.api.ThrowableAssert.ThrowingCallable;
 import org.hibernate.Session;
+import org.hibernate.Transaction;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -488,19 +489,34 @@ class CredentialRepositoryTest {
     assertThat(storedCredentials()).isEqualTo(before);
   }
 
+  /** Creates credential "s3" with its secret stored with {@code key}, and returns its id. */
+  private UUID createS3CompatibleWithKey(String key) {
+    return UUID.fromString(
+        repositoryWithKey(Optional.of(key))
+            .addCredential(
+                new CreateCredentialRequest()
+                    .name("s3")
+                    .purpose(CredentialPurpose.STORAGE)
+                    .s3CompatibleAccessKey(s3Compatible("value")))
+            .getId());
+  }
+
+  /** A repository whose transactions give up waiting for a row lock after 500 ms. */
+  private CredentialRepository repositoryWithLockTimeout(CredentialSecretStore store) {
+    return new CredentialRepository(
+        repositories,
+        testDatabase
+            .openHibernateConfigurator(testDatabase.hibernatePropertiesWithLockTimeout(500))
+            .getSessionFactory(),
+        new ServerProperties(new Properties()),
+        store);
+  }
+
   @Test
   void testStartupReencryptionRetriesWhileAnotherServerHoldsTheLock() throws Exception {
     String oldKey = TestUtils.CREDENTIAL_ENCRYPTION_KEY;
     String newKey = Base64.getEncoder().encodeToString(new byte[32]);
-    UUID id =
-        UUID.fromString(
-            repositoryWithKey(Optional.of(oldKey))
-                .addCredential(
-                    new CreateCredentialRequest()
-                        .name("s3")
-                        .purpose(CredentialPurpose.STORAGE)
-                        .s3CompatibleAccessKey(s3Compatible("value")))
-                .getId());
+    UUID id = createS3CompatibleWithKey(oldKey);
     // The listed row is checked once per attempt before its lock is taken, so a second check means
     // the first attempt gave up waiting for the lock.
     AtomicInteger checks = new AtomicInteger();
@@ -515,14 +531,7 @@ class CredentialRepositoryTest {
             return super.isOutdated(storedValue);
           }
         };
-    CredentialRepository rotated =
-        new CredentialRepository(
-            repositories,
-            testDatabase
-                .openHibernateConfigurator(testDatabase.hibernatePropertiesWithLockTimeout(500))
-                .getSessionFactory(),
-            new ServerProperties(new Properties()),
-            store);
+    CredentialRepository rotated = repositoryWithLockTimeout(store);
 
     // Another server holds the row's lock past the first attempt's lock timeout.
     int reencrypted =
@@ -539,6 +548,26 @@ class CredentialRepositoryTest {
                   .getS3SecretAccessKey(new EncryptedCredentialSecretStore(Optional.of(newKey))))
           .isEqualTo("value");
     }
+  }
+
+  @Test
+  void testStartupContinuesWhenTheLockIsHeldThroughEveryAttempt() {
+    String oldKey = TestUtils.CREDENTIAL_ENCRYPTION_KEY;
+    UUID id = createS3CompatibleWithKey(oldKey);
+    Map<String, String> before = storedCredentials();
+    CredentialRepository rotated =
+        repositoryWithLockTimeout(
+            new EncryptedCredentialSecretStore(
+                Optional.of(Base64.getEncoder().encodeToString(new byte[32])), List.of(oldKey)));
+
+    // The value stays readable with the previous key, for a later start to re-encrypt.
+    try (Session held = testDatabase.sessionFactory().openSession()) {
+      Transaction transaction = held.beginTransaction();
+      held.find(CredentialDAO.class, id, LockModeType.PESSIMISTIC_WRITE);
+      assertThat(rotated.reencryptOutdatedSecrets()).isZero();
+      transaction.rollback();
+    }
+    assertThat(storedCredentials()).isEqualTo(before);
   }
 
   @Test
