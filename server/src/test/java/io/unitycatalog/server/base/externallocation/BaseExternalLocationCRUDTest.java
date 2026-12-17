@@ -1503,4 +1503,20 @@ public abstract class BaseExternalLocationCRUDTest extends BaseCRUDTest {
         "Failed to create test cleanup task",
         /* readOnly= */ false);
   }
+
+  /** Renaming an external location to its current name is not a conflict, as for tables. */
+  @Test
+  public void testRenameExternalLocationToItsCurrentName() throws ApiException {
+    ExternalLocationInfo created = create(EXTERNAL_LOCATION_NAME, testUrl());
+
+    ExternalLocationInfo updated =
+        externalLocationOperations.updateExternalLocation(
+            EXTERNAL_LOCATION_NAME,
+            new UpdateExternalLocation()
+                .newName(EXTERNAL_LOCATION_NAME)
+                .comment(TestUtils.COMMENT));
+    assertThat(updated.getId()).isEqualTo(created.getId());
+    assertThat(updated.getName()).isEqualTo(EXTERNAL_LOCATION_NAME);
+    assertThat(updated.getComment()).isEqualTo(TestUtils.COMMENT);
+  }
 }

@@ -377,7 +377,9 @@ public class ExternalLocationRepository {
           }
 
           // Update fields if provided
-          if (updateExternalLocation.getNewName() != null) {
+          // Renaming to the current name changes nothing, as for tables.
+          if (updateExternalLocation.getNewName() != null
+              && !updateExternalLocation.getNewName().equals(name)) {
             ValidationUtils.validateSqlObjectName(updateExternalLocation.getNewName());
             if (getExternalLocationDAO(session, updateExternalLocation.getNewName()) != null) {
               throw new BaseException(

@@ -169,9 +169,12 @@ public class CatalogRepository {
 
   public CatalogInfo updateCatalog(
       String name, UpdateCatalog updateCatalog, Runnable beforeCommit) {
-    if (updateCatalog.getNewName() != null) {
-      ValidationUtils.validateSqlObjectName(updateCatalog.getNewName());
+    String newName = updateCatalog.getNewName();
+    if (newName != null) {
+      ValidationUtils.validateSqlObjectName(newName);
     }
+    // Renaming to the current name changes nothing, as for tables.
+    boolean isRename = newName != null && !newName.equals(name);
     String callerId = IdentityUtils.findPrincipalEmailAddress();
 
     return TransactionManager.executeWithTransaction(
@@ -184,7 +187,7 @@ public class CatalogRepository {
                     .getOwnershipRepository()
                     .updateOwner(session, catalogInfoDAO, updateCatalog.getOwner(), beforeCommit));
           }
-          if (updateCatalog.getNewName() == null
+          if (!isRename
               && updateCatalog.getOwner() == null
               && updateCatalog.getComment() == null
               && (updateCatalog.getProperties() == null
@@ -197,15 +200,12 @@ public class CatalogRepository {
                 Constants.CATALOG,
                 session);
           }
-          if (updateCatalog.getNewName() != null
-              && RepositoryUtils.getCatalogDaoOpt(session, updateCatalog.getNewName())
-                  .isPresent()) {
+          if (isRename && RepositoryUtils.getCatalogDaoOpt(session, newName).isPresent()) {
             throw new BaseException(
-                ErrorCode.CATALOG_ALREADY_EXISTS,
-                "Catalog already exists: " + updateCatalog.getNewName());
+                ErrorCode.CATALOG_ALREADY_EXISTS, "Catalog already exists: " + newName);
           }
-          if (updateCatalog.getNewName() != null) {
-            catalogInfoDAO.setName(updateCatalog.getNewName());
+          if (isRename) {
+            catalogInfoDAO.setName(newName);
           }
           if (updateCatalog.getComment() != null) {
             catalogInfoDAO.setComment(updateCatalog.getComment());
