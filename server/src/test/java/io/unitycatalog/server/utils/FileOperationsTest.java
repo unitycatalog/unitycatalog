@@ -23,7 +23,9 @@ import io.unitycatalog.server.exception.BaseException;
 import io.unitycatalog.server.exception.ErrorCode;
 import io.unitycatalog.server.model.AwsCredentials;
 import io.unitycatalog.server.model.AzureUserDelegationSAS;
+import io.unitycatalog.server.model.ExternalLocationSettings;
 import io.unitycatalog.server.model.GcpOauthToken;
+import io.unitycatalog.server.model.S3CompatibleSettings;
 import io.unitycatalog.server.model.TemporaryCredentials;
 import io.unitycatalog.server.persist.utils.ExternalLocationUtils;
 import io.unitycatalog.server.persist.utils.FileOperations;
@@ -41,6 +43,7 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.Properties;
 import java.util.UUID;
+import java.util.function.Consumer;
 import java.util.function.Supplier;
 import java.util.stream.Collectors;
 import java.util.stream.StreamSupport;
@@ -64,6 +67,8 @@ import org.apache.iceberg.io.ResolvingFileIO;
 import org.apache.iceberg.io.SupportsPrefixOperations;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.ArgumentCaptor;
 import org.mockito.MockedConstruction;
 import software.amazon.awssdk.awscore.exception.AwsErrorDetails;
@@ -267,34 +272,9 @@ public class FileOperationsTest {
         // This overload builds config for the server's own FileIO, which has no catalog URI to
         // resolve a refresh endpoint against.
         .doesNotContainKey(AwsClientProperties.REFRESH_CREDENTIALS_ENDPOINT)
+        // AWS S3: the SDK resolves the endpoint and addressing style itself.
         .doesNotContainKey(S3FileIOProperties.ENDPOINT)
         .doesNotContainKey(S3FileIOProperties.PATH_STYLE_ACCESS);
-  }
-
-  @Test
-  public void testGetFileIOConfigS3HonorsEndpoint() {
-    Properties props = new Properties();
-    props.setProperty("s3.bucketPath.0", "s3://my-bucket");
-    props.setProperty("s3.region.0", "us-west-2");
-    props.setProperty("s3.awsRoleArn.0", "arn:aws:iam::123456789012:role/test");
-    props.setProperty("s3.endpoint.0", "http://localhost:8333");
-    StorageCredentialVendor vendor = mock(StorageCredentialVendor.class);
-    when(vendor.vendCredential(any(), any()))
-        .thenReturn(
-            new TemporaryCredentials()
-                .awsTempCredentials(
-                    new AwsCredentials()
-                        .accessKeyId("AKIA")
-                        .secretAccessKey("secret")
-                        .sessionToken("token")));
-    FileOperations fileOps = new FileOperationsImpl(vendor, new ServerProperties(props));
-
-    Map<String, String> config =
-        fileOps.getFileIOConfig(NormalizedURL.from("s3://my-bucket/table"));
-
-    assertThat(config)
-        .containsEntry(S3FileIOProperties.ENDPOINT, "http://localhost:8333")
-        .containsEntry(S3FileIOProperties.PATH_STYLE_ACCESS, "true");
   }
 
   @Test
@@ -425,7 +405,10 @@ public class FileOperationsTest {
     when(vendor.vendCredential(any(), any(), any()))
         .thenReturn(
             new TemporaryCredentials()
-                .azureUserDelegationSas(new AzureUserDelegationSAS().sasToken("sas-token")));
+                .azureUserDelegationSas(new AzureUserDelegationSAS().sasToken("sas-token")),
+            new TemporaryCredentials()
+                .azureUserDelegationSas(new AzureUserDelegationSAS().sasToken("sas-token"))
+                .expirationTime(12345L));
     FileOperations fileOps = new FileOperationsImpl(vendor, new ServerProperties(new Properties()));
 
     Map<String, String> config =
@@ -437,6 +420,18 @@ public class FileOperationsTest {
             AzureProperties.ADLS_SAS_TOKEN_PREFIX + "myaccount.dfs.core.windows.net", "sas-token")
         .doesNotContainKey(
             AzureProperties.ADLS_SAS_TOKEN_EXPIRES_AT_MS_PREFIX + "myaccount.dfs.core.windows.net");
+
+    // Preserve original host case and include expiration timestamp when present.
+    Map<String, String> mixedCaseConfig =
+        fileOps.getFileIOConfig(
+            NormalizedURL.from("abfss://container@myaccount.dfs.CORE.WINDOWS.NET/table"));
+
+    assertThat(mixedCaseConfig)
+        .containsEntry(
+            AzureProperties.ADLS_SAS_TOKEN_PREFIX + "myaccount.dfs.CORE.WINDOWS.NET", "sas-token")
+        .containsEntry(
+            AzureProperties.ADLS_SAS_TOKEN_EXPIRES_AT_MS_PREFIX + "myaccount.dfs.CORE.WINDOWS.NET",
+            "12345");
   }
 
   @Test
@@ -644,6 +639,76 @@ public class FileOperationsTest {
     verify(vendor, never()).vendCredential(any(), any(), any());
   }
 
+  @org.junit.jupiter.params.ParameterizedTest
+  @org.junit.jupiter.params.provider.ValueSource(
+      strings = {
+        "s3://bucket",
+        "gs://bucket",
+        "abfs://c@a.dfs.core.windows.net",
+        "abfss://c@a.dfs.core.windows.net"
+      })
+  public void registeredCloudCleanupChecksBoundaryBeforeCredentials(String base) {
+    StorageCredentialVendor vendor = mock(StorageCredentialVendor.class);
+    FileOperations operations =
+        new FileOperationsImpl(vendor, new ServerProperties(new Properties()));
+    NormalizedURL location = NormalizedURL.from(base + "/table");
+    for (NormalizedURL boundary :
+        new NormalizedURL[] {
+          null,
+          location,
+          NormalizedURL.from(base + "/sibling"),
+          NormalizedURL.from(base + "/table/child")
+        }) {
+      assertThatThrownBy(
+              () ->
+                  operations.getRegisteredCleanupFileIO(
+                      location, boundary, RESOURCE_ID, CooperativeDeadline.NO_DEADLINE))
+          .isInstanceOfSatisfying(
+              BaseException.class,
+              e -> assertThat(e.getErrorCode()).isEqualTo(ErrorCode.FAILED_PRECONDITION));
+    }
+    org.mockito.Mockito.verifyNoInteractions(vendor);
+  }
+
+  @Test
+  public void registeredLocalCleanupRequiresItsContainingBoundary() throws Exception {
+    StorageCredentialVendor vendor = mock(StorageCredentialVendor.class);
+    FileOperations operations =
+        new FileOperationsImpl(vendor, new ServerProperties(new Properties()));
+    Path boundary = Files.createDirectory(rootBase.resolve("boundary"));
+    Path table = Files.createDirectories(boundary.resolve("adopted"));
+    Path data = Files.writeString(table.resolve("data.txt"), "data");
+    Path retained = Files.writeString(boundary.resolve("keep.txt"), "keep");
+    NormalizedURL location = NormalizedURL.from(table.toUri());
+    for (NormalizedURL invalid :
+        new NormalizedURL[] {
+          null,
+          location,
+          NormalizedURL.from(rootBase.resolve("sibling").toUri()),
+          NormalizedURL.from(table.resolve("child").toUri())
+        }) {
+      assertThatThrownBy(
+              () ->
+                  operations.getRegisteredCleanupFileIO(
+                      location, invalid, RESOURCE_ID, CooperativeDeadline.NO_DEADLINE))
+          .isInstanceOfSatisfying(
+              BaseException.class,
+              e -> assertThat(e.getErrorCode()).isEqualTo(ErrorCode.FAILED_PRECONDITION))
+          .hasMessage("Registered cleanup requires its original storage boundary.");
+    }
+    try (SupportsPrefixOperations cleanup =
+        operations.getRegisteredCleanupFileIO(
+            location,
+            NormalizedURL.from(boundary.toUri()),
+            RESOURCE_ID,
+            CooperativeDeadline.NO_DEADLINE)) {
+      cleanup.deletePrefix(location + "/");
+    }
+    assertThat(data).doesNotExist();
+    assertThat(retained).hasContent("keep");
+    verify(vendor, never()).vendCredential(any(), any(), any());
+  }
+
   @Test
   @SuppressWarnings("unchecked")
   public void testGetCleanupFileIOForAdlsUsesFreshCredentials() {
@@ -711,6 +776,7 @@ public class FileOperationsTest {
     S3ClientBuilder builder = mock(S3ClientBuilder.class);
     when(builder.credentialsProvider(any())).thenReturn(builder);
     when(builder.region(any())).thenReturn(builder);
+    when(builder.overrideConfiguration(any(Consumer.class))).thenReturn(builder);
     when(builder.build()).thenReturn(mockS3);
     return new FileOperationsImpl(
         awsCredentialVendor(), new ServerProperties(new Properties()), () -> builder);
@@ -730,18 +796,41 @@ public class FileOperationsTest {
 
   @Test
   public void testGetFileIOConfigS3DiscoversRegionWhenNotConfigured() {
-    S3Client s3 = mock(S3Client.class);
-    when(s3.headBucket(any(HeadBucketRequest.class)))
-        .thenReturn(HeadBucketResponse.builder().bucketRegion("eu-central-1").build());
-    FileOperations fileOps = fileOpsWithDiscoveryClient(s3);
+    // Also for valid bucket names that are not valid host names, such as data.2024 or my_bucket.
+    for (String bucket : List.of("my-bucket", "data.2024", "my_bucket")) {
+      S3Client s3 = mock(S3Client.class);
+      when(s3.headBucket(any(HeadBucketRequest.class)))
+          .thenReturn(HeadBucketResponse.builder().bucketRegion("eu-central-1").build());
+      FileOperations fileOps = fileOpsWithDiscoveryClient(s3);
 
-    Map<String, String> config =
-        fileOps.getFileIOConfig(NormalizedURL.from("s3://my-bucket/table"));
+      Map<String, String> config =
+          fileOps.getFileIOConfig(NormalizedURL.from("s3://" + bucket + "/table"));
 
-    assertThat(config).containsEntry(AwsClientProperties.CLIENT_REGION, "eu-central-1");
-    ArgumentCaptor<HeadBucketRequest> request = ArgumentCaptor.forClass(HeadBucketRequest.class);
-    verify(s3).headBucket(request.capture());
-    assertThat(request.getValue().bucket()).isEqualTo("my-bucket");
+      assertThat(config)
+          .as(bucket)
+          .containsEntry(AwsClientProperties.CLIENT_REGION, "eu-central-1");
+      ArgumentCaptor<HeadBucketRequest> request = ArgumentCaptor.forClass(HeadBucketRequest.class);
+      verify(s3).headBucket(request.capture());
+      assertThat(request.getValue().bucket()).as(bucket).isEqualTo(bucket);
+    }
+  }
+
+  @Test
+  public void testGetFileIOConfigS3RefusesAnInvalidBucketWithoutDiscovery() {
+    // Checked on the URL as written: the storage base would decode %62ucket into bucket.
+    for (String location : List.of("s3://%62ucket/t", "s3://*/t", "s3://user@bucket/t")) {
+      S3Client s3 = mock(S3Client.class);
+      FileOperations fileOps = fileOpsWithDiscoveryClient(s3);
+      NormalizedURL url = NormalizedURL.from(location);
+
+      assertThatThrownBy(() -> fileOps.getFileIOConfig(url))
+          .as(location)
+          .isInstanceOfSatisfying(
+              BaseException.class,
+              e -> assertThat(e.getErrorCode()).isEqualTo(ErrorCode.INVALID_ARGUMENT))
+          .hasMessageContaining(url.toString());
+      verify(s3, never()).headBucket(any(HeadBucketRequest.class));
+    }
   }
 
   @Test
@@ -776,7 +865,108 @@ public class FileOperationsTest {
         fileOps.getFileIOConfig(NormalizedURL.from("s3://my-bucket/table"));
 
     assertThat(config).containsEntry(AwsClientProperties.CLIENT_REGION, "us-west-2");
+    // The bucket is checked as written, so an escape does not reach the configured region.
+    NormalizedURL escaped = NormalizedURL.from("s3://%6Dy-bucket/table");
+    assertThatThrownBy(() -> fileOps.getFileIOConfig(escaped))
+        .isInstanceOfSatisfying(
+            BaseException.class,
+            e -> assertThat(e.getErrorCode()).isEqualTo(ErrorCode.INVALID_ARGUMENT));
     verify(supplier, never()).get();
+  }
+
+  @ParameterizedTest
+  @ValueSource(booleans = {true, false})
+  public void testGetFileIOConfigS3CompatibleEndpointSkipsDiscovery(boolean isPathStyleAccess) {
+    // The bucket is not on AWS, so asking AWS for its region would be wrong.
+    StorageCredentialVendor vendor = mock(StorageCredentialVendor.class);
+    when(vendor.vendCredential(any(), any(), any()))
+        .thenReturn(
+            new TemporaryCredentials()
+                .awsTempCredentials(
+                    new AwsCredentials()
+                        .accessKeyId("key-id-1")
+                        .secretAccessKey("key-value-1")
+                        .sessionToken("session-1"))
+                .externalLocationSettings(compatSettings(isPathStyleAccess)));
+    @SuppressWarnings("unchecked")
+    Supplier<S3ClientBuilder> supplier = mock(Supplier.class);
+    FileOperations fileOps =
+        new FileOperationsImpl(vendor, new ServerProperties(new Properties()), supplier);
+
+    Map<String, String> config =
+        fileOps.getFileIOConfig(NormalizedURL.from("s3://compat-bucket/table"));
+
+    // The region and addressing style are vended along with the endpoint.
+    assertThat(config)
+        .containsEntry(S3FileIOProperties.ENDPOINT, "http://storage.example.com:9000")
+        .containsEntry(S3FileIOProperties.PATH_STYLE_ACCESS, String.valueOf(isPathStyleAccess))
+        .containsEntry(AwsClientProperties.CLIENT_REGION, "eu-test-1");
+    verify(supplier, never()).get();
+  }
+
+  @Test
+  public void testGetFileIOConfigStaticKeyHasNoRefreshEndpoint() {
+    // A vended key pair has a lifetime but no session token. Iceberg's refreshing provider requires
+    // a session token, so the client gets neither the lifetime nor the refresh endpoint and keeps
+    // the key pair it was handed.
+    StorageCredentialVendor vendor = mock(StorageCredentialVendor.class);
+    when(vendor.vendCredential(any(), any(), any()))
+        .thenReturn(
+            new TemporaryCredentials()
+                .awsTempCredentials(
+                    new AwsCredentials().accessKeyId("key-id-1").secretAccessKey("key-value-1"))
+                .externalLocationSettings(compatSettings(/* isPathStyleAccess= */ true))
+                .expirationTime(System.currentTimeMillis() + 3_600_000L));
+    FileOperations fileOps =
+        new FileOperationsImpl(
+            vendor, new ServerProperties(new Properties()), mock(Supplier.class));
+
+    Map<String, String> config =
+        fileOps.getFileIOConfig(
+            NormalizedURL.from("s3://compat-bucket/table"),
+            CredentialContext.READ_ONLY,
+            Optional.of("v1/catalogs/c/namespaces/n/tables/t/credentials"));
+
+    assertThat(config)
+        .containsEntry(S3FileIOProperties.ACCESS_KEY_ID, "key-id-1")
+        .doesNotContainKeys(
+            S3FileIOProperties.SESSION_TOKEN,
+            S3FileIOProperties.SESSION_TOKEN_EXPIRES_AT_MS,
+            AwsClientProperties.REFRESH_CREDENTIALS_ENDPOINT);
+  }
+
+  /** The settings of an external location on S3-compatible storage, as a vend carries them. */
+  private static ExternalLocationSettings compatSettings(boolean isPathStyleAccess) {
+    return new ExternalLocationSettings()
+        .s3Compatible(
+            new S3CompatibleSettings()
+                .endpoint("http://storage.example.com:9000")
+                .region("eu-test-1")
+                .pathStyleAccess(isPathStyleAccess));
+  }
+
+  @Test
+  public void testGetFileIOConfigS3EndpointOnlyCarriesNoKeys() {
+    // A credential that does not vend keys returns only the location's settings (endpoint,
+    // region, path style); the client uses its own keys.
+    StorageCredentialVendor vendor = mock(StorageCredentialVendor.class);
+    when(vendor.vendCredential(any(), any(), any()))
+        .thenReturn(
+            new TemporaryCredentials()
+                .externalLocationSettings(compatSettings(/* isPathStyleAccess= */ true)));
+    FileOperations fileOps =
+        new FileOperationsImpl(
+            vendor, new ServerProperties(new Properties()), mock(Supplier.class));
+
+    Map<String, String> config =
+        fileOps.getFileIOConfig(NormalizedURL.from("s3://compat-bucket/table"));
+
+    assertThat(config)
+        .containsEntry(S3FileIOProperties.ENDPOINT, "http://storage.example.com:9000")
+        .doesNotContainKeys(
+            S3FileIOProperties.ACCESS_KEY_ID,
+            S3FileIOProperties.SECRET_ACCESS_KEY,
+            S3FileIOProperties.SESSION_TOKEN);
   }
 
   @Test

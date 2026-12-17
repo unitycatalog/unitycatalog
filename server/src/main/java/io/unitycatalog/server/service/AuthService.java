@@ -1,5 +1,7 @@
 package io.unitycatalog.server.service;
 
+import static io.unitycatalog.server.security.SecurityContext.Issuers.INTERNAL;
+
 import com.auth0.jwt.JWT;
 import com.auth0.jwt.JWTVerifier;
 import com.auth0.jwt.exceptions.JWTDecodeException;
@@ -35,16 +37,19 @@ import io.unitycatalog.server.exception.ErrorCode;
 import io.unitycatalog.server.exception.GlobalExceptionHandler;
 import io.unitycatalog.server.exception.OAuthInvalidRequestException;
 import io.unitycatalog.server.persist.Repositories;
+import io.unitycatalog.server.persist.TokenRevocationRepository;
+import io.unitycatalog.server.security.JwtClaim;
+import io.unitycatalog.server.security.JwtTokenType;
 import io.unitycatalog.server.security.SecurityContext;
 import io.unitycatalog.server.utils.JwksOperations;
 import io.unitycatalog.server.utils.ServerProperties;
 import java.lang.reflect.ParameterizedType;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
-import java.util.stream.Collectors;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -56,6 +61,7 @@ public class AuthService implements RegisteredService {
   private final SecurityContext securityContext;
   private final JwksOperations jwksOperations;
   private final ServerProperties serverProperties;
+  private final TokenRevocationRepository tokenRevocationRepository;
 
   private static final String EMPTY_RESPONSE = "{}";
 
@@ -74,6 +80,7 @@ public class AuthService implements RegisteredService {
     this.serverProperties = serverProperties;
     this.tokenExchangeSubjectTokenHandler =
         new TokenExchangeSubjectTokenHandler(repositories.getUserRepository());
+    this.tokenRevocationRepository = repositories.getTokenRevocationRepository();
   }
 
   /**
@@ -122,7 +129,12 @@ public class AuthService implements RegisteredService {
       @Param("ext") Optional<TokenEndpointExtensionType> ext,
       @RequestConverter(ToOAuthTokenExchangeFormConverter.class) OAuthTokenExchangeForm form,
       HttpRequest request) {
-    LOGGER.debug("Got token: {}", form);
+    // Not the whole form: it includes the subject token.
+    LOGGER.debug(
+        "Got token exchange: grant_type={}, requested_token_type={}, subject_token_type={}",
+        form.getGrantType(),
+        form.getRequestedTokenType(),
+        form.getSubjectTokenType());
 
     boolean isCookie = ext.orElse(null) == TokenEndpointExtensionType.COOKIE;
     if (isCookie) {
@@ -160,9 +172,10 @@ public class AuthService implements RegisteredService {
     try {
       decodedJWT = JWT.decode(form.getSubjectToken());
     } catch (JWTDecodeException e) {
-      LOGGER.error("Token rejected: malformed token", e);
+      // The exception message quotes the decoded part of the submitted token, so keep it out.
+      LOGGER.error("Token rejected: malformed token");
       throw new OAuthInvalidRequestException(
-          ErrorCode.UNAUTHENTICATED, "Invalid token: " + e.getMessage(), e);
+          ErrorCode.UNAUTHENTICATED, "Invalid token: malformed JWT");
     }
 
     String issuer = decodedJWT.getIssuer();
@@ -181,10 +194,23 @@ public class AuthService implements RegisteredService {
     try {
       JWTVerifier jwtVerifier = jwksOperations.verifierForIssuerAndKey(issuer, keyId, alg);
       decodedJWT = jwtVerifier.verify(decodedJWT);
+      // This endpoint is not behind the auth decorator, so check revocation here. Otherwise, when
+      // the issuer allowlist includes the internal issuer, a logged-out access token could be
+      // exchanged for a fresh one. Only this server's tokens carry the UUID jti it records; an
+      // external token's jti is not checked.
+      if (INTERNAL.equals(issuer)) {
+        if (tokenRevocationRepository.isRevoked(AuthDecorator.parseJti(decodedJWT))) {
+          throw new OAuthInvalidRequestException(
+              ErrorCode.UNAUTHENTICATED, "Token has been revoked");
+        }
+        // The token may have expired, and its revocation row been purged, during the lookup above,
+        // so check the expiry again. A purged row has expired, so this rejects it.
+        jwtVerifier.verify(decodedJWT);
+      }
     } catch (JWTVerificationException e) {
       LOGGER.error("Token rejected: verification failed", e);
       throw new OAuthInvalidRequestException(
-          ErrorCode.UNAUTHENTICATED, "Token verification failed: " + e.getMessage(), e);
+          ErrorCode.UNAUTHENTICATED, "Token verification failed", e);
     }
 
     validateAudience(decodedJWT);
@@ -240,7 +266,22 @@ public class AuthService implements RegisteredService {
 
   @Post("/logout")
   @AuthorizeExpression("#principal != null")
-  public HttpResponse logout(HttpRequest request) {
+  public HttpResponse logout(ServiceRequestContext ctx, HttpRequest request) {
+    // Revoke the presented access token so it cannot be reused after logout. The auth decorator has
+    // already verified this token and stored the decoded form on the request context. Only ACCESS
+    // tokens represent a login session; the server's SERVICE token (the admin bootstrap credential
+    // in token.txt) is not a session and is shared across callers, so logout leaves it untouched.
+    DecodedJWT decodedJWT = ctx.attr(AuthDecorator.DECODED_JWT_ATTR);
+    if (decodedJWT != null
+        && JwtTokenType.ACCESS
+            .name()
+            .equals(decodedJWT.getClaim(JwtClaim.TOKEN_TYPE.key()).asString())) {
+      // Retain the denylist entry until the token would have expired anyway. A null exp means the
+      // token never expires, so revoke it permanently (cleanup never removes a null-expiry row).
+      tokenRevocationRepository.revoke(
+          AuthDecorator.parseJti(decodedJWT), decodedJWT.getExpiresAt());
+    }
+
     return request.headers().cookies().stream()
         .filter(c -> c.name().equals(AuthDecorator.UC_TOKEN_KEY))
         .findFirst()
@@ -295,12 +336,25 @@ public class AuthService implements RegisteredService {
       if (expectedResultType == OAuthTokenExchangeForm.class
           && contentType != null
           && contentType.belongsTo(MediaType.FORM_DATA)) {
-        Map<String, String> form =
+        Map<String, String> form = new HashMap<>();
+        for (Map.Entry<String, String> param :
             QueryParams.fromQueryString(
-                    request.content(contentType.charset(StandardCharsets.UTF_8)))
-                .stream()
-                .collect(Collectors.toMap(Map.Entry::getKey, Map.Entry::getValue));
-        return mapper.convertValue(form, OAuthTokenExchangeForm.class);
+                request.content(contentType.charset(StandardCharsets.UTF_8)))) {
+          // Neither the key nor the values: the caller chose the key, and the values include the
+          // subject token.
+          if (form.put(param.getKey(), param.getValue()) != null) {
+            throw new OAuthInvalidRequestException(
+                ErrorCode.INVALID_ARGUMENT, "Malformed request body: duplicate form parameter");
+          }
+        }
+        try {
+          return mapper.convertValue(form, OAuthTokenExchangeForm.class);
+        } catch (IllegalArgumentException e) {
+          // The message of the Jackson failure quotes the submitted value and model class names.
+          throw new OAuthInvalidRequestException(
+              ErrorCode.INVALID_ARGUMENT,
+              "Malformed request body: not the structure this endpoint accepts");
+        }
       }
       return RequestConverterFunction.fallthrough();
     }

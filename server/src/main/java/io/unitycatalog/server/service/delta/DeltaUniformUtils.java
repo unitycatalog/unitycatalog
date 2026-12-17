@@ -14,6 +14,7 @@ import io.unitycatalog.server.utils.ServerProperties;
 import io.unitycatalog.server.utils.ValidationUtils;
 import java.net.URI;
 import java.time.Instant;
+import java.time.format.DateTimeParseException;
 import java.util.Map;
 import java.util.Optional;
 
@@ -31,13 +32,55 @@ import java.util.Optional;
  *   <li>{@link #validateCreate} -- create-time atomicity + sequential + subpath check.
  *   <li>{@link #requireBasicShape} -- presence + size, shared by both extractors.
  *   <li>{@link #requireMetadataLocationSubpath} -- subpath rule, shared with the commit-time path.
+ *   <li>{@link FieldNames} -- Delta REST (kebab-case) vs UC REST (snake_case) wire field spellings
+ *       for shared validation messages.
  *   <li>{@link UniformIcebergFields} -- type-safe carrier for the validated fields
  *       (metadata-location, version, timestamp-ms, optional base-version) so no field is normalized
  *       or parsed twice.
  *   <li>{@link #applyToDao} -- writes the triple to the DAO; no-op when absent.
+ *   <li>{@link #clearUnlessIcebergEnabled} -- clears the triple once UniForm-Iceberg is off.
  * </ul>
  */
 public final class DeltaUniformUtils {
+  private static final Instant MIN_CONVERTED_DELTA_TIMESTAMP =
+      Instant.parse("1000-01-01T00:00:00Z");
+  private static final Instant END_CONVERTED_DELTA_TIMESTAMP =
+      Instant.parse("+10000-01-01T00:00:00Z");
+  private static final long MIN_CONVERTED_DELTA_TIMESTAMP_MS =
+      MIN_CONVERTED_DELTA_TIMESTAMP.toEpochMilli();
+  private static final long END_CONVERTED_DELTA_TIMESTAMP_MS =
+      END_CONVERTED_DELTA_TIMESTAMP.toEpochMilli();
+
+  /**
+   * Wire spelling of the UniForm Iceberg fields validated by both REST APIs ({@code
+   * metadata-location}/{@code metadata_location}, {@code converted-delta-version}/{@code
+   * converted_delta_version}, and {@code converted-delta-timestamp}/{@code
+   * converted_delta_timestamp}). Delta REST-only rules (such as {@link #validateCreate}) use Delta
+   * REST kebab-case directly.
+   */
+  public enum FieldNames {
+    /** Kebab-case field names used by the Delta REST API ({@code api/delta.yaml}). */
+    DELTA_REST(
+        "uniform.iceberg.metadata-location",
+        "uniform.iceberg.converted-delta-version",
+        "uniform.iceberg.converted-delta-timestamp"),
+    /** Snake-case field names used by the UC REST commit API ({@code api/all.yaml}). */
+    UC_REST(
+        "uniform.iceberg.metadata_location",
+        "uniform.iceberg.converted_delta_version",
+        "uniform.iceberg.converted_delta_timestamp");
+
+    private final String metadataLocation;
+    private final String convertedDeltaVersion;
+    private final String convertedDeltaTimestamp;
+
+    FieldNames(
+        String metadataLocation, String convertedDeltaVersion, String convertedDeltaTimestamp) {
+      this.metadataLocation = metadataLocation;
+      this.convertedDeltaVersion = convertedDeltaVersion;
+      this.convertedDeltaTimestamp = convertedDeltaTimestamp;
+    }
+  }
 
   private DeltaUniformUtils() {}
 
@@ -51,7 +94,7 @@ public final class DeltaUniformUtils {
   /**
    * UniForm Iceberg fields, normalized once at the request boundary. Callers normalize the
    * metadata-location (using {@link NormalizedURL#from(String)} or {@link NormalizedURL#from(URI)})
-   * and convert the timestamp to epoch ms (parsing the RFC 3339 string once on the commit-side
+   * and convert the timestamp to epoch ms (parsing the ISO 8601 string once on the commit-side
    * path), then assemble this record. After {@link #requireBasicShape} succeeds the first three
    * fields are non-null and the location is within the size bound, so downstream code (subpath
    * check, DAO write) reads them without re-checking. {@code baseConvertedDeltaVersion} is the
@@ -146,7 +189,8 @@ public final class DeltaUniformUtils {
    *
    * <ul>
    *   <li>{@code uniform.iceberg} is not null;
-   *   <li>basic shape (presence + size) via {@link #requireBasicShape}.
+   *   <li>basic shape (presence + size) via {@link #requireBasicShape};
+   *   <li>{@code converted-delta-timestamp} is in epoch milliseconds from year 1000 to 9999.
    * </ul>
    *
    * <p>Create-time-specific rules ({@code converted-delta-version} must be 0 or 1, {@code
@@ -168,7 +212,8 @@ public final class DeltaUniformUtils {
             iceberg.getConvertedDeltaVersion(),
             iceberg.getConvertedDeltaTimestamp(),
             Optional.ofNullable(iceberg.getBaseConvertedDeltaVersion()));
-    requireBasicShape(fields);
+    requireBasicShape(fields, FieldNames.DELTA_REST);
+    requireConvertedDeltaTimestampInRange(fields.convertedDeltaTimestampMs());
     return Optional.of(fields);
   }
 
@@ -180,12 +225,14 @@ public final class DeltaUniformUtils {
    *
    * <ul>
    *   <li>{@code uniform.iceberg} is not null;
+   *   <li>a non-null {@code converted_delta_timestamp} parses as an ISO 8601 instant from year 1000
+   *       to 9999;
    *   <li>basic shape (presence + size) via {@link #requireBasicShape};
-   *   <li>commit-version atomicity: {@code converted-delta-version} must equal {@code
+   *   <li>commit-version atomicity: {@code converted_delta_version} must equal {@code
    *       commit.commitInfo.version} when commit-info is present.
    * </ul>
    *
-   * <p>The metadata-location is normalized exactly once and the RFC 3339 timestamp parsed exactly
+   * <p>The metadata-location is normalized exactly once and the ISO 8601 timestamp parsed exactly
    * once; both are returned in {@link UniformIcebergFields} so the subpath check ({@code
    * DeltaCommitRepository.validateTableForCommit}) and the DAO write ({@link #applyToDao}) reuse
    * them without re-doing the work. Returns {@code Optional.empty()} when no UniForm metadata was
@@ -204,30 +251,90 @@ public final class DeltaUniformUtils {
         new UniformIcebergFields(
             NormalizedURL.from(iceberg.getMetadataLocation()),
             iceberg.getConvertedDeltaVersion(),
-            timestampStr == null ? null : Instant.parse(timestampStr).toEpochMilli(),
+            timestampStr == null ? null : parseConvertedDeltaTimestampMs(timestampStr),
             Optional.ofNullable(iceberg.getBaseConvertedDeltaVersion()));
-    requireBasicShape(fields);
+    requireBasicShape(fields, FieldNames.UC_REST);
     if (commit.getCommitInfo() != null) {
-      requireConvertedDeltaVersionEquals(fields, commit.getCommitInfo().getVersion());
+      requireConvertedDeltaVersionEquals(
+          fields, commit.getCommitInfo().getVersion(), FieldNames.UC_REST);
     }
     return Optional.of(fields);
   }
 
   /**
-   * Pin {@code uniform.iceberg.converted-delta-version == commit.version} -- the commit-time
+   * Parse the commit-time {@code converted_delta_timestamp} into epoch milliseconds.
+   *
+   * <p>The range is the one every supported database can store: MySQL {@code DATETIME} holds years
+   * 1000 to 9999.
+   *
+   * @param timestamp the wire value, an ISO 8601 UTC instant such as {@code
+   *     2025-01-04T03:13:11.423Z}
+   * @return the instant as epoch milliseconds
+   * @throws BaseException with {@link ErrorCode#INVALID_ARGUMENT} when the value does not parse as
+   *     an instant or is outside years 1000 to 9999
+   */
+  private static long parseConvertedDeltaTimestampMs(String timestamp) {
+    Instant instant;
+    try {
+      instant = Instant.parse(timestamp);
+    } catch (DateTimeParseException e) {
+      throw invalidConvertedDeltaTimestamp(timestamp, e);
+    }
+    if (instant.isBefore(MIN_CONVERTED_DELTA_TIMESTAMP)
+        || !instant.isBefore(END_CONVERTED_DELTA_TIMESTAMP)) {
+      throw invalidConvertedDeltaTimestamp(timestamp, null);
+    }
+    return instant.toEpochMilli();
+  }
+
+  private static BaseException invalidConvertedDeltaTimestamp(String timestamp, Throwable cause) {
+    return new BaseException(
+        ErrorCode.INVALID_ARGUMENT,
+        FieldNames.UC_REST.convertedDeltaTimestamp
+            + " must be an ISO 8601 UTC instant from year 1000 to 9999, such as"
+            + " 2025-01-04T03:13:11.423Z, but was '"
+            + timestamp
+            + "'.",
+        cause);
+  }
+
+  /**
+   * Enforce the year 1000 to 9999 bound on the Delta REST epoch-millisecond timestamp so every
+   * supported database can store it (MySQL {@code DATETIME} holds years 1000 to 9999).
+   */
+  private static void requireConvertedDeltaTimestampInRange(long timestampMs) {
+    if (timestampMs < MIN_CONVERTED_DELTA_TIMESTAMP_MS
+        || timestampMs >= END_CONVERTED_DELTA_TIMESTAMP_MS) {
+      throw new BaseException(
+          ErrorCode.INVALID_ARGUMENT,
+          FieldNames.DELTA_REST.convertedDeltaTimestamp
+              + " must be epoch milliseconds from year 1000 to 9999 ("
+              + MIN_CONVERTED_DELTA_TIMESTAMP_MS
+              + " to "
+              + (END_CONVERTED_DELTA_TIMESTAMP_MS - 1)
+              + "), but was "
+              + timestampMs
+              + ".");
+    }
+  }
+
+  /**
+   * Pin the UniForm converted delta version equal to {@code commitVersion} -- the commit-time
    * atomicity rule, shared by the UC REST commit path and the Delta {@code add-commit} path.
    */
   public static void requireConvertedDeltaVersionEquals(
-      UniformIcebergFields fields, long commitVersion) {
+      UniformIcebergFields fields, long commitVersion, FieldNames fieldNames) {
     ValidationUtils.checkArgument(
         fields.convertedDeltaVersion().equals(commitVersion),
-        "uniform.iceberg.converted-delta-version (%d) must equal commit version (%d)",
+        "%s (%d) must equal commit version (%d)",
+        fieldNames.convertedDeltaVersion,
         fields.convertedDeltaVersion(),
         commitVersion);
   }
 
   /**
-   * Run the create-time validations that {@link #getUniformFields(DeltaUniformMetadata)} cannot:
+   * Run the Delta REST create-time validations that {@link #getUniformFields(DeltaUniformMetadata)}
+   * cannot (Delta REST only; all error messages use Delta REST kebab-case field names):
    *
    * <ul>
    *   <li>create-time atomicity: {@code converted-delta-version} is {@code 0} or {@code 1} (V2 or
@@ -258,32 +365,36 @@ public final class DeltaUniformUtils {
         fields.baseConvertedDeltaVersion().isEmpty(),
         "uniform.iceberg.base-converted-delta-version must not be set at create time:"
             + " the table has no prior converted-delta-version for it to reference.");
-    requireMetadataLocationSubpath(fields.metadataLocation(), tableLocation);
+    requireMetadataLocationSubpath(fields.metadataLocation(), tableLocation, FieldNames.DELTA_REST);
   }
 
   /**
    * Validate the basic shape of an Iceberg block (presence + size). Callers extract their wire
    * shape into a {@link UniformIcebergFields} -- normalizing the metadata-location and parsing the
-   * timestamp to epoch ms -- and pass the assembled record here. After this method returns, every
-   * field is non-null and the location is within the size bound, so downstream code (subpath check,
-   * DAO write) can read the record without re-checking. Shared between {@link
-   * #getUniformFields(DeltaUniformMetadata)} (create-time) and {@link
-   * #getUniformFields(DeltaCommit)} (commit-time).
+   * timestamp to epoch ms -- and pass the assembled record here together with {@code fieldNames}
+   * for the endpoint's wire spelling. After this method returns, every field is non-null and the
+   * location is within the size bound, so downstream code (subpath check, DAO write) can read the
+   * record without re-checking. Shared between {@link #getUniformFields(DeltaUniformMetadata)}
+   * (Delta REST) and {@link #getUniformFields(DeltaCommit)} (UC REST).
    */
-  public static void requireBasicShape(UniformIcebergFields fields) {
-    ValidationUtils.checkNotNull(
-        fields.metadataLocation(),
-        "uniform.iceberg.metadata-location is required when uniform is set.");
-    ValidationUtils.checkNotNull(
-        fields.convertedDeltaVersion(),
-        "uniform.iceberg.converted-delta-version is required when uniform is set.");
-    ValidationUtils.checkNotNull(
-        fields.convertedDeltaTimestampMs(),
-        "uniform.iceberg.converted-delta-timestamp is required when uniform is set.");
+  private static void requireBasicShape(UniformIcebergFields fields, FieldNames fieldNames) {
+    ValidationUtils.checkArgument(
+        fields.metadataLocation() != null,
+        "%s is required when uniform is set.",
+        fieldNames.metadataLocation);
+    ValidationUtils.checkArgument(
+        fields.convertedDeltaVersion() != null,
+        "%s is required when uniform is set.",
+        fieldNames.convertedDeltaVersion);
+    ValidationUtils.checkArgument(
+        fields.convertedDeltaTimestampMs() != null,
+        "%s is required when uniform is set.",
+        fieldNames.convertedDeltaTimestamp);
     int locationChars = fields.metadataLocation().toString().length();
     ValidationUtils.checkArgument(
         locationChars <= MAX_METADATA_LOCATION_CHARS,
-        "uniform.iceberg.metadata-location length (%d) exceeds the maximum allowed (%d).",
+        "%s length (%d) exceeds the maximum allowed (%d).",
+        fieldNames.metadataLocation,
         locationChars,
         MAX_METADATA_LOCATION_CHARS);
   }
@@ -295,13 +406,15 @@ public final class DeltaUniformUtils {
    * the Iceberg sidecar metadata to live under the table's storage root so table-level credential
    * vending and lifecycle (delete/rename) cover it -- a path outside the root would be orphaned
    * when the table is dropped. Shared between create-time ({@link #validateCreate}) and commit-time
-   * ({@code DeltaCommitRepository.validateTableForCommit}) call sites.
+   * ({@code DeltaCommitRepository.validateTableForCommit} and {@code
+   * DeltaCommitRepository.applyCommitAndBackfillInSession}) call sites.
    */
   public static void requireMetadataLocationSubpath(
-      NormalizedURL metadataLocation, NormalizedURL tableLocation) {
+      NormalizedURL metadataLocation, NormalizedURL tableLocation, FieldNames fieldNames) {
     ValidationUtils.checkArgument(
         metadataLocation.toString().startsWith(tableLocation.toString() + "/"),
-        "uniform.iceberg.metadata-location ('%s') must be a subpath of the table location ('%s').",
+        "%s ('%s') must be a subpath of the table location ('%s').",
+        fieldNames.metadataLocation,
         metadataLocation,
         tableLocation);
   }
@@ -317,5 +430,19 @@ public final class DeltaUniformUtils {
         f ->
             dao.updateUniformIcebergMetadata(
                 f.metadataLocation(), f.convertedDeltaVersion(), f.convertedDeltaTimestampMs()));
+  }
+
+  /**
+   * Clear the UniForm Iceberg fields on a Delta table's {@link TableInfoDAO} unless {@code
+   * properties}, the table's properties after the request, enable UniForm-Iceberg. Otherwise a
+   * table that turned UniForm off keeps being served at its last converted version through the
+   * Iceberg REST catalog and in the {@code uniform} block of the Delta {@code loadTable}. Callers
+   * must only pass Delta tables: a native Iceberg table keeps its metadata pointer in the same
+   * column.
+   */
+  public static void clearUnlessIcebergEnabled(TableInfoDAO dao, Map<String, String> properties) {
+    if (!isIcebergEnabled(properties)) {
+      dao.clearUniformIcebergMetadata();
+    }
   }
 }

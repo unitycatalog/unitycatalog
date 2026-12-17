@@ -13,13 +13,15 @@ import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
+import io.unitycatalog.server.exception.BaseException;
+import io.unitycatalog.server.exception.ErrorCode;
 import io.unitycatalog.server.observability.UcMetric;
 import io.unitycatalog.server.observability.UcMetricConstants;
 import io.unitycatalog.server.observability.UnityCatalogMetrics;
+import io.unitycatalog.server.persist.CleanupTaskRepository.Claim;
+import io.unitycatalog.server.persist.CleanupTaskRepository.CleanupFailureReport;
 import io.unitycatalog.server.persist.ManagedResourceType;
 import io.unitycatalog.server.persist.StorageCleanupTaskRepository;
-import io.unitycatalog.server.persist.StorageCleanupTaskRepository.Claim;
-import io.unitycatalog.server.persist.StorageCleanupTaskRepository.CleanupFailureReport;
 import io.unitycatalog.server.persist.utils.FileOperations;
 import io.unitycatalog.server.utils.CooperativeDeadline;
 import io.unitycatalog.server.utils.NormalizedURL;
@@ -50,6 +52,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.MethodSource;
 import org.junit.jupiter.params.provider.ValueSource;
+import software.amazon.awssdk.services.sts.model.StsException;
 
 @SuppressWarnings("unchecked")
 class StorageCleanupWorkerTest {
@@ -102,7 +105,13 @@ class StorageCleanupWorkerTest {
         .hasSize(2 * ManagedResourceType.values().length)
         .allSatisfy(counter -> assertThat(counter.count()).isZero())
         .extracting(counter -> counter.getId().getTag(UcMetricConstants.RESOURCE_TYPE))
-        .containsOnly("table", "volume", "registered_model", "model_version", "staging_table");
+        .containsOnly(
+            "table",
+            "registered_table",
+            "volume",
+            "registered_model",
+            "model_version",
+            "staging_table");
   }
 
   @Test
@@ -117,6 +126,68 @@ class StorageCleanupWorkerTest {
 
     assertThat(attempts(UcMetricConstants.SUCCESS, "volume")).isEqualTo(1.0);
     assertThat(attempts(UcMetricConstants.SUCCESS, "table")).isZero();
+  }
+
+  @ParameterizedTest
+  @ValueSource(
+      strings = {
+        "s3://bucket",
+        "gs://bucket",
+        "abfs://c@a.dfs.core.windows.net",
+        "abfss://c@a.dfs.core.windows.net"
+      })
+  void deletesRegisteredTableAtItsOriginalLocation(String base) {
+    NormalizedURL location = NormalizedURL.from(base + "/warehouse/orders");
+    setClaim(ManagedResourceType.REGISTERED_TABLE, location.toString());
+    when(fileOperations.getCleanupFileIO(eq(location), eq(RESOURCE_ID), any())).thenReturn(fileIO);
+    when(fileIO.listPrefix(location + "/")).thenReturn(List.of());
+    assertThat(worker.runOnce()).isTrue();
+    verify(fileIO).deletePrefix(location + "/");
+    verify(taskRepository).finish(RESOURCE_ID, LEASE_TOKEN);
+  }
+
+  @ParameterizedTest
+  @ValueSource(
+      strings = {
+        "s3://bucket",
+        "file:///",
+        "s3://bucket/table?query=1",
+        "s3://bucket/table#fragment"
+      })
+  void rejectsRegisteredTableCleanupAtInvalidRoots(String location) {
+    setClaim(ManagedResourceType.REGISTERED_TABLE, location);
+    assertThat(worker.runOnce()).isTrue();
+    verifyNoInteractions(fileOperations);
+    verify(taskRepository).reportFailure(eq(RESOURCE_ID), eq(LEASE_TOKEN), any());
+  }
+
+  @ParameterizedTest
+  @ValueSource(
+      strings = {
+        "s3://bucket",
+        "gs://bucket",
+        "abfs://c@a.dfs.core.windows.net",
+        "abfss://c@a.dfs.core.windows.net",
+        "file:///warehouse"
+      })
+  void rejectsRegisteredCleanupWithoutContainingBoundary(String base) {
+    String location = base + "/table";
+    for (String boundary : new String[] {null, location, location + "/child", base + "/sibling"}) {
+      when(taskRepository.claim(LEASE_DURATION, INITIAL_DELAY))
+          .thenReturn(
+              Optional.of(
+                  new Claim(
+                      ManagedResourceType.REGISTERED_TABLE,
+                      RESOURCE_ID,
+                      location,
+                      LEASE_TOKEN,
+                      boundary)));
+      assertThat(worker.runOnce()).isTrue();
+    }
+    verifyNoInteractions(fileOperations);
+    verify(taskRepository, org.mockito.Mockito.times(4))
+        .reportFailure(eq(RESOURCE_ID), eq(LEASE_TOKEN), any());
+    verify(taskRepository, never()).finish(any(), any());
   }
 
   @Test
@@ -189,6 +260,20 @@ class StorageCleanupWorkerTest {
     when(fileIO.listPrefix(PREFIX)).thenReturn(List.of(new FileInfo(PREFIX + "remaining", 1, 1)));
     assertThat(worker.runOnce()).isTrue();
     verifyFailure("Storage cleanup failed: IllegalStateException");
+  }
+
+  @Test
+  void recordsTheCauseOfAGeneralError() {
+    // For example a failed AssumeRole while vending the cleanup credentials.
+    doThrow(
+            new BaseException(
+                ErrorCode.INTERNAL,
+                "Failed to vend temporary storage credentials.",
+                StsException.builder().message("secret").build()))
+        .when(fileIO)
+        .deletePrefix(PREFIX);
+    assertThat(worker.runOnce()).isTrue();
+    verifyFailure("Storage cleanup failed: INTERNAL caused by StsException");
   }
 
   @Test
@@ -545,7 +630,16 @@ class StorageCleanupWorkerTest {
 
   private void setClaim(ManagedResourceType type, String location) {
     when(taskRepository.claim(LEASE_DURATION, INITIAL_DELAY))
-        .thenReturn(Optional.of(new Claim(type, RESOURCE_ID, location, LEASE_TOKEN)));
+        .thenReturn(
+            Optional.of(
+                new Claim(
+                    type,
+                    RESOURCE_ID,
+                    location,
+                    LEASE_TOKEN,
+                    type == ManagedResourceType.REGISTERED_TABLE
+                        ? location.substring(0, location.lastIndexOf('/'))
+                        : null)));
   }
 
   private void verifyFailure(String error) {

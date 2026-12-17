@@ -48,6 +48,7 @@ import io.unitycatalog.server.service.RegisteredService;
 import io.unitycatalog.server.service.credential.CredentialContext;
 import io.unitycatalog.server.service.credential.CredentialUse;
 import io.unitycatalog.server.service.credential.StorageCredentialVendor;
+import io.unitycatalog.server.service.credential.StorageLimits;
 import io.unitycatalog.server.utils.NormalizedURL;
 import io.unitycatalog.server.utils.ServerProperties;
 import java.util.List;
@@ -201,7 +202,8 @@ public class DeltaApiService extends AuthorizedService implements RegisteredServ
             new CreateStagingTable()
                 .catalogName(catalog)
                 .schemaName(schema)
-                .name(request.getName()));
+                .name(request.getName()),
+            StorageLimits.Extent.MANAGED_DELTA_TABLE);
     initializeHierarchicalAuthorization(
         staging.getId(), schemaRepository.getSchemaIdOrThrow(catalog, schema).toString());
 
@@ -220,8 +222,8 @@ public class DeltaApiService extends AuthorizedService implements RegisteredServ
    * Create a Delta table. Both MANAGED and EXTERNAL are supported (at feature parity with the UC
    * {@code TableService.createTable}). For MANAGED, the caller must have previously called {@code
    * POST /staging-tables}, written the initial Delta commit at the returned staging location, and
-   * passes that same location back here. For EXTERNAL, the caller supplies any storage location
-   * they have rights on.
+   * passes that same location back here. For EXTERNAL, the caller supplies an authorized location
+   * that meets the storage URL and overlap restrictions.
    *
    * <p>OWNER is the createTable-caller in both branches, matching UC REST {@code
    * TableService.createTable}. EXTERNAL wires it via the {@code

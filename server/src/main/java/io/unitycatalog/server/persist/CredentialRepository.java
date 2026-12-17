@@ -4,19 +4,26 @@ import io.unitycatalog.server.exception.BaseException;
 import io.unitycatalog.server.exception.ErrorCode;
 import io.unitycatalog.server.model.CreateCredentialRequest;
 import io.unitycatalog.server.model.CredentialInfo;
+import io.unitycatalog.server.model.CredentialPurpose;
 import io.unitycatalog.server.model.ListCredentialsResponse;
 import io.unitycatalog.server.model.UpdateCredentialRequest;
 import io.unitycatalog.server.persist.dao.CredentialDAO;
+import io.unitycatalog.server.persist.dao.CredentialDAO.CredentialType;
 import io.unitycatalog.server.persist.dao.ExternalLocationDAO;
+import io.unitycatalog.server.persist.secret.CredentialSecretStore;
 import io.unitycatalog.server.persist.utils.PagedListingHelper;
+import io.unitycatalog.server.persist.utils.RepositoryUtils;
 import io.unitycatalog.server.persist.utils.TransactionManager;
 import io.unitycatalog.server.utils.IdentityUtils;
 import io.unitycatalog.server.utils.ServerProperties;
 import io.unitycatalog.server.utils.ValidationUtils;
+import java.sql.Connection;
 import java.util.ArrayList;
 import java.util.Date;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
+import java.util.TreeMap;
 import java.util.UUID;
 import org.hibernate.Session;
 import org.hibernate.SessionFactory;
@@ -29,20 +36,39 @@ public class CredentialRepository {
   private final Repositories repositories;
   private final SessionFactory sessionFactory;
   private final ServerProperties serverProperties;
+  private final CredentialSecretStore secretStore;
   private static final PagedListingHelper<CredentialDAO> LISTING_HELPER =
       new PagedListingHelper<>(CredentialDAO.class);
 
   public CredentialRepository(
       Repositories repositories, SessionFactory sessionFactory, ServerProperties serverProperties) {
+    this(
+        repositories,
+        sessionFactory,
+        serverProperties,
+        CredentialSecretStore.from(serverProperties));
+  }
+
+  /**
+   * @param secretStore keeps the secret values of credentials
+   */
+  CredentialRepository(
+      Repositories repositories,
+      SessionFactory sessionFactory,
+      ServerProperties serverProperties,
+      CredentialSecretStore secretStore) {
     this.repositories = repositories;
     this.sessionFactory = sessionFactory;
     this.serverProperties = serverProperties;
+    this.secretStore = secretStore;
   }
 
   public CredentialInfo addCredential(CreateCredentialRequest createCredentialRequest) {
     ValidationUtils.validateSqlObjectName(createCredentialRequest.getName());
+    ValidationUtils.checkArgument(
+        createCredentialRequest.getPurpose() != null, "purpose is required.");
     String callerId = IdentityUtils.findPrincipalEmailAddress();
-    CredentialDAO dao = CredentialDAO.from(createCredentialRequest, callerId);
+    CredentialDAO dao = CredentialDAO.from(createCredentialRequest, callerId, secretStore);
     return TransactionManager.executeWithTransaction(
         sessionFactory,
         session -> {
@@ -52,6 +78,7 @@ public class CredentialRepository {
                 "Storage credential already exists: " + createCredentialRequest.getName());
           }
           session.persist(dao);
+          repositories.getOwnershipRepository().initializeOwner(session, dao.getId(), callerId);
           LOGGER.info("Added storage credential: {}", dao.getName());
           return dao.toCredentialInfo(getAwsS3MasterRoleArn());
         },
@@ -74,12 +101,10 @@ public class CredentialRepository {
         /* readOnly= */ true);
   }
 
+  /** Returns null if the credential no longer exists, e.g. after a force delete. */
   protected String getCredentialName(Session session, UUID id) {
     CredentialDAO credentialDAO = session.get(CredentialDAO.class, id);
-    if (credentialDAO == null) {
-      throw new BaseException(ErrorCode.INTERNAL, "Credential not found: " + id);
-    }
-    return credentialDAO.getName();
+    return credentialDAO == null ? null : credentialDAO.getName();
   }
 
   protected CredentialDAO getCredentialDAO(Session session, String name) {
@@ -90,13 +115,33 @@ public class CredentialRepository {
     return query.uniqueResult();
   }
 
+  /**
+   * Reads the credential with a write lock on its row until the transaction ends. A credential
+   * update and an external location change on the same credential both take it before checking the
+   * credential's type against its locations, so one waits for the other and checks its committed
+   * result.
+   *
+   * @return the credential, or null if none has the name
+   */
+  CredentialDAO getCredentialDAOForUpdate(Session session, String name) {
+    return RepositoryUtils.getForUpdateByName(session, CredentialDAO.class, name);
+  }
+
   public ListCredentialsResponse listCredentials(
-      Optional<Integer> maxResults, Optional<String> pageToken) {
+      Optional<CredentialPurpose> purpose,
+      Optional<Integer> maxResults,
+      Optional<String> pageToken) {
     return TransactionManager.executeWithTransaction(
         sessionFactory,
         session -> {
           List<CredentialDAO> daoList =
-              LISTING_HELPER.listEntity(session, maxResults, pageToken, /* parentEntityId= */ null);
+              LISTING_HELPER.listEntity(
+                  session,
+                  maxResults,
+                  pageToken,
+                  /* parentEntityId= */ null,
+                  purpose.map(
+                      p -> root -> session.getCriteriaBuilder().equal(root.get("purpose"), p)));
           String nextPageToken = LISTING_HELPER.getNextPageToken(daoList, maxResults);
           List<CredentialInfo> results = new ArrayList<>();
           for (CredentialDAO dao : daoList) {
@@ -114,14 +159,30 @@ public class CredentialRepository {
   }
 
   public CredentialInfo updateCredential(String name, UpdateCredentialRequest updateCredential) {
-    String callerId = IdentityUtils.findPrincipalEmailAddress();
+    return updateCredential(name, updateCredential, () -> {});
+  }
 
+  public CredentialInfo updateCredential(
+      String name, UpdateCredentialRequest updateCredential, Runnable beforeCommit) {
+    ValidationUtils.checkArgument(
+        updateCredential.getAwsIamRole() == null
+            || updateCredential.getS3CompatibleAccessKey() == null,
+        "Specify only one of aws_iam_role and s3_compatible_access_key.");
+    String callerId = IdentityUtils.findPrincipalEmailAddress();
     return TransactionManager.executeWithTransaction(
         sessionFactory,
         session -> {
-          CredentialDAO existingCredential = getCredentialDAO(session, name);
+          CredentialDAO existingCredential = getCredentialDAOForUpdate(session, name);
           if (existingCredential == null) {
             throw new BaseException(ErrorCode.NOT_FOUND, "Storage credential not found: " + name);
+          }
+
+          if (updateCredential.getOwner() != null) {
+            existingCredential.setOwner(
+                repositories
+                    .getOwnershipRepository()
+                    .updateOwner(
+                        session, existingCredential, updateCredential.getOwner(), beforeCommit));
           }
 
           // Update fields if provided
@@ -134,8 +195,26 @@ public class CredentialRepository {
             }
             existingCredential.setName(updateCredential.getNewName());
           }
+          // A gcp_service_account_key credential reaches only gs:// paths, so it cannot become
+          // another type; the update API has no field to change its key.
+          ValidationUtils.checkArgument(
+              existingCredential.getCredentialType()
+                      != CredentialDAO.CredentialType.GCP_SERVICE_ACCOUNT_KEY
+                  || (updateCredential.getAwsIamRole() == null
+                      && updateCredential.getS3CompatibleAccessKey() == null),
+              "Storage credential '%s' is a gcp_service_account_key credential, so aws_iam_role and"
+                  + " s3_compatible_access_key cannot be set on it.",
+              name);
+          // Every part of a credential can change while external locations use it, but not its
+          // type: an s3_compatible_access_key credential's locations carry the storage's endpoint,
+          // and other credentials' locations must not.
           if (updateCredential.getAwsIamRole() != null) {
+            validateTypeKeptWhileUsed(session, existingCredential, CredentialType.AWS_IAM_ROLE);
             existingCredential.setAwsIamRole(updateCredential.getAwsIamRole());
+          } else if (updateCredential.getS3CompatibleAccessKey() != null) {
+            validateTypeKeptWhileUsed(session, existingCredential, CredentialType.S3_COMPATIBLE);
+            existingCredential.setS3CompatibleAccessKey(
+                updateCredential.getS3CompatibleAccessKey(), secretStore);
           }
           if (updateCredential.getComment() != null) {
             existingCredential.setComment(updateCredential.getComment());
@@ -148,7 +227,10 @@ public class CredentialRepository {
           return existingCredential.toCredentialInfo(getAwsS3MasterRoleArn());
         },
         "Failed to update storage credential",
-        /* readOnly= */ false);
+        /* readOnly= */ false,
+        // Reads after the row lock see what was committed while it waited (see
+        // RepositoryUtils#getForUpdateByName).
+        Optional.of(Connection.TRANSACTION_READ_COMMITTED));
   }
 
   public UUID deleteCredential(String name, boolean force) {
@@ -156,7 +238,8 @@ public class CredentialRepository {
     return TransactionManager.executeWithTransaction(
         sessionFactory,
         session -> {
-          CredentialDAO existingCredential = getCredentialDAO(session, name);
+          // Locked, as location changes lock it, so a location added meanwhile is seen below.
+          CredentialDAO existingCredential = getCredentialDAOForUpdate(session, name);
           if (existingCredential == null) {
             throw new BaseException(ErrorCode.NOT_FOUND, "Credential not found: " + name);
           }
@@ -177,7 +260,46 @@ public class CredentialRepository {
           return existingCredential.getId();
         },
         "Failed to delete credential",
-        /* readOnly= */ false);
+        /* readOnly= */ false,
+        // Reads after the row lock see what was committed while it waited (see
+        // RepositoryUtils#getForUpdateByName).
+        Optional.of(Connection.TRANSACTION_READ_COMMITTED));
+  }
+
+  /**
+   * Reads the stored secret of every credential that has one, so that a missing or changed {@code
+   * server.credential-encryption-key} shows at startup rather than on the first request.
+   *
+   * @return the name of each credential whose secret cannot be read, with the failure
+   */
+  public Map<String, RuntimeException> findUnreadableSecrets() {
+    return TransactionManager.executeWithTransaction(
+        sessionFactory,
+        session -> {
+          Map<String, RuntimeException> unreadable = new TreeMap<>();
+          Query<CredentialDAO> query =
+              session.createQuery(
+                  "FROM CredentialDAO WHERE credentialType IN :types", CredentialDAO.class);
+          query.setParameterList(
+              "types",
+              List.of(
+                  CredentialDAO.CredentialType.S3_COMPATIBLE,
+                  CredentialDAO.CredentialType.GCP_SERVICE_ACCOUNT_KEY));
+          for (CredentialDAO dao : query.list()) {
+            try {
+              if (dao.getCredentialType() == CredentialDAO.CredentialType.S3_COMPATIBLE) {
+                dao.getS3SecretAccessKey(secretStore);
+              } else {
+                dao.getGcpPrivateKey(secretStore);
+              }
+            } catch (RuntimeException e) {
+              unreadable.put(dao.getName(), e);
+            }
+          }
+          return unreadable;
+        },
+        "Failed to read stored credential values",
+        /* readOnly= */ true);
   }
 
   protected ExternalLocationDAO getExternalLocationDAOUsingCredential(
@@ -188,6 +310,21 @@ public class CredentialRepository {
     query.setParameter("value", credentialId);
     query.setMaxResults(1);
     return query.uniqueResult();
+  }
+
+  /**
+   * Rejects changing the type of a credential that an external location uses, since a location with
+   * a credential has an endpoint exactly when that credential is {@code s3_compatible_access_key}.
+   */
+  private void validateTypeKeptWhileUsed(
+      Session session, CredentialDAO credentialDAO, CredentialType newType) {
+    // The message leaves the location out: managing a credential does not grant reading the
+    // locations that use it.
+    ValidationUtils.checkArgument(
+        credentialDAO.getCredentialType() == newType
+            || getExternalLocationDAOUsingCredential(session, credentialDAO.getId()) == null,
+        "Cannot change the type of credential '%s' while an external location uses it.",
+        credentialDAO.getName());
   }
 
   private Optional<String> getAwsS3MasterRoleArn() {

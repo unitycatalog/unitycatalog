@@ -9,6 +9,7 @@ import io.unitycatalog.server.model.TemporaryCredentials;
 import io.unitycatalog.server.observability.StorageCredentialCacheMetrics;
 import io.unitycatalog.server.observability.UnityCatalogMetrics;
 import io.unitycatalog.server.persist.dao.CredentialDAO;
+import io.unitycatalog.server.persist.dao.CredentialDAO.CredentialType;
 import io.unitycatalog.server.service.credential.aws.AwsCredentialVendor;
 import io.unitycatalog.server.service.credential.azure.AzureCredentialVendor;
 import io.unitycatalog.server.service.credential.gcp.GcpCredentialVendor;
@@ -21,6 +22,7 @@ import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
+import java.util.UUID;
 import java.util.concurrent.TimeUnit;
 import lombok.SneakyThrows;
 
@@ -31,10 +33,14 @@ import lombok.SneakyThrows;
  * binding before calling it, so only the cloud vend is skipped; the binding is re-read on every
  * request.
  *
- * <p>An entry is keyed by {@code (locations, privileges, roleArn, externalId)}. It is served until
- * {@code min(vendTime + maxAge, credentialExpiry - expiryMargin)}, where {@code vendTime} is read
- * before the cloud call; a static credential with no expiry is bounded by the max age alone.
- * Callers always receive a copy, so they cannot change a cached credential.
+ * <p>An entry is keyed by {@code (locations, privileges, roleArn, externalId)}, plus, for a GCP
+ * service account key, the storage credential's version, and, for S3-compatible storage, the
+ * storage credential's version and its location's endpoint, region and path style. The server and
+ * clients share an entry; {@link StorageCredentialVendorImpl} answers an endpoint-only client
+ * before the cache, so such a client never reads one. It is served until {@code min(vendTime +
+ * maxAge, credentialExpiry - expiryMargin)}, where {@code vendTime} is read before the cloud call;
+ * a static credential with no expiry is bounded by the max age alone. Callers always receive a
+ * copy, so they cannot change a cached credential.
  *
  * <p>Each request is recorded as a hit or a miss in {@link StorageCredentialCacheMetrics}.
  */
@@ -130,13 +136,26 @@ public class CachingCloudCredentialVendor extends CloudCredentialVendor {
 
   /**
    * The resolved credential binding. Changing the role or external ID of a location's credential
-   * changes the key, so credentials cached under the previous binding are never reused.
+   * changes the key, so credentials cached under the previous binding are never reused. An {@code
+   * s3_compatible_access_key} or {@code gcp_service_account_key} credential is identified by its id
+   * and the fingerprint of its stored payload instead, which every change of its key pair, role, or
+   * service account key changes; for S3-compatible storage, the key also has the location's
+   * endpoint, region and path style, which a vend returns. Server and client vends share an entry;
+   * an endpoint-only client is answered before the cache, by the storage vendor.
+   *
+   * <p>A {@code gcp_service_account_key} credential's id and fingerprint are part of the key, so a
+   * token cached for the server's {@code gcs.*} settings cannot satisfy a request that uses it, and
+   * entries are replaced when the key changes.
    */
   private record Key(
       List<NormalizedURL> locations,
       Set<CredentialContext.Privilege> privileges,
       String roleArn,
-      String externalId) {
+      String externalId,
+      Optional<CredentialVersion> credentialVersion,
+      Optional<String> s3Endpoint,
+      Optional<String> s3Region,
+      Optional<Boolean> s3PathStyleAccess) {
     Key {
       // AWS and GCP scope a credential to every location in the context, so the key has them all.
       locations = List.copyOf(locations);
@@ -144,17 +163,35 @@ public class CachingCloudCredentialVendor extends CloudCredentialVendor {
     }
 
     static Key of(CredentialContext context) {
-      // Per-bucket config vends have no credential DAO, so both role fields are null. AWS IAM role
-      // is the only DB-backed credential type today; a new type must add its binding to the key.
+      // Per-bucket config vends have no credential DAO, so both role fields are null. A new
+      // DB-backed credential type must add its binding to the key.
       Optional<AwsIamRoleResponse> awsIamRole =
-          context.getCredentialDAO().map(CredentialDAO::getAwsIamRoleResponse);
+          context
+              .getCredentialDAO()
+              .filter(dao -> dao.getCredentialType() == CredentialType.AWS_IAM_ROLE)
+              .map(CredentialDAO::getAwsIamRoleResponse);
+      // The stored key pair or service account key is the credential, so its version is the key.
+      Optional<CredentialVersion> credentialVersion =
+          context
+              .getCredentialDAO()
+              .filter(
+                  dao ->
+                      dao.getCredentialType() == CredentialType.S3_COMPATIBLE
+                          || dao.getCredentialType() == CredentialType.GCP_SERVICE_ACCOUNT_KEY)
+              .map(dao -> new CredentialVersion(dao.getId(), dao.getCredentialFingerprint()));
       return new Key(
           context.getLocations(),
           context.getPrivileges(),
           awsIamRole.map(AwsIamRoleResponse::getRoleArn).orElse(null),
-          awsIamRole.map(AwsIamRoleResponse::getExternalId).orElse(null));
+          awsIamRole.map(AwsIamRoleResponse::getExternalId).orElse(null),
+          credentialVersion,
+          context.getS3Endpoint(),
+          context.getS3Region(),
+          context.getS3PathStyleAccess());
     }
   }
+
+  private record CredentialVersion(UUID id, String fingerprint) {}
 
   private record Entry(TemporaryCredentials credential, long serveUntilMs) {}
 

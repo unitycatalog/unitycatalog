@@ -5,13 +5,18 @@ import static io.unitycatalog.server.model.SecurableType.CREDENTIAL;
 import static io.unitycatalog.server.model.SecurableType.EXTERNAL_LOCATION;
 import static io.unitycatalog.server.model.SecurableType.FUNCTION;
 import static io.unitycatalog.server.model.SecurableType.METASTORE;
+import static io.unitycatalog.server.model.SecurableType.RECIPIENT;
 import static io.unitycatalog.server.model.SecurableType.REGISTERED_MODEL;
 import static io.unitycatalog.server.model.SecurableType.SCHEMA;
+import static io.unitycatalog.server.model.SecurableType.SHARE;
 import static io.unitycatalog.server.model.SecurableType.TABLE;
 import static io.unitycatalog.server.model.SecurableType.VOLUME;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatExceptionOfType;
 
+import io.opensharing.recipient.AuthenticationType;
+import io.opensharing.recipient.RecipientEntity;
+import io.opensharing.share.ShareEntity;
 import io.unitycatalog.server.exception.BaseException;
 import io.unitycatalog.server.exception.ErrorCode;
 import io.unitycatalog.server.model.AwsIamRoleRequest;
@@ -31,6 +36,7 @@ import io.unitycatalog.server.persist.dao.TableInfoDAO;
 import io.unitycatalog.server.persist.dao.UserDAO;
 import io.unitycatalog.server.persist.dao.VolumeInfoDAO;
 import io.unitycatalog.server.persist.model.Privileges;
+import io.unitycatalog.server.persist.secret.EncryptedCredentialSecretStore;
 import io.unitycatalog.server.persist.utils.HibernateConfigurator;
 import io.unitycatalog.server.testdatabase.TestDatabase;
 import io.unitycatalog.server.testdatabase.TestDatabases;
@@ -39,11 +45,14 @@ import io.unitycatalog.server.utils.ServerProperties;
 import io.unitycatalog.server.utils.ServerProperties.Property;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.Properties;
 import java.util.UUID;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.EnumSource;
 
 public class OpaInputBuilderTest {
   private final UserDAO user =
@@ -74,7 +83,8 @@ public class OpaInputBuilderTest {
     properties.setProperty(Property.POLICY_REFRESH_ENABLED.getKey(), "false");
     serverProperties = new ServerProperties(properties);
     testDatabase = TestDatabases.newDatabase();
-    hibernateConfigurator = testDatabase.hibernateConfigurator();
+    // OpenSharing's tables and entities, for its shares and recipients.
+    hibernateConfigurator = testDatabase.openSharingHibernateConfigurator();
     inputBuilder = new OpaInputBuilder(hibernateConfigurator.getSessionFactory());
     persist(user, catalog, schema);
   }
@@ -131,7 +141,8 @@ public class OpaInputBuilderTest {
                 .name("credential")
                 .purpose(CredentialPurpose.STORAGE)
                 .awsIamRole(new AwsIamRoleRequest().roleArn("arn:aws:iam::123456789012:role/test")),
-            "owner@example.com");
+            "owner@example.com",
+            new EncryptedCredentialSecretStore(Optional.empty()));
     ExternalLocationDAO location =
         ExternalLocationDAO.builder()
             .id(UUID.randomUUID())
@@ -160,6 +171,77 @@ public class OpaInputBuilderTest {
     assertInput(TABLE, staging, parents);
     assertInput(CREDENTIAL, credential, List.of());
     assertInput(EXTERNAL_LOCATION, location, List.of());
+    ShareEntity share = new ShareEntity();
+    share.setName("sales_share");
+    share.setOwnerId(user.getId().toString());
+    RecipientEntity recipient = new RecipientEntity();
+    recipient.setName("acme");
+    recipient.setOwnerId(user.getId().toString());
+    recipient.setAuthenticationType(AuthenticationType.TOKEN);
+    persist(share, recipient);
+    assertInput(
+        SHARE,
+        share.getId(),
+        Map.of(
+            "id",
+            share.getId().toString(),
+            "type",
+            "SHARE",
+            "name",
+            "sales_share",
+            "parents",
+            List.of()));
+    assertInput(
+        RECIPIENT,
+        recipient.getId(),
+        Map.of(
+            "id",
+            recipient.getId().toString(),
+            "type",
+            "RECIPIENT",
+            "name",
+            "acme",
+            "parents",
+            List.of()));
+  }
+
+  @ParameterizedTest
+  @EnumSource(names = {"CATALOG", "SCHEMA", "TABLE", "VOLUME"})
+  void capturedHierarchyRejectsMismatchedIdsAndUnsupportedTypes(SecurableType type) {
+    TableHierarchy hierarchy =
+        new TableHierarchy(
+            catalog.getId(),
+            catalog.getName(),
+            schema.getId(),
+            schema.getName(),
+            UUID.randomUUID(),
+            "orders");
+
+    assertThatExceptionOfType(BaseException.class)
+        .isThrownBy(() -> inputBuilder.build(user.getId(), type, UUID.randomUUID(), hierarchy))
+        .withCauseInstanceOf(IllegalArgumentException.class)
+        .satisfies(error -> assertThat(error.getErrorCode()).isEqualTo(ErrorCode.INTERNAL));
+  }
+
+  @Test
+  void capturedHierarchyResolvesMetastoreFromStorage() {
+    TableHierarchy hierarchy =
+        new TableHierarchy(
+            catalog.getId(),
+            catalog.getName(),
+            schema.getId(),
+            schema.getName(),
+            UUID.randomUUID(),
+            "orders");
+    MetastoreDAO metastore = MetastoreDAO.builder().id(UUID.randomUUID()).build();
+
+    assertThatExceptionOfType(BaseException.class)
+        .isThrownBy(() -> inputBuilder.build(user.getId(), METASTORE, metastore.getId(), hierarchy))
+        .satisfies(error -> assertThat(error.getErrorCode()).isEqualTo(ErrorCode.NOT_FOUND));
+
+    persist(metastore);
+    assertThat(inputBuilder.build(user.getId(), METASTORE, metastore.getId(), hierarchy))
+        .isEqualTo(inputBuilder.build(user.getId(), METASTORE, metastore.getId()));
   }
 
   @Test
@@ -196,10 +278,7 @@ public class OpaInputBuilderTest {
         .getSessionFactory()
         .inTransaction(
             session -> session.get(UserDAO.class, user.getId()).setExternalId("subject-123"));
-    assertThat(
-            inputBuilder
-                .build(user.getId(), TABLE, otherTable.getId(), Privileges.SELECT)
-                .at("/input/principal"))
+    assertThat(inputBuilder.build(user.getId(), TABLE, otherTable.getId()).at("/input/principal"))
         .isEqualTo(
             JsonUtils.getInstance()
                 .valueToTree(
@@ -260,7 +339,7 @@ public class OpaInputBuilderTest {
   }
 
   private void assertInput(SecurableType type, UUID resourceId, Map<String, ?> expectedResource) {
-    assertThat(inputBuilder.build(user.getId(), type, resourceId, Privileges.CREATE_TABLE))
+    assertThat(inputBuilder.build(user.getId(), type, resourceId))
         .as("input for %s %s", type, resourceId)
         .isEqualTo(
             JsonUtils.getInstance()
@@ -270,8 +349,6 @@ public class OpaInputBuilderTest {
                         Map.of(
                             "principal",
                             Map.of("id", user.getId().toString(), "email", user.getEmail()),
-                            "privilege",
-                            "CREATE_TABLE",
                             "resource",
                             expectedResource))));
   }
@@ -280,7 +357,7 @@ public class OpaInputBuilderTest {
       UUID principalId, SecurableType type, UUID resourceId, UUID missingId) {
     assertThatExceptionOfType(BaseException.class)
         .as("metadata for %s %s and principal %s", type, resourceId, principalId)
-        .isThrownBy(() -> inputBuilder.build(principalId, type, resourceId, Privileges.SELECT))
+        .isThrownBy(() -> inputBuilder.build(principalId, type, resourceId))
         .withMessageStartingWith("Could not resolve authorization metadata: ")
         .withMessageEndingWith(" " + missingId)
         .satisfies(

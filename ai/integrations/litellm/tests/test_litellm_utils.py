@@ -1,4 +1,6 @@
 import copy
+import datetime
+import json
 from unittest.mock import Mock
 
 import pytest
@@ -10,6 +12,7 @@ from litellm.types.utils import (
     ModelResponse,
 )
 
+from unitycatalog.ai.core.base import FunctionExecutionResult
 from unitycatalog.ai.core.client import BaseFunctionClient
 from unitycatalog.ai.litellm.utils import (
     ConversationMessage,
@@ -22,7 +25,9 @@ from unitycatalog.ai.litellm.utils import (
 @pytest.fixture
 def mock_client():
     client = Mock(spec=BaseFunctionClient)
-    client.execute_function = Mock(return_value=Mock(value="65 degrees"))
+    client.execute_function = Mock(
+        return_value=FunctionExecutionResult(format="SCALAR", value="65 degrees")
+    )
     return client
 
 
@@ -250,6 +255,53 @@ def test_tool_call_data_execute(mock_client):
     assert result == "65 degrees"
 
 
+def test_tool_call_data_execute_sends_json_forms_of_result_values(mock_client):
+    mock_client.execute_function.return_value = FunctionExecutionResult(
+        format="SCALAR", value=[datetime.date(2024, 1, 2), b"hi"]
+    )
+    tool_call = ToolCallData(
+        function_name="catalog__schema__get_days",
+        arguments={},
+        tool_call_id="toolu_01A09q90qw90lq917835lq9",
+    )
+
+    assert tool_call.execute(mock_client) == "['2024-01-02', 'aGk=']"
+
+
+def _self_referencing_list():
+    looped = [1]
+    looped.append(looped)
+    return looped
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        {1: "a", "1": "b"},
+        {b"hi": "a", "aGk=": "b"},
+        [{datetime.date(2024, 1, 2): 1, "2024-01-02": 2}],
+        _self_referencing_list(),
+    ],
+    ids=[
+        "int_and_str_key",
+        "binary_key_collision",
+        "nested_date_key_collision",
+        "self_referencing",
+    ],
+)
+def test_tool_call_data_execute_sends_text_of_result_without_json_form(mock_client, value):
+    mock_client.execute_function.return_value = FunctionExecutionResult(
+        format="SCALAR", value=value
+    )
+    tool_call = ToolCallData(
+        function_name="catalog__schema__get_days",
+        arguments={},
+        tool_call_id="toolu_01A09q90qw90lq917835lq9",
+    )
+
+    assert tool_call.execute(mock_client) == str(value)
+
+
 def test_generate_tool_call_messages_single_tool(
     mock_message_single_tool, mock_client, dummy_history
 ):
@@ -268,6 +320,21 @@ def test_generate_tool_call_messages_single_tool(
     assert tool_response_message["role"] == "tool"
     assert tool_response_message["tool_call_id"] == "call_HSQTsZTvFfLySGY250051VQz"
     assert tool_response_message["content"] == "65 degrees"
+
+
+@pytest.mark.parametrize("error", ["date is in the past", ""])
+def test_generate_tool_call_messages_reports_function_error(
+    mock_message_single_tool, mock_client, dummy_history, error
+):
+    mock_client.execute_function.return_value = FunctionExecutionResult(error=error)
+
+    *_, tool_response_message = generate_tool_call_messages(
+        response=mock_message_single_tool,
+        conversation_history=dummy_history,
+        client=mock_client,
+    )
+
+    assert tool_response_message["content"] == json.dumps({"error": error})
 
 
 def test_generate_tool_call_messages_multiple_tools(

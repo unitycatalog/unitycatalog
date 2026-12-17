@@ -1,5 +1,7 @@
 etc/db/h2db.mv.db
 etc/db/h2db.trace.db
+# What a killed sample database build leaves behind
+etc/db/building-*
 mlflow.db
 target/
 
@@ -26,6 +28,7 @@ python_engine.log
 etc/conf/certs.json
 etc/conf/*.txt
 etc/conf/*.der
+etc/conf/*.pem
 connectors/spark/etc/conf/certs.json
 connectors/spark/etc/conf/*.txt
 connectors/spark/etc/conf/*.der
@@ -33,10 +36,19 @@ integration-tests/etc/conf/certs.json
 integration-tests/etc/conf/*.txt
 integration-tests/etc/conf/*.der
 
+# Files the docs/docker_compose.md steps copy into the checkout
+/private_key.der
+/db-backup/
+/data-backup/
+/db-upgrade-backup/
+/logs-backup/
+
 # test
 .pytest_cache/
 mlruns/
 mlartifacts/
+# JaCoCo coverage data
+*.exec
 
 # Local server / demo artifacts
 **/derby.log

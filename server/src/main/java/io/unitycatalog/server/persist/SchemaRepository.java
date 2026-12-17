@@ -28,6 +28,7 @@ import io.unitycatalog.server.utils.Constants;
 import io.unitycatalog.server.utils.IdentityUtils;
 import io.unitycatalog.server.utils.NormalizedURL;
 import io.unitycatalog.server.utils.ValidationUtils;
+import java.sql.Connection;
 import java.util.ArrayList;
 import java.util.Date;
 import java.util.HashMap;
@@ -54,10 +55,14 @@ public class SchemaRepository {
   public SchemaInfo createSchema(CreateSchema createSchema) {
     ValidationUtils.validateSqlObjectName(createSchema.getName());
     String callerId = IdentityUtils.findPrincipalEmailAddress();
+    NormalizedURL storageRoot = NormalizedURL.from(createSchema.getStorageRoot());
 
     return TransactionManager.executeWithTransaction(
         sessionFactory,
         session -> {
+          if (storageRoot != null) {
+            ExternalLocationUtils.lockStorageAllocation(session);
+          }
           CatalogInfoDAO catalogDAO =
               repositories
                   .getCatalogRepository()
@@ -77,13 +82,16 @@ public class SchemaRepository {
                   .updatedAt(createTime)
                   .updatedBy(callerId)
                   .properties(createSchema.getProperties());
-          NormalizedURL storageRoot = NormalizedURL.from(createSchema.getStorageRoot());
           if (storageRoot != null) {
             // storageRoot, if set, is already authorized as a valid external location by
             // SchemaService.
             ExternalLocationUtils.validateNotSameOrUnderManagedStoragePrefix(storageRoot);
+            repositories
+                .getStorageLocationValidator()
+                .validateSchemaStorageRoot(session, storageRoot);
             NormalizedURL storageLocation =
                 ExternalLocationUtils.getManagedLocationForSchema(storageRoot, schemaId);
+            ExternalLocationUtils.validateNotOverlapWithRegisteredTables(session, storageLocation);
             schemaInfo.setStorageRoot(storageRoot.toString());
             schemaInfo.setStorageLocation(storageLocation.toString());
           }
@@ -92,11 +100,15 @@ public class SchemaRepository {
           PropertyDAO.from(schemaInfo.getProperties(), schemaInfoDAO.getId(), Constants.SCHEMA)
               .forEach(session::persist);
           session.persist(schemaInfoDAO);
+          repositories
+              .getOwnershipRepository()
+              .initializeOwner(session, schemaInfoDAO.getId(), callerId, catalogDAO.getId());
           addNamespaceData(schemaInfo, createSchema.getCatalogName());
           return schemaInfo;
         },
         "Failed to create schema",
-        /* readOnly= */ false);
+        /* readOnly= */ false,
+        Optional.of(Connection.TRANSACTION_READ_COMMITTED));
   }
 
   private void addNamespaceData(SchemaInfo schemaInfo, String catalogName) {
@@ -109,7 +121,7 @@ public class SchemaRepository {
     SchemaInfo schemaInfo = schemaInfoDAO.toSchemaInfo();
     addNamespaceData(schemaInfo, catalogName);
     return RepositoryUtils.attachProperties(
-        schemaInfo, schemaInfo.getSchemaId(), Constants.SCHEMA, session);
+        schemaInfo, SchemaInfo::setProperties, schemaInfo.getSchemaId(), Constants.SCHEMA, session);
   }
 
   public SchemaInfoDAO getSchemaDaoOrThrow(
@@ -130,6 +142,42 @@ public class SchemaRepository {
   public UUID getSchemaIdOrThrow(Session session, String catalogName, String schemaName) {
     SchemaInfoDAO schemaInfo = getSchemaDaoOrThrow(session, catalogName, schemaName);
     return schemaInfo.getId();
+  }
+
+  /**
+   * Returns the named schema's id with a write lock on its row until the transaction ends. Taken
+   * before a table name check, it makes concurrent table creates and renames in the schema check
+   * and claim names one at a time; the table has no unique constraint on its name. Call it in a
+   * READ COMMITTED transaction, so the check sees tables committed while the lock was waited for.
+   * Lock order: the metastore row, if needed, before this lock.
+   */
+  public UUID lockSchemaIdOrThrow(Session session, String catalogName, String schemaName) {
+    RepositoryUtils.CatalogAndSchemaDao names =
+        RepositoryUtils.getCatalogAndSchemaDaoOrThrow(session, catalogName, schemaName);
+    return lockSchema(
+            session,
+            names.catalogInfoDAO().getId(),
+            names.schemaInfoDAO().getId(),
+            catalogName,
+            schemaName)
+        .getId();
+  }
+
+  /**
+   * Locks the schema row {@code schemaId} if it still has the given catalog and name, else throws
+   * {@code SCHEMA_NOT_FOUND}.
+   */
+  private static SchemaInfoDAO lockSchema(
+      Session session, UUID catalogId, UUID schemaId, String catalogName, String schemaName) {
+    return RepositoryUtils.lockByKey(
+        session,
+        SchemaInfoDAO.class,
+        schemaId,
+        Map.of("catalogId", catalogId, "name", schemaName),
+        "schema '" + catalogName + "." + schemaName + "'",
+        () ->
+            new BaseException(
+                ErrorCode.SCHEMA_NOT_FOUND, "Schema not found: " + catalogName + "." + schemaName));
   }
 
   /**
@@ -200,7 +248,11 @@ public class SchemaRepository {
     for (SchemaInfoDAO schemaInfoDAO : schemaInfoDAOList) {
       SchemaInfo schemaInfo = schemaInfoDAO.toSchemaInfo();
       RepositoryUtils.attachProperties(
-          schemaInfo, schemaInfo.getSchemaId(), Constants.SCHEMA, session);
+          schemaInfo,
+          SchemaInfo::setProperties,
+          schemaInfo.getSchemaId(),
+          Constants.SCHEMA,
+          session);
       addNamespaceData(schemaInfo, catalogName);
       result.add(schemaInfo);
     }
@@ -212,9 +264,7 @@ public class SchemaRepository {
         sessionFactory,
         session -> {
           SchemaInfoDAO schemaInfoDAO = getSchemaDaoOrThrow(session, fullName);
-          SchemaInfo schemaInfo = convertFromDAO(session, schemaInfoDAO, fullName);
-          return RepositoryUtils.attachProperties(
-              schemaInfo, schemaInfo.getSchemaId(), Constants.SCHEMA, session);
+          return convertFromDAO(session, schemaInfoDAO, fullName);
         },
         "Failed to get schema",
         /* readOnly= */ true);
@@ -272,6 +322,11 @@ public class SchemaRepository {
   }
 
   public SchemaInfo updateSchema(String fullName, UpdateSchema updateSchema) {
+    return updateSchema(fullName, updateSchema, () -> {});
+  }
+
+  public SchemaInfo updateSchema(
+      String fullName, UpdateSchema updateSchema, Runnable beforeCommit) {
     if (updateSchema.getNewName() != null) {
       ValidationUtils.validateSqlObjectName(updateSchema.getNewName());
     }
@@ -281,11 +336,18 @@ public class SchemaRepository {
         sessionFactory,
         session -> {
           SchemaInfoDAO schemaInfoDAO = getSchemaDaoOrThrow(session, fullName);
+          if (updateSchema.getOwner() != null) {
+            schemaInfoDAO.setOwner(
+                repositories
+                    .getOwnershipRepository()
+                    .updateOwner(session, schemaInfoDAO, updateSchema.getOwner(), beforeCommit));
+          }
           if (updateSchema.getNewName() != null) {
             String catalogName = splitSchemaFullName(fullName).catalogName();
             validateSchemaNotExistInCatalog(session, catalogName, updateSchema.getNewName());
           }
           if (updateSchema.getComment() == null
+              && updateSchema.getOwner() == null
               && updateSchema.getNewName() == null
               && (updateSchema.getProperties() == null || updateSchema.getProperties().isEmpty())) {
             return convertFromDAO(session, schemaInfoDAO, fullName);
@@ -310,7 +372,10 @@ public class SchemaRepository {
           return convertFromDAO(session, schemaInfoDAO, fullName);
         },
         "Failed to update schema",
-        /* readOnly= */ false);
+        /* readOnly= */ false,
+        updateSchema.getOwner() == null
+            ? Optional.empty()
+            : Optional.of(Connection.TRANSACTION_READ_COMMITTED));
   }
 
   public List<DeletedResource> deleteSchema(String fullName, boolean force) {
@@ -326,7 +391,8 @@ public class SchemaRepository {
               session, catalog.getId(), names.catalogName(), names.schemaName(), force);
         },
         "Failed to delete schema",
-        /* readOnly= */ false);
+        /* readOnly= */ false,
+        Optional.of(Connection.TRANSACTION_READ_COMMITTED));
   }
 
   private List<DeletedResource> deleteChildTables(
@@ -498,9 +564,21 @@ public class SchemaRepository {
     return deleted;
   }
 
+  /**
+   * Deletes a schema in the caller's READ COMMITTED transaction. Locks the catalog and then the
+   * schema so the child checks see registrations that commit while deletion waits.
+   */
   public List<DeletedResource> deleteSchema(
       Session session, UUID catalogId, String catalogName, String schemaName, boolean force) {
+    RepositoryUtils.lockByKey(
+        session,
+        CatalogInfoDAO.class,
+        catalogId,
+        Map.of("name", catalogName),
+        "catalog '" + catalogName + "'",
+        () -> new BaseException(ErrorCode.CATALOG_NOT_FOUND, "Catalog not found: " + catalogName));
     SchemaInfoDAO schemaInfo = getSchemaDaoOrThrow(session, catalogId, catalogName, schemaName);
+    schemaInfo = lockSchema(session, catalogId, schemaInfo.getId(), catalogName, schemaName);
     UUID schemaId = schemaInfo.getId();
     List<DeletedResource> deleted = new ArrayList<>();
     deleted.addAll(deleteChildTables(session, schemaId, catalogName, schemaName, force));

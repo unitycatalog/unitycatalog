@@ -269,7 +269,7 @@ toolkit = UCFunctionToolkit(
 
 ### Configurations for Databricks managed UC functions execution
 
-We provide configurations for databricks client to control the function execution behaviors, check [function execution arguments section](../../README.md#function-execution-arguments-configuration).
+We provide configurations for databricks client to control the function execution behaviors, check [function execution arguments section](../../core/README.md#function-execution-arguments-configuration).
 
 ## Examples
 
@@ -285,6 +285,9 @@ See the `dspy_databricks_example.ipynb` notebook for complete working examples:
 
 ```bash
 git clone <repository>
-cd ai/integrations/dspy
-pip install -e ".[dev]"
+cd <repository>
+build/sbt pythonClient/generate  # needs JDK 17
+python -m pip install ./clients/python/target -e ./ai/core -e "./ai/integrations/dspy[dev]"
 ```
+
+The packages depend on the Python client generated from the checkout, which `pip` does not pick up from `[tool.uv.sources]`, so it is installed explicitly.

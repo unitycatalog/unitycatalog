@@ -1,21 +1,26 @@
 package io.unitycatalog.server.persist;
 
+import com.google.common.base.Suppliers;
 import io.unitycatalog.server.audit.Auditor;
 import io.unitycatalog.server.auth.decorator.KeyMapper;
 import io.unitycatalog.server.observability.UnityCatalogMetrics;
 import io.unitycatalog.server.persist.utils.ExternalLocationUtils;
 import io.unitycatalog.server.persist.utils.FileOperations;
 import io.unitycatalog.server.persist.utils.FileOperationsImpl;
+import io.unitycatalog.server.persist.utils.StorageLocationValidator;
 import io.unitycatalog.server.service.credential.CachingCloudCredentialVendor;
 import io.unitycatalog.server.service.credential.CloudCredentialVendor;
 import io.unitycatalog.server.service.credential.StorageCredentialVendor;
 import io.unitycatalog.server.service.credential.StorageCredentialVendorImpl;
+import io.unitycatalog.server.service.credential.StorageLimits;
 import io.unitycatalog.server.utils.ServerProperties;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.function.UnaryOperator;
 import lombok.Getter;
 import org.hibernate.SessionFactory;
+import org.hibernate.dialect.H2Dialect;
+import org.hibernate.engine.spi.SessionFactoryImplementor;
 
 /**
  * Each server instance has a set of repositories that are used to interact with the database. This
@@ -26,6 +31,9 @@ public class Repositories {
   private final SessionFactory sessionFactory;
   private final ExternalLocationUtils externalLocationUtils;
   private final StorageCredentialVendor storageCredentialVendor;
+  private final StorageLocationValidator storageLocationValidator;
+  // The vendor built here rather than injected, which the owner of this object closes.
+  private final Optional<CloudCredentialVendor> ownedCloudCredentialVendor;
   private final FileOperations fileOperations;
 
   private final CatalogRepository catalogRepository;
@@ -34,6 +42,7 @@ public class Repositories {
   private final StagingTableRepository stagingTableRepository;
   private final VolumeRepository volumeRepository;
   private final UserRepository userRepository;
+  private final OwnershipRepository ownershipRepository;
   private final MetastoreRepository metastoreRepository;
   private final FunctionRepository functionRepository;
   private final ModelRepository modelRepository;
@@ -41,7 +50,8 @@ public class Repositories {
   private final ExternalLocationRepository externalLocationRepository;
   private final DeltaCommitRepository deltaCommitRepository;
   private final DependencyRepository dependencyRepository;
-  private final StorageCleanupTaskRepository storageCleanupTaskRepository;
+  private final CleanupTaskRepository storageCleanupTaskRepository;
+  private final TokenRevocationRepository tokenRevocationRepository;
 
   private final KeyMapper keyMapper;
 
@@ -107,15 +117,23 @@ public class Repositories {
         Objects.requireNonNullElseGet(metrics, UnityCatalogMetrics::noop);
     this.sessionFactory = sessionFactory;
     this.externalLocationUtils = new ExternalLocationUtils(sessionFactory);
-    CloudCredentialVendor resolvedCloudCredentialVendor =
+    this.ownedCloudCredentialVendor =
         cloudCredentialVendor != null
-            ? cloudCredentialVendor
-            : defaultCloudCredentialVendor(serverProperties, resolvedMetrics);
+            ? Optional.empty()
+            : Optional.of(defaultCloudCredentialVendor(serverProperties, resolvedMetrics));
+    CloudCredentialVendor resolvedCloudCredentialVendor =
+        ownedCloudCredentialVendor.orElse(cloudCredentialVendor);
     // Wrap the vendor before FileOperationsImpl captures it, so the server's own and cleanup vends
     // are audited too.
     StorageCredentialVendor vendor =
-        new StorageCredentialVendorImpl(resolvedCloudCredentialVendor, externalLocationUtils);
+        new StorageCredentialVendorImpl(
+            resolvedCloudCredentialVendor, externalLocationUtils, serverProperties);
     this.storageCredentialVendor = auditor.map(a -> a.wrap(vendor)).orElse(vendor);
+    this.storageLocationValidator =
+        new StorageLocationValidator(
+            resolvedCloudCredentialVendor,
+            externalLocationUtils::findCoveringCredential,
+            Suppliers.memoize(() -> columnLengthUnit(sessionFactory)));
     this.fileOperations =
         fileOperationsDecorator.apply(
             new FileOperationsImpl(storageCredentialVendor, serverProperties));
@@ -128,6 +146,8 @@ public class Repositories {
         new StagingTableRepository(this, sessionFactory, serverProperties);
     this.volumeRepository = new VolumeRepository(this, sessionFactory);
     this.userRepository = new UserRepository(this, sessionFactory);
+    this.ownershipRepository =
+        new OwnershipRepository(userRepository, serverProperties.isAuthorizationEnabled(), auditor);
     this.metastoreRepository = new MetastoreRepository(this, sessionFactory);
     this.functionRepository = new FunctionRepository(this, sessionFactory);
     this.modelRepository = new ModelRepository(this, sessionFactory, serverProperties);
@@ -136,7 +156,9 @@ public class Repositories {
     this.deltaCommitRepository =
         new DeltaCommitRepository(sessionFactory, serverProperties, fileOperations);
     this.dependencyRepository = new DependencyRepository();
-    this.storageCleanupTaskRepository = new StorageCleanupTaskRepository(sessionFactory);
+    CleanupTaskRepository cleanupTasks = new StorageCleanupTaskRepository(sessionFactory);
+    this.storageCleanupTaskRepository = auditor.map(a -> a.wrap(cleanupTasks)).orElse(cleanupTasks);
+    this.tokenRevocationRepository = new TokenRevocationRepository(sessionFactory);
 
     // KeyMapper uses all the repositories above.
     this.keyMapper = new KeyMapper(this);
@@ -147,5 +169,16 @@ public class Repositories {
     return serverProperties.isStorageCredentialCacheEnabled()
         ? new CachingCloudCredentialVendor(serverProperties, metrics)
         : new CloudCredentialVendor(serverProperties);
+  }
+
+  /**
+   * H2 counts the length of a varchar in UTF-16 code units, and PostgreSQL and MySQL (utf8mb4) in
+   * code points, so a character outside the BMP is one character there and two in H2.
+   */
+  private static StorageLimits.Unit columnLengthUnit(SessionFactory sessionFactory) {
+    return sessionFactory.unwrap(SessionFactoryImplementor.class).getJdbcServices().getDialect()
+            instanceof H2Dialect
+        ? StorageLimits.Unit.UTF16_CODE_UNITS
+        : StorageLimits.Unit.CODE_POINTS;
   }
 }

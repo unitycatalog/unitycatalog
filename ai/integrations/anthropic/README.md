@@ -237,6 +237,7 @@ print(parsed)
 results = []
 for message in parsed_messages:
     result = message.execute(uc_client)
+    # A failed function execution sets "is_error": True in the returned block.
     results.append(message.to_tool_result_message(result))
 
 print(results)
@@ -244,4 +245,4 @@ print(results)
 
 ### Configurations for Databricks-only UC function execution
 
-We provide configurations for the Databricks Client to control the function execution behaviors, check [function execution arguments section](../../README.md#function-execution-arguments-configuration).
+We provide configurations for the Databricks Client to control the function execution behaviors, check [function execution arguments section](../../core/README.md#function-execution-arguments-configuration).

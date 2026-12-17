@@ -50,15 +50,19 @@ class ManagedModelCleanupTaskTest {
     requestContext = ServiceRequestContext.of(HttpRequest.of(HttpMethod.POST, "/")).push();
     Properties properties = new Properties();
     properties.setProperty("server.env", "test");
+    StorageCleanupTestSupport.captureAuditRecords(properties);
     ServerProperties serverProperties = new ServerProperties(properties);
     sessionFactory = testDatabase.sessionFactory();
-    repositories = new Repositories(sessionFactory, serverProperties);
+    repositories = StorageCleanupTestSupport.auditedRepositories(sessionFactory, serverProperties);
+    repositories.getMetastoreRepository().initMetastoreIfNeeded();
     repositories.getCatalogRepository().addCatalog(new CreateCatalog().name("catalog"));
   }
 
   @AfterEach
   void tearDown() {
     requestContext.close();
+    // Every test here, including the rolled-back and cascading drops, records exactly its tasks.
+    StorageCleanupTestSupport.assertQueueCleanupRecordsMatchTasks(sessionFactory);
   }
 
   @ParameterizedTest
@@ -124,6 +128,14 @@ class ManagedModelCleanupTaskTest {
     if (marker != null) {
       assertThat(Files.readString(marker)).isEqualTo("model data");
     }
+  }
+
+  @Test
+  void modelCreationCreatesItsStorageDirectory() {
+    RegisteredModelInfo model = createModel(tempDir.toUri().toString());
+    assertThat(Path.of(URI.create(model.getStorageLocation()))).isDirectory();
+    assertThat(find(RegisteredModelInfoDAO.class, model.getId()).getUrl())
+        .isEqualTo(model.getStorageLocation());
   }
 
   @Test

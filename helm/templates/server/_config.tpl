@@ -31,7 +31,7 @@ adls.storageAccountName.{{ $index }}={{ $config.storageAccountName }}
 
 {{- range $index, $config := .Values.storage.credentials.gcs }}
 gcs.bucketPath.{{ $index }}={{ $config.bucketPath }}
-gcs.jsonKeyFilePath.{{ $index }}=/etc/conf/gcs-credentials-{{ $index }}.json
+gcs.jsonKeyFilePath.{{ $index }}={{ include "unitycatalog.server.gcsKeyFilePath" $index }}
 {{- end }}
 {{- end }}
 
@@ -53,18 +53,28 @@ hibernate.connection.url=jdbc:h2:file:./etc/db/h2db;DB_CLOSE_ON_EXIT=FALSE;DB_CL
 
 {{- if .Values.server.db.postgresqlConfig.ssl.enabled }}
 {{- $params = merge $params (dict "sslmode" .Values.server.db.postgresqlConfig.ssl.mode) }}
-{{- if or .Values.server.db.postgresqlConfig.ssl.rootCert .Values.server.db.postgresqlConfig.ssl.rootCertConfigMapName }}
 {{- $params = merge $params (dict "sslrootcert" "/home/unitycatalog/etc/conf/dbrootca.crt") }}
 {{- end }}
-{{- end }}
 
-{{- if .Values.server.db.postgresqlConfig.extraParams }}
-{{- $params = merge $params (dict "extraParams" .Values.server.db.postgresqlConfig.extraParams) }}
+{{- range $key, $value := .Values.server.db.postgresqlConfig.extraParams }}
+{{- /* The init container runs envsubst on hibernate.properties, and the server reads it with Properties.load, which decodes backslash escapes and ends an entry at a line break. */}}
+{{- if regexMatch "[&=$\\\\[:cntrl:]]" $key }}
+{{- fail (printf "server.db.postgresqlConfig.extraParams.%q: a parameter name cannot contain &, =, $, a backslash or a control character" $key) }}
+{{- end }}
+{{- if hasKey $params $key }}
+{{- fail (printf "server.db.postgresqlConfig.extraParams.%s is set by server.db.postgresqlConfig.ssl: remove it from extraParams" $key) }}
+{{- end }}
+{{- /* PgJDBC reads dbname, host and port in any case as PGDBNAME, PGHOST and PGPORT, which override the URL's target. */}}
+{{- if or (has (upper $key) (list "DBNAME" "HOST" "PORT")) (has $key (list "PGDBNAME" "PGHOST" "PGPORT")) }}
+{{- fail (printf "server.db.postgresqlConfig.extraParams.%s would override the database the chart connects to: remove it from extraParams and set server.db.postgresqlConfig.host, port or dbName instead" $key) }}
+{{- end }}
+{{- $_ := set $params $key $value }}
 {{- end }}
 
 {{- $urlParamsList := list }}
+{{- /* PgJDBC form-decodes the parameter values but not their names, so only the values are escaped. */}}
 {{- range $key, $value := $params }}
-{{- $urlParamsList = append $urlParamsList (printf "%s=%s" $key $value) }}
+{{- $urlParamsList = append $urlParamsList (printf "%s=%s" $key (urlquery $value)) }}
 {{- end }}
 
 {{- $urlParams := "" }}
@@ -75,9 +85,6 @@ hibernate.connection.url=jdbc:h2:file:./etc/db/h2db;DB_CLOSE_ON_EXIT=FALSE;DB_CL
 hibernate.connection.driver_class=org.postgresql.Driver
 hibernate.connection.url=jdbc:postgresql://{{ .Values.server.db.postgresqlConfig.host }}:{{ .Values.server.db.postgresqlConfig.port }}/{{ .Values.server.db.postgresqlConfig.dbName }}{{ $urlParams }}
 hibernate.connection.user={{ .Values.server.db.postgresqlConfig.username }}
-{{- if .Values.server.db.postgresqlConfig.passwordSecretName }}
-hibernate.connection.password=${DB_PASSWORD}
-{{- end }}
 {{- else if eq .Values.server.db.type "mysql" -}}
 
 {{- $urlParamsList := list }}
@@ -94,14 +101,10 @@ hibernate.connection.driver_class=com.mysql.cj.jdbc.Driver
 {{- /* Connector/J form-decodes the whole URL, the database name too, so urlquery is the right escape for it. */}}
 hibernate.connection.url=jdbc:mysql://{{ required "server.db.mysqlConfig.host is required" .Values.server.db.mysqlConfig.host }}:{{ .Values.server.db.mysqlConfig.port }}/{{ urlquery .Values.server.db.mysqlConfig.dbName }}{{ $urlParams }}
 hibernate.connection.user={{ .Values.server.db.mysqlConfig.username }}
-{{- if .Values.server.db.mysqlConfig.passwordSecretName }}
-hibernate.connection.password=${DB_PASSWORD}
-{{- end }}
 {{- else }}
 {{ fail "Unsupported database type. Supported types are: file, postgresql, mysql." }}
 {{- end }}
 
-hibernate.hbm2ddl.auto=update
 hibernate.show_sql=false
 hibernate.archive.autodetection=class
 hibernate.use_sql_comments=true
@@ -157,10 +160,28 @@ rootLogger.appenderRef.console.ref=Console
 {{- end }}
 
 {{/*
-Storage credentials for the server container (see "Secrets" in docs/server/configuration.md). Every
-part comes from here, not from the generated server.properties, which is written only at pod start.
+The database password, for the server and upgrade-schema containers.
+*/}}
+{{- define "unitycatalog.server.dbPasswordEnv" -}}
+{{- $db := dict "postgresql" .Values.server.db.postgresqlConfig "mysql" .Values.server.db.mysqlConfig }}
+{{- with get $db .Values.server.db.type }}
+{{- if .passwordSecretName }}
+- name: UC_HIBERNATE_CONNECTION_PASSWORD
+  valueFrom:
+    secretKeyRef:
+      name: {{ .passwordSecretName | quote }}
+      key: {{ required "Password secret key is required" .passwordSecretKey | quote }}
+{{- end }}
+{{- end }}
+{{- end }}
+
+{{/*
+Secrets for the server container (see "Secrets" in docs/server/configuration.md): the database
+password, every part of each storage credential and the credential encryption key come from here,
+not from the generated properties files, which are written only at pod start.
 */}}
 {{- define "unitycatalog.server.secretEnv" -}}
+{{- include "unitycatalog.server.dbPasswordEnv" . }}
 {{- range $index, $config := .Values.storage.credentials.s3 }}
 - name: UC_S3_ACCESSKEY_{{ $index }}
   valueFrom:
@@ -189,5 +210,14 @@ part comes from here, not from the generated server.properties, which is written
     secretKeyRef:
       name: {{ $config.credentialsSecretName | quote }}
       key: clientSecret
+{{- end }}
+{{- with .Values.server.credentialEncryptionKeySecret }}
+{{- if .name }}
+- name: UC_SERVER_CREDENTIAL_ENCRYPTION_KEY
+  valueFrom:
+    secretKeyRef:
+      name: {{ .name | quote }}
+      key: {{ required "Credential encryption key secret key is required" .key | quote }}
+{{- end }}
 {{- end }}
 {{- end }}

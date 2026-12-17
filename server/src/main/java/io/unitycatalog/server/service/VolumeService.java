@@ -1,5 +1,6 @@
 package io.unitycatalog.server.service;
 
+import static io.unitycatalog.server.auth.annotation.ResponseAuthorizeFilter.Mode.SINGLE;
 import static io.unitycatalog.server.model.SecurableType.CATALOG;
 import static io.unitycatalog.server.model.SecurableType.EXTERNAL_LOCATION;
 import static io.unitycatalog.server.model.SecurableType.METASTORE;
@@ -13,12 +14,14 @@ import com.linecorp.armeria.server.annotation.Get;
 import com.linecorp.armeria.server.annotation.Param;
 import com.linecorp.armeria.server.annotation.Patch;
 import com.linecorp.armeria.server.annotation.Post;
+import io.unitycatalog.server.auth.AuthorizeExpressions;
 import io.unitycatalog.server.auth.UnityCatalogAuthorizer;
 import io.unitycatalog.server.auth.annotation.AuthorizeExpression;
 import io.unitycatalog.server.auth.annotation.AuthorizeKey;
 import io.unitycatalog.server.auth.annotation.AuthorizeResourceKey;
 import io.unitycatalog.server.auth.annotation.AuthorizeResourceKeys;
 import io.unitycatalog.server.auth.annotation.ResponseAuthorizeFilter;
+import io.unitycatalog.server.auth.decorator.BrowseOnlyConverter;
 import io.unitycatalog.server.model.CreateVolumeRequestContent;
 import io.unitycatalog.server.model.ListVolumesResponseContent;
 import io.unitycatalog.server.model.SchemaInfo;
@@ -111,17 +114,17 @@ public class VolumeService extends AuthorizedService implements UnityCatalogRest
   private static final String LIST_AND_GET_AUTH_EXPRESSION =
       """
       #authorizeAny(#principal, #metastore, OWNER, READ_METADATA) ||
-      #authorizeAny(#principal, #catalog, OWNER, READ_METADATA) ||
+      #authorizeAny(#principal, #catalog, OWNER, MANAGE, READ_METADATA) ||
       (#authorize(#principal, #catalog, USE_CATALOG) &&
-          #authorizeAny(#principal, #schema, OWNER, READ_METADATA)) ||
+          #authorizeAny(#principal, #schema, OWNER, MANAGE, READ_METADATA)) ||
       (#authorize(#principal, #schema, USE_SCHEMA) &&
           #authorize(#principal, #catalog, USE_CATALOG) &&
-          #authorizeAny(#principal, #volume, OWNER, READ_VOLUME, READ_METADATA))
+          #authorizeAny(#principal, #volume, OWNER, MANAGE, READ_VOLUME, READ_METADATA))
       """;
 
   @Get("")
   @AuthorizeExpression(LIST_AND_GET_AUTH_EXPRESSION)
-  @ResponseAuthorizeFilter
+  @ResponseAuthorizeFilter(browse = AuthorizeExpressions.BROWSE_CATALOG)
   @AuthorizeResourceKey(METASTORE)
   public HttpResponse listVolumes(
       @Param("catalog_name") @AuthorizeResourceKey(CATALOG) String catalogName,
@@ -130,49 +133,61 @@ public class VolumeService extends AuthorizedService implements UnityCatalogRest
       @Param("page_token") Optional<String> pageToken,
       @Param("include_browse") Optional<Boolean> includeBrowse) {
     ListVolumesResponseContent listVolumesResponse =
-        volumeRepository.listVolumes(catalogName, schemaName, maxResults, pageToken, includeBrowse);
-    applyResponseFilter(SecurableType.VOLUME, listVolumesResponse.getVolumes());
+        volumeRepository.listVolumes(catalogName, schemaName, maxResults, pageToken);
+    applyResponseFilter(
+        SecurableType.VOLUME, listVolumesResponse.getVolumes(), BrowseOnlyConverter::toBrowseOnly);
     return HttpResponse.ofJson(listVolumesResponse);
   }
 
   @Get("/{full_name}")
   @AuthorizeExpression(LIST_AND_GET_AUTH_EXPRESSION)
+  @ResponseAuthorizeFilter(mode = SINGLE, browse = AuthorizeExpressions.BROWSE_CATALOG)
   @AuthorizeResourceKey(METASTORE)
   public HttpResponse getVolume(
       @Param("full_name") @AuthorizeResourceKey(VOLUME) String fullName,
       @Param("include_browse") Optional<Boolean> includeBrowse) {
-    return HttpResponse.ofJson(volumeRepository.getVolume(fullName));
+    return HttpResponse.ofJson(
+        applyGetResponseFilter(
+            SecurableType.VOLUME,
+            volumeRepository.getVolume(fullName),
+            BrowseOnlyConverter::toBrowseOnly));
   }
 
   @Patch("/{full_name}")
   @AuthorizeExpression(
-      """
-      (#authorize(#principal, #catalog, OWNER) ||
-          (#authorize(#principal, #catalog, USE_CATALOG) &&
-              #authorize(#principal, #schema, OWNER)) ||
-          (#authorize(#principal, #catalog, USE_CATALOG) &&
-              #authorize(#principal, #schema, USE_SCHEMA) &&
-              #authorize(#principal, #volume, OWNER))) &&
-      (!#strict_privilege_checks || #new_name == null ||
-          #authorize(#principal, #schema, OWNER) ||
-          #authorizeAll(#principal, #schema, USE_SCHEMA, CREATE_VOLUME))
-      """)
+      "("
+          + AuthorizeExpressions.UPDATE_VOLUME
+          + " || ("
+          + AuthorizeExpressions.UPDATE_OWNER
+          + """
+          )) &&
+          (#new_name == null ||
+            (#authorizeAny(#principal, #catalog, OWNER, USE_CATALOG) &&
+              #authorizeAny(#principal, #schema, OWNER, USE_SCHEMA) &&
+              #authorizeAny(#principal, #schema, OWNER, CREATE_VOLUME)) ||
+            (!#strict_privilege_checks &&
+              (#authorize(#principal, #catalog, OWNER) ||
+                (#authorize(#principal, #catalog, USE_CATALOG) &&
+                    #authorize(#principal, #schema, OWNER)) ||
+                (#authorize(#principal, #catalog, USE_CATALOG) &&
+                  #authorize(#principal, #schema, USE_SCHEMA) &&
+                      #authorize(#principal, #volume, OWNER)))))
+          """)
   @AuthorizeResourceKey(METASTORE)
   public HttpResponse updateVolume(
       @Param("full_name") @AuthorizeResourceKey(VOLUME) String fullName,
-      @AuthorizeKey(key = "new_name") UpdateVolumeRequestContent updateVolumeRequest) {
-    return HttpResponse.ofJson(volumeRepository.updateVolume(fullName, updateVolumeRequest));
+      @AuthorizeKey(key = "new_name") @AuthorizeKey(key = "owner") @AuthorizeKey(key = "comment")
+          UpdateVolumeRequestContent updateVolumeRequest) {
+    VolumeInfo result =
+        updateWithOwnerReload(
+            updateVolumeRequest.getOwner(),
+            beforeCommit ->
+                volumeRepository.updateVolume(fullName, updateVolumeRequest, beforeCommit));
+    return HttpResponse.ofJson(result);
   }
 
   @Delete("/{full_name}")
-  @AuthorizeExpression(
-      """
-      #authorize(#principal, #catalog, OWNER) ||
-      (#authorize(#principal, #catalog, USE_CATALOG) && #authorize(#principal, #schema, OWNER)) ||
-      (#authorize(#principal, #catalog, USE_CATALOG) &&
-          #authorize(#principal, #schema, USE_SCHEMA) &&
-          #authorize(#principal, #volume, OWNER))
-      """)
+  @AuthorizeExpression(AuthorizeExpressions.UPDATE_VOLUME)
   @AuthorizeResourceKey(METASTORE)
   public HttpResponse deleteVolume(
       @Param("full_name") @AuthorizeResourceKey(VOLUME) String fullName) {

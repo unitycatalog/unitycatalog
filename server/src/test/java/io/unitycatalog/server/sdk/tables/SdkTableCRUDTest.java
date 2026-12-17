@@ -4,23 +4,34 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatExceptionOfType;
 
 import io.unitycatalog.client.ApiException;
+import io.unitycatalog.client.api.RegisteredModelsApi;
 import io.unitycatalog.client.api.TablesApi;
+import io.unitycatalog.client.api.VolumesApi;
 import io.unitycatalog.client.model.ColumnInfo;
 import io.unitycatalog.client.model.ColumnTypeName;
+import io.unitycatalog.client.model.CreateRegisteredModel;
 import io.unitycatalog.client.model.CreateStagingTable;
 import io.unitycatalog.client.model.CreateTable;
+import io.unitycatalog.client.model.CreateVolumeRequestContent;
 import io.unitycatalog.client.model.DataSourceFormat;
 import io.unitycatalog.client.model.ListTablesResponse;
 import io.unitycatalog.client.model.StagingTableInfo;
 import io.unitycatalog.client.model.TableInfo;
 import io.unitycatalog.client.model.TableType;
+import io.unitycatalog.client.model.UpdateTable;
+import io.unitycatalog.client.model.VolumeType;
 import io.unitycatalog.server.base.ServerConfig;
 import io.unitycatalog.server.base.catalog.CatalogOperations;
 import io.unitycatalog.server.base.schema.SchemaOperations;
 import io.unitycatalog.server.base.table.BaseTableCRUDTest;
 import io.unitycatalog.server.base.table.TableOperations;
 import io.unitycatalog.server.exception.ErrorCode;
+import io.unitycatalog.server.persist.dao.CatalogInfoDAO;
+import io.unitycatalog.server.persist.dao.RegisteredModelInfoDAO;
+import io.unitycatalog.server.persist.dao.SchemaInfoDAO;
 import io.unitycatalog.server.persist.dao.StagingTableDAO;
+import io.unitycatalog.server.persist.dao.TableInfoDAO;
+import io.unitycatalog.server.persist.dao.VolumeInfoDAO;
 import io.unitycatalog.server.sdk.catalog.SdkCatalogOperations;
 import io.unitycatalog.server.sdk.schema.SdkSchemaOperations;
 import io.unitycatalog.server.service.delta.DeltaConsts.TableProperties;
@@ -32,6 +43,8 @@ import java.util.Optional;
 import java.util.UUID;
 import org.hibernate.Session;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 
 public class SdkTableCRUDTest extends BaseTableCRUDTest {
 
@@ -78,6 +91,88 @@ public class SdkTableCRUDTest extends BaseTableCRUDTest {
   }
 
   @Test
+  public void testCreateExternalTablePreservesPercentKeys() throws Exception {
+    for (String scheme : List.of("s3", "gs")) {
+      String location = scheme + "://bucket/sales%20data/value=%2F%25";
+      TableInfo created =
+          localTablesApi.createTable(
+              new CreateTable()
+                  .name("percent_key_" + scheme)
+                  .catalogName(TestUtils.CATALOG_NAME)
+                  .schemaName(TestUtils.SCHEMA_NAME)
+                  .columns(columns)
+                  .tableType(TableType.EXTERNAL)
+                  .dataSourceFormat(DataSourceFormat.DELTA)
+                  .storageLocation(location));
+      try (Session session = hibernateConfigurator.getSessionFactory().openSession()) {
+        assertThat(session.get(TableInfoDAO.class, UUID.fromString(created.getTableId())).getUrl())
+            .isEqualTo(location);
+      }
+    }
+  }
+
+  @ParameterizedTest
+  @CsvSource({"s3,catalog", "s3,schema", "gs,catalog", "gs,schema"})
+  public void testStoredPercentRootsAllowChildAllocation(String scheme, String namespace)
+      throws Exception {
+    String rawRoot = scheme + "://bucket/data%20lake/value=%2F%25";
+    String managedRoot;
+    try (Session session = hibernateConfigurator.getSessionFactory().openSession()) {
+      session.beginTransaction();
+      SchemaInfoDAO schema = session.get(SchemaInfoDAO.class, UUID.fromString(schemaId));
+      CatalogInfoDAO catalog = session.get(CatalogInfoDAO.class, schema.getCatalogId());
+      UUID namespaceId = namespace.equals("catalog") ? catalog.getId() : schema.getId();
+      managedRoot = rawRoot + "/__unitystorage/" + namespace + "s/" + namespaceId;
+      // Seed the stored locations directly to exercise roots accepted before an upgrade.
+      if (namespace.equals("catalog")) {
+        catalog.setStorageRoot(rawRoot);
+        catalog.setStorageLocation(managedRoot);
+      } else {
+        schema.setStorageRoot(rawRoot);
+        schema.setStorageLocation(managedRoot);
+      }
+      session.getTransaction().commit();
+    }
+
+    StagingTableInfo staging =
+        localTablesApi.createStagingTable(
+            new CreateStagingTable()
+                .name("percent_staging")
+                .catalogName(TestUtils.CATALOG_NAME)
+                .schemaName(TestUtils.SCHEMA_NAME));
+    var client = TestUtils.createApiClient(serverConfig);
+    var volume =
+        new VolumesApi(client)
+            .createVolume(
+                new CreateVolumeRequestContent()
+                    .name("percent_volume")
+                    .catalogName(TestUtils.CATALOG_NAME)
+                    .schemaName(TestUtils.SCHEMA_NAME)
+                    .volumeType(VolumeType.MANAGED));
+    var model =
+        new RegisteredModelsApi(client)
+            .createRegisteredModel(
+                new CreateRegisteredModel()
+                    .name("percent_model")
+                    .catalogName(TestUtils.CATALOG_NAME)
+                    .schemaName(TestUtils.SCHEMA_NAME));
+    try (Session session = hibernateConfigurator.getSessionFactory().openSession()) {
+      assertThat(
+              session
+                  .get(StagingTableDAO.class, UUID.fromString(staging.getId()))
+                  .getStagingLocation())
+          .isEqualTo(managedRoot + "/tables/" + staging.getId());
+      assertThat(
+              session
+                  .get(VolumeInfoDAO.class, UUID.fromString(volume.getVolumeId()))
+                  .getStorageLocation())
+          .isEqualTo(managedRoot + "/volumes/" + volume.getVolumeId());
+      assertThat(session.get(RegisteredModelInfoDAO.class, UUID.fromString(model.getId())).getUrl())
+          .isEqualTo(managedRoot + "/models/" + model.getId());
+    }
+  }
+
+  @Test
   public void testCreateExternalTableRejectsCloudStorageRoot() {
     CreateTable request =
         new CreateTable()
@@ -109,7 +204,11 @@ public class SdkTableCRUDTest extends BaseTableCRUDTest {
             tableOperations);
     ListTablesResponse resp =
         localTablesApi.listTables(
-            testingTable.getCatalogName(), testingTable.getSchemaName(), 100, null);
+            testingTable.getCatalogName(),
+            testingTable.getSchemaName(),
+            100,
+            null,
+            /* includeBrowse= */ false);
     assertThat(resp.getNextPageToken()).isNull();
     assertThat(resp.getTables())
         .hasSize(1)
@@ -117,6 +216,26 @@ public class SdkTableCRUDTest extends BaseTableCRUDTest {
         .usingRecursiveComparison()
         .ignoringFields("columns", "storageLocation")
         .isEqualTo(testingTable);
+
+    // With authorization disabled, include_browse must keep full metadata.
+    TableInfo fullTable = tableOperations.getTable(TestUtils.TABLE_FULL_NAME);
+    assertThat(fullTable).isEqualTo(testingTable);
+    assertThat(fullTable.getBrowseOnly()).isNull();
+    assertThat(
+            localTablesApi.getTable(
+                TestUtils.TABLE_FULL_NAME,
+                /* readStreamingTableAsManaged= */ true,
+                /* readMaterializedViewAsManaged= */ true,
+                /* includeBrowse= */ true))
+        .isEqualTo(fullTable);
+    assertThat(
+            localTablesApi.listTables(
+                testingTable.getCatalogName(),
+                testingTable.getSchemaName(),
+                100,
+                null,
+                /* includeBrowse= */ true))
+        .isEqualTo(resp);
   }
 
   @Test
@@ -124,7 +243,11 @@ public class SdkTableCRUDTest extends BaseTableCRUDTest {
     List<TableInfo> testingTables = createMultipleTestingTables(11);
     ListTablesResponse resp =
         localTablesApi.listTables(
-            testingTables.get(0).getCatalogName(), testingTables.get(0).getSchemaName(), 10, null);
+            testingTables.get(0).getCatalogName(),
+            testingTables.get(0).getSchemaName(),
+            10,
+            null,
+            /* includeBrowse= */ false);
     assertThat(resp.getNextPageToken()).isNotNull();
     assertThat(resp.getTables()).hasSize(10);
     // Check the next page has the last table
@@ -133,7 +256,8 @@ public class SdkTableCRUDTest extends BaseTableCRUDTest {
             testingTables.get(0).getCatalogName(),
             testingTables.get(0).getSchemaName(),
             10,
-            resp.getNextPageToken());
+            resp.getNextPageToken(),
+            /* includeBrowse= */ false);
     assertThat(nextPageResp.getNextPageToken()).isNull();
     assertThat(nextPageResp.getTables()).hasSize(1);
   }
@@ -175,6 +299,122 @@ public class SdkTableCRUDTest extends BaseTableCRUDTest {
                 assertThat(ex.getCode())
                     .isEqualTo(ErrorCode.INVALID_ARGUMENT.getHttpStatus().code()))
         .withMessageContaining("Invalid type_json for column bad_column");
+  }
+
+  @Test
+  public void testCreateTableRejectsColumnMissingRequiredField() throws Exception {
+    assertCreateTableRejectsColumns(
+        "missing_type_text",
+        List.of(validColumn("id", 0).typeText(null)),
+        "type_text is required for column id");
+    assertCreateTableRejectsColumns(
+        "missing_type_name",
+        List.of(validColumn("id", 0).typeName(null)),
+        "type_name is required for column id");
+    assertCreateTableRejectsColumns(
+        "missing_position",
+        List.of(validColumn("id", 0).position(null)),
+        "position is required for column id");
+    assertCreateTableRejectsColumns(
+        "second_column_missing_position",
+        List.of(validColumn("id", 0), validColumn("id2", 1).position(null)),
+        "position is required for column id2");
+  }
+
+  @Test
+  public void testCreateTableChecksColumnsBeforeTableExists() throws Exception {
+    // The column check runs before the existence check, so this is a 400, not a 409.
+    localTablesApi.createTable(createTableRequest("existing_table", List.of(validColumn("id", 0))));
+    CreateTable duplicateRequest =
+        createTableRequest("existing_table", List.of(validColumn("id", 0).position(null)));
+    TestUtils.assertApiException(
+        () -> localTablesApi.createTable(duplicateRequest),
+        ErrorCode.INVALID_ARGUMENT,
+        "position is required for column id");
+  }
+
+  private static ColumnInfo validColumn(String name, int position) {
+    return new ColumnInfo()
+        .name(name)
+        .typeText("int")
+        .typeJson(
+            "{\"name\":\"" + name + "\",\"type\":\"integer\",\"nullable\":true,\"metadata\":{}}")
+        .typeName(ColumnTypeName.INT)
+        .position(position)
+        .nullable(true);
+  }
+
+  private CreateTable createTableRequest(String tableName, List<ColumnInfo> columns)
+      throws Exception {
+    return new CreateTable()
+        .name(tableName)
+        .catalogName(TestUtils.CATALOG_NAME)
+        .schemaName(TestUtils.SCHEMA_NAME)
+        .columns(columns)
+        .tableType(TableType.EXTERNAL)
+        .dataSourceFormat(DataSourceFormat.DELTA)
+        .storageLocation(Files.createTempDirectory(testDirectoryRoot, "table").toString());
+  }
+
+  private void assertCreateTableRejectsColumns(
+      String tableName, List<ColumnInfo> columns, String expectedMessage) throws Exception {
+    CreateTable createTableRequest = createTableRequest(tableName, columns);
+    TestUtils.assertApiException(
+        () -> localTablesApi.createTable(createTableRequest),
+        ErrorCode.INVALID_ARGUMENT,
+        expectedMessage);
+    assertThat(
+            tableOperations.listTables(
+                TestUtils.CATALOG_NAME, TestUtils.SCHEMA_NAME, Optional.empty()))
+        .extracting(TableInfo::getName)
+        .doesNotContain(tableName);
+  }
+
+  @Test
+  public void testCreateTableKeepsColumnTypeTextCase() throws Exception {
+    String typeText = "STRUCT<UserId:INT,Tags:ARRAY<STRING>>";
+    ColumnInfo structColumn =
+        new ColumnInfo()
+            .name("s")
+            .typeText(typeText)
+            .typeJson(
+                "{\"name\":\"s\",\"type\":{\"type\":\"struct\",\"fields\":["
+                    + "{\"name\":\"UserId\",\"type\":\"integer\","
+                    + "\"nullable\":true,\"metadata\":{}},"
+                    + "{\"name\":\"Tags\",\"type\":{\"type\":\"array\","
+                    + "\"elementType\":\"string\",\"containsNull\":true},"
+                    + "\"nullable\":true,\"metadata\":{}}]},"
+                    + "\"nullable\":true,\"metadata\":{}}")
+            .typeName(ColumnTypeName.STRUCT)
+            .position(0)
+            .nullable(true);
+    ColumnInfo intColumn =
+        new ColumnInfo()
+            .name("n")
+            .typeText("INT")
+            .typeJson("{\"name\":\"n\",\"type\":\"integer\",\"nullable\":true,\"metadata\":{}}")
+            .typeName(ColumnTypeName.INT)
+            .position(1)
+            .nullable(true);
+    List<ColumnInfo> columns = List.of(structColumn, intColumn);
+    TableInfo created =
+        tableOperations.createTable(
+            new CreateTable()
+                .name(TestUtils.TABLE_NAME)
+                .catalogName(TestUtils.CATALOG_NAME)
+                .schemaName(TestUtils.SCHEMA_NAME)
+                .columns(columns)
+                .tableType(TableType.MANAGED)
+                .dataSourceFormat(DataSourceFormat.DELTA));
+
+    assertThat(created.getColumns()).isEqualTo(columns);
+    assertThat(tableOperations.getTable(TestUtils.TABLE_FULL_NAME).getColumns()).isEqualTo(columns);
+    assertThat(
+            tableOperations.listTables(
+                TestUtils.CATALOG_NAME, TestUtils.SCHEMA_NAME, Optional.empty()))
+        .singleElement()
+        .extracting(TableInfo::getColumns)
+        .isEqualTo(columns);
   }
 
   /**
@@ -453,5 +693,69 @@ public class SdkTableCRUDTest extends BaseTableCRUDTest {
         .satisfies(
             ex -> assertThat(ex.getCode()).isEqualTo(ErrorCode.NOT_FOUND.getHttpStatus().code()))
         .withMessageContaining("not found");
+  }
+
+  @Test
+  public void testRenameTableThroughUpdateTable() throws Exception {
+    String prefix = TestUtils.CATALOG_NAME + "." + TestUtils.SCHEMA_NAME + ".";
+    TableInfo delta =
+        createTestingTable("rename_delta", TableType.MANAGED, Optional.empty(), tableOperations);
+    TableInfo parquet =
+        createTestingTable(
+            "rename_parquet",
+            TableType.EXTERNAL,
+            Optional.of(Files.createTempDirectory(testDirectoryRoot, "parquet").toString()),
+            DataSourceFormat.PARQUET,
+            tableOperations);
+    TableInfo view =
+        localTablesApi.createTable(
+            new CreateTable()
+                .name("rename_view")
+                .catalogName(TestUtils.CATALOG_NAME)
+                .schemaName(TestUtils.SCHEMA_NAME)
+                .columns(columns)
+                .tableType(TableType.VIEW)
+                .viewDefinition("SELECT 1 AS test_column"));
+
+    // Any table type or format is renamed in place: same id and location under the new name.
+    for (TableInfo source : List.of(delta, parquet, view)) {
+      String newName = source.getName() + "_renamed";
+      TableInfo renamed =
+          localTablesApi.updateTable(prefix + source.getName(), new UpdateTable().newName(newName));
+      assertThat(renamed.getName()).isEqualTo(newName);
+      assertThat(renamed.getUpdatedAt()).isNotNull();
+      TableInfo fetched = tableOperations.getTable(prefix + newName);
+      assertThat(fetched.getTableId()).isEqualTo(source.getTableId());
+      assertThat(fetched.getTableType()).isEqualTo(source.getTableType());
+      assertThat(fetched.getStorageLocation()).isEqualTo(source.getStorageLocation());
+      TestUtils.assertApiException(
+          () -> tableOperations.getTable(prefix + source.getName()),
+          ErrorCode.TABLE_NOT_FOUND,
+          "Table not found");
+    }
+
+    String deltaName = prefix + "rename_delta_renamed";
+    TableInfo before = tableOperations.getTable(deltaName);
+    // Renaming to the current name changes nothing.
+    assertThat(
+            localTablesApi
+                .updateTable(deltaName, new UpdateTable().newName("rename_delta_renamed"))
+                .getUpdatedAt())
+        .isEqualTo(before.getUpdatedAt());
+    TestUtils.assertApiException(
+        () ->
+            localTablesApi.updateTable(
+                deltaName, new UpdateTable().newName("rename_parquet_renamed")),
+        ErrorCode.TABLE_ALREADY_EXISTS,
+        "Table already exists: rename_parquet_renamed");
+    TestUtils.assertApiException(
+        () -> localTablesApi.updateTable(deltaName, new UpdateTable().newName("bad.name")),
+        ErrorCode.INVALID_ARGUMENT,
+        "Name cannot contain a period");
+    TestUtils.assertApiException(
+        () -> localTablesApi.updateTable(prefix + "missing", new UpdateTable().newName("x")),
+        ErrorCode.TABLE_NOT_FOUND,
+        "Table not found");
+    assertThat(tableOperations.getTable(deltaName)).isEqualTo(before);
   }
 }

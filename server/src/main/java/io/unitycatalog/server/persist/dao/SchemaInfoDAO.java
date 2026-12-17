@@ -1,5 +1,7 @@
 package io.unitycatalog.server.persist.dao;
 
+import static io.unitycatalog.server.utils.Constants.MAX_STORAGE_LOCATION_LENGTH;
+
 import io.unitycatalog.server.model.SchemaInfo;
 import jakarta.persistence.Column;
 import jakarta.persistence.Entity;
@@ -13,8 +15,10 @@ import lombok.Getter;
 import lombok.NoArgsConstructor;
 import lombok.Setter;
 import lombok.experimental.SuperBuilder;
+import org.hibernate.annotations.DynamicUpdate;
 
 @Entity
+@DynamicUpdate
 @Table(name = "uc_schemas")
 // Lombok
 @Getter
@@ -27,7 +31,7 @@ public class SchemaInfoDAO extends IdentifiableDAO {
   @Column(name = "catalog_id")
   private UUID catalogId;
 
-  @Column(name = "comment")
+  @Column(name = "comment", length = 65536)
   private String comment;
 
   @Column(name = "owner")
@@ -45,10 +49,10 @@ public class SchemaInfoDAO extends IdentifiableDAO {
   @Column(name = "updated_by")
   private String updatedBy;
 
-  @Column(name = "storage_root")
+  @Column(name = "storage_root", length = MAX_STORAGE_LOCATION_LENGTH)
   private String storageRoot;
 
-  @Column(name = "storage_location")
+  @Column(name = "storage_location", length = MAX_STORAGE_LOCATION_LENGTH)
   private String storageLocation;
 
   public static SchemaInfoDAO from(SchemaInfo schemaInfo) {

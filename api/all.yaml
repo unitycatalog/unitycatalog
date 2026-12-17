@@ -85,6 +85,7 @@ paths:
             format: int32
             maximum: 1000
           required: false
+        - $ref: '#/components/parameters/IncludeBrowse'
       operationId: listCatalogs
       summary: List catalogs
       description: |
@@ -111,6 +112,8 @@ paths:
       summary: Get a catalog
       description: |
         Gets the specified catalog.
+      parameters:
+        - $ref: '#/components/parameters/IncludeBrowse'
       responses:
         '200':
           description: The catalog was successfully retrieved.
@@ -206,6 +209,7 @@ paths:
           schema:
             type: string
           required: false
+        - $ref: '#/components/parameters/IncludeBrowse'
       operationId: listSchemas
       summary: List schemas
       description: |
@@ -233,6 +237,8 @@ paths:
       summary: Get a schema
       description: |
         Gets the specified schema for a catalog.
+      parameters:
+        - $ref: '#/components/parameters/IncludeBrowse'
       responses:
         '200':
           description: The schema was successfully retrieved.
@@ -369,6 +375,7 @@ paths:
           required: false
           schema:
             type: string
+        - $ref: '#/components/parameters/IncludeBrowse'
       operationId: listTables
       summary: List tables
       description: |
@@ -413,9 +420,36 @@ paths:
           schema:
             type: boolean
             default: true
+        - $ref: '#/components/parameters/IncludeBrowse'
       responses:
         '200':
           description: The table was successfully retrieved.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TableInfo'
+    patch:
+      tags:
+        - Tables
+      operationId: updateTable
+      summary: Update a table
+      description: |-
+        Partially updates a table or view. Omitted fields remain unchanged. Renames stay within
+        the same schema. Comment, properties, and columns apply to views and non-Delta tables;
+        Delta tables change them through the UC Delta API. View definition and dependencies apply
+        only to views.
+        An empty properties map or columns list counts as omitted.
+        Setting view_definition also replaces view_dependencies; omitted ones are then cleared.
+        Setting view_definition or view_dependencies on a non-view fails with FAILED_PRECONDITION.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/UpdateTable'
+      responses:
+        '200':
+          description: The table was successfully updated.
           content:
             application/json:
               schema:
@@ -433,6 +467,30 @@ paths:
           content:
             application/json:
               schema: {}
+  /tables/{full_name}/exists:
+    get:
+      tags:
+        - Tables
+      operationId: tableExists
+      summary: Check whether a table exists
+      description: >-
+        Checks whether a table exists in the specified catalog and schema.
+        See the [table REST API usage guide](https://docs.unitycatalog.io/usage/api/tables/#how-to-check-whether-a-table-exists)
+        for authorization and response behavior.
+      parameters:
+        - name: full_name
+          in: path
+          description: Full name of the table, in the form catalog.schema.table.
+          required: true
+          schema:
+            type: string
+      responses:
+        '200':
+          description: The table existence check completed.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TableExistsResponse'
   /volumes:
     post:
       tags:
@@ -530,6 +588,7 @@ paths:
           required: false
           schema:
             type: string
+        - $ref: '#/components/parameters/IncludeBrowse'
       responses:
         '200':
           description: The volume list was successfully retrieved
@@ -576,6 +635,8 @@ paths:
       summary: Get a Volume
       description: |
         Gets a volume for a specific catalog and schema.
+      parameters:
+        - $ref: '#/components/parameters/IncludeBrowse'
       responses:
         '200':
           description: Successfully retrieved the properties of the volume
@@ -603,7 +664,7 @@ paths:
       description: |
         Updates the specified volume under the specified parent catalog and schema.
         
-        Currently only the name or the comment of the volume could be updated.
+        You can update the volume's name, comment, or owner.
       requestBody:
         content:
           application/json:
@@ -764,6 +825,7 @@ paths:
           schema:
             type: string
           required: false
+        - $ref: '#/components/parameters/IncludeBrowse'
       operationId: listFunctions
       summary: List functions
       description: |
@@ -787,7 +849,8 @@ paths:
     get:
       tags:
         - Functions
-      parameters: []
+      parameters:
+        - $ref: '#/components/parameters/IncludeBrowse'
       operationId: getFunction
       summary: Get a function
       description: 'Gets a function from within a parent catalog and schema.'
@@ -798,6 +861,25 @@ paths:
             application/json:
               schema:
                 "$ref": "#/components/schemas/FunctionInfo"
+    patch:
+      tags:
+        - Functions
+      operationId: updateFunction
+      summary: Update a function owner
+      description: Transfers ownership of a function to an existing user.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/UpdateFunction'
+      responses:
+        '200':
+          description: The function owner was successfully updated.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/FunctionInfo'
     delete:
       tags:
         - Functions
@@ -867,6 +949,7 @@ paths:
           required: false
           schema:
             type: string
+        - $ref: '#/components/parameters/IncludeBrowse'
       operationId: listRegisteredModels
       summary: List models
       description: |
@@ -894,6 +977,8 @@ paths:
       summary: Get a specified registered model
       description: |
         Gets a fully specified registered model.
+      parameters:
+        - $ref: '#/components/parameters/IncludeBrowse'
       responses:
         '200':
           description: The registered model was successfully retrieved.
@@ -1119,7 +1204,7 @@ paths:
     parameters:
       - name: securable_type
         in: path
-        description: Type of securable.
+        description: Type of securable. This endpoint does not support shares or recipients.
         required: true
         schema:
           $ref: '#/components/schemas/SecurableType'
@@ -1136,7 +1221,7 @@ paths:
         - name: principal
           in: query
           description: |
-            If provided, only the permissions for the specified principal (user or group) are returned.
+            If provided, only the permissions for the specified principal, a user's email, are returned. Grants to groups are not supported yet. A principal that names no user, or an empty one, returns NOT_FOUND, and a caller who can only see their own grants gets PERMISSION_DENIED for another principal.
           schema:
             type: string
           required: false
@@ -1191,7 +1276,48 @@ paths:
         - Credentials
       operationId: createCredential
       summary: Create a credential
-      description: Creates a new credential. The type of credential to be created is determined by the **purpose** field.
+      description: |-
+        Creates a new credential. The credential type is determined by which credential field is set.
+        Set exactly one of `aws_iam_role`, `s3_compatible_access_key` and `gcp_service_account_key`;
+        otherwise the request fails with `INVALID_ARGUMENT`.
+
+        A `gcp_service_account_key` credential holds a Google Cloud service account key: the server
+        encrypts its `private_key` with `server.credential-encryption-key` and never returns it, and
+        its external locations must be `gs://` paths. A request for access under such a location is
+        vended from the stored key. It fails with `FAILED_PRECONDITION` if Google rejects or refuses
+        the key, `INVALID_ARGUMENT` if Google rejects the location, `UNAVAILABLE` if Google cannot be
+        reached, and `INTERNAL` if Google rejects the server's clock.
+
+        An `s3_compatible_access_key` credential holds an access key pair of S3-compatible storage.
+        The server stores its secret access key encrypted with the server property
+        `server.credential-encryption-key`; without that key, a create or update request that sets
+        `s3_compatible_access_key` fails with `FAILED_PRECONDITION`. The credential holds no S3
+        endpoint: the S3 endpoint of the storage is the `endpoint` of each external location that
+        uses the credential, so one credential can serve locations on several storage hosts, and
+        vended credentials carry that location `endpoint`. The credential's optional `sts_endpoint`
+        is where the server itself calls STS; it is never vended. `sts_endpoint` is `http[s]://host[:port]`, without a path (not even a trailing `/`), user
+        info, a query or a fragment; other values fail with `INVALID_ARGUMENT`. It is stored with
+        the scheme and host in lowercase. With
+        `role_arn`, the key pair signs AssumeRole on the storage's STS, and Unity Catalog vends
+        short-lived credentials scoped to the requested path and privilege. Without it, the server
+        property `server.s3-compatible-storage.static-key-vending` decides what clients receive:
+
+        * `endpoint-only` (default): the location's `external_location_settings`, but no keys;
+          engines bring their own.
+        * `static-key`: the key pair itself. It is not scoped to the requested path or privilege,
+          and changing Unity Catalog permissions does not revoke a key pair already vended.
+
+        Vends with keys (`role_arn` sessions and `static-key` key pairs) suit only servers whose
+        clients all read the vended `external_location_settings`: a client that does not would send
+        the keys to AWS S3.
+        Without `role_arn`, in both modes the vended `expiration_time` is a refetch time an hour
+        ahead, not when the keys expire, and the Iceberg REST table config of a `static-key` vend
+        carries no expiration. A running client need not fetch again then; the UC Hadoop connector
+        picks up a changed endpoint on its first table load after `expiration_time`. The external
+        locations of an `s3_compatible_access_key` credential must be `s3://` paths. Paths stay
+        `s3://<bucket>/<path>` everywhere: a path reaches the storage at the `endpoint` of the
+        external location covering it, so one bucket name can be on several storage systems under
+        different, non-overlapping locations.
       requestBody:
         content:
           application/json:
@@ -1277,7 +1403,25 @@ paths:
         - Credentials
       operationId: updateCredential
       summary: Update a credential
-      description: Updates a credential.
+      description: |-
+        Updates a credential.
+        The caller must be a metastore admin, the credential owner,
+        or have MANAGE on the credential.
+        Set at most one of `aws_iam_role` and `s3_compatible_access_key`; setting both fails with
+        `INVALID_ARGUMENT`. Either one replaces the stored credential as a whole, with no field-level
+        merge: an `s3_compatible_access_key` update carries `secret_access_key` again, and leaving
+        out `role_arn` removes it. Either one can change the credential's type only while no
+        external location uses it; otherwise the request fails with `INVALID_ARGUMENT`. Updates
+        without either, such as of the name or comment, keep the stored credential.
+
+        A `gcp_service_account_key` credential cannot change its type or private key through this
+        endpoint. Its name and comment can still be updated.
+
+        Whoever may update a credential is trusted with how the data under it is
+        reached. Changing `sts_endpoint` of an `s3_compatible_access_key` credential
+        moves where the credentials for every path under its external locations are issued,
+        including for tables and volumes other principals own. The server itself connects to that
+        endpoint.
       requestBody:
         content:
           application/json:
@@ -1295,11 +1439,14 @@ paths:
         - Credentials
       operationId: deleteCredential
       summary: Delete a credential
-      description: Deletes a credential from the metastore. The caller must be a metastore admin or the owner of the credential.
+      description: |-
+        Deletes a credential from the metastore.
+        The caller must be a metastore admin, the credential owner,
+        or have MANAGE on the credential.
       parameters:
         - name: force
           in: query
-          description: Force deletion even if there are dependent external locations.
+          description: Force deletion even if there are dependent external locations. The dependent external locations are kept, and they have no credential until they are updated with a new credential_name.
           required: false
           schema:
             type: boolean
@@ -1316,6 +1463,10 @@ paths:
       summary: Create an external location
       description: |
         Creates a new external location entry in the metastore. The caller must be a metastore admin to be able to create external locations.
+        A location whose credential is `s3_compatible_access_key` must have an `s3://`
+        URL and an `endpoint`; one whose credential is `gcp_service_account_key` must have a `gs://`
+        URL; a location with a credential other than `s3_compatible_access_key` must not have an
+        `endpoint`. Otherwise the request fails with `INVALID_ARGUMENT`.
       operationId: createExternalLocation
       requestBody:
         required: true
@@ -1336,6 +1487,8 @@ paths:
       summary: List external locations
       description: |
         Gets an array of external locations (ExternalLocationInfo objects) from the metastore. The caller must be a metastore admin, the owner of the external location, or a user with some privilege on the external location.
+        Locations visible only through BROWSE are included only with include_browse=true
+        and return discovery metadata with browse_only=true.
       operationId: listExternalLocations
       parameters:
         - name: max_results
@@ -1353,6 +1506,7 @@ paths:
           schema:
             type: string
           required: false
+        - $ref: '#/components/parameters/IncludeBrowse'
       responses:
         '200':
           description: The external location list was successfully retrieved.
@@ -1374,7 +1528,11 @@ paths:
       summary: Get an external location
       description: |
         Gets an external location from the metastore. The caller must be a metastore admin, the owner of the external location, or a user with some privilege on the external location.
+        A BROWSE grant alone requires include_browse=true and returns discovery metadata
+        with browse_only=true.
       operationId: getExternalLocation
+      parameters:
+        - $ref: '#/components/parameters/IncludeBrowse'
       responses:
         '200':
           description: The external location was successfully retrieved.
@@ -1386,12 +1544,18 @@ paths:
       tags:
         - External Locations
       summary: Delete an external location
-      description: Deletes the specified external location from the metastore. The caller must be a metastore admin or the owner of the external location.
+      description: |-
+        Deletes the specified external location from the metastore.
+        The caller must be a metastore admin, the external location owner,
+        or have MANAGE on the external location.
+        Unless force is true, the deletion fails while the location is in use: a table, volume
+        or registered model is stored under it, a catalog or schema keeps its managed storage
+        under it, or a storage cleanup is pending there.
       operationId: deleteExternalLocation
       parameters:
         - name: force
           in: query
-          description: Force deletion even if there are dependent external tables or mounts.
+          description: Force deletion even if the external location is in use.
           required: false
           schema:
             type: boolean
@@ -1402,8 +1566,28 @@ paths:
       tags:
         - External Locations
       summary: Update an external location
-      description: |
-        Updates an external location in the metastore. The caller must be the owner of the external location or a metastore admin.
+      description: |-
+        Updates an external location in the metastore.
+        The caller must be a metastore admin, the external location owner,
+        or have MANAGE on the external location.
+        Unless force is true, changing the url fails if the location is in use (as described for
+        deleting it), unless the new url is the same as, or a parent of, the old one. Changing
+        `endpoint` or `path_style_access` fails the same way while the location is in use, unless
+        force is true; an `endpoint` that differs from the stored one only in the case of its
+        scheme or host is no change. Such a refusal fails with `INVALID_ARGUMENT`, or with
+        `FAILED_PRECONDITION` when a storage cleanup is pending at, above or under the url.
+        A location whose credential is `s3_compatible_access_key` must have an `s3://`
+        URL and an `endpoint`; one whose credential is `gcp_service_account_key` must have a `gs://`
+        URL; a location with a credential other than `s3_compatible_access_key` must not have an
+        `endpoint`. An update without `endpoint` keeps the stored one. A location keeps its storage
+        kind, even after its credential was force-deleted: one with an `endpoint` can only get an
+        `s3_compatible_access_key` credential, and one without can get neither an `endpoint` nor
+        such a credential. To move a location to other storage, delete it and create a new one. An
+        update that breaks any of these storage rules fails with `INVALID_ARGUMENT`.
+        Whoever may update a location is trusted with
+        where the data under it lives: changing `endpoint` moves data access for every path under
+        the location, including tables and volumes other principals own, to the new host, which the
+        server itself connects to.
       operationId: updateExternalLocation
       requestBody:
         required: true
@@ -1501,6 +1685,17 @@ paths:
         '501':
           description: Not Implemented. The requested functionality is not supported.
 components:
+  parameters:
+    IncludeBrowse:
+      name: include_browse
+      in: query
+      description: |
+        Include discovery metadata for objects visible through BROWSE when ordinary access fails.
+        Such objects have browse_only=true. Ordinary access returns full metadata.
+      required: false
+      schema:
+        type: boolean
+        default: false
   schemas:
     SecurablePropertiesMap:
       description: A map of key-value properties attached to the securable.
@@ -1534,7 +1729,10 @@ components:
           description: The comment attached to the volume
         storage_location:
           type: string
-          description: The storage location of the volume
+          description: |
+            The storage location of the volume. It can be at most 2048 characters, or the request fails with
+            INVALID_ARGUMENT. See Storage location limits in the server configuration docs for the cloud
+            storage limits that also apply.
       required:
         - catalog_name
         - schema_name
@@ -1555,6 +1753,9 @@ components:
     UpdateVolumeRequestContent:
       type: object
       properties:
+        owner:
+          description: Username of the new owner. The user must already exist.
+          type: string
         comment:
           type: string
           maxLength: 65536
@@ -1566,6 +1767,9 @@ components:
     VolumeInfo:
       type: object
       properties:
+        browse_only:
+          description: True when the response contains only discovery metadata authorized by BROWSE.
+          type: boolean
         catalog_name:
           type: string
           description: The name of the catalog where the schema and the volume are
@@ -1634,6 +1838,8 @@ components:
         - 'NULL'
         - USER_DEFINED_TYPE
         - TABLE_TYPE
+        - GEOMETRY
+        - GEOGRAPHY
     ColumnInfo:
       type: object
       properties:
@@ -1698,6 +1904,9 @@ components:
     TableInfo:
       type: object
       properties:
+        browse_only:
+          description: True when the response contains only discovery metadata authorized by BROWSE.
+          type: boolean
         name:
           description: Name of table, relative to parent schema.
           type: string
@@ -1774,7 +1983,10 @@ components:
           items:
             $ref: '#/components/schemas/ColumnInfo'
         storage_location:
-          description: Storage root URL for external table
+          description: |
+            Storage root URL for external table. It can be at most 2048 characters, or the request fails with
+            INVALID_ARGUMENT. See Storage location limits in the server configuration docs for the cloud
+            storage limits that also apply.
           type: string
         comment:
           description: User-provided free-form text description.
@@ -1829,6 +2041,14 @@ components:
         - name
         - catalog_name
         - schema_name
+    TableExistsResponse:
+      type: object
+      required:
+        - table_exists
+      properties:
+        table_exists:
+          type: boolean
+          description: Whether the table exists.
     ListTablesResponse:
       type: object
       properties:
@@ -1845,6 +2065,9 @@ components:
     SchemaInfo:
       type: object
       properties:
+        browse_only:
+          description: True when the response contains only discovery metadata authorized by BROWSE.
+          type: boolean
         name:
           description: Name of schema, relative to parent catalog.
           type: string
@@ -1910,6 +2133,11 @@ components:
             Storage root URL for managed storage location of schema. If not set, managed securables
             under this schema will try to use the storage_location of the parent catalog instead.
             Example: s3://bucket/ucroot
+            The server stores managed tables and volumes under
+            {storage_root}/__unitystorage/schemas/{schema_id}, and those locations must fit in 2048 bytes
+            in UTF-8. So the normalized root can be at most 1943 bytes in UTF-8 (1943 ASCII characters),
+            or the request fails with INVALID_ARGUMENT. See Storage location limits in the server
+            configuration docs for the cloud storage limits that also apply.
           type: string
       required:
         - name
@@ -1917,6 +2145,9 @@ components:
     UpdateSchema:
       type: object
       properties:
+        owner:
+          description: Username of the new owner. The user must already exist.
+          type: string
         comment:
           description: User-provided free-form text description.
           type: string
@@ -1941,6 +2172,9 @@ components:
     CatalogInfo:
       type: object
       properties:
+        browse_only:
+          description: True when the response contains only discovery metadata authorized by BROWSE.
+          type: boolean
         name:
           description: Name of catalog.
           type: string
@@ -1994,12 +2228,20 @@ components:
         storage_root:
           description: |
             Storage root URL for managed storage location of catalog. Example: s3://bucket/ucroot
+            The server stores managed tables and volumes under
+            {storage_root}/__unitystorage/catalogs/{catalog_id}, and those locations must fit in 2048 bytes
+            in UTF-8. So the normalized root can be at most 1942 bytes in UTF-8 (1942 ASCII characters),
+            or the request fails with INVALID_ARGUMENT. See Storage location limits in the server
+            configuration docs for the cloud storage limits that also apply.
           type: string
       required:
         - name
     UpdateCatalog:
       type: object
       properties:
+        owner:
+          description: Username of the new owner. The user must already exist.
+          type: string
         comment:
           description: User-provided free-form text description.
           type: string
@@ -2093,6 +2335,41 @@ components:
           "$ref": "#/components/schemas/CreateFunction"
       required:
         - function_info
+    UpdateFunction:
+      type: object
+      properties:
+        owner:
+          description: Username of the new owner. Only a metastore admin can transfer a function to another user.
+          type: string
+      required:
+        - owner
+    UpdateTable:
+      type: object
+      properties:
+        new_name:
+          description: New name for the table or view.
+          type: string
+        comment:
+          description: User-provided free-form text description.
+          type: string
+        properties:
+          description: A map of key-value properties attached to the securable.
+          type: object
+          additionalProperties:
+            type: string
+        columns:
+          description: The array of __ColumnInfo__ definitions of the table's columns.
+          type: array
+          items:
+            $ref: '#/components/schemas/ColumnInfo'
+        view_definition:
+          description: Definition text for the view.
+          type: string
+        view_dependencies:
+          $ref: '#/components/schemas/DependencyList'
+        owner:
+          description: Username of the new owner. Only a metastore admin can transfer a view to another user.
+          type: string
     FunctionDependency:
       description: A function that is dependent on a SQL object.
       type: object
@@ -2219,6 +2496,9 @@ components:
     FunctionInfo:
       type: object
       properties:
+        browse_only:
+          description: True when the response contains only discovery metadata authorized by BROWSE.
+          type: boolean
         name:
           description: Name of function, relative to parent schema.
           type: string
@@ -2435,6 +2715,9 @@ components:
     RegisteredModelInfo:
       type: object
       properties:
+        browse_only:
+          description: True when the response contains only discovery metadata authorized by BROWSE.
+          type: boolean
         name:
           description: The name of the registered model
           type: string
@@ -2558,6 +2841,9 @@ components:
     UpdateRegisteredModel:
       type: object
       properties:
+        owner:
+          description: Username of the new owner. Only a metastore admin can transfer a model to another user.
+          type: string
         comment:
           description: User-provided free-form text description.
           type: string
@@ -2590,7 +2876,9 @@ components:
           description: Name of parent schema relative to its parent catalog.
           type: string
         source:
-          description: URI indicating the location of the source model artifacts.
+          description: |
+            URI indicating the location of the source model artifacts. It can be at most 2048 characters,
+            or the request fails with INVALID_ARGUMENT.
           type: string
         run_id:
           description: The run id used by the ML package that generated the model.
@@ -2639,7 +2927,10 @@ components:
       type: object
       properties:
         url:
-          description: The URL of the storage path for which temporary credentials need to be generated.
+          description: |
+            URL of the storage path for which temporary credentials are generated. Paths above, at,
+            or below pending storage cleanup or a retired registered directory are denied, including
+            when authorization is disabled.
           type: string
         operation:
           $ref: '#/components/schemas/PathOperation'
@@ -2651,6 +2942,8 @@ components:
       properties:
         aws_temp_credentials:
           $ref: '#/components/schemas/AwsCredentials'
+        external_location_settings:
+          $ref: '#/components/schemas/ExternalLocationSettings'
         azure_user_delegation_sas:
           $ref: '#/components/schemas/AzureUserDelegationSAS'
         gcp_oauth_token:
@@ -2659,6 +2952,11 @@ components:
           description: |
             Server time when the credential will expire, in epoch milliseconds.
             The API client is advised to cache the credential given this expiration time.
+            For S3-compatible storage without `role_arn`, it is a refetch time an
+            hour ahead, not when the keys expire: a vended key pair stays valid until the storage
+            rotates or revokes it, and a vend without keys has none to expire. A running client
+            need not fetch again then; the UC Hadoop connector picks up a changed endpoint on its
+            first table load after this time.
           type: integer
           format: int64
         url:
@@ -2689,7 +2987,9 @@ components:
         - registered_model
         - external_location
         - credential
-      description: The type of the resource.
+        - share
+        - recipient
+      description: The type of the resource. Nothing can be granted on a share or a recipient; the share and recipient privileges are granted on the metastore.
     Privilege:
       description: The privilege to grant.
       type: string
@@ -2718,6 +3018,10 @@ components:
         - WRITE VOLUME
         - CREATE MODEL VERSION
         - READ METADATA
+        - CREATE SHARE
+        - USE SHARE
+        - CREATE RECIPIENT
+        - USE RECIPIENT
       # NOTE: When adding a new enum, always add a new enum to the end of enum list, and
       #  corresponding description at the end of the description list. Both list must have the same
       #  order.
@@ -2742,10 +3046,14 @@ components:
         - 'CREATE MANAGED STORAGE: Allows designating managed storage locations at catalog or schema levels.'
         - 'CREATE STORAGE CREDENTIAL: Required privilege on the metastore to create storage credentials.'
         - 'BROWSE: Allows discovery of metadata for a catalog and its descendants, or an external location, without usage grants. Does not permit data access.'
-        - 'MANAGE: Allows metadata and grant inspection, grant changes, supported metadata changes and deletion, and ownership transfer. Does not grant data access, execution, or object creation.'
+        - 'MANAGE: Allows full metadata and grant inspection, grant changes, supported metadata changes, and deletion. Managers can grant themselves other privileges, including data access. Data access, execution, and object creation still require their own privileges.'
         - 'WRITE VOLUME: Permits creating, changing, and deleting files in volumes; also requires READ VOLUME and parent usage privileges.'
         - 'CREATE MODEL VERSION: Allows publishing versions of registered models with USE CATALOG and USE SCHEMA.'
         - 'READ METADATA: Permits reading full metadata and grants without data access or permission changes.'
+        - 'CREATE SHARE: Required privilege on the metastore to create an OpenSharing share.'
+        - 'USE SHARE: Required privilege on the metastore to list and read every share, not only the shares the user owns.'
+        - 'CREATE RECIPIENT: Required privilege on the metastore to create an OpenSharing recipient.'
+        - 'USE RECIPIENT: Required privilege on the metastore to list and read every recipient, not only the recipients the user owns.'
     UpdatePermissions:
       type: object
       properties:
@@ -2814,6 +3122,10 @@ components:
           type: string
         aws_iam_role:
           $ref: '#/components/schemas/AwsIamRoleResponse'
+        s3_compatible_access_key:
+          $ref: '#/components/schemas/S3CompatibleAccessKeyResponse'
+        gcp_service_account_key:
+          $ref: '#/components/schemas/GcpServiceAccountKeyResponse'
         comment:
           description: Comment associated with the credential.
           type: string
@@ -2846,6 +3158,7 @@ components:
       type: object
       required:
         - name
+        - purpose
       properties:
         name:
           description: The credential name. The name must be unique within the metastore.
@@ -2855,6 +3168,10 @@ components:
           type: string
         aws_iam_role:
           $ref: '#/components/schemas/AwsIamRoleRequest'
+        s3_compatible_access_key:
+          $ref: '#/components/schemas/S3CompatibleAccessKeyRequest'
+        gcp_service_account_key:
+          $ref: '#/components/schemas/GcpServiceAccountKeyRequest'
         purpose:
           $ref: "#/components/schemas/CredentialPurpose"
     UpdateCredentialRequest:
@@ -2864,10 +3181,12 @@ components:
           description: Comment associated with the credential.
           type: string
         owner:
-          description: Username of current owner of credential.
+          description: Username of the new owner. The user must already exist.
           type: string
         aws_iam_role:
           $ref: '#/components/schemas/AwsIamRoleRequest'
+        s3_compatible_access_key:
+          $ref: '#/components/schemas/S3CompatibleAccessKeyRequest'
         new_name:
           description: New name for the credential.
           type: string
@@ -2894,6 +3213,183 @@ components:
         external_id:
           description: The external ID used in role assumption to prevent confused deputy problem.
           type: string
+    S3CompatibleAccessKeyRequest:
+      description: |
+        Access key pair of S3-compatible storage, whose secret access key the server stores
+        encrypted with `server.credential-encryption-key` (see `createCredential`). The storage's
+        S3 endpoint is the `endpoint` of each external location that uses the credential. With
+        `role_arn`, the key pair signs AssumeRole on the storage's STS, and Unity Catalog vends
+        the resulting short-lived credentials scoped to the requested path and privilege. Without
+        `role_arn`, the key pair is the only identity, and the server property
+        `server.s3-compatible-storage.static-key-vending` decides what clients receive:
+         * `endpoint-only` (default): the location's `external_location_settings`, but no keys. The
+           server uses the key pair for its own storage access; engines bring their own keys. Its
+           `expiration_time`, an hour ahead, tells engines when they may fetch again, to pick up a
+           changed endpoint; one that does not, such as the UC Hadoop connector, picks it up on
+           its first table load after that time.
+         * `static-key`: the key pair itself. Its `expiration_time`, an hour ahead, only
+           tells engines when to fetch credentials again, so that they pick up an updated key pair:
+           the key pair stays valid until the storage rotates or revokes it, and changing Unity
+           Catalog permissions does not revoke a key pair already vended. The storage applies the
+           key pair's own permissions rather than the requested path and privilege. The Iceberg REST
+           table config carries no expiration, so Iceberg clients keep the key pair until they
+           load the table again.
+        Paths stay `s3://<bucket>/<path>` everywhere: a path reaches the storage at the `endpoint`
+        of the external location covering it. External locations cannot overlap, so each path has
+        one storage, and one bucket name can be on several storage systems under different
+        locations. An update replaces the whole object (see `updateCredential`).
+      type: object
+      required:
+        - access_key_id
+        - secret_access_key
+      properties:
+        access_key_id:
+          description: The access key ID.
+          type: string
+          minLength: 1
+        secret_access_key:
+          description: The secret access key. Write-only; never returned.
+          type: string
+          minLength: 1
+        sts_endpoint:
+          $ref: "#/components/schemas/S3CompatibleStsEndpoint"
+        role_arn:
+          $ref: "#/components/schemas/S3CompatibleRoleArn"
+    S3CompatibleAccessKeyResponse:
+      description: |
+        An `s3_compatible_access_key` storage credential as returned, without its
+        write-only `secret_access_key`; see `S3CompatibleAccessKeyRequest`.
+      type: object
+      required:
+        - access_key_id
+      properties:
+        access_key_id:
+          description: The access key ID.
+          type: string
+        sts_endpoint:
+          $ref: "#/components/schemas/S3CompatibleStsEndpoint"
+        role_arn:
+          $ref: "#/components/schemas/S3CompatibleRoleArn"
+    S3CompatibleStsEndpoint:
+      description: |
+        STS endpoint of the storage to call AssumeRole on, for example
+        `https://minio.example.com:9000`: `http[s]://host[:port]`, without a path (not even a
+        trailing `/`), user info, a query or a fragment; other values fail with `INVALID_ARGUMENT`.
+        Stored with the scheme and host in lowercase. Allowed only with `role_arn`; otherwise the
+        request fails with `INVALID_ARGUMENT`. Absent when not set:
+        AssumeRole then goes to the `endpoint` of the external location covering the requested path.
+      type: string
+    S3CompatibleRoleArn:
+      description: |
+        The ARN of the role to assume, for example `arn:aws:iam:::role/uc-tables`;
+        storage that ignores the role, such as MinIO, still needs an ARN-shaped value. Unity
+        Catalog sends it unchanged as AssumeRole's `RoleArn`; a value that does not start with
+        `arn:` fails with `INVALID_ARGUMENT`. When set, the key pair signs AssumeRole on the
+        storage's STS, and Unity Catalog vends the resulting short-lived credentials scoped to the
+        requested path and privilege. AssumeRole is signed with the region the server detects for
+        the requested path's bucket.
+      type: string
+      pattern: '^arn:'
+    S3CompatibleEndpoint:
+      description: |
+        S3 API endpoint of the S3-compatible storage an external location is on, in the form
+        `http[s]://host[:port]`, for example `https://minio.example.com:9000`. It has at most 2048
+        characters, and no path (not even a trailing `/`), user info, query or fragment; other values
+        fail with `INVALID_ARGUMENT`. Stored, returned and vended with the scheme and host in lowercase.
+        A location has an endpoint exactly when it is on S3-compatible storage: creating a location
+        with an `s3_compatible_access_key` credential requires one, and any other location is refused
+        one. A location keeps its endpoint when its credential is force-deleted, and an update that
+        leaves it out keeps the stored one (see `updateExternalLocation`, also for when changing it
+        needs `force`). Credential vending returns it in `external_location_settings`, with the
+        region and addressing style engines need to reach the storage.
+      type: string
+      maxLength: 2048
+    S3PathStyleAccess:
+      description: |
+        Whether requests to the `endpoint` of an external location name the bucket in
+        the path (`<endpoint>/<bucket>/<key>`) rather than in the host name
+        (`<bucket>.<endpoint host>/<key>`, virtual-hosted). Self-hosted storage usually serves only
+        path-style requests, while some hosted services accept only virtual-hosted ones. Allowed
+        only with an `endpoint`; otherwise the request fails with `INVALID_ARGUMENT`. Left out, the
+        location is virtual-hosted. A location with an `endpoint` always returns it, except in a
+        `browse_only` response, which leaves out both. Virtual-hosted requests put the bucket in the
+        host name, so the bucket name must then be a host name label: 3 to 63 lowercase letters, digits
+        and hyphens, starting and ending with a letter or digit. A dot is not allowed, since it
+        breaks wildcard TLS certificates. Creating or updating a virtual-hosted location whose
+        bucket does not qualify fails with `INVALID_ARGUMENT`.
+      type: boolean
+    ExternalLocationSettings:
+      description: |
+        Settings of the external location covering a vended path that a client needs,
+        beside the credential, to reach the storage: the credential carries only keys, so the
+        endpoint, region and addressing style match the keys it signs with. Set exactly when the
+        path is on S3-compatible storage. A client that does not support this field must not use
+        the credentials, and must not send their requests to AWS S3.
+      type: object
+      properties:
+        s3_compatible:
+          $ref: '#/components/schemas/S3CompatibleSettings'
+    S3CompatibleSettings:
+      description: How to reach the S3-compatible storage of the external location.
+      type: object
+      properties:
+        endpoint:
+          description: |
+            The S3 API endpoint to send requests for the path to: the `endpoint` of
+            the external location covering it.
+          type: string
+        region:
+          description: |
+            The region to sign S3 requests with. Unity Catalog asks the storage for
+            the bucket's region, and uses `us-east-1` if it does not say.
+          type: string
+        path_style_access:
+          description: |
+            Whether requests name the bucket in the path rather than in the host name,
+            as the external location says; always set. A client that finds it missing uses
+            virtual-hosted requests.
+          type: boolean
+    GcpServiceAccountEmail:
+      description: The email of the Google Cloud service account.
+      type: string
+      maxLength: 1024
+    GcpPrivateKeyId:
+      description: The ID of the service account key.
+      type: string
+      maxLength: 1024
+    GcpServiceAccountKeyRequest:
+      description: |
+        A key of a Google Cloud service account with access to Google Cloud Storage. Set `email`
+        from the key file's `client_email`, and copy `private_key_id` and `private_key`. Its
+        locations must be `gs://` paths. The server stores `private_key` encrypted with
+        `server.credential-encryption-key`, so it cannot create one without that key. It checks the
+        fields and that the private key parses, not that Google accepts the key.
+      type: object
+      required:
+        - email
+        - private_key_id
+        - private_key
+      properties:
+        email:
+          $ref: "#/components/schemas/GcpServiceAccountEmail"
+        private_key_id:
+          $ref: "#/components/schemas/GcpPrivateKeyId"
+        private_key:
+          description: The PEM-encoded PKCS#8 private key of the service account key. Write-only; never returned.
+          type: string
+          maxLength: 4096
+          writeOnly: true
+    GcpServiceAccountKeyResponse:
+      description: The service account key of a `gcp_service_account_key` credential, without its write-only `private_key`.
+      type: object
+      required:
+        - email
+        - private_key_id
+      properties:
+        email:
+          $ref: "#/components/schemas/GcpServiceAccountEmail"
+        private_key_id:
+          $ref: "#/components/schemas/GcpPrivateKeyId"
     ListCredentialsResponse:
       type: object
       properties:
@@ -2914,6 +3410,9 @@ components:
     ExternalLocationInfo:
       type: object
       properties:
+        browse_only:
+          description: True when the response contains only discovery metadata authorized by BROWSE.
+          type: boolean
         name:
           description: Name of the external location.
           type: string
@@ -2924,7 +3423,7 @@ components:
           description: Path URL of the external location.
           type: string
         credential_name:
-          description: Name of the storage credential used with this location.
+          description: Name of the storage credential used with this location. Omitted when the credential no longer exists, for example after it was force-deleted. Updating the external location with a new credential_name repairs it.
           type: string
         comment:
           description: User-provided free-form text description.
@@ -2935,6 +3434,10 @@ components:
         credential_id:
           description: Unique ID of the location's storage credential.
           type: string
+        endpoint:
+          $ref: "#/components/schemas/S3CompatibleEndpoint"
+        path_style_access:
+          $ref: "#/components/schemas/S3PathStyleAccess"
         created_at:
           description: Time at which this external location was created, in epoch milliseconds.
           type: integer
@@ -2960,11 +3463,18 @@ components:
           description: Name of the external location.
           type: string
         url:
-          description: Path URL of the external location.
+          description: |
+            Path URL of the external location. It can be at most 255 characters, or the request fails with
+            INVALID_ARGUMENT. See Storage location limits in the server configuration docs for the cloud
+            storage limits that also apply.
           type: string
         credential_name:
           description: Name of the storage credential used with this location.
           type: string
+        endpoint:
+          $ref: "#/components/schemas/S3CompatibleEndpoint"
+        path_style_access:
+          $ref: "#/components/schemas/S3PathStyleAccess"
         comment:
           description: User-provided free-form text description.
           type: string
@@ -2972,20 +3482,36 @@ components:
       type: object
       properties:
         url:
-          description: Path URL of the external location.
+          description: |
+            Path URL of the external location. It can be at most 255 characters, or the request fails with
+            INVALID_ARGUMENT. See Storage location limits in the server configuration docs for the cloud
+            storage limits that also apply.
           type: string
         credential_name:
-          description: Name of the storage credential used with this location.
+          description: Name of the storage credential used with this location. Setting it on an external location whose credential was force-deleted repairs the location.
           type: string
+        endpoint:
+          $ref: "#/components/schemas/S3CompatibleEndpoint"
+        path_style_access:
+          description: |
+            Whether requests to the location's `endpoint` name the bucket in the path rather than in
+            the host name, as described for `S3PathStyleAccess`. Allowed only on a location that has
+            a stored `endpoint`; otherwise the request fails with `INVALID_ARGUMENT`. Left out, the
+            stored value is kept. Setting it to false needs a bucket name that is a host name label,
+            as for a create.
+          type: boolean
         comment:
           description: User-provided free-form text description.
           type: string
         owner:
-          description: The owner of the external location.
+          description: Username of the new owner. The user must already exist.
           type: string
         new_name:
           description: New name for the external location.
           type: string
+        force:
+          description: Force a change of the url, endpoint or path_style_access even if the external location is in use.
+          type: boolean
     ListExternalLocationsResponse:
       type: object
       properties:
@@ -3030,6 +3556,8 @@ components:
             keeping the conversion state synchronized with the Delta version.
             Uniform enables Delta tables to be read by other table formats (e.g., Iceberg) without data conversion.
             Independent of the `metadata` field, both can be provided together or separately.
+            `commit_info` must be set for this to be set. A request that only sets `latest_backfilled_version`
+            adds no commit to convert.
       required:
         - table_id
         - table_uri
@@ -3128,7 +3656,7 @@ components:
           type: string
           description: |
             The timestamp that Delta finished conversion to produce the Iceberg metadata location.
-            The string must represent a valid instant in UTC with ISO 8601 format.
+            The string must represent a valid instant in UTC with ISO 8601 format from year 1000 to 9999.
             Example: 2025-01-04T03:13:11.423Z
         base_converted_delta_version:
           type: integer

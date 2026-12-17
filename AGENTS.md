@@ -18,12 +18,13 @@ These are the non-negotiables. The rest of this file makes them concrete.
 
 ## Build, test, format, generate
 
-Unity Catalog is a JVM project, and mostly Java: the server, the Java client, the Hadoop connector, and the CLI are Java, while Scala 2.13 is used only for the sbt build and part of the Spark connector. (The Python client and the `ai/` library are Python; the UI is TypeScript.) A single JDK 17 toolchain compiles and runs all the JVM code, so install JDK 17 and point `JAVA_HOME` at it. Always use the bundled launcher `build/sbt`, not a system `sbt`. Scope a task to one module with `module/task` (for example `server/test`).
+Unity Catalog is a JVM project, and mostly Java: the server, the Java client, the Hadoop connector, and the CLI are Java, while Scala 2.13 is used only for the sbt build and part of the Spark connector. (The Python client and the `ai/` library are Python; the UI is TypeScript.) A single JDK toolchain compiles and runs all the JVM code. JDK 17 is the baseline, and CI also runs the tests on JDK 21 and 25, so install one of them (17 matches most CI rows) and point `JAVA_HOME` at it. Always use the bundled launcher `build/sbt`, not a system `sbt`. Scope a task to one module with `module/task` (for example `server/test`).
 
 ```bash
 build/sbt clean compile                 # compile everything, no tests
 build/sbt clean package publishLocal    # build and publish artifacts locally
-build/sbt -J-Xmx2G clean test           # full test suite (give it heap)
+dev/run-tests.py                        # full test suite, preferred: same tests as `build/sbt test`, in parallel JVMs sized to the CPUs and memory (see --help)
+build/sbt -J-Xmx2G clean test           # full test suite, serially: for a weak machine, where the script picks only 1-2 JVMs (-J-Xmx is sbt's own heap, needed for serverShaded/assembly; forked test JVMs are unaffected)
 build/sbt "server/test"                 # one module's tests
 build/sbt "server/testOnly io.unitycatalog.server.service.PermissionServiceTest"  # one class (fast loop)
 build/sbt -J-Xmx2G jacoco               # coverage report
@@ -38,12 +39,12 @@ Run the server, CLI, and UI locally:
 build/sbt package
 bin/start-uc-server            # starts the server on localhost
 bin/uc table list           # exercise the CLI against it
-cd ui && yarn install && yarn start
+cd ui && bun install && bun run start
 ```
 
-Java follows the Google Java Format (a format check runs in CI; run `build/sbt javafmtAll` before pushing). Scala follows the Apache Spark Scala Style Guide. The UI has its own format check (`yarn test:format` in `ui/`).
+Java follows the Google Java Format (a format check runs in CI; run `build/sbt javafmtAll` before pushing). Scala follows the Apache Spark Scala Style Guide. The UI has its own format check (`bun run test:format` in `ui/`). The format and lint checks CI runs, and how to fix each, are in `CONTRIBUTING.md` under "Formatting and lint".
 
-**CI checks a pull request must satisfy:** unit tests across an engine/format matrix (currently Spark 4.0/4.1/4.2 with the pinned Delta release, plus informational non-blocking runs against a Delta development snapshot; the primary combination also runs license and connector tests), the Java and UI format checks, the cross-Spark build, and the Python client generation and tests. The development-snapshot runs do not block, but a failure there signals an upcoming incompatibility worth understanding.
+**CI checks a pull request must satisfy:** unit tests across an engine/format matrix (currently Spark 4.0/4.1/4.2 with the pinned Delta release, plus informational non-blocking runs against a Delta development snapshot; the primary combination also runs license and connector tests; rows run on JDK 17, except the MySQL row on JDK 21 and the PostgreSQL row on JDK 25 (Spark 4.2)), the Java and UI format checks, the cross-Spark build, and the Python client generation and tests. The development-snapshot runs do not block, but a failure there signals an upcoming incompatibility worth understanding. The unit tests, the cross-Spark build and the Python client tests do not start on a pull request that changes only paths the JVM build does not read (`ai/`, `docs/`, `ui/`, `ui-new/`, `helm/`, top-level Markdown and the rest of the `paths-ignore` list in `.github/workflows/unit-tests.yml`), so their checks are absent there; when adding a top-level directory the JVM build does not read, add it to that list (`project/tests/test_ci_paths_ignore.py` keeps the three workflows in step).
 
 CI does not always start automatically. A pull request from a fork (the usual path for contributors who are not project members with push access) needs a maintainer or reviewer to approve and trigger the workflow runs, especially for a contributor's first PR; do not be surprised if checks stay unstarted until someone kicks them off during review. All required checks must still pass before a PR can be merged.
 
@@ -85,15 +86,16 @@ Key points: HTTP verb annotations (`@Post`, `@Get`, `@Patch`, `@Delete`) with `@
 | `connectors/spark/` | The Apache Spark connector (Scala). |
 | `connectors/hadoop/` | The Hadoop connector. |
 | `examples/cli/` | The `uc` command-line client. |
+| `examples/sample-database/` | Builds the sample H2 database (`etc/db/h2db.mv.db`) that the quickstart examples use. |
 | `integration-tests/` | Cross-module and end-to-end tests. |
-| `ui/` | The web UI (React, built with Yarn / Node). |
+| `ui/` | The web UI (React, managed and run with Bun). |
 | `docs/` | User documentation, published with MkDocs (`mkdocs.yml`). |
 | `ai/` | The Unity Catalog AI library: function-calling integrations for various frameworks. A separate Python subproject with its own `uv`-based toolchain. It is not the catalog server; do not confuse `ai/` with server code. |
 | `bin/` | `bin/start-uc-server`, `bin/uc`. |
 
 Server internal packages (`server/src/main/java/io/unitycatalog/server/`): `service/` (request handlers), `persist/` (repositories, DAOs, transactions), `auth/` (authorization), `security/` (authentication: JWT and security context), `delta/` (Delta integration), `exception/` (error types and handlers), `utils/` (config and shared helpers). Tests mirror this under `server/src/test/...`, with `base/` holding the shared test base classes (`BaseServerTest`, `BaseCRUDTest`) and per-domain extensions.
 
-sbt projects: `server`, `serverShaded`, `client`, `pythonClient`, `controlApi`, generated model projects (`serverModels`, `controlModels`), `apiDocs`, `cli`, `spark`, `hadoop`, `integrationTests`, and the aggregate `root`.
+sbt projects: `server`, `serverShaded`, `client`, `pythonClient`, `controlApi`, generated model projects (`serverModels`, `controlModels`), `apiDocs`, `cli`, `sampleDatabase`, `spark`, `hadoop`, `integrationTests`, and the aggregate `root`.
 
 ## Domain and authorization model
 
@@ -118,9 +120,12 @@ Authorization is declared on the handler with a SpEL expression, not written imp
 public HttpResponse getCatalog(@Param("name") @AuthorizeResourceKey(CATALOG) String name) { ... }
 ```
 
-- `@AuthorizeExpression` holds a SpEL string evaluated before the handler runs. Context variables: `#principal`, `#metastore`, `#catalog`, `#schema`, `#table`, and so on. Functions: `#authorize(...)` (requires the listed privilege) and `#authorizeAny(...)` (any of them), plus related helpers.
+- `@AuthorizeExpression` declares the privileges to check. Its SpEL expression can use `#principal`, `#metastore`, `#catalog`, `#schema` and `#table`. Use `#authorize(...)` for a specific privilege or `#authorizeAny(...)` for any listed privilege.
 - `@AuthorizeResourceKey` binds a parameter (or the method) to a `SecurableType` so the evaluator can resolve which resource is being checked. `@AuthorizeKey` extracts a raw scalar value (for example a `storage_root` path).
-- `@ResponseAuthorizeFilter` marks list/get responses that must be filtered to the entries the principal may see; the handler calls `applyResponseFilter(...)`.
+- `@ResponseAuthorizeFilter` requires the handler to complete authorization before returning success. Choose the mode that matches the handler.
+  - `LIST` (default) filters a page of results with `applyResponseFilter(...)`.
+  - `SINGLE` checks one result with `applyGetResponseFilter(...)`. The decorator also checks ordinary access before the handler runs when the BROWSE fallback is disabled. Existing handlers that declare `isList = false` retain this behavior.
+  - `DEFERRED_SINGLE` lets the handler resolve the object. Call `authorizeResolved(...)` with the captured hierarchy when the object exists, or `completeAbsentResult()` when the lookup finds no object.
 - The authorizer is behind the `UnityCatalogAuthorizer` interface: `JCasbinAuthorizer` in normal operation, `AllowingAuthorizer` (permissive) in tests and simple setups.
 
 **The create-checks-parent, mutate-checks-self rule.** Creating a child checks a privilege on the parent (create a catalog needs `OWNER`/`CREATE_CATALOG` on the metastore). Updating or deleting an object checks a privilege on the object itself (or its parent for delete). Follow this pattern for any new endpoint, and make sure a disabled or default authorization path fails closed (never widen access).
@@ -146,7 +151,12 @@ Conventions:
 
 - **Read paths pass `readOnly = true`; write paths pass `false`.** A path that needs a specific isolation level passes it explicitly; it applies to that transaction only, and Hikari resets it when the connection returns to the pool.
 - **DAOs extend `IdentifiableDAO`** (UUID id plus name), are annotated `@Entity @Table(name = "uc_...")`, use Lombok (`@Getter @Setter @SuperBuilder @NoArgsConstructor @AllArgsConstructor`), and expose static `from(XInfo)` and instance `toXInfo()` converters. Keep business logic out of DAOs.
-- **Backends:** H2 by default (embedded, file-based). MySQL and PostgreSQL are supported for a persistent deployment, configured in `etc/conf/hibernate.properties` (point at your database and add the JDBC driver); see `docs/server/deployment.md`. Hibernate is configured in `persist/utils/HibernateConfigurator`. Tests run on H2 by default; `build/sbt -J-Xmx6G testPostgres18` or `testMySQL8` (or `UC_TEST_DATABASE=POSTGRES_18` / `MYSQL_8`) runs them on PostgreSQL 18 or MySQL 8.4 in Docker, each test on its own database, and fails rather than skips when Docker is not available. When adding schema, keep any index or column change safe across a server restart on an existing database, and portable across all three backends.
+- **Backends:** H2 by default (embedded, file-based). MySQL and PostgreSQL are supported for a persistent deployment, configured in `etc/conf/hibernate.properties` (point at your database and add the JDBC driver); see `docs/server/deployment.md`. Hibernate is configured in `persist/utils/HibernateConfigurator`. Tests run on H2 by default; `build/sbt -J-Xmx6G testPostgres18` or `testMySQL8` (or `UC_TEST_DATABASE=POSTGRES_18` / `MYSQL_8`) runs them on PostgreSQL 18 or MySQL 8.4 in Docker, each test on its own database, and fails rather than skips when Docker is not available. When adding schema, keep any index or column change safe across a server restart on an existing database, and portable across H2, MySQL and PostgreSQL. A schema change:
+  - is a new Flyway step for each database under `server/src/main/resources/db/migration/{h2,postgresql,mysql}/`, numbered after the last one; never edit a merged step or its effect file;
+  - is checked for step order against the PR's base by `dev/check-migration-steps.sh`, so two open PRs can each pass with steps out of order: just before a PR that adds a step merges, rebase it or merge main into it so its step is numbered above every merged one (or turn on the branch protection "Require branches to be up to date before merging"); a release branch (`branch-*`) takes no new steps, so add them on main;
+  - holds one SQL statement per step; `MigrationStepRulesTest` (run with `UC_TEST_MIGRATION_CHECKS=true`) holds the rules for what a step may change (adding a Java enum constant on PostgreSQL replaces the column's CHECK constraint, in one `ALTER TABLE ... DROP CONSTRAINT k, ADD CONSTRAINT k CHECK (c IN (...))` that keeps every value);
+  - comes with an effect file per database, `server/src/main/resources/schema-effects/{h2,postgresql,mysql}/V<n>.txt`, written by `build/sbt updateSchemaDumps` (PostgreSQL and MySQL need Docker), which only writes them: run the tests with `UC_TEST_MIGRATION_CHECKS=true` afterwards to check them; check it in with the step;
+  - matches the entities: `BaselineMatchesEntitiesTest` (also run with `UC_TEST_MIGRATION_CHECKS=true`) compares the schema the steps build with the one Hibernate builds from the entities.
 - **Enforce invariants at the database level** (unique constraints) rather than only in code, where duplicate creation or races are possible.
 
 ## Error handling
@@ -185,6 +195,15 @@ Server configuration is read through `ServerProperties` (`server/src/main/java/i
 - **Spark connector** (`connectors/spark`, Scala): entry point `io.unitycatalog.spark.UCSingleCatalog` (extends Spark's `StagingTableCatalog`), which talks to the server through the Java client. Connector changes must hold up across the supported Spark and Delta versions (see the CI matrix); do not rely on a single-version assumption.
 - **CLI** (`examples/cli`): the `uc` command, built on the Java client.
 
+## Adding a new data type
+
+Adding a column or function type touches the following layers, in dependency order:
+
+- **OpenAPI & migrations:** append to the end of `ColumnTypeName` in `api/all.yaml` (never insert in the middle—`uc_functions` and `uc_function_params` persist it as JPA ordinals) and run `build/sbt generate`. Widen the ordinal `CHECK` constraints across H2, PostgreSQL, and MySQL in new Flyway steps (add wider before dropping narrower), then run `build/sbt updateSchemaDumps` (see "Persistence and transactions").
+- **Server APIs:** map the type in `utils/ColumnUtils.java` (and `service/delta/DeltaSchemaEvolutionValidator.java` if wire normalization matters) for the UC Delta API, and in `service/iceberg/IcebergSchemaConverter.java` for Iceberg REST (rejecting unsupported type parameters explicitly).
+- **Spark connector (`connectors/spark/`):** update `UCColumnConversions.java` and `UCSingleCatalog.scala`. Put types that only exist in newer Spark versions behind `src/main/scala-shims/` (`project/spark-versions.json`) and test across all supported Spark versions.
+- **CLI, UI, and docs:** update `examples/cli/` (`CliUtils`, `DeltaKernelUtils`, `DeltaKernelReadUtils`), `ui-new/` (`proto/uc/v1/common.proto`, `server/src/mapping.rs`), `ui/src/types/api/catalog.gen.ts` (`bun run generate:catalog`), and `docs/usage/`.
+
 ## Coding conventions
 
 Concrete review expectations for this repository:
@@ -208,17 +227,19 @@ Concrete review expectations for this repository:
 - **Cover the branches.** Every new branch, error path, and boundary (empty, zero, negative, invalid, concurrent) needs a case. For combinations of boolean conditions, cover the combinations, not just one. Test both the enabled and disabled paths of any flag or capability that guards behavior.
 - **Do not generate test bloat; reuse setup.** Do not add heavy tests for trivial data-holder classes with no logic. Do not repeat identical setup in every method: hoist shared setup into `@BeforeEach` and extend the shared base test classes (`BaseServerTest`, `BaseCRUDTest`) rather than re-creating their scaffolding, and reserve `@BeforeAll` for a genuinely immutable, expensive fixture. Collapse several near-identical cases that do not mutate state into one parameterized test, or one method that walks a list of input/expected pairs, instead of copy-pasting a method per input. Object, client, and server setup is expensive, and slow or bloated suites get flagged in review.
 - **Stack:** JUnit 5 (`@BeforeEach`/`@AfterEach`/`@TempDir`), servers bound to a random port per test, schema reset between tests. Integration tests spanning server plus a client or connector go in `integration-tests/`.
+- **Leave the checkout clean.** A test writes files under `@TempDir` or `target/`, never elsewhere in the repository; the unit test CI action fails when the tests leave a new or changed file that git does not ignore. Under any `etc/conf` it is stricter: it also fails on a new file that git ignores, such as the signing keys and `token.txt` a server writes, and on an edited or deleted tracked file; give a test server its own `configurationFolder` under `@TempDir`, as `BaseServerTest` and `TestServer.start` do. A test that starts a child JVM with the test classpath passes on `-Djacoco-agent.destfile` when it is set, or the child writes `jacoco.exec` to the working directory.
+- **S3-compatible storage:** `s3://` paths in tests use emulated storage by default. `build/sbt testMinIO` (also `testSeaweedFS`, `testRustFS`, `testCeph`, `testGarage`, `testCephStaticKey` and `testGarageStaticKey`, or `UC_TEST_STORAGE=<storage>`, one of `SupportedStorage`) runs every project's tests on that storage in Docker; tests that need real storage skip without it, and `S3CompatibleCredentialScopeTest` also skips on storage without STS, whose keys carry no session policy.
 
 ## Contribution workflow
 
-1. **Discuss first for anything non-trivial.** A "major feature" is any change over 100 lines altered (excluding tests) or any change to user-facing behavior. For those, open a GitHub issue and reach agreement before writing code; larger designs need a design document hosted in or linked from the issue. Small patches and bug fixes need no prior discussion. To claim an open issue, comment `take` on it.
+1. **Discuss first for anything non-trivial.** A "major feature" is any change over 100 lines altered (excluding tests) or any change to user-facing behavior. For those, open a GitHub issue and reach agreement before writing code; larger designs need a design document hosted in or linked from the issue. Small patches and bug fixes need no prior discussion. To claim an open issue, comment `take` on it. Use the issue form that fits: Bug report, Feature request, or Proposal for a major feature, which includes any REST API or spec change.
 2. **Branch and implement** following the principles and conventions above.
 3. **Sign off every commit.** A Developer Certificate of Origin sign-off with your real name is required (no pseudonyms). Use `git commit -s`:
    ```
    Signed-off-by: Jane Smith <jane.smith@email.com>
    ```
-4. **Title with a component prefix.** The project consistently uses `[Component]` prefixes that signal scope: `[Server]`, `[Spark]`, `[Hadoop]`, `[Python]`, `[UI]`, `[CLI]`, `[API]`, `[Docs]`, `[Build]`, `[Docker]`. Use the prefix for the primary area you touched.
-5. **Fill in the pull request template.** Checklist: a description of the changes is present; a related issue is linked; tests are added for a bug fix or new code; documentation under `docs/` is updated for a feature change.
+4. **Title with a component prefix.** The project consistently uses `[Component]` prefixes that signal scope: `[Server]`, `[Spark]`, `[Hadoop]`, `[Client]`, `[Python]`, `[UI]`, `[CLI]`, `[API]`, `[Helm]`, `[Docs]`, `[Build]`, `[Docker]`. Use the prefix for the primary area you touched.
+5. **Fill in the pull request template** (`.github/pull_request_template.md`): what changed, why (with the issue linked), any user-facing change, how it was tested, and its checklist.
 6. **Write a description that matches the diff.** State what changed and how it affects users. For anything beyond a trivial fix, include the motivation, a short list of the technical changes, the test commands you ran, and a note on backward compatibility or API changes. Reviewers check that the title and description match the actual change; a refactor PR that also changes behavior must say so.
 7. **Keep scope tight; run checks locally.** Do not fold in unrelated or cosmetic changes; pull a refactor into its own PR. Run format, tests, and generation locally before pushing (CI may not start until a maintainer approves the run, and must pass before merge; see the CI note under "Build, test, format"), and address any failures before expecting review.
 8. **Stacked PRs:** if you split dependent work into a stack, keep the stack listing in each PR description current, and say which PR depends on which.
@@ -255,6 +276,7 @@ A fast pre-push scan; each item is detailed in the sections above.
   - The reviewer files under `.github/omnigent/` (`reviewer/REVIEW.md` and each `reviewer/agents/*/REVIEW.md`) hold only an agent's scope, steps, and output format. Where they rely on a guideline, they name the `CODE_REVIEW.md` section by its heading instead of copying it.
   - When asked to add or update review guidelines (for example, from the last N PRs' review comments), edit `CODE_REVIEW.md`, not `.github/omnigent/`. Change a reviewer file only when an agent's scope or steps change, and replace any guideline text found there with a reference to the section.
 - `README.md` for the quickstart, build, and deployment details.
+- [Console Bug Bash Skill](.agents/skills/bug-bash/SKILL.md) and [conformance suite index](ui-new/tests/conformance-tests/README.md) for local browser testing with auth disabled.
 - `api/README.md` and `api/all.yaml` for the API specification.
 - `spec/protocols/` for protocol specifications.
 - `docs/` (served via `mkdocs.yml`) for user documentation.

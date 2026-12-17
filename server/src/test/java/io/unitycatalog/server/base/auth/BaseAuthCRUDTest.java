@@ -19,7 +19,6 @@ import io.unitycatalog.server.utils.ServerProperties.Property;
 import java.math.BigInteger;
 import java.net.InetSocketAddress;
 import java.nio.charset.StandardCharsets;
-import java.nio.file.Path;
 import java.security.KeyPairGenerator;
 import java.security.interfaces.RSAPrivateKey;
 import java.security.interfaces.RSAPublicKey;
@@ -150,8 +149,6 @@ public abstract class BaseAuthCRUDTest extends BaseServerTest {
   public void setUp() {
     super.setUp();
 
-    Path configurationFolder = Path.of("etc", "conf");
-
     securityConfiguration = new SecurityConfiguration(configurationFolder);
     securityContext =
         new SecurityContext(configurationFolder, securityConfiguration, "server", INTERNAL);
@@ -202,7 +199,7 @@ public abstract class BaseAuthCRUDTest extends BaseServerTest {
             .path("/api/1.0/unity-control/scim2/Users")
             .contentType(MediaType.JSON)
             .add(HttpHeaderNames.X_REQUESTED_WITH, "XMLHttpRequest")
-            .add(HttpHeaderNames.COOKIE, "UC_TOKEN=" + securityContext.getServiceToken())
+            .add(HttpHeaderNames.COOKIE, "UC_TOKEN=" + securityContext.createServiceToken())
             .build();
     AggregatedHttpResponse response =
         WebClient.builder(serverConfig.getServerUrl())

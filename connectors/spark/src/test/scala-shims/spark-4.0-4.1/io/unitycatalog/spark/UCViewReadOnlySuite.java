@@ -3,6 +3,9 @@ package io.unitycatalog.spark;
 import static io.unitycatalog.spark.UCProxyTestFixture.CATALOG_NAME;
 import static io.unitycatalog.spark.UCProxyTestFixture.NAMESPACE;
 import static io.unitycatalog.spark.UCProxyTestFixture.SCHEMA_NAME;
+import static io.unitycatalog.spark.UCProxyTestFixture.catalogWithDelegate;
+import static io.unitycatalog.spark.UCProxyTestFixture.routeToProxy;
+import static io.unitycatalog.spark.UCProxyTestFixture.sessionWithCatalog;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.anyString;
@@ -20,6 +23,9 @@ import io.unitycatalog.client.model.TableInfo;
 import io.unitycatalog.client.model.TableType;
 import java.util.List;
 import java.util.Map;
+import org.apache.spark.sql.AnalysisException;
+import org.apache.spark.sql.RowFactory;
+import org.apache.spark.sql.SparkSession;
 import org.apache.spark.sql.catalyst.analysis.NoSuchTableException;
 import org.apache.spark.sql.catalyst.catalog.CatalogTable;
 import org.apache.spark.sql.connector.catalog.Column;
@@ -32,6 +38,8 @@ import org.apache.spark.sql.connector.expressions.Transform;
 import org.apache.spark.sql.types.DataTypes;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 
 /**
  * Spark-4.0/4.1 view tests -- the pre-view-API counterpart to the Spark-4.2 {@code
@@ -64,7 +72,11 @@ public class UCViewReadOnlySuite {
             .name(name)
             .tableType(tableType)
             .viewDefinition("version: \"0.1\"");
-    when(mockTablesApi.getTable(eq("test_catalog.test_schema." + name), eq(true), eq(true)))
+    when(mockTablesApi.getTable(
+            eq("test_catalog.test_schema." + name),
+            eq(true),
+            eq(true),
+            /* includeBrowse= */ eq(false)))
         .thenReturn(row);
   }
 
@@ -105,6 +117,27 @@ public class UCViewReadOnlySuite {
         .isEqualTo("COMPENSATION");
   }
 
+  /** A replace on Spark 4.2 without COMMENT stores an empty comment, which reads as none. */
+  @Test
+  public void testLoadTablePlainViewShowsEmptyCommentAsNone() throws Exception {
+    List<ColumnInfo> columns = List.of(intColumn("c"));
+    assertThat(loadPlainViewCatalogTable(plainViewRow(columns).comment("")).comment().isEmpty())
+        .isTrue();
+    assertThat(loadPlainViewCatalogTable(plainViewRow(columns).comment("kept")).comment().get())
+        .isEqualTo("kept");
+  }
+
+  @Test
+  public void testLoadTablePlainViewKeepsTypeJsonMetadata() throws Exception {
+    ColumnInfo column =
+        intColumn("c")
+            .typeJson(
+                "{\"name\":\"c\",\"type\":\"integer\",\"nullable\":true,"
+                    + "\"metadata\":{\"k\":\"v\"}}");
+    CatalogTable catalogTable = loadPlainViewCatalogTable(List.of(column), null);
+    assertThat(catalogTable.schema().apply("c").metadata().getString("k")).isEqualTo("v");
+  }
+
   @Test
   public void testLoadTablePlainViewWithNullColumnsDoesNotThrow() throws Exception {
     // Columns are nullable on the wire (older / non-Spark writer); degrade to an empty schema
@@ -142,14 +175,93 @@ public class UCViewReadOnlySuite {
                     new TableInfo().name("mv1").tableType(TableType.METRIC_VIEW),
                     new TableInfo().name("mtv1").tableType(TableType.MATERIALIZED_VIEW)))
             .nextPageToken(null);
-    when(mockTablesApi.listTables(eq(CATALOG_NAME), eq(SCHEMA_NAME), eq(0), isNull()))
+    when(mockTablesApi.listTables(
+            eq(CATALOG_NAME), eq(SCHEMA_NAME), eq(0), isNull(), /* includeBrowse= */ eq(false)))
         .thenReturn(response);
 
     assertThat(proxy.listTables(NAMESPACE))
         .containsExactly(Identifier.of(NAMESPACE, "t1"), Identifier.of(NAMESPACE, "v1"));
   }
 
-  // -- dropTable: inert for view-like rows (returns false, no delete) --
+  // -- dropTable: refuses a plain view, which Spark sees as an existing table; inert for others --
+
+  @Test
+  public void testDropTableRejectsPlainView() throws Exception {
+    stubGetTable("v1", TableType.VIEW);
+    assertThatThrownBy(() -> proxy.dropTable(Identifier.of(NAMESPACE, "v1")))
+        .isInstanceOfSatisfying(AnalysisException.class, UCViewReadOnlySuite::assertWrongCommand)
+        .hasMessageContaining("test_catalog.test_schema.v1");
+    verify(mockTablesApi, never()).deleteTable(anyString());
+  }
+
+  /**
+   * Spark 4.0/4.1 run DROP TABLE only when {@code tableExists} is true, which it is for a plain
+   * view, and then ignore what {@code dropTable} returns. So DROP TABLE must fail rather than
+   * report that a view it did not drop was dropped.
+   */
+  @Test
+  public void testDropTableSqlOnPlainViewFailsAndKeepsView() throws Exception {
+    loadPlainViewCatalogTable(List.of(intColumn("c")), null);
+    SparkSession spark = sessionWithCatalog(CATALOG_NAME);
+    try {
+      routeToProxy(spark, CATALOG_NAME, (UCProxy) proxy);
+      String view = "test_catalog.test_schema.v1";
+      for (String drop : List.of("DROP TABLE ", "DROP TABLE IF EXISTS ")) {
+        assertThatThrownBy(() -> spark.sql(drop + view))
+            .as(drop)
+            .isInstanceOfSatisfying(
+                AnalysisException.class, UCViewReadOnlySuite::assertWrongCommand)
+            .hasMessageContaining(view);
+      }
+      verify(mockTablesApi, never()).deleteTable(anyString());
+      assertThat(spark.sql("SELECT * FROM " + view).collectAsList())
+          .containsExactly(RowFactory.create(1));
+    } finally {
+      spark.stop();
+    }
+  }
+
+  private static void assertWrongCommand(AnalysisException e) {
+    assertThat(e.getCondition()).isEqualTo("WRONG_COMMAND_FOR_OBJECT_TYPE");
+  }
+
+  /**
+   * With the Delta REST API on, Delta's UC client reports every view row as a table. A plain view
+   * loads as a table on these versions and stays visible; other view kinds do not load, so
+   * {@code tableExists} hides them as it does with the API off.
+   */
+  @ParameterizedTest(name = "{0}")
+  @CsvSource({"VIEW, true", "METRIC_VIEW, false", "MATERIALIZED_VIEW, false"})
+  public void testTableExistsWithDeltaRestApi(TableType tableType, boolean exists)
+      throws Exception {
+    stubGetTable("v1", tableType);
+    Identifier ident = Identifier.of(NAMESPACE, "v1");
+    TableCatalog delegate = org.mockito.Mockito.mock(TableCatalog.class);
+    when(delegate.tableExists(eq(ident))).thenReturn(true);
+
+    assertThat(catalogWithDelegate(delegate, proxy, true).tableExists(ident)).isEqualTo(exists);
+  }
+
+  /** A UC schema may be named like Delta's or Iceberg's path namespace. */
+  @ParameterizedTest(name = "{0}")
+  @CsvSource({"delta", "iceberg"})
+  public void testTableExistsWithDeltaRestApiHidesMetricViewsInPathNamedSchemas(String schema)
+      throws Exception {
+    when(mockTablesApi.getTable(
+            eq("test_catalog." + schema + ".mv1"), eq(true), eq(true), eq(false)))
+        .thenReturn(
+            new TableInfo()
+                .catalogName(CATALOG_NAME)
+                .schemaName(schema)
+                .name("mv1")
+                .tableType(TableType.METRIC_VIEW)
+                .viewDefinition("version: \"0.1\""));
+    Identifier ident = Identifier.of(new String[] {schema}, "mv1");
+    TableCatalog delegate = org.mockito.Mockito.mock(TableCatalog.class);
+    when(delegate.tableExists(eq(ident))).thenReturn(true);
+
+    assertThat(catalogWithDelegate(delegate, proxy, true).tableExists(ident)).isFalse();
+  }
 
   @Test
   public void testDropTableIsInertForMetricView() throws Exception {
@@ -185,19 +297,11 @@ public class UCViewReadOnlySuite {
         .isInstanceOf(IllegalArgumentException.class);
   }
 
-  // -- alterTable / renameTable: unsupported for any table (no view escape hatch) --
+  // -- alterTable: unsupported for any table (no view escape hatch) --
 
   @Test
   public void testAlterTableUnsupported() {
     assertThatThrownBy(() -> proxy.alterTable(Identifier.of(NAMESPACE, "mv1"), new TableChange[0]))
-        .isInstanceOf(UnsupportedOperationException.class);
-  }
-
-  @Test
-  public void testRenameTableUnsupported() {
-    assertThatThrownBy(
-            () ->
-                proxy.renameTable(Identifier.of(NAMESPACE, "mv1"), Identifier.of(NAMESPACE, "mv2")))
         .isInstanceOf(UnsupportedOperationException.class);
   }
 
@@ -215,16 +319,23 @@ public class UCViewReadOnlySuite {
   /** Stubs UC {@code VIEW} row {@code v1} and returns the resolved V1 VIEW {@code CatalogTable}. */
   private CatalogTable loadPlainViewCatalogTable(
       List<ColumnInfo> columns, Map<String, String> properties) throws Exception {
-    TableInfo row =
-        new TableInfo()
-            .catalogName(CATALOG_NAME)
-            .schemaName(SCHEMA_NAME)
-            .name("v1")
-            .tableType(TableType.VIEW)
-            .viewDefinition(PLAIN_VIEW_QUERY)
-            .columns(columns)
-            .properties(properties);
-    when(mockTablesApi.getTable(eq("test_catalog.test_schema.v1"), eq(true), eq(true)))
+    return loadPlainViewCatalogTable(plainViewRow(columns).properties(properties));
+  }
+
+  private static TableInfo plainViewRow(List<ColumnInfo> columns) {
+    return new TableInfo()
+        .catalogName(CATALOG_NAME)
+        .schemaName(SCHEMA_NAME)
+        .name("v1")
+        .tableType(TableType.VIEW)
+        .viewDefinition(PLAIN_VIEW_QUERY)
+        .columns(columns);
+  }
+
+  /** Stubs {@code row} as UC row {@code v1} and returns the resolved V1 VIEW table. */
+  private CatalogTable loadPlainViewCatalogTable(TableInfo row) throws Exception {
+    when(mockTablesApi.getTable(
+            eq("test_catalog.test_schema.v1"), eq(true), eq(true), /* includeBrowse= */ eq(false)))
         .thenReturn(row);
 
     Table table = proxy.loadTable(Identifier.of(NAMESPACE, "v1"));

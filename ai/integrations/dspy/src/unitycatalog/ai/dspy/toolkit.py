@@ -1,5 +1,5 @@
-import json
 import logging
+from copy import deepcopy
 from typing import Any, Dict, List, Optional
 
 from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, model_validator
@@ -11,6 +11,7 @@ from unitycatalog.ai.core.utils.function_processing_utils import (
     get_tool_name,
     param_info_to_pydantic_type,
     process_function_names,
+    to_tool_call_parameters,
 )
 from unitycatalog.ai.core.utils.pydantic_utils import (
     PydanticFunctionInputParams,
@@ -18,6 +19,38 @@ from unitycatalog.ai.core.utils.pydantic_utils import (
 from unitycatalog.ai.core.utils.validation_utils import mlflow_tracing_enabled
 
 _logger = logging.getLogger(__name__)
+
+
+def _inline_schema_refs(schema: Dict[str, Any]) -> Dict[str, Any]:
+    """Inline Pydantic's local `$defs` references so each DSPy argument schema is self-contained."""
+    defs = schema.get("$defs")
+    if not defs:
+        return deepcopy(schema)
+
+    def inline(node: Any) -> Any:
+        # A boolean schema, such as "additionalProperties": true for a MAP of VARIANT values.
+        if not isinstance(node, dict):
+            return node
+        result: Dict[str, Any] = {}
+        for keyword, value in node.items():
+            if keyword == "properties":
+                result[keyword] = {k: inline(v) for k, v in value.items()}
+            elif keyword in ("items", "additionalProperties"):
+                result[keyword] = inline(value)
+            elif keyword in ("anyOf", "oneOf", "allOf", "prefixItems"):
+                result[keyword] = [inline(item) for item in value]
+            else:
+                result[keyword] = deepcopy(value)
+
+        ref = result.get("$ref")
+        if isinstance(ref, str) and ref.startswith("#/$defs/"):
+            name = ref[len("#/$defs/") :]
+            if name in defs:
+                result.pop("$ref")
+                return {**inline(defs[name]), **result}
+        return result
+
+    return inline({k: v for k, v in schema.items() if k != "$defs"})
 
 
 class UnityCatalogDSPyToolWrapper(BaseModel):
@@ -97,7 +130,7 @@ class UCFunctionToolkit(BaseModel):
         Returns:
             Dict[str, Any]: A dictionary containing the DSPy-compatible function schema with args_dict, args_desc, and args_type.
         """
-        param_infos = function_info.input_params.parameters
+        param_infos = function_info.input_params.parameters if function_info.input_params else []
         if param_infos is None:
             raise ValueError("Function input parameters are None.")
 
@@ -107,7 +140,7 @@ class UCFunctionToolkit(BaseModel):
 
         for param_info in param_infos:
             pydantic_field = param_info_to_pydantic_type(param_info, strict=strict)
-            args = TypeAdapter(pydantic_field.pydantic_type).json_schema()
+            args = _inline_schema_refs(TypeAdapter(pydantic_field.pydantic_type).json_schema())
 
             if pydantic_field.default:
                 args["default"] = pydantic_field.default
@@ -166,10 +199,9 @@ class UCFunctionToolkit(BaseModel):
         schema_data = UCFunctionToolkit.convert_to_dspy_schema(function_info, strict=True)
 
         def func(**kwargs: Any) -> str:
-            args_json = json.loads(json.dumps(kwargs, default=str))
             result = client.execute_function(
                 function_name=function_name,
-                parameters=args_json,
+                parameters=to_tool_call_parameters(kwargs),
                 enable_retriever_tracing=mlflow_tracing_enabled("dspy"),
             )
             return result.to_json()

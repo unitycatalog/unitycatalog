@@ -14,29 +14,14 @@ import org.hibernate.Session;
 import org.hibernate.SessionFactory;
 
 /** Persists cleanup tasks using the database clock for all task timestamps. */
-public class StorageCleanupTaskRepository {
+public class StorageCleanupTaskRepository implements CleanupTaskRepository {
   private final SessionFactory sessionFactory;
-
-  public record Claim(
-      ManagedResourceType resourceType, UUID resourceId, String storageLocation, UUID leaseToken) {}
-
-  public record CleanupFailureReport(String sanitizedError, Duration retryBackoff) {
-    public CleanupFailureReport {
-      Objects.requireNonNull(sanitizedError, "sanitizedError");
-      Objects.requireNonNull(retryBackoff, "retryBackoff");
-      ValidationUtils.checkArgument(!retryBackoff.isNegative(), "Retry backoff cannot be negative");
-    }
-  }
 
   public StorageCleanupTaskRepository(SessionFactory sessionFactory) {
     this.sessionFactory = sessionFactory;
   }
 
-  /**
-   * Creates a cleanup task in the caller's current database transaction. If the resource deletion
-   * or task creation fails, both changes are rolled back. The task keeps the deleted resource's ID
-   * and name.
-   */
+  @Override
   public StorageCleanupTaskDAO create(
       Session session,
       ManagedResourceType resourceType,
@@ -55,10 +40,7 @@ public class StorageCleanupTaskRepository {
     return task;
   }
 
-  /**
-   * Claims one retention-eligible task with no live lease. An empty result means no task was ready
-   * or another worker won the conditional claim.
-   */
+  @Override
   public Optional<Claim> claim(Duration leaseDuration, Duration initialDelay) {
     ValidationUtils.checkArgument(
         leaseDuration.compareTo(Duration.ofMillis(1)) >= 0,
@@ -77,9 +59,9 @@ public class StorageCleanupTaskRepository {
           Optional<StorageCleanupTaskDAO> readyTask =
               session
                   .createQuery(
-                      "FROM StorageCleanupTaskDAO WHERE deletedAt <= :cutoff "
-                          + "AND (leaseExpiresAt IS NULL OR leaseExpiresAt <= :now) "
-                          + "ORDER BY COALESCE(leaseExpiresAt, deletedAt)",
+                      "FROM StorageCleanupTaskDAO WHERE completedAt IS NULL AND deletedAt <="
+                          + " :cutoff AND (leaseExpiresAt IS NULL OR leaseExpiresAt <= :now) ORDER"
+                          + " BY COALESCE(leaseExpiresAt, deletedAt)",
                       StorageCleanupTaskDAO.class)
                   .setParameter("cutoff", cutoff)
                   .setParameter("now", now)
@@ -96,6 +78,7 @@ public class StorageCleanupTaskRepository {
                       "UPDATE StorageCleanupTaskDAO SET leaseToken = :token, "
                           + "leaseExpiresAt = :expires WHERE id = :id "
                           + "AND storageLocation = :location "
+                          + "AND completedAt IS NULL "
                           + "AND deletedAt <= :cutoff "
                           + "AND (leaseExpiresAt IS NULL OR leaseExpiresAt <= :now)")
                   .setParameter("token", leaseToken)
@@ -108,17 +91,18 @@ public class StorageCleanupTaskRepository {
           return updated == 1
               ? Optional.of(
                   new Claim(
-                      task.getResourceType(), task.getId(), task.getStorageLocation(), leaseToken))
+                      task.getResourceType(),
+                      task.getId(),
+                      task.getStorageLocation(),
+                      leaseToken,
+                      task.getStorageRoot()))
               : Optional.empty();
         },
         "Failed to claim storage cleanup task",
         /* readOnly= */ false);
   }
 
-  /**
-   * Releases a matching live lease and waits for its retry delay. Returns false when the worker no
-   * longer owns a live lease.
-   */
+  @Override
   public boolean reportFailure(UUID resourceId, UUID leaseToken, CleanupFailureReport report) {
     Objects.requireNonNull(report, "report");
     String error =
@@ -146,22 +130,36 @@ public class StorageCleanupTaskRepository {
         /* readOnly= */ false);
   }
 
-  /**
-   * Deletes a task only while the matching lease is live. Returns false when ownership expired or
-   * changed.
-   */
+  @Override
   public boolean finish(UUID resourceId, UUID leaseToken) {
     return TransactionManager.executeWithTransaction(
         sessionFactory,
         session -> {
           Timestamp now = currentDatabaseTime(session);
-          return session
+          // An expired worker can still have a cloud delete in flight. Never reuse its directory.
+          int retained =
+              session
                   .createMutationQuery(
-                      "DELETE FROM StorageCleanupTaskDAO WHERE id = :id "
-                          + "AND leaseToken = :token AND leaseExpiresAt > :now")
+                      "UPDATE StorageCleanupTaskDAO SET completedAt = :now, leaseToken = NULL, "
+                          + "leaseExpiresAt = NULL WHERE id = :id AND leaseToken = :token "
+                          + "AND leaseExpiresAt > :now AND resourceType = :registered")
                   .setParameter("id", resourceId)
                   .setParameter("token", leaseToken)
                   .setParameter("now", now)
+                  .setParameter("registered", ManagedResourceType.REGISTERED_TABLE)
+                  .executeUpdate();
+          if (retained == 1) {
+            return true;
+          }
+          return session
+                  .createMutationQuery(
+                      "DELETE FROM StorageCleanupTaskDAO WHERE id = :id "
+                          + "AND leaseToken = :token AND leaseExpiresAt > :now "
+                          + "AND resourceType <> :registered")
+                  .setParameter("id", resourceId)
+                  .setParameter("token", leaseToken)
+                  .setParameter("now", now)
+                  .setParameter("registered", ManagedResourceType.REGISTERED_TABLE)
                   .executeUpdate()
               == 1;
         },

@@ -19,7 +19,12 @@ from unitycatalog.ai.test_utils.client_utils import (
     requires_databricks,
     set_default_client,
 )
-from unitycatalog.ai.test_utils.function_utils import CATALOG, create_function_and_cleanup
+from unitycatalog.ai.test_utils.function_utils import (
+    CATALOG,
+    create_function_and_cleanup,
+    generate_function_info_with_params,
+    mock_schema_with_inaccessible_function,
+)
 
 SCHEMA = os.environ.get("SCHEMA", "ucai_litellm_test")
 
@@ -101,11 +106,77 @@ def test_uc_function_to_litellm_tool(function_info, client):
         assert tool["name"] == function_name.replace(".", "__")
 
 
+def object_schemas(schema):
+    if isinstance(schema, dict):
+        if schema.get("type") == "object":
+            yield schema
+        for value in schema.values():
+            yield from object_schemas(value)
+    elif isinstance(schema, list):
+        for value in schema:
+            yield from object_schemas(value)
+
+
+@pytest.mark.parametrize(
+    ("type_text", "type_json", "strict"),
+    [
+        (
+            "map<string,bigint>",
+            {"type": "map", "keyType": "string", "valueType": "long", "valueContainsNull": True},
+            False,
+        ),
+        (
+            "array<map<string,string>>",
+            {
+                "type": "array",
+                "elementType": {
+                    "type": "map",
+                    "keyType": "string",
+                    "valueType": "string",
+                    "valueContainsNull": False,
+                },
+                "containsNull": True,
+            },
+            False,
+        ),
+        (
+            "struct<a:string>",
+            {
+                "type": "struct",
+                "fields": [{"name": "a", "type": "string", "nullable": True, "metadata": {}}],
+            },
+            False,
+        ),
+        ("date", "date", False),
+        (
+            "array<bigint>",
+            {"type": "array", "elementType": "long", "containsNull": True},
+            True,
+        ),
+        ("string", "string", True),
+    ],
+)
+def test_litellm_tool_is_strict_only_for_supported_parameter_types(
+    type_text, type_json, strict, client
+):
+    function_info = generate_function_info_with_params({"x": (type_text, type_json)})
+
+    tool = UCFunctionToolkit.uc_function_to_litellm_tool(function_info=function_info, client=client)
+
+    function = tool["tool"]["function"]
+    assert function["strict"] is strict
+    if strict:
+        assert all(
+            schema.get("additionalProperties") is False
+            for schema in object_schemas(function["parameters"])
+        )
+
+
 @pytest.mark.parametrize(
     "filter_accessible_functions",
     [True, False],
 )
-def uc_function_to_litellm_tool_permission_denied(filter_accessible_functions):
+def test_uc_function_to_litellm_tool_permission_denied(filter_accessible_functions):
     client = get_client()
     # Permission Error should be caught
     with patch(
@@ -137,6 +208,29 @@ def uc_function_to_litellm_tool_permission_denied(filter_accessible_functions):
                 function_name=f"{CATALOG}.{SCHEMA}.test",
                 filter_accessible_functions=filter_accessible_functions,
             )
+
+
+@pytest.mark.parametrize(
+    "function_names",
+    [["catalog.schema.*"], ["catalog.schema.inaccessible", "catalog.schema.accessible"]],
+)
+def test_toolkit_skips_inaccessible_functions(function_names):
+    client = get_client()
+    with mock_schema_with_inaccessible_function(client):
+        toolkit = UCFunctionToolkit(
+            function_names=function_names, client=client, filter_accessible_functions=True
+        )
+
+    assert [tool["name"] for tool in toolkit.tools] == ["catalog__schema__accessible"]
+
+
+def test_toolkit_raises_for_inaccessible_functions_without_filter():
+    client = get_client()
+    with (
+        mock_schema_with_inaccessible_function(client),
+        pytest.raises(PermissionError, match=r"^Permission denied: catalog\.schema\.inaccessible$"),
+    ):
+        UCFunctionToolkit(function_names=["catalog.schema.*"], client=client)
 
 
 @pytest.mark.parametrize("execution_mode", ["serverless", "local"])

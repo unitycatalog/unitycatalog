@@ -57,6 +57,135 @@ server.audiences=<Client ID provided earlier>
 export UC_SERVER_CLIENT_SECRET='<Client secret provided earlier>'
 ```
 
+### List authorization
+
+For both Casbin and OPA, permission denials and client errors (HTTP 4xx) filter out
+individual items. Unexpected errors during authorization or resource resolution fail
+the whole request.
+
+### OPA authorization
+
+Casbin is the default authorization backend. To use Open Policy Agent (OPA) for privilege
+decisions, add these settings to `etc/conf/server.properties` and restart UC:
+
+```properties
+server.authorization=enable
+server.authorization.provider=opa
+server.authorization.opa.decision-url=http://localhost:8181/v1/data/uc/authz
+server.authorization.opa.response-timeout=PT5S
+```
+
+The decision URL is the full OPA data API URL for your policy package. It must use HTTP or
+HTTPS, without credentials in the URL or a fragment. Use HTTPS or a trusted local connection.
+Selecting OPA requires authorization to be enabled and a decision URL; otherwise startup fails.
+Authentication and UC user provisioning work as before. UC does not forward the user's token
+to OPA.
+
+UC keeps its existing authorization expressions and asks OPA about each evaluated privilege,
+including `OWNER`. For example, creating a table in `analytics.reports` can require:
+
+| Privilege | Resource |
+| --- | --- |
+| `USE_CATALOG` | Catalog `analytics` |
+| `USE_SCHEMA` | Schema `analytics.reports` |
+| `CREATE_TABLE` | Schema `analytics.reports` |
+| `CREATE_EXTERNAL_TABLE` | The external location, when an external table resolves to one |
+
+Each privilege is a separate request. UC checks the existing `OWNER` alternatives too and
+short-circuits when an expression allows or denies the operation. Path resolution, overlap
+validation, and staging-table creator checks remain in UC.
+
+For the `CREATE_TABLE` check, UC sends:
+
+```json
+{
+  "input": {
+    "principal": { "id": "<UC user UUID>", "email": "alice@example.com" },
+    "privilege": "CREATE_TABLE",
+    "resource": {
+      "id": "<schema UUID>", "type": "SCHEMA", "name": "reports",
+      "parents": [
+        { "id": "<catalog UUID>", "type": "CATALOG", "name": "analytics" }
+      ]
+    }
+  }
+}
+```
+
+`principal.external_id` is included when provisioned on the UC user. UC has no group or role
+membership to include; your policy can resolve it using your own data sources. Privileges and
+resource types use uppercase enum names, such as `CREATE_TABLE` and `REGISTERED_MODEL`.
+Names are local names. Parents are ordered from schema to catalog for data objects; schemas
+have a catalog parent. Catalogs, external locations, credentials, shares, recipients, and the
+metastore have empty parent arrays. The metastore has no name. Staging table IDs use resource type `TABLE`.
+UC sends no native grants, owner fields, or cloud credentials.
+
+For the table existence check, UC uses the stored table, schema, and catalog names and IDs
+from the same lookup when building OPA input for those resources. If the lookup finds no
+matching table, UC skips the OPA privilege checks for the request.
+
+Authorizer wrappers that delegate to an implementation that uses captured names, such as
+`OpaAuthorizer`, must forward `UnityCatalogAuthorizer.authorizeResolvedTable` to preserve
+those names in policy input.
+
+OPA must return a boolean `result.allow`:
+
+```json
+{ "result": { "allow": true } }
+```
+
+An explicit `false` follows UC's normal deny or list-filter behavior. Transport errors, timeouts,
+HTTP errors, and missing or invalid decisions fail the UC request with HTTP 503. UC never falls
+back to native grants. UC reuses identical checks within one expression evaluation or across list
+items evaluated with the same expression. Full-access and BROWSE expressions have separate caches.
+Other checks in the same request can repeat OPA calls. Decisions are not reused across requests.
+The response timeout applies to each OPA call and is an ISO-8601 duration of at least 1 ms
+(`PT0.001S`). UC also cancels pending OPA HTTP calls when the UC request times out or is cancelled.
+A large list can still require calls for every item.
+
+If the user, resource, or a parent is missing while building OPA input, the privilege check is
+denied. Other UC metadata failures keep their UC error code, usually HTTP 500.
+
+**Native permission APIs remain available.** Grant/revoke/list APIs still manage UC's native
+records, but those grants do not affect OPA decisions. Resource creation and deletion also
+maintain native owner and hierarchy records. Switching back to Casbin uses those records,
+including changes made while OPA was selected. OPA's `OWNER`, `MANAGE`, and `READ_METADATA` decisions,
+combined with UC's usage checks, control access to other users' native grants.
+
+SCIM also asks OPA whether the target user has `OWNER` on the metastore before deleting or
+deactivating that user. An allow decision prevents the change. Native ownership alone does not
+provide this protection in OPA mode; the policy must grant metastore `OWNER` to protected users.
+
+#### Try a policy
+
+The example in [`etc/conf/opa-example.rego`](https://github.com/unitycatalog/unitycatalog/blob/main/etc/conf/opa-example.rego)
+allows the local bootstrap account (`admin`) and looks up other privileges in OPA's own
+`data.grants`. Replace this example with your policy for deployment.
+
+From the repository root, start OPA 1.x:
+
+```sh
+opa run --server --addr=127.0.0.1:8181 etc/conf/opa-example.rego
+```
+
+In another terminal, add grants directly to OPA. Replace the UUID placeholders with the UC
+catalog and schema IDs:
+
+```sh
+curl -X PUT http://localhost:8181/v1/data/grants \
+  -H 'Content-Type: application/json' \
+  -d '[
+    {"principal":"alice@example.com","privilege":"USE_CATALOG","type":"CATALOG","id":"<catalog UUID>"},
+    {"principal":"alice@example.com","privilege":"USE_SCHEMA","type":"SCHEMA","id":"<schema UUID>"},
+    {"principal":"alice@example.com","privilege":"CREATE_TABLE","type":"SCHEMA","id":"<schema UUID>"}
+  ]'
+```
+
+With Alice provisioned in UC, these grants let her create tables in that schema. An external
+table under a registered external location also needs `CREATE_EXTERNAL_TABLE` on that location.
+The example grants no table read or ownership privileges to Alice; add those to your OPA policy
+as needed. OPA policy and data administration is separate from UC's grant APIs.
+
 ### Issuer and Audience Validation
 
 When authorization is enabled, the server validates incoming identity tokens against configured issuers and audiences:
@@ -87,6 +216,13 @@ The UI sends the header automatically. Cookie-based scripts must add it to write
 Clients that use `Authorization: Bearer <token>` do not need this header.
 Cross-origin browser requests with this header need CORS preflight approval.
 The server does not enable cross-origin access.
+
+#### Logout
+
+`POST /auth/logout` revokes the access token it is called with, sent as a Bearer token or the `UC_TOKEN` cookie, and clears the cookie if present.
+A revoked token is rejected with HTTP 401 `UNAUTHENTICATED`, both on API requests and when exchanged on `POST /auth/tokens`.
+The revocation is stored in the database, so it holds across server restarts and all servers that share the database.
+Logout does not revoke the server's admin token in `etc/conf/token.txt`, which is a service token rather than a login session.
 
 #### Multiple Identity Providers
 
@@ -160,23 +296,89 @@ Move `server.client-secret` from `server.properties` to the `UC_SERVER_CLIENT_SE
 where you run `bin/uc auth login`; the server does not read it. The file still works, but is deprecated (see
 [Secrets](configuration.md#secrets)).
 
+Set `server.token-signing-private-key-file` to your own private key. To keep the tokens issued before the upgrade
+working, point it at the key the server already has, `etc/conf/private_key.der`, or a copy of it; a new key makes
+those tokens fail with 401. This setting requires a private key with CRT fields. If the existing key lacks CRT
+fields, leave the setting unset and keep its matching `public_key.der` in the configuration folder. A server without
+the setting keeps signing with the key it generated in `etc/conf`, which is deprecated (see
+[Configuration](configuration.md#configuration)).
+
+The server no longer writes the admin token to `etc/conf/token.txt`, and deletes that file at startup; if it cannot, it
+logs a warning, so delete the file yourself. Use `bin/uc-admin-token` instead (see [Testing User and Admin
+Authentication](#testing-user-and-admin-authentication)). Copies of the old token stay valid until the signing key
+changes, so change the key to revoke them: point the token signing key file setting at a new key, or, with the generated
+key, delete `etc/conf/private_key.der` and `etc/conf/public_key.der`. A server reads its key only at startup, so restart
+every server instance that uses the old key. Every token signed with the old key stops working once it is restarted.
+
+When the server uses the deprecated `etc/conf` key folder, it derives the public key from
+`private_key.der` when that key contains the required RSA CRT fields. It creates a matching
+`public_key.der` on a best-effort basis for compatibility with earlier versions; if it generates a
+new private key, it replaces any existing public key file with the matching one. On later starts, an
+existing public key file is left untouched. Older RSA private keys without CRT fields still require a
+matching `public_key.der`; the server verifies the pair when it starts.
+Generating the folder key uses a hard link. A failed hard link fails startup with the underlying
+error; set `server.token-signing-private-key-file` to an operator-provided key instead.
+
+Other changes to the server's own tokens:
+
+- A token signed with a different key always gets 401. Before, one with a key ID the server did not know got 500,
+  which clients such as the Spark connector retried.
+- The server's own tokens must be signed with RS512. Before, RS256 and RS384 tokens signed with the server's key were
+  also accepted; the server and the Helm chart have always signed with RS512.
+- The server no longer writes `etc/conf/key_id.txt` or `etc/conf/certs.json`, and leaves existing ones in place. An
+  earlier version generates a new key when `key_id.txt` is missing, so before rolling back a server that was first
+  started on this version, create `etc/conf/key_id.txt` with any value, for example `uc`. Before rolling back, check
+  that `etc/conf/public_key.der` exists and contains the public key for `etc/conf/private_key.der`; this release
+  repairs a stale public file when it generates a new private key but leaves existing files untouched on later
+  starts. Restore the matching public key before starting the earlier version if the file is absent or does not
+  match. An earlier version reads `private_key.der` as PKCS #8 DER and `public_key.der` as X.509
+  SubjectPublicKeyInfo DER, and it does not read PEM. If `public_key.der` is PEM text, convert it in
+  place with `openssl pkey -pubin -in etc/conf/public_key.der -outform DER -out etc/conf/public_key.der.tmp`
+  and rename `public_key.der.tmp` over `public_key.der`. If `private_key.der` is already in the DER
+  format, recreate its matching public key before rollback with:
+
+  ```sh
+  openssl rsa -in etc/conf/private_key.der -inform DER -pubout -outform DER -out etc/conf/public_key.der
+  ```
+
+  An earlier version also ignores the key file setting, so before rolling back a server that uses it, write its
+  key to `etc/conf` in the formats an earlier version reads:
+  `openssl pkcs8 -topk8 -nocrypt -in private_key.pem -outform DER -out etc/conf/private_key.der` and
+  `openssl rsa -in private_key.pem -pubout -outform DER -out etc/conf/public_key.der`.
+- A newly generated `etc/conf/private_key.der` is readable by its owner only, on file systems with POSIX permissions.
+  Run `bin/uc-admin-token` as the user that runs the server, from the directory the server starts in, with the same
+  environment.
+- With authorization enabled and no key file setting, the server logs a warning at each start.
+- Helm: use the server image from the chart's release, which is the default. An older server image ignores the key
+  file setting and generates its own key in each pod, so tokens from other pods and from the create-users job are
+  rejected.
+- Helm: an earlier chart requires `key_id.txt` in the key Secret: with `jwtKeypairSecret.create: true` its render fails,
+  and with `create: false` its init container exits. A Secret this chart creates has none, and neither does one made
+  with the [Helm guide](helm.md#token-signing-key). Before rolling back to an earlier chart, add a `key_id.txt` key with
+  any value to the Secret.
+- Helm: if the key Secret holds both `private_key.pem` and `private_key.der`, the chart uses `private_key.pem`.
+- Helm: a key file setting set through `server.config.override` or `extraProperties` must point at the key in the key
+  Secret. The create-users job signs with that key and retries without a limit, so with another key the install or
+  upgrade waits until Helm's timeout.
+
 ### Permission-check migration
 
 `server.authorization.strict-privilege-checks` is a temporary migration setting. It defaults to
 `true` and will be removed in a future release. Permission fixes that use this setting apply the
-corrected rules by default.
+corrected rules by default. With OPA, this setting also changes which privileges UC asks OPA
+to authorize.
 
 The setting covers:
 
 - [Grant validation](#valid-privilege-grants): Reject new grants on the wrong object type.
-  Existing invalid grants can still be removed.
+  `MANAGE` grants are always validated. Existing invalid grants can still be removed.
 - [Iceberg credentials](#table-credential-permissions): returning credentials from `loadTable`
   or `loadCredentials` requires `USE CATALOG`, `USE SCHEMA`, and `SELECT`, or ownership at each level.
 - Table metadata: `MODIFY` no longer substitutes for `SELECT` for table details, listings,
   and existence checks across the UC REST, Delta, and Iceberg REST APIs. Existing usage and
   ownership rules still apply.
-- Volume rename: Also require permission to create volumes in the containing schema.
-- Model rename: Also require permission to create models in the containing schema.
+- Volume rename by an owner: Also require permission to create volumes in the containing schema.
+- Model rename by an owner: Also require permission to create models in the containing schema.
 
 The access checks apply only when `server.authorization=enable`.
 Grant validation also applies when authorization is disabled.
@@ -193,7 +395,24 @@ and grants. Set it back to `true` when the migration is complete.
 
 Use the same value on every server instance. Restart each instance after changing it.
 
+### Native policy storage
+
+Casbin stores grants in `casbin_rule`. The server tries to add the index below at startup if it is
+missing. The index limits the rows scanned by permission changes. Creating it requires the `INDEX`
+privilege on MySQL and ownership of `casbin_rule` on PostgreSQL. If setup fails, the server logs a
+warning and continues to start. On MySQL, ownership transfers can still block unrelated grants and
+revokes until the index exists. Ask a database administrator to run:
+
+```sql
+CREATE INDEX idx_casbin_rule_resource ON casbin_rule (ptype, v1, v2);
+```
+
+Use this exact index name and column order. The server checks the name alone.
+
 ### Multiple server instances
+
+This section applies to Casbin. With OPA, `server.authorization.policy-refresh` does not change
+authorization decisions.
 
 Authorization decisions use an in-memory Casbin policy loaded from the shared `casbin_rule` table.
 A grant or revoke written on one server process is not visible to other processes until they reload
@@ -213,9 +432,11 @@ Optional tuning:
 | `server.authorization.policy-refresh-interval` | `PT1M` | How often each instance polls `casbin_rule` |
 | `server.authorization.policy-refresh-min-probe-interval` | `PT1S` | Minimum gap between deny-path `max(id)` probes. Quiet traffic is unlikely to wait. Lower toward `PT0S` under heavy 403 load for faster grant visibility; that increases `casbin_rule` queries. |
 
-Revocations propagate on the poll interval. A stale deny can trigger one `max(id)` probe
-before returning 403. Concurrent denials and list-filter items share a probe that started after the
-request.
+Each poll compares the policy row count and maximum row ID. Concurrent commits can leave both
+values unchanged, so a poll can miss an ownership transfer until another detectable policy change
+or a restart. The poll interval is not a guaranteed revocation deadline. A stale deny can trigger
+one `max(id)` probe before returning 403. Concurrent denials and list-filter items share a probe
+that started after the request.
 
 ### Valid privilege grants
 
@@ -227,8 +448,9 @@ Grant validation also runs when `server.authorization=disable`.
 
 | Privilege | Object types |
 | --- | --- |
-| `CREATE CATALOG`, `CREATE STORAGE CREDENTIAL` | Metastore |
+| `CREATE CATALOG`, `CREATE STORAGE CREDENTIAL`, `CREATE SHARE`, `USE SHARE`, `CREATE RECIPIENT`, `USE RECIPIENT` | Metastore |
 | `USE CATALOG`, `CREATE SCHEMA` | Catalog |
+| `BROWSE` | Catalog, external location |
 | `USE SCHEMA`, `CREATE TABLE`, `CREATE FUNCTION`, `CREATE VOLUME`, `CREATE MODEL` | Catalog, schema |
 | `SELECT`, `MODIFY` | Catalog, schema, table |
 | `EXECUTE` | Catalog, schema, function, registered model |
@@ -238,6 +460,7 @@ Grant validation also runs when `server.authorization=disable`.
 | `READ FILES`, `WRITE FILES`, `CREATE EXTERNAL TABLE` | External location, storage credential |
 | `CREATE EXTERNAL VOLUME`, `CREATE MANAGED STORAGE` | External location |
 | `READ METADATA` | Metastore, catalog, schema, table, function, volume, registered model, external location, storage credential |
+| `MANAGE` | Catalog, schema, table/view, volume, function, registered model, external location, storage credential |
 
 Volume write credentials require `USE CATALOG` and `USE SCHEMA`, plus both `READ VOLUME`
 and `WRITE VOLUME`. Volume ownership satisfies the volume check. Catalog or schema ownership
@@ -251,6 +474,71 @@ After an upgrade, existing grants stay in place. The server does not remove inva
 automatically. You can still remove them through the permissions API. Update grant scripts
 to use the correct object types before adding or reapplying grants.
 
+### MANAGE
+
+`MANAGE` permits full metadata and grant inspection, grant changes, supported metadata updates,
+deletion, and ownership transfer. Managers can grant themselves other privileges, including data
+access.
+
+Catalog and schema grants also cover their children. Usage grants are required only above the
+scope where `MANAGE` is granted. A schema grant needs `USE CATALOG`. A grant on an object inside
+a schema needs both `USE CATALOG` and `USE SCHEMA`. Catalogs, external locations, and storage
+credentials need no usage grants.
+
+The metastore does not support `MANAGE`.
+
+Renaming a catalog, schema, table, volume, or registered model through `MANAGE` also requires
+the matching creation permission. This applies even when strict privilege checks are disabled.
+
+### Discover objects with BROWSE
+
+Catalog `BROWSE` lets a user discover the catalog and its schemas, tables, views, functions,
+registered models, and volumes without usage grants. External location `BROWSE` applies only to
+that location. Native metadata get and list APIs require `include_browse=true` to use these
+grants. The [table existence check](../usage/api/tables.md#how-to-check-whether-a-table-exists)
+always honors catalog `BROWSE`.
+
+Ordinary access returns full metadata. Otherwise, BROWSE returns `browse_only=true` and the
+object's discovery fields. Catalogs and schemas keep their properties and storage paths.
+Tables hide storage details, properties, and view definitions. Functions hide `routine_definition`.
+Models and volumes keep their storage paths. External locations hide credential references.
+BROWSE does not permit data access, credentials, changes, or engine table loads.
+
+Lists can mix full and browse-only objects. A filtered page can be empty and still have a
+`next_page_token`; continue until the token is absent.
+
+### Ownership transfer
+
+Set `owner` in an object's PATCH request to transfer ownership to an existing user. Function PATCH
+requests support only ownership changes, and table PATCH requests support ownership changes and
+`new_name`. Renaming a table or view needs permission to drop it and to create a table in its
+schema, as with the Delta and Iceberg rename endpoints. Through PATCH, a metastore admin can
+also rename any table. For views, functions, and models, a user
+can transfer ownership to themselves; a metastore admin can transfer to another user.
+
+Omit `owner` when updating other fields. In v0.3.0, credential and external location PATCH
+requests accepted `owner` but ignored it. These requests now transfer ownership when `owner`
+is set. Update clients that copy an object's old owner into PATCH requests. No database
+migration is required.
+
+Catalog, schema, volume, and registered model PATCH requests also accept `owner` for ownership
+transfer.
+
+The object owner and its `OWNER` grant are saved in one database transaction. After commit,
+the server reloads its local permission cache. Enable [policy refresh](#multiple-server-instances)
+on every instance to detect changes from other servers, subject to its concurrent-commit limitation.
+
+If the local reload fails, the request returns `UNAVAILABLE` even though the transfer may have
+committed. With native authorization, permission checks on this instance deny every user,
+including metastore admins, until a reload succeeds. A denied request retries the reload even
+when policy refresh is disabled. Native grant changes and permission listings also retry the
+reload. Read the owner after recovery before retrying a transfer.
+
+Creation also saves its `OWNER` grant and any parent permission link in the resource transaction.
+A failed cache load returns `UNAVAILABLE` after creation commits. Later denied requests and native
+grant operations retry the load, even when policy refresh is disabled. Read the object after
+recovery before retrying creation.
+
 ### Restart the UC Server
 
 Now that the Google Authentication is configured, restart the UC Server with the following command.
@@ -261,8 +549,8 @@ bin/start-uc-server
 
 Behind the scenes, on startup, the UC server will configure itself with the following:
 
-* Creation of internal signing keys and authentication files in `etc/conf`
-* Creation of an admin access token in `etc/conf/token.txt`
+* Creation of an internal signing key in `etc/conf` on first start, unless the
+  [token signing key file](configuration.md#configuration) is set; generating the key is deprecated
 * Creation of an admin account in the user database
 * Granting the admin account as the metastore admin for the server
 
@@ -272,21 +560,23 @@ The following steps allow you to test user and admin authentication to your loca
 
 ### Use admin token to verify admin user is in local database
 
-As noted earlier, on startup the UC server configured itself and created the admin access token at
-`etc/conf/token.txt`. The following command uses the same admin authentication token to view the user list.
+`bin/uc-admin-token` prints an admin token signed with the server's key. Like the server, it reads `etc/conf` in
+the current directory and the `UC_` environment variables, so run it from the directory you start the server in, with
+the same environment; the server does not write the token to a file. The token does not expire, so treat it like the
+key itself. The following command uses it to view the user list.
 
 ```sh
-bin/uc --auth_token $(cat etc/conf/token.txt) user list
+bin/uc --auth_token "$(bin/uc-admin-token)" user list
 ```
 
 The output should look something like this
 
 ```console
-┌────────────────────────────────────┬─────────┬────────────────────────┬───────────┬───────┬───────────┬─────────────┬─────────────┐
-│                 ID                 │  NAME   │         EMAIL          │EXTERNAL_ID│ STATE │PICTURE_URL│ CREATED_AT  │ UPDATED_AT  │
-├────────────────────────────────────┼─────────┼────────────────────────┼───────────┼───────┼───────────┼─────────────┼─────────────┤
-│c6e354c9-ec27-4815-9212-4bdb4fdbfea4│Admin    │admin                   │null       │ENABLED│null       │1727198813231│1727220886536│
-├────────────────────────────────────┼─────────┼────────────────────────┼───────────┼───────┼───────────┼─────────────┼─────────────┤
+┌────────────────────────────────────┬───────┬───────┬───────┬─────┐
+│                 ID                 │  NAME │ EMAIL │ STATE │ ... │
+├────────────────────────────────────┼───────┼───────┼───────┼─────┤
+│c6e354c9-ec27-4815-9212-4bdb4fdbfea4│Admin  │admin  │ENABLED│ ... │
+└────────────────────────────────────┴───────┴───────┴───────┴─────┘
 ```
 
 ### Try to log in with no user in the local database
@@ -329,7 +619,7 @@ To fix this error, let’s start by adding your user account to the UC local dat
 to add your account to the local database.
 
 ```sh
-bin/uc --auth_token $(cat etc/conf/token.txt) user create --name "Bobbie Draper" --email bobbie@rocinante
+bin/uc --auth_token "$(bin/uc-admin-token)" user create --name "Bobbie Draper" --email bobbie@rocinante
 ```
 
 ### Try to log in with your user account
@@ -379,13 +669,13 @@ bin/uc catalog list
 bin/uc --auth_token $token catalog list
 
 # Succeeds
-bin/uc --auth_token $(cat etc/conf/token.txt) catalog list
+bin/uc --auth_token "$(bin/uc-admin-token)" catalog list
 ```
 
 But if you were to add `USE CATALOG` permission to your user account
 
 ```sh
-bin/uc --auth_token $(cat etc/conf/token.txt) permission create  --securable_type catalog --name unity --privilege 'USE CATALOG' --principal bobbie@rocinante 
+bin/uc --auth_token "$(bin/uc-admin-token)" permission create  --securable_type catalog --name unity --privilege 'USE CATALOG' --principal bobbie@rocinante 
 ```
 
 then the following command would work.
@@ -406,7 +696,7 @@ bin/uc --auth_token $token catalog create --name myfirstcatalog
 Thus, let’s provide your account with the necessary permissions.
 
 ```sh
-bin/uc --auth_token $(cat etc/conf/token.txt) permission create --securable_type metastore --name metastore --privilege "CREATE CATALOG" --principal bobbie@rocinante
+bin/uc --auth_token "$(bin/uc-admin-token)" permission create --securable_type metastore --name metastore --privilege "CREATE CATALOG" --principal bobbie@rocinante
 ```
 
 With the permission set, the preceding command will succeed because your user account has the `CREATE CATALOG`
@@ -419,9 +709,9 @@ Notice how we’re providing access using the three-part naming convention of *c
 each level of permissions, we progress down the three parts.
 
 ```sh
-bin/uc --auth_token $(cat etc/conf/token.txt ) permission create --securable_type catalog --name unity --privilege "USE CATALOG" --principal bobbie@rocinante 
-bin/uc --auth_token $(cat etc/conf/token.txt ) permission create --securable_type schema --name unity.default --privilege "USE SCHEMA" --principal bobbie@rocinante
-bin/uc --auth_token $(cat etc/conf/token.txt ) permission create --securable_type table --name unity.default.numbers --privilege "SELECT" --principal bobbie@rocinante
+bin/uc --auth_token "$(bin/uc-admin-token)" permission create --securable_type catalog --name unity --privilege "USE CATALOG" --principal bobbie@rocinante 
+bin/uc --auth_token "$(bin/uc-admin-token)" permission create --securable_type schema --name unity.default --privilege "USE SCHEMA" --principal bobbie@rocinante
+bin/uc --auth_token "$(bin/uc-admin-token)" permission create --securable_type table --name unity.default.numbers --privilege "SELECT" --principal bobbie@rocinante
 ```
 
 Then start a new DuckDB session.
@@ -526,7 +816,7 @@ export UC_TOKEN=$token
 
 bin/spark-sql --name "local-uc-test" \
     --master "local[*]" \
-    --packages "io.delta:delta-spark_4.2_2.13:4.4.1,io.unitycatalog:unitycatalog-spark_4.2_2.13:0.7.0" \
+    --packages "io.delta:delta-spark_4.2_2.13:4.5.0,io.unitycatalog:unitycatalog-spark_4.2_2.13:0.8.0" \
     --conf "spark.sql.extensions=io.delta.sql.DeltaSparkSessionExtension" \
     --conf "spark.sql.catalog.spark_catalog=org.apache.spark.sql.delta.catalog.DeltaCatalog" \
     --conf "spark.sql.catalog.$CATALOG_NAME=io.unitycatalog.spark.UCSingleCatalog" \
@@ -660,6 +950,23 @@ Map<String, String> configs = Map.of(
     "oauth.clientSecret", "<client secret>",
     "oauth.exchangeForUcToken", "true");
 ```
+
+### Sharing OAuth tokens across clients
+
+The Java client shares one OAuth token provider JVM-wide for each auth configuration, so callers
+that build a new client for every operation, such as Delta's commit coordinator for catalog-managed
+tables, reuse its cached token instead of requesting a new one each time. This keeps the number of
+active tokens low for Identity Providers that limit them per client.
+
+Configurations that differ in any entry, such as the client secret, get separate providers, so
+different clients never share a token and a rotated secret gets a new provider. Up to 100 providers
+are kept, and the least recently used one is dropped beyond that; set the JVM system property
+`unitycatalog.oauth.tokenProviders.cache.maxSize` to change the limit.
+
+Only one caller renews a provider's token at a time. While the current token is still valid, other
+callers keep using it instead of waiting. If renewing fails, the provider keeps using the current
+token, logs a warning, and tries again after 5 seconds. Callers only wait for a renewal, and only
+see its failure, once the token has expired.
 
 ## Using Google Identity with Unity Catalog UI
 

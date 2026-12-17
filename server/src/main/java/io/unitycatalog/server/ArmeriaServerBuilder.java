@@ -6,6 +6,7 @@ import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.DeserializationFeature;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.SerializationFeature;
+import com.fasterxml.jackson.databind.exc.InvalidDefinitionException;
 import com.fasterxml.jackson.databind.exc.MismatchedInputException;
 import com.fasterxml.jackson.databind.json.JsonMapper;
 import com.linecorp.armeria.common.AggregatedHttpRequest;
@@ -29,7 +30,9 @@ import com.linecorp.armeria.server.annotation.RequestConverterFunction;
 import com.linecorp.armeria.server.docs.DocService;
 import com.linecorp.armeria.server.metric.MetricCollectingService;
 import io.micrometer.core.instrument.MeterRegistry;
+import io.opensharing.http.ApiJson;
 import io.unitycatalog.server.auth.decorator.AuthorizationGateConverter;
+import io.unitycatalog.server.auth.decorator.UnityAccessDecorator;
 import io.unitycatalog.server.exception.BaseException;
 import io.unitycatalog.server.exception.ErrorCode;
 import io.unitycatalog.server.exception.GlobalExceptionHandlingDecorator;
@@ -43,10 +46,13 @@ import io.unitycatalog.server.service.UnityCatalogRestService;
 import io.unitycatalog.server.service.delta.DeltaApiMappers;
 import io.unitycatalog.server.service.delta.DeltaApiService;
 import io.unitycatalog.server.service.iceberg.IcebergObjectMapper;
+import io.unitycatalog.server.service.sharing.OpenSharingProviderService;
 import io.unitycatalog.server.utils.ServerProperties;
 import java.lang.reflect.ParameterizedType;
 import java.util.List;
 import java.util.Objects;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 /**
  * Wraps Armeria's {@link ServerBuilder} with Unity-Catalog-aware registration. Callers register
@@ -65,6 +71,11 @@ import java.util.Objects;
  * properties or security context.
  */
 public class ArmeriaServerBuilder {
+
+  /** Logger for request-start lines. Operators set its level by this name, so keep it stable. */
+  static final String REQUEST_LOGGER_NAME = "io.unitycatalog.server.request";
+
+  private static final Logger REQUEST_LOGGER = LoggerFactory.getLogger(REQUEST_LOGGER_NAME);
 
   /**
    * Relative path the Iceberg REST API is mounted at. Shared with the error handler that renders
@@ -112,6 +123,7 @@ public class ArmeriaServerBuilder {
   private final JacksonResponseConverterFunction icebergResponseConverter;
   private final ObjectMapper deltaMapper;
   private final JacksonResponseConverterFunction deltaResponseConverter;
+  private final JacksonResponseConverterFunction openSharingResponseConverter;
 
   ArmeriaServerBuilder(
       int port,
@@ -164,6 +176,7 @@ public class ArmeriaServerBuilder {
     this.icebergResponseConverter = new JacksonResponseConverterFunction(icebergMapper);
     this.deltaMapper = DeltaApiMappers.MAPPER;
     this.deltaResponseConverter = new JacksonResponseConverterFunction(deltaMapper);
+    this.openSharingResponseConverter = new JacksonResponseConverterFunction(ApiJson.MAPPER);
   }
 
   /** Registers a control-plane auth service at {@code controlPath + relativePath}. */
@@ -193,6 +206,15 @@ public class ArmeriaServerBuilder {
   /** Registers a UC Delta REST service (Delta mapper) under the base path. */
   ArmeriaServerBuilder annotate(String relativePath, DeltaApiService service) {
     register(ServiceProtocol.DELTA, relativePath, service);
+    return this;
+  }
+
+  /**
+   * Registers embedded OpenSharing's provider API under the base path, with OpenSharing's own
+   * mapper and error dialect.
+   */
+  ArmeriaServerBuilder annotate(String relativePath, OpenSharingProviderService service) {
+    register(ServiceProtocol.OPENSHARING, relativePath, service);
     return this;
   }
 
@@ -237,6 +259,21 @@ public class ArmeriaServerBuilder {
     return this;
   }
 
+  /**
+   * Attaches a request-start decorator on the API virtual host that logs the HTTP method and path
+   * without query string, headers, or body. Not attached to the observability virtual host so
+   * health probes and metrics scrapes add no noise. Register after the security decorators so
+   * rejected requests are logged too.
+   */
+  ArmeriaServerBuilder withRequestLogging() {
+    apiVirtualHost.decorator(
+        (delegate, ctx, req) -> {
+          REQUEST_LOGGER.info("{} {}", ctx.method(), ctx.path());
+          return delegate.serve(ctx, req);
+        });
+    return this;
+  }
+
   /** Adds the dedicated observability listener, isolated from the API virtual host. */
   ArmeriaServerBuilder observabilityPort(int observabilityPort) {
     validateObservabilityPort(port, observabilityPort);
@@ -275,9 +312,10 @@ public class ArmeriaServerBuilder {
   /**
    * Sets the Micrometer registry Armeria records into and installs a decorator on the API virtual
    * host that records per-endpoint HTTP metrics under the {@code http.server} prefix. The registry
-   * filters this family to request counts. On the API virtual host so it meters API traffic
-   * (wrapping outside the auth decorators, as it did when the whole surface was on the default
-   * virtual host); the observability port's own scrapes are not counted as http.server traffic.
+   * exposes only this family's request count, total duration, and in-flight meters. On the API
+   * virtual host so it meters API traffic (wrapping outside the auth decorators, as it did when the
+   * whole surface was on the default virtual host); the observability port's own scrapes are not
+   * counted as http.server traffic.
    */
   ArmeriaServerBuilder meterRegistry(MeterRegistry meterRegistry) {
     armeriaServerBuilder.meterRegistry(meterRegistry);
@@ -335,7 +373,8 @@ public class ArmeriaServerBuilder {
     SCIM(true),
     UC(false),
     ICEBERG(false),
-    DELTA(false);
+    DELTA(false),
+    OPENSHARING(false);
 
     private final boolean underControlPath;
 
@@ -366,12 +405,13 @@ public class ArmeriaServerBuilder {
     RequestConverterFunction requestConverter =
         switch (protocol) {
           case AUTH, UC, SCIM -> bodyConverter(ucMapper);
-          // The Jackson converter leaks its own error text (exception class, mapped types, source
-          // position) on any surface. Only on the Iceberg surface is an unreadable body rewritten
-          // into a clean message, since its REST spec fixes the error contract clients parse; the
-          // other dialects still surface the raw converter message.
-          case ICEBERG -> new MalformedBodyRejectingConverter(bodyConverter(icebergMapper));
+          case ICEBERG -> bodyConverter(icebergMapper);
           case DELTA -> bodyConverter(deltaMapper);
+          // OpenSharing's exception handler answers a body it can't read with OpenSharing's own
+          // error codes, without the body's text. UC's wrapper would hand it a UC error instead,
+          // which it answers as an internal error.
+          case OPENSHARING ->
+              bodyConverter(ApiJson.MAPPER, new JacksonRequestConverterFunction(ApiJson.MAPPER));
         };
     // Auth and UC services have no response converter; they return HttpResponse.ofJson directly.
     List<JacksonResponseConverterFunction> responseConverters =
@@ -380,6 +420,7 @@ public class ArmeriaServerBuilder {
           case SCIM -> List.of(scimResponseConverter);
           case ICEBERG -> List.of(icebergResponseConverter);
           case DELTA -> List.of(deltaResponseConverter);
+          case OPENSHARING -> List.of(openSharingResponseConverter);
         };
     // The service names its own dialect, so both paths use the same value: exceptionHandlers()
     // covers exceptions thrown inside the handler, the per-service decorator covers those thrown by
@@ -394,35 +435,50 @@ public class ArmeriaServerBuilder {
         .requestConverters(requestConverter)
         .responseConverters(responseConverters)
         .exceptionHandlers(handler)
-        .decorator(delegate -> new ServiceExceptionHandlingDecorator(delegate, handler))
+        .decorator(
+            delegate -> {
+              UnityAccessDecorator.validateResponseFilter(delegate);
+              return new ServiceExceptionHandlingDecorator(delegate, handler);
+            })
         .build(service);
   }
 
   /**
-   * The request converter for a service's body parameters: the authorization gate wrapping Jackson
-   * when authorization is enabled, plain Jackson when it is not. With authorization disabled
-   * nothing produces a {@code PayloadAuthorizer}, so a gate would wait on a value never produced.
+   * The request converter for a service's body parameters: Jackson wrapped in {@link
+   * MalformedBodyRejectingConverter} so unreadable bodies never leak parser text or request tokens,
+   * plus the authorization gate when authorization is enabled.
    */
   private RequestConverterFunction bodyConverter(ObjectMapper mapper) {
-    JacksonRequestConverterFunction jackson = new JacksonRequestConverterFunction(mapper);
-    return authorizationEnabled ? new AuthorizationGateConverter(jackson, mapper) : jackson;
+    return bodyConverter(
+        mapper, new MalformedBodyRejectingConverter(new JacksonRequestConverterFunction(mapper)));
   }
 
   /**
-   * Reports a body the Jackson converter cannot read as an Iceberg bad request. Jackson's own
-   * failure names the exception, the Java types the body was being mapped onto, and the reader's
-   * location in it, none of which belongs in an error a client is shown; and the converter rethrows
-   * it as an {@link IllegalArgumentException}, a name an Iceberg client does not know.
+   * {@code body} behind the authorization gate when authorization is enabled. With authorization
+   * disabled nothing produces a {@code PayloadAuthorizer}, so a gate would wait on a value never
+   * produced.
+   */
+  private RequestConverterFunction bodyConverter(
+      ObjectMapper mapper, RequestConverterFunction body) {
+    return authorizationEnabled ? new AuthorizationGateConverter(body, mapper) : body;
+  }
+
+  /**
+   * Reports a body the Jackson converter cannot read as {@link ErrorCode#INVALID_ARGUMENT}, except
+   * for {@link InvalidDefinitionException} (a server-side mapping bug), which is reported as {@link
+   * ErrorCode#INTERNAL}. Jackson's own failure can echo offending tokens from the body (including
+   * secrets) as well as the exception class, the Java types being mapped onto, and the reader's
+   * location in it.
    *
    * <p>Recognizing the failure here rather than in the exception handler keeps it to request
    * bodies: the same Jackson failures are raised when the server reads JSON of its own, such as a
    * table's metadata file, and those have nothing to do with the body the caller sent.
    */
-  private static final class MalformedBodyRejectingConverter implements RequestConverterFunction {
+  static final class MalformedBodyRejectingConverter implements RequestConverterFunction {
 
     private final RequestConverterFunction delegate;
 
-    private MalformedBodyRejectingConverter(RequestConverterFunction delegate) {
+    MalformedBodyRejectingConverter(RequestConverterFunction delegate) {
       this.delegate = Objects.requireNonNull(delegate);
     }
 
@@ -444,7 +500,9 @@ public class ArmeriaServerBuilder {
         // propagates untouched.
         Throwable reason =
             failure instanceof JsonProcessingException ? failure : failure.getCause();
-        if (reason instanceof JsonParseException) {
+        // Jackson's BeanDeserializer wraps a JsonParseException thrown inside a mapped bean
+        // property in a JsonMappingException (via wrapWithPath), so check the cause chain too.
+        if (hasCause(reason, JsonParseException.class)) {
           throw new BaseException(
               ErrorCode.INVALID_ARGUMENT, "Malformed request body: not valid JSON");
         }
@@ -458,8 +516,27 @@ public class ArmeriaServerBuilder {
                   ? "Malformed request body: no content"
                   : "Malformed request body: not the structure this endpoint accepts");
         }
+        if (reason instanceof InvalidDefinitionException) {
+          // A mapping definition failure is a server bug, not bad client input: surface 500 so
+          // BaseExceptionHandler logs the cause while keeping internal types off the wire.
+          throw new BaseException(ErrorCode.INTERNAL, "Internal server error", reason);
+        }
+        if (reason instanceof JsonProcessingException) {
+          throw new BaseException(
+              ErrorCode.INVALID_ARGUMENT,
+              "Malformed request body: not the structure this endpoint accepts");
+        }
         throw failure;
       }
+    }
+
+    private static boolean hasCause(Throwable failure, Class<? extends Throwable> type) {
+      for (Throwable t = failure; t != null; t = t.getCause()) {
+        if (type.isInstance(t)) {
+          return true;
+        }
+      }
+      return false;
     }
   }
 }

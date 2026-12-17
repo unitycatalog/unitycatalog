@@ -19,7 +19,7 @@ val artifactNamePrefix = "unitycatalog"
 lazy val javacRelease11 = Seq("--release", "11")
 lazy val javacRelease17 = Seq("--release", "17")
 
-lazy val scala213 = "2.13.17"
+lazy val scala213 = "2.13.18"
 
 lazy val deltaVersion = sys.props.getOrElse("deltaVersion", "4.4.1")
 // Intentionally shadows CrossSparkVersions.autoImport.sparkVersion (SettingKey).
@@ -29,10 +29,17 @@ lazy val sparkVersion = CrossSparkVersions.getSparkArtifactVersion()
 
 // Apache Snapshots resolver is in build/sbt-config/repositories (global).
 // No per-module sparkResolvers needed.
-lazy val hadoopVersion = sys.props.getOrElse("hadoopVersion", "3.4.2")
+lazy val hadoopVersion = sys.props.getOrElse("hadoopVersion", "3.4.3")
+// The server's dependencies declared only for embedded OpenSharing. serverShaded leaves out the
+// modules only they bring.
+lazy val openSharingDependencies = Set(
+  "opensharing-server-core", "delta-kernel-defaults", "delta-storage", "hadoop-client-runtime",
+  "hadoop-aws", "hadoop-azure")
 
 // Library versions
-lazy val icebergVersion = "1.11.0"
+// When bumping Iceberg, re-check the Failsafe pin in the server dependencyOverrides: iceberg-aws
+// must not need a Failsafe API that the pinned version lacks.
+lazy val icebergVersion = "1.12.0"
 lazy val jacksonVersion = "2.18.10"
 lazy val openApiToolsJacksonBindNullableVersion = "0.2.11"
 lazy val log4jVersion = "2.26.1"
@@ -43,14 +50,19 @@ lazy val armeriaVersion = "1.41.1"
 lazy val micrometerVersion = "1.17.0"
 lazy val nettyVersion = "4.2.18.Final"
 lazy val nettyTcnativeVersion = "2.0.84.Final"
+// parquet-hadoop (via delta-kernel-defaults) brings an older snappy-java with decompression
+// advisories fixed in 1.1.10.9 and 1.1.10.10. Drop this once parquet-hadoop brings 1.1.10.12 or later.
+lazy val snappyJavaVersion = "1.1.10.12"
 lazy val postgresqlVersion = "42.7.14"
 lazy val flywayVersion = "13.10.3"
-// Keep in step with the Caffeine version iceberg-core depends on (2.9.3 in Iceberg 1.11.0).
-lazy val caffeineVersion = "2.9.3"
+// Keep in step with the Caffeine version iceberg-core depends on (3.2.4 in Iceberg 1.12.0).
+lazy val caffeineVersion = "3.2.4"
 lazy val junitJupiterVersion = "5.13.4"
 // Declared in each test module: the jupiter-interface bridge pulls launcher 1.9, which must match.
 lazy val junitPlatformVersion = "1.13.4"
 lazy val testcontainersVersion = "1.21.4"
+lazy val mockitoVersion = "5.20.0"
+lazy val lombokVersion = "1.18.42"
 val orgApacheHttpVersion = "4.5.14"
 
 // Latest patch on the Jackson line each Spark version ships, used to compile and test the
@@ -132,15 +144,8 @@ lazy val commonSettings = Seq(
   licenseOverrides := {
     case DepModuleInfo("io.unitycatalog", _, _) =>
       LicenseInfo(LicenseCategory.Apache, "Apache 2.0", "http://www.apache.org/licenses")
-    case DepModuleInfo("org.hibernate.common", "hibernate-commons-annotations", _) =>
-      // Apache 2.0: https://mvnrepository.com/artifact/org.hibernate.common/hibernate-commons-annotations
-      LicenseInfo(LicenseCategory.Apache, "Apache 2.0", "http://www.apache.org/licenses")
   },
   licenseDepExclusions := {
-    // LGPL 2.1: https://www.gnu.org/licenses/old-licenses/lgpl-2.1.html
-    // https://en.wikipedia.org/wiki/GNU_Lesser_General_Public_License
-    // We can use and distribute the, but not modify the source code
-    case DepModuleInfo("org.hibernate.orm", _, _) => true
     case DepModuleInfo("com.unboundid.scim2", _, _) => true
     case DepModuleInfo("com.unboundid.product.scim2", _, _) => true
     case DepModuleInfo("com.googlecode.aviator", _, _) => true
@@ -153,7 +158,7 @@ lazy val commonSettings = Seq(
   },
   
   assembly / test := {}
-)
+) ++ TestParallelization.settings
 
 lazy val log4jProcessSettings = Seq(
   libraryDependencies ++= Seq(
@@ -226,9 +231,9 @@ lazy val client = (project in file("clients/java"))
     commonSettings,
     javaOnlyReleaseSettings,
     Compile / compile / javacOptions ++= javacRelease11,
-    javaCheckstyleTestOnlySettings("dev/checkstyle-config.xml"),
+    javaCheckstyleSettings("dev/checkstyle-config.xml"),
     // Include generated OpenAPI sources (from both all.yaml and delta.yaml, same output dir)
-    Compile / unmanagedSourceDirectories += (file(".") / "clients" / "java" / "target" / "src" / "main" / "java"),
+    Compile / unmanagedSourceDirectories += baseDirectory.value / "target" / "src" / "main" / "java",
     libraryDependencies ++= Seq(
       "com.fasterxml.jackson.core" % "jackson-annotations" % jacksonVersion,
       "com.fasterxml.jackson.core" % "jackson-core" % jacksonVersion,
@@ -239,9 +244,8 @@ lazy val client = (project in file("clients/java"))
       "jakarta.annotation" % "jakarta.annotation-api" % "3.0.0" % Provided,
 
       // Test dependencies
-      "org.mockito" % "mockito-core" % "5.11.0" % Test,
-      "org.mockito" % "mockito-inline" % "5.2.0" % Test,
-      "org.mockito" % "mockito-junit-jupiter" % "5.12.0" % Test,
+      "org.mockito" % "mockito-core" % mockitoVersion % Test,
+      "org.mockito" % "mockito-junit-jupiter" % mockitoVersion % Test,
       "org.junit.jupiter" % "junit-jupiter" % junitJupiterVersion % Test,
       "org.junit.platform" % "junit-platform-launcher" % junitPlatformVersion % Test,
       "net.aichler" % "jupiter-interface" % JupiterKeys.jupiterVersion.value % Test,
@@ -250,9 +254,8 @@ lazy val client = (project in file("clients/java"))
     (Compile / compile) := ((Compile / compile) dependsOn generate).value,
     (Compile / doc) := ((Compile / doc) dependsOn generate).value,
 
-    // Add custom test sources and shared test resources from clients/java directory
-    Test / unmanagedSourceDirectories += (file(".") / "clients" / "java" / "src" / "test" / "java"),
-    Test / unmanagedResourceDirectories += (file(".") / "server" / "src" / "test" / "resources"),
+    // Share the server's test resources
+    Test / unmanagedResourceDirectories += (ThisBuild / baseDirectory).value / "server" / "src" / "test" / "resources",
 
     // Generate from both all.yaml and delta.yaml into the same output directory
     generate := {
@@ -326,19 +329,25 @@ lazy val pythonClient = (project in file("clients/python"))
           outputDir = outputDir,
           generatorName = "python",
           specs = Seq(
+            // The delta.yaml run goes first because its "__init__.py" filter matches by file name: besides the
+            // delta api/ and models/ inits (patchDeltaDataTypeModule needs the models one), it also writes
+            // unitycatalog/client/__init__.py, which the all.yaml run below must overwrite (checked in
+            // processGeneratedFiles by PythonClientPostBuild.clientPackageInitProblem).
+            OpenApiSpec(
+              inputSpec = (baseDirectory.value.getParentFile.getParentFile / "api" / "delta.yaml").getAbsolutePath,
+              packageName = s"$artifactNamePrefix.client",
+              apiPackage = "delta.api",
+              modelPackage = "delta.models",
+              additionalProperties = commonProps,
+              globalProperties = Map("apis" -> "", "models" -> "", "supportingFiles" -> "__init__.py")
+            ),
             OpenApiSpec(
               inputSpec = (baseDirectory.value.getParentFile.getParentFile / "api" / "all.yaml").getAbsolutePath,
               packageName = s"$artifactNamePrefix.client",
               additionalProperties = commonProps,
-              // Overrides python/asyncio/rest.mustache with the v7.11.0 version. See the header of
-              // build/templates/asyncio/rest.mustache for when to remove it.
+              // Overrides python/asyncio/rest.mustache with the v7.11.0 version (see its header for when to
+              // remove it) and python/api_client.mustache so the shared ApiClient also resolves Delta models.
               templateDir = (baseDirectory.value / "build" / "templates").getAbsolutePath
-            ),
-            OpenApiSpec(
-              inputSpec = (baseDirectory.value.getParentFile.getParentFile / "api" / "delta.yaml").getAbsolutePath,
-              packageName = s"$artifactNamePrefix.delta",
-              additionalProperties = commonProps,
-              globalProperties = Map("apis" -> "", "models" -> "")
             )
           )
         )
@@ -382,8 +391,9 @@ lazy val apiDocs = (project in file("api"))
     }
   )
 
-// Define the custom task key
-lazy val populateTestDB = taskKey[Unit]("Run PopulateTestDatabase main class from the test folder")
+// Builds the quickstart's sample database etc/db/h2db.mv.db (SampleDatabase, in the sampleDatabase
+// project), keeping a file that exists.
+lazy val buildSampleDatabase = taskKey[Unit]("Build the sample database etc/db/h2db.mv.db")
 
 lazy val server = (project in file("server"))
   .dependsOn(client % "test->test")
@@ -425,28 +435,35 @@ lazy val server = (project in file("server"))
       "com.fasterxml.jackson.datatype" % "jackson-datatype-jsr310" % jacksonVersion,
       // Delta Kernel validates set-columns schema evolution.
       "io.delta" % "delta-kernel-api" % deltaVersion,
+      // Keep OpenSharing's Delta Kernel transitives explicit in the published POM, without the
+      // older published Unity Catalog integrations that would shadow the server's own classes.
+      "io.delta" % "delta-kernel-defaults" % deltaVersion
+        exclude("io.unitycatalog", "unitycatalog-client")
+        exclude("io.unitycatalog", "unitycatalog-hadoop"),
+      "io.delta" % "delta-storage" % deltaVersion
+        exclude("io.unitycatalog", "unitycatalog-client")
+        exclude("io.unitycatalog", "unitycatalog-hadoop"),
 
       "com.google.code.findbugs" % "jsr305" % "3.0.2",
       "com.github.ben-manes.caffeine" % "caffeine" % caffeineVersion,
       "com.h2database" %  "h2" % "2.2.224",
 
-      "org.hibernate.orm" % "hibernate-core" % "6.5.0.Final",
+      "org.hibernate.orm" % "hibernate-core" % "7.4.17.Final",
       "com.zaxxer" % "HikariCP" % "7.1.0",
       "org.flywaydb" % "flyway-core" % flywayVersion,
       "org.flywaydb" % "flyway-database-postgresql" % flywayVersion,
       "org.flywaydb" % "flyway-mysql" % flywayVersion,
 
       "jakarta.activation" % "jakarta.activation-api" % "2.1.3",
-      "net.bytebuddy" % "byte-buddy" % "1.14.15",
-      "org.projectlombok" % "lombok" % "1.18.32" % Provided,
+      "org.projectlombok" % "lombok" % lombokVersion % Provided,
 
       // For ALDS access
       "com.azure" % "azure-identity" % "1.18.6",
       "com.azure" % "azure-storage-file-datalake" % "12.28.1",
 
       // For GCS Access
-      "com.google.cloud" % "google-cloud-storage" % "2.73.0",
-      "com.google.auth" % "google-auth-library-oauth2-http" % "1.52.0",
+      "com.google.cloud" % "google-cloud-storage" % "2.79.0",
+      "com.google.auth" % "google-auth-library-oauth2-http" % "1.58.0",
 
       //For s3 access
       "com.amazonaws" % "aws-java-sdk-s3" % awsSdkV1Version,
@@ -469,8 +486,21 @@ lazy val server = (project in file("server"))
       // apache5-client instead, so declare apache-client explicitly
       "software.amazon.awssdk" % "apache-client" % awsSdkV2Version,
 
-      // Hadoop dependencies for ExternalLocationUtils
+      // Hadoop dependencies for ExternalLocationUtils and OpenSharing's published runtime.
       "org.apache.hadoop" % "hadoop-client-api" % hadoopVersion,
+      "org.apache.hadoop" % "hadoop-client-runtime" % hadoopVersion % Runtime,
+      "org.apache.hadoop" % "hadoop-aws" % hadoopVersion % Runtime
+        exclude("software.amazon.awssdk", "bundle"),
+      "org.apache.hadoop" % "hadoop-azure" % hadoopVersion % Runtime
+        exclude("com.microsoft.azure", "azure-storage")
+        exclude("com.microsoft.azure", "azure-keyvault-core")
+        exclude("org.eclipse.jetty", "jetty-util")
+        exclude("org.eclipse.jetty", "jetty-util-ajax"),
+
+      // Embedded OpenSharing: shares and recipients, and the Delta Sharing protocol. It runs on the
+      // Hibernate and the Armeria server above, and brings Delta Kernel's defaults, Parquet, and
+      // Hadoop's S3, Azure and GCS file systems, which read the shared tables.
+      "io.opensharing" % "opensharing-server-core" % "0.1.1",
 
       // Auth dependencies
       "com.unboundid.product.scim2" % "scim2-sdk-common" % "3.2.0",
@@ -478,22 +508,31 @@ lazy val server = (project in file("server"))
       "org.casbin" % "jdbc-adapter" % "2.13.0"
         exclude("com.microsoft.sqlserver", "mssql-jdbc")
         exclude("com.oracle.database.jdbc", "ojdbc6"),
+      // Also a direct dependency so the published POM carries the Failsafe pin from
+      // dependencyOverrides below; see the TODO there.
+      "dev.failsafe" % "failsafe" % "3.2.3",
+      // Also a direct dependency so the published POM carries the snappy-java pin from
+      // dependencyOverrides below.
+      "org.xerial.snappy" % "snappy-java" % snappyJavaVersion,
       "org.postgresql" % "postgresql" % postgresqlVersion,
       "org.springframework" % "spring-expression" % "6.2.19",
       "com.auth0" % "java-jwt" % "4.6.1",
-      "com.auth0" % "jwks-rsa" % "0.24.1",
+      "com.auth0" % "jwks-rsa" % "0.24.2",
 
       // Test dependencies
       "org.junit.jupiter" % "junit-jupiter" % junitJupiterVersion % Test,
       "org.junit.platform" % "junit-platform-launcher" % junitPlatformVersion % Test,
-      "org.mockito" % "mockito-core" % "5.11.0" % Test,
-      "org.mockito" % "mockito-inline" % "5.2.0" % Test,
-      "org.mockito" % "mockito-junit-jupiter" % "5.12.0" % Test,
+      "org.mockito" % "mockito-core" % mockitoVersion % Test,
+      "org.mockito" % "mockito-junit-jupiter" % mockitoVersion % Test,
       "net.aichler" % "jupiter-interface" % JupiterKeys.jupiterVersion.value % Test,
       "com.adobe.testing" % "s3mock-junit5" % "3.9.1" % Test
         exclude("ch.qos.logback", "logback-classic")
         exclude("org.apache.logging.log4j", "log4j-to-slf4j"),
       "javax.xml.bind" % "jaxb-api" % "2.3.1" % Test,
+      // The upgrade tests run older releases, whose servers read Vert.x's version file at start.
+      "io.vertx" % "vertx-core" % "4.5.34" % Test,
+      // Reads the schema steps' SQL in MigrationStepRulesTest (Apache-2.0 or LGPL-2.1; tests only).
+      "com.github.jsqlparser" % "jsqlparser" % "5.4" % Test,
 
       // Integration testing
       "org.testcontainers" % "junit-jupiter" % testcontainersVersion % Test,
@@ -502,17 +541,27 @@ lazy val server = (project in file("server"))
       "commons-cli" % "commons-cli" % "1.7.0"
     ),
     libraryDependencies ++= testDatabaseDependencies,
-    // Iceberg 1.11.0 brings its own Jackson version that conflicts with the project's pinned jackson version.
+    // Iceberg 1.12.0 brings its own Jackson version that conflicts with the project's pinned jackson version.
     // Force AWS SDK v2 onto a single release as well (Iceberg and Hadoop otherwise mix 2.24 / 2.27).
     dependencyOverrides ++= Seq(
       // One PostgreSQL driver: jdbc-adapter brings 42.7.2. Keep in step with the direct dependency.
       "org.postgresql" % "postgresql" % postgresqlVersion,
+      // jdbc-adapter 2.13.0 calls ExecutionContext.getLastFailure, which Failsafe 3.3.0 removed, so on
+      // the 3.3.2 that iceberg-aws brings a failed policy write throws NoSuchMethodError. iceberg-aws
+      // only uses Failsafe APIs that 3.2.3 has.
+      // TODO(https://github.com/apache/casbin-jcasbin-jdbc-adapter/pull/94): drop this pin once a
+      // jdbc-adapter release includes that change. The pin applies to this project only: serverShaded
+      // ships 3.2.3 because its assembly classpath is this project's, and any other module that depends
+      // on server resolves 3.3.2 unless it pins Failsafe too.
+      "dev.failsafe" % "failsafe" % "3.2.3",
       "software.amazon.awssdk" % "sso" % awsSdkV2Version,
       "software.amazon.awssdk" % "ssooidc" % awsSdkV2Version,
       "software.amazon.awssdk" % "s3" % awsSdkV2Version,
       "software.amazon.awssdk" % "sts" % awsSdkV2Version,
       "software.amazon.awssdk" % "kms" % awsSdkV2Version,
       "software.amazon.awssdk" % "auth" % awsSdkV2Version,
+      "io.delta" % "delta-kernel-defaults" % deltaVersion,
+      "io.delta" % "delta-storage" % deltaVersion,
       "io.netty" % "netty-all" % nettyVersion,
       "io.netty" % "netty-tcnative-classes" % nettyTcnativeVersion,
       "io.netty" % "netty-tcnative-boringssl-static" % nettyTcnativeVersion,
@@ -522,6 +571,12 @@ lazy val server = (project in file("server"))
       "com.fasterxml.jackson.dataformat" % "jackson-dataformat-xml" % jacksonVersion,
       "com.fasterxml.jackson.dataformat" % "jackson-dataformat-yaml" % jacksonVersion,
       "com.fasterxml.jackson.datatype" % "jackson-datatype-jsr310" % jacksonVersion,
+      // Keep the server on Unity Catalog's Hadoop release, whichever one OpenSharing builds against.
+      "org.apache.hadoop" % "hadoop-client-api" % hadoopVersion,
+      "org.apache.hadoop" % "hadoop-client-runtime" % hadoopVersion,
+      "org.apache.hadoop" % "hadoop-aws" % hadoopVersion,
+      "org.apache.hadoop" % "hadoop-azure" % hadoopVersion,
+      "org.xerial.snappy" % "snappy-java" % snappyJavaVersion,
     ),
 
     Compile / sourceGenerators += Def.task {
@@ -535,11 +590,12 @@ lazy val server = (project in file("server"))
            |""".stripMargin)
       Seq(file)
     },
-    populateTestDB := {
-      val log = streams.value.log
-      (Test / runMain).toTask(s" io.unitycatalog.server.utils.PopulateTestDatabase").value
-    },
     Test / javaOptions += s"-Duser.dir=${(ThisBuild / baseDirectory).value.getAbsolutePath}",
+    // Same StAX providers UnityCatalogServer sets when it loads, over hadoop-client-runtime's one.
+    Test / javaOptions ++= Seq(
+      "-Djavax.xml.stream.XMLInputFactory=com.ctc.wstx.stax.WstxInputFactory",
+      "-Djavax.xml.stream.XMLOutputFactory=com.ctc.wstx.stax.WstxOutputFactory",
+      "-Djavax.xml.stream.XMLEventFactory=com.ctc.wstx.stax.WstxEventFactory"),
     // Include server and control models in the bin package for server
     // This will allow us to have a single maven artifact and not multiple (server, server models, control models)
     Compile / packageBin / mappings ++= (Compile / packageBin / mappings).value ++
@@ -666,7 +722,41 @@ lazy val cli = (project in file("examples") / "cli")
       "org.junit.platform" % "junit-platform-launcher" % junitPlatformVersion % Test,
       "net.aichler" % "jupiter-interface" % JupiterKeys.jupiterVersion.value % Test,
     ),
-    Test / javaOptions += s"-Duser.dir=${(ThisBuild / baseDirectory).value.getAbsolutePath}",
+    // The server's dependencyOverrides do not reach this project, and its jars ship in the
+    // tarball and the Docker image.
+    dependencyOverrides += "org.xerial.snappy" % "snappy-java" % snappyJavaVersion,
+    Test / forkOptions := (Test / forkOptions).value.withWorkingDirectory((ThisBuild / baseDirectory).value),
+  )
+
+// Builds the quickstart's sample database with the server's schema steps and repositories. A
+// project of its own, so that neither the server jar nor the server's test classes hold it.
+lazy val sampleDatabase = (project in file("examples") / "sample-database")
+  .dependsOn(server)
+  .dependsOn(serverModels)
+  .dependsOn(controlModels)
+  .enablePlugins(CheckstylePlugin)
+  .settings(
+    name := s"$artifactNamePrefix-sample-database",
+    commonSettings,
+    log4jProcessSettings,
+    skipReleaseSettings,
+    javafmtCheckSettings(),
+    javaCheckstyleSettings("dev/checkstyle-config.xml"),
+    Compile / compile / javacOptions ++= javacRelease17,
+    libraryDependencies ++= Seq(
+      "org.junit.jupiter" % "junit-jupiter" % junitJupiterVersion % Test,
+      "org.junit.platform" % "junit-platform-launcher" % junitPlatformVersion % Test,
+      "net.aichler" % "jupiter-interface" % JupiterKeys.jupiterVersion.value % Test,
+      "org.assertj" % "assertj-core" % "3.26.3" % Test,
+    ),
+    buildSampleDatabase := Def.taskDyn {
+      val file = (ThisBuild / baseDirectory).value / "etc" / "db" / "h2db.mv.db"
+      if (file.exists) {
+        Def.task { streams.value.log.info(s"$file already exists; keeping it") }
+      } else {
+        (Compile / runMain).toTask(" io.unitycatalog.server.utils.SampleDatabase \"" + file + "\"")
+      }
+    }.value,
   )
 
 // What the test-database harness needs to run on PostgreSQL: server, and spark and hadoop, which take
@@ -707,7 +797,37 @@ lazy val serverShaded = (project in file("server-shaded"))
     ),
     assemblyPackageScala / assembleArtifact := false,
     assembly / fullClasspath := {
+      // Embedded OpenSharing is never enabled where the shaded server runs, the Spark connector
+      // tests, and the Hadoop, Parquet and cloud file system jars it brings would clash with the
+      // ones Spark and Delta put on those classpaths. The server's own classes use
+      // opensharing-server-core, so it stays; only what the OpenSharing dependencies alone bring
+      // is left out, worked out by resolving the server's dependencies again without them.
+      val log = streams.value.log
+      val resolution = (server / dependencyResolution).value
+      val withoutOpenSharing = ModuleDescriptorConfiguration(
+          ModuleID(orgName, "server-without-opensharing", version.value),
+          ModuleInfo("server-without-opensharing"))
+        .withDependencies((server / libraryDependencies).value
+          .filterNot(m => openSharingDependencies(m.name)).toVector)
+        .withOverrides((server / dependencyOverrides).value.toVector)
+        .withExcludes((server / excludeDependencies).value.toVector)
+        .withScalaModuleInfo((server / scalaModuleInfo).value)
+        .withConfigurations((server / ivyConfigurations).value.toVector)
+      def compileModules(report: UpdateReport): Set[String] =
+        report.configuration(Compile).toSeq.flatMap(_.modules).filterNot(_.evicted)
+          // The server's sibling projects are not resolved here, and they stay.
+          .filterNot(_.module.organization == orgName)
+          .map(_.module.name).toSet
+      val withoutReport = resolution
+        .update(resolution.moduleDescriptor(withoutOpenSharing),
+          sbt.librarymanagement.UpdateConfiguration(),
+          sbt.librarymanagement.UnresolvedWarningConfiguration(), log)
+        .fold(warning => throw warning.resolveException, report => report)
+      val sharingOnlyModules = compileModules((server / Compile / update).value) --
+        compileModules(withoutReport) - "opensharing-server-core"
+      log.debug(s"Left out of the shaded server: ${sharingOnlyModules.toSeq.sorted.mkString(", ")}")
       val compileClasspath = (server / Compile / fullClasspath).value
+        .filterNot(entry => entry.get(moduleID.key).exists(m => sharingOnlyModules(m.name)))
       val testClasses = (server / Test / products).value
       compileClasspath ++ testClasses.map(Attributed.blank)
     }
@@ -732,6 +852,16 @@ lazy val spark = (project in file("connectors/spark"))
     ),
     // Arrow-backed vectorized reads need java.nio opened for off-heap memory access.
     Test / javaOptions += "--add-opens=java.base/java.nio=ALL-UNNAMED",
+    // Test-only Spark/Delta settings.
+    Test / javaOptions ++= Seq(
+      // No web UI, which would bind a port for every Spark session.
+      "-Dspark.ui.enabled=false",
+      // No progress bars in the test output.
+      "-Dspark.ui.showConsoleProgress=false",
+      // Delta rebuilds table snapshots with 50 partitions by default, sized for real tables; for
+      // tiny test tables that overhead dominates the Delta read/write suites.
+      "-Dspark.databricks.delta.snapshotPartitions=2",
+    ),
     javafmtCheckSettings(),
     javaCheckstyleSettings("dev/checkstyle-config.xml"),
     Compile / compile / javacOptions ++= javacRelease11,
@@ -764,22 +894,21 @@ lazy val spark = (project in file("connectors/spark"))
       "com.fasterxml.jackson.dataformat" % "jackson-dataformat-xml" % sparkJacksonVersion,
       "org.antlr" % "antlr4-runtime" % "4.13.1",
       "org.antlr" % "antlr4" % "4.13.1",
-      "com.google.cloud.bigdataoss" % "util-hadoop" % "3.0.2" % Provided,
-      "org.apache.hadoop" % "hadoop-azure" % hadoopVersion % Provided,
-      "software.amazon.awssdk" % "auth" % awsSdkV2Version % Provided,
     ),
     libraryDependencies ++= Seq(
       // Test dependencies
       "org.junit.jupiter" % "junit-jupiter" % junitJupiterVersion % Test,
       "org.junit.platform" % "junit-platform-launcher" % junitPlatformVersion % Test,
       "org.assertj" % "assertj-core" % "3.26.3" % Test,
-      "org.mockito" % "mockito-core" % "5.11.0" % Test,
-      "org.mockito" % "mockito-inline" % "5.2.0" % Test,
-      "org.mockito" % "mockito-junit-jupiter" % "5.12.0" % Test,
+      "org.mockito" % "mockito-core" % mockitoVersion % Test,
+      "org.mockito" % "mockito-junit-jupiter" % mockitoVersion % Test,
       "net.aichler" % "jupiter-interface" % JupiterKeys.jupiterVersion.value % Test,
-      "org.apache.hadoop" % "hadoop-client-runtime" % hadoopVersion,
+      "org.apache.hadoop" % "hadoop-client-runtime" % hadoopVersion % Test,
       "org.apache.hadoop" % "hadoop-aws" % hadoopVersion % Test,
-      "org.projectlombok" % "lombok" % "1.18.32" % Test,
+      "org.apache.hadoop" % "hadoop-azure" % hadoopVersion % Test,
+      "com.google.cloud.bigdataoss" % "util-hadoop" % "3.0.2" % Test,
+      "software.amazon.awssdk" % "auth" % awsSdkV2Version % Test,
+      "org.projectlombok" % "lombok" % lombokVersion % Test,
       "com.google.cloud.bigdataoss" % "gcs-connector" % "3.0.2" % Test classifier "shaded",
     ) ++ CrossSparkVersions.deltaSparkTestDeps(deltaVersion)
       ++ CrossSparkVersions.icebergSparkTestDeps(icebergVersion),
@@ -798,7 +927,6 @@ lazy val spark = (project in file("connectors/spark"))
     // Exclude it so Ivy never attempts to fetch it; Coursier (used for normal builds) handles it fine.
     excludeDependencies += ExclusionRule("io.netty", "netty-codec-native-quic"),
     licenseDepExclusions := {
-      case DepModuleInfo("org.hibernate.orm", _, _) => true
       case DepModuleInfo("jakarta.annotation", "jakarta.annotation-api", _) => true
       case DepModuleInfo("jakarta.servlet", "jakarta.servlet-api", _) => true
       case DepModuleInfo("jakarta.transaction", "jakarta.transaction-api", _) => true
@@ -841,9 +969,8 @@ lazy val hadoop = (project in file("connectors/hadoop"))
       "org.junit.jupiter" % "junit-jupiter" % junitJupiterVersion % Test,
       "org.junit.platform" % "junit-platform-launcher" % junitPlatformVersion % Test,
       "org.assertj" % "assertj-core" % "3.26.3" % Test,
-      "org.mockito" % "mockito-core" % "5.11.0" % Test,
-      "org.mockito" % "mockito-inline" % "5.2.0" % Test,
-      "org.mockito" % "mockito-junit-jupiter" % "5.12.0" % Test,
+      "org.mockito" % "mockito-core" % mockitoVersion % Test,
+      "org.mockito" % "mockito-junit-jupiter" % mockitoVersion % Test,
       "net.aichler" % "jupiter-interface" % JupiterKeys.jupiterVersion.value % Test,
       "org.apache.hadoop" % "hadoop-client-runtime" % hadoopVersion % Test,
       "org.apache.hadoop" % "hadoop-aws" % hadoopVersion % Test,
@@ -866,13 +993,19 @@ lazy val integrationTests = (project in file("integration-tests"))
     javafmtCheckSettings(),
     javaCheckstyleSettings("dev/checkstyle-config.xml"),
     skipReleaseSettings,
+    // JDK 23 and later do not run annotation processors found only on the classpath.
+    Test / compile / javacOptions ++= Seq(
+      "-processor",
+      "lombok.launch.AnnotationProcessorHider$AnnotationProcessor"
+    ),
     libraryDependencies ++= Seq(
       "org.junit.jupiter" % "junit-jupiter" % junitJupiterVersion % Test,
       "org.junit.platform" % "junit-platform-launcher" % junitPlatformVersion % Test,
       "net.aichler" % "jupiter-interface" % JupiterKeys.jupiterVersion.value % Test,
       "org.assertj" % "assertj-core" % "3.26.3" % Test,
-      "org.projectlombok" % "lombok" % "1.18.32" % Provided,
+      "org.projectlombok" % "lombok" % lombokVersion % Provided,
       "org.apache.spark" %% "spark-sql" % sparkVersion % Test,
+      "org.apache.hadoop" % "hadoop-client-runtime" % hadoopVersion % Test,
       "org.apache.hadoop" % "hadoop-aws" % hadoopVersion % Test,
       "org.apache.hadoop" % "hadoop-azure" % hadoopVersion % Test,
       "com.google.cloud.bigdataoss" % "gcs-connector" % "3.0.2" % Test classifier "shaded",
@@ -891,13 +1024,17 @@ lazy val integrationTests = (project in file("integration-tests"))
   )
 
 lazy val root = (project in file("."))
-  .aggregate(serverModels, client, pythonClient, server, cli, spark, hadoop, controlApi, controlModels, apiDocs)
+  .aggregate(serverModels, client, pythonClient, server, cli, sampleDatabase, spark, hadoop, controlApi, controlModels, apiDocs)
   .settings(
     name := s"$artifactNamePrefix",
     createTarballSettings(),
     commonSettings,
-    rootReleaseSettings
+    rootReleaseSettings,
+    // dev/run-tests.py keeps its log and suite durations here, also across a `clean` in the run.
+    cleanKeepFiles ++= Seq(target.value / "test-logs", target.value / "test-durations.csv"),
   )
+
+TestParallelization.globalSettings
 
 def generateClasspathFile(targetDir: File, classpath: Classpath): Unit = {
   // Generate a classpath file with the entire runtime class path.
@@ -915,3 +1052,25 @@ def testOnDatabase(database: String): String =
   s"""; set every Test / envVars := Map("UC_TEST_DATABASE" -> "$database") ; test"""
 addCommandAlias("testPostgres18", testOnDatabase("POSTGRES_18"))
 addCommandAlias("testMySQL8", testOnDatabase("MYSQL_8"))
+
+// Rewrites the schema effect files (server/src/main/resources/schema-effects) from the steps, on
+// every database. PostgreSQL and MySQL need Docker.
+addCommandAlias(
+  "updateSchemaDumps",
+  Seq("H2", "POSTGRES_18", "MYSQL_8").map { database =>
+    s"""; set every Test / envVars := Map("UC_TEST_DATABASE" -> "$database", "UC_TEST_MIGRATION_CHECKS" -> "true", "UC_UPDATE_SCHEMA_EFFECTS" -> "true")""" +
+      " ; server/testOnly io.unitycatalog.server.migrate.MigrationStepRulesTest"
+  }.mkString)
+
+// Runs every project's tests with s3:// paths on one S3-compatible storage. One alias per
+// SupportedStorage constant except EMULATED (the default). Forked tests also inherit the shell's
+// environment, so UC_TEST_DATABASE set there selects the database as well.
+def testOnStorage(storage: String): String =
+  s"""; set every Test / envVars := Map("UC_TEST_STORAGE" -> "$storage") ; test"""
+addCommandAlias("testMinIO", testOnStorage("MINIO"))
+addCommandAlias("testCeph", testOnStorage("CEPH"))
+addCommandAlias("testCephStaticKey", testOnStorage("CEPH_STATIC_KEY"))
+addCommandAlias("testRustFS", testOnStorage("RUSTFS"))
+addCommandAlias("testSeaweedFS", testOnStorage("SEAWEEDFS"))
+addCommandAlias("testGarage", testOnStorage("GARAGE"))
+addCommandAlias("testGarageStaticKey", testOnStorage("GARAGE_STATIC_KEY"))

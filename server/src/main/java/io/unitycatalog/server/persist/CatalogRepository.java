@@ -15,11 +15,13 @@ import io.unitycatalog.server.persist.model.DeletedResource;
 import io.unitycatalog.server.persist.utils.ExternalLocationUtils;
 import io.unitycatalog.server.persist.utils.PagedListingHelper;
 import io.unitycatalog.server.persist.utils.RepositoryUtils;
+import io.unitycatalog.server.persist.utils.StorageLocationValidator;
 import io.unitycatalog.server.persist.utils.TransactionManager;
 import io.unitycatalog.server.utils.Constants;
 import io.unitycatalog.server.utils.IdentityUtils;
 import io.unitycatalog.server.utils.NormalizedURL;
 import io.unitycatalog.server.utils.ValidationUtils;
+import java.sql.Connection;
 import java.util.ArrayList;
 import java.util.Date;
 import java.util.List;
@@ -61,6 +63,7 @@ public class CatalogRepository {
     NormalizedURL storageRoot = NormalizedURL.from(createCatalog.getStorageRoot());
     if (storageRoot != null) {
       // storageRoot, if set, is already authorized as a valid external location by CatalogService.
+      StorageLocationValidator.validateNamesBucket(storageRoot);
       ExternalLocationUtils.validateNotSameOrUnderManagedStoragePrefix(storageRoot);
       NormalizedURL storageLocation =
           ExternalLocationUtils.getManagedLocationForCatalog(storageRoot, catalogId);
@@ -71,20 +74,34 @@ public class CatalogRepository {
     return TransactionManager.executeWithTransaction(
         sessionFactory,
         session -> {
+          if (storageRoot != null) {
+            ExternalLocationUtils.lockStorageAllocation(session);
+            ExternalLocationUtils.validateNotOverlapWithRegisteredTables(
+                session, NormalizedURL.from(catalogInfo.getStorageLocation()));
+          }
           if (RepositoryUtils.getCatalogDaoOpt(session, createCatalog.getName()).isPresent()) {
             throw new BaseException(
                 ErrorCode.CATALOG_ALREADY_EXISTS,
                 "Catalog already exists: " + createCatalog.getName());
           }
+          if (storageRoot != null) {
+            repositories
+                .getStorageLocationValidator()
+                .validateCatalogStorageRoot(session, storageRoot);
+          }
           CatalogInfoDAO catalogInfoDAO = CatalogInfoDAO.from(catalogInfo);
           PropertyDAO.from(catalogInfo.getProperties(), catalogInfoDAO.getId(), Constants.CATALOG)
               .forEach(session::persist);
           session.persist(catalogInfoDAO);
+          repositories
+              .getOwnershipRepository()
+              .initializeOwner(session, catalogInfoDAO.getId(), callerId);
           LOGGER.info("Added catalog: {}", catalogInfo.getName());
           return catalogInfo;
         },
         "Failed to add catalog",
-        /* readOnly= */ false);
+        /* readOnly= */ false,
+        Optional.of(Connection.TRANSACTION_READ_COMMITTED));
   }
 
   /**
@@ -112,7 +129,7 @@ public class CatalogRepository {
     for (CatalogInfoDAO catalogInfoDAO : catalogInfoDAOList) {
       CatalogInfo catalogInfo = catalogInfoDAO.toCatalogInfo();
       RepositoryUtils.attachProperties(
-          catalogInfo, catalogInfo.getId(), Constants.CATALOG, session);
+          catalogInfo, CatalogInfo::setProperties, catalogInfo.getId(), Constants.CATALOG, session);
       result.add(catalogInfo);
     }
     return new ListCatalogsResponse().catalogs(result).nextPageToken(nextPageToken);
@@ -125,7 +142,11 @@ public class CatalogRepository {
           CatalogInfoDAO catalogInfoDAO = getCatalogDaoOrThrow(session, name);
           CatalogInfo catalogInfo = catalogInfoDAO.toCatalogInfo();
           return RepositoryUtils.attachProperties(
-              catalogInfo, catalogInfo.getId(), Constants.CATALOG, session);
+              catalogInfo,
+              CatalogInfo::setProperties,
+              catalogInfo.getId(),
+              Constants.CATALOG,
+              session);
         },
         "Failed to get catalog",
         /* readOnly= */ true);
@@ -143,6 +164,11 @@ public class CatalogRepository {
   }
 
   public CatalogInfo updateCatalog(String name, UpdateCatalog updateCatalog) {
+    return updateCatalog(name, updateCatalog, () -> {});
+  }
+
+  public CatalogInfo updateCatalog(
+      String name, UpdateCatalog updateCatalog, Runnable beforeCommit) {
     if (updateCatalog.getNewName() != null) {
       ValidationUtils.validateSqlObjectName(updateCatalog.getNewName());
     }
@@ -152,13 +178,24 @@ public class CatalogRepository {
         sessionFactory,
         session -> {
           CatalogInfoDAO catalogInfoDAO = getCatalogDaoOrThrow(session, name);
+          if (updateCatalog.getOwner() != null) {
+            catalogInfoDAO.setOwner(
+                repositories
+                    .getOwnershipRepository()
+                    .updateOwner(session, catalogInfoDAO, updateCatalog.getOwner(), beforeCommit));
+          }
           if (updateCatalog.getNewName() == null
+              && updateCatalog.getOwner() == null
               && updateCatalog.getComment() == null
               && (updateCatalog.getProperties() == null
                   || updateCatalog.getProperties().isEmpty())) {
             CatalogInfo catalogInfo = catalogInfoDAO.toCatalogInfo();
             return RepositoryUtils.attachProperties(
-                catalogInfo, catalogInfo.getId(), Constants.CATALOG, session);
+                catalogInfo,
+                CatalogInfo::setProperties,
+                catalogInfo.getId(),
+                Constants.CATALOG,
+                session);
           }
           if (updateCatalog.getNewName() != null
               && RepositoryUtils.getCatalogDaoOpt(session, updateCatalog.getNewName())
@@ -186,17 +223,28 @@ public class CatalogRepository {
           session.merge(catalogInfoDAO);
           CatalogInfo catalogInfo = catalogInfoDAO.toCatalogInfo();
           return RepositoryUtils.attachProperties(
-              catalogInfo, catalogInfo.getId(), Constants.CATALOG, session);
+              catalogInfo,
+              CatalogInfo::setProperties,
+              catalogInfo.getId(),
+              Constants.CATALOG,
+              session);
         },
         "Failed to update catalog",
-        /* readOnly= */ false);
+        /* readOnly= */ false,
+        updateCatalog.getOwner() == null
+            ? Optional.empty()
+            : Optional.of(Connection.TRANSACTION_READ_COMMITTED));
   }
 
   public List<DeletedResource> deleteCatalog(String name, boolean force) {
     return TransactionManager.executeWithTransaction(
         sessionFactory,
         session -> {
-          CatalogInfoDAO catalogInfo = getCatalogDaoOrThrow(session, name);
+          CatalogInfoDAO catalogInfo =
+              RepositoryUtils.getForUpdateByName(session, CatalogInfoDAO.class, name);
+          if (catalogInfo == null) {
+            throw new BaseException(ErrorCode.CATALOG_NOT_FOUND, "Catalog not found: " + name);
+          }
           List<DeletedResource> deleted = new ArrayList<>();
 
           // First, check if there are any schemas in the catalog (to determine if force is needed)
@@ -261,6 +309,7 @@ public class CatalogRepository {
           return deleted;
         },
         "Failed to delete catalog",
-        /* readOnly= */ false);
+        /* readOnly= */ false,
+        Optional.of(Connection.TRANSACTION_READ_COMMITTED));
   }
 }

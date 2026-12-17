@@ -9,6 +9,8 @@ All URIs are relative to *http://localhost:8080/api/2.1/unity-catalog*
 | [**deleteTable**](TablesApi.md#deleteTable) | **DELETE** /tables/{full_name} | Delete a table |
 | [**getTable**](TablesApi.md#getTable) | **GET** /tables/{full_name} | Get a table |
 | [**listTables**](TablesApi.md#listTables) | **GET** /tables | List tables |
+| [**tableExists**](TablesApi.md#tableExists) | **GET** /tables/{full_name}/exists | Check whether a table exists |
+| [**updateTable**](TablesApi.md#updateTable) | **PATCH** /tables/{full_name} | Update a table |
 
 
 <a name="createStagingTable"></a>
@@ -94,7 +96,7 @@ No authorization required
 
 <a name="getTable"></a>
 # **getTable**
-> TableInfo getTable(full\_name, read\_streaming\_table\_as\_managed, read\_materialized\_view\_as\_managed)
+> TableInfo getTable(full\_name, read\_streaming\_table\_as\_managed, read\_materialized\_view\_as\_managed, include\_browse)
 
 Get a table
 
@@ -107,6 +109,7 @@ Get a table
 | **full\_name** | **String**| Full name of the table. | [default to null] |
 | **read\_streaming\_table\_as\_managed** | **Boolean**| Whether to read Streaming Tables as Managed tables.  | [optional] [default to true] |
 | **read\_materialized\_view\_as\_managed** | **Boolean**| Whether to read Materialized Views as Managed tables.  | [optional] [default to true] |
+| **include\_browse** | **Boolean**| Include discovery metadata for objects visible through BROWSE when ordinary access fails. Such objects have browse_only&#x3D;true. Ordinary access returns full metadata.  | [optional] [default to false] |
 
 ### Return type
 
@@ -123,7 +126,7 @@ No authorization required
 
 <a name="listTables"></a>
 # **listTables**
-> ListTablesResponse listTables(catalog\_name, schema\_name, max\_results, page\_token)
+> ListTablesResponse listTables(catalog\_name, schema\_name, max\_results, page\_token, include\_browse)
 
 List tables
 
@@ -137,6 +140,7 @@ List tables
 | **schema\_name** | **String**| Parent schema of tables. | [default to null] |
 | **max\_results** | **Integer**| Maximum number of tables to return. - when set to a value greater than 0, the page length is the minimum of this value and a server configured value; - when set to 0, the page length is set to a server configured value; - when set to a value less than 0, an invalid parameter error is returned;  | [optional] [default to null] |
 | **page\_token** | **String**| Opaque token to send for the next page of results (pagination). | [optional] [default to null] |
+| **include\_browse** | **Boolean**| Include discovery metadata for objects visible through BROWSE when ordinary access fails. Such objects have browse_only&#x3D;true. Ordinary access returns full metadata.  | [optional] [default to false] |
 
 ### Return type
 
@@ -149,5 +153,60 @@ No authorization required
 ### HTTP request headers
 
 - **Content-Type**: Not defined
+- **Accept**: application/json
+
+<a name="tableExists"></a>
+# **tableExists**
+> TableExistsResponse tableExists(full\_name)
+
+Check whether a table exists
+
+    Checks whether a table exists in the specified catalog and schema. See the [table REST API usage guide](https://docs.unitycatalog.io/usage/api/tables/#how-to-check-whether-a-table-exists) for authorization and response behavior.
+
+### Parameters
+
+|Name | Type | Description  | Notes |
+|------------- | ------------- | ------------- | -------------|
+| **full\_name** | **String**| Full name of the table, in the form catalog.schema.table. | [default to null] |
+
+### Return type
+
+[**TableExistsResponse**](../Models/TableExistsResponse.md)
+
+### Authorization
+
+No authorization required
+
+### HTTP request headers
+
+- **Content-Type**: Not defined
+- **Accept**: application/json
+
+<a name="updateTable"></a>
+# **updateTable**
+> TableInfo updateTable(full\_name, UpdateTable)
+
+Update a table
+
+    Partially updates a table or view. Omitted fields remain unchanged. Renames stay within the same schema. Comment, properties, and columns apply to views and non-Delta tables; Delta tables change them through the UC Delta API. View definition and dependencies apply only to views. An empty properties map or columns list counts as omitted. Setting view_definition also replaces view_dependencies; omitted ones are then cleared. Setting view_definition or view_dependencies on a non-view fails with FAILED_PRECONDITION.
+
+### Parameters
+
+|Name | Type | Description  | Notes |
+|------------- | ------------- | ------------- | -------------|
+| **full\_name** | **String**| Full name of the table. | [default to null] |
+| **UpdateTable** | [**UpdateTable**](../Models/UpdateTable.md)|  | |
+
+### Return type
+
+[**TableInfo**](../Models/TableInfo.md)
+
+### Authorization
+
+No authorization required
+
+### HTTP request headers
+
+- **Content-Type**: application/json
 - **Accept**: application/json
 

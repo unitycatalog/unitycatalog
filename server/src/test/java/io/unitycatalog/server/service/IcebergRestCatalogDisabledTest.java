@@ -17,6 +17,7 @@ import org.apache.iceberg.MetadataUpdate;
 import org.apache.iceberg.Schema;
 import org.apache.iceberg.rest.Endpoint;
 import org.apache.iceberg.rest.requests.CreateTableRequest;
+import org.apache.iceberg.rest.requests.ImmutableRegisterTableRequest;
 import org.apache.iceberg.rest.requests.UpdateNamespacePropertiesRequest;
 import org.apache.iceberg.rest.requests.UpdateTableRequest;
 import org.apache.iceberg.rest.responses.ConfigResponse;
@@ -115,6 +116,19 @@ public class IcebergRestCatalogDisabledTest extends BaseCRUDTestWithMockCredenti
         400,
         "currently disabled");
 
+    // registerTable
+    TestUtils.assertIcebergApiException(
+        () ->
+            icebergClient.registerTable(
+                TestUtils.CATALOG_NAME,
+                TestUtils.SCHEMA_NAME,
+                ImmutableRegisterTableRequest.builder()
+                    .name(TestUtils.TABLE_NAME)
+                    .metadataLocation("s3://bucket/table/metadata/v1.metadata.json")
+                    .build()),
+        400,
+        "currently disabled");
+
     // updateTable
     TestUtils.assertIcebergApiException(
         () ->
@@ -131,6 +145,13 @@ public class IcebergRestCatalogDisabledTest extends BaseCRUDTestWithMockCredenti
     TestUtils.assertIcebergApiException(
         () ->
             icebergClient.dropTable(
+                TestUtils.CATALOG_NAME, TestUtils.SCHEMA_NAME, TestUtils.TABLE_NAME),
+        400,
+        "currently disabled");
+
+    TestUtils.assertIcebergApiException(
+        () ->
+            icebergClient.unregisterTable(
                 TestUtils.CATALOG_NAME, TestUtils.SCHEMA_NAME, TestUtils.TABLE_NAME),
         400,
         "currently disabled");
