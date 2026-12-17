@@ -187,8 +187,10 @@ public class DeltaKernelWriteUtils {
                 writeContext.getTargetDirectory(),
                 physicalData,
                 writeContext.getStatisticsColumns());
-    Transaction.generateAppendActions(engine, txnState, dataFiles, writeContext)
-        .forEachRemaining(dataActions::add);
+    try (CloseableIterator<Row> actions =
+        Transaction.generateAppendActions(engine, txnState, dataFiles, writeContext)) {
+      actions.forEachRemaining(dataActions::add);
+    }
   }
 
   /**
