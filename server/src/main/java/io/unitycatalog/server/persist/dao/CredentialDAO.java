@@ -418,4 +418,46 @@ public class CredentialDAO extends IdentifiableDAO {
   public SecretContext getGcpPrivateKeyContext() {
     return new SecretContext(getId(), getName(), PRIVATE_KEY_FIELD);
   }
+
+  /**
+   * @param secretStore the store that keeps it
+   * @return whether this credential holds a secret that {@code secretStore} would store differently
+   */
+  public boolean hasOutdatedSecret(CredentialSecretStore secretStore) {
+    JsonNode stored = readCredential(credentialType).get(secretField());
+    return stored != null && stored.isTextual() && secretStore.isOutdated(stored.asText());
+  }
+
+  /**
+   * @param secretStore the store that keeps it
+   * @return the secret of an {@code s3_compatible_access_key} or {@code gcp_service_account_key}
+   *     credential
+   */
+  public String getSecret(CredentialSecretStore secretStore) {
+    return credentialType == CredentialType.S3_COMPATIBLE
+        ? getS3SecretAccessKey(secretStore)
+        : getGcpPrivateKey(secretStore);
+  }
+
+  /**
+   * Stores the secret of an {@code s3_compatible_access_key} or {@code gcp_service_account_key}
+   * credential again, such as to encrypt it with the current key; the other fields stay as they
+   * are.
+   *
+   * @param secret the secret, as {@link #getSecret} returns it
+   * @param secretStore the store that keeps it
+   */
+  public void storeSecret(String secret, CredentialSecretStore secretStore) {
+    ObjectNode stored = readCredential(credentialType);
+    stored.put(
+        secretField(),
+        secretStore.store(secret, new SecretContext(getId(), getName(), secretField())));
+    setCredential(credentialType, stored);
+  }
+
+  private String secretField() {
+    return credentialType == CredentialType.S3_COMPATIBLE
+        ? SECRET_ACCESS_KEY_FIELD
+        : PRIVATE_KEY_FIELD;
+  }
 }

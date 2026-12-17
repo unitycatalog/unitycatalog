@@ -267,6 +267,47 @@ public class CredentialRepository {
   }
 
   /**
+   * Encrypts again with the current key every stored secret encrypted with a previous {@code
+   * server.credential-encryption-key}, so the previous key can then be removed. A secret that does
+   * not read is left as it is, for {@link #findUnreadableSecrets} to report.
+   *
+   * @return how many secrets were encrypted again
+   */
+  public int reencryptOutdatedSecrets() {
+    return TransactionManager.executeWithTransaction(
+        sessionFactory,
+        session -> {
+          int count = 0;
+          for (CredentialDAO listed : listSecretCredentials(session)) {
+            if (!hasOutdatedSecret(listed)) {
+              continue;
+            }
+            // Under the row lock, so a secret another server just updated is not overwritten.
+            CredentialDAO dao =
+                RepositoryUtils.getForUpdate(session, CredentialDAO.class, listed.getId());
+            if (dao == null || !hasOutdatedSecret(dao)) {
+              continue;
+            }
+            String secret;
+            try {
+              secret = dao.getSecret(secretStore);
+            } catch (RuntimeException e) {
+              // Does not decrypt: findUnreadableSecrets reports it.
+              continue;
+            }
+            // A failure to store it again fails the startup, so the previous key is not dropped
+            // while a value still needs it.
+            dao.storeSecret(secret, secretStore);
+            count++;
+          }
+          return count;
+        },
+        "Failed to re-encrypt stored credential values",
+        /* readOnly= */ false,
+        Optional.of(Connection.TRANSACTION_READ_COMMITTED));
+  }
+
+  /**
    * Reads the stored secret of every credential that has one, so that a missing or changed {@code
    * server.credential-encryption-key} shows at startup rather than on the first request.
    *
@@ -277,21 +318,9 @@ public class CredentialRepository {
         sessionFactory,
         session -> {
           Map<String, RuntimeException> unreadable = new TreeMap<>();
-          Query<CredentialDAO> query =
-              session.createQuery(
-                  "FROM CredentialDAO WHERE credentialType IN :types", CredentialDAO.class);
-          query.setParameterList(
-              "types",
-              List.of(
-                  CredentialDAO.CredentialType.S3_COMPATIBLE,
-                  CredentialDAO.CredentialType.GCP_SERVICE_ACCOUNT_KEY));
-          for (CredentialDAO dao : query.list()) {
+          for (CredentialDAO dao : listSecretCredentials(session)) {
             try {
-              if (dao.getCredentialType() == CredentialDAO.CredentialType.S3_COMPATIBLE) {
-                dao.getS3SecretAccessKey(secretStore);
-              } else {
-                dao.getGcpPrivateKey(secretStore);
-              }
+              dao.getSecret(secretStore);
             } catch (RuntimeException e) {
               unreadable.put(dao.getName(), e);
             }
@@ -300,6 +329,29 @@ public class CredentialRepository {
         },
         "Failed to read stored credential values",
         /* readOnly= */ true);
+  }
+
+  /** False for a credential that does not read, which {@link #findUnreadableSecrets} reports. */
+  private boolean hasOutdatedSecret(CredentialDAO dao) {
+    try {
+      return dao.hasOutdatedSecret(secretStore);
+    } catch (RuntimeException e) {
+      return false;
+    }
+  }
+
+  /** The credentials that hold a stored secret. */
+  private static List<CredentialDAO> listSecretCredentials(Session session) {
+    return session
+        // In id order, so servers starting together lock the rows in the same order.
+        .createQuery(
+            "FROM CredentialDAO WHERE credentialType IN :types ORDER BY id", CredentialDAO.class)
+        .setParameterList(
+            "types",
+            List.of(
+                CredentialDAO.CredentialType.S3_COMPATIBLE,
+                CredentialDAO.CredentialType.GCP_SERVICE_ACCOUNT_KEY))
+        .list();
   }
 
   protected ExternalLocationDAO getExternalLocationDAOUsingCredential(

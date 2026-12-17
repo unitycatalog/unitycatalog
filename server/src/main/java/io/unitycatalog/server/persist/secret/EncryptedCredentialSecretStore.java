@@ -10,7 +10,10 @@ import java.security.GeneralSecurityException;
 import java.security.MessageDigest;
 import java.security.SecureRandom;
 import java.util.Base64;
+import java.util.HashMap;
 import java.util.HexFormat;
+import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 import javax.crypto.Cipher;
 import javax.crypto.SecretKey;
@@ -24,6 +27,9 @@ import javax.crypto.spec.SecretKeySpec;
  * <p>A stored value is {@code v1:<key id>:<base64 of nonce and ciphertext>}. The key id is derived
  * from the key, so a server started with another key reports which key a value needs. Each value is
  * bound to its credential id and field, so a value copied to another row or field does not decrypt.
+ *
+ * <p>Values stored with a key in {@code server.credential-encryption-previous-keys} still read, so
+ * the key can be rotated; new values always use the current key.
  */
 public class EncryptedCredentialSecretStore implements CredentialSecretStore {
   private static final String VERSION = "v1";
@@ -35,14 +41,39 @@ public class EncryptedCredentialSecretStore implements CredentialSecretStore {
 
   private final Optional<SecretKey> key;
   private final Optional<String> keyId;
+  // Every key a value can be read with, by key id: the current one and the previous ones.
+  private final Map<String, SecretKey> keysById = new HashMap<>();
 
   /**
    * @param base64Key the base64-encoded 256-bit key, or empty if none is configured
    * @throws IllegalArgumentException if the key is not a base64-encoded 256-bit key
    */
   public EncryptedCredentialSecretStore(Optional<String> base64Key) {
-    this.key = base64Key.map(EncryptedCredentialSecretStore::parseKey);
+    this(base64Key, List.of());
+  }
+
+  /**
+   * @param base64Key the base64-encoded 256-bit key, or empty if none is configured
+   * @param previousBase64Keys earlier keys, which values stored with them are still read with
+   * @throws IllegalArgumentException if a key is not a base64-encoded 256-bit key, or if there are
+   *     previous keys without a current one
+   */
+  public EncryptedCredentialSecretStore(
+      Optional<String> base64Key, List<String> previousBase64Keys) {
+    this.key = base64Key.map(k -> parseKey(k, Property.CREDENTIAL_ENCRYPTION_KEY));
     this.keyId = key.map(EncryptedCredentialSecretStore::keyIdOf);
+    if (!previousBase64Keys.isEmpty() && key.isEmpty()) {
+      throw new IllegalArgumentException(
+          Property.CREDENTIAL_ENCRYPTION_PREVIOUS_KEYS.getKey()
+              + " is set without "
+              + Property.CREDENTIAL_ENCRYPTION_KEY.getKey()
+              + ", the key to re-encrypt their values with.");
+    }
+    for (String previous : previousBase64Keys) {
+      SecretKey previousKey = parseKey(previous, Property.CREDENTIAL_ENCRYPTION_PREVIOUS_KEYS);
+      keysById.put(keyIdOf(previousKey), previousKey);
+    }
+    key.ifPresent(k -> keysById.put(keyId.orElseThrow(), k));
   }
 
   /**
@@ -53,10 +84,11 @@ public class EncryptedCredentialSecretStore implements CredentialSecretStore {
    */
   public static EncryptedCredentialSecretStore from(ServerProperties serverProperties) {
     return new EncryptedCredentialSecretStore(
-        Optional.ofNullable(serverProperties.get(Property.CREDENTIAL_ENCRYPTION_KEY)));
+        Optional.ofNullable(serverProperties.get(Property.CREDENTIAL_ENCRYPTION_KEY)),
+        serverProperties.getCredentialEncryptionPreviousKeys());
   }
 
-  private static SecretKey parseKey(String base64Key) {
+  private static SecretKey parseKey(String base64Key, Property property) {
     byte[] bytes;
     try {
       bytes = Base64.getDecoder().decode(base64Key.trim());
@@ -66,7 +98,7 @@ public class EncryptedCredentialSecretStore implements CredentialSecretStore {
     if (bytes.length != KEY_BYTES) {
       // The value itself is not part of the message.
       throw new IllegalArgumentException(
-          Property.CREDENTIAL_ENCRYPTION_KEY.getKey()
+          property.getKey()
               + " must be 32 bytes encoded in base64, such as the output of"
               + " `openssl rand -base64 32`.");
     }
@@ -139,10 +171,17 @@ public class EncryptedCredentialSecretStore implements CredentialSecretStore {
     if (key.isEmpty()) {
       throw cannotLoad(context, "the server has no " + Property.CREDENTIAL_ENCRYPTION_KEY.getKey());
     }
-    if (!parts[1].equals(keyId.orElseThrow())) {
+    SecretKey valueKey = keysById.get(parts[1]);
+    if (valueKey == null) {
       throw cannotLoad(
           context,
-          "it was encrypted with key " + parts[1] + ", but the server has key " + keyId.get());
+          "it was encrypted with key "
+              + parts[1]
+              + ", which the server does not have; add it to "
+              + Property.CREDENTIAL_ENCRYPTION_PREVIOUS_KEYS.getKey()
+              + " (the server's key is "
+              + keyId.get()
+              + ")");
     }
     try {
       byte[] payload = Base64.getDecoder().decode(parts[2]);
@@ -152,7 +191,7 @@ public class EncryptedCredentialSecretStore implements CredentialSecretStore {
       }
       Cipher cipher = Cipher.getInstance(TRANSFORMATION);
       cipher.init(
-          Cipher.DECRYPT_MODE, key.get(), new GCMParameterSpec(TAG_BITS, payload, 0, NONCE_BYTES));
+          Cipher.DECRYPT_MODE, valueKey, new GCMParameterSpec(TAG_BITS, payload, 0, NONCE_BYTES));
       cipher.updateAAD(associatedData(context));
       return new String(
           cipher.doFinal(payload, NONCE_BYTES, payload.length - NONCE_BYTES),
@@ -162,6 +201,15 @@ public class EncryptedCredentialSecretStore implements CredentialSecretStore {
       // part of the value.
       throw cannotLoad(context, "it does not decrypt with the server's key", e);
     }
+  }
+
+  /** A value stored with a previous key is outdated: storing it again uses the current key. */
+  @Override
+  public boolean isOutdated(String storedValue) {
+    String[] parts = storedValue.split(":", 3);
+    return parts.length == 3
+        && keysById.containsKey(parts[1])
+        && !parts[1].equals(keyId.orElseThrow());
   }
 
   private static BaseException cannotLoad(SecretContext context, String reason) {

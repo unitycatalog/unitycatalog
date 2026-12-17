@@ -362,6 +362,7 @@ public class UnityCatalogServer implements AutoCloseable {
     // Init metastore
     repositories.getMetastoreRepository().initMetastoreIfNeeded();
     repositories.getExternalLocationUtils().validateStoredAzureLocations();
+    reencryptOutdatedSecrets(repositories);
     warnAboutUnreadableSecrets(repositories);
     if (unityCatalogServerBuilder.serverProperties.getS3CompatibleStaticKeyVending()
         == ServerProperties.S3CompatibleStaticKeyVending.STATIC_KEY) {
@@ -442,6 +443,17 @@ public class UnityCatalogServer implements AutoCloseable {
             Clock.systemUTC(),
             serverProperties,
             domainMetrics);
+  }
+
+  /** Re-encrypts with the current key the stored secrets that use a previous key. */
+  private static void reencryptOutdatedSecrets(Repositories repositories) {
+    int reencrypted = repositories.getCredentialRepository().reencryptOutdatedSecrets();
+    if (reencrypted > 0) {
+      LOGGER.info(
+          "Re-encrypted the stored secrets of {} storage credentials with the current {}",
+          reencrypted,
+          ServerProperties.Property.CREDENTIAL_ENCRYPTION_KEY.getKey());
+    }
   }
 
   /** Warns about each credential whose stored secret the server cannot read, with the reason. */

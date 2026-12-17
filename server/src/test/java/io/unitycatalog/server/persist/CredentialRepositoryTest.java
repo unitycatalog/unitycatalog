@@ -1,5 +1,6 @@
 package io.unitycatalog.server.persist;
 
+import static java.nio.charset.StandardCharsets.UTF_8;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
@@ -27,6 +28,7 @@ import io.unitycatalog.server.model.UpdateExternalLocation;
 import io.unitycatalog.server.persist.dao.CredentialDAO;
 import io.unitycatalog.server.persist.dao.ExternalLocationDAO;
 import io.unitycatalog.server.persist.secret.CredentialSecretStore;
+import io.unitycatalog.server.persist.secret.CredentialSecretStore.SecretContext;
 import io.unitycatalog.server.persist.secret.EncryptedCredentialSecretStore;
 import io.unitycatalog.server.service.credential.CloudCredentialVendor;
 import io.unitycatalog.server.testdatabase.TempDatabase;
@@ -50,6 +52,7 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.function.Consumer;
+import java.util.stream.Collectors;
 import org.assertj.core.api.ThrowableAssert.ThrowingCallable;
 import org.hibernate.Session;
 import org.junit.jupiter.api.AfterEach;
@@ -352,6 +355,127 @@ class CredentialRepositoryTest {
         .containsOnlyKeys("a_credential", "b_credential", "c_gcp_credential")
         .allSatisfy(
             (name, failure) -> assertThat(failure.getMessage()).contains("encrypted with key"));
+  }
+
+  private CredentialRepository repositoryWithKeys(String key, List<String> previousKeys) {
+    return new CredentialRepository(
+        repositories,
+        testDatabase.sessionFactory(),
+        new ServerProperties(new Properties()),
+        new EncryptedCredentialSecretStore(Optional.of(key), previousKeys));
+  }
+
+  /** The stored credential column of each credential, by name. */
+  private Map<String, String> storedCredentials() {
+    try (Session session = testDatabase.sessionFactory().openSession()) {
+      return session
+          .createQuery("SELECT name, credential FROM CredentialDAO", Object[].class)
+          .list()
+          .stream()
+          .collect(Collectors.toMap(row -> (String) row[0], row -> (String) row[1]));
+    }
+  }
+
+  @Test
+  void testStartupReencryptsSecretsStoredWithAPreviousKey() {
+    String oldKey = TestUtils.CREDENTIAL_ENCRYPTION_KEY;
+    String newKey = Base64.getEncoder().encodeToString(new byte[32]);
+    String lostKey = Base64.getEncoder().encodeToString("k".repeat(32).getBytes(UTF_8));
+    String privateKey = TestUtils.generatePkcs8PrivateKeyPem();
+    repositoryWithKey(Optional.of(oldKey))
+        .addCredential(
+            new CreateCredentialRequest()
+                .name("s3")
+                .purpose(CredentialPurpose.STORAGE)
+                .s3CompatibleAccessKey(s3Compatible("value")));
+    repositoryWithKey(Optional.of(oldKey))
+        .addCredential(
+            new CreateCredentialRequest()
+                .name("gcp")
+                .purpose(CredentialPurpose.STORAGE)
+                .gcpServiceAccountKey(
+                    new GcpServiceAccountKeyRequest()
+                        .email("sa@project.iam.gserviceaccount.com")
+                        .privateKeyId("key-id")
+                        .privateKey(privateKey)));
+    // Stored with a key the rotated server does not have: left as it is, and reported.
+    repositoryWithKey(Optional.of(lostKey))
+        .addCredential(
+            new CreateCredentialRequest()
+                .name("lost")
+                .purpose(CredentialPurpose.STORAGE)
+                .s3CompatibleAccessKey(s3Compatible("value")));
+    // Not even JSON: also left as it is, and reported.
+    createS3Compatible("broken", "value");
+    try (Session session = testDatabase.sessionFactory().openSession()) {
+      session.beginTransaction();
+      session
+          .createMutationQuery("UPDATE CredentialDAO SET credential = 'not json' WHERE name = :n")
+          .setParameter("n", "broken")
+          .executeUpdate();
+      session.getTransaction().commit();
+    }
+    Map<String, String> before = storedCredentials();
+
+    CredentialRepository rotated = repositoryWithKeys(newKey, List.of(oldKey));
+    assertThat(rotated.reencryptOutdatedSecrets()).isEqualTo(2);
+    Map<String, String> after = storedCredentials();
+    String newKeyId = after.get("s3").split("\"secret_access_key\":\"v1:")[1].substring(0, 8);
+    assertThat(after.get("s3")).isNotEqualTo(before.get("s3")).contains("key-id");
+    assertThat(after.get("gcp")).contains("\"private_key\":\"v1:" + newKeyId + ":");
+    assertThat(after.get("lost")).isEqualTo(before.get("lost"));
+    assertThat(after.get("broken")).isEqualTo("not json");
+    // A second start changes nothing.
+    assertThat(rotated.reencryptOutdatedSecrets()).isZero();
+    assertThat(storedCredentials()).isEqualTo(after);
+
+    // The old key can now be dropped.
+    CredentialRepository newKeyOnly = repositoryWithKeys(newKey, List.of());
+    assertThat(newKeyOnly.findUnreadableSecrets())
+        .containsOnlyKeys("broken", "lost")
+        .hasEntrySatisfying(
+            "lost",
+            failure ->
+                assertThat(failure.getMessage())
+                    .contains("server.credential-encryption-previous-keys"));
+    try (Session session = testDatabase.sessionFactory().openSession()) {
+      EncryptedCredentialSecretStore store =
+          new EncryptedCredentialSecretStore(Optional.of(newKey));
+      assertThat(newKeyOnly.getCredentialDAO(session, "s3").getS3SecretAccessKey(store))
+          .isEqualTo("value");
+      assertThat(newKeyOnly.getCredentialDAO(session, "gcp").getGcpPrivateKey(store))
+          .isEqualTo(privateKey);
+    }
+  }
+
+  @Test
+  void testStartupFailsWhenASecretCannotBeStoredAgain() {
+    String oldKey = TestUtils.CREDENTIAL_ENCRYPTION_KEY;
+    String newKey = Base64.getEncoder().encodeToString(new byte[32]);
+    repositoryWithKey(Optional.of(oldKey))
+        .addCredential(
+            new CreateCredentialRequest()
+                .name("s3")
+                .purpose(CredentialPurpose.STORAGE)
+                .s3CompatibleAccessKey(s3Compatible("value")));
+    Map<String, String> before = storedCredentials();
+    // Reads with the previous key, but cannot store with the new one.
+    EncryptedCredentialSecretStore failingStore =
+        new EncryptedCredentialSecretStore(Optional.of(newKey), List.of(oldKey)) {
+          @Override
+          public String store(String secret, SecretContext context) {
+            throw new IllegalStateException("store failed");
+          }
+        };
+    CredentialRepository rotated =
+        new CredentialRepository(
+            repositories,
+            testDatabase.sessionFactory(),
+            new ServerProperties(new Properties()),
+            failingStore);
+
+    assertThatThrownBy(rotated::reencryptOutdatedSecrets).hasStackTraceContaining("store failed");
+    assertThat(storedCredentials()).isEqualTo(before);
   }
 
   @Test
