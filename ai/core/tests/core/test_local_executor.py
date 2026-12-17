@@ -219,6 +219,74 @@ async def test_function_execution_timeout_async(monkeypatch):
 
 
 @pytest.mark.asyncio
+@pytest.mark.skipif(not local_executor.is_sandbox_supported(), reason="Needs the fork start method")
+@pytest.mark.parametrize("after_timeout", [False, True])
+async def test_cancelling_async_execution_kills_sandbox_process(monkeypatch, after_timeout):
+    # With after_timeout, the call is cancelled while it waits for the terminated process.
+    monkeypatch.setenv("EXECUTOR_TIMEOUT", "1" if after_timeout else "30")
+    ctx = multiprocessing.get_context("fork")
+    pid_receiver, pid_sender = ctx.Pipe(duplex=False)
+    stop_receiver, stop_sender = ctx.Pipe(duplex=False)
+
+    def block_until_stopped():
+        # SIGTERM is caught and reported without stopping the process, so only SIGKILL ends it.
+        signal.signal(signal.SIGTERM, lambda *_: pid_sender.send("terminated"))
+        stop_sender.close()
+        pid_sender.send(os.getpid())
+        stop_receiver.poll(30)
+        pid_sender.send("exited_normally")
+
+    task = asyncio.create_task(run_in_sandbox_async(block_until_stopped, {}))
+    loop = asyncio.get_running_loop()
+    try:
+        assert await loop.run_in_executor(None, pid_receiver.poll, 5)
+        child_pid = pid_receiver.recv()
+        if after_timeout:
+            assert await loop.run_in_executor(None, pid_receiver.poll, 5)
+            assert pid_receiver.recv() == "terminated"
+
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+        with pytest.raises(ProcessLookupError):
+            os.kill(child_pid, 0)
+        assert not pid_receiver.poll(0)
+    finally:
+        stop_sender.close()
+        if not task.done():
+            task.cancel()
+            try:
+                await task
+            except asyncio.CancelledError:
+                pass
+        pid_receiver.close()
+        pid_sender.close()
+        stop_receiver.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(not local_executor.is_sandbox_supported(), reason="Needs the fork start method")
+async def test_failed_async_execution_kills_sandbox_process(monkeypatch):
+    processes = []
+
+    def fail_to_receive(receiver, process):
+        processes.append(process)
+        raise RuntimeError("receive failed")
+
+    monkeypatch.setattr(local_executor, "_receive_result", fail_to_receive)
+    try:
+        with pytest.raises(RuntimeError, match="receive failed"):
+            await run_in_sandbox_async(sleep_function, {"seconds": 30})
+
+        assert processes[0].exitcode == -signal.SIGKILL
+    finally:
+        if processes and processes[0].is_alive():
+            processes[0].kill()
+            processes[0].join()
+
+
+@pytest.mark.asyncio
 async def test_concurrent_calls():
     tasks = [run_in_sandbox_async(sleep_function, {"seconds": 1}) for _ in range(10)]
 
