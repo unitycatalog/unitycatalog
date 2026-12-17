@@ -1,6 +1,7 @@
 package io.unitycatalog.server.persist;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.atLeastOnce;
 import static org.mockito.Mockito.mock;
@@ -8,6 +9,7 @@ import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 
+import io.unitycatalog.server.exception.BaseException;
 import io.unitycatalog.server.persist.dao.PropertyDAO;
 import io.unitycatalog.server.utils.Constants;
 import java.util.List;
@@ -15,6 +17,8 @@ import java.util.Map;
 import java.util.UUID;
 import org.hibernate.Session;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.ArgumentCaptor;
 
 /**
@@ -136,6 +140,20 @@ public class MutablePropertyMapTest {
     map.flush(session, UUID.randomUUID());
     verify(session, never()).persist(any());
     verify(session, never()).remove(any());
+  }
+
+  /** An added or changed property the table cannot store is rejected before it is written. */
+  @ParameterizedTest
+  @ValueSource(booleans = {false, true})
+  public void flushRejectsAPropertyTheTableCannotStore(boolean loaded) {
+    MutablePropertyMap map = MutablePropertyMap.wrap(loaded ? List.of(prop("k", "v")) : List.of());
+    map.put("k", "a\u0000b");
+    Session session = mock(Session.class);
+    assertThatThrownBy(() -> map.flush(session, UUID.randomUUID()))
+        .isInstanceOf(BaseException.class)
+        .hasMessageContaining("cannot contain the NUL character");
+    verify(session, never()).persist(any());
+    verify(session, never()).merge(any());
   }
 
   private static PropertyDAO prop(String key, String value) {

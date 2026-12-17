@@ -1,5 +1,8 @@
 package io.unitycatalog.server.persist.dao;
 
+import io.unitycatalog.server.exception.BaseException;
+import io.unitycatalog.server.exception.ErrorCode;
+import io.unitycatalog.server.utils.ValidationUtils;
 import jakarta.persistence.Column;
 import jakarta.persistence.Entity;
 import jakarta.persistence.Id;
@@ -17,6 +20,7 @@ import lombok.Getter;
 import lombok.NoArgsConstructor;
 import lombok.Setter;
 import lombok.ToString;
+import org.apache.commons.lang3.StringUtils;
 import org.hibernate.annotations.UuidGenerator;
 
 // Hibernate annotations
@@ -54,11 +58,18 @@ public class PropertyDAO {
   @Column(name = "property_value", nullable = false, length = 16777215)
   private String value;
 
+  /**
+   * Builds the rows that store {@code properties}.
+   *
+   * @throws BaseException with {@link ErrorCode#INVALID_ARGUMENT} for a property the table cannot
+   *     store; see {@link #validate}
+   */
   public static List<PropertyDAO> from(
       Map<String, String> properties, UUID entityId, String entityType) {
     if (properties == null) {
       return new ArrayList<>();
     }
+    properties.forEach(PropertyDAO::validate);
     return properties.entrySet().stream()
         .map(
             entry ->
@@ -69,6 +80,27 @@ public class PropertyDAO {
                     .entityType(entityType)
                     .build())
         .collect(Collectors.toList());
+  }
+
+  /**
+   * Checks that the table can store a property.
+   *
+   * @throws BaseException with {@link ErrorCode#INVALID_ARGUMENT} for a key longer than {@link
+   *     #MAX_KEY_LENGTH} characters, a null value, or a NUL character in the key or value, which
+   *     PostgreSQL text cannot store
+   */
+  public static void validate(String key, String value) {
+    String shownKey = StringUtils.abbreviate(key.replace("\0", "\\u0000"), 64);
+    ValidationUtils.checkArgument(
+        key.codePointCount(0, key.length()) <= MAX_KEY_LENGTH,
+        "Property keys cannot be longer than %s characters: '%s'.",
+        MAX_KEY_LENGTH,
+        shownKey);
+    ValidationUtils.checkArgument(value != null, "Property '%s' has no value.", shownKey);
+    ValidationUtils.checkArgument(
+        key.indexOf('\0') < 0 && value.indexOf('\0') < 0,
+        "Property keys and values cannot contain the NUL character (\\u0000): '%s'.",
+        shownKey);
   }
 
   public static Map<String, String> toMap(List<PropertyDAO> propertyDAOList) {

@@ -3,6 +3,8 @@ package io.unitycatalog.server.sdk.tables;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatExceptionOfType;
 
+import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.databind.node.ObjectNode;
 import io.unitycatalog.client.ApiException;
 import io.unitycatalog.client.api.RegisteredModelsApi;
 import io.unitycatalog.client.api.TablesApi;
@@ -45,6 +47,7 @@ import org.hibernate.Session;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
+import org.junit.jupiter.params.provider.MethodSource;
 
 public class SdkTableCRUDTest extends BaseTableCRUDTest {
 
@@ -192,6 +195,35 @@ public class SdkTableCRUDTest extends BaseTableCRUDTest {
                     .isEqualTo(ErrorCode.INVALID_ARGUMENT.getHttpStatus().code()))
         .withMessageContaining("must include a non-empty path prefix")
         .withMessageContaining("s3://bucket/");
+  }
+
+  /** Properties the database cannot store are a 400, and create no table. */
+  @ParameterizedTest
+  @MethodSource("io.unitycatalog.server.utils.TestUtils#unstorableProperties")
+  public void testCreateTableRejectsUnstorableProperties(String properties, String message)
+      throws Exception {
+    ObjectMapper mapper = TestUtils.createApiClient(serverConfig).getObjectMapper();
+    ObjectNode create =
+        mapper.valueToTree(
+            new CreateTable()
+                .name(TestUtils.TABLE_NAME)
+                .catalogName(TestUtils.CATALOG_NAME)
+                .schemaName(TestUtils.SCHEMA_NAME)
+                .columns(columns)
+                .tableType(TableType.EXTERNAL)
+                .dataSourceFormat(DataSourceFormat.DELTA)
+                .storageLocation("s3://bucket/unstorable_properties"));
+    create.set("properties", mapper.readTree(properties));
+    TestUtils.assertHttpApiException(
+        TestUtils.sendRaw(
+            serverConfig,
+            "POST",
+            "/api/2.1/unity-catalog/tables",
+            Optional.of(mapper.writeValueAsString(create))),
+        ErrorCode.INVALID_ARGUMENT,
+        message);
+    assertThatExceptionOfType(ApiException.class)
+        .isThrownBy(() -> tableOperations.getTable(TestUtils.TABLE_FULL_NAME));
   }
 
   @Test

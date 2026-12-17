@@ -40,11 +40,13 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.concurrent.Flow;
 import java.util.function.Supplier;
+import java.util.stream.Stream;
 import org.apache.iceberg.Snapshot;
 import org.apache.iceberg.SnapshotParser;
 import org.apache.iceberg.rest.responses.ErrorResponse;
 import org.apache.iceberg.rest.responses.ErrorResponseParser;
 import org.junit.jupiter.api.function.Executable;
+import org.junit.jupiter.params.provider.Arguments;
 
 public class TestUtils {
   /**
@@ -119,6 +121,20 @@ public class TestUtils {
   public static final String COMMON_ENTITY_NAME = "zz_uc_common_entity_name";
 
   /** A UTC {@link Clock} whose current instant comes from {@code now}, e.g. a manual test clock. */
+  /**
+   * Properties that no catalog, schema or table can store, as a JSON object, each with the start of
+   * the INVALID_ARGUMENT message that rejects it.
+   */
+  public static Stream<Arguments> unstorableProperties() {
+    return Stream.of(
+        Arguments.of(
+            "{\"" + "k".repeat(256) + "\":\"v\"}",
+            "Property keys cannot be longer than 255 characters"),
+        Arguments.of("{\"k\":null}", "Property 'k' has no value"),
+        Arguments.of(
+            "{\"k\":\"a\\u0000b\"}", "Property keys and values cannot contain the NUL character"));
+  }
+
   public static Clock clockOf(Supplier<Instant> now) {
     InstantSource source = now::get;
     return source.withZone(ZoneOffset.UTC);

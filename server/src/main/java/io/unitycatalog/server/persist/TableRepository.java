@@ -1024,12 +1024,6 @@ public class TableRepository {
         createTable.getTableType() == TableType.MANAGED
             && createTable.getDataSourceFormat() == DataSourceFormat.ICEBERG,
         "Registration requires a managed Iceberg table.");
-    for (String key : createTable.getProperties().keySet()) {
-      ValidationUtils.checkArgument(
-          key.codePointCount(0, key.length()) <= PropertyDAO.MAX_KEY_LENGTH,
-          "Iceberg property keys cannot be longer than %s characters.",
-          PropertyDAO.MAX_KEY_LENGTH);
-    }
     TableInfo result =
         persistTable(
             createTable,

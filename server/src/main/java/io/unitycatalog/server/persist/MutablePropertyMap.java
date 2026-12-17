@@ -93,6 +93,9 @@ public final class MutablePropertyMap {
   /**
    * Persist only the keys that changed since {@link #load}: delete keys removed, insert keys added,
    * update keys whose value differs. No-op for keys whose value is unchanged.
+   *
+   * @throws io.unitycatalog.server.exception.BaseException with INVALID_ARGUMENT for an added or
+   *     changed property the table cannot store; see {@link PropertyDAO#validate}
    */
   public void flush(Session session, UUID tableId) {
     // Deletions: loaded keys no longer present in the current view.
@@ -104,6 +107,9 @@ public final class MutablePropertyMap {
     // Inserts and updates.
     for (Map.Entry<String, String> entry : current.entrySet()) {
       PropertyDAO existing = loadedByKey.get(entry.getKey());
+      if (existing == null || !Objects.equals(existing.getValue(), entry.getValue())) {
+        PropertyDAO.validate(entry.getKey(), entry.getValue());
+      }
       if (existing == null) {
         session.persist(
             PropertyDAO.builder()

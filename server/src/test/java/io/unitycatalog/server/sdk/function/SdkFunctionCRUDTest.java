@@ -324,13 +324,13 @@ public class SdkFunctionCRUDTest extends BaseFunctionCRUDTest {
       assertApiException(
           () -> createFunction("fn_invalid", "{\"" + key + "\":\"v\"}"),
           ErrorCode.INVALID_ARGUMENT,
-          "Function property keys cannot be longer than 255 characters");
+          "Property keys cannot be longer than 255 characters");
     }
     for (String properties : List.of("{\"a\\u0000b\":\"v\"}", "{\"k\":\"a\\u0000b\"}")) {
       assertApiException(
           () -> createFunction("fn_invalid", properties),
           ErrorCode.INVALID_ARGUMENT,
-          "Function property keys and values cannot contain the NUL character");
+          "Property keys and values cannot contain the NUL character");
     }
     assertApiException(
         () -> createFunction("fn_invalid", "{\"n\":1e9999999999}"),
