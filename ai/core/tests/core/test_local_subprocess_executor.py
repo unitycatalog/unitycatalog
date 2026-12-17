@@ -397,6 +397,17 @@ def test_temporary_files_are_removed_after_a_timeout(monkeypatch, tmp_path_facto
     assert result.startswith("The function execution has timed out and has been canceled")
 
 
+def test_large_arguments_are_passed_to_the_function(monkeypatch, tmp_path):
+    # Larger than the command line allows: 32767 characters on Windows, and 128 KiB for one
+    # argument on Linux.
+    text = "x" * 300_000
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
+    src = "def text_length(text: str) -> int:\n    return len(text)\n"
+
+    assert run_in_sandbox_subprocess(src, {"text": text}) == (True, len(text))
+    assert list(tmp_path.iterdir()) == []
+
+
 def test_computational_complex_function():
     src = inspect.getsource(computational_complex_function)
     succeeded, result = run_in_sandbox_subprocess(src, {"x": 2, "y": 6})
