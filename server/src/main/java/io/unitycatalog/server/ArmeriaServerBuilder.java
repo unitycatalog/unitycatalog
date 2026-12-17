@@ -11,6 +11,7 @@ import com.fasterxml.jackson.databind.exc.MismatchedInputException;
 import com.fasterxml.jackson.databind.json.JsonMapper;
 import com.linecorp.armeria.common.AggregatedHttpRequest;
 import com.linecorp.armeria.common.Http1HeaderNaming;
+import com.linecorp.armeria.common.HttpRequest;
 import com.linecorp.armeria.common.HttpResponse;
 import com.linecorp.armeria.common.SessionProtocol;
 import com.linecorp.armeria.common.metric.MeterIdPrefixFunction;
@@ -212,9 +213,9 @@ public class ArmeriaServerBuilder {
    * the {@code auth/tokens} exclusion, and that the exception handler must sit at the bottom of the
    * chain.
    *
-   * <p>Both decorators are attached to the same path prefixes. Armeria runs decorators in the
-   * reverse of their registration order, so {@code authDecorator} (authentication) runs before
-   * {@code accessDecorator} (authorization) at request time -- the opposite of the parameter order.
+   * <p>Both decorators guard the same path prefixes, combined into one decorator in which {@code
+   * authDecorator} (authentication) runs first and calls {@code accessDecorator} (authorization) as
+   * its next step.
    *
    * @param accessDecorator authorization decorator; runs second at request time
    * @param authDecorator authentication decorator; runs first at request time
@@ -227,15 +228,17 @@ public class ArmeriaServerBuilder {
     // routeDecorator is outside annotatedService(), so useBlockingTaskExecutor does not cover it.
     // Auth and access do the user lookup and Casbin check; leaving them on the event loop stalls
     // every other stream on the same connection.
-    for (DecoratingHttpServiceFunction decorator : List.of(accessDecorator, authDecorator)) {
-      DecoratingHttpServiceFunction offLoop = offEventLoop(decorator);
-      apiVirtualHost.routeDecorator().pathPrefix(basePath).build(offLoop);
-      apiVirtualHost
-          .routeDecorator()
-          .pathPrefix(controlPath)
-          .exclude(controlPath + "auth/tokens")
-          .build(offLoop);
-    }
+    // One pool task runs both checks; the handler then takes its own pool task, as before.
+    DecoratingHttpServiceFunction checks =
+        offEventLoop(
+            (delegate, ctx, req) ->
+                authDecorator.serve((c, r) -> accessDecorator.serve(delegate, c, r), ctx, req));
+    apiVirtualHost.routeDecorator().pathPrefix(basePath).build(checks);
+    apiVirtualHost
+        .routeDecorator()
+        .pathPrefix(controlPath)
+        .exclude(controlPath + "auth/tokens")
+        .build(checks);
 
     // On the API virtual host so it wraps the route decorators above and renders what they throw
     // (an auth failure as 401/403, not 500). It must be here rather than server-level: with a
@@ -318,32 +321,35 @@ public class ArmeriaServerBuilder {
   }
 
   /**
-   * Runs {@code blocking} on the blocking task executor when invoked from an event loop. Already
-   * off the event loop, it runs inline so the access decorator does not take a second pool thread
-   * while the auth decorator still holds one. A failure aborts the response, which {@link
-   * io.unitycatalog.server.exception.ExceptionHandlingDecorator} renders.
+   * Runs {@code blocking} on the blocking task executor, then calls the next step on the request's
+   * event loop, as Armeria's own {@code AuthService} does. Armeria subscribes to a response on the
+   * thread that calls it, and a handler failure racing a pool-thread subscription can be lost: the
+   * request then hangs until its timeout and gets a 500. A failure aborts the response, which
+   * {@link io.unitycatalog.server.exception.ExceptionHandlingDecorator} renders.
    */
   private static DecoratingHttpServiceFunction offEventLoop(
       DecoratingHttpServiceFunction blocking) {
     return (delegate, ctx, req) -> {
-      if (!ctx.eventLoop().inEventLoop()) {
-        return blocking.serve(delegate, ctx, req);
-      }
+      HttpService next =
+          (c, r) -> HttpResponse.of(() -> serveUnlessCancelled(delegate, c, r), c.eventLoop());
       return HttpResponse.of(
-          () -> {
-            // A request that timed out while queued has already been answered; running auth and
-            // the handler now could commit work the client was told failed.
-            if (ctx.isCancelled()) {
-              return Exceptions.throwUnsafely(ctx.cancellationCause());
-            }
-            try {
-              return blocking.serve(delegate, ctx, req);
-            } catch (Exception failure) {
-              return Exceptions.throwUnsafely(failure);
-            }
-          },
+          () -> serveUnlessCancelled((c, r) -> blocking.serve(next, c, r), ctx, req),
           ctx.blockingTaskExecutor());
     };
+  }
+
+  private static HttpResponse serveUnlessCancelled(
+      HttpService service, ServiceRequestContext ctx, HttpRequest req) {
+    // A request that timed out while queued has already been answered; running auth or the handler
+    // now could commit work the client was told failed.
+    if (ctx.isCancelled()) {
+      return Exceptions.throwUnsafely(ctx.cancellationCause());
+    }
+    try {
+      return service.serve(ctx, req);
+    } catch (Exception failure) {
+      return Exceptions.throwUnsafely(failure);
+    }
   }
 
   /** Builds the Armeria {@link Server}. */
