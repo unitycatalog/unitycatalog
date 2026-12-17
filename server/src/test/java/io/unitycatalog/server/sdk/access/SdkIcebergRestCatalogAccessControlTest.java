@@ -58,12 +58,14 @@ import org.apache.iceberg.TableMetadata;
 import org.apache.iceberg.TableMetadataParser;
 import org.apache.iceberg.UpdateRequirement;
 import org.apache.iceberg.aws.s3.S3FileIOProperties;
+import org.apache.iceberg.catalog.Namespace;
 import org.apache.iceberg.catalog.TableIdentifier;
 import org.apache.iceberg.exceptions.NoSuchTableException;
 import org.apache.iceberg.expressions.Expressions;
 import org.apache.iceberg.metrics.ImmutableScanReport;
 import org.apache.iceberg.metrics.ScanMetrics;
 import org.apache.iceberg.metrics.ScanMetricsResult;
+import org.apache.iceberg.rest.requests.CreateNamespaceRequest;
 import org.apache.iceberg.rest.requests.CreateTableRequest;
 import org.apache.iceberg.rest.requests.ImmutableRegisterTableRequest;
 import org.apache.iceberg.rest.requests.ReportMetricsRequest;
@@ -885,6 +887,51 @@ public class SdkIcebergRestCatalogAccessControlTest extends SdkAccessControlBase
     assertThat(response.tableMetadata()).isNotNull();
     assertThat(response.tableMetadata().schema().columns()).isNotEmpty();
     assertThat(response.config()).isEmpty();
+  }
+
+  /**
+   * A namespace's {@code location} is its schema's storage root, so it needs what UC REST {@code
+   * createSchema} needs for a {@code storage_root}: {@code CREATE_MANAGED_STORAGE} (or OWNER) on
+   * the external location holding it.
+   */
+  @Test
+  @SneakyThrows
+  public void createNamespaceLocationNeedsManagedStorageOnItsExternalLocation() {
+    createCommonTestUsers();
+    setupCommonCatalogAndSchema(CAT, SCHEMA); // principal-1 owns CAT
+    IcebergRestClient p1 = icebergClientFor(PRINCIPAL_1);
+    String location = testDirectoryRoot.resolve("namespace_storage").toUri().toString();
+    // Not under any external location -> deny, even for the catalog owner.
+    assertDenied(() -> p1.createNamespace(CAT, namespaceAt("ns_located", location)));
+    createExternalLocationWithCredential("namespace_cred", "namespace_storage", location);
+    // Under an external location, but without CREATE_MANAGED_STORAGE on it -> deny.
+    assertDenied(() -> p1.createNamespace(CAT, namespaceAt("ns_located", location)));
+    grantPermissions(
+        PRINCIPAL_1,
+        SecurableType.EXTERNAL_LOCATION,
+        "namespace_storage",
+        Privileges.CREATE_MANAGED_STORAGE);
+
+    String storageRoot = NormalizedURL.from(location).toString();
+    Map<String, String> expected =
+        Map.of("location", storageRoot, "comment", "namespace comment", "purpose", "demo");
+    assertThat(p1.createNamespace(CAT, namespaceAt("ns_located", location)).properties())
+        .isEqualTo(expected);
+    assertThat(p1.loadNamespace(CAT, "ns_located").properties()).isEqualTo(expected);
+    // The location and comment are the schema's own fields, not plain properties.
+    var schema = new SchemasApi(adminApiClient).getSchema(CAT + ".ns_located", false);
+    assertThat(schema.getStorageRoot()).isEqualTo(storageRoot);
+    assertThat(schema.getStorageLocation()).startsWith(storageRoot + "/__unitystorage/schemas/");
+    assertThat(schema.getComment()).isEqualTo("namespace comment");
+    assertThat(schema.getProperties()).isEqualTo(Map.of("purpose", "demo"));
+  }
+
+  private static CreateNamespaceRequest namespaceAt(String name, String location) {
+    return CreateNamespaceRequest.builder()
+        .withNamespace(Namespace.of(name))
+        .setProperties(
+            Map.of("location", location, "comment", "namespace comment", "purpose", "demo"))
+        .build();
   }
 
   /**

@@ -63,6 +63,7 @@ import io.unitycatalog.server.service.credential.StorageLimits;
 import io.unitycatalog.server.service.iceberg.IcebergCommitLocationExtractor;
 import io.unitycatalog.server.service.iceberg.IcebergCommitTableTypeExtractor;
 import io.unitycatalog.server.service.iceberg.IcebergCreateTableTypeExtractor;
+import io.unitycatalog.server.service.iceberg.IcebergNamespaceLocationExtractor;
 import io.unitycatalog.server.service.iceberg.IcebergRenameSourceSchemaExtractor;
 import io.unitycatalog.server.service.iceberg.IcebergSchemaConverter;
 import io.unitycatalog.server.service.iceberg.IcebergStagedCreateExtractor;
@@ -131,6 +132,9 @@ public class IcebergRestCatalogService extends AuthorizedService implements Regi
   private static final Logger LOGGER = LoggerFactory.getLogger(IcebergRestCatalogService.class);
 
   private static final String PREFIX_BASE = "catalogs/";
+
+  /** The namespace property Iceberg clients send a namespace's comment in. */
+  private static final String NAMESPACE_COMMENT = "comment";
 
   /** Query-parameter spellings of a boolean, lowercased; the set Armeria itself converts. */
   private static final Set<String> BOOLEAN_SPELLINGS = Set.of("true", "false", "1", "0");
@@ -289,34 +293,62 @@ public class IcebergRestCatalogService extends AuthorizedService implements Regi
     SchemaInfo schemaInfo = schemaRepository.getSchema(schemaFullName);
     return GetNamespaceResponse.builder()
         .withNamespace(Namespace.of(namespace))
-        .setProperties(schemaInfo.getProperties())
+        .setProperties(namespaceProperties(schemaInfo))
         .build();
   }
 
+  /**
+   * Creates a schema. Like Spark's {@code CREATE NAMESPACE ... COMMENT ... LOCATION}, the {@code
+   * comment} and {@code location} properties are the schema's comment and storage root, not plain
+   * properties; a location is authorized as UC REST {@code createSchema} authorizes a {@code
+   * storage_root}.
+   */
   @Post("/v1/catalogs/{catalog}/namespaces")
   @ProducesJson
-  @AuthorizeExpression(AuthorizeExpressions.CREATE_SCHEMA)
+  @AuthorizeExpression(AuthorizeExpressions.CREATE_SCHEMA_WITH_STORAGE_ROOT)
   @AuthorizeResourceKey(METASTORE)
   public CreateNamespaceResponse createNamespace(
       @Param("catalog") @AuthorizeResourceKey(CATALOG) String catalog,
-      CreateNamespaceRequest request) {
+      @AuthorizeResourceKey(
+              value = EXTERNAL_LOCATION,
+              extractor = IcebergNamespaceLocationExtractor.class)
+          @AuthorizeKey(key = "storage_root", extractor = IcebergNamespaceLocationExtractor.class)
+          CreateNamespaceRequest request) {
     serverProperties.checkIcebergTableEnabled();
     request.validate();
     if (request.namespace().levels().length != 1) {
       throw new BadRequestException("Nested namespaces are not supported: %s", request.namespace());
     }
     String schemaName = request.namespace().level(0);
+    Map<String, String> properties = new HashMap<>(request.properties());
+    properties.remove(IcebergNamespaceLocationExtractor.LOCATION);
     CreateSchema createSchema =
-        new CreateSchema().name(schemaName).catalogName(catalog).properties(request.properties());
+        new CreateSchema()
+            .name(schemaName)
+            .catalogName(catalog)
+            .comment(properties.remove(NAMESPACE_COMMENT))
+            .storageRoot(IcebergNamespaceLocationExtractor.location(request))
+            .properties(properties);
     SchemaInfo schemaInfo = schemaRepository.createSchema(createSchema);
     CatalogInfo catalogInfo = catalogRepository.getCatalog(catalog);
     initializeHierarchicalAuthorization(schemaInfo.getSchemaId(), catalogInfo.getId());
-    Map<String, String> properties =
-        schemaInfo.getProperties() == null ? Map.of() : schemaInfo.getProperties();
     return CreateNamespaceResponse.builder()
         .withNamespace(request.namespace())
-        .setProperties(properties)
+        .setProperties(namespaceProperties(schemaInfo))
         .build();
+  }
+
+  /** A schema's properties as an Iceberg namespace's: with its comment and storage root. */
+  private static Map<String, String> namespaceProperties(SchemaInfo schemaInfo) {
+    Map<String, String> properties =
+        schemaInfo.getProperties() == null
+            ? new HashMap<>()
+            : new HashMap<>(schemaInfo.getProperties());
+    Optional.ofNullable(schemaInfo.getComment())
+        .ifPresent(comment -> properties.put(NAMESPACE_COMMENT, comment));
+    Optional.ofNullable(schemaInfo.getStorageRoot())
+        .ifPresent(root -> properties.put(IcebergNamespaceLocationExtractor.LOCATION, root));
+    return properties;
   }
 
   @Delete("/v1/catalogs/{catalog}/namespaces/{namespace}")

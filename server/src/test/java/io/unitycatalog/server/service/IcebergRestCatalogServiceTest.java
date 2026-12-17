@@ -24,6 +24,8 @@ import io.unitycatalog.server.auth.decorator.KeyMapper;
 import io.unitycatalog.server.exception.BaseException;
 import io.unitycatalog.server.exception.ErrorCode;
 import io.unitycatalog.server.exception.IcebergRestExceptionHandler;
+import io.unitycatalog.server.model.CatalogInfo;
+import io.unitycatalog.server.model.CreateSchema;
 import io.unitycatalog.server.model.DataSourceFormat;
 import io.unitycatalog.server.model.SchemaInfo;
 import io.unitycatalog.server.model.SecurableType;
@@ -46,6 +48,7 @@ import io.unitycatalog.server.utils.NormalizedURL;
 import io.unitycatalog.server.utils.ServerProperties;
 import io.unitycatalog.server.utils.TestUtils;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -66,6 +69,7 @@ import org.apache.iceberg.TableMetadataParser;
 import org.apache.iceberg.TableProperties;
 import org.apache.iceberg.UpdateRequirement;
 import org.apache.iceberg.aws.s3.S3FileIOProperties;
+import org.apache.iceberg.catalog.Namespace;
 import org.apache.iceberg.exceptions.BadRequestException;
 import org.apache.iceberg.exceptions.CommitFailedException;
 import org.apache.iceberg.exceptions.NoSuchTableException;
@@ -75,6 +79,7 @@ import org.apache.iceberg.io.FileIO;
 import org.apache.iceberg.io.OutputFile;
 import org.apache.iceberg.io.SupportsBulkOperations;
 import org.apache.iceberg.rest.Endpoint;
+import org.apache.iceberg.rest.requests.CreateNamespaceRequest;
 import org.apache.iceberg.rest.requests.CreateTableRequest;
 import org.apache.iceberg.rest.requests.ImmutableRegisterTableRequest;
 import org.apache.iceberg.rest.requests.UpdateTableRequest;
@@ -152,6 +157,55 @@ public class IcebergRestCatalogServiceTest {
   @AfterEach
   public void removeInMemoryFiles() {
     inMemoryFiles.stream().filter(IN_MEMORY::fileExists).forEach(IN_MEMORY::deleteFile);
+  }
+
+  /** Like Spark's CREATE NAMESPACE, an Iceberg location and comment are schema fields. */
+  @ParameterizedTest
+  @CsvSource(
+      nullValues = "null",
+      value = {"s3://bucket/ns, s3://bucket/ns, notes", "'', null, null"})
+  public void createNamespaceKeepsTheLocationAndCommentAsSchemaFields(
+      String location, String storageRoot, String comment) {
+    Map<String, String> properties = new HashMap<>(Map.of("purpose", "demo", "location", location));
+    Optional.ofNullable(comment).ifPresent(value -> properties.put("comment", value));
+    when(repositories.getCatalogRepository().getCatalog("cat"))
+        .thenReturn(new CatalogInfo().id(UUID.randomUUID().toString()));
+    AtomicReference<SchemaInfo> created = new AtomicReference<>();
+    when(schemaRepository.createSchema(any()))
+        .thenAnswer(
+            invocation -> {
+              CreateSchema request = invocation.getArgument(0);
+              created.set(
+                  new SchemaInfo()
+                      .schemaId(UUID.randomUUID().toString())
+                      .name(request.getName())
+                      .comment(request.getComment())
+                      .storageRoot(request.getStorageRoot())
+                      .properties(request.getProperties()));
+              return created.get();
+            });
+
+    var response =
+        service.createNamespace(
+            "cat",
+            CreateNamespaceRequest.builder()
+                .withNamespace(Namespace.of("ns"))
+                .setProperties(properties)
+                .build());
+
+    ArgumentCaptor<CreateSchema> request = ArgumentCaptor.forClass(CreateSchema.class);
+    verify(schemaRepository).createSchema(request.capture());
+    assertThat(request.getValue().getStorageRoot()).isEqualTo(storageRoot);
+    assertThat(request.getValue().getComment()).isEqualTo(comment);
+    assertThat(request.getValue().getProperties()).isEqualTo(Map.of("purpose", "demo"));
+    // An empty location is no location, so it is not echoed back.
+    Map<String, String> expected = new HashMap<>(properties);
+    if (storageRoot == null) {
+      expected.remove("location");
+    }
+    assertThat(response.properties()).isEqualTo(expected);
+    when(schemaRepository.getSchema("cat.ns")).thenReturn(created.get());
+    assertThat(service.getNamespace("cat", "ns").properties()).isEqualTo(expected);
   }
 
   @Test
