@@ -15,15 +15,23 @@ import io.unitycatalog.server.persist.dao.SchemaInfoDAO;
 import io.unitycatalog.server.persist.dao.TableInfoDAO;
 import io.unitycatalog.server.persist.dao.UuidEntity;
 import io.unitycatalog.server.utils.ValidationUtils;
+import java.sql.ResultSet;
+import java.sql.Statement;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.UUID;
 import java.util.function.BiConsumer;
+import java.util.function.IntFunction;
 import java.util.function.Supplier;
 import java.util.stream.Collectors;
 import org.hibernate.LockMode;
 import org.hibernate.Session;
+import org.hibernate.dialect.Dialect;
+import org.hibernate.dialect.H2Dialect;
+import org.hibernate.dialect.MySQLDialect;
+import org.hibernate.dialect.PostgreSQLDialect;
+import org.hibernate.engine.spi.SessionFactoryImplementor;
 import org.hibernate.query.CommonQueryContract;
 import org.hibernate.query.MutationQuery;
 import org.hibernate.query.Query;
@@ -231,6 +239,73 @@ public class RepositoryUtils {
       throw notFound.get();
     }
     session.detach(locked);
+  }
+
+  /**
+   * Runs {@code work} in the transaction open on {@code session} with each row lock wait bounded by
+   * {@code seconds}, instead of the database's own lock timeout, which by default is to wait
+   * forever on PostgreSQL and 50 seconds on MySQL. The bound ends with {@code work}: PostgreSQL's
+   * lasts to the end of the transaction, and MySQL's and H2's, which belong to the pooled
+   * connection, are set back. Other databases keep their own timeout.
+   */
+  public static <R> R withLockTimeout(Session session, int seconds, Supplier<R> work) {
+    Dialect dialect =
+        session
+            .getSessionFactory()
+            .unwrap(SessionFactoryImplementor.class)
+            .getJdbcServices()
+            .getDialect();
+    if (dialect instanceof PostgreSQLDialect) {
+      // Not set back: after a lock timeout the transaction runs no other statement.
+      execute(session, "SET LOCAL lock_timeout = '" + seconds + "s'");
+      return work.get();
+    }
+    String read;
+    IntFunction<String> set;
+    int bound;
+    if (dialect instanceof MySQLDialect) {
+      read = "SELECT @@SESSION.innodb_lock_wait_timeout";
+      set = value -> "SET SESSION innodb_lock_wait_timeout = " + value;
+      bound = seconds;
+    } else if (dialect instanceof H2Dialect) {
+      read = "CALL LOCK_TIMEOUT()";
+      set = value -> "SET LOCK_TIMEOUT " + value;
+      bound = seconds * 1000;
+    } else {
+      return work.get();
+    }
+    int previous =
+        session.doReturningWork(
+            connection -> {
+              try (Statement statement = connection.createStatement();
+                  ResultSet result = statement.executeQuery(read)) {
+                result.next();
+                return result.getInt(1);
+              }
+            });
+    execute(session, set.apply(bound));
+    R result;
+    try {
+      result = work.get();
+    } catch (RuntimeException e) {
+      try {
+        execute(session, set.apply(previous));
+      } catch (RuntimeException restoreFailure) {
+        e.addSuppressed(restoreFailure);
+      }
+      throw e;
+    }
+    execute(session, set.apply(previous));
+    return result;
+  }
+
+  private static void execute(Session session, String sql) {
+    session.doWork(
+        connection -> {
+          try (Statement statement = connection.createStatement()) {
+            statement.execute(sql);
+          }
+        });
   }
 
   /**

@@ -33,7 +33,9 @@ import org.slf4j.LoggerFactory;
 
 public class CredentialRepository {
   private static final Logger LOGGER = LoggerFactory.getLogger(CredentialRepository.class);
-  // Each attempt already waits up to the database's lock timeout.
+  // Each attempt waits this long for a row lock, not the database's lock timeout, which can be
+  // forever, so a held lock delays the startup by a few seconds at most.
+  private static final int REENCRYPT_LOCK_TIMEOUT_SECONDS = 2;
   private static final int REENCRYPT_ATTEMPTS = 3;
   private final Repositories repositories;
   private final SessionFactory sessionFactory;
@@ -273,10 +275,10 @@ public class CredentialRepository {
    * server.credential-encryption-key}, so the previous key can then be removed. A secret that does
    * not read is left as it is, for {@link #findUnreadableSecrets} to report.
    *
-   * <p>A row lock that is not acquired, such as while another server re-encrypts the same rows,
-   * retries the whole transaction. If it is still not acquired after three attempts, the secrets
-   * stay as they are, readable with the previous key, and a warning says so; a later start
-   * re-encrypts them.
+   * <p>A row lock that is not acquired within two seconds, whatever the database's own lock
+   * timeout, such as while another server re-encrypts the same rows, retries the whole transaction.
+   * If it is still not acquired after three attempts, the secrets stay as they are, readable with
+   * the previous key, and a warning says so; a later start re-encrypts them.
    *
    * @return how many secrets were encrypted again
    */
@@ -309,35 +311,39 @@ public class CredentialRepository {
   private int reencryptOutdatedSecretsOnce() {
     return TransactionManager.executeWithTransaction(
         sessionFactory,
-        session -> {
-          int count = 0;
-          for (CredentialDAO listed : listSecretCredentials(session)) {
-            if (!hasOutdatedSecret(listed)) {
-              continue;
-            }
-            // Under the row lock, so a secret another server just updated is not overwritten.
-            CredentialDAO dao =
-                RepositoryUtils.getForUpdate(session, CredentialDAO.class, listed.getId());
-            if (dao == null || !hasOutdatedSecret(dao)) {
-              continue;
-            }
-            String secret;
-            try {
-              secret = dao.getSecret(secretStore);
-            } catch (RuntimeException e) {
-              // Does not decrypt: findUnreadableSecrets reports it.
-              continue;
-            }
-            // A failure to store it again fails the startup, so the previous key is not dropped
-            // while a value still needs it.
-            dao.storeSecret(secret, secretStore);
-            count++;
-          }
-          return count;
-        },
+        session ->
+            RepositoryUtils.withLockTimeout(
+                session, REENCRYPT_LOCK_TIMEOUT_SECONDS, () -> reencryptOutdatedSecrets(session)),
         "Failed to re-encrypt stored credential values",
         /* readOnly= */ false,
         Optional.of(Connection.TRANSACTION_READ_COMMITTED));
+  }
+
+  private int reencryptOutdatedSecrets(Session session) {
+    int count = 0;
+    for (CredentialDAO listed : listSecretCredentials(session)) {
+      if (!hasOutdatedSecret(listed)) {
+        continue;
+      }
+      // Under the row lock, so a secret another server just updated is not overwritten.
+      CredentialDAO dao =
+          RepositoryUtils.getForUpdate(session, CredentialDAO.class, listed.getId());
+      if (dao == null || !hasOutdatedSecret(dao)) {
+        continue;
+      }
+      String secret;
+      try {
+        secret = dao.getSecret(secretStore);
+      } catch (RuntimeException e) {
+        // Does not decrypt: findUnreadableSecrets reports it.
+        continue;
+      }
+      // A failure to store it again fails the startup, so the previous key is not dropped
+      // while a value still needs it.
+      dao.storeSecret(secret, secretStore);
+      count++;
+    }
+    return count;
   }
 
   /**

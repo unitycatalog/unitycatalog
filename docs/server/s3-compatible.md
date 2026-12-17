@@ -64,9 +64,10 @@ still works.
 
 `server.credential-encryption-previous-keys` (`UC_SERVER_CREDENTIAL_ENCRYPTION_PREVIOUS_KEYS`) holds earlier keys,
 comma-separated. The server reads a stored secret with whichever key it was encrypted with, and at startup it
-re-encrypts every secret stored with a previous key with the current one, logging how many it re-encrypted. If
-another instance holds those rows' locks through three attempts, it logs a warning instead, leaves the secrets
-readable with the previous key, and re-encrypts them at a later start.
+re-encrypts every secret stored with a previous key with the current one, logging how many it re-encrypted. It
+waits up to two seconds for each row's lock, and tries three times. If another instance holds a lock through all
+three attempts, it logs a warning instead, leaves the secrets readable with the previous key, and re-encrypts them
+at a later start.
 
 Every instance must run a server version with `server.credential-encryption-previous-keys` before the rotation
 starts: an older version has a single key, so it cannot read secrets stored with the new one. After step 3, roll

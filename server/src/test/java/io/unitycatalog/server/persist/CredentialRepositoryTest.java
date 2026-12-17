@@ -3,6 +3,7 @@ package io.unitycatalog.server.persist;
 import static java.nio.charset.StandardCharsets.UTF_8;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.junit.jupiter.api.Assertions.assertTimeoutPreemptively;
 
 import com.linecorp.armeria.common.HttpMethod;
 import com.linecorp.armeria.common.HttpRequest;
@@ -501,15 +502,13 @@ class CredentialRepositoryTest {
             .getId());
   }
 
-  /** A repository whose transactions give up waiting for a row lock after 500 ms. */
-  private CredentialRepository repositoryWithLockTimeout(CredentialSecretStore store) {
+  /**
+   * A repository on the database's own lock timeout, which can be to wait forever: the
+   * re-encryption must bound its lock waits itself.
+   */
+  private CredentialRepository repositoryWithStore(CredentialSecretStore store) {
     return new CredentialRepository(
-        repositories,
-        testDatabase
-            .openHibernateConfigurator(testDatabase.hibernatePropertiesWithLockTimeout(500))
-            .getSessionFactory(),
-        new ServerProperties(new Properties()),
-        store);
+        repositories, testDatabase.sessionFactory(), new ServerProperties(new Properties()), store);
   }
 
   @Test
@@ -531,7 +530,7 @@ class CredentialRepositoryTest {
             return super.isOutdated(storedValue);
           }
         };
-    CredentialRepository rotated = repositoryWithLockTimeout(store);
+    CredentialRepository rotated = repositoryWithStore(store);
 
     // Another server holds the row's lock past the first attempt's lock timeout.
     int reencrypted =
@@ -556,7 +555,7 @@ class CredentialRepositoryTest {
     UUID id = createS3CompatibleWithKey(oldKey);
     Map<String, String> before = storedCredentials();
     CredentialRepository rotated =
-        repositoryWithLockTimeout(
+        repositoryWithStore(
             new EncryptedCredentialSecretStore(
                 Optional.of(Base64.getEncoder().encodeToString(new byte[32])), List.of(oldKey)));
 
@@ -564,7 +563,10 @@ class CredentialRepositoryTest {
     try (Session held = testDatabase.sessionFactory().openSession()) {
       Transaction transaction = held.beginTransaction();
       held.find(CredentialDAO.class, id, LockModeType.PESSIMISTIC_WRITE);
-      assertThat(rotated.reencryptOutdatedSecrets()).isZero();
+      // In another thread, so a lock wait that does not time out fails the test, not hangs it.
+      assertThat(
+              assertTimeoutPreemptively(Duration.ofSeconds(30), rotated::reencryptOutdatedSecrets))
+          .isZero();
       transaction.rollback();
     }
     assertThat(storedCredentials()).isEqualTo(before);

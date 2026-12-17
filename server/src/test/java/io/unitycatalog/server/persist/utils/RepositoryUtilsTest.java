@@ -15,9 +15,12 @@ import io.unitycatalog.server.exception.BaseException;
 import io.unitycatalog.server.exception.ErrorCode;
 import io.unitycatalog.server.persist.dao.CatalogInfoDAO;
 import io.unitycatalog.server.persist.dao.TableInfoDAO;
+import io.unitycatalog.server.testdatabase.SupportedDatabase;
 import io.unitycatalog.server.testdatabase.TempDatabase;
 import io.unitycatalog.server.testdatabase.TestDatabase;
+import java.sql.ResultSet;
 import java.sql.SQLException;
+import java.sql.Statement;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -27,6 +30,7 @@ import java.util.stream.Stream;
 import org.hibernate.LockMode;
 import org.hibernate.LockOptions;
 import org.hibernate.Session;
+import org.hibernate.Transaction;
 import org.hibernate.engine.spi.SharedSessionContractImplementor;
 import org.hibernate.internal.ExceptionConverterImpl;
 import org.hibernate.query.SelectionQuery;
@@ -187,6 +191,54 @@ public class RepositoryUtilsTest {
                 RepositoryUtils.lockTableForCommit(
                     session, dao, TABLE_ID, Optional.empty(), ErrorCode.COMMIT_STATE_UNKNOWN))
         .isSameAs(unexpected);
+  }
+
+  /**
+   * The bound applies during the work only: MySQL's and H2's setting belongs to the pooled
+   * connection, so a bound left on it would shorten the lock waits of later transactions.
+   */
+  @Test
+  public void withLockTimeoutDoesNotOutlastTheWork() {
+    try (Session session = testDatabase.sessionFactory().openSession()) {
+      String before = lockTimeout(session);
+      Transaction transaction = session.beginTransaction();
+      String bound =
+          switch (SupportedDatabase.selected()) {
+            case H2 -> "7000";
+            case POSTGRES_18 -> "7s";
+            case MYSQL_8 -> "7";
+          };
+      assertThat(RepositoryUtils.withLockTimeout(session, 7, () -> lockTimeout(session)))
+          .isEqualTo(bound);
+      assertThatThrownBy(
+              () ->
+                  RepositoryUtils.withLockTimeout(
+                      session,
+                      7,
+                      () -> {
+                        throw new IllegalStateException("work failed");
+                      }))
+          .hasMessage("work failed");
+      transaction.commit();
+      assertThat(lockTimeout(session)).isEqualTo(before);
+    }
+  }
+
+  private static String lockTimeout(Session session) {
+    String sql =
+        switch (SupportedDatabase.selected()) {
+          case H2 -> "CALL LOCK_TIMEOUT()";
+          case POSTGRES_18 -> "SHOW lock_timeout";
+          case MYSQL_8 -> "SELECT @@SESSION.innodb_lock_wait_timeout";
+        };
+    return session.doReturningWork(
+        connection -> {
+          try (Statement statement = connection.createStatement();
+              ResultSet result = statement.executeQuery(sql)) {
+            result.next();
+            return result.getString(1);
+          }
+        });
   }
 
   private UUID persistCatalog(String name, String comment) {
