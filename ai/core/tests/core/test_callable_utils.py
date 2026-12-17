@@ -2351,6 +2351,52 @@ def test_parameter_with_mixed_tuple_type_names_the_supported_form():
         generate_sql_function_body(func_with_mixed_tuple, "test_catalog", "test_schema")
 
 
+def test_map_key_that_can_be_none_is_rejected():
+    def func_with_optional_key(a: Dict[Optional[str], int]) -> int:
+        """
+        Function with a nullable map key.
+
+        Args:
+            a: The map.
+        """
+        return len(a)
+
+    def func_with_union_key(a: Dict[str | None, int]) -> int:
+        """
+        Function with a map key written as a union.
+
+        Args:
+            a: The map.
+        """
+        return len(a)
+
+    for func in (func_with_optional_key, func_with_union_key):
+        with pytest.raises(ValueError, match="MAP keys cannot be NULL"):
+            generate_sql_function_body(func, "test_catalog", "test_schema")
+
+
+def test_map_with_nullable_value_and_nested_optional_elements():
+    def func_with_nested_optionals(
+        a: Dict[str, Optional[int]], b: Dict[str, List[Optional[int]]]
+    ) -> Optional[List[Optional[int]]]:
+        """
+        Function with nullable map values and nested optional elements.
+
+        Args:
+            a: The counts, some missing.
+            b: The lists, some missing.
+        """
+        return None
+
+    sql_body = generate_sql_function_body(func_with_nested_optionals, "test_catalog", "test_schema")
+    assert sql_body.strip().splitlines()[0] == (
+        "CREATE FUNCTION `test_catalog`.`test_schema`.`func_with_nested_optionals`("
+        "a MAP<STRING, LONG> COMMENT 'The counts, some missing.', "
+        "b MAP<STRING, ARRAY<LONG>> COMMENT 'The lists, some missing.')"
+    )
+    assert sql_body.strip().splitlines()[1] == "RETURNS ARRAY<LONG>"
+
+
 # ---------------------------
 # Tests for Forbidden Parameters
 # ---------------------------

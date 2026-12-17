@@ -263,6 +263,8 @@ def python_type_to_sql_type(py_type: Any) -> str:
             raise ValueError(f"Unsupported Python type: typing.Dict requires key and value types.")
 
         key_type, value_type = get_args(py_type)
+        if get_origin(key_type) in (Union, UnionType) and type(None) in get_args(key_type):
+            raise ValueError(f"Unsupported Python type: {py_type}. MAP keys cannot be NULL.")
         key_sql_type = python_type_to_sql_type(key_type)
         value_sql_type = python_type_to_sql_type(value_type)
         return f"MAP<{key_sql_type}, {value_sql_type}>"
