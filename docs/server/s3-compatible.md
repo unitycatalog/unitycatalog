@@ -43,10 +43,9 @@ long as `s3_compatible_access_key` credentials exist. Each stored secret is chec
 encrypted with, so with a different or lost key the server cannot read the secrets it stored and fails with
 `Cannot read the stored value of storage credential ...`; to change the key, rotate it as below. A credential whose
 key is lost can be updated with its key pair again, which stores its secret with the current key. The update
-replaces the credential's whole
-`s3_compatible_access_key` object rather than merging into it, so repeat `--s3_role_arn` if the credential has
-one, and `--s3_sts_endpoint` if it has one; a credential without a role must be updated without `--s3_role_arn`,
-or it starts using STS:
+replaces the credential's whole `s3_compatible_access_key` object rather than merging into it, so repeat
+`--s3_role_arn` if the credential has one, and `--s3_sts_endpoint` if it has one; a credential without a role must
+be updated without `--s3_role_arn`, or it starts using STS:
 
 ```sh
 bin/uc credential update \
@@ -65,21 +64,29 @@ still works.
 
 `server.credential-encryption-previous-keys` (`UC_SERVER_CREDENTIAL_ENCRYPTION_PREVIOUS_KEYS`) holds earlier keys,
 comma-separated. The server reads a stored secret with whichever key it was encrypted with, and at startup it
-re-encrypts every secret stored with a previous key with the current one, logging how many it re-encrypted. To
-rotate:
+re-encrypts every secret stored with a previous key with the current one, logging how many it re-encrypted. If
+another instance holds those rows' locks through three attempts, it logs a warning instead, leaves the secrets
+readable with the previous key, and re-encrypts them at a later start.
+
+Every instance must run a server version with `server.credential-encryption-previous-keys` before the rotation
+starts: an older version has a single key, so it cannot read secrets stored with the new one. To roll back to an
+older version after step 3, give it the new key as `UC_SERVER_CREDENTIAL_ENCRYPTION_KEY`. The Helm chart does not
+yet pass `UC_SERVER_CREDENTIAL_ENCRYPTION_PREVIOUS_KEYS`, so a chart deployment cannot follow these steps as
+written. Keep every previous key that a stored secret may still use: the commands below add to the list rather
+than replace it. To rotate:
 
 1. Generate a new key: `(umask 077; openssl rand -base64 32 > uc-credential-encryption.new.key)`.
 2. If more than one server instance shares the database, first add the new key to the previous keys on every
    instance and restart them all, so each one can read secrets stored with it:
 
     ```sh
-    export UC_SERVER_CREDENTIAL_ENCRYPTION_PREVIOUS_KEYS="$(cat uc-credential-encryption.new.key)"
+    export UC_SERVER_CREDENTIAL_ENCRYPTION_PREVIOUS_KEYS="$(cat uc-credential-encryption.new.key),${UC_SERVER_CREDENTIAL_ENCRYPTION_PREVIOUS_KEYS}"
     ```
 
 3. On every instance, make the new key current and move the old key into the previous keys, then restart them:
 
     ```sh
-    export UC_SERVER_CREDENTIAL_ENCRYPTION_PREVIOUS_KEYS="$(cat uc-credential-encryption.key)"
+    export UC_SERVER_CREDENTIAL_ENCRYPTION_PREVIOUS_KEYS="$(cat uc-credential-encryption.key),${UC_SERVER_CREDENTIAL_ENCRYPTION_PREVIOUS_KEYS}"
     export UC_SERVER_CREDENTIAL_ENCRYPTION_KEY="$(cat uc-credential-encryption.new.key)"
     ```
 
@@ -87,7 +94,7 @@ rotate:
    cannot read them until it restarts too.
 4. Once no instance runs with the old key as its current key, restart any one instance again with the same two
    variables. An instance still on the old key may have stored a secret with it during the rollout; this restart
-   re-encrypts it.
+   re-encrypts it. If it logs that it could not lock the stored values, restart it again.
 5. Remove the old key from `UC_SERVER_CREDENTIAL_ENCRYPTION_PREVIOUS_KEYS`, restart every instance, and check that
    none logs an unreadable secret.
 6. Make the new key the one the next rotation starts from. Archive the old key under a name of its own, and keep it
