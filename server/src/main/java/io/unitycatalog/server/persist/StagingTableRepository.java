@@ -3,9 +3,11 @@ package io.unitycatalog.server.persist;
 import io.unitycatalog.server.exception.BaseException;
 import io.unitycatalog.server.exception.ErrorCode;
 import io.unitycatalog.server.model.CreateStagingTable;
+import io.unitycatalog.server.model.SecurableType;
 import io.unitycatalog.server.model.StagingTableInfo;
 import io.unitycatalog.server.persist.dao.StagingTableDAO;
 import io.unitycatalog.server.persist.dao.TableInfoDAO;
+import io.unitycatalog.server.persist.model.DeletedResource;
 import io.unitycatalog.server.persist.utils.ExternalLocationUtils;
 import io.unitycatalog.server.persist.utils.RepositoryUtils;
 import io.unitycatalog.server.persist.utils.TransactionManager;
@@ -16,7 +18,9 @@ import io.unitycatalog.server.utils.NormalizedURL;
 import io.unitycatalog.server.utils.ServerProperties;
 import io.unitycatalog.server.utils.ValidationUtils;
 import java.sql.Connection;
+import java.util.ArrayList;
 import java.util.Date;
+import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.UUID;
@@ -291,6 +295,53 @@ public class StagingTableRepository {
               + " was created for a different catalog, schema or table name. Create the managed"
               + " table with the catalog, schema and name used to stage it.");
     }
+  }
+
+  /**
+   * Deletes the staging tables of a schema in the schema delete transaction. An uncommitted staging
+   * table's location gets a storage cleanup task, since the client may have written files there,
+   * and its id is returned so its grants are removed. A committed staging table only loses its row;
+   * its table (same id) is handled by whichever schema contains it.
+   *
+   * @param session the Hibernate session of the schema delete
+   * @param schemaId the id of the schema being deleted
+   * @return the uncommitted staging tables, as tables of the schema
+   */
+  List<DeletedResource> deleteStagingTables(Session session, UUID schemaId) {
+    List<DeletedResource> deleted = new ArrayList<>();
+    // schema_id has no index, so the rows are found without a lock and then locked by id, in id
+    // order.
+    List<UUID> ids =
+        session
+            .createSelectionQuery(
+                "SELECT id FROM StagingTableDAO WHERE schemaId = :schemaId ORDER BY id", UUID.class)
+            .setParameter("schemaId", schemaId)
+            .list();
+    for (UUID id : ids) {
+      // The schema lock, which createTable also takes before committing, orders this delete with
+      // a commit. The row lock and the stageCommitted re-check are a backstop for a commit path
+      // that skips the schema lock: a committed row keeps its grants and files.
+      StagingTableDAO stagingTableDAO =
+          RepositoryUtils.getForUpdate(session, StagingTableDAO.class, id);
+      if (stagingTableDAO == null) {
+        continue;
+      }
+      if (!stagingTableDAO.isStageCommitted()) {
+        repositories
+            .getStorageCleanupTaskRepository()
+            .create(
+                session,
+                ManagedResourceType.STAGING_TABLE,
+                stagingTableDAO.getId(),
+                stagingTableDAO.getName(),
+                stagingTableDAO.getStagingLocation());
+        deleted.add(
+            new DeletedResource(
+                SecurableType.TABLE, stagingTableDAO.getId().toString(), schemaId.toString()));
+      }
+      session.remove(stagingTableDAO);
+    }
+    return deleted;
   }
 
   /**
