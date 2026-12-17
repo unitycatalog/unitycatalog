@@ -327,9 +327,12 @@ public class SchemaRepository {
 
   public SchemaInfo updateSchema(
       String fullName, UpdateSchema updateSchema, Runnable beforeCommit) {
-    if (updateSchema.getNewName() != null) {
-      ValidationUtils.validateSqlObjectName(updateSchema.getNewName());
+    String newName = updateSchema.getNewName();
+    if (newName != null) {
+      ValidationUtils.validateSqlObjectName(newName);
     }
+    CatalogAndSchemaNames names = splitSchemaFullName(fullName);
+    boolean isRename = ValidationUtils.isRename(names.schemaName(), newName);
     String callerId = IdentityUtils.findPrincipalEmailAddress();
 
     return TransactionManager.executeWithTransaction(
@@ -342,13 +345,12 @@ public class SchemaRepository {
                     .getOwnershipRepository()
                     .updateOwner(session, schemaInfoDAO, updateSchema.getOwner(), beforeCommit));
           }
-          if (updateSchema.getNewName() != null) {
-            String catalogName = splitSchemaFullName(fullName).catalogName();
-            validateSchemaNotExistInCatalog(session, catalogName, updateSchema.getNewName());
+          if (isRename) {
+            validateSchemaNotExistInCatalog(session, names.catalogName(), newName);
           }
           if (updateSchema.getComment() == null
               && updateSchema.getOwner() == null
-              && updateSchema.getNewName() == null
+              && !isRename
               && (updateSchema.getProperties() == null || updateSchema.getProperties().isEmpty())) {
             return convertFromDAO(session, schemaInfoDAO, fullName);
           }
@@ -356,8 +358,8 @@ public class SchemaRepository {
           if (updateSchema.getComment() != null) {
             schemaInfoDAO.setComment(updateSchema.getComment());
           }
-          if (updateSchema.getNewName() != null) {
-            schemaInfoDAO.setName(updateSchema.getNewName());
+          if (isRename) {
+            schemaInfoDAO.setName(newName);
           }
           if (updateSchema.getProperties() != null && !updateSchema.getProperties().isEmpty()) {
             PropertyRepository.findProperties(session, schemaInfoDAO.getId(), Constants.SCHEMA)

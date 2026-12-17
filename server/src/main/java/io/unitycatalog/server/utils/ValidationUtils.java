@@ -151,4 +151,13 @@ public class ValidationUtils {
     }
     return parts;
   }
+
+  /**
+   * Returns whether an update renames the object: {@code requested} is set and differs from {@code
+   * current}. A rename to the current name changes nothing, as for tables, so it is not checked for
+   * a conflict with an existing object.
+   */
+  public static boolean isRename(String current, String requested) {
+    return requested != null && !requested.equals(current);
+  }
 }
