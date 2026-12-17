@@ -293,10 +293,12 @@ async def run_in_sandbox_async(
         return False, TIMEOUT_ERROR_MESSAGE
     finally:
         # Still alive only after a cancellation or another error, including one while waiting
-        # for a terminated process to exit. It dies promptly after SIGKILL, so join() is short.
+        # for a terminated process to exit. The join is bounded because it runs on the event
+        # loop: a child stuck in uninterruptible I/O is reaped later by a thread still waiting
+        # on it, or by multiprocessing's cleanup of finished children.
         if p.is_alive():
             p.kill()
-            p.join()
+            p.join(timeout=1)
 
 
 def run_in_sandbox(func: Callable[..., Any], params: dict[str, Any]) -> tuple[bool, Any]:
