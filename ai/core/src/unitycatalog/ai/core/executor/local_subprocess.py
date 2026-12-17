@@ -119,7 +119,8 @@ def main():
     limit_resources()
     result_path = sys.argv[2]
     try:
-        params = cloudpickle.loads(base64.b64decode(sys.argv[1]))
+        with open(sys.argv[1], "rb") as f:
+            params = cloudpickle.loads(f.read())
         result = getattr(function_module, {function_name!r})(**params)
         if asyncio.iscoroutine(result):
             result = asyncio.run(result)
@@ -211,8 +212,8 @@ def run_in_sandbox_subprocess(function_source: str, params: dict[str, Any]) -> t
     """
     Executes a Python source in a sandboxed subprocess.
 
-    The parameters are serialized via cloudpickle and passed to a temporary runner
-    script that applies resource limits and executes the function.
+    The parameters are serialized via cloudpickle to a temporary file that a temporary runner
+    script reads; the runner applies resource limits and executes the function.
     The runner writes a JSON message indicating success or error to a temporary result file,
     so output that the function writes to stdout does not change the result. The return value
     travels in that message pickled, so it keeps its Python type, such as `datetime.date`,
@@ -228,9 +229,6 @@ def run_in_sandbox_subprocess(function_source: str, params: dict[str, Any]) -> t
     """
     timeout = EXECUTOR_TIMEOUT.get()
 
-    pickled_params = cloudpickle.dumps(params)
-    b64_params = base64.b64encode(pickled_params).decode("utf-8")
-
     cpu_time_limit = EXECUTOR_MAX_CPU_TIME_LIMIT.get()
     memory_limit = EXECUTOR_MAX_MEMORY_LIMIT.get()
 
@@ -241,6 +239,12 @@ def run_in_sandbox_subprocess(function_source: str, params: dict[str, Any]) -> t
     os.close(result_fd)
     temp_paths = [result_path]
     try:
+        # The parameters go through a file: on the command line, a few tens of KB of arguments
+        # exceed the length limit of Windows and Linux.
+        params_fd, params_path = tempfile.mkstemp(suffix=".pkl")
+        temp_paths.append(params_path)
+        with os.fdopen(params_fd, "wb") as f:
+            f.write(cloudpickle.dumps(params))
         function_path = _write_temp_script(_function_file_source(function_source), temp_paths)
         script_path = _write_temp_script(
             _generate_runner_script(
@@ -252,7 +256,7 @@ def run_in_sandbox_subprocess(function_source: str, params: dict[str, Any]) -> t
             temp_paths,
         )
         proc = subprocess.run(
-            [sys.executable, script_path, b64_params, result_path],
+            [sys.executable, script_path, params_path, result_path],
             capture_output=True,
             text=True,
             errors="replace",
