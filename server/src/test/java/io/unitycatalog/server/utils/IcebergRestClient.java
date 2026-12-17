@@ -111,11 +111,9 @@ public class IcebergRestClient {
         get(tablePath(catalog, namespace, table) + "/credentials"), LoadCredentialsResponse.class);
   }
 
-  public LoadCredentialsResponse loadStagingTableCredentials(String stagingTableId)
-      throws ApiException {
-    return parse(
-        get("/v1/staging-tables/" + stagingTableId + "/credentials"),
-        LoadCredentialsResponse.class);
+  /** Calls a refresh endpoint from a table's config, which is relative to the catalog URI. */
+  public LoadCredentialsResponse refreshCredentials(String endpoint) throws ApiException {
+    return parse(get("/" + endpoint), LoadCredentialsResponse.class);
   }
 
   public ListTablesResponse listTables(String catalog, String namespace) throws ApiException {

@@ -469,13 +469,28 @@ public class IcebergRestCatalogService extends AuthorizedService implements Regi
   }
 
   /**
-   * Renews the credentials of a staged managed create, whose table is not registered until the
-   * create commits. Only the staging table's owner may call it, as with the Delta API's staging
-   * credentials, and the credentials are always READ_WRITE so the transaction can write its data.
+   * Renews access to the staged location of a managed staged create, whose table is not registered
+   * until the create commits. Only the staging table's owner may call it, with the same catalog and
+   * schema usage checks as {@code loadCredentials}, and the access is always READ_WRITE so the
+   * transaction can write.
+   *
+   * <p>This route is a Unity Catalog extension outside the Iceberg REST spec and is not listed in
+   * the advertised {@code endpoints}. The server hands it to the client only as the refresh
+   * endpoint in the stage-create response config ({@code client.refresh-credentials-endpoint},
+   * {@code adls.refresh-credentials-endpoint} or {@code gcs.oauth2.refresh-credentials-endpoint});
+   * clients should not construct or call it on their own.
+   *
+   * @param tableId the staging table's ID, as carried in the handed-out endpoint
+   * @return the access configuration for the staged location
    */
   @Get("/v1/staging-tables/{table_id}/credentials")
   @ProducesJson
-  @AuthorizeExpression("#authorize(#principal, #table, OWNER)")
+  @AuthorizeExpression(
+      """
+      #authorizeAny(#principal, #catalog, OWNER, USE_CATALOG) &&
+      #authorizeAny(#principal, #schema, OWNER, USE_SCHEMA) &&
+      #authorize(#principal, #table, OWNER)
+      """)
   public LoadCredentialsResponse loadStagingTableCredentials(
       @Param("table_id") @AuthorizeResourceKey(TABLE) String tableId) {
     NormalizedURL stagingLocation =
