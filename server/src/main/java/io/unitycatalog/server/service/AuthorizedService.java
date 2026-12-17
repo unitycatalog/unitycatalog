@@ -20,17 +20,30 @@ import java.util.List;
 import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.locks.Lock;
+import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.Function;
 import java.util.function.UnaryOperator;
 import lombok.SneakyThrows;
+import org.hibernate.SessionFactory;
+import org.hibernate.dialect.H2Dialect;
+import org.hibernate.engine.spi.SessionFactoryImplementor;
 
 /**
  * Abstract service class that provides common authorization functionality for all Unity Catalog
  * services.
  */
 public abstract class AuthorizedService {
+  // H2 2.2.224 can answer a query that is run again with the result of a run that overlapped a
+  // commit, without that commit. The authorizer's reload is the same query every time, so the
+  // reload after an ownership change could miss that change when another reload ran while it
+  // committed. On H2 an ownership change therefore holds this lock from before its transaction to
+  // the end of the reload. It is one lock for all services, which reload the same policy.
+  private static final Lock H2_OWNER_CHANGE_LOCK = new ReentrantLock();
+
   protected final UnityCatalogAuthorizer authorizer;
   protected final UserRepository userRepository;
+  private final SessionFactory sessionFactory;
   protected final KeyMapper keyMapper;
   protected final ServerProperties serverProperties;
   private final MetastoreRepository metastoreRepository;
@@ -43,6 +56,7 @@ public abstract class AuthorizedService {
       ServerProperties serverProperties) {
     this.authorizer = authorizer;
     this.userRepository = repositories.getUserRepository();
+    this.sessionFactory = repositories.getSessionFactory();
     this.keyMapper = repositories.getKeyMapper();
     this.serverProperties = serverProperties;
     this.metastoreRepository = repositories.getMetastoreRepository();
@@ -79,17 +93,11 @@ public abstract class AuthorizedService {
     }
   }
 
-  /** Reloads after a commit attempt, including an uncertain commit or failed session cleanup. */
-  protected <T> T updateWithOwnerReload(String newOwner, Function<Runnable, T> update) {
-    return updateWithOwnerReload(newOwner, update, authorizer::reloadAuthorizations);
-  }
-
   /**
-   * {@link #updateWithOwnerReload(String, Function)} with {@code reload} in place of the reload of
-   * the whole policy, for an update that changes the owner of one resource it can name.
+   * Reloads after a commit attempt, including an uncertain commit or failed session cleanup. On H2,
+   * updates that set an owner run one at a time.
    */
-  protected <T> T updateWithOwnerReload(
-      String newOwner, Function<Runnable, T> update, Runnable reload) {
+  protected <T> T updateWithOwnerReload(String newOwner, Function<Runnable, T> update) {
     if (newOwner == null) {
       return update.apply(() -> {});
     }
@@ -98,6 +106,28 @@ public abstract class AuthorizedService {
     }
     // Reject invalid recipients before entering the reload-on-cleanup-failure path.
     userRepository.getUserByEmail(newOwner);
+    if (!reloadCanMissOwnerChange()) {
+      return updateAndReload(update);
+    }
+    // Taken before the transaction, not at its commit: an update waiting there would hold its row
+    // locks, and a revoke waiting for one of those rows holds the authorizer's lock, which the
+    // reload of the update that has this lock needs.
+    H2_OWNER_CHANGE_LOCK.lock();
+    try {
+      return updateAndReload(update);
+    } finally {
+      H2_OWNER_CHANGE_LOCK.unlock();
+    }
+  }
+
+  /** Whether the policy is reloaded from H2, where the reload can miss an ownership change. */
+  private boolean reloadCanMissOwnerChange() {
+    return serverProperties.isAuthorizationEnabled()
+        && sessionFactory.unwrap(SessionFactoryImplementor.class).getJdbcServices().getDialect()
+            instanceof H2Dialect;
+  }
+
+  private <T> T updateAndReload(Function<Runnable, T> update) {
     AtomicBoolean commitAttempted = new AtomicBoolean();
     Throwable updateError = null;
     try {
@@ -108,7 +138,7 @@ public abstract class AuthorizedService {
     } finally {
       if (commitAttempted.get()) {
         try {
-          reload.run();
+          authorizer.reloadAuthorizations();
         } catch (RuntimeException | Error reloadError) {
           if (updateError == null) {
             throw reloadError;

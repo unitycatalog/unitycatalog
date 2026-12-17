@@ -59,12 +59,14 @@ import io.unitycatalog.server.utils.Constants;
 import io.unitycatalog.server.utils.ServerProperties;
 import io.unitycatalog.server.utils.ServerProperties.Property;
 import java.time.Duration;
+import java.util.ArrayList;
 import java.util.Date;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Properties;
 import java.util.UUID;
+import java.util.concurrent.Callable;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -849,6 +851,53 @@ public class OwnershipRepositoryTest {
     assertThat(authorizer.listAuthorizations(firstId, tableId)).contains(Privileges.OWNER);
     assertThat(authorizer.listAuthorizations(secondId, tableId)).doesNotContain(Privileges.OWNER);
     assertThat(CapturingAuditSink.RECORDS).isEmpty();
+  }
+
+  /**
+   * The reload after an ownership change loads that change, also when another ownership change
+   * commits or reloads at the same time. On H2 2.2.224 a query that is run again can get the result
+   * of a run that overlapped a commit, without that commit, and every reload of the policy is the
+   * same query.
+   */
+  @Test
+  void ownershipChangesAtTheSameTimeAreAllReloaded() throws Exception {
+    CatalogService service = new CatalogService(authorizer, repositories, properties);
+    Map<String, UUID> catalogs =
+        Map.of(
+            CATALOG,
+            resourceId,
+            "occupied",
+            UUID.fromString(repositories.getCatalogRepository().getCatalog("occupied").getId()));
+    List<Callable<Void>> requests = new ArrayList<>();
+    catalogs.forEach(
+        (name, id) ->
+            requests.add(
+                () -> {
+                  try (SafeCloseable context =
+                      ServiceRequestContext.of(HttpRequest.of(HttpMethod.PATCH, "/")).push()) {
+                    for (int change = 0; change < 500; change++) {
+                      boolean toSecond = change % 2 == 0;
+                      service.updateCatalog(
+                          name, new UpdateCatalog().owner(toSecond ? SECOND_OWNER : THIRD_OWNER));
+                      for (UUID user : List.of(secondId, thirdId)) {
+                        assertThat(
+                                authorizer.authorize(
+                                    user, SecurableType.CATALOG, id, Privileges.OWNER))
+                            .as("%s after change %s", name, change)
+                            .isEqualTo(user.equals(toSecond ? secondId : thirdId));
+                      }
+                    }
+                  }
+                  return null;
+                }));
+    ExecutorService executor = Executors.newFixedThreadPool(requests.size());
+    try {
+      for (Future<Void> request : executor.invokeAll(requests)) {
+        request.get();
+      }
+    } finally {
+      executor.shutdownNow();
+    }
   }
 
   @Test

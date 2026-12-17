@@ -46,15 +46,10 @@ import java.sql.Connection;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
-import java.util.Objects;
 import java.util.Optional;
 import java.util.UUID;
-import java.util.concurrent.atomic.AtomicReference;
-import java.util.concurrent.locks.Lock;
-import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.Function;
 import java.util.function.Supplier;
-import java.util.stream.Stream;
 import org.hibernate.Session;
 
 /**
@@ -86,12 +81,6 @@ public final class OpenSharingProviderService extends AuthorizedService
   private final MetastoreRepository metastore;
   private final OwnershipRepository ownership;
   private final HibernateTransactions transactions;
-
-  // The lock of a share or recipient, found by the object's name. A transfer runs under it, and so
-  // does every load of the object's owner into the live policy, so that no load runs while a
-  // transfer of the object commits. Two names may have one lock, and then just wait for each other.
-  private final Lock[] ownerLocks =
-      Stream.generate(ReentrantLock::new).limit(64).toArray(Lock[]::new);
   private final OpenSharingExceptionHandler exceptionHandler = new OpenSharingExceptionHandler();
 
   OpenSharingProviderService(
@@ -132,13 +121,7 @@ public final class OpenSharingProviderService extends AuthorizedService
             });
     // The owner is loaded once the create transaction has committed, as the authorizer reads
     // committed grants.
-    Lock ownerLock = ownerLock(ShareEntity.class, created.name());
-    ownerLock.lock();
-    try {
-      initializeBasicAuthorization(created.id());
-    } finally {
-      ownerLock.unlock();
-    }
+    initializeBasicAuthorization(created.id());
     return created;
   }
 
@@ -270,16 +253,9 @@ public final class OpenSharingProviderService extends AuthorizedService
 
   /**
    * Runs OpenSharing's transfer and moves the OWNER record in UC's authorizer to the new owner in
-   * one transaction, then loads that record into the live policy. The transaction starts by locking
-   * the object's row, so transfers of one object take turns, and each replaces whichever owner the
-   * one before it left, on both sides.
-   *
-   * <p>The policy is not reloaded as a whole, as it is after UC's own owner changes. On H2 2.2.224
-   * a query that is run again can get the result of a run that overlapped a commit, without that
-   * commit. The reload of the whole policy is the same query after every owner change, so it could
-   * miss this transfer when another owner change reloaded while this one committed. The load of one
-   * object's owner can only be misled by a load for the same object, and {@link #ownerLock} keeps
-   * those apart from the object's transfers.
+   * one transaction, then reloads the authorizer, as UC's own owner changes do. The transaction
+   * starts by locking the object's row, so transfers of one object take turns, and each replaces
+   * whichever owner the one before it left, on both sides.
    *
    * @param entity OpenSharing's entity of the object
    * @param name the object's name
@@ -288,41 +264,27 @@ public final class OpenSharingProviderService extends AuthorizedService
    */
   private <T> T transferOwnership(
       User newOwner, Class<?> entity, String name, Supplier<T> transfer, Function<T, String> id) {
-    Lock ownerLock = ownerLock(entity, name);
-    ownerLock.lock();
-    try {
-      AtomicReference<UUID> object = new AtomicReference<>();
-      return updateWithOwnerReload(
-          newOwner.getEmail(),
-          commitAttempted ->
-              // UC's owner changes run at READ COMMITTED, where replacing the OWNER grants takes no
-              // gap locks on MySQL.
-              transactions.inTransaction(
-                  false,
-                  Connection.TRANSACTION_READ_COMMITTED,
-                  em -> {
-                    // OpenSharing reads the object before it locks the row. In one transaction it
-                    // would keep that read through the wait for the lock, and not write a new owner
-                    // that equals the owner it read, while the OWNER record here still moved.
-                    lock(em, entity, name);
-                    T transferred = transfer.get();
-                    object.set(UUID.fromString(id.apply(transferred)));
-                    ownership.updateOwner(
-                        em.unwrap(Session.class),
-                        object.get(),
-                        newOwner.getEmail(),
-                        commitAttempted);
-                    return transferred;
-                  }),
-          () -> authorizer.loadOwner(object.get()));
-    } finally {
-      ownerLock.unlock();
-    }
-  }
-
-  private Lock ownerLock(Class<?> entity, String name) {
-    return ownerLocks[
-        Math.floorMod(Objects.hash(entity, ObjectNames.normalize(name)), ownerLocks.length)];
+    return updateWithOwnerReload(
+        newOwner.getEmail(),
+        commitAttempted ->
+            // UC's owner changes run at READ COMMITTED, where replacing the OWNER grants takes no
+            // gap locks on MySQL.
+            transactions.inTransaction(
+                false,
+                Connection.TRANSACTION_READ_COMMITTED,
+                em -> {
+                  // OpenSharing reads the object before it locks the row. In one transaction it
+                  // would keep that read through the wait for the lock, and not write a new owner
+                  // that equals the owner it read, while the OWNER record here still moved.
+                  lock(em, entity, name);
+                  T transferred = transfer.get();
+                  ownership.updateOwner(
+                      em.unwrap(Session.class),
+                      UUID.fromString(id.apply(transferred)),
+                      newOwner.getEmail(),
+                      commitAttempted);
+                  return transferred;
+                }));
   }
 
   /** Locks the row of the object called {@code name}, when there is one, as OpenSharing does. */

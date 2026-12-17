@@ -13,11 +13,8 @@ import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 
 import com.zaxxer.hikari.HikariDataSource;
-import io.unitycatalog.server.exception.BaseException;
-import io.unitycatalog.server.exception.ErrorCode;
 import io.unitycatalog.server.persist.model.Privileges;
 import io.unitycatalog.server.persist.utils.HibernateConfigurator;
-import io.unitycatalog.server.persist.utils.TransactionManager;
 import io.unitycatalog.server.testdatabase.TempDatabase;
 import io.unitycatalog.server.testdatabase.TestDatabase;
 import io.unitycatalog.server.utils.ServerProperties;
@@ -30,14 +27,12 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
-import java.util.Optional;
 import java.util.Properties;
 import java.util.UUID;
 import java.util.concurrent.Callable;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
-import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import org.apache.logging.log4j.Level;
@@ -354,120 +349,6 @@ public class JCasbinAuthorizerTest {
                     .setParameter("resource", resource.toString())
                     .getResultList());
     assertThat(storedPrivileges).containsExactlyInAnyOrder("OWNER", "SELECT");
-  }
-
-  /** After an ownership change, the load replaces the owner the live policy still names. */
-  @Test
-  void loadOwnerReplacesTheOwnerInTheLivePolicy() {
-    UUID resource = UUID.randomUUID();
-    UUID previousOwner = UUID.randomUUID();
-    UUID currentOwner = UUID.randomUUID();
-    SessionFactory sessionFactory = hibernateConfigurator.getSessionFactory();
-    sessionFactory.inTransaction(
-        session -> JCasbinAuthorizer.replaceOwner(session, resource, previousOwner));
-    authenticator.loadOwner(resource);
-    authenticator.grantAuthorization(previousOwner, resource, Privileges.SELECT);
-    assertThat(authenticator.listAuthorizations(previousOwner, resource))
-        .containsExactlyInAnyOrder(Privileges.OWNER, Privileges.SELECT);
-    sessionFactory.inTransaction(
-        session -> JCasbinAuthorizer.replaceOwner(session, resource, currentOwner));
-    List<Long> storedIds = storedPolicyIds();
-
-    authenticator.loadOwner(resource);
-
-    assertThat(authenticator.listAuthorizations(currentOwner, resource))
-        .containsExactly(Privileges.OWNER);
-    // The previous owner keeps what it was granted besides.
-    assertThat(authenticator.listAuthorizations(previousOwner, resource))
-        .containsExactly(Privileges.SELECT);
-    // The load writes nothing.
-    assertThat(storedPolicyIds()).containsExactlyElementsOf(storedIds);
-  }
-
-  /** A failed read of the saved owner leaves the resource without an owner, not with the last. */
-  @Test
-  void loadOwnerLeavesNoOwnerWhenTheSavedOneCannotBeRead() {
-    UUID resource = UUID.randomUUID();
-    UUID previousOwner = UUID.randomUUID();
-    UUID currentOwner = UUID.randomUUID();
-    SessionFactory sessionFactory = hibernateConfigurator.getSessionFactory();
-    sessionFactory.inTransaction(
-        session -> JCasbinAuthorizer.replaceOwner(session, resource, previousOwner));
-    authenticator.loadOwner(resource);
-    sessionFactory.inTransaction(
-        session -> JCasbinAuthorizer.replaceOwner(session, resource, currentOwner));
-    sessionFactory.inTransaction(
-        session ->
-            session
-                .createNativeMutationQuery("ALTER TABLE casbin_rule RENAME TO unavailable_policy")
-                .executeUpdate());
-    try {
-      assertThatThrownBy(() -> authenticator.loadOwner(resource))
-          .isInstanceOfSatisfying(
-              BaseException.class,
-              exception -> assertThat(exception.getErrorCode()).isEqualTo(ErrorCode.UNAVAILABLE));
-
-      assertThat(authenticator.authorize(previousOwner, SCHEMA, resource, Privileges.OWNER))
-          .isFalse();
-    } finally {
-      sessionFactory.inTransaction(
-          session ->
-              session
-                  .createNativeMutationQuery("ALTER TABLE unavailable_policy RENAME TO casbin_rule")
-                  .executeUpdate());
-    }
-    // The reload that the failure asks for loads the saved owner.
-    assertThat(authenticator.refreshAuthorizations(System.nanoTime())).isTrue();
-    assertThat(authenticator.listAuthorizations(resource))
-        .isEqualTo(Map.of(currentOwner, List.of(Privileges.OWNER)));
-  }
-
-  /**
-   * The owner loaded after an ownership change is the new owner, also while the owners of other
-   * resources change. On H2 2.2.224 a query that is run again can get the result of a run that
-   * overlapped a commit, without that commit, and a reload of the whole policy is the same query
-   * after every change.
-   */
-  @Test
-  void loadOwnerIsNotMisledByOwnershipChangesOfOtherResources() throws Exception {
-    SessionFactory sessionFactory = hibernateConfigurator.getSessionFactory();
-    Callable<Void> ownerChanges =
-        () -> {
-          UUID resource = UUID.randomUUID();
-          for (int change = 0; change < 500; change++) {
-            UUID owner = UUID.randomUUID();
-            // At READ COMMITTED, as ownership changes run, MySQL takes no gap locks here.
-            TransactionManager.executeWithTransaction(
-                sessionFactory,
-                session -> JCasbinAuthorizer.replaceOwner(session, resource, owner),
-                "Failed to change the owner",
-                /* readOnly= */ false,
-                Optional.of(Connection.TRANSACTION_READ_COMMITTED));
-            authenticator.loadOwner(resource);
-            assertThat(authenticator.listAuthorizations(resource))
-                .as("change %s", change)
-                .isEqualTo(Map.of(owner, List.of(Privileges.OWNER)));
-          }
-          return null;
-        };
-    ExecutorService requests = Executors.newFixedThreadPool(2);
-    try {
-      for (Future<Void> request : requests.invokeAll(List.of(ownerChanges, ownerChanges))) {
-        request.get();
-      }
-    } finally {
-      requests.shutdownNow();
-    }
-  }
-
-  private List<Long> storedPolicyIds() {
-    return hibernateConfigurator
-        .getSessionFactory()
-        .fromSession(
-            session ->
-                session
-                    .createNativeQuery("SELECT id FROM casbin_rule ORDER BY id", Long.class)
-                    .getResultList());
   }
 
   @Test
