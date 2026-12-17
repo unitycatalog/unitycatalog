@@ -31,6 +31,8 @@ usage() {
   echo "any file is changed: version.sbt 1.2.3 gives 1.2.3, 1.2.3-rc1 gives 1.2.3-rc1, and"
   echo "1.2.3-SNAPSHOT gives 1.2.3.dev0. Supported formats: X.Y.Z, X.Y.Z-rcN, X.Y.ZrcN, and"
   echo "any of them with a .devN suffix."
+  echo "The sync also sets the unitycatalog-client requirement in ai/core/pyproject.toml and the"
+  echo "unitycatalog-client entry in each AI uv.lock to the same version."
   exit 1
 }
 

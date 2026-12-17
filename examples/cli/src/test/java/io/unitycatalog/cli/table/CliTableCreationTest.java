@@ -256,11 +256,12 @@ public class CliTableCreationTest extends BaseServerTest {
 
     // Verify CCv2 (catalog-managed) properties are persisted on the server via direct RPC call
     TablesApi tablesApi = new TablesApi(TestUtils.createApiClient(serverConfig));
-    Map<String, String> props =
-        tablesApi.getTable(TABLE_FULL_NAME, true, true, /* includeBrowse= */ false).getProperties();
+    TableInfo table = tablesApi.getTable(TABLE_FULL_NAME, true, true, /* includeBrowse= */ false);
+    Map<String, String> props = table.getProperties();
     assertThat(props).isNotNull();
     assertThat(props).containsEntry("delta.feature.catalogManaged", "supported");
     assertThat(props).containsEntry("delta.feature.vacuumProtocolCheck", "supported");
+    assertThat(props).containsEntry("io.unitycatalog.tableId", table.getTableId());
     assertThat(props).containsEntry("delta.minReaderVersion", "3");
     assertThat(props).containsEntry("delta.minWriterVersion", "7");
     assertThat(props).containsEntry("delta.lastUpdateVersion", "0");
@@ -414,6 +415,8 @@ public class CliTableCreationTest extends BaseServerTest {
     tableOperations.writeTable(TABLE_FULL_NAME);
     assertThat(tablesApi.getTable(TABLE_FULL_NAME, true, true, false).getProperties())
         .containsEntry("delta.feature.catalogManaged", "supported")
+        .containsEntry("delta.feature.vacuumProtocolCheck", "supported")
+        .containsEntry(DeltaConsts.TableProperties.ENABLE_ROW_TRACKING, "true")
         .containsEntry(DeltaConsts.TableProperties.ROW_TRACKING_ROW_ID_HIGH_WATER_MARK, "14");
 
     // A metadata change by another writer, then a CLI write, keep the table catalog-managed.

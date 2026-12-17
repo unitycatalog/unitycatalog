@@ -12,7 +12,6 @@ import io.unitycatalog.client.model.UpdateSchema;
 import io.unitycatalog.server.exception.ErrorCode;
 import io.unitycatalog.server.persist.dao.SchemaInfoDAO;
 import io.unitycatalog.server.persist.dao.TableInfoDAO;
-import io.unitycatalog.server.testdatabase.SupportedDatabase;
 import io.unitycatalog.server.utils.TestUtils;
 import java.io.IOException;
 import java.nio.file.Files;
@@ -115,12 +114,12 @@ public abstract class BaseTableCRUDTest extends BaseTableCRUDTestEnv {
   }
 
   /**
-   * Creates in one schema share its lock: on PostgreSQL and MySQL a create does not wait for the
-   * lock another create holds. H2 has no shared row lock, so there the second create waits for the
-   * first to commit.
+   * A table create takes the schema row exclusively, because tables have no unique name constraint
+   * and creates in one schema must check and claim names one at a time. So it waits for a lock
+   * another create holds, on every database, and completes once that lock is released.
    */
   @Test
-  public void createsInOneSchemaShareTheSchemaLock() throws Exception {
+  public void createWaitsForTheSchemaLockAnotherCreateHolds() throws Exception {
     UUID id = UUID.fromString(schemaId);
     ExecutorService executor = Executors.newSingleThreadExecutor();
     try (Session held = testDatabase.sessionFactory().openSession()) {
@@ -139,7 +138,7 @@ public abstract class BaseTableCRUDTest extends BaseTableCRUDTestEnv {
       while (!create.isDone() && !testDatabase.hasLockWaiter() && System.nanoTime() < deadline) {
         Thread.sleep(100);
       }
-      assertThat(create.isDone()).isEqualTo(SupportedDatabase.selected() != SupportedDatabase.H2);
+      assertThat(create.isDone()).isFalse();
       transaction.commit();
       assertThat(create.get(30, TimeUnit.SECONDS).getName()).isEqualTo(TestUtils.TABLE_NAME);
     } finally {

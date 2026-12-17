@@ -22,6 +22,7 @@ from unitycatalog.ai.test_utils.client_utils import (
 from unitycatalog.ai.test_utils.function_utils import (
     CATALOG,
     create_function_and_cleanup,
+    generate_function_info_with_params,
     mock_schema_with_inaccessible_function,
 )
 
@@ -103,6 +104,72 @@ def test_uc_function_to_litellm_tool(function_info, client):
             function_name=function_name, client=client
         )
         assert tool["name"] == function_name.replace(".", "__")
+
+
+def object_schemas(schema):
+    if isinstance(schema, dict):
+        if schema.get("type") == "object":
+            yield schema
+        for value in schema.values():
+            yield from object_schemas(value)
+    elif isinstance(schema, list):
+        for value in schema:
+            yield from object_schemas(value)
+
+
+@pytest.mark.parametrize(
+    ("type_text", "type_json", "strict"),
+    [
+        (
+            "map<string,bigint>",
+            {"type": "map", "keyType": "string", "valueType": "long", "valueContainsNull": True},
+            False,
+        ),
+        (
+            "array<map<string,string>>",
+            {
+                "type": "array",
+                "elementType": {
+                    "type": "map",
+                    "keyType": "string",
+                    "valueType": "string",
+                    "valueContainsNull": False,
+                },
+                "containsNull": True,
+            },
+            False,
+        ),
+        (
+            "struct<a:string>",
+            {
+                "type": "struct",
+                "fields": [{"name": "a", "type": "string", "nullable": True, "metadata": {}}],
+            },
+            False,
+        ),
+        ("date", "date", False),
+        (
+            "array<bigint>",
+            {"type": "array", "elementType": "long", "containsNull": True},
+            True,
+        ),
+        ("string", "string", True),
+    ],
+)
+def test_litellm_tool_is_strict_only_for_supported_parameter_types(
+    type_text, type_json, strict, client
+):
+    function_info = generate_function_info_with_params({"x": (type_text, type_json)})
+
+    tool = UCFunctionToolkit.uc_function_to_litellm_tool(function_info=function_info, client=client)
+
+    function = tool["tool"]["function"]
+    assert function["strict"] is strict
+    if strict:
+        assert all(
+            schema.get("additionalProperties") is False
+            for schema in object_schemas(function["parameters"])
+        )
 
 
 @pytest.mark.parametrize(

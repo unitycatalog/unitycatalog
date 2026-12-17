@@ -4,6 +4,8 @@ import static org.assertj.core.api.Assertions.fail;
 
 import com.zaxxer.hikari.HikariConfig;
 import com.zaxxer.hikari.HikariDataSource;
+import io.unitycatalog.server.migrate.SchemaMigrator;
+import io.unitycatalog.server.migrate.SchemaTrack;
 import io.unitycatalog.server.persist.utils.HibernateConfigurator;
 import io.unitycatalog.server.utils.ServerProperties;
 import java.sql.Connection;
@@ -41,6 +43,7 @@ public final class TestDatabase implements AutoCloseable {
   private final Runnable release;
   private final List<HibernateConfigurator> openedConfigurators = new ArrayList<>();
   private HibernateConfigurator defaultConfigurator;
+  private HibernateConfigurator openSharingConfigurator;
   private HikariDataSource dataSource;
 
   TestDatabase(String driver, String url, String user, String password, Runnable release) {
@@ -86,6 +89,24 @@ public final class TestDatabase implements AutoCloseable {
     return properties;
   }
 
+  /**
+   * {@link #hibernateProperties()} with connections that give up waiting for a row lock after
+   * {@code millis} (rounded up to whole seconds on MySQL, at least 1). The timeout is set on the
+   * URL, not with {@code SET}: a PostgreSQL {@code SET} is undone when its transaction rolls back.
+   */
+  public Properties hibernatePropertiesWithLockTimeout(int millis) {
+    Properties properties = hibernateProperties();
+    properties.setProperty(
+        "hibernate.connection.url",
+        url
+            + switch (SupportedDatabase.selected()) {
+              case H2 -> ";LOCK_TIMEOUT=" + millis;
+              case POSTGRES_18 -> "?options=-c%20lock_timeout%3D" + millis;
+              case MYSQL_8 -> "?sessionVariables=innodb_lock_wait_timeout=" + (millis + 999) / 1000;
+            });
+    return properties;
+  }
+
   /** The default configurator on this database, opened on first use; {@link #close()} closes it. */
   public synchronized HibernateConfigurator hibernateConfigurator() {
     if (defaultConfigurator == null) {
@@ -98,9 +119,32 @@ public final class TestDatabase implements AutoCloseable {
     return hibernateConfigurator().getSessionFactory();
   }
 
+  /**
+   * As on a server with server.opensharing.enabled: runs OpenSharing's schema steps on this
+   * database and opens a configurator that also maps OpenSharing's entities, both on first use;
+   * {@link #close()} closes it.
+   */
+  public synchronized HibernateConfigurator openSharingHibernateConfigurator() {
+    if (openSharingConfigurator == null) {
+      new SchemaMigrator(dataSource(), SchemaTrack.OPENSHARING).upgradeSchema();
+      openSharingConfigurator = openHibernateConfigurator(hibernateProperties(), true);
+    }
+    return openSharingConfigurator;
+  }
+
   /** A configurator built from {@code hibernateProperties} that {@link #close()} closes. */
   public HibernateConfigurator openHibernateConfigurator(Properties hibernateProperties) {
-    HibernateConfigurator configurator = new HibernateConfigurator(hibernateProperties);
+    return openHibernateConfigurator(hibernateProperties, false);
+  }
+
+  /**
+   * The same, also mapping OpenSharing's entities with {@code openSharingEnabled}, as a server with
+   * server.opensharing.enabled does.
+   */
+  public HibernateConfigurator openHibernateConfigurator(
+      Properties hibernateProperties, boolean openSharingEnabled) {
+    HibernateConfigurator configurator =
+        new HibernateConfigurator(hibernateProperties, openSharingEnabled);
     openedConfigurators.add(configurator);
     return configurator;
   }
@@ -148,6 +192,20 @@ public final class TestDatabase implements AutoCloseable {
       return result.getInt(1) > 0;
     } catch (SQLException e) {
       throw new IllegalStateException("Could not look for blocked connections on " + url, e);
+    }
+  }
+
+  /**
+   * Waits up to 30 seconds until {@code operation} finished or some connection waits for a row
+   * lock, and fails if neither happens.
+   */
+  public void awaitLockWaitOrDone(Future<?> operation) throws InterruptedException {
+    long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(30);
+    while (!operation.isDone() && !hasLockWaiter()) {
+      if (System.nanoTime() > deadline) {
+        fail("The operation neither finished nor waited for a lock");
+      }
+      Thread.sleep(100);
     }
   }
 
@@ -272,6 +330,7 @@ public final class TestDatabase implements AutoCloseable {
     } finally {
       openedConfigurators.clear();
       defaultConfigurator = null;
+      openSharingConfigurator = null;
       try {
         if (dataSource != null) {
           dataSource.close();
