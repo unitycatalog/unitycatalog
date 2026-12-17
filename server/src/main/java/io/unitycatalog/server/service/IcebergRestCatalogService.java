@@ -1083,9 +1083,10 @@ public class IcebergRestCatalogService extends AuthorizedService implements Regi
             : TableType.EXTERNAL;
     if (tableType == TableType.MANAGED) {
       // A managed create is authorized only on the catalog/schema tier, which does not check that
-      // the caller owns the staging table at this location. Verify that here before writing
-      // metadata.
-      stagingTableRepository.requireOwnedStagingTable(NormalizedURL.from(tableMetadata.location()));
+      // the caller owns the staging table at this location or that it was staged for this table.
+      // Verify both here before writing metadata.
+      stagingTableRepository.requireOwnedStagingTable(
+          catalog, namespace, table, NormalizedURL.from(tableMetadata.location()));
     } else {
       NormalizedURL location = NormalizedURL.from(tableMetadata.location());
       LocalStorageLocationValidator.validateLocalLocation(

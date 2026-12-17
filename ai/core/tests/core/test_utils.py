@@ -994,6 +994,13 @@ def test_process_function_parameter_defaults_without_decimal_traps(parameter_def
     assert str(result["amount"]) == expected
 
 
+def test_process_function_parameter_defaults_raises_for_unhashable_map_key():
+    func_info = decimal_default_function_info("{[1]: 2}", "MAP", "map<string,int>")
+
+    with pytest.raises(TypeError, match="unhashable"):
+        process_function_parameter_defaults(func_info)
+
+
 @pytest.mark.parametrize("type_name", ["binary", "BINARY"])
 def test_param_info_to_pydantic_type_decodes_base64_binary_in_any_case(type_name):
     param_info = FunctionParameterInfo(

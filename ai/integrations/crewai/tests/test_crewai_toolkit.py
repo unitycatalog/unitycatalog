@@ -540,6 +540,8 @@ async def test_tool_leaves_omitted_defaulted_arguments_to_the_function(
 @pytest.mark.parametrize("method", ["run", "invoke", "ainvoke"])
 @pytest.mark.asyncio
 async def test_tool_keeps_omitted_nullable_struct_fields_as_none(method):
+    if method == "run" and not hasattr(CrewAIBaseTool, "_validate_kwargs"):
+        pytest.skip("BaseTool.run validates against args_schema from CrewAI 1.10.0")
     struct_type = {
         "type": "struct",
         "fields": [

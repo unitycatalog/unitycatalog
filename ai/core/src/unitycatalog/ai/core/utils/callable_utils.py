@@ -5,6 +5,7 @@ import functools
 import inspect
 import itertools
 import json
+import math
 import re
 import sys
 import warnings
@@ -33,6 +34,7 @@ from unitycatalog.ai.core.utils.code_layout import (
     to_databricks_body,
 )
 from unitycatalog.ai.core.utils.docstring_utils import DocstringInfo, parse_docstring
+from unitycatalog.ai.core.utils.json_argument_utils import _parameter_type, convert_json_argument
 from unitycatalog.ai.core.utils.type_utils import (
     SQL_TYPE_TO_PYTHON_TYPE_MAPPING,
     convert_timedelta_to_interval_str,
@@ -1723,21 +1725,104 @@ def _parse_routine_definition(routine_definition: str) -> str:
     return "\n".join(normalized_lines)
 
 
-def _signature_imports(annotations: list[str]) -> str:
+def _signature_imports(annotations: list[str], defaults: list[str]) -> str:
     """
-    Returns the import statements that the annotations of a signature need.
+    Returns the import statements that the annotations and defaults of a signature need. Only
+    the annotations can need the package's `Variant`, so a default's text does not add it.
     """
     annotation_text = " ".join(annotations)
+    source_text = " ".join([*annotations, *defaults])
     stdlib_imports = []
-    if "datetime." in annotation_text:
+    if "datetime." in source_text:
         stdlib_imports.append("import datetime")
-    if "Decimal" in annotation_text:
+    if "Decimal" in source_text:
         stdlib_imports.append("from decimal import Decimal")
     package_imports = []
     if re.search(r"\bVariant\b", annotation_text):
         package_imports.append("from unitycatalog.ai.core.types import Variant")
     groups = ["\n".join(group) for group in (stdlib_imports, package_imports) if group]
     return "\n\n".join(groups) + "\n" if groups else ""
+
+
+def _signature_defaults(
+    function_info: "FunctionInfo", params: list[Any], param_types: list[str]
+) -> list[Optional[str]]:
+    """
+    Returns the Python source of each parameter's default, or None where the signature gets no
+    default. A default that is a SQL expression, such as current_date(), has no Python value, so
+    that parameter and every parameter before it get no default, which keeps the signature valid.
+    """
+    # Imported here since function_processing_utils imports this module.
+    from unitycatalog.ai.core.utils.function_processing_utils import (
+        is_literal_default,
+        process_function_parameter_defaults,
+    )
+
+    try:
+        values = process_function_parameter_defaults(function_info)
+        defaults = [
+            _default_source(param, param_type, values[param.name])
+            if param.parameter_default is not None
+            and is_literal_default(param.parameter_default, values[param.name])
+            else None
+            for param, param_type in zip(params, param_types, strict=True)
+        ]
+    except (TypeError, RecursionError, MemoryError):
+        # An unreadable or unrenderable default, such as an unhashable MAP key, gives no default.
+        return [None] * len(params)
+    last_required = max((i for i, default in enumerate(defaults) if default is None), default=0)
+    return [None] * last_required + defaults[last_required:]
+
+
+# Python 3.11 and later also accept the basic ISO 8601 forms, such as 20240115 or a time of
+# 103000, and a fraction of any length up to 6 digits, while 3.10 reads only the extended forms
+# with a fraction of 3 or 6 digits, so only those give the same signature on every version.
+_ISO_DATE_RE = re.compile(r"\d{4}-\d{2}-\d{2}")
+_ISO_DATETIME_RE = re.compile(
+    r"\d{4}-\d{2}-\d{2}([T ]\d{2}:\d{2}(:\d{2}(\.(\d{3}|\d{6}))?)?(Z|[+-]\d{2}:\d{2})?)?"
+)
+
+# Annotations of values that a parsed literal never holds: it reads a DECIMAL element as a float
+# and a DATE or TIMESTAMP element as a string.
+_NON_LITERAL_TYPE_RE = re.compile(r"\bDecimal\b|\bdatetime\.")
+
+
+def _has_non_finite(value: Any) -> bool:
+    if isinstance(value, float):
+        return not math.isfinite(value)
+    if isinstance(value, (list, tuple, set)):
+        return any(_has_non_finite(v) for v in value)
+    if isinstance(value, dict):
+        return any(_has_non_finite(k) or _has_non_finite(v) for k, v in value.items())
+    return False
+
+
+def _default_source(param: Any, param_type: str, value: Any) -> Optional[str]:
+    """
+    Returns the Python source of a parsed default, converted the way execution converts it, or
+    None when the signature should have no default for it.
+    """
+    # repr of inf or nan is not valid source.
+    if _has_non_finite(value):
+        return None
+    is_container = isinstance(value, (list, tuple, set, dict))
+    if is_container and value and _NON_LITERAL_TYPE_RE.search(param_type):
+        # The parsed elements do not match the annotated element type.
+        return None
+    if isinstance(value, str) and (
+        (param_type == "datetime.date" and not _ISO_DATE_RE.fullmatch(value))
+        or (param_type == "datetime.datetime" and not _ISO_DATETIME_RE.fullmatch(value))
+    ):
+        return None
+    try:
+        converted = convert_json_argument(param.name, value, _parameter_type(param))
+    except (ValueError, TypeError):
+        return None
+    if is_container and converted != value:
+        # Execution would change elements, such as a DATE string in a STRUCT, that the literal
+        # cannot hold with the signature's imports.
+        return None
+    return repr(converted)
 
 
 def dynamically_construct_python_function(
@@ -1765,16 +1850,16 @@ def dynamically_construct_python_function(
             f"routine_body {function_type} is not supported. Only 'EXTERNAL' Python body extraction is supported."
         )
 
-    param_names = []
-    param_types = []
-    if function_info.input_params and function_info.input_params.parameters:
-        for param in function_info.input_params.parameters:
-            param_type = _parse_sql_data_type(param.type_text)
-            param_types.append(param_type)
-            param_names.append(f"{param.name}: {param_type}")
+    params = (function_info.input_params and function_info.input_params.parameters) or []
+    param_types = [_parse_sql_data_type(param.type_text) for param in params]
+    defaults = _signature_defaults(function_info, params, param_types)
+    param_names = [
+        f"{param.name}: {param_type}" + (f" = {default}" if default is not None else "")
+        for param, param_type, default in zip(params, param_types, defaults, strict=True)
+    ]
     return_type = _parse_sql_data_type(function_info.full_data_type)
     function_head = f"{function_info.name}({', '.join(param_names)}) -> {return_type}"
-    func_def = _signature_imports([*param_types, return_type])
+    func_def = _signature_imports([*param_types, return_type], [*filter(None, defaults)])
     if func_def:
         func_def += "\n\n"
     func_def += f"def {function_head}:\n"
