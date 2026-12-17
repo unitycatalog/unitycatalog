@@ -30,6 +30,7 @@ import io.unitycatalog.server.base.table.BaseTableCRUDTestEnv;
 import io.unitycatalog.server.base.table.TableOperations;
 import io.unitycatalog.server.exception.ErrorCode;
 import io.unitycatalog.server.persist.dao.DeltaCommitDAO;
+import io.unitycatalog.server.persist.dao.PropertyDAO;
 import io.unitycatalog.server.persist.dao.TableInfoDAO;
 import io.unitycatalog.server.persist.utils.RepositoryUtils;
 import io.unitycatalog.server.sdk.catalog.SdkCatalogOperations;
@@ -39,6 +40,7 @@ import io.unitycatalog.server.service.delta.DeltaConsts;
 import io.unitycatalog.server.service.delta.DeltaConsts.TableProperties;
 import io.unitycatalog.server.service.delta.DeltaUniformUtils;
 import io.unitycatalog.server.testdatabase.SupportedDatabase;
+import io.unitycatalog.server.utils.Constants;
 import io.unitycatalog.server.utils.IcebergRestClient;
 import io.unitycatalog.server.utils.TestUtils;
 import java.io.IOException;
@@ -1157,7 +1159,9 @@ public class SdkDeltaCommitsCRUDTest extends BaseTableCRUDTestEnv {
     assertEquals(
         tableInfo.getTableId(), updatedTable1.getProperties().get(TableProperties.UC_TABLE_ID));
     assertEquals("customValue", updatedTable1.getProperties().get("customProperty"));
-    assertEquals("enabled", updatedTable1.getProperties().get("delta.feature.test"));
+    // A synthetic key is set by the server, never by the client's properties.
+    assertFalse(updatedTable1.getProperties().containsKey("delta.feature.test"));
+    assertEquals("1", updatedTable1.getProperties().get(TableProperties.LAST_UPDATE_VERSION));
 
     // Commit again with only a description change
     commit =
@@ -1168,7 +1172,7 @@ public class SdkDeltaCommitsCRUDTest extends BaseTableCRUDTestEnv {
     // Retrieve the table and verify that only description was updated.
     TableInfo updatedTable2 = tableOperations.getTable(TestUtils.TABLE_FULL_NAME);
     assertEquals("Updated table description via commit", updatedTable2.getComment());
-    assertEquals(updatedTable1.getProperties(), updatedTable2.getProperties());
+    assertEquals(stampedAt(updatedTable1.getProperties(), 2L), updatedTable2.getProperties());
     assertEquals(updatedTable1.getColumns(), updatedTable2.getColumns());
 
     ColumnInfo newColumn1 =
@@ -1200,7 +1204,7 @@ public class SdkDeltaCommitsCRUDTest extends BaseTableCRUDTestEnv {
     assertEquals(2, updatedTable3.getColumns().size());
     assertEquals("new_column_1", updatedTable3.getColumns().get(0).getName());
     assertEquals("new_column_2", updatedTable3.getColumns().get(1).getName());
-    assertEquals(updatedTable2.getProperties(), updatedTable3.getProperties());
+    assertEquals(stampedAt(updatedTable2.getProperties(), 3L), updatedTable3.getProperties());
     assertEquals(updatedTable2.getComment(), updatedTable3.getComment());
 
     // Commit with all metadata fields
@@ -1245,6 +1249,67 @@ public class SdkDeltaCommitsCRUDTest extends BaseTableCRUDTestEnv {
         5L,
         c -> c.setMetadata(new DeltaMetadata()),
         "At least one of description, properties, or schema must be set in commit.metadata");
+  }
+
+  /** {@code properties} with the bookkeeping a metadata commit at {@code version} stamps. */
+  private static Map<String, String> stampedAt(Map<String, String> properties, long version) {
+    Map<String, String> stamped = new HashMap<>(properties);
+    stamped.put(TableProperties.LAST_UPDATE_VERSION, String.valueOf(version));
+    stamped.put(TableProperties.LAST_COMMIT_TIMESTAMP, String.valueOf(1700000000L + version));
+    return stamped;
+  }
+
+  /**
+   * Older clients send only the Delta configuration as the commit's properties. The properties the
+   * server derived from the protocol and domain metadata must survive, and a synthetic key the
+   * client sends is ignored, as on create.
+   */
+  @Test
+  public void testCommitWithPropertiesKeepsSyntheticProperties() throws ApiException {
+    Map<String, String> synthetic =
+        Map.of(
+            "delta.feature.catalogManaged",
+            "supported",
+            TableProperties.MIN_READER_VERSION,
+            "3",
+            TableProperties.MIN_WRITER_VERSION,
+            "7",
+            TableProperties.CLUSTERING_COLUMNS,
+            "[[\"id\"]]",
+            TableProperties.LAST_UPDATE_VERSION,
+            "0");
+    try (Session session = hibernateConfigurator.getSessionFactory().openSession()) {
+      Transaction tx = session.beginTransaction();
+      PropertyDAO.from(synthetic, UUID.fromString(tableInfo.getTableId()), Constants.TABLE)
+          .forEach(session::persist);
+      tx.commit();
+    }
+    Map<String, String> sent =
+        Map.of(
+            TableProperties.UC_TABLE_ID,
+            tableInfo.getTableId(),
+            "k",
+            "v",
+            "delta.feature.fake",
+            "supported",
+            TableProperties.MIN_READER_VERSION,
+            "1");
+    deltaCommitsApi.commit(
+        createCommitObject(tableInfo.getTableId(), 1L, tableInfo.getStorageLocation())
+            .metadata(
+                new DeltaMetadata()
+                    .properties(new DeltaCommitMetadataProperties().properties(sent))));
+    Map<String, String> expected = new HashMap<>(synthetic);
+    expected.put(TableProperties.UC_TABLE_ID, tableInfo.getTableId());
+    expected.put("k", "v");
+    expected = stampedAt(expected, 1L);
+    assertEquals(expected, tableOperations.getTable(TestUtils.TABLE_FULL_NAME).getProperties());
+
+    // A commit without metadata changes no property.
+    deltaCommitsApi.commit(
+        createCommitObject(tableInfo.getTableId(), 2L, tableInfo.getStorageLocation())
+            .metadata(null));
+    assertEquals(expected, tableOperations.getTable(TestUtils.TABLE_FULL_NAME).getProperties());
   }
 
   @Test

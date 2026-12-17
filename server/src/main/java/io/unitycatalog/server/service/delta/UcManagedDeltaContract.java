@@ -97,7 +97,7 @@ public final class UcManagedDeltaContract {
    * True for a key in {@link #SYNTHETIC_PROPERTY_KEYS} or any {@code delta.feature.<name>} key,
    * whatever the feature name. Protocol and feature changes go through {@code set-protocol}.
    */
-  static boolean isSyntheticPropertyKey(String key) {
+  public static boolean isSyntheticPropertyKey(String key) {
     return key != null
         && (SYNTHETIC_PROPERTY_KEYS.contains(key)
             || key.startsWith(TableProperties.FEATURE_PREFIX));
