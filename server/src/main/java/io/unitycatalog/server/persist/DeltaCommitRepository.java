@@ -1284,7 +1284,9 @@ public class DeltaCommitRepository {
   }
 
   /**
-   * Updates table with metadata and uniform information from a commit, then persists changes.
+   * Updates table with metadata and uniform information from a commit, then persists changes. Runs
+   * after a replay of an accepted commit has been settled, so the UniForm base converted version is
+   * only checked for a new commit.
    *
    * <p>Only a metadata change advances updated_at and updated_by. The Delta API derives the table's
    * etag from updated_at, and a data-only commit must keep it, also on a UniForm table, where every
@@ -1301,6 +1303,7 @@ public class DeltaCommitRepository {
       TableInfoDAO tableInfoDAO,
       DeltaCommit commit,
       Optional<DeltaUniformUtils.UniformIcebergFields> uniformFields) {
+    DeltaUniformUtils.requireBaseConvertedDeltaVersionMatches(tableInfoDAO, uniformFields);
     if (commit.getMetadata() != null) {
       updateTableMetadata(session, tableId, tableInfoDAO, commit.getMetadata());
       tableInfoDAO.setUpdatedBy(IdentityUtils.findPrincipalEmailAddress());

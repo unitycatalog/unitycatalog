@@ -1413,12 +1413,60 @@ public class SdkDeltaCommitsCRUDTest extends BaseTableCRUDTestEnv {
         commitWithProperties(
                 1L, Map.of(TableProperties.UNIVERSAL_FORMAT_ENABLED_FORMATS, "iceberg"))
             .uniform(uniformAt(1L)));
-    TableInfo before = tableOperations.getTable(TestUtils.TABLE_FULL_NAME);
+    // Values no request writes, so an overwrite shows even within the same millisecond and by the
+    // same principal.
+    Date seededAt = new Date(1_000_000_000_000L);
+    hibernateConfigurator
+        .getSessionFactory()
+        .inTransaction(
+            session -> {
+              TableInfoDAO dao =
+                  session.get(TableInfoDAO.class, UUID.fromString(tableInfo.getTableId()));
+              dao.setUpdatedAt(seededAt);
+              dao.setUpdatedBy("seeded@example.com");
+            });
     deltaCommitsApi.commit(commitKeepingProperties(2L).uniform(uniformAt(2L)));
     verifyIcebergMetadata(Optional.of(2L));
     TableInfo after = tableOperations.getTable(TestUtils.TABLE_FULL_NAME);
-    assertEquals(before.getUpdatedAt(), after.getUpdatedAt());
-    assertEquals(before.getUpdatedBy(), after.getUpdatedBy());
+    assertEquals(seededAt.getTime(), after.getUpdatedAt());
+    assertEquals("seeded@example.com", after.getUpdatedBy());
+  }
+
+  /**
+   * An incremental conversion names the converted version it started from. When that is not the
+   * table's stored converted version, the converter worked from stale Iceberg metadata, and the
+   * commit is a 409 that changes nothing.
+   */
+  @Test
+  public void testCommitWithBaseConvertedDeltaVersion() throws ApiException {
+    String enabledFormats = TableProperties.UNIVERSAL_FORMAT_ENABLED_FORMATS;
+    assertApiException(
+        () ->
+            deltaCommitsApi.commit(
+                commitWithProperties(1L, Map.of(enabledFormats, "iceberg"))
+                    .uniform(uniformAt(1L, 0L))),
+        ErrorCode.UPDATE_REQUIREMENT_CONFLICT,
+        "UniForm base converted Delta version 0 does not match the table's converted Delta"
+            + " version (none)");
+    deltaCommitsApi.commit(
+        commitWithProperties(1L, Map.of(enabledFormats, "iceberg")).uniform(uniformAt(1L)));
+    DeltaCommit commit2 = commitKeepingProperties(2L).uniform(uniformAt(2L, 1L));
+    deltaCommitsApi.commit(commit2);
+    verifyIcebergMetadata(Optional.of(2L));
+
+    // A replay is still a no-op success, although its base is no longer the stored version.
+    deltaCommitsApi.commit(commit2);
+    assertApiException(
+        () -> deltaCommitsApi.commit(commitKeepingProperties(3L).uniform(uniformAt(3L, 1L))),
+        ErrorCode.UPDATE_REQUIREMENT_CONFLICT,
+        "UniForm base converted Delta version 1 does not match the table's converted Delta"
+            + " version 2");
+    verifyDeltaCommits(/* expectedLatestTableVersion= */ 2, 2, 1);
+    verifyIcebergMetadata(Optional.of(2L));
+
+    // A full conversion names no base, so it does not depend on the stored version.
+    deltaCommitsApi.commit(commitKeepingProperties(3L).uniform(uniformAt(3L)));
+    verifyIcebergMetadata(Optional.of(3L));
   }
 
   /**
@@ -1501,6 +1549,13 @@ public class SdkDeltaCommitsCRUDTest extends BaseTableCRUDTestEnv {
                 .metadataLocation(URI.create(uniformMetadataLocation(version)))
                 .convertedDeltaVersion(version)
                 .convertedDeltaTimestamp(uniformTimestamp(version).toString()));
+  }
+
+  /** {@link #uniformAt(long)} converted incrementally from {@code baseVersion}. */
+  private DeltaUniform uniformAt(long version, long baseVersion) {
+    DeltaUniform uniform = uniformAt(version);
+    uniform.getIceberg().baseConvertedDeltaVersion(baseVersion);
+    return uniform;
   }
 
   private String uniformMetadataLocation(long version) {
