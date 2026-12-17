@@ -212,6 +212,11 @@ public abstract class AuthorizedService {
     }
   }
 
+  /** Returns a GET result, or denies access to it. */
+  protected <T> T applyGetResponseFilter(SecurableType securableType, T item) {
+    return applyGetResponseFilter(securableType, item, null);
+  }
+
   /** Returns full or BROWSE-only metadata, or denies access to a GET result. */
   protected <T> T applyGetResponseFilter(
       SecurableType securableType, T item, UnaryOperator<T> browseOnly) {
