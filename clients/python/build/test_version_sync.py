@@ -35,6 +35,7 @@ class SyncFixture(unittest.TestCase):
             lock = '[[package]]\nname = "unitycatalog-ai"\nversion = "0.4.1"\n'
             if package.name != "core":
                 lock += f'[[package]]\nname = "{name}"\nversion = "0.4.1"\n'
+            lock += '[[package]]\nname = "unitycatalog-client"\nversion = "0.4.0"\n'
             lock += '[[package]]\nname = "other"\nversion = "1.2.3"\n'
             (package / "uv.lock").write_text(lock)
 
@@ -81,11 +82,11 @@ class VersionSyncTest(SyncFixture):
                     self.assertEqual(version_file.read_text(), f'VERSION = "{version}"\n')
                     lock = (package / "uv.lock").read_text()
                     self.assertEqual(
-                        lock.count(f'version = "{version}"'), 1 if package.name == "core" else 2
+                        lock.count(f'version = "{version}"'), 2 if package.name == "core" else 3
                     )
                     self.assertIn('name = "other"\nversion = "1.2.3"', lock)
                 self.assertIn(
-                    "unitycatalog-client>=0.4.0, <0.5.0",
+                    f"unitycatalog-client>={version},<{upper}",
                     (self.packages[0] / "pyproject.toml").read_text(),
                 )
                 integration = (self.packages[1] / "pyproject.toml").read_text()
@@ -134,11 +135,30 @@ class VersionSyncTest(SyncFixture):
                 self.assertIn(f"Unsupported Python version: {version}", result.stderr)
                 self.assertEqual(before, {path: path.read_bytes() for path in files})
 
-    def test_missing_lock_entry_fails(self):
-        (self.packages[1] / "uv.lock").write_text('[[package]]\nname = "other"\nversion = "1.0"\n')
+    def assert_sync_fails_without_writing(self, message):
+        files = self.all_files()
+        before = {path: path.read_bytes() for path in files}
         result = self.run_sync("0.8.0", "--include-ai")
         self.assertNotEqual(result.returncode, 0)
-        self.assertIn("Expected one match", result.stderr)
+        self.assertIn(message, result.stderr)
+        self.assertEqual(before, {path: path.read_bytes() for path in files})
+
+    def test_missing_lock_entry_fails(self):
+        (self.packages[1] / "uv.lock").write_text('[[package]]\nname = "other"\nversion = "1.0"\n')
+        self.assert_sync_fails_without_writing("Expected one match")
+
+    def test_missing_client_dependency_fails(self):
+        project = self.packages[1] / "pyproject.toml"
+        project.write_text(project.read_text().replace("unitycatalog-ai", "other"))
+        self.assert_sync_fails_without_writing("No unitycatalog-ai dependency")
+        core = self.packages[0] / "pyproject.toml"
+        core.write_text(core.read_text().replace("unitycatalog-client", "other"))
+        self.assert_sync_fails_without_writing("No unitycatalog-client dependency")
+
+    def test_missing_client_lock_entry_fails(self):
+        lock = self.packages[1] / "uv.lock"
+        lock.write_text(lock.read_text().replace('name = "unitycatalog-client"', 'name = "absent"'))
+        self.assert_sync_fails_without_writing("Expected one match")
 
 
 class BuildReleaseTest(SyncFixture):
@@ -183,6 +203,11 @@ class BuildReleaseTest(SyncFixture):
                 for package in self.packages:
                     project = (package / "pyproject.toml").read_text()
                     self.assertIn(f'version = "{version}"', project)
+                upper = f"0.{int(version.split('.')[1]) + 1}.0"
+                self.assertIn(
+                    f"unitycatalog-client>={version},<{upper}",
+                    (self.packages[0] / "pyproject.toml").read_text(),
+                )
 
     def test_mismatch_and_unsupported_versions_fail_before_changing_files(self):
         files = self.all_files()

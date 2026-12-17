@@ -12,6 +12,8 @@ import io.unitycatalog.server.exception.BaseException;
 import io.unitycatalog.server.exception.ErrorCode;
 import io.unitycatalog.server.model.CreateFunction;
 import io.unitycatalog.server.model.CreateFunctionRequest;
+import io.unitycatalog.server.model.Dependency;
+import io.unitycatalog.server.model.DependencyList;
 import io.unitycatalog.server.model.FunctionInfo;
 import io.unitycatalog.server.model.ListFunctionsResponse;
 import io.unitycatalog.server.model.UpdateFunction;
@@ -64,6 +66,15 @@ public class FunctionRepository {
   public FunctionInfo createFunction(CreateFunctionRequest createFunctionRequest) {
     ValidationUtils.validateSqlObjectName(createFunctionRequest.getFunctionInfo().getName());
     CreateFunction createFunction = createFunctionRequest.getFunctionInfo();
+    // Nothing stores function dependencies yet, so refuse them rather than drop them.
+    List<Dependency> dependencies =
+        Optional.ofNullable(createFunction.getRoutineDependencies())
+            .map(DependencyList::getDependencies)
+            .orElse(List.of());
+    ValidationUtils.checkArgument(
+        dependencies.isEmpty(),
+        "Function routine_dependencies are not supported yet, but the request has %s.",
+        dependencies.size());
     Map<String, String> properties = parseProperties(createFunction.getProperties());
     String callerId = IdentityUtils.findPrincipalEmailAddress();
     Long createTime = System.currentTimeMillis();

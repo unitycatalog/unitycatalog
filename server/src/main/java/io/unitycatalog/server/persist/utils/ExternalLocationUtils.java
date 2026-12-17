@@ -168,8 +168,8 @@ public class ExternalLocationUtils {
 
   /**
    * Securables that store data under an external location and get credentials from it. Uncommitted
-   * staging tables are left out, unlike in the create-time overlap check, because orphaned staging
-   * rows are never removed and would keep the location in use forever.
+   * staging tables are left out, unlike in the create-time overlap check, because a staging row
+   * whose schema no longer exists is never removed and would keep the location in use forever.
    */
   private static final List<SecurableType> STORAGE_USER_TYPES =
       Stream.concat(DATA_SECURABLE_TYPES.stream(), MANAGED_SECURABLE_TYPE_CONTAINERS.stream())
@@ -468,6 +468,25 @@ public class ExternalLocationUtils {
             });
   }
 
+  /**
+   * Finds the storage credential of the external location that covers the URL.
+   *
+   * @throws BaseException with INTERNAL if multiple external locations cover the path (invalid
+   *     state)
+   */
+  public CoveringCredential findCoveringCredential(Session session, NormalizedURL url) {
+    return getExternalLocationForPath(session, url)
+        .<CoveringCredential>map(
+            location -> {
+              CredentialDAO credentialDAO =
+                  session.get(CredentialDAO.class, location.getCredentialId());
+              return credentialDAO == null
+                  ? new CoveringCredential.Deleted()
+                  : new CoveringCredential.Covered(credentialDAO);
+            })
+        .orElseGet(CoveringCredential.NotCovered::new);
+  }
+
   private static Optional<ExternalLocationDAO> getExternalLocationForPath(
       Session session, NormalizedURL url) {
     // Get the external location
@@ -756,10 +775,8 @@ public class ExternalLocationUtils {
     // volumes, committed tables, and models are already checked by KeyMapper. Uncommitted staging
     // tables aren't yet.
     // In normal cases the staging tables are under catalogs or schemas so the above check already
-    // makes sure the input url doesn't cover any staging tables or tables. However, because the
-    // staging tables are not deleted synchronously when the catalog/schema is deleted, there can be
-    // orphaned uncommited staging tables remaining after the catalog/schema is gone. This check
-    // covers the corner cases.
+    // makes sure the input url doesn't cover any staging tables or tables. This check covers an
+    // uncommitted staging row whose schema no longer exists.
     if (generateEntitiesDAOsWithURLOverlapQuery(
             session,
             url,

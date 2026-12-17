@@ -21,6 +21,9 @@ import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
+import io.opensharing.recipient.AuthenticationType;
+import io.opensharing.recipient.RecipientResponse;
+import io.opensharing.share.ShareResponse;
 import io.unitycatalog.server.auth.AuthorizeExpressions;
 import io.unitycatalog.server.auth.TableHierarchy;
 import io.unitycatalog.server.auth.UnityCatalogAuthorizer;
@@ -180,6 +183,107 @@ class ResultFilterTest {
     verify(authorizer, times(1)).authorize(principal, SCHEMA, schema, USE_SCHEMA);
     verify(authorizer, times(includeBrowse ? 1 : 0)).authorize(principal, CATALOG, catalog, BROWSE);
     verifyNoInteractions(keyMapper);
+  }
+
+  /** A share or recipient is kept by the id in OpenSharing's own response for it. */
+  @Test
+  void listFilteringReadsTheIdsOfSharesAndRecipients() throws Exception {
+    UnityCatalogAuthorizer authorizer = mock(UnityCatalogAuthorizer.class);
+    UUID principal = UUID.randomUUID();
+    UUID allowedShare = UUID.randomUUID();
+    UUID deniedShare = UUID.randomUUID();
+    UUID allowedRecipient = UUID.randomUUID();
+    UUID deniedRecipient = UUID.randomUUID();
+    when(authorizer.authorize(principal, SecurableType.SHARE, allowedShare, OWNER))
+        .thenReturn(true);
+    when(authorizer.authorize(principal, SecurableType.RECIPIENT, allowedRecipient, OWNER))
+        .thenReturn(true);
+    List<ShareResponse> shares = new ArrayList<>(List.of(share(allowedShare), share(deniedShare)));
+    List<RecipientResponse> recipients =
+        new ArrayList<>(List.of(recipient(allowedRecipient), recipient(deniedRecipient)));
+
+    listFilter(authorizer, principal, "#authorize(#principal, #share, OWNER)")
+        .filter(SecurableType.SHARE, shares);
+    listFilter(authorizer, principal, "#authorize(#principal, #recipient, OWNER)")
+        .filter(SecurableType.RECIPIENT, recipients);
+
+    assertThat(shares).extracting(ShareResponse::id).containsExactly(allowedShare.toString());
+    assertThat(recipients)
+        .extracting(RecipientResponse::id)
+        .containsExactly(allowedRecipient.toString());
+  }
+
+  /** A get answers with a share or recipient only if it is the one the request was checked for. */
+  @Test
+  void getRefusesAShareOrRecipientOtherThanTheOneAuthorized() throws Exception {
+    UnityCatalogAuthorizer authorizer = mock(UnityCatalogAuthorizer.class);
+    UUID principal = UUID.randomUUID();
+    UUID shareId = UUID.randomUUID();
+    UUID recipientId = UUID.randomUUID();
+    when(authorizer.authorize(principal, SecurableType.SHARE, shareId, OWNER)).thenReturn(true);
+    when(authorizer.authorize(principal, SecurableType.RECIPIENT, recipientId, OWNER))
+        .thenReturn(true);
+    ResultFilter shares =
+        new ResultFilter(
+            new UnityAccessEvaluator(authorizer, true),
+            principal,
+            "#authorize(#principal, #share, OWNER)",
+            "",
+            Map.of(SecurableType.SHARE, shareId),
+            Map.of(),
+            mock(KeyMapper.class));
+    ResultFilter recipients =
+        new ResultFilter(
+            new UnityAccessEvaluator(authorizer, true),
+            principal,
+            "#authorize(#principal, #recipient, OWNER)",
+            "",
+            Map.of(SecurableType.RECIPIENT, recipientId),
+            Map.of(),
+            mock(KeyMapper.class));
+    ShareResponse share = share(shareId);
+    RecipientResponse recipient = recipient(recipientId);
+
+    assertThat(shares.filterResult(SecurableType.SHARE, share, null)).isSameAs(share);
+    assertThat(recipients.filterResult(SecurableType.RECIPIENT, recipient, null))
+        .isSameAs(recipient);
+    // One created under the name after the check has an id of its own.
+    assertThatThrownBy(
+            () -> shares.filterResult(SecurableType.SHARE, share(UUID.randomUUID()), null))
+        .isInstanceOfSatisfying(
+            BaseException.class,
+            exception ->
+                assertThat(exception.getErrorCode()).isEqualTo(ErrorCode.PERMISSION_DENIED));
+    assertThatThrownBy(
+            () ->
+                recipients.filterResult(
+                    SecurableType.RECIPIENT, recipient(UUID.randomUUID()), null))
+        .isInstanceOfSatisfying(
+            BaseException.class,
+            exception ->
+                assertThat(exception.getErrorCode()).isEqualTo(ErrorCode.PERMISSION_DENIED));
+  }
+
+  private static ResultFilter listFilter(
+      UnityCatalogAuthorizer authorizer, UUID principal, String expression) throws Exception {
+    return new ResultFilter(
+        new UnityAccessEvaluator(authorizer, true),
+        principal,
+        expression,
+        "",
+        new HashMap<>(),
+        Map.of(),
+        mock(KeyMapper.class));
+  }
+
+  private static ShareResponse share(UUID id) {
+    return new ShareResponse(
+        id.toString(), "share_" + id, null, null, Map.of(), List.of(), "owner");
+  }
+
+  private static RecipientResponse recipient(UUID id) {
+    return new RecipientResponse(
+        id.toString(), "recipient_" + id, null, AuthenticationType.TOKEN, null, "owner");
   }
 
   @ParameterizedTest
@@ -457,27 +561,49 @@ class ResultFilterTest {
   void listFilteringPropagatesParentResolutionFailures() throws Exception {
     UnityCatalogAuthorizer authorizer = mock(UnityCatalogAuthorizer.class);
     KeyMapper keyMapper = mock(KeyMapper.class);
+    UUID principal = UUID.randomUUID();
+    UUID allowedModelId = UUID.randomUUID();
+    RegisteredModelInfo missingParentModel =
+        new RegisteredModelInfo()
+            .id(UUID.randomUUID().toString())
+            .catalogName("catalog")
+            .schemaName("missing_schema");
+    RegisteredModelInfo allowedModel =
+        new RegisteredModelInfo()
+            .id(allowedModelId.toString())
+            .catalogName("catalog")
+            .schemaName("allowed_schema");
     RegisteredModelInfo model =
         new RegisteredModelInfo()
             .id(UUID.randomUUID().toString())
             .catalogName("catalog")
             .schemaName("schema");
+    when(keyMapper.mapResourceKeys(Map.of(CATALOG, "catalog", SCHEMA, "missing_schema")))
+        .thenThrow(
+            new BaseException(ErrorCode.NOT_FOUND, "Schema not found: catalog.missing_schema"));
+    when(keyMapper.mapResourceKeys(Map.of(CATALOG, "catalog", SCHEMA, "allowed_schema")))
+        .thenReturn(Map.of(CATALOG, UUID.randomUUID(), SCHEMA, UUID.randomUUID()));
+    when(authorizer.authorize(principal, REGISTERED_MODEL, allowedModelId, OWNER)).thenReturn(true);
+    BaseException unavailableFailure =
+        new BaseException(ErrorCode.UNAVAILABLE, "Catalog metadata is temporarily unavailable");
     BaseException failure =
         new BaseException(ErrorCode.INTERNAL, "Failed to load model parents: private-db-detail");
     RuntimeException unexpectedFailure =
         new IllegalStateException("Failed to open database session");
-    when(keyMapper.mapResourceKeys(
-            Map.of(CATALOG, model.getCatalogName(), SCHEMA, model.getSchemaName())))
-        .thenThrow(failure, unexpectedFailure);
+    when(keyMapper.mapResourceKeys(Map.of(CATALOG, "catalog", SCHEMA, "schema")))
+        .thenThrow(unavailableFailure, failure, unexpectedFailure);
     ResultFilter filter =
         new ResultFilter(
             new UnityAccessEvaluator(authorizer, true),
-            UUID.randomUUID(),
+            principal,
             "#authorize(#principal, #registered_model, OWNER)",
             "",
             Map.of(),
             Map.of(),
             keyMapper);
+
+    assertThatThrownBy(() -> filter.filter(REGISTERED_MODEL, new ArrayList<>(List.of(model))))
+        .isSameAs(unavailableFailure);
 
     assertThatThrownBy(() -> filter.filter(REGISTERED_MODEL, new ArrayList<>(List.of(model))))
         .isInstanceOf(BaseException.class)
@@ -493,6 +619,10 @@ class ResultFilterTest {
         .extracting(error -> ((BaseException) error).getErrorCode())
         .isEqualTo(ErrorCode.INTERNAL);
     verifyNoInteractions(authorizer);
+
+    List<RegisteredModelInfo> models = new ArrayList<>(List.of(missingParentModel, allowedModel));
+    filter.filter(REGISTERED_MODEL, models);
+    assertThat(models).containsExactly(allowedModel);
   }
 
   @Test
@@ -527,5 +657,39 @@ class ResultFilterTest {
         .hasMessage("Failed to authorize resource")
         .hasRootCauseInstanceOf(IllegalStateException.class)
         .hasRootCauseMessage("Authorization failed");
+  }
+
+  @Test
+  void listFilteringMasksBrowseProjectionServerError() throws Exception {
+    UnityCatalogAuthorizer authorizer = mock(UnityCatalogAuthorizer.class);
+    UUID principal = UUID.randomUUID();
+    UUID catalogId = UUID.randomUUID();
+    CatalogInfo catalog = new CatalogInfo().name("catalog").id(catalogId.toString());
+    when(authorizer.authorize(principal, CATALOG, catalogId, BROWSE)).thenReturn(true);
+    BaseException projectionFailure =
+        new BaseException(ErrorCode.DATA_LOSS, "corrupt projection state");
+    ResultFilter filter =
+        new ResultFilter(
+            new UnityAccessEvaluator(authorizer, true),
+            principal,
+            "false",
+            "#authorize(#principal, #catalog, BROWSE)",
+            Map.of(METASTORE, UUID.randomUUID()),
+            Map.of(),
+            mock(KeyMapper.class));
+
+    assertThatThrownBy(
+            () ->
+                filter.filter(
+                    CATALOG,
+                    new ArrayList<>(List.of(catalog)),
+                    item -> {
+                      throw projectionFailure;
+                    }))
+        .isInstanceOfSatisfying(
+            BaseException.class,
+            error -> assertThat(error.getErrorCode()).isEqualTo(ErrorCode.DATA_LOSS))
+        .hasMessage("Failed to authorize list items")
+        .hasCause(projectionFailure);
   }
 }
