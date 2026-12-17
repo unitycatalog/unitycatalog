@@ -281,11 +281,16 @@ public class SchemaRepository {
    * <p>The read and the write happen in one transaction, so two callers patching different keys
    * cannot lose each other's change.
    *
+   * <p>{@code commentKey} names the key that stands for the schema's comment: setting it sets the
+   * comment, and removing it clears the comment. A plain property of that name, which a schema can
+   * hold from before, is dropped either way, so it cannot shadow the comment.
+   *
+   * @param commentKey the key that is the schema's comment rather than a property
    * @return the keys that were set, the keys that were removed, and the keys asked to be removed
    *     that the schema did not have
    */
   public PropertyChanges applyPropertyChanges(
-      String fullName, Map<String, String> updates, Set<String> removals) {
+      String fullName, Map<String, String> updates, Set<String> removals, String commentKey) {
     String callerId = IdentityUtils.findPrincipalEmailAddress();
     return TransactionManager.executeWithTransaction(
         sessionFactory,
@@ -297,15 +302,23 @@ public class SchemaRepository {
 
           Set<String> removed = new LinkedHashSet<>();
           Set<String> missing = new LinkedHashSet<>();
-          removals.forEach(
-              key -> {
-                if (properties.remove(key) != null) {
-                  removed.add(key);
-                } else {
-                  missing.add(key);
+          if (removals.contains(commentKey) || updates.containsKey(commentKey)) {
+            boolean hadComment =
+                properties.remove(commentKey) != null || schemaInfoDAO.getComment() != null;
+            if (removals.contains(commentKey)) {
+              (hadComment ? removed : missing).add(commentKey);
+            }
+            schemaInfoDAO.setComment(updates.get(commentKey));
+          }
+          removals.stream()
+              .filter(key -> !key.equals(commentKey))
+              .forEach(key -> (properties.remove(key) != null ? removed : missing).add(key));
+          updates.forEach(
+              (key, value) -> {
+                if (!key.equals(commentKey)) {
+                  properties.put(key, value);
                 }
               });
-          properties.putAll(updates);
 
           PropertyRepository.findProperties(session, schemaInfoDAO.getId(), Constants.SCHEMA)
               .forEach(session::remove);

@@ -2248,6 +2248,76 @@ public class IcebergRestCatalogTest extends BaseServerTest {
     assertThat(resp.status().code()).isEqualTo(404);
   }
 
+  /**
+   * A namespace's comment is the schema's comment, so a comment update or removal changes it. Its
+   * location is the schema's storage root, which cannot be changed, so a location update, or a
+   * removal from a schema with a storage root, is unsupported.
+   */
+  @Test
+  public void testUpdateNamespaceCommentAndLocation() throws Exception {
+    catalogOperations.createCatalog(
+        new CreateCatalog().name(TestUtils.CATALOG_NAME).comment(TestUtils.COMMENT));
+    String storageRoot = NormalizedURL.from(icebergTableLocation.toUri()).toString();
+    schemaOperations.createSchema(
+        new CreateSchema()
+            .catalogName(TestUtils.CATALOG_NAME)
+            .name("located")
+            .storageRoot(storageRoot));
+    // A location property written before locations became storage roots names no storage root.
+    schemaOperations.createSchema(
+        new CreateSchema()
+            .catalogName(TestUtils.CATALOG_NAME)
+            .name("unlocated")
+            .properties(Map.of("location", "s3://bucket/old")));
+    assertThat(namespaceProperties("located")).containsOnly(Map.entry("location", storageRoot));
+    assertThat(namespaceProperties("unlocated")).isEmpty();
+
+    String propertiesPath = TEST_BASE_PREFIX + "/namespaces/located/properties";
+    UpdateNamespacePropertiesResponse updated =
+        updateNamespace(propertiesPath, "{\"updates\": {\"comment\": \"notes\"}}");
+    assertThat(updated.updated()).containsExactly("comment");
+    SchemaInfo schema = schemaOperations.getSchema(TestUtils.CATALOG_NAME + ".located");
+    assertThat(schema.getComment()).isEqualTo("notes");
+    assertThat(schema.getProperties()).doesNotContainKey("comment");
+    assertThat(namespaceProperties("located"))
+        .containsOnly(Map.entry("location", storageRoot), Map.entry("comment", "notes"));
+
+    updated = updateNamespace(propertiesPath, "{\"removals\": [\"comment\"]}");
+    assertThat(updated.removed()).containsExactly("comment");
+    assertThat(schemaOperations.getSchema(TestUtils.CATALOG_NAME + ".located").getComment())
+        .isNull();
+    updated = updateNamespace(propertiesPath, "{\"removals\": [\"comment\"]}");
+    assertThat(updated.missing()).containsExactly("comment");
+
+    for (String body :
+        List.of(
+            "{\"updates\": {\"location\": \"s3://bucket/new\"}}",
+            "{\"removals\": [\"location\"]}")) {
+      AggregatedHttpResponse resp = postJson(propertiesPath, body);
+      assertThat(resp.status().code()).as(body).isEqualTo(501);
+      assertThat(ErrorResponseParser.fromJson(resp.contentUtf8()).type())
+          .isEqualTo(UnsupportedOperationException.class.getSimpleName());
+    }
+    assertThat(namespaceProperties("located")).containsOnly(Map.entry("location", storageRoot));
+
+    // Without a storage root, an old location property can still be removed.
+    updated =
+        updateNamespace(
+            TEST_BASE_PREFIX + "/namespaces/unlocated/properties",
+            "{\"removals\": [\"location\"]}");
+    assertThat(updated.removed()).containsExactly("location");
+    assertThat(schemaOperations.getSchema(TestUtils.CATALOG_NAME + ".unlocated").getProperties())
+        .isNullOrEmpty();
+  }
+
+  private UpdateNamespacePropertiesResponse updateNamespace(String path, String body)
+      throws IOException {
+    AggregatedHttpResponse resp = postJson(path, body);
+    assertThat(resp.status().code()).isEqualTo(200);
+    return IcebergObjectMapper.mapper()
+        .readValue(resp.contentUtf8(), UpdateNamespacePropertiesResponse.class);
+  }
+
   /** The properties the namespace reports, as a client reading it back would see them. */
   private Map<String, String> namespaceProperties(String namespace) throws IOException {
     AggregatedHttpResponse resp =

@@ -76,6 +76,8 @@ A namespace is a Unity Catalog schema. Its `location` and `comment` properties a
 comment, as with `CREATE SCHEMA ... LOCATION ... COMMENT`, and `loadNamespaceMetadata` returns them as those
 properties. Managed tables in the namespace are stored under its location. A location needs `CREATE_MANAGED_STORAGE`
 (or `OWNER`) on the external location that holds it, as the `storage_root` of a UC REST create-schema request does.
+`updateProperties` sets or clears the schema comment through `comment`. A namespace's location cannot be changed:
+setting `location`, or removing it from a namespace that has one, fails with `UnsupportedOperationException`.
 
 ### Tables
 

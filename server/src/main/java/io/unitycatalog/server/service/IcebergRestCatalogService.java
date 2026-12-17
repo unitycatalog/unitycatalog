@@ -344,6 +344,8 @@ public class IcebergRestCatalogService extends AuthorizedService implements Regi
         schemaInfo.getProperties() == null
             ? new HashMap<>()
             : new HashMap<>(schemaInfo.getProperties());
+    // A location property written before locations became storage roots names no storage root.
+    properties.remove(IcebergNamespaceLocationExtractor.LOCATION);
     Optional.ofNullable(schemaInfo.getComment())
         .ifPresent(comment -> properties.put(NAMESPACE_COMMENT, comment));
     Optional.ofNullable(schemaInfo.getStorageRoot())
@@ -384,11 +386,24 @@ public class IcebergRestCatalogService extends AuthorizedService implements Regi
     serverProperties.checkIcebergTableEnabled();
     // Iceberg's own request rejects a key asked to be both set and removed.
     request.validate();
+    String fullName = String.join(".", catalog, namespace);
+    // The location is the schema's storage root, which managed tables are stored under and which
+    // Unity Catalog cannot move. A schema without one may still hold a plain location property
+    // from before, which can be removed like any other.
+    String location = IcebergNamespaceLocationExtractor.LOCATION;
+    if (request.updates().containsKey(location)
+        || (request.removals().contains(location)
+            && schemaRepository.getSchema(fullName).getStorageRoot() != null)) {
+      throw new BaseException(
+          ErrorCode.UNIMPLEMENTED,
+          "The location of a namespace cannot be changed or removed: " + namespace);
+    }
     SchemaRepository.PropertyChanges changes =
         schemaRepository.applyPropertyChanges(
-            String.join(".", catalog, namespace),
+            fullName,
             request.updates(),
-            new LinkedHashSet<>(request.removals()));
+            new LinkedHashSet<>(request.removals()),
+            NAMESPACE_COMMENT);
     return UpdateNamespacePropertiesResponse.builder()
         .addUpdated(changes.updated())
         .addRemoved(changes.removed())

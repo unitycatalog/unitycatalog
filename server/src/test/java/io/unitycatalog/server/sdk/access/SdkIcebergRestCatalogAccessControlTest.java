@@ -16,6 +16,7 @@ import com.linecorp.armeria.common.RequestHeaders;
 import io.unitycatalog.client.api.CatalogsApi;
 import io.unitycatalog.client.api.ExternalLocationsApi;
 import io.unitycatalog.client.api.SchemasApi;
+import io.unitycatalog.client.api.TablesApi;
 import io.unitycatalog.client.api.TemporaryCredentialsApi;
 import io.unitycatalog.client.api.VolumesApi;
 import io.unitycatalog.client.model.CreateCatalog;
@@ -44,6 +45,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Date;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
@@ -924,13 +926,20 @@ public class SdkIcebergRestCatalogAccessControlTest extends SdkAccessControlBase
     assertThat(schema.getStorageLocation()).startsWith(storageRoot + "/__unitystorage/schemas/");
     assertThat(schema.getComment()).isEqualTo("namespace comment");
     assertThat(schema.getProperties()).isEqualTo(Map.of("purpose", "demo"));
+
+    // As with UC REST createSchema, a location inside an existing table is refused, although the
+    // external location holding it grants CREATE_MANAGED_STORAGE.
+    String tableLocation = location + "/ext_table";
+    createExternalTable(new TablesApi(adminApiClient), CAT, SCHEMA, "ext_table", tableLocation);
+    assertDenied(() -> p1.createNamespace(CAT, namespaceAt("ns_in_table", tableLocation)));
   }
 
   private static CreateNamespaceRequest namespaceAt(String name, String location) {
     return CreateNamespaceRequest.builder()
         .withNamespace(Namespace.of(name))
         .setProperties(
-            Map.of("location", location, "comment", "namespace comment", "purpose", "demo"))
+            new HashMap<>(
+                Map.of("location", location, "comment", "namespace comment", "purpose", "demo")))
         .build();
   }
 
