@@ -105,37 +105,46 @@ def _recorded_pids(data_dir: Path) -> set[int]:
 
 
 def _proc_state(pid: int) -> str | None:
-    try:
-        stat = Path(f"/proc/{pid}/stat").read_text()
-    except OSError:
-        return None
-    fields = stat[stat.rfind(")") + 2 :].split()
-    return fields[0] if fields else None
+    result = subprocess.run(
+        ["ps", "-o", "stat=", "-p", str(pid)], check=False, capture_output=True, text=True
+    )
+    return result.stdout.strip()[:1] or None
+
+
+def _process_environments() -> dict[int, set[str]]:
+    if not Path("/proc/self").exists():
+        # macOS has no /proc. ps -E prints each process's environment after its command.
+        lines = subprocess.check_output(
+            ["ps", "-Eww", "-axo", "pid=,command="], text=True, errors="replace"
+        ).splitlines()
+        return {int(line.split(None, 1)[0]): set(line.split()) for line in lines}
+    environments = {}
+    for proc in Path("/proc").iterdir():
+        try:
+            environ = (proc / "environ").read_bytes() if proc.name.isdecimal() else b""
+        except OSError:
+            continue
+        if environ:
+            environments[int(proc.name)] = set(environ.decode(errors="replace").split("\0"))
+    return environments
 
 
 def _marked_processes(data_dir: Path) -> list[int]:
     expected = {
-        f"UC_KNOWLEDGE_DEMO_SERVER={data_dir}".encode(),
-        f"UC_KNOWLEDGE_DEMO_BRIDGE={data_dir}".encode(),
-        f"UC_KNOWLEDGE_DEMO_WEB={data_dir}".encode(),
+        f"UC_KNOWLEDGE_DEMO_SERVER={data_dir}",
+        f"UC_KNOWLEDGE_DEMO_BRIDGE={data_dir}",
+        f"UC_KNOWLEDGE_DEMO_WEB={data_dir}",
     }
-    pids = []
-    for proc in Path("/proc").iterdir():
-        if not proc.name.isdecimal():
-            continue
-        try:
-            environment = set((proc / "environ").read_bytes().split(b"\0"))
-        except OSError:
-            continue
-        if expected & environment:
-            pids.append(int(proc.name))
-    return pids
+    return [pid for pid, environ in _process_environments().items() if expected & environ]
 
 
 def _port_accepts_connections(port: int) -> bool:
-    with socket.socket() as probe:
-        probe.settimeout(0.2)
-        return probe.connect_ex(("127.0.0.1", port)) == 0
+    # localhost, because Vite listens only on ::1 on macOS.
+    try:
+        with socket.create_connection(("localhost", port), timeout=0.2):
+            return True
+    except OSError:
+        return False
 
 
 def _assert_stopped(ports: list[int], pids: set[int], data_dir: Path) -> None:
@@ -665,7 +674,7 @@ def test_export_uses_admin_token_and_propagates_denial(tmp_path):
     curl.write_text(
         '#!/bin/sh\nprintf "%s\\n" "$@" > "$ARG_LOG"\n'
         'while [ "$#" -gt 0 ]; do\n'
-        '  if [ "$1" = -H ]; then shift; f="${1#@}"; cat "$f" > "$HEADER_LOG"; stat -c %a "$f" > "$MODE_LOG"; fi\n'
+        '  if [ "$1" = -H ]; then shift; f="${1#@}"; cat "$f" > "$HEADER_LOG"; ls -l "$f" | cut -c1-10 > "$MODE_LOG"; fi\n'
         "  shift\n"
         "done\nexit 22\n"
     )
@@ -685,7 +694,7 @@ def test_export_uses_admin_token_and_propagates_denial(tmp_path):
     )
     assert result.returncode != 0
     assert (tmp_path / "header").read_text() == "Authorization: Bearer admin-token\n"
-    assert (tmp_path / "mode").read_text().strip() == "600"
+    assert (tmp_path / "mode").read_text().strip() == "-rw-------"
     assert "admin-token" not in log.read_text()
     assert "admin-token" not in result.stdout + result.stderr
     assert not (tmp_path / "data" / "export.ttl").exists()
