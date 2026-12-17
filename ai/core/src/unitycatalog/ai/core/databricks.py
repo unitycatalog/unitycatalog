@@ -43,6 +43,7 @@ from unitycatalog.ai.core.utils.retry_utils import retry_on_session_expiration
 from unitycatalog.ai.core.utils.type_utils import (
     column_type_to_python_type,
     convert_timedelta_to_interval_str,
+    convert_to_json_value,
     encode_nested_bytes,
     is_time_type,
     is_value_of_column_type,
@@ -801,7 +802,8 @@ class DatabricksFunctionClient(BaseFunctionClient):
         try:
             result = self.spark.sql(sqlQuery=sql_command.sql_query, args=sql_command.args or None)
             if is_scalar(function_info):
-                return FunctionExecutionResult(format="SCALAR", value=str(result.collect()[0][0]))
+                value = _spark_scalar_result_to_text(result.collect()[0][0])
+                return FunctionExecutionResult(format="SCALAR", value=value)
             else:
                 row_limit = UCAI_DATABRICKS_SERVERLESS_EXECUTION_RESULT_ROW_LIMIT.get()
                 truncated = result.count() > row_limit
@@ -945,6 +947,49 @@ def is_scalar(function: "FunctionInfo") -> bool:
     from databricks.sdk.service.catalog import ColumnTypeName
 
     return function.data_type != ColumnTypeName.TABLE_TYPE
+
+
+def _spark_scalar_result_to_text(value: Any) -> Optional[str]:
+    """
+    Returns the text of a scalar function result that Spark returned, as the SQL warehouse
+    path returns text: None for NULL, a string as it is, and the JSON text of other values, such
+    as `{"name": "Ann"}` for a STRUCT and `true` for a BOOLEAN. Values are converted to JSON as in
+    `convert_to_json_value`, so BINARY values become base64 text and dates ISO 8601 text.
+    """
+    if _is_variant(value):
+        # Spark's own JSON text keeps decimals such as 1.10 exactly.
+        return value.toJson()
+    value = convert_to_json_value(_spark_value_to_python(value))
+    if value is None or isinstance(value, str):
+        return value
+    return json.dumps(value)
+
+
+def _spark_value_to_python(value: Any) -> Any:
+    from pyspark.sql import Row
+
+    if isinstance(value, Row):
+        return {name: _spark_value_to_python(v) for name, v in value.asDict().items()}
+    if isinstance(value, list):
+        return [_spark_value_to_python(v) for v in value]
+    if isinstance(value, dict):
+        return {
+            # A STRUCT map key can't be a dict key, so it becomes its JSON text.
+            (
+                json.dumps(convert_to_json_value(_spark_value_to_python(k)))
+                if isinstance(k, Row)
+                else k
+            ): _spark_value_to_python(v)
+            for k, v in value.items()
+        }
+    if _is_variant(value):
+        return json.loads(value.toJson())
+    return value
+
+
+def _is_variant(value: Any) -> bool:
+    # A VARIANT value is a pyspark VariantVal, which pyspark versions before 4.0 don't have.
+    return type(value).__name__ == "VariantVal"
 
 
 def job_pending(state: "StatementState") -> bool:
