@@ -224,16 +224,20 @@ def test_generate_tool_call_messages_runs_valid_batch_in_order(example_conversat
 
 
 @pytest.mark.parametrize(
-    ("bad_tool", "error", "fragment"),
+    ("bad_tool", "error", "argument"),
     [
         pytest.param(
-            "manual_tool", ValueError, "is not callable", id="declaration_without_callable"
+            "manual_tool",
+            ValueError,
+            "Function declaration 'manual_tool' is not callable.",
+            id="declaration_without_callable",
         ),
-        pytest.param("unknown_tool", KeyError, "is not registered", id="unknown_tool"),
+        # The tool name alone, as FunctionLibrary raises it.
+        pytest.param("unknown_tool", KeyError, "unknown_tool", id="unknown_tool"),
     ],
 )
 def test_generate_tool_call_messages_rejects_batch_before_executing(
-    example_conversation_history, bad_tool, error, fragment
+    example_conversation_history, bad_tool, error, argument
 ):
     executed: list[str] = []
 
@@ -249,11 +253,12 @@ def test_generate_tool_call_messages_rejects_batch_before_executing(
         ]
     )
 
-    with pytest.raises(error, match=f"'{bad_tool}' {fragment}"):
+    with pytest.raises(error) as raised:
         generate_tool_call_messages(
             model=model,
             response=response,
             conversation_history=example_conversation_history,
         )
 
+    assert raised.value.args == (argument,)
     assert executed == []

@@ -72,7 +72,7 @@ def generate_tool_call_messages(
         try:
             declaration = tools_lib[fc]
         except KeyError as e:
-            raise KeyError(f"Function '{fc.name}' is not registered in model tools.") from e
+            raise KeyError(fc.name) from e
         if not callable(declaration):
             raise ValueError(f"Function declaration '{fc.name}' is not callable.")
 
