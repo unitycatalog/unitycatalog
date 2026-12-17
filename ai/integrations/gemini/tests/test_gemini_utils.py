@@ -197,21 +197,49 @@ def _build_function_call_response(
     return GenerateContentResponse.from_response(raw_response)
 
 
-@pytest.mark.parametrize("bad_tool", ["manual_tool", "unknown_tool"])
-def test_generate_tool_call_messages_rejects_batch_before_executing(
-    example_conversation_history, bad_tool
-):
-    executed: list[str] = []
-
+def _record_call_model(executed: list[str], *extra_tools) -> GenerativeModel:
     def record_call(label: str) -> str:
         executed.append(label)
         return f"ran:{label}"
+
+    return GenerativeModel("gemini-1.5-pro", tools=[record_call, *extra_tools])
+
+
+def test_generate_tool_call_messages_runs_valid_batch_in_order(example_conversation_history):
+    executed: list[str] = []
+    model = _record_call_model(executed)
+    response = _build_function_call_response(
+        [
+            protos.FunctionCall(name="record_call", args={"label": "a"}),
+            protos.FunctionCall(name="record_call", args={"label": "b"}),
+        ]
+    )
+
+    _, parts = generate_tool_call_messages(
+        model=model, response=response, conversation_history=example_conversation_history
+    )
+
+    assert executed == ["a", "b"]
+    assert [p.function_response.response["result"] for p in parts] == ["ran:a", "ran:b"]
+
+
+@pytest.mark.parametrize(
+    ("bad_tool", "fragment"),
+    [
+        pytest.param("manual_tool", "is not callable", id="declaration_without_callable"),
+        pytest.param("unknown_tool", "is not registered", id="unknown_tool"),
+    ],
+)
+def test_generate_tool_call_messages_rejects_batch_before_executing(
+    example_conversation_history, bad_tool, fragment
+):
+    executed: list[str] = []
 
     # A declaration without a Python callable cannot be executed.
     manual_declaration = content_types.FunctionDeclaration(
         name="manual_tool", description="A declaration without a Python callable."
     )
-    model = GenerativeModel("gemini-1.5-pro", tools=[record_call, manual_declaration])
+    model = _record_call_model(executed, manual_declaration)
     response = _build_function_call_response(
         [
             protos.FunctionCall(name="record_call", args={"label": "first"}),
@@ -219,7 +247,7 @@ def test_generate_tool_call_messages_rejects_batch_before_executing(
         ]
     )
 
-    with pytest.raises(ValueError, match=bad_tool):
+    with pytest.raises(ValueError, match=f"'{bad_tool}' {fragment}"):
         generate_tool_call_messages(
             model=model,
             response=response,
