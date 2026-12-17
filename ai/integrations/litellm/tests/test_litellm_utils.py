@@ -473,6 +473,8 @@ def test_generate_tool_call_messages_accepts_custom_tool_calls_without_content(
                 {"id": "call_1", "type": "bogus", "function": {"name": "tool", "arguments": "{}"}}
             ],
         },
+        {"role": "assistant", "tool_calls": [{"id": "call_1", "type": [], "function": {}}]},
+        {"role": "assistant", "tool_calls": [{"id": "call_1", "type": {}, "function": {}}]},
         {
             "role": "assistant",
             "tool_calls": [

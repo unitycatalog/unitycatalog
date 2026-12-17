@@ -21,7 +21,9 @@ def _is_tool_call(tool_call: Any) -> bool:
     if not isinstance(tool_call, dict) or not isinstance(tool_call.get("id"), str):
         return False
     call_type = tool_call.get("type")
-    body = tool_call.get(call_type) if call_type in _TOOL_CALL_FIELDS else None
+    if not isinstance(call_type, str) or call_type not in _TOOL_CALL_FIELDS:
+        return False
+    body = tool_call.get(call_type)
     return isinstance(body, dict) and all(
         isinstance(body.get(field), str) for field in _TOOL_CALL_FIELDS[call_type]
     )
