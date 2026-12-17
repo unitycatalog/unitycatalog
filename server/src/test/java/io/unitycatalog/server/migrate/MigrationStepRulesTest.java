@@ -77,7 +77,6 @@ public class MigrationStepRulesTest {
 
   private static final Path RESOURCES = Path.of("server/src/main/resources");
 
-  /** The folder of {@code track}'s steps, with a folder per database. */
   /** The entry of {@code table.column} in {@code schema}, or null when it has no such column. */
   private static String columnEntry(SchemaSnapshot schema, String table, String column) {
     return schema.entries().stream()
@@ -86,6 +85,7 @@ public class MigrationStepRulesTest {
         .orElse(null);
   }
 
+  /** The folder of {@code track}'s steps, with a folder per database. */
   private static Path steps(SchemaTrack track) {
     return RESOURCES.resolve(track.stepsFolder());
   }
