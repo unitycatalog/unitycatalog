@@ -209,7 +209,8 @@ public class StagingTableRepository {
    * location the caller does not own (e.g. a fabricated {@code __unitystorage} path) is rejected
    * before a storage write happens. Committed-state and the authoritative ownership check are left
    * to {@link #commitStagingTable} in the create transaction, so a replay of an
-   * already-materialized create still surfaces as the usual create conflict.
+   * already-materialized create still surfaces as the usual create conflict. That method also
+   * repeats the staged-for check, against the schema the table is created in.
    *
    * @param catalogName the catalog of the table being created
    * @param schemaName the schema of the table being created
@@ -217,6 +218,8 @@ public class StagingTableRepository {
    * @param storageLocation the normalized storage location URL of the staging table
    * @return StagingTableDAO the owned staging table, as a detached read-only snapshot (its own
    *     transaction has closed; safe to read, not attached for writes)
+   * @throws BaseException with ErrorCode.CATALOG_NOT_FOUND or ErrorCode.SCHEMA_NOT_FOUND if the
+   *     catalog or schema of the table being created does not exist
    * @throws BaseException with ErrorCode.TABLE_NOT_FOUND if no staging table exists there
    * @throws BaseException with ErrorCode.PERMISSION_DENIED if the caller is not the owner
    * @throws BaseException with ErrorCode.INVALID_ARGUMENT if the staging table was created for a
@@ -272,10 +275,15 @@ public class StagingTableRepository {
     return stagingTableDAO;
   }
 
+  /**
+   * Rejects a staging table that was created for another table. The match is exact and
+   * case-sensitive, unlike name lookups that follow the database collation. Comparing the schema id
+   * also covers the catalog, and a schema re-created under the same name, which gets a new id.
+   */
   private static void requireStagedFor(
       StagingTableDAO stagingTableDAO, UUID schemaId, String tableName) {
-    if (!stagingTableDAO.getSchemaId().equals(schemaId)
-        || !stagingTableDAO.getName().equals(tableName)) {
+    if (!Objects.equals(stagingTableDAO.getSchemaId(), schemaId)
+        || !Objects.equals(stagingTableDAO.getName(), tableName)) {
       throw new BaseException(
           ErrorCode.INVALID_ARGUMENT,
           "Staging table at "
