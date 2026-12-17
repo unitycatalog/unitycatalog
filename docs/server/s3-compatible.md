@@ -119,7 +119,7 @@ that key's id. After restoring a database backup taken before step 5, add the ar
 previous keys and restart, which re-encrypts its values. To print the id of each key file:
 
 ```sh
-for f in uc-credential-encryption*.key; do echo "$f $(openssl base64 -d -in "$f" | openssl dgst -sha256 -r | cut -c1-8)"; done
+for f in uc-credential-encryption*.key; do echo "$f $(openssl base64 -d -A -in "$f" | openssl dgst -sha256 -r | cut -c1-8)"; done
 ```
 
 # Create a storage credential
