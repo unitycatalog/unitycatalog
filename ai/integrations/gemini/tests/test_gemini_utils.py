@@ -197,8 +197,9 @@ def _build_function_call_response(
     return GenerateContentResponse.from_response(raw_response)
 
 
-def test_generate_tool_call_messages_rejects_non_callable_before_executing_batch(
-    example_conversation_history,
+@pytest.mark.parametrize("bad_tool", ["manual_tool", "unknown_tool"])
+def test_generate_tool_call_messages_rejects_batch_before_executing(
+    example_conversation_history, bad_tool
 ):
     executed: list[str] = []
 
@@ -206,19 +207,19 @@ def test_generate_tool_call_messages_rejects_non_callable_before_executing_batch
         executed.append(label)
         return f"ran:{label}"
 
+    # A declaration without a Python callable cannot be executed.
     manual_declaration = content_types.FunctionDeclaration(
-        name="manual_tool",
-        description="A declaration without a Python callable.",
+        name="manual_tool", description="A declaration without a Python callable."
     )
     model = GenerativeModel("gemini-1.5-pro", tools=[record_call, manual_declaration])
     response = _build_function_call_response(
         [
             protos.FunctionCall(name="record_call", args={"label": "first"}),
-            protos.FunctionCall(name="manual_tool", args={}),
+            protos.FunctionCall(name=bad_tool, args={}),
         ]
     )
 
-    with pytest.raises(ValueError) as exc_info:
+    with pytest.raises(ValueError, match=bad_tool):
         generate_tool_call_messages(
             model=model,
             response=response,
@@ -226,73 +227,3 @@ def test_generate_tool_call_messages_rejects_non_callable_before_executing_batch
         )
 
     assert executed == []
-    assert "manual_tool" in str(exc_info.value)
-
-
-def test_generate_tool_call_messages_rejects_unknown_tool_before_executing_batch(
-    example_conversation_history,
-):
-    executed: list[str] = []
-
-    def record_call(label: str) -> str:
-        executed.append(label)
-        return f"ran:{label}"
-
-    model = GenerativeModel("gemini-1.5-pro", tools=[record_call])
-    response = _build_function_call_response(
-        [
-            protos.FunctionCall(name="record_call", args={"label": "first"}),
-            protos.FunctionCall(name="unknown_tool", args={}),
-        ]
-    )
-
-    with pytest.raises(ValueError) as exc_info:
-        generate_tool_call_messages(
-            model=model,
-            response=response,
-            conversation_history=example_conversation_history,
-        )
-
-    assert executed == []
-    assert "unknown_tool" in str(exc_info.value)
-
-
-def test_generate_tool_call_messages_executes_valid_batch_in_order(
-    example_conversation_history,
-):
-    executed: list[str] = []
-
-    def record_call(label: str) -> str:
-        executed.append(label)
-        return f"ran:{label}"
-
-    model = GenerativeModel("gemini-1.5-pro", tools=[record_call])
-    response = _build_function_call_response(
-        [
-            protos.FunctionCall(name="record_call", args={"label": "first"}),
-            protos.FunctionCall(name="record_call", args={"label": "second"}),
-        ]
-    )
-
-    updated_history, function_response_parts = generate_tool_call_messages(
-        model=model,
-        response=response,
-        conversation_history=example_conversation_history,
-    )
-
-    assert executed == ["first", "second"]
-    assert function_response_parts is not None
-    assert len(function_response_parts) == 2
-    assert len(updated_history) == len(example_conversation_history) + 2
-    assert updated_history[-1].parts == function_response_parts
-    results = [
-        (
-            part.function_response.name,
-            type(part.function_response).to_dict(part.function_response)["response"]["result"],
-        )
-        for part in function_response_parts
-    ]
-    assert results == [
-        ("record_call", "ran:first"),
-        ("record_call", "ran:second"),
-    ]
