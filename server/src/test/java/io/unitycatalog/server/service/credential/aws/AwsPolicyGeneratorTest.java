@@ -148,6 +148,82 @@ public class AwsPolicyGeneratorTest {
   }
 
   @Test
+  public void testS3CompatiblePrnRoleUsesPrnResourcesAndOmitsKms() throws Exception {
+    String rolePrn = "prn::iam:array-id/local:obj-account-id/42:role/vend";
+    String policy =
+        AwsPolicyGenerator.generatePolicy(
+            Set.of(UPDATE),
+            List.of(
+                NormalizedURL.from("s3://blogsts-lake/wh/ns1/t1"),
+                NormalizedURL.from("s3://root-bucket")),
+            rolePrn,
+            Region.US_EAST_1,
+            /* isS3Compatible= */ true);
+
+    List<String> resources = new ArrayList<>();
+    JSON_MAPPER
+        .readTree(policy)
+        .get("Statement")
+        .forEach(statement -> statement.path("Resource").forEach(r -> resources.add(r.asText())));
+    assertThat(resources)
+        .containsExactlyInAnyOrder(
+            "prn::s3:array-id/local:obj-account-id/42:blogsts-lake/wh/ns1/t1/*",
+            "prn::s3:array-id/local:obj-account-id/42:blogsts-lake/wh/ns1/t1",
+            "prn::s3:array-id/local:obj-account-id/42:blogsts-lake",
+            "prn::s3:array-id/local:obj-account-id/42:root-bucket/*",
+            "prn::s3:array-id/local:obj-account-id/42:root-bucket");
+    assertThat(policy).doesNotContain("arn:").doesNotContain("kms:");
+  }
+
+  @Test
+  public void testPrnRoleDoesNotAffectAwsStsPolicy() throws Exception {
+    String policy =
+        AwsPolicyGenerator.generatePolicy(
+            Set.of(SELECT),
+            List.of(NormalizedURL.from("s3://aws-bucket/data")),
+            "prn::iam:array-id/local:obj-account-id/42:role/vend",
+            Region.US_EAST_1,
+            /* isS3Compatible= */ false);
+
+    assertThat(policy)
+        .contains("arn:aws:s3:::aws-bucket/data/*")
+        .contains("arn:aws:s3:::aws-bucket")
+        .doesNotContain("prn:");
+    assertThat(findKmsStatement(JSON_MAPPER.readTree(policy))).isNotNull();
+  }
+
+  @Test
+  public void testPrnS3ResourcePrefix() {
+    assertThat(
+            AwsPolicyGenerator.prnS3ResourcePrefix(
+                "prn::iam:array-id/local:obj-account-id/42:role/vend"))
+        .contains("prn::s3:array-id/local:obj-account-id/42:");
+    assertThat(
+            AwsPolicyGenerator.prnS3ResourcePrefix(
+                "prn::iam:array-id/local:obj-account-id/42:role/path:with:colons"))
+        .contains("prn::s3:array-id/local:obj-account-id/42:");
+    assertThat(
+            AwsPolicyGenerator.prnS3ResourcePrefix(
+                "prn:part:iam:array-id/local:obj-account-id/42:role/vend"))
+        .contains("prn:part:s3:array-id/local:obj-account-id/42:");
+    assertThat(AwsPolicyGenerator.prnS3ResourcePrefix("prn::iam:array-id/local::role/vend"))
+        .contains("prn::s3:array-id/local::");
+
+    for (String invalid :
+        List.of(
+            "",
+            "arn:aws:iam::123456789012:role/r",
+            "prn:",
+            "prn:not-a-prn",
+            "prn::iam:array-id/local:role/vend",
+            "prn:::array-id/local:obj-account-id/42:role/vend",
+            "prn::iam:array-id/local:obj-account-id/42:")) {
+      assertThat(AwsPolicyGenerator.prnS3ResourcePrefix(invalid)).as(invalid).isEmpty();
+    }
+    assertThat(AwsPolicyGenerator.prnS3ResourcePrefix(null)).isEmpty();
+  }
+
+  @Test
   public void testPolicyLeavesOrdinaryPathUnchanged() throws Exception {
     // Valid bucket names that are not valid host names, such as data.2024 or my_bucket, too.
     for (String bucket : List.of("my-bucket", "data.2024", "my_bucket")) {
