@@ -345,9 +345,10 @@ def test_function_killed_by_a_signal_reports_the_signal():
             _result_record_writing_source('{"success": true, "result": "anVuaw=="}'),
             "UnpicklingError: ",
         ),
+        # PROTO 5, EXT1 with code 1, STOP.
         (
-            _result_record_writing_source('{"success": true, "result": "not base64!"}'),
-            "Error: Non-base64 digit found",
+            _result_record_writing_source('{"success": true, "result": "gAWCAS4="}'),
+            "UnpicklingError: the result uses the EXT1 opcode",
         ),
         (
             _result_record_writing_source('{"success": true}'),
@@ -366,6 +367,18 @@ def test_unreadable_result_is_reported_as_an_error(src, error):
         "The function execution process exited with code 0, but its result could not be read: "
         + error
     )
+
+
+def test_result_that_is_not_base64_is_reported_as_an_error():
+    src = _result_record_writing_source('{"success": true, "result": "not base64!"}')
+    succeeded, result = run_in_sandbox_subprocess(src, {})
+    assert not succeeded
+    # The message of binascii.Error differs between Python versions.
+    assert result.startswith(
+        "The function execution process exited with code 0, but its result could not be read: "
+        "Error: "
+    )
+    assert "base64" in result
 
 
 def test_unreadable_result_includes_the_standard_error_output():
@@ -468,15 +481,30 @@ def test_result_of_another_class_is_reported_as_unreadable(src, class_name, tmp_
     assert not succeeded
     assert result.startswith(
         "The function execution process exited with code 0, but its result could not be read: "
-        f"UnpicklingError: the result holds a {class_name} value"
+        f"UnpicklingError: the result references {class_name};"
     )
 
 
 def test_result_nested_deeper_than_pickle_allows_is_reported_as_an_error():
-    src = "def f():\n    x = []\n    for _ in range(3000):\n        x = [x]\n    return x\n"
+    src = "def f():\n    x = []\n    for _ in range(20000):\n        x = [x]\n    return x\n"
     succeeded, result = run_in_sandbox_subprocess(src, {})
     assert not succeeded
-    assert "RecursionError: maximum recursion depth exceeded while pickling" in result
+    assert "\nRecursionError: maximum recursion depth exceeded" in result
+
+
+def test_cyclic_result_is_reported_as_an_error():
+    src = "def f():\n    x = [1]\n    x.append(x)\n    return x\n"
+    succeeded, result = run_in_sandbox_subprocess(src, {})
+    assert not succeeded
+    assert "ValueError: fast mode: can't pickle cyclic objects" in result
+
+
+def test_shared_result_is_expanded_by_the_subprocess():
+    src = "def f():\n    t = ()\n    for _ in range(4):\n        t = (t, t)\n    return {t: 1}\n"
+    t = ()
+    for _ in range(4):
+        t = (t, t)
+    assert run_in_sandbox_subprocess(src, {}) == (True, {t: 1})
 
 
 def _run_and_report_temporary_files(monkeypatch, tmp_path_factory, seconds, timeout):

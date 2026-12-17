@@ -7,6 +7,7 @@ import json
 import logging
 import os
 import pickle
+import pickletools
 import subprocess
 import sys
 import tempfile
@@ -43,6 +44,10 @@ _RESULT_CLASSES = {
     ("decimal", "Decimal"): decimal.Decimal,
 }
 
+# Opcodes that load a value from the calling process's copyreg extension cache without calling
+# `find_class`.
+_EXTENSION_OPCODES = {"EXT1", "EXT2", "EXT4"}
+
 
 class _ResultUnpickler(pickle.Unpickler):
     """
@@ -55,9 +60,24 @@ class _ResultUnpickler(pickle.Unpickler):
             return _RESULT_CLASSES[(module, name)]
         except KeyError:
             raise pickle.UnpicklingError(
-                f"the result holds a {module}.{name} value, but only built-in values, "
-                "datetime values and Decimal can be returned"
+                f"the result references {module}.{name}; a result may hold only str, bytes, "
+                "bytearray, int, float, bool, None, list, tuple, dict, set, frozenset, datetime "
+                "date, datetime, time, timedelta and timezone values, and Decimal"
             ) from None
+
+
+def _reject_extension_codes(pickled_result: bytes) -> None:
+    """
+    Raises for an extension-code opcode, which `_ResultUnpickler.find_class` can't check.
+    """
+    try:
+        for opcode, _, _ in pickletools.genops(pickled_result):
+            if opcode.name in _EXTENSION_OPCODES:
+                raise pickle.UnpicklingError(
+                    f"the result uses the {opcode.name} opcode, which loads a copyreg extension"
+                )
+    except ValueError as e:
+        raise pickle.UnpicklingError(str(e)) from None
 
 
 def _extract_function_name(function_source: str) -> str:
@@ -86,7 +106,7 @@ def _generate_runner_script(
     function_source = dedent_code(function_source)
     function_name = _extract_function_name(function_source)
     script = f"""
-import sys, base64, cloudpickle, json, pickle, traceback, asyncio, os, types
+import sys, base64, cloudpickle, io, json, pickle, traceback, asyncio, os, types
 
 try:
     import resource
@@ -126,7 +146,13 @@ def main():
             result = asyncio.run(result)
         if result is None:
             result = "{NO_OUTPUT_MESSAGE}"
-        encoded_result = base64.b64encode(pickle.dumps(result, pickle.HIGHEST_PROTOCOL))
+        # Fast mode writes a value each time it occurs, so a value shared many times is expanded
+        # here, under the resource limits, rather than by the caller. It rejects a cyclic value.
+        buffer = io.BytesIO()
+        pickler = pickle.Pickler(buffer, pickle.HIGHEST_PROTOCOL)
+        pickler.fast = True
+        pickler.dump(result)
+        encoded_result = base64.b64encode(buffer.getvalue())
         output = json.dumps({{"success": True, "result": encoded_result.decode("ascii")}})
     except Exception:
         output = json.dumps({{"success": False, "error": traceback.format_exc()}})
@@ -162,6 +188,7 @@ def _read_result(result_path: str) -> tuple[dict[str, Any] | None, str | None]:
             return None, f"expected the result as a string, got {type(encoded_result).__name__}"
         try:
             pickled_result = base64.b64decode(encoded_result, validate=True)
+            _reject_extension_codes(pickled_result)
             result = _ResultUnpickler(io.BytesIO(pickled_result)).load()
         except Exception as e:
             return None, f"{type(e).__name__}: {e}"
