@@ -8,31 +8,15 @@ import io.unitycatalog.server.persist.dao.CatalogInfoDAO;
 import io.unitycatalog.server.utils.ServerProperties;
 import jakarta.persistence.metamodel.EntityType;
 import java.io.IOException;
-import java.io.StringWriter;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
-import java.sql.Connection;
-import java.sql.DriverManager;
-import java.sql.PreparedStatement;
-import java.sql.ResultSet;
-import java.sql.SQLException;
-import java.sql.Statement;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Properties;
 import java.util.Set;
 import java.util.UUID;
-import java.util.concurrent.CompletableFuture;
-import java.util.concurrent.atomic.AtomicBoolean;
-import java.util.concurrent.atomic.AtomicLong;
 import java.util.stream.Collectors;
-import org.apache.logging.log4j.Level;
-import org.apache.logging.log4j.LogManager;
-import org.apache.logging.log4j.core.Logger;
-import org.apache.logging.log4j.core.appender.WriterAppender;
-import org.apache.logging.log4j.core.config.Configurator;
-import org.apache.logging.log4j.core.layout.PatternLayout;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -265,113 +249,6 @@ class HibernateConfiguratorTest {
     } else {
       assertThat(url).isEqualTo(fileUrl);
       assertThat(HibernateConfigurator.ownTestDatabaseUrl(result)).isNull();
-    }
-  }
-
-  /**
-   * H2 2.2.224 answers a query from its last run on the connection while it has seen no change to
-   * the table, and a run during another connection's commit could leave a result from before the
-   * commit for the runs after it.
-   */
-  @Test
-  void queryThatBeginsAfterACommitSeesIt() throws Exception {
-    try (HibernateConfigurator configurator = new HibernateConfigurator(h2Properties());
-        Connection writer = configurator.getDataSource().getConnection();
-        Connection reader = configurator.getDataSource().getConnection()) {
-      try (Statement table = writer.createStatement()) {
-        table.execute("CREATE TABLE step (n BIGINT)");
-        table.execute("INSERT INTO step VALUES (0)");
-      }
-      writer.commit();
-      // Casbin's adapter loads the policy this way: one connection, autocommit, one query text.
-      reader.setAutoCommit(true);
-      AtomicLong committed = new AtomicLong();
-      AtomicLong reads = new AtomicLong();
-      AtomicBoolean running = new AtomicBoolean(true);
-      CompletableFuture<Void> writes =
-          CompletableFuture.runAsync(
-              () -> {
-                try (PreparedStatement next = writer.prepareStatement("UPDATE step SET n = ?")) {
-                  for (long n = 1; n <= 5000 && running.get(); n++) {
-                    next.setLong(1, n);
-                    next.executeUpdate();
-                    writer.commit();
-                    committed.set(n);
-                    // The reader runs its query at least once more before the next change.
-                    long readsAtCommit = reads.get();
-                    while (reads.get() < readsAtCommit + 2 && running.get()) {
-                      Thread.yield();
-                    }
-                  }
-                } catch (SQLException e) {
-                  throw new IllegalStateException(e);
-                } finally {
-                  running.set(false);
-                }
-              });
-      List<String> missed = new ArrayList<>();
-      try (Statement query = reader.createStatement()) {
-        while (running.get()) {
-          long committedBefore = committed.get();
-          try (ResultSet row = query.executeQuery("SELECT n FROM step")) {
-            assertThat(row.next()).isTrue();
-            if (row.getLong(1) < committedBefore) {
-              missed.add(
-                  "read " + row.getLong(1) + " after the commit of " + committedBefore + " ended");
-              running.set(false);
-            }
-          }
-          reads.incrementAndGet();
-        }
-      } finally {
-        running.set(false);
-      }
-      writes.join();
-
-      assertThat(missed).isEmpty();
-      assertThat(committed.get()).isEqualTo(5000);
-    }
-  }
-
-  /** Only an admin may change an H2 database's settings. Any other user still starts. */
-  @Test
-  void startsOnH2AsAUserWhoMayNotChangeItsSettings() throws Exception {
-    // No settings in the URL: H2 lets only an admin connect with them.
-    String url = "jdbc:h2:mem:" + UUID.randomUUID();
-    Properties properties = h2Properties();
-    properties.setProperty("hibernate.connection.url", url);
-    properties.setProperty("hibernate.connection.user", "plain");
-    properties.setProperty("hibernate.connection.password", "plain");
-    StringWriter warnings = new StringWriter();
-    WriterAppender appender =
-        WriterAppender.newBuilder()
-            .setName("HibernateConfiguratorTest")
-            .setLayout(PatternLayout.newBuilder().setPattern("%level %msg%n%throwable").build())
-            .setTarget(warnings)
-            .build();
-    Logger logger = (Logger) LogManager.getLogger(HibernateConfigurator.class);
-    Level previousLevel = logger.getLevel();
-    appender.start();
-    // The in-memory database lasts as long as this connection.
-    try (Connection admin = DriverManager.getConnection(url, "sa", "");
-        Statement statement = admin.createStatement()) {
-      statement.execute("CREATE USER plain PASSWORD 'plain'");
-      Configurator.setLevel(logger.getName(), Level.WARN);
-      logger.addAppender(appender);
-
-      try (HibernateConfigurator configurator = new HibernateConfigurator(properties)) {
-        assertThat(configurator.getDataSource().getUsername()).isEqualTo("plain");
-        assertThat(configurator.getSessionFactory().isOpen()).isTrue();
-      }
-
-      assertThat(warnings.toString())
-          .contains(
-              "WARN Could not turn off H2's reuse of query results",
-              "Admin rights are required for this operation");
-    } finally {
-      logger.removeAppender(appender);
-      Configurator.setLevel(logger.getName(), previousLevel);
-      appender.stop();
     }
   }
 

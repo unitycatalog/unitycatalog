@@ -282,31 +282,35 @@ public class JCasbinAuthorizer implements UnityCatalogAuthorizer, AutoCloseable 
         reloadAuthorizations();
         return;
       }
-      // Read under the reload lock so a delayed create cannot restore a transferred owner.
-      List<String> owners =
-          sessionFactory.fromSession(
-              session ->
-                  session
-                      .createNativeQuery(
-                          "SELECT v0 FROM casbin_rule WHERE ptype = 'p' AND v1 = :resource AND"
-                              + " v2 = :owner",
-                          String.class)
-                      .setParameter("resource", resource.toString())
-                      .setParameter("owner", Privileges.OWNER.getValue())
-                      .getResultList());
-      List<String> parents =
-          sessionFactory.fromSession(
-              session ->
-                  session
-                      .createNativeQuery(
-                          "SELECT v0 FROM casbin_rule WHERE ptype = :ptype AND v1 = :resource",
-                          String.class)
-                      .setParameter("ptype", HIERARCHY_POLICY)
-                      .setParameter("resource", resource.toString())
-                      .getResultList());
       SyncedEnforcer enforcer = currentEnforcer.get();
       enforcer.enableAutoSave(false);
       try {
+        // After an ownership change this policy still names the previous owner. It goes before
+        // the saved owner is read, so a failed read can't leave the previous owner with access.
+        enforcer.removeFilteredPolicy(
+            RESOURCE_INDEX, resource.toString(), Privileges.OWNER.getValue());
+        // Read under the reload lock so a delayed create cannot restore a transferred owner.
+        List<String> owners =
+            sessionFactory.fromSession(
+                session ->
+                    session
+                        .createNativeQuery(
+                            "SELECT v0 FROM casbin_rule WHERE ptype = 'p' AND v1 = :resource AND"
+                                + " v2 = :owner",
+                            String.class)
+                        .setParameter("resource", resource.toString())
+                        .setParameter("owner", Privileges.OWNER.getValue())
+                        .getResultList());
+        List<String> parents =
+            sessionFactory.fromSession(
+                session ->
+                    session
+                        .createNativeQuery(
+                            "SELECT v0 FROM casbin_rule WHERE ptype = :ptype AND v1 = :resource",
+                            String.class)
+                        .setParameter("ptype", HIERARCHY_POLICY)
+                        .setParameter("resource", resource.toString())
+                        .getResultList());
         owners.forEach(
             owner -> enforcer.addPolicy(owner, resource.toString(), Privileges.OWNER.getValue()));
         parents.forEach(

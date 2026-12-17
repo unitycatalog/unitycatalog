@@ -66,11 +66,12 @@ public interface UnityCatalogAuthorizer {
   Map<UUID, List<Privileges>> listAuthorizations(UUID resource);
 
   /**
-   * Loads the saved OWNER grant and parent link for a created resource without writing them again.
+   * Sets the resource's OWNER grant in the live policy to the saved one, and loads its saved parent
+   * link, without writing either again. For a resource whose creation, or whose ownership change
+   * alone, has committed.
    *
-   * <p>Creation saves the native policies in the resource transaction before this call.
-   * Implementations with a separate grant store must handle creation explicitly. The default only
-   * reloads policy.
+   * <p>The resource's transaction saves the native policies before this call. Implementations with
+   * a separate grant store must handle these explicitly. The default only reloads policy.
    */
   default void loadOwner(UUID resource) {
     reloadAuthorizations();

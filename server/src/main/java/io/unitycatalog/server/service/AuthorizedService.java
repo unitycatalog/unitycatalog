@@ -81,6 +81,15 @@ public abstract class AuthorizedService {
 
   /** Reloads after a commit attempt, including an uncertain commit or failed session cleanup. */
   protected <T> T updateWithOwnerReload(String newOwner, Function<Runnable, T> update) {
+    return updateWithOwnerReload(newOwner, update, authorizer::reloadAuthorizations);
+  }
+
+  /**
+   * {@link #updateWithOwnerReload(String, Function)} with {@code reload} in place of the reload of
+   * the whole policy, for an update that changes the owner of one resource it can name.
+   */
+  protected <T> T updateWithOwnerReload(
+      String newOwner, Function<Runnable, T> update, Runnable reload) {
     if (newOwner == null) {
       return update.apply(() -> {});
     }
@@ -99,7 +108,7 @@ public abstract class AuthorizedService {
     } finally {
       if (commitAttempted.get()) {
         try {
-          authorizer.reloadAuthorizations();
+          reload.run();
         } catch (RuntimeException | Error reloadError) {
           if (updateError == null) {
             throw reloadError;

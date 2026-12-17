@@ -251,38 +251,7 @@ public class HibernateConfigurator implements AutoCloseable {
   }
 
   private static HikariDataSource createDataSource(Properties hibernateProperties) {
-    HikariDataSource dataSource = new HikariDataSource(hikariConfig(hibernateProperties));
-    turnOffH2ResultReuse(dataSource);
-    return dataSource;
-  }
-
-  /**
-   * Makes an H2 database run every query against its tables. H2 2.2.224 answers a query from its
-   * last run on the connection while it has seen no change to the query's tables, and it marks a
-   * table as changed just before the commit that changed it takes effect. A run in between keeps
-   * the rows from before the commit as current, so later runs on that connection miss a commit that
-   * ended before they began. The authorizer's policy reload after an ownership change is such a
-   * run, and would keep the previous owner. H2 2.3.232 no longer does this.
-   *
-   * <p>The setting is the database's own: it holds for every connection while the database stays
-   * open, and takes admin rights. A failure never fails startup.
-   */
-  private static void turnOffH2ResultReuse(HikariDataSource dataSource) {
-    try (Connection connection = dataSource.getConnection()) {
-      if (!"H2".equals(connection.getMetaData().getDatabaseProductName())) {
-        return;
-      }
-      try (Statement statement = connection.createStatement()) {
-        statement.execute("SET OPTIMIZE_REUSE_RESULTS 0");
-      }
-    } catch (SQLException | RuntimeException e) {
-      // An exception here would leak the pool: nothing closes it before the constructor has it.
-      LOGGER.warn(
-          "Could not turn off H2's reuse of query results. A query can then miss a change that"
-              + " another connection committed just before it, as can a reload of the"
-              + " authorization policy after an ownership change.",
-          e);
-    }
+    return new HikariDataSource(hikariConfig(hibernateProperties));
   }
 
   /** The connection pool settings of {@code hibernateProperties}. */
