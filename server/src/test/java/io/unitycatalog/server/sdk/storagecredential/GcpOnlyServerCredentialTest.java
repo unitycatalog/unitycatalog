@@ -43,15 +43,10 @@ public class GcpOnlyServerCredentialTest extends BaseServerTest {
   }
 
   @Test
-  public void testGcpCredentialWorksWithOnlyEncryptionKeySet() throws ApiException {
-    CredentialInfo created = createGcpCredential(TestUtils.generatePkcs8PrivateKeyPem());
-    assertThat(credentialOperations.getCredential("gcp_cred")).isEqualTo(created);
-  }
-
-  @Test
   public void testRestartReencryptsSecretsWithTheRotatedKey() throws Exception {
     String privateKey = TestUtils.generatePkcs8PrivateKeyPem();
     CredentialInfo created = createGcpCredential(privateKey);
+    assertThat(credentialOperations.getCredential("gcp_cred")).isEqualTo(created);
     String oldKey = TestUtils.CREDENTIAL_ENCRYPTION_KEY;
     String newKey = Base64.getEncoder().encodeToString(new byte[32]);
     EncryptedCredentialSecretStore rotatedStore =

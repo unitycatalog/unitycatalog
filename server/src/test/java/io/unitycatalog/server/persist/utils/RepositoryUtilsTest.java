@@ -229,6 +229,7 @@ public class RepositoryUtilsTest {
   /**
    * A bound that is not set back, here because the work handed its connection back to the pool,
    * fails the work, and the pool closes that connection instead of lending it out with the bound.
+   * When the work itself failed, such as on a lock timeout to retry, its failure is the one thrown.
    */
   @Test
   public void withLockTimeoutDropsAConnectionItCannotSetBack() {
@@ -247,6 +248,25 @@ public class RepositoryUtilsTest {
                         return null;
                       }))
           .isInstanceOf(JDBCException.class);
+    }
+    BaseException lockTimeout = new BaseException(ErrorCode.UNAVAILABLE, "lock timeout");
+    try (Session session = testDatabase.sessionFactory().openSession()) {
+      session.beginTransaction();
+      assertThatThrownBy(
+              () ->
+                  RepositoryUtils.withLockTimeout(
+                      session,
+                      7,
+                      () -> {
+                        session.doWork(Connection::close);
+                        throw lockTimeout;
+                      }))
+          .isSameAs(lockTimeout)
+          .satisfies(
+              e ->
+                  assertThat(e.getSuppressed())
+                      .hasSize(1)
+                      .hasOnlyElementsOfType(JDBCException.class));
     }
     try (Session session = testDatabase.sessionFactory().openSession()) {
       assertThat(lockTimeout(session)).isNotEqualTo(sevenSeconds());

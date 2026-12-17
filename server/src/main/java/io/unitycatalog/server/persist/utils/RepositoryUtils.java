@@ -251,8 +251,9 @@ public class RepositoryUtils {
    * forever on PostgreSQL and 50 seconds on MySQL. The bound ends with {@code work}: PostgreSQL's
    * lasts to the end of the transaction, and MySQL's and H2's, which belong to the pooled
    * connection, are set back, even when {@code work} fails. If that fails, the pool closes the
-   * connection instead of lending it out with the bound, and the failure is thrown. Other databases
-   * keep their own timeout.
+   * connection instead of lending it out with the bound, and that failure is thrown, unless {@code
+   * work} failed: its failure, such as a lock timeout, is thrown instead. Other databases keep
+   * their own timeout.
    */
   public static <R> R withLockTimeout(Session session, int seconds, Supplier<R> work) {
     Dialect dialect =
@@ -300,8 +301,9 @@ public class RepositoryUtils {
       try {
         executeOrEvict(session, set.apply(previous));
       } catch (RuntimeException setBackFailure) {
-        setBackFailure.addSuppressed(e);
-        throw setBackFailure;
+        // The connection is evicted; the work's failure, such as a lock timeout to retry, is the
+        // one to report.
+        e.addSuppressed(setBackFailure);
       }
       throw e;
     }
