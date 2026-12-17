@@ -70,7 +70,6 @@ public class DeltaApiService extends AuthorizedService implements RegisteredServ
       List.of(
           "POST /v1/catalogs/{catalog}/schemas/{schema}/staging-tables",
           "POST /v1/catalogs/{catalog}/schemas/{schema}/tables",
-          "GET /v1/catalogs/{catalog}/schemas/{schema}/tables",
           "GET /v1/catalogs/{catalog}/schemas/{schema}/tables/{table}",
           "POST /v1/catalogs/{catalog}/schemas/{schema}/tables/{table}",
           "DELETE /v1/catalogs/{catalog}/schemas/{schema}/tables/{table}",
@@ -78,8 +77,7 @@ public class DeltaApiService extends AuthorizedService implements RegisteredServ
           "POST /v1/catalogs/{catalog}/schemas/{schema}/tables/{table}/rename",
           "GET /v1/catalogs/{catalog}/schemas/{schema}/tables/{table}/credentials",
           "POST /v1/catalogs/{catalog}/schemas/{schema}/tables/{table}/metrics",
-          "GET /v1/staging-tables/{table_id}/credentials",
-          "GET /v1/temporary-path-credentials");
+          "GET /v1/staging-tables/{table_id}/credentials");
 
   private final CatalogRepository catalogRepository;
   private final SchemaRepository schemaRepository;
