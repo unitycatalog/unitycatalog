@@ -15,6 +15,7 @@ import io.unitycatalog.server.base.catalog.CatalogOperations;
 import io.unitycatalog.server.base.schema.SchemaOperations;
 import io.unitycatalog.server.base.table.BaseTableCRUDTest;
 import io.unitycatalog.server.base.table.TableOperations;
+import io.unitycatalog.server.exception.ErrorCode;
 import io.unitycatalog.server.sdk.catalog.SdkCatalogOperations;
 import io.unitycatalog.server.sdk.schema.SdkSchemaOperations;
 import io.unitycatalog.server.sdk.tables.SdkTableOperations;
@@ -24,6 +25,7 @@ import java.util.Optional;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.MethodSource;
 
 public class SdkTemporaryTableCredentialTest extends BaseCRUDTestWithMockCredentials {
@@ -96,5 +98,34 @@ public class SdkTemporaryTableCredentialTest extends BaseCRUDTestWithMockCredent
     TemporaryCredentials temporaryCredentials =
         temporaryCredentialsApi.generateTemporaryTableCredentials(generateTemporaryTableCredential);
     EchoAwsStsClient.assertAwsCredential(temporaryCredentials);
+  }
+
+  @ParameterizedTest
+  @CsvSource(
+      delimiter = '|',
+      value = {
+        "{\"table_id\":\"not-a-uuid\",\"operation\":\"READ\"} | Invalid UUID string: not-a-uuid",
+        "{\"table_id\":\"\",\"operation\":\"READ\"} | Table ID is required.",
+        "{\"table_id\":null,\"operation\":\"READ\"} | Table ID is required.",
+        "{\"operation\":\"READ\"} | Table ID is required.",
+        "{} | Table ID is required.",
+        "{\"table_id\":\"%s\",\"operation\":null} | operation is required.",
+        "{\"table_id\":\"%s\"} | operation is required."
+      })
+  public void testInvalidRequestIsRejectedRaw(String bodyTemplate, String message)
+      throws Exception {
+    TableInfo tableInfo =
+        BaseTableCRUDTest.createTestingTable(
+            "rawtable",
+            TableType.EXTERNAL,
+            Optional.of(AWS_EXTERNAL_LOCATION_PATH + "/table"),
+            tableOperations);
+    var response =
+        TestUtils.sendRawJsonPost(
+            serverConfig,
+            "/api/2.1/unity-catalog/temporary-table-credentials",
+            bodyTemplate.formatted(tableInfo.getTableId()),
+            "application/json");
+    TestUtils.assertHttpApiException(response, ErrorCode.INVALID_ARGUMENT, message);
   }
 }

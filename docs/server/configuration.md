@@ -62,10 +62,13 @@ bin/start-uc-server
 
 The server config file is at the location `etc/conf/server.properties` (relative to the project root).
 
-- `server.env`: The environment in which the server is running. This can be set to `dev` or `test`. When set to `test`
-    the server will instantiate an empty in-memory h2 database for storing metadata. If set to `dev`, the server will
-    use the file `etc/db/h2db.mv.db` as the metadata store. Any changes made to the metadata will be persisted in this
-    file.
+- `server.env`: The environment in which the server is running. Accepted values are `dev`, `prod`, or `test` (default `dev`).
+    - `dev` and `prod` load database properties from `etc/conf/hibernate.properties` (which defaults to the local H2
+      file `etc/db/h2db.mv.db`, or connects to PostgreSQL or MySQL as configured in
+      [Deployment](deployment.md#configuring-the-database)), falling back to an in-memory H2 database with a warning
+      only if `etc/conf/hibernate.properties` is missing.
+    - `test` ignores the database URL in `etc/conf/hibernate.properties` and starts an isolated in-memory H2 database
+      for the lifetime of the server instance.
 - `server.external-local-roots`: A comma-separated list of local directories (plain paths or `file:` URLs) under
     which external Iceberg tables may be created through the Iceberg REST catalog without an external location. The
     server creates these tables' directories and writes their metadata itself

@@ -167,6 +167,24 @@
         </module>
         <module name="UnusedImports"/>
         <module name="RedundantImport"/>
+        <module name="IllegalImport">
+            <property name="id" value="ConnectorAwsImports"/>
+            <property name="regexp" value="true"/>
+            <property name="illegalPkgs"
+                      value="org\.apache\.hadoop\.fs\.(s3a|s3native), software\.amazon\.awssdk, com\.amazonaws"/>
+        </module>
+        <module name="IllegalImport">
+            <property name="id" value="ConnectorAzureImports"/>
+            <property name="regexp" value="true"/>
+            <property name="illegalPkgs"
+                      value="org\.apache\.hadoop\.fs\.(azurebfs|azure), com\.(azure|microsoft\.azure)"/>
+        </module>
+        <module name="IllegalImport">
+            <property name="id" value="ConnectorGcpImports"/>
+            <property name="regexp" value="true"/>
+            <property name="illegalPkgs"
+                      value="com\.google\.cloud\.hadoop, com\.google\.(auth|cloud)"/>
+        </module>
         <module name="RedundantModifier"/>
         <module name="RegexpSinglelineJava">
             <property name="format" value="throw new \w+Error\("/>

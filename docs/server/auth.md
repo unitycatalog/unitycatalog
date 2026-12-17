@@ -116,8 +116,8 @@ For the `CREATE_TABLE` check, UC sends:
 membership to include; your policy can resolve it using your own data sources. Privileges and
 resource types use uppercase enum names, such as `CREATE_TABLE` and `REGISTERED_MODEL`.
 Names are local names. Parents are ordered from schema to catalog for data objects; schemas
-have a catalog parent. Catalogs, external locations, credentials, and the metastore have empty
-parent arrays. The metastore has no name. Staging table IDs use resource type `TABLE`.
+have a catalog parent. Catalogs, external locations, credentials, shares, recipients, and the
+metastore have empty parent arrays. The metastore has no name. Staging table IDs use resource type `TABLE`.
 UC sends no native grants, owner fields, or cloud credentials.
 
 For the table existence check, UC uses the stored table, schema, and catalog names and IDs
@@ -448,7 +448,7 @@ Grant validation also runs when `server.authorization=disable`.
 
 | Privilege | Object types |
 | --- | --- |
-| `CREATE CATALOG`, `CREATE STORAGE CREDENTIAL` | Metastore |
+| `CREATE CATALOG`, `CREATE STORAGE CREDENTIAL`, `CREATE SHARE`, `USE SHARE`, `CREATE RECIPIENT`, `USE RECIPIENT` | Metastore |
 | `USE CATALOG`, `CREATE SCHEMA` | Catalog |
 | `BROWSE` | Catalog, external location |
 | `USE SCHEMA`, `CREATE TABLE`, `CREATE FUNCTION`, `CREATE VOLUME`, `CREATE MODEL` | Catalog, schema |
@@ -572,11 +572,11 @@ bin/uc --auth_token "$(bin/uc-admin-token)" user list
 The output should look something like this
 
 ```console
-┌────────────────────────────────────┬─────────┬────────────────────────┬───────────┬───────┬───────────┬─────────────┬─────────────┐
-│                 ID                 │  NAME   │         EMAIL          │EXTERNAL_ID│ STATE │PICTURE_URL│ CREATED_AT  │ UPDATED_AT  │
-├────────────────────────────────────┼─────────┼────────────────────────┼───────────┼───────┼───────────┼─────────────┼─────────────┤
-│c6e354c9-ec27-4815-9212-4bdb4fdbfea4│Admin    │admin                   │null       │ENABLED│null       │1727198813231│1727220886536│
-├────────────────────────────────────┼─────────┼────────────────────────┼───────────┼───────┼───────────┼─────────────┼─────────────┤
+┌────────────────────────────────────┬───────┬───────┬───────┬─────┐
+│                 ID                 │  NAME │ EMAIL │ STATE │ ... │
+├────────────────────────────────────┼───────┼───────┼───────┼─────┤
+│c6e354c9-ec27-4815-9212-4bdb4fdbfea4│Admin  │admin  │ENABLED│ ... │
+└────────────────────────────────────┴───────┴───────┴───────┴─────┘
 ```
 
 ### Try to log in with no user in the local database

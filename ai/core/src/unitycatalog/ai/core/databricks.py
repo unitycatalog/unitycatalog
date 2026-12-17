@@ -35,6 +35,7 @@ from unitycatalog.ai.core.utils.function_processing_utils import (
     extract_function_name,
     get_function_credentials,
     get_function_secrets,
+    is_literal_default,
     is_null_default,
     process_function_parameter_defaults,
 )
@@ -42,6 +43,7 @@ from unitycatalog.ai.core.utils.retry_utils import retry_on_session_expiration
 from unitycatalog.ai.core.utils.type_utils import (
     column_type_to_python_type,
     convert_timedelta_to_interval_str,
+    encode_nested_bytes,
     is_time_type,
     is_value_of_column_type,
 )
@@ -930,8 +932,7 @@ def _fill_literal_parameter_defaults(
         if param.name in parameters or param.parameter_default is None:
             continue
         default = param.parameter_default.strip()
-        # An unparsable default comes back as its own source text.
-        if arguments[param.name] == default:
+        if not is_literal_default(default, arguments[param.name]):
             raise ValueError(
                 f"Parameter '{param.name}' of function {function_info.full_name} was omitted and "
                 f"its default `{default}` is not a literal value, so local execution cannot "
@@ -989,7 +990,7 @@ def get_execute_function_sql_command(
                     ColumnTypeName.MAP,
                     ColumnTypeName.STRUCT,
                 ):
-                    json_value_str = json.dumps(param_value)
+                    json_value_str = json.dumps(encode_nested_bytes(param_value))
                     arg_clause += f"from_json('{json_value_str}', '{param_info.type_text}')"
                 elif param_info.type_name == ColumnTypeName.VARIANT:
                     json_value_str = json.dumps(param_value)
@@ -1066,7 +1067,7 @@ def get_execute_function_sql_stmt(
                     ColumnTypeName.MAP,
                     ColumnTypeName.STRUCT,
                 ):
-                    json_value_str = json.dumps(param_value)
+                    json_value_str = json.dumps(encode_nested_bytes(param_value))
                     arg_clause += f"from_json(:{param_info.name}, :{param_info.name}_type)"
                     output_params.append(
                         StatementParameterListItem(name=param_info.name, value=json_value_str)
