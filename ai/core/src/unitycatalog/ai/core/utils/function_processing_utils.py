@@ -521,6 +521,8 @@ def _parse_doubled_quote_string(type_name: Any, default_str: str) -> Optional[st
     Parses a STRING default that escapes a quote by doubling it, as SQL allows ('it''s').
     ast.literal_eval would read it as two adjacent strings and drop the quote. Returns None for
     any other default, and for one that still does not parse, so the caller keeps its raw text.
+    Only a top-level STRING is handled: a doubled quote inside an ARRAY, MAP or STRUCT default
+    is still read by ast.literal_eval, so ['it''s'] gives ['its'].
     """
     if (
         str(getattr(type_name, "value", type_name)).upper() != "STRING"

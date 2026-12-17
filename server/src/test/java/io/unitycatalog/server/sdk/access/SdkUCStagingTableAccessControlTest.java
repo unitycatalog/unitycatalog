@@ -16,6 +16,7 @@ import io.unitycatalog.client.model.TableInfo;
 import io.unitycatalog.client.model.TableOperation;
 import io.unitycatalog.client.model.TableType;
 import io.unitycatalog.server.base.ServerConfig;
+import io.unitycatalog.server.exception.ErrorCode;
 import io.unitycatalog.server.persist.dao.StagingTableDAO;
 import io.unitycatalog.server.persist.model.Privileges;
 import io.unitycatalog.server.persist.utils.TransactionManager;
@@ -80,6 +81,12 @@ public class SdkUCStagingTableAccessControlTest extends SdkStagingTableAccessCon
   @Override
   protected void assertDeniedInSurfaceFormat(Executable executable, String containsMessage) {
     TestUtils.assertPermissionDenied(executable, containsMessage);
+  }
+
+  @Override
+  protected void assertInvalidArgumentInSurfaceFormat(
+      Executable executable, String containsMessage) {
+    TestUtils.assertApiException(executable, ErrorCode.INVALID_ARGUMENT, containsMessage);
   }
 
   @Override
