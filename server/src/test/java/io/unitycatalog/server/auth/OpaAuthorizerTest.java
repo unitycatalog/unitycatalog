@@ -421,14 +421,21 @@ class OpaAuthorizerTest {
     for (Runnable check :
         List.<Runnable>of(
             () -> authorizer.authorize(principal, TABLE, table, SELECT),
-            () -> evaluator.evaluate(principal, expression, Map.of(TABLE, table), Map.of()),
-            () -> filter.filter(TABLE, items))) {
+            () -> evaluator.evaluate(principal, expression, Map.of(TABLE, table), Map.of()))) {
       BaseException failure = catchThrowableOfType(check::run, BaseException.class);
       assertThat(failure)
           .hasMessage("Could not build OPA authorization input")
           .hasRootCauseMessage("private-db-detail");
       assertThat(failure.getErrorCode()).isEqualTo(ErrorCode.INTERNAL);
     }
+    BaseException listFailure =
+        catchThrowableOfType(() -> filter.filter(TABLE, items), BaseException.class);
+    assertThat(listFailure)
+        .hasMessage("Failed to authorize list items")
+        .hasCauseInstanceOf(BaseException.class)
+        .hasRootCauseMessage("private-db-detail");
+    assertThat(listFailure.getCause()).hasMessage("Could not build OPA authorization input");
+    assertThat(listFailure.getErrorCode()).isEqualTo(ErrorCode.INTERNAL);
     assertThat(requests).isEmpty();
     assertThat(items).hasSize(1);
     verifyNoInteractions(nativeAuthorizer);

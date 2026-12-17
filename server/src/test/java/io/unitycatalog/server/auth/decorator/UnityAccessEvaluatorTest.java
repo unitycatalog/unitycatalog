@@ -131,7 +131,7 @@ class UnityAccessEvaluatorTest {
 
   @ParameterizedTest
   @MethodSource("authorizationServerFailures")
-  void serverFailuresPropagateWithoutRefresh(String expression, ErrorCode errorCode)
+  void serverFailuresPropagateWithoutRefresh(String expression, ErrorCode errorCode, boolean masked)
       throws Exception {
     UnityCatalogAuthorizer authorizer = mock(UnityCatalogAuthorizer.class);
     UUID principal = UUID.randomUUID();
@@ -153,7 +153,7 @@ class UnityAccessEvaluatorTest {
     ResultFilter filter =
         new ResultFilter(
             evaluator, principal, expression, "", Map.of(), Map.of(), mock(KeyMapper.class));
-    assertThatThrownBy(() -> filter.filter(TABLE, items)).isSameAs(failure);
+    assertListFilterFailure(() -> filter.filter(TABLE, items), failure, masked);
     verify(authorizer, never()).refreshAuthorizations(anyLong());
   }
 
@@ -164,8 +164,16 @@ class UnityAccessEvaluatorTest {
             "#authorizeAll(#principal, #table, SELECT, MODIFY)")
         .flatMap(
             expression ->
-                Stream.of(ErrorCode.UNAVAILABLE, ErrorCode.INTERNAL)
-                    .map(code -> Arguments.of(expression, code)));
+                listServerFailures()
+                    .map(row -> Arguments.of(expression, row.get()[0], row.get()[1])));
+  }
+
+  /** Server error codes with whether list filtering masks them. */
+  static Stream<Arguments> listServerFailures() {
+    return Stream.of(
+        Arguments.of(ErrorCode.UNAVAILABLE, /* masked= */ false),
+        Arguments.of(ErrorCode.INTERNAL, /* masked= */ true),
+        Arguments.of(ErrorCode.DATA_LOSS, /* masked= */ true));
   }
 
   @ParameterizedTest
@@ -261,10 +269,8 @@ class UnityAccessEvaluatorTest {
   }
 
   @ParameterizedTest
-  @EnumSource(
-      value = ErrorCode.class,
-      names = {"UNAVAILABLE", "INTERNAL"})
-  void listFilteringPropagatesFailureAfterAnAllowedItem(ErrorCode errorCode) {
+  @MethodSource("listServerFailures")
+  void listFilteringPropagatesFailureAfterAnAllowedItem(ErrorCode errorCode, boolean masked) {
     UnityAccessEvaluator evaluator = mock(UnityAccessEvaluator.class);
     UnityAccessEvaluator.Batch batch = mock(UnityAccessEvaluator.Batch.class);
     when(evaluator.batch(any(), any(), any(), anyLong())).thenReturn(batch);
@@ -285,7 +291,21 @@ class UnityAccessEvaluatorTest {
             Map.of(),
             mock(KeyMapper.class));
 
-    assertThatThrownBy(() -> filter.filter(TABLE, items)).isSameAs(failure);
+    assertListFilterFailure(() -> filter.filter(TABLE, items), failure, masked);
+  }
+
+  private static void assertListFilterFailure(
+      Runnable call, BaseException expected, boolean masked) {
+    if (!masked) {
+      assertThatThrownBy(call::run).isSameAs(expected);
+    } else {
+      assertThatThrownBy(call::run)
+          .isInstanceOfSatisfying(
+              BaseException.class,
+              error -> assertThat(error.getErrorCode()).isEqualTo(expected.getErrorCode()))
+          .hasMessage("Failed to authorize list items")
+          .hasCause(expected);
+    }
   }
 
   @ParameterizedTest
