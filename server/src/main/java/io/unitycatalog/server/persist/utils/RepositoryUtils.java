@@ -292,25 +292,28 @@ public class RepositoryUtils {
     if (previous == bound) {
       return work.get();
     }
-    execute(session, set.apply(bound));
+    executeOrEvict(session, set.apply(bound));
     R result;
     try {
       result = work.get();
     } catch (Throwable e) {
       try {
-        setBack(session, set.apply(previous));
+        executeOrEvict(session, set.apply(previous));
       } catch (RuntimeException setBackFailure) {
         setBackFailure.addSuppressed(e);
         throw setBackFailure;
       }
       throw e;
     }
-    setBack(session, set.apply(previous));
+    executeOrEvict(session, set.apply(previous));
     return result;
   }
 
-  /** Runs {@code sql}; if it fails, the pool closes the connection instead of lending it again. */
-  private static void setBack(Session session, String sql) {
+  /**
+   * Runs {@code sql}, which changes a session setting; if it fails, the setting may or may not have
+   * changed, so the pool closes the connection instead of lending it again.
+   */
+  private static void executeOrEvict(Session session, String sql) {
     session.doWork(
         connection -> {
           try (Statement statement = connection.createStatement()) {
