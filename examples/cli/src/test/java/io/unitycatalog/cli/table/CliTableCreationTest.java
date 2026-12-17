@@ -641,6 +641,34 @@ public class CliTableCreationTest extends BaseServerTest {
   }
 
   @Test
+  public void testWriteFailsWhenLogIsAtEncodedLocation() throws IOException, ApiException {
+    Path tableDir = testDirectoryRoot.resolve("sales data");
+    tableOperations.execute(
+        TableInfo.class,
+        "create",
+        List.of(
+            "--full_name",
+            TABLE_FULL_NAME,
+            "--columns",
+            "id INT, name STRING",
+            "--storage_location",
+            tableDir.toString(),
+            "--format",
+            "DELTA"));
+    // An earlier CLI wrote the table to a directory named after the encoded location.
+    Path encodedDir = testDirectoryRoot.resolve("sales%20data");
+    Files.move(tableDir, encodedDir);
+
+    assertThatThrownBy(() -> tableOperations.writeTable(TABLE_FULL_NAME))
+        .isInstanceOf(CliException.class)
+        .hasMessageContaining(tableDir.toString())
+        .hasMessageContaining(encodedDir.toString());
+    assertThat(tableDir).doesNotExist();
+    assertThat(encodedDir.resolve("_delta_log").resolve("00000000000000000001.json"))
+        .doesNotExist();
+  }
+
+  @Test
   public void testCreateExternalTableWithMalformedCloudUriFails() {
     String malformedUri = "s3://bad bucket/data";
     assertThatThrownBy(

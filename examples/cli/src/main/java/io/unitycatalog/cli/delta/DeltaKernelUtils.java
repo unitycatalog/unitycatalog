@@ -26,6 +26,7 @@ import io.delta.kernel.unitycatalog.UCTableIdentifier;
 import io.delta.kernel.unitycatalog.UnityCatalogUtils;
 import io.delta.kernel.utils.CloseableIterable;
 import io.delta.storage.commit.uccommitcoordinator.UCDeltaTokenBasedRestClient;
+import io.unitycatalog.cli.utils.CliException;
 import io.unitycatalog.cli.utils.Constants;
 import io.unitycatalog.client.model.AwsCredentials;
 import io.unitycatalog.client.model.ColumnInfo;
@@ -34,6 +35,7 @@ import io.unitycatalog.client.model.S3CompatibleSettings;
 import io.unitycatalog.client.model.TableInfo;
 import io.unitycatalog.client.model.TableType;
 import io.unitycatalog.client.model.TemporaryCredentials;
+import java.io.File;
 import java.net.URI;
 import java.util.List;
 import java.util.Locale;
@@ -174,6 +176,30 @@ public class DeltaKernelUtils {
   static String decodeLocalFileUri(String location) {
     URI uri = URI.create(location);
     return "file".equalsIgnoreCase(uri.getScheme()) ? new Path(uri).toString() : location;
+  }
+
+  /**
+   * Fails when a local table that is not catalog-managed has no Delta log in its directory, but the
+   * directory named after its percent-encoded location (such as {@code sales%20data}) has one. An
+   * earlier CLI wrote the table there, and a write would otherwise start a second table.
+   *
+   * @param table the table, as Unity Catalog returns it
+   * @throws CliException if the log is only at the encoded directory
+   */
+  public static void checkNoLogAtEncodedLocation(TableInfo table) {
+    URI uri = URI.create(table.getStorageLocation());
+    if (isCatalogManaged(table) || !"file".equalsIgnoreCase(uri.getScheme())) {
+      return;
+    }
+    File dir = new File(uri.getPath());
+    File encodedDir = new File(uri.getRawPath());
+    if (!new File(dir, "_delta_log").exists() && new File(encodedDir, "_delta_log").exists()) {
+      throw new CliException(
+          String.format(
+              "The Delta log of the table at %s is in %s, where an earlier CLI wrote it. Move %s to"
+                  + " %s to use the table.",
+              dir, encodedDir, encodedDir, dir));
+    }
   }
 
   public static Engine getEngine(URI tablePathUri, TemporaryCredentials temporaryCredentials) {

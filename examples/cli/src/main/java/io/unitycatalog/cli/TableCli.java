@@ -242,6 +242,7 @@ public class TableCli {
     if (!DataSourceFormat.DELTA.equals(info.getDataSourceFormat())) {
       throw new CliException("Only Delta tables are supported for read operations");
     }
+    DeltaKernelUtils.checkNoLogAtEncodedLocation(info);
     String tableId = info.getTableId();
     int maxResults = 100;
     if (json.has(CliParams.MAX_RESULTS.getServerParam())) {
@@ -277,6 +278,7 @@ public class TableCli {
     if (!DataSourceFormat.DELTA.equals(info.getDataSourceFormat())) {
       throw new CliException("Only Delta tables are supported for write operations");
     }
+    DeltaKernelUtils.checkNoLogAtEncodedLocation(info);
     String tableId = info.getTableId();
     try {
       TemporaryCredentials temporaryCredentials =
