@@ -463,7 +463,8 @@ public class UnityCatalogServer implements AutoCloseable {
         .findUnreadableSecrets()
         .forEach(
             (name, failure) ->
-                // Not only a missing or changed key: the stored value can also be malformed.
+                // Not only a missing key, or one dropped from the previous keys: the stored value
+                // can also be malformed.
                 LOGGER.warn(
                     "Cannot read the stored secret of storage credential '{}': {}",
                     name,

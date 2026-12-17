@@ -36,11 +36,12 @@ export UC_SERVER_CREDENTIAL_ENCRYPTION_KEY="$(cat uc-credential-encryption.key)"
 
 The subshell's `umask 077` creates the file readable only by its owner; make a key file created before it was
 protected the same way with `chmod 600 uc-credential-encryption.key`. The server reads the key when it starts, so
-start or restart it with the variable set, and every server instance that shares the database needs the same key.
+start or restart it with the variable set. Outside a [key rotation](#rotate-the-credential-encryption-key), every
+server instance that shares the database needs the same key.
 
-The key must be 32 bytes encoded in base64; a malformed one stops the server at startup. Keep the same key for as
-long as `s3_compatible_access_key` credentials exist. Each stored secret is checked against the key it was
-encrypted with, so with a different or lost key the server cannot read the secrets it stored and fails with
+The key must be 32 bytes encoded in base64; a malformed one stops the server at startup. Keep each key, as the
+current key or as a previous key, for as long as a stored secret uses it. Each stored secret is checked against the
+key it was encrypted with, so without that key the server cannot read the secret and fails with
 `Cannot read the stored value of storage credential ...`; to change the key, rotate it as below. A credential whose
 key is lost can be updated with its key pair again, which stores its secret with the current key. The update
 replaces the credential's whole `s3_compatible_access_key` object rather than merging into it, so repeat
@@ -100,7 +101,7 @@ To rotate:
    re-encrypts it, and logs `Re-encrypted the stored secrets of <n> storage credentials` when there were any. If it
    logs `Could not lock the stored credential values to re-encrypt them after 3 attempts`, restart it again; go on
    only after a restart without that warning.
-5. Remove the old key, and the new key added in step 2, from `UC_SERVER_CREDENTIAL_ENCRYPTION_PREVIOUS_KEYS`,
+5. Remove the old key, and the new key if step 2 added it, from `UC_SERVER_CREDENTIAL_ENCRYPTION_PREVIOUS_KEYS`,
    restart every instance, and check that none logs `Cannot read the stored secret of storage credential '<name>'`.
    If one does, a secret still needs a previous key: put the previous keys back, restart, and repeat step 4.
 6. Make the new key the one the next rotation starts from. Archive the old key under a name of its own, and keep it

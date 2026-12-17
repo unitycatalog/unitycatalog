@@ -172,7 +172,9 @@ public class EncryptedCredentialSecretStore implements CredentialSecretStore {
   }
 
   /**
-   * @throws BaseException if the server has no key, has another key, or the value does not decrypt
+   * @throws BaseException if the value is not in a known format, the server has no key, neither its
+   *     key nor a previous key is the one the value was encrypted with, or the value does not
+   *     decrypt
    */
   @Override
   public String load(String storedValue, SecretContext context) {

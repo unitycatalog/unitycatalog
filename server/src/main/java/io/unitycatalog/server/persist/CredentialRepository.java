@@ -276,11 +276,15 @@ public class CredentialRepository {
    * not read is left as it is, for {@link #findUnreadableSecrets} to report.
    *
    * <p>A row lock that is not acquired within two seconds, whatever the database's own lock
-   * timeout, such as while another server re-encrypts the same rows, retries the whole transaction.
-   * If it is still not acquired after three attempts, the secrets stay as they are, readable with
-   * the previous key, and a warning says so; a later start re-encrypts them.
+   * timeout, such as while another server re-encrypts the same rows, retries the whole transaction,
+   * as does a deadlock. If the lock is still not acquired after three attempts, the secrets stay as
+   * they are, readable with the previous key, and a warning says so; a later start re-encrypts
+   * them.
    *
    * @return how many secrets were encrypted again
+   * @throws BaseException if a secret cannot be stored again, which fails the startup and rolls
+   *     back every secret this call re-encrypted, so the previous key is not dropped while a value
+   *     needs it
    */
   public int reencryptOutdatedSecrets() {
     for (int attempt = 1; ; attempt++) {
@@ -347,8 +351,9 @@ public class CredentialRepository {
   }
 
   /**
-   * Reads the stored secret of every credential that has one, so that a missing or changed {@code
-   * server.credential-encryption-key} shows at startup rather than on the first request.
+   * Reads the stored secret of every credential that has one, so that a missing {@code
+   * server.credential-encryption-key}, or a key a secret needs that is not among the current and
+   * previous keys, shows at startup rather than on the first request.
    *
    * @return the name of each credential whose secret cannot be read, with the failure
    */
