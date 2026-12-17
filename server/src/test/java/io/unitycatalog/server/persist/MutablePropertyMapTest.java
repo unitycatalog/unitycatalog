@@ -10,6 +10,7 @@ import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 
 import io.unitycatalog.server.exception.BaseException;
+import io.unitycatalog.server.exception.ErrorCode;
 import io.unitycatalog.server.persist.dao.PropertyDAO;
 import io.unitycatalog.server.utils.Constants;
 import java.util.List;
@@ -146,12 +147,19 @@ public class MutablePropertyMapTest {
   @ParameterizedTest
   @ValueSource(booleans = {false, true})
   public void flushRejectsAPropertyTheTableCannotStore(boolean loaded) {
-    MutablePropertyMap map = MutablePropertyMap.wrap(loaded ? List.of(prop("k", "v")) : List.of());
+    MutablePropertyMap map =
+        MutablePropertyMap.wrap(
+            loaded ? List.of(prop("k", "v"), prop("old", "v")) : List.of(prop("old", "v")));
+    // Storable changes alongside the bad one are not written either.
+    map.put("added", "v");
+    map.put("old", "changed");
     map.put("k", "a\u0000b");
     Session session = mock(Session.class);
     assertThatThrownBy(() -> map.flush(session, UUID.randomUUID()))
         .isInstanceOf(BaseException.class)
-        .hasMessageContaining("cannot contain the NUL character");
+        .hasMessageContaining("cannot contain the NUL character")
+        .extracting(e -> ((BaseException) e).getErrorCode())
+        .isEqualTo(ErrorCode.INVALID_ARGUMENT);
     verify(session, never()).persist(any());
     verify(session, never()).merge(any());
   }

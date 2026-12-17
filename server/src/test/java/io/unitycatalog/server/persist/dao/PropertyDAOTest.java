@@ -22,7 +22,7 @@ public class PropertyDAOTest {
   static Stream<Arguments> unstorableProperties() {
     return Stream.of(
         Arguments.of("k".repeat(256), "v", "Property keys cannot be longer than 255 characters"),
-        Arguments.of(EMOJI.repeat(256), "v", "Property keys cannot be longer than 255 characters"),
+        Arguments.of(EMOJI.repeat(128), "v", "Property keys cannot be longer than 255 characters"),
         Arguments.of("k", null, "Property 'k' has no value"),
         Arguments.of("a\u0000b", "v", "cannot contain the NUL character (\\u0000): 'a\\u0000b'"),
         Arguments.of("k", "a\u0000b", "cannot contain the NUL character (\\u0000): 'k'"));
@@ -41,10 +41,10 @@ public class PropertyDAOTest {
         .hasMessageContaining(message);
   }
 
-  /** The limit counts characters, so 255 characters outside the BMP still fit. */
+  /** The limit counts UTF-16 units, as H2 does, so an emoji takes two of the 255. */
   @Test
   public void fromAcceptsTheLongestKey() {
-    for (String key : new String[] {"k".repeat(255), EMOJI.repeat(255)}) {
+    for (String key : new String[] {"k".repeat(255), EMOJI.repeat(127) + "k"}) {
       assertThat(PropertyDAO.from(Map.of(key, ""), UUID.randomUUID(), Constants.TABLE))
           .singleElement()
           .satisfies(row -> assertThat(row.getKey()).isEqualTo(key));

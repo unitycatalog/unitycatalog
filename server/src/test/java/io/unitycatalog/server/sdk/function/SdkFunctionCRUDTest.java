@@ -400,24 +400,22 @@ public class SdkFunctionCRUDTest extends BaseFunctionCRUDTest {
     assertThat(countFunctionPropertyRows()).isEqualTo(1);
   }
 
+  /**
+   * H2 measures a key in UTF-16 code units and PostgreSQL and MySQL in characters, so a key is
+   * bounded by the units, where an emoji counts as two, on every database.
+   */
   @Test
-  public void testPropertyKeyLengthCountsCharacters() throws ApiException {
+  public void testPropertyKeyLengthCountsUtf16Units() throws ApiException {
     createCommonResources();
-    String properties = "{\"" + EMOJI.repeat(255) + "\":\"v\"}";
-    switch (SupportedDatabase.selected()) {
-      case H2 ->
-          // H2 counts UTF-16 units, so 255 emoji are 510 units in a varchar(255).
-          assertApiException(
-              () -> createFunction("fn_max_key", properties),
-              ErrorCode.INVALID_ARGUMENT,
-              "The database cannot store a key or value of these function properties");
-      case POSTGRES_18, MYSQL_8 -> {
-        assertThat(createFunction("fn_max_key", properties).getProperties()).isEqualTo(properties);
-        assertThat(functionOperations.getFunction(CATALOG_NAME + "." + SCHEMA_NAME + ".fn_max_key"))
-            .extracting(FunctionInfo::getProperties)
-            .isEqualTo(properties);
-      }
-    }
+    String properties = "{\"" + EMOJI.repeat(127) + "k\":\"v\"}";
+    assertThat(createFunction("fn_max_key", properties).getProperties()).isEqualTo(properties);
+    assertThat(functionOperations.getFunction(CATALOG_NAME + "." + SCHEMA_NAME + ".fn_max_key"))
+        .extracting(FunctionInfo::getProperties)
+        .isEqualTo(properties);
+    assertApiException(
+        () -> createFunction("fn_long_key", "{\"" + EMOJI.repeat(128) + "\":\"v\"}"),
+        ErrorCode.INVALID_ARGUMENT,
+        "Property keys cannot be longer than 255 characters");
   }
 
   @Test

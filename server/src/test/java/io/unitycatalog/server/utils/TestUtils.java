@@ -120,7 +120,6 @@ public class TestUtils {
       new HashMap<>(Map.of("prop2", "value22", "prop3", "value33"));
   public static final String COMMON_ENTITY_NAME = "zz_uc_common_entity_name";
 
-  /** A UTC {@link Clock} whose current instant comes from {@code now}, e.g. a manual test clock. */
   /**
    * Properties that no catalog, schema or table can store, as a JSON object, each with the start of
    * the INVALID_ARGUMENT message that rejects it.
@@ -130,11 +129,18 @@ public class TestUtils {
         Arguments.of(
             "{\"" + "k".repeat(256) + "\":\"v\"}",
             "Property keys cannot be longer than 255 characters"),
+        // H2 stores 255 UTF-16 code units, which 128 emoji exceed.
+        Arguments.of(
+            "{\"" + "😀".repeat(128) + "\":\"v\"}",
+            "Property keys cannot be longer than 255 characters"),
         Arguments.of("{\"k\":null}", "Property 'k' has no value"),
         Arguments.of(
-            "{\"k\":\"a\\u0000b\"}", "Property keys and values cannot contain the NUL character"));
+            "{\"k\":\"a\\u0000b\"}", "Property keys and values cannot contain the NUL character"),
+        Arguments.of(
+            "{\"a\\u0000b\":\"v\"}", "Property keys and values cannot contain the NUL character"));
   }
 
+  /** A UTC {@link Clock} whose current instant comes from {@code now}, e.g. a manual test clock. */
   public static Clock clockOf(Supplier<Instant> now) {
     InstantSource source = now::get;
     return source.withZone(ZoneOffset.UTC);

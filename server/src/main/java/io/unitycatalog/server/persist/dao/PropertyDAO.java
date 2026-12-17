@@ -85,15 +85,20 @@ public class PropertyDAO {
   /**
    * Checks that the table can store a property.
    *
+   * <p>A key is measured in UTF-16 code units, as H2 measures its varchar(255), so a character
+   * outside the Basic Multilingual Plane, such as an emoji, counts as two. PostgreSQL and MySQL
+   * count characters, so this bound is the one every database can store.
+   *
    * @throws BaseException with {@link ErrorCode#INVALID_ARGUMENT} for a key longer than {@link
-   *     #MAX_KEY_LENGTH} characters, a null value, or a NUL character in the key or value, which
-   *     PostgreSQL text cannot store
+   *     #MAX_KEY_LENGTH} UTF-16 code units, a null value, or a NUL character in the key or value,
+   *     which PostgreSQL text cannot store
    */
   public static void validate(String key, String value) {
     String shownKey = StringUtils.abbreviate(key.replace("\0", "\\u0000"), 64);
     ValidationUtils.checkArgument(
-        key.codePointCount(0, key.length()) <= MAX_KEY_LENGTH,
-        "Property keys cannot be longer than %s characters: '%s'.",
+        key.length() <= MAX_KEY_LENGTH,
+        "Property keys cannot be longer than %s characters, counting an emoji or another"
+            + " character outside the Basic Multilingual Plane as two: '%s'.",
         MAX_KEY_LENGTH,
         shownKey);
     ValidationUtils.checkArgument(value != null, "Property '%s' has no value.", shownKey);

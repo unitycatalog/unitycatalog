@@ -880,7 +880,7 @@ export interface paths {
 export type webhooks = Record<string, never>;
 export interface components {
   schemas: {
-    /** @description A map of key-value properties attached to the securable. */
+    /** @description A map of key-value properties attached to the securable. A key has at most 255 characters, counting an emoji or another character outside the Basic Multilingual Plane as two, and no key or value can contain the NUL character (U+0000). */
     SecurablePropertiesMap: {
       [key: string]: string;
     };
@@ -1295,7 +1295,7 @@ export interface components {
       new_name?: string;
       /** @description User-provided free-form text description. */
       comment?: string;
-      /** @description A map of key-value properties attached to the securable. */
+      /** @description A map of key-value properties attached to the securable. A key has at most 255 characters, counting an emoji or another character outside the Basic Multilingual Plane as two, and no key or value can contain the NUL character (U+0000). */
       properties?: {
         [key: string]: string;
       };
