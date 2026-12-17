@@ -581,6 +581,47 @@ public class ServerPropertiesTest {
         .isEqualTo("env-adls-secret");
   }
 
+  private static Map<NormalizedURL, S3StorageConfig> s3ConfigsWithEndpoint(
+      String endpoint, String accessKey) {
+    Properties props = new Properties();
+    props.setProperty("s3.bucketPath.0", "s3://bucket0");
+    props.setProperty("s3.region.0", "us-east-1");
+    props.setProperty("s3.awsRoleArn.0", "arn:aws:iam::000000000000:role/r");
+    props.setProperty("s3.accessKey.0", accessKey);
+    props.setProperty("s3.secretKey.0", "secret-key");
+    props.setProperty("s3.endpoint.0", endpoint);
+    return new ServerProperties(props, Map.of()).getS3Configurations();
+  }
+
+  @Test
+  public void testS3EndpointConfiguration() {
+    // Trimmed, and stored with its scheme and host in lowercase; STS is called at the same
+    // endpoint.
+    S3StorageConfig config =
+        s3ConfigsWithEndpoint(" HTTP://Storage.Example.com:8333 \t", "key")
+            .get(NormalizedURL.from("s3://bucket0"));
+    assertThat(config.getEndpoint()).isEqualTo("http://storage.example.com:8333");
+    assertThat(config.getStsEndpoint()).isEqualTo("http://storage.example.com:8333");
+    // A blank endpoint is unset: AWS S3 and AWS STS.
+    for (String blank : List.of("", "  ")) {
+      config = s3ConfigsWithEndpoint(blank, "key").get(NormalizedURL.from("s3://bucket0"));
+      assertThat(config.getEndpoint()).isNull();
+      assertThat(config.getStsEndpoint()).isNull();
+    }
+    // Rejected when the configs are read, at startup, rather than on a request.
+    for (String invalid :
+        List.of("storage.example.com", "ftp://storage.example.com", "http://host:8333/path")) {
+      assertThatThrownBy(() -> s3ConfigsWithEndpoint(invalid, "key"))
+          .as(invalid)
+          .isInstanceOf(BaseException.class)
+          .hasMessageContaining("Invalid s3.endpoint.0");
+    }
+    // The storage's STS has no default identity to sign AssumeRole with.
+    assertThatThrownBy(() -> s3ConfigsWithEndpoint("http://storage.example.com", ""))
+        .isInstanceOf(BaseException.class)
+        .hasMessage("s3.accessKey.0 and s3.secretKey.0 are required with s3.endpoint.0.");
+  }
+
   @Test
   public void testLogsNamesOfSecretsInTheFile(@TempDir Path dir) throws IOException {
     String file = dir.resolve("server.properties").toString();
