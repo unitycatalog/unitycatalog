@@ -591,9 +591,8 @@ jobs:
             else
               cp "$dir/encrypted.pem" "$dir/key/private_key.pem"
             fi
-            status=0
-            run_job "$dir/users.yaml" "$dir/no-stubs" || status=$?
-            [ "$status" -eq 1 ]
+            if output="$(run_job "$dir/users.yaml" "$dir/no-stubs" 2>&1)"; then exit 1; fi
+            grep -qF "Cannot read the private key in" <<<"$output"
             [ ! -s "$dir/requests.jsonl" ]
           done
 
