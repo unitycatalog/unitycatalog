@@ -65,6 +65,7 @@ public class FunctionRepository {
     ValidationUtils.validateSqlObjectName(createFunctionRequest.getFunctionInfo().getName());
     CreateFunction createFunction = createFunctionRequest.getFunctionInfo();
     // Nothing stores function dependencies yet, so refuse them rather than drop them.
+    // TODO(#2664): store function dependencies, then remove this guard.
     List<Dependency> dependencies =
         Optional.ofNullable(createFunction.getRoutineDependencies())
             .map(DependencyList::getDependencies)
