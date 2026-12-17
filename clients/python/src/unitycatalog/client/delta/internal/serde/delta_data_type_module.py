@@ -13,7 +13,7 @@ import it manually.
 """
 
 import re
-from typing import get_args
+from typing import Union, get_args, get_origin
 
 from pydantic import BaseModel
 
@@ -117,9 +117,12 @@ def _value_to_dict(value):
 
 def _model_class(annotation):
     """Return the model class of a field annotated with a model or an Optional model, else None."""
-    for candidate in (annotation, *get_args(annotation)):
-        if isinstance(candidate, type) and issubclass(candidate, BaseModel):
-            return candidate
+    if isinstance(annotation, type) and issubclass(annotation, BaseModel):
+        return annotation
+    if get_origin(annotation) is Union:
+        models = [a for a in get_args(annotation) if isinstance(a, type) and issubclass(a, BaseModel)]
+        if len(models) == 1:
+            return models[0]
     return None
 
 
