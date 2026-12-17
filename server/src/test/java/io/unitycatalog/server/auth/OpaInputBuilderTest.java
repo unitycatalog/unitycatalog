@@ -314,11 +314,22 @@ public class OpaInputBuilderTest {
             .name("missing_catalog")
             .schemaId(orphanSchema.getId())
             .build();
-    persist(orphanSchema, missingSchemaTable, missingCatalogTable);
+    // The staging row of a dropped table stays behind as committed.
+    StagingTableDAO droppedTableStaging =
+        StagingTableDAO.builder()
+            .id(UUID.randomUUID())
+            .name("dropped_table")
+            .schemaId(schema.getId())
+            .stagingLocation("s3://test-bucket/dropped")
+            .build();
+    droppedTableStaging.setDefaultFields();
+    droppedTableStaging.setStageCommitted(true);
+    persist(orphanSchema, missingSchemaTable, missingCatalogTable, droppedTableStaging);
 
     assertNotFound(user.getId(), SCHEMA, orphanSchema.getId(), missingId);
     assertNotFound(user.getId(), TABLE, missingSchemaTable.getId(), missingId);
     assertNotFound(user.getId(), TABLE, missingCatalogTable.getId(), missingId);
+    assertNotFound(user.getId(), TABLE, droppedTableStaging.getId(), droppedTableStaging.getId());
   }
 
   private static Map<String, String> identity(SecurableType type, IdentifiableDAO resource) {
