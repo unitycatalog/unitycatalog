@@ -662,6 +662,28 @@ public class CliTableCreationTest extends BaseServerTest {
   }
 
   @Test
+  public void testCreateDeltaTableWithEncodedDotSegmentFails() {
+    String location = testDirectoryRoot.resolve("sandbox").toUri() + "/%2e%2e/unintended";
+    assertThatThrownBy(
+            () ->
+                tableOperations.execute(
+                    TableInfo.class,
+                    "create",
+                    List.of(
+                        "--full_name",
+                        TABLE_FULL_NAME,
+                        "--columns",
+                        "id INT",
+                        "--storage_location",
+                        location,
+                        "--format",
+                        "DELTA")))
+        .isInstanceOf(CliException.class)
+        .hasMessageContaining(location);
+    assertThat(testDirectoryRoot.resolve("unintended")).doesNotExist();
+  }
+
+  @Test
   public void testCreateManagedTableAndFail() {
     // This fails due to setting a storage location for managed table.
     CliException ex1 =

@@ -5,6 +5,7 @@ import java.net.URISyntaxException;
 import java.nio.file.InvalidPathException;
 import java.nio.file.Path;
 import java.nio.file.Paths;
+import java.util.Arrays;
 
 public class FileOperations {
 
@@ -30,6 +31,20 @@ public class FileOperations {
       localUri = localUri.substring(0, localUri.length() - 1);
     }
     return localUri;
+  }
+
+  /**
+   * Rejects a file URI whose path keeps a "." or ".." segment after normalization: one that is
+   * percent-encoded ({@code %2e%2e}) or above the root. Hadoop decodes and resolves it, so the
+   * Delta log would be written outside the named directory before the server rejects the location.
+   */
+  private static void rejectDotSegments(URI fileUri, String inputPath) {
+    String path = fileUri.normalize().getPath();
+    if (path != null
+        && Arrays.stream(path.split("/")).anyMatch(s -> s.equals(".") || s.equals(".."))) {
+      throw new CliException(
+          "Storage location must not contain '.' or '..' path segments: " + inputPath);
+    }
   }
 
   /**
@@ -86,6 +101,7 @@ public class FileOperations {
     // If it's a file URI, standardize it
     if (uri.getScheme() != null) {
       if (uri.getScheme().equals(Constants.URI_SCHEME_FILE)) {
+        rejectDotSegments(uri, inputPath);
         return adjustLocalFileURI(uri).toString();
       } else if (Constants.SUPPORTED_CLOUD_SCHEMES.contains(uri.getScheme())) {
         return uri.toString();
