@@ -8,7 +8,13 @@ set -euo pipefail
 DEMO_DIR="$(dirname "$(readlink -f "$0")")"
 REPO_DIR="$(dirname "$(dirname "$DEMO_DIR")")"
 DATA_DIR="${UC_DEMO_DATA_DIR:-$DEMO_DIR/.data}"
-DATA_DIR="$(realpath -m "$DATA_DIR")"
+# macOS has no realpath -m and no setsid. Under exec, perl's setsid keeps the recorded PID too.
+DATA_DIR="$(realpath -m "$DATA_DIR" 2>/dev/null ||
+  python3 -c 'import os, sys; print(os.path.realpath(sys.argv[1]))' "$DATA_DIR")"
+SETSID=(setsid)
+if ! command -v setsid >/dev/null 2>&1; then
+  SETSID=(perl -e 'use POSIX; POSIX::setsid(); exec @ARGV or die "exec: $!"')
+fi
 HOME_DIR="$DATA_DIR/home"
 PORT="${UC_PORT:-8080}"
 URI="http://localhost:$PORT"
@@ -133,8 +139,8 @@ cmd_up() {
     # `down` can stop the launcher and its JVM together.
     (
       cd "$DEMO_DIR"
-      exec setsid env UC_KNOWLEDGE_DEMO_SERVER="$DATA_DIR" "$PY" setup/uc_server.py \
-        --home "$HOME_DIR" --port "$PORT" "${auth[@]}"
+      exec "${SETSID[@]}" env UC_KNOWLEDGE_DEMO_SERVER="$DATA_DIR" "$PY" setup/uc_server.py \
+        --home "$HOME_DIR" --port "$PORT" ${auth[@]+"${auth[@]}"}
     ) >>"$DATA_DIR/uc_server.out" 2>&1 &
     echo $! >"$DATA_DIR/pids"
     # Wait for the server before loading. Readiness is the JVM's pid file naming
@@ -226,9 +232,18 @@ check_running_server_mode() {
   echo "UC server already running with authorization $mode; reusing it"
 }
 
+# macOS has no /proc, so the process checks use ps and lsof there.
+process_command() {
+  if [ -d /proc/self ]; then
+    tr '\0' ' ' <"/proc/$1/cmdline" 2>/dev/null
+  else
+    ps -ww -o command= -p "$1" 2>/dev/null
+  fi
+}
+
 pid_is_server() {
   local cmdline=""
-  cmdline="$(tr '\0' ' ' <"/proc/$1/cmdline" 2>/dev/null)" || return 1
+  cmdline="$(process_command "$1")" || return 1
   case "$cmdline" in
     *UnityCatalogServer*) process_cwd_is "$1" "$HOME_DIR" ;;
     *) return 1 ;;
@@ -238,7 +253,7 @@ pid_is_server() {
 # True when the PID is this demo's UC Python launcher.
 pid_is_launcher() {
   local cmdline=""
-  cmdline="$(tr '\0' ' ' <"/proc/$1/cmdline" 2>/dev/null)" || return 1
+  cmdline="$(process_command "$1")" || return 1
   case "$cmdline" in
     *"setup/uc_server.py --home $HOME_DIR"*) process_cwd_is "$1" "$DEMO_DIR" ;;
     *) return 1 ;;
@@ -255,16 +270,29 @@ server_is_up() {
 }
 
 process_cwd_is() {
-  [ "$(readlink -f "/proc/$1/cwd" 2>/dev/null)" = "$2" ]
+  local cwd
+  if [ -d /proc/self ]; then
+    cwd="$(readlink -f "/proc/$1/cwd" 2>/dev/null)"
+  else
+    cwd="$(lsof -a -p "$1" -d cwd -Fn 2>/dev/null | sed -n 's/^n//p')"
+  fi
+  [ "$cwd" = "$2" ]
 }
 
 process_env_is() {
-  grep -Fxq "$2=$3" < <(tr '\0' '\n' <"/proc/$1/environ" 2>/dev/null)
+  if [ -d /proc/self ]; then
+    grep -Fxq "$2=$3" < <(tr '\0' '\n' <"/proc/$1/environ" 2>/dev/null)
+  else
+    case " $(ps -Eww -o command= -p "$1" 2>/dev/null) " in
+      *" $2=$3 "*) return 0 ;;
+      *) return 1 ;;
+    esac
+  fi
 }
 
 pid_is_bridge() {
   local cmdline=""
-  cmdline="$(tr '\0' ' ' <"/proc/$1/cmdline" 2>/dev/null)" || return 1
+  cmdline="$(process_command "$1")" || return 1
   case "$cmdline" in
     *uc-ui-bridge*)
       process_cwd_is "$1" "$UI_SERVER_DIR" && process_env_is "$1" UC_KNOWLEDGE_DEMO_BRIDGE "$DATA_DIR"
@@ -275,7 +303,7 @@ pid_is_bridge() {
 
 pid_is_web() {
   local cmdline=""
-  cmdline="$(tr '\0' ' ' <"/proc/$1/cmdline" 2>/dev/null)" || return 1
+  cmdline="$(process_command "$1")" || return 1
   case "$cmdline" in
     *"bun run dev"* | *vite*)
       process_cwd_is "$1" "$UI_WEB_DIR" && process_env_is "$1" UC_KNOWLEDGE_DEMO_WEB "$DATA_DIR"
@@ -323,13 +351,13 @@ build_bridge() {
 bridge_source_fingerprint() {
   find "$UI_SERVER_DIR/src" "$UI_SERVER_DIR/build.rs" "$UI_SERVER_DIR/Cargo.toml" \
     "$UI_SERVER_DIR/Cargo.lock" "$UI_DIR/proto" "$UI_DIR/buf.yaml" "$UI_DIR/buf.lock" \
-    -type f -printf '%T@ %p\n' |
+    -type f -exec sha256sum {} + |
     sort | sha256sum | cut -d' ' -f1
 }
 
 web_generation_fingerprint() {
   find "$UI_DIR/proto" "$UI_DIR/buf.yaml" "$UI_DIR/buf.lock" "$UI_DIR/buf.gen.yaml" \
-    -type f -printf '%T@ %p\n' |
+    -type f -exec sha256sum {} + |
     sort | sha256sum | cut -d' ' -f1
 }
 
@@ -367,7 +395,7 @@ start_bridge() {
   local ui_auth=false; [ "$(server_authorization_mode)" = enable ] && ui_auth=true
   (
     cd "$UI_SERVER_DIR"
-    exec setsid env UC_SERVER="$URI" PORT="$BRIDGE_PORT" UI_AUTH_ENABLED="$ui_auth" \
+    exec "${SETSID[@]}" env UC_SERVER="$URI" PORT="$BRIDGE_PORT" UI_AUTH_ENABLED="$ui_auth" \
       UC_KNOWLEDGE_DEMO_BRIDGE="$DATA_DIR" "$BRIDGE_BIN"
   ) >>"$DATA_DIR/ui_bridge.out" 2>&1 &
   echo $! >"$DATA_DIR/bridge.pid"
@@ -394,7 +422,7 @@ start_web() {
   rm -f "$DATA_DIR/web.pid"
   (
     cd "$UI_WEB_DIR"
-    exec setsid env VITE_API_TARGET="$BRIDGE_URI" UC_KNOWLEDGE_DEMO_WEB="$DATA_DIR" \
+    exec "${SETSID[@]}" env VITE_API_TARGET="$BRIDGE_URI" UC_KNOWLEDGE_DEMO_WEB="$DATA_DIR" \
       bun run dev -- --port "$WEB_PORT" --strictPort
   ) >>"$DATA_DIR/web.out" 2>&1 &
   echo $! >"$DATA_DIR/web.pid"
@@ -448,16 +476,14 @@ ensure_ui() {
 }
 
 process_group_id() {
-  local stat rest state parent pgid
-  IFS= read -r stat <"/proc/$1/stat" 2>/dev/null || return 1
-  rest="${stat##*) }"
-  read -r state parent pgid _ <<<"$rest"
+  local pgid
+  pgid="$(ps -o pgid= -p "$1" 2>/dev/null | tr -d ' ')"
   [ -n "$pgid" ] || return 1
   printf '%s\n' "$pgid"
 }
 
 process_group_is_ours() {
-  local pgid="$1" kind="$2" marker expected_cwd alternate_cwd proc_dir member member_pgid
+  local pgid="$1" kind="$2" marker expected_cwd alternate_cwd member
   local launcher_pid server_pid
   case "$kind" in
     bridge) marker=UC_KNOWLEDGE_DEMO_BRIDGE; expected_cwd="$UI_SERVER_DIR"; alternate_cwd="" ;;
@@ -467,10 +493,7 @@ process_group_is_ours() {
   esac
   launcher_pid="$(cat "$HOME_DIR/launcher.pid" 2>/dev/null || true)"
   server_pid="$(cat "$HOME_DIR/server.pid" 2>/dev/null || true)"
-  for proc_dir in /proc/[0-9]*; do
-    member="${proc_dir#/proc/}"
-    member_pgid="$(process_group_id "$member" 2>/dev/null)" || continue
-    [ "$member_pgid" = "$pgid" ] || continue
+  for member in $(ps -eo pid=,pgid= | awk -v pgid="$pgid" '$2 == pgid { print $1 }'); do
     if process_env_is "$member" "$marker" "$DATA_DIR"; then
       if process_cwd_is "$member" "$expected_cwd" ||
         { [ -n "$alternate_cwd" ] && process_cwd_is "$member" "$alternate_cwd"; }; then
@@ -705,7 +728,7 @@ PY
   )
   (cd "$DEMO_DIR" && "$SYNC_BIN" sync markdown_folder --source "$source" \
     --option "root=$root" --option "base_url=https://wiki.acme.example" \
-    --uri "$URI" "${force[@]}")
+    --uri "$URI" ${force[@]+"${force[@]}"})
 }
 
 cmd_showcase() {
