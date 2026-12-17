@@ -3,11 +3,13 @@ package io.unitycatalog.server.persist;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
 import io.unitycatalog.server.auth.UnityCatalogAuthorizer;
@@ -152,6 +154,43 @@ class UserRepositoryTest {
                     .initializeAdmin(mock(UnityCatalogAuthorizer.class)))
         .isSameAs(lookupError);
     verify(failing, never()).createUser(any());
+  }
+
+  @Test
+  void bootstrapLeavesAnAdminThatAnotherServerCreatedAfterTheLookup() {
+    // The users table is shared by the tests: start and end without an admin.
+    deleteAdmin();
+    try {
+      // Another server creates the admin between this server's lookup and its create.
+      UserRepository racing = spy(userRepository);
+      doAnswer(
+              invocation -> {
+                userRepository.createUser(
+                    CreateUser.builder().email("admin").name("Admin").build());
+                throw new BaseException(ErrorCode.NOT_FOUND, "User not found: admin");
+              })
+          .doCallRealMethod()
+          .when(racing)
+          .getUserByEmail("admin");
+      UnityCatalogAuthorizer authorizer = mock(UnityCatalogAuthorizer.class);
+
+      bootstrap(racing, UUID.randomUUID()).initializeAdmin(authorizer);
+
+      assertThat(userRepository.getUserByEmail("admin").getName()).isEqualTo("Admin");
+      // The server that created the admin grants it OWNER.
+      verifyNoInteractions(authorizer);
+    } finally {
+      deleteAdmin();
+    }
+  }
+
+  /** Removes the admin row; deleting a user through the repository only disables it. */
+  private static void deleteAdmin() {
+    sessionFactory.inTransaction(
+        session ->
+            session
+                .createNativeMutationQuery("DELETE FROM uc_users WHERE email = 'admin'")
+                .executeUpdate());
   }
 
   /** The metastore is a mock; only its ID is read. */

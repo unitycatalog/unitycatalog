@@ -22,8 +22,8 @@ release details, see the [GitHub release notes](https://github.com/unitycatalog/
   Stop all servers, run `bin/start-uc-server --fix-duplicates` to rename all but one user of each group, then run
   the upgrade again. See [schema upgrades](upgrades.md#steps-that-add-a-unique-key). If that command renamed a
   user, rotate the token signing key before you start the servers, because tokens name the user by email.
-- Responses show the stored lower-case address. Only `uc_users.email` is lower-cased: existing `created_by` and
-  `updated_by` values keep the case they were stored with.
+- Responses show the stored lower-case address. Only `uc_users.email` is lower-cased: existing `owner`,
+  `created_by` and `updated_by` values keep the case they were stored with.
 
 **Some older databases need repair before upgrading.**
 
