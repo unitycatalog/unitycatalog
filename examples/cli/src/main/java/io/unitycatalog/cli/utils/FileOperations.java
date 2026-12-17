@@ -14,13 +14,13 @@ public class FileOperations {
    * file:///. This function makes sure these URIs must begin with file:/// in order to be a valid
    * local file URI.
    */
-  private static URI adjustLocalFileURI(URI fileUri) {
+  private static String adjustLocalFileURI(URI fileUri) {
     String uriString = fileUri.toString();
     // Ensure the URI starts with "file:///" for absolute paths
     if (uriString.startsWith("file:/") && !uriString.startsWith("file:///")) {
       uriString = "file://" + uriString.substring(5);
     }
-    return URI.create(uriString);
+    return uriString;
   }
 
   private static String toLocalUri(Path path, String inputPath) {
@@ -34,17 +34,42 @@ public class FileOperations {
   }
 
   /**
-   * Rejects a file URI whose path keeps a "." or ".." segment after normalization: one that is
-   * percent-encoded ({@code %2e%2e}) or above the root. Hadoop decodes and resolves it, so the
-   * Delta log would be written outside the named directory before the server rejects the location.
+   * Rejects a local file URI that does not name one plain path, as the server does. Hadoop decodes
+   * the path, so an encoded '/' or NUL or an encoded dot segment would write the Delta log to a
+   * path other than the one the server checks. A ".." above the root, a query, a fragment, or an
+   * opaque URI is not a plain path either. A host is read as the first directory ({@code
+   * file://tmp/x} is {@code /tmp/x}), so the URI is checked after folding it in.
+   *
+   * @return {@code localUri}, unchanged
    */
-  private static void rejectDotSegments(URI fileUri, String inputPath) {
-    String path = fileUri.normalize().getPath();
-    if (path != null
-        && Arrays.stream(path.split("/")).anyMatch(s -> s.equals(".") || s.equals(".."))) {
-      throw new CliException(
-          "Storage location must not contain '.' or '..' path segments: " + inputPath);
+  private static String checkLocalFileURI(String localUri, String inputPath) {
+    String path = localUri.substring((Constants.URI_SCHEME_FILE + ":").length());
+    String folded = path.startsWith("/") ? "file:///" + path.replaceFirst("^/+", "") : localUri;
+    URI uri;
+    try {
+      uri = URI.create(folded).normalize();
+    } catch (IllegalArgumentException e) {
+      throw new CliException("Unsupported local storage location: " + inputPath, e);
     }
+    if (uri.isOpaque()
+        || uri.getRawQuery() != null
+        || uri.getRawFragment() != null
+        || uri.getPath().indexOf('\0') >= 0
+        || hasEncodedSeparatorOrDotSegment(uri)) {
+      throw new CliException(
+          "Storage location must be one plain local path, without an encoded '/', NUL or dot"
+              + " segment, a '..' above the root, a query or a fragment: "
+              + inputPath);
+    }
+    return localUri;
+  }
+
+  private static boolean hasEncodedSeparatorOrDotSegment(URI uri) {
+    String[] segments = uri.getPath().split("/", -1);
+    // A decoded '/' adds a segment; normalize() collapsed the rest, so a "." or ".." left is
+    // escaped or above the root.
+    return segments.length != uri.getRawPath().split("/", -1).length
+        || Arrays.stream(segments).anyMatch(s -> s.equals(".") || s.equals(".."));
   }
 
   /**
@@ -85,7 +110,7 @@ public class FileOperations {
     try {
       Path path = Paths.get(inputPath);
       if (path.isAbsolute()) {
-        return toLocalUri(path, inputPath);
+        return checkLocalFileURI(toLocalUri(path, inputPath), inputPath);
       }
     } catch (InvalidPathException ignored) {
       // Fall through to URI parsing for inputs that are not valid local filesystem paths.
@@ -101,14 +126,13 @@ public class FileOperations {
     // If it's a file URI, standardize it
     if (uri.getScheme() != null) {
       if (uri.getScheme().equals(Constants.URI_SCHEME_FILE)) {
-        rejectDotSegments(uri, inputPath);
-        return adjustLocalFileURI(uri).toString();
+        return checkLocalFileURI(adjustLocalFileURI(uri), inputPath);
       } else if (Constants.SUPPORTED_CLOUD_SCHEMES.contains(uri.getScheme())) {
         return uri.toString();
       } else {
         throw new CliException("Unsupported URI scheme: " + uri.getScheme());
       }
     }
-    return toLocalUri(Paths.get(inputPath), inputPath);
+    return checkLocalFileURI(toLocalUri(Paths.get(inputPath), inputPath), inputPath);
   }
 }
