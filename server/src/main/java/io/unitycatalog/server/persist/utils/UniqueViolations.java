@@ -7,6 +7,8 @@ import java.util.Map;
 import org.hibernate.Session;
 import org.hibernate.exception.ConstraintViolationException;
 import org.hibernate.exception.ConstraintViolationException.ConstraintKind;
+import org.postgresql.util.PSQLException;
+import org.postgresql.util.ServerErrorMessage;
 
 /** Turns a unique-constraint violation, found by a check-then-write race, into a conflict. */
 public final class UniqueViolations {
@@ -30,6 +32,9 @@ public final class UniqueViolations {
     } catch (ConstraintViolationException e) {
       boolean isUnique = e.getKind() == ConstraintKind.UNIQUE || "23505".equals(e.getSQLState());
       String name = e.getConstraintName();
+      if (name == null) {
+        name = driverConstraintName(e);
+      }
       if (isUnique && name != null) {
         String lowerName = name.toLowerCase(Locale.ROOT);
         for (Map.Entry<String, Conflict> constraint : conflictByConstraint.entrySet()) {
@@ -41,5 +46,20 @@ public final class UniqueViolations {
       }
       throw e;
     }
+  }
+
+  /**
+   * The constraint name from PostgreSQL's structured error fields. Hibernate parses it out of the
+   * message text, which is localized, so on a server with a non-English {@code lc_messages} it
+   * finds none.
+   */
+  private static String driverConstraintName(Throwable e) {
+    for (Throwable t = e; t != null; t = t.getCause()) {
+      if (t instanceof PSQLException psql) {
+        ServerErrorMessage server = psql.getServerErrorMessage();
+        return server == null ? null : server.getConstraint();
+      }
+    }
+    return null;
   }
 }

@@ -18,8 +18,12 @@ release details, see the [GitHub release notes](https://github.com/unitycatalog/
 **User emails are lower case and unique.**
 
 - Schema step V33 lower-cases `uc_users.email` and adds a unique key. The upgrade refuses, and changes nothing, while
-  two users have emails that differ only in case. Stop all servers and run `bin/start-uc-server --fix-duplicates` to
-  rename one user of each pair, then run the upgrade again. See [schema upgrades](upgrades.md#steps-that-add-a-unique-key).
+  two or more users share an email address ignoring case. This includes exact duplicates and groups of three or more.
+  Stop all servers, run `bin/start-uc-server --fix-duplicates` to rename all but one user of each group, then run
+  the upgrade again. See [schema upgrades](upgrades.md#steps-that-add-a-unique-key). If that command renamed a
+  user, rotate the token signing key before you start the servers, because tokens name the user by email.
+- Responses show the stored lower-case address. Only `uc_users.email` is lower-cased: existing `created_by` and
+  `updated_by` values keep the case they were stored with.
 
 **Some older databases need repair before upgrading.**
 

@@ -24,6 +24,8 @@ class CheckMigrationStepsScriptTest {
   private static final String SQL_STEP = "server/src/main/resources/db/migration/h2/";
   private static final String EFFECTS = "server/src/main/resources/schema-effects/h2/";
   private static final String JAVA_DIR = "server/src/main/java/io/unitycatalog/server/migrate/";
+  private static final String NAMES =
+      "server/src/main/java/io/unitycatalog/server/utils/Names.java";
   private static final String OS_SQL_STEP =
       "server/src/main/resources/db/migration-opensharing/h2/";
   private static final String OS_EFFECTS =
@@ -63,6 +65,17 @@ class CheckMigrationStepsScriptTest {
     Result r = runScript("base", "main");
     assertThat(r.exitCode()).isEqualTo(1);
     assertThat(r.output()).contains(helper);
+  }
+
+  @Test
+  void refusesEditingNames() throws Exception {
+    initBaseRepo();
+    write(NAMES, "// edited names\n");
+    commit("edit names");
+
+    Result r = runScript("base", "main");
+    assertThat(r.exitCode()).isEqualTo(1);
+    assertThat(r.output()).contains("Names.java");
   }
 
   @ParameterizedTest
@@ -167,6 +180,7 @@ class CheckMigrationStepsScriptTest {
     write(EFFECTS + "V17.txt", "+ check uc_functions a\n");
     write(JAVA_DIR + "DropRangeCheckMigration.java", "class DropRangeCheckMigration {}\n");
     write(JAVA_DIR + "UniqueKeyMigration.java", "class UniqueKeyMigration {}\n");
+    write(NAMES, "class Names {}\n");
     write(JAVA_DIR + "V18__drop_old_check.java", "class V18__drop_old_check {}\n");
     write(EFFECTS + "V18.txt", "- check uc_functions a\n");
     write(SQL_STEP + "V20__later_sql.sql", "SELECT 1;\n");

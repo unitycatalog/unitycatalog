@@ -77,7 +77,6 @@ public class MigrationStepRulesTest {
 
   private static final Path RESOURCES = Path.of("server/src/main/resources");
 
-  /** The folder of {@code track}'s steps, with a folder per database. */
   /** The entry of {@code table.column} in {@code schema}, or null when it has no such column. */
   private static String columnEntry(SchemaSnapshot schema, String table, String column) {
     return schema.entries().stream()
@@ -86,6 +85,7 @@ public class MigrationStepRulesTest {
         .orElse(null);
   }
 
+  /** The folder of {@code track}'s steps, with a folder per database. */
   private static Path steps(SchemaTrack track) {
     return RESOURCES.resolve(track.stepsFolder());
   }
@@ -509,7 +509,15 @@ public class MigrationStepRulesTest {
    *   <li>each key has a fixture of rows that break it, for every database, for {@link
    *       UniqueStepsTest};
    *   <li>its table has a one-column primary key to repair rows by, and no key column that an
-   *       earlier step added with a default that is not NULL: every row would hold it.
+   *       earlier step added with a default that is not NULL: every row would hold it;
+   *   <li>a shipped {@link UniqueKeyMigration} adds at most one key: it sends one {@code ALTER
+   *       TABLE} per key, and on MySQL, whose DDL does not roll back, a step whose second key fails
+   *       after the first leaves a schema that is neither the step's before nor its after, which a
+   *       rerun refuses. The test-only steps may add more, to test the checks across keys.
+   *   <li>a shipped {@link UniqueKeyMigration} declares its unique key last: it runs its keys in
+   *       order, and on MySQL a stop right after the {@code ALTER} leaves the step's after-schema,
+   *       so the rerun records the step without running it and a lower-case-only key declared after
+   *       the unique one would never be lower-cased.
    * </ul>
    */
   @ParameterizedTest
@@ -520,6 +528,18 @@ public class MigrationStepRulesTest {
     DatabaseKind kind = DatabaseKind.of(db.dataSource());
     List<String> steps = migrator.steps();
     List<String> problems = new ArrayList<>();
+    SchemaMigrator shipped = new SchemaMigrator(db.dataSource(), track);
+    for (String step : shipped.steps()) {
+      UniqueKeyMigration declared = shipped.declaredStep(step);
+      if (declared != null && declared.uniqueKeys().size() > 1) {
+        problems.add("step " + step + " adds more than one unique key; add one per step");
+      }
+      if (declared != null
+          && !declared.uniqueKeys().isEmpty()
+          && !declared.keys().get(declared.keys().size() - 1).unique()) {
+        problems.add("step " + step + " declares a key after its unique key; put it last");
+      }
+    }
     for (int i = 1; i < steps.size(); i++) {
       String step = steps.get(i);
       SchemaSnapshot before = migrator.expected(steps.get(i - 1));

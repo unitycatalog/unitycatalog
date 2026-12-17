@@ -71,8 +71,10 @@ exit with 0 when they succeed, and with 1 and the reasons when they refuse (see
 
 A schema step can make columns unique together, and lower-case some of them first. Rows that are
 already in the database can break such a step, so `--check-schema` and `--upgrade-schema` look for
-them before they run any step, and refuse when they find some, changing nothing. For example, for
-a step V33 that makes schema names unique:
+them before they run any step of a track, and refuse when they find some, changing nothing in that
+track. Each track (Unity Catalog's, then OpenSharing's where `server.opensharing.enabled` is set) is
+checked in its own run, so Unity Catalog's track can finish its upgrade before OpenSharing's refuses.
+For example, for a step V33 that makes schema names unique:
 
 ```
 Schema: version 32 -> 33 (1 pending step)
@@ -108,18 +110,32 @@ A group is the rows that would share one key value. Rows with no value in a key 
 share one. The refusal and `--check-schema` list the first 10 duplicate groups of each key, with
 the id of each row. `--check-schema` reads in a transaction that it rolls back, so it can run while servers
 of the previous release still run, but a pass is no guarantee while they run: they can still add
-duplicates, and `--upgrade-schema` checks again. Each track's steps (Unity Catalog's, then
-OpenSharing's where `server.opensharing.enabled` is set) are checked in that track's run.
+duplicates, and `--upgrade-schema` checks again.
 
 `bin/start-uc-server --fix-duplicates` walks the groups one at a time, shows each row, and renames
-the row you pick. It asks on the terminal, so it needs one. It takes the same lock as
-`--upgrade-schema`, so stop every server first. It only renames: delete a duplicate through the API
+the row you pick. It reads your answers from standard input. Stop every server first, so that none
+writes rows while the command renames them, and on H2 because the running server holds the database
+file. It also takes the lock of `--upgrade-schema`, so the two never run together. It only renames: delete a duplicate through the API
 after the upgrade. The new value must be valid for the column and not taken by another row of the
 same key; where the step lower-cases the column, the value is stored lower-case. Two values that
 differ only in case, including non-ASCII letters such as `JOSÉ` and `josé`, are duplicates on every
 database.
 With `server.opensharing.enabled` set, the command goes through Unity Catalog's track and then
 OpenSharing's, and stops at the first track that still has a group left.
+
+With the Helm chart, scale the server deployment to zero, then run the server image once with the
+same configuration and Secret mounts as the server and `--fix-duplicates` on an interactive terminal
+(or with the answers on standard input), then redeploy.
+
+If the command renamed a user's email, rotate the token signing key before you start the servers. Access
+tokens name the user by email, so an unexpired token of the renamed account would act as the account that kept
+the address. See [Upgrading](auth.md#upgrading) for how to change the key; every token signed with the old key then
+stops working. With Helm, point `server.jwtKeypairSecret.name` at a new Secret with `create: false` (see
+[Token signing key](helm.md#token-signing-key)).
+
+The same holds for what the renamed account created and has not finished: a model version still
+pending and a staging table not yet committed record their creator by email, so after the rename
+only the account that kept the address can finalize or commit them. Finish them before the upgrade.
 
 ```
 $ bin/start-uc-server --fix-duplicates

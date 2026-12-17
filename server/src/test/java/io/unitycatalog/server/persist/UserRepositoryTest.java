@@ -17,12 +17,18 @@ import io.unitycatalog.server.exception.ErrorCode;
 import io.unitycatalog.server.persist.model.CreateUser;
 import io.unitycatalog.server.persist.model.Privileges;
 import io.unitycatalog.server.persist.model.UpdateUser;
+import io.unitycatalog.server.persist.utils.UniqueViolations;
 import io.unitycatalog.server.testdatabase.TempDatabase;
 import io.unitycatalog.server.testdatabase.TestDatabase;
+import java.util.Map;
 import java.util.UUID;
+import org.hibernate.Session;
 import org.hibernate.SessionFactory;
+import org.hibernate.exception.ConstraintViolationException;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
+import org.postgresql.util.PSQLException;
+import org.postgresql.util.ServerErrorMessage;
 
 class UserRepositoryTest {
 
@@ -92,6 +98,34 @@ class UserRepositoryTest {
         .satisfies(
             e ->
                 assertThat(((BaseException) e).getErrorCode()).isEqualTo(ErrorCode.ALREADY_EXISTS));
+  }
+
+  @Test
+  void localizedPostgresViolationStillMapsToTheConflict() {
+    // On a server with a non-English lc_messages Hibernate finds no constraint name in the message
+    // text, so the name comes from the driver's structured field.
+    ServerErrorMessage server =
+        new ServerErrorMessage(
+            "SERROR\0C23505\0Mdoppelter Schlüsselwert verletzt Unique-Constraint"
+                + " »uc_users_email_key«\0nuc_users_email_key\0\0");
+    Session session = mock(Session.class);
+    doThrow(new ConstraintViolationException("localized", new PSQLException(server), null))
+        .when(session)
+        .flush();
+
+    assertThatThrownBy(
+            () ->
+                UniqueViolations.flushOrAlreadyExists(
+                    session,
+                    Map.of(
+                        "uc_users_email_key",
+                        new UniqueViolations.Conflict(ErrorCode.ALREADY_EXISTS, "email taken"))))
+        .isInstanceOfSatisfying(
+            BaseException.class,
+            e -> {
+              assertThat(e.getErrorCode()).isEqualTo(ErrorCode.ALREADY_EXISTS);
+              assertThat(e.getMessage()).contains("email taken");
+            });
   }
 
   @Test
