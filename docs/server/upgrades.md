@@ -108,7 +108,7 @@ duplicates, and `--upgrade-schema` checks again. Each track's steps (Unity Catal
 OpenSharing's where `server.opensharing.enabled` is set) are checked in that track's run.
 
 `bin/start-uc-server --fix-duplicates` walks the groups one at a time, shows each row, and renames
-the row you pick. It asks on the terminal, so it needs one. It takes the same lock as
+the row you pick. It reads your answers from standard input. It takes the same lock as
 `--upgrade-schema`, so stop every server first. It only renames: delete a duplicate through the API
 after the upgrade. The new value must be valid for the column and not taken by another row of the
 same key; where the step lower-cases the column, the value is stored lower-case. Two values that

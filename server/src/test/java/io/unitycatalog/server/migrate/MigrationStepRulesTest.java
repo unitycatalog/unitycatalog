@@ -509,7 +509,11 @@ public class MigrationStepRulesTest {
    *   <li>each key has a fixture of rows that break it, for every database, for {@link
    *       UniqueStepsTest};
    *   <li>its table has a one-column primary key to repair rows by, and no key column that an
-   *       earlier step added with a default that is not NULL: every row would hold it.
+   *       earlier step added with a default that is not NULL: every row would hold it;
+   *   <li>a shipped {@link UniqueKeyMigration} adds at most one key: it sends one {@code ALTER
+   *       TABLE} per key, and on MySQL, whose DDL does not roll back, a step whose second key fails
+   *       after the first leaves a schema that is neither the step's before nor its after, which a
+   *       rerun refuses. The test-only steps may add more, to test the checks across keys.
    * </ul>
    */
   @ParameterizedTest
@@ -520,6 +524,13 @@ public class MigrationStepRulesTest {
     DatabaseKind kind = DatabaseKind.of(db.dataSource());
     List<String> steps = migrator.steps();
     List<String> problems = new ArrayList<>();
+    SchemaMigrator shipped = new SchemaMigrator(db.dataSource(), track);
+    for (String step : shipped.steps()) {
+      UniqueKeyMigration declared = shipped.declaredStep(step);
+      if (declared != null && declared.uniqueKeys().size() > 1) {
+        problems.add("step " + step + " adds more than one unique key; add one per step");
+      }
+    }
     for (int i = 1; i < steps.size(); i++) {
       String step = steps.get(i);
       SchemaSnapshot before = migrator.expected(steps.get(i - 1));
