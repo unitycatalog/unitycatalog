@@ -62,12 +62,14 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.stream.IntStream;
 import java.util.stream.Stream;
+import org.assertj.core.api.ThrowableAssert.ThrowingCallable;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.EnumSource;
+import org.junit.jupiter.params.provider.ValueSource;
 
 public class CliTableCreationTest extends BaseServerTest {
 
@@ -640,12 +642,12 @@ public class CliTableCreationTest extends BaseServerTest {
     assertThat(readTableRowCount(TABLE_FULL_NAME)).isEqualTo(15);
   }
 
-  @Test
-  public void testWriteFailsWhenLogIsAtEncodedLocation() throws IOException, ApiException {
+  @ParameterizedTest
+  @ValueSource(strings = {"read", "write", "create"})
+  public void testOperationFailsWhenLogIsAtEncodedLocation(String operation)
+      throws IOException, ApiException {
     Path tableDir = testDirectoryRoot.resolve("sales data");
-    tableOperations.execute(
-        TableInfo.class,
-        "create",
+    List<String> createArgs =
         List.of(
             "--full_name",
             TABLE_FULL_NAME,
@@ -654,15 +656,23 @@ public class CliTableCreationTest extends BaseServerTest {
             "--storage_location",
             tableDir.toString(),
             "--format",
-            "DELTA"));
-    // An earlier CLI wrote the table to a directory named after the encoded location.
+            "DELTA");
+    tableOperations.execute(TableInfo.class, "create", createArgs);
+    // The table's log is in the directory named after the encoded location.
     Path encodedDir = testDirectoryRoot.resolve("sales%20data");
     Files.move(tableDir, encodedDir);
 
-    assertThatThrownBy(() -> tableOperations.writeTable(TABLE_FULL_NAME))
+    ThrowingCallable call =
+        switch (operation) {
+          case "read" -> () -> readTableRowCount(TABLE_FULL_NAME);
+          case "write" -> () -> tableOperations.writeTable(TABLE_FULL_NAME);
+          default -> () -> tableOperations.execute(TableInfo.class, "create", createArgs);
+        };
+    assertThatThrownBy(call)
         .isInstanceOf(CliException.class)
         .hasMessageContaining(tableDir.toString())
-        .hasMessageContaining(encodedDir.toString());
+        .hasMessageContaining(encodedDir.toString())
+        .hasMessageContaining(operation.equals("create") ? "Cannot create" : "has no Delta log");
     assertThat(tableDir).doesNotExist();
     assertThat(encodedDir.resolve("_delta_log").resolve("00000000000000000001.json"))
         .doesNotExist();

@@ -164,6 +164,10 @@ public class TableCli {
 
     // Other formats register files already at the location, so only Delta gets a transaction log.
     if (dataSourceFormat == DataSourceFormat.DELTA) {
+      if (createTable.getTableType() == TableType.EXTERNAL) {
+        // Before the log is committed, which happens before the server checks the name.
+        DeltaKernelUtils.checkCreateBesideLogAtEncodedLocation(createTable.getStorageLocation());
+      }
       try {
         Map<String, String> deltaTableProperties =
             DeltaKernelUtils.createDeltaTable(

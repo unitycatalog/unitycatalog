@@ -182,30 +182,79 @@ public class DeltaKernelUtils {
 
   /**
    * Fails when a local table that is not catalog-managed has no Delta log in its directory, but the
-   * directory named after its percent-encoded location (such as {@code sales%20data}) has one.
-   * Earlier CLI releases wrote local tables there, and a write would otherwise start a second
-   * table. The encoded directory may also hold an unrelated table, so it is never moved here.
+   * directory named after its percent-encoded location (such as {@code sales%20data}) has one. A
+   * read, write or create there would otherwise use or start a second table. The encoded directory
+   * may also hold an unrelated table, so it is never moved here.
    *
    * @param table the table, as Unity Catalog returns it
    * @throws CliException if the log is only at the encoded directory
    */
   public static void checkNoLogAtEncodedLocation(TableInfo table) {
-    URI uri = URI.create(table.getStorageLocation());
-    // With no escape in the path there is no second directory to look for.
-    if (isCatalogManaged(table)
-        || !"file".equalsIgnoreCase(uri.getScheme())
-        || uri.getRawPath().equals(uri.getPath())) {
-      return;
+    if (!isCatalogManaged(table)) {
+      checkNoLogAtEncodedLocation(table.getStorageLocation());
     }
-    File dir = new File(uri.getPath());
-    File encodedDir = new File(uri.getRawPath());
-    if (!new File(dir, "_delta_log").exists() && new File(encodedDir, "_delta_log").exists()) {
+  }
+
+  /**
+   * Fails when the local location has no Delta log, but the directory named after its
+   * percent-encoded form has one. See {@link #checkNoLogAtEncodedLocation(TableInfo)}.
+   *
+   * @param location the storage location URI
+   * @throws CliException if the log is only at the encoded directory
+   */
+  public static void checkNoLogAtEncodedLocation(String location) {
+    File[] dirs = logOnlyAtEncodedLocation(location);
+    if (dirs != null) {
       throw new CliException(
           String.format(
               "The table at %s has no Delta log, but its percent-encoded path %s has one."
                   + " If %s holds this table's data, move it to %s.",
-              dir, encodedDir, encodedDir, dir));
+              dirs[0], dirs[1], dirs[1], dirs[0]));
     }
+  }
+
+  /**
+   * Fails a create at a local location whose percent-encoded directory already has a Delta log,
+   * before anything is written. That directory may hold an earlier version of this table, which a
+   * new log at the location would hide, or an unrelated table; it is never moved here.
+   *
+   * @param location the storage location URI
+   * @throws CliException if the encoded directory has a Delta log and the location does not
+   */
+  public static void checkCreateBesideLogAtEncodedLocation(String location) {
+    File[] dirs = logOnlyAtEncodedLocation(location);
+    if (dirs != null) {
+      throw new CliException(
+          String.format(
+              "Cannot create a Delta table at %s because its percent-encoded path %s already"
+                  + " contains a Delta log. If that directory holds an earlier version of this"
+                  + " table, verify its contents before moving it. If it belongs to another table,"
+                  + " choose a different location.",
+              dirs[0], dirs[1]));
+    }
+  }
+
+  /**
+   * Returns the decoded and the percent-encoded directory of a local location when only the encoded
+   * one has a Delta log, or null otherwise.
+   */
+  private static File[] logOnlyAtEncodedLocation(String location) {
+    URI uri;
+    try {
+      uri = URI.create(location);
+    } catch (IllegalArgumentException e) {
+      // The operation reports a location that does not parse.
+      return null;
+    }
+    // With no escape in the path there is no second directory to look for.
+    if (!"file".equalsIgnoreCase(uri.getScheme()) || uri.getRawPath().equals(uri.getPath())) {
+      return null;
+    }
+    File dir = new File(uri.getPath());
+    File encodedDir = new File(uri.getRawPath());
+    return !new File(dir, "_delta_log").exists() && new File(encodedDir, "_delta_log").exists()
+        ? new File[] {dir, encodedDir}
+        : null;
   }
 
   public static Engine getEngine(URI tablePathUri, TemporaryCredentials temporaryCredentials) {
