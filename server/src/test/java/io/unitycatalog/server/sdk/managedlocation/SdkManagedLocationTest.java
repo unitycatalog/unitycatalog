@@ -4,7 +4,6 @@ import static io.unitycatalog.server.utils.TestUtils.CATALOG_NAME;
 import static io.unitycatalog.server.utils.TestUtils.SCHEMA_FULL_NAME;
 import static io.unitycatalog.server.utils.TestUtils.SCHEMA_NAME;
 import static io.unitycatalog.server.utils.TestUtils.SCHEMA_NAME2;
-import static io.unitycatalog.server.utils.TestUtils.TABLE_FULL_NAME;
 import static io.unitycatalog.server.utils.TestUtils.TABLE_NAME;
 import static org.assertj.core.api.AssertionsForClassTypes.assertThat;
 
@@ -30,6 +29,7 @@ import io.unitycatalog.server.base.schema.SchemaOperations;
 import io.unitycatalog.server.base.table.TableOperations;
 import io.unitycatalog.server.base.volume.VolumeOperations;
 import io.unitycatalog.server.exception.ErrorCode;
+import io.unitycatalog.server.persist.dao.StagingTableDAO;
 import io.unitycatalog.server.persist.utils.TransactionManager;
 import io.unitycatalog.server.sdk.catalog.SdkCatalogOperations;
 import io.unitycatalog.server.sdk.models.SdkModelOperations;
@@ -42,6 +42,7 @@ import io.unitycatalog.server.utils.TestUtils;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.UUID;
 import lombok.SneakyThrows;
 import org.junit.jupiter.api.Test;
 
@@ -109,19 +110,30 @@ public class SdkManagedLocationTest extends BaseManagedLocationTest {
         ErrorCode.INVALID_ARGUMENT,
         "overlaps with staging table");
 
-    // To remove the staging table, promote it to a real table then delete it. Then the external
-    // volume can be created.
+    // A schema re-created under the same name is a different schema, so the staging table cannot
+    // be promoted into it.
     createSchema(false);
-    tablesApi.createTable(
-        new CreateTable()
-            .catalogName(CATALOG_NAME)
-            .schemaName(SCHEMA_NAME)
-            .name(TABLE_NAME)
-            .dataSourceFormat(DataSourceFormat.DELTA)
-            .tableType(TableType.MANAGED)
-            .storageLocation(stagingTableInfo.getStagingLocation())
-            .properties(Map.of(TableProperties.UC_TABLE_ID, stagingTableInfo.getId())));
-    tablesApi.deleteTable(TABLE_FULL_NAME);
+    TestUtils.assertApiException(
+        () ->
+            tablesApi.createTable(
+                new CreateTable()
+                    .catalogName(CATALOG_NAME)
+                    .schemaName(SCHEMA_NAME)
+                    .name(TABLE_NAME)
+                    .dataSourceFormat(DataSourceFormat.DELTA)
+                    .tableType(TableType.MANAGED)
+                    .storageLocation(stagingTableInfo.getStagingLocation())
+                    .properties(Map.of(TableProperties.UC_TABLE_ID, stagingTableInfo.getId()))),
+        ErrorCode.INVALID_ARGUMENT,
+        "was created for a different catalog, schema or table name");
+
+    // Once the staging table is gone, the external volume can be created.
+    hibernateConfigurator
+        .getSessionFactory()
+        .inTransaction(
+            session ->
+                session.remove(
+                    session.get(StagingTableDAO.class, UUID.fromString(stagingTableInfo.getId()))));
 
     VolumeInfo externalVolumeInfo = volumeOperations.createVolume(createExternalVolume);
     assertThat(externalVolumeInfo.getStorageLocation())

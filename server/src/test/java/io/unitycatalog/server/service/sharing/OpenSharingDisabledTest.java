@@ -17,8 +17,20 @@ import java.util.List;
 import java.util.Locale;
 import org.junit.jupiter.api.Test;
 
-/** With server.opensharing.enabled left at false, UC has none of OpenSharing's tables. */
+/**
+ * With server.opensharing.enabled left at false, UC serves none of OpenSharing's routes and has
+ * none of its tables.
+ */
 public class OpenSharingDisabledTest extends BaseAuthCRUDTest {
+
+  @Test
+  public void servesNoSharingRoutes() {
+    // UC answers any path under its API prefix that no service serves the same way.
+    AggregatedHttpResponse unrouted = get("/api/2.1/unity-catalog/no-such-service");
+    assertThat(unrouted.status().isSuccess()).isFalse();
+    assertThat(get("/api/2.1/unity-catalog/opensharing/provider/shares").status())
+        .isEqualTo(unrouted.status());
+  }
 
   /** The server serves, authorization included, on a database without them. */
   @Test
