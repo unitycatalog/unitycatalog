@@ -323,21 +323,19 @@ class EventLoopStallTest {
           WebClient.builder("h2c://127.0.0.1:" + server.activeLocalPort())
               .responseTimeoutMillis(REQUEST_TIMEOUT.toMillis())
               .build();
-      // The client gives up while auth holds the request and resets the stream, which cancels
-      // the request on the server.
-      CompletableFuture<AggregatedHttpResponse> cancelled =
-          client
-              .execute(
-                  HttpRequest.of(HttpMethod.GET, "/api/probe/fast"),
-                  RequestOptions.builder().responseTimeoutMillis(300).build())
-              .aggregate();
+      // The client aborts once auth holds the request and resets the stream, which cancels the
+      // request on the server. Aborting only then means cancellation cannot win before the hold.
+      HttpResponse response = client.get("/api/probe/fast");
+      CompletableFuture<AggregatedHttpResponse> cancelled = response.aggregate();
       assertThat(entered.await(WAIT_SECONDS, TimeUnit.SECONDS)).isTrue();
+      response.abort();
       assertThatThrownBy(() -> cancelled.get(WAIT_SECONDS, TimeUnit.SECONDS))
           .isInstanceOf(ExecutionException.class);
       // Answered on the event loop without the blocking pool, so once it returns the server has
       // processed the reset sent before it.
       assertThat(client.get("/unrouted").aggregate().get(WAIT_SECONDS, TimeUnit.SECONDS).status())
           .isEqualTo(HttpStatus.NOT_FOUND);
+      assertThat(heldCtx.get().isCancelled()).isTrue();
 
       release.countDown();
       // Auth's pool task queues the next step on the event loop, which would queue the handler
