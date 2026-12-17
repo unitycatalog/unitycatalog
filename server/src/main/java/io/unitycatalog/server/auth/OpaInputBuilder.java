@@ -98,11 +98,12 @@ class OpaInputBuilder {
         if (table != null) {
           yield dataResource(session, type, table, table.getSchemaId());
         }
-        // A committed staging row whose table is gone belongs to a dropped table.
         StagingTableDAO staging = required(session, StagingTableDAO.class, id);
         if (staging.isStageCommitted()) {
-          throw new BaseException(
-              ErrorCode.NOT_FOUND, "Could not resolve authorization metadata: TableInfoDAO " + id);
+          // A create can commit after the table lookup above, so read the table again. If it is
+          // still missing, the staging row belongs to a dropped table.
+          TableInfoDAO committed = required(session, TableInfoDAO.class, id);
+          yield dataResource(session, type, committed, committed.getSchemaId());
         }
         yield dataResource(session, type, staging, staging.getSchemaId());
       }

@@ -295,7 +295,6 @@ public class TableRepository {
         .filter(
             stagingTableDAO ->
                 !stagingTableDAO.isStageCommitted()
-                    // Callers already missed the table, but a create can commit in between.
                     || session.get(TableInfoDAO.class, tableId) != null);
   }
 
