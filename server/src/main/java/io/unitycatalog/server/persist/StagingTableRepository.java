@@ -167,6 +167,8 @@ public class StagingTableRepository {
    * @param session the Hibernate session for database operations
    * @param callerId the identifier of the user attempting to commit the staging table
    * @param storageLocation the normalized storage location URL of the staging table to commit
+   * @param schemaId the ID of the schema the table is being created in
+   * @param tableName the name of the table being created
    * @return StagingTableDAO the committed staging table data access object
    * @throws BaseException with ErrorCode.TABLE_NOT_FOUND if no staging table exists at the
    *     specified location
@@ -174,15 +176,22 @@ public class StagingTableRepository {
    *     staging table
    * @throws BaseException with ErrorCode.FAILED_PRECONDITION if the staging table has already been
    *     committed
+   * @throws BaseException with ErrorCode.INVALID_ARGUMENT if the staging table was created for a
+   *     different schema or table name
    */
   public StagingTableDAO commitStagingTable(
-      Session session, String callerId, NormalizedURL storageLocation) {
+      Session session,
+      String callerId,
+      NormalizedURL storageLocation,
+      UUID schemaId,
+      String tableName) {
     serverProperties.checkManagedTableEnabled();
     StagingTableDAO stagingTableDAO = requireOwnedStagingTable(session, callerId, storageLocation);
     if (stagingTableDAO.isStageCommitted()) {
       throw new BaseException(
           ErrorCode.FAILED_PRECONDITION, "Staging table already committed: " + storageLocation);
     }
+    requireStagedFor(stagingTableDAO, schemaId, tableName);
 
     // Commit the staging table
     Date now = new Date();
@@ -195,34 +204,50 @@ public class StagingTableRepository {
 
   /**
    * Read-only pre-check for a staged-create commit: returns the staging table at the given
-   * location, verifying it exists and is owned by the current caller. The Iceberg REST commit calls
-   * this before writing any metadata, so a managed location the caller does not own (e.g. a
-   * fabricated {@code __unitystorage} path) is rejected before a storage write happens.
-   * Committed-state and the authoritative ownership check are left to {@link #commitStagingTable}
-   * in the create transaction, so a replay of an already-materialized create still surfaces as the
-   * usual create conflict.
+   * location, verifying it exists, is owned by the current caller and was staged for the table
+   * being created. The Iceberg REST commit calls this before writing any metadata, so a managed
+   * location the caller does not own (e.g. a fabricated {@code __unitystorage} path) is rejected
+   * before a storage write happens. Committed-state and the authoritative ownership check are left
+   * to {@link #commitStagingTable} in the create transaction, so a replay of an
+   * already-materialized create still surfaces as the usual create conflict.
    *
+   * @param catalogName the catalog of the table being created
+   * @param schemaName the schema of the table being created
+   * @param tableName the name of the table being created
    * @param storageLocation the normalized storage location URL of the staging table
    * @return StagingTableDAO the owned staging table, as a detached read-only snapshot (its own
    *     transaction has closed; safe to read, not attached for writes)
    * @throws BaseException with ErrorCode.TABLE_NOT_FOUND if no staging table exists there
    * @throws BaseException with ErrorCode.PERMISSION_DENIED if the caller is not the owner
+   * @throws BaseException with ErrorCode.INVALID_ARGUMENT if the staging table was created for a
+   *     different catalog, schema or table name
    */
-  public StagingTableDAO requireOwnedStagingTable(NormalizedURL storageLocation) {
+  public StagingTableDAO requireOwnedStagingTable(
+      String catalogName, String schemaName, String tableName, NormalizedURL storageLocation) {
     serverProperties.checkManagedTableEnabled();
     String callerId = IdentityUtils.findPrincipalEmailAddress();
     return TransactionManager.executeWithTransaction(
         sessionFactory,
-        session -> requireOwnedStagingTable(session, callerId, storageLocation),
+        session -> {
+          StagingTableDAO stagingTableDAO =
+              requireOwnedStagingTable(session, callerId, storageLocation);
+          requireStagedFor(
+              stagingTableDAO,
+              repositories
+                  .getSchemaRepository()
+                  .getSchemaIdOrThrow(session, catalogName, schemaName),
+              tableName);
+          return stagingTableDAO;
+        },
         "Error validating staging table: " + storageLocation,
         /* readOnly= */ true);
   }
 
   /**
    * Returns the staging table at the given location, throwing if it is absent or owned by another
-   * user. Shared by {@link #requireOwnedStagingTable(NormalizedURL)} (the read-only pre-check) and
-   * {@link #commitStagingTable} (the authoritative commit) so both apply the same existence and
-   * ownership rules.
+   * user. Shared by {@link #requireOwnedStagingTable(String, String, String, NormalizedURL)} (the
+   * read-only pre-check) and {@link #commitStagingTable} (the authoritative commit) so both apply
+   * the same existence and ownership rules.
    *
    * @param session the Hibernate session for database operations
    * @param callerId the identifier of the user that must own the staging table
@@ -245,6 +270,19 @@ public class StagingTableRepository {
               + storageLocation);
     }
     return stagingTableDAO;
+  }
+
+  private static void requireStagedFor(
+      StagingTableDAO stagingTableDAO, UUID schemaId, String tableName) {
+    if (!stagingTableDAO.getSchemaId().equals(schemaId)
+        || !stagingTableDAO.getName().equals(tableName)) {
+      throw new BaseException(
+          ErrorCode.INVALID_ARGUMENT,
+          "Staging table at "
+              + stagingTableDAO.getStagingLocation()
+              + " was created for a different catalog, schema or table name. Create the managed"
+              + " table with the catalog, schema and name used to stage it.");
+    }
   }
 
   /**
