@@ -4,6 +4,7 @@ import static io.unitycatalog.server.model.SecurableType.METASTORE;
 import static io.unitycatalog.server.model.SecurableType.SCHEMA;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.junit.jupiter.api.Assumptions.assumeTrue;
 import static org.mockito.AdditionalAnswers.delegatesTo;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doReturn;
@@ -15,6 +16,7 @@ import static org.mockito.Mockito.verify;
 import com.zaxxer.hikari.HikariDataSource;
 import io.unitycatalog.server.persist.model.Privileges;
 import io.unitycatalog.server.persist.utils.HibernateConfigurator;
+import io.unitycatalog.server.testdatabase.SupportedDatabase;
 import io.unitycatalog.server.testdatabase.TempDatabase;
 import io.unitycatalog.server.testdatabase.TestDatabase;
 import io.unitycatalog.server.utils.ServerProperties;
@@ -33,6 +35,7 @@ import java.util.concurrent.Callable;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import org.apache.logging.log4j.Level;
@@ -41,6 +44,10 @@ import org.apache.logging.log4j.core.Logger;
 import org.apache.logging.log4j.core.appender.WriterAppender;
 import org.apache.logging.log4j.core.config.Configurator;
 import org.apache.logging.log4j.core.layout.PatternLayout;
+import org.h2.api.TableEngine;
+import org.h2.command.ddl.CreateTableData;
+import org.h2.mvstore.db.MVTable;
+import org.h2.table.Table;
 import org.hibernate.SessionFactory;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
@@ -351,6 +358,62 @@ public class JCasbinAuthorizerTest {
     assertThat(storedPrivileges).containsExactlyInAnyOrder("OWNER", "SELECT");
   }
 
+  /**
+   * A reload that reads while an ownership transfer commits may see the old owner, but the reload
+   * after the commit must see the new one. H2 2.2 counted a commit as a table change before the
+   * commit was visible, so the adapter's next identical policy query got the old result back.
+   */
+  @Test
+  void reloadReadsAnOwnerCommittedWhileTheLastReloadRan() throws Exception {
+    // The pause inside the commit is an H2 table engine.
+    assumeTrue(SupportedDatabase.selected() == SupportedDatabase.H2);
+    UUID resource = UUID.randomUUID();
+    UUID previousOwner = UUID.randomUUID();
+    UUID newOwner = UUID.randomUUID();
+    authenticator.grantAuthorization(previousOwner, resource, Privileges.OWNER);
+    try (Connection connection = hibernateConfigurator.getDataSource().getConnection();
+        Statement statement = connection.createStatement()) {
+      statement.execute(
+          "CREATE TABLE commit_gate (id INT) ENGINE \"" + CommitGate.class.getName() + "\"");
+      connection.commit();
+    }
+    CommitGate.entered = new CountDownLatch(1);
+    CommitGate.release = new CountDownLatch(1);
+    ExecutorService executor = Executors.newSingleThreadExecutor();
+    try {
+      // H2 marks the tables a commit changed in the order the transaction wrote them, so the
+      // commit stops once casbin_rule is marked.
+      Future<?> transfer =
+          executor.submit(
+              () ->
+                  hibernateConfigurator
+                      .getSessionFactory()
+                      .inTransaction(
+                          session -> {
+                            JCasbinAuthorizer.replaceOwner(session, resource, newOwner);
+                            session
+                                .createNativeMutationQuery("INSERT INTO commit_gate VALUES (1)")
+                                .executeUpdate();
+                          }));
+      assertThat(CommitGate.entered.await(10, TimeUnit.SECONDS)).isTrue();
+      // A reload while the transfer commits.
+      authenticator.reloadAuthorizations();
+      // The reload ran while the commit was held, not after the gate timed out.
+      assertThat(transfer.isDone()).isFalse();
+      CommitGate.release.countDown();
+      transfer.get(10, TimeUnit.SECONDS);
+    } finally {
+      CommitGate.release.countDown();
+      executor.shutdownNow();
+    }
+
+    // The reload after the commit reads the new owner.
+    authenticator.reloadAuthorizations();
+    assertThat(authenticator.authorize(newOwner, SCHEMA, resource, Privileges.OWNER)).isTrue();
+    assertThat(authenticator.authorize(previousOwner, SCHEMA, resource, Privileges.OWNER))
+        .isFalse();
+  }
+
   @Test
   void testRevokeAuthorization() {
     UUID principal = UUID.randomUUID();
@@ -505,6 +568,34 @@ public class JCasbinAuthorizerTest {
             () -> authenticator.revokeAuthorization(principal, resource, Privileges.OWNER))
         .isInstanceOf(Error.class)
         .hasCauseInstanceOf(SQLException.class);
+  }
+
+  /**
+   * An H2 table engine whose tables, once armed, hold the commit of a transaction that wrote them
+   * until released.
+   */
+  public static final class CommitGate implements TableEngine {
+    static volatile CountDownLatch entered;
+    static volatile CountDownLatch release;
+
+    @Override
+    public Table createTable(CreateTableData data) {
+      return new MVTable(data, data.session.getDatabase().getStore()) {
+        @Override
+        public void afterCommit() {
+          super.afterCommit();
+          CountDownLatch gate = release;
+          if (gate != null && gate.getCount() > 0) {
+            entered.countDown();
+            try {
+              gate.await(10, TimeUnit.SECONDS);
+            } catch (InterruptedException e) {
+              Thread.currentThread().interrupt();
+            }
+          }
+        }
+      };
+    }
   }
 
   private void dropOwnerLookupIndex() throws SQLException {
