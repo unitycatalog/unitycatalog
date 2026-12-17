@@ -283,13 +283,15 @@ async def run_in_sandbox_async(
 
     loop = asyncio.get_event_loop()
     try:
-        return await asyncio.wait_for(
-            loop.run_in_executor(None, _receive_result, receiver, p), timeout
-        )
-    except asyncio.TimeoutError:
-        p.terminate()
-        await loop.run_in_executor(None, p.join)
-        return False, TIMEOUT_ERROR_MESSAGE
+        try:
+            return await asyncio.wait_for(
+                loop.run_in_executor(None, _receive_result, receiver, p), timeout
+            )
+        except asyncio.TimeoutError:
+            p.terminate()
+            await loop.run_in_executor(None, p.join)
+            return False, TIMEOUT_ERROR_MESSAGE
+    # Also covers a cancellation while waiting for a terminated process to exit.
     except asyncio.CancelledError:
         p.kill()
         await loop.run_in_executor(None, p.join)

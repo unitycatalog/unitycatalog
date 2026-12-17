@@ -220,23 +220,30 @@ async def test_function_execution_timeout_async(monkeypatch):
 
 @pytest.mark.asyncio
 @pytest.mark.skipif(not local_executor.is_sandbox_supported(), reason="Needs the fork start method")
-async def test_cancelling_async_execution_kills_sandbox_process():
+@pytest.mark.parametrize("after_timeout", [False, True])
+async def test_cancelling_async_execution_kills_sandbox_process(monkeypatch, after_timeout):
+    # With after_timeout, the call is cancelled while it waits for the terminated process.
+    monkeypatch.setenv("EXECUTOR_TIMEOUT", "1" if after_timeout else "30")
     ctx = multiprocessing.get_context("fork")
     pid_receiver, pid_sender = ctx.Pipe(duplex=False)
     stop_receiver, stop_sender = ctx.Pipe(duplex=False)
 
     def block_until_stopped():
         # Killed even when SIGTERM is ignored.
-        signal.signal(signal.SIGTERM, signal.SIG_IGN)
+        signal.signal(signal.SIGTERM, lambda *_: pid_sender.send("terminated"))
         stop_sender.close()
         pid_sender.send(os.getpid())
         stop_receiver.poll(5)
         pid_sender.send("exited_normally")
 
     task = asyncio.create_task(run_in_sandbox_async(block_until_stopped, {}))
+    loop = asyncio.get_running_loop()
     try:
-        assert await asyncio.get_running_loop().run_in_executor(None, pid_receiver.poll, 5)
+        assert await loop.run_in_executor(None, pid_receiver.poll, 5)
         child_pid = pid_receiver.recv()
+        if after_timeout:
+            assert await loop.run_in_executor(None, pid_receiver.poll, 5)
+            assert pid_receiver.recv() == "terminated"
 
         task.cancel()
         with pytest.raises(asyncio.CancelledError):
