@@ -152,14 +152,14 @@ def non_object_result_function():
     os._exit(0)
 
 
-def unpicklable_result_record_function():
-    import base64
-    import os
-    import sys
-
-    with open(sys.argv[2], "w") as f:
-        f.write('{"success": true, "result": "' + base64.b64encode(b"junk").decode() + '"}')
-    os._exit(0)
+def _result_record_writing_source(record: str) -> str:
+    return (
+        "def f():\n"
+        "    import os, sys\n"
+        "    with open(sys.argv[2], 'w') as f:\n"
+        f"        f.write({record!r})\n"
+        "    os._exit(0)\n"
+    )
 
 
 def deleted_result_function():
@@ -336,16 +336,30 @@ def test_function_killed_by_a_signal_reports_the_signal():
 
 
 @pytest.mark.parametrize(
-    ("function", "error"),
+    ("src", "error"),
     [
-        (corrupt_result_function, "JSONDecodeError: "),
-        (non_object_result_function, "expected a JSON object, got int"),
-        (deleted_result_function, "FileNotFoundError: "),
-        (unpicklable_result_record_function, "UnpicklingError: "),
+        (inspect.getsource(corrupt_result_function), "JSONDecodeError: "),
+        (inspect.getsource(non_object_result_function), "expected a JSON object, got int"),
+        (inspect.getsource(deleted_result_function), "FileNotFoundError: "),
+        (
+            _result_record_writing_source('{"success": true, "result": "anVuaw=="}'),
+            "UnpicklingError: ",
+        ),
+        (
+            _result_record_writing_source('{"success": true, "result": "not base64!"}'),
+            "Error: Non-base64 digit found",
+        ),
+        (
+            _result_record_writing_source('{"success": true}'),
+            "expected the result as a string, got NoneType",
+        ),
+        (
+            _result_record_writing_source('{"success": true, "result": 5}'),
+            "expected the result as a string, got int",
+        ),
     ],
 )
-def test_unreadable_result_is_reported_as_an_error(function, error):
-    src = inspect.getsource(function)
+def test_unreadable_result_is_reported_as_an_error(src, error):
     succeeded, result = run_in_sandbox_subprocess(src, {})
     assert not succeeded
     assert result.startswith(
@@ -397,6 +411,13 @@ def test_deeply_nested_result_is_reported_as_an_error(monkeypatch, tmp_path):
         ("{1: 'a'}", {1: "a"}),
         ("{'s': (1, b'x')}", {"s": (1, b"x")}),
         ("{1}", {1}),
+        ("frozenset({1})", frozenset({1})),
+        ("bytearray(b'x')", bytearray(b"x")),
+        ("datetime.time(8, 30)", datetime.time(8, 30)),
+        (
+            "datetime.datetime(2024, 1, 15, tzinfo=datetime.timezone(datetime.timedelta(hours=5)))",
+            datetime.datetime(2024, 1, 15, tzinfo=datetime.timezone(datetime.timedelta(hours=5))),
+        ),
         ("'text'", "text"),
     ],
 )
@@ -410,7 +431,52 @@ def test_unpicklable_result_is_reported_as_an_error():
     src = inspect.getsource(lock_returning_function)
     succeeded, result = run_in_sandbox_subprocess(src, {})
     assert not succeeded
-    assert "cannot pickle '_thread.lock' object" in result
+    assert "\nTypeError: " in result
+
+
+@pytest.mark.parametrize(
+    ("src", "class_name"),
+    [
+        ("class Point:\n    pass\n\ndef f(path):\n    return Point()\n", "__main__.Point"),
+        (
+            "def f(path):\n"
+            "    with open(os.path.join(path, 'runtime_module.py'), 'w') as f:\n"
+            "        f.write('class Thing:\\n    pass\\n')\n"
+            "    sys.path.insert(0, path)\n"
+            "    import runtime_module\n"
+            "    return runtime_module.Thing()\n",
+            "runtime_module.Thing",
+        ),
+        (
+            "def f(path):\n    import collections\n    return collections.OrderedDict(a=1)\n",
+            "collections.OrderedDict",
+        ),
+        # Unpickling this would raise SystemExit in the calling process.
+        (
+            "class Exiting:\n"
+            "    def __reduce__(self):\n"
+            "        return (sys.exit, ('exited',))\n"
+            "\n"
+            "def f(path):\n"
+            "    return Exiting()\n",
+            "sys.exit",
+        ),
+    ],
+)
+def test_result_of_another_class_is_reported_as_unreadable(src, class_name, tmp_path):
+    succeeded, result = run_in_sandbox_subprocess(src, {"path": str(tmp_path)})
+    assert not succeeded
+    assert result.startswith(
+        "The function execution process exited with code 0, but its result could not be read: "
+        f"UnpicklingError: the result holds a {class_name} value"
+    )
+
+
+def test_result_nested_deeper_than_pickle_allows_is_reported_as_an_error():
+    src = "def f():\n    x = []\n    for _ in range(3000):\n        x = [x]\n    return x\n"
+    succeeded, result = run_in_sandbox_subprocess(src, {})
+    assert not succeeded
+    assert "RecursionError: maximum recursion depth exceeded while pickling" in result
 
 
 def _run_and_report_temporary_files(monkeypatch, tmp_path_factory, seconds, timeout):

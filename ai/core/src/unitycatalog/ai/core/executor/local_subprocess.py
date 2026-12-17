@@ -1,8 +1,12 @@
 import ast
 import base64
+import datetime
+import decimal
+import io
 import json
 import logging
 import os
+import pickle
 import subprocess
 import sys
 import tempfile
@@ -27,6 +31,33 @@ from unitycatalog.ai.core.utils.code_layout import dedent_code
 _logger = logging.getLogger(__name__)
 
 _MAX_STDERR_CHARS_IN_MESSAGE = 4096
+
+# The only classes a result may hold besides the built-in types that pickle writes without a class
+# reference: str, bytes, bytearray, int, float, bool, None, list, tuple, dict, set and frozenset.
+_RESULT_CLASSES = {
+    ("datetime", "date"): datetime.date,
+    ("datetime", "datetime"): datetime.datetime,
+    ("datetime", "time"): datetime.time,
+    ("datetime", "timedelta"): datetime.timedelta,
+    ("datetime", "timezone"): datetime.timezone,
+    ("decimal", "Decimal"): decimal.Decimal,
+}
+
+
+class _ResultUnpickler(pickle.Unpickler):
+    """
+    Unpickles the function's return value without running code from the function: the file is
+    written by the subprocess, so a class it names could run anything in the calling process.
+    """
+
+    def find_class(self, module: str, name: str) -> Any:
+        try:
+            return _RESULT_CLASSES[(module, name)]
+        except KeyError:
+            raise pickle.UnpicklingError(
+                f"the result holds a {module}.{name} value, but only built-in values, "
+                "datetime values and Decimal can be returned"
+            ) from None
 
 
 def _extract_function_name(function_source: str) -> str:
@@ -55,7 +86,7 @@ def _generate_runner_script(
     function_source = dedent_code(function_source)
     function_name = _extract_function_name(function_source)
     script = f"""
-import sys, base64, cloudpickle, json, traceback, asyncio, os, types
+import sys, base64, cloudpickle, json, pickle, traceback, asyncio, os, types
 
 try:
     import resource
@@ -94,8 +125,8 @@ def main():
             result = asyncio.run(result)
         if result is None:
             result = "{NO_OUTPUT_MESSAGE}"
-        pickled_result = base64.b64encode(cloudpickle.dumps(result)).decode("ascii")
-        output = json.dumps({{"success": True, "result": pickled_result}})
+        encoded_result = base64.b64encode(pickle.dumps(result, pickle.HIGHEST_PROTOCOL))
+        output = json.dumps({{"success": True, "result": encoded_result.decode("ascii")}})
     except Exception:
         output = json.dumps({{"success": False, "error": traceback.format_exc()}})
     with open(result_path, "w", encoding="utf-8") as f:
@@ -111,8 +142,8 @@ def _read_result(result_path: str) -> tuple[dict[str, Any] | None, str | None]:
     """
     Reads the record that the runner script wrote to the result file.
 
-    Returns the record with the function's return value unpickled, or None with the reason
-    it could not be read. Both are None when the runner wrote nothing.
+    Returns the record with the function's return value unpickled by `_ResultUnpickler`, or None
+    with the reason it could not be read. Both are None when the runner wrote nothing.
     """
     try:
         with open(result_path, encoding="utf-8") as f:
@@ -125,8 +156,12 @@ def _read_result(result_path: str) -> tuple[dict[str, Any] | None, str | None]:
     if not isinstance(result_data, dict):
         return None, f"expected a JSON object, got {type(result_data).__name__}"
     if result_data.get("success"):
+        encoded_result = result_data.get("result")
+        if not isinstance(encoded_result, str):
+            return None, f"expected the result as a string, got {type(encoded_result).__name__}"
         try:
-            result = cloudpickle.loads(base64.b64decode(result_data.get("result"), validate=True))
+            pickled_result = base64.b64decode(encoded_result, validate=True)
+            result = _ResultUnpickler(io.BytesIO(pickled_result)).load()
         except Exception as e:
             return None, f"{type(e).__name__}: {e}"
         return {"success": True, "result": result}, None
@@ -180,8 +215,8 @@ def run_in_sandbox_subprocess(function_source: str, params: dict[str, Any]) -> t
     script that applies resource limits and executes the function.
     The runner writes a JSON message indicating success or error to a temporary result file,
     so output that the function writes to stdout does not change the result. The return value
-    travels in that message pickled with cloudpickle, so it keeps its Python type, such as
-    `datetime.date`, `decimal.Decimal` or `bytes`.
+    travels in that message pickled, so it keeps its Python type, such as `datetime.date`,
+    `decimal.Decimal` or `bytes`. A value of any other class is reported as an error.
 
     Args:
         function_source: The source code of the function to execute.
