@@ -3,7 +3,9 @@ package io.unitycatalog.server.auth;
 import com.fasterxml.jackson.databind.node.ArrayNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import io.opensharing.recipient.RecipientEntity;
+import io.opensharing.recipient.RecipientStore;
 import io.opensharing.share.ShareEntity;
+import io.opensharing.share.ShareStore;
 import io.unitycatalog.server.exception.BaseException;
 import io.unitycatalog.server.exception.ErrorCode;
 import io.unitycatalog.server.model.SecurableType;
@@ -21,6 +23,7 @@ import io.unitycatalog.server.persist.dao.UserDAO;
 import io.unitycatalog.server.persist.dao.VolumeInfoDAO;
 import io.unitycatalog.server.persist.model.Privileges;
 import io.unitycatalog.server.persist.utils.TransactionManager;
+import io.unitycatalog.server.service.sharing.HibernateTransactions;
 import io.unitycatalog.server.utils.JsonUtils;
 import java.util.UUID;
 import org.hibernate.Session;
@@ -29,9 +32,14 @@ import org.hibernate.SessionFactory;
 /** Builds OPA input from identity and resource metadata, without native grants or credentials. */
 class OpaInputBuilder {
   private final SessionFactory sessionFactory;
+  private final ShareStore shares;
+  private final RecipientStore recipients;
 
   OpaInputBuilder(SessionFactory sessionFactory) {
     this.sessionFactory = sessionFactory;
+    HibernateTransactions transactions = new HibernateTransactions(sessionFactory);
+    this.shares = new ShareStore(transactions);
+    this.recipients = new RecipientStore(transactions);
   }
 
   /** Builds an input envelope that must be bound to a privilege before it is sent. */
@@ -41,6 +49,10 @@ class OpaInputBuilder {
 
   ObjectNode build(
       UUID principalId, SecurableType resourceType, UUID resourceId, TableHierarchy table) {
+    // OpenSharing's stores read in a transaction of their own. A share or recipient is read here,
+    // before the transaction below opens: inside it, the store would take a second connection
+    // while this one is held.
+    ObjectNode shared = sharedResource(resourceType, resourceId);
     return TransactionManager.executeWithTransaction(
         sessionFactory,
         session -> {
@@ -55,11 +67,15 @@ class OpaInputBuilder {
           if (user.getExternalId() != null) {
             principal.put("external_id", user.getExternalId());
           }
-          input.set(
-              "resource",
-              table != null && resourceType != SecurableType.METASTORE
-                  ? capturedResource(table, resourceType, resourceId)
-                  : resource(session, resourceType, resourceId));
+          if (shared != null) {
+            input.set("resource", shared);
+          } else {
+            input.set(
+                "resource",
+                table != null && resourceType != SecurableType.METASTORE
+                    ? capturedResource(table, resourceType, resourceId)
+                    : resource(session, resourceType, resourceId));
+          }
           return request;
         },
         "Could not build OPA authorization input",
@@ -115,17 +131,28 @@ class OpaInputBuilder {
       }
       case EXTERNAL_LOCATION -> withParents(type, required(session, ExternalLocationDAO.class, id));
       case CREDENTIAL -> withParents(type, required(session, CredentialDAO.class, id));
-      // TODO: Read shares and recipients through OpenSharing's ShareStore and RecipientStore, so
-      // OpenSharing owns every query on its tables, once the stores can look one up by id. The
-      // stores in 0.1.1 look up only by name.
+      case SHARE, RECIPIENT ->
+          throw new IllegalArgumentException("OpenSharing's stores hold this resource: " + type);
+    };
+  }
+
+  /**
+   * A share or recipient, read through OpenSharing's stores so that OpenSharing owns every query on
+   * its tables, or null for any other type.
+   */
+  private ObjectNode sharedResource(SecurableType type, UUID id) {
+    return switch (type) {
       case SHARE -> {
-        ShareEntity share = required(session, ShareEntity.class, id);
+        ShareEntity share =
+            shares.findById(id).orElseThrow(() -> unresolved(ShareEntity.class, id));
         yield withParents(describe(type, share.getId(), share.getName()));
       }
       case RECIPIENT -> {
-        RecipientEntity recipient = required(session, RecipientEntity.class, id);
+        RecipientEntity recipient =
+            recipients.findById(id).orElseThrow(() -> unresolved(RecipientEntity.class, id));
         yield withParents(describe(type, recipient.getId(), recipient.getName()));
       }
+      default -> null;
     };
   }
 
@@ -189,10 +216,14 @@ class OpaInputBuilder {
   private <T> T required(Session session, Class<T> type, UUID id) {
     T value = session.get(type, id);
     if (value == null) {
-      throw new BaseException(
-          ErrorCode.NOT_FOUND,
-          "Could not resolve authorization metadata: " + type.getSimpleName() + " " + id);
+      throw unresolved(type, id);
     }
     return value;
+  }
+
+  private static BaseException unresolved(Class<?> type, UUID id) {
+    return new BaseException(
+        ErrorCode.NOT_FOUND,
+        "Could not resolve authorization metadata: " + type.getSimpleName() + " " + id);
   }
 }
