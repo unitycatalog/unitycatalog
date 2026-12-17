@@ -405,6 +405,7 @@ public class JCasbinAuthorizerTest {
     } finally {
       CommitGate.release.countDown();
       executor.shutdownNow();
+      assertThat(executor.awaitTermination(10, TimeUnit.SECONDS)).isTrue();
     }
 
     // The reload after the commit reads the new owner.
