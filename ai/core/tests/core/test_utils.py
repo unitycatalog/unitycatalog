@@ -653,6 +653,58 @@ def test_generate_function_input_params_schema_mixes_required_and_default_params
     assert model(a=1).b == 5
 
 
+@pytest.mark.parametrize(
+    "names",
+    [
+        ["_id"],
+        ["__private"],
+        ["model_config"],
+        ["model_dump", "field_model_dump"],
+        ["model_validate", "x"],
+    ],
+)
+def test_generate_function_input_params_schema_keeps_names_pydantic_reserves(names):
+    struct_fields = [
+        {"name": name, "type": "integer", "nullable": False, "metadata": {}} for name in names
+    ]
+    function_info = generate_function_info(
+        [
+            *(
+                int_param(False, parameter_default=None, name=name, position=i)
+                for i, name in enumerate(names)
+            ),
+            {
+                "name": "doc",
+                "type_text": "struct",
+                "type_json": json.dumps(
+                    {
+                        "name": "doc",
+                        "type": {"type": "struct", "fields": struct_fields},
+                        "nullable": False,
+                        "metadata": {},
+                    }
+                ),
+                "type_name": "STRUCT",
+                "position": len(names),
+                "parameter_type": "PARAM",
+            },
+        ]
+    )
+    arguments = {name: i for i, name in enumerate(names)}
+    arguments["doc"] = dict(arguments)
+
+    model = generate_function_input_params_schema(function_info).pydantic_model
+    schema = model.model_json_schema()
+    validated = model.model_validate(arguments)
+
+    assert list(schema["properties"]) == [*names, "doc"]
+    assert schema["required"] == [*names, "doc"]
+    assert list(next(iter(schema["$defs"].values()))["properties"]) == names
+    assert validated.model_dump(by_alias=True) == arguments
+    assert validated.model_dump() == arguments
+    assert to_tool_call_parameters({"doc": validated.doc}) == {"doc": arguments["doc"]}
+
+
 def test_param_info_to_pydantic_type_with_sql_null():
     param_info = FunctionParameterInfo(
         name="nullable_param",
