@@ -416,6 +416,8 @@ jobs:
           printf '#!/bin/sh\n' > "$dir/bin/apk"
           printf '#!/bin/sh\necho token\n' > "$dir/bin/jwt"
           cp "$dir/bin/jwt" "$dir/bin/uuidgen"
+          # The stubbed jwt ignores the key, so openssl doesn't need to convert it.
+          cp "$dir/bin/apk" "$dir/bin/openssl"
           chmod +x "$dir/bin/"*
           # SCIM compares emails ignoring case, so the filter does too. The lookup misses raced@, as when another
           # client creates it after the lookup.
