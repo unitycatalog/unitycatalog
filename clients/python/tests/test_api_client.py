@@ -284,6 +284,32 @@ def test_api_client_serializes_each_delta_update_requirement(requirement):
         {"action": "remove-domain-metadata", "domains": ["delta.clustering"]},
         {"action": "set-partition-columns", "partition-columns": ["id"]},
         {"action": "update-metadata-snapshot-version", "last-commit-version": 3, "last-commit-timestamp-ms": 1},
+        # Falsy values must be sent, not dropped.
+        pytest.param({"action": "set-properties", "updates": {}}, id="set-properties-empty"),
+        pytest.param({"action": "remove-properties", "removals": []}, id="remove-properties-empty"),
+        pytest.param({"action": "set-table-comment", "comment": ""}, id="set-table-comment-empty"),
+        pytest.param(
+            {"action": "set-latest-backfilled-version", "latest-published-version": 0},
+            id="set-latest-backfilled-version-zero",
+        ),
+        pytest.param(
+            {"action": "update-metadata-snapshot-version", "last-commit-version": 0, "last-commit-timestamp-ms": 0},
+            id="update-metadata-snapshot-version-zero",
+        ),
+        # An unset Optional field is left out, not sent as null.
+        pytest.param(
+            {
+                "action": "add-commit",
+                "commit": {
+                    "version": 0,
+                    "timestamp": 1700000000000,
+                    "file-name": "00000000000000000000.uuid.json",
+                    "file-size": 512,
+                    "file-modification-timestamp": 1700000000001,
+                },
+            },
+            id="add-commit-without-uniform",
+        ),
     ],
     ids=lambda update: update["action"],
 )
@@ -296,3 +322,18 @@ def test_api_client_serializes_each_delta_update_action(update):
     body = api_client.sanitize_for_serialization(DeltaUpdateTableRequest.from_dict(request))
 
     assert body == request
+
+
+@pytest.mark.parametrize(
+    "columns",
+    [
+        pytest.param("long", id="primitive"),
+        pytest.param({"type": "array", "element-type": "long", "contains-null": True}, id="array"),
+        pytest.param({"type": "struct"}, id="struct-without-fields"),
+    ],
+)
+def test_delta_update_table_request_rejects_a_malformed_set_columns_update(columns):
+    request = {"requirements": [ASSERT_TABLE_UUID], "updates": [{"action": "set-columns", "columns": columns}]}
+
+    with pytest.raises(ValueError, match="Expected a struct type with 'fields'"):
+        DeltaUpdateTableRequest.from_dict(request)
