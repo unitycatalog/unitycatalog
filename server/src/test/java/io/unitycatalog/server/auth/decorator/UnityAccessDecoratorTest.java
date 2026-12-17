@@ -38,7 +38,7 @@ import org.junit.jupiter.params.provider.ValueSource;
 class UnityAccessDecoratorTest {
   private DefaultEventLoop eventLoop;
 
-  /** Authorizes on a body field, so the decorator checks the response of every request. */
+  /** Authorizes on a body field, so authorization is deferred to the gate converter. */
   static class Routes {
     @AuthorizeExpression("true")
     public void create(@AuthorizeKey(key = "name") Map<String, String> body) {}
@@ -68,7 +68,8 @@ class UnityAccessDecoratorTest {
         serve(
             (ctx, req) ->
                 HttpResponse.of(binding).recover(cause -> HttpResponse.of(HttpStatus.BAD_REQUEST)));
-    // A checked failure would be a 403, so the 400 also shows the check skips failed responses.
+    // The check would fail the response with PERMISSION_DENIED, so the 400 also shows it skips
+    // failed responses.
     assertThat(response.aggregate(eventLoop).get(2, TimeUnit.SECONDS).status())
         .isEqualTo(HttpStatus.BAD_REQUEST);
   }
@@ -82,17 +83,24 @@ class UnityAccessDecoratorTest {
     writer.write(headers);
     writer.write(HttpData.ofUtf8("payload"));
     writer.close();
-    CompletableFuture<AggregatedHttpResponse> aggregated =
+    // The body binds after serve returns, as in the server, so the decorator checks the response.
+    CompletableFuture<Void> bound = new CompletableFuture<>();
+    HttpResponse response =
         serve(
-                (ctx, req) -> {
-                  if (authorized) {
-                    // What AuthorizationGateConverter does once the body is bound.
-                    ctx.attr(UnityAccessDecorator.PAYLOAD_AUTHORIZER)
-                        .authorize(Map.of("name", "x"), new ObjectMapper());
-                  }
-                  return writer;
-                })
-            .aggregate(eventLoop);
+            (ctx, req) ->
+                HttpResponse.of(
+                    bound.thenApply(
+                        unused -> {
+                          if (authorized) {
+                            // What AuthorizationGateConverter does with the bound body.
+                            ctx.attr(UnityAccessDecorator.PAYLOAD_AUTHORIZER)
+                                .authorize(Map.of("name", "x"), new ObjectMapper());
+                          }
+                          return writer;
+                        })));
+    assertThat(response).isNotSameAs(writer);
+    bound.complete(null);
+    CompletableFuture<AggregatedHttpResponse> aggregated = response.aggregate(eventLoop);
 
     if (authorized) {
       AggregatedHttpResponse result = aggregated.get(2, TimeUnit.SECONDS);
