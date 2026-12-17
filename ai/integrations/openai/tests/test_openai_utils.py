@@ -241,20 +241,12 @@ def test_generate_tool_call_messages_accepts_int_for_double_param(client: Databr
 
 @pytest.mark.parametrize(
     ("arguments", "type_name"),
-    [("null", "NoneType"), ("[]", "list"), ("0", "int"), ('"text"', "str")],
+    [("null", "NoneType"), ("[]", "list"), ("0", "int"), ("false", "bool"), ('""', "str")],
 )
 def test_generate_tool_call_messages_rejects_non_object_arguments(
     client: DatabricksFunctionClient, arguments, type_name
 ):
-    choice = mock_choice(Function(name="ml__test__first_func", arguments="{}"))
-    choice.message.tool_calls.append(
-        ChatCompletionMessageToolCall(
-            id="call_invalid",
-            function=Function(name="ml__test__second_func", arguments=arguments),
-            type="function",
-        )
-    )
-    response = mock_chat_completion_response(choices=[choice])
+    response = _response_with_invalid_second_call(arguments)
 
     with mock.patch.object(client, "execute_function") as execute_mock:
         with pytest.raises(
@@ -263,3 +255,27 @@ def test_generate_tool_call_messages_rejects_non_object_arguments(
             generate_tool_call_messages(response=response, client=client)
 
     execute_mock.assert_not_called()
+
+
+def test_generate_tool_call_messages_rejects_invalid_json_before_executing(
+    client: DatabricksFunctionClient,
+):
+    response = _response_with_invalid_second_call("{not json")
+
+    with mock.patch.object(client, "execute_function") as execute_mock:
+        with pytest.raises(json.JSONDecodeError):
+            generate_tool_call_messages(response=response, client=client)
+
+    execute_mock.assert_not_called()
+
+
+def _response_with_invalid_second_call(arguments: str):
+    choice = mock_choice(Function(name="ml__test__first_func", arguments="{}"))
+    choice.message.tool_calls.append(
+        ChatCompletionMessageToolCall(
+            id="call_invalid",
+            function=Function(name="ml__test__second_func", arguments=arguments),
+            type="function",
+        )
+    )
+    return mock_chat_completion_response(choices=[choice])

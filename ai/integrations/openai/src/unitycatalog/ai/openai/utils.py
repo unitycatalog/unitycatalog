@@ -30,12 +30,19 @@ def generate_tool_call_messages(
     Returns:
         A list of messages containing the assistant message and the function call results.
         The result of a function that failed is the JSON of its execution result, with the error.
+
+    Raises:
+        json.JSONDecodeError: If a tool call's arguments are not valid JSON.
+        ValueError: If a tool call's arguments are not a JSON object.
+        Both are raised before any function in the response runs.
     """
     client = validate_or_set_default_client(client)
     message = response.choices[choice_index].message
     tool_calls = message.tool_calls
     function_calls = []
     if tool_calls:
+        # Check every call's arguments before running any, so a bad call does not follow side
+        # effects of earlier ones.
         parsed_tool_calls = []
         for tool_call in tool_calls:
             arguments = json.loads(tool_call.function.arguments)
