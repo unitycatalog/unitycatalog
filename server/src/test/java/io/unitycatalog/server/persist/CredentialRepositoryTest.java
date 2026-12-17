@@ -55,6 +55,7 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
 import java.util.stream.Collectors;
 import org.assertj.core.api.ThrowableAssert.ThrowingCallable;
@@ -64,6 +65,7 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.EnumSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
 /** Checks when credential changes store secret values in their store. */
@@ -509,6 +511,54 @@ class CredentialRepositoryTest {
   private CredentialRepository repositoryWithStore(CredentialSecretStore store) {
     return new CredentialRepository(
         repositories, testDatabase.sessionFactory(), new ServerProperties(new Properties()), store);
+  }
+
+  private enum ConcurrentChange {
+    CURRENT_KEY,
+    OLD_KEY,
+    DELETE
+  }
+
+  @ParameterizedTest
+  @EnumSource(ConcurrentChange.class)
+  void testStartupReencryptionRechecksTheLockedRow(ConcurrentChange change) throws Exception {
+    String oldKey = TestUtils.CREDENTIAL_ENCRYPTION_KEY;
+    String newKey = Base64.getEncoder().encodeToString(new byte[32]);
+    UUID id = createS3CompatibleWithKey(oldKey);
+    CredentialRepository rotated = repositoryWithKeys(newKey, List.of(oldKey));
+
+    AtomicReference<String> replacementFingerprint = new AtomicReference<>();
+    int reencrypted =
+        testDatabase.runBlockedByHeldWrite(
+            session -> {
+              CredentialDAO dao =
+                  session.find(CredentialDAO.class, id, LockModeType.PESSIMISTIC_WRITE);
+              if (change == ConcurrentChange.DELETE) {
+                session.remove(dao);
+              } else {
+                String key = change == ConcurrentChange.CURRENT_KEY ? newKey : oldKey;
+                dao.setS3CompatibleAccessKey(
+                    s3Compatible("replacement"),
+                    new EncryptedCredentialSecretStore(Optional.of(key)));
+                replacementFingerprint.set(dao.getCredentialFingerprint());
+              }
+            },
+            rotated::reencryptOutdatedSecrets);
+
+    assertThat(reencrypted).isEqualTo(change == ConcurrentChange.OLD_KEY ? 1 : 0);
+    try (Session session = testDatabase.sessionFactory().openSession()) {
+      CredentialDAO dao = session.find(CredentialDAO.class, id);
+      if (change == ConcurrentChange.DELETE) {
+        assertThat(dao).isNull();
+      } else {
+        assertThat(
+                dao.getS3SecretAccessKey(new EncryptedCredentialSecretStore(Optional.of(newKey))))
+            .isEqualTo("replacement");
+        if (change == ConcurrentChange.CURRENT_KEY) {
+          assertThat(dao.getCredentialFingerprint()).isEqualTo(replacementFingerprint.get());
+        }
+      }
+    }
   }
 
   @Test

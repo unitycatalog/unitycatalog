@@ -40,8 +40,11 @@ import org.hibernate.query.CommonQueryContract;
 import org.hibernate.query.MutationQuery;
 import org.hibernate.query.Query;
 import org.hibernate.query.SelectionQuery;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 public class RepositoryUtils {
+  private static final Logger LOGGER = LoggerFactory.getLogger(RepositoryUtils.class);
 
   /**
    * Acquires the table row lock shared by the Delta and Iceberg commit paths, so concurrent commits
@@ -253,7 +256,7 @@ public class RepositoryUtils {
    * and are set back when {@code work} ends, even when it fails. If that fails, the pool closes the
    * connection instead of lending it out with the bound, and that failure is thrown, unless {@code
    * work} failed: its failure, such as a lock timeout, is thrown instead. Other databases keep
-   * their own timeout.
+   * their own timeout. Only row lock waits are bounded, not the total time spent in {@code work}.
    */
   public static <R> R withLockTimeout(Session session, int seconds, Supplier<R> work) {
     Dialect dialect =
@@ -333,6 +336,9 @@ public class RepositoryUtils {
             } catch (SQLException | RuntimeException evictFailure) {
               // The setting's failure is the one to report.
               e.addSuppressed(evictFailure);
+              LOGGER.warn(
+                  "Failed to evict the connection after a lock timeout setting failed",
+                  evictFailure);
             }
             throw e;
           }
