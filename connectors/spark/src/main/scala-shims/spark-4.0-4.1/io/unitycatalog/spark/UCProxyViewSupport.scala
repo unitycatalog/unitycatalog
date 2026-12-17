@@ -82,7 +82,8 @@ trait UCProxyViewSupport { self: UCProxy =>
       storage = CatalogStorageFormat.empty,
       schema = StructType(fields),
       viewText = Option(t.getViewDefinition),
-      comment = Option(t.getComment),
+      // A replace without COMMENT stores an empty comment; show it as none, as on Spark 4.2.
+      comment = Option(t.getComment).filter(_.nonEmpty),
       properties = base ++ queryOut ++ schemaModeDefault ++ viewNamespaceProps,
       createTime = t.getCreatedAt,
       tracksPartitionsInCatalog = false

@@ -98,6 +98,9 @@ public class SchemaRepository {
             // storageRoot, if set, is already authorized as a valid external location by
             // SchemaService.
             ExternalLocationUtils.validateNotSameOrUnderManagedStoragePrefix(storageRoot);
+            repositories
+                .getStorageLocationValidator()
+                .validateSchemaStorageRoot(session, storageRoot);
             NormalizedURL storageLocation =
                 ExternalLocationUtils.getManagedLocationForSchema(storageRoot, schemaId);
             ExternalLocationUtils.validateNotOverlapWithRegisteredTables(session, storageLocation);
@@ -162,6 +165,42 @@ public class SchemaRepository {
   public UUID getSchemaIdOrThrow(Session session, String catalogName, String schemaName) {
     SchemaInfoDAO schemaInfo = getSchemaDaoOrThrow(session, catalogName, schemaName);
     return schemaInfo.getId();
+  }
+
+  /**
+   * Returns the named schema's id with a write lock on its row until the transaction ends. Taken
+   * before a table name check, it makes concurrent table creates and renames in the schema check
+   * and claim names one at a time; the table has no unique constraint on its name. Call it in a
+   * READ COMMITTED transaction, so the check sees tables committed while the lock was waited for.
+   * Lock order: the metastore row, if needed, before this lock.
+   */
+  public UUID lockSchemaIdOrThrow(Session session, String catalogName, String schemaName) {
+    RepositoryUtils.CatalogAndSchemaDao names =
+        RepositoryUtils.getCatalogAndSchemaDaoOrThrow(session, catalogName, schemaName);
+    return lockSchema(
+            session,
+            names.catalogInfoDAO().getId(),
+            names.schemaInfoDAO().getId(),
+            catalogName,
+            schemaName)
+        .getId();
+  }
+
+  /**
+   * Locks the schema row {@code schemaId} if it still has the given catalog and name, else throws
+   * {@code SCHEMA_NOT_FOUND}.
+   */
+  private static SchemaInfoDAO lockSchema(
+      Session session, UUID catalogId, UUID schemaId, String catalogName, String schemaName) {
+    return RepositoryUtils.lockByKey(
+        session,
+        SchemaInfoDAO.class,
+        schemaId,
+        Map.of("catalogId", catalogId, "name", schemaName),
+        "schema '" + catalogName + "." + schemaName + "'",
+        () ->
+            new BaseException(
+                ErrorCode.SCHEMA_NOT_FOUND, "Schema not found: " + catalogName + "." + schemaName));
   }
 
   /**
@@ -643,7 +682,8 @@ public class SchemaRepository {
       boolean force,
       Supplier<BaseException> notFound) {
     String fullName = catalogName + "." + schemaName;
-    Map<String, Object> key = Map.of("name", schemaName);
+    // The catalog id is part of the key, so a schema under another catalog is not found.
+    Map<String, Object> key = Map.of("catalogId", catalogId, "name", schemaName);
     SchemaInfoDAO schemaInfo =
         RepositoryUtils.lockByKey(
             session, SchemaInfoDAO.class, schemaId, key, "schema " + fullName, notFound);
@@ -652,6 +692,7 @@ public class SchemaRepository {
     deleted.addAll(deleteChildVolumes(session, schemaId, catalogName, schemaName, force));
     deleted.addAll(deleteChildFunctions(session, schemaId, catalogName, schemaName, force));
     deleted.addAll(deleteChildModels(session, schemaId, catalogName, schemaName, force));
+    deleted.addAll(repositories.getStagingTableRepository().deleteStagingTables(session, schemaId));
     for (Class<?> childType : CHILD_TYPES) {
       if (RepositoryUtils.hasChildren(session, childType, "schemaId", schemaId)) {
         throw childVanished(catalogName, schemaName).get();

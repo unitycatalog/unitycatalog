@@ -67,6 +67,10 @@ public abstract class SdkStagingTableAccessControlTest extends SdkAccessControlB
   protected abstract void assertDeniedInSurfaceFormat(
       Executable executable, String containsMessage);
 
+  /** Asserts {@code executable} fails with INVALID_ARGUMENT in this surface's error dialect. */
+  protected abstract void assertInvalidArgumentInSurfaceFormat(
+      Executable executable, String containsMessage);
+
   /**
    * Test that attempting to create a managed table from another user's staging table fails with
    * PERMISSION_DENIED error.
@@ -179,5 +183,47 @@ public abstract class SdkStagingTableAccessControlTest extends SdkAccessControlB
     // Either subclass's surface must exhibit the fail-closed 403; we don't pin which one wins for
     // an owner-with-regular-UUID call here.
     assertDeniedInSurfaceFormat(() -> fetchTempCreds(userBConfig, finalized.tableId()));
+  }
+
+  /**
+   * A staging table commits only as the table it was staged for. The table takes the staging
+   * table's id, which stays under the staging schema in the authorization hierarchy, so a table
+   * committed into another schema would also inherit the grants of the schema it was staged in.
+   */
+  @Test
+  public void testManagedTableCreationForAnotherSchemaOrNameShouldFail() throws Exception {
+    String email = "user_a@example.com";
+    String otherSchema = "other_schema";
+    createTestUser(email, "User A");
+    grantPermissions(
+        email,
+        SecurableType.CATALOG,
+        TestUtils.CATALOG_NAME,
+        Privileges.USE_CATALOG,
+        Privileges.CREATE_SCHEMA);
+    grantPermissions(
+        email,
+        SecurableType.SCHEMA,
+        TestUtils.SCHEMA_FULL_NAME,
+        Privileges.USE_SCHEMA,
+        Privileges.CREATE_TABLE);
+    ServerConfig config = createTestUserServerConfig(email);
+    new SchemasApi(TestUtils.createApiClient(config))
+        .createSchema(new CreateSchema().name(otherSchema).catalogName(TestUtils.CATALOG_NAME));
+    String message = "was created for a different catalog, schema or table name";
+
+    // finalizeManagedTable creates the table in TestUtils.SCHEMA_NAME.
+    StagingHandle stagedInOtherSchema =
+        createStaging(config, TestUtils.CATALOG_NAME, otherSchema, TestUtils.TABLE_NAME);
+    assertInvalidArgumentInSurfaceFormat(
+        () -> finalizeManagedTable(config, stagedInOtherSchema, TestUtils.TABLE_NAME), message);
+
+    StagingHandle staging =
+        createStaging(config, TestUtils.CATALOG_NAME, TestUtils.SCHEMA_NAME, TestUtils.TABLE_NAME);
+    assertInvalidArgumentInSurfaceFormat(
+        () -> finalizeManagedTable(config, staging, "other_name"), message);
+    // The rejected commits left the staging table uncommitted.
+    assertThat(finalizeManagedTable(config, staging, TestUtils.TABLE_NAME).tableId())
+        .isEqualTo(staging.id());
   }
 }

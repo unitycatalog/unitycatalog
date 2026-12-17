@@ -28,6 +28,7 @@ import io.unitycatalog.server.auth.annotation.ResponseAuthorizeFilter;
 import io.unitycatalog.server.auth.decorator.UnityAccessDecorator;
 import io.unitycatalog.server.base.BaseServerTest;
 import io.unitycatalog.server.exception.BaseException;
+import io.unitycatalog.server.exception.BaseExceptionHandler;
 import io.unitycatalog.server.exception.ErrorCode;
 import io.unitycatalog.server.logging.RequestContextDataProvider;
 import io.unitycatalog.server.migrate.SchemaMigrator;
@@ -53,7 +54,14 @@ import java.util.Optional;
 import java.util.Properties;
 import java.util.ServiceLoader;
 import java.util.concurrent.CompletionException;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.atomic.AtomicInteger;
+import org.apache.logging.log4j.Level;
+import org.apache.logging.log4j.LogManager;
+import org.apache.logging.log4j.core.LogEvent;
+import org.apache.logging.log4j.core.Logger;
+import org.apache.logging.log4j.core.appender.AbstractAppender;
+import org.apache.logging.log4j.core.config.Configurator;
 import org.apache.logging.log4j.core.util.ContextDataProvider;
 import org.h2.jdbcx.JdbcDataSource;
 import org.junit.jupiter.api.Test;
@@ -445,6 +453,114 @@ public class UnityCatalogServerTest extends BaseServerTest {
   }
 
   @Test
+  public void requestLogsExcludeQueryStringAndCorrelateWithErrorLogs() throws Exception {
+    CapturingAppender appender = new CapturingAppender();
+    Logger requestLogger = (Logger) LogManager.getLogger(ArmeriaServerBuilder.REQUEST_LOGGER_NAME);
+    Logger errorLogger = (Logger) LogManager.getLogger(BaseExceptionHandler.class);
+    Level previousRequestLevel = requestLogger.getLevel();
+    Level previousErrorLevel = errorLogger.getLevel();
+    try {
+      Configurator.setLevel(requestLogger.getName(), Level.INFO);
+      Configurator.setLevel(errorLogger.getName(), Level.ERROR);
+      appender.start();
+      requestLogger.addAppender(appender);
+      errorLogger.addAppender(appender);
+
+      var okResponse =
+          sendRawGet(serverConfig, "/api/2.1/unity-catalog/catalogs?max_results=1&token=secret");
+      assertThat(okResponse.statusCode()).isEqualTo(200);
+      List<CapturedEvent> okEvents = List.copyOf(appender.events());
+      assertThat(okEvents).hasSize(1);
+      CapturedEvent okEvent = okEvents.get(0);
+      assertThat(okEvent.level()).isEqualTo(Level.INFO);
+      assertThat(okEvent.loggerName()).isEqualTo(requestLogger.getName());
+      assertThat(okEvent.message()).isEqualTo("GET /api/2.1/unity-catalog/catalogs");
+      assertThat(okEvent.message())
+          .doesNotContain("?")
+          .doesNotContain("max_results")
+          .doesNotContain("token")
+          .doesNotContain("secret");
+      assertThat(okEvent.requestId()).isNotBlank();
+
+      // Unmatched routes (404) on the API virtual host also hit the request-start decorator.
+      appender.clear();
+      var notFoundResponse = sendRawGet(serverConfig, "/api/2.1/unity-catalog/does-not-exist");
+      assertThat(notFoundResponse.statusCode()).isEqualTo(404);
+      assertThat(appender.events())
+          .singleElement()
+          .satisfies(
+              event -> {
+                assertThat(event.level()).isEqualTo(Level.INFO);
+                assertThat(event.message()).isEqualTo("GET /api/2.1/unity-catalog/does-not-exist");
+                assertThat(event.requestId()).isNotBlank();
+              });
+
+      // Verify request_id correlates with a 5xx error log, observability endpoints stay silent,
+      // and 401 rejections are logged when authorization is enabled.
+      unityCatalogServer.stop();
+      int apiPort = URI.create(serverConfig.getServerUrl()).getPort();
+      int observabilityPort = URI.create(observabilityServerConfig.getServerUrl()).getPort();
+      Properties properties = new Properties();
+      properties.putAll(serverProperties);
+      properties.setProperty(Property.AUTHORIZATION_ENABLED.getKey(), "enable");
+      appender.clear();
+      try (UnityCatalogServer authServer =
+          UnityCatalogServer.builder()
+              .port(apiPort)
+              .observabilityPort(observabilityPort)
+              .serverProperties(new ServerProperties(properties))
+              .hibernateConfigurator(hibernateConfigurator)
+              .configurationFolder(configurationFolder)
+              .build()) {
+        authServer.start();
+        assertThat(sendRawGet(observabilityServerConfig, "/livez").statusCode()).isEqualTo(200);
+        assertThat(appender.events()).isEmpty();
+
+        var unauthorized = sendRawGet(serverConfig, "/api/2.1/unity-catalog/catalogs?token=secret");
+        assertThat(unauthorized.statusCode()).isEqualTo(401);
+        assertThat(appender.events())
+            .singleElement()
+            .satisfies(
+                event -> {
+                  assertThat(event.level()).isEqualTo(Level.INFO);
+                  assertThat(event.message()).isEqualTo("GET /api/2.1/unity-catalog/catalogs");
+                  assertThat(event.requestId()).isNotBlank();
+                });
+      }
+
+      // Now verify a 5xx handler error shares the exact same request_id as the request-start log.
+      appender.clear();
+      BlockingTaskExecutor executor = BlockingTaskExecutor.builder().numThreads(1).build();
+      try (Server server =
+          new ArmeriaServerBuilder(
+                  apiPort, "/api/", "/control/", new ServerProperties(serverProperties), executor)
+              .annotate("failing", new FailingService())
+              .withRequestLogging()
+              .build()) {
+        server.start().join();
+        var errorResponse = sendRawGet(serverConfig, "/api/failing?debug=true");
+        assertThat(errorResponse.statusCode()).isEqualTo(500);
+        List<CapturedEvent> errorEvents = List.copyOf(appender.events());
+        assertThat(errorEvents).hasSize(2);
+        assertThat(errorEvents.get(0).level()).isEqualTo(Level.INFO);
+        assertThat(errorEvents.get(0).message()).isEqualTo("GET /api/failing");
+        assertThat(errorEvents.get(1).level()).isEqualTo(Level.ERROR);
+        assertThat(errorEvents.get(1).message()).isEqualTo("Request failed");
+        assertThat(errorEvents.get(0).requestId()).isNotBlank();
+        assertThat(errorEvents.get(1).requestId()).isEqualTo(errorEvents.get(0).requestId());
+      } finally {
+        executor.shutdown();
+      }
+    } finally {
+      requestLogger.removeAppender(appender);
+      errorLogger.removeAppender(appender);
+      Configurator.setLevel(requestLogger.getName(), previousRequestLevel);
+      Configurator.setLevel(errorLogger.getName(), previousErrorLevel);
+      appender.stop();
+    }
+  }
+
+  @Test
   public void responseAuthorizationRejectionIsRecorded() throws Exception {
     // Reuse the fixture's database and ports with a handler that deliberately omits filtering.
     unityCatalogServer.stop();
@@ -641,6 +757,47 @@ public class UnityCatalogServerTest extends BaseServerTest {
     @ResponseAuthorizeFilter(mode = SINGLE)
     public HttpResponse unfilteredResponse() {
       return HttpResponse.ofJson(Map.of("sensitive_data", "must-not-leak"));
+    }
+  }
+
+  public static class FailingService implements UnityCatalogRestService {
+    @Get("")
+    public HttpResponse fail() {
+      throw new IllegalStateException("boom");
+    }
+  }
+
+  private record CapturedEvent(Level level, String message, String requestId, String loggerName) {}
+
+  private static final class CapturingAppender extends AbstractAppender {
+
+    private final List<CapturedEvent> events = new CopyOnWriteArrayList<>();
+
+    private CapturingAppender() {
+      super(
+          "UnityCatalogServerTest",
+          null,
+          null,
+          true,
+          org.apache.logging.log4j.core.config.Property.EMPTY_ARRAY);
+    }
+
+    @Override
+    public void append(LogEvent event) {
+      events.add(
+          new CapturedEvent(
+              event.getLevel(),
+              event.getMessage().getFormattedMessage(),
+              event.getContextData().getValue("request_id"),
+              event.getLoggerName()));
+    }
+
+    List<CapturedEvent> events() {
+      return events;
+    }
+
+    void clear() {
+      events.clear();
     }
   }
 }

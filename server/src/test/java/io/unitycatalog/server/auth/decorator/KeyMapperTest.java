@@ -3,6 +3,10 @@ package io.unitycatalog.server.auth.decorator;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
+import io.opensharing.http.ApiException;
+import io.opensharing.recipient.AuthenticationType;
+import io.opensharing.recipient.RecipientEntity;
+import io.opensharing.share.ShareEntity;
 import io.unitycatalog.server.exception.BaseException;
 import io.unitycatalog.server.exception.ErrorCode;
 import io.unitycatalog.server.model.DataSourceFormat;
@@ -14,6 +18,7 @@ import io.unitycatalog.server.persist.dao.ExternalLocationDAO;
 import io.unitycatalog.server.persist.dao.SchemaInfoDAO;
 import io.unitycatalog.server.persist.dao.TableInfoDAO;
 import io.unitycatalog.server.persist.utils.TransactionManager;
+import io.unitycatalog.server.service.sharing.HibernateTransactions;
 import io.unitycatalog.server.testdatabase.TempDatabase;
 import io.unitycatalog.server.testdatabase.TestDatabase;
 import io.unitycatalog.server.utils.ServerProperties;
@@ -25,6 +30,8 @@ import java.util.UUID;
 import org.hibernate.SessionFactory;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 
 /**
  * Tests how {@link KeyMapper} merges ids derived from an EXTERNAL_LOCATION path with ids resolved
@@ -51,7 +58,8 @@ public class KeyMapperTest {
     Properties properties = new Properties();
     properties.setProperty("server.env", "test");
     ServerProperties serverProperties = new ServerProperties(properties);
-    sessionFactory = testDatabase.sessionFactory();
+    // OpenSharing's tables and entities, for its shares and recipients.
+    sessionFactory = testDatabase.openSharingHibernateConfigurator().getSessionFactory();
     repositories = new Repositories(sessionFactory, serverProperties);
 
     // One catalog with two schemas; an external table lives in schema B at s3://bucket/tbl_b.
@@ -126,6 +134,84 @@ public class KeyMapperTest {
         .isInstanceOf(BaseException.class)
         .extracting(e -> ((BaseException) e).getErrorCode())
         .isEqualTo(ErrorCode.CATALOG_NOT_FOUND);
+  }
+
+  @ParameterizedTest
+  @CsvSource(
+      delimiter = '|',
+      nullValues = "NULL",
+      value = {
+        "TABLE | NULL | Table ID is required.",
+        "TABLE | '' | Table ID is required.",
+        "VOLUME | NULL | Volume ID is required.",
+        "VOLUME | '' | Volume ID is required."
+      })
+  void missingTableOrVolumeKeyIsAnInvalidArgument(SecurableType type, String key, String message) {
+    // A request body can leave table_id or volume_id out or null; it is rejected before any lookup.
+    Map<SecurableType, Object> keys = new HashMap<>();
+    keys.put(type, key);
+
+    assertThatThrownBy(() -> repositories.getKeyMapper().mapResourceKeys(keys))
+        .isInstanceOf(BaseException.class)
+        .hasMessage(message)
+        .extracting(e -> ((BaseException) e).getErrorCode())
+        .isEqualTo(ErrorCode.INVALID_ARGUMENT);
+  }
+
+  @Test
+  void shareAndRecipientResolveToTheirIds() {
+    HibernateTransactions transactions = new HibernateTransactions(sessionFactory);
+    UUID shareId =
+        transactions.inTransaction(
+            false,
+            em -> {
+              ShareEntity share = new ShareEntity();
+              share.setName("sales");
+              share.setOwnerId("owner");
+              em.persist(share);
+              return share.getId();
+            });
+    UUID recipientId =
+        transactions.inTransaction(
+            false,
+            em -> {
+              RecipientEntity recipient = new RecipientEntity();
+              recipient.setName("acme");
+              recipient.setOwnerId("owner");
+              recipient.setAuthenticationType(AuthenticationType.TOKEN);
+              em.persist(recipient);
+              return recipient.getId();
+            });
+    Map<SecurableType, Object> keys = new HashMap<>();
+    keys.put(SecurableType.SHARE, "sales");
+    keys.put(SecurableType.RECIPIENT, "acme");
+
+    assertThat(repositories.getKeyMapper().mapResourceKeys(keys))
+        .isEqualTo(Map.of(SecurableType.SHARE, shareId, SecurableType.RECIPIENT, recipientId));
+  }
+
+  @Test
+  void missingShareAndRecipientAreOpenSharingsNotFound() {
+    // The mapper lets OpenSharing's own not-found exception through.
+    for (SecurableType type : new SecurableType[] {SecurableType.SHARE, SecurableType.RECIPIENT}) {
+      Map<SecurableType, Object> keys = new HashMap<>();
+      keys.put(type, "no_such_object");
+      assertThatThrownBy(() -> repositories.getKeyMapper().mapResourceKeys(keys))
+          .isInstanceOf(ApiException.class)
+          .extracting(e -> ((ApiException) e).getStatus())
+          .isEqualTo(404);
+    }
+  }
+
+  /** Neither a key that an extractor found none for nor one that is no name resolves. */
+  @Test
+  void shareAndRecipientKeysThatAreNoNamesResolveToNoId() {
+    for (Object key : new Object[] {null, 42}) {
+      Map<SecurableType, Object> keys = new HashMap<>();
+      keys.put(SecurableType.SHARE, key);
+      keys.put(SecurableType.RECIPIENT, key);
+      assertThat(repositories.getKeyMapper().mapResourceKeys(keys)).as("%s", key).isEmpty();
+    }
   }
 
   @Test
