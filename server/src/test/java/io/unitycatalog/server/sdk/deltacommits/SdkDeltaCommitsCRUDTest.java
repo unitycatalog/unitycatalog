@@ -1406,6 +1406,21 @@ public class SdkDeltaCommitsCRUDTest extends BaseTableCRUDTestEnv {
     verifyIcebergMetadata(Optional.empty());
   }
 
+  /** A data-only commit to a UniForm table stores its Iceberg metadata but changes no metadata. */
+  @Test
+  public void testDataOnlyUniformCommitKeepsUpdatedTime() throws ApiException {
+    deltaCommitsApi.commit(
+        commitWithProperties(
+                1L, Map.of(TableProperties.UNIVERSAL_FORMAT_ENABLED_FORMATS, "iceberg"))
+            .uniform(uniformAt(1L)));
+    TableInfo before = tableOperations.getTable(TestUtils.TABLE_FULL_NAME);
+    deltaCommitsApi.commit(commitKeepingProperties(2L).uniform(uniformAt(2L)));
+    verifyIcebergMetadata(Optional.of(2L));
+    TableInfo after = tableOperations.getTable(TestUtils.TABLE_FULL_NAME);
+    assertEquals(before.getUpdatedAt(), after.getUpdatedAt());
+    assertEquals(before.getUpdatedBy(), after.getUpdatedBy());
+  }
+
   /**
    * A backfill-only request carries no commit, so it has no Iceberg conversion to report. It must
    * work on a UniForm table without a uniform block, or a table at the commit limit can never be

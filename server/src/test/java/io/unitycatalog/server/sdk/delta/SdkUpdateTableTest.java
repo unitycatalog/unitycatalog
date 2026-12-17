@@ -1819,6 +1819,26 @@ public class SdkUpdateTableTest extends DeltaBaseTableCRUDTestEnv {
     assertUniformIcebergMetadata(h, Optional.empty());
   }
 
+  /** A data-only commit keeps the etag on a UniForm table too, while its Iceberg metadata moves. */
+  @Test
+  public void testDataOnlyUniformCommitKeepsTheEtag() throws Exception {
+    Handle h = createUniformTable("tbl_uniform_data_commit");
+    DeltaLoadTableResponse before =
+        deltaTablesApi.loadTable(TestUtils.CATALOG_NAME, TestUtils.SCHEMA_NAME, h.name());
+    DeltaLoadTableResponse after =
+        updateTable(
+            h.withEtag(before.getMetadata().getEtag()),
+            new DeltaAddCommitUpdate()
+                .commit(commit(2L, "00000002.json"))
+                .uniform(
+                    new DeltaUniformMetadata()
+                        .iceberg(uniformIceberg(before.getMetadata().getLocation(), 2L))));
+    assertThat(after.getMetadata().getEtag()).isEqualTo(before.getMetadata().getEtag());
+    assertThat(after.getMetadata().getUpdatedTime())
+        .isEqualTo(before.getMetadata().getUpdatedTime());
+    assertUniformIcebergMetadata(h, Optional.of(2L));
+  }
+
   @Test
   public void testClearingStaleUniformMetadataAdvancesTheEtag() throws Exception {
     Handle h = createDeltaManaged("tbl_uniform_stale", Map.of());

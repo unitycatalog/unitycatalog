@@ -1286,6 +1286,10 @@ public class DeltaCommitRepository {
   /**
    * Updates table with metadata and uniform information from a commit, then persists changes.
    *
+   * <p>Only a metadata change advances updated_at and updated_by. The Delta API derives the table's
+   * etag from updated_at, and a data-only commit must keep it, also on a UniForm table, where every
+   * commit carries new Iceberg metadata.
+   *
    * @param session the Hibernate session for database operations
    * @param tableId the unique identifier of the table
    * @param tableInfoDAO the table information data access object to update
@@ -1297,22 +1301,13 @@ public class DeltaCommitRepository {
       TableInfoDAO tableInfoDAO,
       DeltaCommit commit,
       Optional<DeltaUniformUtils.UniformIcebergFields> uniformFields) {
-    boolean hasUpdates = false;
-
     if (commit.getMetadata() != null) {
       updateTableMetadata(session, tableId, tableInfoDAO, commit.getMetadata());
-      hasUpdates = true;
-    }
-
-    if (uniformFields.isPresent()) {
-      DeltaUniformUtils.applyToDao(tableInfoDAO, uniformFields);
-      hasUpdates = true;
-    }
-
-    if (hasUpdates) {
-      String callerId = IdentityUtils.findPrincipalEmailAddress();
-      tableInfoDAO.setUpdatedBy(callerId);
+      tableInfoDAO.setUpdatedBy(IdentityUtils.findPrincipalEmailAddress());
       tableInfoDAO.setUpdatedAt(new Date());
+    }
+    DeltaUniformUtils.applyToDao(tableInfoDAO, uniformFields);
+    if (commit.getMetadata() != null || uniformFields.isPresent()) {
       session.merge(tableInfoDAO);
     }
   }
