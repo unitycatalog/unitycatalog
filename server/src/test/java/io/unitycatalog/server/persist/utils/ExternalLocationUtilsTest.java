@@ -32,6 +32,7 @@ import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.Date;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -988,6 +989,123 @@ public class ExternalLocationUtilsTest {
     session.getTransaction().commit();
     assertThat(externalLocationUtils.getMapResourceIdsForPath(NormalizedURL.from(url + "/table")))
         .containsOnlyKeys(SecurableType.EXTERNAL_LOCATION);
+  }
+
+  @ParameterizedTest
+  @ValueSource(strings = {"abfs", "abfss"})
+  public void findCoveringCredentialRejectsAzurePathAlias(String storedScheme) {
+    String otherScheme = storedScheme.equals("abfs") ? "abfss" : "abfs";
+    String host = "://container@account.dfs.core.windows.net";
+    session.beginTransaction();
+    session.persist(
+        ExternalLocationDAO.builder()
+            .id(UUID.randomUUID())
+            .name("azure_loc")
+            .url(storedScheme + host + "/root-data")
+            .credentialId(createCredential())
+            .build());
+    session.getTransaction().commit();
+
+    assertThat(
+            externalLocationUtils.findCoveringCredential(
+                session, NormalizedURL.from(storedScheme + host + "/root-data/file.parquet")))
+        .isInstanceOf(CoveringCredential.Covered.class);
+    assertThat(
+            externalLocationUtils.findCoveringCredential(
+                session, NormalizedURL.from(otherScheme + host + "/root-other/file.parquet")))
+        .isInstanceOf(CoveringCredential.NotCovered.class);
+    for (String scheme : List.of(storedScheme, otherScheme)) {
+      assertThatThrownBy(
+              () ->
+                  externalLocationUtils.findCoveringCredential(
+                      session, NormalizedURL.from(scheme + host + "/root%2Ddata/file.parquet")))
+          .isInstanceOfSatisfying(
+              BaseException.class,
+              ex -> {
+                assertThat(ex.getErrorCode()).isEqualTo(ErrorCode.PERMISSION_DENIED);
+                assertThat(ex)
+                    .hasMessage("Azure path spelling resolves to a different storage resource.");
+              });
+    }
+  }
+
+  @ParameterizedTest
+  @ValueSource(strings = {"abfs", "abfss"})
+  public void validatePathAccessRejectsAzureExternalLocationAlias(String scheme) {
+    String host = scheme + "://container@account.dfs.core.windows.net";
+    session.beginTransaction();
+    session.persist(
+        ExternalLocationDAO.builder()
+            .id(UUID.randomUUID())
+            .name("azure_loc")
+            .url(host + "/root%2Ddata")
+            .credentialId(createCredential())
+            .build());
+    session.getTransaction().commit();
+
+    assertThatThrownBy(
+            () ->
+                externalLocationUtils.validatePathAccess(
+                    NormalizedURL.from(host + "/root-data/file.parquet")))
+        .isInstanceOfSatisfying(
+            BaseException.class,
+            ex -> {
+              assertThat(ex.getErrorCode()).isEqualTo(ErrorCode.PERMISSION_DENIED);
+              assertThat(ex)
+                  .hasMessage("Azure path spelling resolves to a different storage resource.");
+            });
+  }
+
+  @Test
+  public void azureSpellingsOfAPathFindOneLocationOrNone() {
+    String root = "abfss://container@account.dfs.core.windows.net";
+    Map<String, UUID> credentials = new HashMap<>();
+    session.beginTransaction();
+    for (String url :
+        List.of(
+            root + "/data",
+            root + "/dat%61/nested",
+            "abfss://contain%65r@account.dfs.core.windows.net/escaped",
+            "abfss://container%40account.dfs.core.windows.net/encoded-at",
+            "abfss://other@account.dfs.core.windows.net/data/nested")) {
+      credentials.put(url, createCredential());
+      session.persist(
+          ExternalLocationDAO.builder()
+              .id(UUID.randomUUID())
+              .name("location_" + credentials.size())
+              .url(url)
+              .credentialId(credentials.get(url))
+              .build());
+    }
+    session.getTransaction().commit();
+
+    for (String path : List.of(root + "/data/t", root.replace("abfss:", "abfs:") + "/data/t")) {
+      assertThat(
+              externalLocationUtils
+                  .getExternalLocationCredentialForPath(NormalizedURL.from(path))
+                  .orElseThrow()
+                  .credential()
+                  .getId())
+          .isEqualTo(credentials.get(root + "/data"));
+    }
+    // Each of these is under a location written another way, so it is refused whatever it finds.
+    for (String path :
+        List.of(
+            root + "/data/nested/t",
+            root + "/dat%61/nested/t",
+            root.replace("account", "ACCOUNT") + "/data/t",
+            root + "/escaped/t",
+            root + "/encoded-at/t")) {
+      assertThatThrownBy(
+              () ->
+                  externalLocationUtils.getExternalLocationCredentialForPath(
+                      NormalizedURL.from(path)),
+              "%s",
+              path)
+          .isInstanceOfSatisfying(
+              BaseException.class,
+              e -> assertThat(e.getErrorCode()).isEqualTo(ErrorCode.PERMISSION_DENIED));
+    }
   }
 
   @ParameterizedTest
