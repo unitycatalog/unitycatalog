@@ -1007,7 +1007,7 @@ public class IcebergRestCatalogServiceTest {
   public void stagedCreateOfAManagedTableHandsOutARefreshEndpointThatRenews() {
     UUID stagingId = UUID.randomUUID();
     String stagingLocation = "s3://bucket/__unitystorage/tables/" + stagingId;
-    when(stagingTableRepository.createStagingTable(any()))
+    when(stagingTableRepository.createStagingTable(any(), any()))
         .thenReturn(
             new StagingTableInfo().id(stagingId.toString()).stagingLocation(stagingLocation));
     when(schemaRepository.getSchemaIdOrThrow("cat", "ns")).thenReturn(UUID.randomUUID());
