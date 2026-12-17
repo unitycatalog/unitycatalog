@@ -782,7 +782,10 @@ public class SdkIcebergRestCatalogAccessControlTest extends SdkAccessControlBase
     TableMetadata stagedByP1 = stageCreate(p1, SCHEMA, "uc_p1_owned", null);
     // Only the owner of a staged create may renew its credentials before the commit.
     String stagingIdOfP1 = stagedByP1.location().replaceAll(".*/", "");
-    assertThat(p1.loadStagingTableCredentials(stagingIdOfP1).credentials()).isEmpty();
+    assertThat(p1.loadStagingTableCredentials(stagingIdOfP1).credentials())
+        .singleElement()
+        .satisfies(
+            credential -> assertThat(credential.config()).isEqualTo(READ_WRITE_CREDENTIAL_CONFIG));
     assertDenied(() -> r1.loadStagingTableCredentials(stagingIdOfP1));
     assertIcebergApiException(
         () -> r1.updateTable(CAT, SCHEMA, "uc_p1_owned", commitCreate(stagedByP1)), 403);
