@@ -47,6 +47,7 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.MethodSource;
 
 public class SdkTemporaryModelVersionCredentialTest extends BaseCRUDTestWithMockCredentials {
@@ -333,5 +334,27 @@ public class SdkTemporaryModelVersionCredentialTest extends BaseCRUDTestWithMock
         temporaryCredentialsApi.generateTemporaryModelVersionCredentials(
             generateTemporaryModelVersionCredential);
     EchoAwsStsClient.assertAwsCredential(temporaryCredentials);
+  }
+
+  @ParameterizedTest
+  @CsvSource(
+      delimiter = '|',
+      value = {
+        "\"operation\":\"READ_MODEL_VERSION\" | version is required.",
+        "\"version\":null,\"operation\":\"READ_MODEL_VERSION\" | version is required.",
+        "\"version\":5 | operation is required.",
+        "\"version\":5,\"operation\":null | operation is required."
+      })
+  public void testInvalidRequestIsRejectedRaw(String fields, String message) throws Exception {
+    // Version 5 is a ready cloud model version, so only the missing field fails the request.
+    createCommonResources(AWS_EXTERNAL_LOCATION_PATH + "/model");
+    var response =
+        TestUtils.sendRawJsonPost(
+            serverConfig,
+            "/api/2.1/unity-catalog/temporary-model-version-credentials",
+            "{\"catalog_name\":\"%s\",\"schema_name\":\"%s\",\"model_name\":\"%s\",%s}"
+                .formatted(CATALOG_NAME, SCHEMA_NAME, MODEL_NAME, fields),
+            "application/json");
+    TestUtils.assertHttpApiException(response, ErrorCode.INVALID_ARGUMENT, message);
   }
 }
