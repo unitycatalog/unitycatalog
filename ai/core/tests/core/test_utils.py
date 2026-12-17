@@ -2,6 +2,7 @@ import copy
 import datetime
 import decimal
 import json
+import logging
 import re
 from typing import Dict, List, Optional, Tuple, Union
 
@@ -14,8 +15,10 @@ from databricks.sdk.service.catalog import (
 from pydantic import BaseModel, TypeAdapter, ValidationError
 
 from unitycatalog.ai.core.paged_list import PagedList
+from unitycatalog.ai.core.utils import function_processing_utils
 from unitycatalog.ai.core.utils.function_processing_utils import (
     FullFunctionName,
+    UnsupportedTypeError,
     generate_function_input_params_schema,
     param_info_to_pydantic_type,
     process_function_names,
@@ -24,6 +27,7 @@ from unitycatalog.ai.core.utils.function_processing_utils import (
     uc_type_json_to_pydantic_type,
 )
 from unitycatalog.ai.core.utils.type_utils import (
+    UC_TYPE_JSON_MAPPING,
     column_type_to_python_type,
     convert_timedelta_to_interval_str,
     convert_to_json_value,
@@ -1263,9 +1267,15 @@ def test_function_input_params_schema_accepts_interval_and_char_types(type_name)
     for name, value in [("a", 1), ("b", [1]), ("c", {"k": 1}), ("d", {"f": 1})]:
         with pytest.raises(ValidationError):
             model(**{**args, name: value})
+    # a string parameter keeps OpenAI strict mode, on its own and as an array element
+    for type_json in (
+        type_name,
+        {"type": "array", "elementType": type_name, "containsNull": False},
+    ):
+        assert uc_type_json_to_pydantic_type(type_json, strict=True).strict
 
 
-def test_process_function_names_wildcard_skips_functions_with_unsupported_types():
+def test_process_function_names_wildcard_skips_functions_with_unsupported_types(caplog):
     client = PagedFunctionClient(
         {
             None: PagedList(
@@ -1309,24 +1319,47 @@ def test_process_function_names_wildcard_skips_functions_with_unsupported_types(
     def to_tool(*, function_name, client):
         return generate_function_input_params_schema(functions[function_name]).pydantic_model
 
-    tools_dict = process_function_names(
-        function_names=["catalog.schema.*"],
-        tools_dict={},
-        client=client,
-        uc_function_to_tool_func=to_tool,
-    )
+    with caplog.at_level(logging.WARNING, logger=function_processing_utils.__name__):
+        tools_dict = process_function_names(
+            function_names=["catalog.schema.*"],
+            tools_dict={},
+            client=client,
+            uc_function_to_tool_func=to_tool,
+        )
 
     assert set(tools_dict) == {"catalog.schema.first", "catalog.schema.last"}
-    with pytest.raises(TypeError, match="some_new_type is not supported"):
+    assert [r.getMessage() for r in caplog.records] == [
+        "Skipping function catalog.schema.unknown: Type some_new_type is not supported. "
+        f"Supported types are: {UC_TYPE_JSON_MAPPING.keys()}",
+        "Skipping function catalog.schema.int_keys: Only support STRING key type for MAP but "
+        "got integer.",
+        "Skipping function catalog.schema.udt: Type udt is not supported.",
+    ]
+    with pytest.raises(UnsupportedTypeError, match="some_new_type is not supported"):
         process_function_names(
             function_names=["catalog.schema.unknown"],
             tools_dict={},
             client=client,
             uc_function_to_tool_func=to_tool,
         )
-    with pytest.raises(TypeError, match="udt is not supported"):
+    with pytest.raises(UnsupportedTypeError, match="udt is not supported"):
         process_function_names(
             function_names=["catalog.schema.udt"],
+            tools_dict={},
+            client=client,
+            uc_function_to_tool_func=to_tool,
+        )
+
+
+def test_process_function_names_wildcard_raises_other_type_errors():
+    client = PagedFunctionClient({None: PagedList([generate_function_info([], name="f")], None)})
+
+    def to_tool(*, function_name, client):
+        raise TypeError("unrelated")
+
+    with pytest.raises(TypeError, match="unrelated"):
+        process_function_names(
+            function_names=["catalog.schema.*"],
             tools_dict={},
             client=client,
             uc_function_to_tool_func=to_tool,

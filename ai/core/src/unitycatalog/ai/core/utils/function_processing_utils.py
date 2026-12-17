@@ -71,6 +71,7 @@ def uc_type_json_to_pydantic_type(
             pydantic_type = Union[decimal.Decimal, float]
         # python timedelta is only accepted for DAY TO SECOND, other intervals are SQL literal strings
         elif type_name.startswith("INTERVAL "):
+            type_name = "STRING"
             pydantic_type = str
         else:
             raise UnsupportedTypeError(

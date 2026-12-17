@@ -273,19 +273,32 @@ def test_validate_param_rejects_non_iso_timestamp():
         (convert_timedelta_to_interval_str(datetime.timedelta(hours=-1)), "interval day to second"),
         ("INTERVAL -'0 1:0:0.000000' DAY TO SECOND", "interval day to second"),
         ("INTERVAL +'3' DAY", "interval day"),
+        # Spark converts between the units of one interval family
+        ("INTERVAL '1 02:03:04' DAY TO SECOND", "interval hour to second"),
+        ("INTERVAL '3' DAY", "interval day to second"),
+        ("INTERVAL '3' DAY", "interval"),
+        ("INTERVAL '10-2' YEAR TO MONTH", "interval month"),
+        # compact forms and other whitespace
+        ("INTERVAL'1 02:03:04' DAY TO SECOND", "interval day to second"),
+        ("INTERVAL '3'DAY", "interval day"),
+        ("INTERVAL\t'1\t02:03:04'\tDAY\tTO\tSECOND", "interval day to second"),
+        ("interval '3' day", "interval day"),
     ],
 )
-def test_validate_param_accepts_interval_string_with_the_parameter_units(value, type_text):
+def test_validate_param_accepts_interval_string_of_the_parameter_family(value, type_text):
     validate_param(value, "INTERVAL", type_text)
 
 
 @pytest.mark.parametrize(
     ("value", "type_text"),
     [
-        ("INTERVAL '3' DAY", "interval day to second"),
         ("INTERVAL '3' DAY", "interval year to month"),
-        ("INTERVAL '10-2' YEAR TO MONTH", "interval month"),
-        ("INTERVAL '3' DAY", "interval"),
+        ("INTERVAL '10-2' YEAR TO MONTH", "interval day"),
+        ("INTERVAL '10-2' YEAR TO MONTH", "interval"),
+        ("INTERVAL '3' DAY TO DAY", "interval day"),
+        ("INTERVAL '3' SECOND TO DAY", "interval day"),
+        ("INTERVAL '3' DAY TO MONTH", "interval day"),
+        ("INTERVAL '3' FOO", "interval day"),
         ("3 DAY", "interval day"),
         ("INTERVAL 'x' DAY", "interval day"),
         ("INTERVAL '3' DAY; SELECT 1", "interval day"),
@@ -294,6 +307,6 @@ def test_validate_param_accepts_interval_string_with_the_parameter_units(value, 
         ("INTERVAL '::' DAY", "interval day"),
     ],
 )
-def test_validate_param_rejects_invalid_interval_string_or_other_units(value, type_text):
+def test_validate_param_rejects_invalid_interval_string_or_other_family(value, type_text):
     with pytest.raises(ValueError, match="Invalid interval string"):
         validate_param(value, "INTERVAL", type_text)
