@@ -1,6 +1,7 @@
 import inspect
 import json
 import logging
+import os
 import sys
 import tempfile
 from pathlib import Path
@@ -387,6 +388,25 @@ def test_temporary_files_are_removed_after_a_run(monkeypatch, tmp_path_factory):
     )
     assert succeeded
     assert result == 3
+
+
+def test_arguments_that_cannot_be_written_are_reported_as_an_error(monkeypatch, tmp_path):
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
+
+    def full_disk(fd, mode):
+        os.close(fd)
+        raise OSError(28, "No space left on device")
+
+    monkeypatch.setattr(os, "fdopen", full_disk)
+    succeeded, result = run_in_sandbox_subprocess(
+        inspect.getsource(simple_function), {"x": 1, "y": 2}
+    )
+    assert not succeeded
+    assert result == (
+        "Failed to write the function arguments to a temporary file: "
+        "[Errno 28] No space left on device"
+    )
+    assert list(tmp_path.iterdir()) == []
 
 
 def test_temporary_files_are_removed_after_a_timeout(monkeypatch, tmp_path_factory):
