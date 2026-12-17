@@ -78,9 +78,17 @@ final class ConsoleTable {
     return text.toString();
   }
 
+  /**
+   * {@code text} with each control character (C0 and C1, such as a line break or an escape) and
+   * each line or paragraph separator replaced by a space.
+   */
+  static String oneLine(String text) {
+    return text.replaceAll("[\\p{Cc}\\u2028\\u2029]", " ");
+  }
+
   /** A cell on one line: control characters become a space, and over 60 characters is cut to 57. */
   private static String clean(String cell) {
-    String line = cell.replaceAll("\\p{Cntrl}", " ");
+    String line = oneLine(cell);
     return line.codePointCount(0, line.length()) > 60
         ? line.substring(0, line.offsetByCodePoints(0, 57)) + "..."
         : line;

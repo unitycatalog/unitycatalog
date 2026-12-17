@@ -14,10 +14,13 @@ import io.unitycatalog.client.model.ColumnTypeName;
 import io.unitycatalog.client.model.CreateFunction;
 import io.unitycatalog.client.model.CreateFunctionRequest;
 import io.unitycatalog.client.model.CreateSchema;
+import io.unitycatalog.client.model.Dependency;
+import io.unitycatalog.client.model.DependencyList;
 import io.unitycatalog.client.model.FunctionInfo;
 import io.unitycatalog.client.model.FunctionParameterInfo;
 import io.unitycatalog.client.model.FunctionParameterInfos;
 import io.unitycatalog.client.model.ListFunctionsResponse;
+import io.unitycatalog.client.model.TableDependency;
 import io.unitycatalog.server.base.ServerConfig;
 import io.unitycatalog.server.base.catalog.CatalogOperations;
 import io.unitycatalog.server.base.function.BaseFunctionCRUDTest;
@@ -126,26 +129,58 @@ public class SdkFunctionCRUDTest extends BaseFunctionCRUDTest {
   }
 
   private FunctionInfo createFunction(String name, String properties) throws ApiException {
-    return functionOperations.createFunction(
-        new CreateFunctionRequest()
-            .functionInfo(
-                new CreateFunction()
-                    .name(name)
-                    .catalogName(CATALOG_NAME)
-                    .schemaName(SCHEMA_NAME)
-                    .parameterStyle(CreateFunction.ParameterStyleEnum.S)
-                    .isDeterministic(true)
-                    .externalLanguage("python")
-                    .dataType(ColumnTypeName.INT)
-                    .fullDataType("INT")
-                    .isNullCall(false)
-                    .routineBody(CreateFunction.RoutineBodyEnum.EXTERNAL)
-                    .routineDefinition("return 1")
-                    .securityType(CreateFunction.SecurityTypeEnum.DEFINER)
-                    .specificName(name)
-                    .sqlDataAccess(CreateFunction.SqlDataAccessEnum.NO_SQL)
-                    .inputParams(new FunctionParameterInfos().parameters(List.of()))
-                    .properties(properties)));
+    return createFunction(function(name).properties(properties));
+  }
+
+  private FunctionInfo createFunction(CreateFunction function) throws ApiException {
+    return functionOperations.createFunction(new CreateFunctionRequest().functionInfo(function));
+  }
+
+  private static CreateFunction function(String name) {
+    return new CreateFunction()
+        .name(name)
+        .catalogName(CATALOG_NAME)
+        .schemaName(SCHEMA_NAME)
+        .parameterStyle(CreateFunction.ParameterStyleEnum.S)
+        .isDeterministic(true)
+        .externalLanguage("python")
+        .dataType(ColumnTypeName.INT)
+        .fullDataType("INT")
+        .isNullCall(false)
+        .routineBody(CreateFunction.RoutineBodyEnum.EXTERNAL)
+        .routineDefinition("return 1")
+        .securityType(CreateFunction.SecurityTypeEnum.DEFINER)
+        .specificName(name)
+        .sqlDataAccess(CreateFunction.SqlDataAccessEnum.NO_SQL)
+        .inputParams(new FunctionParameterInfos().parameters(List.of()));
+  }
+
+  /** Nothing stores function dependencies, so a create that lists any is refused, not dropped. */
+  @Test
+  public void testRoutineDependenciesAreRejected() throws ApiException {
+    createCommonResources();
+    DependencyList dependencies =
+        new DependencyList()
+            .dependencies(
+                List.of(
+                    new Dependency()
+                        .table(new TableDependency().tableFullName(TestUtils.TABLE_FULL_NAME))));
+    assertApiException(
+        () -> createFunction(function("fn_deps").routineDependencies(dependencies)),
+        ErrorCode.INVALID_ARGUMENT,
+        "Function routine_dependencies are not supported yet, but the request has 1.");
+    assertApiException(
+        () -> functionOperations.getFunction(CATALOG_NAME + "." + SCHEMA_NAME + ".fn_deps"),
+        ErrorCode.NOT_FOUND,
+        "Function not found");
+
+    // An empty list asks for nothing to be stored.
+    assertThat(
+            createFunction(
+                    function("fn_no_deps")
+                        .routineDependencies(new DependencyList().dependencies(List.of())))
+                .getName())
+        .isEqualTo("fn_no_deps");
   }
 
   private long countPropertyRows(String entityId) {

@@ -207,9 +207,6 @@ public class CatalogRepository {
                 ErrorCode.CATALOG_ALREADY_EXISTS,
                 "Catalog already exists: " + updateCatalog.getNewName());
           }
-          if (updateCatalog.getNewName() != null) {
-            catalogInfoDAO.setName(updateCatalog.getNewName());
-          }
           if (updateCatalog.getComment() != null) {
             catalogInfoDAO.setComment(updateCatalog.getComment());
           }
@@ -220,6 +217,10 @@ public class CatalogRepository {
             PropertyDAO.from(
                     updateCatalog.getProperties(), catalogInfoDAO.getId(), Constants.CATALOG)
                 .forEach(session::persist);
+          }
+          // After the property flush, so that the name key is first checked by the guarded flush.
+          if (updateCatalog.getNewName() != null) {
+            catalogInfoDAO.setName(updateCatalog.getNewName());
           }
           catalogInfoDAO.setUpdatedAt(new Date());
           catalogInfoDAO.setUpdatedBy(callerId);

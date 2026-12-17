@@ -358,15 +358,16 @@ public class SchemaRepository {
           if (updateSchema.getComment() != null) {
             schemaInfoDAO.setComment(updateSchema.getComment());
           }
-          if (updateSchema.getNewName() != null) {
-            schemaInfoDAO.setName(updateSchema.getNewName());
-          }
           if (updateSchema.getProperties() != null && !updateSchema.getProperties().isEmpty()) {
             PropertyRepository.findProperties(session, schemaInfoDAO.getId(), Constants.SCHEMA)
                 .forEach(session::remove);
             session.flush();
             PropertyDAO.from(updateSchema.getProperties(), schemaInfoDAO.getId(), Constants.SCHEMA)
                 .forEach(session::persist);
+          }
+          // After the property flush, so that the name key is first checked by the guarded flush.
+          if (updateSchema.getNewName() != null) {
+            schemaInfoDAO.setName(updateSchema.getNewName());
           }
           schemaInfoDAO.setUpdatedAt(new Date());
           schemaInfoDAO.setUpdatedBy(callerId);

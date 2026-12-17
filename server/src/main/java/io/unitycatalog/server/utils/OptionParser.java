@@ -63,7 +63,7 @@ public class OptionParser {
             .desc(
                 "Walk through the rows that break a unique key that --upgrade-schema adds, and"
                     + " rename the ones you pick, then exit: 0 when none is left, 1 if not. Stop"
-                    + " every server first; it asks on the terminal.")
+                    + " every server first; it reads the answers from standard input.")
             .build());
     options.addOptionGroup(schemaCommands);
     options.addOption(

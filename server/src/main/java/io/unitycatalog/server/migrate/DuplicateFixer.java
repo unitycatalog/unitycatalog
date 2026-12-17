@@ -58,26 +58,40 @@ final class DuplicateFixer {
    * is checked against every key of {@code pending}, not only the keys that are broken.
    */
   int run(List<Target> walk, List<Target> pending) {
-    List<Group> groups = new ArrayList<>();
     try (Connection connection = dataSource.getConnection()) {
-      for (Target target : walk) {
-        groups.addAll(groupsOf(connection, target));
+      // The pool's connections may start with auto-commit off, and the reads would then keep a
+      // transaction open while the fixer waits for the operator. Each update is its own
+      // transaction.
+      boolean autoCommit = connection.getAutoCommit();
+      connection.setAutoCommit(true);
+      try {
+        return walk(connection, walk, pending);
+      } finally {
+        connection.setAutoCommit(autoCommit);
       }
-      int skipped = 0;
-      for (int i = 0; i < groups.size(); i++) {
-        Group group = groups.get(i);
-        if (group.target() != groups.get(0).target()) {
-          // An earlier key's renames may have fixed this group, or changed its rows.
-          group = current(connection, group);
-        }
-        if (group != null && !fixGroup(connection, group, i + 1, groups.size(), pending)) {
-          skipped++;
-        }
-      }
-      return skipped;
     } catch (SQLException e) {
       throw new IllegalStateException("Could not fix the duplicates: " + e.getMessage(), e);
     }
+  }
+
+  private int walk(Connection connection, List<Target> walk, List<Target> pending)
+      throws SQLException {
+    List<Group> groups = new ArrayList<>();
+    for (Target target : walk) {
+      groups.addAll(groupsOf(connection, target));
+    }
+    int skipped = 0;
+    for (int i = 0; i < groups.size(); i++) {
+      Group group = groups.get(i);
+      if (group.target() != groups.get(0).target()) {
+        // An earlier key's renames may have fixed this group, or changed its rows.
+        group = current(connection, group);
+      }
+      if (group != null && !fixGroup(connection, group, i + 1, groups.size(), pending)) {
+        skipped++;
+      }
+    }
+    return skipped;
   }
 
   /** The group that now holds the rows of {@code group}, or null when it has no duplicates left. */

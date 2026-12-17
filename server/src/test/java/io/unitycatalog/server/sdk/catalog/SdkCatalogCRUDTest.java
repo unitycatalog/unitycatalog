@@ -1,5 +1,13 @@
 package io.unitycatalog.server.sdk.catalog;
 
+import static org.assertj.core.api.Assertions.assertThat;
+
+import com.fasterxml.jackson.databind.ObjectMapper;
+import com.linecorp.armeria.client.WebClient;
+import com.linecorp.armeria.common.AggregatedHttpResponse;
+import com.linecorp.armeria.common.HttpHeaderNames;
+import com.linecorp.armeria.common.HttpMethod;
+import com.linecorp.armeria.common.RequestHeaders;
 import io.unitycatalog.client.model.CatalogInfo;
 import io.unitycatalog.client.model.CreateCatalog;
 import io.unitycatalog.client.model.UpdateCatalog;
@@ -10,6 +18,10 @@ import io.unitycatalog.server.exception.ErrorCode;
 import io.unitycatalog.server.persist.dao.CatalogInfoDAO;
 import io.unitycatalog.server.testdatabase.TestDatabase;
 import io.unitycatalog.server.utils.TestUtils;
+import java.nio.charset.StandardCharsets;
+import java.util.List;
+import java.util.Map;
+import java.util.Optional;
 import java.util.UUID;
 import org.junit.jupiter.api.Test;
 
@@ -38,5 +50,60 @@ public class SdkCatalogCRUDTest extends BaseCatalogCRUDTest {
                 session, CatalogInfoDAO.class, UUID.fromString(first.getId()), "name", "renamed"),
         () -> catalogOperations.updateCatalog("second", new UpdateCatalog().newName("renamed")),
         ErrorCode.CATALOG_ALREADY_EXISTS);
+  }
+
+  @Test
+  public void testLosingARenameRaceWithPropertiesIsAlreadyExists() throws Exception {
+    CatalogInfo first = catalogOperations.createCatalog(new CreateCatalog().name("first"));
+    catalogOperations.createCatalog(new CreateCatalog().name("second"));
+    assertLosesNameRace(
+        CatalogInfoDAO.class,
+        session ->
+            TestDatabase.setColumn(
+                session, CatalogInfoDAO.class, UUID.fromString(first.getId()), "name", "renamed"),
+        () ->
+            catalogOperations.updateCatalog(
+                "second", new UpdateCatalog().newName("renamed").properties(Map.of("k", "v"))),
+        ErrorCode.CATALOG_ALREADY_EXISTS);
+  }
+
+  @Test
+  public void testNamesAreLowercasedWhateverTheBodyLooksLike() throws Exception {
+    WebClient client = WebClient.of(serverConfig.getServerUrl());
+    // The mapper binds the first value and ignores what follows it; a number is read as text.
+    for (String body : List.of("{\"name\":\"Foo1\"} ]", "{\"name\":\"Foo2\"}x", "{\"name\":1E5}")) {
+      assertThat(
+              post(client, "application/json", body.getBytes(StandardCharsets.UTF_8))
+                  .status()
+                  .code())
+          .as(body)
+          .isEqualTo(200);
+    }
+    assertThat(catalogOperations.listCatalogs(Optional.empty()))
+        .extracting(CatalogInfo::getName)
+        .containsExactlyInAnyOrder("foo1", "foo2", "1e5");
+
+    // JSON that is not UTF-8 is refused, as the mapper decodes it by the charset it declares.
+    AggregatedHttpResponse utf16 =
+        post(
+            client,
+            "application/json; charset=utf-16",
+            "{\"name\":\"Bar\"}".getBytes(StandardCharsets.UTF_16));
+    assertThat(utf16.status().code()).isEqualTo(400);
+    assertThat(new ObjectMapper().readTree(utf16.contentUtf8()).get("error_code").asText())
+        .isEqualTo("INVALID_ARGUMENT");
+    assertThat(catalogOperations.listCatalogs(Optional.empty())).hasSize(3);
+  }
+
+  private static AggregatedHttpResponse post(WebClient client, String contentType, byte[] body) {
+    return client
+        .blocking()
+        .execute(
+            RequestHeaders.of(
+                HttpMethod.POST,
+                "/api/2.1/unity-catalog/catalogs",
+                HttpHeaderNames.CONTENT_TYPE,
+                contentType),
+            body);
   }
 }

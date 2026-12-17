@@ -1,9 +1,10 @@
 #!/usr/bin/env bash
 #
 # Fails when HEAD edits, deletes or renames a schema migration step (SQL or Java), a shared Java
-# migration helper (DropRangeCheckMigration, UniqueKeyMigration), or a step's effect file or
-# unique-key declaration that exists on <base-ref>. Databases already ran those steps, and the
-# effect files tell --upgrade-schema what they did, so a change to the schema must be a new step.
+# migration helper (DropRangeCheckMigration, UniqueKeyMigration, ObjectNameKeys, Names), or a
+# step's effect file or unique-key declaration that exists on <base-ref>. Databases already ran
+# those steps, and the effect files tell --upgrade-schema what they did, so a change to the schema
+# must be a new step.
 # Fails when a new step's version (SQL or Java) is not above every step of its track on
 # <base-ref>: databases already past it would never run it (Flyway refuses such a step). Unity
 # Catalog's steps and OpenSharing's are numbered on their own, each with its own schema history.
@@ -35,7 +36,9 @@ java_step_glob="$java_steps_dir/V*.java"
 unique_keys_dirs=(
   server/src/main/resources/db/unique-keys server/src/main/resources/db/unique-keys-opensharing)
 # The helpers whose generated SQL is part of the steps that use them.
-java_helpers=("$java_steps_dir/DropRangeCheckMigration.java" "$java_steps_dir/UniqueKeyMigration.java")
+java_helpers=(
+  "$java_steps_dir/DropRangeCheckMigration.java" "$java_steps_dir/UniqueKeyMigration.java"
+  "$java_steps_dir/ObjectNameKeys.java" server/src/main/java/io/unitycatalog/server/utils/Names.java)
 
 if ! merge_base=$(git merge-base "$1" HEAD); then
   echo "No merge base between $1 and HEAD; fetch more history." >&2

@@ -15,6 +15,7 @@ import io.unitycatalog.server.persist.dao.SchemaInfoDAO;
 import io.unitycatalog.server.sdk.catalog.SdkCatalogOperations;
 import io.unitycatalog.server.testdatabase.TestDatabase;
 import io.unitycatalog.server.utils.TestUtils;
+import java.util.Map;
 import java.util.Optional;
 import java.util.UUID;
 import org.junit.jupiter.api.Test;
@@ -77,6 +78,27 @@ public class SdkSchemaCRUDTest extends BaseSchemaCRUDTest {
                 "name",
                 "renamed"),
         () -> schemaOperations.updateSchema("main.second", new UpdateSchema().newName("renamed")),
+        ErrorCode.SCHEMA_ALREADY_EXISTS);
+  }
+
+  @Test
+  public void testLosingARenameRaceWithPropertiesIsAlreadyExists() throws Exception {
+    catalogOperations.createCatalog(new CreateCatalog().name("main"));
+    SchemaInfo first =
+        schemaOperations.createSchema(new CreateSchema().name("first").catalogName("main"));
+    schemaOperations.createSchema(new CreateSchema().name("second").catalogName("main"));
+    assertLosesNameRace(
+        SchemaInfoDAO.class,
+        session ->
+            TestDatabase.setColumn(
+                session,
+                SchemaInfoDAO.class,
+                UUID.fromString(first.getSchemaId()),
+                "name",
+                "renamed"),
+        () ->
+            schemaOperations.updateSchema(
+                "main.second", new UpdateSchema().newName("renamed").properties(Map.of("k", "v"))),
         ErrorCode.SCHEMA_ALREADY_EXISTS);
   }
 }

@@ -7,12 +7,14 @@ import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.dataformat.yaml.YAMLFactory;
 import com.linecorp.armeria.common.HttpMethod;
+import com.linecorp.armeria.common.MediaType;
 import com.linecorp.armeria.server.ServiceConfig;
 import com.linecorp.armeria.server.VirtualHost;
 import io.unitycatalog.server.base.BaseServerTest;
 import io.unitycatalog.server.exception.BaseException;
 import io.unitycatalog.server.exception.ErrorCode;
 import java.io.IOException;
+import java.nio.charset.Charset;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -254,6 +256,12 @@ public class SqlNameValidationTest {
         .contains(List.of("source", "namespace", "[]"), List.of("destination", "name"));
     assertThat(frontDoor.entry("GET", base + "/iceberg/v1/config").queryParams())
         .contains("warehouse");
+    // OpenSharing's share update names the shared tables; the share's own name is not one.
+    NameFrontDoor.Entry shareUpdate =
+        frontDoor.entry("PATCH", base + "/opensharing/provider/shares/:share");
+    assertThat(shareUpdate.pathParams()).isEmpty();
+    assertThat(shareUpdate.bodyFields())
+        .containsExactly(List.of("updates", "[]", "dataObject", "name"));
     assertThat(frontDoor.entry("GET", base + "/metastore_summary")).isNull();
   }
 
@@ -283,11 +291,57 @@ public class SqlNameValidationTest {
       },
       // Not JSON: left for the handler to reject.
       {"{\"name\":\"Sa", "{\"name\":\"Sa"},
+      // The mapper binds the first value and ignores what follows, so that is what is rewritten.
+      {"{\"name\":\"Foo\"} ]", "{\"name\":\"foo\"} ]"},
+      {"{\"name\":\"Foo\"}x", "{\"name\":\"foo\"}x"},
+      {"{\"name\":\"Foo\"}{\"name\":\"Bar\"}", "{\"name\":\"foo\"}{\"name\":\"Bar\"}"},
+      // A number is a name too, as the mapper reads it as text.
+      {"{\"name\":1E5,\"n\":2E3}", "{\"name\":1e5,\"n\":2E3}"},
     };
     for (String[] pair : cases) {
       byte[] rewritten =
           NameFrontDoor.lowerFields(pair[0].getBytes(StandardCharsets.UTF_8), fields);
       assertThat(new String(rewritten, StandardCharsets.UTF_8)).isEqualTo(pair[1]);
     }
+  }
+
+  @Test
+  public void bodiesThatAreNotUtf8AreRefused() {
+    byte[] ascii = "{\"name\":\"Foo\"}".getBytes(StandardCharsets.UTF_8);
+    assertThat(NameFrontDoor.isUtf8Json(MediaType.JSON, ascii)).isTrue();
+    assertThat(NameFrontDoor.isUtf8Json(MediaType.JSON_UTF_8, ascii)).isTrue();
+    assertThat(NameFrontDoor.isUtf8Json(null, ascii)).isTrue();
+    assertThat(NameFrontDoor.isUtf8Json(MediaType.JSON.withCharset(StandardCharsets.UTF_16), ascii))
+        .isFalse();
+    for (Charset charset :
+        List.of(
+            StandardCharsets.UTF_16LE, StandardCharsets.UTF_16BE, Charset.forName("UTF-32LE"))) {
+      assertThat(NameFrontDoor.isUtf8Json(MediaType.JSON, "{\"name\":\"Foo\"}".getBytes(charset)))
+          .as(charset.name())
+          .isFalse();
+    }
+    // ASCII under a charset that reads it as UTF-8 does; not when a byte is outside ASCII.
+    assertThat(
+            NameFrontDoor.isUtf8Json(MediaType.JSON.withCharset(StandardCharsets.US_ASCII), ascii))
+        .isTrue();
+    assertThat(
+            NameFrontDoor.isUtf8Json(
+                MediaType.JSON.withCharset(StandardCharsets.ISO_8859_1), ascii))
+        .isTrue();
+    assertThat(
+            NameFrontDoor.isUtf8Json(
+                MediaType.JSON.withCharset(StandardCharsets.ISO_8859_1),
+                "{\"name\":\"Fé\"}".getBytes(StandardCharsets.ISO_8859_1)))
+        .isFalse();
+    // An unknown charset, or two different ones, refuses instead of failing the request.
+    assertThat(NameFrontDoor.isUtf8Json(MediaType.parse("application/json; charset=bogus"), ascii))
+        .isFalse();
+    assertThat(
+            NameFrontDoor.isUtf8Json(
+                MediaType.parse("application/json; charset=utf-8; charset=utf-16"), ascii))
+        .isFalse();
+    // A UTF-8 byte order mark: the mapper skips it, so the body would not be rewritten.
+    byte[] bom = new byte[] {(byte) 0xEF, (byte) 0xBB, (byte) 0xBF, '{', '}'};
+    assertThat(NameFrontDoor.isUtf8Json(MediaType.JSON, bom)).isFalse();
   }
 }

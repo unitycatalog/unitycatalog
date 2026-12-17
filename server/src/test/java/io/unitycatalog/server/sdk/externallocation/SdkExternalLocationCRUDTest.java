@@ -251,4 +251,26 @@ public class SdkExternalLocationCRUDTest extends BaseExternalLocationCRUDTest {
     externalLocationsToDelete.remove("first");
     externalLocationsToDelete.add("renamed");
   }
+
+  @Test
+  public void testLosingARenameRaceWithAUrlChangeIsAlreadyExists() throws Exception {
+    ExternalLocationInfo first = create("first", "s3://bucket/first");
+    create("second", "s3://bucket/second");
+    assertLosesNameRace(
+        ExternalLocationDAO.class,
+        session ->
+            TestDatabase.setColumn(
+                session,
+                ExternalLocationDAO.class,
+                UUID.fromString(first.getId()),
+                "name",
+                "renamed"),
+        () ->
+            externalLocationOperations.updateExternalLocation(
+                "second", new UpdateExternalLocation().newName("renamed").url("s3://bucket/moved")),
+        ErrorCode.EXTERNAL_LOCATION_ALREADY_EXISTS);
+    // The competing write renamed the first location, which the teardown deletes by name.
+    externalLocationsToDelete.remove("first");
+    externalLocationsToDelete.add("renamed");
+  }
 }

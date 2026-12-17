@@ -388,6 +388,8 @@ public class ExternalLocationRepository {
                   "External location already exists: " + updateExternalLocation.getNewName());
             }
             existingLocation.setName(updateExternalLocation.getNewName());
+            // Before the checks below, whose queries would flush the new name unguarded.
+            flushNameKey(session, updateExternalLocation.getNewName());
           }
           if (updateExternalLocation.getUrl() != null) {
             NormalizedURL url = NormalizedURL.from(updateExternalLocation.getUrl());

@@ -2,7 +2,10 @@ package io.unitycatalog.server.migrate;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.assertj.core.api.Assertions.catchThrowable;
 import static org.junit.jupiter.api.Assumptions.assumeTrue;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.when;
 
 import com.zaxxer.hikari.HikariConfig;
 import com.zaxxer.hikari.HikariDataSource;
@@ -16,6 +19,9 @@ import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.InputStream;
 import java.io.PrintStream;
+import java.lang.reflect.InvocationTargetException;
+import java.lang.reflect.Method;
+import java.lang.reflect.Proxy;
 import java.nio.charset.StandardCharsets;
 import java.sql.Connection;
 import java.sql.ResultSet;
@@ -29,6 +35,7 @@ import java.util.Properties;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import javax.sql.DataSource;
+import org.flywaydb.core.api.migration.Context;
 import org.h2.api.Trigger;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -510,6 +517,46 @@ class UniqueStepsTest {
   }
 
   /**
+   * While the fixer waits for the operator it holds no open transaction: on PostgreSQL an idle
+   * session in a transaction keeps its locks and is killed by idle_in_transaction_session_timeout.
+   */
+  @Test
+  void waitsForTheOperatorWithNoOpenTransaction() throws SQLException {
+    assumeTrue(DatabaseKind.of(db.dataSource()) == DatabaseKind.POSTGRESQL, "PostgreSQL only");
+    // The server's own pool: connections start with auto-commit off.
+    HikariConfig config = HibernateConfigurator.hikariConfig(db.hibernateProperties());
+    config.setMaximumPoolSize(3);
+    try (HikariDataSource pool = new HikariDataSource(config)) {
+      SchemaMigrator migrator = withBrokenKey(pool);
+      List<Integer> idleInTransaction = new ArrayList<>();
+      InputStream in =
+          new ScriptedInput(
+              List.of("s"),
+              0,
+              () -> {
+                try (Connection other = db.dataSource().getConnection();
+                    Statement statement = other.createStatement();
+                    ResultSet rs =
+                        statement.executeQuery(
+                            "SELECT count(*) FROM pg_stat_activity WHERE datname ="
+                                + " current_database() AND state = 'idle in transaction'")) {
+                  rs.next();
+                  idleInTransaction.add(rs.getInt(1));
+                } catch (SQLException e) {
+                  throw new IllegalStateException(e);
+                }
+              });
+
+      migrator.fixDuplicates(
+          in,
+          new PrintStream(new ByteArrayOutputStream(), true, StandardCharsets.UTF_8),
+          new ConsoleTable(false));
+
+      assertThat(idleInTransaction).containsExactly(0);
+    }
+  }
+
+  /**
    * MySQL cuts a too long value silently unless the session is strict, so the fixer makes it strict
    * for its update and restores the mode. The pool's connections start with no mode at all, and the
    * column is cut to 6 characters while the fixer waits for the answer.
@@ -717,6 +764,36 @@ class UniqueStepsTest {
 
     assertThat(migrator.state()).isEqualTo(SchemaMigrator.SchemaState.CURRENT);
     assertThat(sorted(values("tag"))).isEqualTo(sorted(expected));
+  }
+
+  /**
+   * The rows of the duplicate groups are read in one pass, whatever the table's size: a key without
+   * an index over 20000 rows, mostly unique, with three groups, is refused within seconds.
+   */
+  @Test
+  void findsTheGroupsOfAnUnindexedKeyOverManyRows() throws SQLException {
+    DatabaseKind kind = DatabaseKind.of(db.dataSource());
+    SchemaMigrator migrator = UpgradeTestUtils.withUniqueTestSteps(db.dataSource());
+    UpgradeTestUtils.migrateTo(db, migrator, "1001");
+    int rows = 20000;
+    for (int from = 1; from <= rows; from += 5000) {
+      List<String> tuples = new ArrayList<>();
+      for (int i = from; i < from + 5000; i++) {
+        String name = i <= 6 ? "dup" + (i % 3) : "name" + i;
+        tuples.add("(%s, %s, '%s')".formatted(id(kind, i), id(kind, 100), name));
+      }
+      UpgradeTestUtils.execute(
+          db,
+          "INSERT INTO uc_unique_test (id, parent_id, name) VALUES " + String.join(", ", tuples));
+    }
+
+    long start = System.nanoTime();
+    assertThatThrownBy(migrator::upgradeSchema)
+        .isInstanceOf(IllegalStateException.class)
+        .hasMessageContaining(
+            "| uc_unique_test (parent_id, name) |                3 |             6 |");
+    long millis = (System.nanoTime() - start) / 1_000_000;
+    assertThat(millis).isLessThan(10_000);
   }
 
   /**
@@ -998,6 +1075,131 @@ class UniqueStepsTest {
     }
   }
 
+  /**
+   * OpenSharing's V9, a lower-casing with no key: the names of the objects in shares, stored in the
+   * case a share update sent, are lower-case after the upgrade, as the server now stores them; two
+   * of one share that differ only in case are refused and repaired first.
+   */
+  @Test
+  void sharedObjectNamesAreLowercased() throws SQLException {
+    DatabaseKind kind = DatabaseKind.of(db.dataSource());
+    SchemaMigrator migrator = new SchemaMigrator(db.dataSource(), SchemaTrack.OPENSHARING);
+    UpgradeTestUtils.migrateTo(db, migrator, "8");
+    String now = "CURRENT_TIMESTAMP, CURRENT_TIMESTAMP";
+    UpgradeTestUtils.execute(
+        db,
+        "INSERT INTO os_shares (created_at, updated_at, id, name, owner_id) VALUES (%s, %s,"
+                .formatted(now, id(kind, 1))
+            + " 'share1', 'owner')");
+    String object = "(%s, 'TABLE', %s, %s, '%s', 's', '%s')";
+    UpgradeTestUtils.execute(
+        db,
+        "INSERT INTO os_shared_data_objects (created_at, updated_at, type, id, share_id, full_name,"
+            + " shared_as_schema, shared_as_table) VALUES "
+            + object.formatted(now, id(kind, 2), id(kind, 1), "Main.Sales.Orders", "a")
+            + ", "
+            + object.formatted(now, id(kind, 3), id(kind, 1), "main.sales.users", "b")
+            + ", "
+            + object.formatted(now, id(kind, 4), id(kind, 1), "main.sales.orders", "c"));
+
+    // Two objects of the share that differ only in case would collide once lower-cased.
+    assertThatThrownBy(migrator::upgradeSchema)
+        .isInstanceOf(IllegalStateException.class)
+        .hasMessageContaining("os_shared_data_objects (share_id, full_name)");
+    assertThat(
+            migrator.fixDuplicates(
+                new ByteArrayInputStream("2\nrenamed\n".getBytes(StandardCharsets.UTF_8)),
+                new PrintStream(new ByteArrayOutputStream(), true, StandardCharsets.UTF_8)))
+        .isZero();
+
+    migrator.upgradeSchema();
+
+    assertThat(migrator.state()).isEqualTo(SchemaMigrator.SchemaState.CURRENT);
+    assertThat(values("os_shared_data_objects", "full_name"))
+        .containsExactlyInAnyOrder("main.sales.orders", "renamed", "main.sales.users");
+  }
+
+  /**
+   * V37 stopped right after its unique key's ALTER, which a database without transactional DDL (H2,
+   * MySQL) has committed, and nothing recorded: the rerun finds the step's after-schema and records
+   * it without running. Every lower-casing of the step must therefore come before that key.
+   */
+  @Test
+  void stepStoppedAfterItsUniqueKeyIsStillLowercased() throws SQLException {
+    DatabaseKind kind = DatabaseKind.of(db.dataSource());
+    assumeTrue(kind != DatabaseKind.POSTGRESQL, "PostgreSQL rolls the stopped step back");
+    SchemaMigrator migrator = new SchemaMigrator(db.dataSource(), SchemaTrack.UNITY_CATALOG);
+    UpgradeTestUtils.migrateTo(db, migrator, "32");
+    UpgradeTestUtils.executeStatements(
+        db,
+        UpgradeTestUtils.resource(
+            UpgradeTestUtils.uniqueFixturesFolder(SchemaTrack.UNITY_CATALOG)
+                + "/"
+                + kind.folder()
+                + "/V33.sql"));
+    String answers = "2\nrenamed\n".repeat(8);
+    assertThat(
+            migrator.fixDuplicates(
+                new ByteArrayInputStream(answers.getBytes(StandardCharsets.UTF_8)),
+                new PrintStream(new ByteArrayOutputStream(), true, StandardCharsets.UTF_8)))
+        .isZero();
+    UpgradeTestUtils.migrateTo(db, migrator, "36");
+
+    // Run V37 as Flyway does, and stop right after the ALTER of its unique key.
+    try (Connection real = db.dataSource().getConnection()) {
+      Connection stopping =
+          (Connection)
+              Proxy.newProxyInstance(
+                  getClass().getClassLoader(),
+                  new Class<?>[] {Connection.class},
+                  (proxy, method, args) -> {
+                    Object result = invoke(real, method, args);
+                    if (!method.getName().equals("createStatement")) {
+                      return result;
+                    }
+                    Statement statement = (Statement) result;
+                    return Proxy.newProxyInstance(
+                        getClass().getClassLoader(),
+                        new Class<?>[] {Statement.class},
+                        (p, m, a) -> {
+                          Object r = invoke(statement, m, a);
+                          if (m.getName().equals("execute")) {
+                            throw new SQLException("stopped after the unique key");
+                          }
+                          return r;
+                        });
+                  });
+      Context context = mock(Context.class);
+      when(context.getConnection()).thenReturn(stopping);
+      assertThatThrownBy(() -> new V37__lowercase_and_unique_table_names().migrate(context))
+          .hasMessage("stopped after the unique key");
+    }
+
+    migrator.upgradeSchema();
+    assertThat(migrator.state()).isEqualTo(SchemaMigrator.SchemaState.CURRENT);
+    for (String[] column :
+        new String[][] {
+          {"uc_dependencies", "dependency_catalog"},
+          {"uc_dependencies", "dependency_schema"},
+          {"uc_dependencies", "dependency_name"},
+          {"uc_staging_tables", "name"}
+        }) {
+      assertThat(values(column[0], column[1]))
+          .as(column[0] + "." + column[1])
+          .isNotEmpty()
+          .allMatch(v -> v.equals(Names.lower(v)));
+    }
+  }
+
+  /** Calls {@code method} on {@code target}, as the caller of a proxy sees its own exceptions. */
+  private static Object invoke(Object target, Method method, Object[] args) throws Throwable {
+    try {
+      return method.invoke(target, args);
+    } catch (InvocationTargetException e) {
+      throw e.getCause();
+    }
+  }
+
   /** The id that the V33 fixture gives its row {@code n}. */
   private static String fixtureId(DatabaseKind kind, int n) {
     return kind == DatabaseKind.MYSQL
@@ -1038,6 +1240,28 @@ class UniqueStepsTest {
     assertThat(message.lines().filter(l -> l.startsWith("    " + column + " ")).count())
         .isEqualTo(10);
     assertThat(message).containsPattern("    and \\d+ more groups");
+  }
+
+  /** A stored value with a line break or an escape stays on its example line, as in a cell. */
+  @Test
+  void refusalKeepsEachExampleOnOneLine() throws SQLException {
+    DatabaseKind kind = DatabaseKind.of(db.dataSource());
+    SchemaMigrator migrator = withBrokenKey(db.dataSource());
+    String hostile = "bad\nname\u001b[31m\u009b";
+    for (int row = 0; row < 2; row++) {
+      UpgradeTestUtils.execute(
+          db,
+          "INSERT INTO uc_unique_test (id, parent_id, name) VALUES (%s, %s, '%s')"
+              .formatted(id(kind, 900 + row), id(kind, 900), hostile));
+    }
+
+    String message = catchThrowable(migrator::upgradeSchema).getMessage();
+
+    assertThat(message)
+        .contains("bad name ")
+        .doesNotContain("\u001b")
+        .doesNotContain("\u009b")
+        .doesNotContain("bad\n");
   }
 
   /** A UUID as the table's id column takes it: {@code binary(16)} on MySQL. */

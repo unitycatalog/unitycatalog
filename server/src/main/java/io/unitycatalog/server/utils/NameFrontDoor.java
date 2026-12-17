@@ -10,6 +10,7 @@ import com.fasterxml.jackson.dataformat.yaml.YAMLFactory;
 import com.linecorp.armeria.common.HttpData;
 import com.linecorp.armeria.common.HttpRequest;
 import com.linecorp.armeria.common.HttpResponse;
+import com.linecorp.armeria.common.MediaType;
 import com.linecorp.armeria.common.QueryParams;
 import com.linecorp.armeria.common.QueryParamsBuilder;
 import com.linecorp.armeria.common.util.Exceptions;
@@ -18,10 +19,16 @@ import com.linecorp.armeria.server.DecoratingHttpServiceFunction;
 import com.linecorp.armeria.server.HttpService;
 import com.linecorp.armeria.server.ServiceRequestContext;
 import com.linecorp.armeria.server.ServiceRequestContextWrapper;
+import io.unitycatalog.server.exception.BaseException;
+import io.unitycatalog.server.exception.ErrorCode;
+import io.unitycatalog.server.exception.GlobalExceptionHandler;
+import io.unitycatalog.server.exception.ServiceExceptionHandlingDecorator;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.UncheckedIOException;
+import java.nio.charset.Charset;
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashMap;
@@ -49,13 +56,14 @@ import java.util.stream.Collectors;
  *       which is not guaranteed to be it (annotated handlers run on the blocking task executor,
  *       with the original context). {@code SqlNameValidationTest} enforces this;
  *   <li>the JSON body fields that the {@link Entry} names, by copying the body byte for byte except
- *       for those string values.
+ *       for those string and number values. A body that is not UTF-8 is refused.
  * </ul>
  *
  * <p>Where the names are comes from the {@code x-lowercase-name: true} markers of {@code
  * api/all.yaml} and {@code api/delta.yaml}, and from a small table for the Iceberg REST routes,
- * which the specs do not describe. Code behind the front door must not read a name from the
- * original request, such as through {@code ServiceRequestContext.current().request()}.
+ * which the specs do not describe, and for the shared tables of OpenSharing's share updates. Code
+ * behind the front door must not read a name from the original request, such as through {@code
+ * ServiceRequestContext.current().request()}.
  */
 public final class NameFrontDoor implements DecoratingHttpServiceFunction {
 
@@ -88,6 +96,14 @@ public final class NameFrontDoor implements DecoratingHttpServiceFunction {
               List.of("source", "name"),
               List.of("destination", "namespace", ARRAY),
               List.of("destination", "name")));
+
+  // OpenSharing's provider routes, which the specs do not describe: a shared object is named by
+  // its Unity Catalog full name. The share, recipient and sharedAs names are OpenSharing's own.
+  private static final String PROVIDER_PREFIX = API_PREFIX + "/opensharing/provider/";
+  private static final Map<String, Set<List<String>>> PROVIDER_BODIES =
+      Map.of(
+          "PATCH " + PROVIDER_PREFIX + "shares/{}",
+          Set.of(List.of("updates", ARRAY, "dataObject", "name")));
 
   /**
    * What a spec says about a route: the positions (among the path's parameters) of the path
@@ -148,6 +164,10 @@ public final class NameFrontDoor implements DecoratingHttpServiceFunction {
       pathParams.retainAll(ICEBERG_PATH_PARAMS);
       return new Entry(
           pathParams, ICEBERG_QUERY_PARAMS, ICEBERG_BODIES.getOrDefault(key, Set.of()));
+    }
+    if (pattern.startsWith(PROVIDER_PREFIX)) {
+      Set<List<String>> bodyFields = PROVIDER_BODIES.get(key);
+      return bodyFields == null ? NONE : new Entry(Set.of(), Set.of(), bodyFields);
     }
     return NONE;
   }
@@ -315,6 +335,13 @@ public final class NameFrontDoor implements DecoratingHttpServiceFunction {
             .thenApply(
                 aggregated -> {
                   byte[] body = aggregated.content().array();
+                  if (!isUtf8Json(aggregated.contentType(), body)) {
+                    return refuse(
+                        ctx,
+                        req,
+                        new BaseException(
+                            ErrorCode.INVALID_ARGUMENT, "Request bodies must be UTF-8 JSON."));
+                  }
                   byte[] lowered = lowerFields(body, entry.bodyFields());
                   HttpRequest rewritten =
                       lowered == body
@@ -330,6 +357,18 @@ public final class NameFrontDoor implements DecoratingHttpServiceFunction {
                     return Exceptions.throwUnsafely(e);
                   }
                 }));
+  }
+
+  /**
+   * The error response for {@code error}, in the dialect of the service that was called. The front
+   * door's own failures are not seen by the exception handling decorators.
+   */
+  private static HttpResponse refuse(
+      ServiceRequestContext ctx, HttpRequest req, BaseException error) {
+    ServiceExceptionHandlingDecorator service =
+        ctx.config().service().as(ServiceExceptionHandlingDecorator.class);
+    return (service != null ? service.handler() : GlobalExceptionHandler.INSTANCE)
+        .handleException(ctx, req, error);
   }
 
   /** The request context that the rest of the chain sees, with the names lowercased. */
@@ -378,15 +417,12 @@ public final class NameFrontDoor implements DecoratingHttpServiceFunction {
   // The body.
 
   /**
-   * {@code json} with the string values at {@code fields} lowercased and every other byte as it
-   * was: numbers, escapes, whitespace and the order of the fields are kept. Returns {@code json}
-   * itself when nothing changes, and when it is not UTF-8 JSON (the handler then rejects it).
+   * {@code json} with the string and number values at {@code fields} lowercased and every other
+   * byte as it was: escapes, whitespace and the order of the fields are kept. Only the first value
+   * of {@code json} is read, which is what the handlers' mapper binds; what follows it is copied as
+   * it is. Returns {@code json} itself when nothing changes.
    */
   static byte[] lowerFields(byte[] json, Set<List<String>> fields) {
-    // JSON that is not UTF-8 starts with a zero byte or a byte order mark.
-    if (json.length < 2 || json[0] <= 0 || json[1] == 0) {
-      return json;
-    }
     ByteArrayOutputStream out = new ByteArrayOutputStream(json.length);
     int copied = 0;
     try (JsonParser parser = JSON.createParser(json)) {
@@ -398,30 +434,68 @@ public final class NameFrontDoor implements DecoratingHttpServiceFunction {
           case START_ARRAY -> path.add(ARRAY);
           case END_OBJECT, END_ARRAY -> path.remove(path.size() - 1);
           case FIELD_NAME -> path.set(path.size() - 1, parser.currentName());
-          case VALUE_STRING -> {
+          case VALUE_STRING, VALUE_NUMBER_INT, VALUE_NUMBER_FLOAT -> {
             if (fields.contains(path)) {
               int start = (int) parser.currentTokenLocation().getByteOffset();
               String text = parser.getText();
-              int end = (int) parser.currentLocation().getByteOffset();
               String lowered = Names.lower(text);
               if (!lowered.equals(text)) {
+                boolean string = token == JsonToken.VALUE_STRING;
+                int end =
+                    string ? (int) parser.currentLocation().getByteOffset() : start + text.length();
                 out.write(json, copied, start - copied);
-                out.write(encode(lowered));
+                out.write(string ? encode(lowered) : lowered.getBytes(StandardCharsets.US_ASCII));
                 copied = end;
               }
             }
           }
           default -> {}
         }
+        if (path.isEmpty()) {
+          break;
+        }
       }
     } catch (IOException e) {
-      return json;
+      // Not JSON from here on: the handler rejects it, and what was read before is rewritten.
     }
     if (copied == 0) {
       return json;
     }
     out.write(json, copied, json.length - copied);
     return out.toByteArray();
+  }
+
+  /**
+   * Whether a body may be read as UTF-8 JSON: the request declares UTF-8 or no charset (or US-ASCII
+   * or ISO-8859-1 for an ASCII body, which reads the same), and the body does not start with a zero
+   * byte (UTF-16, UTF-32) or a non-ASCII byte (a byte order mark), which no JSON text starts with.
+   * Armeria decodes by the declared charset, and the mapper accepts the other encodings, so a body
+   * in one would reach the handler with its names as sent.
+   */
+  static boolean isUtf8Json(MediaType contentType, byte[] json) {
+    Charset charset;
+    try {
+      charset = contentType == null ? null : contentType.charset();
+    } catch (IllegalArgumentException | IllegalStateException e) {
+      return false; // an unknown charset, or two different ones
+    }
+    boolean readsAsUtf8 =
+        charset == null
+            || charset.equals(StandardCharsets.UTF_8)
+            // These decode an ASCII body to the same text as UTF-8 does.
+            || ((charset.equals(StandardCharsets.US_ASCII)
+                    || charset.equals(StandardCharsets.ISO_8859_1))
+                && isAscii(json));
+    return readsAsUtf8 && (json.length == 0 || json[0] > 0) && (json.length < 2 || json[1] != 0);
+  }
+
+  private static boolean isAscii(byte[] bytes) {
+    for (byte b : bytes) {
+      if (b < 0) {
+        return false;
+      }
+    }
+    return true;
   }
 
   /** {@code value} as a JSON string literal, in UTF-8. */

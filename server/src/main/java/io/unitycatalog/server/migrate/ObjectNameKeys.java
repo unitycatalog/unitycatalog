@@ -5,7 +5,7 @@ import java.util.List;
 
 /**
  * The unique keys of the object-name lists: the name is lower-cased and unique in its scope, and
- * {@code --fix-duplicates} renames a row by its full name.
+ * {@code --fix-duplicates} renames the name column and shows the full name to identify the row.
  */
 final class ObjectNameKeys {
 

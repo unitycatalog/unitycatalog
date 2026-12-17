@@ -1,10 +1,8 @@
 package io.unitycatalog.server.base;
 
 import static org.assertj.core.api.Assertions.assertThat;
-import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import com.linecorp.armeria.server.ServerPortBindException;
-import io.unitycatalog.client.ApiException;
 import io.unitycatalog.server.UnityCatalogServer;
 import io.unitycatalog.server.exception.ErrorCode;
 import io.unitycatalog.server.persist.utils.FileOperations;
@@ -260,13 +258,7 @@ public abstract class BaseServerTest {
       registry.appendListeners(EventType.PRE_UPDATE, raceListener);
     }
     raceListener.arm(entity, competitor);
-    assertThatThrownBy(operation::call)
-        .isInstanceOfSatisfying(
-            ApiException.class,
-            e -> {
-              assertThat(e.getCode()).isEqualTo(code.getHttpStatus().code());
-              assertThat(e.getResponseBody()).containsIgnoringCase("already exists");
-            });
+    TestUtils.assertApiException(operation::call, code, "already exists");
     assertThat(raceListener.armed()).as("the competing write ran").isFalse();
   }
 
