@@ -89,7 +89,11 @@ Schema: version 32 -> 33 (1 pending step)
   +-------------------------------+------------------+---------------+
   | uc_schemas (catalog_id, name) |                1 |             2 |
   +-------------------------------+------------------+---------------+
+  uc_schemas (catalog_id, name), first groups:
+    name sales (id 0a1b2c3d), sales (id 4e5f6a7b)
   Fix: stop all servers, then run bin/start-uc-server --fix-duplicates
+
+[x] The schema does not allow the upgrade.
 ```
 
 The output is plain ASCII like this when it does not go to a terminal (a pipe, a file, Kubernetes
@@ -97,7 +101,8 @@ logs) or when the environment variable `NO_COLOR` is set. On a terminal it draws
 characters and colors the marks.
 
 A group is the rows that would share one key value. Rows with no value in a key column never
-share one. `--check-schema` reads in a transaction that it rolls back, so it can run while servers
+share one. The refusal and `--check-schema` list the first 10 duplicate groups of each key, with
+the id of each row. `--check-schema` reads in a transaction that it rolls back, so it can run while servers
 of the previous release still run, but a pass is no guarantee while they run: they can still add
 duplicates, and `--upgrade-schema` checks again. Each track's steps (Unity Catalog's, then
 OpenSharing's where `server.opensharing.enabled` is set) are checked in that track's run.

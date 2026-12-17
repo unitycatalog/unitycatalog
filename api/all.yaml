@@ -443,7 +443,10 @@ paths:
         Partially updates a table or view. Omitted fields remain unchanged. Renames stay within
         the same schema. Comment, properties, and columns apply to views and non-Delta tables;
         Delta tables change them through the UC Delta API. View definition and dependencies apply
-        only to views. The server supports owner and `new_name` updates and rejects other fields.
+        only to views.
+        An empty properties map or columns list counts as omitted.
+        Setting view_definition also replaces view_dependencies; omitted ones are then cleared.
+        Setting view_definition or view_dependencies on a non-view fails with FAILED_PRECONDITION.
       requestBody:
         required: true
         content:
@@ -1220,7 +1223,7 @@ paths:
     parameters:
       - name: securable_type
         in: path
-        description: Type of securable.
+        description: Type of securable. This endpoint does not support shares or recipients.
         required: true
         schema:
           $ref: '#/components/schemas/SecurableType'
@@ -3063,7 +3066,9 @@ components:
         - registered_model
         - external_location
         - credential
-      description: The type of the resource.
+        - share
+        - recipient
+      description: The type of the resource. Nothing can be granted on a share or a recipient; the share and recipient privileges are granted on the metastore.
     Privilege:
       description: The privilege to grant.
       type: string
@@ -3092,6 +3097,10 @@ components:
         - WRITE VOLUME
         - CREATE MODEL VERSION
         - READ METADATA
+        - CREATE SHARE
+        - USE SHARE
+        - CREATE RECIPIENT
+        - USE RECIPIENT
       # NOTE: When adding a new enum, always add a new enum to the end of enum list, and
       #  corresponding description at the end of the description list. Both list must have the same
       #  order.
@@ -3120,6 +3129,10 @@ components:
         - 'WRITE VOLUME: Permits creating, changing, and deleting files in volumes; also requires READ VOLUME and parent usage privileges.'
         - 'CREATE MODEL VERSION: Allows publishing versions of registered models with USE CATALOG and USE SCHEMA.'
         - 'READ METADATA: Permits reading full metadata and grants without data access or permission changes.'
+        - 'CREATE SHARE: Required privilege on the metastore to create an OpenSharing share.'
+        - 'USE SHARE: Required privilege on the metastore to list and read every share, not only the shares the user owns.'
+        - 'CREATE RECIPIENT: Required privilege on the metastore to create an OpenSharing recipient.'
+        - 'USE RECIPIENT: Required privilege on the metastore to list and read every recipient, not only the recipients the user owns.'
     UpdatePermissions:
       type: object
       properties:
