@@ -244,6 +244,52 @@ public class OpenSharingEmbeddedTest extends BaseAuthCRUDTest {
     assertThat(grantedTo(alicePermissions)).containsExactly("acme");
   }
 
+  @Test
+  public void shareGrantsNameAnExistingRecipient() {
+    // Alice gets CREATE SHARE on the metastore.
+    grant("metastore", "metastore", "CREATE SHARE");
+    // Alice gets CREATE RECIPIENT on the metastore.
+    grant("metastore", "metastore", "CREATE RECIPIENT");
+    // Alice creates a share.
+    expect(201, alice, HttpMethod.POST, PROVIDER + "/shares", share("alice_share"));
+    // Alice creates two recipients.
+    for (String name : List.of("acme", "initech")) {
+      expect(201, alice, HttpMethod.POST, PROVIDER + "/recipients", recipient(name));
+    }
+    String permissions = PROVIDER + "/shares/alice_share/permissions";
+
+    // A grant without a recipient's name, or with a blank one, names no recipient for UC to
+    // check, and OpenSharing refuses it.
+    for (String unnamed : List.of("", "\"recipientName\": \" \", ")) {
+      String grant = "{\"changes\": [{" + unnamed + "\"add\": [\"SELECT\"]}]}";
+      JsonNode refused = expect(400, alice, HttpMethod.PATCH, permissions, grant);
+      assertThat(refused.path("errorCode").asText()).as(grant).isEqualTo("INVALID_PARAMETER_VALUE");
+      assertThat(grantedTo(permissions)).as(grant).isEmpty();
+    }
+    // A grant to a recipient that doesn't exist is OpenSharing's 404.
+    JsonNode unknown = expect(404, alice, HttpMethod.PATCH, permissions, shareWith("nope"));
+    assertThat(unknown.path("errorCode").asText()).isEqualTo("RESOURCE_DOES_NOT_EXIST");
+    assertThat(grantedTo(permissions)).isEmpty();
+
+    // One request can grant the share to one recipient and revoke it from another.
+    expect(200, alice, HttpMethod.PATCH, permissions, shareWith("acme"));
+    assertThat(grantedTo(permissions)).containsExactly("acme");
+    expect(
+        200,
+        alice,
+        HttpMethod.PATCH,
+        permissions,
+        "{\"changes\": [{\"recipientName\": \"initech\", \"add\": [\"SELECT\"]},"
+            + " {\"recipientName\": \"acme\", \"remove\": [\"SELECT\"]}]}");
+    assertThat(grantedTo(permissions)).containsExactly("initech");
+
+    // The metastore owner can grant a share of their own to another user's recipient.
+    expect(201, admin, HttpMethod.POST, PROVIDER + "/shares", share("admin_share"));
+    String adminPermissions = PROVIDER + "/shares/admin_share/permissions";
+    expect(200, admin, HttpMethod.PATCH, adminPermissions, shareWith("acme"));
+    assertThat(grantedTo(admin, adminPermissions)).containsExactly("acme");
+  }
+
   /** A body the provider API can't read gets OpenSharing's own 400, without the body's text. */
   @Test
   public void unreadableBodiesGetOpenSharingsMalformedRequest() {
@@ -442,16 +488,19 @@ public class OpenSharingEmbeddedTest extends BaseAuthCRUDTest {
     String newOwner = backToAlice ? aliceId : carol;
     String path = PROVIDER + "/" + collection + "/acme";
 
-    // A transfer to bob that hasn't committed holds the object's row. The admin's transfer waits
-    // for the row and then replaces bob, the owner it finds: also when it gives the object back
-    // to alice, its owner when the transfer arrived.
+    // A change that hasn't committed holds the object's row: it gives the object to bob and sets
+    // its comment. The admin's transfer waits for the row and then replaces bob, the owner it
+    // finds: also when it gives the object back to alice, its owner when the transfer arrived.
+    // It keeps the comment, which it read before the wait.
     JsonNode transferred =
         runBlockedByHeldWrite(
             session -> {
               int moved =
                   session
                       .createNativeMutationQuery(
-                          "UPDATE os_" + collection + " SET owner_id = :owner WHERE name = 'acme'")
+                          "UPDATE os_"
+                              + collection
+                              + " SET owner_id = :owner, comment = 'held' WHERE name = 'acme'")
                       .setParameter("owner", bob)
                       .executeUpdate();
               assertThat(moved).isEqualTo(1);
@@ -460,6 +509,8 @@ public class OpenSharingEmbeddedTest extends BaseAuthCRUDTest {
             () -> expect(200, admin, HttpMethod.PATCH, path, transfer(newOwner)));
 
     assertThat(transferred.path("ownerId").asText()).isEqualTo(newOwner);
+    assertThat(expect(200, admin, HttpMethod.GET, path, null).path("comment").asText())
+        .isEqualTo("held");
     expectOwner(id.toString(), path, newOwner, tokens);
   }
 
@@ -584,32 +635,36 @@ public class OpenSharingEmbeddedTest extends BaseAuthCRUDTest {
     expect(201, admin, HttpMethod.POST, PROVIDER + "/shares", share("b_share"));
     // Alice's own share, the only one she can see.
     expect(201, alice, HttpMethod.POST, PROVIDER + "/shares", share("c_share"));
-    // Admin's recipient, which alice can't see.
+    // Admin's recipients, which alice can't see, named to come before and after hers.
+    expect(201, admin, HttpMethod.POST, PROVIDER + "/recipients", recipient("aardvark"));
     expect(201, admin, HttpMethod.POST, PROVIDER + "/recipients", recipient("globex"));
     // Alice's own recipient, the only one she can see.
     expect(201, alice, HttpMethod.POST, PROVIDER + "/recipients", recipient("acme"));
 
     // As in UC's own listings, a page is filtered after it is read, so alice's only share comes
     // on the last of three one-share pages.
-    List<List<String>> pages = new ArrayList<>();
-    String token = null;
-    do {
-      String query = token == null ? "" : "&pageToken=" + URLEncoder.encode(token, UTF_8);
-      // Alice reads the next page of one share.
-      JsonNode page =
-          expect(200, alice, HttpMethod.GET, PROVIDER + "/shares?maxResults=1" + query, null);
-      pages.add(names(page));
-      token = page.path("nextPageToken").isTextual() ? page.path("nextPageToken").asText() : null;
-    } while (token != null);
-    // Alice's only share comes on the last of three pages.
-    assertThat(pages).containsExactly(List.of(), List.of(), List.of("c_share"));
-
-    // Recipients carry their activation links, so other users' must be dropped too.
-    assertThat(names(expect(200, alice, HttpMethod.GET, PROVIDER + "/recipients", null)))
-        .containsExactly("acme");
+    assertThat(pagesOfOne(alice, PROVIDER + "/shares"))
+        .containsExactly(List.of(), List.of(), List.of("c_share"));
+    // Recipients carry their activation links, so other users' are dropped the same way: alice's
+    // only recipient comes between two empty pages.
+    assertThat(pagesOfOne(alice, PROVIDER + "/recipients"))
+        .containsExactly(List.of(), List.of("acme"), List.of());
     // The metastore owner sees every recipient.
     assertThat(names(expect(200, admin, HttpMethod.GET, PROVIDER + "/recipients", null)))
-        .containsExactly("acme", "globex");
+        .containsExactly("aardvark", "acme", "globex");
+  }
+
+  /** The names on each page of {@code listing}, read one item a page as {@code token}'s user. */
+  private List<List<String>> pagesOfOne(String token, String listing) {
+    List<List<String>> pages = new ArrayList<>();
+    String next = null;
+    do {
+      String query = next == null ? "" : "&pageToken=" + URLEncoder.encode(next, UTF_8);
+      JsonNode page = expect(200, token, HttpMethod.GET, listing + "?maxResults=1" + query, null);
+      pages.add(names(page));
+      next = page.path("nextPageToken").isTextual() ? page.path("nextPageToken").asText() : null;
+    } while (next != null);
+    return pages;
   }
 
   private static String share(String name) {
@@ -696,8 +751,12 @@ public class OpenSharingEmbeddedTest extends BaseAuthCRUDTest {
 
   /** The names of the recipients a share is granted to, read as alice from its permissions. */
   private List<String> grantedTo(String permissionsPath) {
+    return grantedTo(alice, permissionsPath);
+  }
+
+  private List<String> grantedTo(String token, String permissionsPath) {
     List<String> recipients = new ArrayList<>();
-    expect(200, alice, HttpMethod.GET, permissionsPath, null)
+    expect(200, token, HttpMethod.GET, permissionsPath, null)
         .path("items")
         .forEach(item -> recipients.add(item.path("recipientName").asText()));
     return recipients;

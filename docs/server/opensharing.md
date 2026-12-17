@@ -84,6 +84,11 @@ An owner can't give a share or recipient away, but the metastore owner can trans
 user with `ownerId`, the id of an enabled Unity Catalog user. When the owner of a share or recipient
 is deleted, nobody can change or delete it until the metastore owner transfers it to another user.
 
+With `server.authorization.provider=opa`, the policy decides these privileges, and who owns a share
+or recipient as Unity Catalog checks it. OpenSharing still goes by the owner it recorded when the
+share or recipient was created or last transferred. A user whom only the policy makes an owner can
+read it, and is refused with a 403 when changing or deleting it, or granting the share.
+
 ## Storage credentials
 
 Recipients can't read shared tables yet. When they can, OpenSharing reads them through Unity
