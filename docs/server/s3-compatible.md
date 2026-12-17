@@ -208,7 +208,8 @@ has one, and otherwise uses the key pair, even in `endpoint-only` mode, where cl
 
 # Kubernetes
 
-With the [Helm chart](helm.md), the encryption key is passed to the server from a Kubernetes Secret: see the
-chart's
+With the [Helm chart](helm.md), set `server.credentialEncryptionKeySecret.name` for the current key and
+`server.credentialEncryptionPreviousKeysSecret.name` for the previous keys during rotation. Each names a
+Kubernetes Secret. See the chart's
 [Storage credentials that need an encryption key](https://github.com/unitycatalog/unitycatalog/blob/main/helm/README.md#storage-credentials-that-need-an-encryption-key)
 section.
