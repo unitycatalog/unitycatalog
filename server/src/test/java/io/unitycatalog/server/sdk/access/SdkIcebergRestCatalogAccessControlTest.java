@@ -929,8 +929,19 @@ public class SdkIcebergRestCatalogAccessControlTest extends SdkAccessControlBase
 
     // As with UC REST createSchema, a location inside an existing table is refused, although the
     // external location holding it grants CREATE_MANAGED_STORAGE.
+    // principal-1 owns CAT and SCHEMA; the metastore admin can't create tables in them.
+    grantPermissions(
+        PRINCIPAL_1,
+        SecurableType.EXTERNAL_LOCATION,
+        "namespace_storage",
+        Privileges.CREATE_EXTERNAL_TABLE);
     String tableLocation = location + "/ext_table";
-    createExternalTable(new TablesApi(adminApiClient), CAT, SCHEMA, "ext_table", tableLocation);
+    createExternalTable(
+        new TablesApi(TestUtils.createApiClient(createTestUserServerConfig(PRINCIPAL_1))),
+        CAT,
+        SCHEMA,
+        "ext_table",
+        tableLocation);
     assertDenied(() -> p1.createNamespace(CAT, namespaceAt("ns_in_table", tableLocation)));
   }
 
