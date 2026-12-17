@@ -69,11 +69,13 @@ another instance holds those rows' locks through three attempts, it logs a warni
 readable with the previous key, and re-encrypts them at a later start.
 
 Every instance must run a server version with `server.credential-encryption-previous-keys` before the rotation
-starts: an older version has a single key, so it cannot read secrets stored with the new one. To roll back to an
-older version after step 3, give it the new key as `UC_SERVER_CREDENTIAL_ENCRYPTION_KEY`. The Helm chart does not
-yet pass `UC_SERVER_CREDENTIAL_ENCRYPTION_PREVIOUS_KEYS`, so a chart deployment cannot follow these steps as
-written. Keep every previous key that a stored secret may still use: the commands below add to the list rather
-than replace it. To rotate:
+starts: an older version has a single key, so it cannot read secrets stored with the new one. After step 3, roll
+back to an older version only once step 5 has passed, and give it the new key as
+`UC_SERVER_CREDENTIAL_ENCRYPTION_KEY`; until then a secret may still be stored with the old key, which it cannot
+read. If step 5 does not pass, keep this version and its previous keys. The Helm chart does not yet pass
+`UC_SERVER_CREDENTIAL_ENCRYPTION_PREVIOUS_KEYS`, so a chart deployment cannot follow these steps as written. Keep
+every previous key that a stored secret may still use: the commands below add to the list rather than replace it.
+To rotate:
 
 1. Generate a new key: `(umask 077; openssl rand -base64 32 > uc-credential-encryption.new.key)`.
 2. If more than one server instance shares the database, first add the new key to the previous keys on every
@@ -94,9 +96,12 @@ than replace it. To rotate:
    cannot read them until it restarts too.
 4. Once no instance runs with the old key as its current key, restart any one instance again with the same two
    variables. An instance still on the old key may have stored a secret with it during the rollout; this restart
-   re-encrypts it. If it logs that it could not lock the stored values, restart it again.
+   re-encrypts it, and logs `Re-encrypted the stored secrets of <n> storage credentials` when there were any. If it
+   logs `Could not lock the stored credential values to re-encrypt them after 3 attempts`, restart it again; go on
+   only after a restart without that warning.
 5. Remove the old key, and the new key added in step 2, from `UC_SERVER_CREDENTIAL_ENCRYPTION_PREVIOUS_KEYS`,
-   restart every instance, and check that none logs an unreadable secret.
+   restart every instance, and check that none logs `Cannot read the stored secret of storage credential '<name>'`.
+   If one does, a secret still needs a previous key: put the previous keys back, restart, and repeat step 4.
 6. Make the new key the one the next rotation starts from. Archive the old key under a name of its own, and keep it
    as long as any database backup taken before step 5 is kept, since such a backup holds secrets encrypted with it:
 
