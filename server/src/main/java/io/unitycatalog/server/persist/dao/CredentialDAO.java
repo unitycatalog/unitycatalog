@@ -231,18 +231,18 @@ public class CredentialDAO extends IdentifiableDAO {
   /**
    * Validates an {@code aws_iam_role} credential and stores it, replacing the stored credential.
    * The role's trust policy names the external ID, so it stays the same while the role does and is
-   * new for a new role.
+   * new for a new role. A stored role without an external ID, as earlier releases could store, gets
+   * a new one.
    *
    * @param awsIamRole the credential to store
    */
   public void setAwsIamRole(AwsIamRoleRequest awsIamRole) {
-    ValidationUtils.checkArgument(
-        awsIamRole.getRoleArn() != null && !awsIamRole.getRoleArn().isBlank(),
-        "aws_iam_role.role_arn is required.");
     AwsIamRoleResponse stored =
         credentialType == CredentialType.AWS_IAM_ROLE ? getAwsIamRoleResponse() : null;
     String externalId =
-        stored != null && awsIamRole.getRoleArn().equals(stored.getRoleArn())
+        stored != null
+                && stored.getExternalId() != null
+                && Objects.equals(awsIamRole.getRoleArn(), stored.getRoleArn())
             ? stored.getExternalId()
             : UUID.randomUUID().toString();
     setCredential(

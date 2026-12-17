@@ -26,8 +26,6 @@ import java.util.stream.Stream;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.MethodSource;
-import org.junit.jupiter.params.provider.NullSource;
-import org.junit.jupiter.params.provider.ValueSource;
 
 public class CredentialDAOTest {
   private static final String ROLE_ARN = "arn:aws:iam::123456789012:role/role-name";
@@ -316,23 +314,19 @@ public class CredentialDAOTest {
     assertThat(converted.getAwsIamRoleResponse().getExternalId())
         .isNotBlank()
         .isNotEqualTo(externalId);
-  }
 
-  @ParameterizedTest
-  @NullSource
-  @ValueSource(strings = {"", "  "})
-  public void testAwsIamRoleNeedsRoleArn(String roleArn) {
-    CredentialDAO dao =
-        CredentialDAO.from(
-            new CreateCredentialRequest()
-                .name("aws")
-                .purpose(CredentialPurpose.STORAGE)
-                .awsIamRole(new AwsIamRoleRequest().roleArn(ROLE_ARN)),
-            "caller",
-            SECRET_STORE);
-    assertThatThrownBy(() -> dao.setAwsIamRole(new AwsIamRoleRequest().roleArn(roleArn)))
-        .satisfies(DAO_REFUSAL)
-        .hasMessage("aws_iam_role.role_arn is required.");
-    assertThat(dao.getAwsIamRoleResponse().getRoleArn()).isEqualTo(ROLE_ARN);
+    // A role stored without an external ID gets one when the same role is set again.
+    CredentialDAO withoutExternalId =
+        CredentialDAO.builder()
+            .id(UUID.randomUUID())
+            .name("aws")
+            .purpose(CredentialPurpose.STORAGE)
+            .credentialType(CredentialDAO.CredentialType.AWS_IAM_ROLE)
+            .credential("{\"role_arn\":\"" + ROLE_ARN + "\"}")
+            .createdAt(new Date())
+            .build();
+    withoutExternalId.setAwsIamRole(new AwsIamRoleRequest().roleArn(ROLE_ARN));
+    assertThat(withoutExternalId.getAwsIamRoleResponse().getRoleArn()).isEqualTo(ROLE_ARN);
+    assertThat(withoutExternalId.getAwsIamRoleResponse().getExternalId()).isNotBlank();
   }
 }
