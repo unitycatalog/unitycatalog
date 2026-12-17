@@ -189,8 +189,10 @@ def self_killing_function():
     os.kill(os.getpid(), signal.SIGKILL)
 
 
-def generator_returning_function():
-    return (i for i in range(1))
+def lock_returning_function():
+    import threading
+
+    return threading.Lock()
 
 
 @pytest.mark.parametrize(
@@ -405,10 +407,10 @@ def test_result_keeps_its_python_type(expression, expected):
 
 
 def test_unpicklable_result_is_reported_as_an_error():
-    src = inspect.getsource(generator_returning_function)
+    src = inspect.getsource(lock_returning_function)
     succeeded, result = run_in_sandbox_subprocess(src, {})
     assert not succeeded
-    assert "cannot pickle 'generator' object" in result
+    assert "cannot pickle '_thread.lock' object" in result
 
 
 def _run_and_report_temporary_files(monkeypatch, tmp_path_factory, seconds, timeout):
