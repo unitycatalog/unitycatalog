@@ -158,28 +158,41 @@ public class SdkFunctionCRUDTest extends BaseFunctionCRUDTest {
   @Test
   public void testRoutineDependenciesAreRejected() throws ApiException {
     createCommonResources();
-    DependencyList dependencies =
-        new DependencyList()
-            .dependencies(
-                List.of(
-                    new Dependency()
-                        .table(new TableDependency().tableFullName(TestUtils.TABLE_FULL_NAME))));
+    Dependency dependency =
+        new Dependency().table(new TableDependency().tableFullName(TestUtils.TABLE_FULL_NAME));
     assertApiException(
-        () -> createFunction(function("fn_deps").routineDependencies(dependencies)),
+        () ->
+            createFunction(
+                function("fn_deps")
+                    .routineDependencies(new DependencyList().dependencies(List.of(dependency)))),
         ErrorCode.INVALID_ARGUMENT,
-        "Function routine_dependencies are not supported yet, but the request has 1.");
+        "Function routine_dependencies are not supported yet, but the request lists 1 "
+            + "dependency.");
     assertApiException(
         () -> functionOperations.getFunction(CATALOG_NAME + "." + SCHEMA_NAME + ".fn_deps"),
         ErrorCode.NOT_FOUND,
         "Function not found");
+    assertApiException(
+        () ->
+            createFunction(
+                function("fn_deps")
+                    .routineDependencies(
+                        new DependencyList().dependencies(List.of(dependency, dependency)))),
+        ErrorCode.INVALID_ARGUMENT,
+        "Function routine_dependencies are not supported yet, but the request lists 2 "
+            + "dependencies.");
 
-    // An empty list asks for nothing to be stored.
+    // An empty list, or an object without one, asks for nothing to be stored.
     assertThat(
             createFunction(
                     function("fn_no_deps")
                         .routineDependencies(new DependencyList().dependencies(List.of())))
                 .getName())
         .isEqualTo("fn_no_deps");
+    assertThat(
+            createFunction(function("fn_empty_deps").routineDependencies(new DependencyList()))
+                .getName())
+        .isEqualTo("fn_empty_deps");
   }
 
   private long countPropertyRows(String entityId) {
