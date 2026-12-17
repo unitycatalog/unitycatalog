@@ -230,8 +230,9 @@ public class UnityAccessDecorator implements DecoratingHttpServiceFunction {
 
   /**
    * How a request is authorized. Subclasses implement {@link #beforeRequest}; {@link
-   * #runAfterRequest} is final because it must be the only place a response is split, so an action
-   * is never double-wrapped. It waits for headers only, to avoid buffering large LIST responses.
+   * #runAfterRequest} is final because it must be the only caller of {@link #checkResponse}, so an
+   * action is never double-wrapped. It waits for headers only, to avoid buffering large LIST
+   * responses.
    *
    * <p>On success it confirms {@code beforeRequest} actually ran, catching a PAYLOAD method whose
    * deferred callback never fired. This is a backstop only: the handler has already run, so its
@@ -280,13 +281,14 @@ public class UnityAccessDecorator implements DecoratingHttpServiceFunction {
 
     /**
      * Whether {@link #successCheck} has anything to check. Return false when it is a no-op, so the
-     * fast path can skip splitting the response.
+     * fast path can skip splitting the response. May run on the request event loop; must not block.
      */
     protected abstract boolean needsSuccessCheck();
 
     /**
      * Subclass-specific success check, run only after {@code beforeRequest} is confirmed to have
      * run, and only when {@link #needsSuccessCheck} is true. Throw a {@link BaseException} to deny.
+     * Runs on the request event loop; must not block.
      */
     protected abstract void successCheck();
 
@@ -314,6 +316,11 @@ public class UnityAccessDecorator implements DecoratingHttpServiceFunction {
     }
   }
 
+  /**
+   * Splits {@code response} on {@code eventLoop}, subscribing there, and runs {@code verify} on the
+   * loop once the headers arrive, only for a 2xx status. {@code verify} must not block. A {@link
+   * RuntimeException} from it aborts the body and fails the response. Package-private for tests.
+   */
   static HttpResponse checkResponse(
       HttpResponse response, EventExecutor eventLoop, Runnable verify) {
     // Subscribe on the loop: RecoverableStreamMessage drops onSubscribe if onError comes first.
