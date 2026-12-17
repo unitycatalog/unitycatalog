@@ -118,7 +118,10 @@ it: they last the vendor's default, and carry their expiration.
 
 Recipients can read a table only where Unity Catalog vends temporary credentials, which expire, for
 its storage. A table on a local `file:` path, or on storage that is served with static keys, can be
-put in a share and is listed, but the requests that read it fail.
+put in a share and is listed, but the requests that read it fail. The same goes for a table on
+[S3-compatible storage](s3-compatible.md), even when its credentials are temporary. Those
+credentials come with settings of the external location, such as its endpoint, and OpenSharing
+can't pass such settings on to a recipient yet.
 
 ## Database
 

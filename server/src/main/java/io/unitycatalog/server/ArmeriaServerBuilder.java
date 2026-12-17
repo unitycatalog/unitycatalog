@@ -50,7 +50,10 @@ import io.unitycatalog.server.service.iceberg.IcebergObjectMapper;
 import io.unitycatalog.server.service.sharing.OpenSharingProviderService;
 import io.unitycatalog.server.utils.ServerProperties;
 import java.lang.reflect.ParameterizedType;
+import java.net.URLDecoder;
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
 import java.util.Objects;
 import java.util.function.Consumer;
@@ -63,10 +66,14 @@ import org.slf4j.LoggerFactory;
  * the {@link ServiceProtocol} and with it the base path, body mapper, and response converter. The
  * error dialect is not chosen here: the service supplies its own via {@link
  * RegisteredService#exceptionHandler()}. Those overloads funnel through the single private {@link
- * #register}, the only place this class registers an annotated service, so every route is wired the
- * same way, including the PAYLOAD-source gate in front of body binding. {@link
- * #withSecurityDecorators} attaches caller-supplied access/auth decorators to the API path
+ * #register}, the only place this class registers an annotated service, so every route of these
+ * services is wired the same way, including the PAYLOAD-source gate in front of body binding.
+ * {@link #withSecurityDecorators} attaches caller-supplied access/auth decorators to the API path
  * prefixes, and {@link #build()} builds the server.
+ *
+ * <p>{@link #selfAuthenticated} is the one other way routes get here. Those routes authenticate
+ * their own callers and lie outside the API path prefixes, so they get neither the decorators nor
+ * the gate.
  *
  * <p>{@link UnityCatalogServer} bootstraps the collaborators (Hibernate, authorizer, repositories),
  * constructs the service handlers, and decides whether authorization is enabled; this class turns
@@ -127,8 +134,8 @@ public class ArmeriaServerBuilder {
   private final ObjectMapper deltaMapper;
   private final JacksonResponseConverterFunction deltaResponseConverter;
   private final JacksonResponseConverterFunction openSharingResponseConverter;
-  // Path prefixes followed by a credential, which the request log leaves out.
-  private final List<String> credentialPathPrefixes = new ArrayList<>();
+  // The segments of the path prefixes followed by a credential, which the request log leaves out.
+  private final List<List<String>> credentialPaths = new ArrayList<>();
 
   ArmeriaServerBuilder(
       int port,
@@ -239,7 +246,8 @@ public class ArmeriaServerBuilder {
    * credential, such as the code of an OpenSharing activation link.
    */
   ArmeriaServerBuilder credentialPath(String pathPrefix) {
-    credentialPathPrefixes.add(pathPrefix.endsWith("/") ? pathPrefix : pathPrefix + "/");
+    credentialPaths.add(
+        Arrays.stream(pathPrefix.split("/")).filter(segment -> !segment.isEmpty()).toList());
     return this;
   }
 
@@ -301,14 +309,57 @@ public class ArmeriaServerBuilder {
     return this;
   }
 
-  /** The request's path, without the credential that follows a {@link #credentialPath} prefix. */
+  /**
+   * The request's path, without the credential that follows a {@link #credentialPath} prefix. The
+   * prefix also counts when it is written another way: in another case, percent-encoded, or with
+   * empty or {@code .} segments. Such a request may find no route, and its credential is then still
+   * valid.
+   */
   private String loggedPath(String path) {
-    for (String prefix : credentialPathPrefixes) {
-      if (path.startsWith(prefix)) {
-        return prefix + "<redacted>";
+    if (credentialPaths.isEmpty()) {
+      return path;
+    }
+    String decoded;
+    try {
+      decoded = URLDecoder.decode(path, StandardCharsets.UTF_8);
+    } catch (IllegalArgumentException e) {
+      decoded = path;
+    }
+    for (List<String> credentialPath : credentialPaths) {
+      int credential = segmentAfter(decoded, credentialPath);
+      if (credential >= 0) {
+        return decoded.substring(0, credential) + "<redacted>";
       }
     }
     return path;
+  }
+
+  /**
+   * Where the segment that follows {@code prefix} starts in {@code path}, or -1 when the path
+   * doesn't begin with the prefix's segments or ends with them. Case, and empty and {@code .}
+   * segments, make no difference.
+   */
+  private static int segmentAfter(String path, List<String> prefix) {
+    int matched = 0;
+    int start = 0;
+    while (start < path.length()) {
+      int end = path.indexOf('/', start);
+      if (end < 0) {
+        end = path.length();
+      }
+      String segment = path.substring(start, end);
+      if (!segment.isEmpty() && !segment.equals(".")) {
+        if (matched == prefix.size()) {
+          return start;
+        }
+        if (!segment.equalsIgnoreCase(prefix.get(matched))) {
+          return -1;
+        }
+        matched++;
+      }
+      start = end + 1;
+    }
+    return -1;
   }
 
   /** Adds the dedicated observability listener, isolated from the API virtual host. */
@@ -432,9 +483,10 @@ public class ArmeriaServerBuilder {
    * The single registration point behind every {@code annotate} overload, and the only place this
    * class calls {@code annotatedService}. It selects the protocol-specific body and response
    * converters and registers the service at {@code basePath + relativePath} ({@code ""} mounts at
-   * the base path root). Because this is the sole registration path and every arm gets its body
-   * converter from {@link #bodyConverter}, no annotated service can reach the server ungated while
-   * authorization is enabled.
+   * the base path root). Because this is the sole registration path of the services UC authorizes,
+   * and every arm gets its body converter from {@link #bodyConverter}, none of them can reach the
+   * server ungated while authorization is enabled. Routes added with {@link #selfAuthenticated}
+   * don't come through here, and check their callers themselves.
    *
    * <p>The per-protocol converter selection is a switch expression with no default, so it is
    * checked for exhaustiveness: adding a {@link ServiceProtocol} constant without a corresponding

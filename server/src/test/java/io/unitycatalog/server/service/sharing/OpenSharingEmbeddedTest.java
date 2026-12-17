@@ -797,6 +797,29 @@ public class OpenSharingEmbeddedTest extends BaseAuthCRUDTest {
         URI.create(aliceSharesOrdersWithAcme().path("activationUrl").asText()).getPath();
     String code = activation.substring(activation.lastIndexOf('/') + 1);
 
+    // A link written another way finds no route, so its code is still unused. The request log
+    // leaves the code out of such a request too.
+    Map<String, String> misspelled =
+        Map.of(
+            PROTOCOL + "/ACTIVATIONS/" + code,
+            PROTOCOL + "/ACTIVATIONS/<redacted>",
+            PROTOCOL.toUpperCase(Locale.ROOT) + "/Activations/" + code,
+            PROTOCOL.toUpperCase(Locale.ROOT) + "/Activations/<redacted>",
+            PROTOCOL + "/./activations/" + code,
+            PROTOCOL + "/./activations/<redacted>",
+            PROTOCOL + "/activations%2F" + code,
+            PROTOCOL + "/activations/<redacted>");
+    misspelled.forEach(
+        (path, loggedPath) -> {
+          List<String> logged =
+              requestLog(
+                  () ->
+                      assertThat(call(null, HttpMethod.GET, path, null).status().code())
+                          .as(path)
+                          .isEqualTo(404));
+          assertThat(logged).containsExactly("GET " + loggedPath);
+        });
+
     // Whoever has the code gets the recipient's token, so UC's request log records the request
     // without it.
     List<String> logged = requestLog(() -> expect(200, null, HttpMethod.GET, activation, null));
