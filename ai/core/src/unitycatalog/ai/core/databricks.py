@@ -5,7 +5,7 @@ import time
 from dataclasses import dataclass
 from decimal import Decimal
 from io import StringIO
-from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Union
+from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Set, Union
 
 from typing_extensions import override
 
@@ -1035,6 +1035,16 @@ class ParameterizedStatement:
     parameters: List["StatementParameterListItem"]
 
 
+def _unused_param_name(name: str, taken: Set[str]) -> str:
+    """Returns `name`, or `name` with the first `_<n>` suffix not in `taken`, and adds it to `taken`."""
+    candidate, n = name, 0
+    while candidate in taken:
+        n += 1
+        candidate = f"{name}_{n}"
+    taken.add(candidate)
+    return candidate
+
+
 def get_execute_function_sql_stmt(
     function: "FunctionInfo", parameters: Dict[str, Any]
 ) -> ParameterizedStatement:
@@ -1043,10 +1053,15 @@ def get_execute_function_sql_stmt(
 
     parts: List[str] = []
     output_params: List[StatementParameterListItem] = []
+    # Markers the statement adds must not reuse the name of a function parameter.
+    taken_names = {
+        p.name for p in (function.input_params and function.input_params.parameters) or []
+    }
     if is_scalar(function):
-        parts.append("SELECT IDENTIFIER(:function_name)(")
+        function_name_marker = _unused_param_name("function_name", taken_names)
+        parts.append(f"SELECT IDENTIFIER(:{function_name_marker})(")
         output_params.append(
-            StatementParameterListItem(name="function_name", value=function.full_name)
+            StatementParameterListItem(name=function_name_marker, value=function.full_name)
         )
     else:
         parts.append(f"SELECT * FROM {function.full_name}(")
@@ -1068,14 +1083,13 @@ def get_execute_function_sql_stmt(
                     ColumnTypeName.STRUCT,
                 ):
                     json_value_str = json.dumps(encode_nested_bytes(param_value))
-                    arg_clause += f"from_json(:{param_info.name}, :{param_info.name}_type)"
+                    type_marker = _unused_param_name(f"{param_info.name}_type", taken_names)
+                    arg_clause += f"from_json(:{param_info.name}, :{type_marker})"
                     output_params.append(
                         StatementParameterListItem(name=param_info.name, value=json_value_str)
                     )
                     output_params.append(
-                        StatementParameterListItem(
-                            name=f"{param_info.name}_type", value=param_info.type_text
-                        )
+                        StatementParameterListItem(name=type_marker, value=param_info.type_text)
                     )
                 elif param_info.type_name == ColumnTypeName.BINARY:
                     if isinstance(param_value, bytes):
