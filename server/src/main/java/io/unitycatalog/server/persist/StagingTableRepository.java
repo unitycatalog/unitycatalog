@@ -3,9 +3,11 @@ package io.unitycatalog.server.persist;
 import io.unitycatalog.server.exception.BaseException;
 import io.unitycatalog.server.exception.ErrorCode;
 import io.unitycatalog.server.model.CreateStagingTable;
+import io.unitycatalog.server.model.SecurableType;
 import io.unitycatalog.server.model.StagingTableInfo;
 import io.unitycatalog.server.persist.dao.StagingTableDAO;
 import io.unitycatalog.server.persist.dao.TableInfoDAO;
+import io.unitycatalog.server.persist.model.DeletedResource;
 import io.unitycatalog.server.persist.utils.ExternalLocationUtils;
 import io.unitycatalog.server.persist.utils.RepositoryUtils;
 import io.unitycatalog.server.persist.utils.TransactionManager;
@@ -16,7 +18,9 @@ import io.unitycatalog.server.utils.NormalizedURL;
 import io.unitycatalog.server.utils.ServerProperties;
 import io.unitycatalog.server.utils.ValidationUtils;
 import java.sql.Connection;
+import java.util.ArrayList;
 import java.util.Date;
+import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.UUID;
@@ -209,7 +213,8 @@ public class StagingTableRepository {
    * location the caller does not own (e.g. a fabricated {@code __unitystorage} path) is rejected
    * before a storage write happens. Committed-state and the authoritative ownership check are left
    * to {@link #commitStagingTable} in the create transaction, so a replay of an
-   * already-materialized create still surfaces as the usual create conflict.
+   * already-materialized create still surfaces as the usual create conflict. That method also
+   * repeats the staged-for check, against the schema the table is created in.
    *
    * @param catalogName the catalog of the table being created
    * @param schemaName the schema of the table being created
@@ -217,6 +222,8 @@ public class StagingTableRepository {
    * @param storageLocation the normalized storage location URL of the staging table
    * @return StagingTableDAO the owned staging table, as a detached read-only snapshot (its own
    *     transaction has closed; safe to read, not attached for writes)
+   * @throws BaseException with ErrorCode.CATALOG_NOT_FOUND or ErrorCode.SCHEMA_NOT_FOUND if the
+   *     catalog or schema of the table being created does not exist
    * @throws BaseException with ErrorCode.TABLE_NOT_FOUND if no staging table exists there
    * @throws BaseException with ErrorCode.PERMISSION_DENIED if the caller is not the owner
    * @throws BaseException with ErrorCode.INVALID_ARGUMENT if the staging table was created for a
@@ -272,10 +279,15 @@ public class StagingTableRepository {
     return stagingTableDAO;
   }
 
+  /**
+   * Rejects a staging table that was created for another table. The match is exact and
+   * case-sensitive, unlike name lookups that follow the database collation. Comparing the schema id
+   * also covers the catalog, and a schema re-created under the same name, which gets a new id.
+   */
   private static void requireStagedFor(
       StagingTableDAO stagingTableDAO, UUID schemaId, String tableName) {
-    if (!stagingTableDAO.getSchemaId().equals(schemaId)
-        || !stagingTableDAO.getName().equals(tableName)) {
+    if (!Objects.equals(stagingTableDAO.getSchemaId(), schemaId)
+        || !Objects.equals(stagingTableDAO.getName(), tableName)) {
       throw new BaseException(
           ErrorCode.INVALID_ARGUMENT,
           "Staging table at "
@@ -283,6 +295,53 @@ public class StagingTableRepository {
               + " was created for a different catalog, schema or table name. Create the managed"
               + " table with the catalog, schema and name used to stage it.");
     }
+  }
+
+  /**
+   * Deletes the staging tables of a schema in the schema delete transaction. An uncommitted staging
+   * table's location gets a storage cleanup task, since the client may have written files there,
+   * and its id is returned so its grants are removed. A committed staging table only loses its row;
+   * its table (same id) is handled by whichever schema contains it.
+   *
+   * @param session the Hibernate session of the schema delete
+   * @param schemaId the id of the schema being deleted
+   * @return the uncommitted staging tables, as tables of the schema
+   */
+  List<DeletedResource> deleteStagingTables(Session session, UUID schemaId) {
+    List<DeletedResource> deleted = new ArrayList<>();
+    // schema_id has no index, so the rows are found without a lock and then locked by id, in id
+    // order.
+    List<UUID> ids =
+        session
+            .createSelectionQuery(
+                "SELECT id FROM StagingTableDAO WHERE schemaId = :schemaId ORDER BY id", UUID.class)
+            .setParameter("schemaId", schemaId)
+            .list();
+    for (UUID id : ids) {
+      // The schema lock, which createTable also takes before committing, orders this delete with
+      // a commit. The row lock and the stageCommitted re-check are a backstop for a commit path
+      // that skips the schema lock: a committed row keeps its grants and files.
+      StagingTableDAO stagingTableDAO =
+          RepositoryUtils.getForUpdate(session, StagingTableDAO.class, id);
+      if (stagingTableDAO == null) {
+        continue;
+      }
+      if (!stagingTableDAO.isStageCommitted()) {
+        repositories
+            .getStorageCleanupTaskRepository()
+            .create(
+                session,
+                ManagedResourceType.STAGING_TABLE,
+                stagingTableDAO.getId(),
+                stagingTableDAO.getName(),
+                stagingTableDAO.getStagingLocation());
+        deleted.add(
+            new DeletedResource(
+                SecurableType.TABLE, stagingTableDAO.getId().toString(), schemaId.toString()));
+      }
+      session.remove(stagingTableDAO);
+    }
+    return deleted;
   }
 
   /**
