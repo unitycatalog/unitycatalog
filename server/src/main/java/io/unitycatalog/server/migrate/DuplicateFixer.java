@@ -53,11 +53,14 @@ final class DuplicateFixer {
 
   private record Group(Target target, List<Row> rows) {}
 
-  /** Walks the groups of {@code targets}; returns how many groups it left unfixed. */
-  int run(List<Target> targets) {
+  /**
+   * Walks the groups of the {@code walk} keys; returns how many groups it left unfixed. A new value
+   * is checked against every key of {@code pending}, not only the keys that are broken.
+   */
+  int run(List<Target> walk, List<Target> pending) {
     List<Group> groups = new ArrayList<>();
     try (Connection connection = dataSource.getConnection()) {
-      for (Target target : targets) {
+      for (Target target : walk) {
         groups.addAll(groupsOf(connection, target));
       }
       int skipped = 0;
@@ -67,7 +70,7 @@ final class DuplicateFixer {
           // An earlier key's renames may have fixed this group, or changed its rows.
           group = current(connection, group);
         }
-        if (group != null && !fixGroup(connection, group, i + 1, groups.size(), targets)) {
+        if (group != null && !fixGroup(connection, group, i + 1, groups.size(), pending)) {
           skipped++;
         }
       }
@@ -413,7 +416,7 @@ final class DuplicateFixer {
   private static final Pattern HEX = Pattern.compile("[0-9a-fA-F-]+");
 
   /** MySQL returns binary ids as bytes. */
-  private static String show(Object value) {
+  static String show(Object value) {
     return value instanceof byte[] bytes ? HexFormat.of().formatHex(bytes) : String.valueOf(value);
   }
 

@@ -974,9 +974,36 @@ public final class SchemaMigrator implements AutoCloseable {
           .append(" would leave existing rows that break a unique key\n")
           .append(
               style.table(
-                  List.of("unique key", "duplicate groups", "rows involved"), rows, List.of(1, 2)));
+                  List.of("unique key", "duplicate groups", "rows involved"), rows, List.of(1, 2)))
+          .append(examples(found, step));
     }
     return message + "  Fix: stop all servers, then run bin/start-uc-server --fix-duplicates";
+  }
+
+  /**
+   * The first groups of each key of {@code step}, one line per group: the key's fix column and the
+   * ids of its rows, so that an operator can rename them with the previous release's API.
+   */
+  private static String examples(List<UniqueKeys.Duplicates> found, String step) {
+    StringBuilder lines = new StringBuilder();
+    for (UniqueKeys.Duplicates d : found) {
+      if (!d.target().step().equals(step)) {
+        continue;
+      }
+      lines.append("  ").append(d.target().key().label()).append(", first groups:\n");
+      for (List<UniqueKeys.Row> group : d.examples()) {
+        lines.append("    ").append(d.target().key().fix()).append(" ");
+        lines.append(
+            group.stream()
+                .map(row -> row.fixValue() + " (id " + DuplicateFixer.show(row.id()) + ")")
+                .collect(Collectors.joining(", ")));
+        lines.append("\n");
+      }
+      if (d.groups() > d.examples().size()) {
+        lines.append("    and ").append(d.groups() - d.examples().size()).append(" more groups\n");
+      }
+    }
+    return lines.toString();
   }
 
   /**
@@ -1018,7 +1045,7 @@ public final class SchemaMigrator implements AutoCloseable {
         out.println(style.ok() + " No unique key of the pending steps is broken by existing rows.");
         return 0;
       }
-      new DuplicateFixer(dataSource, kind, in, out, style).run(broken);
+      new DuplicateFixer(dataSource, kind, in, out, style).run(broken, targets);
       long left = duplicates(targets).stream().mapToLong(UniqueKeys.Duplicates::groups).sum();
       out.println();
       out.println();

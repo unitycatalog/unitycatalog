@@ -86,6 +86,10 @@ final class TestServer implements AutoCloseable {
       properties.setProperty(Property.EXTERNAL_LOCAL_ROOTS.getKey(), storageRoot.toString());
       properties.setProperty(
           Property.OPENSHARING_ENABLED.getKey(), String.valueOf(openSharingEnabled));
+      if (openSharingEnabled) {
+        properties.setProperty(
+            Property.OPENSHARING_PUBLIC_URL.getKey(), "http://localhost:" + port);
+      }
       UnityCatalogServer server =
           UnityCatalogServer.builder()
               .port(port)

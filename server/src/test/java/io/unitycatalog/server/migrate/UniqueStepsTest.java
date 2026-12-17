@@ -234,6 +234,8 @@ class UniqueStepsTest {
             "Step V" + step + " would leave existing rows that break a unique key")
         .hasMessageContaining("| unique key")
         .hasMessageContaining("| " + key + " |                1 |             2 |")
+        .hasMessageContaining("  " + key + ", first groups:\n    " + column + " ")
+        .hasMessageContaining(" (id ")
         .hasMessageContaining(
             "Fix: stop all servers, then run bin/start-uc-server --fix-duplicates");
     assertThat(migrator.recordedVersion()).isEqualTo(before);
@@ -241,7 +243,7 @@ class UniqueStepsTest {
     assertThat(migrator.checkSchema(new PrintStream(checked, true, StandardCharsets.UTF_8)))
         .isOne();
     assertThat(checked.toString(StandardCharsets.UTF_8))
-        .contains("| V" + step + " ", "will run", "| " + key + " |");
+        .contains("| V" + step + " ", "will run", "| " + key + " |", key + ", first groups:");
     // On a terminal the same check draws box characters and colors.
     ByteArrayOutputStream drawn = new ByteArrayOutputStream();
     migrator.checkSchema(
@@ -401,6 +403,39 @@ class UniqueStepsTest {
 
     migrator.upgradeSchema();
     assertThat(migrator.state()).isEqualTo(SchemaMigrator.SchemaState.CURRENT);
+  }
+
+  /**
+   * V1009's second key starts clean, yet a value that would break it is refused: the fixer judges a
+   * new value against every pending key that covers the fix column, not only the broken ones.
+   */
+  @Test
+  void renameIsCheckedAgainstACleanPendingKey() throws SQLException {
+    DatabaseKind kind = DatabaseKind.of(db.dataSource());
+    SchemaMigrator migrator =
+        UpgradeTestUtils.withUniqueTestSteps(db.dataSource(), SchemaTrack.UNITY_CATALOG);
+    UpgradeTestUtils.migrateTo(db, migrator, "1008");
+    // Only (parent_id, label) is broken: X and x share parent 100. (label, name) is clean.
+    UpgradeTestUtils.execute(
+        db,
+        "INSERT INTO uc_unique_case (id, parent_id, name, label) VALUES (%s, %s, 'n', 'X'),"
+                .formatted(id(kind, 1), id(kind, 100))
+            + " (%s, %s, 'm', 'x'), (%s, %s, 'n', 'y'), (%s, %s, 'm', 'y')"
+                .formatted(
+                    id(kind, 2),
+                    id(kind, 100),
+                    id(kind, 3),
+                    id(kind, 200),
+                    id(kind, 4),
+                    id(kind, 300)));
+    ByteArrayOutputStream out = new ByteArrayOutputStream();
+
+    migrator.fixDuplicates(
+        new ByteArrayInputStream("1\ny\nfresh\n".getBytes(StandardCharsets.UTF_8)),
+        new PrintStream(out, true, StandardCharsets.UTF_8),
+        new ConsoleTable(false));
+
+    assertThat(out.toString(StandardCharsets.UTF_8)).contains("taken in key");
   }
 
   /** A comment with a line break and a long value stay one line in their cells, box intact. */
@@ -614,7 +649,7 @@ class UniqueStepsTest {
                     new java.io.BufferedReader(new java.io.StringReader("2\nx\ny\n")),
                     new PrintStream(out, true, StandardCharsets.UTF_8),
                     new ConsoleTable(false))
-                .run(List.of(own, other)))
+                .run(List.of(own, other), List.of(own, other)))
         .isZero();
 
     assertThat(out.toString(StandardCharsets.UTF_8))
@@ -684,7 +719,7 @@ class UniqueStepsTest {
                     new java.io.BufferedReader(new java.io.StringReader("s\n")),
                     new PrintStream(out, true, StandardCharsets.UTF_8),
                     new ConsoleTable(false))
-                .run(List.of(target)))
+                .run(List.of(target), List.of(target)))
         .isOne();
 
     assertThat(out.toString(StandardCharsets.UTF_8))
@@ -903,6 +938,41 @@ class UniqueStepsTest {
     public void fire(Connection connection, Object[] oldRow, Object[] newRow) {
       newRow[name] = newRow[name] + "x";
     }
+  }
+
+  /**
+   * The refusal lists at most 10 duplicate groups of a key and counts the rest, for a key the
+   * database groups (V1002) and one that is grouped in Java because it lower-cases (V1003).
+   */
+  @ParameterizedTest
+  @CsvSource({"1002,name", "1003,tag"})
+  void refusalListsTenGroupsAndCountsTheRest(String step, String column) {
+    DatabaseKind kind = DatabaseKind.of(db.dataSource());
+    SchemaMigrator migrator =
+        UpgradeTestUtils.withUniqueTestSteps(db.dataSource(), SchemaTrack.UNITY_CATALOG);
+    table = SchemaTrack.UNITY_CATALOG.tablePrefix() + "unique_test";
+    UpgradeTestUtils.migrateTo(
+        db, migrator, migrator.steps().get(migrator.steps().indexOf(step) - 1));
+    // 11 groups of two rows each, on top of the fixture's own.
+    for (int group = 0; group < 11; group++) {
+      for (int row = 0; row < 2; row++) {
+        UpgradeTestUtils.execute(
+            db,
+            "INSERT INTO %s (id, parent_id, name, tag) VALUES (%s, %s, '%s', '%s')"
+                .formatted(
+                    table,
+                    id(kind, 1000 + group * 2 + row),
+                    id(kind, 500 + group),
+                    column.equals("name") ? "dup" : "n" + row,
+                    column.equals("tag") ? (row == 0 ? "DUP" : "dup") : "t" + row));
+      }
+    }
+
+    String message =
+        org.assertj.core.api.Assertions.catchThrowable(migrator::upgradeSchema).getMessage();
+    assertThat(message.lines().filter(l -> l.startsWith("    " + column + " ")).count())
+        .isEqualTo(10);
+    assertThat(message).containsPattern("    and \\d+ more groups");
   }
 
   /** A UUID as the table's id column takes it: {@code binary(16)} on MySQL. */

@@ -226,6 +226,35 @@ public class AuthServiceTest extends BaseAuthCRUDTest {
   }
 
   @Test
+  public void testTokenVerificationFailureLeavesOutLibraryDetails() throws IOException {
+    createEnabledUser(ENABLED_USER_EMAIL);
+    String expired =
+        signedAccessToken(
+            ENABLED_USER_EMAIL,
+            Date.from(Instant.now().minus(Duration.ofHours(1))),
+            UUID.randomUUID().toString());
+    String valid =
+        signedAccessToken(
+            ENABLED_USER_EMAIL,
+            Date.from(Instant.now().plus(Duration.ofHours(1))),
+            UUID.randomUUID().toString());
+    String[] parts = valid.split("\\.");
+    String badSignature = parts[0] + "." + parts[1] + "." + new StringBuilder(parts[2]).reverse();
+
+    for (String token : Arrays.asList(expired, badSignature)) {
+      AggregatedHttpResponse response = exchangeToken(token);
+
+      assertThat(response.status()).isEqualTo(HttpStatus.UNAUTHORIZED);
+      assertThat(response.contentUtf8())
+          .doesNotContain("expired on")
+          .doesNotContain("SHA512withRSA");
+      JsonNode body = MAPPER.readTree(response.contentUtf8());
+      assertThat(body.get("error_code").asText()).isEqualTo("UNAUTHENTICATED");
+      assertThat(body.get("message").asText()).isEqualTo("Token verification failed");
+    }
+  }
+
+  @Test
   public void testRevocationDatabaseFailuresLeaveOutTheDatabaseMessage() throws IOException {
     createEnabledUser(ENABLED_USER_EMAIL);
     String accessToken =
