@@ -3,6 +3,8 @@ import datetime
 import decimal
 import json
 import re
+import sys
+import types
 from typing import Dict, List, Optional, Tuple, Union
 
 import pytest
@@ -13,9 +15,11 @@ from databricks.sdk.service.catalog import (
 )
 from pydantic import BaseModel, TypeAdapter, ValidationError
 
+from unitycatalog.ai.core.base import FunctionExecutionResult
 from unitycatalog.ai.core.paged_list import PagedList
 from unitycatalog.ai.core.utils.function_processing_utils import (
     FullFunctionName,
+    _execute_uc_function_with_retriever_tracing,
     generate_function_input_params_schema,
     param_info_to_pydantic_type,
     process_function_names,
@@ -1283,3 +1287,60 @@ def test_to_tool_call_parameters_encodes_nested_bytearray_and_rejects_cycles():
     circular.append(circular)
     with pytest.raises(ValueError, match="Circular reference detected"):
         to_tool_call_parameters({"x": circular})
+
+
+@pytest.fixture
+def traced_errors(monkeypatch):
+    """Installs a stand-in for mlflow whose `trace` records and re-raises errors, as mlflow does."""
+    errors = []
+
+    def trace(**_):
+        def decorator(fn):
+            def traced(*args, **kwargs):
+                try:
+                    return fn(*args, **kwargs)
+                except Exception as e:
+                    errors.append(e)
+                    raise
+
+            return traced
+
+        return decorator
+
+    mlflow = types.SimpleNamespace(trace=trace, get_current_active_span=lambda: None)
+    entities = types.SimpleNamespace(SpanType=types.SimpleNamespace(RETRIEVER="RETRIEVER"))
+    monkeypatch.setitem(sys.modules, "mlflow", mlflow)
+    monkeypatch.setitem(sys.modules, "mlflow.entities", entities)
+    return errors
+
+
+def test_retriever_tracing_raises_the_error_of_a_function_call_that_fails(traced_errors):
+    error = PermissionError("PERMISSION_DENIED: User does not have EXECUTE on c.s.search")
+
+    def execute(function_info, parameters, **kwargs):
+        raise error
+
+    function_info = FunctionInfo(full_name="c.s.search")
+    with pytest.raises(PermissionError) as exc_info:
+        _execute_uc_function_with_retriever_tracing(execute, function_info, {"query": "x"})
+
+    assert exc_info.value is error
+    assert traced_errors == [error]
+
+
+@pytest.mark.parametrize(
+    "result",
+    [
+        FunctionExecutionResult(error="function failed"),
+        FunctionExecutionResult(format="SCALAR", value="not a list of documents"),
+    ],
+)
+def test_retriever_tracing_returns_the_result_whose_tracing_fails(traced_errors, result):
+    function_info = FunctionInfo(full_name="c.s.search")
+
+    returned = _execute_uc_function_with_retriever_tracing(
+        lambda *args, **kwargs: result, function_info, {"query": "x"}
+    )
+
+    assert returned is result
+    assert len(traced_errors) == 1
