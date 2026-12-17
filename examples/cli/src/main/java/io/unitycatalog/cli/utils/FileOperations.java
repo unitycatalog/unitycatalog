@@ -73,38 +73,29 @@ public class FileOperations {
   }
 
   /**
-   * Converts a given input path or URI into a standardized URI string. This method ensures that
-   * local file paths are correctly formatted as file URIs and that URIs for different storage
-   * providers (e.g., S3, Azure, GCS) are handled appropriately.
+   * Converts a local path or a storage URI into a standardized URI string.
    *
-   * <p>If the input is a valid URI with a recognized scheme (e.g., "file", "s3", "abfs", etc.), the
-   * method returns a standardized version of the URI. If the input is not a valid URI, it treats
-   * the input as a local file path and converts it to a "file://" URI.
+   * <p>An absolute local path is converted to a {@code file://} URI first, so a path with spaces or
+   * other characters that are not valid in a URI works. Otherwise the input is parsed as a URI: a
+   * {@code file} URI is standardized, a supported cloud URI is returned unchanged, and any other
+   * scheme is rejected. A relative path is resolved against the working directory only if it is
+   * also a valid URI, so a relative path with spaces is rejected.
+   *
+   * <pre>
+   * "/tmp/sales data"          -> "file:///tmp/sales%20data"
+   * "file:/tmp/myfile"         -> "file:///tmp/myfile"
+   * "s3://my-bucket/my-file"   -> "s3://my-bucket/my-file"
+   * "gs://my-bucket/my-file"   -> "gs://my-bucket/my-file"
+   * "abfs://my-container@my-storage.dfs.core.windows.net/my-file"
+   *                            -> "abfs://my-container@my-storage.dfs.core.windows.net/my-file"
+   * "ftp://example.com/file"   -> CliException: "Unsupported URI scheme: ftp"
+   * </pre>
    *
    * @param inputPath the input path or URI to be standardized.
    * @return the standardized URI string.
-   * @throws CliException if the input path has an unsupported URI scheme.
-   *     <p>Examples of input and output:
-   *     <pre>
-   * // Local File System Example:
-   * "file:/tmp/myfile"         -> "file:///tmp/myfile"
-   *
-   * // AWS S3 Example:
-   * "s3://my-bucket/my-file"   -> "s3://my-bucket/my-file"
-   *
-   * // Azure Blob Storage Example:
-   * "abfs://my-container@my-storage.dfs.core.windows.net/my-file"
-   *                          -> "abfs://my-container@my-storage.dfs.core.windows.net/my-file"
-   *
-   * // Google Cloud Storage Example:
-   * "gs://my-bucket/my-file"   -> "gs://my-bucket/my-file"
-   *
-   * // Invalid Path Example (treated as a file path):
-   * "/local/path/to/file"      -> "file:///local/path/to/file"
-   *
-   * // Unsupported Scheme Example:
-   * "ftp://example.com/file"   -> Throws BaseException with message: "Unsupported URI scheme: ftp"
-   * </pre>
+   * @throws CliException if the input is neither a valid local path nor a valid URI, has an
+   *     unsupported scheme, or is a local location the server would reject: an encoded separator,
+   *     NUL or dot segment, {@code ..} above the root, a query, a fragment, or an opaque URI.
    */
   public static String toStandardizedURIString(String inputPath) {
     try {

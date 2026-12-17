@@ -173,7 +173,7 @@ public class DeltaKernelUtils {
    * escapes as literal path characters.
    *
    * @param location the location URI
-   * @return the decoded local path or the unchanged URI
+   * @return the Hadoop path for the local table, or the unchanged URI
    */
   static String decodeLocalFileUri(String location) {
     URI uri = URI.create(location);
@@ -241,7 +241,8 @@ public class DeltaKernelUtils {
   private static File[] logOnlyAtEncodedLocation(String location) {
     URI uri;
     try {
-      uri = URI.create(location);
+      // Normalized as Hadoop does before writing, so "missing/../x" checks x.
+      uri = URI.create(location).normalize();
     } catch (IllegalArgumentException e) {
       // The operation reports a location that does not parse.
       return null;

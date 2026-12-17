@@ -57,6 +57,7 @@ import java.net.URI;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -643,7 +644,7 @@ public class CliTableCreationTest extends BaseServerTest {
   }
 
   @ParameterizedTest
-  @ValueSource(strings = {"read", "write", "create"})
+  @ValueSource(strings = {"read", "write", "create", "create through .."})
   public void testOperationFailsWhenLogIsAtEncodedLocation(String operation)
       throws IOException, ApiException {
     Path tableDir = testDirectoryRoot.resolve("sales data");
@@ -666,13 +667,22 @@ public class CliTableCreationTest extends BaseServerTest {
         switch (operation) {
           case "read" -> () -> readTableRowCount(TABLE_FULL_NAME);
           case "write" -> () -> tableOperations.writeTable(TABLE_FULL_NAME);
-          default -> () -> tableOperations.execute(TableInfo.class, "create", createArgs);
+          case "create" -> () -> tableOperations.execute(TableInfo.class, "create", createArgs);
+          default -> {
+            // A location that reaches the same directory through a missing one.
+            List<String> args = new ArrayList<>(createArgs);
+            args.set(
+                args.indexOf(tableDir.toString()),
+                testDirectoryRoot.resolve("missing") + "/../" + tableDir.getFileName());
+            yield () -> tableOperations.execute(TableInfo.class, "create", args);
+          }
         };
     assertThatThrownBy(call)
         .isInstanceOf(CliException.class)
         .hasMessageContaining(tableDir.toString())
         .hasMessageContaining(encodedDir.toString())
-        .hasMessageContaining(operation.equals("create") ? "Cannot create" : "has no Delta log");
+        .hasMessageContaining(
+            operation.startsWith("create") ? "Cannot create" : "has no Delta log");
     assertThat(tableDir).doesNotExist();
     assertThat(encodedDir.resolve("_delta_log").resolve("00000000000000000001.json"))
         .doesNotExist();

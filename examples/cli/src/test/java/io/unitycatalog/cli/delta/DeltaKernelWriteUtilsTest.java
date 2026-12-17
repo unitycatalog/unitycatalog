@@ -131,7 +131,7 @@ public class DeltaKernelWriteUtilsTest {
     assertSampleRowsAtVersion("s3://test-bucket" + relocated, 1);
   }
 
-  /** S3 escapes name literal characters of the key, as on main; only file URIs are decoded. */
+  /** S3 escapes name literal characters of the key; only file URIs are decoded. */
   @ParameterizedTest
   @CsvSource({"orders%2F2026, orders/2026", "sales%20data, sales data", "100%25, 100%"})
   public void testS3PathEscapesStayLiteral(String name, String decoded) throws IOException {
