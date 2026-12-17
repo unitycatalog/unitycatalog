@@ -2286,7 +2286,7 @@ _DECIMAL_AMT_FIELD = {"name": "amt", "type": "decimal(10,2)", "nullable": False,
             {"day": EMPTY, "at": EMPTY, "s": "x"},
         ),
         ([("s", "string", ColumnTypeName.STRING, "'it''s'")], {"s": "it's"}),
-        # Known limitation: inside an ARRAY or MAP the doubled quote is still read as two strings.
+        # Known limitation: inside an ARRAY, MAP or STRUCT the doubled quote is still read as two strings.
         ([("ss", "array<string>", ColumnTypeName.ARRAY, "['it''s']")], {"ss": ["its"]}),
         (
             [("sm", "map<string,string>", ColumnTypeName.MAP, "{'k': 'it''s'}")],
