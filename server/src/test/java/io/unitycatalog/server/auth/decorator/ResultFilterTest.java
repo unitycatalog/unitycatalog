@@ -213,6 +213,57 @@ class ResultFilterTest {
         .containsExactly(allowedRecipient.toString());
   }
 
+  /** A get answers with a share or recipient only if it is the one the request was checked for. */
+  @Test
+  void getRefusesAShareOrRecipientOtherThanTheOneAuthorized() throws Exception {
+    UnityCatalogAuthorizer authorizer = mock(UnityCatalogAuthorizer.class);
+    UUID principal = UUID.randomUUID();
+    UUID shareId = UUID.randomUUID();
+    UUID recipientId = UUID.randomUUID();
+    when(authorizer.authorize(principal, SecurableType.SHARE, shareId, OWNER)).thenReturn(true);
+    when(authorizer.authorize(principal, SecurableType.RECIPIENT, recipientId, OWNER))
+        .thenReturn(true);
+    ResultFilter shares =
+        new ResultFilter(
+            new UnityAccessEvaluator(authorizer, true),
+            principal,
+            "#authorize(#principal, #share, OWNER)",
+            "",
+            Map.of(SecurableType.SHARE, shareId),
+            Map.of(),
+            mock(KeyMapper.class));
+    ResultFilter recipients =
+        new ResultFilter(
+            new UnityAccessEvaluator(authorizer, true),
+            principal,
+            "#authorize(#principal, #recipient, OWNER)",
+            "",
+            Map.of(SecurableType.RECIPIENT, recipientId),
+            Map.of(),
+            mock(KeyMapper.class));
+    ShareResponse share = share(shareId);
+    RecipientResponse recipient = recipient(recipientId);
+
+    assertThat(shares.filterResult(SecurableType.SHARE, share, null)).isSameAs(share);
+    assertThat(recipients.filterResult(SecurableType.RECIPIENT, recipient, null))
+        .isSameAs(recipient);
+    // One created under the name after the check has an id of its own.
+    assertThatThrownBy(
+            () -> shares.filterResult(SecurableType.SHARE, share(UUID.randomUUID()), null))
+        .isInstanceOfSatisfying(
+            BaseException.class,
+            exception ->
+                assertThat(exception.getErrorCode()).isEqualTo(ErrorCode.PERMISSION_DENIED));
+    assertThatThrownBy(
+            () ->
+                recipients.filterResult(
+                    SecurableType.RECIPIENT, recipient(UUID.randomUUID()), null))
+        .isInstanceOfSatisfying(
+            BaseException.class,
+            exception ->
+                assertThat(exception.getErrorCode()).isEqualTo(ErrorCode.PERMISSION_DENIED));
+  }
+
   private static ResultFilter listFilter(
       UnityCatalogAuthorizer authorizer, UUID principal, String expression) throws Exception {
     return new ResultFilter(
