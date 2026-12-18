@@ -438,6 +438,8 @@ jobs:
           printf '#!/bin/sh\n' > "$dir/bin/apk"
           printf '#!/bin/sh\necho token\n' > "$dir/bin/jwt"
           cp "$dir/bin/jwt" "$dir/bin/uuidgen"
+          # The stubbed jwt ignores the key, so openssl doesn't need to convert it.
+          cp "$dir/bin/apk" "$dir/bin/openssl"
           chmod +x "$dir/bin/"*
           # SCIM compares emails ignoring case, so the filter does too. The lookup misses raced@, as when another
           # client creates it after the lookup.
@@ -460,9 +462,11 @@ jobs:
                   length = int(self.headers.get("Content-Length", 0))
                   body = json.loads(self.rfile.read(length)) if length else None
                   query = parse_qs(url.query)
-                  log.write(json.dumps({"method": self.command, "path": url.path, "query": query, "body": body}) + "\n")
+                  auth = self.headers.get("Authorization")
+                  log.write(json.dumps({"method": self.command, "path": url.path, "query": query, "body": body,
+                                        "auth": auth}) + "\n")
                   log.flush()
-                  if self.headers.get("Authorization") != "Bearer token":
+                  if auth != "Bearer token" and not re.fullmatch(r"Bearer [\w-]+\.[\w-]+\.[\w-]+", auth or ""):
                       return self.reply(401, {"detail": "no token"})
                   if (self.command, url.path) == ("GET", "/api/2.1/unity-catalog/metastore_summary"):
                       return self.reply(200, {"metastore_id": "m"})
@@ -521,7 +525,8 @@ jobs:
             timeout 300 docker run --rm --network host -v "$dir:$dir" -v "$dir/key:$(mount jwt-key-volume)" \
               -v "$dir/scripts:$(mount create-users)" "${env[@]}" --env SERVER_URL="http://127.0.0.1:$port" \
               "$(yq "$container | .image" "$dir/job.yaml")" /bin/sh -c \
-              'apk add --no-cache curl jq > /dev/null && PATH="$1:$PATH" && shift && exec "$@"' sh "$dir/bin" "${command[@]}"
+              'apk add --no-cache curl jq > /dev/null && PATH="$1:$PATH" && shift && exec "$@"' sh "${2:-$dir/bin}" \
+              "${command[@]}"
           }
           cat > "$dir/users.yaml" <<'YAML'
           auth:
@@ -561,6 +566,57 @@ jobs:
           GET|lookupfail@example.com|lookup failed
           POST|fail@example.com|create failed
           CASES
+          # With the real jwt-cli, a PKCS #8 DER key and PKCS #1 or PKCS #8 PEM keys, also as private_key.der and
+          # after a certificate or EC parameters, sign a token that verifies against the key, and private_key.pem wins
+          # over private_key.der.
+          mkdir "$dir/no-stubs"
+          openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048 -out "$dir/pkcs8.pem"
+          openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048 -out "$dir/other.pem"
+          openssl rsa -in "$dir/pkcs8.pem" -traditional -out "$dir/pkcs1.pem"
+          openssl pkcs8 -topk8 -nocrypt -in "$dir/pkcs8.pem" -outform DER -out "$dir/pkcs8.der"
+          openssl pkcs8 -topk8 -nocrypt -in "$dir/other.pem" -outform DER -out "$dir/other.der"
+          openssl pkey -in "$dir/pkcs8.pem" -pubout -out "$dir/public.pem"
+          openssl req -x509 -key "$dir/pkcs8.pem" -subj /CN=uc -days 1 -out "$dir/cert.pem"
+          openssl ecparam -name prime256v1 -out "$dir/ecparams.pem"
+          cat "$dir/cert.pem" "$dir/pkcs8.pem" > "$dir/cert-pkcs8.pem"
+          cat "$dir/ecparams.pem" "$dir/pkcs1.pem" > "$dir/ecparams-pkcs1.pem"
+          openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048 -aes256 -pass pass:secret -out "$dir/encrypted.pem"
+          b64url_decode() { tr '_-' '/+' | awk '{ while (length($0) % 4) $0 = $0 "="; print }' | base64 -d; }
+          printf 'auth:\n  users:\n    - {email: signed@example.com}\n' > "$dir/users.yaml"
+          while read -r pem der; do
+            rm -f "$dir/key/"*
+            [ "$pem" = - ] || cp "$dir/$pem" "$dir/key/private_key.pem"
+            [ "$der" = - ] || cp "$dir/$der" "$dir/key/private_key.der"
+            run_job "$dir/users.yaml" "$dir/no-stubs"
+            token="$(jq -rs 'map(.auth) | unique | if length == 1 then .[0] else error("tokens differ") end' \
+              "$dir/requests.jsonl" | sed 's/^Bearer //')"
+            printf '%s' "${token%.*}" > "$dir/signed"
+            printf '%s' "${token##*.}" | b64url_decode > "$dir/signature"
+            openssl dgst -sha512 -verify "$dir/public.pem" -signature "$dir/signature" "$dir/signed"
+            cut -d. -f2 <<<"$token" | b64url_decode | jq -e '.sub == "admin" and .iss == "internal"'
+          done <<'CASES'
+          - pkcs8.der
+          - pkcs8.pem
+          - pkcs1.pem
+          pkcs8.pem -
+          pkcs1.pem -
+          pkcs8.pem other.der
+          cert-pkcs8.pem -
+          - cert-pkcs8.pem
+          ecparams-pkcs1.pem -
+          CASES
+          # An invalid or encrypted key fails the job before it calls the server.
+          for bad in invalid encrypted; do
+            rm -f "$dir/key/"*
+            if [ "$bad" = invalid ]; then
+              printf 'not a private key\n' > "$dir/key/private_key.der"
+            else
+              cp "$dir/encrypted.pem" "$dir/key/private_key.pem"
+            fi
+            if output="$(run_job "$dir/users.yaml" "$dir/no-stubs" 2>&1)"; then exit 1; fi
+            grep -qF "Cannot read the private key in" <<<"$output"
+            [ ! -s "$dir/requests.jsonl" ]
+          done
 
       - name: Build the server and UI images
         run: |
@@ -731,6 +787,8 @@ jobs:
         # The images and MySQL settings of the server tests: SupportedDatabase.java and MySqlDatabases.java.
         run: |
           kubectl create namespace uc
+          # A pod is rejected until the namespace's default ServiceAccount exists, which a controller adds later.
+          kubectl wait --for=create serviceaccount/default --namespace uc --timeout=60s
           kubectl create secret generic db-password --namespace uc --from-literal=password=ci-password
           case "$DB" in
             postgresql)
@@ -823,6 +881,8 @@ jobs:
           # PostgreSQL with two replicas, whose init containers both run the schema upgrade. The image is
           # the one the PostgreSQL tests use.
           kubectl create namespace upgrade-pg
+          # A pod is rejected until the namespace's default ServiceAccount exists, which a controller adds later.
+          kubectl wait --for=create serviceaccount/default --namespace upgrade-pg --timeout=60s
           kubectl run postgres --namespace upgrade-pg --port 5432 --expose \
             --image postgres@sha256:898c60cb390d1085bc97bdd6a1ae968757421df394b071848b52b1c09c89d6a5 \
             --env POSTGRES_USER=uc --env POSTGRES_PASSWORD=uc --env POSTGRES_DB=ucdb

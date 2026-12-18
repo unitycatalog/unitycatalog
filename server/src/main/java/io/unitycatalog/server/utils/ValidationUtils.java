@@ -38,14 +38,19 @@ public class ValidationUtils {
     if (email == null || email.isEmpty()) {
       throw new BaseException(ErrorCode.INVALID_ARGUMENT, "Email cannot be empty");
     }
-    if (email.length() > MAX_NAME_LENGTH) {
-      throw new BaseException(
-          ErrorCode.INVALID_ARGUMENT,
-          "Email cannot be longer than " + MAX_NAME_LENGTH + " characters");
-    }
+    validateEmailLength(email);
     if (!VALID_EMAIL.matcher(email).matches()) {
       throw new BaseException(
           ErrorCode.INVALID_ARGUMENT, "Email cannot contain whitespace or control characters");
+    }
+  }
+
+  /** Checks that a stored (lower-cased) email fits its column, which is 255 characters. */
+  public static void validateEmailLength(String email) {
+    if (email != null && email.length() > MAX_NAME_LENGTH) {
+      throw new BaseException(
+          ErrorCode.INVALID_ARGUMENT,
+          "Email cannot be longer than " + MAX_NAME_LENGTH + " characters");
     }
   }
 

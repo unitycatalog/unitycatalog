@@ -74,18 +74,18 @@ already in the database can break such a step, so `--check-schema` and `--upgrad
 them before they run any step of a track, and refuse when they find some, changing nothing in that
 track. Each track (Unity Catalog's, then OpenSharing's where `server.opensharing.enabled` is set) is
 checked in its own run, so Unity Catalog's track can finish its upgrade before OpenSharing's refuses.
-For example, for a step V33 that makes schema names unique:
+For example, for a hypothetical step V50 that makes schema names unique:
 
 ```
-Schema: version 32 -> 33 (1 pending step)
+Schema: version 49 -> 50 (1 pending step)
 
   +------+---------------------+----------+
   | Step | What it does        | Status   |
   +------+---------------------+----------+
-  | V33  | unique schema names | will run |
+  | V50  | unique schema names | will run |
   +------+---------------------+----------+
 
-[x] Step V33 would leave existing rows that break a unique key
+[x] Step V50 would leave existing rows that break a unique key
   +-------------------------------+------------------+---------------+
   | unique key                    | duplicate groups | rows involved |
   +-------------------------------+------------------+---------------+

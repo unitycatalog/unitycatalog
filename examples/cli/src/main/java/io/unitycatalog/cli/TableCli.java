@@ -164,6 +164,10 @@ public class TableCli {
 
     // Other formats register files already at the location, so only Delta gets a transaction log.
     if (dataSourceFormat == DataSourceFormat.DELTA) {
+      if (createTable.getTableType() == TableType.EXTERNAL) {
+        // The log is committed before the server validates the location.
+        DeltaKernelUtils.checkCreateBesideLogAtEncodedLocation(createTable.getStorageLocation());
+      }
       try {
         Map<String, String> deltaTableProperties =
             DeltaKernelUtils.createDeltaTable(
@@ -242,6 +246,7 @@ public class TableCli {
     if (!DataSourceFormat.DELTA.equals(info.getDataSourceFormat())) {
       throw new CliException("Only Delta tables are supported for read operations");
     }
+    DeltaKernelUtils.checkNoLogAtEncodedLocation(info);
     String tableId = info.getTableId();
     int maxResults = 100;
     if (json.has(CliParams.MAX_RESULTS.getServerParam())) {
@@ -277,6 +282,7 @@ public class TableCli {
     if (!DataSourceFormat.DELTA.equals(info.getDataSourceFormat())) {
       throw new CliException("Only Delta tables are supported for write operations");
     }
+    DeltaKernelUtils.checkNoLogAtEncodedLocation(info);
     String tableId = info.getTableId();
     try {
       TemporaryCredentials temporaryCredentials =

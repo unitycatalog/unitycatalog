@@ -17,6 +17,8 @@ import io.unitycatalog.control.model.OAuthAccessTokenForm;
 import io.unitycatalog.control.model.OAuthAuthorizationForm;
 import io.unitycatalog.control.model.OAuthAuthorizationInfo;
 import io.unitycatalog.control.model.ResponseType;
+import java.awt.AWTError;
+import java.awt.Desktop;
 import java.io.BufferedOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
@@ -26,6 +28,7 @@ import java.net.HttpURLConnection;
 import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.net.ServerSocket;
+import java.net.URI;
 import java.net.URL;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
@@ -34,11 +37,13 @@ import java.security.SecureRandom;
 import java.util.Arrays;
 import java.util.Base64;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Properties;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Future;
+import java.util.function.Predicate;
 import java.util.regex.Pattern;
 import org.apache.commons.codec.binary.Hex;
 
@@ -56,6 +61,10 @@ public class Oauth2CliExchange {
     }
   }
 
+  Oauth2CliExchange(Properties serverProperties) {
+    this.serverProperties = serverProperties;
+  }
+
   /**
    * The client secret from {@code UC_SERVER_CLIENT_SECRET}, or else from {@code
    * server.client-secret} in the file. The variable name and the line-break trimming match the
@@ -68,6 +77,11 @@ public class Oauth2CliExchange {
 
   // TODO: Some of this should probably be done server side.
   public String authenticate() throws IOException {
+    return authenticate(Oauth2CliExchange::openInBrowser);
+  }
+
+  /** Runs the login with browser, which opens the authorization url and returns whether it did. */
+  String authenticate(Predicate<String> browser) throws IOException {
 
     // TODO: These properties, especially client-secret should probably be server side.
     String authorizationUrl = serverProperties.getProperty("server.authorization-url");
@@ -117,34 +131,23 @@ public class Oauth2CliExchange {
     System.out.println(authUrl);
     System.out.println();
 
-    Runtime runtime = Runtime.getRuntime();
-
-    try {
-      // TODO: Make this work on different operating-systems.
-      Process exec = runtime.exec("/usr/bin/open " + authUrl);
-      exec.waitFor();
-
-      //      try (BufferedInputStream errorStream = new BufferedInputStream(exec.getErrorStream()))
-      // {
-      //        String errorResponse = new String(errorStream.readAllBytes());
-      //        if (!errorResponse.isEmpty()) {
-      //          System.out.println(errorResponse);
-      //        }
-      //      }
-    } catch (InterruptedException e) {
-      // IGNORE - we couldn't automatically open a browser tab.
-    }
-
     String authCode;
     try {
+      // Inside the try, so the listener stops even if opening the browser throws.
+      if (!browser.test(authUrl)) {
+        System.out.println("Could not open a browser. Open the URL above to continue.");
+      }
       authCode = authCallbackHandler.value().get();
       System.out.println("Received authentication response.");
-    } catch (InterruptedException | ExecutionException e) {
+    } catch (InterruptedException e) {
       // Bail if we get interrupted.
+      Thread.currentThread().interrupt();
       return null;
+    } catch (ExecutionException e) {
+      throw new IOException(e.getCause().getMessage(), e.getCause());
+    } finally {
+      server.stop(0);
     }
-
-    server.stop(0);
 
     String tokenBody =
         new OAuthAccessTokenForm()
@@ -192,6 +195,71 @@ public class Oauth2CliExchange {
     }
   }
 
+  /** Opens a uri in a browser, and returns false if it can't. */
+  interface UriBrowser {
+    boolean browse(URI uri) throws IOException;
+  }
+
+  /** Opens the uri with the desktop API, and returns false if that is not supported. */
+  private static boolean browseWithDesktop(URI uri) throws IOException {
+    if (Desktop.isDesktopSupported() && Desktop.getDesktop().isSupported(Desktop.Action.BROWSE)) {
+      Desktop.getDesktop().browse(uri);
+      return true;
+    }
+    return false;
+  }
+
+  /** Opens the url in the default browser, and returns whether that worked. */
+  private static boolean openInBrowser(String url) {
+    return openInBrowser(
+        url,
+        Oauth2CliExchange::browseWithDesktop,
+        Oauth2CliExchange::launch,
+        System.getProperty("os.name"));
+  }
+
+  /**
+   * Opens the url with desktop, and falls back to the launcher of the operating system osName when
+   * desktop can't open it. That includes a desktop that throws, for example an AWTError when
+   * DISPLAY is set but unreachable, and a url that is not a valid URI.
+   */
+  static boolean openInBrowser(
+      String url, UriBrowser desktop, Predicate<List<String>> launcher, String osName) {
+    try {
+      if (desktop.browse(URI.create(url))) {
+        return true;
+      }
+    } catch (IOException | RuntimeException | AWTError e) {
+      // Fall back to the launcher of the operating system.
+    }
+    return launcher.test(browserCommand(osName, url));
+  }
+
+  /** The command that opens the url in the default browser on the operating system osName. */
+  static List<String> browserCommand(String osName, String url) {
+    String os = osName.toLowerCase(Locale.ROOT);
+    if (os.startsWith("mac")) {
+      return List.of("open", url);
+    } else if (os.startsWith("windows")) {
+      return List.of("rundll32", "url.dll,FileProtocolHandler", url);
+    } else {
+      return List.of("xdg-open", url);
+    }
+  }
+
+  /** Starts the command, and returns false if it could not be started. */
+  static boolean launch(List<String> command) {
+    try {
+      new ProcessBuilder(command)
+          .redirectOutput(ProcessBuilder.Redirect.DISCARD)
+          .redirectError(ProcessBuilder.Redirect.DISCARD)
+          .start();
+      return true;
+    } catch (IOException e) {
+      return false;
+    }
+  }
+
   private int findAvailablePort() throws IOException {
     String port = serverProperties.getProperty("server.redirect-port");
     if (port != null && !port.isBlank()) {
@@ -216,8 +284,9 @@ public class Oauth2CliExchange {
     @Override
     public void handle(HttpExchange exchange) throws IOException {
 
-      // Get request query parameters
-      String query = exchange.getRequestURI().getQuery();
+      // Get request query parameters, decoding each once. A parameter without "=" has an empty
+      // value.
+      String query = exchange.getRequestURI().getRawQuery();
       Map<String, List<String>> parameters =
           Pattern.compile("&")
               .splitAsStream(query == null ? "" : query)
@@ -226,7 +295,9 @@ public class Oauth2CliExchange {
               .collect(
                   groupingBy(
                       s -> decode(s[0], StandardCharsets.UTF_8),
-                      mapping(s -> decode(s[1], StandardCharsets.UTF_8), toList())));
+                      mapping(
+                          s -> decode(s[1] == null ? "" : s[1], StandardCharsets.UTF_8),
+                          toList())));
 
       // Ignore a callback that doesn't carry the state this login sent: it was not started by it.
       List<String> states = parameters.get(OAuthAuthorizationInfo.JSON_PROPERTY_STATE);
@@ -235,13 +306,36 @@ public class Oauth2CliExchange {
         return;
       }
 
+      // The identity provider sends an error instead of a code when the login fails (RFC 6749,
+      // section 4.1.2.1), for example when the user denies access. The future is completed even if
+      // the response can't be written, so the login never waits for a callback that already came.
+      // An empty error is treated like a missing one, as an empty code is below.
+      List<String> errors = parameters.get("error");
+      if (errors != null && !errors.get(0).isEmpty()) {
+        List<String> descriptions = parameters.get("error_description");
+        String detail = descriptions == null ? "" : " (" + descriptions.get(0) + ")";
+        try {
+          respond(exchange, HTTP_BAD_REQUEST, "Login failed. See the terminal for details.");
+        } finally {
+          futureValue.completeExceptionally(
+              new IOException("Login failed: " + errors.get(0) + detail));
+        }
+        return;
+      }
+
       // Get the authorization flow code
-      String value = parameters.get(OAuthAuthorizationInfo.JSON_PROPERTY_CODE).get(0);
+      List<String> codes = parameters.get(OAuthAuthorizationInfo.JSON_PROPERTY_CODE);
+      if (codes == null || codes.get(0).isEmpty()) {
+        // Not a response from the identity provider: keep waiting for it.
+        respond(exchange, HTTP_BAD_REQUEST, "No authorization code in the request.");
+        return;
+      }
 
-      respond(exchange, HTTP_OK, "User validated with identity provider.");
-
-      // Set the response value
-      futureValue.complete(value);
+      try {
+        respond(exchange, HTTP_OK, "User validated with identity provider.");
+      } finally {
+        futureValue.complete(codes.get(0));
+      }
     }
 
     private static void respond(HttpExchange exchange, int status, String response)

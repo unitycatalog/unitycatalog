@@ -11,6 +11,7 @@ import io.unitycatalog.server.persist.utils.TransactionManager;
 import io.unitycatalog.server.persist.utils.UniqueViolations;
 import io.unitycatalog.server.utils.IdentityUtils;
 import io.unitycatalog.server.utils.Names;
+import io.unitycatalog.server.utils.ValidationUtils;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
@@ -35,11 +36,14 @@ public class UserRepository {
   }
 
   public User createUser(CreateUser createUser) {
+    // Lower-casing can lengthen an address (the dotted capital I becomes two characters).
+    String email = Names.lower(createUser.getEmail());
+    ValidationUtils.validateEmailLength(email);
     User user =
         new User()
             .id(UUID.randomUUID().toString())
             .name(createUser.getName())
-            .email(Names.lower(createUser.getEmail()))
+            .email(email)
             .externalId(createUser.getExternalId())
             .state(User.StateEnum.ENABLED)
             .createdAt(System.currentTimeMillis());

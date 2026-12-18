@@ -68,6 +68,22 @@ class UserRepositoryTest {
   }
 
   @Test
+  void createUserRejectsAnEmailThatOutgrowsTheColumnWhenLowerCased() {
+    // 255 characters; the dotted capital I lower-cases to two, so the stored value would be 256.
+    String email = "İ" + "a".repeat(242) + "@example.com";
+    assertThatThrownBy(
+            () -> userRepository.createUser(CreateUser.builder().name("Long").email(email).build()))
+        .isInstanceOf(BaseException.class)
+        .satisfies(
+            e ->
+                assertThat(((BaseException) e).getErrorCode())
+                    .isEqualTo(ErrorCode.INVALID_ARGUMENT));
+    assertThatThrownBy(() -> userRepository.getUserByEmail(email))
+        .satisfies(
+            e -> assertThat(((BaseException) e).getErrorCode()).isEqualTo(ErrorCode.NOT_FOUND));
+  }
+
+  @Test
   void createUserAllowsMultipleNullExternalIds() {
     userRepository.createUser(
         CreateUser.builder().name("Human A").email("human-a@example.com").build());
