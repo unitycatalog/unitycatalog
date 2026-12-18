@@ -1,11 +1,12 @@
 import { Typography } from 'antd';
-import React from 'react';
 
 interface CodeBoxProps {
   definition: string;
 }
 
 export default function CodeBox({ definition }: CodeBoxProps) {
+  // Legacy single-line definitions encode line breaks as literal "\n";
+  // in multiline definitions, "\n" is part of the code (such as a string literal).
   const formatted = definition.includes('\n')
     ? definition
     : definition.replace(/\\n/g, '\n');

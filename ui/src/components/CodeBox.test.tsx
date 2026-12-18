@@ -27,6 +27,29 @@ describe('CodeBox', () => {
     });
   });
 
+  test('expands all escaped newlines in legacy single-line definitions', () => {
+    render(<CodeBox definition={'a\\nb\\nc'} />);
+
+    const code = screen.getByText('a\nb\nc', {
+      normalizer: exactNormalizer,
+    });
+    expect(code).toBeInTheDocument();
+    expect(code).toHaveTextContent('a\nb\nc', {
+      normalizeWhitespace: false,
+    });
+  });
+
+  test('renders an empty code block when definition is empty', () => {
+    render(<CodeBox definition="" />);
+
+    const code = screen.getByText('', {
+      selector: 'code',
+      normalizer: exactNormalizer,
+    });
+    expect(code).toBeInTheDocument();
+    expect(code).toHaveTextContent('', { normalizeWhitespace: false });
+  });
+
   test('applies whiteSpace pre-wrap on the code container', () => {
     render(<CodeBox definition="return 1" />);
 
