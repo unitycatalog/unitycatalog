@@ -2456,11 +2456,7 @@ components:
           description: Function body.
           type: string
         routine_dependencies:
-          description: >-
-            Function dependencies. The server does not store them yet, so a non-empty
-            **dependencies** list is rejected with **INVALID_ARGUMENT**.
-          allOf:
-            - "$ref": "#/components/schemas/DependencyList"
+          "$ref": "#/components/schemas/DependencyList"
         parameter_style:
           description: Function parameter style. **S** is the value for SQL.
           type: string

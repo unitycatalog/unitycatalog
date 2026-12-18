@@ -12,7 +12,7 @@
 | **return\_params** | [**FunctionParameterInfos**](FunctionParameterInfos.md) |  | [optional] [default to null] |
 | **routine\_body** | **String** | Function language. When **EXTERNAL** is used, the language of the routine function should be specified in the __external_language__ field,  and the __return_params__ of the function cannot be used (as **TABLE** return type is not supported), and the __sql_data_access__ field must be **NO_SQL**.  | [default to null] |
 | **routine\_definition** | **String** | Function body. | [default to null] |
-| **routine\_dependencies** | [**DependencyList**](DependencyList.md) | Function dependencies. The server does not store them yet, so a non-empty **dependencies** list is rejected with **INVALID_ARGUMENT**. | [optional] [default to null] |
+| **routine\_dependencies** | [**DependencyList**](DependencyList.md) |  | [optional] [default to null] |
 | **parameter\_style** | **String** | Function parameter style. **S** is the value for SQL. | [default to null] |
 | **is\_deterministic** | **Boolean** | Whether the function is deterministic. | [default to null] |
 | **sql\_data\_access** | **String** | Function SQL data access. | [default to null] |
