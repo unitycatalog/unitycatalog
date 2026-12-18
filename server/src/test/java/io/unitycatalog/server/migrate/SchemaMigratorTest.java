@@ -262,7 +262,83 @@ public class SchemaMigratorTest {
     }
   }
 
+  @Test
+  void upgradeToV33KeepsAllExistingCredentialTypesAndAllowsAzureServicePrincipal() {
+    DatabaseKind kind = DatabaseKind.of(db.dataSource());
+    UpgradeTestUtils.migrateTo(db, "32");
+    insertCredential(
+        "aws_cred",
+        "'{\"role_arn\":\"arn:aws:iam::123456789012:role/r\",\"external_id\":\"ext-1\"}'",
+        "AWS_IAM_ROLE",
+        kind);
+    insertCredential(
+        "s3_cred",
+        "'{\"access_key_id\":\"ak-1\",\"secret_access_key\":\"enc-s3\"}'",
+        "S3_COMPATIBLE",
+        kind);
+    insertCredential(
+        "gcp_cred",
+        "'{\"email\":\"sa@proj.iam.gserviceaccount.com\",\"private_key_id\":\"pk-1\","
+            + "\"private_key\":\"enc-gcp\"}'",
+        "GCP_SERVICE_ACCOUNT_KEY",
+        kind);
+
+    new SchemaMigrator(db.dataSource()).upgradeSchema();
+
+    insertCredential(
+        "azure_cred",
+        "'{\"directory_id\":\"00000000-0000-0000-0000-000000000001\","
+            + "\"application_id\":\"00000000-0000-0000-0000-000000000002\","
+            + "\"client_secret\":\"enc-azure\"}'",
+        "AZURE_SERVICE_PRINCIPAL",
+        kind);
+
+    try (Session session = db.sessionFactory().openSession()) {
+      CredentialDAO aws =
+          session
+              .createQuery("FROM CredentialDAO WHERE name = 'aws_cred'", CredentialDAO.class)
+              .getSingleResult();
+      assertThat(aws.getCredentialType()).isEqualTo(CredentialDAO.CredentialType.AWS_IAM_ROLE);
+      assertThat(aws.getAwsIamRoleResponse().getRoleArn())
+          .isEqualTo("arn:aws:iam::123456789012:role/r");
+      assertThat(aws.getAwsIamRoleResponse().getExternalId()).isEqualTo("ext-1");
+
+      CredentialDAO s3 =
+          session
+              .createQuery("FROM CredentialDAO WHERE name = 's3_cred'", CredentialDAO.class)
+              .getSingleResult();
+      assertThat(s3.getCredentialType()).isEqualTo(CredentialDAO.CredentialType.S3_COMPATIBLE);
+      assertThat(s3.getS3CompatibleAccessKeyResponse().getAccessKeyId()).isEqualTo("ak-1");
+
+      CredentialDAO gcp =
+          session
+              .createQuery("FROM CredentialDAO WHERE name = 'gcp_cred'", CredentialDAO.class)
+              .getSingleResult();
+      assertThat(gcp.getCredentialType())
+          .isEqualTo(CredentialDAO.CredentialType.GCP_SERVICE_ACCOUNT_KEY);
+      assertThat(gcp.getGcpServiceAccountKeyResponse().getEmail())
+          .isEqualTo("sa@proj.iam.gserviceaccount.com");
+      assertThat(gcp.getGcpServiceAccountKeyResponse().getPrivateKeyId()).isEqualTo("pk-1");
+
+      CredentialDAO azure =
+          session
+              .createQuery("FROM CredentialDAO WHERE name = 'azure_cred'", CredentialDAO.class)
+              .getSingleResult();
+      assertThat(azure.getCredentialType())
+          .isEqualTo(CredentialDAO.CredentialType.AZURE_SERVICE_PRINCIPAL);
+      assertThat(azure.getAzureServicePrincipalResponse().getDirectoryId())
+          .isEqualTo("00000000-0000-0000-0000-000000000001");
+      assertThat(azure.getAzureServicePrincipalResponse().getApplicationId())
+          .isEqualTo("00000000-0000-0000-0000-000000000002");
+    }
+  }
+
   private void insertCredential(String name, String credentialSql, DatabaseKind kind) {
+    insertCredential(name, credentialSql, "AWS_IAM_ROLE", kind);
+  }
+
+  private void insertCredential(
+      String name, String credentialSql, String credentialType, DatabaseKind kind) {
     String id =
         kind == DatabaseKind.MYSQL
             ? "UNHEX(REPLACE(UUID(), '-', ''))"
@@ -276,7 +352,9 @@ public class SchemaMigratorTest {
             + name
             + "', 0, CURRENT_TIMESTAMP, "
             + credentialSql
-            + ", 'AWS_IAM_ROLE')");
+            + ", '"
+            + credentialType
+            + "')");
   }
 
   private String storedCredential(String name) throws SQLException {

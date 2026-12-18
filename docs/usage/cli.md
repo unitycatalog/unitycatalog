@@ -121,6 +121,36 @@ key and returns a short-lived access token limited to that path. The service acc
 `roles/storage.objectViewer` on the bucket to read, and `roles/storage.objectAdmin` to read and
 write.
 
+Here's how to store an Azure service principal as a Credential:
+
+```sh
+bin/uc credential create \
+  --name <name> \
+  --azure_directory_id <directory_id> \
+  --azure_application_id <application_id> \
+  --azure_client_secret <client_secret>
+```
+
+- `name`: The name of the Credential.
+- `azure_directory_id`: The Microsoft Entra ID directory (tenant) ID of the service principal.
+- `azure_application_id`: The Microsoft Entra ID application (client) ID of the service principal.
+- `azure_client_secret`: The client secret of the service principal. Responses never return it.
+
+The server stores the `client_secret` encrypted, so it needs the key set in the
+`UC_SERVER_CREDENTIAL_ENCRYPTION_KEY` environment variable (32 random bytes in base64, such as the
+output of `openssl rand -base64 32`); without it the request fails. Use the same key on every server
+instance and keep it as long as the credentials exist. The `client_secret` is never returned: `get`
+and `list` show only the `directory_id` and `application_id`.
+
+An external location that uses an Azure service principal credential must be an
+`abfss://<container>@<account>.dfs.core.windows.net/<path>` or
+`abfss://<container>@<account>.z<nn>.dfs.storage.azure.net/<path>` path with a lowercase host and no
+port, query, or fragment.
+
+For now this only stores the service principal and binds external locations to it. Getting temporary
+SAS tokens from the stored credential is not supported yet: a request for access under such a
+location fails with `UNIMPLEMENTED` and does not fall back to `adls.*` settings.
+
 ### List Credentials
 
 Here's how to list Credentials contained in a Unity Catalog instance.
