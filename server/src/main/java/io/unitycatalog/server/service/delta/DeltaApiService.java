@@ -355,12 +355,18 @@ public class DeltaApiService extends AuthorizedService implements RegisteredServ
 
   /**
    * Vend temporary cloud storage credentials for a staging table identified by UUID. Only the
-   * staging table owner may vend credentials; the returned credentials are always READ_WRITE so the
-   * client can write the initial commit.
+   * staging table owner may vend credentials, with the same catalog and schema usage checks as
+   * table credentials; the returned credentials are always READ_WRITE so the client can write the
+   * initial commit.
    */
   @Get("/delta/v1/staging-tables/{table_id}/credentials")
   @ProducesJson
-  @AuthorizeExpression("#authorize(#principal, #table, OWNER)")
+  @AuthorizeExpression(
+      """
+      #authorizeAny(#principal, #catalog, OWNER, USE_CATALOG) &&
+      #authorizeAny(#principal, #schema, OWNER, USE_SCHEMA) &&
+      #authorize(#principal, #table, OWNER)
+      """)
   public DeltaCredentialsResponse getStagingTableCredentials(
       @Param("table_id") @AuthorizeResourceKey(TABLE) String tableId) {
     NormalizedURL storageLocation =

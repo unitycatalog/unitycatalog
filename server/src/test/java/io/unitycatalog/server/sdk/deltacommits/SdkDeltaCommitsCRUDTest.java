@@ -791,6 +791,38 @@ public class SdkDeltaCommitsCRUDTest extends BaseTableCRUDTestEnv {
         containsErrorMessage);
   }
 
+  /**
+   * createTable registers a table at version 0, so its first commit must be version 1. A managed
+   * table without a staging table, such as the sample database's, may have filesystem-only commits
+   * and can still start at a later version.
+   */
+  @Test
+  public void testFirstCommitVersion() throws ApiException {
+    UUID tableId = UUID.fromString(tableInfo.getTableId());
+    String loc = tableInfo.getStorageLocation();
+    checkCommitInvalidParameter(
+        2L,
+        c -> {},
+        "Commit version must be the next version after the latest commit 0, but got 2");
+    verifyDeltaCommits(/* expectedLatestTableVersion= */ 0);
+    DeltaCommit commit1 = createCommitObject(tableInfo.getTableId(), 1L, loc);
+    deltaCommitsApi.commit(commit1);
+    verifyDeltaCommits(/* expectedLatestTableVersion= */ 1, /* expectedCommits= */ commit1);
+
+    deleteAllCommitRows(tableId);
+    try (Session session = hibernateConfigurator.getSessionFactory().openSession()) {
+      session.beginTransaction();
+      session
+          .createMutationQuery("DELETE FROM StagingTableDAO WHERE id = :tableId")
+          .setParameter("tableId", tableId)
+          .executeUpdate();
+      session.getTransaction().commit();
+    }
+    DeltaCommit commit5 = createCommitObject(tableInfo.getTableId(), 5L, loc);
+    deltaCommitsApi.commit(commit5);
+    verifyDeltaCommits(/* expectedLatestTableVersion= */ 5, /* expectedCommits= */ commit5);
+  }
+
   @Test
   public void testInvalidParameters() throws ApiException {
     checkCommitInvalidParameter(1L, c -> c.setTableId(null), "table_id");

@@ -351,12 +351,18 @@ def run_in_sandbox_subprocess(function_source: str, params: dict[str, Any]) -> t
     os.close(result_fd)
     temp_paths = [result_path]
     try:
-        # The parameters go through a file: on the command line, a few tens of KB of arguments
-        # exceed the length limit of Windows and Linux.
-        params_fd, params_path = tempfile.mkstemp(suffix=".pkl")
-        temp_paths.append(params_path)
-        with os.fdopen(params_fd, "wb") as f:
-            f.write(cloudpickle.dumps(params))
+        # The parameters go through a file, not the command line: Windows limits the whole
+        # command line to 32767 characters and Linux limits one argument to 128 KiB, and other
+        # local processes can read the command line in the process list. They are pickled before
+        # the file is created, so a pickling error is not reported as a write failure.
+        payload = cloudpickle.dumps(params)
+        try:
+            params_fd, params_path = tempfile.mkstemp(suffix=".pkl")
+            temp_paths.append(params_path)
+            with os.fdopen(params_fd, "wb") as f:
+                f.write(payload)
+        except OSError as e:
+            return False, f"Failed to write the function arguments to a temporary file: {e}"
         function_path = _write_temp_script(_function_file_source(function_source), temp_paths)
         script_path = _write_temp_script(
             _generate_runner_script(

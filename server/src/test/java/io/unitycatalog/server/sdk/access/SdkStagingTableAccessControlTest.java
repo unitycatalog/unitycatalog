@@ -4,7 +4,10 @@ import static org.assertj.core.api.Assertions.assertThat;
 
 import io.unitycatalog.client.api.SchemasApi;
 import io.unitycatalog.client.model.CreateSchema;
+import io.unitycatalog.client.model.PermissionsChange;
+import io.unitycatalog.client.model.Privilege;
 import io.unitycatalog.client.model.SecurableType;
+import io.unitycatalog.client.model.UpdatePermissions;
 import io.unitycatalog.server.base.ServerConfig;
 import io.unitycatalog.server.persist.model.Privileges;
 import io.unitycatalog.server.utils.TestUtils;
@@ -114,6 +117,35 @@ public abstract class SdkStagingTableAccessControlTest extends SdkAccessControlB
     // Owner allowed; non-owner denied.
     fetchTempCreds(userAConfig, staging.id());
     assertDeniedInSurfaceFormat(() -> fetchTempCreds(userBConfig, staging.id()));
+    // The owner also needs USE_SCHEMA and USE_CATALOG, as for a table's credentials.
+    grantsApi.update(
+        SecurableType.SCHEMA,
+        TestUtils.SCHEMA_FULL_NAME,
+        new UpdatePermissions()
+            .changes(
+                List.of(
+                    new PermissionsChange()
+                        .principal(userAEmail)
+                        .add(List.of())
+                        .remove(List.of(Privilege.USE_SCHEMA)))));
+    assertDeniedInSurfaceFormat(() -> fetchTempCreds(userAConfig, staging.id()));
+    grantPermissions(
+        userAEmail, SecurableType.SCHEMA, TestUtils.SCHEMA_FULL_NAME, Privileges.USE_SCHEMA);
+    fetchTempCreds(userAConfig, staging.id());
+    grantsApi.update(
+        SecurableType.CATALOG,
+        TestUtils.CATALOG_NAME,
+        new UpdatePermissions()
+            .changes(
+                List.of(
+                    new PermissionsChange()
+                        .principal(userAEmail)
+                        .add(List.of())
+                        .remove(List.of(Privilege.USE_CATALOG)))));
+    assertDeniedInSurfaceFormat(() -> fetchTempCreds(userAConfig, staging.id()));
+    grantPermissions(
+        userAEmail, SecurableType.CATALOG, TestUtils.CATALOG_NAME, Privileges.USE_CATALOG);
+    fetchTempCreds(userAConfig, staging.id());
 
     // createStagingTable authz (catalog USE_CATALOG/OWNER + schema USE_SCHEMA+CREATE_TABLE OR
     // schema OWNER). Both surfaces share the same SpEL constant

@@ -566,7 +566,7 @@ def test_function_with_invalid_list_return_type(client: DatabricksFunctionClient
     with pytest.raises(
         ValueError,
         match=re.escape(
-            "Error in return type for function 'func_with_invalid_list_return': typing.List. Please define the inner types, e.g., List[int], Tuple[str, int], Dict[str, int]."
+            "Error in return type for function 'func_with_invalid_list_return': typing.List. Please define the inner types, e.g., List[int], Tuple[str, ...], Dict[str, int]."
         ),
     ):
         client.create_python_function(
@@ -582,7 +582,7 @@ def test_function_with_invalid_dict_return_type(client: DatabricksFunctionClient
     with pytest.raises(
         ValueError,
         match=re.escape(
-            "Error in return type for function 'func_with_invalid_dict_return': typing.Dict. Please define the inner types, e.g., List[int], Tuple[str, int], Dict[str, int]."
+            "Error in return type for function 'func_with_invalid_dict_return': typing.Dict. Please define the inner types, e.g., List[int], Tuple[str, ...], Dict[str, int]."
         ),
     ):
         client.create_python_function(
@@ -2250,6 +2250,13 @@ _DECIMAL_AMT_FIELD = {"name": "amt", "type": "decimal(10,2)", "nullable": False,
         ),
         (
             [
+                ("r", "double", ColumnTypeName.DOUBLE, "1e309+1j"),
+                ("k", "double", ColumnTypeName.DOUBLE, "1j"),
+            ],
+            {"r": EMPTY, "k": 1j},
+        ),
+        (
+            [
                 ("c", "double", ColumnTypeName.DOUBLE, "1e309j"),
                 ("cs", "array<double>", ColumnTypeName.ARRAY, "[1e309j]"),
                 ("k", "double", ColumnTypeName.DOUBLE, "1j"),
@@ -2282,8 +2289,12 @@ _DECIMAL_AMT_FIELD = {"name": "amt", "type": "decimal(10,2)", "nullable": False,
             {"day": EMPTY, "at": EMPTY, "s": "x"},
         ),
         ([("s", "string", ColumnTypeName.STRING, "'it''s'")], {"s": "it's"}),
-        # Only a top-level STRING reads a doubled quote as a quote.
+        # Known limitation: inside an ARRAY, MAP or STRUCT the doubled quote is still read as two strings.
         ([("ss", "array<string>", ColumnTypeName.ARRAY, "['it''s']")], {"ss": ["its"]}),
+        (
+            [("sm", "map<string,string>", ColumnTypeName.MAP, "{'k': 'it''s'}")],
+            {"sm": {"k": "its"}},
+        ),
         (
             [
                 ("path", "string", ColumnTypeName.STRING, "'C:\\Users\\it''s'"),
