@@ -1057,7 +1057,8 @@ def get_execute_function_sql_stmt(
     parts: List[str] = []
     output_params: List[StatementParameterListItem] = []
     param_infos = (function.input_params and function.input_params.parameters) or []
-    # Reserve all declared names up front, including arguments the caller omits.
+    # Reserve every declared name, even one the caller omits, so generated names do not
+    # depend on which arguments a call passes.
     taken_names = {p.name for p in param_infos}
     if is_scalar(function):
         function_name_marker = _unused_param_name("function_name", taken_names)

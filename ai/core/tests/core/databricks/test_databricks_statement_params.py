@@ -14,6 +14,13 @@ STRING_MAP = (
     "map<string,string>",
     {"type": "map", "keyType": "string", "valueType": "string", "valueContainsNull": True},
 )
+STRUCT_OF_STRING = (
+    "struct<f:string>",
+    {
+        "type": "struct",
+        "fields": [{"name": "f", "type": "string", "nullable": True, "metadata": {}}],
+    },
+)
 STRING = ("string", "string")
 
 
@@ -43,6 +50,17 @@ STRING = ("string", "string")
                 "items": '["a"]',
                 "items_type_1": "array<string>",
                 "items_type": "t",
+            },
+        ),
+        (
+            generate_function_info_with_params({"s": STRUCT_OF_STRING, "s_type": STRING}),
+            {"s": {"f": "x"}, "s_type": "t"},
+            "SELECT IDENTIFIER(:function_name)(from_json(:s, :s_type_1),:s_type)",
+            {
+                "function_name": "catalog.schema.test",
+                "s": '{"f": "x"}',
+                "s_type_1": "struct<f:string>",
+                "s_type": "t",
             },
         ),
         # The marker for a later parameter skips the names already taken.
@@ -105,6 +123,7 @@ STRING = ("string", "string")
     ids=[
         "schema-marker",
         "named-arguments-schema-marker",
+        "struct-schema-marker",
         "schema-marker-skips-taken",
         "function-name",
         "omitted-name-with-array-and-map",
