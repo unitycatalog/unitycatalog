@@ -798,10 +798,21 @@ jobs:
             notes="$(helm install uc helm --dry-run=client ${args%|*} | sed -n '/^NOTES:$/,$p')"
             grep -qF "\"${args#*|}\", which the chart does not create" <<<"$notes"
             ! grep -qF 'is deprecated' <<<"$notes" || exit 1
+            # Only create=true with a name says that the chart still does not create it.
+            case "$args" in
+              *create=true*) grep -qF 'even with' <<<"$notes" ;;
+              *) ! grep -qF 'even with' <<<"$notes" || exit 1 ;;
+            esac
+            ! grep -qF 'create-users job' <<<"$notes" || exit 1
           done
           notes="$(helm install uc helm --dry-run=client | sed -n '/^NOTES:$/,$p')"
           grep -qF 'server.jwtKeypairSecret.create=true is deprecated' <<<"$notes"
           ! grep -qF 'which the chart does not create' <<<"$notes" || exit 1
+          # The create-users job mounts the Secret too, so with users the install also waits for it.
+          notes="$(helm install uc helm --dry-run=client --set server.jwtKeypairSecret.create=false \
+            --set auth.enabled=true --set 'auth.users[0].name=admin' --set 'auth.users[0].email=admin@example.com' |
+            sed -n '/^NOTES:$/,$p')"
+          grep -qF 'create-users job also waits for it' <<<"$notes"
 
       - name: Load the images into kind
         # package-chart.sh 0.0.0-ci stamps app version v0.0.0-ci, which sets both image tags.
