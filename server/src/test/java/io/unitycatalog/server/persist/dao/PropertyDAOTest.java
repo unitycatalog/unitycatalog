@@ -24,6 +24,8 @@ public class PropertyDAOTest {
     return Stream.of(
         Arguments.of("k".repeat(256), "v", "Property keys cannot be longer than 255 characters"),
         Arguments.of(EMOJI.repeat(128), "v", "Property keys cannot be longer than 255 characters"),
+        // The shown key is cut between two emoji, not inside one.
+        Arguments.of(EMOJI.repeat(128), "v", "as two: '" + EMOJI.repeat(30) + "...'."),
         Arguments.of("k", null, "Property 'k' has no value"),
         Arguments.of("a\u0000b", "v", "cannot contain the NUL character (\\u0000): 'a\\u0000b'"),
         Arguments.of("k", "a\u0000b", "cannot contain the NUL character (\\u0000): 'k'"));

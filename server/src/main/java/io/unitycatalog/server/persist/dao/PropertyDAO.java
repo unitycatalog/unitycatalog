@@ -21,7 +21,6 @@ import lombok.Getter;
 import lombok.NoArgsConstructor;
 import lombok.Setter;
 import lombok.ToString;
-import org.apache.commons.lang3.StringUtils;
 import org.hibernate.annotations.UuidGenerator;
 
 // Hibernate annotations
@@ -41,6 +40,8 @@ import org.hibernate.annotations.UuidGenerator;
 @Builder
 public class PropertyDAO {
   public static final int MAX_KEY_LENGTH = 255;
+
+  private static final int MAX_SHOWN_KEY_LENGTH = 64;
 
   @Id
   @UuidGenerator
@@ -85,8 +86,7 @@ public class PropertyDAO {
     if (properties == null) {
       return new ArrayList<>();
     }
-    Map<String, String> storedValues =
-        stored.stream().collect(Collectors.toMap(PropertyDAO::getKey, PropertyDAO::getValue));
+    Map<String, String> storedValues = toMap(stored);
     properties.forEach(
         (key, value) -> {
           if (!storedValues.containsKey(key) || !Objects.equals(storedValues.get(key), value)) {
@@ -117,7 +117,7 @@ public class PropertyDAO {
    *     which PostgreSQL text cannot store
    */
   public static void validate(String key, String value) {
-    String shownKey = StringUtils.abbreviate(key.replace("\0", "\\u0000"), 64);
+    String shownKey = abbreviate(key.replace("\0", "\\u0000"));
     ValidationUtils.checkArgument(
         key.length() <= MAX_KEY_LENGTH,
         "Property keys cannot be longer than %s characters, counting an emoji or another"
@@ -129,6 +129,18 @@ public class PropertyDAO {
         key.indexOf('\0') < 0 && value.indexOf('\0') < 0,
         "Property keys and values cannot contain the NUL character (\\u0000): '%s'.",
         shownKey);
+  }
+
+  /** Shortens a key for an error message, without cutting a surrogate pair in half. */
+  private static String abbreviate(String key) {
+    if (key.length() <= MAX_SHOWN_KEY_LENGTH) {
+      return key;
+    }
+    int end = MAX_SHOWN_KEY_LENGTH - "...".length();
+    if (Character.isHighSurrogate(key.charAt(end - 1))) {
+      end--;
+    }
+    return key.substring(0, end) + "...";
   }
 
   public static Map<String, String> toMap(List<PropertyDAO> propertyDAOList) {

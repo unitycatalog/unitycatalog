@@ -364,8 +364,7 @@ public class FunctionRepository {
   /**
    * Writes the pending property rows, and turns a row the database rejects into {@link
    * ErrorCode#INVALID_ARGUMENT}: keys its collation treats as equal (such as MySQL's default
-   * case-insensitive one), or a key over the column size where the database counts UTF-16 units
-   * (H2).
+   * case-insensitive one).
    *
    * <p>This mapping stays here rather than in {@code DatabaseErrors}, which maps a SQLSTATE for
    * every repository and keeps the database's own message. A unique or data violation is only known
