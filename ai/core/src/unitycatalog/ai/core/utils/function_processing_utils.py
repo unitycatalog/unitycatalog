@@ -33,6 +33,10 @@ from unitycatalog.ai.core.utils.validation_utils import FullFunctionName
 _logger = logging.getLogger(__name__)
 
 
+class UnsupportedTypeError(TypeError):
+    """Raised when a Unity Catalog type can't be mapped to a tool parameter type."""
+
+
 # Models of parameters and STRUCT fields have each name as the alias of its field, so that a
 # model dump uses the Unity Catalog names. `serialize_by_alias` takes effect from pydantic 2.11.
 FIELD_ALIAS_CONFIG = {"serialize_by_alias": True}
@@ -80,13 +84,19 @@ def uc_type_json_to_pydantic_type(
     """
     if isinstance(uc_type_json, str):
         type_name = uc_type_json.upper()
+        if type_name.startswith(("CHAR(", "VARCHAR(")):
+            type_name = "STRING"
         if type_name in UC_TYPE_JSON_MAPPING:
             pydantic_type = Union[UC_TYPE_JSON_MAPPING[type_name]]
         # the type text contains the precision and scale
         elif type_name.startswith("DECIMAL"):
             pydantic_type = Union[decimal.Decimal, float]
+        # python timedelta is only accepted for DAY TO SECOND, other intervals are SQL literal strings
+        elif type_name.startswith("INTERVAL "):
+            type_name = "STRING"
+            pydantic_type = str
         else:
-            raise TypeError(
+            raise UnsupportedTypeError(
                 f"Type {uc_type_json} is not supported. Supported "
                 f"types are: {UC_TYPE_JSON_MAPPING.keys()}"
             )
@@ -112,7 +122,9 @@ def uc_type_json_to_pydantic_type(
         elif type_ == "map":
             key_type = uc_type_json["keyType"]
             if key_type != "string":
-                raise TypeError(f"Only support STRING key type for MAP but got {key_type}.")
+                raise UnsupportedTypeError(
+                    f"Only support STRING key type for MAP but got {key_type}."
+                )
             value_pydantic_type = uc_type_json_to_pydantic_type(uc_type_json["valueType"])
             # OpenAI strict mode needs additionalProperties false, which rules out free-form keys.
             strict = False
@@ -141,6 +153,8 @@ def uc_type_json_to_pydantic_type(
             pydantic_type = create_model(
                 f"Struct_{type_hash}", **fields, __config__=FIELD_ALIAS_CONFIG
             )
+        else:
+            raise UnsupportedTypeError(f"Type {type_} is not supported.")
     else:
         raise TypeError(f"Unknown type {uc_type_json}.")
     return PydanticType(pydantic_type=pydantic_type, strict=strict)
@@ -231,9 +245,13 @@ def process_function_names(
                     # TODO: get functions in parallel
                     for f in functions:
                         if f.full_name not in tools_dict:
-                            tool = uc_function_to_tool_func(
-                                function_name=f.full_name, client=client, **kwargs
-                            )
+                            try:
+                                tool = uc_function_to_tool_func(
+                                    function_name=f.full_name, client=client, **kwargs
+                                )
+                            except UnsupportedTypeError as e:
+                                _logger.warning(f"Skipping function {f.full_name}: {e}")
+                                continue
                             if tool:
                                 tools_dict[f.full_name] = tool
                     token = functions.token

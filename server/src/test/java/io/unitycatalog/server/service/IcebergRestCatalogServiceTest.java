@@ -1595,7 +1595,7 @@ public class IcebergRestCatalogServiceTest {
     doThrow(rejection)
         .when(tableRepository)
         .validateExternalTableLocation(
-            NormalizedURL.from(TABLE_LOCATION), DataSourceFormat.ICEBERG);
+            "cat", "ns", "tbl", NormalizedURL.from(TABLE_LOCATION), DataSourceFormat.ICEBERG);
     CreateTableRequest.Builder request =
         CreateTableRequest.builder()
             .withName("tbl")
