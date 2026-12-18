@@ -79,7 +79,7 @@ public abstract class BaseCredentialCRUDTest extends BaseCRUDTest {
             .awsIamRole(new AwsIamRoleRequest().roleArn(DUMMY_ROLE_ARN));
 
     CredentialInfo credentialInfo = credentialOperations.createCredential(createCredentialRequest);
-    assertCannotBecomeGcpCredential("aws_iam_role");
+    assertCannotBecomeGcpCredential();
     assertThat(credentialInfo.getName()).isEqualTo(CREDENTIAL_NAME);
     assertThat(credentialInfo.getComment()).isEqualTo(COMMENT);
     assertThat(credentialInfo.getPurpose()).isEqualTo(CredentialPurpose.STORAGE);
@@ -186,7 +186,7 @@ public abstract class BaseCredentialCRUDTest extends BaseCRUDTest {
         .isEqualTo(new S3CompatibleAccessKeyResponse().accessKeyId("key-id-1"));
     assertThat(created.getAwsIamRole()).isNull();
     assertThat(credentialOperations.getCredential(CREDENTIAL_NAME)).isEqualTo(created);
-    assertCannotBecomeGcpCredential("s3_compatible_access_key");
+    assertCannotBecomeGcpCredential();
     // A rejected update keeps the stored credential. Both types are refused before the new name is
     // looked up, so the name clash does not decide the error.
     assertApiException(
@@ -433,7 +433,7 @@ public abstract class BaseCredentialCRUDTest extends BaseCRUDTest {
   private static final String GCP_EMAIL = "uc-test@my-project.iam.gserviceaccount.com";
   private static final String GCP_PRIVATE_KEY_ID = "0123456789abcdef";
 
-  private void assertCannotBecomeGcpCredential(String type) {
+  private void assertCannotBecomeGcpCredential() {
     assertApiException(
         () ->
             credentialOperations.updateCredential(
@@ -441,9 +441,8 @@ public abstract class BaseCredentialCRUDTest extends BaseCRUDTest {
                 new UpdateCredentialRequest()
                     .gcpServiceAccountKey(gcpKey(TestUtils.generatePkcs8PrivateKeyPem()))),
         ErrorCode.INVALID_ARGUMENT,
-        "Storage credential 'uc_testcredential' has type "
-            + type
-            + " and cannot become a gcp_service_account_key credential.");
+        "Storage credential 'uc_testcredential' is not a gcp_service_account_key credential, so"
+            + " gcp_service_account_key cannot be set on it.");
   }
 
   private static GcpServiceAccountKeyRequest gcpKey(String privateKey) {

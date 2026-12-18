@@ -230,12 +230,9 @@ public class CredentialRepository {
           } else if (updateCredential.getGcpServiceAccountKey() != null) {
             ValidationUtils.checkArgument(
                 existingCredential.getCredentialType() == CredentialType.GCP_SERVICE_ACCOUNT_KEY,
-                "Storage credential '%s' has type %s and cannot become a gcp_service_account_key"
-                    + " credential.",
-                name,
-                existingCredential.getCredentialType() == CredentialType.AWS_IAM_ROLE
-                    ? "aws_iam_role"
-                    : "s3_compatible_access_key");
+                "Storage credential '%s' is not a gcp_service_account_key credential, so"
+                    + " gcp_service_account_key cannot be set on it.",
+                name);
             existingCredential.setGcpServiceAccountKey(
                 updateCredential.getGcpServiceAccountKey(), secretStore);
           }
