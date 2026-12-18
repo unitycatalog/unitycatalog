@@ -96,7 +96,7 @@ public final class DeltaPropertyMapper {
    * entry for it.
    *
    * @throws BaseException with INVALID_ARGUMENT if {@code min-reader-version} or {@code
-   *     min-writer-version} is missing, or a feature name is null or blank
+   *     min-writer-version} is missing, or a feature name is null
    */
   public static void deriveFromProtocol(Map<String, String> props, DeltaProtocol protocol) {
     if (protocol == null) return;
@@ -230,10 +230,7 @@ public final class DeltaPropertyMapper {
       Map<String, String> props, List<String> features, String field) {
     if (features == null) return;
     for (String feature : features) {
-      ValidationUtils.checkArgument(
-          feature != null && !feature.isBlank(),
-          "protocol.%s must not contain null or blank names.",
-          field);
+      ValidationUtils.checkArgument(feature != null, "protocol.%s must not contain null.", field);
       props.put(TableProperties.FEATURE_PREFIX + feature, FEATURE_SUPPORTED);
     }
   }

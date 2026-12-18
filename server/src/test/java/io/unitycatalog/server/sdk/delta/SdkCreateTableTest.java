@@ -76,7 +76,7 @@ public class SdkCreateTableTest extends BaseCRUDTestWithMockCredentials {
   }
 
   @Test
-  public void rejectInvalidFeatureNames() {
+  public void testRejectNullFeatureNames() {
     List<String> features = Arrays.asList(TableFeature.DELETION_VECTORS.specName(), null);
     assertAll(
         () ->
@@ -84,10 +84,7 @@ public class SdkCreateTableTest extends BaseCRUDTestWithMockCredentials {
                 "bad_reader", managedProtocol().readerFeatures(features), "reader-features"),
         () ->
             assertInvalidFeature(
-                "bad_writer", managedProtocol().writerFeatures(features), "writer-features"),
-        () ->
-            assertInvalidFeature(
-                "blank_writer", managedProtocol().writerFeatures(List.of(" ")), "writer-features"));
+                "bad_writer", managedProtocol().writerFeatures(features), "writer-features"));
   }
 
   private void assertInvalidFeature(String name, DeltaProtocol protocol, String field) {
@@ -106,7 +103,7 @@ public class SdkCreateTableTest extends BaseCRUDTestWithMockCredentials {
   private void assertInvalidFeature(DeltaCreateTableRequest request, String field) {
     assertDeltaInvalidParam(
         () -> deltaTablesApi.createTable(TestUtils.CATALOG_NAME2, TestUtils.SCHEMA_NAME2, request),
-        "protocol." + field + " must not contain null or blank names.");
+        "protocol." + field + " must not contain null.");
     TestUtils.assertDeltaApiException(
         () ->
             deltaTablesApi.loadTable(

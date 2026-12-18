@@ -103,7 +103,7 @@ public class SdkUpdateTableTest extends DeltaBaseTableCRUDTestEnv {
   }
 
   @Test
-  public void rejectInvalidProtocolFeatures() throws Exception {
+  public void testRejectNullProtocolFeatures() throws Exception {
     for (Handle h :
         List.of(
             createDeltaManaged("bad_features", Map.of()),
@@ -133,7 +133,7 @@ public class SdkUpdateTableTest extends DeltaBaseTableCRUDTestEnv {
     TestUtils.assertDeltaApiException(
         () -> updateTable(h, new DeltaSetProtocolUpdate().protocol(protocol)),
         DeltaErrorType.INVALID_PARAMETER_VALUE_EXCEPTION,
-        "protocol." + field + " must not contain null or blank names.");
+        "protocol." + field + " must not contain null.");
   }
 
   @Test
