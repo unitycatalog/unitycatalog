@@ -39,6 +39,7 @@ import io.unitycatalog.server.persist.ModelRepository;
 import io.unitycatalog.server.persist.Repositories;
 import io.unitycatalog.server.persist.SchemaRepository;
 import io.unitycatalog.server.utils.ServerProperties;
+import io.unitycatalog.server.utils.ValidationUtils;
 import java.util.Optional;
 import lombok.SneakyThrows;
 
@@ -198,11 +199,10 @@ public class ModelService extends AuthorizedService implements UnityCatalogRestS
             @AuthorizeResourceKey(value = REGISTERED_MODEL, key = "model_name")
           })
           CreateModelVersion createModelVersion) {
-    assert createModelVersion != null;
-    assert createModelVersion.getModelName() != null;
-    assert createModelVersion.getCatalogName() != null;
-    assert createModelVersion.getSchemaName() != null;
-    assert createModelVersion.getSource() != null;
+    ValidationUtils.checkNotNull(createModelVersion.getModelName(), "model_name is required.");
+    ValidationUtils.checkNotNull(createModelVersion.getCatalogName(), "catalog_name is required.");
+    ValidationUtils.checkNotNull(createModelVersion.getSchemaName(), "schema_name is required.");
+    ValidationUtils.checkNotNull(createModelVersion.getSource(), "source is required.");
     ModelVersionInfo createModelVersionResponse =
         modelRepository.createModelVersion(createModelVersion);
     return HttpResponse.ofJson(createModelVersionResponse);
