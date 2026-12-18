@@ -8,6 +8,8 @@ import static io.unitycatalog.server.utils.TestUtils.SCHEMA_NAME;
 import static io.unitycatalog.server.utils.TestUtils.assertApiException;
 import static org.assertj.core.api.Assertions.assertThat;
 
+import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.databind.node.ObjectNode;
 import io.unitycatalog.client.ApiException;
 import io.unitycatalog.client.api.FunctionsApi;
 import io.unitycatalog.client.model.ColumnTypeName;
@@ -32,6 +34,7 @@ import io.unitycatalog.server.sdk.schema.SdkSchemaOperations;
 import io.unitycatalog.server.testdatabase.SupportedDatabase;
 import io.unitycatalog.server.utils.Constants;
 import io.unitycatalog.server.utils.TestUtils;
+import java.net.http.HttpResponse;
 import java.sql.Statement;
 import java.util.HashMap;
 import java.util.List;
@@ -156,7 +159,7 @@ public class SdkFunctionCRUDTest extends BaseFunctionCRUDTest {
 
   /** Nothing stores function dependencies, so a create that lists any is refused, not dropped. */
   @Test
-  public void testRoutineDependenciesAreRejected() throws ApiException {
+  public void testRoutineDependenciesAreRejected() throws Exception {
     createCommonResources();
     Dependency dependency =
         new Dependency().table(new TableDependency().tableFullName(TestUtils.TABLE_FULL_NAME));
@@ -182,17 +185,33 @@ public class SdkFunctionCRUDTest extends BaseFunctionCRUDTest {
         "Function routine_dependencies are not supported yet, but the request lists 2 "
             + "dependencies.");
 
-    // An empty list, or an object without one, asks for nothing to be stored.
+    // An empty list asks for nothing to be stored.
     assertThat(
             createFunction(
                     function("fn_no_deps")
                         .routineDependencies(new DependencyList().dependencies(List.of())))
                 .getName())
         .isEqualTo("fn_no_deps");
-    assertThat(
-            createFunction(function("fn_empty_deps").routineDependencies(new DependencyList()))
-                .getName())
-        .isEqualTo("fn_empty_deps");
+    // So does an object without a list. The SDK always sends a list, so these go as raw JSON.
+    ObjectMapper mapper = TestUtils.createApiClient(serverConfig).getObjectMapper();
+    for (String name : List.of("fn_null_deps", "fn_empty_deps")) {
+      ObjectNode body =
+          mapper.valueToTree(new CreateFunctionRequest().functionInfo(function(name)));
+      ObjectNode dependencies =
+          ((ObjectNode) body.get("function_info")).putObject("routine_dependencies");
+      if (name.equals("fn_null_deps")) {
+        dependencies.putNull("dependencies");
+      }
+      HttpResponse<String> response =
+          TestUtils.sendRawJsonPost(
+              serverConfig,
+              "/api/2.1/unity-catalog/functions",
+              mapper.writeValueAsString(body),
+              "application/json");
+      assertThat(response.statusCode()).as(response.body()).isEqualTo(200);
+      assertThat(functionOperations.getFunction(CATALOG_NAME + "." + SCHEMA_NAME + "." + name))
+          .isNotNull();
+    }
   }
 
   private long countPropertyRows(String entityId) {
