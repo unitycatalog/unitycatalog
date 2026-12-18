@@ -11,6 +11,7 @@ import jakarta.persistence.UniqueConstraint;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.UUID;
 import java.util.stream.Collectors;
 import lombok.AllArgsConstructor;
@@ -66,10 +67,32 @@ public class PropertyDAO {
    */
   public static List<PropertyDAO> from(
       Map<String, String> properties, UUID entityId, String entityType) {
+    return from(properties, List.of(), entityId, entityType);
+  }
+
+  /**
+   * Builds the rows that replace an entity's {@code stored} properties with {@code properties}.
+   *
+   * <p>Only a property that is new or whose value changed is checked. A property stored before
+   * these checks existed, such as a key of more than 255 UTF-16 code units on PostgreSQL or MySQL,
+   * is carried forward unchanged, so an update does not fail on a property it did not touch.
+   *
+   * @throws BaseException with {@link ErrorCode#INVALID_ARGUMENT} for a new or changed property the
+   *     table cannot store; see {@link #validate}
+   */
+  public static List<PropertyDAO> from(
+      Map<String, String> properties, List<PropertyDAO> stored, UUID entityId, String entityType) {
     if (properties == null) {
       return new ArrayList<>();
     }
-    properties.forEach(PropertyDAO::validate);
+    Map<String, String> storedValues =
+        stored.stream().collect(Collectors.toMap(PropertyDAO::getKey, PropertyDAO::getValue));
+    properties.forEach(
+        (key, value) -> {
+          if (!storedValues.containsKey(key) || !Objects.equals(storedValues.get(key), value)) {
+            validate(key, value);
+          }
+        });
     return properties.entrySet().stream()
         .map(
             entry ->

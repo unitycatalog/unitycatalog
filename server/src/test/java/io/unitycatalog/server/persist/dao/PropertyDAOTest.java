@@ -7,6 +7,7 @@ import io.unitycatalog.server.exception.BaseException;
 import io.unitycatalog.server.exception.ErrorCode;
 import io.unitycatalog.server.utils.Constants;
 import java.util.Collections;
+import java.util.List;
 import java.util.Map;
 import java.util.UUID;
 import java.util.stream.Stream;
@@ -39,6 +40,37 @@ public class PropertyDAOTest {
             BaseException.class,
             e -> assertThat(e.getErrorCode()).isEqualTo(ErrorCode.INVALID_ARGUMENT))
         .hasMessageContaining(message);
+  }
+
+  /**
+   * Replacing the stored properties checks only what is new or changed, so a property stored before
+   * the checks existed can be carried forward, but not added again or given a new value.
+   */
+  @Test
+  public void fromStoredChecksOnlyNewOrChangedProperties() {
+    UUID id = UUID.randomUUID();
+    String legacyKey = EMOJI.repeat(128);
+    List<PropertyDAO> stored =
+        List.of(
+            PropertyDAO.builder().key(legacyKey).value("v").build(),
+            PropertyDAO.builder().key("k").value("a\u0000b").build());
+
+    assertThat(
+            PropertyDAO.from(
+                Map.of(legacyKey, "v", "k", "a\u0000b", "added", "v"), stored, id, Constants.TABLE))
+        .extracting(PropertyDAO::getKey)
+        .containsExactlyInAnyOrder(legacyKey, "k", "added");
+
+    for (Map<String, String> changed :
+        List.of(
+            Map.of(legacyKey, "changed"),
+            Map.of("k", "a\u0000c"),
+            Map.of(EMOJI.repeat(129), "v"))) {
+      assertThatThrownBy(() -> PropertyDAO.from(changed, stored, id, Constants.TABLE))
+          .isInstanceOfSatisfying(
+              BaseException.class,
+              e -> assertThat(e.getErrorCode()).isEqualTo(ErrorCode.INVALID_ARGUMENT));
+    }
   }
 
   /** The limit counts UTF-16 units, as H2 does, so an emoji takes two of the 255. */

@@ -149,10 +149,13 @@ public class MutablePropertyMapTest {
   public void flushRejectsAPropertyTheTableCannotStore(boolean loaded) {
     MutablePropertyMap map =
         MutablePropertyMap.wrap(
-            loaded ? List.of(prop("k", "v"), prop("old", "v")) : List.of(prop("old", "v")));
-    // Storable changes alongside the bad one are not written either.
+            loaded
+                ? List.of(prop("k", "v"), prop("old", "v"), prop("remove", "v"))
+                : List.of(prop("old", "v"), prop("remove", "v")));
+    // Storable changes alongside the bad one, removals included, are not written either.
     map.put("added", "v");
     map.put("old", "changed");
+    map.remove("remove");
     map.put("k", "a\u0000b");
     Session session = mock(Session.class);
     assertThatThrownBy(() -> map.flush(session, UUID.randomUUID()))
@@ -162,6 +165,19 @@ public class MutablePropertyMapTest {
         .isEqualTo(ErrorCode.INVALID_ARGUMENT);
     verify(session, never()).persist(any());
     verify(session, never()).merge(any());
+    verify(session, never()).remove(any());
+  }
+
+  /** A stored property is not checked again when the update leaves it unchanged. */
+  @Test
+  public void flushKeepsAnUnchangedPropertyStoredBeforeTheChecks() {
+    MutablePropertyMap map = MutablePropertyMap.wrap(List.of(prop("legacy", "a\u0000b")));
+    map.put("added", "v");
+    Session session = mock(Session.class);
+    map.flush(session, UUID.randomUUID());
+    verify(session, times(1)).persist(any(PropertyDAO.class));
+    verify(session, never()).merge(any());
+    verify(session, never()).remove(any());
   }
 
   private static PropertyDAO prop(String key, String value) {

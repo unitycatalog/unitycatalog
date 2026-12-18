@@ -3,7 +3,6 @@ package io.unitycatalog.server.service;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 
-import com.fasterxml.jackson.core.type.TypeReference;
 import com.linecorp.armeria.client.WebClient;
 import com.linecorp.armeria.common.AggregatedHttpResponse;
 import com.linecorp.armeria.common.HttpHeaderNames;
@@ -2250,44 +2249,55 @@ public class IcebergRestCatalogTest extends BaseServerTest {
   }
 
   /**
-   * Properties the database cannot store are a 400 on the Iceberg namespace and table updates too,
-   * and leave the stored properties unchanged. The null-value case is covered on the UC REST paths.
+   * Properties the database cannot store are a 400 on the Iceberg namespace and table updates too.
+   * A storable update sent with the bad property is not applied either, and the stored properties
+   * stay exactly as they were. The null-value case is covered on the UC REST paths.
    */
   @Test
   public void testIcebergUpdatesRejectUnstorableProperties() throws Exception {
     createCatalogAndNamespace();
     createManagedIcebergTable("unstorable");
     String tableFullName = TestUtils.CATALOG_NAME + "." + TestUtils.SCHEMA_NAME + ".unstorable";
+    String propertiesPath =
+        TEST_BASE_PREFIX + "/namespaces/" + TestUtils.SCHEMA_NAME + "/properties";
+    assertThat(postJson(propertiesPath, "{\"updates\": {\"kept\": \"v\"}}").status().code())
+        .isEqualTo(200);
+    icebergClient.updateTable(
+        TestUtils.CATALOG_NAME,
+        TestUtils.SCHEMA_NAME,
+        "unstorable",
+        new UpdateTableRequest(
+            List.of(), List.of(new MetadataUpdate.SetProperties(Map.of("kept", "v")))));
+    Map<String, String> namespaceBefore = namespaceProperties(TestUtils.SCHEMA_NAME);
+    Map<String, String> tableBefore = tableOperations.getTable(tableFullName).getProperties();
+    assertThat(namespaceBefore).containsEntry("kept", "v");
+    assertThat(tableBefore).containsEntry("kept", "v");
 
     for (TestUtils.UnstorableProperties unstorableCase : TestUtils.UNSTORABLE_PROPERTIES) {
-      Map<String, String> unstorable =
-          IcebergObjectMapper.mapper().readValue(unstorableCase.json(), new TypeReference<>() {});
-      if (unstorable.containsValue(null)) {
+      Map<String, String> updates = unstorableCase.properties();
+      if (updates.containsValue(null)) {
         continue;
       }
+      updates.put("kept", "changed");
       String message = unstorableCase.message();
-      String[] keys = unstorable.keySet().toArray(String[]::new);
 
       AggregatedHttpResponse resp =
           postJson(
-              TEST_BASE_PREFIX + "/namespaces/" + TestUtils.SCHEMA_NAME + "/properties",
-              "{\"updates\": " + unstorableCase.json() + "}");
+              propertiesPath,
+              IcebergObjectMapper.mapper().writeValueAsString(Map.of("updates", updates)));
       assertThat(resp.status().code()).isEqualTo(400);
       assertThat(ErrorResponseParser.fromJson(resp.contentUtf8()).message()).startsWith(message);
-      assertThat(namespaceProperties(TestUtils.SCHEMA_NAME)).doesNotContainKeys(keys);
+      assertThat(namespaceProperties(TestUtils.SCHEMA_NAME)).isEqualTo(namespaceBefore);
 
       UpdateTableRequest commit =
-          new UpdateTableRequest(List.of(), List.of(new MetadataUpdate.SetProperties(unstorable)));
+          new UpdateTableRequest(List.of(), List.of(new MetadataUpdate.SetProperties(updates)));
       TestUtils.assertIcebergApiException(
           () ->
               icebergClient.updateTable(
                   TestUtils.CATALOG_NAME, TestUtils.SCHEMA_NAME, "unstorable", commit),
           400,
           message);
-      assertThat(
-              Optional.ofNullable(tableOperations.getTable(tableFullName).getProperties())
-                  .orElse(Map.of()))
-          .doesNotContainKeys(keys);
+      assertThat(tableOperations.getTable(tableFullName).getProperties()).isEqualTo(tableBefore);
     }
   }
 
