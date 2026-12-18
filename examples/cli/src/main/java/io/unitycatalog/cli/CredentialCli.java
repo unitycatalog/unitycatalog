@@ -14,6 +14,7 @@ import io.unitycatalog.client.ApiClient;
 import io.unitycatalog.client.ApiException;
 import io.unitycatalog.client.api.CredentialsApi;
 import io.unitycatalog.client.model.AwsIamRoleRequest;
+import io.unitycatalog.client.model.AzureServicePrincipalRequest;
 import io.unitycatalog.client.model.CreateCredentialRequest;
 import io.unitycatalog.client.model.CredentialInfo;
 import io.unitycatalog.client.model.CredentialPurpose;
@@ -121,6 +122,27 @@ public class CredentialCli {
             .privateKey(key.path("private_key").asText(null)));
   }
 
+  /**
+   * Builds an {@code azure_service_principal} credential from the {@code azure_*} options, if any
+   * is given.
+   */
+  private static Optional<AzureServicePrincipalRequest> extractAzureServicePrincipal(
+      JSONObject json) {
+    List<CliParams> params =
+        List.of(
+            CliParams.AZURE_DIRECTORY_ID,
+            CliParams.AZURE_APPLICATION_ID,
+            CliParams.AZURE_CLIENT_SECRET);
+    if (params.stream().noneMatch(param -> json.has(param.getServerParam()))) {
+      return Optional.empty();
+    }
+    return Optional.of(
+        new AzureServicePrincipalRequest()
+            .directoryId(json.optString(CliParams.AZURE_DIRECTORY_ID.getServerParam(), null))
+            .applicationId(json.optString(CliParams.AZURE_APPLICATION_ID.getServerParam(), null))
+            .clientSecret(json.optString(CliParams.AZURE_CLIENT_SECRET.getServerParam(), null)));
+  }
+
   private static String createCredential(CredentialsApi credentialsApi, JSONObject json)
       throws JsonProcessingException, ApiException {
     CreateCredentialRequest createCredentialRequest =
@@ -130,7 +152,8 @@ public class CredentialCli {
             .purpose(CredentialPurpose.STORAGE)
             .awsIamRole(extractAwsIamRole(json).orElse(null))
             .s3CompatibleAccessKey(extractS3CompatibleAccessKey(json).orElse(null))
-            .gcpServiceAccountKey(extractGcpServiceAccountKey(json).orElse(null));
+            .gcpServiceAccountKey(extractGcpServiceAccountKey(json).orElse(null))
+            .azureServicePrincipal(extractAzureServicePrincipal(json).orElse(null));
     CredentialInfo credentialInfo = credentialsApi.createCredential(createCredentialRequest);
     return objectWriter.writeValueAsString(credentialInfo);
   }

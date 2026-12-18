@@ -8,6 +8,8 @@ import io.unitycatalog.server.exception.BaseException;
 import io.unitycatalog.server.exception.ErrorCode;
 import io.unitycatalog.server.model.AwsIamRoleRequest;
 import io.unitycatalog.server.model.AwsIamRoleResponse;
+import io.unitycatalog.server.model.AzureServicePrincipalRequest;
+import io.unitycatalog.server.model.AzureServicePrincipalResponse;
 import io.unitycatalog.server.model.CreateCredentialRequest;
 import io.unitycatalog.server.model.CredentialInfo;
 import io.unitycatalog.server.model.CredentialPurpose;
@@ -30,6 +32,7 @@ import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
+import java.util.Arrays;
 import java.util.Date;
 import java.util.HexFormat;
 import java.util.List;
@@ -70,18 +73,40 @@ public class CredentialDAO extends IdentifiableDAO {
   // response type and dropped when the blob is read back as a response.
   private static final String SECRET_ACCESS_KEY_FIELD = "secret_access_key";
   private static final String PRIVATE_KEY_FIELD = "private_key";
+  private static final String CLIENT_SECRET_FIELD = "client_secret";
   // A Google service account key has an email of under 100 characters, a key id of 40, and an RSA
   // private key of about 1.7 KB in PEM; these leave room without storing an unbounded value.
   private static final int MAX_GCP_FIELD_LENGTH = 1024;
   private static final int MAX_GCP_PRIVATE_KEY_LENGTH = 4096;
+  // Microsoft Entra ID directory and application IDs are UUIDs (36 characters) and client secrets
+  // are short opaque strings; these bounds match GCP and prevent storing unbounded values.
+  private static final int MAX_AZURE_FIELD_LENGTH = 1024;
+  private static final int MAX_AZURE_CLIENT_SECRET_LENGTH = 4096;
   private static final List<String> WRITE_ONLY_FIELDS =
-      List.of(SECRET_ACCESS_KEY_FIELD, PRIVATE_KEY_FIELD);
+      List.of(SECRET_ACCESS_KEY_FIELD, PRIVATE_KEY_FIELD, CLIENT_SECRET_FIELD);
 
   public enum CredentialType {
-    AWS_IAM_ROLE,
-    GCP_SERVICE_ACCOUNT_KEY,
-    S3_COMPATIBLE,
+    AWS_IAM_ROLE(false),
+    AZURE_SERVICE_PRINCIPAL(true),
+    GCP_SERVICE_ACCOUNT_KEY(true),
+    S3_COMPATIBLE(true);
     // Add other types as necessary
+
+    private final boolean hasStoredSecret;
+
+    CredentialType(boolean hasStoredSecret) {
+      this.hasStoredSecret = hasStoredSecret;
+    }
+
+    /** Returns whether credentials of this type store an encrypted secret in the database. */
+    public boolean hasStoredSecret() {
+      return hasStoredSecret;
+    }
+
+    /** Returns all credential types that store an encrypted secret in the database. */
+    public static List<CredentialType> withStoredSecret() {
+      return Arrays.stream(values()).filter(CredentialType::hasStoredSecret).toList();
+    }
   }
 
   @Column(name = "credential_type", nullable = false)
@@ -143,18 +168,21 @@ public class CredentialDAO extends IdentifiableDAO {
         Stream.of(
                     createRequest.getAwsIamRole(),
                     createRequest.getS3CompatibleAccessKey(),
-                    createRequest.getGcpServiceAccountKey())
+                    createRequest.getGcpServiceAccountKey(),
+                    createRequest.getAzureServicePrincipal())
                 .filter(Objects::nonNull)
                 .count()
             == 1,
-        "Specify exactly one of aws_iam_role, s3_compatible_access_key and"
-            + " gcp_service_account_key.");
+        "Specify exactly one of aws_iam_role, s3_compatible_access_key, gcp_service_account_key"
+            + " and azure_service_principal.");
     if (createRequest.getAwsIamRole() != null) {
       dao.setAwsIamRole(createRequest.getAwsIamRole());
     } else if (createRequest.getS3CompatibleAccessKey() != null) {
       dao.setS3CompatibleAccessKey(createRequest.getS3CompatibleAccessKey(), secretStore);
-    } else {
+    } else if (createRequest.getGcpServiceAccountKey() != null) {
       dao.setGcpServiceAccountKey(createRequest.getGcpServiceAccountKey(), secretStore);
+    } else {
+      dao.setAzureServicePrincipal(createRequest.getAzureServicePrincipal(), secretStore);
     }
     return dao;
   }
@@ -183,7 +211,9 @@ public class CredentialDAO extends IdentifiableDAO {
       case GCP_SERVICE_ACCOUNT_KEY:
         credentialInfo.setGcpServiceAccountKey(getGcpServiceAccountKeyResponse());
         break;
-      // TODO: support Azure.
+      case AZURE_SERVICE_PRINCIPAL:
+        credentialInfo.setAzureServicePrincipal(getAzureServicePrincipalResponse());
+        break;
       default:
         throw new IllegalArgumentException("Unknown credential type: " + credentialType);
     }
@@ -313,9 +343,11 @@ public class CredentialDAO extends IdentifiableDAO {
     ValidationUtils.checkArgument(
         key.getPrivateKey() != null && !key.getPrivateKey().isBlank(),
         "gcp_service_account_key.private_key is required.");
-    checkLength("email", key.getEmail(), MAX_GCP_FIELD_LENGTH);
-    checkLength("private_key_id", key.getPrivateKeyId(), MAX_GCP_FIELD_LENGTH);
-    checkLength("private_key", key.getPrivateKey(), MAX_GCP_PRIVATE_KEY_LENGTH);
+    checkLength("gcp_service_account_key", "email", key.getEmail(), MAX_GCP_FIELD_LENGTH);
+    checkLength(
+        "gcp_service_account_key", "private_key_id", key.getPrivateKeyId(), MAX_GCP_FIELD_LENGTH);
+    checkLength(
+        "gcp_service_account_key", "private_key", key.getPrivateKey(), MAX_GCP_PRIVATE_KEY_LENGTH);
     try {
       GcpServiceAccountKeys.credentialsOf(key);
     } catch (IOException | RuntimeException e) {
@@ -326,11 +358,49 @@ public class CredentialDAO extends IdentifiableDAO {
     }
   }
 
-  private static void checkLength(String field, String value, int maxLength) {
+  private static void checkLength(String prefix, String field, String value, int maxLength) {
     ValidationUtils.checkArgument(
         value.length() <= maxLength,
-        String.format(
-            "gcp_service_account_key.%s is longer than %d characters.", field, maxLength));
+        String.format("%s.%s is longer than %d characters.", prefix, field, maxLength));
+  }
+
+  /**
+   * Validates an {@code azure_service_principal} credential and stores it, replacing the stored
+   * credential; its {@code client_secret} goes through {@code secretStore}, bound to this
+   * credential's id.
+   *
+   * @param sp the credential to store
+   * @param secretStore keeps its {@code client_secret}
+   */
+  public void setAzureServicePrincipal(
+      AzureServicePrincipalRequest sp, CredentialSecretStore secretStore) {
+    validateAzureServicePrincipal(sp);
+    ObjectNode stored = objectMapper.valueToTree(fromAzureServicePrincipalRequest(sp));
+    stored.put(
+        CLIENT_SECRET_FIELD,
+        secretStore.store(sp.getClientSecret(), getAzureClientSecretContext()));
+    setCredential(CredentialType.AZURE_SERVICE_PRINCIPAL, stored);
+  }
+
+  private static void validateAzureServicePrincipal(AzureServicePrincipalRequest sp) {
+    ValidationUtils.checkArgument(
+        sp.getDirectoryId() != null && !sp.getDirectoryId().isBlank(),
+        "azure_service_principal.directory_id is required.");
+    ValidationUtils.checkArgument(
+        sp.getApplicationId() != null && !sp.getApplicationId().isBlank(),
+        "azure_service_principal.application_id is required.");
+    ValidationUtils.checkArgument(
+        sp.getClientSecret() != null && !sp.getClientSecret().isBlank(),
+        "azure_service_principal.client_secret is required.");
+    checkLength(
+        "azure_service_principal", "directory_id", sp.getDirectoryId(), MAX_AZURE_FIELD_LENGTH);
+    checkLength(
+        "azure_service_principal", "application_id", sp.getApplicationId(), MAX_AZURE_FIELD_LENGTH);
+    checkLength(
+        "azure_service_principal",
+        "client_secret",
+        sp.getClientSecret(),
+        MAX_AZURE_CLIENT_SECRET_LENGTH);
   }
 
   private <T> void setCredential(CredentialType type, T inputCredential) {
@@ -364,6 +434,13 @@ public class CredentialDAO extends IdentifiableDAO {
         .privateKeyId(key.getPrivateKeyId());
   }
 
+  private static AzureServicePrincipalResponse fromAzureServicePrincipalRequest(
+      AzureServicePrincipalRequest sp) {
+    return new AzureServicePrincipalResponse()
+        .directoryId(sp.getDirectoryId())
+        .applicationId(sp.getApplicationId());
+  }
+
   public AwsIamRoleResponse getAwsIamRoleResponse() {
     return parseCredential(CredentialType.AWS_IAM_ROLE, AwsIamRoleResponse.class);
   }
@@ -375,6 +452,11 @@ public class CredentialDAO extends IdentifiableDAO {
   public GcpServiceAccountKeyResponse getGcpServiceAccountKeyResponse() {
     return parseCredential(
         CredentialType.GCP_SERVICE_ACCOUNT_KEY, GcpServiceAccountKeyResponse.class);
+  }
+
+  public AzureServicePrincipalResponse getAzureServicePrincipalResponse() {
+    return parseCredential(
+        CredentialType.AZURE_SERVICE_PRINCIPAL, AzureServicePrincipalResponse.class);
   }
 
   /**
@@ -433,6 +515,26 @@ public class CredentialDAO extends IdentifiableDAO {
 
   /**
    * @param secretStore the store that keeps it
+   * @return the write-only {@code client_secret} of an {@code azure_service_principal} credential
+   */
+  public String getAzureClientSecret(CredentialSecretStore secretStore) {
+    JsonNode stored =
+        readCredential(CredentialType.AZURE_SERVICE_PRINCIPAL).get(CLIENT_SECRET_FIELD);
+    if (stored == null || !stored.isTextual()) {
+      throw new BaseException(
+          ErrorCode.INTERNAL,
+          String.format("Storage credential '%s' has no stored client_secret.", getName()));
+    }
+    return secretStore.load(stored.asText(), getAzureClientSecretContext());
+  }
+
+  /** What the {@code client_secret} belongs to, for its store. */
+  public SecretContext getAzureClientSecretContext() {
+    return new SecretContext(getId(), getName(), CLIENT_SECRET_FIELD);
+  }
+
+  /**
+   * @param secretStore the store that keeps it
    * @return whether this credential holds a secret that {@code secretStore} would store differently
    */
   public boolean hasOutdatedSecret(CredentialSecretStore secretStore) {
@@ -442,34 +544,43 @@ public class CredentialDAO extends IdentifiableDAO {
 
   /**
    * @param secretStore the store that keeps it
-   * @return the secret of an {@code s3_compatible_access_key} or {@code gcp_service_account_key}
-   *     credential
+   * @return the secret of an {@code s3_compatible_access_key}, {@code gcp_service_account_key}, or
+   *     {@code azure_service_principal} credential
    */
   public String getSecret(CredentialSecretStore secretStore) {
-    return credentialType == CredentialType.S3_COMPATIBLE
-        ? getS3SecretAccessKey(secretStore)
-        : getGcpPrivateKey(secretStore);
+    return switch (credentialType) {
+      case S3_COMPATIBLE -> getS3SecretAccessKey(secretStore);
+      case GCP_SERVICE_ACCOUNT_KEY -> getGcpPrivateKey(secretStore);
+      case AZURE_SERVICE_PRINCIPAL -> getAzureClientSecret(secretStore);
+      default ->
+          throw new IllegalStateException(
+              "Credential type does not hold a stored secret: " + credentialType);
+    };
   }
 
   /**
-   * Stores the secret of an {@code s3_compatible_access_key} or {@code gcp_service_account_key}
-   * credential again, such as to encrypt it with the current key; the other fields stay as they
-   * are.
+   * Stores the secret of an {@code s3_compatible_access_key}, {@code gcp_service_account_key}, or
+   * {@code azure_service_principal} credential again, such as to encrypt it with the current key;
+   * the other fields stay as they are.
    *
    * @param secret the secret, as {@link #getSecret} returns it
    * @param secretStore the store that keeps it
    */
   public void storeSecret(String secret, CredentialSecretStore secretStore) {
     ObjectNode stored = readCredential(credentialType);
-    stored.put(
-        secretField(),
-        secretStore.store(secret, new SecretContext(getId(), getName(), secretField())));
+    String field = secretField();
+    stored.put(field, secretStore.store(secret, new SecretContext(getId(), getName(), field)));
     setCredential(credentialType, stored);
   }
 
   private String secretField() {
-    return credentialType == CredentialType.S3_COMPATIBLE
-        ? SECRET_ACCESS_KEY_FIELD
-        : PRIVATE_KEY_FIELD;
+    return switch (credentialType) {
+      case S3_COMPATIBLE -> SECRET_ACCESS_KEY_FIELD;
+      case GCP_SERVICE_ACCOUNT_KEY -> PRIVATE_KEY_FIELD;
+      case AZURE_SERVICE_PRINCIPAL -> CLIENT_SECRET_FIELD;
+      default ->
+          throw new IllegalStateException(
+              "Credential type does not hold a stored secret: " + credentialType);
+    };
   }
 }

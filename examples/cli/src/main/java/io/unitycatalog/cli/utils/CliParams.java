@@ -116,6 +116,18 @@ public enum CliParams {
       "The JSON key file of the Google Cloud service account of a gcp_service_account_key"
           + " credential",
       "gcp_service_account_key_file"),
+  AZURE_DIRECTORY_ID(
+      "azure_directory_id",
+      "The Microsoft Entra ID directory (tenant) ID of an azure_service_principal credential",
+      "azure_directory_id"),
+  AZURE_APPLICATION_ID(
+      "azure_application_id",
+      "The Microsoft Entra ID application (client) ID of an azure_service_principal credential",
+      "azure_application_id"),
+  AZURE_CLIENT_SECRET(
+      "azure_client_secret",
+      "The client secret of an azure_service_principal credential",
+      "azure_client_secret"),
   STORAGE_ROOT(
       "storage_root",
       "The storage root URL for managed tables/volumes within the catalog or schema.",

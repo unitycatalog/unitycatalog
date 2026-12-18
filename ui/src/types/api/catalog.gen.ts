@@ -654,8 +654,21 @@ export interface paths {
     /**
      * Create a credential
      * @description Creates a new credential. The credential type is determined by which credential field is set.
-     *     Set exactly one of `aws_iam_role`, `s3_compatible_access_key` and `gcp_service_account_key`;
-     *     otherwise the request fails with `INVALID_ARGUMENT`.
+     *     Set exactly one of `aws_iam_role`, `s3_compatible_access_key`, `gcp_service_account_key` and
+     *     `azure_service_principal`; otherwise the request fails with `INVALID_ARGUMENT`.
+     *
+     *     An `azure_service_principal` credential holds a Microsoft Entra ID service principal: the
+     *     server encrypts its `client_secret` with `server.credential-encryption-key` and never returns
+     *     it, and its external locations must be `abfss://<container>@<account>.dfs.core.windows.net/<path>`
+     *     or `abfss://<container>@<account>.z<nn>.dfs.storage.azure.net/<path>` paths. Creating this
+     *     credential requires `server.credential-encryption-key`; without it, creation fails with
+     *     `FAILED_PRECONDITION`. A request for access under such a location is vended from the stored
+     *     service principal as a short-lived User Delegation SAS token. It fails with
+     *     `FAILED_PRECONDITION` if Microsoft Entra ID or Azure Storage rejects the credential or
+     *     permissions, `INVALID_ARGUMENT` if the location is invalid (including non-`abfss://` schemes
+     *     such as `abfs://`), and `UNAVAILABLE` for transient service or network failures. An
+     *     unresolvable Azure Storage host or a TLS certificate or peer-verification failure returns
+     *     `FAILED_PRECONDITION`. Unexpected errors return `INTERNAL`.
      *
      *     A `gcp_service_account_key` credential holds a Google Cloud service account key: the server
      *     encrypts its `private_key` with `server.credential-encryption-key` and never returns it, and
@@ -742,7 +755,8 @@ export interface paths {
      *     without either, such as of the name or comment, keep the stored credential.
      *
      *     A `gcp_service_account_key` credential cannot change its type or private key through this
-     *     endpoint. Its name and comment can still be updated.
+     *     endpoint. An `azure_service_principal` credential cannot change its type or client secret
+     *     through this endpoint. Their name and comment can still be updated.
      *
      *     Whoever may update a credential is trusted with how the data under it is
      *     reached. Changing `sts_endpoint` of an `s3_compatible_access_key` credential
@@ -773,8 +787,11 @@ export interface paths {
      * @description Creates a new external location entry in the metastore. The caller must be a metastore admin to be able to create external locations.
      *     A location whose credential is `s3_compatible_access_key` must have an `s3://`
      *     URL and an `endpoint`; one whose credential is `gcp_service_account_key` must have a `gs://`
-     *     URL; a location with a credential other than `s3_compatible_access_key` must not have an
-     *     `endpoint`. Otherwise the request fails with `INVALID_ARGUMENT`.
+     *     URL; one whose credential is `azure_service_principal` must have an
+     *     `abfss://<container>@<account>.dfs.core.windows.net/<path>` or
+     *     `abfss://<container>@<account>.z<nn>.dfs.storage.azure.net/<path>` URL; a location with a
+     *     credential other than `s3_compatible_access_key` must not have an `endpoint`. Otherwise the
+     *     request fails with `INVALID_ARGUMENT`.
      */
     post: operations['createExternalLocation'];
     delete?: never;
@@ -827,8 +844,11 @@ export interface paths {
      *     `FAILED_PRECONDITION` when a storage cleanup is pending at, above or under the url.
      *     A location whose credential is `s3_compatible_access_key` must have an `s3://`
      *     URL and an `endpoint`; one whose credential is `gcp_service_account_key` must have a `gs://`
-     *     URL; a location with a credential other than `s3_compatible_access_key` must not have an
-     *     `endpoint`. An update without `endpoint` keeps the stored one. A location keeps its storage
+     *     URL; one whose credential is `azure_service_principal` must have an
+     *     `abfss://<container>@<account>.dfs.core.windows.net/<path>` or
+     *     `abfss://<container>@<account>.z<nn>.dfs.storage.azure.net/<path>` URL; a location with a
+     *     credential other than `s3_compatible_access_key` must not have an `endpoint`. An update
+     *     without `endpoint` keeps the stored one. A location keeps its storage
      *     kind, even after its credential was force-deleted: one with an `endpoint` can only get an
      *     `s3_compatible_access_key` credential, and one without can get neither an `endpoint` nor
      *     such a credential. To move a location to other storage, delete it and create a new one. An
@@ -899,7 +919,11 @@ export interface components {
       volume_type: components['schemas']['VolumeType'];
       /** @description The comment attached to the volume */
       comment?: string;
-      /** @description The storage location of the volume */
+      /**
+       * @description The storage location of the volume. It can be at most 2048 characters, or the request fails with
+       *     INVALID_ARGUMENT. See Storage location limits in the server configuration docs for the cloud
+       *     storage limits that also apply.
+       */
       storage_location?: string;
     };
     ListVolumesResponseContent: {
@@ -1054,7 +1078,11 @@ export interface components {
       data_source_format?: components['schemas']['DataSourceFormat'];
       /** @description The array of __ColumnInfo__ definitions of the table's columns. */
       columns: components['schemas']['ColumnInfo'][];
-      /** @description Storage root URL for external table */
+      /**
+       * @description Storage root URL for external table. It can be at most 2048 characters, or the request fails with
+       *     INVALID_ARGUMENT. See Storage location limits in the server configuration docs for the cloud
+       *     storage limits that also apply.
+       */
       storage_location?: string;
       /** @description User-provided free-form text description. */
       comment?: string;
@@ -1151,6 +1179,11 @@ export interface components {
        * @description Storage root URL for managed storage location of schema. If not set, managed securables
        *     under this schema will try to use the storage_location of the parent catalog instead.
        *     Example: s3://bucket/ucroot
+       *     The server stores managed tables and volumes under
+       *     {storage_root}/__unitystorage/schemas/{schema_id}, and those locations must fit in 2048 bytes
+       *     in UTF-8. So the normalized root can be at most 1943 bytes in UTF-8 (1943 ASCII characters),
+       *     or the request fails with INVALID_ARGUMENT. See Storage location limits in the server
+       *     configuration docs for the cloud storage limits that also apply.
        */
       storage_root?: string;
     };
@@ -1216,7 +1249,14 @@ export interface components {
       /** @description User-provided free-form text description. */
       comment?: string;
       properties?: components['schemas']['SecurablePropertiesMap'];
-      /** @description Storage root URL for managed storage location of catalog. Example: s3://bucket/ucroot */
+      /**
+       * @description Storage root URL for managed storage location of catalog. Example: s3://bucket/ucroot
+       *     The server stores managed tables and volumes under
+       *     {storage_root}/__unitystorage/catalogs/{catalog_id}, and those locations must fit in 2048 bytes
+       *     in UTF-8. So the normalized root can be at most 1942 bytes in UTF-8 (1942 ASCII characters),
+       *     or the request fails with INVALID_ARGUMENT. See Storage location limits in the server
+       *     configuration docs for the cloud storage limits that also apply.
+       */
       storage_root?: string;
     };
     UpdateCatalog: {
@@ -1645,7 +1685,10 @@ export interface components {
       catalog_name: string;
       /** @description Name of parent schema relative to its parent catalog. */
       schema_name: string;
-      /** @description URI indicating the location of the source model artifacts. */
+      /**
+       * @description URI indicating the location of the source model artifacts. It can be at most 2048 characters,
+       *     or the request fails with INVALID_ARGUMENT.
+       */
       source: string;
       /** @description The run id used by the ML package that generated the model. */
       run_id?: string;
@@ -1751,6 +1794,7 @@ export interface components {
       aws_iam_role?: components['schemas']['AwsIamRoleResponse'];
       s3_compatible_access_key?: components['schemas']['S3CompatibleAccessKeyResponse'];
       gcp_service_account_key?: components['schemas']['GcpServiceAccountKeyResponse'];
+      azure_service_principal?: components['schemas']['AzureServicePrincipalResponse'];
       /** @description Comment associated with the credential. */
       comment?: string;
       /** @description Username of current owner of credential. */
@@ -1783,6 +1827,7 @@ export interface components {
       aws_iam_role?: components['schemas']['AwsIamRoleRequest'];
       s3_compatible_access_key?: components['schemas']['S3CompatibleAccessKeyRequest'];
       gcp_service_account_key?: components['schemas']['GcpServiceAccountKeyRequest'];
+      azure_service_principal?: components['schemas']['AzureServicePrincipalRequest'];
       purpose: components['schemas']['CredentialPurpose'];
     };
     UpdateCredentialRequest: {
@@ -1947,6 +1992,32 @@ export interface components {
       email: components['schemas']['GcpServiceAccountEmail'];
       private_key_id: components['schemas']['GcpPrivateKeyId'];
     };
+    /** @description The Microsoft Entra ID directory (tenant) ID of the service principal. */
+    AzureServicePrincipalDirectoryId: string;
+    /** @description The Microsoft Entra ID application (client) ID of the service principal. */
+    AzureServicePrincipalApplicationId: string;
+    /**
+     * @description A Microsoft Entra ID service principal with access to Azure Data Lake Storage Gen2. Its
+     *     locations must be `abfss://<container>@<account>.dfs.core.windows.net/<path>` or
+     *     `abfss://<container>@<account>.z<nn>.dfs.storage.azure.net/<path>` paths. The server
+     *     stores `client_secret` encrypted with `server.credential-encryption-key`, so it cannot
+     *     create one without that key. It checks the fields are present and within length limits, not
+     *     that Microsoft Entra ID accepts them.
+     */
+    AzureServicePrincipalRequest: {
+      directory_id: components['schemas']['AzureServicePrincipalDirectoryId'];
+      application_id: components['schemas']['AzureServicePrincipalApplicationId'];
+      /**
+       * Format: password
+       * @description The client secret of the service principal. Write-only; never returned.
+       */
+      client_secret: string;
+    };
+    /** @description The service principal of an `azure_service_principal` credential, without its write-only `client_secret`. */
+    AzureServicePrincipalResponse: {
+      directory_id: components['schemas']['AzureServicePrincipalDirectoryId'];
+      application_id: components['schemas']['AzureServicePrincipalApplicationId'];
+    };
     ListCredentialsResponse: {
       /** @description An array of credential information objects. */
       credentials?: components['schemas']['CredentialInfo'][];
@@ -1995,7 +2066,11 @@ export interface components {
     CreateExternalLocation: {
       /** @description Name of the external location. */
       name: string;
-      /** @description Path URL of the external location. */
+      /**
+       * @description Path URL of the external location. It can be at most 255 characters, or the request fails with
+       *     INVALID_ARGUMENT. See Storage location limits in the server configuration docs for the cloud
+       *     storage limits that also apply.
+       */
       url: string;
       /** @description Name of the storage credential used with this location. */
       credential_name: string;
@@ -2005,7 +2080,11 @@ export interface components {
       comment?: string;
     };
     UpdateExternalLocation: {
-      /** @description Path URL of the external location. */
+      /**
+       * @description Path URL of the external location. It can be at most 255 characters, or the request fails with
+       *     INVALID_ARGUMENT. See Storage location limits in the server configuration docs for the cloud
+       *     storage limits that also apply.
+       */
       url?: string;
       /** @description Name of the storage credential used with this location. Setting it on an external location whose credential was force-deleted repairs the location. */
       credential_name?: string;
@@ -2138,7 +2217,7 @@ export interface components {
       converted_delta_version: number;
       /**
        * @description The timestamp that Delta finished conversion to produce the Iceberg metadata location.
-       *     The string must represent a valid instant in UTC with ISO 8601 format.
+       *     The string must represent a valid instant in UTC with ISO 8601 format from year 1000 to 9999.
        *     Example: 2025-01-04T03:13:11.423Z
        */
       converted_delta_timestamp: string;
