@@ -1326,7 +1326,7 @@ public class DeltaCommitRepository {
    *   <li>Description: Updates the table comment
    * </ul>
    *
-   * <p>The table's updated_at and updated_by fields are also refreshed.
+   * <p>The caller, {@link #updateTableFromCommit}, refreshes the table's updated_at and updated_by.
    *
    * @param session the Hibernate session for database operations
    * @param tableId the unique identifier of the table

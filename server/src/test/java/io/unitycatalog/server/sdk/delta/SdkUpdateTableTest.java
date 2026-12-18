@@ -1776,11 +1776,13 @@ public class SdkUpdateTableTest extends DeltaBaseTableCRUDTestEnv {
   @Test
   public void testUniformCommitMustConvertFromTheStoredVersion() throws Exception {
     Handle h = createUniformTable("tbl_uniform_base_version");
-    String location =
-        deltaTablesApi
-            .loadTable(TestUtils.CATALOG_NAME, TestUtils.SCHEMA_NAME, h.name())
-            .getMetadata()
-            .getLocation();
+    // A seeded updated time no request writes, so the etag a converter read before commit 2 stays
+    // current only if commit 2 keeps it.
+    seedUpdated(h);
+    DeltaLoadTableResponse before =
+        deltaTablesApi.loadTable(TestUtils.CATALOG_NAME, TestUtils.SCHEMA_NAME, h.name());
+    String location = before.getMetadata().getLocation();
+    String etag = before.getMetadata().getEtag();
     TestUtils.assertDeltaApiException(
         () -> updateTable(h.name(), requestWith(h.tableId(), uniformCommit(location, 2L, 0L))),
         DeltaErrorType.UPDATE_REQUIREMENT_CONFLICT_EXCEPTION,
@@ -1795,13 +1797,8 @@ public class SdkUpdateTableTest extends DeltaBaseTableCRUDTestEnv {
     assertThat(updateTable(h.name(), fromBase1).getLatestTableVersion()).isEqualTo(2L);
     assertUniformIcebergMetadata(h, Optional.of(2L));
 
-    // The data-only commit kept the etag, so only the base catches a converter that started
-    // before it.
-    String etag =
-        deltaTablesApi
-            .loadTable(TestUtils.CATALOG_NAME, TestUtils.SCHEMA_NAME, h.name())
-            .getMetadata()
-            .getEtag();
+    // The data-only commit kept the etag read before it, so only the base catches a converter
+    // that started before it.
     TestUtils.assertDeltaApiException(
         () -> updateTable(h.withEtag(etag), uniformCommit(location, 3L, 1L)),
         DeltaErrorType.UPDATE_REQUIREMENT_CONFLICT_EXCEPTION,
