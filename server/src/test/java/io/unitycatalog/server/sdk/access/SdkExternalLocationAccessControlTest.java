@@ -137,15 +137,21 @@ public class SdkExternalLocationAccessControlTest extends SdkAccessControlBaseCR
     String adminLocation = "admin_location";
     assertCreateSuccess(adminApi, adminLocation);
 
-    // UserA cannot create (has metastore permission but no credential permission)
+    // UserA lacks permission on the named credential.
     String userALocation = "userA_location";
     assertCreateFailure(userAApi, userALocation);
-    assertApiException(
-        () ->
-            userAApi.createExternalLocation(
-                new CreateExternalLocation().name("no_cred_loc").url("s3://test-bucket/path")),
-        ErrorCode.INVALID_ARGUMENT,
-        "credential_name is required.");
+
+    // For admin and UserA, validation rejects a missing credential_name after authorization.
+    for (ExternalLocationsApi api : List.of(adminApi, userAApi)) {
+      assertApiException(
+          () ->
+              api.createExternalLocation(
+                  new CreateExternalLocation().name("no_cred_loc").url("s3://test-bucket/path")),
+          ErrorCode.INVALID_ARGUMENT,
+          "credential_name is required.");
+    }
+
+    // Resource-key resolution returns NOT_FOUND for an unknown credential.
     assertApiException(
         () ->
             userAApi.createExternalLocation(
@@ -156,6 +162,8 @@ public class SdkExternalLocationAccessControlTest extends SdkAccessControlBaseCR
     // UserB cannot create (has credential permission but no permission on metastore)
     String userBLocation = "userB_location";
     assertCreateFailure(userBApi, userBLocation);
+
+    // Without metastore permission, omitting credential_name still yields PERMISSION_DENIED.
     TestUtils.assertHttpApiException(
         TestUtils.sendRawJsonPost(
             createTestUserServerConfig(USER_B_EMAIL),

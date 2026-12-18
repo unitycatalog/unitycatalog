@@ -44,8 +44,9 @@ public class ExternalLocationService extends AuthorizedService implements UnityC
     this.metastoreRepository = repositories.getMetastoreRepository();
   }
 
-  // The null check only avoids dereferencing a missing credential here.
-  // ExternalLocationRepository.addExternalLocation rejects it with INVALID_ARGUMENT.
+  // #credential == null applies only when credential_name is absent.
+  // Unknown names fail with NOT_FOUND during resource-key resolution.
+  // ExternalLocationRepository.addExternalLocation must reject omission with INVALID_ARGUMENT.
   @Post("")
   @AuthorizeExpression(
       """
