@@ -12,12 +12,15 @@ import io.delta.kernel.engine.Engine;
 import io.delta.kernel.internal.SnapshotImpl;
 // Kernel has no public JSON type deserializer for GeometryType/GeographyType yet.
 import io.delta.kernel.internal.types.DataTypeJsonSerDe;
+import io.delta.kernel.transaction.CreateTableTransactionBuilder;
+import io.delta.kernel.types.ArrayType;
 import io.delta.kernel.types.BasePrimitiveType;
 import io.delta.kernel.types.DataType;
 import io.delta.kernel.types.DecimalType;
 import io.delta.kernel.types.GeographyType;
 import io.delta.kernel.types.GeometryType;
 import io.delta.kernel.types.IntegerType;
+import io.delta.kernel.types.MapType;
 import io.delta.kernel.types.StructType;
 import io.delta.kernel.types.VariantType;
 import io.delta.kernel.unitycatalog.UCCatalogManagedClient;
@@ -34,7 +37,6 @@ import io.unitycatalog.client.model.TableInfo;
 import io.unitycatalog.client.model.TableType;
 import io.unitycatalog.client.model.TemporaryCredentials;
 import java.net.URI;
-import java.util.HashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -74,17 +76,17 @@ public class DeltaKernelUtils {
       TransactionCommitResult commitResult;
       if (tableId != null) {
         // Catalog-managed table: use UCCatalogManagedClient for coordinated commits.
-        commitResult =
+        CreateTableTransactionBuilder txBuilder =
             catalogManagedClient(serverUrl, authToken)
                 // Unity Catalog takes the table's own s3:// URI; fs.s3.impl serves it.
-                .buildCreateTableTransaction(tableId, tablePath, tableSchema, ENGINE_INFO)
-                // TODO: temporary workaround — Delta Kernel should auto-enable all features
-                // required by catalogManaged. Remove once that is fixed in the kernel.
-                // User-specified properties are also passed here so the kernel writes them into
-                // the Delta log; the returned deltaTableProperties will reflect the actual state.
-                .withTableProperties(
-                    mergeProperties(
-                        userProperties, Map.of("delta.feature.vacuumProtocolCheck", "supported")))
+                .buildCreateTableTransaction(tableId, tablePath, tableSchema, ENGINE_INFO);
+        if (userProperties != null) {
+          // User properties are added to the kernel's required ones; a conflicting value for a
+          // required key is rejected, and the returned properties reflect the actual state.
+          txBuilder.withTableProperties(userProperties);
+        }
+        commitResult =
+            txBuilder
                 .build(engine)
                 .commit(engine, CloseableIterable.emptyIterable() /* dataActions */);
         LOGGER.info(
@@ -145,19 +147,6 @@ public class DeltaKernelUtils {
                 "auth.token",
                 authToken != null ? authToken : ""),
             Configuration::new));
-  }
-
-  /** Merges two property maps, with the second map taking precedence on key conflicts. */
-  private static Map<String, String> mergeProperties(
-      Map<String, String> base, Map<String, String> overrides) {
-    Map<String, String> merged = new HashMap<>();
-    if (base != null) {
-      merged.putAll(base);
-    }
-    if (overrides != null) {
-      merged.putAll(overrides);
-    }
-    return merged;
   }
 
   public static String substituteSchemeForS3(String tablePath) {
@@ -339,7 +328,7 @@ public class DeltaKernelUtils {
       for (Row row : rowData) {
         Object[] rowValues =
             IntStream.range(0, schema.length)
-                .mapToObj(colOrdinal -> DeltaKernelReadUtils.getValue(row, colOrdinal))
+                .mapToObj(colOrdinal -> getCellValue(row, readSchema, colOrdinal))
                 .toArray();
         at.addRow(rowValues);
         at.addRule();
@@ -348,6 +337,20 @@ public class DeltaKernelUtils {
     } catch (Exception e) {
       throw new IllegalArgumentException("Failed to read Delta table", e);
     }
+  }
+
+  /**
+   * The value of a column as an {@link AsciiTable} cell. AsciiTable takes a null cell as a column
+   * span, so a null array, map or struct is shown as {@code null}.
+   */
+  private static String getCellValue(Row row, StructType readSchema, int colOrdinal) {
+    String value = DeltaKernelReadUtils.getValue(row, colOrdinal);
+    DataType type = readSchema.at(colOrdinal).getDataType();
+    if (value == null
+        && (type instanceof ArrayType || type instanceof MapType || type instanceof StructType)) {
+      return "null";
+    }
+    return value;
   }
 
   // TODO : INTERVAL, CHAR and NULL, ARRAY, MAP, STRUCT

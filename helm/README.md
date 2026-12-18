@@ -8,7 +8,7 @@ using the [Helm](https://github.com/helm/helm) package manager.
 - Helm 3.8+
 
 ## Features
-- Deploys Unity Catalog server and UI
+- Deploys Unity Catalog server, and optionally the UI (`ui.enabled: true`)
 - Supports OAuth authentication
 - Supports file H2DB, PostgreSQL and MySQL as a database
 - Customizable configuration for server and UI using Helm values
@@ -21,7 +21,7 @@ To install release X.Y.Z with the release name `unitycatalog`:
 helm install unitycatalog oci://registry-1.docker.io/unitycatalog/unitycatalog-chart --version X.Y.Z
 ```
 
-Chart version X.Y.Z runs the server image `unitycatalog/unitycatalog:vX.Y.Z` and the UI image `unitycatalog/unitycatalog-ui:vX.Y.Z`.
+Chart version X.Y.Z runs the server image `unitycatalog/unitycatalog:vX.Y.Z` and, with `ui.enabled: true`, the UI image `unitycatalog/unitycatalog-ui:vX.Y.Z`.
 
 ## Uninstalling the Chart
 To uninstall the `unitycatalog` chart:
@@ -454,6 +454,18 @@ not set
 </pre>
 </td>
 			<td>Tag for the create users job image, pinned by digest</td>
+		</tr>
+		<tr>
+			<td>server.createUsersJob.resources</td>
+			<td>object</td>
+			<td><pre lang="">
+not set
+</pre>
+</td>
+			<td>Resources for the create users job container
+
+[Kubernetes docs](https://kubernetes.io/docs/concepts/configuration/manage-resources-containers/)
+</td>
 		</tr>
 		<tr>
 			<td>server.createUsersJob.ttlSecondsAfterFinished</td>
@@ -1062,6 +1074,18 @@ not set
 			<td>Tag for the render config container, pinned by digest</td>
 		</tr>
 		<tr>
+			<td>server.deployment.initContainer.resources</td>
+			<td>object</td>
+			<td><pre lang="">
+not set
+</pre>
+</td>
+			<td>Resources for the render config init container
+
+[Kubernetes docs](https://kubernetes.io/docs/concepts/configuration/manage-resources-containers/)
+</td>
+		</tr>
+		<tr>
 			<td>server.deployment.initContainer.securityContext</td>
 			<td>object</td>
 			<td><pre lang="">
@@ -1196,7 +1220,7 @@ with the file database.
 not set
 </pre>
 </td>
-			<td>Resources for the deployment
+			<td>Resources for the server container and the upgrade-schema init container
 
 [Kubernetes docs](https://kubernetes.io/docs/concepts/configuration/manage-resources-containers/)
 </td>
@@ -1846,7 +1870,7 @@ not set
 			<td>ui.enabled</td>
 			<td>bool</td>
 			<td><pre lang="json">
-true
+false
 </pre>
 </td>
 			<td>Enable the UI</td>

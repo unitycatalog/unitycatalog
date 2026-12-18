@@ -204,6 +204,40 @@ class DataSecurableStorageOverlapTest {
     }
   }
 
+  // A repeated create of a table would overlap the table itself, so the name must be checked first.
+  @Test
+  void icebergLocationCheckReportsATakenNameBeforeTheOverlap() {
+    create("table").accept(LOCATION);
+
+    assertThatThrownBy(
+            () ->
+                repositories
+                    .getTableRepository()
+                    .validateExternalTableLocation(
+                        CATALOG,
+                        SCHEMA,
+                        "t1",
+                        NormalizedURL.from(LOCATION),
+                        DataSourceFormat.ICEBERG))
+        .isInstanceOfSatisfying(
+            BaseException.class,
+            e -> assertThat(e.getErrorCode()).isEqualTo(ErrorCode.TABLE_ALREADY_EXISTS));
+  }
+
+  @Test
+  void duplicateCatalogIsReportedBeforeItsStorageRootOverlap() {
+    create("table").accept(LOCATION);
+
+    assertThatThrownBy(
+            () ->
+                repositories
+                    .getCatalogRepository()
+                    .addCatalog(new CreateCatalog().name(CATALOG).storageRoot(LOCATION)))
+        .isInstanceOfSatisfying(
+            BaseException.class,
+            e -> assertThat(e.getErrorCode()).isEqualTo(ErrorCode.CATALOG_ALREADY_EXISTS));
+  }
+
   @Test
   void droppedTableReleasesItsLocation() {
     create("table").accept(LOCATION);
@@ -238,8 +272,13 @@ class DataSecurableStorageOverlapTest {
       case "iceberg_location" ->
           location ->
               repositories
-                  .getStagingTableRepository()
-                  .validateExternalIcebergLocation(NormalizedURL.from(location));
+                  .getTableRepository()
+                  .validateExternalTableLocation(
+                      CATALOG,
+                      SCHEMA,
+                      name,
+                      NormalizedURL.from(location),
+                      DataSourceFormat.ICEBERG);
       default -> throw new IllegalArgumentException(kind);
     };
   }

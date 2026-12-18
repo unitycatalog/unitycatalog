@@ -1,6 +1,7 @@
 package io.unitycatalog.server.base.table;
 
 import static io.unitycatalog.server.utils.TestUtils.assertApiException;
+import static io.unitycatalog.server.utils.TestUtils.assertSameIdentity;
 import static org.assertj.core.api.Assertions.assertThat;
 
 import io.unitycatalog.client.ApiException;
@@ -16,6 +17,7 @@ import io.unitycatalog.client.model.FunctionParameterInfos;
 import io.unitycatalog.client.model.TableDependency;
 import io.unitycatalog.client.model.TableInfo;
 import io.unitycatalog.client.model.TableType;
+import io.unitycatalog.client.model.UpdateTable;
 import io.unitycatalog.server.base.ServerConfig;
 import io.unitycatalog.server.base.function.FunctionOperations;
 import io.unitycatalog.server.exception.ErrorCode;
@@ -47,14 +49,18 @@ public abstract class BaseMetricViewCRUDTest extends BaseTableCRUDTestEnv {
       TestUtils.CATALOG_NAME + "." + TestUtils.SCHEMA_NAME + "." + SOURCE_FUNCTION_NAME;
 
   protected FunctionOperations functionOperations;
+  protected ViewOperations viewOperations;
 
   protected abstract FunctionOperations createFunctionOperations(ServerConfig serverConfig);
+
+  protected abstract ViewOperations createViewOperations(ServerConfig serverConfig);
 
   @BeforeEach
   @Override
   public void setUp() {
     super.setUp();
     functionOperations = createFunctionOperations(serverConfig);
+    viewOperations = createViewOperations(serverConfig);
   }
 
   private void createSourceTable() throws Exception {
@@ -152,6 +158,110 @@ public abstract class BaseMetricViewCRUDTest extends BaseTableCRUDTestEnv {
         .columns(METRIC_VIEW_COLUMNS)
         .viewDefinition(VIEW_DEFINITION_ASSET_SOURCE)
         .viewDependencies(makeDependencyList(SOURCE_TABLE_FULL_NAME));
+  }
+
+  @Test
+  public void testUpdateMetricViewReplacesDefinition() throws Exception {
+    createSourceTable();
+    TableInfo created = tableOperations.createTable(validMetricViewRequest());
+    String replacementDependency =
+        TestUtils.CATALOG_NAME + "." + TestUtils.SCHEMA_NAME + ".replacement_events";
+    createTestingTable(
+        "replacement_events",
+        TableType.EXTERNAL,
+        Optional.of(Files.createTempDirectory(testDirectoryRoot, "replacement").toString()),
+        tableOperations);
+    ColumnInfo replacementColumn =
+        new ColumnInfo()
+            .name("event_total")
+            .typeName(ColumnTypeName.LONG)
+            .typeText("bigint")
+            .typeJson(
+                "{\"name\":\"event_total\",\"type\":\"long\",\"nullable\":true,"
+                    + "\"metadata\":{\"metric_view.type\":\"measure\","
+                    + "\"metric_view.expr\":\"sum(as_int)\"}}")
+            .nullable(true)
+            .position(0);
+    UpdateTable update =
+        new UpdateTable()
+            .columns(List.of(replacementColumn))
+            .viewDefinition(
+                "version: \"0.1\"\nsource: "
+                    + replacementDependency
+                    + "\nmeasures:\n  - name: event_total\n    expr: sum(as_int)")
+            .viewDependencies(makeDependencyList(replacementDependency))
+            .comment("Replaced metric view")
+            .properties(Map.of("refresh", "hourly"));
+
+    TableInfo updated = viewOperations.updateTable(METRIC_VIEW_FULL_NAME, update);
+
+    assertSameIdentity(created, updated);
+    assertThat(updated.getTableType()).isEqualTo(TableType.METRIC_VIEW);
+    assertThat(updated.getComment()).isEqualTo("Replaced metric view");
+    assertThat(updated.getProperties()).containsExactly(Map.entry("refresh", "hourly"));
+    assertThat(updated.getViewDefinition()).isEqualTo(update.getViewDefinition());
+    assertThat(updated.getColumns()).containsExactly(replacementColumn);
+    assertThat(updated.getViewDependencies().getDependencies())
+        .extracting(dependency -> dependency.getTable().getTableFullName())
+        .containsExactly(replacementDependency);
+    assertThat(tableOperations.getTable(METRIC_VIEW_FULL_NAME)).isEqualTo(updated);
+  }
+
+  @Test
+  public void testUpdateMetricViewPropertiesKeepsDependencies() throws Exception {
+    createSourceTable();
+    TableInfo created = tableOperations.createTable(validMetricViewRequest());
+
+    TableInfo updated =
+        viewOperations.updateTable(
+            METRIC_VIEW_FULL_NAME, new UpdateTable().properties(Map.of("refresh", "hourly")));
+
+    assertThat(updated.getProperties()).containsExactly(Map.entry("refresh", "hourly"));
+    assertThat(updated.getViewDefinition()).isEqualTo(created.getViewDefinition());
+    assertThat(updated.getViewDependencies()).isEqualTo(created.getViewDependencies());
+  }
+
+  private static Stream<Arguments> negativeUpdateCases() {
+    String requiresDependency = "view_dependencies must contain at least one entry for metric view";
+    return Stream.of(
+        Arguments.of(
+            "a new definition without view_dependencies",
+            new UpdateTable().viewDefinition("version: \"0.1\""),
+            ErrorCode.INVALID_ARGUMENT,
+            requiresDependency),
+        Arguments.of(
+            "an empty view_dependencies",
+            new UpdateTable().viewDependencies(new DependencyList().dependencies(List.of())),
+            ErrorCode.INVALID_ARGUMENT,
+            requiresDependency),
+        Arguments.of(
+            "an empty view_definition",
+            new UpdateTable().viewDefinition(""),
+            ErrorCode.INVALID_ARGUMENT,
+            "view_definition is required for metric view"),
+        Arguments.of(
+            "a non-existent dependency",
+            new UpdateTable()
+                .viewDependencies(
+                    makeDependencyList(
+                        TestUtils.CATALOG_NAME + "." + TestUtils.SCHEMA_NAME + ".missing")),
+            ErrorCode.NOT_FOUND,
+            "View dependency table does not exist"));
+  }
+
+  @ParameterizedTest(name = "updateTable rejects metric view with {0} and leaves it unchanged")
+  @MethodSource("negativeUpdateCases")
+  public void testUpdateMetricViewNegativeCases(
+      String label, UpdateTable update, ErrorCode expectedCode, String expectedMessage)
+      throws Exception {
+    createSourceTable();
+    TableInfo created = tableOperations.createTable(validMetricViewRequest());
+
+    assertApiException(
+        () -> viewOperations.updateTable(METRIC_VIEW_FULL_NAME, update),
+        expectedCode,
+        expectedMessage);
+    assertThat(tableOperations.getTable(METRIC_VIEW_FULL_NAME)).isEqualTo(created);
   }
 
   @Test

@@ -7,6 +7,14 @@ from pathlib import Path
 
 import pytest
 
+from unitycatalog.ai.core.executor.common import (
+    EXITED_WITHOUT_RESULT_MESSAGE_TEMPLATE,
+    LOCAL_MEMORY_LIMIT_SCOPE,
+    SANDBOX_MEMORY_LIMIT_SCOPE,
+    TERMINATED_MESSAGE_TEMPLATE,
+    UNREADABLE_RESULT_MESSAGE_TEMPLATE,
+    no_result_error_message,
+)
 from unitycatalog.ai.core.executor.local_subprocess import (
     _function_file_source,
     _generate_runner_script,
@@ -389,6 +397,17 @@ def test_temporary_files_are_removed_after_a_timeout(monkeypatch, tmp_path_facto
     assert result.startswith("The function execution has timed out and has been canceled")
 
 
+def test_large_arguments_are_passed_to_the_function(monkeypatch, tmp_path):
+    # Larger than the command line allows: 32767 characters on Windows, and 128 KiB for one
+    # argument on Linux.
+    text = "x" * 300_000
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
+    src = "def text_length(text: str) -> int:\n    return len(text)\n"
+
+    assert run_in_sandbox_subprocess(src, {"text": text}) == (True, len(text))
+    assert list(tmp_path.iterdir()) == []
+
+
 def test_computational_complex_function():
     src = inspect.getsource(computational_complex_function)
     succeeded, result = run_in_sandbox_subprocess(src, {"x": 2, "y": 6})
@@ -542,3 +561,58 @@ def test_function_can_use_the_modules_the_runner_imported_without_importing_them
         "    return json.dumps({'x': x, 'sep': os.sep == sys.modules['os'].sep})\n"
     )
     assert run_in_sandbox_subprocess(src, {"x": 1}) == (True, '{"x": 1, "sep": true}')
+
+
+@pytest.mark.parametrize(
+    ("exit_code", "read_error", "memory_limit_scope", "detail", "expected"),
+    [
+        (
+            -9,
+            "corrupt pickle",
+            LOCAL_MEMORY_LIMIT_SCOPE,
+            "\nStandard error output:\nboom\n",
+            TERMINATED_MESSAGE_TEMPLATE.format(
+                signal_num=9, memory_limit_scope=LOCAL_MEMORY_LIMIT_SCOPE
+            ),
+        ),
+        (
+            None,
+            None,
+            SANDBOX_MEMORY_LIMIT_SCOPE,
+            "",
+            EXITED_WITHOUT_RESULT_MESSAGE_TEMPLATE.format(exit_code=None),
+        ),
+        (
+            None,
+            "corrupt pickle",
+            SANDBOX_MEMORY_LIMIT_SCOPE,
+            "",
+            UNREADABLE_RESULT_MESSAGE_TEMPLATE.format(exit_code=None, error="corrupt pickle"),
+        ),
+        (
+            1,
+            None,
+            LOCAL_MEMORY_LIMIT_SCOPE,
+            "\nStandard error output:\nboom\n",
+            EXITED_WITHOUT_RESULT_MESSAGE_TEMPLATE.format(exit_code=1)
+            + "\nStandard error output:\nboom\n",
+        ),
+        (
+            0,
+            "corrupt pickle",
+            LOCAL_MEMORY_LIMIT_SCOPE,
+            "\nStandard error output:\nboom\n",
+            UNREADABLE_RESULT_MESSAGE_TEMPLATE.format(exit_code=0, error="corrupt pickle")
+            + "\nStandard error output:\nboom\n",
+        ),
+    ],
+    ids=[
+        "signal-omits-detail-and-read-error",
+        "none-exit-code-without-read-error",
+        "none-exit-code-with-read-error",
+        "nonzero-exit-code-appends-detail",
+        "zero-exit-code-with-read-error-appends-detail",
+    ],
+)
+def test_no_result_error_message(exit_code, read_error, memory_limit_scope, detail, expected):
+    assert no_result_error_message(exit_code, read_error, memory_limit_scope, detail) == expected

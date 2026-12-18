@@ -14,12 +14,14 @@ from databricks.sdk.service.catalog import (
     FunctionParameterInfo,
     FunctionParameterInfos,
 )
+from databricks.sdk.service.sql import StatementState
 from packaging import version
 from pydantic import BaseModel, ValidationError
 
 from unitycatalog.ai.autogen.toolkit import UCFunctionTool, UCFunctionToolkit
 from unitycatalog.ai.core.base import BaseFunctionClient
 from unitycatalog.ai.core.client import FunctionExecutionResult
+from unitycatalog.ai.core.databricks import DatabricksFunctionClient
 from unitycatalog.ai.core.utils.execution_utils import ExecutionModeDatabricks
 from unitycatalog.ai.test_utils.client_utils import (
     TEST_IN_DATABRICKS,
@@ -439,9 +441,7 @@ async def test_tool_keeps_native_binary_arguments(data):
 
 
 @pytest.mark.asyncio
-async def test_tool_sends_nested_binary_text_as_its_bytes():
-    # Only top-level BINARY values are decoded. Nested ones are still the bytes of their base64
-    # text, tracked in https://github.com/unitycatalog/unitycatalog/issues/2298.
+async def test_tool_decodes_nested_binary_text():
     function_info = generate_function_info_with_params_oss(
         {
             "blobs": (
@@ -458,7 +458,7 @@ async def test_tool_sends_nested_binary_text_as_its_bytes():
 
     await tool.run_json({"blobs": ["aGk="]}, CancellationToken())
 
-    assert client.execute_function.call_args.kwargs["parameters"] == {"blobs": [b"aGk="]}
+    assert client.execute_function.call_args.kwargs["parameters"] == {"blobs": [b"hi"]}
 
 
 @pytest.mark.asyncio
@@ -475,7 +475,7 @@ class NativeArgs(BaseModel):
     at: datetime.datetime
     amount: decimal.Decimal
     data: bytes
-    default_data: bytes = b"\xff\x00"
+    raw_data: bytes
 
 
 @pytest.mark.asyncio
@@ -494,6 +494,7 @@ async def test_tool_keeps_native_argument_values():
         at=datetime.datetime(2024, 1, 2, 3, 4, 5, tzinfo=datetime.timezone.utc),
         amount=decimal.Decimal("12.50"),
         data=b"aGk=",
+        raw_data=b"\xff\x00",
     )
 
     await tool.run(args, CancellationToken())
@@ -504,6 +505,99 @@ async def test_tool_keeps_native_argument_values():
         "at": datetime.datetime(2024, 1, 2, 3, 4, 5, tzinfo=datetime.timezone.utc),
         "amount": decimal.Decimal("12.50"),
         "data": b"aGk=",
-        "default_data": b"\xff\x00",
+        "raw_data": b"\xff\x00",
     }
     assert str(parameters["amount"]) == "12.50"
+
+
+@pytest.mark.parametrize("default", ["current_date()", "concat('a', 'b')", "'lit'", "42"])
+@pytest.mark.asyncio
+async def test_tool_leaves_omitted_defaulted_arguments_to_the_function(default):
+    function_info = generate_function_info_with_params(
+        {"q": ("string", "string"), "x": ("string", "string")}
+    )
+    function_info.input_params.parameters[1].parameter_default = default
+    client = mock.create_autospec(BaseFunctionClient, instance=True)
+    client.get_function.return_value = function_info
+    client.to_dict.return_value = {}
+    client.execute_function.return_value = FunctionExecutionResult(format="SCALAR", value="ok")
+    tool = UCFunctionToolkit(function_names=[function_info.full_name], client=client).tools[0]
+
+    await tool.run_json({"q": "hello"}, CancellationToken())
+
+    assert client.execute_function.call_args.kwargs["parameters"] == {"q": "hello"}
+
+
+@pytest.mark.asyncio
+async def test_tool_keeps_omitted_nullable_struct_fields_as_none():
+    struct_type = {
+        "type": "struct",
+        "fields": [
+            {"name": "a", "type": "integer", "nullable": False},
+            {"name": "b", "type": "integer", "nullable": True},
+        ],
+    }
+    function_info = generate_function_info_with_params_oss(
+        {
+            "s": ("struct<a:int,b:int>", struct_type),
+            "l": (
+                "array<struct<a:int,b:int>>",
+                {"type": "array", "elementType": struct_type, "containsNull": False},
+            ),
+        }
+    )
+    client = mock.create_autospec(BaseFunctionClient, instance=True)
+    client.get_function.return_value = function_info
+    client.to_dict.return_value = {}
+    client.execute_function.return_value = FunctionExecutionResult(format="SCALAR", value="ok")
+    tool = UCFunctionToolkit(function_names=[function_info.full_name], client=client).tools[0]
+
+    await tool.run_json({"s": {"a": 1}, "l": [{"a": 2}]}, CancellationToken())
+
+    assert client.execute_function.call_args.kwargs["parameters"] == {
+        "s": {"a": 1, "b": None},
+        "l": [{"a": 2, "b": None}],
+    }
+
+
+@pytest.mark.asyncio
+async def test_tool_sends_decoded_nested_binary_as_base64_to_databricks_warehouse():
+    map_type = {
+        "type": "map",
+        "keyType": "string",
+        "valueType": "binary",
+        "valueContainsNull": True,
+    }
+    array_of_struct = (
+        "array<struct<b:binary,tags:map<string,binary>>>",
+        {
+            "type": "array",
+            "elementType": {
+                "type": "struct",
+                "fields": [
+                    {"name": "b", "type": "binary", "nullable": True, "metadata": {}},
+                    {"name": "tags", "type": map_type, "nullable": True, "metadata": {}},
+                ],
+            },
+            "containsNull": True,
+        },
+    )
+    workspace_client = mock.MagicMock()
+    response = workspace_client.statement_execution.execute_statement.return_value
+    response.status.state = StatementState.SUCCEEDED
+    response.manifest.truncated = False
+    response.result.data_array = [["ok"]]
+    client = DatabricksFunctionClient(client=workspace_client, warehouse_id="wh-1")
+    client.get_function = mock.MagicMock(
+        return_value=generate_function_info_with_params({"blobs": array_of_struct})
+    )
+    tool = UCFunctionToolkit(function_names=["catalog.schema.test"], client=client).tools[0]
+
+    await tool.run_json({"blobs": [{"b": "/wA=", "tags": {"t": "aGk="}}]}, CancellationToken())
+
+    parameters = workspace_client.statement_execution.execute_statement.call_args.kwargs[
+        "parameters"
+    ]
+    assert next(p.value for p in parameters if p.name == "blobs") == (
+        '[{"b": "/wA=", "tags": {"t": "aGk="}}]'
+    )

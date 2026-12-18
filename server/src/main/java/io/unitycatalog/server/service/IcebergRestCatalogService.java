@@ -59,6 +59,7 @@ import io.unitycatalog.server.persist.utils.FileOperations;
 import io.unitycatalog.server.persist.utils.LocalStorageLocationValidator;
 import io.unitycatalog.server.persist.utils.PagedListingHelper;
 import io.unitycatalog.server.service.credential.CredentialContext;
+import io.unitycatalog.server.service.credential.StorageLimits;
 import io.unitycatalog.server.service.iceberg.IcebergCommitLocationExtractor;
 import io.unitycatalog.server.service.iceberg.IcebergCommitTableTypeExtractor;
 import io.unitycatalog.server.service.iceberg.IcebergCreateTableTypeExtractor;
@@ -578,7 +579,8 @@ public class IcebergRestCatalogService extends AuthorizedService implements Regi
               new CreateStagingTable()
                   .name(request.name())
                   .catalogName(catalog)
-                  .schemaName(namespace));
+                  .schemaName(namespace),
+              StorageLimits.Extent.ICEBERG_TABLE);
       initializeHierarchicalAuthorization(
           stagingTable.getId(), schemaRepository.getSchemaIdOrThrow(catalog, namespace).toString());
       tableType = TableType.MANAGED;
@@ -589,6 +591,8 @@ public class IcebergRestCatalogService extends AuthorizedService implements Regi
       // Validate before the server creates a directory or writes metadata there.
       LocalStorageLocationValidator.validateLocalLocation(
           location, serverProperties, externalLocationUtils);
+      tableRepository.validateExternalTableLocation(
+          catalog, namespace, request.name(), location, DataSourceFormat.ICEBERG);
     }
     // The first build validated everything but the location, which setLocation only records.
     TableMetadata tableMetadata =
@@ -598,12 +602,6 @@ public class IcebergRestCatalogService extends AuthorizedService implements Regi
       // The permanent table is not registered and no metadata file is written. Managed creates
       // retain their staging row so duplicate validation, temporary credentials, and later
       // lifecycle management use the same path as other managed tables.
-      if (tableType == TableType.EXTERNAL && ucTableExists(catalog, namespace, request.name())) {
-        throw new AlreadyExistsException("Table already exists: %s.%s", namespace, request.name());
-      }
-      if (tableType == TableType.EXTERNAL) {
-        stagingTableRepository.validateExternalIcebergLocation(location);
-      }
       metadataService.prepareTableLocation(tableMetadata, location);
       return LoadTableResponse.builder()
           .withTableMetadata(tableMetadata)
@@ -687,8 +685,9 @@ public class IcebergRestCatalogService extends AuthorizedService implements Regi
   /**
    * Writes a new Iceberg table's first metadata file and atomically registers the UC row, columns,
    * properties, committed staging row, and metadata pointer. Shared by direct creates and commits
-   * of staged creates; {@code fromCommit} only changes the already-exists error shape (409 {@link
-   * CommitFailedException} for commits, 409 {@link AlreadyExistsException} for creates).
+   * of staged creates; when {@code fromCommit} is true, already-exists maps to a 409 {@link
+   * CommitFailedException} (instead of {@link AlreadyExistsException}) and post-commit credential
+   * vending is best-effort via {@link #committedTableResponse}.
    */
   private LoadTableResponse finalizeIcebergTableCreation(
       String catalog,
@@ -717,17 +716,6 @@ public class IcebergRestCatalogService extends AuthorizedService implements Regi
             .columns(IcebergSchemaConverter.toColumnInfos(committed.schema()))
             .storageLocation(committed.location())
             .properties(committed.properties());
-    if (tableType == TableType.EXTERNAL) {
-      // Report a name conflict as such before the location check, which would otherwise reject a
-      // repeated create of the same table as an overlap with itself.
-      if (ucTableExists(catalog, namespace, name)) {
-        throw fromCommit
-            ? new CommitFailedException(
-                "Requirement failed: table already exists: %s.%s", namespace, name)
-            : new AlreadyExistsException("Table already exists: %s.%s", namespace, name);
-      }
-      stagingTableRepository.validateExternalIcebergLocation(tableLocation);
-    }
     metadataService.writeTableMetadata(committed, metadataLocation, tableLocation);
     TableInfo tableInfo;
     try {
@@ -751,6 +739,9 @@ public class IcebergRestCatalogService extends AuthorizedService implements Regi
     // Use the location returned from the persisted UC row for credential vending, not the
     // client-supplied metadata object used to create the row.
     NormalizedURL persistedTableLocation = NormalizedURL.from(tableInfo.getStorageLocation());
+    if (fromCommit) {
+      return committedTableResponse(committed, persistedTableLocation, catalog, namespace, name);
+    }
     return LoadTableResponse.builder()
         .withTableMetadata(committed)
         .addAllConfig(
@@ -849,12 +840,44 @@ public class IcebergRestCatalogService extends AuthorizedService implements Regi
     }
     metadataService.deleteRemovedMetadataFiles(base, updated, tableLocation);
 
-    return LoadTableResponse.builder()
-        .withTableMetadata(updated)
-        .addAllConfig(
-            tableConfigService.getTableConfig(
-                tableLocation, READ_WRITE, credentialsEndpoint(catalog, namespace, table)))
-        .build();
+    return committedTableResponse(updated, tableLocation, catalog, namespace, table);
+  }
+
+  /**
+   * Answers a commit that is already stored, with credentials vended for the table when that works.
+   * Vending runs after the commit, so it must not turn a stored commit into an error: an Iceberg
+   * client reads a 4xx on a commit as a failed commit and may delete files that the table now
+   * references, and a 5xx reports an unknown outcome for a commit that succeeded. A vending failure
+   * therefore leaves the credentials out of the response. Iceberg's REST client ignores the config
+   * of a commit response, and a client that needs credentials gets them from loadTable or the
+   * table's credentials endpoint, which report the vending failure themselves.
+   *
+   * @param committed the table metadata the commit stored
+   * @param tableLocation the stored location of the table to vend credentials for
+   */
+  private LoadTableResponse committedTableResponse(
+      TableMetadata committed,
+      NormalizedURL tableLocation,
+      String catalog,
+      String namespace,
+      String table) {
+    Map<String, String> config;
+    try {
+      config =
+          tableConfigService.getTableConfig(
+              tableLocation, READ_WRITE, credentialsEndpoint(catalog, namespace, table));
+    } catch (RuntimeException e) {
+      LOGGER.warn(
+          "Committed Iceberg table {}.{}.{} at {}, but could not vend credentials for the commit"
+              + " response; answering without them",
+          catalog,
+          namespace,
+          table,
+          committed.metadataFileLocation(),
+          e);
+      config = Map.of();
+    }
+    return LoadTableResponse.builder().withTableMetadata(committed).addAllConfig(config).build();
   }
 
   /**
@@ -1052,12 +1075,24 @@ public class IcebergRestCatalogService extends AuthorizedService implements Regi
             : TableType.EXTERNAL;
     if (tableType == TableType.MANAGED) {
       // A managed create is authorized only on the catalog/schema tier, which does not check that
-      // the caller owns the staging table at this location. Verify that here before writing
-      // metadata.
-      stagingTableRepository.requireOwnedStagingTable(NormalizedURL.from(tableMetadata.location()));
+      // the caller owns the staging table at this location or that it was staged for this table.
+      // Verify both here before writing metadata.
+      stagingTableRepository.requireOwnedStagingTable(
+          catalog, namespace, table, NormalizedURL.from(tableMetadata.location()));
     } else {
+      NormalizedURL location = NormalizedURL.from(tableMetadata.location());
       LocalStorageLocationValidator.validateLocalLocation(
-          NormalizedURL.from(tableMetadata.location()), serverProperties, externalLocationUtils);
+          location, serverProperties, externalLocationUtils);
+      try {
+        tableRepository.validateExternalTableLocation(
+            catalog, namespace, table, location, DataSourceFormat.ICEBERG);
+      } catch (BaseException e) {
+        if (e.getErrorCode() == ErrorCode.TABLE_ALREADY_EXISTS) {
+          throw new CommitFailedException(
+              "Requirement failed: table already exists: %s.%s", namespace, table);
+        }
+        throw e;
+      }
     }
     return finalizeIcebergTableCreation(catalog, namespace, table, tableType, tableMetadata, true);
   }

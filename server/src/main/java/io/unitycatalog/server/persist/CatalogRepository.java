@@ -15,6 +15,7 @@ import io.unitycatalog.server.persist.model.DeletedResource;
 import io.unitycatalog.server.persist.utils.ExternalLocationUtils;
 import io.unitycatalog.server.persist.utils.PagedListingHelper;
 import io.unitycatalog.server.persist.utils.RepositoryUtils;
+import io.unitycatalog.server.persist.utils.StorageLocationValidator;
 import io.unitycatalog.server.persist.utils.TransactionManager;
 import io.unitycatalog.server.utils.Constants;
 import io.unitycatalog.server.utils.IdentityUtils;
@@ -62,6 +63,7 @@ public class CatalogRepository {
     NormalizedURL storageRoot = NormalizedURL.from(createCatalog.getStorageRoot());
     if (storageRoot != null) {
       // storageRoot, if set, is already authorized as a valid external location by CatalogService.
+      StorageLocationValidator.validateNamesBucket(storageRoot);
       ExternalLocationUtils.validateNotSameOrUnderManagedStoragePrefix(storageRoot);
       NormalizedURL storageLocation =
           ExternalLocationUtils.getManagedLocationForCatalog(storageRoot, catalogId);
@@ -74,14 +76,19 @@ public class CatalogRepository {
         session -> {
           if (storageRoot != null) {
             ExternalLocationUtils.lockStorageAllocation(session);
-            ExternalLocationUtils.validateStorageRootNotInDataSecurable(session, storageRoot);
-            ExternalLocationUtils.validateNotOverlapWithRegisteredTables(
-                session, NormalizedURL.from(catalogInfo.getStorageLocation()));
           }
           if (RepositoryUtils.getCatalogDaoOpt(session, createCatalog.getName()).isPresent()) {
             throw new BaseException(
                 ErrorCode.CATALOG_ALREADY_EXISTS,
                 "Catalog already exists: " + createCatalog.getName());
+          }
+          if (storageRoot != null) {
+            ExternalLocationUtils.validateStorageRootNotInDataSecurable(session, storageRoot);
+            ExternalLocationUtils.validateNotOverlapWithRegisteredTables(
+                session, NormalizedURL.from(catalogInfo.getStorageLocation()));
+            repositories
+                .getStorageLocationValidator()
+                .validateCatalogStorageRoot(session, storageRoot);
           }
           CatalogInfoDAO catalogInfoDAO = CatalogInfoDAO.from(catalogInfo);
           PropertyDAO.from(catalogInfo.getProperties(), catalogInfoDAO.getId(), Constants.CATALOG)
