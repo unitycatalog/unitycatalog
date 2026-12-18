@@ -684,6 +684,16 @@ database's config; with `db.type: postgresql` or `mysql` the chart passes the pa
 server as an environment variable. A password in `hibernate.properties` is deprecated.
 If the template sets `hibernate.connection.password=${DB_PASSWORD}`, remove that line: the
 server reads the password from `UC_HIBERNATE_CONNECTION_PASSWORD`.
+
+Set `db.type` to the same database too: the chart mounts the MySQL driver and passes the
+password only for the database `db.type` names.
+
+Example, with `db.type: mysql`:
+```
+hibernate.dialect=org.hibernate.dialect.MySQLDialect
+hibernate.connection.driver_class=com.mysql.cj.jdbc.Driver
+...other hibernate config properties...
+```
 </td>
 		</tr>
 		<tr>
@@ -1293,13 +1303,6 @@ not set
 rather than switch an upgraded release to settings it never used. Check the old value before
 moving it to `server.db.overrideConfig`, which applies only when non-empty; set
 `server.db.type` to the same database, and keep passwords in a Secret.
-
-Example:
-```
-hibernate.dialect=org.hibernate.dialect.MySQLDialect
-hibernate.connection.driver_class=com.mysql.cj.jdbc.Driver
-...other hibernate config properties...
-```
 </td>
 		</tr>
 		<tr>
