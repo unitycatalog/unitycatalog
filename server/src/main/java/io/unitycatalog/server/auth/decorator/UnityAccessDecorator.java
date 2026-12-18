@@ -281,8 +281,9 @@ public class UnityAccessDecorator implements DecoratingHttpServiceFunction {
 
     /**
      * Whether {@link #successCheck} has anything to check. Return false when it is a no-op, so the
-     * fast path can skip splitting the response. May run on a blocking thread or the request event
-     * loop and must not block.
+     * fast path can skip splitting the response. Runs up to twice per request, on a blocking thread
+     * and on the request event loop, so it must return the same value each time, have no side
+     * effects and not block.
      */
     protected abstract boolean needsSuccessCheck();
 

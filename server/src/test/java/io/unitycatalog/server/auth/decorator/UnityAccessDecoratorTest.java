@@ -16,6 +16,7 @@ import com.linecorp.armeria.common.HttpResponse;
 import com.linecorp.armeria.common.HttpResponseWriter;
 import com.linecorp.armeria.common.HttpStatus;
 import com.linecorp.armeria.common.ResponseHeaders;
+import com.linecorp.armeria.common.stream.AbortedStreamException;
 import com.linecorp.armeria.common.util.SafeCloseable;
 import com.linecorp.armeria.server.HttpService;
 import com.linecorp.armeria.server.ServiceRequestContext;
@@ -61,10 +62,10 @@ class UnityAccessDecoratorTest {
         new DefaultEventLoop() {
           @Override
           public void execute(Runnable task) {
-            // Fails the binding when the first task is queued after recovery is set up. On the old
-            // split path that task queues onSubscribe, so onError is delivered first and the
-            // request hangs (#2192). On the fixed path it is the supplier, so the binding fails
-            // before split subscribes.
+            // Fails the binding when the first task is queued after recovery is set up. If split
+            // subscribed from the calling thread, that task would queue onSubscribe, so onError
+            // would arrive first and the request would hang (#2192). Here that task runs the
+            // supplier on the event loop, so the binding fails before split subscribes.
             if (armed.compareAndSet(true, false)) {
               binding.completeExceptionally(new IllegalArgumentException("invalid parameter"));
             }
@@ -132,7 +133,8 @@ class UnityAccessDecoratorTest {
           .hasMessage(UnityAccessDecorator.ERR_AUTH_NOT_EXECUTED);
       // The body is aborted, not just left unread.
       assertThatThrownBy(() -> writer.whenComplete().get(10, TimeUnit.SECONDS))
-          .isInstanceOf(ExecutionException.class);
+          .isInstanceOf(ExecutionException.class)
+          .hasCauseInstanceOf(AbortedStreamException.class);
     }
   }
 
