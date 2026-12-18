@@ -140,6 +140,12 @@ public class SdkExternalLocationAccessControlTest extends SdkAccessControlBaseCR
     // UserA cannot create (has metastore permission but no credential permission)
     String userALocation = "userA_location";
     assertCreateFailure(userAApi, userALocation);
+    assertApiException(
+        () ->
+            userAApi.createExternalLocation(
+                new CreateExternalLocation().name("no_cred_loc").url("s3://test-bucket/path")),
+        ErrorCode.INVALID_ARGUMENT,
+        "credential_name is required.");
 
     // UserB cannot create (has credential permission but no permission on metastore)
     String userBLocation = "userB_location";

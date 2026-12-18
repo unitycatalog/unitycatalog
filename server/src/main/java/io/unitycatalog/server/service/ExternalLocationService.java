@@ -49,7 +49,8 @@ public class ExternalLocationService extends AuthorizedService implements UnityC
       """
       #authorize(#principal, #metastore, OWNER) ||
       (#authorize(#principal, #metastore, CREATE_EXTERNAL_LOCATION) &&
-       #authorizeAny(#principal, #credential, OWNER, CREATE_EXTERNAL_LOCATION))
+       (#credential == null ||
+        #authorizeAny(#principal, #credential, OWNER, CREATE_EXTERNAL_LOCATION)))
       """)
   @AuthorizeResourceKey(METASTORE)
   public HttpResponse createExternalLocation(
