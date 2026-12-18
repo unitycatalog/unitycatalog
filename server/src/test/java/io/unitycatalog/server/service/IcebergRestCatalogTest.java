@@ -1274,46 +1274,18 @@ public class IcebergRestCatalogTest extends BaseServerTest {
                 new MetadataUpdate.SetDefaultSortOrder(-1),
                 new MetadataUpdate.SetLocation(staged.location())));
 
-    // The pre-check rejects a commit under another schema or name before metadata is written.
-    for (List<String> schemaAndName :
-        List.of(
-            List.of(TestUtils.SCHEMA_NAME2, TestUtils.TABLE_NAME),
-            List.of(TestUtils.SCHEMA_NAME, "other_table"))) {
-      TestUtils.assertIcebergApiException(
-          () ->
-              icebergClient.updateTable(
-                  TestUtils.CATALOG_NAME, schemaAndName.get(0), schemaAndName.get(1), commit),
-          400,
-          BadRequestException.class,
-          "was created for a different catalog, schema or table name");
-      TestUtils.assertIcebergApiException(
-          () ->
-              icebergClient.loadTable(
-                  TestUtils.CATALOG_NAME, schemaAndName.get(0), schemaAndName.get(1)),
-          404);
-    }
-    StagingTableDAO stagingTable = getStagingTableByLocation(staged.location());
-    assertThat(stagingTable.isStageCommitted()).isFalse();
+    // A commit under another schema or name is rejected and leaves no table.
+    assertStagedCommitRejected(TestUtils.SCHEMA_NAME2, TestUtils.TABLE_NAME, commit, staged);
+    assertStagedCommitRejected(TestUtils.SCHEMA_NAME, "other_table", commit, staged);
 
     // A legacy staging row without a schema id is rejected the same way, not with a 500.
-    hibernateConfigurator
-        .getSessionFactory()
-        .inTransaction(
-            session -> session.get(StagingTableDAO.class, stagingTable.getId()).setSchemaId(null));
-    TestUtils.assertIcebergApiException(
-        () ->
-            icebergClient.updateTable(
-                TestUtils.CATALOG_NAME, TestUtils.SCHEMA_NAME, TestUtils.TABLE_NAME, commit),
-        400,
-        BadRequestException.class,
-        "was created for a different catalog, schema or table name");
-    hibernateConfigurator
-        .getSessionFactory()
-        .inTransaction(
-            session ->
-                session
-                    .get(StagingTableDAO.class, stagingTable.getId())
-                    .setSchemaId(stagingTable.getSchemaId()));
+    StagingTableDAO stagingTable = getStagingTableByLocation(staged.location());
+    setStagingTableSchemaId(stagingTable.getId(), null);
+    try {
+      assertStagedCommitRejected(TestUtils.SCHEMA_NAME, TestUtils.TABLE_NAME, commit, staged);
+    } finally {
+      setStagingTableSchemaId(stagingTable.getId(), stagingTable.getSchemaId());
+    }
 
     // The staging table can still be committed as the table it was staged for.
     assertThat(
@@ -2607,6 +2579,29 @@ public class IcebergRestCatalogTest extends BaseServerTest {
             RequestHeaders.builder(HttpMethod.POST, path).contentType(MediaType.JSON).build(), body)
         .aggregate()
         .join();
+  }
+
+  /**
+   * Asserts that committing the staged create as {@code schemaName.tableName} is rejected, and that
+   * it leaves no table and no committed staging row.
+   */
+  private void assertStagedCommitRejected(
+      String schemaName, String tableName, UpdateTableRequest commit, TableMetadata staged) {
+    TestUtils.assertIcebergApiException(
+        () -> icebergClient.updateTable(TestUtils.CATALOG_NAME, schemaName, tableName, commit),
+        400,
+        BadRequestException.class,
+        "was created for a different catalog, schema or table name");
+    TestUtils.assertIcebergApiException(
+        () -> icebergClient.loadTable(TestUtils.CATALOG_NAME, schemaName, tableName), 404);
+    assertThat(getStagingTableByLocation(staged.location()).isStageCommitted()).isFalse();
+  }
+
+  private void setStagingTableSchemaId(UUID stagingTableId, UUID schemaId) {
+    hibernateConfigurator
+        .getSessionFactory()
+        .inTransaction(
+            session -> session.get(StagingTableDAO.class, stagingTableId).setSchemaId(schemaId));
   }
 
   private StagingTableDAO getStagingTableByLocation(String location) {
