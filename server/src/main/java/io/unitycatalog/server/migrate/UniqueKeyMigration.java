@@ -242,15 +242,19 @@ abstract class UniqueKeyMigration extends BaseJavaMigration {
     if (kind != DatabaseKind.MYSQL) {
       return null;
     }
-    try (Statement statement = connection.createStatement()) {
-      String sqlMode;
-      try (ResultSet rs = statement.executeQuery("SELECT @@SESSION.sql_mode")) {
-        rs.next();
-        sqlMode = rs.getString(1);
-      }
-      statement.execute("SET SESSION sql_mode = CONCAT(@@SESSION.sql_mode, ',STRICT_ALL_TABLES')");
-      return sqlMode;
+    // Prepared, like the restore: a step's only plain SQL is its ALTER TABLEs.
+    String sqlMode;
+    try (PreparedStatement read = connection.prepareStatement("SELECT @@SESSION.sql_mode");
+        ResultSet rs = read.executeQuery()) {
+      rs.next();
+      sqlMode = rs.getString(1);
     }
+    try (PreparedStatement strict =
+        connection.prepareStatement(
+            "SET SESSION sql_mode = CONCAT(@@SESSION.sql_mode, ',STRICT_ALL_TABLES')")) {
+      strict.execute();
+    }
+    return sqlMode;
   }
 
   /** Puts back the mode that {@link #strictSessionSqlMode} returned, where it returned one. */
