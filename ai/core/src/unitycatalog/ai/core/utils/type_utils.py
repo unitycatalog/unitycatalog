@@ -171,7 +171,7 @@ def _convert_to_json_value(value: Any, ancestor_ids: frozenset[int]) -> Any:
         raise ValueError("Circular reference detected")
     ancestor_ids = ancestor_ids | {id(value)}
     if isinstance(value, dict):
-        _raise_key_collision(value)
+        raise_json_key_collision(value)
         return {
             _convert_scalar_to_json_value(k): _convert_to_json_value(v, ancestor_ids)
             for k, v in value.items()
@@ -179,7 +179,11 @@ def _convert_to_json_value(value: Any, ancestor_ids: frozenset[int]) -> Any:
     return [_convert_to_json_value(item, ancestor_ids) for item in value]
 
 
-def _raise_key_collision(value: dict) -> None:
+def raise_json_key_collision(value: dict) -> None:
+    """
+    Raises ValueError if two keys of `value` would be written as the same JSON key by
+    `convert_to_json_value`, such as `1` and `"1"`.
+    """
     keys_by_json_key = {}
     for key in value:
         json_key = _json_key_text(key)

@@ -1,8 +1,6 @@
 import ast
-import base64
 import datetime
 import decimal
-import io
 import json
 import logging
 import os
@@ -11,7 +9,7 @@ import pickletools
 import subprocess
 import sys
 import tempfile
-from typing import Any
+from typing import Any, BinaryIO
 
 import cloudpickle
 
@@ -28,13 +26,15 @@ from unitycatalog.ai.core.executor.common import (
     no_result_error_message,
 )
 from unitycatalog.ai.core.utils.code_layout import dedent_code
+from unitycatalog.ai.core.utils.type_utils import raise_json_key_collision
 
 _logger = logging.getLogger(__name__)
 
 _MAX_STDERR_CHARS_IN_MESSAGE = 4096
 
-# The only classes a result may hold besides the built-in types that pickle writes without a class
-# reference: str, bytes, bytearray, int, float, bool, None, list, tuple, dict, set and frozenset.
+# The only classes `_ResultUnpickler` loads. Built-in values such as str, int, list and dict need
+# no class lookup. datetime.time and datetime.timezone values load, to be named in the error that
+# `_raise_value_without_json_form` raises for them, and a timezone is the tzinfo of a datetime.
 _RESULT_CLASSES = {
     ("datetime", "date"): datetime.date,
     ("datetime", "datetime"): datetime.datetime,
@@ -44,8 +44,25 @@ _RESULT_CLASSES = {
     ("decimal", "Decimal"): decimal.Decimal,
 }
 
-_BUILTIN_RESULT_TYPES = (
-    "str, bytes, bytearray, int, float, bool, None, list, tuple, dict, set and frozenset values"
+# The types a result may hold: those that `FunctionExecutionResult.to_json()` can send.
+_RESULT_SCALAR_TYPES = {
+    str,
+    bytes,
+    bytearray,
+    int,
+    float,
+    bool,
+    type(None),
+    datetime.date,
+    datetime.datetime,
+    datetime.timedelta,
+    decimal.Decimal,
+}
+
+_RESULT_TYPES_TEXT = (
+    "str, bytes, bytearray, int, float, bool, None, datetime.date, datetime.datetime, "
+    "datetime.timedelta and decimal.Decimal values, and lists, tuples and dicts of them, with "
+    "dict keys of these types"
 )
 
 # Opcodes that load a value from the calling process's copyreg extension cache without calling
@@ -71,10 +88,9 @@ class _ResultUnpickler(pickle.Unpickler):
         try:
             return _RESULT_CLASSES[(module, name)]
         except KeyError:
-            allowed = ", ".join(f"{m}.{n}" for m, n in _RESULT_CLASSES)
             raise pickle.UnpicklingError(
                 f"the result references {_shortened(module)}.{_shortened(name)}; a result may "
-                f"hold only {_BUILTIN_RESULT_TYPES}, and {allowed} values"
+                f"hold only {_RESULT_TYPES_TEXT}"
             ) from None
 
 
@@ -84,7 +100,7 @@ def _shortened(name: str) -> str:
     return name[: _MAX_NAME_CHARS_IN_MESSAGE - 3] + "..."
 
 
-def _reject_unchecked_opcodes(pickled_result: bytes) -> None:
+def _reject_unchecked_opcodes(pickled_result: BinaryIO) -> None:
     """
     Raises for an opcode that the runner never writes and `_ResultUnpickler` can't check: one that
     loads a copyreg extension without `find_class`, or one that reuses a loaded value.
@@ -101,6 +117,36 @@ def _reject_unchecked_opcodes(pickled_result: bytes) -> None:
                 )
     except ValueError as e:
         raise pickle.UnpicklingError(str(e)) from None
+
+
+def _raise_value_without_json_form(result: Any) -> None:
+    """
+    Raises for a value that `FunctionExecutionResult.to_json()` can't send, such as a set, a
+    `datetime.time`, a dict with a tuple key or a dict with keys `1` and `"1"`, so that the caller
+    gets an error instead of a result that fails later. The result holds no cycles or shared
+    values, since `_reject_unchecked_opcodes` rejects the opcodes that build them.
+    """
+    # A stack instead of recursion, so a deeply nested result can't raise RecursionError here.
+    pending = [result]
+    while pending:
+        value = pending.pop()
+        value_type = type(value)
+        if value_type is list or value_type is tuple:
+            pending.extend(value)
+        elif value_type is dict:
+            for key in value:
+                if type(key) not in _RESULT_SCALAR_TYPES:
+                    raise TypeError(
+                        f"the result holds a dict key of type {type(key).__name__}; "
+                        f"a result may hold only {_RESULT_TYPES_TEXT}"
+                    )
+            raise_json_key_collision(value)
+            pending.extend(value.values())
+        elif value_type not in _RESULT_SCALAR_TYPES:
+            raise TypeError(
+                f"the result holds a value of type {value_type.__name__}; "
+                f"a result may hold only {_RESULT_TYPES_TEXT}"
+            )
 
 
 def _extract_function_name(function_source: str) -> str:
@@ -129,7 +175,7 @@ def _generate_runner_script(
     function_source = dedent_code(function_source)
     function_name = _extract_function_name(function_source)
     script = f"""
-import sys, base64, cloudpickle, io, json, pickle, traceback, asyncio, os, types
+import sys, cloudpickle, json, pickle, traceback, asyncio, os, types
 
 try:
     import resource
@@ -158,6 +204,12 @@ def limit_resources():
     except Exception as e:
         sys.stderr.write("Warning: unable to set RLIMIT_AS: " + str(e) + "\\n")
 
+def write_error(result_path):
+    # Called in an except block: the record holds the traceback of the exception being handled.
+    output = json.dumps({{"success": False, "error": traceback.format_exc()}})
+    with open(result_path, "w", encoding="utf-8") as f:
+        f.write(output)
+
 def main():
     limit_resources()
     result_path = sys.argv[2]
@@ -169,18 +221,21 @@ def main():
             result = asyncio.run(result)
         if result is None:
             result = "{NO_OUTPUT_MESSAGE}"
+    except Exception:
+        write_error(result_path)
+        return
+    try:
+        # The record is a JSON line, then the pickled value. The pickler writes to the file as it
+        # goes, so under the memory limit the value is not held a second time as pickled bytes.
         # Fast mode writes a value each time it occurs, so a value shared many times is expanded
         # here, under the resource limits, rather than by the caller. It rejects a cyclic value.
-        buffer = io.BytesIO()
-        pickler = pickle.Pickler(buffer, pickle.HIGHEST_PROTOCOL)
-        pickler.fast = True
-        pickler.dump(result)
-        encoded_result = base64.b64encode(buffer.getvalue())
-        output = json.dumps({{"success": True, "result": encoded_result.decode("ascii")}})
+        with open(result_path, "wb") as f:
+            f.write(b'{{"success": true}}\\n')
+            pickler = pickle.Pickler(f, pickle.HIGHEST_PROTOCOL)
+            pickler.fast = True
+            pickler.dump(result)
     except Exception:
-        output = json.dumps({{"success": False, "error": traceback.format_exc()}})
-    with open(result_path, "w", encoding="utf-8") as f:
-        f.write(output)
+        write_error(result_path)
 
 if __name__ == "__main__":
     main()
@@ -192,31 +247,37 @@ def _read_result(result_path: str) -> tuple[dict[str, Any] | None, str | None]:
     """
     Reads the record that the runner script wrote to the result file.
 
-    Returns the record with the function's return value unpickled by `_ResultUnpickler`, or None
-    with the reason it could not be read. Both are None when the runner wrote nothing.
+    The record is a line of JSON. After `{"success": true}`, the file holds the function's return
+    value pickled, which this unpickles with `_ResultUnpickler`.
+
+    Returns the record with the return value as "result", or None with the reason it could not be
+    read. Both are None when the runner wrote nothing. A return value that
+    `FunctionExecutionResult.to_json()` can't send is returned as an error record.
     """
     try:
-        with open(result_path, encoding="utf-8") as f:
-            output = f.read()
-        if not output:
-            return None, None
-        result_data = json.loads(output)
-    except (OSError, ValueError, RecursionError) as e:
+        with open(result_path, "rb") as f:
+            header = f.readline()
+            if not header:
+                return None, None
+            result_data = json.loads(header)
+            if not isinstance(result_data, dict):
+                return None, f"expected a JSON object, got {type(result_data).__name__}"
+            if not result_data.get("success"):
+                return result_data, None
+            pickled_start = f.tell()
+            _reject_unchecked_opcodes(f)
+            f.seek(pickled_start)
+            result = _ResultUnpickler(f).load()
+    except Exception as e:
         return None, f"{type(e).__name__}: {e}"
-    if not isinstance(result_data, dict):
-        return None, f"expected a JSON object, got {type(result_data).__name__}"
-    if result_data.get("success"):
-        encoded_result = result_data.get("result")
-        if not isinstance(encoded_result, str):
-            return None, f"expected the result as a string, got {type(encoded_result).__name__}"
-        try:
-            pickled_result = base64.b64decode(encoded_result, validate=True)
-            _reject_unchecked_opcodes(pickled_result)
-            result = _ResultUnpickler(io.BytesIO(pickled_result)).load()
-        except Exception as e:
-            return None, f"{type(e).__name__}: {e}"
-        return {"success": True, "result": result}, None
-    return result_data, None
+    try:
+        _raise_value_without_json_form(result)
+    except (TypeError, ValueError) as e:
+        return {
+            "success": False,
+            "error": f"The function's result can't be sent as JSON: {e}",
+        }, None
+    return {"success": True, "result": result}, None
 
 
 def _stderr_tail(stderr: str) -> str:
@@ -266,8 +327,9 @@ def run_in_sandbox_subprocess(function_source: str, params: dict[str, Any]) -> t
     script reads; the runner applies resource limits and executes the function.
     The runner writes a JSON message indicating success or error to a temporary result file,
     so output that the function writes to stdout does not change the result. The return value
-    travels in that message pickled, so it keeps its Python type, such as `datetime.date`,
-    `decimal.Decimal` or `bytes`. A value of any other class is reported as an error.
+    follows that message pickled, so it keeps its Python type, such as `datetime.date`,
+    `decimal.Decimal` or `bytes`. A value that `FunctionExecutionResult.to_json()` can't send,
+    such as a set or a value of another class, is reported as an error.
 
     Args:
         function_source: The source code of the function to execute.

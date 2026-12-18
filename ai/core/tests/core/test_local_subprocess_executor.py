@@ -1,4 +1,3 @@
-import base64
 import datetime
 import inspect
 import json
@@ -10,6 +9,7 @@ from pathlib import Path
 
 import pytest
 
+from unitycatalog.ai.core.base import FunctionExecutionResult
 from unitycatalog.ai.core.executor.common import (
     EXITED_WITHOUT_RESULT_MESSAGE_TEMPLATE,
     LOCAL_MEMORY_LIMIT_SCOPE,
@@ -164,8 +164,14 @@ def _result_record_writing_source(record: str) -> str:
 
 
 def _pickled_result_writing_source(pickled: bytes) -> str:
-    encoded = base64.b64encode(pickled).decode("ascii")
-    return _result_record_writing_source(json.dumps({"success": True, "result": encoded}))
+    record = b'{"success": true}\n' + pickled
+    return (
+        "def f():\n"
+        "    import os, sys\n"
+        "    with open(sys.argv[2], 'wb') as f:\n"
+        f"        f.write({record!r})\n"
+        "    os._exit(0)\n"
+    )
 
 
 def deleted_result_function():
@@ -347,10 +353,8 @@ def test_function_killed_by_a_signal_reports_the_signal():
         (inspect.getsource(corrupt_result_function), "JSONDecodeError: "),
         (inspect.getsource(non_object_result_function), "expected a JSON object, got int"),
         (inspect.getsource(deleted_result_function), "FileNotFoundError: "),
-        (
-            _result_record_writing_source('{"success": true, "result": "anVuaw=="}'),
-            "UnpicklingError: ",
-        ),
+        (_pickled_result_writing_source(b"junk"), "UnpicklingError: "),
+        (_pickled_result_writing_source(b""), "UnpicklingError: "),
         # PROTO 5, EXT1, EXT2 or EXT4 with code 1, STOP.
         (
             _pickled_result_writing_source(b"\x80\x05\x82\x01."),
@@ -396,14 +400,6 @@ def test_function_killed_by_a_signal_reports_the_signal():
             _pickled_result_writing_source(b"\x80\x02c" + b"m" * 300 + b"\nx\n."),
             "UnpicklingError: the result references " + "m" * 97 + "....x; a result",
         ),
-        (
-            _result_record_writing_source('{"success": true}'),
-            "expected the result as a string, got NoneType",
-        ),
-        (
-            _result_record_writing_source('{"success": true, "result": 5}'),
-            "expected the result as a string, got int",
-        ),
     ],
 )
 def test_unreadable_result_is_reported_as_an_error(src, error):
@@ -413,18 +409,6 @@ def test_unreadable_result_is_reported_as_an_error(src, error):
         "The function execution process exited with code 0, but its result could not be read: "
         + error
     )
-
-
-def test_result_that_is_not_base64_is_reported_as_an_error():
-    src = _result_record_writing_source('{"success": true, "result": "not base64!"}')
-    succeeded, result = run_in_sandbox_subprocess(src, {})
-    assert not succeeded
-    # The message of binascii.Error differs between Python versions.
-    assert result.startswith(
-        "The function execution process exited with code 0, but its result could not be read: "
-        "Error: "
-    )
-    assert "base64" in result
 
 
 def test_unreadable_result_includes_the_standard_error_output():
@@ -469,10 +453,11 @@ def test_deeply_nested_result_is_reported_as_an_error(monkeypatch, tmp_path):
         ("{'a': decimal.Decimal('1.50')}", {"a": Decimal("1.50")}),
         ("{1: 'a'}", {1: "a"}),
         ("{'s': (1, b'x')}", {"s": (1, b"x")}),
-        ("{1}", {1}),
-        ("frozenset({1})", frozenset({1})),
         ("bytearray(b'x')", bytearray(b"x")),
-        ("datetime.time(8, 30)", datetime.time(8, 30)),
+        (
+            "{datetime.date(2024, 1, 15): None, None: 1.5}",
+            {datetime.date(2024, 1, 15): None, None: 1.5},
+        ),
         (
             "datetime.datetime(2024, 1, 15, tzinfo=datetime.timezone(datetime.timedelta(hours=5)))",
             datetime.datetime(2024, 1, 15, tzinfo=datetime.timezone(datetime.timedelta(hours=5))),
@@ -484,6 +469,43 @@ def test_result_keeps_its_python_type(expression, expected):
     src = f"def f():\n    import datetime, decimal\n    return {expression}\n"
     succeeded, result = run_in_sandbox_subprocess(src, {})
     assert (succeeded, repr(result)) == (True, repr(expected))
+    assert FunctionExecutionResult(format="SCALAR", value=result).to_json()
+
+
+@pytest.mark.parametrize(
+    ("expression", "error"),
+    [
+        ("{1}", "the result holds a value of type set;"),
+        ("[frozenset({1})]", "the result holds a value of type frozenset;"),
+        ("datetime.time(8, 30)", "the result holds a value of type time;"),
+        ("{'a': datetime.timezone.utc}", "the result holds a value of type timezone;"),
+        ("datetime.date", "the result holds a value of type type;"),
+        ("{(1, 2): 'a'}", "the result holds a dict key of type tuple;"),
+        (
+            "{1: 'a', '1': 'b'}",
+            "The dict keys 1 and '1' both convert to the key '1', so the dict can't be converted "
+            "to JSON",
+        ),
+    ],
+)
+def test_result_without_a_json_form_is_reported_as_an_error(expression, error):
+    src = f"def f():\n    import datetime, decimal\n    return {expression}\n"
+    succeeded, result = run_in_sandbox_subprocess(src, {})
+    assert not succeeded
+    assert result.startswith("The function's result can't be sent as JSON: " + error)
+
+
+@pytest.mark.parametrize(
+    "expression",
+    ["'x' * (10 * 1024 * 1024)", "'\u00e9' * (5 * 1024 * 1024)", "b'x' * (10 * 1024 * 1024)"],
+)
+def test_large_result_fits_in_the_default_memory_limit(expression):
+    # The runner writes the pickled value to the file as it goes, so under the 100 MiB default
+    # limit it does not also hold the value as pickled and encoded copies.
+    src = f"def f():\n    return {expression}\n"
+    succeeded, result = run_in_sandbox_subprocess(src, {})
+    assert succeeded, result
+    assert result == eval(expression)
 
 
 def test_unpicklable_result_is_reported_as_an_error():
@@ -535,7 +557,7 @@ def test_result_nested_deeper_than_pickle_allows_is_reported_as_an_error():
     src = "def f():\n    x = []\n    for _ in range(20000):\n        x = [x]\n    return x\n"
     succeeded, result = run_in_sandbox_subprocess(src, {})
     assert not succeeded
-    assert "\nRecursionError: maximum recursion depth exceeded" in result
+    assert "\nRecursionError: " in result
 
 
 def test_cyclic_result_is_reported_as_an_error():
@@ -545,12 +567,21 @@ def test_cyclic_result_is_reported_as_an_error():
     assert "ValueError: fast mode: can't pickle cyclic objects" in result
 
 
-def test_shared_result_is_expanded_by_the_subprocess():
-    src = "def f():\n    t = ()\n    for _ in range(4):\n        t = (t, t)\n    return {t: 1}\n"
-    t = ()
+@pytest.mark.parametrize("empty", ["()", "[]"])
+def test_shared_result_is_expanded_by_the_subprocess(empty):
+    src = (
+        f"def f():\n    t = {empty}\n    for _ in range(4):\n        t = (t, [t])\n"
+        "    return {'k': t}\n"
+    )
+    t = eval(empty)
     for _ in range(4):
-        t = (t, t)
-    assert run_in_sandbox_subprocess(src, {}) == (True, {t: 1})
+        t = (t, [t])
+    succeeded, result = run_in_sandbox_subprocess(src, {})
+    assert (succeeded, result) == (True, {"k": t})
+    # Equal values compare equal whether shared or not: check that each occurrence is a copy.
+    shared = result["k"]
+    assert shared[0] is not shared[1][0]
+    assert shared[0][0] is not shared[1][0][0]
 
 
 def _run_and_report_temporary_files(monkeypatch, tmp_path_factory, seconds, timeout):
