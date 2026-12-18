@@ -628,48 +628,67 @@ public class ExternalLocationUtilsTest {
         .containsEntry(SecurableType.EXTERNAL_LOCATION, externalLocation.getId());
   }
 
-  @Test
-  public void testPathAccessRejectsManagedStorageNotOwnedByDataSecurable() {
-    String root = "s3://bucket/external/root";
+  @ParameterizedTest
+  @ValueSource(
+      strings = {
+        "s3://bucket",
+        "gs://bucket",
+        "abfs://container@account.dfs.core.windows.net",
+        "abfss://container@account.dfs.core.windows.net"
+      })
+  public void testPathAccessRejectsManagedStorageNotOwnedByDataSecurable(String bucket) {
+    String external = bucket + "/external";
+    String root = external + "/root";
     UUID catalogId = UUID.randomUUID();
     UUID schemaId = UUID.randomUUID();
     String catalogLocation = root + "/__unitystorage/catalogs/" + catalogId;
     String schemaLocation = root + "/__unitystorage/schemas/" + schemaId;
     String staging = schemaLocation + "/tables/" + UUID.randomUUID();
     String table = catalogLocation + "/tables/" + UUID.randomUUID();
-    String orphanRoot = "s3://bucket/external/orphan";
+    // Roots that hold only a catalog or only a schema, so only that row's check denies them.
+    String catalogOnlyRoot = external + "/catalogroot";
+    String catalogOnlyLocation = catalogOnlyRoot + "/__unitystorage/catalogs/" + UUID.randomUUID();
+    String schemaOnlyRoot = external + "/schemaroot";
+    String schemaOnlyLocation = schemaOnlyRoot + "/__unitystorage/schemas/" + UUID.randomUUID();
+    String orphanRoot = external + "/orphan";
     String orphanStaging = orphanRoot + "/tables/" + UUID.randomUUID();
     // Committed rows outlive their table; older staging locations sit outside __unitystorage.
     UUID droppedId = UUID.randomUUID();
-    String droppedStaging = "s3://bucket/external/dropped/" + droppedId;
+    String droppedStaging = external + "/dropped/" + droppedId;
     UUID liveId = UUID.randomUUID();
-    String liveStaging = "s3://bucket/external/live/" + liveId;
+    String liveStaging = external + "/live/" + liveId;
     // A location stored with an escape, found through its decoded path.
-    String escapedRoot = "s3://bucket/external/escaped";
-    String escapedStaging = "s3://bucket/external/%65scaped/tables/" + UUID.randomUUID();
+    String escapedRoot = external + "/escaped";
+    String escapedStaging = external + "/%65scaped/tables/" + UUID.randomUUID();
     session.beginTransaction();
     session.persist(
         ExternalLocationDAO.builder()
             .id(UUID.randomUUID())
             .name("external")
-            .url("s3://bucket/external")
+            .url(external)
             .credentialId(createCredential())
             .build());
-    session.persist(
-        CatalogInfoDAO.builder()
-            .id(catalogId)
-            .name("cat")
-            .storageLocation(catalogLocation)
-            .createdAt(new Date())
-            .build());
-    session.persist(
-        SchemaInfoDAO.builder()
-            .id(schemaId)
-            .catalogId(catalogId)
-            .name("sch")
-            .storageLocation(schemaLocation)
-            .createdAt(new Date())
-            .build());
+    Map<String, UUID> catalogs =
+        Map.of(catalogLocation, catalogId, catalogOnlyLocation, UUID.randomUUID());
+    catalogs.forEach(
+        (location, id) ->
+            session.persist(
+                CatalogInfoDAO.builder()
+                    .id(id)
+                    .name("cat_" + id)
+                    .storageLocation(location)
+                    .createdAt(new Date())
+                    .build()));
+    for (String location : List.of(schemaLocation, schemaOnlyLocation)) {
+      session.persist(
+          SchemaInfoDAO.builder()
+              .id(location.equals(schemaLocation) ? schemaId : UUID.randomUUID())
+              .catalogId(catalogId)
+              .name("sch_" + UUID.randomUUID())
+              .storageLocation(location)
+              .createdAt(new Date())
+              .build());
+    }
     session.persist(
         TableInfoDAO.builder()
             .id(UUID.randomUUID())
@@ -721,19 +740,28 @@ public class ExternalLocationUtilsTest {
             staging,
             staging + "/_delta_log",
             root + "/__unitystorage",
+            // Above a catalog or a schema only, outside __unitystorage.
+            catalogOnlyRoot,
+            schemaOnlyRoot,
             // Escaped spellings that the credential scope decodes into managed storage.
             root + "/%5F%5Funitystorage",
             root + "/%5F%5Funitystorage/catalogs/" + catalogId,
-            "s3://bucket/external/%6Frphan",
+            external + "/empty/%5F%5Funitystorage",
+            external + "/catalogr%6Fot",
+            external + "/schemar%6Fot",
+            external + "/%6Frphan",
             // Above, at, and under staging locations whose table is not live.
             orphanRoot,
             orphanStaging,
             orphanStaging + "/_delta_log",
-            "s3://bucket/external/dropped",
+            external + "/dropped",
             droppedStaging,
             droppedStaging + "/_delta_log",
             escapedRoot,
-            escapedRoot + "/tables")) {
+            escapedRoot + "/tables",
+            // Above a live table's staging location, also through an escape.
+            external + "/live",
+            external + "/l%69ve")) {
       assertThatThrownBy(() -> externalLocationUtils.validatePathAccess(NormalizedURL.from(path)))
           .as(path)
           .isInstanceOfSatisfying(
@@ -752,7 +780,7 @@ public class ExternalLocationUtilsTest {
             table + "/_delta_log",
             liveStaging,
             liveStaging + "/_delta_log",
-            "s3://bucket/external/other")) {
+            external + "/other")) {
       externalLocationUtils.validatePathAccess(NormalizedURL.from(path));
     }
   }
