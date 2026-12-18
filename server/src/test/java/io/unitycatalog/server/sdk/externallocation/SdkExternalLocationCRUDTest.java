@@ -149,8 +149,8 @@ public class SdkExternalLocationCRUDTest extends BaseExternalLocationCRUDTest {
   }
 
   /**
-   * The generated model accepts null for required fields. Reject missing and null values with an
-   * error naming the field.
+   * The generated model accepts null for required fields. Missing or null values are the caller's
+   * fault, so return 400 (not 404 or 500) and name the field.
    */
   @Test
   public void testCreateExternalLocationMissingFieldsRaw() {
@@ -159,8 +159,7 @@ public class SdkExternalLocationCRUDTest extends BaseExternalLocationCRUDTest {
         List.of(
             Map.entry("{\"name\":\"e\",\"url\":null,\"credential_name\":\"x\"}", "url"),
             Map.entry("{\"name\":\"e\",\"credential_name\":\"x\"}", "url"),
-            Map.entry(
-                "{\"name\":\"no_cred_loc\",\"url\":\"s3://test-bucket/path\"}", "credential_name"),
+            Map.entry("{\"name\":\"e\",\"url\":\"s3://test-bucket/path\"}", "credential_name"),
             Map.entry(
                 "{\"name\":\"e\",\"url\":\"s3://test-bucket/path\",\"credential_name\":null}",
                 "credential_name"))) {
