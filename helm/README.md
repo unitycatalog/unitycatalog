@@ -70,8 +70,8 @@ To [rotate the key](https://docs.unitycatalog.io/server/s3-compatible/#rotate-th
 set `server.credentialEncryptionPreviousKeysSecret.name` alongside the current key's Secret name.
 Both can name the same Secret. Store the comma-separated list of base64-encoded keys in its
 `previousKeys` entry, or set `server.credentialEncryptionPreviousKeysSecret.key` to another entry.
-Restart the server pods after each Secret change so they read the new values. Unset the previous
-Secret name when rotation is complete.
+Follow the restart steps in the rotation guide, including the extra restart after all pods use
+the new current key. Unset the previous keys Secret name only when the list is empty.
 
 ## Configuration
 The following table lists the configurable parameters of the Unity Catalog chart and their default values.
