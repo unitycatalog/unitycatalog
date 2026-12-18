@@ -399,8 +399,11 @@ public class JCasbinAuthorizerTest {
                                 .executeUpdate();
                           }));
       assertThat(CommitGate.entered.await(10, TimeUnit.SECONDS)).isTrue();
-      // A reload while the transfer commits.
+      // A reload while the transfer commits, before the commit is visible: it reads the old owner,
+      // or the gate no longer holds the commit where the race was.
       authenticator.reloadAuthorizations();
+      assertThat(authenticator.authorize(previousOwner, SCHEMA, resource, Privileges.OWNER))
+          .isTrue();
       CommitGate.release.countDown();
       transfer.get(10, TimeUnit.SECONDS);
       // The gate held the commit until the release, so the reload above ran while it was held.
