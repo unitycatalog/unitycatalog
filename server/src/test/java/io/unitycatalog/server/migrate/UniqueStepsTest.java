@@ -1212,7 +1212,8 @@ class UniqueStepsTest {
         .hasMessageContaining("os_shared_data_objects (share_id, full_name)");
     assertThat(
             migrator.fixDuplicates(
-                new ByteArrayInputStream("2\nrenamed\n".getBytes(StandardCharsets.UTF_8)),
+                new ByteArrayInputStream(
+                    "2\nrenamed\n2\nmain.sales.orders_old\n".getBytes(StandardCharsets.UTF_8)),
                 new PrintStream(new ByteArrayOutputStream(), true, StandardCharsets.UTF_8)))
         .isZero();
 
@@ -1220,7 +1221,8 @@ class UniqueStepsTest {
 
     assertThat(migrator.state()).isEqualTo(SchemaMigrator.SchemaState.CURRENT);
     assertThat(values("os_shared_data_objects", "full_name"))
-        .containsExactlyInAnyOrder("main.sales.orders", "renamed", "main.sales.users");
+        .containsExactlyInAnyOrder(
+            "main.sales.orders", "main.sales.orders_old", "main.sales.users");
   }
 
   /**
@@ -1293,6 +1295,26 @@ class UniqueStepsTest {
           .isNotEmpty()
           .allMatch(v -> v.equals(Names.lower(v)));
     }
+  }
+
+  /**
+   * A new shared-object name is a full name the sharing server can resolve, catalog.schema.table:
+   * any other value would make every read of its share fail.
+   */
+  @ParameterizedTest
+  @CsvSource({
+    "cat.sales.orders_old, true",
+    "renamed, false",
+    "cat.orders, false",
+    "cat..orders, false",
+    "cat.sales.orders.old, false",
+    "cat.sales.orders old, false",
+    "' ', false"
+  })
+  void sharedObjectNamesAreFullNames(String value, boolean valid) {
+    assertThat(UniqueKeys.validate("shared-object-name", value))
+        .as(value)
+        .matches(reason -> (reason == null) == valid);
   }
 
   /** Calls {@code method} on {@code target}, as the caller of a proxy sees its own exceptions. */

@@ -66,10 +66,16 @@ final class UniqueKeys {
   private static final Pattern UNIQUE_INDEX =
       Pattern.compile("index (\\S+)\\.(\\S+) unique=true column=(\\S+)#(\\d+).*");
 
-  /** A shared object's name is a Unity Catalog full name, which the column holds up to 512. */
+  /**
+   * A shared object's name is a Unity Catalog full name, catalog.schema.table, which the column
+   * holds up to 512 characters; the sharing server can't resolve any other value.
+   */
   private static void validateSharedObjectName(String value) {
     if (value.isBlank() || value.length() > 512) {
       throw new IllegalArgumentException("A shared object's name has 1 to 512 characters");
+    }
+    for (String part : ValidationUtils.splitFullName(value, 3, "Expected catalog.schema.table")) {
+      ValidationUtils.validateSqlObjectName(part);
     }
   }
 
