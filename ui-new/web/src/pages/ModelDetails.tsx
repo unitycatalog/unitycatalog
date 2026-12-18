@@ -7,7 +7,7 @@ import {
   useListModelVersions,
   useUpdateModel,
 } from "@/hooks/models";
-import { formatTimestamp } from "@/lib/uc";
+import { enumLabel, formatTimestamp } from "@/lib/uc";
 import { ModelVersionStatus } from "@/gen/uc/v1/model_pb";
 import EntityHeader from "@/components/EntityHeader";
 import { QueryState } from "@/components/QueryState";
@@ -185,7 +185,7 @@ export default function ModelDetails({
                                 </Link>
                               </TableCell>
                               <TableCell className="text-muted-foreground">
-                                {ModelVersionStatus[v.status] || "—"}
+                                {enumLabel(ModelVersionStatus, v.status) || "—"}
                               </TableCell>
                               <TableCell className="text-muted-foreground">
                                 {formatTimestamp(v.audit?.createdAt)}

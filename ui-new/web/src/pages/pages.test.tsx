@@ -246,6 +246,34 @@ describe("TableDetails", () => {
     await clickTabs();
     await waitFor(() => expect(screen.getByText("ada")).toBeInTheDocument());
   });
+
+  it("omits UNSPECIFIED format for a SQL view", async () => {
+    renderWithProviders(
+      <TableDetails catalog="main" schema="default" table="active_users" />,
+      {
+        handler,
+        rpc: {
+          ...rpc,
+          tables: {
+            ...rpc.tables,
+            getTable: () => ({
+              table: {
+                ...identity,
+                name: "active_users",
+                tableType: TableType.VIEW,
+                dataSourceFormat: DataSourceFormat.UNSPECIFIED,
+                columns: [],
+              },
+            }),
+          },
+        },
+      },
+    );
+    expect(await screen.findByText("VIEW")).toBeInTheDocument();
+    expect(screen.queryByText("UNSPECIFIED")).not.toBeInTheDocument();
+    await userEvent.click(screen.getByRole("tab", { name: "Details" }));
+    expect(screen.queryByText("UNSPECIFIED")).not.toBeInTheDocument();
+  });
 });
 
 describe("MetricViewDetails", () => {
