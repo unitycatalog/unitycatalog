@@ -65,7 +65,8 @@ class UnityAccessDecoratorTest {
             // Fails the binding when the first task is queued after recovery is set up. If split
             // subscribed from the calling thread, that task would queue onSubscribe, so onError
             // would arrive first and the request would hang (#2192). Here that task runs the
-            // supplier on the event loop, so the binding fails before split subscribes.
+            // supplier on the event loop, so the binding fails before split subscribes. This
+            // depends on Armeria (1.41.1) queuing onSubscribe from DeferredStreamMessage.subscribe.
             if (armed.compareAndSet(true, false)) {
               binding.completeExceptionally(new IllegalArgumentException("invalid parameter"));
             }
