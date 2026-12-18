@@ -21,7 +21,13 @@ public final class KnowledgeTokenizer {
   }
 
   private static List<String> tokenize(String text, boolean query) {
-    String normalized = Normalizer.normalize(text, Normalizer.Form.NFKC).toLowerCase(Locale.ROOT);
+    String normalized =
+        Normalizer.normalize(text, Normalizer.Form.NFKC)
+            .toLowerCase(Locale.ROOT)
+            // BreakIterator leaves the Devanagari danda (U+0964, U+0965) on the word before it;
+            // treat it as sentence punctuation, like the full stop it splits off.
+            .replace('।', ' ')
+            .replace('॥', ' ');
     BreakIterator words = BreakIterator.getWordInstance(Locale.ROOT);
     words.setText(normalized);
     List<String> result = new ArrayList<>();
