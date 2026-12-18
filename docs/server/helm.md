@@ -72,17 +72,13 @@ server:
       passwordSecretKey: password
 ```
 
-With authentication on (`auth.enabled: true`), PostgreSQL also needs `server.authorization.policy-refresh: "true"` under
-`server.config.extraProperties`. Replicas share the database, so a grant or revoke made through one server must reach
-the others. See
-[Multiple server instances](auth.md#multiple-server-instances).
-
-```yaml
-server:
-  config:
-    extraProperties:
-      server.authorization.policy-refresh: "true"
-```
+With authentication on (`auth.enabled: true`), the chart sets `server.authorization.policy-refresh=true` for
+PostgreSQL and MySQL. Replicas, and the old and new pods of a rolling update, share the database, so a grant or revoke
+made through one server must reach the others. See
+[Multiple server instances](auth.md#multiple-server-instances). To tune the refresh, set
+`server.authorization.policy-refresh-interval` under `server.config.extraProperties`. When `server.config.override`
+is set, the chart leaves out this default, so set `server.authorization.policy-refresh=true` in the override or under
+`server.config.extraProperties`.
 
 ```sh
 helm upgrade --install unitycatalog oci://registry-1.docker.io/unitycatalog/unitycatalog-chart \
@@ -122,7 +118,7 @@ server:
 ```
 
 `server.db.mysqlConfig.extraParams` adds parameters to the JDBC URL, for example `sslMode`. With authentication on,
-set `server.authorization.policy-refresh: "true"` as for PostgreSQL.
+the chart turns on policy refresh as for PostgreSQL.
 
 ## Health checks
 
