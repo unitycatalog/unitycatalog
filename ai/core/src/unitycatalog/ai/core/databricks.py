@@ -966,7 +966,11 @@ def _spark_scalar_result_to_text(value: Any) -> Optional[str]:
 
 
 def _spark_value_to_python(value: Any) -> Any:
-    from pyspark.sql import Row
+    try:
+        from pyspark.sql import Row
+    except ImportError:
+        # Without pyspark no result holds a Row, so nothing is an instance of the empty tuple.
+        Row = ()
 
     if isinstance(value, Row):
         return {name: _spark_value_to_python(v) for name, v in value.asDict().items()}
