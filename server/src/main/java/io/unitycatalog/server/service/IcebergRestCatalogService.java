@@ -475,8 +475,10 @@ public class IcebergRestCatalogService extends AuthorizedService implements Regi
    * transaction can write.
    *
    * <p>It renews only until the create commits. After the commit, or once the table is dropped, it
-   * answers 404 {@code NoSuchTableException}; a client holding the committed table renews through
-   * the table's own {@code loadCredentials} endpoint, which the commit response hands out.
+   * answers 404 {@code NoSuchTableException}. A client keeps the refresh endpoint it got from the
+   * stage-create response, since the Iceberg Java client does not take config from a commit
+   * response, so it must load the committed table again to renew through the table's own {@code
+   * loadCredentials} endpoint.
    *
    * <p>This route is a Unity Catalog extension outside the Iceberg REST spec and is not listed in
    * the advertised {@code endpoints}. The server hands it to the client only as the refresh
@@ -1136,9 +1138,10 @@ public class IcebergRestCatalogService extends AuthorizedService implements Regi
             : TableType.EXTERNAL;
     if (tableType == TableType.MANAGED) {
       // A managed create is authorized only on the catalog/schema tier, which does not check that
-      // the caller owns the staging table at this location. Verify that here before writing
-      // metadata.
-      stagingTableRepository.requireOwnedStagingTable(NormalizedURL.from(tableMetadata.location()));
+      // the caller owns the staging table at this location or that it was staged for this table.
+      // Verify both here before writing metadata.
+      stagingTableRepository.requireOwnedStagingTable(
+          catalog, namespace, table, NormalizedURL.from(tableMetadata.location()));
     } else {
       NormalizedURL location = NormalizedURL.from(tableMetadata.location());
       LocalStorageLocationValidator.validateLocalLocation(

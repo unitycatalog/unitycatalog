@@ -653,6 +653,102 @@ def test_generate_function_input_params_schema_mixes_required_and_default_params
     assert model(a=1).b == 5
 
 
+@pytest.mark.parametrize(
+    "names",
+    [
+        ["_id"],
+        ["__private"],
+        ["model_config"],
+        ["model_dump", "field_model_dump"],
+        ["model_validate", "x"],
+        ["_id", "__id"],
+        ["model_dump", "_model_dump"],
+    ],
+)
+def test_generate_function_input_params_schema_keeps_names_pydantic_reserves(names):
+    struct_fields = [
+        {"name": name, "type": "integer", "nullable": False, "metadata": {}} for name in names
+    ]
+    function_info = generate_function_info(
+        [
+            *(
+                int_param(False, parameter_default=None, name=name, position=i)
+                for i, name in enumerate(names)
+            ),
+            {
+                "name": "doc",
+                "type_text": "struct",
+                "type_json": json.dumps(
+                    {
+                        "name": "doc",
+                        "type": {"type": "struct", "fields": struct_fields},
+                        "nullable": False,
+                        "metadata": {},
+                    }
+                ),
+                "type_name": "STRUCT",
+                "position": len(names),
+                "parameter_type": "PARAM",
+            },
+        ]
+    )
+    arguments = {name: i for i, name in enumerate(names)}
+    arguments["doc"] = dict(arguments)
+
+    model = generate_function_input_params_schema(function_info).pydantic_model
+    schema = model.model_json_schema()
+    validated = model.model_validate(arguments)
+
+    assert list(schema["properties"]) == [*names, "doc"]
+    assert schema["required"] == [*names, "doc"]
+    assert list(next(iter(schema["$defs"].values()))["properties"]) == names
+    assert validated.model_dump(by_alias=True) == arguments
+    assert to_tool_call_parameters({"doc": validated.doc}) == {"doc": arguments["doc"]}
+
+
+def test_generate_function_input_params_schema_reserved_names_in_errors_and_defaults():
+    function_info = generate_function_info(
+        [
+            int_param(False, parameter_default=None, name="_id", position=0),
+            int_param(False, parameter_default="7", name="_n", position=1),
+            {
+                "name": "doc",
+                "type_text": "struct",
+                "type_json": json.dumps(
+                    {
+                        "name": "doc",
+                        "type": {
+                            "type": "struct",
+                            "fields": [
+                                {"name": "_id", "type": "integer", "nullable": True, "metadata": {}}
+                            ],
+                        },
+                        "nullable": False,
+                        "metadata": {},
+                    }
+                ),
+                "type_name": "STRUCT",
+                "position": 2,
+                "parameter_type": "PARAM",
+            },
+        ]
+    )
+    model = generate_function_input_params_schema(function_info).pydantic_model
+
+    # The defaulted parameter and the nullable STRUCT field can be left out.
+    validated = model.model_validate({"_id": 1, "doc": {}})
+    assert validated.model_dump(by_alias=True, exclude_unset=True) == {"_id": 1, "doc": {}}
+    assert validated.doc.model_dump(by_alias=True) == {"_id": None}
+
+    # The internal field name is not an input, and errors name the Unity Catalog parameter.
+    with pytest.raises(ValidationError) as exc_info:
+        model.model_validate({"field_id": 1, "doc": {}})
+    assert {(error["type"], error["loc"]) for error in exc_info.value.errors()} == {
+        ("missing", ("_id",)),
+        ("extra_forbidden", ("field_id",)),
+    }
+
+
 def test_param_info_to_pydantic_type_with_sql_null():
     param_info = FunctionParameterInfo(
         name="nullable_param",
@@ -991,6 +1087,13 @@ def test_process_function_parameter_defaults_without_decimal_traps(parameter_def
         )
 
     assert str(result["amount"]) == expected
+
+
+def test_process_function_parameter_defaults_raises_for_unhashable_map_key():
+    func_info = decimal_default_function_info("{[1]: 2}", "MAP", "map<string,int>")
+
+    with pytest.raises(TypeError, match="unhashable"):
+        process_function_parameter_defaults(func_info)
 
 
 @pytest.mark.parametrize("type_name", ["binary", "BINARY"])

@@ -10,9 +10,9 @@ import re
 from dataclasses import dataclass
 from hashlib import md5
 from io import StringIO
-from typing import Annotated, Any, Callable, Dict, List, Optional, Tuple, Union
+from typing import Annotated, Any, Callable, Dict, List, Optional, Set, Tuple, Union
 
-from pydantic import BeforeValidator, Field, PlainSerializer, create_model
+from pydantic import BaseModel, BeforeValidator, Field, PlainSerializer, create_model
 from pydantic_core import to_jsonable_python
 
 from unitycatalog.ai.core.utils.callable_utils import ServiceCredential
@@ -31,6 +31,28 @@ from unitycatalog.ai.core.utils.type_utils import (
 from unitycatalog.ai.core.utils.validation_utils import FullFunctionName
 
 _logger = logging.getLogger(__name__)
+
+
+# Models of parameters and STRUCT fields have each name as the alias of its field, so that a
+# model dump uses the Unity Catalog names. `serialize_by_alias` takes effect from pydantic 2.11.
+FIELD_ALIAS_CONFIG = {"serialize_by_alias": True}
+
+
+def pydantic_field_name(name: str, used: Set[str]) -> str:
+    """
+    Returns the pydantic field name for the parameter or STRUCT field `name`, which is its alias.
+    Pydantic rejects names that start with an underscore and names of `BaseModel` members such
+    as `model_dump`, and reads `model_config` as the model's configuration, so those fields get
+    another name. The name is not in `used`, and it is added to `used`, so that two names do not
+    share a field.
+    """
+    if not name.startswith("_") and not (name.startswith("model_") and hasattr(BaseModel, name)):
+        return name
+    field_name = f"field_{name.lstrip('_')}"
+    while field_name in used or hasattr(BaseModel, field_name):
+        field_name += "_"
+    used.add(field_name)
+    return field_name
 
 
 def uc_type_json_to_pydantic_type(
@@ -100,19 +122,25 @@ def uc_type_json_to_pydantic_type(
             pydantic_type = Dict[str, value_type]
         elif type_ == "struct":
             fields = {}
+            names = {field["name"] for field in uc_type_json["fields"]}
             for field in uc_type_json["fields"]:
                 field_pydantic_type = uc_type_json_to_pydantic_type(field["type"])
                 strict = strict and field_pydantic_type.strict
                 field_type = field_pydantic_type.pydantic_type
                 comment = field.get("metadata", {}).get("comment")
+                default = ...
                 if field.get("nullable"):
                     field_type = Optional[field_type]
-                    fields[field["name"]] = (field_type, Field(default=None, description=comment))
-                else:
-                    fields[field["name"]] = (field_type, Field(..., description=comment))
+                    default = None
+                fields[pydantic_field_name(field["name"], names)] = (
+                    field_type,
+                    Field(default=default, description=comment, alias=field["name"]),
+                )
             uc_type_json_str = json.dumps(uc_type_json, sort_keys=True)
             type_hash = md5(uc_type_json_str.encode(), usedforsecurity=False).hexdigest()[:8]
-            pydantic_type = create_model(f"Struct_{type_hash}", **fields)
+            pydantic_type = create_model(
+                f"Struct_{type_hash}", **fields, __config__=FIELD_ALIAS_CONFIG
+            )
     else:
         raise TypeError(f"Unknown type {uc_type_json}.")
     return PydanticType(pydantic_type=pydantic_type, strict=strict)
@@ -299,16 +327,19 @@ def generate_function_input_params_schema(
     if param_infos is None:
         raise ValueError("Function input parameters are None.")
     fields = {}
+    names = {param_info.name for param_info in param_infos}
     for param_info in param_infos:
         pydantic_field = param_info_to_pydantic_type(param_info, strict=strict)
         strict = strict and pydantic_field.strict
         # Required without a default, the same rule validate_input_params applies at call time.
         default = ... if param_info.parameter_default is None else pydantic_field.default
-        fields[param_info.name] = (
+        fields[pydantic_field_name(param_info.name, names)] = (
             pydantic_field.pydantic_type,
-            Field(default=default, description=pydantic_field.description),
+            Field(default=default, description=pydantic_field.description, alias=param_info.name),
         )
-    model = create_model(params_name, **fields, __config__={"extra": "forbid"})
+    model = create_model(
+        params_name, **fields, __config__={**FIELD_ALIAS_CONFIG, "extra": "forbid"}
+    )
 
     return PydanticFunctionInputParams(pydantic_model=model, strict=strict)
 
@@ -513,6 +544,36 @@ def _parse_decimal_default(type_name: Any, default_str: str) -> Optional[decimal
     return parsed if parsed.is_finite() else None
 
 
+_DOUBLED_QUOTE_STRING_RE = re.compile(r"'(?:[^'\\]|\\.|'')*'", re.DOTALL)
+
+
+def _parse_doubled_quote_string(type_name: Any, default_str: str) -> Optional[str]:
+    """
+    Parses a STRING default that escapes a quote by doubling it, as SQL allows ('it''s').
+    ast.literal_eval would read it as two adjacent strings and drop the quote. Returns None for
+    any other default, and for one that still does not parse, so the caller keeps its raw text.
+    Only a top-level STRING is handled: a doubled quote inside an ARRAY, MAP or STRUCT default
+    is still read by ast.literal_eval, so ['it''s'] gives ['its'].
+    """
+    if (
+        str(getattr(type_name, "value", type_name)).upper() != "STRING"
+        or not _DOUBLED_QUOTE_STRING_RE.fullmatch(default_str)
+        or "''" not in default_str[1:-1]
+    ):
+        return None
+    # Keep escape pairs such as \' whole, so only a real doubled quote becomes an escaped quote.
+    body = re.sub(
+        r"\\.|''",
+        lambda m: "\\'" if m.group() == "''" else m.group(),
+        default_str[1:-1],
+        flags=re.DOTALL,
+    )
+    try:
+        return ast.literal_eval(f"'{body}'")
+    except (ValueError, SyntaxError):
+        return None
+
+
 @handle_pydantic_validation_errors
 def process_function_parameter_defaults(
     function_info: "FunctionInfo", parameters: Optional[dict[str, Any]] = None
@@ -570,6 +631,10 @@ def process_function_parameter_defaults(
                     decimal_default := _parse_decimal_default(param.type_name, default_str)
                 ) is not None:
                     defaults[param.name] = decimal_default
+                elif (
+                    quoted_default := _parse_doubled_quote_string(param.type_name, default_str)
+                ) is not None:
+                    defaults[param.name] = quoted_default
                 else:
                     try:
                         defaults[param.name] = ast.literal_eval(default_str)
@@ -582,6 +647,15 @@ def process_function_parameter_defaults(
     if parameters is None:
         parameters = {}
     return defaults | parameters
+
+
+def is_literal_default(parameter_default: str, value: Any) -> bool:
+    """
+    Returns whether process_function_parameter_defaults parsed a parameter default into the
+    Python value given. A default it cannot parse, such as current_date(), comes back as its
+    own source text. This check relies on that fallback, so a parser change must keep it.
+    """
+    return value != parameter_default.strip()
 
 
 def extract_function_name(sql_body: str) -> str:
