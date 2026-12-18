@@ -3211,7 +3211,7 @@ components:
           description: The Amazon Resource Name (ARN) of the AWS IAM used by the Unity Catalog Server. This is the identity that is going to assume the AWS IAM role.
           type: string
         external_id:
-          description: The external ID used in role assumption to prevent confused deputy problem. The server generates it when the credential is created and when an update sets a different role_arn. An update that repeats the stored role_arn keeps it.
+          description: The external ID used in role assumption to prevent confused deputy problem. The server generates it when the credential is created and when an update sets a different role_arn. An update that repeats the stored role_arn keeps it. A stored role without an external ID gets a new one.
           type: string
     S3CompatibleAccessKeyRequest:
       description: |
