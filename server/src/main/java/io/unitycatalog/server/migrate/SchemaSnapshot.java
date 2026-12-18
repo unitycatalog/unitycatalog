@@ -166,7 +166,7 @@ record SchemaSnapshot(List<String> entries) {
       entries.addAll(columns(metaData, catalog, schema, tableName, details));
       entries.addAll(primaryKeys(metaData, catalog, schema, tableName));
       entries.addAll(indexes(metaData, catalog, schema, tableName));
-      entries.addAll(foreignKeys(metaData, catalog, schema, tableName));
+      entries.addAll(foreignKeys(metaData, catalog, schema, tableName, kind));
     }
     entries.addAll(checks(connection, kind, track));
     return new SchemaSnapshot(entries);
@@ -310,7 +310,7 @@ record SchemaSnapshot(List<String> entries) {
   }
 
   private static List<String> foreignKeys(
-      DatabaseMetaData metaData, String catalog, String schema, String tableName)
+      DatabaseMetaData metaData, String catalog, String schema, String tableName, DatabaseKind kind)
       throws SQLException {
     String table = lower(tableName);
     List<String> entries = new ArrayList<>();
@@ -326,8 +326,8 @@ record SchemaSnapshot(List<String> entries) {
                     lower(rs.getString("PKTABLE_NAME")),
                     lower(rs.getString("PKCOLUMN_NAME")),
                     rs.getInt("KEY_SEQ"),
-                    rule(rs.getShort("UPDATE_RULE")),
-                    rule(rs.getShort("DELETE_RULE"))));
+                    rule(rs.getShort("UPDATE_RULE"), kind),
+                    rule(rs.getShort("DELETE_RULE"), kind)));
       }
     }
     return entries;
@@ -350,7 +350,15 @@ record SchemaSnapshot(List<String> entries) {
     return tables;
   }
 
-  private static String rule(short rule) {
+  /**
+   * The referential action {@code rule}. H2 enforces NO ACTION as RESTRICT, and reports which one a
+   * key declares only from 2.4 (h2database#4159): both read as restrict, so a key reads the same
+   * whichever H2 version created it.
+   */
+  private static String rule(short rule, DatabaseKind kind) {
+    if (kind == DatabaseKind.H2 && rule == DatabaseMetaData.importedKeyNoAction) {
+      return "restrict";
+    }
     return switch (rule) {
       case DatabaseMetaData.importedKeyCascade -> "cascade";
       case DatabaseMetaData.importedKeySetNull -> "set null";
