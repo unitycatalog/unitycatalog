@@ -735,8 +735,11 @@ export interface paths {
      *     The caller must be a metastore admin, the credential owner,
      *     or have MANAGE on the credential.
      *     Set at most one of `aws_iam_role`, `s3_compatible_access_key` and `gcp_service_account_key`.
-     *     Setting more than one fails with `INVALID_ARGUMENT`. The supplied value replaces the stored
-     *     credential in full. For `s3_compatible_access_key`, supply `secret_access_key` again;
+     *     Setting more than one fails with `INVALID_ARGUMENT`. The supplied value replaces the
+     *     credential-specific fields in full, preserving the ID, owner, grants and external locations.
+     *     Replacing a GCP key requires `server.credential-encryption-key`; without it, the request
+     *     fails with `FAILED_PRECONDITION`. Validation does not check whether Google accepts the key.
+     *     For `s3_compatible_access_key`, supply `secret_access_key` again;
      *     omitting `role_arn` removes it. For `gcp_service_account_key`, supply `email`,
      *     `private_key_id` and `private_key` together. Omitting all three credential types keeps
      *     the stored credential.
@@ -1958,8 +1961,8 @@ export interface components {
      * @description A key of a Google Cloud service account with access to Google Cloud Storage. Set `email`
      *     from the key file's `client_email`, and copy `private_key_id` and `private_key`. Its
      *     locations must be `gs://` paths. The server stores `private_key` encrypted with
-     *     `server.credential-encryption-key`, so it cannot create one without that key. It checks the
-     *     fields and that the private key parses, not that Google accepts the key.
+     *     `server.credential-encryption-key`, so it cannot create or replace one without that key. It
+     *     checks the fields and that the private key parses, not that Google accepts the key.
      */
     GcpServiceAccountKeyRequest: {
       email: components['schemas']['GcpServiceAccountEmail'];
