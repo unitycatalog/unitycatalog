@@ -71,14 +71,17 @@ public class SdkTemporaryPathCredentialTest extends BaseCRUDTestWithMockCredenti
 
   @ParameterizedTest
   @ValueSource(strings = {"s3", "gs", "abfs"})
-  public void testPathCredentialsKeepCloudSuffixContract(String scheme) throws ApiException {
+  public void testPathCredentialsRejectQueryAndFragment(String scheme) {
     for (String suffix : List.of("?query=1", "#fragment")) {
       String url = getTestCloudPath(scheme, true) + suffix;
-      assertTemporaryCredentials(
-          temporaryCredentialsApi.generateTemporaryPathCredentials(
-              new GenerateTemporaryPathCredential().url(url).operation(PathOperation.PATH_READ)),
-          scheme,
-          url);
+      assertThatThrownBy(
+              () ->
+                  temporaryCredentialsApi.generateTemporaryPathCredentials(
+                      new GenerateTemporaryPathCredential()
+                          .url(url)
+                          .operation(PathOperation.PATH_READ)))
+          .isInstanceOf(ApiException.class)
+          .hasMessageContaining("400");
     }
   }
 
