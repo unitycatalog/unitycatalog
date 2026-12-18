@@ -19,8 +19,8 @@ import io.unitycatalog.server.persist.secret.CredentialSecretStore;
 import io.unitycatalog.server.persist.secret.CredentialSecretStore.SecretContext;
 import io.unitycatalog.server.service.CredentialService;
 import io.unitycatalog.server.service.credential.aws.AwsCredentialVendor;
-import io.unitycatalog.server.service.credential.aws.AwsPolicyGenerator;
 import io.unitycatalog.server.utils.GcpServiceAccountKeys;
+import io.unitycatalog.server.utils.PureResourceNames;
 import io.unitycatalog.server.utils.ValidationUtils;
 import jakarta.persistence.Column;
 import jakarta.persistence.Entity;
@@ -282,7 +282,7 @@ public class CredentialDAO extends IdentifiableDAO {
     ValidationUtils.checkArgument(
         roleArn == null
             || roleArn.startsWith("arn:")
-            || AwsPolicyGenerator.prnS3ResourcePrefix(roleArn).isPresent(),
+            || PureResourceNames.s3ResourcePrefix(roleArn).isPresent(),
         "s3_compatible_access_key.role_arn must be the ARN or PRN of the role to assume, such as"
             + " arn:aws:iam:::role/uc-tables or"
             + " prn::iam:array-id/local:obj-account-id/1:role/uc-tables.");

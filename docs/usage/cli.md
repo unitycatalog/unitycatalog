@@ -87,7 +87,7 @@ bin/uc credential create \
 3. `s3_secret_access_key`: The secret access key paired with `s3_access_key_id`. Responses never return it.
 4. `s3_role_arn`: _\[Optional\]_ The ARN (or `prn:` role for storage such as Everpure FlashBlade) of the role to
    assume with STS, which makes the server vend short-lived sessions scoped to the requested path. Recommended
-   whenever the storage supports STS; storage that ignores the role, such as MinIO, still needs an ARN-shaped
+   whenever the storage supports STS; storage that ignores the role, such as MinIO, still needs an `arn:`
    value. Without it, clients get only the endpoint unless the server sets
    `server.s3-compatible-storage.static-key-vending` to `static-key`.
 5. `s3_sts_endpoint`: _\[Optional\]_ The STS endpoint to assume `s3_role_arn` at, allowed only with

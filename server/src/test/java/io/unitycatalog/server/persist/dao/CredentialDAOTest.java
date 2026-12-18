@@ -289,7 +289,11 @@ public class CredentialDAOTest {
             "prn:foo",
             "prn::iam:array-id/local:role/vend",
             "prn:::array-id/local:obj-account-id/42:role/vend",
-            "prn::iam:array-id/local:obj-account-id/42:")) {
+            "prn::iam:array-id/local:obj-account-id/42:",
+            "prn::iam:*:*:role/vend",
+            "prn:*:iam:array-id/local:obj-account-id/42:role/vend",
+            "prn::iam:array-id/?:obj-account-id/42:role/vend",
+            "prn::iam:array-id/local:${aws:username}:role/vend")) {
       assertThatThrownBy(
               () ->
                   s3CompatibleDao(

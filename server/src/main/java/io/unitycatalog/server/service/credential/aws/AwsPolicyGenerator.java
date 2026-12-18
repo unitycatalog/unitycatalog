@@ -7,6 +7,7 @@ import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.fasterxml.jackson.dataformat.yaml.YAMLFactory;
 import io.unitycatalog.server.service.credential.CredentialContext;
 import io.unitycatalog.server.utils.NormalizedURL;
+import io.unitycatalog.server.utils.PureResourceNames;
 import java.util.LinkedList;
 import java.util.List;
 import java.util.Map;
@@ -281,35 +282,13 @@ public class AwsPolicyGenerator {
   }
 
   /**
-   * Derives the S3 resource prefix for a Pure Resource Name ({@code prn:}) role, or empty if {@code
-   * roleArn} is not a 6-part PRN ({@code prn:<partition>:<service>:<array>:<account>:<resource>}
-   * with non-empty service and resource). For example, {@code
-   * prn::iam:array-id/local:obj-account-id/1:role/vend} becomes {@code
-   * prn::s3:array-id/local:obj-account-id/1:}.
-   *
-   * @param roleArn the role identifier to inspect
-   * @return the PRN S3 resource prefix ending with {@code :}, or empty if {@code roleArn} is not a
-   *     well-formed PRN
-   */
-  public static Optional<String> prnS3ResourcePrefix(String roleArn) {
-    if (roleArn == null || !roleArn.startsWith("prn:")) {
-      return Optional.empty();
-    }
-    String[] parts = roleArn.split(":", 6);
-    if (parts.length < 6 || parts[2].isEmpty() || parts[5].isEmpty()) {
-      return Optional.empty();
-    }
-    return Optional.of(String.format("prn:%s:s3:%s:%s:", parts[1], parts[3], parts[4]));
-  }
-
-  /**
    * Returns the S3 resource prefix for a session policy: the matching {@code prn:} prefix for an
    * S3-compatible PRN role, or {@code arn:<partition>:s3:::} otherwise.
    */
   static String s3ResourcePrefix(
       String roleArn, PartitionMetadata partition, boolean isS3Compatible) {
     if (isS3Compatible) {
-      Optional<String> prnPrefix = prnS3ResourcePrefix(roleArn);
+      Optional<String> prnPrefix = PureResourceNames.s3ResourcePrefix(roleArn);
       if (prnPrefix.isPresent()) {
         return prnPrefix.get();
       }

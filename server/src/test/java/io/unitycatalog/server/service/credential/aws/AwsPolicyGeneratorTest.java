@@ -17,6 +17,7 @@ import com.fasterxml.jackson.dataformat.yaml.YAMLFactory;
 import io.unitycatalog.server.exception.BaseException;
 import io.unitycatalog.server.exception.ErrorCode;
 import io.unitycatalog.server.utils.NormalizedURL;
+import io.unitycatalog.server.utils.PureResourceNames;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Set;
@@ -195,18 +196,18 @@ public class AwsPolicyGeneratorTest {
   @Test
   public void testPrnS3ResourcePrefix() {
     assertThat(
-            AwsPolicyGenerator.prnS3ResourcePrefix(
+            PureResourceNames.s3ResourcePrefix(
                 "prn::iam:array-id/local:obj-account-id/42:role/vend"))
         .contains("prn::s3:array-id/local:obj-account-id/42:");
     assertThat(
-            AwsPolicyGenerator.prnS3ResourcePrefix(
+            PureResourceNames.s3ResourcePrefix(
                 "prn::iam:array-id/local:obj-account-id/42:role/path:with:colons"))
         .contains("prn::s3:array-id/local:obj-account-id/42:");
     assertThat(
-            AwsPolicyGenerator.prnS3ResourcePrefix(
+            PureResourceNames.s3ResourcePrefix(
                 "prn:part:iam:array-id/local:obj-account-id/42:role/vend"))
         .contains("prn:part:s3:array-id/local:obj-account-id/42:");
-    assertThat(AwsPolicyGenerator.prnS3ResourcePrefix("prn::iam:array-id/local::role/vend"))
+    assertThat(PureResourceNames.s3ResourcePrefix("prn::iam:array-id/local::role/vend"))
         .contains("prn::s3:array-id/local::");
 
     for (String invalid :
@@ -217,10 +218,14 @@ public class AwsPolicyGeneratorTest {
             "prn:not-a-prn",
             "prn::iam:array-id/local:role/vend",
             "prn:::array-id/local:obj-account-id/42:role/vend",
-            "prn::iam:array-id/local:obj-account-id/42:")) {
-      assertThat(AwsPolicyGenerator.prnS3ResourcePrefix(invalid)).as(invalid).isEmpty();
+            "prn::iam:array-id/local:obj-account-id/42:",
+            "prn::iam:*:*:role/vend",
+            "prn:*:iam:array-id/local:obj-account-id/42:role/vend",
+            "prn::iam:array-id/?:obj-account-id/42:role/vend",
+            "prn::iam:array-id/local:${aws:username}:role/vend")) {
+      assertThat(PureResourceNames.s3ResourcePrefix(invalid)).as(invalid).isEmpty();
     }
-    assertThat(AwsPolicyGenerator.prnS3ResourcePrefix(null)).isEmpty();
+    assertThat(PureResourceNames.s3ResourcePrefix(null)).isEmpty();
   }
 
   @Test

@@ -144,7 +144,7 @@ receive the long-lived key pair: it assumes the role at the storage's STS, signi
 credential's own key pair, and narrows each session by a session policy, when the storage enforces session
 policies. Use a role whenever the storage has an STS service. Some storage, such as MinIO and RustFS, ignores the
 role: its STS gives the session the key's own permissions, still narrowed by the session policy, but it needs an
-ARN-shaped value all the same. For storage that identifies roles with a Pure Resource Name (`prn:`), such as
+`arn:` value all the same. For storage that identifies roles with a Pure Resource Name (`prn:`), such as
 Everpure FlashBlade (`prn::iam:array-id/local:obj-account-id/<n>:role/<name>`), pass the role PRN; the server
 writes matching `prn:` S3 resources in the session policy. Add `--s3_sts_endpoint <url>` only if the storage
 serves STS somewhere other than the endpoint of the external location covering the path.
