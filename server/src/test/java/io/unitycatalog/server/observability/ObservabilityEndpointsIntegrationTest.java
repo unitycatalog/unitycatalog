@@ -85,8 +85,8 @@ public class ObservabilityEndpointsIntegrationTest extends DeltaBaseTableCRUDTes
     HttpResponse<String> apiRoot = sendRawGet(serverConfig, "/");
     assertThat(apiRoot.statusCode()).isEqualTo(200);
     assertThat(apiRoot.body()).contains("Hello, Unity Catalog!");
-    // A request's metric is recorded after its response is sent: wait for the root request's and
-    // those of setUp's creates to land.
+    // A request is counted after its response is sent, and its counter can be scraped at 0.0
+    // before it increments: wait until the root request and setUp's creates are each counted once.
     List<String> methods = List.of("GET", "createCatalog", "createSchema");
     List<String> before = httpRequestMetrics();
     long deadline = System.nanoTime() + Duration.ofSeconds(10).toNanos();
@@ -115,7 +115,10 @@ public class ObservabilityEndpointsIntegrationTest extends DeltaBaseTableCRUDTes
 
   private static boolean hasMetricsFor(List<String> lines, List<String> methods) {
     return methods.stream()
-        .allMatch(m -> lines.stream().anyMatch(l -> l.contains("method=\"" + m + "\"")));
+        .allMatch(
+            m ->
+                lines.stream()
+                    .anyMatch(l -> l.contains("method=\"" + m + "\"") && l.endsWith(" 1.0")));
   }
 
   private List<String> httpRequestMetrics() throws Exception {
