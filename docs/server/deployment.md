@@ -80,7 +80,8 @@ To deploy on Kubernetes, see [Deploy with Helm](helm.md).
       if it still has the old URL ending in `;DB_CLOSE_DELAY=-1`.
 - Hibernate and Casbin use one HikariCP pool built from those connection properties, so total
     database connections are capped by `hibernate.hikari.maximumPoolSize` (not Hibernate's pool
-    plus a separate Casbin connection). Optional pool settings use `hibernate.hikari.*` keys.
+    plus a separate Casbin connection). Optional pool settings use `hibernate.hikari.*` keys; with
+    the Helm chart, set them under `server.db.extraProperties`.
     Autocommit defaults to false so Hibernate can roll back JDBC work. The Casbin JDBC adapter still
     holds one pooled connection for the process lifetime; Casbin enables autocommit on that
     checkout so policy reads do not sit idle-in-transaction.

@@ -375,11 +375,20 @@ jobs:
             fi
             grep -qF "$want" <<<"$err" || { echo "::error::$entry failed without '$want': $err"; exit 1; }
           done <<'EOF'
-          "hibernate.connection.driver_class": x|"hibernate.connection.driver_class" is set by the chart
-          "hibernate.connection.url": x|"hibernate.connection.url" is set by the chart
-          "hibernate.connection.user": x|"hibernate.connection.user" is set by the chart
-          "hibernate.connection.username": x|"hibernate.connection.username" is set by the chart
-          "hibernate.connection.password": x|"hibernate.connection.password" is set by the chart
+          "hibernate.connection.driver_class": x|"hibernate.connection.driver_class" would change the database connection
+          "hibernate.connection.url": x|"hibernate.connection.url" would change the database connection
+          "hibernate.connection.user": x|"hibernate.connection.user" would change the database connection
+          "hibernate.connection.username": x|"hibernate.connection.username" would change the database connection
+          "hibernate.connection.password": x|"hibernate.connection.password" would change the database connection
+          "hibernate.connection.provider_class": x|"hibernate.connection.provider_class" would change the database connection
+          "hibernate.connection.datasource": x|"hibernate.connection.datasource" would change the database connection
+          "jakarta.persistence.jdbc.url": x|"jakarta.persistence.jdbc.url" would change the database connection
+          "javax.persistence.jdbc.user": x|"javax.persistence.jdbc.user" would change the database connection
+          "hibernate.hikari.jdbcUrl": x|"hibernate.hikari.jdbcUrl" would change the database connection
+          "hibernate.hikari.username": x|"hibernate.hikari.username" would change the database connection
+          "hibernate.hikari.password": x|"hibernate.hikari.password" would change the database connection
+          "hibernate.hikari.driverClassName": x|"hibernate.hikari.driverClassName" would change the database connection
+          "hibernate.hikari.dataSourceClassName": x|"hibernate.hikari.dataSourceClassName" would change the database connection
           "key": null|the value of "key" must be a string, number or boolean
           "key": {a: b}|the value of "key" must be a string, number or boolean
           "key": [a]|the value of "key" must be a string, number or boolean
