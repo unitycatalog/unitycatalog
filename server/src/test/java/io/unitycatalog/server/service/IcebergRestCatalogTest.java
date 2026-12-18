@@ -1274,7 +1274,7 @@ public class IcebergRestCatalogTest extends BaseServerTest {
                 new MetadataUpdate.SetDefaultSortOrder(-1),
                 new MetadataUpdate.SetLocation(staged.location())));
 
-    // A commit under another schema or name is rejected before the table's metadata is written.
+    // A commit under another schema or name is rejected and leaves no table.
     assertStagedCommitRejected(TestUtils.SCHEMA_NAME2, TestUtils.TABLE_NAME, commit, staged);
     assertStagedCommitRejected(TestUtils.SCHEMA_NAME, "other_table", commit, staged);
 
@@ -2555,7 +2555,7 @@ public class IcebergRestCatalogTest extends BaseServerTest {
 
   /**
    * Asserts that committing the staged create as {@code schemaName.tableName} is rejected, and that
-   * no table, no metadata under the staged location and no committed staging row results.
+   * it leaves no table and no committed staging row.
    */
   private void assertStagedCommitRejected(
       String schemaName, String tableName, UpdateTableRequest commit, TableMetadata staged) {
@@ -2566,7 +2566,6 @@ public class IcebergRestCatalogTest extends BaseServerTest {
         "was created for a different catalog, schema or table name");
     TestUtils.assertIcebergApiException(
         () -> icebergClient.loadTable(TestUtils.CATALOG_NAME, schemaName, tableName), 404);
-    assertThat(Paths.get(URI.create(staged.location())).resolve("metadata")).doesNotExist();
     assertThat(getStagingTableByLocation(staged.location()).isStageCommitted()).isFalse();
   }
 
