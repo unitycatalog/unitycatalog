@@ -1036,7 +1036,10 @@ class ParameterizedStatement:
 
 
 def _unused_param_name(name: str, taken: Set[str]) -> str:
-    """Returns `name`, or `name` with the first `_<n>` suffix not in `taken`, and adds it to `taken`."""
+    """
+    Returns `name` if it is not in `taken`, otherwise the first of `name_1`, `name_2`, ...
+    that is not. Adds the returned name to `taken`.
+    """
     candidate, n = name, 0
     while candidate in taken:
         n += 1

@@ -31,6 +31,20 @@ STRING = ("string", "string")
                 "items_type": "t",
             },
         ),
+        (
+            generate_function_info_with_params(
+                {"x": STRING, "items": ARRAY_OF_STRING, "items_type": STRING}
+            ),
+            {"items": ["a"], "items_type": "t"},
+            "SELECT IDENTIFIER(:function_name)(items => from_json(:items, :items_type_1),"
+            "items_type => :items_type)",
+            {
+                "function_name": "catalog.schema.test",
+                "items": '["a"]',
+                "items_type_1": "array<string>",
+                "items_type": "t",
+            },
+        ),
         # The marker for a later parameter skips the names already taken.
         (
             generate_function_info_with_params(
@@ -90,6 +104,7 @@ STRING = ("string", "string")
     ],
     ids=[
         "schema-marker",
+        "named-arguments-schema-marker",
         "schema-marker-skips-taken",
         "function-name",
         "omitted-name-with-array-and-map",
