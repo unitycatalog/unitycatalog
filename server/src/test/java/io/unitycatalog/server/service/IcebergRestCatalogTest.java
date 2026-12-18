@@ -1171,6 +1171,8 @@ public class IcebergRestCatalogTest extends BaseServerTest {
       assertThat(stagingTable).isNotNull();
       assertThat(stagingTable.isStageCommitted()).isFalse();
       stagingTableId = stagingTable.getId();
+      // Until the commit, the staged create renews its access by the staging row.
+      icebergClient.refreshCredentials(stagingTableCredentialsEndpoint(stagingTableId));
 
       // the staged table is not yet a permanent UC table, so it is not loadable or listable
       TestUtils.assertIcebergApiException(
@@ -1226,6 +1228,12 @@ public class IcebergRestCatalogTest extends BaseServerTest {
                   TestUtils.CATALOG_NAME, TestUtils.SCHEMA_NAME, TestUtils.TABLE_NAME, request),
           409,
           CommitFailedException.class);
+
+      // The commit ends renewal by the staging row; the table's own endpoint takes over.
+      assertErrorType(
+          () -> icebergClient.refreshCredentials(stagingTableCredentialsEndpoint(stagingTableId)),
+          404,
+          NoSuchTableException.class);
     }
 
     // staging a create for an existing table is a conflict
@@ -1241,6 +1249,17 @@ public class IcebergRestCatalogTest extends BaseServerTest {
           409,
           AlreadyExistsException.class);
     }
+
+    // Dropping the table leaves the committed staging row behind; it still renews nothing.
+    icebergClient.dropTable(TestUtils.CATALOG_NAME, TestUtils.SCHEMA_NAME, TestUtils.TABLE_NAME);
+    assertErrorType(
+        () -> icebergClient.refreshCredentials(stagingTableCredentialsEndpoint(stagingTableId)),
+        404,
+        NoSuchTableException.class);
+  }
+
+  private static String stagingTableCredentialsEndpoint(UUID stagingTableId) {
+    return "v1/staging-tables/%s/credentials".formatted(stagingTableId);
   }
 
   @Override

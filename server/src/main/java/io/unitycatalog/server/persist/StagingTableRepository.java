@@ -194,6 +194,32 @@ public class StagingTableRepository {
   }
 
   /**
+   * Returns the location of a staging table whose create has not committed yet. A committed staging
+   * row stays behind with its table's ID and location, so it is skipped here: once the table
+   * exists, or after it is dropped, its storage is reached through the table instead.
+   *
+   * @param stagingTableId the ID of the staging table
+   * @return the staging table's location
+   * @throws BaseException with ErrorCode.TABLE_NOT_FOUND if no staging table has the ID, or it is
+   *     already committed
+   */
+  public NormalizedURL getUncommittedStagingLocation(UUID stagingTableId) {
+    return TransactionManager.executeWithTransaction(
+        sessionFactory,
+        session -> {
+          StagingTableDAO stagingTableDAO = session.get(StagingTableDAO.class, stagingTableId);
+          if (stagingTableDAO == null || stagingTableDAO.isStageCommitted()) {
+            throw new BaseException(
+                ErrorCode.TABLE_NOT_FOUND,
+                "No uncommitted staging table with id: " + stagingTableId);
+          }
+          return NormalizedURL.from(stagingTableDAO.getStagingLocation());
+        },
+        "Failed to get location of staging table",
+        /* readOnly= */ true);
+  }
+
+  /**
    * Read-only pre-check for a staged-create commit: returns the staging table at the given
    * location, verifying it exists and is owned by the current caller. The Iceberg REST commit calls
    * this before writing any metadata, so a managed location the caller does not own (e.g. a

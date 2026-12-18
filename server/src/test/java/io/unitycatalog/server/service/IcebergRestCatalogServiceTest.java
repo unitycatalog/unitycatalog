@@ -1015,7 +1015,7 @@ public class IcebergRestCatalogServiceTest {
     // exists.
     when(tableRepository.getIcebergTableState("cat", "ns", "tbl"))
         .thenThrow(new BaseException(ErrorCode.TABLE_NOT_FOUND, "Table not found: cat.ns.tbl"));
-    when(tableRepository.getStagingTableStorageLocation(stagingId))
+    when(stagingTableRepository.getUncommittedStagingLocation(stagingId))
         .thenReturn(NormalizedURL.from(stagingLocation));
     when(tableConfigService.getTableConfig(any(), any(), any()))
         .thenAnswer(

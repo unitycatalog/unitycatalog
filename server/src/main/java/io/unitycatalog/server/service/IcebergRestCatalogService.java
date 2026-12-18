@@ -474,6 +474,10 @@ public class IcebergRestCatalogService extends AuthorizedService implements Regi
    * schema usage checks as {@code loadCredentials}, and the access is always READ_WRITE so the
    * transaction can write.
    *
+   * <p>It renews only until the create commits. After the commit, or once the table is dropped, it
+   * answers 404 {@code NoSuchTableException}; a client holding the committed table renews through
+   * the table's own {@code loadCredentials} endpoint, which the commit response hands out.
+   *
    * <p>This route is a Unity Catalog extension outside the Iceberg REST spec and is not listed in
    * the advertised {@code endpoints}. The server hands it to the client only as the refresh
    * endpoint in the stage-create response config ({@code client.refresh-credentials-endpoint},
@@ -494,7 +498,7 @@ public class IcebergRestCatalogService extends AuthorizedService implements Regi
   public LoadCredentialsResponse loadStagingTableCredentials(
       @Param("table_id") @AuthorizeResourceKey(TABLE) String tableId) {
     NormalizedURL stagingLocation =
-        tableRepository.getStagingTableStorageLocation(UUID.fromString(tableId));
+        stagingTableRepository.getUncommittedStagingLocation(UUID.fromString(tableId));
     Map<String, String> config =
         tableConfigService.getTableConfig(
             stagingLocation, READ_WRITE, stagingTableCredentialsEndpoint(tableId));

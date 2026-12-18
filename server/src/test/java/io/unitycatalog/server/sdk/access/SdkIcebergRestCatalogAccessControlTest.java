@@ -828,6 +828,8 @@ public class SdkIcebergRestCatalogAccessControlTest extends SdkAccessControlBase
     assertIcebergApiException(
         () -> r1.updateTable(CAT, SCHEMA, "uc_p1_owned", commitCreate(stagedByP1)), 403);
     p1.updateTable(CAT, SCHEMA, "uc_p1_owned", commitCreate(stagedByP1));
+    // Renewal ends with the commit, even for the owner: the table's own endpoint takes over.
+    assertIcebergApiException(() -> p1.refreshCredentials(refreshOfP1), 404);
 
     // A regular commit (no assert-create) is authorized as UPDATE_TABLE (TABLE is resolved since
     // #staged_create is false): catalog/schema tier plus a table tier of OWNER, or SELECT + MODIFY.
