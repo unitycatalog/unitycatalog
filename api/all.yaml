@@ -2356,10 +2356,7 @@ components:
           description: User-provided free-form text description.
           type: string
         properties:
-          description: A map of key-value properties attached to the securable.
-          type: object
-          additionalProperties:
-            type: string
+          $ref: '#/components/schemas/SecurablePropertiesMap'
         columns:
           description: The array of __ColumnInfo__ definitions of the table's columns.
           type: array
