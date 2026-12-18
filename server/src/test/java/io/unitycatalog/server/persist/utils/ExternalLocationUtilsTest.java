@@ -638,6 +638,15 @@ public class ExternalLocationUtilsTest {
     String staging = schemaLocation + "/tables/" + UUID.randomUUID();
     String table = catalogLocation + "/tables/" + UUID.randomUUID();
     String orphanRoot = "s3://bucket/external/orphan";
+    String orphanStaging = orphanRoot + "/tables/" + UUID.randomUUID();
+    // Committed rows outlive their table; older staging locations sit outside __unitystorage.
+    UUID droppedId = UUID.randomUUID();
+    String droppedStaging = "s3://bucket/external/dropped/" + droppedId;
+    UUID liveId = UUID.randomUUID();
+    String liveStaging = "s3://bucket/external/live/" + liveId;
+    // A location stored with an escape, found through its decoded path.
+    String escapedRoot = "s3://bucket/external/escaped";
+    String escapedStaging = "s3://bucket/external/%65scaped/tables/" + UUID.randomUUID();
     session.beginTransaction();
     session.persist(
         ExternalLocationDAO.builder()
@@ -671,17 +680,36 @@ public class ExternalLocationUtilsTest {
             .url(table)
             .createdAt(new Date())
             .build());
-    for (String location : List.of(staging, orphanRoot + "/tables/" + UUID.randomUUID())) {
-      StagingTableDAO stagingTable =
-          StagingTableDAO.builder()
-              .id(UUID.randomUUID())
-              .schemaId(schemaId)
-              .name("staging")
-              .stagingLocation(location)
-              .build();
-      stagingTable.setDefaultFields();
-      session.persist(stagingTable);
-    }
+    session.persist(
+        TableInfoDAO.builder()
+            .id(liveId)
+            .schemaId(schemaId)
+            .name("live")
+            .type("MANAGED")
+            .dataSourceFormat("DELTA")
+            .url(liveStaging)
+            .createdAt(new Date())
+            .build());
+    Map<String, UUID> stagingRows =
+        Map.of(
+            staging, UUID.randomUUID(),
+            orphanStaging, UUID.randomUUID(),
+            escapedStaging, UUID.randomUUID(),
+            droppedStaging, droppedId,
+            liveStaging, liveId);
+    stagingRows.forEach(
+        (location, id) -> {
+          StagingTableDAO stagingTable =
+              StagingTableDAO.builder()
+                  .id(id)
+                  .schemaId(schemaId)
+                  .name("staging")
+                  .stagingLocation(location)
+                  .build();
+          stagingTable.setDefaultFields();
+          stagingTable.setStageCommitted(id.equals(droppedId) || id.equals(liveId));
+          session.persist(stagingTable);
+        });
     session.getTransaction().commit();
 
     for (String path :
@@ -693,16 +721,38 @@ public class ExternalLocationUtilsTest {
             staging,
             staging + "/_delta_log",
             root + "/__unitystorage",
-            orphanRoot)) {
+            // Escaped spellings that the credential scope decodes into managed storage.
+            root + "/%5F%5Funitystorage",
+            root + "/%5F%5Funitystorage/catalogs/" + catalogId,
+            "s3://bucket/external/%6Frphan",
+            // Above, at, and under staging locations whose table is not live.
+            orphanRoot,
+            orphanStaging,
+            orphanStaging + "/_delta_log",
+            "s3://bucket/external/dropped",
+            droppedStaging,
+            droppedStaging + "/_delta_log",
+            escapedRoot,
+            escapedRoot + "/tables")) {
       assertThatThrownBy(() -> externalLocationUtils.validatePathAccess(NormalizedURL.from(path)))
           .as(path)
           .isInstanceOfSatisfying(
               BaseException.class,
               e -> assertThat(e.getErrorCode()).isEqualTo(ErrorCode.PERMISSION_DENIED))
-          .hasMessageContaining("Input path '" + path + "'");
+          .hasMessage(
+              "Input path '"
+                  + NormalizedURL.from(path)
+                  + "' is not accessible through an external location.");
     }
-    // Paths owned by a managed table resolve to the table, and the rest of the location stays open.
-    for (String path : List.of(table, table + "/_delta_log", "s3://bucket/external/other")) {
+    // Paths owned by a table resolve to it, including a live table at its committed staging
+    // location, and the rest of the location stays open.
+    for (String path :
+        List.of(
+            table,
+            table + "/_delta_log",
+            liveStaging,
+            liveStaging + "/_delta_log",
+            "s3://bucket/external/other")) {
       externalLocationUtils.validatePathAccess(NormalizedURL.from(path));
     }
   }

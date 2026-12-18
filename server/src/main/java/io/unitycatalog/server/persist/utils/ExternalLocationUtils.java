@@ -133,6 +133,14 @@ public class ExternalLocationUtils {
   static final DaoClassInfo UNCOMMITTED_STAGING_TABLE_DAO_INFO =
       new DaoClassInfo(StagingTableDAO.class, "stagingLocation", "stageCommitted=false");
 
+  // A staging row keeps its location after commit and after its table is dropped. Only the rows
+  // of a live table are reached through that table.
+  private static final DaoClassInfo STAGING_TABLE_WITHOUT_LIVE_TABLE_DAO_INFO =
+      new DaoClassInfo(
+          StagingTableDAO.class,
+          "stagingLocation",
+          "(stageCommitted=false OR id NOT IN (SELECT t.id FROM TableInfoDAO t))");
+
   // Cleanup tasks reserve paths but are not securables and cannot own path credentials.
   private static final DaoClassInfo STORAGE_CLEANUP_TASK_DAO_INFO =
       new DaoClassInfo(StorageCleanupTaskDAO.class, "storageLocation");
@@ -163,6 +171,13 @@ public class ExternalLocationUtils {
   /** Catalogs and schemas are containers of managed securables. */
   private static final List<SecurableType> MANAGED_SECURABLE_TYPE_CONTAINERS =
       List.of(SecurableType.CATALOG, SecurableType.SCHEMA);
+
+  /** Stored locations that no external location privilege reaches. */
+  private static final List<DaoClassInfo> MANAGED_STORAGE_DAO_INFOS =
+      List.of(
+          SECURABLE_TYPE_TO_DAO_MAP.get(SecurableType.CATALOG),
+          SECURABLE_TYPE_TO_DAO_MAP.get(SecurableType.SCHEMA),
+          STAGING_TABLE_WITHOUT_LIVE_TABLE_DAO_INFO);
 
   private static final String FORCE_HINT = "Set force to true to skip this check.";
 
@@ -228,11 +243,46 @@ public class ExternalLocationUtils {
 
   /**
    * Managed storage is reached only through the table, volume, or registered model that owns the
-   * path, never through the external location that holds it. This keeps catalog and schema roots
-   * and uncommitted staging tables out of reach of external location privileges.
+   * path, never through the external location that holds it. A path that no data securable owns is
+   * denied when it is at, under, or above managed storage:
+   *
+   * <ul>
+   *   <li>at or under {@code __unitystorage}, which holds every catalog and schema managed location
+   *   <li>above a catalog or schema managed location
+   *   <li>at, under, or above a staging location whose table is not live: an uncommitted staging
+   *       table, or the committed row of a dropped table. Older staging locations were stored
+   *       outside {@code __unitystorage}.
+   * </ul>
+   *
+   * <p>Each check also runs on the decoded storage identity that the credential scope is built
+   * from, so an escaped spelling such as {@code %5F%5Funitystorage} does not get past it. The
+   * message names only the requested path, so it does not reveal what lies beneath it.
    */
   private static void validateNotUnownedManagedStorage(Session session, NormalizedURL url) {
-    if (!getAllEntityDAOsWithURLOverlap(
+    boolean isCloud =
+        switch (UriScheme.fromURI(url.toUri())) {
+          case ABFS, ABFSS, S3, GS -> true;
+          default -> false;
+        };
+    NormalizedURL identity = isCloud ? cloudStorageIdentity(url) : url;
+    if (isOwnedByDataSecurable(session, url)
+        && (identity.equals(url) || isOwnedByDataSecurable(session, identity))) {
+      return;
+    }
+    // A stored location spelled differently from the request is found through its decoded path.
+    if (overlapsManagedStorage(session, url)
+        || (!identity.equals(url) && overlapsManagedStorage(session, identity))
+        || (isCloud
+            && hasStorageAlias(
+                session, url, MANAGED_STORAGE_DAO_INFOS, /* includeSubdir= */ true))) {
+      throw new BaseException(
+          ErrorCode.PERMISSION_DENIED,
+          "Input path '" + url + "' is not accessible through an external location.");
+    }
+  }
+
+  private static boolean isOwnedByDataSecurable(Session session, NormalizedURL url) {
+    return !getAllEntityDAOsWithURLOverlap(
             session,
             url,
             DATA_SECURABLE_TYPES,
@@ -240,14 +290,21 @@ public class ExternalLocationUtils {
             /* includeParent= */ true,
             /* includeSelf= */ true,
             /* includeSubdir= */ false)
-        .isEmpty()) {
-      return;
-    }
-    try {
-      validateNotOverlapWithManagedStorage(session, url);
-    } catch (BaseException e) {
-      throw new BaseException(ErrorCode.PERMISSION_DENIED, e.getMessage(), e);
-    }
+        .isEmpty();
+  }
+
+  private static boolean overlapsManagedStorage(Session session, NormalizedURL url) {
+    return url.toString().contains(Constants.MANAGED_STORAGE_PREFIX)
+        || !getAllEntityDAOsWithURLOverlap(
+                session,
+                url,
+                MANAGED_SECURABLE_TYPE_CONTAINERS,
+                /* limit= */ 1,
+                /* includeParent= */ false,
+                /* includeSelf= */ false,
+                /* includeSubdir= */ true)
+            .isEmpty()
+        || hasOverlap(session, url, STAGING_TABLE_WITHOUT_LIVE_TABLE_DAO_INFO, true);
   }
 
   /** Checks the decoded Azure identity before a stored spelling can receive credentials. */
