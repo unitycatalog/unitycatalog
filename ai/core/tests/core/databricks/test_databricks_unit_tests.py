@@ -567,7 +567,7 @@ def test_function_with_invalid_list_return_type(client: DatabricksFunctionClient
     with pytest.raises(
         ValueError,
         match=re.escape(
-            "Error in return type for function 'func_with_invalid_list_return': typing.List. Please define the inner types, e.g., List[int], Tuple[str, int], Dict[str, int]."
+            "Error in return type for function 'func_with_invalid_list_return': typing.List. Please define the inner types, e.g., List[int], Tuple[str, ...], Dict[str, int]."
         ),
     ):
         client.create_python_function(
@@ -583,7 +583,7 @@ def test_function_with_invalid_dict_return_type(client: DatabricksFunctionClient
     with pytest.raises(
         ValueError,
         match=re.escape(
-            "Error in return type for function 'func_with_invalid_dict_return': typing.Dict. Please define the inner types, e.g., List[int], Tuple[str, int], Dict[str, int]."
+            "Error in return type for function 'func_with_invalid_dict_return': typing.Dict. Please define the inner types, e.g., List[int], Tuple[str, ...], Dict[str, int]."
         ),
     ):
         client.create_python_function(

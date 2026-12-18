@@ -1497,7 +1497,7 @@ def test_function_with_plain_list_return_type():
     with pytest.raises(
         ValueError,
         match=re.escape(
-            "Error in return type for function 'func_with_plain_list_return': typing.List. Please define the inner types, e.g., List[int], Tuple[str, int], Dict[str, int]."
+            "Error in return type for function 'func_with_plain_list_return': typing.List. Please define the inner types, e.g., List[int], Tuple[str, ...], Dict[str, int]."
         ),
     ):
         generate_sql_function_body(func_with_plain_list_return, "test_catalog", "test_schema")
@@ -1516,7 +1516,7 @@ def test_function_with_plain_dict_return_type():
     with pytest.raises(
         ValueError,
         match=re.escape(
-            "Error in return type for function 'func_with_plain_dict_return': typing.Dict. Please define the inner types, e.g., List[int], Tuple[str, int], Dict[str, int]."
+            "Error in return type for function 'func_with_plain_dict_return': typing.Dict. Please define the inner types, e.g., List[int], Tuple[str, ...], Dict[str, int]."
         ),
     ):
         generate_sql_function_body(func_with_plain_dict_return, "test_catalog", "test_schema")
@@ -2279,6 +2279,122 @@ def test_parameter_with_disallowed_scalar_default():
         ValueError, match="Default value for parameter 'a' does not match the type hint"
     ):
         generate_sql_function_body(func_with_wrong_default, "test_catalog", "test_schema")
+
+
+def func_with_widened_types(
+    values: Tuple[float, ...],
+    maybe_values: List[Optional[float]],
+    counts: Dict[str, Optional[int]],
+    rate: float = 0,
+    factor: Optional[float] = 2,
+) -> List[Optional[float]]:
+    """
+    A function with type hints that Python type checkers accept.
+
+    Args:
+        values: The values.
+        maybe_values: The values, some missing.
+        counts: The counts, some missing.
+        rate: The rate.
+        factor: The factor.
+    """
+    return [rate * factor * v for v in values]
+
+
+def test_function_with_int_float_defaults_variadic_tuple_and_optional_elements():
+    sql_body = generate_sql_function_body(func_with_widened_types, "test_catalog", "test_schema")
+
+    assert sql_body.strip().splitlines()[:2] == [
+        "CREATE FUNCTION `test_catalog`.`test_schema`.`func_with_widened_types`("
+        "values ARRAY<DOUBLE> COMMENT 'The values.', "
+        "maybe_values ARRAY<DOUBLE> COMMENT 'The values, some missing.', "
+        "counts MAP<STRING, LONG> COMMENT 'The counts, some missing.', "
+        "rate DOUBLE DEFAULT 0 COMMENT 'The rate.', "
+        "factor DOUBLE DEFAULT 2 COMMENT 'The factor.')",
+        "RETURNS ARRAY<DOUBLE>",
+    ]
+
+
+def test_parameter_with_bool_default_for_float_is_rejected():
+    def func_with_bool_default(a: float = True) -> float:
+        """
+        Function with a bool default for a float parameter.
+
+        Args:
+            a: The float parameter
+        """
+        return a
+
+    with pytest.raises(
+        ValueError, match="Default value for parameter 'a' does not match the type hint"
+    ):
+        generate_sql_function_body(func_with_bool_default, "test_catalog", "test_schema")
+
+
+def test_parameter_with_mixed_tuple_type_names_the_supported_form():
+    def func_with_mixed_tuple(a: Tuple[int, str]) -> int:
+        """
+        Function with a tuple of mixed types.
+
+        Args:
+            a: The tuple parameter
+        """
+        return a[0]
+
+    with pytest.raises(
+        ValueError,
+        match=re.escape(
+            "Tuple type requires a single element type. Please define the element "
+            "type for the tuple, e.g., Tuple[int, ...]."
+        ),
+    ):
+        generate_sql_function_body(func_with_mixed_tuple, "test_catalog", "test_schema")
+
+
+def test_map_key_that_can_be_none_is_rejected():
+    def func_with_optional_key(a: Dict[Optional[str], int]) -> int:
+        """
+        Function with a nullable map key.
+
+        Args:
+            a: The map.
+        """
+        return len(a)
+
+    def func_with_union_key(a: Dict[str | None, int]) -> int:
+        """
+        Function with a map key written as a union.
+
+        Args:
+            a: The map.
+        """
+        return len(a)
+
+    for func in (func_with_optional_key, func_with_union_key):
+        with pytest.raises(ValueError, match="MAP keys cannot be NULL"):
+            generate_sql_function_body(func, "test_catalog", "test_schema")
+
+
+def test_map_with_nullable_value_and_nested_optional_elements():
+    def func_with_nested_optionals(
+        a: Dict[str, Optional[int]], b: Dict[str, List[Optional[int]]]
+    ) -> Optional[List[Optional[int]]]:
+        """
+        Function with nullable map values and nested optional elements.
+
+        Args:
+            a: The counts, some missing.
+            b: The lists, some missing.
+        """
+        return None
+
+    sql_body = generate_sql_function_body(func_with_nested_optionals, "test_catalog", "test_schema")
+    assert sql_body.strip().splitlines()[0] == (
+        "CREATE FUNCTION `test_catalog`.`test_schema`.`func_with_nested_optionals`("
+        "a MAP<STRING, LONG> COMMENT 'The counts, some missing.', "
+        "b MAP<STRING, ARRAY<LONG>> COMMENT 'The lists, some missing.')"
+    )
+    assert sql_body.strip().splitlines()[1] == "RETURNS ARRAY<LONG>"
 
 
 # ---------------------------
