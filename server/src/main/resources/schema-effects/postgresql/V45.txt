@@ -1,0 +1,11 @@
++ column uc_knowledge_sources.create_request_id type=uuid size=2147483647 nullable=YES default=null
++ column uc_knowledge_sources.create_requester type=varchar size=255 nullable=YES default=null
++ column uc_knowledge_sources.create_time type=timestamp size=29 nullable=NO default=null
++ column uc_knowledge_sources.description type=varchar size=4096 nullable=YES default=null
++ column uc_knowledge_sources.display_name type=varchar size=200 nullable=NO default=null
++ column uc_knowledge_sources.id type=uuid size=2147483647 nullable=NO default=null
++ column uc_knowledge_sources.update_time type=timestamp size=29 nullable=NO default=null
++ index uc_knowledge_sources.uc_knowledge_sources_pkey unique=true column=id#1
++ index uc_knowledge_sources.uq_knowledge_sources_request unique=true column=create_request_id#1
++ pk uc_knowledge_sources.id#1
++ table uc_knowledge_sources

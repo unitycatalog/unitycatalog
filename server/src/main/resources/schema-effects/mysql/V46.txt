@@ -1,0 +1,17 @@
++ column uc_knowledge_sync_runs.create_time type=datetime size=26 nullable=NO default=null
++ column uc_knowledge_sync_runs.created_count type=bigint size=19 nullable=NO default=null
++ column uc_knowledge_sync_runs.dropped_count type=bigint size=19 nullable=NO default=null
++ column uc_knowledge_sync_runs.failed_count type=bigint size=19 nullable=NO default=null
++ column uc_knowledge_sync_runs.finish_time type=datetime size=26 nullable=YES default=null
++ column uc_knowledge_sync_runs.id type=binary size=16 nullable=NO default=null
++ column uc_knowledge_sync_runs.last_merge_time type=datetime size=26 nullable=YES default=null
++ column uc_knowledge_sync_runs.replaced_count type=bigint size=19 nullable=NO default=null
++ column uc_knowledge_sync_runs.run_id type=bigint size=19 nullable=NO default=null
++ column uc_knowledge_sync_runs.source_id type=binary size=16 nullable=NO default=null
++ column uc_knowledge_sync_runs.state type=varchar size=16 nullable=NO default=null
++ column uc_knowledge_sync_runs.unchanged_count type=bigint size=19 nullable=NO default=null
++ index uc_knowledge_sync_runs.primary unique=true column=id#1
++ index uc_knowledge_sync_runs.uq_sync_runs_source_run unique=true column=run_id#2
++ index uc_knowledge_sync_runs.uq_sync_runs_source_run unique=true column=source_id#1
++ pk uc_knowledge_sync_runs.id#1
++ table uc_knowledge_sync_runs

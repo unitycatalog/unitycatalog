@@ -1,0 +1,15 @@
++ column uc_domains.create_time type=datetime size=26 nullable=NO default=null
++ column uc_domains.description type=varchar size=4096 nullable=YES default=null
++ column uc_domains.domain_id type=varchar size=63 nullable=NO default=null
++ column uc_domains.draft type=bit size=1 nullable=NO default=null
++ column uc_domains.icon_color type=varchar size=7 nullable=YES default=null
++ column uc_domains.icon_name type=varchar size=64 nullable=YES default=null
++ column uc_domains.id type=binary size=16 nullable=NO default=null
++ column uc_domains.subtitle type=varchar size=280 nullable=YES default=null
++ column uc_domains.tag_key type=varchar size=256 nullable=NO default=null
++ column uc_domains.update_time type=datetime size=26 nullable=NO default=null
++ index uc_domains.primary unique=true column=id#1
++ index uc_domains.uq_domains_domain_id unique=true column=domain_id#1
++ index uc_domains.uq_domains_tag_key unique=true column=tag_key#1
++ pk uc_domains.id#1
++ table uc_domains

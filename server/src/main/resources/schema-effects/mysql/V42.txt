@@ -1,0 +1,11 @@
++ column uc_page_asset_links.asset_scope_id type=varchar size=64 nullable=YES default=null
++ column uc_page_asset_links.asset_type type=varchar size=32 nullable=NO default=null
++ column uc_page_asset_links.asset_url type=varchar size=2048 nullable=YES default=null
++ column uc_page_asset_links.asset_uuid type=binary size=16 nullable=YES default=null
++ column uc_page_asset_links.category type=varchar size=32 nullable=NO default=null
++ column uc_page_asset_links.create_time type=datetime size=26 nullable=NO default=null
++ column uc_page_asset_links.id type=binary size=16 nullable=NO default=null
++ column uc_page_asset_links.page_id type=binary size=16 nullable=NO default=null
++ index uc_page_asset_links.primary unique=true column=id#1
++ pk uc_page_asset_links.id#1
++ table uc_page_asset_links
