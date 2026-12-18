@@ -731,6 +731,8 @@ jobs:
         # The images and MySQL settings of the server tests: SupportedDatabase.java and MySqlDatabases.java.
         run: |
           kubectl create namespace uc
+          # A pod is rejected until the namespace's default ServiceAccount exists, which a controller adds later.
+          kubectl wait --for=create serviceaccount/default --namespace uc --timeout=60s
           kubectl create secret generic db-password --namespace uc --from-literal=password=ci-password
           case "$DB" in
             postgresql)
@@ -823,6 +825,8 @@ jobs:
           # PostgreSQL with two replicas, whose init containers both run the schema upgrade. The image is
           # the one the PostgreSQL tests use.
           kubectl create namespace upgrade-pg
+          # A pod is rejected until the namespace's default ServiceAccount exists, which a controller adds later.
+          kubectl wait --for=create serviceaccount/default --namespace upgrade-pg --timeout=60s
           kubectl run postgres --namespace upgrade-pg --port 5432 --expose \
             --image postgres@sha256:898c60cb390d1085bc97bdd6a1ae968757421df394b071848b52b1c09c89d6a5 \
             --env POSTGRES_USER=uc --env POSTGRES_PASSWORD=uc --env POSTGRES_DB=ucdb
