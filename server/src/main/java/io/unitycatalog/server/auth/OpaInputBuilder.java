@@ -99,6 +99,12 @@ class OpaInputBuilder {
           yield dataResource(session, type, table, table.getSchemaId());
         }
         StagingTableDAO staging = required(session, StagingTableDAO.class, id);
+        if (staging.isStageCommitted()) {
+          // A create can commit after the table lookup above, so read the table again. If it is
+          // still missing, the staging row belongs to a dropped table.
+          TableInfoDAO committed = required(session, TableInfoDAO.class, id);
+          yield dataResource(session, type, committed, committed.getSchemaId());
+        }
         yield dataResource(session, type, staging, staging.getSchemaId());
       }
       case VOLUME -> {
