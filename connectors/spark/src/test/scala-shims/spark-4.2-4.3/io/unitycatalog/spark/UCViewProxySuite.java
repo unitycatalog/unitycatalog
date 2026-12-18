@@ -54,7 +54,9 @@ import org.apache.spark.sql.connector.catalog.TableCatalog;
 import org.apache.spark.sql.connector.catalog.TableSummary;
 import org.apache.spark.sql.connector.catalog.View;
 import org.apache.spark.sql.connector.catalog.ViewCatalog;
+import org.apache.spark.sql.types.DataType;
 import org.apache.spark.sql.types.DataTypes;
+import org.apache.spark.sql.types.StructType;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -1550,6 +1552,82 @@ public class UCViewProxySuite {
 
     assertThat(proxyViews.loadView(Identifier.of(NAMESPACE, "v1")).schemaMode())
         .isEqualTo("COMPENSATION");
+  }
+
+  @Test
+  public void testLoadViewReplacesCharVarcharInColumnsWhileKeepingSchema() throws Exception {
+    TableInfo ucView =
+        plainViewRow()
+            .columns(
+                List.of(
+                    new ColumnInfo()
+                        .name("c")
+                        .typeName(ColumnTypeName.CHAR)
+                        .typeText("char(5)")
+                        .typeJson(
+                            "{\"name\":\"c\",\"type\":\"char(5)\",\"nullable\":true,"
+                                + "\"metadata\":{}}")
+                        .nullable(true)
+                        .position(0)
+                        .comment("fixed"),
+                    new ColumnInfo()
+                        .name("v")
+                        .typeName(ColumnTypeName.STRING)
+                        .typeText("varchar(10)")
+                        .typeJson(
+                            "{\"name\":\"v\",\"type\":\"varchar(10)\",\"nullable\":false,"
+                                + "\"metadata\":{}}")
+                        .nullable(false)
+                        .position(1),
+                    new ColumnInfo()
+                        .name("nested")
+                        .typeName(ColumnTypeName.STRUCT)
+                        .typeText("struct<s:char(3)>")
+                        .typeJson(
+                            "{\"name\":\"nested\",\"type\":{\"type\":\"struct\",\"fields\":["
+                                + "{\"name\":\"s\",\"type\":\"char(3)\",\"nullable\":true,"
+                                + "\"metadata\":{}}]},\"nullable\":true,\"metadata\":{}}")
+                        .nullable(true)
+                        .position(2)));
+    when(mockTablesApi.getTable(
+            eq("test_catalog.test_schema.v1"), eq(true), eq(true), /* includeBrowse= */ eq(false)))
+        .thenReturn(ucView);
+
+    View loaded = proxyViews.loadView(Identifier.of(NAMESPACE, "v1"));
+
+    assertThat(loaded.schema().fields()[0].dataType()).isEqualTo(DataType.fromDDL("char(5)"));
+    assertThat(loaded.schema().fields()[1].dataType()).isEqualTo(DataType.fromDDL("varchar(10)"));
+    assertThat(((StructType) loaded.schema().fields()[2].dataType()).fields()[0].dataType())
+        .isEqualTo(DataType.fromDDL("char(3)"));
+
+    assertThat(loaded.columns()).hasSize(3);
+    assertThat(loaded.columns()[0].dataType()).isEqualTo(DataTypes.StringType);
+    assertThat(loaded.columns()[0].comment()).isEqualTo("fixed");
+    assertThat(loaded.columns()[0].metadataInJSON())
+        .contains("\"__CHAR_VARCHAR_TYPE_STRING\":\"char(5)\"");
+    assertThat(loaded.columns()[1].dataType()).isEqualTo(DataTypes.StringType);
+    assertThat(loaded.columns()[1].nullable()).isFalse();
+    assertThat(loaded.columns()[1].metadataInJSON())
+        .contains("\"__CHAR_VARCHAR_TYPE_STRING\":\"varchar(10)\"");
+    assertThat(((StructType) loaded.columns()[2].dataType()).fields()[0].dataType())
+        .isEqualTo(DataTypes.StringType);
+    assertThat(loaded.columns()[2].metadataInJSON())
+        .contains("\"__CHAR_VARCHAR_TYPE_STRING\":\"struct<s:char(3)>\"");
+
+    // Writing the loaded view back stores the declared types, not the strings on `columns()`.
+    when(mockTablesApi.createTable(any(CreateTable.class))).thenReturn(ucView);
+    proxyViews.createView(Identifier.of(NAMESPACE, "v1"), loaded);
+    ArgumentCaptor<CreateTable> captor = ArgumentCaptor.forClass(CreateTable.class);
+    verify(mockTablesApi).createTable(captor.capture());
+    List<ColumnInfo> written = captor.getValue().getColumns();
+    assertThat(written)
+        .extracting(ColumnInfo::getTypeText)
+        .containsExactly("char(5)", "varchar(10)", "struct<s:char(3)>");
+    assertThat(written).extracting(ColumnInfo::getNullable).containsExactly(true, false, true);
+    assertThat(written.get(0).getComment()).isEqualTo("fixed");
+    assertThat(written)
+        .extracting(ColumnInfo::getTypeJson)
+        .noneMatch(json -> json.contains("__CHAR_VARCHAR_TYPE_STRING"));
   }
 
   private static final String PLAIN_VIEW_QUERY = "SELECT 1 AS c";

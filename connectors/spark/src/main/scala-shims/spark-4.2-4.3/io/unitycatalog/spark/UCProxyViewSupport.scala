@@ -26,6 +26,7 @@ import org.apache.spark.sql.catalyst.analysis.{
   ViewAlreadyExistsException
 }
 import org.apache.spark.sql.catalyst.catalog.CatalogTable
+import org.apache.spark.sql.catalyst.util.CharVarcharUtils
 import org.apache.spark.sql.connector.catalog.{
   Column,
   Dependency,
@@ -39,7 +40,7 @@ import org.apache.spark.sql.connector.catalog.{
   TableSummary,
   View
 }
-import org.apache.spark.sql.types.DataType
+import org.apache.spark.sql.types.{DataType, StructType}
 
 /**
  * Spark-4.2-only mixin providing the relation and view overrides that
@@ -362,8 +363,26 @@ trait UCProxyViewSupport extends RelationCatalog { self: UCProxy =>
     Option(t.getViewDependencies).foreach { ucDeps =>
       builder.withViewDependencies(fromUcDependencyList(ucDeps))
     }
-    builder.build()
+    val view = builder.build()
+    // Spark 4.2/4.3 view execution converts `view.columns()` via `V1Table.toCatalogTable` straight
+    // into `SessionCatalog.fromCatalogTable` without stripping `CharType`/`VarcharType`, causing
+    // `RowEncoder` to fail on `SELECT`. Replace CHAR/VARCHAR with STRING + metadata on `columns()`
+    // while keeping the raw `View.Builder` schema so `DESCRIBE` and `ALTER VIEW` preserve the
+    // declared CHAR(n)/VARCHAR(n) types.
+    if (columns.exists(c => CharVarcharUtils.hasCharVarchar(c.dataType()))) {
+      val safeColumns =
+        toColumns(CharVarcharUtils.replaceCharVarcharWithStringInSchema(view.schema()))
+      new View(builder) {
+        override def columns(): Array[Column] = safeColumns
+      }
+    } else {
+      view
+    }
   }
+
+  /** Converts a schema to V2 columns through `View.Builder`, Spark's public way to do so. */
+  private def toColumns(schema: StructType): Array[Column] =
+    new View.Builder().withSchema(schema).withQueryText("").build().columns()
 
   /**
    * Converts Spark's typed `DependencyList` into the wire-format UC `DependencyList`.
@@ -440,7 +459,9 @@ trait UCProxyViewSupport extends RelationCatalog { self: UCProxy =>
   private def buildColumnInfos(
       view: View,
       convertDataTypeToTypeName: DataType => ColumnTypeName): Seq[ColumnInfo] = {
-    view.columns().toSeq.zipWithIndex.map { case (col, i) =>
+    // Read `schema()`, not `columns()`: `toView` turns CHAR/VARCHAR into STRING on `columns()`, and
+    // storing that would lose the declared type when a loaded view is written back.
+    toColumns(view.schema()).toSeq.zipWithIndex.map { case (col, i) =>
       val column = new ColumnInfo()
       column.setName(col.name)
       column.setNullable(col.nullable)
