@@ -198,7 +198,7 @@ public class CredentialRepository {
                 isGcp == (updateCredential.getGcpServiceAccountKey() != null),
                 isGcp
                     ? "Storage credential '%s' is a gcp_service_account_key credential, so"
-                          + " aws_iam_role and s3_compatible_access_key cannot be set on it."
+                        + " aws_iam_role and s3_compatible_access_key cannot be set on it."
                     : "Storage credential '%s' is not a gcp_service_account_key credential, so"
                         + " gcp_service_account_key cannot be set on it.",
                 name);
