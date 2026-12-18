@@ -2420,7 +2420,7 @@ public class IcebergRestCatalogTest extends BaseServerTest {
         TestUtils.CATALOG_NAME,
         CreateNamespaceRequest.builder()
             .withNamespace(Namespace.of("located"))
-            .setProperties(Map.of("location", storageRoot))
+            .setProperties(new HashMap<>(Map.of("location", storageRoot)))
             .build());
     SchemaInfo schema = schemaOperations.getSchema(TestUtils.CATALOG_NAME + ".located");
     assertThat(schema.getStorageRoot()).isEqualTo(storageRoot);
