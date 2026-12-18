@@ -1383,7 +1383,14 @@ class VariantVal:
         (Decimal("1.50"), "1.50"),
         (datetime.timedelta(days=1, seconds=5), "INTERVAL '1 0:0:5.000000' DAY TO SECOND"),
         (VariantVal(), '{"a":[1.10]}'),
-        ([VariantVal()], '[{"a": [1.1]}]'),
+        ([VariantVal()], '[{"a":[1.10]}]'),
+        (Row(v=VariantVal()), '{"v": {"a":[1.10]}}'),
+        ({"k": VariantVal()}, '{"k": {"a":[1.10]}}'),
+        (Row(d=datetime.date(2024, 1, 2)), '{"d": "2024-01-02"}'),
+        ([float("nan"), float("inf"), float("-inf")], '["NaN", "Infinity", "-Infinity"]'),
+        (Row(x=float("nan")), '{"x": "NaN"}'),
+        ({1.5: float("inf")}, '{"1.5": "Infinity"}'),
+        (float("nan"), "NaN"),
     ],
 )
 def test_execute_function_with_serverless_returns_json_text(

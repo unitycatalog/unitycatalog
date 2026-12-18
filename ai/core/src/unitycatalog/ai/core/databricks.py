@@ -1,6 +1,7 @@
 import base64
 import json
 import logging
+import math
 import time
 from dataclasses import dataclass
 from decimal import Decimal
@@ -952,16 +953,21 @@ def is_scalar(function: "FunctionInfo") -> bool:
 def _spark_scalar_result_to_text(value: Any) -> Optional[str]:
     """
     Returns the text of a scalar function result that Spark returned, as the SQL warehouse
-    path returns text: None for NULL, a string as it is, and the JSON text of other values, such
-    as `{"name": "Ann"}` for a STRUCT and `true` for a BOOLEAN. Values are converted to JSON as in
-    `convert_to_json_value`, so BINARY values become base64 text and dates ISO 8601 text.
+    path returns text. ARRAY, MAP, STRUCT and VARIANT values, and BOOLEAN and number values,
+    become JSON text, such as `{"name": "Ann"}` or `true`. Other values are returned as their
+    text, which is not JSON: None for NULL, a string as it is, ISO 8601 text for DATE and
+    TIMESTAMP, base64 text for BINARY, and the text of DECIMAL and INTERVAL values, as in
+    `convert_to_json_value`. Inside a composite value those become JSON strings, VARIANT values
+    keep Spark's JSON text so that decimals such as 1.10 keep their digits, and NaN and infinite
+    floats become the strings "NaN", "Infinity" and "-Infinity", so the text is strict JSON.
     """
     if _is_variant(value):
-        # Spark's own JSON text keeps decimals such as 1.10 exactly.
         return value.toJson()
     value = convert_to_json_value(_spark_value_to_python(value))
     if value is None or isinstance(value, str):
         return value
+    if isinstance(value, (dict, list)):
+        return _to_json_text(value)
     return json.dumps(value)
 
 
@@ -980,15 +986,37 @@ def _spark_value_to_python(value: Any) -> Any:
         return {
             # A STRUCT map key can't be a dict key, so it becomes its JSON text.
             (
-                json.dumps(convert_to_json_value(_spark_value_to_python(k)))
+                _to_json_text(convert_to_json_value(_spark_value_to_python(k)))
                 if isinstance(k, Row)
                 else k
             ): _spark_value_to_python(v)
             for k, v in value.items()
         }
-    if _is_variant(value):
-        return json.loads(value.toJson())
+    # A VARIANT value is kept, so that _to_json_text writes Spark's own JSON text for it.
     return value
+
+
+def _to_json_text(value: Any) -> str:
+    """
+    Returns the strict JSON text of a value that `convert_to_json_value` returned, writing a
+    VARIANT value as Spark's JSON text and a NaN or infinite float as a string.
+    """
+    if _is_variant(value):
+        return value.toJson()
+    if isinstance(value, dict):
+        items = (f"{json.dumps(_json_key(k))}: {_to_json_text(v)}" for k, v in value.items())
+        return "{" + ", ".join(items) + "}"
+    if isinstance(value, list):
+        return "[" + ", ".join(_to_json_text(v) for v in value) + "]"
+    if isinstance(value, float) and not math.isfinite(value):
+        # Strict JSON has no NaN or Infinity, so they are written as strings.
+        return json.dumps(json.dumps(value))
+    return json.dumps(value, allow_nan=False)
+
+
+def _json_key(key: Any) -> str:
+    # The text json.dumps writes for a dict key, such as "1" for 1 and "true" for True.
+    return next(iter(json.loads(json.dumps({key: None}))))
 
 
 def _is_variant(value: Any) -> bool:
