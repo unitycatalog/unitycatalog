@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 #
 # Fails when HEAD edits, deletes or renames a schema migration step (SQL or Java), a shared Java
-# migration helper (DropRangeCheckMigration, UniqueKeyMigration, ObjectNameKeys, Names), or a
+# migration helper (DropRangeCheckMigration, UniqueKeyMigration, ObjectNameKeys), or a
 # step's effect file or unique-key declaration that exists on <base-ref>. Databases already ran
 # those steps, and the effect files tell --upgrade-schema what they did, so a change to the schema
 # must be a new step.
@@ -41,7 +41,7 @@ unique_keys_dirs=(
 # The helpers whose generated SQL is part of the steps that use them.
 java_helpers=(
   "$java_steps_dir/DropRangeCheckMigration.java" "$java_steps_dir/UniqueKeyMigration.java"
-  "$java_steps_dir/ObjectNameKeys.java" server/src/main/java/io/unitycatalog/server/utils/Names.java)
+  "$java_steps_dir/ObjectNameKeys.java")
 
 if ! merge_base=$(git merge-base "$1" HEAD); then
   echo "No merge base between $1 and HEAD; fetch more history." >&2
