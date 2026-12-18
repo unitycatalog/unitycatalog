@@ -1053,10 +1053,9 @@ def get_execute_function_sql_stmt(
 
     parts: List[str] = []
     output_params: List[StatementParameterListItem] = []
-    # Markers the statement adds must not reuse the name of a function parameter.
-    taken_names = {
-        p.name for p in (function.input_params and function.input_params.parameters) or []
-    }
+    param_infos = (function.input_params and function.input_params.parameters) or []
+    # Reserve all declared names up front, including arguments the caller omits.
+    taken_names = {p.name for p in param_infos}
     if is_scalar(function):
         function_name_marker = _unused_param_name("function_name", taken_names)
         parts.append(f"SELECT IDENTIFIER(:{function_name_marker})(")
@@ -1066,10 +1065,10 @@ def get_execute_function_sql_stmt(
     else:
         parts.append(f"SELECT * FROM {function.full_name}(")
 
-    if parameters and function.input_params and function.input_params.parameters:
+    if parameters and param_infos:
         args: List[str] = []
         use_named_args = False
-        for param_info in function.input_params.parameters:
+        for param_info in param_infos:
             if param_info.name not in parameters:
                 use_named_args = True
             else:
