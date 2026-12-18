@@ -416,12 +416,22 @@ public class TemporaryPathCredentialAccessControlTest extends SdkAccessControlBa
             managedSchema.getStorageLocation(),
             staging.getStagingLocation(),
             staging.getStagingLocation() + "/_delta_log",
-            managedRoot + "/__unitystorage/other"),
+            managedRoot + "/__unitystorage/other",
+            managedRoot + "/%5F%5Funitystorage/other"),
         List.of(
             new TestCase(locationOwnerTempCredsApi, Set.of()),
             new TestCase(readWriteTempCredsApi, Set.of()),
             new TestCase(readOnlyTempCredsApi, Set.of()),
             new TestCase(createTableTempCredsApi, Set.of())));
+    // The rest of the storage root follows external location privileges, including a name that
+    // only contains __unitystorage.
+    testPathCredentials(
+        List.of(managedRoot + "/other", managedRoot + "/not__unitystorage"),
+        List.of(
+            new TestCase(locationOwnerTempCredsApi, TestCase.ALL_OPERATIONS),
+            new TestCase(readWriteTempCredsApi, TestCase.READ_WRITE),
+            new TestCase(readOnlyTempCredsApi, TestCase.READONLY),
+            new TestCase(createTableTempCredsApi, TestCase.CREATE_EXTERNAL_TABLE)));
 
     // Finally, the parent path now has data securables (a table and a volume) beneath it, so it
     // resolves to more than one securable and is rejected outright -- even for the external

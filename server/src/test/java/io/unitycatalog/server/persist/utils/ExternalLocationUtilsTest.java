@@ -660,6 +660,15 @@ public class ExternalLocationUtilsTest {
     // A location stored with an escape, found through its decoded path.
     String escapedRoot = external + "/escaped";
     String escapedStaging = external + "/%65scaped/tables/" + UUID.randomUUID();
+    // A managed table under a storage root stored with an escape that decoding removes. Azure
+    // refuses such a stored spelling before this check, so the table is on S3 for every scheme.
+    String escapedTable =
+        "s3://bucket/external/a%2Ab/__unitystorage/catalogs/" + catalogId + "/tables/t";
+    UUID localCatalogId = UUID.randomUUID();
+    // Azure reads the container decoded, so an escaped container names the same storage.
+    String escapedBucket = bucket.replace("://c", "://%63");
+    UUID hostCatalogId = UUID.randomUUID();
+    String localRoot = NormalizedURL.from(tempDir.toUri().toString()).toString();
     session.beginTransaction();
     session.persist(
         ExternalLocationDAO.builder()
@@ -669,7 +678,15 @@ public class ExternalLocationUtilsTest {
             .credentialId(createCredential())
             .build());
     Map<String, UUID> catalogs =
-        Map.of(catalogLocation, catalogId, catalogOnlyLocation, UUID.randomUUID());
+        Map.of(
+            catalogLocation,
+            catalogId,
+            catalogOnlyLocation,
+            UUID.randomUUID(),
+            localRoot + "/__unitystorage/catalogs/" + localCatalogId,
+            localCatalogId,
+            escapedBucket + "/external/hostroot/__unitystorage/catalogs/" + hostCatalogId,
+            hostCatalogId);
     catalogs.forEach(
         (location, id) ->
             session.persist(
@@ -707,6 +724,16 @@ public class ExternalLocationUtilsTest {
             .type("MANAGED")
             .dataSourceFormat("DELTA")
             .url(liveStaging)
+            .createdAt(new Date())
+            .build());
+    session.persist(
+        TableInfoDAO.builder()
+            .id(UUID.randomUUID())
+            .schemaId(schemaId)
+            .name("escaped")
+            .type("MANAGED")
+            .dataSourceFormat("DELTA")
+            .url(escapedTable)
             .createdAt(new Date())
             .build());
     Map<String, UUID> stagingRows =
@@ -761,7 +788,18 @@ public class ExternalLocationUtilsTest {
             escapedRoot + "/tables",
             // Above a live table's staging location, also through an escape.
             external + "/live",
-            external + "/l%69ve")) {
+            external + "/l%69ve",
+            // Above a catalog through the other spelling of its container.
+            external + "/hostroot",
+            escapedBucket + "/external/catalogroot",
+            // The decoded spelling of a table location stored with an escape.
+            escapedTable.replace("%2A", "*"),
+            // An escaped dot segment that leads out of the owning table.
+            liveStaging + "/%2E%2E",
+            // Local file paths are checked by their decoded path too.
+            localRoot,
+            localRoot + "/%5F%5Funitystorage",
+            localRoot + "/%5F%5Funitystorage/catalogs/" + localCatalogId)) {
       assertThatThrownBy(() -> externalLocationUtils.validatePathAccess(NormalizedURL.from(path)))
           .as(path)
           .isInstanceOfSatisfying(
@@ -773,14 +811,21 @@ public class ExternalLocationUtilsTest {
                   + "' is not accessible through an external location.");
     }
     // Paths owned by a table resolve to it, including a live table at its committed staging
-    // location, and the rest of the location stays open.
+    // location and a table stored with an escape, and the rest of the location stays open: a
+    // storage root outside its managed directory, and names that only contain __unitystorage.
     for (String path :
         List.of(
             table,
             table + "/_delta_log",
             liveStaging,
             liveStaging + "/_delta_log",
-            external + "/other")) {
+            escapedTable,
+            escapedTable + "/_delta_log",
+            external + "/other",
+            root + "/other",
+            root + "/not__unitystorage",
+            root + "/__unitystorage_backup/x",
+            localRoot + "/other")) {
       externalLocationUtils.validatePathAccess(NormalizedURL.from(path));
     }
   }
