@@ -289,7 +289,8 @@ public class UnityAccessDecorator implements DecoratingHttpServiceFunction {
     /**
      * Subclass-specific success check, run only after {@code beforeRequest} is confirmed to have
      * run, and only when {@link #needsSuccessCheck} is true. Throw a {@link BaseException} to deny.
-     * Always runs on the request event loop and must not block.
+     * Always runs on the request event loop, so it must only read in-memory state and must not
+     * block.
      */
     protected abstract void successCheck();
 
@@ -324,7 +325,9 @@ public class UnityAccessDecorator implements DecoratingHttpServiceFunction {
    */
   private static HttpResponse checkResponse(
       HttpResponse response, EventExecutor eventLoop, Runnable verify) {
-    // Subscribe on the loop: RecoverableStreamMessage drops onSubscribe if onError comes first.
+    // Subscribe on the request event loop. It is passed to split explicitly so the subscriber
+    // executor does not depend on the current request context. RecoverableStreamMessage drops
+    // onSubscribe if onError comes first (#2192).
     return HttpResponse.of(() -> verifyResponse(response.split(eventLoop), verify), eventLoop);
   }
 

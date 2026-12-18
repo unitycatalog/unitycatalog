@@ -61,8 +61,10 @@ class UnityAccessDecoratorTest {
         new DefaultEventLoop() {
           @Override
           public void execute(Runnable task) {
-            // Failing the binding when the first task is queued delivers onError before
-            // onSubscribe, the order that hung requests in #2192.
+            // Fails the binding when the first task is queued after recovery is set up. On the old
+            // split path that task queues onSubscribe, so onError is delivered first and the
+            // request hangs (#2192). On the fixed path it is the supplier, so the binding fails
+            // before split subscribes.
             if (armed.compareAndSet(true, false)) {
               binding.completeExceptionally(new IllegalArgumentException("invalid parameter"));
             }
