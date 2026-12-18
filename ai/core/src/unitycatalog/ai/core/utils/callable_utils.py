@@ -10,6 +10,7 @@ import re
 import sys
 import warnings
 from dataclasses import dataclass
+from decimal import Decimal
 from textwrap import fill
 from types import UnionType
 from typing import (
@@ -773,6 +774,10 @@ def format_default_value(default: Any) -> str:
         # The Python repr (b'...') is not valid SQL; Spark SQL binary
         # literals use the X'<hex>' form.
         return f"X'{default.hex()}'"
+    elif isinstance(default, Decimal):
+        # str(Decimal) can use exponent form (1.2345E+19), which Spark parses as
+        # DOUBLE and rounds before the cast to DECIMAL. Fixed-point keeps every digit.
+        return format(default, "f")
     else:
         return str(default)
 
