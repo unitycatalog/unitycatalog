@@ -158,6 +158,29 @@ public class KeyMapperTest {
         .isEqualTo(ErrorCode.INVALID_ARGUMENT);
   }
 
+  @ParameterizedTest
+  @CsvSource(
+      delimiter = '|',
+      nullValues = "NULL",
+      value = {
+        "NULL | sch_a | mod | catalog_name is required.",
+        "cat | NULL | mod | schema_name is required.",
+        "cat | sch_a | NULL | model_name is required."
+      })
+  void nullModelIdentityKeyIsAnInvalidArgument(
+      String catalogName, String schemaName, String modelName, String message) {
+    Map<SecurableType, Object> keys = new HashMap<>();
+    keys.put(SecurableType.CATALOG, catalogName);
+    keys.put(SecurableType.SCHEMA, schemaName);
+    keys.put(SecurableType.REGISTERED_MODEL, modelName);
+
+    assertThatThrownBy(() -> repositories.getKeyMapper().mapResourceKeys(keys))
+        .isInstanceOf(BaseException.class)
+        .hasMessage(message)
+        .extracting(e -> ((BaseException) e).getErrorCode())
+        .isEqualTo(ErrorCode.INVALID_ARGUMENT);
+  }
+
   @Test
   void shareAndRecipientResolveToTheirIds() {
     HibernateTransactions transactions = new HibernateTransactions(sessionFactory);

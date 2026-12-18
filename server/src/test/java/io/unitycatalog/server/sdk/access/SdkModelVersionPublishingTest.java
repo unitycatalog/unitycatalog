@@ -14,6 +14,7 @@ import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
+import com.fasterxml.jackson.databind.node.ObjectNode;
 import io.unitycatalog.client.ApiClient;
 import io.unitycatalog.client.api.ModelVersionsApi;
 import io.unitycatalog.client.api.RegisteredModelsApi;
@@ -34,12 +35,14 @@ import io.unitycatalog.client.model.Privilege;
 import io.unitycatalog.client.model.SecurableType;
 import io.unitycatalog.client.model.UpdateModelVersion;
 import io.unitycatalog.client.model.UpdatePermissions;
+import io.unitycatalog.server.base.ServerConfig;
 import io.unitycatalog.server.exception.ErrorCode;
 import io.unitycatalog.server.persist.dao.ModelVersionInfoDAO;
 import io.unitycatalog.server.persist.model.Privileges;
 import io.unitycatalog.server.persist.utils.TransactionManager;
 import io.unitycatalog.server.service.credential.CloudCredentialVendor;
 import io.unitycatalog.server.service.credential.CredentialContext;
+import io.unitycatalog.server.utils.JsonUtils;
 import io.unitycatalog.server.utils.NormalizedURL;
 import io.unitycatalog.server.utils.ServerProperties;
 import io.unitycatalog.server.utils.ServerProperties.Property;
@@ -469,6 +472,32 @@ public class SdkModelVersionPublishingTest extends SdkAccessControlBaseCRUDTest 
                     new FinalizeModelVersion().fullName(fullName).version(version.getVersion()))
                 .getStatus())
         .isEqualTo(ModelVersionStatus.READY);
+  }
+
+  @Test
+  public void missingModelIdentityFieldIsRejectedBeforeLookup() throws Exception {
+    ModelVersionInfo version = ownerVersions.createModelVersion(createVersionRequest());
+    ServerConfig ownerConfig = createTestUserServerConfig(PRINCIPAL_1);
+    ObjectNode request =
+        JsonUtils.getInstance()
+            .createObjectNode()
+            .put("catalog_name", CATALOG_NAME)
+            .put("schema_name", SCHEMA_NAME)
+            .put("model_name", MODEL_NAME)
+            .put("version", version.getVersion())
+            .put("operation", ModelVersionOperation.READ_WRITE_MODEL_VERSION.getValue());
+    for (String field : List.of("catalog_name", "schema_name", "model_name")) {
+      ObjectNode body = request.deepCopy();
+      body.remove(field);
+      var response =
+          TestUtils.sendRawJsonPost(
+              ownerConfig,
+              "/api/2.1/unity-catalog/temporary-model-version-credentials",
+              body.toString(),
+              "application/json");
+      TestUtils.assertHttpApiException(
+          response, ErrorCode.INVALID_ARGUMENT, field + " is required.");
+    }
   }
 
   private CreateModelVersion createVersionRequest() {
