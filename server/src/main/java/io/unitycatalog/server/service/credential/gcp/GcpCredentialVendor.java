@@ -55,6 +55,8 @@ public class GcpCredentialVendor {
   private final GcpApplicationDefaultCredentials defaultCredentials;
   // How Google's token endpoints are reached, or null for the library's default; tests pass a mock.
   private final HttpTransportFactory transportFactory;
+  private final Object scopedDefaultCredentialsLock = new Object();
+  private volatile GoogleCredentials scopedDefaultCredentials;
 
   public GcpCredentialVendor(ServerProperties serverProperties) {
     this(serverProperties, GcpApplicationDefaultCredentials.DEFAULT);
@@ -245,19 +247,40 @@ public class GcpCredentialVendor {
         GcpCredentialVendor::credentialError);
   }
 
+  private GoogleCredentials loadScopedDefaultCredentials() {
+    GoogleCredentials cached = scopedDefaultCredentials;
+    if (cached != null) {
+      return cached;
+    }
+    synchronized (scopedDefaultCredentialsLock) {
+      cached = scopedDefaultCredentials;
+      if (cached != null) {
+        return cached;
+      }
+      GoogleCredentials source;
+      try {
+        source = defaultCredentials.load();
+      } catch (IOException | RuntimeException e) {
+        throw new BaseException(
+            ErrorCode.FAILED_PRECONDITION,
+            "The server has no usable Google Cloud Application Default Credentials. Contact the"
+                + " server administrator.",
+            e);
+      }
+      cached = source.createScoped(INITIAL_SCOPES);
+      scopedDefaultCredentials = cached;
+      return cached;
+    }
+  }
+
   private GcpCredentialGenerator createImpersonatedGenerator(String targetServiceAccountEmail) {
     return new ServiceAccountCredentialGenerator(
         () -> {
-          GoogleCredentials source;
-          try {
-            source = defaultCredentials.load();
-          } catch (IOException | RuntimeException e) {
-            throw new BaseException(
-                ErrorCode.FAILED_PRECONDITION,
-                "The server has no usable Google Cloud Application Default Credentials. Contact the"
-                    + " server administrator.",
-                e);
-          }
+          GoogleCredentials source = loadScopedDefaultCredentials();
+          // Refresh before building ImpersonatedCredentials: google-auth creates a throwaway scoped
+          // copy when source.getAccessToken() is null, which would refetch the source token on
+          // every vend instead of reusing the token cached inside source.
+          source.refreshIfExpired();
           ImpersonatedCredentials.Builder builder =
               ImpersonatedCredentials.newBuilder()
                   .setSourceCredentials(source)
@@ -576,9 +599,10 @@ public class GcpCredentialVendor {
               + " the server administrator.",
           e);
     }
-    // STS converts JSON error responses to OAuthException with isRetryable() == false and no
-    // HttpResponseException in the cause chain, so transient OAuth error codes must be classified
-    // as UNAVAILABLE before checking Retryable.
+    // STS wraps HTTP error responses in OAuthException (which implements Retryable with
+    // isRetryable() == false even for transient OAuth error codes on HTTP 400 or retryable 503/429
+    // responses). Check transient OAuth error codes first, and let isPermanentFailure prefer any
+    // HttpResponseException status code over the Retryable fallback.
     if (reasons.contains("Error code temporarily_unavailable")
         || reasons.contains("Error code server_error")
         || reasons.contains("Error code internal_failure")) {
@@ -622,16 +646,17 @@ public class GcpCredentialVendor {
    * HttpResponseException} (excluding 408 and 429) or a {@link Retryable} marked non-retryable.
    */
   private static boolean isPermanentFailure(Throwable failure) {
+    boolean permanentFailure = false;
     for (Throwable cause = failure; cause != null; cause = cause.getCause()) {
       if (cause instanceof HttpResponseException response) {
         int status = response.getStatusCode();
         return status >= 400 && status < 500 && status != 408 && status != 429;
       }
       if (cause instanceof Retryable retryable && !retryable.isRetryable()) {
-        return true;
+        permanentFailure = true;
       }
     }
-    return false;
+    return permanentFailure;
   }
 
   private static String causeMessages(Throwable failure) {
@@ -674,7 +699,7 @@ public class GcpCredentialVendor {
         OAuth2Credentials scoped = downscopeGcpCreds(creds.createScoped(INITIAL_SCOPES), context);
         try {
           return scoped.refreshAccessToken();
-        } catch (NullPointerException | ClassCastException e) {
+        } catch (NullPointerException | ClassCastException | IllegalArgumentException e) {
           throw new BaseException(
               ErrorCode.UNAVAILABLE,
               "Google returned an invalid token-service response. Try again.",

@@ -39,6 +39,7 @@ import java.io.IOException;
 import java.net.URLDecoder;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.Date;
 import java.util.List;
 import java.util.Optional;
@@ -816,7 +817,26 @@ public class GcpCredentialVendorTest {
             400,
             "{\"error\":\"temporarily_unavailable\",\"error_description\":\"retry\"}",
             ErrorCode.UNAVAILABLE,
-            "Try"));
+            "Try"),
+        // STS returns transient HTTP 503 or 429 (OAuthException wraps HttpResponseException with
+        // isRetryable() == false, so HttpResponseException must win over Retryable).
+        Arguments.of(
+            200,
+            okIam,
+            503,
+            "{\"error\":\"unavailable\",\"error_description\":\"backend unavailable\"}",
+            ErrorCode.UNAVAILABLE,
+            "Try"),
+        Arguments.of(
+            200,
+            okIam,
+            429,
+            "{\"error\":\"rate_limited\",\"error_description\":\"quota exceeded\"}",
+            ErrorCode.UNAVAILABLE,
+            "Try"),
+        // Empty HTTP 200 bodies from IAM or STS throw IllegalArgumentException in google-auth.
+        Arguments.of(200, "", 200, "{}", ErrorCode.UNAVAILABLE, "invalid token-service response"),
+        Arguments.of(200, okIam, 200, "", ErrorCode.UNAVAILABLE, "invalid token-service response"));
   }
 
   @ParameterizedTest
@@ -899,5 +919,65 @@ public class GcpCredentialVendorTest {
                     new IOException("Invalid JWT: Token must be a short-lived token"))
                 .getErrorCode())
         .isEqualTo(ErrorCode.INTERNAL);
+  }
+
+  @Test
+  public void testGcpServiceAccountReusesRefreshedScopedSourceAcrossVends() {
+    AtomicInteger loadCount = new AtomicInteger();
+    AtomicInteger refreshCount = new AtomicInteger();
+    class CountingSourceCredentials extends GoogleCredentials {
+      private final boolean scoped;
+
+      CountingSourceCredentials(boolean scoped) {
+        this.scoped = scoped;
+      }
+
+      @Override
+      public boolean createScopedRequired() {
+        return !scoped;
+      }
+
+      @Override
+      public GoogleCredentials createScoped(Collection<String> scopes) {
+        return new CountingSourceCredentials(true);
+      }
+
+      @Override
+      public AccessToken refreshAccessToken() {
+        int n = refreshCount.incrementAndGet();
+        return new AccessToken("adc-master-token-" + n, new Date(Long.MAX_VALUE));
+      }
+    }
+
+    FakeImpersonationGoogle google =
+        new FakeImpersonationGoogle(
+            200,
+            "{\"accessToken\": \"impersonated-token\", \"expireTime\": \"2099-01-01T00:00:00Z\"}",
+            200,
+            "{\"access_token\": \"downscoped-token\", \"expires_in\": 3600,"
+                + " \"token_type\": \"Bearer\","
+                + " \"issued_token_type\": \"urn:ietf:params:oauth:token-type:access_token\"}");
+    GcpCredentialVendor vendor =
+        new GcpCredentialVendor(
+            new ServerProperties(new Properties()),
+            new EncryptedCredentialSecretStore(Optional.empty()),
+            null,
+            () -> {
+              loadCount.incrementAndGet();
+              return new CountingSourceCredentials(false);
+            },
+            () -> google);
+
+    vendor.vendGcpCredential(
+        contextWithGcpServiceAccount(
+            "gs://test-bucket/data/a", Set.of(CredentialContext.Privilege.SELECT)));
+    vendor.vendGcpCredential(
+        contextWithGcpServiceAccount(
+            "gs://test-bucket/data/b", Set.of(CredentialContext.Privilege.UPDATE)));
+
+    assertThat(loadCount).hasValue(1);
+    assertThat(refreshCount).hasValue(1);
+    assertThat(google.authHeaders)
+        .containsExactly("Bearer adc-master-token-1", null, "Bearer adc-master-token-1", null);
   }
 }

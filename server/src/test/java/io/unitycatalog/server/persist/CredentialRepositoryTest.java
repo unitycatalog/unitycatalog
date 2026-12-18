@@ -1198,12 +1198,19 @@ class CredentialRepositoryTest {
             brokenAdcRepo
                 .listCredentials(Optional.empty(), Optional.empty(), Optional.empty())
                 .getCredentials())
-        .anySatisfy(
-            c -> {
-              if (c.getName().equals("gcp_sa_1")) {
-                assertThat(c.getGcpServiceAccount().getUnityCatalogServiceAccountEmail()).isNull();
-              }
-            });
+        .filteredOn(c -> c.getName().equals("gcp_sa_1"))
+        .singleElement()
+        .satisfies(
+            c ->
+                assertThat(c.getGcpServiceAccount().getUnityCatalogServiceAccountEmail()).isNull());
+    CredentialInfo updatedWithoutAdc =
+        brokenAdcRepo.updateCredential(
+            "gcp_sa_1", new UpdateCredentialRequest().comment("updated without adc"));
+    assertThat(updatedWithoutAdc.getComment()).isEqualTo("updated without adc");
+    assertThat(updatedWithoutAdc.getGcpServiceAccount().getServiceAccountEmail())
+        .isEqualTo(dataSa3);
+    assertThat(updatedWithoutAdc.getGcpServiceAccount().getUnityCatalogServiceAccountEmail())
+        .isNull();
   }
 
   @Test
