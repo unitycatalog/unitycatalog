@@ -280,7 +280,8 @@ def python_type_to_sql_type(py_type: Any) -> str:
         if len(args) != 1:
             raise ValueError(
                 f"Unsupported Python type: {py_type}. Expected List[T], Tuple[T] or "
-                "Tuple[T, ...]; multi-element tuple annotations are not supported."
+                "Tuple[T, ...]; a list or tuple annotation with more than one "
+                "element type is not supported."
             )
 
         element_sql_type = python_type_to_sql_type(args[0])

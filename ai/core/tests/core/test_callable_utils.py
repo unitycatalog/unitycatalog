@@ -2344,8 +2344,8 @@ def test_parameter_with_mixed_tuple_type_names_the_supported_form():
     with pytest.raises(
         ValueError,
         match=re.escape(
-            "Expected List[T], Tuple[T] or Tuple[T, ...]; multi-element tuple annotations "
-            "are not supported."
+            "Expected List[T], Tuple[T] or Tuple[T, ...]; a list or tuple "
+            "annotation with more than one element type is not supported."
         ),
     ):
         generate_sql_function_body(func_with_mixed_tuple, "test_catalog", "test_schema")
@@ -2378,11 +2378,12 @@ def test_map_key_that_can_be_none_is_rejected():
 @pytest.mark.parametrize(
     "hint, cause",
     [
-        (List[Union[int, str]], "Unsupported Python type: typing.Union[int, str]"),
-        (List[Union[int, str, None]], "Unsupported Python type: typing.Union[int, str, NoneType]"),
-        (Dict[str, Union[int, str]], "Unsupported Python type: typing.Union[int, str]"),
+        (List[Union[int, str]], f"Unsupported Python type: {Union[int, str]}"),
+        (List[Union[int, str, None]], f"Unsupported Python type: {Union[int, str, None]}"),
+        (Dict[str, Union[int, str]], f"Unsupported Python type: {Union[int, str]}"),
         (Tuple[Dict[Optional[str], int], ...], "MAP keys cannot be NULL"),
-        (List[Tuple[int, str]], "multi-element tuple annotations are not supported"),
+        (List[Tuple[int, str]], "more than one element type is not supported"),
+        (list[int, str], "more than one element type is not supported"),
     ],
 )
 def test_nested_type_error_names_the_inner_cause(hint, cause):
