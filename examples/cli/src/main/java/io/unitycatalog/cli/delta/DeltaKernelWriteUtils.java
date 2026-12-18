@@ -73,7 +73,7 @@ public class DeltaKernelWriteUtils {
     String tablePath = table.getStorageLocation();
     try {
       Engine engine = DeltaKernelUtils.getEngine(URI.create(tablePath), temporaryCredentials);
-      String kernelPath = DeltaKernelUtils.substituteSchemeForS3(tablePath);
+      String kernelPath = DeltaKernelUtils.toKernelPath(tablePath);
       if (DeltaKernelUtils.isCatalogManaged(table)) {
         // Unity Catalog keeps a limited number of unpublished commits and refuses more, so publish
         // them to _delta_log first.
@@ -184,7 +184,8 @@ public class DeltaKernelWriteUtils {
         engine
             .getParquetHandler()
             .writeParquetFiles(
-                writeContext.getTargetDirectory(),
+                // The target directory is a URI; the default handler reads it as a Hadoop path.
+                DeltaKernelUtils.decodeLocalFileUri(writeContext.getTargetDirectory()),
                 physicalData,
                 writeContext.getStatisticsColumns());
     try (CloseableIterator<Row> actions =

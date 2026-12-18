@@ -75,29 +75,6 @@ public class StagingTableRepository {
   }
 
   /**
-   * Checks an external write directory under the allocation lock before storage I/O.
-   *
-   * @param location the directory the external writer will use
-   */
-  public void validateExternalIcebergLocation(NormalizedURL location) {
-    ValidationUtils.checkArgument(
-        !location.isCloudStorageRoot(),
-        "External table storage location must include a non-empty path prefix: %s",
-        location);
-    TransactionManager.executeWithTransaction(
-        sessionFactory,
-        session -> {
-          ExternalLocationUtils.lockStorageAllocation(session);
-          ExternalLocationUtils.validateNotOverlapWithManagedStorage(session, location);
-          ExternalLocationUtils.validateNotOverlapWithRegisteredTables(session, location);
-          return null;
-        },
-        "Failed to validate external Iceberg storage",
-        /* readOnly= */ false,
-        Optional.of(Connection.TRANSACTION_READ_COMMITTED));
-  }
-
-  /**
    * Creates a new staging table in the specified schema.
    *
    * <p>A staging table is a temporary location used during managed table creation. It provides a
