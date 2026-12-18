@@ -67,7 +67,7 @@ server:
     name: uc-credential-encryption
 ```
 
-To [rotate the key](https://docs.unitycatalog.io/server/s3-compatible/#rotate-the-credential-encryption-key),
+To [rotate the key](https://github.com/unitycatalog/unitycatalog/blob/main/docs/server/s3-compatible.md#rotate-the-credential-encryption-key),
 set `server.credentialEncryptionPreviousKeysSecret.name` alongside the current key's Secret name.
 Both can name the same Secret. Store the comma-separated list of base64-encoded keys in its
 `previousKeys` entry, or set `server.credentialEncryptionPreviousKeysSecret.key` to another entry.
