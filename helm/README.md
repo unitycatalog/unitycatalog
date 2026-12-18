@@ -36,7 +36,8 @@ delete both to remove the data.
 ## Audit records
 Turn on [audit records](https://github.com/unitycatalog/unitycatalog/blob/main/docs/server/configuration.md#audit-records)
 to write one JSON line per issued storage credential, permission change and queued storage cleanup
-to `/home/unitycatalog/etc/logs/audit.log`; the chart already configures the `audit` logger. The
+to `/home/unitycatalog/etc/logs/audit.log`; the chart already configures the `audit` logger, but
+with `server.log4j2ConfigOverride` the override must configure it, or the server does not start. The
 file is lost when the pod restarts, so ship it continuously (for example from a sidecar in
 `server.deployment.extraContainers`) or keep the directory on a volume:
 
@@ -1380,9 +1381,18 @@ log4j2ConfigOverride: |
   rootLogger.appenderRef.console.ref=Console
 ```
 
-The chart copies it as it is, so Log4j lookups such as `${hostName}` work. To keep the audit
-log of `server.audit.sink=io.unitycatalog.server.audit.FileAuditSink`, copy the `auditFile`
-appender and the `audit` logger from the chart's default.
+The chart copies it as it is, so Log4j lookups such as `${hostName}` work. Set it from a values
+file or with `--set-file`, because `--set-string` splits on unescaped commas. The chart's
+default is shown by `helm template uc helm --show-only templates/server/configmap.yaml`.
+
+With `server.audit.sink=io.unitycatalog.server.audit.FileAuditSink`, the server does not start
+unless the override has the `audit` logger with `additivity=false`, a level that enables `info`,
+and an appender that sets `ignoreExceptions=false`: copy the `auditFile` appender and the
+`audit` logger from the default.
+
+The request lines (logger `io.unitycatalog.server.request`) follow the override's root level.
+To change only them, set `logger.request.name=io.unitycatalog.server.request` and
+`logger.request.level=warn` (`off` turns them off).
 </td>
 		</tr>
 		<tr>
