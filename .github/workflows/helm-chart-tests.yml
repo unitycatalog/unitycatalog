@@ -402,6 +402,19 @@ jobs:
               f && /- name:/ {f = 0} f && /mountPath:/ {sub(/^ *mountPath: /, ""); print}' <<<"$server")"
             [ "$mount_path" = "$key_file" ]
           done
+          # server.db.overrideConfig replaces the Hibernate settings for the database type.
+          out="$(helm template uc helm --set-string 'server.db.overrideConfig=hibernate.x=current')"
+          grep -qxE ' +hibernate\.x=current' <<<"$out"
+          ! grep -qF 'jdbc:h2:' <<<"$out" || exit 1
+          # Earlier charts ignored server.hibernateConfigOverride, so rendering refuses it, also next to
+          # server.db.overrideConfig, instead of switching an upgraded release to it.
+          for current in "" "hibernate.x=current"; do
+            if out="$(helm template uc helm --set-string 'server.hibernateConfigOverride=hibernate.x=legacy' \
+              --set-string "server.db.overrideConfig=$current" 2>&1)"; then
+              exit 1
+            fi
+            grep -qF 'server.hibernateConfigOverride was ignored by earlier charts' <<<"$out"
+          done
 
       - name: Run the create-users job script against a stub server
         if: matrix.db == 'file'
