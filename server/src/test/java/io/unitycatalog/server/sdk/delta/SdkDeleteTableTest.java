@@ -90,7 +90,7 @@ public class SdkDeleteTableTest extends BaseServerTest {
 
     createAndAssertDeleteThenNotFound("tbl_delete_managed", TableType.MANAGED, Optional.empty());
 
-    // -------- A non-Delta table is rejected and left in place --------
+    // -------- Non-Delta entries (PARQUET table, VIEW, METRIC_VIEW with format=DELTA) --------
     TableInfo parquet =
         BaseTableCRUDTestEnv.createTestingTable(
             "tbl_delete_parquet",
@@ -98,19 +98,37 @@ public class SdkDeleteTableTest extends BaseServerTest {
             Optional.of("file:///tmp/uc_test/tbl_delete_parquet"),
             DataSourceFormat.PARQUET,
             tableOps);
-    TestUtils.assertDeltaApiException(
-        () ->
-            deltaTablesApi.deleteTable(
-                TestUtils.CATALOG_NAME, TestUtils.SCHEMA_NAME, parquet.getName()),
-        DeltaErrorType.UNSUPPORTED_TABLE_FORMAT_EXCEPTION,
-        "Table is not a Delta table");
-    assertThat(
-            tableOps
-                .getTable(
-                    String.join(
-                        ".", TestUtils.CATALOG_NAME, TestUtils.SCHEMA_NAME, parquet.getName()))
-                .getTableId())
-        .isEqualTo(parquet.getTableId());
+    String parquetFullName =
+        String.join(".", TestUtils.CATALOG_NAME, TestUtils.SCHEMA_NAME, parquet.getName());
+    TableInfo view =
+        BaseTableCRUDTestEnv.createTestingView(
+            "view_delete_delta_fmt",
+            TableType.VIEW,
+            Optional.empty(),
+            DataSourceFormat.DELTA,
+            tableOps);
+    TableInfo metricView =
+        BaseTableCRUDTestEnv.createTestingView(
+            "metric_view_delete_delta_fmt",
+            TableType.METRIC_VIEW,
+            Optional.of(parquetFullName),
+            DataSourceFormat.DELTA,
+            tableOps);
+    for (TableInfo rejected : List.of(parquet, view, metricView)) {
+      TestUtils.assertDeltaApiException(
+          () ->
+              deltaTablesApi.deleteTable(
+                  TestUtils.CATALOG_NAME, TestUtils.SCHEMA_NAME, rejected.getName()),
+          DeltaErrorType.UNSUPPORTED_TABLE_FORMAT_EXCEPTION,
+          "Table is not a Delta table");
+      assertThat(
+              tableOps
+                  .getTable(
+                      String.join(
+                          ".", TestUtils.CATALOG_NAME, TestUtils.SCHEMA_NAME, rejected.getName()))
+                  .getTableId())
+          .isEqualTo(rejected.getTableId());
+    }
 
     // -------- Not-found: deleting a missing table returns 404 NoSuchTableException --------
     TestUtils.assertDeltaApiException(

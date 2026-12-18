@@ -591,7 +591,7 @@ public class SdkUpdateTableTest extends DeltaBaseTableCRUDTestEnv {
       assertThat(props).doesNotContainKey(TableProperties.FEATURE_PREFIX + "catalogManaged");
     }
 
-    // -------- non-Delta table is rejected before any mutation commits --------
+    // -------- Non-Delta entries (PARQUET table, VIEW, METRIC_VIEW with format=DELTA) --------
     {
       TableInfo external =
           createTestingTable(
@@ -600,15 +600,40 @@ public class SdkUpdateTableTest extends DeltaBaseTableCRUDTestEnv {
               Optional.of(testDirectoryRoot.resolve("external").toString()),
               DataSourceFormat.PARQUET,
               tableOperations);
-      TestUtils.assertDeltaApiException(
-          () ->
-              updateTable(
-                  external.getName(),
-                  requestWith(
-                      UUID.fromString(external.getTableId()),
-                      new DeltaSetPropertiesUpdate().updates(Map.of("k", "v")))),
-          DeltaErrorType.UNSUPPORTED_TABLE_FORMAT_EXCEPTION,
-          "Table is not a Delta table");
+      String externalFullName =
+          String.join(".", TestUtils.CATALOG_NAME, TestUtils.SCHEMA_NAME, external.getName());
+      TableInfo view =
+          createTestingView(
+              "view_update_delta_fmt",
+              TableType.VIEW,
+              Optional.empty(),
+              DataSourceFormat.DELTA,
+              tableOperations);
+      TableInfo metricView =
+          createTestingView(
+              "metric_view_update_delta_fmt",
+              TableType.METRIC_VIEW,
+              Optional.of(externalFullName),
+              DataSourceFormat.DELTA,
+              tableOperations);
+      for (TableInfo rejected : List.of(external, view, metricView)) {
+        TestUtils.assertDeltaApiException(
+            () ->
+                updateTable(
+                    rejected.getName(),
+                    requestWith(
+                        UUID.fromString(rejected.getTableId()),
+                        new DeltaSetPropertiesUpdate().updates(Map.of("k", "v")))),
+            DeltaErrorType.UNSUPPORTED_TABLE_FORMAT_EXCEPTION,
+            "Table is not a Delta table");
+        assertThat(
+                tableOperations
+                    .getTable(
+                        String.join(
+                            ".", TestUtils.CATALOG_NAME, TestUtils.SCHEMA_NAME, rejected.getName()))
+                    .getProperties())
+            .doesNotContainKey("k");
+      }
     }
 
     // -------- add-commit on managed Delta (+ version conflict) --------

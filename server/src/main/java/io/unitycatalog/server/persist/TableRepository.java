@@ -484,15 +484,19 @@ public class TableRepository {
   }
 
   /**
-   * Reject non-Delta entries (metric views, parquet, etc.) at the Delta REST surface so downstream
-   * Delta-shaped reads don't throw misleading errors, and so update-path mutations can't commit
-   * against a row whose response would then fail on the way out. Sibling guard to {@code
+   * Reject anything other than a {@code MANAGED} or {@code EXTERNAL} Delta table (views, metric
+   * views, parquet tables, etc.) at the Delta REST surface so downstream Delta-shaped reads don't
+   * throw misleading errors, and so update/delete/rename mutations can't touch non-table entries or
+   * commit against a row whose response would fail on the way out. Sibling guard to {@code
    * DeltaCommitRepository.validateTable}.
    */
   private static void requireDeltaTable(
       TableInfoDAO dao, String catalog, String schema, String table) {
-    if (dao.getDataSourceFormat() == null
-        || !DataSourceFormat.DELTA.toString().equals(dao.getDataSourceFormat())) {
+    boolean isDeltaFormat = DataSourceFormat.DELTA.toString().equals(dao.getDataSourceFormat());
+    boolean isTable =
+        TableType.MANAGED.toString().equals(dao.getType())
+            || TableType.EXTERNAL.toString().equals(dao.getType());
+    if (!isDeltaFormat || !isTable) {
       throw new BaseException(
           ErrorCode.UNSUPPORTED_TABLE_FORMAT,
           "Table is not a Delta table: " + catalog + "." + schema + "." + table);

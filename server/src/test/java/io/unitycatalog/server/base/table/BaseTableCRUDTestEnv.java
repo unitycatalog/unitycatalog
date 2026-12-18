@@ -6,6 +6,9 @@ import io.unitycatalog.client.model.ColumnInfo;
 import io.unitycatalog.client.model.ColumnTypeName;
 import io.unitycatalog.client.model.CreateTable;
 import io.unitycatalog.client.model.DataSourceFormat;
+import io.unitycatalog.client.model.Dependency;
+import io.unitycatalog.client.model.DependencyList;
+import io.unitycatalog.client.model.TableDependency;
 import io.unitycatalog.client.model.TableInfo;
 import io.unitycatalog.client.model.TableType;
 import io.unitycatalog.server.base.ServerConfig;
@@ -125,5 +128,33 @@ public abstract class BaseTableCRUDTestEnv extends BaseSchemaScopedTestEnv {
             .dataSourceFormat(dataSourceFormat);
 
     return tableOperations.createTable(createTableRequest);
+  }
+
+  @SneakyThrows
+  public static TableInfo createTestingView(
+      String viewName,
+      TableType tableType,
+      Optional<String> dependencyFullName,
+      DataSourceFormat dataSourceFormat,
+      TableOperations tableOperations) {
+    CreateTable createViewRequest =
+        new CreateTable()
+            .name(viewName)
+            .catalogName(TestUtils.CATALOG_NAME)
+            .schemaName(TestUtils.SCHEMA_NAME)
+            .columns(COLUMNS)
+            .properties(TestUtils.PROPERTIES)
+            .comment(TestUtils.COMMENT)
+            .tableType(tableType)
+            .dataSourceFormat(dataSourceFormat)
+            .viewDefinition("SELECT 1");
+    dependencyFullName.ifPresent(
+        dep ->
+            createViewRequest.viewDependencies(
+                new DependencyList()
+                    .dependencies(
+                        List.of(
+                            new Dependency().table(new TableDependency().tableFullName(dep))))));
+    return tableOperations.createTable(createViewRequest);
   }
 }

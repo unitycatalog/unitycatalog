@@ -20,6 +20,7 @@ import io.unitycatalog.server.sdk.catalog.SdkCatalogOperations;
 import io.unitycatalog.server.sdk.schema.SdkSchemaOperations;
 import io.unitycatalog.server.sdk.tables.SdkTableOperations;
 import io.unitycatalog.server.utils.TestUtils;
+import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import org.junit.jupiter.api.Test;
@@ -84,8 +85,8 @@ public class SdkRenameTableTest extends DeltaBaseTableCRUDTestEnv {
           "Table not found");
     }
 
-    // A non-Delta table is rejected before the same-name no-op and the name-taken conflict,
-    // and left in place.
+    // Non-Delta entries (PARQUET table, VIEW, METRIC_VIEW with format=DELTA) are rejected before
+    // the same-name no-op and the name-taken conflict, and left in place.
     TableInfo parquet =
         createTestingTable(
             "parquetSource",
@@ -93,24 +94,42 @@ public class SdkRenameTableTest extends DeltaBaseTableCRUDTestEnv {
             Optional.of(testDirectoryRoot.resolve("external").toString()),
             DataSourceFormat.PARQUET,
             tableOperations);
-    for (String newName : new String[] {unusedTarget, parquet.getName(), existingTarget}) {
-      TestUtils.assertDeltaApiException(
-          () ->
-              deltaTablesApi.renameTable(
-                  TestUtils.CATALOG_NAME,
-                  TestUtils.SCHEMA_NAME,
-                  parquet.getName(),
-                  new DeltaRenameTableRequest().newName(newName)),
-          DeltaErrorType.UNSUPPORTED_TABLE_FORMAT_EXCEPTION,
-          "Table is not a Delta table");
+    String parquetFullName =
+        String.join(".", TestUtils.CATALOG_NAME, TestUtils.SCHEMA_NAME, parquet.getName());
+    TableInfo view =
+        createTestingView(
+            "view_rename_delta_fmt",
+            TableType.VIEW,
+            Optional.empty(),
+            DataSourceFormat.DELTA,
+            tableOperations);
+    TableInfo metricView =
+        createTestingView(
+            "metric_view_rename_delta_fmt",
+            TableType.METRIC_VIEW,
+            Optional.of(parquetFullName),
+            DataSourceFormat.DELTA,
+            tableOperations);
+    for (TableInfo rejected : List.of(parquet, view, metricView)) {
+      for (String newName : new String[] {unusedTarget, rejected.getName(), existingTarget}) {
+        TestUtils.assertDeltaApiException(
+            () ->
+                deltaTablesApi.renameTable(
+                    TestUtils.CATALOG_NAME,
+                    TestUtils.SCHEMA_NAME,
+                    rejected.getName(),
+                    new DeltaRenameTableRequest().newName(newName)),
+            DeltaErrorType.UNSUPPORTED_TABLE_FORMAT_EXCEPTION,
+            "Table is not a Delta table");
+      }
+      assertThat(
+              tableOperations
+                  .getTable(
+                      String.join(
+                          ".", TestUtils.CATALOG_NAME, TestUtils.SCHEMA_NAME, rejected.getName()))
+                  .getTableId())
+          .isEqualTo(rejected.getTableId());
     }
-    assertThat(
-            tableOperations
-                .getTable(
-                    String.join(
-                        ".", TestUtils.CATALOG_NAME, TestUtils.SCHEMA_NAME, parquet.getName()))
-                .getTableId())
-        .isEqualTo(parquet.getTableId());
 
     createDeltaManaged(source, Map.of());
     DeltaLoadTableResponse originalTable =
