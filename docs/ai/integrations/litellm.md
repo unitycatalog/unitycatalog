@@ -206,7 +206,7 @@ There are two methods available to call your Unity Catalog function via LiteLLM:
 
 #### Using the `generate_tool_call_messages` Utility (**Recommended**)
 
-This API simplifies the workflow by extracting tool calling instructions from the LiteLLM response, executing the UC function, and returning the payload needed for the subsequent LiteLLM call. To ensure contextual references for subsequent LLM calls, ensure that your conversation history includes the initial user input.
+This API simplifies the workflow by extracting tool calling instructions from the LiteLLM response, executing the UC function, and returning the payload needed for the subsequent LiteLLM call. To ensure contextual references for subsequent LLM calls, ensure that your conversation history includes the initial user input. An earlier assistant message in the history that requests tool calls can omit `content`; it is returned with `content` set to `None`.
 
 ```python
 from unitycatalog.ai.litellm.utils import generate_tool_call_messages

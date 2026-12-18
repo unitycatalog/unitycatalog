@@ -110,6 +110,14 @@ public class SdkVolumeAccessControlCRUDTest extends SdkAccessControlBaseCRUDTest
                 .volumeType(VolumeType.EXTERNAL)
                 .storageLocation(
                     testDirectoryRoot.resolve(catalogName).resolve("volume").toString()));
+    // A second volume, for the rename conflict.
+    volumeOwnerApi.createVolume(
+        new CreateVolumeRequestContent()
+            .name("other")
+            .catalogName(catalogName)
+            .schemaName("sch_rename")
+            .volumeType(VolumeType.EXTERNAL)
+            .storageLocation(testDirectoryRoot.resolve(catalogName).resolve("other").toString()));
     grantsApi.update(
         SecurableType.CATALOG,
         catalogName,
@@ -175,8 +183,13 @@ public class SdkVolumeAccessControlCRUDTest extends SdkAccessControlBaseCRUDTest
 
     UpdateVolumeRequestContent sameName = new UpdateVolumeRequestContent().newName("volume");
     if (canRename) {
+      // Renaming to the current name is a no-op; renaming to another volume's name conflicts.
+      callerApi.updateVolume(fullName, sameName);
+      VolumeInfo unchanged = observerApi.getVolume(fullName, /* includeBrowse= */ false);
+      assertThat(unchanged.getVolumeId()).isEqualTo(original.getVolumeId());
+      assertThat(unchanged.getName()).isEqualTo("volume");
       assertApiException(
-          () -> callerApi.updateVolume(fullName, sameName),
+          () -> callerApi.updateVolume(fullName, new UpdateVolumeRequestContent().newName("other")),
           ErrorCode.RESOURCE_ALREADY_EXISTS,
           "Volume already exists");
     } else {

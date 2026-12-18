@@ -167,6 +167,15 @@ public abstract class BaseServerTest {
   }
 
   /**
+   * Stops the server and starts a new one on the same database and configuration folder, with the
+   * current {@link #serverProperties}.
+   */
+  protected void restartServer() throws IOException {
+    tearDown();
+    startServerOnFreePorts(new ServerProperties(serverProperties));
+  }
+
+  /**
    * Starts the server on a random API port, plus a second random port for optional observability.
    * The ports are only free when chosen, so another process can bind one before the server does;
    * that start is retried with fresh ports.
