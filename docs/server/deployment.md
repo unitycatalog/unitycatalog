@@ -10,7 +10,7 @@ The server supports the following databases:
 
 | Database | Supported versions | Tested in CI | Notes |
 | --- | --- | --- | --- |
-| H2 | 2.2.224 (bundled) | 2.2.224 | Embedded default; one server per database file |
+| H2 | 2.4.240 (bundled) | 2.4.240 | Embedded default; one server per database file |
 | PostgreSQL | 14 to 18 | 18 (unit, upgrade and Helm chart tests) | The JDBC driver ships with the server; see [Example PostgreSQL Connection](#example-postgresql-connection) |
 | MySQL | 8.0, and the 8.4 and 9.7 LTS releases | 8.4 (unit, upgrade and Helm chart tests) | MySQL 8.0 is past its upstream end of life. Innovation releases are not tested. Add the JDBC driver to `jars/classpath`; see [Example MySQL Connection](#example-mysql-connection) |
 
@@ -60,8 +60,8 @@ in [Upgrading the database schema](upgrades.md).
 - The UC server can be configured by modifying the files in `etc/conf/`. This includes properties related to logging,
     server environment and the s3 configuration. Set secrets, including the database password, in environment
     variables instead; keeping them in these files is deprecated (see [Secrets](./configuration.md#secrets)).
-- Setting the server environment to `dev` will use properties located in `etc/conf/hibernate.properties` to configure
-    the backend database whereas `test` will spin up an in-memory database.
+- For database selection in `dev`, `prod`, and `test`, see
+    [`server.env`](configuration.md#configuration).
 - The `etc/data/` directory contains the data files that are used by the UC server. This includes the tables and volumes
     that are created.
 - If you configure local storage, the server reads and writes it with its own identity; see

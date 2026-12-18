@@ -88,6 +88,24 @@ public final class TestDatabase implements AutoCloseable {
     return properties;
   }
 
+  /**
+   * {@link #hibernateProperties()} with connections that give up waiting for a row lock after
+   * {@code millis} (rounded up to whole seconds on MySQL, at least 1). The timeout is set on the
+   * URL, not with {@code SET}: a PostgreSQL {@code SET} is undone when its transaction rolls back.
+   */
+  public Properties hibernatePropertiesWithLockTimeout(int millis) {
+    Properties properties = hibernateProperties();
+    properties.setProperty(
+        "hibernate.connection.url",
+        url
+            + switch (SupportedDatabase.selected()) {
+              case H2 -> ";LOCK_TIMEOUT=" + millis;
+              case POSTGRES_18 -> "?options=-c%20lock_timeout%3D" + millis;
+              case MYSQL_8 -> "?sessionVariables=innodb_lock_wait_timeout=" + (millis + 999) / 1000;
+            });
+    return properties;
+  }
+
   /** The default configurator on this database, opened on first use; {@link #close()} closes it. */
   public synchronized HibernateConfigurator hibernateConfigurator() {
     if (defaultConfigurator == null) {
@@ -133,8 +151,8 @@ public final class TestDatabase implements AutoCloseable {
   /**
    * Whether some connection to this database is blocked waiting for a row lock that another
    * connection holds. Tests poll this to know a racing operation has reached its lock, instead of
-   * sleeping. On MySQL, {@code innodb_trx} covers the whole server, not only this database, so this
-   * holds only while server tests run one at a time.
+   * sleeping. On MySQL, {@code performance_schema.data_lock_waits} covers the whole server, not
+   * only this database, so this holds only while server tests run one at a time.
    */
   public boolean hasLockWaiter() {
     String query =
@@ -144,8 +162,9 @@ public final class TestDatabase implements AutoCloseable {
           case POSTGRES_18 ->
               "SELECT COUNT(*) FROM pg_stat_activity"
                   + " WHERE datname = current_database() AND wait_event_type = 'Lock'";
-          case MYSQL_8 ->
-              "SELECT COUNT(*) FROM information_schema.innodb_trx WHERE trx_state = 'LOCK WAIT'";
+          // Not information_schema.innodb_trx: it is cached for up to 100 ms, so a poll right
+          // after a release can still report the previous wait.
+          case MYSQL_8 -> "SELECT COUNT(*) FROM performance_schema.data_lock_waits";
         };
     try (Connection connection = DriverManager.getConnection(url, user, password);
         Statement statement = connection.createStatement();
@@ -154,6 +173,20 @@ public final class TestDatabase implements AutoCloseable {
       return result.getInt(1) > 0;
     } catch (SQLException e) {
       throw new IllegalStateException("Could not look for blocked connections on " + url, e);
+    }
+  }
+
+  /**
+   * Waits up to 30 seconds until {@code operation} finished or some connection waits for a row
+   * lock, and fails if neither happens.
+   */
+  public void awaitLockWaitOrDone(Future<?> operation) throws InterruptedException {
+    long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(30);
+    while (!operation.isDone() && !hasLockWaiter()) {
+      if (System.nanoTime() > deadline) {
+        fail("The operation neither finished nor waited for a lock");
+      }
+      Thread.sleep(100);
     }
   }
 
@@ -194,7 +227,7 @@ public final class TestDatabase implements AutoCloseable {
           }
           fail("The operation did not wait for the held write's lock");
         }
-        // Poll gently: on MySQL, reading innodb_trx every few milliseconds stalls the very
+        // Poll gently: on MySQL, reading the lock tables every few milliseconds stalls the very
         // statement being waited for.
         Thread.sleep(100);
       }
