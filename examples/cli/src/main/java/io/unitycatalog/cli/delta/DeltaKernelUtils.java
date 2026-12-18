@@ -43,6 +43,7 @@ import java.io.UncheckedIOException;
 import java.net.URI;
 import java.nio.file.Files;
 import java.nio.file.NoSuchFileException;
+import java.nio.file.NotDirectoryException;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -267,8 +268,12 @@ public class DeltaKernelUtils {
       return null;
     }
     File dir = new File(uri.getPath());
+    // A table with its own log does not depend on the encoded directory.
+    if (hasDeltaLog(dir)) {
+      return null;
+    }
     File encodedDir = new File(uri.getRawPath());
-    return hasDeltaLog(encodedDir) && !hasDeltaLog(dir) ? new File[] {dir, encodedDir} : null;
+    return hasDeltaLog(encodedDir) ? new File[] {dir, encodedDir} : null;
   }
 
   private static boolean hasDeltaLog(File dir) {
@@ -278,7 +283,7 @@ public class DeltaKernelUtils {
           file ->
               DELTA_LOG_FILE.matcher(file.getFileName().toString()).matches()
                   && isNonEmptyFile(file));
-    } catch (NoSuchFileException e) {
+    } catch (NoSuchFileException | NotDirectoryException e) {
       return false;
     } catch (IOException | UncheckedIOException e) {
       throw new CliException("Cannot list Delta log at " + log, e);

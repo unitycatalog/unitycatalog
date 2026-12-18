@@ -60,6 +60,21 @@ public class DeltaKernelUtilsTest {
   }
 
   @Test
+  public void testEncodedDirectoryWithoutALogDirectory(@TempDir Path root) throws IOException {
+    Path decoded = root.resolve("sales data");
+    String location = decoded.toUri().toString();
+    // A file, not a directory, named _delta_log in the encoded directory is not a log.
+    Files.createFile(Files.createDirectories(root.resolve("sales%20data")).resolve("_delta_log"));
+    DeltaKernelUtils.checkNoLogAtEncodedLocation(location);
+
+    // A table with its own log is not checked against the encoded directory.
+    Files.write(
+        Files.createDirectories(decoded.resolve("_delta_log")).resolve("00000000000000000000.json"),
+        new byte[] {1});
+    DeltaKernelUtils.checkNoLogAtEncodedLocation(location);
+  }
+
+  @Test
   public void testCheckpointAtEncodedLocation(@TempDir Path root) throws IOException {
     Path decoded = root.resolve("sales data");
     String location = decoded.toUri().toString();
