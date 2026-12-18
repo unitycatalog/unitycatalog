@@ -140,8 +140,7 @@ public class TransactionManagerTest {
                       false))
           .isInstanceOf(BaseException.class)
           .hasFieldOrPropertyWithValue("errorCode", ErrorCode.INTERNAL)
-          .hasMessageContaining(errorMessage)
-          .hasMessageContaining(testException.getMessage())
+          .hasMessage(errorMessage)
           .hasCause(testException);
 
       verify(transaction).rollback();
@@ -270,7 +269,7 @@ public class TransactionManagerTest {
 
       switch (thrown) {
         case "original" -> assertThat(error).isSameAs(original);
-        case "internal" -> assertInternal(error, "Error executing operation: connection reset");
+        case "internal" -> assertInternal(error, "Error executing operation");
         case "rollback failed" ->
             assertInternal(error, "Error executing operation: transaction rollback failed");
         default -> throw new IllegalArgumentException(thrown);
@@ -306,7 +305,7 @@ public class TransactionManagerTest {
                       sessionFactory, session -> "ok", "Error executing operation", false))
           .isInstanceOfSatisfying(
               BaseException.class, e -> assertThat(e.getErrorCode()).isEqualTo(ErrorCode.INTERNAL))
-          .hasMessage("Error executing operation: commit failed")
+          .hasMessage("Error executing operation")
           .hasCause(commitError);
       verify(transaction).rollback();
     }
@@ -390,8 +389,8 @@ public class TransactionManagerTest {
                       errorMessage,
                       /* readOnly= */ true))
           .isInstanceOf(BaseException.class)
-          .hasMessageContaining(errorMessage)
-          .hasMessageContaining(hibernateException.getMessage());
+          .hasMessage(errorMessage)
+          .hasCause(hibernateException);
 
       // Verify the transaction was rolled back
       verify(transaction).rollback();
@@ -418,7 +417,8 @@ public class TransactionManagerTest {
                       false))
           .isInstanceOf(BaseException.class)
           .hasFieldOrPropertyWithValue("errorCode", ErrorCode.INTERNAL)
-          .hasMessage("Error executing operation: " + databaseError.getMessage());
+          .hasMessage("Error executing operation")
+          .hasCause(databaseError);
       // Without a SQLSTATE there is nothing to look up, so the dialect is not read.
       verify(sessionFactory, never()).unwrap(any());
     }
@@ -448,7 +448,8 @@ public class TransactionManagerTest {
                       false))
           .isInstanceOf(BaseException.class)
           .hasFieldOrPropertyWithValue("errorCode", expectedErrorCode)
-          .hasMessage("Error executing operation: " + databaseError.getMessage());
+          .hasMessage("Error executing operation")
+          .hasCause(databaseError);
       verify(transaction).rollback();
     }
   }
@@ -655,7 +656,7 @@ public class TransactionManagerTest {
         assertThat(failure)
             .isInstanceOf(BaseException.class)
             .hasFieldOrPropertyWithValue("errorCode", ErrorCode.INVALID_ARGUMENT)
-            .hasMessageContaining("index row size");
+            .hasMessage("Error creating staging table");
       } else {
         assertThat(failure).isNull();
       }

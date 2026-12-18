@@ -89,7 +89,7 @@ public class TokenRevocationRepositoryTest {
     assertThatThrownBy(() -> repository.revoke(jti, fromNow(Duration.ofHours(1))))
         .isExactlyInstanceOf(BaseException.class)
         .hasMessage("Failed to revoke token")
-        .satisfies(e -> assertThat(e.getCause()).hasMessageStartingWith("Failed to revoke token: "))
+        .satisfies(e -> assertThat(e.getCause()).hasMessage("Failed to revoke token"))
         .satisfies(e -> assertThat(e.getCause().getSuppressed()).containsExactly(readFailure));
   }
 
@@ -174,7 +174,8 @@ public class TokenRevocationRepositoryTest {
         .isExactlyInstanceOf(BaseException.class)
         .hasMessage("Failed to revoke token")
         .cause()
-        .hasMessageContaining("Failed to revoke token: ");
+        .hasMessage("Failed to revoke token")
+        .hasCauseInstanceOf(Exception.class);
   }
 
   private static Date fromNow(Duration offset) {
