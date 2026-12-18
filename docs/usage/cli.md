@@ -121,6 +121,30 @@ key and returns a short-lived access token limited to that path. The service acc
 `roles/storage.objectViewer` on the bucket to read, and `roles/storage.objectAdmin` to read and
 write.
 
+If the Unity Catalog server runs with Google Cloud Application Default Credentials (for example, on
+GKE with Workload Identity or on Compute Engine with an attached service account), you can create a
+keyless Credential that impersonates a Google Cloud service account instead of storing a private
+key:
+
+```sh
+bin/uc credential create \
+  --name <name> # (1) \
+  --gcp_service_account_email <service-account-email> # (2)
+```
+
+1. `name`: The name of the Credential.
+2. `gcp_service_account_email`: The email of the Google Cloud service account that holds access to
+   the target GCS buckets. Each email may be used by at most one `gcp_service_account` credential
+   in the metastore. No key is stored and `UC_SERVER_CREDENTIAL_ENCRYPTION_KEY` is not required.
+
+Create the Credential first so the response returns `unity_catalog_service_account_email` (the
+server's own service account) under `GCP_SERVICE_ACCOUNT`, then grant that service account
+`roles/iam.serviceAccountTokenCreator` on `<service-account-email>`, and grant
+`<service-account-email>` `roles/storage.objectViewer` (read) or `roles/storage.objectAdmin`
+(read and write) on the GCS bucket. Ensure the IAM Service Account Credentials API
+(`iamcredentials.googleapis.com`) is enabled in the project. External locations using this
+credential must be `gs://` paths, and take precedence over the `gcs.*` server settings.
+
 ### List Credentials
 
 Here's how to list Credentials contained in a Unity Catalog instance.

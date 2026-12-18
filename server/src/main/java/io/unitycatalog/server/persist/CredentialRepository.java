@@ -1,10 +1,12 @@
 package io.unitycatalog.server.persist;
 
+import com.google.auth.oauth2.GoogleCredentials;
 import io.unitycatalog.server.exception.BaseException;
 import io.unitycatalog.server.exception.ErrorCode;
 import io.unitycatalog.server.model.CreateCredentialRequest;
 import io.unitycatalog.server.model.CredentialInfo;
 import io.unitycatalog.server.model.CredentialPurpose;
+import io.unitycatalog.server.model.GcpServiceAccountResponse;
 import io.unitycatalog.server.model.ListCredentialsResponse;
 import io.unitycatalog.server.model.UpdateCredentialRequest;
 import io.unitycatalog.server.persist.dao.CredentialDAO;
@@ -14,17 +16,21 @@ import io.unitycatalog.server.persist.secret.CredentialSecretStore;
 import io.unitycatalog.server.persist.utils.PagedListingHelper;
 import io.unitycatalog.server.persist.utils.RepositoryUtils;
 import io.unitycatalog.server.persist.utils.TransactionManager;
+import io.unitycatalog.server.utils.GcpApplicationDefaultCredentials;
 import io.unitycatalog.server.utils.IdentityUtils;
 import io.unitycatalog.server.utils.ServerProperties;
 import io.unitycatalog.server.utils.ValidationUtils;
+import java.io.IOException;
 import java.sql.Connection;
 import java.util.ArrayList;
 import java.util.Date;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Optional;
 import java.util.TreeMap;
 import java.util.UUID;
+import java.util.stream.Stream;
 import org.hibernate.Session;
 import org.hibernate.SessionFactory;
 import org.hibernate.query.Query;
@@ -41,6 +47,7 @@ public class CredentialRepository {
   private final SessionFactory sessionFactory;
   private final ServerProperties serverProperties;
   private final CredentialSecretStore secretStore;
+  private final GcpApplicationDefaultCredentials gcpDefaultCredentials;
   private static final PagedListingHelper<CredentialDAO> LISTING_HELPER =
       new PagedListingHelper<>(CredentialDAO.class);
 
@@ -50,7 +57,21 @@ public class CredentialRepository {
         repositories,
         sessionFactory,
         serverProperties,
-        CredentialSecretStore.from(serverProperties));
+        CredentialSecretStore.from(serverProperties),
+        GcpApplicationDefaultCredentials.DEFAULT);
+  }
+
+  public CredentialRepository(
+      Repositories repositories,
+      SessionFactory sessionFactory,
+      ServerProperties serverProperties,
+      GcpApplicationDefaultCredentials gcpDefaultCredentials) {
+    this(
+        repositories,
+        sessionFactory,
+        serverProperties,
+        CredentialSecretStore.from(serverProperties),
+        gcpDefaultCredentials);
   }
 
   /**
@@ -61,10 +82,30 @@ public class CredentialRepository {
       SessionFactory sessionFactory,
       ServerProperties serverProperties,
       CredentialSecretStore secretStore) {
+    this(
+        repositories,
+        sessionFactory,
+        serverProperties,
+        secretStore,
+        GcpApplicationDefaultCredentials.DEFAULT);
+  }
+
+  /**
+   * @param secretStore keeps the secret values of credentials
+   * @param gcpDefaultCredentials loads the server's GCP Application Default Credentials
+   */
+  CredentialRepository(
+      Repositories repositories,
+      SessionFactory sessionFactory,
+      ServerProperties serverProperties,
+      CredentialSecretStore secretStore,
+      GcpApplicationDefaultCredentials gcpDefaultCredentials) {
     this.repositories = repositories;
     this.sessionFactory = sessionFactory;
     this.serverProperties = serverProperties;
     this.secretStore = secretStore;
+    this.gcpDefaultCredentials =
+        Objects.requireNonNullElse(gcpDefaultCredentials, GcpApplicationDefaultCredentials.DEFAULT);
   }
 
   public CredentialInfo addCredential(CreateCredentialRequest createCredentialRequest) {
@@ -73,24 +114,65 @@ public class CredentialRepository {
         createCredentialRequest.getPurpose() != null, "purpose is required.");
     String callerId = IdentityUtils.findPrincipalEmailAddress();
     CredentialDAO dao = CredentialDAO.from(createCredentialRequest, callerId, secretStore);
+    boolean isGcpServiceAccount = dao.getCredentialType() == CredentialType.GCP_SERVICE_ACCOUNT;
+    // Validate server ADC and resolve its service account email before opening a DB transaction.
+    // Do not call IAM generateAccessToken here: administrators create the credential first to learn
+    // unity_catalog_service_account_email and claim service_account_email, then grant TokenCreator.
+    Optional<String> gcpMasterServiceAccountEmail =
+        isGcpServiceAccount ? checkAndResolveGcpMasterServiceAccountEmail() : Optional.empty();
     return TransactionManager.executeWithTransaction(
         sessionFactory,
         session -> {
+          if (isGcpServiceAccount) {
+            lockGcpServiceAccountEmails(session);
+          }
           if (getCredentialDAO(session, createCredentialRequest.getName()) != null) {
             throw new BaseException(
                 ErrorCode.STORAGE_CREDENTIAL_ALREADY_EXISTS,
                 "Storage credential already exists: " + createCredentialRequest.getName());
           }
+          if (isGcpServiceAccount) {
+            validateGcpServiceAccountEmailUnique(
+                session,
+                dao.getGcpServiceAccountResponse().getServiceAccountEmail(),
+                Optional.empty());
+          }
           session.persist(dao);
           repositories.getOwnershipRepository().initializeOwner(session, dao.getId(), callerId);
           LOGGER.info("Added storage credential: {}", dao.getName());
-          return dao.toCredentialInfo(getAwsS3MasterRoleArn());
+          return dao.toCredentialInfo(getAwsS3MasterRoleArn(), gcpMasterServiceAccountEmail);
         },
         "Failed to add storage credential",
-        /* readOnly= */ false);
+        /* readOnly= */ false,
+        isGcpServiceAccount
+            ? Optional.of(Connection.TRANSACTION_READ_COMMITTED)
+            : Optional.empty());
   }
 
   public CredentialInfo getCredential(String name) {
+    CredentialInfo info =
+        TransactionManager.executeWithTransaction(
+            sessionFactory,
+            session -> {
+              CredentialDAO dao = getCredentialDAO(session, name);
+              if (dao == null) {
+                throw new BaseException(
+                    ErrorCode.NOT_FOUND, "Storage credential not found: " + name);
+              }
+              LOGGER.info("Retrieved storage credential: {}", name);
+              return dao.toCredentialInfo(getAwsS3MasterRoleArn());
+            },
+            "Failed to get storage credential",
+            /* readOnly= */ true);
+    populateGcpMasterServiceAccountEmail(List.of(info));
+    return info;
+  }
+
+  /**
+   * Resolves a storage credential's UUID from the database without triggering external cloud
+   * metadata lookups (for example, authorization checks that only need the resource ID).
+   */
+  public String getCredentialId(String name) {
     return TransactionManager.executeWithTransaction(
         sessionFactory,
         session -> {
@@ -98,8 +180,7 @@ public class CredentialRepository {
           if (dao == null) {
             throw new BaseException(ErrorCode.NOT_FOUND, "Storage credential not found: " + name);
           }
-          LOGGER.info("Retrieved storage credential: {}", name);
-          return dao.toCredentialInfo(getAwsS3MasterRoleArn());
+          return dao.getId().toString();
         },
         "Failed to get storage credential",
         /* readOnly= */ true);
@@ -135,31 +216,36 @@ public class CredentialRepository {
       Optional<CredentialPurpose> purpose,
       Optional<Integer> maxResults,
       Optional<String> pageToken) {
-    return TransactionManager.executeWithTransaction(
-        sessionFactory,
-        session -> {
-          List<CredentialDAO> daoList =
-              LISTING_HELPER.listEntity(
-                  session,
-                  maxResults,
-                  pageToken,
-                  /* parentEntityId= */ null,
-                  purpose.map(
-                      p -> root -> session.getCriteriaBuilder().equal(root.get("purpose"), p)));
-          String nextPageToken = LISTING_HELPER.getNextPageToken(daoList, maxResults);
-          List<CredentialInfo> results = new ArrayList<>();
-          for (CredentialDAO dao : daoList) {
-            try {
-              results.add(dao.toCredentialInfo(getAwsS3MasterRoleArn()));
-            } catch (Exception e) {
-              // Skip credentials that can't be processed
-              LOGGER.error("Failed to process credential: {}", dao.getName(), e);
-            }
-          }
-          return new ListCredentialsResponse().credentials(results).nextPageToken(nextPageToken);
-        },
-        "Failed to list storage credentials",
-        /* readOnly= */ true);
+    ListCredentialsResponse response =
+        TransactionManager.executeWithTransaction(
+            sessionFactory,
+            session -> {
+              List<CredentialDAO> daoList =
+                  LISTING_HELPER.listEntity(
+                      session,
+                      maxResults,
+                      pageToken,
+                      /* parentEntityId= */ null,
+                      purpose.map(
+                          p -> root -> session.getCriteriaBuilder().equal(root.get("purpose"), p)));
+              String nextPageToken = LISTING_HELPER.getNextPageToken(daoList, maxResults);
+              List<CredentialInfo> results = new ArrayList<>();
+              for (CredentialDAO dao : daoList) {
+                try {
+                  results.add(dao.toCredentialInfo(getAwsS3MasterRoleArn()));
+                } catch (Exception e) {
+                  // Skip credentials that can't be processed
+                  LOGGER.error("Failed to process credential: {}", dao.getName(), e);
+                }
+              }
+              return new ListCredentialsResponse()
+                  .credentials(results)
+                  .nextPageToken(nextPageToken);
+            },
+            "Failed to list storage credentials",
+            /* readOnly= */ true);
+    populateGcpMasterServiceAccountEmail(response.getCredentials());
+    return response;
   }
 
   public CredentialInfo updateCredential(String name, UpdateCredentialRequest updateCredential) {
@@ -169,72 +255,116 @@ public class CredentialRepository {
   public CredentialInfo updateCredential(
       String name, UpdateCredentialRequest updateCredential, Runnable beforeCommit) {
     ValidationUtils.checkArgument(
-        updateCredential.getAwsIamRole() == null
-            || updateCredential.getS3CompatibleAccessKey() == null,
-        "Specify only one of aws_iam_role and s3_compatible_access_key.");
+        Stream.of(
+                    updateCredential.getAwsIamRole(),
+                    updateCredential.getS3CompatibleAccessKey(),
+                    updateCredential.getGcpServiceAccount())
+                .filter(Objects::nonNull)
+                .count()
+            <= 1,
+        "Specify at most one of aws_iam_role, s3_compatible_access_key and gcp_service_account.");
+    String normalizedGcpEmail =
+        updateCredential.getGcpServiceAccount() != null
+            ? CredentialDAO.normalizeAndValidateGcpServiceAccountEmail(
+                updateCredential.getGcpServiceAccount())
+            : null;
     String callerId = IdentityUtils.findPrincipalEmailAddress();
-    return TransactionManager.executeWithTransaction(
-        sessionFactory,
-        session -> {
-          CredentialDAO existingCredential = getCredentialDAOForUpdate(session, name);
-          if (existingCredential == null) {
-            throw new BaseException(ErrorCode.NOT_FOUND, "Storage credential not found: " + name);
-          }
+    CredentialInfo updated =
+        TransactionManager.executeWithTransaction(
+            sessionFactory,
+            session -> {
+              // Lock the metastore before the credential row to keep the same lock order as
+              // ExternalLocationRepository (metastore -> location -> credential).
+              if (normalizedGcpEmail != null) {
+                lockGcpServiceAccountEmails(session);
+              }
+              CredentialDAO existingCredential = getCredentialDAOForUpdate(session, name);
+              if (existingCredential == null) {
+                throw new BaseException(
+                    ErrorCode.NOT_FOUND, "Storage credential not found: " + name);
+              }
 
-          if (updateCredential.getOwner() != null) {
-            existingCredential.setOwner(
-                repositories
-                    .getOwnershipRepository()
-                    .updateOwner(
-                        session, existingCredential, updateCredential.getOwner(), beforeCommit));
-          }
+              if (updateCredential.getOwner() != null) {
+                existingCredential.setOwner(
+                    repositories
+                        .getOwnershipRepository()
+                        .updateOwner(
+                            session,
+                            existingCredential,
+                            updateCredential.getOwner(),
+                            beforeCommit));
+              }
 
-          // Update fields if provided
-          if (ValidationUtils.isRename(name, updateCredential.getNewName())) {
-            ValidationUtils.validateSqlObjectName(updateCredential.getNewName());
-            if (getCredentialDAO(session, updateCredential.getNewName()) != null) {
-              throw new BaseException(
-                  ErrorCode.STORAGE_CREDENTIAL_ALREADY_EXISTS,
-                  "Storage credential already exists: " + updateCredential.getNewName());
-            }
-            existingCredential.setName(updateCredential.getNewName());
-          }
-          // A gcp_service_account_key credential reaches only gs:// paths, so it cannot become
-          // another type; the update API has no field to change its key.
-          ValidationUtils.checkArgument(
-              existingCredential.getCredentialType()
-                      != CredentialDAO.CredentialType.GCP_SERVICE_ACCOUNT_KEY
-                  || (updateCredential.getAwsIamRole() == null
-                      && updateCredential.getS3CompatibleAccessKey() == null),
-              "Storage credential '%s' is a gcp_service_account_key credential, so aws_iam_role and"
-                  + " s3_compatible_access_key cannot be set on it.",
-              name);
-          // Every part of a credential can change while external locations use it, but not its
-          // type: an s3_compatible_access_key credential's locations carry the storage's endpoint,
-          // and other credentials' locations must not.
-          if (updateCredential.getAwsIamRole() != null) {
-            validateTypeKeptWhileUsed(session, existingCredential, CredentialType.AWS_IAM_ROLE);
-            existingCredential.setAwsIamRole(updateCredential.getAwsIamRole());
-          } else if (updateCredential.getS3CompatibleAccessKey() != null) {
-            validateTypeKeptWhileUsed(session, existingCredential, CredentialType.S3_COMPATIBLE);
-            existingCredential.setS3CompatibleAccessKey(
-                updateCredential.getS3CompatibleAccessKey(), secretStore);
-          }
-          if (updateCredential.getComment() != null) {
-            existingCredential.setComment(updateCredential.getComment());
-          }
-          existingCredential.setUpdatedAt(new Date());
-          existingCredential.setUpdatedBy(callerId);
+              // Update fields if provided
+              if (ValidationUtils.isRename(name, updateCredential.getNewName())) {
+                ValidationUtils.validateSqlObjectName(updateCredential.getNewName());
+                if (getCredentialDAO(session, updateCredential.getNewName()) != null) {
+                  throw new BaseException(
+                      ErrorCode.STORAGE_CREDENTIAL_ALREADY_EXISTS,
+                      "Storage credential already exists: " + updateCredential.getNewName());
+                }
+                existingCredential.setName(updateCredential.getNewName());
+              }
+              // A gcp_service_account_key credential reaches only gs:// paths, so it cannot become
+              // another type; the update API has no field to change its key.
+              ValidationUtils.checkArgument(
+                  existingCredential.getCredentialType() != CredentialType.GCP_SERVICE_ACCOUNT_KEY
+                      || (updateCredential.getAwsIamRole() == null
+                          && updateCredential.getS3CompatibleAccessKey() == null
+                          && updateCredential.getGcpServiceAccount() == null),
+                  "Storage credential '%s' is a gcp_service_account_key credential, so"
+                      + " aws_iam_role, s3_compatible_access_key and gcp_service_account cannot be"
+                      + " set on it.",
+                  name);
+              // A gcp_service_account credential reaches only gs:// paths, so it cannot become
+              // another type, and another credential type cannot become gcp_service_account.
+              ValidationUtils.checkArgument(
+                  existingCredential.getCredentialType() != CredentialType.GCP_SERVICE_ACCOUNT
+                      || (updateCredential.getAwsIamRole() == null
+                          && updateCredential.getS3CompatibleAccessKey() == null),
+                  "Storage credential '%s' is a gcp_service_account credential, so aws_iam_role and"
+                      + " s3_compatible_access_key cannot be set on it.",
+                  name);
+              ValidationUtils.checkArgument(
+                  updateCredential.getGcpServiceAccount() == null
+                      || existingCredential.getCredentialType()
+                          == CredentialType.GCP_SERVICE_ACCOUNT,
+                  "Storage credential '%s' is not a gcp_service_account credential, so"
+                      + " gcp_service_account cannot be set on it.",
+                  name);
+              // Every part of a credential can change while external locations use it, but not its
+              // type: an s3_compatible_access_key credential's locations carry the storage's
+              // endpoint, and other credentials' locations must not.
+              if (updateCredential.getAwsIamRole() != null) {
+                validateTypeKeptWhileUsed(session, existingCredential, CredentialType.AWS_IAM_ROLE);
+                existingCredential.setAwsIamRole(updateCredential.getAwsIamRole());
+              } else if (updateCredential.getS3CompatibleAccessKey() != null) {
+                validateTypeKeptWhileUsed(
+                    session, existingCredential, CredentialType.S3_COMPATIBLE);
+                existingCredential.setS3CompatibleAccessKey(
+                    updateCredential.getS3CompatibleAccessKey(), secretStore);
+              } else if (updateCredential.getGcpServiceAccount() != null) {
+                validateGcpServiceAccountEmailUnique(
+                    session, normalizedGcpEmail, Optional.of(existingCredential.getId()));
+                existingCredential.setGcpServiceAccount(updateCredential.getGcpServiceAccount());
+              }
+              if (updateCredential.getComment() != null) {
+                existingCredential.setComment(updateCredential.getComment());
+              }
+              existingCredential.setUpdatedAt(new Date());
+              existingCredential.setUpdatedBy(callerId);
 
-          session.merge(existingCredential);
-          LOGGER.info("Updated storage credential: {}", name);
-          return existingCredential.toCredentialInfo(getAwsS3MasterRoleArn());
-        },
-        "Failed to update storage credential",
-        /* readOnly= */ false,
-        // Reads after the row lock see what was committed while it waited (see
-        // RepositoryUtils#getForUpdateByName).
-        Optional.of(Connection.TRANSACTION_READ_COMMITTED));
+              session.merge(existingCredential);
+              LOGGER.info("Updated storage credential: {}", name);
+              return existingCredential.toCredentialInfo(getAwsS3MasterRoleArn());
+            },
+            "Failed to update storage credential",
+            /* readOnly= */ false,
+            // Reads after the row lock see what was committed while it waited (see
+            // RepositoryUtils#getForUpdateByName).
+            Optional.of(Connection.TRANSACTION_READ_COMMITTED));
+    populateGcpMasterServiceAccountEmail(List.of(updated));
+    return updated;
   }
 
   public UUID deleteCredential(String name, boolean force) {
@@ -425,5 +555,139 @@ public class CredentialRepository {
 
   private Optional<String> getAwsS3MasterRoleArn() {
     return Optional.ofNullable(serverProperties.get(ServerProperties.Property.AWS_MASTER_ROLE_ARN));
+  }
+
+  /**
+   * Locks the metastore row until the transaction ends so concurrent {@code gcp_service_account}
+   * creates and email updates serialize their uniqueness checks and see committed rows.
+   */
+  private void lockGcpServiceAccountEmails(Session session) {
+    if (repositories.getMetastoreRepository().getMetastoreDAOForUpdate(session) == null) {
+      throw new BaseException(
+          ErrorCode.INTERNAL,
+          "No metastore found. Please check if the server is initialized properly.");
+    }
+  }
+
+  /**
+   * Enforces that at most one {@code gcp_service_account} credential in the metastore references
+   * {@code normalizedEmail}. Only {@code gcp_service_account} rows are checked so administrators
+   * can migrate an existing {@code gcp_service_account_key} credential to {@code
+   * gcp_service_account} for the same service account before deleting the key credential.
+   */
+  private static void validateGcpServiceAccountEmailUnique(
+      Session session, String normalizedEmail, Optional<UUID> excludeCredentialId) {
+    List<CredentialDAO> existing =
+        session
+            .createQuery("FROM CredentialDAO WHERE credentialType = :type", CredentialDAO.class)
+            .setParameter("type", CredentialType.GCP_SERVICE_ACCOUNT)
+            .list();
+    for (CredentialDAO dao : existing) {
+      if (excludeCredentialId.isPresent() && excludeCredentialId.get().equals(dao.getId())) {
+        continue;
+      }
+      String storedEmail = dao.getGcpServiceAccountResponse().getServiceAccountEmail();
+      if (storedEmail != null && storedEmail.equalsIgnoreCase(normalizedEmail)) {
+        // Leave the other credential's name out: creating or updating a credential does not grant
+        // reading other credentials.
+        throw new BaseException(
+            ErrorCode.ALREADY_EXISTS,
+            String.format(
+                "A gcp_service_account credential with service_account_email '%s' already exists.",
+                normalizedEmail));
+      }
+    }
+  }
+
+  /**
+   * Checks that the server has usable Google Cloud Application Default Credentials and resolves its
+   * service account email if available. Called outside any database transaction during credential
+   * creation so credential discovery or metadata calls never hold a DB connection.
+   */
+  private Optional<String> checkAndResolveGcpMasterServiceAccountEmail() {
+    GoogleCredentials defaultCredentials;
+    try {
+      defaultCredentials = gcpDefaultCredentials.load();
+    } catch (IOException | RuntimeException e) {
+      LOGGER.warn(
+          "Cannot create gcp_service_account credential: Google Cloud Application Default"
+              + " Credentials are not available.",
+          e);
+      throw new BaseException(
+          ErrorCode.FAILED_PRECONDITION,
+          "Cannot create gcp_service_account credential: the server has no usable Google Cloud"
+              + " Application Default Credentials. Configure Application Default Credentials on"
+              + " the server (for example, GKE Workload Identity or a Compute Engine service"
+              + " account).",
+          e);
+    }
+    try {
+      return GcpApplicationDefaultCredentials.serviceAccountEmail(defaultCredentials);
+    } catch (RuntimeException e) {
+      if (isPermanentMetadataIdentityFailure(e)) {
+        LOGGER.warn(
+            "Cannot create gcp_service_account credential: Compute Engine metadata server rejected"
+                + " or returned no service account.",
+            e);
+        throw new BaseException(
+            ErrorCode.FAILED_PRECONDITION,
+            "Cannot create gcp_service_account credential: the server's Compute Engine instance has"
+                + " no usable service account. Configure a service account on the server.",
+            e);
+      }
+      LOGGER.warn(
+          "Cannot create gcp_service_account credential: failed to resolve server service account"
+              + " email.",
+          e);
+      throw new BaseException(
+          ErrorCode.UNAVAILABLE,
+          "Could not verify the server's Google Cloud identity. Try again.",
+          e);
+    }
+  }
+
+  private static boolean isPermanentMetadataIdentityFailure(Throwable failure) {
+    Throwable cause = failure;
+    for (int depth = 0; cause != null && depth < 10; depth++, cause = cause.getCause()) {
+      String message = cause.getMessage();
+      if (message != null
+          && (message.contains("Error code 404 trying to get service accounts")
+              || message.contains("Error code 401 trying to get service accounts")
+              || message.contains("Error code 403 trying to get service accounts"))) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  /**
+   * Populates {@code unity_catalog_service_account_email} on any {@code gcp_service_account}
+   * responses, making at most one Application Default Credentials lookup outside any database
+   * transaction. If ADC is unavailable during reads or updates, logs a warning and leaves the email
+   * unset so existing credentials stay readable and manageable.
+   */
+  private void populateGcpMasterServiceAccountEmail(List<CredentialInfo> credentials) {
+    List<GcpServiceAccountResponse> gcpServiceAccounts =
+        credentials.stream()
+            .map(CredentialInfo::getGcpServiceAccount)
+            .filter(Objects::nonNull)
+            .toList();
+    if (gcpServiceAccounts.isEmpty()) {
+      return;
+    }
+    try {
+      GoogleCredentials defaultCredentials = gcpDefaultCredentials.load();
+      GcpApplicationDefaultCredentials.serviceAccountEmail(defaultCredentials)
+          .ifPresent(
+              email ->
+                  gcpServiceAccounts.forEach(
+                      response -> response.setUnityCatalogServiceAccountEmail(email)));
+    } catch (IOException | RuntimeException e) {
+      LOGGER.warn(
+          "Could not resolve Google Cloud service account email from Application Default"
+              + " Credentials; returning gcp_service_account without"
+              + " unity_catalog_service_account_email.",
+          e);
+    }
   }
 }

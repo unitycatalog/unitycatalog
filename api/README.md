@@ -113,6 +113,8 @@ All URIs are relative to *http://localhost:8080/api/2.1/unity-catalog*
  - [GcpOauthToken](./Models/GcpOauthToken.md)
  - [GcpServiceAccountKeyRequest](./Models/GcpServiceAccountKeyRequest.md)
  - [GcpServiceAccountKeyResponse](./Models/GcpServiceAccountKeyResponse.md)
+ - [GcpServiceAccountRequest](./Models/GcpServiceAccountRequest.md)
+ - [GcpServiceAccountResponse](./Models/GcpServiceAccountResponse.md)
  - [GenerateTemporaryModelVersionCredential](./Models/GenerateTemporaryModelVersionCredential.md)
  - [GenerateTemporaryPathCredential](./Models/GenerateTemporaryPathCredential.md)
  - [GenerateTemporaryTableCredential](./Models/GenerateTemporaryTableCredential.md)
