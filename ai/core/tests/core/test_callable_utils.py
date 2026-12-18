@@ -1374,7 +1374,7 @@ def test_function_with_invalid_list_type():
     with pytest.raises(
         ValueError,
         match=re.escape(
-            "Error in parameter 'a': List type requires a specific element type. Please define the internal type for the list, e.g., List[int]. Original error: Unsupported Python type: typing.Any is not allowed. Please specify a concrete type."
+            "Error in parameter 'a': type typing.List[typing.Any] is not supported. Original error: Unsupported Python type: typing.Any is not allowed. Please specify a concrete type."
         ),
     ):
         generate_sql_function_body(func_with_invalid_list, "test_catalog", "test_schema")
@@ -1396,7 +1396,7 @@ def test_function_with_invalid_map_type():
     with pytest.raises(
         ValueError,
         match=re.escape(
-            "Error in parameter 'a': Dict type requires both key and value types. Please define the internal types for the dict, e.g., Dict[str, int]. Original error: Unsupported Python type: typing.Any is not allowed. Please specify a concrete type."
+            "Error in parameter 'a': type typing.Dict[str, typing.Any] is not supported. Original error: Unsupported Python type: typing.Any is not allowed. Please specify a concrete type."
         ),
     ):
         generate_sql_function_body(func_with_invalid_map, "test_catalog", "test_schema")
@@ -1456,7 +1456,7 @@ def test_function_with_plain_list_type():
     with pytest.raises(
         ValueError,
         match=re.escape(
-            "Error in parameter 'a': List type requires a specific element type. Please define the internal type for the list, e.g., List[int]. Original error: Unsupported Python type: typing.List or typing.Tuple requires an element type."
+            "Error in parameter 'a': type typing.List is not supported. Original error: Unsupported Python type: typing.List or typing.Tuple requires an element type."
         ),
     ):
         generate_sql_function_body(func_with_plain_list_type, "test_catalog", "test_schema")
@@ -1478,7 +1478,7 @@ def test_function_with_plain_dict_type():
     with pytest.raises(
         ValueError,
         match=re.escape(
-            "Dict type requires both key and value types. Please define the internal types for the dict, e.g., Dict[str, int]. Original error: Unsupported Python type: typing.Dict requires key and value types."
+            "Error in parameter 'a': type typing.Dict is not supported. Original error: Unsupported Python type: typing.Dict requires key and value types."
         ),
     ):
         generate_sql_function_body(func_with_plain_dict_type, "test_catalog", "test_schema")
@@ -2344,8 +2344,8 @@ def test_parameter_with_mixed_tuple_type_names_the_supported_form():
     with pytest.raises(
         ValueError,
         match=re.escape(
-            "Tuple type requires a single element type. Please define the element "
-            "type for the tuple, e.g., Tuple[int, ...]."
+            "Expected List[T], Tuple[T] or Tuple[T, ...]; multi-element tuple annotations "
+            "are not supported."
         ),
     ):
         generate_sql_function_body(func_with_mixed_tuple, "test_catalog", "test_schema")
@@ -2373,6 +2373,36 @@ def test_map_key_that_can_be_none_is_rejected():
     for func in (func_with_optional_key, func_with_union_key):
         with pytest.raises(ValueError, match="MAP keys cannot be NULL"):
             generate_sql_function_body(func, "test_catalog", "test_schema")
+
+
+@pytest.mark.parametrize(
+    "hint, cause",
+    [
+        (List[Union[int, str]], "Unsupported Python type: typing.Union[int, str]"),
+        (List[Union[int, str, None]], "Unsupported Python type: typing.Union[int, str, NoneType]"),
+        (Dict[str, Union[int, str]], "Unsupported Python type: typing.Union[int, str]"),
+        (Tuple[Dict[Optional[str], int], ...], "MAP keys cannot be NULL"),
+        (List[Tuple[int, str]], "multi-element tuple annotations are not supported"),
+    ],
+)
+def test_nested_type_error_names_the_inner_cause(hint, cause):
+    def func(a) -> int:
+        """
+        Function with a nested type that has no SQL type.
+
+        Args:
+            a: The parameter.
+        """
+        return 0
+
+    func.__annotations__["a"] = hint
+    with pytest.raises(
+        ValueError,
+        match=re.escape(f"Error in parameter 'a': type {hint} is not supported. Original error: ")
+        + ".*"
+        + re.escape(cause),
+    ):
+        generate_sql_function_body(func, "test_catalog", "test_schema")
 
 
 def test_map_with_nullable_value_and_nested_optional_elements():
