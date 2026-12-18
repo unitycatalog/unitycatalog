@@ -212,7 +212,7 @@ public class DeltaKernelUtilsTest {
 
   @Test
   public void testReadDeltaTableShowsNullValues(@TempDir Path tempDir) throws IOException {
-    String tablePath = tempDir.resolve("nested").toUri().toString();
+    String tablePath = tempDir.resolve("nulls").toUri().toString();
     Engine engine = DeltaKernelUtils.getEngine(URI.create(tablePath), null);
     ArrayType arrayType = new ArrayType(StringType.STRING, true);
     MapType mapType = new MapType(StringType.STRING, IntegerType.INTEGER, true);
