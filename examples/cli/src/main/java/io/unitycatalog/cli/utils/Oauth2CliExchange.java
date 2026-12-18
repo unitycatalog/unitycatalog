@@ -17,6 +17,7 @@ import io.unitycatalog.control.model.OAuthAccessTokenForm;
 import io.unitycatalog.control.model.OAuthAuthorizationForm;
 import io.unitycatalog.control.model.OAuthAuthorizationInfo;
 import io.unitycatalog.control.model.ResponseType;
+import java.awt.AWTError;
 import java.awt.Desktop;
 import java.io.BufferedOutputStream;
 import java.io.IOException;
@@ -194,17 +195,44 @@ public class Oauth2CliExchange {
     }
   }
 
+  /** Opens a uri in a browser, and returns false if it can't. */
+  interface UriBrowser {
+    boolean browse(URI uri) throws IOException;
+  }
+
+  /** Opens the uri with the desktop API, and returns false if that is not supported. */
+  private static boolean browseWithDesktop(URI uri) throws IOException {
+    if (Desktop.isDesktopSupported() && Desktop.getDesktop().isSupported(Desktop.Action.BROWSE)) {
+      Desktop.getDesktop().browse(uri);
+      return true;
+    }
+    return false;
+  }
+
   /** Opens the url in the default browser, and returns whether that worked. */
   private static boolean openInBrowser(String url) {
-    if (Desktop.isDesktopSupported() && Desktop.getDesktop().isSupported(Desktop.Action.BROWSE)) {
-      try {
-        Desktop.getDesktop().browse(URI.create(url));
+    return openInBrowser(
+        url,
+        Oauth2CliExchange::browseWithDesktop,
+        Oauth2CliExchange::launch,
+        System.getProperty("os.name"));
+  }
+
+  /**
+   * Opens the url with desktop, and falls back to the launcher of the operating system osName when
+   * desktop can't open it. That includes a desktop that throws, for example an AWTError when
+   * DISPLAY is set but unreachable, and a url that is not a valid URI.
+   */
+  static boolean openInBrowser(
+      String url, UriBrowser desktop, Predicate<List<String>> launcher, String osName) {
+    try {
+      if (desktop.browse(URI.create(url))) {
         return true;
-      } catch (IOException e) {
-        // Fall back to the launcher of the operating system.
       }
+    } catch (IOException | RuntimeException | AWTError e) {
+      // Fall back to the launcher of the operating system.
     }
-    return launch(browserCommand(System.getProperty("os.name"), url));
+    return launcher.test(browserCommand(osName, url));
   }
 
   /** The command that opens the url in the default browser on the operating system osName. */
@@ -281,8 +309,9 @@ public class Oauth2CliExchange {
       // The identity provider sends an error instead of a code when the login fails (RFC 6749,
       // section 4.1.2.1), for example when the user denies access. The future is completed even if
       // the response can't be written, so the login never waits for a callback that already came.
+      // An empty error is treated like a missing one, as an empty code is below.
       List<String> errors = parameters.get("error");
-      if (errors != null) {
+      if (errors != null && !errors.get(0).isEmpty()) {
         List<String> descriptions = parameters.get("error_description");
         String detail = descriptions == null ? "" : " (" + descriptions.get(0) + ")";
         try {

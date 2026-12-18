@@ -2,8 +2,10 @@ package io.unitycatalog.cli.utils;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.assertj.core.api.Assertions.fail;
 
 import com.sun.net.httpserver.HttpServer;
+import java.awt.AWTError;
 import java.io.BufferedReader;
 import java.io.IOException;
 import java.io.InputStreamReader;
@@ -17,6 +19,7 @@ import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
@@ -24,17 +27,23 @@ import java.util.Properties;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.stream.Collectors;
+import java.util.stream.Stream;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.CsvSource;
+import org.junit.jupiter.params.provider.MethodSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
 public class Oauth2CliExchangeTest {
 
   private static final String URL = "https://idp.example.com/authorize?a=1&b=2";
   private static final String STATE = "0123456789abcdef";
+  // What the desktop API throws on Linux when DISPLAY is set but the display can't be reached.
+  private static final AWTError UNREACHABLE_DISPLAY =
+      new AWTError("Can't connect to X11 window server");
 
   private final HttpClient httpClient = HttpClient.newHttpClient();
   private Oauth2CliExchange.AuthCallbackHandler handler;
@@ -92,7 +101,14 @@ public class Oauth2CliExchangeTest {
   }
 
   @ParameterizedTest
-  @ValueSource(strings = {"?state=" + STATE, "?other=1&state=" + STATE, "?code&state=" + STATE})
+  @ValueSource(
+      strings = {
+        "?state=" + STATE,
+        "?other=1&state=" + STATE,
+        "?code&state=" + STATE,
+        "?error=&state=" + STATE,
+        "?error&state=" + STATE
+      })
   public void keepsWaitingOnARequestWithoutACode(String query) throws Exception {
     assertThat(callback(query).statusCode()).isEqualTo(400);
     assertThat(handler.value().isDone()).isFalse();
@@ -107,6 +123,68 @@ public class Oauth2CliExchangeTest {
     List<String> command = Oauth2CliExchange.browserCommand(osName, URL);
     assertThat(command.get(0)).isEqualTo(launcher);
     assertThat(command.get(command.size() - 1)).isEqualTo(URL);
+  }
+
+  @Test
+  public void opensTheUrlWithTheDesktopWithoutTheLauncher() {
+    List<URI> browsed = new ArrayList<>();
+    boolean opened =
+        Oauth2CliExchange.openInBrowser(
+            URL,
+            uri -> browsed.add(uri),
+            command -> fail("The launcher should not run: " + command),
+            "Linux");
+    assertThat(opened).isTrue();
+    assertThat(browsed).containsExactly(URI.create(URL));
+  }
+
+  private static Stream<Arguments> desktopsThatCannotOpenTheUrl() {
+    Oauth2CliExchange.UriBrowser unsupported = uri -> false;
+    Oauth2CliExchange.UriBrowser browseFails =
+        uri -> {
+          throw new IOException("No browser");
+        };
+    Oauth2CliExchange.UriBrowser unreachableDisplay =
+        uri -> {
+          throw UNREACHABLE_DISPLAY;
+        };
+    Oauth2CliExchange.UriBrowser unchecked =
+        uri -> {
+          throw new UnsupportedOperationException("BROWSE is not supported");
+        };
+    return Stream.of(
+        Arguments.of("unsupported", unsupported, URL),
+        Arguments.of("IOException", browseFails, URL),
+        Arguments.of("AWTError", unreachableDisplay, URL),
+        Arguments.of("RuntimeException", unchecked, URL),
+        // URI.create throws IllegalArgumentException before the desktop is asked.
+        Arguments.of(
+            "invalid URI",
+            (Oauth2CliExchange.UriBrowser) uri -> fail("The desktop should not be asked"),
+            "https://idp.example.com/authorize?scope=openid profile"));
+  }
+
+  @ParameterizedTest(name = "{0}")
+  @MethodSource("desktopsThatCannotOpenTheUrl")
+  public void fallsBackToTheLauncherWhenTheDesktopCannotOpenTheUrl(
+      String name, Oauth2CliExchange.UriBrowser desktop, String url) {
+    List<List<String>> launched = new ArrayList<>();
+    boolean opened = Oauth2CliExchange.openInBrowser(url, desktop, launched::add, "Linux");
+    assertThat(opened).isTrue();
+    assertThat(launched).containsExactly(List.of("xdg-open", url));
+  }
+
+  @Test
+  public void reportsWhenNeitherTheDesktopNorTheLauncherCanOpenTheUrl() {
+    assertThat(
+            Oauth2CliExchange.openInBrowser(
+                URL,
+                uri -> {
+                  throw UNREACHABLE_DISPLAY;
+                },
+                command -> false,
+                "Linux"))
+        .isFalse();
   }
 
   @Test
