@@ -4,6 +4,7 @@ import com.fasterxml.jackson.core.JsonFactory;
 import com.fasterxml.jackson.core.JsonGenerator;
 import com.fasterxml.jackson.core.JsonParser;
 import com.fasterxml.jackson.core.JsonToken;
+import com.fasterxml.jackson.core.StreamReadConstraints;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.dataformat.yaml.YAMLFactory;
@@ -75,7 +76,16 @@ public final class NameFrontDoor implements DecoratingHttpServiceFunction {
   private static final String ARRAY = "[]";
   private static final List<String> SPECS = List.of("api/all.yaml", "api/delta.yaml");
   private static final Set<String> METHODS_WITH_BODY = Set.of("POST", "PUT", "PATCH");
-  private static final JsonFactory JSON = new JsonFactory();
+  // The handlers' mappers read the body as characters, and this parser reads its bytes. Jackson
+  // counts a property name's length in what it reads, so a name the mappers accept could be too
+  // long here, and its body would not be lowercased: a character is at most three UTF-8 bytes.
+  private static final JsonFactory JSON =
+      JsonFactory.builder()
+          .streamReadConstraints(
+              StreamReadConstraints.builder()
+                  .maxNameLength(3 * StreamReadConstraints.DEFAULT_MAX_NAME_LEN)
+                  .build())
+          .build();
 
   // The Iceberg REST routes: which parameters and body fields hold names.
   private static final Set<String> ICEBERG_PATH_PARAMS =

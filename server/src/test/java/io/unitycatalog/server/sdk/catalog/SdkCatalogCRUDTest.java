@@ -71,8 +71,15 @@ public class SdkCatalogCRUDTest extends BaseCatalogCRUDTest {
   @Test
   public void testNamesAreLowercasedWhateverTheBodyLooksLike() throws Exception {
     WebClient client = WebClient.of(serverConfig.getServerUrl());
-    // The mapper binds the first value and ignores what follows it; a number is read as text.
-    for (String body : List.of("{\"name\":\"Foo1\"} ]", "{\"name\":\"Foo2\"}x", "{\"name\":1E5}")) {
+    // The mapper binds the first value and ignores what follows it; a number is read as text. A
+    // property name of 30,000 two-byte characters is under the mapper's length limit, which counts
+    // characters, though it is 60,000 bytes.
+    for (String body :
+        List.of(
+            "{\"name\":\"Foo1\"} ]",
+            "{\"name\":\"Foo2\"}x",
+            "{\"name\":1E5}",
+            "{\"" + "é".repeat(30_000) + "\":1,\"name\":\"Foo3\"}")) {
       assertThat(
               post(client, "application/json", body.getBytes(StandardCharsets.UTF_8))
                   .status()
@@ -82,7 +89,7 @@ public class SdkCatalogCRUDTest extends BaseCatalogCRUDTest {
     }
     assertThat(catalogOperations.listCatalogs(Optional.empty()))
         .extracting(CatalogInfo::getName)
-        .containsExactlyInAnyOrder("foo1", "foo2", "1e5");
+        .containsExactlyInAnyOrder("foo1", "foo2", "1e5", "foo3");
 
     // JSON that is not UTF-8 is refused, as the mapper decodes it by the charset it declares.
     AggregatedHttpResponse utf16 =
@@ -93,7 +100,7 @@ public class SdkCatalogCRUDTest extends BaseCatalogCRUDTest {
     assertThat(utf16.status().code()).isEqualTo(400);
     assertThat(new ObjectMapper().readTree(utf16.contentUtf8()).get("error_code").asText())
         .isEqualTo("INVALID_ARGUMENT");
-    assertThat(catalogOperations.listCatalogs(Optional.empty())).hasSize(3);
+    assertThat(catalogOperations.listCatalogs(Optional.empty())).hasSize(4);
 
     // Invalid UTF-8 before the name is refused: the mapper would replace it and bind the name.
     String key = "{\"comment\":\"";
@@ -109,7 +116,7 @@ public class SdkCatalogCRUDTest extends BaseCatalogCRUDTest {
       assertThat(new ObjectMapper().readTree(malformed.contentUtf8()).get("error_code").asText())
           .isEqualTo("INVALID_ARGUMENT");
     }
-    assertThat(catalogOperations.listCatalogs(Optional.empty())).hasSize(3);
+    assertThat(catalogOperations.listCatalogs(Optional.empty())).hasSize(4);
   }
 
   private static byte[] malformed(String before, byte[] bad, String after) {
