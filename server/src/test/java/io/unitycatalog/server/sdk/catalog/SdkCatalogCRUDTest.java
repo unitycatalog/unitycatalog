@@ -20,6 +20,7 @@ import io.unitycatalog.server.testdatabase.TestDatabase;
 import io.unitycatalog.server.utils.TestUtils;
 import java.io.ByteArrayOutputStream;
 import java.nio.charset.StandardCharsets;
+import java.util.Date;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -117,6 +118,31 @@ public class SdkCatalogCRUDTest extends BaseCatalogCRUDTest {
           .isEqualTo("INVALID_ARGUMENT");
     }
     assertThat(catalogOperations.listCatalogs(Optional.empty())).hasSize(4);
+
+    // A non-ASCII catalog name, which 0.1.0 allowed, lower-cased by its schema step, is found by
+    // an escaped upper-case name in a body that declares an ASCII charset.
+    testDatabase
+        .sessionFactory()
+        .inTransaction(
+            session ->
+                session.persist(
+                    CatalogInfoDAO.builder()
+                        .id(UUID.randomUUID())
+                        .name("café")
+                        .createdAt(new Date())
+                        .build()));
+    for (String charset : List.of("us-ascii", "iso-8859-1")) {
+      String body = "{\"name\":\"s_" + charset.charAt(0) + "\",\"catalog_name\":\"CAF\\u00C9\"}";
+      AggregatedHttpResponse created =
+          post(
+              client,
+              "/api/2.1/unity-catalog/schemas",
+              "application/json; charset=" + charset,
+              body.getBytes(StandardCharsets.US_ASCII));
+      assertThat(created.status().code()).as(charset + " " + created.contentUtf8()).isEqualTo(200);
+      assertThat(new ObjectMapper().readTree(created.contentUtf8()).get("catalog_name").asText())
+          .isEqualTo("café");
+    }
   }
 
   private static byte[] malformed(String before, byte[] bad, String after) {
@@ -128,14 +154,15 @@ public class SdkCatalogCRUDTest extends BaseCatalogCRUDTest {
   }
 
   private static AggregatedHttpResponse post(WebClient client, String contentType, byte[] body) {
+    return post(client, "/api/2.1/unity-catalog/catalogs", contentType, body);
+  }
+
+  private static AggregatedHttpResponse post(
+      WebClient client, String path, String contentType, byte[] body) {
     return client
         .blocking()
         .execute(
-            RequestHeaders.of(
-                HttpMethod.POST,
-                "/api/2.1/unity-catalog/catalogs",
-                HttpHeaderNames.CONTENT_TYPE,
-                contentType),
+            RequestHeaders.of(HttpMethod.POST, path, HttpHeaderNames.CONTENT_TYPE, contentType),
             body);
   }
 }

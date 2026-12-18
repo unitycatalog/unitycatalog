@@ -3,7 +3,9 @@ package io.unitycatalog.server;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
+import com.linecorp.armeria.client.HttpPreference;
 import com.linecorp.armeria.client.RequestOptions;
+import com.linecorp.armeria.client.SessionProtocolNegotiationCache;
 import com.linecorp.armeria.client.WebClient;
 import com.linecorp.armeria.common.AggregatedHttpResponse;
 import com.linecorp.armeria.common.HttpMethod;
@@ -24,6 +26,7 @@ import io.unitycatalog.server.exception.ErrorCode;
 import io.unitycatalog.server.service.UnityCatalogRestService;
 import io.unitycatalog.server.utils.ServerProperties;
 import io.unitycatalog.server.utils.ServerProperties.Property;
+import java.net.InetSocketAddress;
 import java.net.ServerSocket;
 import java.time.Duration;
 import java.util.Properties;
@@ -371,9 +374,18 @@ class EventLoopStallTest {
   }
 
   // The API surface is a port-based virtual host, which needs a concrete port rather than 0.
+  // Armeria remembers, for the whole JVM, each address that failed HTTP/2 negotiation and fails
+  // an h2c request to it without connecting. An HTTP/1-only server of an earlier test, such as
+  // JwksOperationsTest's issuer, may have had the port the OS hands out now, so skip those.
   private static int findAvailablePort() throws Exception {
-    try (ServerSocket socket = new ServerSocket(0)) {
-      return socket.getLocalPort();
+    while (true) {
+      try (ServerSocket socket = new ServerSocket(0)) {
+        int port = socket.getLocalPort();
+        if (!SessionProtocolNegotiationCache.isUnsupported(
+            new InetSocketAddress("127.0.0.1", port), HttpPreference.HTTP2_REQUIRED)) {
+          return port;
+        }
+      }
     }
   }
 

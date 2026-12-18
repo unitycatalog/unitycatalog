@@ -9,12 +9,15 @@ import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.dataformat.yaml.YAMLFactory;
 import com.google.common.base.Utf8;
+import com.linecorp.armeria.common.AggregatedHttpRequest;
 import com.linecorp.armeria.common.HttpData;
 import com.linecorp.armeria.common.HttpRequest;
 import com.linecorp.armeria.common.HttpResponse;
 import com.linecorp.armeria.common.MediaType;
 import com.linecorp.armeria.common.QueryParams;
 import com.linecorp.armeria.common.QueryParamsBuilder;
+import com.linecorp.armeria.common.RequestHeaders;
+import com.linecorp.armeria.common.RequestHeadersBuilder;
 import com.linecorp.armeria.common.util.Exceptions;
 import com.linecorp.armeria.common.util.SafeCloseable;
 import com.linecorp.armeria.server.DecoratingHttpServiceFunction;
@@ -358,16 +361,27 @@ public final class NameFrontDoor implements DecoratingHttpServiceFunction {
                       lowered == body
                           ? HttpRequest.of(aggregated.headers(), HttpData.wrap(body))
                           : HttpRequest.of(
-                              aggregated.headers().toBuilder()
-                                  .contentLength(lowered.length)
-                                  .build(),
-                              HttpData.wrap(lowered));
+                              rewrittenHeaders(aggregated, lowered.length), HttpData.wrap(lowered));
                   try (SafeCloseable ignored = passed.push()) {
                     return delegate.serve(passed, rewritten);
                   } catch (Exception e) {
                     return Exceptions.throwUnsafely(e);
                   }
                 }));
+  }
+
+  /**
+   * The headers of a rewritten body. The rewrite writes UTF-8, so a declared US-ASCII or ISO-8859-1
+   * charset (which {@link #isUtf8Json} lets through for an ASCII body) becomes UTF-8: a lowercased
+   * escape such as {@code \u00C9} is written as its UTF-8 bytes.
+   */
+  private static RequestHeaders rewrittenHeaders(AggregatedHttpRequest aggregated, int length) {
+    RequestHeadersBuilder headers = aggregated.headers().toBuilder().contentLength(length);
+    MediaType contentType = aggregated.contentType();
+    if (contentType != null && contentType.charset() != null) {
+      headers.contentType(contentType.withCharset(StandardCharsets.UTF_8));
+    }
+    return headers.build();
   }
 
   /**

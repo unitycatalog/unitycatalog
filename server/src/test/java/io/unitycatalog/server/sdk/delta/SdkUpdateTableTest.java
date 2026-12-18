@@ -597,7 +597,7 @@ public class SdkUpdateTableTest extends DeltaBaseTableCRUDTestEnv {
           createTestingTable(
               "tbl_external_parquet",
               TableType.EXTERNAL,
-              Optional.of(testDirectoryRoot.toString()),
+              Optional.of(testDirectoryRoot.resolve("external").toString()),
               DataSourceFormat.PARQUET,
               tableOperations);
       TestUtils.assertDeltaApiException(
