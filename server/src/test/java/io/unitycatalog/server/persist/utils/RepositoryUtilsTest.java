@@ -2,34 +2,50 @@ package io.unitycatalog.server.persist.utils;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.junit.jupiter.api.Assumptions.assumeTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.RETURNS_DEEP_STUBS;
 import static org.mockito.Mockito.RETURNS_SELF;
+import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
+import com.zaxxer.hikari.HikariDataSource;
 import io.unitycatalog.server.exception.BaseException;
 import io.unitycatalog.server.exception.ErrorCode;
 import io.unitycatalog.server.persist.dao.CatalogInfoDAO;
 import io.unitycatalog.server.persist.dao.TableInfoDAO;
+import io.unitycatalog.server.testdatabase.SupportedDatabase;
 import io.unitycatalog.server.testdatabase.TempDatabase;
 import io.unitycatalog.server.testdatabase.TestDatabase;
+import java.sql.Connection;
+import java.sql.ResultSet;
 import java.sql.SQLException;
+import java.sql.Statement;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.UUID;
 import java.util.function.Supplier;
 import java.util.stream.Stream;
+import javax.sql.DataSource;
+import org.hibernate.JDBCException;
 import org.hibernate.LockMode;
 import org.hibernate.LockOptions;
 import org.hibernate.Session;
+import org.hibernate.SessionFactory;
+import org.hibernate.Transaction;
+import org.hibernate.dialect.H2Dialect;
+import org.hibernate.engine.jdbc.connections.spi.ConnectionProvider;
+import org.hibernate.engine.spi.SessionFactoryImplementor;
 import org.hibernate.engine.spi.SharedSessionContractImplementor;
 import org.hibernate.internal.ExceptionConverterImpl;
+import org.hibernate.jdbc.Work;
 import org.hibernate.query.SelectionQuery;
+import org.hibernate.service.spi.ServiceRegistryImplementor;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.MethodSource;
@@ -187,6 +203,143 @@ public class RepositoryUtilsTest {
                 RepositoryUtils.lockTableForCommit(
                     session, dao, TABLE_ID, Optional.empty(), ErrorCode.COMMIT_STATE_UNKNOWN))
         .isSameAs(unexpected);
+  }
+
+  /**
+   * The bound applies during the work only: MySQL's and H2's setting belongs to the pooled
+   * connection, so a bound left on it would shorten the lock waits of later transactions.
+   */
+  @Test
+  public void withLockTimeoutDoesNotOutlastTheWork() {
+    try (Session session = testDatabase.sessionFactory().openSession()) {
+      String before = lockTimeout(session);
+      // Until the commit: PostgreSQL's bound lasts to the end of the transaction.
+      String afterWork =
+          SupportedDatabase.selected() == SupportedDatabase.POSTGRES_18 ? sevenSeconds() : before;
+      Transaction transaction = session.beginTransaction();
+      assertThat(RepositoryUtils.withLockTimeout(session, 7, () -> lockTimeout(session)))
+          .isEqualTo(sevenSeconds());
+      assertThat(lockTimeout(session)).isEqualTo(afterWork);
+      assertThatThrownBy(
+              () ->
+                  RepositoryUtils.withLockTimeout(
+                      session,
+                      7,
+                      () -> {
+                        throw new Error("work failed");
+                      }))
+          .hasMessage("work failed");
+      assertThat(lockTimeout(session)).isEqualTo(afterWork);
+      transaction.commit();
+      assertThat(lockTimeout(session)).isEqualTo(before);
+    }
+  }
+
+  /**
+   * A bound that is not set back, here because the work handed its connection back to the pool,
+   * fails the work, and the pool closes that connection instead of lending it out with the bound.
+   * When the work itself failed, such as on a lock timeout to retry, its failure is the one thrown.
+   */
+  @Test
+  public void withLockTimeoutDropsAConnectionItCannotSetBack() {
+    assumeTrue(
+        SupportedDatabase.selected() != SupportedDatabase.POSTGRES_18,
+        "PostgreSQL's bound ends with the transaction");
+    try (Session session = testDatabase.sessionFactory().openSession()) {
+      session.beginTransaction();
+      assertThatThrownBy(
+              () ->
+                  RepositoryUtils.withLockTimeout(
+                      session,
+                      7,
+                      () -> {
+                        session.doWork(Connection::close);
+                        return null;
+                      }))
+          .isInstanceOf(JDBCException.class);
+    }
+    BaseException lockTimeout = new BaseException(ErrorCode.UNAVAILABLE, "lock timeout");
+    try (Session session = testDatabase.sessionFactory().openSession()) {
+      session.beginTransaction();
+      assertThatThrownBy(
+              () ->
+                  RepositoryUtils.withLockTimeout(
+                      session,
+                      7,
+                      () -> {
+                        session.doWork(Connection::close);
+                        throw lockTimeout;
+                      }))
+          .isSameAs(lockTimeout)
+          .satisfies(
+              e ->
+                  assertThat(e.getSuppressed())
+                      .hasSize(1)
+                      .hasOnlyElementsOfType(JDBCException.class));
+    }
+    try (Session session = testDatabase.sessionFactory().openSession()) {
+      assertThat(lockTimeout(session)).isNotEqualTo(sevenSeconds());
+    }
+  }
+
+  /** A failed eviction does not hide the failure of the setting that needed it. */
+  @Test
+  public void withLockTimeoutThrowsTheSettingsFailureWhenItCannotEvict() throws SQLException {
+    Session session = mock(Session.class);
+    SessionFactory sessionFactory = mock(SessionFactory.class);
+    SessionFactoryImplementor implementor =
+        mock(SessionFactoryImplementor.class, RETURNS_DEEP_STUBS);
+    ConnectionProvider provider = mock(ConnectionProvider.class);
+    DataSource dataSource = mock(DataSource.class);
+    when(session.getSessionFactory()).thenReturn(sessionFactory);
+    when(sessionFactory.unwrap(SessionFactoryImplementor.class)).thenReturn(implementor);
+    when(implementor.getJdbcServices().getDialect()).thenReturn(new H2Dialect());
+    ServiceRegistryImplementor registry = mock(ServiceRegistryImplementor.class);
+    when(implementor.getServiceRegistry()).thenReturn(registry);
+    when(registry.requireService(ConnectionProvider.class)).thenReturn(provider);
+    when(provider.unwrap(DataSource.class)).thenReturn(dataSource);
+    SQLException evictFailure = new SQLException("not a Hikari pool");
+    when(dataSource.unwrap(HikariDataSource.class)).thenThrow(evictFailure);
+    when(session.doReturningWork(any())).thenReturn(1000);
+    SQLException setFailure = new SQLException("set failed");
+    Connection connection = mock(Connection.class, RETURNS_DEEP_STUBS);
+    when(connection.createStatement().execute(any(String.class))).thenThrow(setFailure);
+    doAnswer(
+            invocation -> {
+              invocation.<Work>getArgument(0).execute(connection);
+              return null;
+            })
+        .when(session)
+        .doWork(any());
+    assertThatThrownBy(() -> RepositoryUtils.withLockTimeout(session, 7, () -> "work"))
+        .isSameAs(setFailure)
+        .satisfies(e -> assertThat(e.getSuppressed()).containsExactly(evictFailure));
+  }
+
+  /** A lock timeout of seven seconds, as {@link #lockTimeout} reads it. */
+  private static String sevenSeconds() {
+    return switch (SupportedDatabase.selected()) {
+      case H2 -> "7000";
+      case POSTGRES_18 -> "7s";
+      case MYSQL_8 -> "7";
+    };
+  }
+
+  private static String lockTimeout(Session session) {
+    String sql =
+        switch (SupportedDatabase.selected()) {
+          case H2 -> "CALL LOCK_TIMEOUT()";
+          case POSTGRES_18 -> "SHOW lock_timeout";
+          case MYSQL_8 -> "SELECT @@SESSION.innodb_lock_wait_timeout";
+        };
+    return session.doReturningWork(
+        connection -> {
+          try (Statement statement = connection.createStatement();
+              ResultSet result = statement.executeQuery(sql)) {
+            result.next();
+            return result.getString(1);
+          }
+        });
   }
 
   private UUID persistCatalog(String name, String comment) {

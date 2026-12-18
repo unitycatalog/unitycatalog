@@ -1080,6 +1080,34 @@ def test_function_call_sends_integer_argument_by_parameter_name(type_json):
     assert repr(client.execute_function.call_args.kwargs["parameters"]) == repr({"n": 2})
 
 
+def test_function_with_parameters_named_like_pydantic_reserved_names():
+    id_struct = {
+        "type": "struct",
+        "fields": [{"name": "_id", "type": "string", "nullable": False, "metadata": {}}],
+    }
+    function_info = generate_function_info_with_params_oss(
+        {
+            "_id": ("string", "string"),
+            "model_config": ("string", "string"),
+            "doc": ("struct<_id:string>", id_struct),
+        }
+    )
+    client = mock.create_autospec(BaseFunctionClient, instance=True)
+    client.get_function.return_value = function_info
+    client.to_dict.return_value = {}
+    client.execute_function.return_value = FunctionExecutionResult(format="SCALAR", value="ok")
+    toolkit = UCFunctionToolkit(function_names=[function_info.full_name], client=client)
+    declaration = toolkit.generate_callable_tool_list()[0]
+    arguments = {"_id": "id value", "model_config": "config value", "doc": {"_id": "doc id"}}
+
+    declaration(protos.FunctionCall(name=declaration.name, args=arguments))
+
+    parameters = toolkit.tools[0].schema["parameters"]
+    assert list(parameters["properties"]) == list(arguments)
+    assert list(parameters["properties"]["doc"]["properties"]) == ["_id"]
+    assert client.execute_function.call_args.kwargs["parameters"] == arguments
+
+
 INT_STRUCT_TYPE_JSON = {
     "type": "struct",
     "fields": [{"name": "x", "type": "integer", "nullable": False, "metadata": {}}],
