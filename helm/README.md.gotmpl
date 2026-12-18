@@ -50,8 +50,9 @@ server:
 
 ## Storage credentials that need an encryption key
 `gcp_service_account_key` and `s3_compatible_access_key` storage credentials need a key that the
-server encrypts their secret values with in its database. Create the key once and keep it for as
-long as such credentials exist:
+server encrypts their secret values with in its database. Values stored with a key cannot be read
+without it, so keep each key until no stored value uses it. Create the initial key and store it in
+a Secret:
 
 ```sh
 kubectl create secret generic uc-credential-encryption \
@@ -65,6 +66,13 @@ server:
   credentialEncryptionKeySecret:
     name: uc-credential-encryption
 ```
+
+To [rotate the key](https://github.com/unitycatalog/unitycatalog/blob/main/docs/server/s3-compatible.md#rotate-the-credential-encryption-key),
+set `server.credentialEncryptionPreviousKeysSecret.name` alongside the current key's Secret name.
+Both can name the same Secret. Store the comma-separated list of base64-encoded keys in its
+`previousKeys` entry, or set `server.credentialEncryptionPreviousKeysSecret.key` to another entry.
+Follow the restart steps in the rotation guide, including the extra restart after all pods use
+the new current key. Unset the previous keys Secret name only when the list is empty.
 
 ## Configuration
 The following table lists the configurable parameters of the Unity Catalog chart and their default values.

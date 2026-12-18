@@ -49,8 +49,9 @@ server:
 
 ## Storage credentials that need an encryption key
 `gcp_service_account_key` and `s3_compatible_access_key` storage credentials need a key that the
-server encrypts their secret values with in its database. Create the key once and keep it for as
-long as such credentials exist:
+server encrypts their secret values with in its database. Values stored with a key cannot be read
+without it, so keep each key until no stored value uses it. Create the initial key and store it in
+a Secret:
 
 ```sh
 kubectl create secret generic uc-credential-encryption \
@@ -64,6 +65,13 @@ server:
   credentialEncryptionKeySecret:
     name: uc-credential-encryption
 ```
+
+To [rotate the key](https://github.com/unitycatalog/unitycatalog/blob/main/docs/server/s3-compatible.md#rotate-the-credential-encryption-key),
+set `server.credentialEncryptionPreviousKeysSecret.name` alongside the current key's Secret name.
+Both can name the same Secret. Store the comma-separated list of base64-encoded keys in its
+`previousKeys` entry, or set `server.credentialEncryptionPreviousKeysSecret.key` to another entry.
+Follow the restart steps in the rotation guide, including the extra restart after all pods use
+the new current key. Unset the previous keys Secret name only when the list is empty.
 
 ## Configuration
 The following table lists the configurable parameters of the Unity Catalog chart and their default values.
@@ -501,11 +509,29 @@ not set
 it, the server cannot create them or read their secret, so it cannot use them for its own
 storage access or vend their keys; an `endpoint-only` client vend of an
 `s3_compatible_access_key` credential, which reads no secret, still works. The server refuses
-to start with a malformed key. Keep the same key for as long as such credentials exist:
-values stored with a key cannot be read with another. The chart passes the key to the server
+to start with a malformed key. When rotating the key, supply the old key through
+`credentialEncryptionPreviousKeysSecret`. The chart passes the current key to the server
 container as `UC_SERVER_CREDENTIAL_ENCRYPTION_KEY`. See
 [Storage credentials that need an encryption key](#storage-credentials-that-need-an-encryption-key) for a complete example.
 </td>
+		</tr>
+		<tr>
+			<td>server.credentialEncryptionPreviousKeysSecret.key</td>
+			<td>string</td>
+			<td><pre lang="json">
+"previousKeys"
+</pre>
+</td>
+			<td>Key in the Secret holding a comma-separated list of base64-encoded 32-byte keys</td>
+		</tr>
+		<tr>
+			<td>server.credentialEncryptionPreviousKeysSecret.name</td>
+			<td>string</td>
+			<td><pre lang="">
+not set
+</pre>
+</td>
+			<td>Name of an existing Secret with previous keys for credential encryption. Leave unset to omit `UC_SERVER_CREDENTIAL_ENCRYPTION_PREVIOUS_KEYS`.</td>
 		</tr>
 		<tr>
 			<td>server.db.fileConfig.persistence.accessModes</td>

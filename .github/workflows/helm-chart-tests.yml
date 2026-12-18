@@ -352,23 +352,32 @@ jobs:
             UC_ADLS_TENANTID_0:ci-adls-credentials:tenantId UC_ADLS_CLIENTID_0:ci-adls-credentials:clientId \
             UC_ADLS_CLIENTSECRET_0:ci-adls-credentials:clientSecret \
             UC_HIBERNATE_CONNECTION_PASSWORD:ci-db-password:password \
-            UC_SERVER_CREDENTIAL_ENCRYPTION_KEY:ci-credential-encryption:ciEncryptionKey; do
+            UC_SERVER_CREDENTIAL_ENCRYPTION_KEY:ci-credential-encryption:ciEncryptionKey \
+            UC_SERVER_CREDENTIAL_ENCRYPTION_PREVIOUS_KEYS:ci-previous-keys:ciPreviousKeys; do
             IFS=: read -r name secret key <<<"$ref"
             grep -A4 -- "- name: $name\$" <<<"$out" | tr -d '\n' | grep -qE "name: \"$secret\" +key: \"?$key\"?( |\$)"
           done
           # None in the file, which the init container writes only at pod start.
-          ! grep -qE 'server\.client-secret|server\.credential-encryption-key|s3\.(accessKey|secretKey)|adls\.(tenantId|clientId|clientSecret)|hibernate\.connection\.password' <<<"$out" || exit 1
+          ! grep -qE 'server\.client-secret|server\.credential-encryption-(key|previous-keys)|s3\.(accessKey|secretKey)|adls\.(tenantId|clientId|clientSecret)|hibernate\.connection\.password' <<<"$out" || exit 1
           # The credential encryption key is passed only when its Secret is named, with any database.
           default_render="$(helm template uc helm)"
-          ! grep -qF 'UC_SERVER_CREDENTIAL_ENCRYPTION_KEY' <<<"$default_render" || exit 1
+          ! grep -qF 'UC_SERVER_CREDENTIAL_ENCRYPTION_' <<<"$default_render" || exit 1
           # With any database, in the one env list of the server container, and never in the file.
           for values in "" "-f helm/ci/postgresql-values.yaml" "-f helm/ci/mysql-values.yaml"; do
             key_only="$(helm template uc helm $values --set server.credentialEncryptionKeySecret.name=k)"
             [ "$(grep -c -- '- name: UC_SERVER_CREDENTIAL_ENCRYPTION_KEY$' <<<"$key_only")" -eq 1 ]
             grep -A4 -- "- name: UC_SERVER_CREDENTIAL_ENCRYPTION_KEY\$" <<<"$key_only" | tr -d '\n' \
               | grep -qE 'name: "k" +key: "?encryptionKey"?( |$)'
-            ! grep -qE 'server\.credential-encryption-key' <<<"$key_only" || exit 1
+            ! grep -qE 'server\.credential-encryption-key|UC_SERVER_CREDENTIAL_ENCRYPTION_PREVIOUS_KEYS' <<<"$key_only" || exit 1
           done
+          # Rotation can use a second entry in the current Secret.
+          rotation="$(helm template uc helm --show-only templates/server/deployment.yaml \
+            --set server.credentialEncryptionKeySecret.name=k --set server.credentialEncryptionPreviousKeysSecret.name=k)"
+          grep -A4 -- '- name: UC_SERVER_CREDENTIAL_ENCRYPTION_PREVIOUS_KEYS$' <<<"$rotation" | tr -d '\n' \
+            | grep -qE 'name: "k" +key: "?previousKeys"?( |$)'
+          if err="$(helm template uc helm --set server.credentialEncryptionPreviousKeysSecret.name=k \
+            --set server.credentialEncryptionPreviousKeysSecret.key= 2>&1)"; then exit 1; fi
+          grep -qF 'Previous credential encryption keys secret key is required' <<<"$err"
           # On MySQL, JDK_JAVA_OPTIONS follows the key in the same env list: no second env: between
           # them.
           mysql_out="$(helm template uc helm -f helm/ci/mysql-values.yaml --set server.credentialEncryptionKeySecret.name=k)"

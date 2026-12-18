@@ -807,8 +807,8 @@ server:
     # it, the server cannot create them or read their secret, so it cannot use them for its own
     # storage access or vend their keys; an `endpoint-only` client vend of an
     # `s3_compatible_access_key` credential, which reads no secret, still works. The server refuses
-    # to start with a malformed key. Keep the same key for as long as such credentials exist:
-    # values stored with a key cannot be read with another. The chart passes the key to the server
+    # to start with a malformed key. When rotating the key, supply the old key through
+    # `credentialEncryptionPreviousKeysSecret`. The chart passes the current key to the server
     # container as `UC_SERVER_CREDENTIAL_ENCRYPTION_KEY`. See
     # [Storage credentials that need an encryption key](#storage-credentials-that-need-an-encryption-key) for a complete example.
     #
@@ -817,6 +817,15 @@ server:
     # -- (string) Key in the Secret that holds the encryption key: 32 random bytes in base64, such
     # as the output of `openssl rand -base64 32`
     key: encryptionKey
+
+  credentialEncryptionPreviousKeysSecret:
+    # -- (string) Name of an existing Secret with previous keys for credential encryption.
+    # Leave unset to omit `UC_SERVER_CREDENTIAL_ENCRYPTION_PREVIOUS_KEYS`.
+    # @default -- not set
+    name:
+
+    # -- (string) Key in the Secret holding a comma-separated list of base64-encoded 32-byte keys
+    key: previousKeys
 
   # -- (string) Log level for the server
   # @default -- info
