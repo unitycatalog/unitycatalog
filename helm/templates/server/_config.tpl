@@ -42,10 +42,12 @@ gcs.jsonKeyFilePath.{{ $index }}={{ include "unitycatalog.server.gcsKeyFilePath"
 {{- end }}
 
 {{- define "unitycatalog.server.hibernateConfigTemplate" -}}
-{{- /* server.hibernateConfigOverride is the deprecated name of server.db.overrideConfig. */}}
-{{- $override := .Values.server.db.overrideConfig | default .Values.server.hibernateConfigOverride }}
-{{- if $override -}}
-{{ $override }}
+{{- /* Earlier charts ignored server.hibernateConfigOverride, so applying it now could switch an upgrade to stale settings. */}}
+{{- if .Values.server.hibernateConfigOverride -}}
+{{- fail "server.hibernateConfigOverride was ignored by earlier charts and is not supported. Remove it, or move it on purpose to server.db.overrideConfig, set server.db.type to that database, and keep passwords in a Secret." -}}
+{{- end }}
+{{- if .Values.server.db.overrideConfig -}}
+{{ .Values.server.db.overrideConfig }}
 {{- else if eq .Values.server.db.type "file" -}}
 hibernate.connection.driver_class=org.h2.Driver
 hibernate.connection.url=jdbc:h2:file:./etc/db/h2db;DB_CLOSE_ON_EXIT=FALSE;DB_CLOSE_DELAY=0

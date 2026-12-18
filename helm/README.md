@@ -1289,7 +1289,10 @@ not set
 </td>
 			<td>Server hibernate configuration template override
 
-**Deprecated:** use `server.db.overrideConfig`, which wins when both are set.
+**Not supported:** earlier charts ignored this value, so rendering fails while it is set,
+rather than switch an upgraded release to settings it never used. Check the old value before
+moving it to `server.db.overrideConfig`, which applies only when non-empty; set
+`server.db.type` to the same database, and keep passwords in a Secret.
 
 Example:
 ```
