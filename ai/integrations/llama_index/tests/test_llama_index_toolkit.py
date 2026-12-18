@@ -457,6 +457,7 @@ def test_extract_properties_empty_properties():
     [
         ({"location": "abc", "metadata": "conflict"}, "metadata"),
         ({"location": "abc", "metadata": "conflict", "name": "conflict_name"}, "metadata, name"),
+        ({"location": "abc", "name": "conflict_name", "metadata": "conflict"}, "metadata, name"),
     ],
 )
 def test_extract_properties_key_collisions(properties, expected_keys):

@@ -2,6 +2,7 @@ import copy
 import datetime
 import decimal
 import json
+import logging
 import re
 from typing import Dict, List, Optional, Tuple, Union
 
@@ -14,8 +15,10 @@ from databricks.sdk.service.catalog import (
 from pydantic import BaseModel, TypeAdapter, ValidationError
 
 from unitycatalog.ai.core.paged_list import PagedList
+from unitycatalog.ai.core.utils import function_processing_utils
 from unitycatalog.ai.core.utils.function_processing_utils import (
     FullFunctionName,
+    UnsupportedTypeError,
     generate_function_input_params_schema,
     param_info_to_pydantic_type,
     process_function_names,
@@ -24,6 +27,7 @@ from unitycatalog.ai.core.utils.function_processing_utils import (
     uc_type_json_to_pydantic_type,
 )
 from unitycatalog.ai.core.utils.type_utils import (
+    UC_TYPE_JSON_MAPPING,
     column_type_to_python_type,
     convert_timedelta_to_interval_str,
     convert_to_json_value,
@@ -257,11 +261,12 @@ def test_uc_type_json_to_pydantic_type(uc_type_json, expected_type_or_input):
         assert param_type == expected_type_or_input
 
 
-def generate_function_info(parameters: List[Dict], catalog="catalog", schema="schema"):
+def generate_function_info(parameters: List[Dict], catalog="catalog", schema="schema", name="test"):
     return FunctionInfo(
         catalog_name=catalog,
         schema_name=schema,
-        name="test",
+        name=name,
+        full_name=f"{catalog}.{schema}.{name}",
         input_params=FunctionParameterInfos(
             parameters=[FunctionParameterInfo(**param) for param in parameters]
         ),
@@ -651,6 +656,102 @@ def test_generate_function_input_params_schema_mixes_required_and_default_params
     assert "default" not in schema["properties"]["a"]
     assert schema["properties"]["b"]["default"] == 5
     assert model(a=1).b == 5
+
+
+@pytest.mark.parametrize(
+    "names",
+    [
+        ["_id"],
+        ["__private"],
+        ["model_config"],
+        ["model_dump", "field_model_dump"],
+        ["model_validate", "x"],
+        ["_id", "__id"],
+        ["model_dump", "_model_dump"],
+    ],
+)
+def test_generate_function_input_params_schema_keeps_names_pydantic_reserves(names):
+    struct_fields = [
+        {"name": name, "type": "integer", "nullable": False, "metadata": {}} for name in names
+    ]
+    function_info = generate_function_info(
+        [
+            *(
+                int_param(False, parameter_default=None, name=name, position=i)
+                for i, name in enumerate(names)
+            ),
+            {
+                "name": "doc",
+                "type_text": "struct",
+                "type_json": json.dumps(
+                    {
+                        "name": "doc",
+                        "type": {"type": "struct", "fields": struct_fields},
+                        "nullable": False,
+                        "metadata": {},
+                    }
+                ),
+                "type_name": "STRUCT",
+                "position": len(names),
+                "parameter_type": "PARAM",
+            },
+        ]
+    )
+    arguments = {name: i for i, name in enumerate(names)}
+    arguments["doc"] = dict(arguments)
+
+    model = generate_function_input_params_schema(function_info).pydantic_model
+    schema = model.model_json_schema()
+    validated = model.model_validate(arguments)
+
+    assert list(schema["properties"]) == [*names, "doc"]
+    assert schema["required"] == [*names, "doc"]
+    assert list(next(iter(schema["$defs"].values()))["properties"]) == names
+    assert validated.model_dump(by_alias=True) == arguments
+    assert to_tool_call_parameters({"doc": validated.doc}) == {"doc": arguments["doc"]}
+
+
+def test_generate_function_input_params_schema_reserved_names_in_errors_and_defaults():
+    function_info = generate_function_info(
+        [
+            int_param(False, parameter_default=None, name="_id", position=0),
+            int_param(False, parameter_default="7", name="_n", position=1),
+            {
+                "name": "doc",
+                "type_text": "struct",
+                "type_json": json.dumps(
+                    {
+                        "name": "doc",
+                        "type": {
+                            "type": "struct",
+                            "fields": [
+                                {"name": "_id", "type": "integer", "nullable": True, "metadata": {}}
+                            ],
+                        },
+                        "nullable": False,
+                        "metadata": {},
+                    }
+                ),
+                "type_name": "STRUCT",
+                "position": 2,
+                "parameter_type": "PARAM",
+            },
+        ]
+    )
+    model = generate_function_input_params_schema(function_info).pydantic_model
+
+    # The defaulted parameter and the nullable STRUCT field can be left out.
+    validated = model.model_validate({"_id": 1, "doc": {}})
+    assert validated.model_dump(by_alias=True, exclude_unset=True) == {"_id": 1, "doc": {}}
+    assert validated.doc.model_dump(by_alias=True) == {"_id": None}
+
+    # The internal field name is not an input, and errors name the Unity Catalog parameter.
+    with pytest.raises(ValidationError) as exc_info:
+        model.model_validate({"field_id": 1, "doc": {}})
+    assert {(error["type"], error["loc"]) for error in exc_info.value.errors()} == {
+        ("missing", ("_id",)),
+        ("extra_forbidden", ("field_id",)),
+    }
 
 
 def test_param_info_to_pydantic_type_with_sql_null():
@@ -1176,6 +1277,189 @@ def test_process_function_names_wildcard_skips_functions_without_a_tool(inaccess
     )
 
     assert tools_dict == expected
+
+
+@pytest.mark.parametrize(
+    "type_name",
+    [
+        "interval day",
+        "interval hour",
+        "interval day to hour",
+        "interval hour to minute",
+        "interval minute to second",
+        "interval year",
+        "interval month",
+        "interval year to month",
+        "char(1)",
+        "varchar(255)",
+    ],
+)
+def test_function_input_params_schema_accepts_interval_and_char_types(type_name):
+    function_info = generate_function_info(
+        [
+            {
+                "name": "a",
+                "type_name": "STRING",
+                "type_text": type_name,
+                "type_json": json.dumps({"name": "a", "type": type_name, "nullable": False}),
+                "position": 0,
+            },
+            {
+                "name": "b",
+                "type_name": "ARRAY",
+                "type_text": f"array<{type_name}>",
+                "type_json": json.dumps(
+                    {
+                        "name": "b",
+                        "type": {"type": "array", "elementType": type_name, "containsNull": False},
+                        "nullable": False,
+                    }
+                ),
+                "position": 1,
+            },
+            {
+                "name": "c",
+                "type_name": "MAP",
+                "type_text": f"map<string,{type_name}>",
+                "type_json": json.dumps(
+                    {
+                        "name": "c",
+                        "type": {
+                            "type": "map",
+                            "keyType": "string",
+                            "valueType": type_name,
+                            "valueContainsNull": False,
+                        },
+                        "nullable": False,
+                    }
+                ),
+                "position": 2,
+            },
+            {
+                "name": "d",
+                "type_name": "STRUCT",
+                "type_text": f"struct<f:{type_name}>",
+                "type_json": json.dumps(
+                    {
+                        "name": "d",
+                        "type": {
+                            "type": "struct",
+                            "fields": [
+                                {"name": "f", "type": type_name, "nullable": False, "metadata": {}}
+                            ],
+                        },
+                        "nullable": False,
+                    }
+                ),
+                "position": 3,
+            },
+        ]
+    )
+
+    model = generate_function_input_params_schema(function_info).pydantic_model
+
+    args = {"a": "x", "b": ["y", "z"], "c": {"k": "v"}, "d": {"f": "w"}}
+    assert model(**args).model_dump() == args
+    for name, value in [("a", 1), ("b", [1]), ("c", {"k": 1}), ("d", {"f": 1})]:
+        with pytest.raises(ValidationError):
+            model(**{**args, name: value})
+    # a string parameter keeps OpenAI strict mode, on its own and as an array element
+    for type_json in (
+        type_name,
+        {"type": "array", "elementType": type_name, "containsNull": False},
+    ):
+        assert uc_type_json_to_pydantic_type(type_json, strict=True).strict
+
+
+def test_process_function_names_wildcard_skips_functions_with_unsupported_types(caplog):
+    client = PagedFunctionClient(
+        {
+            None: PagedList(
+                [
+                    generate_function_info(
+                        [
+                            {
+                                "name": "a",
+                                "type_name": "STRING",
+                                "type_text": str(type_json),
+                                "type_json": json.dumps(
+                                    {"name": "a", "type": type_json, "nullable": False}
+                                ),
+                                "position": 0,
+                            }
+                        ],
+                        name=name,
+                    )
+                    for name, type_json in [
+                        ("first", "string"),
+                        ("unknown", "some_new_type"),
+                        (
+                            "int_keys",
+                            {
+                                "type": "map",
+                                "keyType": "integer",
+                                "valueType": "string",
+                                "valueContainsNull": False,
+                            },
+                        ),
+                        ("udt", {"type": "udt", "class": "x", "sqlType": "string"}),
+                        ("last", "interval day"),
+                    ]
+                ],
+                None,
+            ),
+        }
+    )
+    functions = {f.full_name: f for f in client.pages[None]}
+
+    def to_tool(*, function_name, client):
+        return generate_function_input_params_schema(functions[function_name]).pydantic_model
+
+    with caplog.at_level(logging.WARNING, logger=function_processing_utils.__name__):
+        tools_dict = process_function_names(
+            function_names=["catalog.schema.*"],
+            tools_dict={},
+            client=client,
+            uc_function_to_tool_func=to_tool,
+        )
+
+    assert set(tools_dict) == {"catalog.schema.first", "catalog.schema.last"}
+    assert [r.getMessage() for r in caplog.records] == [
+        "Skipping function catalog.schema.unknown: Type some_new_type is not supported. "
+        f"Supported types are: {UC_TYPE_JSON_MAPPING.keys()}",
+        "Skipping function catalog.schema.int_keys: Only support STRING key type for MAP but "
+        "got integer.",
+        "Skipping function catalog.schema.udt: Type udt is not supported.",
+    ]
+    with pytest.raises(UnsupportedTypeError, match="some_new_type is not supported"):
+        process_function_names(
+            function_names=["catalog.schema.unknown"],
+            tools_dict={},
+            client=client,
+            uc_function_to_tool_func=to_tool,
+        )
+    with pytest.raises(UnsupportedTypeError, match="udt is not supported"):
+        process_function_names(
+            function_names=["catalog.schema.udt"],
+            tools_dict={},
+            client=client,
+            uc_function_to_tool_func=to_tool,
+        )
+
+
+def test_process_function_names_wildcard_raises_other_type_errors():
+    client = PagedFunctionClient({None: PagedList([generate_function_info([], name="f")], None)})
+
+    def to_tool(*, function_name, client):
+        raise TypeError("unrelated")
+
+    with pytest.raises(TypeError, match="unrelated"):
+        process_function_names(
+            function_names=["catalog.schema.*"],
+            tools_dict={},
+            client=client,
+            uc_function_to_tool_func=to_tool,
+        )
 
 
 def test_to_tool_call_parameters_encodes_nested_bytearray_and_rejects_cycles():

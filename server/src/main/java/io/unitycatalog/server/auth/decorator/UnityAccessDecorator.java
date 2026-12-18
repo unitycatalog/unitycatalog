@@ -14,7 +14,6 @@ import com.linecorp.armeria.server.HttpService;
 import com.linecorp.armeria.server.ServiceRequestContext;
 import com.linecorp.armeria.server.annotation.AnnotatedService;
 import io.netty.util.AttributeKey;
-import io.netty.util.concurrent.EventExecutor;
 import io.unitycatalog.server.auth.UnityCatalogAuthorizer;
 import io.unitycatalog.server.auth.annotation.AuthorizeExpression;
 import io.unitycatalog.server.auth.annotation.AuthorizeKey;
@@ -225,14 +224,13 @@ public class UnityAccessDecorator implements DecoratingHttpServiceFunction {
     }
 
     // runAfterRequest confirms at response time that beforeRequest actually ran.
-    return evaluateAction.runAfterRequest(delegate.serve(ctx, req), ctx.eventLoop());
+    return evaluateAction.runAfterRequest(delegate.serve(ctx, req));
   }
 
   /**
    * How a request is authorized. Subclasses implement {@link #beforeRequest}; {@link
-   * #runAfterRequest} is final because it must be the only place a response is split and checked,
-   * so an action is never double-wrapped. It waits for headers only, to avoid buffering large LIST
-   * responses.
+   * #runAfterRequest} is final because it must be the only place a response is split, so an action
+   * is never double-wrapped. It waits for headers only, to avoid buffering large LIST responses.
    *
    * <p>On success it confirms {@code beforeRequest} actually ran, catching a PAYLOAD method whose
    * deferred callback never fired. This is a backstop only: the handler has already run, so its
@@ -281,75 +279,52 @@ public class UnityAccessDecorator implements DecoratingHttpServiceFunction {
 
     /**
      * Whether {@link #successCheck} has anything to check. Return false when it is a no-op, so the
-     * fast path can skip splitting the response. Must have no side effects and must not block.
+     * fast path can skip splitting the response.
      */
     protected abstract boolean needsSuccessCheck();
 
     /**
      * Subclass-specific success check, run only after {@code beforeRequest} is confirmed to have
      * run, and only when {@link #needsSuccessCheck} is true. Throw a {@link BaseException} to deny.
-     * Always runs on the request event loop, so it must only read in-memory state and must not
-     * block.
      */
     protected abstract void successCheck();
 
-    final HttpResponse runAfterRequest(HttpResponse response, EventExecutor eventLoop) {
-      boolean needsCheck = needsSuccessCheck();
+    final HttpResponse runAfterRequest(HttpResponse response) {
       // Fast path: authorization already ran synchronously (PARAM/SYSTEM keys), and no subclass
       // wants a success-time check, so there is nothing left to verify. Return the response as-is
       // rather than splitting it, which would add a stream hop for a check whose answer is known.
-      if (beforeRequestRan.get() && !needsCheck) {
+      if (beforeRequestRan.get() && !needsSuccessCheck()) {
         return response;
       }
-      return checkResponse(response, eventLoop, () -> verifyAuthorization(needsCheck));
-    }
-
-    private void verifyAuthorization(boolean needsCheck) {
-      if (!beforeRequestRan.get()) {
-        LOGGER.error(
-            "SECURITY VIOLATION: Method {} produced a success response without "
-                + "running authorization; denying the request.",
-            method.getName());
-        throw new BaseException(ErrorCode.PERMISSION_DENIED, ERR_AUTH_NOT_EXECUTED);
-      }
-      if (needsCheck) {
-        successCheck();
-      }
-    }
-  }
-
-  /**
-   * Splits {@code response} on {@code eventLoop}, subscribing there, and runs {@code verify} on the
-   * loop once the headers arrive, only for a 2xx status. {@code verify} must not block. A {@link
-   * RuntimeException} from it aborts the body and fails the response.
-   */
-  private static HttpResponse checkResponse(
-      HttpResponse response, EventExecutor eventLoop, Runnable verify) {
-    // Subscribe on the request event loop. It is passed to split explicitly so the subscriber
-    // executor does not depend on the current request context. RecoverableStreamMessage drops
-    // onSubscribe if onError comes first (#2192).
-    // Even on the event loop, queue this task behind pending stream signals.
-    return HttpResponse.of(() -> verifyResponse(response.split(eventLoop), verify), eventLoop);
-  }
-
-  private static HttpResponse verifyResponse(SplitHttpResponse split, Runnable verify) {
-    return HttpResponse.of(
-        split
-            .headers()
-            .thenApply(
-                headers -> {
-                  if (headers.status().isSuccess()) {
-                    try {
-                      verify.run();
-                    } catch (RuntimeException e) {
-                      // Abort the not-yet-consumed body before failing closed so the handler's
-                      // response payload is never streamed to the client.
-                      split.body().abort();
-                      throw e;
+      SplitHttpResponse split = response.split();
+      return HttpResponse.of(
+          split
+              .headers()
+              .thenApply(
+                  headers -> {
+                    if (headers.status().isSuccess()) {
+                      try {
+                        if (!beforeRequestRan.get()) {
+                          LOGGER.error(
+                              "SECURITY VIOLATION: Method {} produced a success response without "
+                                  + "running authorization; denying the request.",
+                              method.getName());
+                          throw new BaseException(
+                              ErrorCode.PERMISSION_DENIED, ERR_AUTH_NOT_EXECUTED);
+                        }
+                        if (needsSuccessCheck()) {
+                          successCheck();
+                        }
+                      } catch (RuntimeException e) {
+                        // Abort the not-yet-consumed body before failing closed so the handler's
+                        // response payload is never streamed to the client.
+                        split.body().abort();
+                        throw e;
+                      }
                     }
-                  }
-                  return HttpResponse.of(headers, split.body());
-                }));
+                    return HttpResponse.of(headers, split.body());
+                  }));
+    }
   }
 
   private class RequestEvaluationAction extends EvaluationAction {

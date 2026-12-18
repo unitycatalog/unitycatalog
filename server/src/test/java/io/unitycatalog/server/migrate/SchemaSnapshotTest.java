@@ -10,6 +10,7 @@ import java.util.Arrays;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
+import org.junit.jupiter.params.provider.ValueSource;
 
 public class SchemaSnapshotTest {
 
@@ -40,6 +41,11 @@ public class SchemaSnapshotTest {
             + " REFERENCES uc_t (id))"
             + " | CREATE TABLE uc_t (id INT PRIMARY KEY, p INT, CONSTRAINT fk FOREIGN KEY (p)"
             + " REFERENCES uc_t (id) ON UPDATE CASCADE)",
+        "foreign key restrict or no action | POSTGRESQL"
+            + " | CREATE TABLE uc_t (id INT PRIMARY KEY, p INT, CONSTRAINT fk FOREIGN KEY (p)"
+            + " REFERENCES uc_t (id))"
+            + " | CREATE TABLE uc_t (id INT PRIMARY KEY, p INT, CONSTRAINT fk FOREIGN KEY (p)"
+            + " REFERENCES uc_t (id) ON DELETE RESTRICT ON UPDATE RESTRICT)",
         "index order | H2 POSTGRESQL MYSQL"
             + " | CREATE TABLE uc_t (a INT); CREATE INDEX ix ON uc_t (a)"
             + " | CREATE TABLE uc_t (a INT); CREATE INDEX ix ON uc_t (a DESC)",
@@ -68,6 +74,26 @@ public class SchemaSnapshotTest {
 
     assertThat(SchemaSnapshot.of(after.dataSource()))
         .isNotEqualTo(SchemaSnapshot.of(before.dataSource()));
+  }
+
+  /**
+   * H2 enforces NO ACTION as RESTRICT, and from 2.4 reports the action a key declares: a key reads
+   * the same whichever of them it declares, so a database whose keys an older H2 reported as
+   * RESTRICT still matches the steps.
+   */
+  @ParameterizedTest
+  @ValueSource(strings = {"", " ON DELETE NO ACTION ON UPDATE NO ACTION"})
+  void readsAnH2KeyThatRestrictsAsRestrict(String action) {
+    assumeTrue(DatabaseKind.of(before.dataSource()) == DatabaseKind.H2, "H2 only");
+    String table =
+        "CREATE TABLE uc_t (id INT PRIMARY KEY, p INT, CONSTRAINT fk FOREIGN KEY (p)"
+            + " REFERENCES uc_t (id)%s)";
+    UpgradeTestUtils.executeStatements(before, table.formatted(action));
+    UpgradeTestUtils.executeStatements(
+        after, table.formatted(" ON DELETE RESTRICT ON UPDATE RESTRICT"));
+
+    assertThat(SchemaSnapshot.of(before.dataSource()))
+        .isEqualTo(SchemaSnapshot.of(after.dataSource()));
   }
 
   @Test

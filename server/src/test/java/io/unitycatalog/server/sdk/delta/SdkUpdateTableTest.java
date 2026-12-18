@@ -597,7 +597,7 @@ public class SdkUpdateTableTest extends DeltaBaseTableCRUDTestEnv {
           createTestingTable(
               "tbl_external_parquet",
               TableType.EXTERNAL,
-              Optional.of(testDirectoryRoot.toString()),
+              Optional.of(testDirectoryRoot.resolve("external").toString()),
               DataSourceFormat.PARQUET,
               tableOperations);
       TestUtils.assertDeltaApiException(
@@ -1639,6 +1639,19 @@ public class SdkUpdateTableTest extends DeltaBaseTableCRUDTestEnv {
                 new DeltaSetPropertiesUpdate().updates(Map.of("delta.minReaderVersion", "3"))),
         DeltaErrorType.COMMIT_VERSION_CONFLICT_EXCEPTION,
         "already accepted");
+  }
+
+  @Test
+  public void testFirstCommitMustBeVersionOne() throws Exception {
+    Handle h = createDeltaManaged("tbl_first_commit_version", Map.of());
+    TestUtils.assertDeltaApiException(
+        () -> updateTable(h, new DeltaAddCommitUpdate().commit(commit(2L, "00000002.json"))),
+        DeltaErrorType.INVALID_PARAMETER_VALUE_EXCEPTION,
+        "Commit version must be the next version after the latest commit 0, but got 2");
+    DeltaLoadTableResponse r =
+        updateTable(h, new DeltaAddCommitUpdate().commit(commit(1L, "00000001.json")));
+    assertThat(r.getLatestTableVersion()).isEqualTo(1L);
+    assertThat(r.getCommits()).extracting(DeltaCommit::getVersion).containsExactly(1L);
   }
 
   @Test
