@@ -1062,7 +1062,14 @@ not set
 "alpine"
 </pre>
 </td>
-			<td>Repository for the render config container</td>
+			<td>Repository for the render config container
+
+Unless the image has `envsubst`, the container installs it with `apk` from the Alpine
+package repositories each time the pod starts. For a cluster without access to them, set
+`repository` and `tag` to an image with `envsubst`, `/bin/sh`, `grep -E`, `tail`, `printf`,
+`cp`, `chmod` and `chown`, and permission to change the owner to 100:101. With
+`auth.enabled` and `auth.users` set, the create-users Job still installs its packages with `apk`.
+</td>
 		</tr>
 		<tr>
 			<td>server.deployment.initContainer.image.tag</td>

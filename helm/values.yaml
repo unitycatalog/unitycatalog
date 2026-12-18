@@ -467,21 +467,19 @@ server:
     initContainer:
       image:
         # -- (string) Repository for the render config container
+        # @raw
+        #
+        # Unless the image has `envsubst`, the container installs it with `apk` from the Alpine
+        # package repositories each time the pod starts. For a cluster without access to them, set
+        # `repository` and `tag` to an image with `envsubst`, `/bin/sh`, `grep -E`, `tail`, `printf`,
+        # `cp`, `chmod` and `chown`, and permission to change the owner to 100:101. With
+        # `auth.enabled` and `auth.users` set, the create-users Job still installs its packages with `apk`.
+        #
         repository: alpine
         # -- (string) Pull policy for the render config container
         pullPolicy: IfNotPresent
         # -- (string) Tag for the render config container, pinned by digest
         tag: "3.24.2@sha256:294b683cb724975bec92580e1e685676bd4b50bda910ddb8c51d4cabeaec77e6"
-
-      # -- (bool) Install the packages the init container needs at start
-      # @raw
-      #
-      # The init container writes the server's configuration with `envsubst`, which the Alpine
-      # image doesn't include, so by default it installs it with `apk` from the Alpine package
-      # repositories each time the pod starts. For a cluster without access to them, set this to
-      # false and `image` to an image that has `envsubst`; the init container fails if it doesn't.
-      #
-      installPackages: true
 
       # -- (object) Security context for the init container
       # @default -- not set
