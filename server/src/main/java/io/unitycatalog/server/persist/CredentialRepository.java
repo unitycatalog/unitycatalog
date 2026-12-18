@@ -170,14 +170,15 @@ public class CredentialRepository {
 
   public CredentialInfo updateCredential(
       String name, UpdateCredentialRequest updateCredential, Runnable beforeCommit) {
-    ValidationUtils.checkArgument(
+    long requestedTypeCount =
         Stream.of(
-                    updateCredential.getAwsIamRole(),
-                    updateCredential.getS3CompatibleAccessKey(),
-                    updateCredential.getGcpServiceAccountKey())
-                .filter(Objects::nonNull)
-                .count()
-            <= 1,
+                updateCredential.getAwsIamRole(),
+                updateCredential.getS3CompatibleAccessKey(),
+                updateCredential.getGcpServiceAccountKey())
+            .filter(Objects::nonNull)
+            .count();
+    ValidationUtils.checkArgument(
+        requestedTypeCount <= 1,
         "Specify at most one of aws_iam_role, s3_compatible_access_key and"
             + " gcp_service_account_key.");
     String callerId = IdentityUtils.findPrincipalEmailAddress();
@@ -187,6 +188,20 @@ public class CredentialRepository {
           CredentialDAO existingCredential = getCredentialDAOForUpdate(session, name);
           if (existingCredential == null) {
             throw new BaseException(ErrorCode.NOT_FOUND, "Storage credential not found: " + name);
+          }
+
+          // A GCP key can only be used for gs:// paths, so updates cannot switch to or from it.
+          if (requestedTypeCount == 1) {
+            boolean isGcp =
+                existingCredential.getCredentialType() == CredentialType.GCP_SERVICE_ACCOUNT_KEY;
+            ValidationUtils.checkArgument(
+                isGcp == (updateCredential.getGcpServiceAccountKey() != null),
+                isGcp
+                    ? "Storage credential '%s' is a gcp_service_account_key credential, so"
+                          + " aws_iam_role and s3_compatible_access_key cannot be set on it."
+                    : "Storage credential '%s' is not a gcp_service_account_key credential, so"
+                        + " gcp_service_account_key cannot be set on it.",
+                name);
           }
 
           if (updateCredential.getOwner() != null) {
@@ -207,16 +222,6 @@ public class CredentialRepository {
             }
             existingCredential.setName(updateCredential.getNewName());
           }
-          // A gcp_service_account_key credential reaches only gs:// paths, so it cannot become
-          // another type.
-          ValidationUtils.checkArgument(
-              existingCredential.getCredentialType()
-                      != CredentialDAO.CredentialType.GCP_SERVICE_ACCOUNT_KEY
-                  || (updateCredential.getAwsIamRole() == null
-                      && updateCredential.getS3CompatibleAccessKey() == null),
-              "Storage credential '%s' is a gcp_service_account_key credential, so aws_iam_role and"
-                  + " s3_compatible_access_key cannot be set on it.",
-              name);
           // Every part of a credential can change while external locations use it, but not its
           // type: an s3_compatible_access_key credential's locations carry the storage's endpoint,
           // and other credentials' locations must not.
@@ -228,11 +233,6 @@ public class CredentialRepository {
             existingCredential.setS3CompatibleAccessKey(
                 updateCredential.getS3CompatibleAccessKey(), secretStore);
           } else if (updateCredential.getGcpServiceAccountKey() != null) {
-            ValidationUtils.checkArgument(
-                existingCredential.getCredentialType() == CredentialType.GCP_SERVICE_ACCOUNT_KEY,
-                "Storage credential '%s' is not a gcp_service_account_key credential, so"
-                    + " gcp_service_account_key cannot be set on it.",
-                name);
             existingCredential.setGcpServiceAccountKey(
                 updateCredential.getGcpServiceAccountKey(), secretStore);
           }

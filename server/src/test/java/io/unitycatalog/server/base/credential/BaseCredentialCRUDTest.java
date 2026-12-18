@@ -441,7 +441,9 @@ public abstract class BaseCredentialCRUDTest extends BaseCRUDTest {
                 new UpdateCredentialRequest()
                     .gcpServiceAccountKey(gcpKey(TestUtils.generatePkcs8PrivateKeyPem()))),
         ErrorCode.INVALID_ARGUMENT,
-        "Storage credential 'uc_testcredential' is not a gcp_service_account_key credential, so"
+        "Storage credential '"
+            + CREDENTIAL_NAME
+            + "' is not a gcp_service_account_key credential, so"
             + " gcp_service_account_key cannot be set on it.");
   }
 

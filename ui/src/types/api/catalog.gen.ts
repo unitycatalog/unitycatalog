@@ -741,8 +741,7 @@ export interface paths {
      *     fails with `FAILED_PRECONDITION`. Validation does not check whether Google accepts the key.
      *     For `s3_compatible_access_key`, supply `secret_access_key` again;
      *     omitting `role_arn` removes it. For `gcp_service_account_key`, supply `email`,
-     *     `private_key_id` and `private_key` together. Omitting all three credential types keeps
-     *     the stored credential.
+     *     `private_key_id` and `private_key` together. Setting none of the three keeps the stored credential.
      *
      *     A credential cannot change to or from `gcp_service_account_key`. Other type changes are
      *     allowed only while no external location uses the credential. A disallowed type change
@@ -752,7 +751,8 @@ export interface paths {
      *     reached. Changing `sts_endpoint` of an `s3_compatible_access_key` credential
      *     moves where the credentials for every path under its external locations are issued,
      *     including for tables and volumes other principals own. The server itself connects to that
-     *     endpoint.
+     *     endpoint. Replacing the GCP key changes the identity used for every path under the
+     *     credential's external locations.
      */
     patch: operations['updateCredential'];
     trace?: never;

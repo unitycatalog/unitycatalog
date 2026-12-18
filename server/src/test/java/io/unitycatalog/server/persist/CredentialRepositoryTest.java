@@ -339,6 +339,26 @@ class CredentialRepositoryTest {
   }
 
   @Test
+  void invalidCredentialTypeTakesPrecedenceOverNameConflict() {
+    for (String name : List.of("source", "taken")) {
+      credentialRepository.addCredential(
+          new CreateCredentialRequest()
+              .name(name)
+              .purpose(CredentialPurpose.STORAGE)
+              .s3CompatibleAccessKey(s3Compatible("value")));
+    }
+    var update =
+        new UpdateCredentialRequest()
+            .newName("taken")
+            .gcpServiceAccountKey(gcpKey(TestUtils.generatePkcs8PrivateKeyPem()));
+    assertThatThrownBy(() -> credentialRepository.updateCredential("source", update))
+        .isInstanceOfSatisfying(
+            BaseException.class,
+            e -> assertThat(e.getErrorCode()).isEqualTo(ErrorCode.INVALID_ARGUMENT))
+        .hasMessageContaining("is not a gcp_service_account_key credential");
+  }
+
+  @Test
   void replacingGcpKeyRemovesTheOldSecretReference() {
     var key = gcpKey(TestUtils.generatePkcs8PrivateKeyPem());
     credentialRepository.addCredential(
@@ -356,6 +376,7 @@ class CredentialRepositoryTest {
     String replacement = TestUtils.generatePkcs8PrivateKeyPem();
     for (var invalid :
         List.of(
+            Map.entry("email is required", gcpKey(replacement).email("")),
             Map.entry("PKCS#8", gcpKey("invalid")),
             Map.entry("private_key_id is required", gcpKey(replacement).privateKeyId(null)))) {
       assertThatThrownBy(
@@ -375,7 +396,7 @@ class CredentialRepositoryTest {
     }
 
     credentialRepository.updateCredential(
-        "gcp", new UpdateCredentialRequest().gcpServiceAccountKey(key.privateKey(replacement)));
+        "gcp", new UpdateCredentialRequest().gcpServiceAccountKey(gcpKey(replacement)));
     assertThat(storedCredentials().get("gcp")).doesNotContain("test:0", "BEGIN");
     try (Session session = testDatabase.sessionFactory().openSession()) {
       var updated = credentialRepository.getCredentialDAO(session, "gcp");
