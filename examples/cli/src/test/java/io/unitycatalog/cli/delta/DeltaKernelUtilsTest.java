@@ -240,7 +240,9 @@ public class DeltaKernelUtilsTest {
         DeltaKernelUtils.readDeltaTable(
             new TableInfo().storageLocation(tablePath), null, 100, null, null);
     assertThat(rendered)
-        .containsPattern("1\\s*\\W\\s*\\[\"a\"]\\s*\\W\\s*\\{\"k\" -> 3}\\s*\\W\\s*\\{\"x\": 4}");
+        .containsPattern(
+            "1\\s*\\W\\s*\\[\"a\"]\\s*\\W\\s*\\{\"k\" -> 3}\\s*\\W\\s*\\{\"x\":"
+                + " 4}\\s*\\W\\s*5\\s*\\W");
     assertThat(rendered).containsPattern("2\\s*\\W(\\s*null\\s*\\W){4}");
   }
 
