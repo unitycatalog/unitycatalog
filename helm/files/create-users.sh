@@ -19,11 +19,12 @@ else
 fi
 # The server reads PKCS #8 DER, or the private key block of a PEM file that may also hold others, such as a
 # certificate. jwt-cli reads only a PEM file with the key alone, or PKCS #1 DER, so convert the key to that PEM.
-# An empty password makes an encrypted key fail here instead of prompting.
+# With OpenSSL 3.x, an empty password makes an encrypted key fail instead of prompting. Any key type converts,
+# so check that it is RSA, which the RS512 token needs.
 TMP="$(mktemp -d)"
 trap 'rm -rf "$TMP"' EXIT
 KEY="$TMP/private_key.pem"
-openssl pkey -in "${SOURCE_KEY}" -passin pass: -out "${KEY}" \
+{ openssl pkey -in "${SOURCE_KEY}" -passin pass: -out "${KEY}" && openssl rsa -in "${KEY}" -noout; } \
   || { echo "Cannot read the private key in ${SOURCE_KEY}; expected an unencrypted RSA private key in PKCS #8 PEM or DER, or PKCS #1 PEM" >&2; exit 1; }
 
 TOKEN=$(jwt encode --jti $(uuidgen | tr '[:upper:]' '[:lower:]') --iss internal --sub admin --alg RS512 --secret "@${KEY}")
