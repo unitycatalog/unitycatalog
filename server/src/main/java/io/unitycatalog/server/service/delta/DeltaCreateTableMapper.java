@@ -74,7 +74,8 @@ public final class DeltaCreateTableMapper {
       throw new BaseException(ErrorCode.INVALID_ARGUMENT, "last-commit-timestamp-ms is required.");
     }
 
-    // Validate protocol entries before the managed contract builds sets from them.
+    // Build properties first so deriveFromProtocol rejects null feature names before
+    // Set.copyOf in UcManagedDeltaContract.validate throws a NullPointerException.
     Map<String, String> storedProperties = DeltaPropertyMapper.buildStoredProperties(req);
 
     // MANAGED-only: full UC catalog-managed contract (protocol versions + features + reader-subset
