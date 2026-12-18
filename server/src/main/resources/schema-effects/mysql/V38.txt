@@ -1,0 +1,1 @@
++ index uc_pages.idx_pages_applies_to unique=false column=applies_to#1

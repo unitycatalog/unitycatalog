@@ -1,0 +1,29 @@
++ column uc_pages.applies_to type=uuid size=2147483647 nullable=YES default=null
++ column uc_pages.axioms type=text size=2147483647 nullable=YES default=null
++ column uc_pages.body type=text size=2147483647 nullable=YES default=null
++ column uc_pages.cardinality type=varchar size=16 nullable=YES default=null
++ column uc_pages.create_request_id type=uuid size=2147483647 nullable=YES default=null
++ column uc_pages.create_requester type=varchar size=255 nullable=YES default=null
++ column uc_pages.create_time type=timestamp size=29 nullable=NO default=null
++ column uc_pages.datatype type=varchar size=16 nullable=YES default=null
++ column uc_pages.description type=varchar size=4096 nullable=YES default=null
++ column uc_pages.destination type=uuid size=2147483647 nullable=YES default=null
++ column uc_pages.display_name type=varchar size=200 nullable=NO default=null
++ column uc_pages.domain_id type=uuid size=2147483647 nullable=NO default=null
++ column uc_pages.id type=uuid size=2147483647 nullable=NO default=null
++ column uc_pages.mapping_type type=varchar size=32 nullable=YES default=null
++ column uc_pages.mapping_uuid type=uuid size=2147483647 nullable=YES default=null
++ column uc_pages.origin type=uuid size=2147483647 nullable=YES default=null
++ column uc_pages.owner_id type=varchar size=255 nullable=YES default=null
++ column uc_pages.page_column type=varchar size=255 nullable=YES default=null
++ column uc_pages.page_type type=varchar size=16 nullable=NO default='DEFAULT'::character varying
++ column uc_pages.published_display_name type=varchar size=280 nullable=YES default=null
++ column uc_pages.state type=varchar size=16 nullable=NO default=null
++ column uc_pages.synonyms_json type=text size=2147483647 nullable=YES default=null
++ column uc_pages.update_time type=timestamp size=29 nullable=NO default=null
++ index uc_pages.uc_pages_pkey unique=true column=id#1
++ index uc_pages.uq_pages_published_name unique=true column=domain_id#1
++ index uc_pages.uq_pages_published_name unique=true column=published_display_name#2
++ index uc_pages.uq_pages_request unique=true column=create_request_id#1
++ pk uc_pages.id#1
++ table uc_pages

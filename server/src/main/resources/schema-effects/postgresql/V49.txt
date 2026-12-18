@@ -1,0 +1,12 @@
++ column uc_snippets.body type=text size=2147483647 nullable=YES default=null
++ column uc_snippets.content_hash type=varchar size=64 nullable=NO default=null
++ column uc_snippets.create_time type=timestamp size=29 nullable=NO default=null
++ column uc_snippets.display_name type=varchar size=200 nullable=YES default=null
++ column uc_snippets.external_id type=varchar size=512 nullable=NO default=null
++ column uc_snippets.id type=uuid size=2147483647 nullable=NO default=null
++ column uc_snippets.source_id type=uuid size=2147483647 nullable=NO default=null
++ column uc_snippets.source_update_time type=timestamp size=29 nullable=YES default=null
++ column uc_snippets.synonyms_json type=text size=2147483647 nullable=YES default=null
++ index uc_snippets.uc_snippets_pkey unique=true column=id#1
++ pk uc_snippets.id#1
++ table uc_snippets

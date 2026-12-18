@@ -1,0 +1,13 @@
++ column uc_knowledge_terms.field type=varchar size=16 nullable=NO default=null
++ column uc_knowledge_terms.field_length type=int size=10 nullable=NO default=null
++ column uc_knowledge_terms.id type=binary size=16 nullable=NO default=null
++ column uc_knowledge_terms.record_id type=binary size=16 nullable=NO default=null
++ column uc_knowledge_terms.record_type type=varchar size=8 nullable=NO default=null
++ column uc_knowledge_terms.term type=varchar size=128 nullable=NO default=null
++ column uc_knowledge_terms.tf type=int size=10 nullable=NO default=null
++ index uc_knowledge_terms.primary unique=true column=id#1
++ index uc_knowledge_terms.uq_knowledge_terms_record_field_term unique=true column=field#2
++ index uc_knowledge_terms.uq_knowledge_terms_record_field_term unique=true column=record_id#1
++ index uc_knowledge_terms.uq_knowledge_terms_record_field_term unique=true column=term#3
++ pk uc_knowledge_terms.id#1
++ table uc_knowledge_terms

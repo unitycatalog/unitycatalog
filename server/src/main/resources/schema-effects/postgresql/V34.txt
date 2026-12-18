@@ -1,0 +1,1 @@
++ index uc_tags.idx_tags_key unique=false column=tag_key#1
