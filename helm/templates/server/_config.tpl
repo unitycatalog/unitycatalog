@@ -115,9 +115,13 @@ org.hibernate.SQL=INFO
 org.hibernate.type.descriptor.sql.BasicBinder=TRACE
 
 {{- range $key, $value := .Values.server.db.extraProperties }}
-{{- /* The server reads hibernate.connection.username before hibernate.connection.user. */}}
-{{- if has $key (list "hibernate.connection.driver_class" "hibernate.connection.url" "hibernate.connection.user" "hibernate.connection.username" "hibernate.connection.password") }}
-{{- fail (printf "server.db.extraProperties: %q is set by the chart: use server.db.type and the database's config, and passwordSecretName for the password" $key) }}
+{{- /*
+  HibernateConfigurator (hikariConfig, createSessionFactory) builds the pool's connection from
+  hibernate.connection.*, replaces the hibernate.hikari connection names below, and passes other
+  keys to Hibernate, where a connection or JPA setting would bypass the pool. Keep these in step.
+*/}}
+{{- if or (hasPrefix "hibernate.connection." $key) (hasPrefix "jakarta.persistence." $key) (hasPrefix "javax.persistence." $key) (has $key (list "hibernate.hikari.jdbcUrl" "hibernate.hikari.username" "hibernate.hikari.password" "hibernate.hikari.driverClassName" "hibernate.hikari.dataSourceClassName")) }}
+{{- fail (printf "server.db.extraProperties: %q would change the database connection the chart sets: use server.db.type and the database's config, and passwordSecretName for the password" $key) }}
 {{- end }}
 {{- if not (has (kindOf $value) (list "string" "bool" "float64" "int64" "int")) }}
 {{- fail (printf "server.db.extraProperties: the value of %q must be a string, number or boolean: write a dotted property name as one key, not as nested maps" $key) }}
