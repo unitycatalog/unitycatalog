@@ -122,11 +122,14 @@ public class SampleDatabase {
     Properties hibernateProperties = new Properties();
     hibernateProperties.setProperty("hibernate.connection.driver_class", "org.h2.Driver");
     // The URL options of etc/conf/hibernate.properties, as H2 stores DB_CLOSE_DELAY in the file.
+    // MAX_COMPACT_TIME=0, which H2 does not store, skips compacting the file on close: H2 2.3 and
+    // 2.4 can fail an assertion there and log it to a trace file beside it
+    // (https://github.com/h2database/h2database/issues/4647).
     hibernateProperties.setProperty(
         "hibernate.connection.url",
         "jdbc:h2:file:"
             + database.substring(0, database.length() - H2_FILE_SUFFIX.length())
-            + ";DB_CLOSE_ON_EXIT=FALSE;DB_CLOSE_DELAY=0");
+            + ";DB_CLOSE_ON_EXIT=FALSE;DB_CLOSE_DELAY=0;MAX_COMPACT_TIME=0");
     hibernateProperties.setProperty("hibernate.hbm2ddl.auto", "none");
     Properties properties = new Properties();
     properties.setProperty(Property.SERVER_ENV.getKey(), "dev");
