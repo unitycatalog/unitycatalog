@@ -943,6 +943,12 @@ public class SdkIcebergRestCatalogAccessControlTest extends SdkAccessControlBase
         "ext_table",
         tableLocation);
     assertDenied(() -> p1.createNamespace(CAT, namespaceAt("ns_in_table", tableLocation)));
+    // A sibling of the table under the same external location is allowed, so the denial above
+    // comes from the table.
+    String siblingLocation = location + "/beside_table";
+    assertThat(
+            p1.createNamespace(CAT, namespaceAt("ns_beside_table", siblingLocation)).properties())
+        .containsEntry("location", NormalizedURL.from(siblingLocation).toString());
   }
 
   private static CreateNamespaceRequest namespaceAt(String name, String location) {

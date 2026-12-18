@@ -77,7 +77,9 @@ comment, as with `CREATE SCHEMA ... LOCATION ... COMMENT`, and `loadNamespaceMet
 properties. Managed tables in the namespace are stored under its location. A location needs `CREATE_MANAGED_STORAGE`
 (or `OWNER`) on the external location that holds it, as the `storage_root` of a UC REST create-schema request does.
 `updateProperties` sets or clears the schema comment through `comment`. A namespace's location cannot be changed:
-setting `location`, or removing it from a namespace that has one, fails with `UnsupportedOperationException`.
+setting `location`, or removing it from a namespace that has one, fails with `501 Not Implemented`
+(which Iceberg's Java client raises as `UnsupportedOperationException`). A `null` update value or removal key fails
+with `400 Bad Request`.
 
 ### Tables
 

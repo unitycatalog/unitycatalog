@@ -386,6 +386,12 @@ public class IcebergRestCatalogService extends AuthorizedService implements Regi
     serverProperties.checkIcebergTableEnabled();
     // Iceberg's own request rejects a key asked to be both set and removed.
     request.validate();
+    // The request is read field by field, so JSON nulls reach here: a null update value would
+    // clear the key, and a null removal key would fail as a 500.
+    if (request.updates().containsValue(null) || request.removals().contains(null)) {
+      throw new BadRequestException(
+          "Namespace property update values and removal keys must not be null");
+    }
     String fullName = String.join(".", catalog, namespace);
     // The location is the schema's storage root, which managed tables are stored under and which
     // Unity Catalog cannot move. A schema without one may still hold a plain location property

@@ -42,6 +42,7 @@ import io.unitycatalog.server.persist.model.Privileges;
 import io.unitycatalog.server.persist.utils.ExternalLocationUtils.RegistrationStorage;
 import io.unitycatalog.server.persist.utils.FileOperations;
 import io.unitycatalog.server.service.credential.StorageLimits;
+import io.unitycatalog.server.service.iceberg.IcebergObjectMapper;
 import io.unitycatalog.server.service.iceberg.MetadataService;
 import io.unitycatalog.server.service.iceberg.TableConfigService;
 import io.unitycatalog.server.utils.NormalizedURL;
@@ -82,6 +83,7 @@ import org.apache.iceberg.rest.Endpoint;
 import org.apache.iceberg.rest.requests.CreateNamespaceRequest;
 import org.apache.iceberg.rest.requests.CreateTableRequest;
 import org.apache.iceberg.rest.requests.ImmutableRegisterTableRequest;
+import org.apache.iceberg.rest.requests.UpdateNamespacePropertiesRequest;
 import org.apache.iceberg.rest.requests.UpdateTableRequest;
 import org.apache.iceberg.rest.responses.ConfigResponse;
 import org.apache.iceberg.rest.responses.ErrorResponse;
@@ -206,6 +208,28 @@ public class IcebergRestCatalogServiceTest {
     assertThat(response.properties()).isEqualTo(expected);
     when(schemaRepository.getSchema("cat.ns")).thenReturn(created.get());
     assertThat(service.getNamespace("cat", "ns").properties()).isEqualTo(expected);
+  }
+
+  /**
+   * Iceberg's request keeps a JSON null as a null update value or removal key: one is refused
+   * before the schema is touched, rather than clearing the key or failing as a server error.
+   */
+  @ParameterizedTest
+  @ValueSource(
+      strings = {
+        "{\"updates\": {\"comment\": null}}",
+        "{\"updates\": {\"purpose\": null}}",
+        "{\"removals\": [null]}",
+        "{\"removals\": [\"purpose\", null]}"
+      })
+  public void updateNamespacePropertiesRejectsNulls(String body) throws Exception {
+    UpdateNamespacePropertiesRequest request =
+        IcebergObjectMapper.mapper().readValue(body, UpdateNamespacePropertiesRequest.class);
+
+    assertThatThrownBy(() -> service.updateNamespaceProperties("cat", "ns", request))
+        .isInstanceOf(BadRequestException.class)
+        .hasMessage("Namespace property update values and removal keys must not be null");
+    verifyNoInteractions(schemaRepository);
   }
 
   @Test

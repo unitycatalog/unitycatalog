@@ -300,25 +300,26 @@ public class SchemaRepository {
           PropertyRepository.findProperties(session, schemaInfoDAO.getId(), Constants.SCHEMA)
               .forEach(property -> properties.put(property.getKey(), property.getValue()));
 
+          // Split the comment key off the patch once; what is left are plain property changes.
+          Map<String, String> propertyUpdates = new HashMap<>(updates);
+          Set<String> propertyRemovals = new LinkedHashSet<>(removals);
+          boolean setsComment = propertyUpdates.containsKey(commentKey);
+          String comment = propertyUpdates.remove(commentKey);
+          boolean removesComment = propertyRemovals.remove(commentKey);
+
           Set<String> removed = new LinkedHashSet<>();
           Set<String> missing = new LinkedHashSet<>();
-          if (removals.contains(commentKey) || updates.containsKey(commentKey)) {
+          if (setsComment || removesComment) {
             boolean hadComment =
                 properties.remove(commentKey) != null || schemaInfoDAO.getComment() != null;
-            if (removals.contains(commentKey)) {
+            if (removesComment) {
               (hadComment ? removed : missing).add(commentKey);
             }
-            schemaInfoDAO.setComment(updates.get(commentKey));
+            schemaInfoDAO.setComment(comment);
           }
-          removals.stream()
-              .filter(key -> !key.equals(commentKey))
-              .forEach(key -> (properties.remove(key) != null ? removed : missing).add(key));
-          updates.forEach(
-              (key, value) -> {
-                if (!key.equals(commentKey)) {
-                  properties.put(key, value);
-                }
-              });
+          propertyRemovals.forEach(
+              key -> (properties.remove(key) != null ? removed : missing).add(key));
+          properties.putAll(propertyUpdates);
 
           PropertyRepository.findProperties(session, schemaInfoDAO.getId(), Constants.SCHEMA)
               .forEach(session::remove);
