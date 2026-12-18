@@ -211,7 +211,7 @@ public class DeltaKernelUtilsTest {
   }
 
   @Test
-  public void testReadDeltaTableShowsNullNestedValues(@TempDir Path tempDir) throws IOException {
+  public void testReadDeltaTableShowsNullValues(@TempDir Path tempDir) throws IOException {
     String tablePath = tempDir.resolve("nested").toUri().toString();
     Engine engine = DeltaKernelUtils.getEngine(URI.create(tablePath), null);
     ArrayType arrayType = new ArrayType(StringType.STRING, true);
@@ -222,15 +222,17 @@ public class DeltaKernelUtilsTest {
             .add("id", IntegerType.INTEGER)
             .add("arr", arrayType)
             .add("m", mapType)
-            .add("s", structType);
-    // Row 1 holds a value in each nested column, row 2 a null.
+            .add("s", structType)
+            .add("val", IntegerType.INTEGER);
+    // Row 1 holds a value in each nullable column, row 2 a null.
     Optional<boolean[]> secondIsNull = Optional.of(new boolean[] {false, true});
     ColumnVector[] vectors = {
       intVector(1, 2),
       new DefaultArrayVector(2, arrayType, secondIsNull, new int[] {0, 1, 1}, stringVector("a")),
       new DefaultMapVector(
           2, mapType, secondIsNull, new int[] {0, 1, 1}, stringVector("k"), intVector(3)),
-      new DefaultStructVector(2, structType, secondIsNull, new ColumnVector[] {intVector(4, 0)})
+      new DefaultStructVector(2, structType, secondIsNull, new ColumnVector[] {intVector(4, 0)}),
+      new DefaultIntVector(IntegerType.INTEGER, 2, secondIsNull, new int[] {5, 0})
     };
     writeTable(engine, tablePath, new DefaultColumnarBatch(2, schema, vectors));
 
@@ -239,7 +241,7 @@ public class DeltaKernelUtilsTest {
             new TableInfo().storageLocation(tablePath), null, 100, null, null);
     assertThat(rendered)
         .containsPattern("1\\s*\\W\\s*\\[\"a\"]\\s*\\W\\s*\\{\"k\" -> 3}\\s*\\W\\s*\\{\"x\": 4}");
-    assertThat(rendered).containsPattern("2\\s*\\W\\s*null\\s*\\W\\s*null\\s*\\W\\s*null\\s*\\W");
+    assertThat(rendered).containsPattern("2\\s*\\W(\\s*null\\s*\\W){4}");
   }
 
   private static ColumnVector intVector(int... values) {
