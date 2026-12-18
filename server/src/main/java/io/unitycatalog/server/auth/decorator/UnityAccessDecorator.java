@@ -281,9 +281,7 @@ public class UnityAccessDecorator implements DecoratingHttpServiceFunction {
 
     /**
      * Whether {@link #successCheck} has anything to check. Return false when it is a no-op, so the
-     * fast path can skip splitting the response. Runs up to twice per request, on a blocking thread
-     * and on the request event loop, so it must return the same value each time, have no side
-     * effects and not block.
+     * fast path can skip splitting the response. Must have no side effects and must not block.
      */
     protected abstract boolean needsSuccessCheck();
 
@@ -296,16 +294,17 @@ public class UnityAccessDecorator implements DecoratingHttpServiceFunction {
     protected abstract void successCheck();
 
     final HttpResponse runAfterRequest(HttpResponse response, EventExecutor eventLoop) {
+      boolean needsCheck = needsSuccessCheck();
       // Fast path: authorization already ran synchronously (PARAM/SYSTEM keys), and no subclass
       // wants a success-time check, so there is nothing left to verify. Return the response as-is
       // rather than splitting it, which would add a stream hop for a check whose answer is known.
-      if (beforeRequestRan.get() && !needsSuccessCheck()) {
+      if (beforeRequestRan.get() && !needsCheck) {
         return response;
       }
-      return checkResponse(response, eventLoop, this::verifyAuthorization);
+      return checkResponse(response, eventLoop, () -> verifyAuthorization(needsCheck));
     }
 
-    private void verifyAuthorization() {
+    private void verifyAuthorization(boolean needsCheck) {
       if (!beforeRequestRan.get()) {
         LOGGER.error(
             "SECURITY VIOLATION: Method {} produced a success response without "
@@ -313,7 +312,7 @@ public class UnityAccessDecorator implements DecoratingHttpServiceFunction {
             method.getName());
         throw new BaseException(ErrorCode.PERMISSION_DENIED, ERR_AUTH_NOT_EXECUTED);
       }
-      if (needsSuccessCheck()) {
+      if (needsCheck) {
         successCheck();
       }
     }
@@ -329,6 +328,7 @@ public class UnityAccessDecorator implements DecoratingHttpServiceFunction {
     // Subscribe on the request event loop. It is passed to split explicitly so the subscriber
     // executor does not depend on the current request context. RecoverableStreamMessage drops
     // onSubscribe if onError comes first (#2192).
+    // Even on the event loop, queue this task behind pending stream signals.
     return HttpResponse.of(() -> verifyResponse(response.split(eventLoop), verify), eventLoop);
   }
 

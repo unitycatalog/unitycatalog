@@ -3,8 +3,10 @@ package io.unitycatalog.server.auth.decorator;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.Mockito.CALLS_REAL_METHODS;
+import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.when;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
@@ -24,9 +26,11 @@ import com.linecorp.armeria.server.annotation.AnnotatedService;
 import io.netty.channel.DefaultEventLoop;
 import io.unitycatalog.server.auth.annotation.AuthorizeExpression;
 import io.unitycatalog.server.auth.annotation.AuthorizeKey;
+import io.unitycatalog.server.auth.annotation.ResponseAuthorizeFilter;
 import io.unitycatalog.server.exception.BaseException;
 import io.unitycatalog.server.exception.ErrorCode;
 import io.unitycatalog.server.persist.Repositories;
+import java.lang.reflect.Method;
 import java.util.Map;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
@@ -41,8 +45,12 @@ import org.junit.jupiter.params.provider.ValueSource;
 class UnityAccessDecoratorTest {
   private DefaultEventLoop eventLoop;
 
-  /** Authorizes on a body field, so authorization is deferred to the gate converter. */
   static class Routes {
+    @AuthorizeExpression("true")
+    @ResponseAuthorizeFilter
+    public void list() {}
+
+    /** Authorizes on a body field, so authorization is deferred to the gate converter. */
     @AuthorizeExpression("true")
     public void create(@AuthorizeKey(key = "name") Map<String, String> body) {}
   }
@@ -66,7 +74,7 @@ class UnityAccessDecoratorTest {
             // subscribed from the calling thread, that task would queue onSubscribe, so onError
             // would arrive first and the request would hang (#2192). Here that task runs the
             // supplier on the event loop, so the binding fails before split subscribes. This
-            // depends on Armeria (1.41.1) queuing onSubscribe from DeferredStreamMessage.subscribe.
+            // depends on DeferredStreamMessage.subscribe queuing onSubscribe off the event loop.
             if (armed.compareAndSet(true, false)) {
               binding.completeExceptionally(new IllegalArgumentException("invalid parameter"));
             }
@@ -93,7 +101,16 @@ class UnityAccessDecoratorTest {
   @ValueSource(booleans = {true, false})
   void checksSuccessfulResponse(boolean authorized) throws Exception {
     eventLoop = new DefaultEventLoop();
-    ResponseHeaders headers = ResponseHeaders.of(HttpStatus.OK, "x-check", "kept");
+    HttpStatus status = spy(HttpStatus.OK);
+    ResponseHeaders headers = ResponseHeaders.of(status, "x-check", "kept");
+    AtomicBoolean checkedOnEventLoop = new AtomicBoolean();
+    doAnswer(
+            invocation -> {
+              checkedOnEventLoop.set(eventLoop.inEventLoop());
+              return invocation.callRealMethod();
+            })
+        .when(status)
+        .isSuccess();
     HttpResponseWriter writer = HttpResponse.streaming();
     writer.write(headers);
     writer.write(HttpData.ofUtf8("payload"));
@@ -124,25 +141,52 @@ class UnityAccessDecoratorTest {
 
     if (authorized) {
       AggregatedHttpResponse result = aggregated.get(10, TimeUnit.SECONDS);
+      assertThat(checkedOnEventLoop).isTrue();
       assertThat(result.headers()).containsAll(headers);
       assertThat(result.contentUtf8()).isEqualTo("payload");
     } else {
-      assertThatThrownBy(() -> aggregated.get(10, TimeUnit.SECONDS))
-          .hasRootCauseInstanceOf(BaseException.class)
-          .rootCause()
-          .hasFieldOrPropertyWithValue("errorCode", ErrorCode.PERMISSION_DENIED)
-          .hasMessage(UnityAccessDecorator.ERR_AUTH_NOT_EXECUTED);
-      // The body is aborted, not just left unread.
-      assertThatThrownBy(() -> writer.whenComplete().get(10, TimeUnit.SECONDS))
-          .isInstanceOf(ExecutionException.class)
-          .hasCauseInstanceOf(AbortedStreamException.class);
+      assertDeniedAndAborted(aggregated, writer);
     }
+  }
+
+  @Test
+  void deniesSuccessfulResponseWhenFilterIsSkipped() throws Exception {
+    eventLoop = new DefaultEventLoop();
+    HttpResponseWriter writer = HttpResponse.streaming();
+    writer.write(ResponseHeaders.of(HttpStatus.OK));
+    writer.write(HttpData.ofUtf8("payload"));
+    writer.close();
+    HttpResponse response =
+        serve(
+            Routes.class.getMethod("list"),
+            (ctx, req) -> {
+              assertThat(ctx.attr(UnityAccessDecorator.RESULT_FILTER_ATTR)).isNotNull();
+              return writer;
+            });
+    assertDeniedAndAborted(response.aggregate(eventLoop), writer);
+  }
+
+  private static void assertDeniedAndAborted(
+      CompletableFuture<AggregatedHttpResponse> aggregated, HttpResponseWriter writer) {
+    assertThatThrownBy(() -> aggregated.get(10, TimeUnit.SECONDS))
+        .hasRootCauseInstanceOf(BaseException.class)
+        .rootCause()
+        .hasFieldOrPropertyWithValue("errorCode", ErrorCode.PERMISSION_DENIED)
+        .hasMessage(UnityAccessDecorator.ERR_AUTH_NOT_EXECUTED);
+    // The body is aborted, not just left unread.
+    assertThatThrownBy(() -> writer.whenComplete().get(10, TimeUnit.SECONDS))
+        .isInstanceOf(ExecutionException.class)
+        .hasCauseInstanceOf(AbortedStreamException.class);
   }
 
   /** Serves a request to {@link Routes#create} through the decorator, as the server does. */
   private HttpResponse serve(HttpService delegate) throws Exception {
+    return serve(Routes.class.getMethod("create", Map.class), delegate);
+  }
+
+  private HttpResponse serve(Method method, HttpService delegate) throws Exception {
     AnnotatedService route = mock(AnnotatedService.class, CALLS_REAL_METHODS);
-    doReturn(Routes.class.getMethod("create", Map.class)).when(route).method();
+    doReturn(method).when(route).method();
     doReturn(Routes.class).when(route).serviceClass();
     Repositories repositories = mock();
     when(repositories.getKeyMapper()).thenReturn(mock());
