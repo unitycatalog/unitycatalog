@@ -37,6 +37,14 @@ class KnowledgeTokenizerTest {
   }
 
   @Test
+  void splits_off_the_devanagari_danda_like_a_full_stop() {
+    assertEquals(List.of("discount"), KnowledgeTokenizer.tokens("discount."));
+    assertEquals(List.of("छुट"), KnowledgeTokenizer.tokens("छुट।"));
+    assertEquals(List.of("नियम", "छुट"), KnowledgeTokenizer.tokens("नियम। छुट॥"));
+    assertEquals(List.of("छुट"), KnowledgeTokenizer.queryTokens("छुट।"));
+  }
+
+  @Test
   void preserves_duplicates_and_drops_long_tokens() {
     assertEquals(List.of("net", "net"), KnowledgeTokenizer.tokens("net net"));
     assertEquals(
