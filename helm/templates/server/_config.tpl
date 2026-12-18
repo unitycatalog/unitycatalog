@@ -36,8 +36,7 @@ gcs.jsonKeyFilePath.{{ $index }}={{ include "unitycatalog.server.gcsKeyFilePath"
 {{- end }}
 
 {{- range $k, $v := .Values.server.config.extraProperties }}
-{{- /* A YAML number is a float64, which prints a large whole number as 1.8e+06; toJson prints 1800000. */}}
-{{ $k }}={{ if kindIs "float64" $v }}{{ toJson $v }}{{ else }}{{ $v }}{{ end }}
+{{ $k }}={{ include "unitycatalog.server.propertyValue" $v }}
 {{- end }}
 
 {{- end }}
@@ -158,6 +157,15 @@ logger.audit.appenderRef.auditFile.ref=AuditFile
 rootLogger.level={{ .Values.server.logLevel }}
 rootLogger.appenderRefs=console
 rootLogger.appenderRef.console.ref=Console
+{{- end }}
+
+{{/*
+A property value. A YAML number is a float64, which prints a large whole number as 1.8e+06: a whole
+number prints as an integer, and every other value as it is. The inner if keeps eq away from
+non-numbers, which Helm 3.8 and 3.9 would compare anyway, since their and evaluates every argument.
+*/}}
+{{- define "unitycatalog.server.propertyValue" -}}
+{{- if kindIs "float64" . }}{{ if eq . (float64 (int64 .)) }}{{ int64 . }}{{ else }}{{ . }}{{ end }}{{ else }}{{ . }}{{ end }}
 {{- end }}
 
 {{/*

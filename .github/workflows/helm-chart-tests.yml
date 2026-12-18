@@ -35,6 +35,40 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  extra-properties:
+    name: Render extra properties (Helm ${{ matrix.helm }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        # The oldest Helm the chart supports, whose and evaluates every argument, and the one the chart is tested on.
+        helm: [v3.8.2, v3.20.0]
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Helm
+        uses: azure/setup-helm@9bc31f4ebc9c6b171d7bfbaa5d006ae7abdb4310 # v5.0.1
+        with:
+          version: ${{ matrix.helm }}
+
+      - name: Check how numbers, strings and booleans render
+        run: |
+          # Helm reads a number in a values file as a float: a whole number renders as an integer, not as 1.8e+06.
+          # Other numbers, a string and a boolean render as they are.
+          values="$(mktemp)"
+          printf 'server:\n  config:\n    extraProperties:\n      x.int: 1800000\n      x.neg: -1800000\n      x.float: 2.5\n      x.frac: 1000000.5\n      x.string: abc\n      x.bool: true\n' >"$values"
+          out="$(helm template uc helm -f "$values" --show-only templates/server/configmap.yaml)"
+          grep -qE '^ *x\.int=1800000$' <<<"$out"
+          grep -qE '^ *x\.neg=-1800000$' <<<"$out"
+          grep -qE '^ *x\.float=2\.5$' <<<"$out"
+          grep -qE '^ *x\.frac=1\.0000005e\+06$' <<<"$out"
+          grep -qE '^ *x\.string=abc$' <<<"$out"
+          grep -qE '^ *x\.bool=true$' <<<"$out"
+
   helm-chart:
     name: Lint and install the Helm chart (${{ matrix.db }})
     runs-on: ubuntu-latest
@@ -294,15 +328,6 @@ jobs:
           # The server container stays.
           out="$(helm template uc helm --set-string server.config.override=server.env=test)"
           grep -qF 'name: server' <<<"$out"
-          # Helm reads a number in a values file as a float: a whole number renders as an integer, not as 1.8e+06.
-          numbers_file="$(mktemp)"
-          # A string and a boolean next to them render as they are.
-          printf 'server:\n  config:\n    extraProperties:\n      x.int: 1800000\n      x.float: 2.5\n      x.string: abc\n      x.bool: true\n' >"$numbers_file"
-          out="$(helm template uc helm -f "$numbers_file" --show-only templates/server/configmap.yaml)"
-          grep -qE '^ *x\.int=1800000$' <<<"$out"
-          grep -qE '^ *x\.float=2\.5$' <<<"$out"
-          grep -qE '^ *x\.string=abc$' <<<"$out"
-          grep -qE '^ *x\.bool=true$' <<<"$out"
           # Other databases get neither.
           for values in helm/ci/default-values.yaml helm/ci/postgresql-values.yaml; do
             out="$(helm template uc helm -f "$values")"
