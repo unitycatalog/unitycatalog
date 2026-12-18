@@ -403,6 +403,51 @@ jobs:
             [ "$mount_path" = "$key_file" ]
           done
 
+      - name: Run the config init script without network
+        if: matrix.db == 'file'
+        run: |
+          set -euo pipefail
+          dir="$(mktemp -d)"
+          mkdir "$dir/templates" "$dir/key" "$dir/bin"
+          helm template uc helm --show-only templates/server/deployment.yaml --show-only templates/server/configmap.yaml \
+            > "$dir/rendered.yaml"
+          init='select(.kind == "Deployment") | .spec.template.spec.initContainers[] | select(.name == "init")'
+          mount() { yq "$init | .volumeMounts[] | select(.name == \"$1\") | .mountPath" "$dir/rendered.yaml"; }
+          image="$(yq "$init | .image" "$dir/rendered.yaml")"
+          [ "$(yq "$init | .command[0] + \" \" + .command[1]" "$dir/rendered.yaml")" = '/bin/sh -c' ]
+          script="$(yq "$init | .command[2]" "$dir/rendered.yaml")"
+          for file in $(yq 'select(.kind == "ConfigMap") | .data | keys | .[]' "$dir/rendered.yaml"); do
+            yq "select(.kind == \"ConfigMap\") | .data[\"$file\"]" "$dir/rendered.yaml" > "$dir/templates/$file"
+          done
+          touch "$dir/key/private_key.pem"
+          # Fails as apk does without the Alpine package repositories, and logs that it ran.
+          printf '#!/bin/sh\necho "$*" >> /stub/apk.log\nexit 1\n' > "$dir/bin/apk"
+          chmod +x "$dir/bin/apk"
+          # Runs the init container's script in image $1 as rendered, writing the configuration to $2,
+          # with its mounts, without network and with the stub apk.
+          run_init() {
+            rm -f "$dir/bin/apk.log"
+            docker run --rm --network none -v "$dir/templates:$(mount config-templates)" -v "$2:$(mount config-volume)" \
+              -v "$dir/key:$(mount jwt-key-volume)" -v "$dir/bin:/stub" "$1" \
+              /bin/sh -c 'PATH="/stub:$PATH" && exec /bin/sh -c "$1"' sh "$script"
+          }
+          # The script chowns the configuration to 100:101, so the runner can read it only if others may.
+          mkdir -m 0755 "$dir/conf-plain" "$dir/conf-envsubst"
+          # Without envsubst, the script tries to install it and stops before it writes any configuration.
+          if out="$(run_init "$image" "$dir/conf-plain" 2>&1)"; then exit 1; fi
+          grep -qF 'ERROR: The init container has no envsubst' <<<"$out"
+          grep -qxF 'add --no-cache envsubst' "$dir/bin/apk.log"
+          [ -z "$(ls -A "$dir/conf-plain")" ]
+          # An image with envsubst writes the configuration without apk.
+          docker build -t uc-init-envsubst:ci - <<<"FROM $image"$'\n''RUN apk add --no-cache envsubst'
+          conf="$dir/conf-envsubst"
+          run_init uc-init-envsubst:ci "$conf"
+          [ ! -e "$dir/bin/apk.log" ]
+          grep -qxF "server.token-signing-private-key-file=$(mount jwt-key-volume)/private_key.pem" "$conf/server.properties"
+          for file in server.properties server.log4j2.properties hibernate.properties; do
+            [ "$(wc -l < "$conf/$file")" -gt 1 ]
+          done
+
       - name: Run the create-users job script against a stub server
         if: matrix.db == 'file'
         run: |
