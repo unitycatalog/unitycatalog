@@ -337,7 +337,7 @@ function SchemaGroup({
               catalog={catalog}
               schema={schema}
               name={it.name ?? ""}
-              active={activeName === it.name}
+              active={routeOpen && activeName === it.name}
             />
           ))}
         </ul>
