@@ -395,6 +395,26 @@ class RepositoriesTest {
     }
   }
 
+  @Test
+  void catalogLongCommentsAreStored() {
+    Repositories repositories = new Repositories(sessionFactory, serverProperties);
+    repositories.getMetastoreRepository().initMetastoreIfNeeded();
+    CatalogRepository catalogs = repositories.getCatalogRepository();
+
+    try (SafeCloseable ignored =
+        ServiceRequestContext.of(HttpRequest.of(HttpMethod.POST, "/")).push()) {
+      assertThat(
+              catalogs
+                  .addCatalog(new CreateCatalog().name("cat").comment(TestUtils.LONG_COMMENT))
+                  .getComment())
+          .isEqualTo(TestUtils.LONG_COMMENT);
+      assertThat(catalogs.getCatalog("cat").getComment()).isEqualTo(TestUtils.LONG_COMMENT);
+      catalogs.updateCatalog("cat", new UpdateCatalog().comment(TestUtils.MULTI_BYTE_LONG_COMMENT));
+      assertThat(catalogs.getCatalog("cat").getComment())
+          .isEqualTo(TestUtils.MULTI_BYTE_LONG_COMMENT);
+    }
+  }
+
   private static CreateStagingTable staging(String schema, String name) {
     return new CreateStagingTable().catalogName("cat").schemaName(schema).name(name);
   }
