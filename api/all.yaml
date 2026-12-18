@@ -3572,7 +3572,7 @@ components:
         properties:
           $ref: '#/components/schemas/DeltaCommitMetadataProperties'
     DeltaCommitMetadataProperties:
-      description: The properties of the Delta table. Updated by UC if set.
+      description: The properties of the Delta table. If set, they replace the stored properties, except that a stored synthetic property (delta.feature.*, delta.minReaderVersion, delta.minWriterVersion, clusteringColumns, delta.rowTracking.rowIdHighWaterMark) the commit does not send is kept. delta.lastUpdateVersion and delta.lastCommitTimestamp in the map are ignored; every commit with metadata sets them to its version and timestamp.
       type: object
       properties:
         properties:

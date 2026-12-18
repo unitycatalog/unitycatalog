@@ -1325,9 +1325,10 @@ public class DeltaCommitRepository {
    *
    * <ul>
    *   <li>Properties: Replaces all existing properties with new ones, and clears the UniForm
-   *       metadata when the new properties no longer enable UniForm-Iceberg. Synthetic keys (see
-   *       {@link UcManagedDeltaContract#isSyntheticPropertyKey}) are kept: the client sends only
-   *       the Delta configuration, and a synthetic key it sends is ignored, as on create
+   *       metadata when the new properties no longer enable UniForm-Iceberg. A stored synthetic key
+   *       (see {@link UcManagedDeltaContract#isSyntheticPropertyKey}) that the client does not send
+   *       is kept, since older clients send only the Delta configuration. A key the client sends is
+   *       stored, except the two stamps below, which the server sets
    *   <li>Schema: Replaces all existing columns with new ones
    *   <li>Description: Updates the table comment
    * </ul>
@@ -1359,7 +1360,8 @@ public class DeltaCommitRepository {
           .getProperties()
           .forEach(
               (key, value) -> {
-                if (!UcManagedDeltaContract.isSyntheticPropertyKey(key)) {
+                if (!key.equals(TableProperties.LAST_UPDATE_VERSION)
+                    && !key.equals(TableProperties.LAST_COMMIT_TIMESTAMP)) {
                   properties.put(key, value);
                 }
               });
