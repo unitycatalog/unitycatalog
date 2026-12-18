@@ -43,16 +43,19 @@ import org.apache.logging.log4j.core.appender.AbstractAppender;
 import org.apache.logging.log4j.core.config.Configurator;
 import org.hibernate.Session;
 import org.junit.jupiter.api.BeforeEach;
-import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.DynamicTest;
+import org.junit.jupiter.api.TestFactory;
+import org.junit.jupiter.api.function.Executable;
 
 /**
  * Embedded OpenSharing on a UC server with authorization on, driven over HTTP. Reading table data
  * takes cloud storage that UC vends temporary credentials for, so these cover the API down to
  * resolving the shared table, and pin that a table on the test's local storage can't be read.
  *
- * <p>Starting the server takes longer than any scenario, so one test walks through all of them on
- * one server. Each scenario is a method of its own, which a failure's stack trace names. It starts
- * with users of its own, and with no share or recipient left of the scenario before it.
+ * <p>Starting the server takes longer than any scenario, so they all run on one server, as the
+ * tests of one factory: a scenario that fails doesn't keep the ones after it from running. Each
+ * scenario is a method of its own, which a failure's stack trace names. It starts with users of its
+ * own, and with no share or recipient left of the scenario before it.
  */
 public class OpenSharingEmbeddedTest extends BaseAuthCRUDTest {
 
@@ -123,39 +126,77 @@ public class OpenSharingEmbeddedTest extends BaseAuthCRUDTest {
             + "]}");
   }
 
-  /** A step of {@link #everyScenarioOnOneServer}. */
-  private interface Scenario {
-    void run() throws Exception;
+  /**
+   * The scenarios, as tests of their own that run in this order on one server: JUnit sets up and
+   * tears down once for the factory, not for each test it returns.
+   */
+  @TestFactory
+  public Stream<DynamicTest> everyScenarioOnOneServer() {
+    return Stream.of(
+        scenario(
+            "providerApiRequiresUnityCatalogPrivileges",
+            this::providerApiRequiresUnityCatalogPrivileges),
+        scenario("shareGrantsNameAnExistingRecipient", this::shareGrantsNameAnExistingRecipient),
+        scenario(
+            "unreadableBodiesGetOpenSharingsMalformedRequest",
+            this::unreadableBodiesGetOpenSharingsMalformedRequest),
+        scenario(
+            "startupNamesWhatEmbeddedOpenSharingNeeds",
+            this::startupNamesWhatEmbeddedOpenSharingNeeds),
+        scenario(
+            "unityCatalogRecordsShareAndRecipientOwners",
+            this::unityCatalogRecordsShareAndRecipientOwners),
+        scenario("adminTransfersASharesOwnership", this::adminTransfersASharesOwnership),
+        scenario("transferTakesTheIdOfAnEnabledUser", this::transferTakesTheIdOfAnEnabledUser),
+        scenario(
+            "transferWaitsForTheOneBeforeItAndReplacesItsOwner(shares, false)",
+            () -> transferWaitsForTheOneBeforeItAndReplacesItsOwner("shares", false)),
+        scenario(
+            "transferWaitsForTheOneBeforeItAndReplacesItsOwner(shares, true)",
+            () -> transferWaitsForTheOneBeforeItAndReplacesItsOwner("shares", true)),
+        scenario(
+            "transferWaitsForTheOneBeforeItAndReplacesItsOwner(recipients, false)",
+            () -> transferWaitsForTheOneBeforeItAndReplacesItsOwner("recipients", false)),
+        scenario(
+            "transferWaitsForTheOneBeforeItAndReplacesItsOwner(recipients, true)",
+            () -> transferWaitsForTheOneBeforeItAndReplacesItsOwner("recipients", true)),
+        scenario(
+            "concurrentTransfersLeaveBothSidesWithTheSameOwner",
+            this::concurrentTransfersLeaveBothSidesWithTheSameOwner),
+        scenario(
+            "metastoreOwnerRecoversAShareWhoseOwnerIsDeleted",
+            this::metastoreOwnerRecoversAShareWhoseOwnerIsDeleted),
+        scenario("adminTransfersARecipientsOwnership", this::adminTransfersARecipientsOwnership),
+        scenario(
+            "listingsAreFilteredPerItemAfterPaging", this::listingsAreFilteredPerItemAfterPaging),
+        scenario(
+            "recipientSeesSharedTableWhileShareOwnerCanReadIt",
+            this::recipientSeesSharedTableWhileShareOwnerCanReadIt),
+        scenario(
+            "recipientLosesSharedTableOnceShareOwnerIsDisabled",
+            this::recipientLosesSharedTableOnceShareOwnerIsDisabled),
+        scenario(
+            "useRecipientReadsAndRedeemsAnotherOwnersActivationLink",
+            this::useRecipientReadsAndRedeemsAnotherOwnersActivationLink),
+        scenario("requestLogLeavesActivationCodesOut", this::requestLogLeavesActivationCodesOut),
+        scenario(
+            "recipientLosesSharedTableOnceShareOwnerIsDeleted",
+            this::recipientLosesSharedTableOnceShareOwnerIsDeleted));
   }
 
-  @Test
-  public void everyScenarioOnOneServer() throws Exception {
-    List<Scenario> scenarios =
-        List.of(
-            this::providerApiRequiresUnityCatalogPrivileges,
-            this::shareGrantsNameAnExistingRecipient,
-            this::unreadableBodiesGetOpenSharingsMalformedRequest,
-            this::startupNamesWhatEmbeddedOpenSharingNeeds,
-            this::unityCatalogRecordsShareAndRecipientOwners,
-            this::adminTransfersASharesOwnership,
-            this::transferTakesTheIdOfAnEnabledUser,
-            () -> transferWaitsForTheOneBeforeItAndReplacesItsOwner("shares", false),
-            () -> transferWaitsForTheOneBeforeItAndReplacesItsOwner("shares", true),
-            () -> transferWaitsForTheOneBeforeItAndReplacesItsOwner("recipients", false),
-            () -> transferWaitsForTheOneBeforeItAndReplacesItsOwner("recipients", true),
-            this::concurrentTransfersLeaveBothSidesWithTheSameOwner,
-            this::metastoreOwnerRecoversAShareWhoseOwnerIsDeleted,
-            this::adminTransfersARecipientsOwnership,
-            this::listingsAreFilteredPerItemAfterPaging,
-            this::recipientSeesSharedTableWhileShareOwnerCanReadIt,
-            this::recipientLosesSharedTableOnceShareOwnerIsDisabled,
-            this::useRecipientReadsAndRedeemsAnotherOwnersActivationLink,
-            this::requestLogLeavesActivationCodesOut,
-            this::recipientLosesSharedTableOnceShareOwnerIsDeleted);
-    for (Scenario scenario : scenarios) {
-      startOver();
-      scenario.run();
-    }
+  /** A scenario that starts clean, also after one that failed, as a test called {@code name}. */
+  private DynamicTest scenario(String name, Executable body) {
+    return DynamicTest.dynamicTest(
+        name,
+        () -> {
+          try {
+            startOver();
+          } catch (RuntimeException | Error failure) {
+            // sbt reports a dynamic test by its number, and this stack trace names no scenario.
+            fail("Could not start over for " + name, failure);
+          }
+          body.execute();
+        });
   }
 
   /**
