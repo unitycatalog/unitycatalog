@@ -1381,6 +1381,34 @@ public class IcebergRestCatalogTest extends BaseServerTest {
   }
 
   @Test
+  public void testReplayedExternalStagedCreateCommitIsAConflict() throws Exception {
+    createCatalogAndNamespace();
+    Schema schema = new Schema(Types.NestedField.required(1, "id", Types.LongType.get()));
+    String location = NormalizedURL.from(testDirectoryRoot.resolve("t").toUri()).toString();
+    UpdateTableRequest commit = stagedCreateCommit(schema, location);
+    icebergClient.updateTable(
+        TestUtils.CATALOG_NAME, TestUtils.SCHEMA_NAME, TestUtils.TABLE_NAME, commit);
+
+    // The name conflict is reported before the location check, which the table's own location
+    // would otherwise fail.
+    assertErrorType(
+        () ->
+            icebergClient.updateTable(
+                TestUtils.CATALOG_NAME, TestUtils.SCHEMA_NAME, TestUtils.TABLE_NAME, commit),
+        409,
+        CommitFailedException.class);
+    // Another table at the same location is still rejected.
+    Executable other =
+        () ->
+            icebergClient.updateTable(
+                TestUtils.CATALOG_NAME,
+                TestUtils.SCHEMA_NAME,
+                "other",
+                stagedCreateCommit(schema, location));
+    TestUtils.assertIcebergApiException(other, 400, BadRequestException.class, "overlaps");
+  }
+
+  @Test
   public void testLocalExternalTableNotUnderARootIsRejected() throws ApiException, IOException {
     // testDirectoryRoot is the only local root configured by default.
     createCatalogAndNamespace();
@@ -2638,7 +2666,7 @@ public class IcebergRestCatalogTest extends BaseServerTest {
         new CreateCatalog().name(TestUtils.CATALOG_NAME).comment(TestUtils.COMMENT));
     schemaOperations.createSchema(
         new CreateSchema().catalogName(TestUtils.CATALOG_NAME).name(TestUtils.SCHEMA_NAME));
-    setUniformMetadata(createTable(TestUtils.TABLE_NAME), metadataFile);
+    setUniformMetadata(createTable(TestUtils.TABLE_NAME, icebergTableLocation), metadataFile);
   }
 
   /** Makes a table visible to the Iceberg endpoints by giving it uniform Iceberg metadata. */
@@ -2654,8 +2682,15 @@ public class IcebergRestCatalogTest extends BaseServerTest {
     }
   }
 
-  /** Creates a plain UC table, i.e. one without uniform Iceberg metadata. */
+  /**
+   * Creates a plain UC table, i.e. one without uniform Iceberg metadata, in its own directory,
+   * since tables may not share storage.
+   */
   private TableInfo createTable(String tableName) throws ApiException, IOException {
+    return createTable(tableName, testDirectoryRoot.resolve("tables").resolve(tableName));
+  }
+
+  private TableInfo createTable(String tableName, Path location) throws ApiException, IOException {
     return tableOperations.createTable(
         new CreateTable()
             .name(tableName)
@@ -2674,7 +2709,7 @@ public class IcebergRestCatalogTest extends BaseServerTest {
                         .typeScale(0)
                         .position(0)
                         .nullable(true)))
-            .storageLocation(icebergTableLocation.toString())
+            .storageLocation(location.toString())
             .tableType(TableType.EXTERNAL)
             .dataSourceFormat(DataSourceFormat.DELTA));
   }
