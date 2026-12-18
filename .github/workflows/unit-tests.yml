@@ -197,6 +197,9 @@ jobs:
         with:
           # HEAD^1, the first parent of the merge commit, is the code this change starts from.
           fetch-depth: 2
+      - name: Fetch the release tags
+        # A shared migration helper is frozen once a released step uses it, read from these tags.
+        run: git fetch --no-tags --depth=1 origin '+refs/tags/v*:refs/tags/v*'
       - name: Check merged migration steps
         env:
           # The base branch name tells the script whether the pull request targets a release branch.
