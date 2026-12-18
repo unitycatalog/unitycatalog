@@ -91,6 +91,19 @@ public class CachingCloudCredentialVendorTest {
     when(clock.instant()).thenReturn(Instant.ofEpochMilli(epochMs));
   }
 
+  /** Builds a real cache for tests that supply their own GCP token generator. */
+  public static CachingCloudCredentialVendor cacheWithGcp(
+      ServerProperties properties, GcpCredentialVendor gcp) {
+    return new CachingCloudCredentialVendor(
+        new AwsCredentialVendor(properties),
+        new AzureCredentialVendor(properties),
+        gcp,
+        properties,
+        Clock.systemUTC(),
+        CachingCloudCredentialVendor.DEFAULT_EXPIRY_MARGIN,
+        UnityCatalogMetrics.noop());
+  }
+
   /** A cache over the mocked cloud vendors with the given property overrides. */
   private CachingCloudCredentialVendor cache(String... kv) {
     Properties p = new Properties();

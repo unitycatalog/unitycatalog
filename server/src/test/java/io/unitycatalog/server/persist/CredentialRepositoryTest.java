@@ -313,6 +313,36 @@ class CredentialRepositoryTest {
     assertThat(secretStore.stored).hasSize(2);
   }
 
+  @Test
+  void replacingGcpKeyRemovesTheOldSecretReference() {
+    var key =
+        new GcpServiceAccountKeyRequest()
+            .email("sa@project.iam.gserviceaccount.com")
+            .privateKeyId("key-id")
+            .privateKey(TestUtils.generatePkcs8PrivateKeyPem());
+    credentialRepository.addCredential(
+        new CreateCredentialRequest()
+            .name("gcp")
+            .purpose(CredentialPurpose.STORAGE)
+            .gcpServiceAccountKey(key));
+    assertThat(storedCredentials().get("gcp")).contains("test:0");
+    String fingerprint;
+    try (Session session = testDatabase.sessionFactory().openSession()) {
+      fingerprint =
+          credentialRepository.getCredentialDAO(session, "gcp").getCredentialFingerprint();
+    }
+
+    String replacement = TestUtils.generatePkcs8PrivateKeyPem();
+    credentialRepository.updateCredential(
+        "gcp", new UpdateCredentialRequest().gcpServiceAccountKey(key.privateKey(replacement)));
+    assertThat(storedCredentials().get("gcp")).doesNotContain("test:0", "BEGIN");
+    try (Session session = testDatabase.sessionFactory().openSession()) {
+      var updated = credentialRepository.getCredentialDAO(session, "gcp");
+      assertThat(updated.getCredentialFingerprint()).isNotEqualTo(fingerprint);
+      assertThat(updated.getGcpPrivateKey(secretStore)).isEqualTo(replacement);
+    }
+  }
+
   private CredentialRepository repositoryWithKey(Optional<String> key) {
     return new CredentialRepository(
         repositories,

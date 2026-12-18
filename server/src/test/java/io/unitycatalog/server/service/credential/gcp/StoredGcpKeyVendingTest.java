@@ -3,6 +3,7 @@ package io.unitycatalog.server.service.credential.gcp;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
+import com.fasterxml.jackson.databind.ObjectMapper;
 import com.google.auth.oauth2.AccessToken;
 import io.unitycatalog.client.ApiException;
 import io.unitycatalog.client.api.CredentialsApi;
@@ -14,20 +15,20 @@ import io.unitycatalog.client.model.CredentialPurpose;
 import io.unitycatalog.client.model.GenerateTemporaryPathCredential;
 import io.unitycatalog.client.model.PathOperation;
 import io.unitycatalog.client.model.TemporaryCredentials;
+import io.unitycatalog.client.model.UpdateCredentialRequest;
 import io.unitycatalog.server.base.BaseCRUDTest;
 import io.unitycatalog.server.base.ServerConfig;
 import io.unitycatalog.server.base.catalog.CatalogOperations;
 import io.unitycatalog.server.model.GcpServiceAccountKeyRequest;
 import io.unitycatalog.server.persist.secret.CredentialSecretStore;
 import io.unitycatalog.server.sdk.catalog.SdkCatalogOperations;
-import io.unitycatalog.server.service.credential.CloudCredentialVendor;
+import io.unitycatalog.server.service.credential.CachingCloudCredentialVendorTest;
 import io.unitycatalog.server.service.credential.CredentialContext;
-import io.unitycatalog.server.service.credential.aws.AwsCredentialVendor;
-import io.unitycatalog.server.service.credential.azure.AzureCredentialVendor;
 import io.unitycatalog.server.utils.ServerProperties;
 import io.unitycatalog.server.utils.TestUtils;
 import java.util.Date;
 import java.util.List;
+import java.util.Optional;
 import java.util.concurrent.CopyOnWriteArrayList;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -70,11 +71,7 @@ public class StoredGcpKeyVendingTest extends BaseCRUDTest {
             serverProperties,
             CredentialSecretStore.from(serverProperties),
             key -> context -> echo(key, context));
-    cloudCredentialVendor =
-        new CloudCredentialVendor(
-            new AwsCredentialVendor(serverProperties),
-            new AzureCredentialVendor(serverProperties),
-            gcp);
+    cloudCredentialVendor = CachingCloudCredentialVendorTest.cacheWithGcp(serverProperties, gcp);
   }
 
   /** A token that says which key it was made for, with what permissions, for which paths. */
@@ -84,7 +81,7 @@ public class StoredGcpKeyVendingTest extends BaseCRUDTest {
         String.join(
             " ",
             key.getEmail(),
-            key.getPrivateKeyId(),
+            privateKey.equals(key.getPrivateKey()) ? key.getPrivateKeyId() : "replacement",
             context.getPrivileges().stream().map(Enum::name).sorted().toList().toString(),
             context.getLocations().toString());
     return new AccessToken(value, new Date(System.currentTimeMillis() + 600_000));
@@ -145,6 +142,38 @@ public class StoredGcpKeyVendingTest extends BaseCRUDTest {
               assertThat(key.getPrivateKeyId()).isEqualTo(PRIVATE_KEY_ID);
               assertThat(key.getPrivateKey()).isEqualTo(privateKey);
             });
+  }
+
+  @Test
+  public void replacingPrivateKeyBypassesCachedToken() throws Exception {
+    String path = LOCATION + "/table";
+    vend(path, PathOperation.PATH_READ);
+    vend(path, PathOperation.PATH_READ);
+    assertThat(keysSeen).hasSize(1);
+
+    // Keep the public fields identical so only the encrypted private key changes.
+    String replacement = TestUtils.generatePkcs8PrivateKeyPem();
+    var update =
+        new UpdateCredentialRequest()
+            .gcpServiceAccountKey(
+                new io.unitycatalog.client.model.GcpServiceAccountKeyRequest()
+                    .email(EMAIL)
+                    .privateKeyId(PRIVATE_KEY_ID)
+                    .privateKey(replacement));
+    var response =
+        TestUtils.sendRaw(
+            serverConfig,
+            "PATCH",
+            "/api/2.1/unity-catalog/credentials/" + CREDENTIAL_NAME,
+            Optional.of(new ObjectMapper().writeValueAsString(update)));
+    assertThat(response.statusCode()).isEqualTo(200);
+    assertThat(response.body()).contains(PRIVATE_KEY_ID).doesNotContain("\"private_key\"", "BEGIN");
+
+    assertThat(vend(path, PathOperation.PATH_READ).getGcpOauthToken().getOauthToken())
+        .contains("replacement");
+    assertThat(keysSeen)
+        .extracting(GcpServiceAccountKeyRequest::getPrivateKey)
+        .containsExactly(privateKey, replacement);
   }
 
   /**

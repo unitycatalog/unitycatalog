@@ -22,9 +22,11 @@ import java.util.ArrayList;
 import java.util.Date;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Optional;
 import java.util.TreeMap;
 import java.util.UUID;
+import java.util.stream.Stream;
 import org.hibernate.Session;
 import org.hibernate.SessionFactory;
 import org.hibernate.query.Query;
@@ -169,9 +171,15 @@ public class CredentialRepository {
   public CredentialInfo updateCredential(
       String name, UpdateCredentialRequest updateCredential, Runnable beforeCommit) {
     ValidationUtils.checkArgument(
-        updateCredential.getAwsIamRole() == null
-            || updateCredential.getS3CompatibleAccessKey() == null,
-        "Specify only one of aws_iam_role and s3_compatible_access_key.");
+        Stream.of(
+                    updateCredential.getAwsIamRole(),
+                    updateCredential.getS3CompatibleAccessKey(),
+                    updateCredential.getGcpServiceAccountKey())
+                .filter(Objects::nonNull)
+                .count()
+            <= 1,
+        "Specify at most one of aws_iam_role, s3_compatible_access_key and"
+            + " gcp_service_account_key.");
     String callerId = IdentityUtils.findPrincipalEmailAddress();
     return TransactionManager.executeWithTransaction(
         sessionFactory,
@@ -200,7 +208,7 @@ public class CredentialRepository {
             existingCredential.setName(updateCredential.getNewName());
           }
           // A gcp_service_account_key credential reaches only gs:// paths, so it cannot become
-          // another type; the update API has no field to change its key.
+          // another type.
           ValidationUtils.checkArgument(
               existingCredential.getCredentialType()
                       != CredentialDAO.CredentialType.GCP_SERVICE_ACCOUNT_KEY
@@ -219,6 +227,17 @@ public class CredentialRepository {
             validateTypeKeptWhileUsed(session, existingCredential, CredentialType.S3_COMPATIBLE);
             existingCredential.setS3CompatibleAccessKey(
                 updateCredential.getS3CompatibleAccessKey(), secretStore);
+          } else if (updateCredential.getGcpServiceAccountKey() != null) {
+            ValidationUtils.checkArgument(
+                existingCredential.getCredentialType() == CredentialType.GCP_SERVICE_ACCOUNT_KEY,
+                "Storage credential '%s' has type %s and cannot become a gcp_service_account_key"
+                    + " credential.",
+                name,
+                existingCredential.getCredentialType() == CredentialType.AWS_IAM_ROLE
+                    ? "aws_iam_role"
+                    : "s3_compatible_access_key");
+            existingCredential.setGcpServiceAccountKey(
+                updateCredential.getGcpServiceAccountKey(), secretStore);
           }
           if (updateCredential.getComment() != null) {
             existingCredential.setComment(updateCredential.getComment());

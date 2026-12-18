@@ -113,8 +113,14 @@ The `private_key` is never returned: `get`
 and `list` show only the `email` and `private_key_id`.
 
 An external location that uses a Google Cloud Storage credential must be a `gs://` path. For these
-locations the stored key takes precedence over the `gcs.*` server settings. To replace a key, create
-a new credential and update each affected external location's `credential_name` to use it.
+locations the stored key takes precedence over the `gcs.*` server settings. To replace the key,
+pass the complete new JSON key file to `credential update`:
+
+```sh
+bin/uc credential update --name my_credential --gcp_service_account_key_file /path/to/new-key.json
+```
+
+The credential keeps its ID, grants and external locations. You cannot change its type.
 
 When a client asks for access to a path under such a location, the server signs in with the stored
 key and returns a short-lived access token limited to that path. The service account needs
