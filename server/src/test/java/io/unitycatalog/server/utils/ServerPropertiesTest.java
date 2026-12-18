@@ -136,8 +136,6 @@ public class ServerPropertiesTest {
     for (Property property : List.of(Property.TABLE_STORAGE_ROOT, Property.MODEL_STORAGE_ROOT)) {
       for (String root :
           List.of(
-              "s3://bucket/data?query=1",
-              "gs://bucket/data#fragment",
               "abfss://c@a.dfs.core.windows.net/data%20lake",
               "abfss://c@a.dfs.core.windows.net/café")) {
         Properties values = new Properties();
@@ -149,6 +147,17 @@ public class ServerPropertiesTest {
                     .get(property))
             .isEqualTo(root);
       }
+    }
+  }
+
+  @Test
+  public void testStoredCloudRootRejectsQueryAndFragment() {
+    for (String root : List.of("s3://bucket/data?query=1", "gs://bucket/data#fragment")) {
+      Properties values = new Properties();
+      values.setProperty(Property.TABLE_STORAGE_ROOT.getKey(), root);
+      assertThatThrownBy(() -> new ServerProperties(values, Map.of()))
+          .isInstanceOf(BaseException.class)
+          .hasMessageContaining("cannot contain '?' or '#'");
     }
   }
 
@@ -171,6 +180,8 @@ public class ServerPropertiesTest {
     testValidProperty(
         Property.MODEL_STORAGE_ROOT, "abfs://my-container@my-storage.dfs.core.windows.net/my-path");
     testValidProperty(Property.TABLE_STORAGE_ROOT, "gs://my-bucket/my-path");
+    testValidProperty(Property.TABLE_STORAGE_ROOT, "s3://my-bucket/team reports");
+    testValidProperty(Property.MODEL_STORAGE_ROOT, "gs://my-bucket/team reports");
 
     // Invalid - unsupported URI schemes
     testInvalidProperty(
@@ -203,6 +214,14 @@ public class ServerPropertiesTest {
         "C:\\Users\\test\\storage",
         "Invalid storage path",
         "storage-root.models");
+
+    // Invalid - '?' in a cloud location
+    testInvalidProperty(
+        Property.TABLE_STORAGE_ROOT,
+        "s3://my-bucket/t?x",
+        "Invalid storage path",
+        "storage-root.tables",
+        "cannot contain '?' or '#'");
   }
 
   @Test

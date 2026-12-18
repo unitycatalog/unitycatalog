@@ -235,7 +235,7 @@ public class GcpCredentialVendor {
    */
   private static String accessBoundaryCondition(NormalizedURL location) {
     URI locationUri = location.toUri();
-    String path = CharMatcher.is('/').trimLeadingFrom(locationUri.getPath());
+    String path = CharMatcher.is('/').trimLeadingFrom(location.getStoragePath());
 
     // Not getHost(): it is null for a bucket name with an underscore.
     String bucket = locationUri.getRawAuthority();
