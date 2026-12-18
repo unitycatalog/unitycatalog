@@ -58,6 +58,7 @@ import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Comparator;
 import java.util.Date;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -2030,10 +2031,13 @@ public class TableRepository {
             return null;
           }
           requireTableNameAvailable(session, schemaId, newName);
-          tableInfoDAO.setName(newName);
-          tableInfoDAO.setUpdatedAt(new Date());
-          tableInfoDAO.setUpdatedBy(callerId);
-          session.merge(tableInfoDAO);
+          // A HashMap: the caller id is null when authorization is off, which Map.of rejects.
+          Map<String, Object> changes = new HashMap<>();
+          changes.put("name", newName);
+          changes.put("updatedAt", new Date());
+          changes.put("updatedBy", callerId);
+          RepositoryUtils.updateByKey(
+              session, tableInfoDAO, Map.of("name", table), changes, () -> tableNotFound(table));
           return null;
         },
         "Failed to rename table " + catalog + "." + schema + "." + table,
