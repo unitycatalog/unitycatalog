@@ -1,6 +1,7 @@
 import ast
 import datetime
 import decimal
+import io
 import json
 import logging
 import os
@@ -74,6 +75,11 @@ _EXTENSION_OPCODES = {"EXT1", "EXT2", "EXT4"}
 # than to load.
 _MEMO_OPCODES = {"DUP", "MEMOIZE", "GET", "BINGET", "LONG_BINGET", "PUT", "BINPUT", "LONG_BINPUT"}
 
+# The deepest nesting of lists, tuples and dicts a result may have. `convert_to_json_value` and
+# `json.dumps` recurse once or more per level, so `to_json()` must still have stack to spare when
+# it is called from deep inside an agent framework. This stays far below the recursion limit.
+_MAX_RESULT_DEPTH = 100
+
 # The longest module or class name an error message repeats from the result.
 _MAX_NAME_CHARS_IN_MESSAGE = 100
 
@@ -122,31 +128,47 @@ def _reject_unchecked_opcodes(pickled_result: BinaryIO) -> None:
 def _raise_value_without_json_form(result: Any) -> None:
     """
     Raises for a value that `FunctionExecutionResult.to_json()` can't send, such as a set, a
-    `datetime.time`, a dict with a tuple key or a dict with keys `1` and `"1"`, so that the caller
-    gets an error instead of a result that fails later. The result holds no cycles or shared
-    values, since `_reject_unchecked_opcodes` rejects the opcodes that build them.
+    `datetime.time`, a dict with a tuple key or a dict with keys `1` and `"1"`, an int with more
+    digits than `sys.get_int_max_str_digits()` allows, or a result nested deeper than
+    `_MAX_RESULT_DEPTH`, so that the caller gets an error instead of a result that fails later.
+    The result holds no cycles or shared values, since `_reject_unchecked_opcodes` rejects the
+    opcodes that build them.
+
+    This walk decides what `convert_to_json_value` and `json.dumps` will accept: a change to what
+    either sends needs the same change here.
     """
     # A stack instead of recursion, so a deeply nested result can't raise RecursionError here.
-    pending = [result]
+    pending = [(result, 0)]
     while pending:
-        value = pending.pop()
+        value, depth = pending.pop()
         value_type = type(value)
-        if value_type is list or value_type is tuple:
-            pending.extend(value)
-        elif value_type is dict:
-            for key in value:
-                if type(key) not in _RESULT_SCALAR_TYPES:
-                    raise TypeError(
-                        f"the result holds a dict key of type {type(key).__name__}; "
-                        f"a result may hold only {_RESULT_TYPES_TEXT}"
-                    )
-            raise_json_key_collision(value)
-            pending.extend(value.values())
-        elif value_type not in _RESULT_SCALAR_TYPES:
-            raise TypeError(
-                f"the result holds a value of type {value_type.__name__}; "
-                f"a result may hold only {_RESULT_TYPES_TEXT}"
-            )
+        if value_type is list or value_type is tuple or value_type is dict:
+            if depth == _MAX_RESULT_DEPTH:
+                raise ValueError(
+                    f"the result is nested more than {_MAX_RESULT_DEPTH} lists, tuples or dicts deep"
+                )
+            if value_type is dict:
+                for key in value:
+                    _raise_scalar_without_json_form(key, "dict key")
+                raise_json_key_collision(value)
+                value = value.values()
+            pending.extend((item, depth + 1) for item in value)
+        else:
+            _raise_scalar_without_json_form(value, "value")
+
+
+def _raise_scalar_without_json_form(value: Any, kind: str) -> None:
+    value_type = type(value)
+    if value_type not in _RESULT_SCALAR_TYPES:
+        raise TypeError(
+            f"the result holds a {kind} of type {value_type.__name__}; "
+            f"a result may hold only {_RESULT_TYPES_TEXT}"
+        )
+    if value_type is int:
+        try:
+            str(value)
+        except ValueError as e:
+            raise ValueError(f"the result holds an int that JSON can't hold: {e}") from None
 
 
 def _extract_function_name(function_source: str) -> str:
@@ -243,7 +265,7 @@ if __name__ == "__main__":
     return script
 
 
-def _read_result(result_path: str) -> tuple[dict[str, Any] | None, str | None]:
+def _read_result(result_path: str, memory_limit: int) -> tuple[dict[str, Any] | None, str | None]:
     """
     Reads the record that the runner script wrote to the result file.
 
@@ -253,9 +275,25 @@ def _read_result(result_path: str) -> tuple[dict[str, Any] | None, str | None]:
     Returns the record with the return value as "result", or None with the reason it could not be
     read. Both are None when the runner wrote nothing. A return value that
     `FunctionExecutionResult.to_json()` can't send is returned as an error record.
+
+    The file is read once, up to `memory_limit` MB: the calling process scans and loads that copy,
+    so the function can't make it do more work than the limit allows, or change the bytes between
+    the scan and the load.
     """
+    max_bytes = memory_limit * MB_CONVERSION
     try:
-        with open(result_path, "rb") as f:
+        with open(result_path, "rb") as result_file:
+            contents = result_file.read(max_bytes + 1)
+        if len(contents) > max_bytes:
+            return {
+                "success": False,
+                "error": (
+                    f"The function's result is larger than EXECUTOR_MAX_MEMORY_LIMIT "
+                    f"({memory_limit} MB) when written to the result file; return a smaller "
+                    "value or raise EXECUTOR_MAX_MEMORY_LIMIT"
+                ),
+            }, None
+        with io.BytesIO(contents) as f:
             header = f.readline()
             if not header:
                 return None, None
@@ -381,7 +419,7 @@ def run_in_sandbox_subprocess(function_source: str, params: dict[str, Any]) -> t
             timeout=timeout,
             env=env,
         )
-        result_data, read_error = _read_result(result_path)
+        result_data, read_error = _read_result(result_path, memory_limit)
     except subprocess.TimeoutExpired:
         return False, TIMEOUT_ERROR_MESSAGE
     finally:

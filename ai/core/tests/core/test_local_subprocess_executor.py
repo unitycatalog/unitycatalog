@@ -3,6 +3,7 @@ import inspect
 import json
 import logging
 import os
+import pickle
 import sys
 import tempfile
 from decimal import Decimal
@@ -22,6 +23,7 @@ from unitycatalog.ai.core.executor.common import (
 from unitycatalog.ai.core.executor.local_subprocess import (
     _function_file_source,
     _generate_runner_script,
+    _read_result,
     run_in_sandbox_subprocess,
 )
 
@@ -464,6 +466,9 @@ def test_deeply_nested_result_is_reported_as_an_error(monkeypatch, tmp_path):
             datetime.datetime(2024, 1, 15, tzinfo=datetime.timezone(datetime.timedelta(hours=5))),
         ),
         ("'text'", "text"),
+        pytest.param(
+            "[" * 100 + "1" + "]" * 100, eval("[" * 100 + "1" + "]" * 100), id="100_deep_lists"
+        ),
     ],
 )
 def test_result_keeps_its_python_type(expression, expected):
@@ -487,6 +492,26 @@ def test_result_keeps_its_python_type(expression, expected):
             "The dict keys 1 and '1' both convert to the key '1', so the dict can't be converted "
             "to JSON",
         ),
+        pytest.param(
+            "10 ** 5000",
+            "the result holds an int that JSON can't hold: Exceeds the limit",
+            id="long_int",
+        ),
+        pytest.param(
+            "{10 ** 5000: 1}",
+            "the result holds an int that JSON can't hold: Exceeds the limit",
+            id="long_int_key",
+        ),
+        pytest.param(
+            "[" * 101 + "1" + "]" * 101,
+            "the result is nested more than 100 lists, tuples or dicts deep",
+            id="deep_lists",
+        ),
+        pytest.param(
+            "{'k': " * 101 + "1" + "}" * 101,
+            "the result is nested more than 100 lists, tuples or dicts deep",
+            id="deep_dicts",
+        ),
     ],
 )
 def test_result_without_a_json_form_is_reported_as_an_error(expression, error):
@@ -507,6 +532,28 @@ def test_large_result_fits_in_the_default_memory_limit(expression):
     succeeded, result = run_in_sandbox_subprocess(src, {})
     assert succeeded, result
     assert result == eval(expression)
+
+
+def test_result_larger_than_the_memory_limit_is_not_read(tmp_path):
+    # Fast mode writes a value each time it occurs, so the file can be far larger than the value
+    # was in the function's memory. The calling process reads at most the limit.
+    result_path = tmp_path / "result"
+    value = b"x" * (2 * 1024 * 1024)
+    with open(result_path, "wb") as f:
+        f.write(b'{"success": true}\n')
+        pickler = pickle.Pickler(f, pickle.HIGHEST_PROTOCOL)
+        pickler.fast = True
+        pickler.dump(value)
+    assert _read_result(str(result_path), 3) == ({"success": True, "result": value}, None)
+    assert _read_result(str(result_path), 2) == (
+        {
+            "success": False,
+            "error": "The function's result is larger than EXECUTOR_MAX_MEMORY_LIMIT (2 MB) "
+            "when written to the result file; return a smaller value or raise "
+            "EXECUTOR_MAX_MEMORY_LIMIT",
+        },
+        None,
+    )
 
 
 def test_unpicklable_result_is_reported_as_an_error():
