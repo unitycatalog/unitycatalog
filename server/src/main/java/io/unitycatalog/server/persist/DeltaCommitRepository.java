@@ -477,15 +477,19 @@ public class DeltaCommitRepository {
           // atomic against a concurrent commit or backfill.
           RepositoryUtils.lockTableForCommit(
               session, tableInfoDAO, tableId, Optional.empty(), ErrorCode.COMMIT_STATE_UNKNOWN);
-          validateTableForCommit(session, commit, tableInfoDAO, uniformFields);
+          validateTableForCommit(commit, tableInfoDAO, uniformFields);
+          List<DeltaCommitDAO> newestCommits;
+          if (commit.getCommitInfo() == null) {
+            newestCommits = getNewestCommits(session, tableId);
+          } else {
+            // Settle a taken version before checking the uniform block against the table's current
+            // properties, which a later commit may have changed since this one was accepted.
+            newestCommits =
+                readNewestCommitsOrThrowIfTaken(session, tableInfoDAO, commit.getCommitInfo());
+            validateUniformMetadataPresence(session, commit, tableInfoDAO);
+          }
           postCommitCore(
-              session,
-              tableId,
-              tableInfoDAO,
-              commit,
-              uniformFields,
-              getNewestCommits(session, tableId),
-              filesChecked);
+              session, tableId, tableInfoDAO, commit, uniformFields, newestCommits, filesChecked);
           return null;
         },
         "Error committing to table: " + commit.getTableId(),
@@ -499,8 +503,8 @@ public class DeltaCommitRepository {
    * #handleNormalCommit} (prior commits + commit info present). A backfill-only request against an
    * empty commit log is rejected here directly with a caller-aware message.
    *
-   * <p>An idempotent replay is detected within {@link #handleNormalCommit}, which throws {@link
-   * CommitAlreadyAcceptedException}.
+   * <p>Both callers settle an add-commit at a taken version first, through {@link
+   * #readNewestCommitsOrThrowIfTaken}; {@link #handleNormalCommit} applies the same rule.
    */
   private void postCommitCore(
       Session session,
@@ -1273,8 +1277,8 @@ public class DeltaCommitRepository {
    *
    * <p>The caller must hold the table lock (see {@link RepositoryUtils#lockTableForCommit}).
    *
-   * @return the newest commits read for the check, so {@link #applyCommitAndBackfillInSession} in
-   *     the same transaction can reuse them instead of reading the commit log again.
+   * @return the newest commits read for the check, so the commit path in the same transaction can
+   *     reuse them instead of reading the commit log again.
    */
   List<DeltaCommitDAO> readNewestCommitsOrThrowIfTaken(
       Session session, TableInfoDAO dao, DeltaCommitInfo commitInfo) {
@@ -1543,16 +1547,15 @@ public class DeltaCommitRepository {
    *       normalization.
    *   <li>UniForm subpath: when {@code uniformFields} is present, its {@code metadata-location}
    *       must be a subpath of the table's storage root.
-   *   <li>UniForm property/block consistency via {@link #validateUniformMetadataPresence}, only
-   *       when the request adds a commit. A backfill-only request converts nothing, so it carries
-   *       no uniform block even on a UniForm table.
    * </ul>
+   *
+   * <p>None of these depend on state that a later commit can change, so they also hold for a replay
+   * of an accepted commit. {@link #validateUniformMetadataPresence} does, so it runs separately.
    *
    * <p>{@code uniformFields} is the already-validated, already-normalized output of {@link
    * DeltaUniformUtils#getUniformFields(DeltaCommit)}; this method only does the table-aware checks.
    */
   private static void validateTableForCommit(
-      Session session,
       DeltaCommit commit,
       TableInfoDAO tableInfoDAO,
       Optional<DeltaUniformUtils.UniformIcebergFields> uniformFields) {
@@ -1568,10 +1571,6 @@ public class DeltaCommitRepository {
         uf ->
             DeltaUniformUtils.requireMetadataLocationSubpath(
                 uf.metadataLocation(), tableUri, DeltaUniformUtils.FieldNames.UC_REST));
-    // validateCommit has already rejected a uniform block on a request without a commit.
-    if (commit.getCommitInfo() != null) {
-      validateUniformMetadataPresence(session, commit, tableInfoDAO);
-    }
   }
 
   /**
@@ -1579,6 +1578,10 @@ public class DeltaCommitRepository {
    * after incoming commit, uniform metadata must exist inside commit Otherwise, if the table
    * doesn't have UniForm enabled after incoming commit, uniform metadata must not exist inside
    * commit
+   *
+   * <p>Only for a request that adds a commit: a backfill-only request converts nothing, so it
+   * carries no uniform block even on a UniForm table. Call it after {@link
+   * #readNewestCommitsOrThrowIfTaken}, since it reads the table's current properties.
    *
    * @param session the Hibernate session for database operations
    * @param commit the commit request that may contain uniform metadata

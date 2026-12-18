@@ -1439,6 +1439,48 @@ public class SdkDeltaCommitsCRUDTest extends BaseTableCRUDTestEnv {
   }
 
   /**
+   * A commit without properties is checked against the table's current ones, which a later commit
+   * may have changed. At a taken version that must not matter: a resend of the accepted commit is a
+   * no-op success, and another writer's commit is a conflict it can rebase on, not a 400.
+   */
+  @Test
+  public void testTakenVersionIsSettledAfterUniformIsTurnedOffOrOn() throws ApiException {
+    Map<String, String> uniformOn =
+        Map.of(TableProperties.UNIVERSAL_FORMAT_ENABLED_FORMATS, "iceberg");
+    deltaCommitsApi.commit(commitWithProperties(1L, uniformOn).uniform(uniformAt(1L)));
+    DeltaCommit withUniform = commitKeepingProperties(2L).uniform(uniformAt(2L));
+    deltaCommitsApi.commit(withUniform);
+    deltaCommitsApi.commit(commitWithProperties(3L, Map.of()));
+
+    deltaCommitsApi.commit(withUniform);
+    assertTakenByAnotherWriter(commitKeepingProperties(2L).uniform(uniformAt(2L)));
+    verifyDeltaCommits(/* expectedLatestTableVersion= */ 3, 3, 2, 1);
+    verifyIcebergMetadata(Optional.empty());
+
+    DeltaCommit withoutUniform = commitKeepingProperties(4L);
+    deltaCommitsApi.commit(withoutUniform);
+    deltaCommitsApi.commit(commitWithProperties(5L, uniformOn).uniform(uniformAt(5L)));
+
+    deltaCommitsApi.commit(withoutUniform);
+    assertTakenByAnotherWriter(commitKeepingProperties(4L));
+    // A free version is still checked against the current properties.
+    assertApiException(
+        () -> deltaCommitsApi.commit(commitKeepingProperties(6L)),
+        ErrorCode.INVALID_ARGUMENT,
+        "Uniform metadata must be set");
+    verifyDeltaCommits(/* expectedLatestTableVersion= */ 5, 5, withoutUniform, 3, withUniform, 1);
+    verifyIcebergMetadata(Optional.of(5L));
+  }
+
+  private void assertTakenByAnotherWriter(DeltaCommit commit) {
+    commit.getCommitInfo().setFileName("other_writer_" + UUID.randomUUID());
+    assertApiException(
+        () -> deltaCommitsApi.commit(commit),
+        ErrorCode.COMMIT_VERSION_CONFLICT,
+        "Commit version already accepted.");
+  }
+
+  /**
    * A backfill-only request carries no commit, so it has no Iceberg conversion to report. It must
    * work on a UniForm table without a uniform block, or a table at the commit limit can never be
    * backfilled and stays unwritable.
