@@ -390,22 +390,69 @@ def test_temporary_files_are_removed_after_a_run(monkeypatch, tmp_path_factory):
     assert result == 3
 
 
-def test_arguments_that_cannot_be_written_are_reported_as_an_error(monkeypatch, tmp_path):
+def _fail_to_create_the_file(*args, **kwargs):
+    raise OSError(28, "No space left on device")
+
+
+def _fail_to_open_the_file(fd, *args, **kwargs):
+    os.close(fd)
+    raise OSError(28, "No space left on device")
+
+
+_real_fdopen = os.fdopen
+
+
+def _fail_to_write_the_file(*args, **kwargs):
+    # A real file object whose descriptor is closed underneath it, so writing the buffered
+    # arguments out when the file is flushed and closed fails.
+    f = _real_fdopen(*args, **kwargs)
+    os.close(f.fileno())
+    return f
+
+
+@pytest.mark.parametrize(
+    ("target", "failing", "error"),
+    [
+        pytest.param(tempfile, ("mkstemp", _fail_to_create_the_file), "[Errno 28]", id="mkstemp"),
+        pytest.param(os, ("fdopen", _fail_to_open_the_file), "[Errno 28]", id="fdopen"),
+        pytest.param(os, ("fdopen", _fail_to_write_the_file), "[Errno 9]", id="write"),
+    ],
+)
+def test_arguments_that_cannot_be_written_are_reported_as_an_error(
+    monkeypatch, tmp_path, target, failing, error
+):
     monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
+    real_mkstemp = tempfile.mkstemp
+    name, replacement = failing
+    if target is tempfile:
+        # Only the arguments file fails; the result file is created before it.
+        def mkstemp(*args, **kwargs):
+            if kwargs.get("suffix") == ".pkl":
+                return replacement(*args, **kwargs)
+            return real_mkstemp(*args, **kwargs)
 
-    def full_disk(fd, mode):
-        os.close(fd)
-        raise OSError(28, "No space left on device")
-
-    monkeypatch.setattr(os, "fdopen", full_disk)
+        monkeypatch.setattr(tempfile, "mkstemp", mkstemp)
+    else:
+        monkeypatch.setattr(os, name, replacement)
     succeeded, result = run_in_sandbox_subprocess(
         inspect.getsource(simple_function), {"x": 1, "y": 2}
     )
     assert not succeeded
-    assert result == (
-        "Failed to write the function arguments to a temporary file: "
-        "[Errno 28] No space left on device"
-    )
+    assert result.startswith(f"Failed to write the function arguments to a temporary file: {error}")
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_arguments_that_cannot_be_pickled_are_not_reported_as_a_write_failure(
+    monkeypatch, tmp_path
+):
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
+
+    class Unpicklable:
+        def __reduce__(self):
+            raise OSError("cannot pickle this value")
+
+    with pytest.raises(OSError, match="cannot pickle this value"):
+        run_in_sandbox_subprocess(inspect.getsource(simple_function), {"x": Unpicklable(), "y": 2})
     assert list(tmp_path.iterdir()) == []
 
 
