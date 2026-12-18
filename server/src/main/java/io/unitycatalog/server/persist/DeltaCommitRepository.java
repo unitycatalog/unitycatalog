@@ -1,5 +1,6 @@
 package io.unitycatalog.server.persist;
 
+import static java.sql.Connection.TRANSACTION_READ_COMMITTED;
 import static java.sql.Connection.TRANSACTION_REPEATABLE_READ;
 
 import io.unitycatalog.server.exception.BaseException;
@@ -488,7 +489,11 @@ public class DeltaCommitRepository {
           return null;
         },
         "Error committing to table: " + commit.getTableId(),
-        /* readOnly= */ false);
+        /* readOnly= */ false,
+        // The commit log reads after the lock must see a commit that held it. On MySQL's default
+        // REPEATABLE READ they would read the snapshot taken before the lock, so a retry of an
+        // accepted commit would miss it.
+        Optional.of(TRANSACTION_READ_COMMITTED));
   }
 
   /**
