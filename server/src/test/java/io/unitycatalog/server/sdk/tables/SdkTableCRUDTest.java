@@ -47,7 +47,6 @@ import org.hibernate.Session;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
-import org.junit.jupiter.params.provider.MethodSource;
 
 public class SdkTableCRUDTest extends BaseTableCRUDTest {
 
@@ -198,10 +197,8 @@ public class SdkTableCRUDTest extends BaseTableCRUDTest {
   }
 
   /** Properties the database cannot store are a 400, and create no table. */
-  @ParameterizedTest
-  @MethodSource("io.unitycatalog.server.utils.TestUtils#unstorableProperties")
-  public void testCreateTableRejectsUnstorableProperties(String properties, String message)
-      throws Exception {
+  @Test
+  public void testCreateTableRejectsUnstorableProperties() throws Exception {
     ObjectMapper mapper = TestUtils.createApiClient(serverConfig).getObjectMapper();
     ObjectNode create =
         mapper.valueToTree(
@@ -213,17 +210,19 @@ public class SdkTableCRUDTest extends BaseTableCRUDTest {
                 .tableType(TableType.EXTERNAL)
                 .dataSourceFormat(DataSourceFormat.DELTA)
                 .storageLocation("s3://bucket/unstorable_properties"));
-    create.set("properties", mapper.readTree(properties));
-    TestUtils.assertHttpApiException(
-        TestUtils.sendRaw(
-            serverConfig,
-            "POST",
-            "/api/2.1/unity-catalog/tables",
-            Optional.of(mapper.writeValueAsString(create))),
-        ErrorCode.INVALID_ARGUMENT,
-        message);
-    assertThatExceptionOfType(ApiException.class)
-        .isThrownBy(() -> tableOperations.getTable(TestUtils.TABLE_FULL_NAME));
+    for (TestUtils.UnstorableProperties unstorable : TestUtils.UNSTORABLE_PROPERTIES) {
+      create.set("properties", mapper.readTree(unstorable.json()));
+      TestUtils.assertHttpApiException(
+          TestUtils.sendRaw(
+              serverConfig,
+              "POST",
+              "/api/2.1/unity-catalog/tables",
+              Optional.of(mapper.writeValueAsString(create))),
+          ErrorCode.INVALID_ARGUMENT,
+          unstorable.message());
+      assertThatExceptionOfType(ApiException.class)
+          .isThrownBy(() -> tableOperations.getTable(TestUtils.TABLE_FULL_NAME));
+    }
   }
 
   @Test

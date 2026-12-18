@@ -13,8 +13,7 @@ import io.unitycatalog.server.sdk.catalog.SdkCatalogOperations;
 import io.unitycatalog.server.utils.TestUtils;
 import java.util.Map;
 import java.util.Optional;
-import org.junit.jupiter.params.ParameterizedTest;
-import org.junit.jupiter.params.provider.MethodSource;
+import org.junit.jupiter.api.Test;
 
 public class SdkSchemaCRUDTest extends BaseSchemaCRUDTest {
 
@@ -31,34 +30,37 @@ public class SdkSchemaCRUDTest extends BaseSchemaCRUDTest {
   }
 
   /** Properties the database cannot store are a 400 on create and update, and change nothing. */
-  @ParameterizedTest
-  @MethodSource("io.unitycatalog.server.utils.TestUtils#unstorableProperties")
-  public void testUnstorablePropertiesAreRejected(String properties, String message)
-      throws Exception {
+  @Test
+  public void testUnstorablePropertiesAreRejected() throws Exception {
     catalogOperations.createCatalog(new CreateCatalog().name(TestUtils.CATALOG_NAME));
-    String create =
-        String.format(
-            "{\"name\":\"%s\",\"catalog_name\":\"%s\",\"properties\":%s}",
-            TestUtils.SCHEMA_NAME, TestUtils.CATALOG_NAME, properties);
-    TestUtils.assertHttpApiException(
-        TestUtils.sendRaw(serverConfig, "POST", SCHEMAS_PATH, Optional.of(create)),
-        ErrorCode.INVALID_ARGUMENT,
-        message);
+    for (int i = 0; i < TestUtils.UNSTORABLE_PROPERTIES.size(); i++) {
+      TestUtils.UnstorableProperties unstorable = TestUtils.UNSTORABLE_PROPERTIES.get(i);
+      // A schema per case, so the create of one case does not meet the schema of another.
+      String name = TestUtils.SCHEMA_NAME + "_" + i;
+      String create =
+          String.format(
+              "{\"name\":\"%s\",\"catalog_name\":\"%s\",\"properties\":%s}",
+              name, TestUtils.CATALOG_NAME, unstorable.json());
+      TestUtils.assertHttpApiException(
+          TestUtils.sendRaw(serverConfig, "POST", SCHEMAS_PATH, Optional.of(create)),
+          ErrorCode.INVALID_ARGUMENT,
+          unstorable.message());
 
-    schemaOperations.createSchema(
-        new CreateSchema()
-            .name(TestUtils.SCHEMA_NAME)
-            .catalogName(TestUtils.CATALOG_NAME)
-            .properties(Map.of("a", "b")));
-    TestUtils.assertHttpApiException(
-        TestUtils.sendRaw(
-            serverConfig,
-            "PATCH",
-            SCHEMAS_PATH + "/" + TestUtils.SCHEMA_FULL_NAME,
-            Optional.of("{\"properties\":" + properties + "}")),
-        ErrorCode.INVALID_ARGUMENT,
-        message);
-    assertThat(schemaOperations.getSchema(TestUtils.SCHEMA_FULL_NAME).getProperties())
-        .isEqualTo(Map.of("a", "b"));
+      schemaOperations.createSchema(
+          new CreateSchema()
+              .name(name)
+              .catalogName(TestUtils.CATALOG_NAME)
+              .properties(Map.of("a", "b")));
+      String fullName = TestUtils.CATALOG_NAME + "." + name;
+      TestUtils.assertHttpApiException(
+          TestUtils.sendRaw(
+              serverConfig,
+              "PATCH",
+              SCHEMAS_PATH + "/" + fullName,
+              Optional.of("{\"properties\":" + unstorable.json() + "}")),
+          ErrorCode.INVALID_ARGUMENT,
+          unstorable.message());
+      assertThat(schemaOperations.getSchema(fullName).getProperties()).isEqualTo(Map.of("a", "b"));
+    }
   }
 }

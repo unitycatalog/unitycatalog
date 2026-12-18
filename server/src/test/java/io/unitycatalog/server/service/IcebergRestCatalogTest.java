@@ -121,13 +121,10 @@ import org.apache.iceberg.rest.responses.UpdateNamespacePropertiesResponse;
 import org.apache.iceberg.types.Types;
 import org.hibernate.Session;
 import org.hibernate.Transaction;
-import org.junit.jupiter.api.Assumptions;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.function.Executable;
 import org.junit.jupiter.api.io.TempDir;
-import org.junit.jupiter.params.ParameterizedTest;
-import org.junit.jupiter.params.provider.MethodSource;
 
 public class IcebergRestCatalogTest extends BaseServerTest {
 
@@ -2256,41 +2253,42 @@ public class IcebergRestCatalogTest extends BaseServerTest {
    * Properties the database cannot store are a 400 on the Iceberg namespace and table updates too,
    * and leave the stored properties unchanged. The null-value case is covered on the UC REST paths.
    */
-  @ParameterizedTest
-  @MethodSource("io.unitycatalog.server.utils.TestUtils#unstorableProperties")
-  public void testIcebergUpdatesRejectUnstorableProperties(String properties, String message)
-      throws Exception {
-    Map<String, String> unstorable =
-        IcebergObjectMapper.mapper().readValue(properties, new TypeReference<>() {});
-    Assumptions.assumeFalse(unstorable.containsValue(null));
+  @Test
+  public void testIcebergUpdatesRejectUnstorableProperties() throws Exception {
     createCatalogAndNamespace();
     createManagedIcebergTable("unstorable");
+    String tableFullName = TestUtils.CATALOG_NAME + "." + TestUtils.SCHEMA_NAME + ".unstorable";
 
-    AggregatedHttpResponse resp =
-        postJson(
-            TEST_BASE_PREFIX + "/namespaces/" + TestUtils.SCHEMA_NAME + "/properties",
-            "{\"updates\": " + properties + "}");
-    assertThat(resp.status().code()).isEqualTo(400);
-    assertThat(ErrorResponseParser.fromJson(resp.contentUtf8()).message()).startsWith(message);
-    assertThat(namespaceProperties(TestUtils.SCHEMA_NAME))
-        .doesNotContainKeys(unstorable.keySet().toArray(String[]::new));
+    for (TestUtils.UnstorableProperties unstorableCase : TestUtils.UNSTORABLE_PROPERTIES) {
+      Map<String, String> unstorable =
+          IcebergObjectMapper.mapper().readValue(unstorableCase.json(), new TypeReference<>() {});
+      if (unstorable.containsValue(null)) {
+        continue;
+      }
+      String message = unstorableCase.message();
+      String[] keys = unstorable.keySet().toArray(String[]::new);
 
-    UpdateTableRequest commit =
-        new UpdateTableRequest(List.of(), List.of(new MetadataUpdate.SetProperties(unstorable)));
-    TestUtils.assertIcebergApiException(
-        () ->
-            icebergClient.updateTable(
-                TestUtils.CATALOG_NAME, TestUtils.SCHEMA_NAME, "unstorable", commit),
-        400,
-        message);
-    assertThat(
-            Optional.ofNullable(
-                    tableOperations
-                        .getTable(
-                            TestUtils.CATALOG_NAME + "." + TestUtils.SCHEMA_NAME + ".unstorable")
-                        .getProperties())
-                .orElse(Map.of()))
-        .doesNotContainKeys(unstorable.keySet().toArray(String[]::new));
+      AggregatedHttpResponse resp =
+          postJson(
+              TEST_BASE_PREFIX + "/namespaces/" + TestUtils.SCHEMA_NAME + "/properties",
+              "{\"updates\": " + unstorableCase.json() + "}");
+      assertThat(resp.status().code()).isEqualTo(400);
+      assertThat(ErrorResponseParser.fromJson(resp.contentUtf8()).message()).startsWith(message);
+      assertThat(namespaceProperties(TestUtils.SCHEMA_NAME)).doesNotContainKeys(keys);
+
+      UpdateTableRequest commit =
+          new UpdateTableRequest(List.of(), List.of(new MetadataUpdate.SetProperties(unstorable)));
+      TestUtils.assertIcebergApiException(
+          () ->
+              icebergClient.updateTable(
+                  TestUtils.CATALOG_NAME, TestUtils.SCHEMA_NAME, "unstorable", commit),
+          400,
+          message);
+      assertThat(
+              Optional.ofNullable(tableOperations.getTable(tableFullName).getProperties())
+                  .orElse(Map.of()))
+          .doesNotContainKeys(keys);
+    }
   }
 
   /** The properties the namespace reports, as a client reading it back would see them. */

@@ -10,8 +10,7 @@ import io.unitycatalog.server.exception.ErrorCode;
 import io.unitycatalog.server.utils.TestUtils;
 import java.util.Map;
 import java.util.Optional;
-import org.junit.jupiter.params.ParameterizedTest;
-import org.junit.jupiter.params.provider.MethodSource;
+import org.junit.jupiter.api.Test;
 
 public class SdkCatalogCRUDTest extends BaseCatalogCRUDTest {
 
@@ -23,28 +22,28 @@ public class SdkCatalogCRUDTest extends BaseCatalogCRUDTest {
   }
 
   /** Properties the database cannot store are a 400 on create and update, and change nothing. */
-  @ParameterizedTest
-  @MethodSource("io.unitycatalog.server.utils.TestUtils#unstorableProperties")
-  public void testUnstorablePropertiesAreRejected(String properties, String message)
-      throws Exception {
-    String create =
-        "{\"name\":\"" + TestUtils.CATALOG_NAME + "\",\"properties\":" + properties + "}";
-    TestUtils.assertHttpApiException(
-        TestUtils.sendRaw(serverConfig, "POST", CATALOGS_PATH, Optional.of(create)),
-        ErrorCode.INVALID_ARGUMENT,
-        message);
+  @Test
+  public void testUnstorablePropertiesAreRejected() throws Exception {
+    for (int i = 0; i < TestUtils.UNSTORABLE_PROPERTIES.size(); i++) {
+      TestUtils.UnstorableProperties unstorable = TestUtils.UNSTORABLE_PROPERTIES.get(i);
+      // A catalog per case, so the create of one case does not meet the catalog of another.
+      String name = TestUtils.CATALOG_NAME + "_" + i;
+      String create = "{\"name\":\"" + name + "\",\"properties\":" + unstorable.json() + "}";
+      TestUtils.assertHttpApiException(
+          TestUtils.sendRaw(serverConfig, "POST", CATALOGS_PATH, Optional.of(create)),
+          ErrorCode.INVALID_ARGUMENT,
+          unstorable.message());
 
-    catalogOperations.createCatalog(
-        new CreateCatalog().name(TestUtils.CATALOG_NAME).properties(Map.of("a", "b")));
-    TestUtils.assertHttpApiException(
-        TestUtils.sendRaw(
-            serverConfig,
-            "PATCH",
-            CATALOGS_PATH + "/" + TestUtils.CATALOG_NAME,
-            Optional.of("{\"properties\":" + properties + "}")),
-        ErrorCode.INVALID_ARGUMENT,
-        message);
-    assertThat(catalogOperations.getCatalog(TestUtils.CATALOG_NAME).getProperties())
-        .isEqualTo(Map.of("a", "b"));
+      catalogOperations.createCatalog(new CreateCatalog().name(name).properties(Map.of("a", "b")));
+      TestUtils.assertHttpApiException(
+          TestUtils.sendRaw(
+              serverConfig,
+              "PATCH",
+              CATALOGS_PATH + "/" + name,
+              Optional.of("{\"properties\":" + unstorable.json() + "}")),
+          ErrorCode.INVALID_ARGUMENT,
+          unstorable.message());
+      assertThat(catalogOperations.getCatalog(name).getProperties()).isEqualTo(Map.of("a", "b"));
+    }
   }
 }
