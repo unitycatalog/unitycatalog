@@ -1654,6 +1654,24 @@ public class SdkUpdateTableTest extends DeltaBaseTableCRUDTestEnv {
     assertThat(r.getCommits()).extracting(DeltaCommit::getVersion).containsExactly(1L);
   }
 
+  /** Without its staging table row, the table may have filesystem-only commits before this one. */
+  @Test
+  public void testFirstCommitWithoutStagingTableMayStartLater() throws Exception {
+    Handle h = createDeltaManaged("tbl_first_commit_no_staging", Map.of());
+    try (Session session = hibernateConfigurator.getSessionFactory().openSession()) {
+      session.beginTransaction();
+      session
+          .createMutationQuery("DELETE FROM StagingTableDAO WHERE id = :tableId")
+          .setParameter("tableId", h.tableId())
+          .executeUpdate();
+      session.getTransaction().commit();
+    }
+    DeltaLoadTableResponse r =
+        updateTable(h, new DeltaAddCommitUpdate().commit(commit(5L, "00000005.json")));
+    assertThat(r.getLatestTableVersion()).isEqualTo(5L);
+    assertThat(r.getCommits()).extracting(DeltaCommit::getVersion).containsExactly(5L);
+  }
+
   @Test
   public void testReplayOfPropertyChangingCommitAfterLaterChangeReturnsNewestState()
       throws Exception {

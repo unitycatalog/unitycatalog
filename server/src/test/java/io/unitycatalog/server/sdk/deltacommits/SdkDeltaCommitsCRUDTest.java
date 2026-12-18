@@ -30,15 +30,18 @@ import io.unitycatalog.server.base.table.BaseTableCRUDTestEnv;
 import io.unitycatalog.server.base.table.TableOperations;
 import io.unitycatalog.server.exception.ErrorCode;
 import io.unitycatalog.server.persist.dao.DeltaCommitDAO;
+import io.unitycatalog.server.persist.dao.PropertyDAO;
 import io.unitycatalog.server.persist.dao.TableInfoDAO;
 import io.unitycatalog.server.persist.utils.RepositoryUtils;
 import io.unitycatalog.server.sdk.catalog.SdkCatalogOperations;
 import io.unitycatalog.server.sdk.schema.SdkSchemaOperations;
 import io.unitycatalog.server.sdk.tables.SdkTableOperations;
 import io.unitycatalog.server.service.delta.DeltaConsts;
+import io.unitycatalog.server.service.delta.DeltaConsts.TableFeature;
 import io.unitycatalog.server.service.delta.DeltaConsts.TableProperties;
 import io.unitycatalog.server.service.delta.DeltaUniformUtils;
 import io.unitycatalog.server.testdatabase.SupportedDatabase;
+import io.unitycatalog.server.utils.Constants;
 import io.unitycatalog.server.utils.IcebergRestClient;
 import io.unitycatalog.server.utils.TestUtils;
 import java.io.IOException;
@@ -792,14 +795,31 @@ public class SdkDeltaCommitsCRUDTest extends BaseTableCRUDTestEnv {
   }
 
   /**
-   * createTable registers a table at version 0, so its first commit must be version 1. A managed
-   * table without a staging table, such as the sample database's, may have filesystem-only commits
-   * and can still start at a later version.
+   * A table created catalog-managed is registered at version 0, so its first commit must be version
+   * 1. A managed table created without catalogManaged, or one without a staging table such as the
+   * sample database's, may have filesystem-only commits and can start at a later version.
    */
   @Test
   public void testFirstCommitVersion() throws ApiException {
     UUID tableId = UUID.fromString(tableInfo.getTableId());
     String loc = tableInfo.getStorageLocation();
+    // Created without catalogManaged: writers may have committed versions 0 and 1 to storage.
+    DeltaCommit commit2 = createCommitObject(tableInfo.getTableId(), 2L, loc);
+    deltaCommitsApi.commit(commit2);
+    verifyDeltaCommits(/* expectedLatestTableVersion= */ 2, /* expectedCommits= */ commit2);
+
+    deleteAllCommitRows(tableId);
+    try (Session session = hibernateConfigurator.getSessionFactory().openSession()) {
+      session.beginTransaction();
+      session.persist(
+          PropertyDAO.builder()
+              .entityId(tableId)
+              .entityType(Constants.TABLE)
+              .key(TableProperties.FEATURE_PREFIX + TableFeature.CATALOG_MANAGED.specName())
+              .value("supported")
+              .build());
+      session.getTransaction().commit();
+    }
     checkCommitInvalidParameter(
         2L,
         c -> {},

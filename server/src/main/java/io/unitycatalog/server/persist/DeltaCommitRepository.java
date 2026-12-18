@@ -23,6 +23,8 @@ import io.unitycatalog.server.persist.dao.TableInfoDAO;
 import io.unitycatalog.server.persist.utils.FileOperations;
 import io.unitycatalog.server.persist.utils.RepositoryUtils;
 import io.unitycatalog.server.persist.utils.TransactionManager;
+import io.unitycatalog.server.service.delta.DeltaConsts.TableFeature;
+import io.unitycatalog.server.service.delta.DeltaPropertyMapper;
 import io.unitycatalog.server.service.delta.DeltaUniformUtils;
 import io.unitycatalog.server.service.delta.UcManagedDeltaContract;
 import io.unitycatalog.server.utils.ColumnUtils;
@@ -553,9 +555,11 @@ public class DeltaCommitRepository {
    * be the first commit since table creation, or the table may have had previous filesystem-only
    * commits. After this commit, Unity Catalog becomes the commit coordinator for the table.
    *
-   * <p>A table created through {@code createTable} has a committed staging table with its id and
-   * was registered at version 0, so its first commit must be version 1. Only a table without one
-   * may have filesystem-only commits before this one.
+   * <p>A table created catalog-managed through {@code createTable} keeps the staging-table row it
+   * was created from (same id) and was registered at version 0, so its first commit must be version
+   * 1. Any other table may have filesystem-only commits before this one: one registered over
+   * existing storage, which has no such row, or one created without {@code catalogManaged}, whose
+   * writers commit to storage until it is onboarded.
    *
    * <p>The method saves the commit and optionally updates table metadata if provided.
    *
@@ -563,8 +567,8 @@ public class DeltaCommitRepository {
    * @param tableId the unique identifier of the table being committed to
    * @param tableInfoDAO the table information data access object
    * @param commit the commit request containing version info and optional metadata
-   * @throws BaseException if the commit info is null, or the table was created at version 0 and the
-   *     commit is not version 1
+   * @throws BaseException if the commit info is null, or the table was created catalog-managed and
+   *     the commit is not version 1
    */
   private static void handleOnboardingCommit(
       Session session,
@@ -577,11 +581,27 @@ public class DeltaCommitRepository {
         commitInfo != null,
         "Field can not be null: %s in onboarding commit",
         DeltaCommit.JSON_PROPERTY_COMMIT_INFO);
-    if (commitInfo.getVersion() != 1L && session.get(StagingTableDAO.class, tableId) != null) {
+    if (commitInfo.getVersion() != 1L && wasCreatedCatalogManaged(session, tableId)) {
       throw notNextVersionException(/* lastCommitVersion= */ 0L, commitInfo.getVersion());
     }
     saveCommit(session, tableId, commitInfo);
     updateTableFromCommit(session, tableId, tableInfoDAO, commit, uniformFields);
+  }
+
+  /**
+   * Whether the table was created catalog-managed through {@code createTable}: it keeps its staging
+   * table row and its stored properties, which the onboarding commit has not changed yet, carry the
+   * {@code catalogManaged} feature.
+   */
+  private static boolean wasCreatedCatalogManaged(Session session, UUID tableId) {
+    if (session.get(StagingTableDAO.class, tableId) == null) {
+      return false;
+    }
+    Map<String, String> properties =
+        PropertyRepository.findProperties(session, tableId, Constants.TABLE).stream()
+            .collect(Collectors.toMap(PropertyDAO::getKey, PropertyDAO::getValue));
+    return DeltaPropertyMapper.extractFeaturesFromProperties(properties)
+        .contains(TableFeature.CATALOG_MANAGED.specName());
   }
 
   /**
