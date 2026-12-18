@@ -176,8 +176,7 @@ spec:
           command: {{- toYaml (.Values.server.deployment.command | default (list "./bin/start-uc-server")) | nindent 12 }}
           args:
             - --upgrade-schema
-          {{- $upgradeEnv := list (include "unitycatalog.server.dbPasswordEnv" . | trim) (include "unitycatalog.server.mysqlDriverEnv" . | trim) | compact }}
-          {{- with include "unitycatalog.server.containerEnv" (dict "root" . "env" (join "\n" $upgradeEnv)) | trim }}
+          {{- with include "unitycatalog.server.containerEnv" (dict "root" . "envTemplates" (list "unitycatalog.server.dbPasswordEnv" "unitycatalog.server.mysqlDriverEnv")) | trim }}
           {{- . | nindent 10 }}
           {{- end }}
           {{- with .Values.server.deployment.resources }}
@@ -207,12 +206,7 @@ spec:
             - --obs-port
             - {{ . | quote }}
             {{- end }}
-          {{- $serverEnv := list }}
-          {{- with include "unitycatalog.server.secretEnv" . | trim }}
-          {{- $serverEnv = append $serverEnv (printf "# Secrets reach the server as environment variables, not through the properties files.\n%s" .) }}
-          {{- end }}
-          {{- $serverEnv = append $serverEnv (include "unitycatalog.server.mysqlDriverEnv" . | trim) | compact }}
-          {{- with include "unitycatalog.server.containerEnv" (dict "root" . "env" (join "\n" $serverEnv)) | trim }}
+          {{- with include "unitycatalog.server.containerEnv" (dict "root" . "envTemplates" (list "unitycatalog.server.secretEnv" "unitycatalog.server.mysqlDriverEnv")) | trim }}
           {{- . | nindent 10 }}
           {{- end }}
           ports:

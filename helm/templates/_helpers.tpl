@@ -162,18 +162,26 @@ The env and envFrom of the server and upgrade-schema containers: the chart's ent
 server.deployment.extraEnv, in one env list, since a second env key would replace the first and the secrets with it.
 Takes a dict:
 - root: the chart's root context.
-- env: the chart's entries for this container, as rendered YAML; it is parsed again for their names.
+- envTemplates: the names of the templates that render the chart's entries for this container, in order.
 The render fails when an extraEnv entry sets a name the chart sets or an earlier entry set, or a property name whose
 UC_ variable the chart sets: the server reads the variable named as the property before the UC_ one.
 The keys of an extraEnvFrom source are not known at render time, so they are not checked.
 */}}
 {{- define "unitycatalog.server.containerEnv" -}}
 {{- $deployment := .root.Values.server.deployment }}
+{{- $env := list }}
+{{- range .envTemplates }}
+{{- $env = append $env (include . $.root | trim) }}
+{{- end }}
+{{- $env = join "\n" (compact $env) }}
 {{- $chartNames := list }}
-{{- range fromYamlArray (default "[]" .env) }}
+{{- range fromYamlArray (default "[]" $env) }}
 {{- $chartNames = append $chartNames .name }}
 {{- end }}
 {{- $names := $chartNames }}
+{{- if not (kindIs "slice" (default list $deployment.extraEnv)) }}
+{{- fail "server.deployment.extraEnv must be a list of env entries" }}
+{{- end }}
 {{- range $deployment.extraEnv }}
 {{- if not (kindIs "map" .) }}
 {{- fail "each server.deployment.extraEnv entry must be a map with a name and a value or valueFrom" }}
@@ -188,13 +196,13 @@ The keys of an extraEnvFrom source are not known at render time, so they are not
 {{- /* Property names have lower case letters, so an upper case name is never one. */}}
 {{- $ucName := printf "UC_%s" (regexReplaceAll "[^A-Z0-9]" (upper $name) "_") }}
 {{- if and (regexMatch "[a-z]" $name) (has $ucName $chartNames) }}
-{{- fail (printf "server.deployment.extraEnv sets %s, which the server reads in place of %s, which the chart sets from its other values" $name $ucName) }}
+{{- fail (printf "server.deployment.extraEnv sets %s, which maps to %s, which the chart sets from its other values" $name $ucName) }}
 {{- end }}
 {{- $names = append $names $name }}
 {{- end }}
-{{- if or .env $deployment.extraEnv }}
+{{- if or $env $deployment.extraEnv }}
 env:
-{{- with .env }}
+{{- with $env }}
 {{ . | indent 2 }}
 {{- end }}
 {{- with $deployment.extraEnv }}

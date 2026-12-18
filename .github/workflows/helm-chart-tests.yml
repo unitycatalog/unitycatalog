@@ -441,10 +441,14 @@ jobs:
           # An upper case name is never a property name, so it does not stand in for the chart's UC_ variable.
           helm template uc helm -f helm/ci/secrets-values.yaml --set server.deployment.extraEnv[0].name=HIBERNATE_CONNECTION_PASSWORD \
             --set server.deployment.extraEnv[0].value=x > /dev/null
+          # A property name whose UC_ variable the chart does not set is accepted, in both containers.
+          out="$(helm template uc helm --set 'server.deployment.extraEnv[0].name=aws.secretKey' \
+            --set 'server.deployment.extraEnv[0].value=x' --show-only templates/server/deployment.yaml)"
+          [ "$(grep -c -- '- name: aws.secretKey$' <<<"$out")" -eq 2 ]
           # An entry cannot set a variable the chart sets, a property name the server reads in place of one, or a name
-          # twice, and must be a map with a name. UC_S3_ACCESSKEY_0 and s3.accessKey.0 clash only in the server
-          # container. Each line: a values file under helm/ci, the extraEnv list, then | and a fragment of the message
-          # it must fail with.
+          # twice, and must be a map with a name in a list. UC_S3_ACCESSKEY_0 and s3.accessKey.0 clash only in the
+          # server container. Each line: a values file under helm/ci, the extraEnv list, then | and a fragment of the
+          # message it must fail with.
           env_file="$(mktemp)"
           while IFS='|' read -r values env want; do
             printf 'server:\n  deployment:\n    extraEnv: %s\n' "$env" > "$env_file"
@@ -456,11 +460,12 @@ jobs:
           secrets-values.yaml|[{name: UC_HIBERNATE_CONNECTION_PASSWORD, value: x}]|extraEnv sets UC_HIBERNATE_CONNECTION_PASSWORD, which the chart already sets
           secrets-values.yaml|[{name: UC_S3_ACCESSKEY_0, value: x}]|extraEnv sets UC_S3_ACCESSKEY_0, which the chart already sets
           mysql-values.yaml|[{name: JDK_JAVA_OPTIONS, value: x}]|extraEnv sets JDK_JAVA_OPTIONS, which the chart already sets
-          secrets-values.yaml|[{name: hibernate.connection.password, value: x}]|which the server reads in place of UC_HIBERNATE_CONNECTION_PASSWORD
-          secrets-values.yaml|[{name: s3.accessKey.0, value: x}]|which the server reads in place of UC_S3_ACCESSKEY_0
+          secrets-values.yaml|[{name: hibernate.connection.password, value: x}]|which maps to UC_HIBERNATE_CONNECTION_PASSWORD
+          secrets-values.yaml|[{name: s3.accessKey.0, value: x}]|which maps to UC_S3_ACCESSKEY_0
           default-values.yaml|[{name: FOO, value: x}, {name: FOO, value: y}]|extraEnv sets FOO more than once
           default-values.yaml|[FOO]|each server.deployment.extraEnv entry must be a map
           default-values.yaml|[{value: x}]|each server.deployment.extraEnv entry needs a name
+          default-values.yaml|{a: {name: FOO, value: x}}|server.deployment.extraEnv must be a list
           EOF
 
       - name: Run the create-users job script against a stub server
