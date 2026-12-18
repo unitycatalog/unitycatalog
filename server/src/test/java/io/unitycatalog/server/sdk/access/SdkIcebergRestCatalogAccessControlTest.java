@@ -807,7 +807,7 @@ public class SdkIcebergRestCatalogAccessControlTest extends SdkAccessControlBase
                     .containsAllEntriesOf(READ_WRITE_CREDENTIAL_CONFIG)
                     .containsEntry(AwsClientProperties.REFRESH_CREDENTIALS_ENDPOINT, refreshOfP1));
     assertDenied(() -> r1.refreshCredentials(refreshOfP1));
-    // The staging owner also needs USE_SCHEMA, as for loadCredentials.
+    // The staging owner also needs USE_CATALOG and USE_SCHEMA, as for loadCredentials.
     String refreshOfR1 =
         stageCreateResponse(r1, SCHEMA, "uc_r1_staged", null)
             .config()
@@ -816,6 +816,10 @@ public class SdkIcebergRestCatalogAccessControlTest extends SdkAccessControlBase
     revokePermissions(REGULAR_1, SecurableType.SCHEMA, CAT + "." + SCHEMA, Privilege.USE_SCHEMA);
     assertDenied(() -> r1.refreshCredentials(refreshOfR1));
     grantPermissions(REGULAR_1, SecurableType.SCHEMA, CAT + "." + SCHEMA, Privileges.USE_SCHEMA);
+    revokePermissions(REGULAR_1, SecurableType.CATALOG, CAT, Privilege.USE_CATALOG);
+    assertDenied(() -> r1.refreshCredentials(refreshOfR1));
+    grantPermissions(REGULAR_1, SecurableType.CATALOG, CAT, Privileges.USE_CATALOG);
+    r1.refreshCredentials(refreshOfR1);
     // An unknown staging ID is answered with 404.
     assertIcebergApiException(
         () ->
