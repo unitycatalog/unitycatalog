@@ -1344,3 +1344,38 @@ def test_retriever_tracing_returns_the_result_whose_tracing_fails(traced_errors,
 
     assert returned is result
     assert len(traced_errors) == 1
+
+
+def test_retriever_tracing_runs_the_function_untraced_when_mlflow_is_missing(monkeypatch):
+    monkeypatch.setitem(sys.modules, "mlflow", None)  # makes `import mlflow` raise ImportError
+    calls = []
+    result = FunctionExecutionResult(format="SCALAR", value="[]")
+
+    def execute(function_info, parameters, **kwargs):
+        calls.append(parameters)
+        return result
+
+    returned = _execute_uc_function_with_retriever_tracing(
+        execute, FunctionInfo(full_name="c.s.search"), {"query": "x"}
+    )
+
+    assert returned is result
+    assert calls == [{"query": "x"}]
+
+
+def test_retriever_tracing_raises_an_import_error_from_the_function_call(traced_errors):
+    error = ImportError("No module named 'pandas'")
+    calls = []
+
+    def execute(function_info, parameters, **kwargs):
+        calls.append(parameters)
+        raise error
+
+    with pytest.raises(ImportError) as exc_info:
+        _execute_uc_function_with_retriever_tracing(
+            execute, FunctionInfo(full_name="c.s.search"), {"query": "x"}
+        )
+
+    assert exc_info.value is error
+    assert calls == [{"query": "x"}]
+    assert traced_errors == [error]

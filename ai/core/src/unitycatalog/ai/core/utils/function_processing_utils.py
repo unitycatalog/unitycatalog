@@ -476,8 +476,9 @@ def _execute_uc_function_with_retriever_tracing(
     try:
         execute_retriever(parameters)
     except Exception:
-        # The error of a failed function, and an output that is not a list of documents, are
-        # only traced. An error raised while executing the function is raised to the caller.
+        # An error result, and an output that process_retriever_output cannot convert, are
+        # traced and their result returned. Any error raised before a result exists, such as a
+        # failed function call or a tracing setup failure, is raised to the caller.
         if result is None:
             raise
 
