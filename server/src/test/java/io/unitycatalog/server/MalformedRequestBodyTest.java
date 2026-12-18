@@ -147,6 +147,32 @@ public class MalformedRequestBodyTest extends BaseServerTest {
                 SCIM_USERS_PATH,
                 "{\"userName\":{\"nested\":1}}",
                 MSG_WRONG_STRUCTURE),
+            // Repeated keys in one object, top-level and nested (the DELTA mapper is separate)
+            new Case(
+                Surface.UC,
+                HttpMethod.POST,
+                CREDENTIALS_PATH,
+                "{\"name\":\"c\",\"purpose\":\"STORAGE\",\"name\":\"d\"}",
+                MSG_INVALID_JSON),
+            new Case(
+                Surface.UC,
+                HttpMethod.POST,
+                "/api/2.1/unity-catalog/catalogs",
+                "{\"name\":\"c\",\"properties\":{\"k\":\"v1\",\"k\":\"v2\"}}",
+                MSG_INVALID_JSON),
+            new Case(
+                Surface.AUTH,
+                HttpMethod.POST,
+                AUTH_TOKENS_PATH,
+                "{\"grant_type\":\"urn:ietf:params:oauth:grant-type:token-exchange\","
+                    + "\"grant_type\":\"urn:ietf:params:oauth:grant-type:token-exchange\"}",
+                MSG_INVALID_JSON),
+            new Case(
+                Surface.SCIM,
+                HttpMethod.POST,
+                SCIM_USERS_PATH,
+                "{\"userName\":\"a\",\"userName\":\"b\"}",
+                MSG_INVALID_JSON),
             // DELTA surface
             new Case(Surface.DELTA, HttpMethod.POST, DELTA_TABLES_PATH, "", MSG_NO_CONTENT),
             new Case(Surface.DELTA, HttpMethod.POST, DELTA_TABLES_PATH, "{", MSG_INVALID_JSON),
@@ -182,7 +208,9 @@ public class MalformedRequestBodyTest extends BaseServerTest {
       switch (testCase.surface()) {
         case UC, AUTH, SCIM -> {
           assertThat(json.get("error_code").asText()).isEqualTo("INVALID_ARGUMENT");
-          assertThat(json.get("message").asText()).isEqualTo(testCase.expectedMessage());
+          assertThat(json.get("message").asText())
+              .as("case=%s %s %s", testCase.method(), testCase.path(), testCase.body())
+              .isEqualTo(testCase.expectedMessage());
         }
         case DELTA -> {
           JsonNode error = json.get("error");
@@ -193,5 +221,35 @@ public class MalformedRequestBodyTest extends BaseServerTest {
         }
       }
     }
+  }
+
+  @Test
+  public void rejectsRepeatedJsonKeysOnUcBodies() throws Exception {
+    String path = "/api/2.1/unity-catalog/catalogs";
+    AggregatedHttpResponse resp = post(path, "{\"name\":\"first_cat\",\"name\":\"second_cat\"}");
+
+    assertThat(resp.status().code()).as("body=%s", resp.contentUtf8()).isEqualTo(400);
+    JsonNode json = MAPPER.readTree(resp.contentUtf8());
+    assertThat(json.get("error_code").asText()).isEqualTo("INVALID_ARGUMENT");
+    assertThat(json.get("message").asText()).isEqualTo(MSG_INVALID_JSON);
+    // Neither value was persisted.
+    for (String name : List.of("first_cat", "second_cat")) {
+      assertThat(client.get(path + "/" + name).aggregate().join().status().code()).isEqualTo(404);
+    }
+
+    // The same key in different objects stays valid.
+    AggregatedHttpResponse ok =
+        post(path, "{\"name\":\"valid_cat\",\"properties\":{\"name\":\"v\"}}");
+    assertThat(ok.status().code()).as("body=%s", ok.contentUtf8()).isEqualTo(200);
+  }
+
+  private AggregatedHttpResponse post(String path, String body) {
+    RequestHeaders headers =
+        RequestHeaders.builder()
+            .method(HttpMethod.POST)
+            .path(path)
+            .contentType(MediaType.JSON)
+            .build();
+    return client.execute(headers, HttpData.ofUtf8(body)).aggregate().join();
   }
 }
