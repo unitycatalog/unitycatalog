@@ -31,7 +31,7 @@ Create a model. WARNING: This API is experimental and will change in future vers
 
 ### Authorization
 
-No authorization required
+See the [authentication requirements](../README.md#documentation-for-authorization).
 
 ### HTTP request headers
 
@@ -59,7 +59,7 @@ Delete a specified registered model.
 
 ### Authorization
 
-No authorization required
+See the [authentication requirements](../README.md#documentation-for-authorization).
 
 ### HTTP request headers
 
@@ -87,7 +87,7 @@ Get a specified registered model
 
 ### Authorization
 
-No authorization required
+See the [authentication requirements](../README.md#documentation-for-authorization).
 
 ### HTTP request headers
 
@@ -118,7 +118,7 @@ List models
 
 ### Authorization
 
-No authorization required
+See the [authentication requirements](../README.md#documentation-for-authorization).
 
 ### HTTP request headers
 
@@ -146,7 +146,7 @@ Update a registered model
 
 ### Authorization
 
-No authorization required
+See the [authentication requirements](../README.md#documentation-for-authorization).
 
 ### HTTP request headers
 

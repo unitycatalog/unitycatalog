@@ -24,7 +24,7 @@ This endpoint does not need any parameter.
 
 ### Authorization
 
-No authorization required
+See the [authentication requirements](../README.md#documentation-for-authorization).
 
 ### HTTP request headers
 
