@@ -40,27 +40,36 @@ object TestParallelization {
       }
       .toMap
 
-  lazy val settings: Seq[Setting[_]] = parallelism.toSeq.flatMap { maxJvms =>
+  lazy val settings: Seq[Setting[_]] = settingsFor(Test)
+
+  /**
+   * The same grouping for the test configuration `config` (Test, or a per-database configuration
+   * that extends it). Each configuration gets its own tmpdir root, since configurations run at the
+   * same time and each clears its root first.
+   */
+  def settingsFor(config: Configuration): Seq[Setting[_]] = parallelism.toSeq.flatMap { maxJvms =>
     Seq(
-      Test / testGrouping := {
-        val tests = (Test / definedTests).value
-        val forkOpts = (Test / forkOptions).value
-        val tmpRoot = target.value / "test-tmp"
+      config / testGrouping := {
+        val tests = (config / definedTests).value
+        val forkOpts = (config / forkOptions).value
+        val tmpRoot = target.value / "test-tmp" / config.name
         IO.delete(tmpRoot)
+        // Test keeps its log text; a per-database configuration adds its name.
+        val label = if (config == Test) name.value else s"${name.value} / ${config.name}"
         val groups = balance(tests, maxJvms)
         val estimate = groups.map(_._2).foldLeft(0.0)(math.max)
         streams.value.log.info(
-          f"${name.value}: ${tests.size} suites in ${groups.size} test JVMs, " +
+          f"$label: ${tests.size} suites in ${groups.size} test JVMs, " +
             f"longest group ~$estimate%.0fs")
         groups.zipWithIndex.map { case ((groupTests, load), i) =>
           streams.value.log.info(
-            f"${name.value} test-group-$i: ${groupTests.size} suites, ~$load%.0fs")
+            f"$label test-group-$i: ${groupTests.size} suites, ~$load%.0fs")
           val tmpDir = tmpRoot / i.toString
           IO.createDirectory(tmpDir)
           val opts = forkOpts.withRunJVMOptions(
             forkOpts.runJVMOptions ++ jvmHeapOptions :+
               s"-Djava.io.tmpdir=${tmpDir.getAbsolutePath}")
-          Tests.Group(s"test-group-$i", groupTests, Tests.SubProcess(opts))
+          Tests.Group(s"${config.name}-group-$i", groupTests, Tests.SubProcess(opts))
         }
       }
     )

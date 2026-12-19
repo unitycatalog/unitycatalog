@@ -396,6 +396,8 @@ lazy val apiDocs = (project in file("api"))
 lazy val buildSampleDatabase = taskKey[Unit]("Build the sample database etc/db/h2db.mv.db")
 
 lazy val server = (project in file("server"))
+  .configs(Postgres18Test, MySQL8Test)
+  .settings(databaseTestSettings)
   .dependsOn(client % "test->test")
   // Server and control models are added as provided to avoid them being added as maven dependencies
   // This is because the server and control models are included in the server jar
@@ -683,6 +685,8 @@ lazy val controlModels = (project in file("server") / "target" / "controlmodels"
   )
 
 lazy val cli = (project in file("examples") / "cli")
+  .configs(Postgres18Test, MySQL8Test)
+  .settings(databaseTestSettings)
   .dependsOn(server % "test->test")
   .dependsOn(serverModels)
   .dependsOn(client % "compile->compile;test->test")
@@ -834,6 +838,8 @@ lazy val serverShaded = (project in file("server-shaded"))
   )
 
 lazy val spark = (project in file("connectors/spark"))
+  .configs(Postgres18Test, MySQL8Test)
+  .settings(databaseTestSettings)
   .dependsOn(client, hadoop)
   .enablePlugins(CheckstylePlugin)
   .settings(
@@ -1052,6 +1058,45 @@ def testOnDatabase(database: String): String =
   s"""; set every Test / envVars := Map("UC_TEST_DATABASE" -> "$database") ; test"""
 addCommandAlias("testPostgres18", testOnDatabase("POSTGRES_18"))
 addCommandAlias("testMySQL8", testOnDatabase("MYSQL_8"))
+
+// A test configuration per Docker database, for the projects whose tests use the server's test
+// database. Each runs Test's suites with Test's classes and settings, so one compile serves all
+// three databases; it sets UC_TEST_DATABASE and writes its reports to target/<config>-test-reports.
+lazy val Postgres18Test = config("postgres18").extend(Test).hide
+lazy val MySQL8Test = config("mysql8").extend(Test).hide
+lazy val databaseTestConfigs = Seq(Postgres18Test -> "POSTGRES_18", MySQL8Test -> "MYSQL_8")
+
+lazy val databaseTestSettings: Seq[Setting[_]] = databaseTestConfigs.flatMap {
+  case (testConfig, database) =>
+    // Defined here, forkOptions reads this configuration's envVars; delegated, it reads Test's.
+    // Its working directory is Test's, which a project may override (cli runs from the repo root).
+    inConfig(testConfig)(Defaults.testTasks :+ (forkOptions := Defaults.forkOptionsTask.value
+      .withWorkingDirectory((Test / forkOptions).value.workingDirectory))) ++
+      Seq(
+        // Test's suites come from sbt-jupiter-interface; sbt's discovery finds no JUnit 5 tests.
+        testConfig / definedTests := (Test / definedTests).value,
+        testConfig / envVars := (Test / envVars).value + ("UC_TEST_DATABASE" -> database),
+        // Test's report listener writes target/test-reports/<suite>.xml, as does the H2 run of the
+        // same suite.
+        testConfig / testListeners := (Test / testListeners).value.map {
+          case _: JUnitXmlTestsListener =>
+            new JUnitXmlTestsListener(
+              target.value / s"${testConfig.name}-test-reports",
+              sbt.internal.SysProp.legacyTestReport,
+              streams.value.log)
+          case other => other
+        },
+      ) ++ TestParallelization.settingsFor(testConfig)
+}
+
+// Every project's tests on H2 and the database projects' tests on PostgreSQL and MySQL, in one sbt.
+// They run at the same time only with TEST_PARALLELISM set, as dev/run-tests.py does.
+addCommandAlias(
+  "testAllDatabases",
+  ("test" +: (for {
+    (testConfig, _) <- databaseTestConfigs
+    project <- Seq("server", "cli", "spark")
+  } yield s"$project/${testConfig.name}:test")).mkString("all ", " ", ""))
 
 // Rewrites the schema effect files (server/src/main/resources/schema-effects) from the steps, on
 // every database. PostgreSQL and MySQL need Docker.
