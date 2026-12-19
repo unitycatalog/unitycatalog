@@ -5,7 +5,9 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
+import com.google.auth.oauth2.AccessToken;
 import com.google.auth.oauth2.ComputeEngineCredentials;
+import com.google.auth.oauth2.GoogleCredentials;
 import io.unitycatalog.client.ApiException;
 import io.unitycatalog.client.api.ExternalLocationsApi;
 import io.unitycatalog.client.model.CreateCredentialRequest;
@@ -17,8 +19,15 @@ import io.unitycatalog.client.model.GcpServiceAccountRequest;
 import io.unitycatalog.client.model.UpdateCredentialRequest;
 import io.unitycatalog.server.base.BaseServerTest;
 import io.unitycatalog.server.base.credential.CredentialOperations;
+import io.unitycatalog.server.utils.GcpApplicationDefaultCredentials;
 import io.unitycatalog.server.utils.TestUtils;
+import java.net.URI;
+import java.net.http.HttpClient;
+import java.net.http.HttpRequest;
+import java.net.http.HttpResponse;
+import java.util.Date;
 import java.util.Optional;
+import java.util.concurrent.atomic.AtomicReference;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
@@ -32,6 +41,8 @@ public class GcpServiceAccountE2ETest extends BaseServerTest {
   private static final String ROTATED_SA_EMAIL =
       "data-sa-v2@customer-project.iam.gserviceaccount.com";
 
+  private final AtomicReference<GcpApplicationDefaultCredentials> activeAdc =
+      new AtomicReference<>();
   private CredentialOperations credentialOperations;
   private ExternalLocationsApi externalLocationsApi;
 
@@ -40,7 +51,8 @@ public class GcpServiceAccountE2ETest extends BaseServerTest {
     super.setUpProperties();
     ComputeEngineCredentials adc = mock(ComputeEngineCredentials.class);
     when(adc.getAccount()).thenReturn(MASTER_SA_EMAIL);
-    gcpApplicationDefaultCredentials = () -> adc;
+    activeAdc.set(() -> adc);
+    gcpApplicationDefaultCredentials = () -> activeAdc.get().load();
   }
 
   @BeforeEach
@@ -106,5 +118,36 @@ public class GcpServiceAccountE2ETest extends BaseServerTest {
     // Clean up external location and credential.
     externalLocationsApi.deleteExternalLocation("gcs_loc", false);
     credentialOperations.deleteCredential("gcs_sa", Optional.empty());
+  }
+
+  @Test
+  public void testUnresolvedMasterEmailSerializesAsNullInHttpResponse() throws Exception {
+    activeAdc.set(
+        () -> GoogleCredentials.create(new AccessToken("user-tok", new Date(Long.MAX_VALUE))));
+
+    CredentialInfo created =
+        credentialOperations.createCredential(
+            new CreateCredentialRequest()
+                .name("gcs_sa_no_master")
+                .purpose(CredentialPurpose.STORAGE)
+                .gcpServiceAccount(
+                    new GcpServiceAccountRequest().serviceAccountEmail(DATA_SA_EMAIL)));
+    assertThat(created.getGcpServiceAccount().getServiceAccountEmail()).isEqualTo(DATA_SA_EMAIL);
+    assertThat(created.getGcpServiceAccount().getUnityCatalogServiceAccountEmail()).isNull();
+
+    HttpResponse<String> response =
+        HttpClient.newHttpClient()
+            .send(
+                HttpRequest.newBuilder(
+                        URI.create(
+                            serverConfig.getServerUrl()
+                                + "/api/2.1/unity-catalog/credentials/gcs_sa_no_master"))
+                    .GET()
+                    .build(),
+                HttpResponse.BodyHandlers.ofString());
+    assertThat(response.statusCode()).isEqualTo(200);
+    assertThat(response.body()).contains("\"unity_catalog_service_account_email\":null");
+
+    credentialOperations.deleteCredential("gcs_sa_no_master", Optional.empty());
   }
 }

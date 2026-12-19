@@ -2033,7 +2033,7 @@ export interface components {
        *     Default Credentials, when resolved during credential creation. Grant this service
        *     account `roles/iam.serviceAccountTokenCreator` on `service_account_email`. Ordinary
        *     reads and updates reuse the previously resolved value without calling cloud metadata
-       *     and omit this field when none has been resolved yet.
+       *     and return `null` when none has been resolved yet.
        */
       unity_catalog_service_account_email?: string;
     };

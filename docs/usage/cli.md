@@ -141,11 +141,12 @@ Create the Credential first. When the server's Application Default Credentials i
 account (for example, GKE Workload Identity, a Compute Engine service account, or a service account
 key), the response returns `unity_catalog_service_account_email` under `GCP_SERVICE_ACCOUNT`. Grant
 that service account (or the server's Google Cloud principal when
-`unity_catalog_service_account_email` is omitted, such as user credentials or direct Workload
+`unity_catalog_service_account_email` is `null`, such as user credentials or direct Workload
 Identity Federation) `roles/iam.serviceAccountTokenCreator` on `<service-account-email>`, and grant
 `<service-account-email>` `roles/storage.objectViewer` (read) or `roles/storage.objectAdmin`
 (read and write) on the GCS bucket. Ensure the IAM Service Account Credentials API
-(`iamcredentials.googleapis.com`) is enabled in the project. External locations using this
+(`iamcredentials.googleapis.com`) is enabled in the project, and on Compute Engine ensure the
+instance has the `cloud-platform` access scope. External locations using this
 credential must be `gs://` paths, and take precedence over the `gcs.*` server settings.
 
 Because Unity Catalog does not verify creator-level GCP entitlement to `<service-account-email>`,
@@ -175,7 +176,10 @@ bin/uc credential get \
 
 1. `name`: The name of the credential.
 
-This should output the same content as [Create a credential](#create-a-credential)
+This should output the same content as [Create a credential](#create-a-credential). For a
+`gcp_service_account` credential, `unity_catalog_service_account_email` is `null` after a server
+restart or on another replica until a `gcp_service_account` credential is created in that server
+process.
 
 ## External Location Management CLI Usage
 

@@ -13,6 +13,7 @@ import com.google.auth.oauth2.ExternalAccountCredentials;
 import com.google.auth.oauth2.GoogleCredentials;
 import java.io.FileNotFoundException;
 import java.io.IOException;
+import java.net.UnknownHostException;
 import java.nio.file.NoSuchFileException;
 import java.util.Optional;
 import java.util.concurrent.atomic.AtomicReference;
@@ -110,7 +111,7 @@ public interface GcpApplicationDefaultCredentials {
     try {
       response = request.execute();
     } catch (IOException e) {
-      if (metadataHostConfigured) {
+      if (metadataHostConfigured || !(e instanceof UnknownHostException)) {
         throw new IOException("Could not reach Compute Engine metadata server.", e);
       }
       throw primaryFailure;

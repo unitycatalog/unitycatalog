@@ -685,7 +685,7 @@ public class CredentialRepository {
    * Populates {@code unity_catalog_service_account_email} on any {@code gcp_service_account}
    * responses from the identity previously resolved during credential creation. Ordinary reads and
    * updates never trigger cloud metadata requests; when no identity has been resolved yet, the
-   * optional field is omitted.
+   * optional field is {@code null}.
    */
   private void populateGcpMasterServiceAccountEmail(List<CredentialInfo> credentials) {
     String email = cachedGcpMasterServiceAccountEmail;

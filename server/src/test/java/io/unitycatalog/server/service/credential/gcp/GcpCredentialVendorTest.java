@@ -1000,6 +1000,8 @@ public class GcpCredentialVendorTest {
         Arguments.of(
             new UnknownHostException("metadata.google.internal"), true, ErrorCode.UNAVAILABLE),
         Arguments.of(new SocketException("Connection reset"), true, ErrorCode.UNAVAILABLE),
+        Arguments.of(new SocketTimeoutException("timed out"), false, ErrorCode.UNAVAILABLE),
+        Arguments.of(new SocketException("Connection reset"), false, ErrorCode.UNAVAILABLE),
         Arguments.of(
             new UnknownHostException("metadata.google.internal"),
             false,

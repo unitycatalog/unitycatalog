@@ -1319,6 +1319,52 @@ class CredentialRepositoryTest {
         .extracting(e -> ((BaseException) e).getErrorCode())
         .isEqualTo(ErrorCode.UNAVAILABLE);
 
+    // Metadata fallback treats non-DNS network errors (timeouts, connection resets) as transient
+    // UNAVAILABLE even when GCE_METADATA_HOST is unset, while UnknownHostException remains
+    // FAILED_PRECONDITION.
+    for (var entry :
+        List.of(
+            Map.entry(new SocketTimeoutException("metadata timed out"), ErrorCode.UNAVAILABLE),
+            Map.entry(new java.net.SocketException("Connection reset"), ErrorCode.UNAVAILABLE),
+            Map.entry(
+                new java.net.UnknownHostException("metadata.google.internal"),
+                ErrorCode.FAILED_PRECONDITION))) {
+      MockHttpTransport failingProbe =
+          new MockHttpTransport() {
+            @Override
+            public LowLevelHttpRequest buildRequest(String method, String url) {
+              return new MockLowLevelHttpRequest(url) {
+                @Override
+                public LowLevelHttpResponse execute() throws IOException {
+                  throw entry.getKey();
+                }
+              };
+            }
+          };
+      CredentialRepository probeRepo =
+          gcpCredentialRepository(
+              GcpApplicationDefaultCredentials.withMetadataFallback(
+                  () -> {
+                    throw new IOException("Your default credentials were not found.");
+                  },
+                  () -> failingProbe,
+                  "http://metadata.google.internal",
+                  /* metadataHostConfigured= */ false,
+                  /* noGceCheck= */ false));
+      assertThatThrownBy(
+              () ->
+                  probeRepo.addCredential(
+                      new CreateCredentialRequest()
+                          .name("probe_network_err")
+                          .purpose(CredentialPurpose.STORAGE)
+                          .gcpServiceAccount(
+                              new GcpServiceAccountRequest()
+                                  .serviceAccountEmail("data@customer.iam.gserviceaccount.com"))))
+          .isInstanceOf(BaseException.class)
+          .extracting(e -> ((BaseException) e).getErrorCode())
+          .isEqualTo(entry.getValue());
+    }
+
     // Metadata fallback recovers once GCE metadata becomes reachable after an initial 503.
     String recoveredMasterSa = "uc-recovered@uc-proj.iam.gserviceaccount.com";
     java.util.concurrent.atomic.AtomicBoolean metadataReady =
