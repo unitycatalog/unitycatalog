@@ -65,10 +65,18 @@ def test_every_python_block_in_the_guide_compiles():
 def test_the_guides_testing_example_publishes_as_written(tmp_path):
     """Executes the guide's Testing code block verbatim, as a contributor
     would, with the example connector built as the template shows."""
-    (block,) = python_blocks(GUIDE.read_text(encoding="utf-8"))
+    block = python_blocks(GUIDE.read_text(encoding="utf-8"))[0]
     namespace: dict = {}
     exec(block, namespace)  # the guide's own imports resolve against the package
     namespace["test_my_connector_publishes"](tmp_path, MyConnector)
+
+
+def test_the_guides_decision_replay_runs_as_written():
+    """An out-of-order snapshot keeps the newer rule but can drop omitted rules."""
+    _, replay = python_blocks(GUIDE.read_text(encoding="utf-8"))
+    namespace: dict = {}
+    exec(replay, namespace)
+    namespace["test_decision_replay"]()
 
 
 def test_the_templates_embedded_test_passes_as_written(tmp_path, monkeypatch):
