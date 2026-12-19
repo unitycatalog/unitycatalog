@@ -164,10 +164,13 @@ public class KeyMapperTest {
       nullValues = "NULL",
       value = {
         "NULL | sch_a | mod | catalog_name is required.",
+        "'' | sch_a | mod | catalog_name is required.",
         "cat | NULL | mod | schema_name is required.",
-        "cat | sch_a | NULL | model_name is required."
+        "cat | '' | mod | schema_name is required.",
+        "cat | sch_a | NULL | model_name is required.",
+        "cat | sch_a | '' | model_name is required."
       })
-  void nullModelIdentityKeyIsAnInvalidArgument(
+  void missingModelIdentityKeyIsAnInvalidArgument(
       String catalogName, String schemaName, String modelName, String message) {
     Map<SecurableType, Object> keys = new HashMap<>();
     keys.put(SecurableType.CATALOG, catalogName);

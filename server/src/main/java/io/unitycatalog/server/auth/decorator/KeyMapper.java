@@ -273,10 +273,12 @@ public class KeyMapper {
     if (resourceKeys.containsKey(CATALOG)
         && resourceKeys.containsKey(SCHEMA)
         && resourceKeys.containsKey(REGISTERED_MODEL)) {
-      // A request body can leave a key out or null; reject it before any lookup.
-      ValidationUtils.checkNotNull(resourceKeys.get(REGISTERED_MODEL), "model_name is required.");
-      ValidationUtils.checkNotNull(resourceKeys.get(CATALOG), "catalog_name is required.");
-      ValidationUtils.checkNotNull(resourceKeys.get(SCHEMA), "schema_name is required.");
+      // A request body can leave a key out, null, or empty; reject it before any lookup.
+      ValidationUtils.checkNotEmpty(
+          (String) resourceKeys.get(REGISTERED_MODEL), "model_name is required.");
+      ValidationUtils.checkNotEmpty(
+          (String) resourceKeys.get(CATALOG), "catalog_name is required.");
+      ValidationUtils.checkNotEmpty((String) resourceKeys.get(SCHEMA), "schema_name is required.");
       String fullName =
           resourceKeys.get(CATALOG)
               + "."

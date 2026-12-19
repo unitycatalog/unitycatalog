@@ -487,16 +487,27 @@ public class SdkModelVersionPublishingTest extends SdkAccessControlBaseCRUDTest 
             .put("version", version.getVersion())
             .put("operation", ModelVersionOperation.READ_WRITE_MODEL_VERSION.getValue());
     for (String field : List.of("catalog_name", "schema_name", "model_name")) {
-      ObjectNode body = request.deepCopy();
-      body.remove(field);
-      var response =
+      ObjectNode missing = request.deepCopy();
+      missing.remove(field);
+      var missingResponse =
           TestUtils.sendRawJsonPost(
               ownerConfig,
               "/api/2.1/unity-catalog/temporary-model-version-credentials",
-              body.toString(),
+              missing.toString(),
               "application/json");
       TestUtils.assertHttpApiException(
-          response, ErrorCode.INVALID_ARGUMENT, field + " is required.");
+          missingResponse, ErrorCode.INVALID_ARGUMENT, field + " is required.");
+
+      ObjectNode empty = request.deepCopy();
+      empty.put(field, "");
+      var emptyResponse =
+          TestUtils.sendRawJsonPost(
+              ownerConfig,
+              "/api/2.1/unity-catalog/temporary-model-version-credentials",
+              empty.toString(),
+              "application/json");
+      TestUtils.assertHttpApiException(
+          emptyResponse, ErrorCode.INVALID_ARGUMENT, field + " is required.");
     }
   }
 
