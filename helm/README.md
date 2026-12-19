@@ -1382,8 +1382,15 @@ log4j2ConfigOverride: |
 ```
 
 The chart copies it as it is, so Log4j lookups such as `${hostName}` work. Set it from a values
-file or with `--set-file`, because `--set-string` splits on unescaped commas. The chart's
-default is shown by `helm template uc helm --show-only templates/server/configmap.yaml`.
+file or with `--set-file`, because `--set-string` splits on unescaped commas. To see the chart's
+default, run without the values that set the override:
+
+```bash
+helm template uc oci://registry-1.docker.io/unitycatalog/unitycatalog-chart --version X.Y.Z \
+  --show-only templates/server/configmap.yaml
+```
+
+In a repository checkout, the chart path `helm` works in place of the `oci://` reference.
 
 With `server.audit.sink=io.unitycatalog.server.audit.FileAuditSink`, the server does not start
 unless the override has the `audit` logger with `additivity=false`, a level that enables `info`,
