@@ -81,7 +81,7 @@ public class StoredGcpKeyVendingTest extends BaseCRUDTest {
         String.join(
             " ",
             key.getEmail(),
-            privateKey.equals(key.getPrivateKey()) ? key.getPrivateKeyId() : "replacement",
+            key.getPrivateKeyId(),
             context.getPrivileges().stream().map(Enum::name).sorted().toList().toString(),
             context.getLocations().toString());
     return new AccessToken(value, new Date(System.currentTimeMillis() + 600_000));
@@ -121,13 +121,18 @@ public class StoredGcpKeyVendingTest extends BaseCRUDTest {
   }
 
   @Test
-  public void testPathUnderLocationIsVendedFromTheStoredKey() throws ApiException {
+  public void testPathUnderLocationIsVendedFromTheStoredKey() throws Exception {
     String path = LOCATION + "/table";
     TemporaryCredentials read = vend(path, PathOperation.PATH_READ);
     // The generator was asked for the stored key, for reading, for the requested path.
     assertThat(read.getGcpOauthToken().getOauthToken())
         .isEqualTo(EMAIL + " " + PRIVATE_KEY_ID + " [SELECT] [" + path + "]");
     assertThat(read.getExpirationTime()).isGreaterThan(System.currentTimeMillis());
+
+    // A second read hits the cache rather than calling the generator again.
+    assertThat(vend(path, PathOperation.PATH_READ).getGcpOauthToken().getOauthToken())
+        .isEqualTo(read.getGcpOauthToken().getOauthToken());
+    assertThat(keysSeen).hasSize(1);
 
     // Writing asks the generator for the write privilege.
     assertThat(vend(path, PathOperation.PATH_READ_WRITE).getGcpOauthToken().getOauthToken())
@@ -142,14 +147,6 @@ public class StoredGcpKeyVendingTest extends BaseCRUDTest {
               assertThat(key.getPrivateKeyId()).isEqualTo(PRIVATE_KEY_ID);
               assertThat(key.getPrivateKey()).isEqualTo(privateKey);
             });
-  }
-
-  @Test
-  public void replacingPrivateKeyBypassesCachedToken() throws Exception {
-    String path = LOCATION + "/table";
-    vend(path, PathOperation.PATH_READ);
-    vend(path, PathOperation.PATH_READ);
-    assertThat(keysSeen).hasSize(1);
 
     // Keep the public fields identical so only the encrypted private key changes.
     String replacement = TestUtils.generatePkcs8PrivateKeyPem();
@@ -169,11 +166,12 @@ public class StoredGcpKeyVendingTest extends BaseCRUDTest {
     assertThat(response.statusCode()).isEqualTo(200);
     assertThat(response.body()).contains(PRIVATE_KEY_ID).doesNotContain("\"private_key\"", "BEGIN");
 
+    // Replacing only the private key bypasses the cache and vends from the new key.
     assertThat(vend(path, PathOperation.PATH_READ).getGcpOauthToken().getOauthToken())
-        .contains("replacement");
+        .isEqualTo(EMAIL + " " + PRIVATE_KEY_ID + " [SELECT] [" + path + "]");
     assertThat(keysSeen)
         .extracting(GcpServiceAccountKeyRequest::getPrivateKey)
-        .containsExactly(privateKey, replacement);
+        .containsExactly(privateKey, privateKey, replacement);
   }
 
   /**

@@ -1410,8 +1410,6 @@ paths:
         Set at most one of `aws_iam_role`, `s3_compatible_access_key` and `gcp_service_account_key`.
         Setting more than one fails with `INVALID_ARGUMENT`. The supplied value replaces the
         credential-specific fields in full, preserving the ID, owner, grants and external locations.
-        Replacing a GCP key requires `server.credential-encryption-key`; without it, the request
-        fails with `FAILED_PRECONDITION`. Validation does not check whether Google accepts the key.
         For `s3_compatible_access_key`, supply `secret_access_key` again;
         omitting `role_arn` removes it. For `gcp_service_account_key`, supply `email`,
         `private_key_id` and `private_key` together. Setting none of the three keeps the stored credential.
