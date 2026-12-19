@@ -76,8 +76,6 @@ public class CatalogRepository {
         session -> {
           if (storageRoot != null) {
             ExternalLocationUtils.lockStorageAllocation(session);
-            ExternalLocationUtils.validateNotOverlapWithRegisteredTables(
-                session, NormalizedURL.from(catalogInfo.getStorageLocation()));
           }
           if (RepositoryUtils.getCatalogDaoOpt(session, createCatalog.getName()).isPresent()) {
             throw new BaseException(
@@ -85,6 +83,9 @@ public class CatalogRepository {
                 "Catalog already exists: " + createCatalog.getName());
           }
           if (storageRoot != null) {
+            ExternalLocationUtils.validateStorageRootNotInDataSecurable(session, storageRoot);
+            ExternalLocationUtils.validateNotOverlapWithRegisteredTables(
+                session, NormalizedURL.from(catalogInfo.getStorageLocation()));
             repositories
                 .getStorageLocationValidator()
                 .validateCatalogStorageRoot(session, storageRoot);

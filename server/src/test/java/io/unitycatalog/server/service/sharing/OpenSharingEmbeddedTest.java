@@ -21,6 +21,7 @@ import io.unitycatalog.server.base.auth.BaseAuthCRUDTest;
 import io.unitycatalog.server.utils.ServerProperties;
 import io.unitycatalog.server.utils.ServerProperties.Property;
 import java.io.IOException;
+import java.net.URI;
 import java.net.URLEncoder;
 import java.time.Duration;
 import java.util.ArrayList;
@@ -31,20 +32,33 @@ import java.util.Map;
 import java.util.Properties;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
+import org.apache.logging.log4j.Level;
+import org.apache.logging.log4j.LogManager;
+import org.apache.logging.log4j.core.LogEvent;
+import org.apache.logging.log4j.core.Logger;
+import org.apache.logging.log4j.core.appender.AbstractAppender;
+import org.apache.logging.log4j.core.config.Configurator;
 import org.hibernate.Session;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
 
-/** Embedded OpenSharing on a UC server with authorization on, driven over HTTP. */
+/**
+ * Embedded OpenSharing on a UC server with authorization on, driven over HTTP. Reading table data
+ * takes cloud storage that UC vends temporary credentials for, so these cover the API down to
+ * resolving the shared table, and pin that a table on the test's local storage can't be read.
+ */
 public class OpenSharingEmbeddedTest extends BaseAuthCRUDTest {
 
   private static final String PUBLIC_URL = "https://sharing.example.com";
   private static final String UC = "/api/2.1/unity-catalog";
   private static final String PROVIDER = UC + "/opensharing/provider";
+  private static final String PROTOCOL = "/api/1.0/opensharing";
+  private static final String CONTROL = "/api/1.0/unity-control";
   private static final String ALICE = "alice@example.com";
   private static final String ADD_ORDERS =
       "{\"updates\": [{\"action\": \"ADD\", \"dataObject\": {\"name\": \"main.sales.orders\","
@@ -667,6 +681,242 @@ public class OpenSharingEmbeddedTest extends BaseAuthCRUDTest {
     return pages;
   }
 
+  @Test
+  public void recipientSeesSharedTableWhileShareOwnerCanReadIt() {
+    // Alice shares main.sales.orders with her recipient acme.
+    JsonNode acme = aliceSharesOrdersWithAcme();
+
+    // Recipients are pointed at the public url, and activate once.
+    String activationUrl = acme.path("activationUrl").asText();
+    assertThat(activationUrl).startsWith(PUBLIC_URL + PROTOCOL + "/activations/");
+    String activation = URI.create(activationUrl).getPath();
+    // Activation gives a profile file whose endpoint is the public URL's protocol path.
+    JsonNode profile = expect(200, null, HttpMethod.GET, activation, null);
+    assertThat(profile.path("endpoint").asText()).isEqualTo(PUBLIC_URL + PROTOCOL);
+    // An activation link works only once.
+    expect(404, null, HttpMethod.GET, activation, null);
+    String token = profile.path("bearerToken").asText();
+
+    String tables = PROTOCOL + "/shares/sales/schemas/sales/tables";
+    // With the profile's token, the recipient lists the share.
+    assertThat(names(expect(200, token, HttpMethod.GET, PROTOCOL + "/shares", null)))
+        .containsExactly("sales");
+    // It lists the share's table.
+    assertThat(names(expect(200, token, HttpMethod.GET, tables, null))).containsExactly("orders");
+    // It reads the table's metadata, a Delta table.
+    assertThat(expect(200, token, HttpMethod.GET, tables + "/orders", null).path("format").asText())
+        .isEqualTo("delta");
+
+    // Recipient tokens are OpenSharing's: UC does not take them, and the protocol needs one.
+    expect(401, token, HttpMethod.GET, UC + "/catalogs", null);
+    // The protocol refuses a request without a token.
+    JsonNode anonymous = expect(401, null, HttpMethod.GET, PROTOCOL + "/shares", null);
+    assertThat(anonymous.path("errorCode").asText()).isEqualTo("UNAUTHENTICATED");
+    // The protocol refuses a UC access token too.
+    expect(401, alice, HttpMethod.GET, PROTOCOL + "/shares", null);
+
+    // Reading takes temporary credentials for the table's storage. UC vends none for the local
+    // storage this table is on, so the catalog fails the requests that read it.
+    for (String read : List.of("/query", "/temporary-table-credentials")) {
+      JsonNode unread = expect(502, token, HttpMethod.POST, tables + "/orders" + read, "{}");
+      assertThat(unread.path("errorCode").asText()).as(read).isEqualTo("CATALOG_ERROR");
+    }
+
+    // The table is resolved with the share owner's access, so a recipient loses it with them. To
+    // the recipient it is gone, as if dropped, and nothing is vended for it.
+    revoke("table", "main.sales.orders", "SELECT");
+    // The recipient then gets a 404 for the table.
+    expect(404, token, HttpMethod.GET, tables + "/orders", null);
+    for (String read : List.of("/query", "/temporary-table-credentials")) {
+      expect(404, token, HttpMethod.POST, tables + "/orders" + read, "{}");
+    }
+    // The listing shows what was shared, so it still names the table.
+    assertThat(names(expect(200, token, HttpMethod.GET, tables, null))).containsExactly("orders");
+  }
+
+  @Test
+  public void recipientLosesSharedTableOnceShareOwnerIsDisabled() {
+    // Alice shares main.sales.orders with her recipient acme.
+    JsonNode acme = aliceSharesOrdersWithAcme();
+    String activation = URI.create(acme.path("activationUrl").asText()).getPath();
+    // Acme activates its link and keeps the profile's token.
+    String token = expect(200, null, HttpMethod.GET, activation, null).path("bearerToken").asText();
+    String orders = PROTOCOL + "/shares/sales/schemas/sales/tables/orders";
+    // The recipient can read the table while alice can.
+    expect(200, token, HttpMethod.GET, orders, null);
+
+    // Deactivating alice keeps her privileges, SELECT on the table among them.
+    String aliceId =
+        expect(200, alice, HttpMethod.GET, CONTROL + "/scim2/Me", null).path("id").asText();
+    expect(200, admin, HttpMethod.PATCH, CONTROL + "/scim2/Users/" + aliceId, DEACTIVATE);
+    JsonNode privileges =
+        expect(200, admin, HttpMethod.GET, UC + "/permissions/table/main.sales.orders", null);
+    assertThat(privileges.findValuesAsText("principal")).contains(ALICE);
+    // A disabled owner can't read the table, so the recipient gets a 404 for it.
+    expect(404, token, HttpMethod.GET, orders, null);
+  }
+
+  @Test
+  public void useRecipientReadsAndRedeemsAnotherOwnersActivationLink() throws IOException {
+    // Alice shares main.sales.orders with her recipient acme, which hasn't activated.
+    String link = aliceSharesOrdersWithAcme().path("activationUrl").asText();
+    createEnabledUserReturningId("bob@example.com");
+    String bob = securityContext.createAccessToken("bob@example.com", Duration.ofHours(1));
+
+    // Without USE RECIPIENT, bob can't read alice's recipient, nor its link.
+    expectDenied(bob, HttpMethod.GET, PROVIDER + "/recipients/acme", null);
+    // USE RECIPIENT reads every recipient with its activation link, and whoever has a link can
+    // open it. So bob gets acme's token, and with it what acme is granted.
+    expect(
+        200,
+        admin,
+        HttpMethod.PATCH,
+        UC + "/permissions/metastore/metastore",
+        "{\"changes\": [{\"principal\": \"bob@example.com\", \"add\": [\"USE RECIPIENT\"]}]}");
+    assertThat(
+            expect(200, bob, HttpMethod.GET, PROVIDER + "/recipients/acme", null)
+                .path("activationUrl")
+                .asText())
+        .isEqualTo(link);
+    String activation = URI.create(link).getPath();
+    String token = expect(200, null, HttpMethod.GET, activation, null).path("bearerToken").asText();
+    assertThat(names(expect(200, token, HttpMethod.GET, PROTOCOL + "/shares", null)))
+        .containsExactly("sales");
+    // The link is used up, and the recipient no longer comes with one.
+    expect(404, null, HttpMethod.GET, activation, null);
+    assertThat(
+            expect(200, alice, HttpMethod.GET, PROVIDER + "/recipients/acme", null)
+                .has("activationUrl"))
+        .isFalse();
+  }
+
+  @Test
+  public void requestLogLeavesActivationCodesOut() {
+    // Alice shares main.sales.orders with her recipient acme.
+    String activation =
+        URI.create(aliceSharesOrdersWithAcme().path("activationUrl").asText()).getPath();
+    String code = activation.substring(activation.lastIndexOf('/') + 1);
+
+    // A link written another way finds no route, so its code is still unused. The request log
+    // leaves the code out of such a request too: it ends after the activation path when the
+    // request names it, and after the API's path otherwise.
+    Map<String, String> misspelled =
+        Map.of(
+            PROTOCOL + "/ACTIVATIONS/" + code,
+            PROTOCOL + "/ACTIVATIONS/<redacted>",
+            PROTOCOL.toUpperCase(Locale.ROOT) + "/Activations/" + code,
+            PROTOCOL.toUpperCase(Locale.ROOT) + "/Activations/<redacted>",
+            PROTOCOL + "/./activations/" + code,
+            PROTOCOL + "/./activations/<redacted>",
+            PROTOCOL + "/activations%2F" + code,
+            PROTOCOL + "/activations/<redacted>",
+            PROTOCOL + "/activations%252F" + code,
+            PROTOCOL + "/<redacted>",
+            PROTOCOL + "/activation/" + code,
+            PROTOCOL + "/<redacted>",
+            PROTOCOL + "/activations%20/" + code,
+            PROTOCOL + "/<redacted>");
+    misspelled.forEach(
+        (path, loggedPath) -> {
+          List<String> logged =
+              requestLog(
+                  () ->
+                      assertThat(call(null, HttpMethod.GET, path, null).status().code())
+                          .as(path)
+                          .isEqualTo(404));
+          assertThat(logged).containsExactly("GET " + loggedPath);
+        });
+    // Outside OpenSharing's API, a request that finds no route is logged as it was sent.
+    assertThat(
+            requestLog(
+                () ->
+                    assertThat(
+                            call(null, HttpMethod.GET, "/api/1.0/elsewhere", null).status().code())
+                        .isEqualTo(404)))
+        .containsExactly("GET /api/1.0/elsewhere");
+
+    // Whoever has the code gets the recipient's token, so UC's request log records the request
+    // without it.
+    List<String> logged = requestLog(() -> expect(200, null, HttpMethod.GET, activation, null));
+
+    assertThat(logged).containsExactly("GET " + PROTOCOL + "/activations/<redacted>");
+    assertThat(logged).noneMatch(line -> line.contains(code));
+  }
+
+  @Test
+  public void recipientLosesSharedTableOnceShareOwnerIsDeleted() {
+    // Alice shares main.sales.orders with her recipient acme.
+    JsonNode acme = aliceSharesOrdersWithAcme();
+    String activation = URI.create(acme.path("activationUrl").asText()).getPath();
+    // Acme activates its link and keeps the profile's token.
+    String token = expect(200, null, HttpMethod.GET, activation, null).path("bearerToken").asText();
+    String orders = PROTOCOL + "/shares/sales/schemas/sales/tables/orders";
+    // The recipient can read the table while alice can.
+    expect(200, token, HttpMethod.GET, orders, null);
+
+    // UC keeps a deleted user, disabled, and a disabled owner can't read the table either.
+    String aliceId =
+        expect(200, alice, HttpMethod.GET, CONTROL + "/scim2/Me", null).path("id").asText();
+    // Admin deletes alice.
+    expect(200, admin, HttpMethod.DELETE, CONTROL + "/scim2/Users/" + aliceId, null);
+    // The recipient then gets a 404 for the table.
+    expect(404, token, HttpMethod.GET, orders, null);
+  }
+
+  /** What UC's request log records while {@code request} runs. */
+  private static List<String> requestLog(Runnable request) {
+    // ArmeriaServerBuilder's request logger.
+    Logger logger = (Logger) LogManager.getLogger("io.unitycatalog.server.request");
+    RequestLogAppender appender = new RequestLogAppender();
+    Level previous = logger.getLevel();
+    // The test JVM may not find the Log4j config and fall back to ERROR.
+    Configurator.setLevel(logger.getName(), Level.INFO);
+    appender.start();
+    logger.addAppender(appender);
+    try {
+      request.run();
+    } finally {
+      logger.removeAppender(appender);
+      appender.stop();
+      Configurator.setLevel(logger.getName(), previous);
+    }
+    return appender.lines;
+  }
+
+  private static final class RequestLogAppender extends AbstractAppender {
+
+    private final List<String> lines = new CopyOnWriteArrayList<>();
+
+    private RequestLogAppender() {
+      super(
+          "OpenSharingEmbeddedTest",
+          null,
+          null,
+          true,
+          org.apache.logging.log4j.core.config.Property.EMPTY_ARRAY);
+    }
+
+    @Override
+    public void append(LogEvent event) {
+      lines.add(event.getMessage().getFormattedMessage());
+    }
+  }
+
+  /** Alice, given the privileges to, shares main.sales.orders as sales.orders with acme. */
+  private JsonNode aliceSharesOrdersWithAcme() {
+    grant("metastore", "metastore", "CREATE SHARE");
+    grant("metastore", "metastore", "CREATE RECIPIENT");
+    grant("catalog", "main", "USE CATALOG");
+    grant("schema", "main.sales", "USE SCHEMA");
+    grant("table", "main.sales.orders", "SELECT");
+    expect(201, alice, HttpMethod.POST, PROVIDER + "/shares", share("sales"));
+    expect(200, alice, HttpMethod.PATCH, PROVIDER + "/shares/sales", ADD_ORDERS);
+    JsonNode acme =
+        expect(201, alice, HttpMethod.POST, PROVIDER + "/recipients", recipient("acme"));
+    expect(200, alice, HttpMethod.PATCH, PROVIDER + "/shares/sales/permissions", shareWith("acme"));
+    return acme;
+  }
+
   private static String share(String name) {
     return "{\"name\": \"" + name + "\"}";
   }
@@ -777,6 +1027,10 @@ public class OpenSharingEmbeddedTest extends BaseAuthCRUDTest {
 
   private void grant(String securableType, String fullName, String privilege) {
     permissions(securableType, fullName, "add", privilege);
+  }
+
+  private void revoke(String securableType, String fullName, String privilege) {
+    permissions(securableType, fullName, "remove", privilege);
   }
 
   private void permissions(String securableType, String fullName, String change, String privilege) {

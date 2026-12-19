@@ -5,10 +5,6 @@ library, so one Unity Catalog server can share the Delta tables it governs. Unit
 authentication, authorization, table metadata and storage credentials. OpenSharing owns shares and
 what is in them.
 
-!!! note "What is served so far"
-    Unity Catalog serves the part of OpenSharing that manages shares and recipients. A recipient's
-    activation link can't be opened yet, and recipients can't read the tables in a share yet.
-
 Embedded OpenSharing is **off by default**. To turn it on, set the following in
 `etc/conf/server.properties`:
 
@@ -19,8 +15,8 @@ server.opensharing.public-url=https://sharing.example.com
 ```
 
 It needs authorization, because each share and recipient is owned by the Unity Catalog user who
-creates it. `server.opensharing.public-url` is the address recipients will reach the server at,
-which their activation links name. The code is part of the server: no extra module or classpath is
+creates it. `server.opensharing.public-url` is the address recipients reach the server at, which
+their activation links name. The code is part of the server: no extra module or classpath is
 needed.
 
 ## Provider API
@@ -89,14 +85,44 @@ or recipient as Unity Catalog checks it. OpenSharing still goes by the owner it 
 share or recipient was created or last transferred. A user whom only the policy makes an owner can
 read it, and is refused with a 403 when changing or deleting it, or granting the share.
 
+## Recipients
+
+Recipients don't use Unity Catalog tokens. Creating a recipient, or rotating its token, returns an
+`activationUrl` on `server.opensharing.public-url`. The recipient opens it once, at
+`/api/1.0/opensharing/activations/{code}`, and gets a profile file with the endpoint and a bearer
+token. Then it reads the shares granted to it over the Delta Sharing protocol, served under:
+
+```text
+/api/1.0/opensharing
+```
+
+These routes sit outside Unity Catalog's authentication and authorization, on the same port:
+OpenSharing authenticates recipients by their own tokens, and Unity Catalog's tokens are not
+accepted there.
+
+A shared table is read with the access of the user who owns its share. Each request for one table
+checks that access: when that user loses `SELECT` on the table, or is deleted or disabled, the
+request finds no table, and nothing of the table is read or vended. The listings of a share's
+tables show what was shared, so they still name such a table.
+
+The server keeps activation codes out of its request log, because whoever has a code gets the
+recipient's token. A request under `/api/1.0/opensharing` that finds no route may be a misspelled
+activation link, so the log records only that base path for it.
+
 ## Storage credentials
 
-Recipients can't read shared tables yet. When they can, OpenSharing reads them through Unity
-Catalog's credential vendor, so the cloud storage a table lives on is configured as it is for the
-rest of the server. The connector asks the vendor for read-only credentials for the table's own
-storage location, and refuses a request for any other operation. OpenSharing may suggest how long
-credentials should last, but Unity Catalog doesn't vary it: they last the vendor's default, and
-carry their expiration.
+OpenSharing reads shared tables through Unity Catalog's credential vendor, so the cloud storage a
+table lives on is configured as it is for the rest of the server. The connector asks the vendor for
+read-only credentials for the table's own storage location, and refuses a request for any other
+operation. OpenSharing may suggest how long credentials should last, but Unity Catalog doesn't vary
+it: they last the vendor's default, and carry their expiration.
+
+Recipients can read a table only where Unity Catalog vends temporary credentials, which expire, for
+its storage. A table on a local `file:` path, or on storage that is served with static keys, can be
+put in a share and is listed, but the requests that read it fail. The same goes for a table on
+[S3-compatible storage](s3-compatible.md), even when its credentials are temporary. Those
+credentials come with settings of the external location, such as its endpoint, and OpenSharing
+can't pass such settings on to a recipient yet.
 
 ## Database
 
