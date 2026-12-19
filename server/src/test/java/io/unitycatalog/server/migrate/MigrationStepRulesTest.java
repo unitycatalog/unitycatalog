@@ -17,11 +17,13 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Properties;
 import java.util.Set;
 import java.util.TreeMap;
 import java.util.TreeSet;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
+import java.util.stream.Collectors;
 import java.util.stream.Stream;
 import net.sf.jsqlparser.JSQLParserException;
 import net.sf.jsqlparser.expression.LongValue;
@@ -75,6 +77,14 @@ public class MigrationStepRulesTest {
 
   private static final Path RESOURCES = Path.of("server/src/main/resources");
 
+  /** The entry of {@code table.column} in {@code schema}, or null when it has no such column. */
+  private static String columnEntry(SchemaSnapshot schema, String table, String column) {
+    return schema.entries().stream()
+        .filter(e -> e.startsWith("column " + table + "." + column + " "))
+        .findFirst()
+        .orElse(null);
+  }
+
   /** The folder of {@code track}'s steps, with a folder per database. */
   private static Path steps(SchemaTrack track) {
     return RESOURCES.resolve(track.stepsFolder());
@@ -83,6 +93,18 @@ public class MigrationStepRulesTest {
   /** The folder of {@code track}'s effect files, with a folder per database. */
   private static Path effects(SchemaTrack track) {
     return RESOURCES.resolve(track.effectsFolder());
+  }
+
+  private static final Path TEST_RESOURCES = Path.of("server/src/test/resources");
+
+  /** The folder of {@code track}'s test-only unique-key steps, with a folder per database. */
+  private static Path testSteps(SchemaTrack track) {
+    return TEST_RESOURCES.resolve(UpgradeTestUtils.uniqueTestStepsFolder(track));
+  }
+
+  /** The folder of the effect files of {@code track}'s test-only steps, a folder per database. */
+  private static Path testEffects(SchemaTrack track) {
+    return TEST_RESOURCES.resolve(track.effectsFolder());
   }
 
   private static final Pattern STEP_FILE = Pattern.compile("V(\\d+)__\\w+\\.sql");
@@ -159,13 +181,16 @@ public class MigrationStepRulesTest {
   @ParameterizedTest
   @EnumSource(SchemaTrack.class)
   void eachStepHasItsEffectFile(SchemaTrack track) throws IOException {
-    SchemaMigrator migrator = new SchemaMigrator(db.dataSource(), track);
+    // Also the test-only unique-key steps, whose effect files sit with the test resources.
+    SchemaMigrator migrator = UpgradeTestUtils.withUniqueTestSteps(db.dataSource(), track);
+    List<String> shipped = new SchemaMigrator(db.dataSource(), track).steps();
     DatabaseKind kind = DatabaseKind.of(db.dataSource());
-    Path folder = effects(track).resolve(kind.folder());
     List<String> problems = new ArrayList<>();
     SchemaSnapshot before = SchemaSnapshot.NONE;
     for (String step : migrator.steps()) {
-      UpgradeTestUtils.migrateTo(db, track, step);
+      Path folder =
+          (shipped.contains(step) ? effects(track) : testEffects(track)).resolve(kind.folder());
+      UpgradeTestUtils.migrateTo(db, migrator, step);
       SchemaSnapshot after = SchemaSnapshot.of(db.dataSource(), track);
       String expected = String.join("\n", before.changesTo(after)) + "\n";
       Path file = folder.resolve("V" + step + ".txt");
@@ -180,7 +205,9 @@ public class MigrationStepRulesTest {
       }
       // A step that shows no change cannot be told from one that did not run.
       Optional<Path> sqlFile = stepFile(track, kind, step);
+      // A declared step that only lower-cases rows changes data, not the schema.
       if (before.equals(after)
+          && migrator.declaredStep(step) == null
           && (sqlFile.isEmpty() || !parse(Files.readString(sqlFile.get())).isEmpty())) {
         problems.add("step " + step + " changes nothing the schema snapshot shows");
       }
@@ -199,9 +226,11 @@ public class MigrationStepRulesTest {
     assumeFalse(WRITES_EFFECTS, "checks the effect files on the next test run");
     DatabaseKind kind = DatabaseKind.of(db.dataSource());
     List<String> problems = new ArrayList<>();
-    Map<String, List<String>> sentByStep = UpgradeTestUtils.sentStatements(db, track);
+    Map<String, List<String>> sentByStep =
+        UpgradeTestUtils.sentStatements(
+            db, watched -> UpgradeTestUtils.withUniqueTestSteps(watched, track));
     String first = sentByStep.keySet().iterator().next();
-    SchemaMigrator migrator = new SchemaMigrator(db.dataSource(), track);
+    SchemaMigrator migrator = UpgradeTestUtils.withUniqueTestSteps(db.dataSource(), track);
     String previous = null;
     for (Map.Entry<String, List<String>> entry : sentByStep.entrySet()) {
       String step = entry.getKey();
@@ -209,6 +238,23 @@ public class MigrationStepRulesTest {
       previous = step;
       String stepLabel = stepFile(track, kind, step).map(Path::toString).orElse("step V" + step);
       List<String> sent = entry.getValue();
+      UniqueKeyMigration declared = migrator.declaredStep(step);
+      if (declared != null) {
+        // The one step kind that also changes data, through prepared statements, which are not
+        // listed here: what it sends as plain SQL must be exactly the keys its declaration
+        // generates, and each is checked as any other statement. It is exempt as the class, never
+        // by a statement's shape.
+        if (!sent.equals(declared.statements())) {
+          problems.add(stepLabel + " sends " + sent + ", not " + declared.statements());
+        }
+        for (String sql : sent) {
+          String refusal = refusalOfSent(sql, kind, false, before);
+          if (refusal != null) {
+            problems.add(stepLabel + ": " + refusal + ": " + sql);
+          }
+        }
+        continue;
+      }
       if (!step.equals(first) && sent.size() > 1) {
         problems.add(
             stepLabel + " sends " + sent.size() + " statements; a step holds one: " + sent);
@@ -331,6 +377,23 @@ public class MigrationStepRulesTest {
         "POSTGRESQL|ALTER TABLE t ALTER COLUMN c DROP NOT NULL|",
         "POSTGRESQL|ALTER TABLE t ALTER COLUMN c SET NOT NULL|is not an allowed change",
         "POSTGRESQL|ALTER TABLE t ADD UNIQUE (c)|is not an allowed change",
+        // A unique key is the named form that UniqueKeyMigration generates, on columns short enough
+        // for an index entry; its rows are checked by --upgrade-schema, and it needs a declaration.
+        "POSTGRESQL|ALTER TABLE t ADD CONSTRAINT t_c_key UNIQUE (c)|",
+        "H2|ALTER TABLE t ADD CONSTRAINT t_id_c_key UNIQUE (id, c)|",
+        "MYSQL|ALTER TABLE t ADD CONSTRAINT t_c_key UNIQUE (c)|",
+        "POSTGRESQL|ALTER TABLE t ADD CONSTRAINT k UNIQUE (c)|is not an allowed change",
+        "POSTGRESQL|ALTER TABLE t ADD CONSTRAINT t_c_id_key UNIQUE (id, c)|is not an allowed"
+            + " change",
+        "POSTGRESQL|ALTER TABLE t ADD CONSTRAINT t_long_key UNIQUE (long)|has an index entry of up"
+            + " to 262152 bytes, over the 2704 bytes PostgreSQL allows",
+        "POSTGRESQL|ALTER TABLE t ADD CONSTRAINT t_missing_key UNIQUE (missing)|indexes t.missing,"
+            + " which the schema before the step doesn't have",
+        // A step never changes data: lower-casing is the UniqueKeyMigration's own UPDATE.
+        "POSTGRESQL|UPDATE t SET c = lower(c)|is not an allowed change",
+        "POSTGRESQL|UPDATE t SET c = lower(c COLLATE \"C\")|is not an allowed change",
+        "H2|UPDATE t SET c = TRANSLATE(c, 'A', 'a')|is not an allowed change",
+        "MYSQL|UPDATE t SET c = LOWER(c)|is not an allowed change",
         "POSTGRESQL|ALTER TABLE t ADD CONSTRAINT k CHECK (c > 0)|is not an allowed change",
         // A Java enum constant: PostgreSQL replaces the CHECK of the column's values in one
         // statement, keeping every value it had (one value, or a list).
@@ -373,7 +436,33 @@ public class MigrationStepRulesTest {
         "H2|ALTER TABLE t2 DROP CONSTRAINT \"CONSTRAINT_1\"|",
         "POSTGRESQL|ALTER TABLE t2 DROP CONSTRAINT \"t2_r_check\"|",
         "MYSQL|ALTER TABLE t2 DROP CHECK `t2_chk_1`|",
-        "H2|ALTER TABLE t DROP CONSTRAINT \"CONSTRAINT_1\"|is not an allowed change"
+        "H2|ALTER TABLE t DROP CONSTRAINT \"CONSTRAINT_1\"|is not an allowed change",
+        // H2 names an unnamed unique constraint CONSTRAINT_INDEX_<hex>, and two of them on one
+        // table look like one key to the check, so a created table names every unique constraint.
+        "H2|CREATE TABLE n (id INT PRIMARY KEY, a VARCHAR(10), UNIQUE (a))|creates a unique"
+            + " constraint without a name",
+        "POSTGRESQL|CREATE TABLE n (id INT PRIMARY KEY, a VARCHAR(10), UNIQUE (a))|creates a"
+            + " unique constraint without a name",
+        "MYSQL|CREATE TABLE n (id INT PRIMARY KEY, a VARCHAR(10), UNIQUE KEY (a))|creates a"
+            + " unique constraint without a name",
+        "H2|CREATE TABLE n (id INT PRIMARY KEY, a VARCHAR(10) UNIQUE)|creates a unique"
+            + " constraint without a name",
+        "POSTGRESQL|CREATE TABLE n (id INT PRIMARY KEY, a VARCHAR(10) UNIQUE)|creates a unique"
+            + " constraint without a name",
+        "MYSQL|CREATE TABLE n (id INT PRIMARY KEY, a VARCHAR(10) UNIQUE)|creates a unique"
+            + " constraint without a name",
+        // H2 and PostgreSQL name the index of a column's CONSTRAINT <name> UNIQUE as they do for
+        // the
+        // table-level form. MySQL has no such column form (a syntax error), so it stays refused.
+        "H2|CREATE TABLE n (id INT PRIMARY KEY, a VARCHAR(10) CONSTRAINT n_a_key UNIQUE)|",
+        "POSTGRESQL|CREATE TABLE n (id INT PRIMARY KEY, a VARCHAR(10) CONSTRAINT n_a_key UNIQUE)|",
+        "MYSQL|CREATE TABLE n (id INT PRIMARY KEY, a VARCHAR(10) CONSTRAINT n_a_key UNIQUE)|creates"
+            + " a unique constraint without a name",
+        "H2|CREATE TABLE n (id INT PRIMARY KEY, a VARCHAR(10), CONSTRAINT n_a_key UNIQUE (a))|",
+        "POSTGRESQL|CREATE TABLE n (id INT PRIMARY KEY, a VARCHAR(10), CONSTRAINT n_a_key UNIQUE"
+            + " (a))|",
+        "MYSQL|CREATE TABLE n (id INT PRIMARY KEY, a VARCHAR(10), CONSTRAINT n_a_key UNIQUE (a))|",
+        "H2|CREATE TABLE n (id INT PRIMARY KEY, a VARCHAR(10), b INT)|"
       })
   void laterStepsOnlyMakeChangesRowsCannotFail(DatabaseKind kind, String sql, String refusal) {
     SchemaSnapshot before =
@@ -404,6 +493,141 @@ public class MigrationStepRulesTest {
                 "check t2 \"R\" BETWEEN 0 AND 21",
                 "check t2 \"R\" BETWEEN 0 AND 23"));
     assertThat(refusalOfSent(sql, kind, false, before)).isEqualTo(refusal);
+  }
+
+  /**
+   * Every unique key that a step adds (a unique index other than the primary key's, after the first
+   * step) that rows already there can break (its table and columns exist before the step) can be
+   * checked and repaired by {@code --upgrade-schema} and {@code --fix-duplicates}:
+   *
+   * <ul>
+   *   <li>a Java step that adds one is a {@link UniqueKeyMigration}, so that its changes of data
+   *       are the generated ones; the SQL path of a Java step would not show a prepared statement;
+   *   <li>each key has exactly one declaration, in the step or in the track's {@code
+   *       unique-keys/V<step>.properties}, and the declaration names the keys that the effect file
+   *       adds, so all three databases add the same ones;
+   *   <li>each key has a fixture of rows that break it, for every database, for {@link
+   *       UniqueStepsTest};
+   *   <li>its table has a one-column primary key to repair rows by, and no key column that an
+   *       earlier step added with a default that is not NULL: every row would hold it;
+   *   <li>a shipped {@link UniqueKeyMigration} adds at most one key: it sends one {@code ALTER
+   *       TABLE} per key, and on MySQL, whose DDL does not roll back, a step whose second key fails
+   *       after the first leaves a schema that is neither the step's before nor its after, which a
+   *       rerun refuses. The test-only steps may add more, to test the checks across keys.
+   *   <li>a shipped {@link UniqueKeyMigration} declares its unique key last: it runs its keys in
+   *       order, and on MySQL a stop right after the {@code ALTER} leaves the step's after-schema,
+   *       so the rerun records the step without running it and a lower-case-only key declared after
+   *       the unique one would never be lower-cased.
+   * </ul>
+   */
+  @ParameterizedTest
+  @EnumSource(SchemaTrack.class)
+  void uniqueKeysAreDeclaredAndTested(SchemaTrack track) throws IOException {
+    assumeFalse(WRITES_EFFECTS, "checks the effect files on the next test run");
+    SchemaMigrator migrator = UpgradeTestUtils.withUniqueTestSteps(db.dataSource(), track);
+    DatabaseKind kind = DatabaseKind.of(db.dataSource());
+    List<String> steps = migrator.steps();
+    List<String> problems = new ArrayList<>();
+    SchemaMigrator shipped = new SchemaMigrator(db.dataSource(), track);
+    for (String step : shipped.steps()) {
+      UniqueKeyMigration declared = shipped.declaredStep(step);
+      if (declared != null && declared.uniqueKeys().size() > 1) {
+        problems.add("step " + step + " adds more than one unique key; add one per step");
+      }
+      if (declared != null
+          && !declared.uniqueKeys().isEmpty()
+          && !declared.keys().get(declared.keys().size() - 1).unique()) {
+        problems.add("step " + step + " declares a key after its unique key; put it last");
+      }
+    }
+    for (int i = 1; i < steps.size(); i++) {
+      String step = steps.get(i);
+      SchemaSnapshot before = migrator.expected(steps.get(i - 1));
+      SchemaSnapshot after = migrator.expected(step);
+      List<UniqueKeys.Added> added = UniqueKeys.uniqueIndexesAdded(before, after);
+      if (added.isEmpty()) {
+        continue;
+      }
+      String label = "step " + step + " adds a unique key and ";
+      UniqueKeyMigration declared = migrator.declaredStep(step);
+      Properties side = UniqueKeys.declarationsOf(track, step);
+      if (stepFile(track, kind, step).isEmpty() && declared == null) {
+        problems.add(label + "is a Java step that is not a UniqueKeyMigration");
+        continue;
+      }
+      if (declared != null && !side.isEmpty()) {
+        problems.add(label + "is declared twice, in the step and in its properties file");
+      }
+      // A key on a table that the step creates, or on columns it adds, has no rows to break it.
+      List<UniqueKeys.Added> breakable =
+          added.stream().filter(a -> before.hasColumns(a.table(), a.columns())).toList();
+      List<UniqueKeyMigration.Key> keys;
+      try {
+        keys =
+            declared != null
+                ? declared.uniqueKeys()
+                : UniqueKeys.declared(breakable, side, track, step);
+      } catch (IllegalStateException e) {
+        problems.add(e.getMessage());
+        continue;
+      }
+      Set<UniqueKeys.Added> declaredKeys =
+          keys.stream()
+              .map(k -> new UniqueKeys.Added(k.table(), k.columns()))
+              .collect(Collectors.toSet());
+      Set<String> declaredInFile =
+          side.stringPropertyNames().stream()
+              .map(name -> name.substring(0, name.lastIndexOf('.')))
+              .collect(Collectors.toSet());
+      Set<String> keyedBySide =
+          declaredKeys.stream()
+              .map(k -> k.table() + "(" + String.join(",", k.columns()) + ")")
+              .collect(Collectors.toSet());
+      if (!declaredKeys.equals(new HashSet<>(declared != null ? added : breakable))
+          || (declared == null && !declaredInFile.equals(keyedBySide))) {
+        problems.add(label + "declares " + declaredKeys + " but the effect file adds " + breakable);
+      }
+      for (UniqueKeyMigration.Key key : keys) {
+        problems.addAll(uniqueKeyProblems(track, migrator, steps, i, key, label));
+      }
+    }
+    assertThat(problems).isEmpty();
+  }
+
+  private static List<String> uniqueKeyProblems(
+      SchemaTrack track,
+      SchemaMigrator migrator,
+      List<String> steps,
+      int index,
+      UniqueKeyMigration.Key key,
+      String label) {
+    String step = steps.get(index);
+    List<String> problems = new ArrayList<>();
+    for (DatabaseKind each : DatabaseKind.values()) {
+      String fixture =
+          UpgradeTestUtils.uniqueFixturesFolder(track) + "/" + each.folder() + "/V" + step + ".sql";
+      if (MigrationStepRulesTest.class.getClassLoader().getResource(fixture) == null) {
+        problems.add(label + "has no fixture of rows that break it: " + fixture);
+      }
+    }
+    if (migrator.expected(step).primaryKey(key.table()).size() != 1) {
+      problems.add(label + key.table() + " has no one-column primary key to repair rows by");
+    }
+    for (int earlier = 1; earlier < index; earlier++) {
+      SchemaSnapshot before = migrator.expected(steps.get(earlier - 1));
+      SchemaSnapshot after = migrator.expected(steps.get(earlier));
+      for (String column : key.columns()) {
+        String line = columnEntry(after, key.table(), column);
+        if (line != null
+            && columnEntry(before, key.table(), column) == null
+            && before.hasColumns(key.table(), List.of())
+            && !line.contains(" default=null")) {
+          problems.add(
+              label + column + " was added by step " + steps.get(earlier) + " with a default");
+        }
+      }
+    }
+    return problems;
   }
 
   /** Every step is a versioned SQL file, and exists for all three databases. */
@@ -703,6 +927,44 @@ public class MigrationStepRulesTest {
     return null;
   }
 
+  /**
+   * Why a created table may not be, or {@code null}: H2 names an unnamed unique constraint {@code
+   * CONSTRAINT_INDEX_<hex>}, and the schema check then takes two of them on one table for one key.
+   */
+  private static String unnamedUnique(CreateTable table, DatabaseKind kind) {
+    boolean unnamedInTable =
+        table.getIndexes() != null
+            && table.getIndexes().stream()
+                .anyMatch(
+                    index ->
+                        index.getType() != null
+                            && index.getType().toUpperCase(Locale.ROOT).startsWith("UNIQUE")
+                            && index.getName() == null);
+    boolean inColumn =
+        table.getColumnDefinitions() != null
+            && table.getColumnDefinitions().stream()
+                .anyMatch(
+                    column ->
+                        column.getColumnSpecs() != null
+                            && unnamedInColumn(column.getColumnSpecs(), kind));
+    return unnamedInTable || inColumn ? "creates a unique constraint without a name" : null;
+  }
+
+  /**
+   * Whether a column's {@code specs} hold a UNIQUE that no {@code CONSTRAINT <name>} precedes.
+   * MySQL has no such column form, so there every UNIQUE counts.
+   */
+  private static boolean unnamedInColumn(List<String> specs, DatabaseKind kind) {
+    for (int i = 0; i < specs.size(); i++) {
+      boolean named =
+          kind != DatabaseKind.MYSQL && i >= 2 && specs.get(i - 2).equalsIgnoreCase("CONSTRAINT");
+      if (specs.get(i).equalsIgnoreCase("UNIQUE") && !named) {
+        return true;
+      }
+    }
+    return false;
+  }
+
   /** Why a step may not send {@code sql}, or {@code null} when it may. */
   private static String refusalOfSent(
       String sql, DatabaseKind kind, boolean firstStep, SchemaSnapshot before) {
@@ -724,7 +986,9 @@ public class MigrationStepRulesTest {
   private static String refusal(
       Statement statement, DatabaseKind kind, boolean firstStep, SchemaSnapshot before) {
     if (statement instanceof CreateTable table) {
-      return table.getSelect() == null ? null : "creates a table from a query";
+      return table.getSelect() != null
+          ? "creates a table from a query"
+          : unnamedUnique(table, kind);
     }
     if (statement instanceof CreateIndex index) {
       if (index.toString().toUpperCase(Locale.ROOT).contains(" CONCURRENTLY ")) {
@@ -756,6 +1020,11 @@ public class MigrationStepRulesTest {
       return "is not an allowed change";
     }
     AlterExpression change = alter.getAlterExpressions().get(0);
+    if (change.getOperation() == AlterOperation.ADD
+        && change.getIndex() != null
+        && "UNIQUE".equalsIgnoreCase(change.getIndex().getType())) {
+      return uniqueKeyRefusal(alter, change, kind, before);
+    }
     boolean allowed =
         switch (change.getOperation()) {
           // ALTER TABLE t ADD c <type> [NULL | DEFAULT x | NOT NULL DEFAULT x], or
@@ -779,6 +1048,28 @@ public class MigrationStepRulesTest {
           default -> false;
         };
     return allowed ? null : "is not an allowed change";
+  }
+
+  /**
+   * Why a step may not add this key, or {@code null} when it may. The only key a step adds is
+   * {@code ALTER TABLE t ADD CONSTRAINT t_<columns>_key UNIQUE (<columns>)}, on columns the table
+   * has, short enough for an index entry. The name is the one the declaration generates, and keeps
+   * PostgreSQL's and H2's schema-wide constraint names apart. Rows already there can break the key,
+   * which {@code --upgrade-schema} checks first, for the key's declaration in a side file or in a
+   * {@link UniqueKeyMigration}: {@link #uniqueKeysAreDeclaredAndTested}.
+   */
+  private static String uniqueKeyRefusal(
+      Alter alter, AlterExpression change, DatabaseKind kind, SchemaSnapshot before) {
+    Index key = change.getIndex();
+    String table = unquoted(alter.getTable().getName());
+    List<String> columns =
+        key.getColumnsNames().stream().map(MigrationStepRulesTest::unquoted).toList();
+    String name = unquoted(key.getName() == null ? "" : key.getName());
+    if (!name.equals(table + "_" + String.join("_", columns) + "_key")) {
+      return "is not an allowed change";
+    }
+    List<Index.ColumnParams> elements = columns.stream().map(Index.ColumnParams::new).toList();
+    return indexedColumnProblem(kind, table, elements, before);
   }
 
   private static final Pattern BETWEEN_CHECK =
@@ -1101,13 +1392,18 @@ public class MigrationStepRulesTest {
    */
   private static String indexedColumnProblem(
       DatabaseKind kind, CreateIndex index, SchemaSnapshot before) {
-    String table = unquoted(index.getTable().getName());
     List<Index.ColumnParams> elements = new ArrayList<>(index.getIndex().getColumns());
     // PostgreSQL stores INCLUDE columns in the entry too.
     for (String name :
         index.getIncludeColumns() == null ? List.<String>of() : index.getIncludeColumns()) {
       elements.add(new Index.ColumnParams(name));
     }
+    return indexedColumnProblem(kind, unquoted(index.getTable().getName()), elements, before);
+  }
+
+  /** Why rows could outgrow an index of {@code elements} on {@code table}; or null. */
+  private static String indexedColumnProblem(
+      DatabaseKind kind, String table, List<Index.ColumnParams> elements, SchemaSnapshot before) {
     long indexEntryBytes = 8; // the entry's header
     for (Index.ColumnParams element : elements) {
       // JSqlParser keeps a MySQL prefix length as "(100)", a sort order as "DESC", and a
@@ -1309,10 +1605,17 @@ public class MigrationStepRulesTest {
   /** The SQL file of step {@code version} for {@code kind}, if it is a SQL step. */
   private static Optional<Path> stepFile(SchemaTrack track, DatabaseKind kind, String version)
       throws IOException {
-    try (Stream<Path> files = Files.list(steps(track).resolve(kind.folder()))) {
-      return files
-          .filter(f -> f.getFileName().toString().startsWith("V" + version + "__"))
-          .findFirst();
+    for (Path folder : List.of(steps(track), testSteps(track))) {
+      try (Stream<Path> files = Files.list(folder.resolve(kind.folder()))) {
+        Optional<Path> found =
+            files
+                .filter(f -> f.getFileName().toString().startsWith("V" + version + "__"))
+                .findFirst();
+        if (found.isPresent()) {
+          return found;
+        }
+      }
     }
+    return Optional.empty();
   }
 }

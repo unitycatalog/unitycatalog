@@ -73,6 +73,7 @@ public class VolumeRepository {
                 ExternalLocationUtils.getManagedStorageLocation(catalogAndSchemaDao);
             storageLocation =
                 ExternalLocationUtils.getManagedLocationForVolume(parentStorageLocation, volumeId);
+            ExternalLocationUtils.validateNotOverlapWithRegisteredTables(session, storageLocation);
             repositories
                 .getStorageLocationValidator()
                 .validateManagedLocation(
@@ -91,7 +92,7 @@ public class VolumeRepository {
                 !storageLocation.isCloudStorageRoot(),
                 "External volume storage location must include a non-empty path prefix: %s",
                 createVolumeRequest.getStorageLocation());
-            ExternalLocationUtils.validateNotOverlapWithManagedStorage(session, storageLocation);
+            ExternalLocationUtils.validateExternalStorageAvailable(session, storageLocation);
             repositories
                 .getStorageLocationValidator()
                 .validateLocation(
@@ -100,7 +101,6 @@ public class VolumeRepository {
                     Constants.MAX_STORAGE_LOCATION_LENGTH,
                     StorageLimits.Extent.PREFIX);
           }
-          ExternalLocationUtils.validateNotOverlapWithRegisteredTables(session, storageLocation);
           Date now = new Date();
 
           VolumeInfoDAO volumeInfoDAO =
