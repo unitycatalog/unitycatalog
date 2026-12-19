@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 #
-# Fails when HEAD edits, deletes or renames a schema migration step (SQL or Java), the shared Java
-# migration helper, or a step's effect file that exists on <base-ref>. Databases already ran those
-# steps, and the effect files tell --upgrade-schema what they did, so a change to the schema must
-# be a new step.
+# Fails when HEAD edits, deletes or renames a schema migration step (SQL or Java), a shared Java
+# migration helper (DropRangeCheckMigration, UniqueKeyMigration), or a step's effect file or
+# unique-key declaration that exists on <base-ref>. Databases already ran those steps, and the
+# effect files tell --upgrade-schema what they did, so a change to the schema must be a new step.
 # Fails when a new step's version (SQL or Java) is not above every step of its track on
 # <base-ref>: databases already past it would never run it (Flyway refuses such a step). Unity
 # Catalog's steps and OpenSharing's are numbered on their own, each with its own schema history.
@@ -31,7 +31,11 @@ os_steps_dir=server/src/main/resources/db/migration-opensharing
 os_effects_dir=server/src/main/resources/schema-effects-opensharing
 java_steps_dir=server/src/main/java/io/unitycatalog/server/migrate
 java_step_glob="$java_steps_dir/V*.java"
-java_helper="$java_steps_dir/DropRangeCheckMigration.java"
+# A SQL step's declaration of the unique keys it adds, a file per step: merged ones can't change.
+unique_keys_dirs=(
+  server/src/main/resources/db/unique-keys server/src/main/resources/db/unique-keys-opensharing)
+# The helpers whose generated SQL is part of the steps that use them.
+java_helpers=("$java_steps_dir/DropRangeCheckMigration.java" "$java_steps_dir/UniqueKeyMigration.java")
 
 if ! merge_base=$(git merge-base "$1" HEAD); then
   echo "No merge base between $1 and HEAD; fetch more history." >&2
@@ -39,7 +43,8 @@ if ! merge_base=$(git merge-base "$1" HEAD); then
 fi
 
 changed=$(git diff --diff-filter=MDRT --name-status "$merge_base" HEAD -- \
-  "$steps_dir" "$effects_dir" "$os_steps_dir" "$os_effects_dir" "$java_step_glob" "$java_helper")
+  "$steps_dir" "$effects_dir" "$os_steps_dir" "$os_effects_dir" "$java_step_glob" \
+  "${unique_keys_dirs[@]}" "${java_helpers[@]}")
 if [[ -n "$changed" ]]; then
   echo "These merged migration steps, helpers, or effect files changed since $1:" >&2
   echo "$changed" >&2
