@@ -335,7 +335,7 @@ public class CredentialDAOTest {
   }
 
   @Test
-  public void testUpdateOfAnUnreadableStoredRoleFails() {
+  public void testUpdateOfAnUnreadableStoredRoleFails() throws Exception {
     // Replacing it would drop the external ID that the role's trust policy may name.
     CredentialDAO dao =
         CredentialDAO.builder()
@@ -349,9 +349,11 @@ public class CredentialDAOTest {
 
     assertThatThrownBy(() -> dao.setAwsIamRole(new AwsIamRoleRequest().roleArn(ROLE_ARN)))
         .isInstanceOf(BaseException.class)
-        .hasMessage("Stored credential 'aws' of type AWS_IAM_ROLE cannot be read.");
+        .hasMessage("Stored credential 'aws' of type AWS_IAM_ROLE cannot be read.")
+        .extracting(e -> ((BaseException) e).getErrorCode())
+        .isEqualTo(ErrorCode.INTERNAL);
     // The stored value is left as it was.
-    assertThatThrownBy(dao::getAwsIamRoleResponse)
-        .hasMessage("Stored credential 'aws' of type AWS_IAM_ROLE cannot be read.");
+    assertThat(storedJson(dao)).isEqualTo("not json");
+    assertThat(dao.getCredentialType()).isEqualTo(CredentialDAO.CredentialType.AWS_IAM_ROLE);
   }
 }
