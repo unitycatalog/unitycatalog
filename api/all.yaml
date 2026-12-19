@@ -1677,7 +1677,10 @@ paths:
         '404':
           description: Not Found. The specified table does not exist.
         '409':
-          description: Conflict. Indicates that a different commit with the same version already exists.
+          description: |
+            Conflict. Either a different commit with the same version already exists, or the uniform
+            base_converted_delta_version does not match the table's current converted Delta version.
+            For a base mismatch, reload the table and convert again from its current Iceberg metadata.
         '429':
           description: The maximum number of unbackfilled commits per table has been reached. Please backfill some commits before retrying.
         '500':
@@ -3211,7 +3214,7 @@ components:
           description: The Amazon Resource Name (ARN) of the AWS IAM used by the Unity Catalog Server. This is the identity that is going to assume the AWS IAM role.
           type: string
         external_id:
-          description: The external ID used in role assumption to prevent confused deputy problem.
+          description: The external ID used in role assumption to prevent confused deputy problem. The server generates it when the credential is created and when an update sets a different role_arn. An update that repeats the stored role_arn keeps it.
           type: string
     S3CompatibleAccessKeyRequest:
       description: |
@@ -3663,7 +3666,8 @@ components:
           format: int64
           description: |
             Optional Delta version used to incrementally convert Delta changes to Iceberg changes to
-            produce the latest Iceberg metadata at the metadata_location.
+            produce the latest Iceberg metadata at the metadata_location. When set, it must equal the
+            table's current converted Delta version, or the commit is rejected with 409 Conflict.
             Example: 1042
       required:
         - metadata_location

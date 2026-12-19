@@ -25,6 +25,7 @@ import io.unitycatalog.server.service.credential.CredentialContext;
 import io.unitycatalog.server.service.credential.CredentialUse;
 import io.unitycatalog.server.service.credential.StorageCredentialVendor;
 import io.unitycatalog.server.utils.NormalizedURL;
+import io.unitycatalog.server.utils.ValidationUtils;
 import java.util.Set;
 
 public class TemporaryModelVersionCredentialsService implements UnityCatalogRestService {
@@ -55,7 +56,12 @@ public class TemporaryModelVersionCredentialsService implements UnityCatalogRest
           @AuthorizeKey(key = "operation")
           GenerateTemporaryModelVersionCredential generateTemporaryModelVersionCredentials) {
 
-    long modelVersion = generateTemporaryModelVersionCredentials.getVersion();
+    long modelVersion =
+        ValidationUtils.checkNotNull(
+            generateTemporaryModelVersionCredentials.getVersion(), "version is required.");
+    ModelVersionOperation requestedOperation =
+        ValidationUtils.checkNotNull(
+            generateTemporaryModelVersionCredentials.getOperation(), "operation is required.");
     String catalogName = generateTemporaryModelVersionCredentials.getCatalogName();
     String schemaName = generateTemporaryModelVersionCredentials.getSchemaName();
     String modelName = generateTemporaryModelVersionCredentials.getModelName();
@@ -71,8 +77,6 @@ public class TemporaryModelVersionCredentialsService implements UnityCatalogRest
               fullName, modelVersion);
       throw new BaseException(ErrorCode.INVALID_ARGUMENT, errorMsg);
     }
-    ModelVersionOperation requestedOperation =
-        generateTemporaryModelVersionCredentials.getOperation();
     // Must enforce that the status of the model version matches the requested credential type.
     if (modelVersionInfo.getStatus() == ModelVersionStatus.FAILED_REGISTRATION
         || modelVersionInfo.getStatus() == ModelVersionStatus.MODEL_VERSION_STATUS_UNKNOWN) {
