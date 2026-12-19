@@ -414,6 +414,8 @@ jobs:
           ! grep -qE 'OAUTH_CLIENT_ID|server\.client-id' <<<"$out" || exit 1
           if err="$(helm template uc helm --set auth.enabled=true --set ui.enabled=true 2>&1)"; then exit 1; fi
           grep -qF 'auth.clientSecretName is required with auth.enabled and ui.enabled' <<<"$err"
+          out="$(helm template uc helm --set auth.enabled=true --set ui.enabled=true --set auth.clientSecretName=ci-oauth)"
+          grep -A4 -- '- name: REACT_APP_GOOGLE_CLIENT_ID$' <<<"$out" | tr -d '\n' | grep -qE 'name: "ci-oauth" +key: "?clientId"?'
 
       - name: Run the create-users job script against a stub server
         if: matrix.db == 'file'
