@@ -19,6 +19,7 @@ import io.unitycatalog.server.utils.TestUtils;
 import java.security.KeyPairGenerator;
 import java.util.Base64;
 import java.util.Date;
+import java.util.List;
 import java.util.Optional;
 import java.util.UUID;
 import java.util.function.Consumer;
@@ -264,6 +265,45 @@ public class CredentialDAOTest {
                 .accessKeyId("key-id-1")
                 .stsEndpoint("https://sts.example.com")
                 .roleArn(ROLE_ARN));
+  }
+
+  @Test
+  public void testS3CompatiblePrnRoleValidation() {
+    String validPrn = "prn::iam:array-id/local:obj-account-id/42:role/vend";
+    S3CompatibleAccessKeyRequest prnRequest =
+        new S3CompatibleAccessKeyRequest()
+            .accessKeyId("key-id-1")
+            .secretAccessKey("key-value-1")
+            .stsEndpoint("https://sts.example.com")
+            .roleArn(validPrn);
+    assertThat(s3CompatibleDao(prnRequest).getS3CompatibleAccessKeyResponse())
+        .isEqualTo(
+            new S3CompatibleAccessKeyResponse()
+                .accessKeyId("key-id-1")
+                .stsEndpoint("https://sts.example.com")
+                .roleArn(validPrn));
+
+    for (String invalid :
+        List.of(
+            "prn:",
+            "prn:foo",
+            "prn::iam:array-id/local:role/vend",
+            "prn:::array-id/local:obj-account-id/42:role/vend",
+            "prn::iam:array-id/local:obj-account-id/42:",
+            "prn::iam:*:*:role/vend",
+            "prn:*:iam:array-id/local:obj-account-id/42:role/vend",
+            "prn::iam:array-id/?:obj-account-id/42:role/vend",
+            "prn::iam:array-id/local:${aws:username}:role/vend")) {
+      assertThatThrownBy(
+              () ->
+                  s3CompatibleDao(
+                      new S3CompatibleAccessKeyRequest()
+                          .accessKeyId("key-id-1")
+                          .secretAccessKey("key-value-1")
+                          .roleArn(invalid)))
+          .as(invalid)
+          .satisfies(DAO_REFUSAL);
+    }
   }
 
   @Test

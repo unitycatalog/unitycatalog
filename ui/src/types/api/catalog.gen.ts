@@ -1860,13 +1860,17 @@ export interface components {
      */
     S3CompatibleStsEndpoint: string;
     /**
-     * @description The ARN of the role to assume, for example `arn:aws:iam:::role/uc-tables`;
-     *     storage that ignores the role, such as MinIO, still needs an ARN-shaped value. Unity
-     *     Catalog sends it unchanged as AssumeRole's `RoleArn`; a value that does not start with
-     *     `arn:` fails with `INVALID_ARGUMENT`. When set, the key pair signs AssumeRole on the
-     *     storage's STS, and Unity Catalog vends the resulting short-lived credentials scoped to the
-     *     requested path and privilege. AssumeRole is signed with the region the server detects for
-     *     the requested path's bucket.
+     * @description The ARN of the role to assume, for example `arn:aws:iam:::role/uc-tables`, or a Pure
+     *     Resource Name (`prn:`) for storage such as Everpure FlashBlade, for example
+     *     `prn::iam:array-id/local:obj-account-id/1:role/uc-tables`; storage that ignores the role,
+     *     such as MinIO, still needs an `arn:` value. Unity Catalog sends it unchanged as
+     *     AssumeRole's `RoleArn`; a value that is neither an `arn:` nor a `prn:` of the form
+     *     `prn:<partition>:<service>:<array>:<account>:<resource>` (with non-empty service and
+     *     resource, and without `*`, `?`, or `$` in partition, array, or account) fails with
+     *     `INVALID_ARGUMENT`. When set, the key pair signs AssumeRole on the storage's STS, and Unity
+     *     Catalog vends the resulting short-lived credentials scoped to the requested path and
+     *     privilege, using matching `prn:` S3 resources in the session policy for a `prn:` role.
+     *     AssumeRole is signed with the region the server detects for the requested path's bucket.
      */
     S3CompatibleRoleArn: string;
     /**
