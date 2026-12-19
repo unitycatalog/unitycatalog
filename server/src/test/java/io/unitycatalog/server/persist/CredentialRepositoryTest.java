@@ -1279,24 +1279,27 @@ class CredentialRepositoryTest {
         .extracting(e -> ((BaseException) e).getErrorCode())
         .isEqualTo(ErrorCode.UNAVAILABLE);
 
-    ComputeEngineCredentials permanentMetaError =
-        org.mockito.Mockito.mock(ComputeEngineCredentials.class);
-    org.mockito.Mockito.when(permanentMetaError.getAccount())
-        .thenThrow(
-            new RuntimeException("Error code 404 trying to get service accounts from metadata"));
-    CredentialRepository permanentMetaRepo = gcpCredentialRepository(() -> permanentMetaError);
-    assertThatThrownBy(
-            () ->
-                permanentMetaRepo.addCredential(
-                    new CreateCredentialRequest()
-                        .name("meta_404")
-                        .purpose(CredentialPurpose.STORAGE)
-                        .gcpServiceAccount(
-                            new GcpServiceAccountRequest()
-                                .serviceAccountEmail("data@customer.iam.gserviceaccount.com"))))
-        .isInstanceOf(BaseException.class)
-        .extracting(e -> ((BaseException) e).getErrorCode())
-        .isEqualTo(ErrorCode.FAILED_PRECONDITION);
+    for (int statusCode : List.of(400, 401, 403, 404)) {
+      ComputeEngineCredentials permanentMetaError =
+          org.mockito.Mockito.mock(ComputeEngineCredentials.class);
+      org.mockito.Mockito.when(permanentMetaError.getAccount())
+          .thenThrow(
+              new RuntimeException(
+                  "Error code " + statusCode + " trying to get service accounts from metadata"));
+      CredentialRepository permanentMetaRepo = gcpCredentialRepository(() -> permanentMetaError);
+      assertThatThrownBy(
+              () ->
+                  permanentMetaRepo.addCredential(
+                      new CreateCredentialRequest()
+                          .name("meta_" + statusCode)
+                          .purpose(CredentialPurpose.STORAGE)
+                          .gcpServiceAccount(
+                              new GcpServiceAccountRequest()
+                                  .serviceAccountEmail("data@customer.iam.gserviceaccount.com"))))
+          .isInstanceOf(BaseException.class)
+          .extracting(e -> ((BaseException) e).getErrorCode())
+          .isEqualTo(ErrorCode.FAILED_PRECONDITION);
+    }
 
     ComputeEngineCredentials transientMetaError =
         org.mockito.Mockito.mock(ComputeEngineCredentials.class);

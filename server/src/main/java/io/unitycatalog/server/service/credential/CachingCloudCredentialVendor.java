@@ -35,13 +35,13 @@ import lombok.SneakyThrows;
  * request.
  *
  * <p>An entry is keyed by {@code (locations, privileges, roleArn, externalId)}, plus, for a GCP
- * service account key, the storage credential's version, and, for S3-compatible storage, the
- * storage credential's version and its location's endpoint, region and path style. The server and
- * clients share an entry; {@link StorageCredentialVendorImpl} answers an endpoint-only client
- * before the cache, so such a client never reads one. It is served until {@code min(vendTime +
- * maxAge, credentialExpiry - expiryMargin)}, where {@code vendTime} is read before the cloud call;
- * a static credential with no expiry is bounded by the max age alone. Callers always receive a
- * copy, so they cannot change a cached credential.
+ * service account or service account key, the storage credential's version, and, for S3-compatible
+ * storage, the storage credential's version and its location's endpoint, region and path style. The
+ * server and clients share an entry; {@link StorageCredentialVendorImpl} answers an endpoint-only
+ * client before the cache, so such a client never reads one. It is served until {@code min(vendTime
+ * + maxAge, credentialExpiry - expiryMargin)}, where {@code vendTime} is read before the cloud
+ * call; a static credential with no expiry is bounded by the max age alone. Callers always receive
+ * a copy, so they cannot change a cached credential.
  *
  * <p>Each request is recorded as a hit or a miss in {@link StorageCredentialCacheMetrics}.
  */

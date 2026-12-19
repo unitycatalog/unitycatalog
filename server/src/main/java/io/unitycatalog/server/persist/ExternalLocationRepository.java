@@ -127,9 +127,9 @@ public class ExternalLocationRepository {
       }
       return;
     }
-    // Only s3_compatible_access_key and gcp_service_account_key credentials limit their locations'
-    // URLs, so a location an earlier release stored with a URL that no longer parses can still
-    // change otherwise; such a URL is not an s3:// or gs:// path.
+    // Only s3_compatible_access_key, gcp_service_account_key and gcp_service_account credentials
+    // limit their locations' URLs, so a location an earlier release stored with a URL that no
+    // longer parses can still change otherwise; such a URL is not an s3:// or gs:// path.
     ValidationUtils.checkArgument(
         NormalizedURL.isS3Path(url),
         "Storage credential '%s' is an s3_compatible_access_key credential, so its external"

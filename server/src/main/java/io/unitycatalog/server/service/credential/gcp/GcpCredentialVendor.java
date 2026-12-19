@@ -193,11 +193,12 @@ public class GcpCredentialVendor {
   private String storedServiceAccountEmail(CredentialDAO dao) {
     try {
       String email = dao.getGcpServiceAccountResponse().getServiceAccountEmail();
-      if (email == null || email.isBlank()) {
+      if (!GcpApplicationDefaultCredentials.isValidServiceAccountEmail(email)) {
         throw new BaseException(
             ErrorCode.INTERNAL,
             String.format(
-                "Storage credential '%s' has no stored service_account_email.", dao.getName()));
+                "Storage credential '%s' has an invalid stored service_account_email.",
+                dao.getName()));
       }
       return email;
     } catch (BaseException e) {

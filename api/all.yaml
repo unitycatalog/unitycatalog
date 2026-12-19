@@ -1297,7 +1297,8 @@ paths:
         `service_account_email` is unique among `gcp_service_account` credentials in the metastore
         (failing with `ALREADY_EXISTS` if already in use). It does not call IAM impersonation at
         creation time so administrators can first create the credential to obtain
-        `unity_catalog_service_account_email` and then grant `roles/iam.serviceAccountTokenCreator`
+        `unity_catalog_service_account_email` (when the server's credentials identify a service
+        account) and then grant `roles/iam.serviceAccountTokenCreator`
         on `service_account_email`, and grant `service_account_email` `roles/storage.objectViewer`
         (read) or `roles/storage.objectAdmin` (read/write) on the target GCS buckets. Unity Catalog
         does not verify creator-level entitlement to
@@ -3432,8 +3433,9 @@ components:
       description: |
         A Google Cloud service account impersonated by the Unity Catalog server using its own
         Google Cloud Application Default Credentials to vend short-lived, path-scoped access
-        tokens for Google Cloud Storage. Grant the server's service account
-        (`unity_catalog_service_account_email`) `roles/iam.serviceAccountTokenCreator` on this
+        tokens for Google Cloud Storage. Grant the server's Google Cloud principal
+        (`unity_catalog_service_account_email` when the server's credentials identify a service
+        account) `roles/iam.serviceAccountTokenCreator` on this
         service account, and grant this service account `roles/storage.objectViewer` (read) or
         `roles/storage.objectAdmin` (read/write) on the target GCS buckets. Each
         `service_account_email` may be used by at most one `gcp_service_account` credential in the

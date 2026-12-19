@@ -171,8 +171,8 @@ public class CredentialRepository {
   }
 
   /**
-   * Resolves a storage credential's UUID from the database without triggering external cloud
-   * metadata lookups (for example, authorization checks that only need the resource ID).
+   * Resolves a storage credential's UUID from the database without deserializing its credential
+   * payload (for example, authorization checks that only need the resource ID).
    */
   public String getCredentialId(String name) {
     return TransactionManager.executeWithTransaction(
@@ -671,9 +671,10 @@ public class CredentialRepository {
     for (int depth = 0; cause != null && depth < 10; depth++, cause = cause.getCause()) {
       String message = cause.getMessage();
       if (message != null
-          && (message.contains("Error code 404 trying to get service accounts")
+          && (message.contains("Error code 400 trying to get service accounts")
               || message.contains("Error code 401 trying to get service accounts")
-              || message.contains("Error code 403 trying to get service accounts"))) {
+              || message.contains("Error code 403 trying to get service accounts")
+              || message.contains("Error code 404 trying to get service accounts"))) {
         return true;
       }
     }

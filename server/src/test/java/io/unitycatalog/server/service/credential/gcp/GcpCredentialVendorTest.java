@@ -1099,8 +1099,10 @@ public class GcpCredentialVendorTest {
 
   @ParameterizedTest
   @CsvSource({
-    "404, FAILED_PRECONDITION",
+    "400, FAILED_PRECONDITION",
+    "401, FAILED_PRECONDITION",
     "403, FAILED_PRECONDITION",
+    "404, FAILED_PRECONDITION",
     "503, UNAVAILABLE",
   })
   public void testRealComputeEngineSourceMetadataFailures(int statusCode, ErrorCode expected) {

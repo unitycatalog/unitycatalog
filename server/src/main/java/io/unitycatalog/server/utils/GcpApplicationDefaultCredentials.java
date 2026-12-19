@@ -14,7 +14,6 @@ import com.google.auth.oauth2.GoogleCredentials;
 import java.io.FileNotFoundException;
 import java.io.IOException;
 import java.nio.file.NoSuchFileException;
-import java.util.Collection;
 import java.util.Optional;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.regex.Pattern;
@@ -135,11 +134,7 @@ public interface GcpApplicationDefaultCredentials {
   }
 
   private static boolean hasGoogleMetadataFlavor(HttpHeaders headers) {
-    Object header = headers.get("Metadata-Flavor");
-    if (header instanceof Collection<?> values) {
-      return values.stream().anyMatch(v -> "Google".equals(String.valueOf(v)));
-    }
-    return "Google".equals(String.valueOf(header));
+    return headers.getHeaderStringValues("Metadata-Flavor").contains("Google");
   }
 
   private static boolean isNotFoundError(Throwable failure) {
