@@ -11,19 +11,31 @@ import org.flywaydb.core.api.migration.JavaMigration;
  * and its steps are numbered on their own: sharing can be turned on at any Unity Catalog version.
  */
 public enum SchemaTrack {
-  UNITY_CATALOG("Unity Catalog", "uc_", "db/migration", "schema-effects"),
-  OPENSHARING("OpenSharing", "os_", "db/migration-opensharing", "schema-effects-opensharing");
+  UNITY_CATALOG("Unity Catalog", "uc_", "db/migration", "schema-effects", "db/unique-keys"),
+  OPENSHARING(
+      "OpenSharing",
+      "os_",
+      "db/migration-opensharing",
+      "schema-effects-opensharing",
+      "db/unique-keys-opensharing");
 
   private final String displayName;
   private final String tablePrefix;
   private final String stepsFolder;
   private final String effectsFolder;
+  private final String uniqueKeysFolder;
 
-  SchemaTrack(String displayName, String tablePrefix, String stepsFolder, String effectsFolder) {
+  SchemaTrack(
+      String displayName,
+      String tablePrefix,
+      String stepsFolder,
+      String effectsFolder,
+      String uniqueKeysFolder) {
     this.displayName = displayName;
     this.tablePrefix = tablePrefix;
     this.stepsFolder = stepsFolder;
     this.effectsFolder = effectsFolder;
+    this.uniqueKeysFolder = uniqueKeysFolder;
   }
 
   /** The tracks a server runs: Unity Catalog's first, then OpenSharing's when it is enabled. */
@@ -54,6 +66,14 @@ public enum SchemaTrack {
   /** The resource folder holding a folder of effect files per database. */
   String effectsFolder() {
     return effectsFolder;
+  }
+
+  /**
+   * The resource folder holding the side files of the track's SQL steps that add a unique key:
+   * {@code V<step>.properties} declares what {@code --fix-duplicates} repairs.
+   */
+  String uniqueKeysFolder() {
+    return uniqueKeysFolder;
   }
 
   /** Whether a table of this name is part of the track's schema: not its schema history. */

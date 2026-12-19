@@ -480,7 +480,10 @@ public class TableRepository {
               session, dao, Optional.of(properties.asMap()), catalog, schema, table);
         },
         "Failed to update table " + tableFullName,
-        /* readOnly= */ false);
+        /* readOnly= */ false,
+        // As in DeltaCommitRepository.postCommit: reads after the table lock must see the commit
+        // that held it, which MySQL's REPEATABLE READ snapshot would hide.
+        Optional.of(TRANSACTION_READ_COMMITTED));
   }
 
   /**

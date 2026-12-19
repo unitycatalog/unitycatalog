@@ -468,35 +468,39 @@ def _execute_uc_function_with_retriever_tracing(
     try:
         import mlflow
         from mlflow.entities import SpanType
-
-        result = None
-
-        @mlflow.trace(name=function_info.full_name, span_type=SpanType.RETRIEVER)
-        def execute_retriever(parameters):
-            # Set inputs manually so we log {"query": "..."} instead of {"parameters": {"query": "..."}}
-            if span := mlflow.get_current_active_span():
-                span.set_inputs(parameters)
-
-            nonlocal result
-            result = _execute_uc_function(function_info, parameters, **kwargs)
-
-            # Re-raise errors so they can get traced
-            if result.error:
-                raise Exception(result.error)
-
-            return process_retriever_output(result)
-
-        try:
-            execute_retriever(parameters)
-        except Exception:  # Catch all errors that are re-raised
-            pass
-
-        return result
     except ImportError as e:
         _logger.warn(
             f"Skipping tracing {function_info.full_name} as a retriever because of the following error:\n {e}"
         )
         return _execute_uc_function(function_info, parameters, **kwargs)
+
+    result = None
+
+    @mlflow.trace(name=function_info.full_name, span_type=SpanType.RETRIEVER)
+    def execute_retriever(parameters):
+        # Set inputs manually so we log {"query": "..."} instead of {"parameters": {"query": "..."}}
+        if span := mlflow.get_current_active_span():
+            span.set_inputs(parameters)
+
+        nonlocal result
+        result = _execute_uc_function(function_info, parameters, **kwargs)
+
+        # Re-raise errors so they can get traced
+        if result.error:
+            raise Exception(result.error)
+
+        return process_retriever_output(result)
+
+    try:
+        execute_retriever(parameters)
+    except Exception:
+        # An error result, and an output that process_retriever_output cannot convert, are
+        # traced and their result returned. Any error raised before a result exists, such as a
+        # failed function call or a tracing setup failure, is raised to the caller.
+        if result is None:
+            raise
+
+    return result
 
 
 _DAY_TIME_INTERVAL_LITERAL_RE = re.compile(
