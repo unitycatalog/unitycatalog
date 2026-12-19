@@ -24,6 +24,9 @@ release details, see the [GitHub release notes](https://github.com/unitycatalog/
   user, rotate the token signing key before you start the servers, because tokens name the user by email.
 - Responses show the stored lower-case address. Only `uc_users.email` is lower-cased: existing `owner`,
   `created_by` and `updated_by` values keep the case they were stored with.
+- With OPA authorization, the caller's email in the decision input (`input.principal.email`) is the stored,
+  lower-case address. Policy data that names a user by a mixed-case email (`Bob@x.com`) no longer matches it:
+  lower-case those emails before you upgrade, or compare them with `lower(...)` in the policy.
 
 **Some older databases need repair before upgrading.**
 
