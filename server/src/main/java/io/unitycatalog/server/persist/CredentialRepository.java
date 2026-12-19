@@ -6,7 +6,6 @@ import io.unitycatalog.server.exception.ErrorCode;
 import io.unitycatalog.server.model.CreateCredentialRequest;
 import io.unitycatalog.server.model.CredentialInfo;
 import io.unitycatalog.server.model.CredentialPurpose;
-import io.unitycatalog.server.model.GcpServiceAccountResponse;
 import io.unitycatalog.server.model.ListCredentialsResponse;
 import io.unitycatalog.server.model.UpdateCredentialRequest;
 import io.unitycatalog.server.persist.dao.CredentialDAO;
@@ -48,6 +47,9 @@ public class CredentialRepository {
   private final ServerProperties serverProperties;
   private final CredentialSecretStore secretStore;
   private final GcpApplicationDefaultCredentials gcpDefaultCredentials;
+  // Last server service account email resolved during gcp_service_account creation, reused on
+  // reads and updates so ordinary get/list/update calls never block on cloud metadata lookups.
+  private volatile String cachedGcpMasterServiceAccountEmail;
   private static final PagedListingHelper<CredentialDAO> LISTING_HELPER =
       new PagedListingHelper<>(CredentialDAO.class);
 
@@ -603,26 +605,44 @@ public class CredentialRepository {
    * Checks that the server has usable Google Cloud Application Default Credentials and resolves its
    * service account email if available. Called outside any database transaction during credential
    * creation so credential discovery or metadata calls never hold a DB connection.
+   *
+   * <p>Trust model: Unity Catalog enforces uniqueness on {@code service_account_email} across
+   * {@code gcp_service_account} credentials, and relies on {@code CREATE_STORAGE_CREDENTIAL} /
+   * {@code MANAGE} authorization plus GCP-side {@code roles/iam.serviceAccountTokenCreator} grants
+   * to control which target service accounts can be impersonated.
    */
   private Optional<String> checkAndResolveGcpMasterServiceAccountEmail() {
     GoogleCredentials defaultCredentials;
     try {
       defaultCredentials = gcpDefaultCredentials.load();
     } catch (IOException | RuntimeException e) {
+      if (GcpApplicationDefaultCredentials.isMissingConfiguration(e)) {
+        LOGGER.warn(
+            "Cannot create gcp_service_account credential: Google Cloud Application Default"
+                + " Credentials are not available.",
+            e);
+        throw new BaseException(
+            ErrorCode.FAILED_PRECONDITION,
+            "Cannot create gcp_service_account credential: the server has no usable Google Cloud"
+                + " Application Default Credentials. Configure Application Default Credentials on"
+                + " the server (for example, GKE Workload Identity or a Compute Engine service"
+                + " account).",
+            e);
+      }
       LOGGER.warn(
-          "Cannot create gcp_service_account credential: Google Cloud Application Default"
-              + " Credentials are not available.",
+          "Cannot create gcp_service_account credential: transient failure loading Google Cloud"
+              + " Application Default Credentials.",
           e);
       throw new BaseException(
-          ErrorCode.FAILED_PRECONDITION,
-          "Cannot create gcp_service_account credential: the server has no usable Google Cloud"
-              + " Application Default Credentials. Configure Application Default Credentials on"
-              + " the server (for example, GKE Workload Identity or a Compute Engine service"
-              + " account).",
+          ErrorCode.UNAVAILABLE,
+          "Could not verify the server's Google Cloud identity. Try again.",
           e);
     }
     try {
-      return GcpApplicationDefaultCredentials.serviceAccountEmail(defaultCredentials);
+      Optional<String> email =
+          GcpApplicationDefaultCredentials.serviceAccountEmail(defaultCredentials);
+      email.ifPresent(resolved -> cachedGcpMasterServiceAccountEmail = resolved);
+      return email;
     } catch (RuntimeException e) {
       if (isPermanentMetadataIdentityFailure(e)) {
         LOGGER.warn(
@@ -662,32 +682,19 @@ public class CredentialRepository {
 
   /**
    * Populates {@code unity_catalog_service_account_email} on any {@code gcp_service_account}
-   * responses, making at most one Application Default Credentials lookup outside any database
-   * transaction. If ADC is unavailable during reads or updates, logs a warning and leaves the email
-   * unset so existing credentials stay readable and manageable.
+   * responses from the identity previously resolved during credential creation. Ordinary reads and
+   * updates never trigger cloud metadata requests; when no identity has been resolved yet, the
+   * optional field is omitted.
    */
   private void populateGcpMasterServiceAccountEmail(List<CredentialInfo> credentials) {
-    List<GcpServiceAccountResponse> gcpServiceAccounts =
-        credentials.stream()
-            .map(CredentialInfo::getGcpServiceAccount)
-            .filter(Objects::nonNull)
-            .toList();
-    if (gcpServiceAccounts.isEmpty()) {
+    String email = cachedGcpMasterServiceAccountEmail;
+    if (email == null) {
       return;
     }
-    try {
-      GoogleCredentials defaultCredentials = gcpDefaultCredentials.load();
-      GcpApplicationDefaultCredentials.serviceAccountEmail(defaultCredentials)
-          .ifPresent(
-              email ->
-                  gcpServiceAccounts.forEach(
-                      response -> response.setUnityCatalogServiceAccountEmail(email)));
-    } catch (IOException | RuntimeException e) {
-      LOGGER.warn(
-          "Could not resolve Google Cloud service account email from Application Default"
-              + " Credentials; returning gcp_service_account without"
-              + " unity_catalog_service_account_email.",
-          e);
+    for (CredentialInfo info : credentials) {
+      if (info.getGcpServiceAccount() != null) {
+        info.getGcpServiceAccount().setUnityCatalogServiceAccountEmail(email);
+      }
     }
   }
 }

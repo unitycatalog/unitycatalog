@@ -13,10 +13,12 @@ import com.google.api.client.testing.http.MockHttpTransport;
 import com.google.api.client.testing.http.MockLowLevelHttpRequest;
 import com.google.api.client.testing.http.MockLowLevelHttpResponse;
 import com.google.auth.oauth2.AccessToken;
+import com.google.auth.oauth2.ComputeEngineCredentials;
 import com.google.auth.oauth2.CredentialAccessBoundary;
 import com.google.auth.oauth2.CredentialAccessBoundary.AccessBoundaryRule;
 import com.google.auth.oauth2.DownscopedCredentials;
 import com.google.auth.oauth2.GoogleCredentials;
+import com.google.auth.oauth2.UserCredentials;
 import io.unitycatalog.server.exception.BaseException;
 import io.unitycatalog.server.exception.ErrorCode;
 import io.unitycatalog.server.model.CreateCredentialRequest;
@@ -46,6 +48,7 @@ import java.util.Optional;
 import java.util.Properties;
 import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.stream.IntStream;
 import java.util.stream.Stream;
@@ -799,6 +802,15 @@ public class GcpCredentialVendorTest {
             "{}",
             ErrorCode.FAILED_PRECONDITION,
             "roles/iam.serviceAccountTokenCreator"),
+        // IAM returns HTTP 400 (must not become INVALID_ARGUMENT for the caller's location).
+        Arguments.of(
+            400,
+            "{\"error\":{\"code\":400,\"message\":\"Invalid argument\",\"status\":"
+                + "\"INVALID_ARGUMENT\"}}",
+            200,
+            "{}",
+            ErrorCode.FAILED_PRECONDITION,
+            "Google refused"),
         // Transient IAM Credentials API errors.
         Arguments.of(503, "{\"error\":\"unavailable\"}", 200, "{}", ErrorCode.UNAVAILABLE, "Try"),
         Arguments.of(429, "{\"error\":\"rate_limited\"}", 200, "{}", ErrorCode.UNAVAILABLE, "Try"),
@@ -901,24 +913,214 @@ public class GcpCredentialVendorTest {
   }
 
   @Test
-  public void testImpersonatedErrorClassifiesMetadataAndClockSkewFailures() {
+  public void testSourceRefreshClassifiesMetadataBoundTokenAndClockSkewFailures() {
     assertThat(
-            GcpCredentialVendor.impersonatedError(
+            GcpCredentialVendor.sourceRefreshError(
                     new IOException(
                         "Error code 404 trying to get security access token from Compute Engine"))
                 .getErrorCode())
         .isEqualTo(ErrorCode.FAILED_PRECONDITION);
     assertThat(
-            GcpCredentialVendor.impersonatedError(
+            GcpCredentialVendor.sourceRefreshError(
                     new IOException(
-                        "Error code 403 trying to get security access token from Compute Engine"))
+                        "Error code 404 trying to get bound security access token from Compute"
+                            + " Engine metadata"))
                 .getErrorCode())
         .isEqualTo(ErrorCode.FAILED_PRECONDITION);
     assertThat(
-            GcpCredentialVendor.impersonatedError(
+            GcpCredentialVendor.sourceRefreshError(
+                    new IOException(
+                        "Unexpected Error code 403 trying to get security access token from"
+                            + " Compute Engine"))
+                .getErrorCode())
+        .isEqualTo(ErrorCode.FAILED_PRECONDITION);
+    assertThat(
+            GcpCredentialVendor.sourceRefreshError(
                     new IOException("Invalid JWT: Token must be a short-lived token"))
                 .getErrorCode())
         .isEqualTo(ErrorCode.INTERNAL);
+  }
+
+  @Test
+  public void testRealUserCredentialsInvalidRequestMapsToFailedPreconditionNotInvalidArgument() {
+    MockHttpTransport fakeOAuth =
+        new MockHttpTransport() {
+          @Override
+          public LowLevelHttpRequest buildRequest(String method, String url) {
+            return new MockLowLevelHttpRequest(url) {
+              @Override
+              public LowLevelHttpResponse execute() {
+                return new MockLowLevelHttpResponse()
+                    .setStatusCode(400)
+                    .setContentType("application/json")
+                    .setContent(
+                        "{\"error\":\"invalid_request\",\"error_description\":\"bad source"
+                            + " token\"}");
+              }
+            };
+          }
+        };
+    GcpCredentialVendor vendor =
+        new GcpCredentialVendor(
+            new ServerProperties(new Properties()),
+            new EncryptedCredentialSecretStore(Optional.empty()),
+            null,
+            () ->
+                UserCredentials.newBuilder()
+                    .setClientId("client-id")
+                    .setClientSecret("client-secret")
+                    .setRefreshToken("refresh-token")
+                    .setHttpTransportFactory(() -> fakeOAuth)
+                    .build(),
+            () -> fakeOAuth);
+
+    BaseException error =
+        catchThrowableOfType(
+            BaseException.class,
+            () ->
+                vendor.vendGcpCredential(
+                    contextWithGcpServiceAccount(
+                        "gs://test-bucket/t", Set.of(CredentialContext.Privilege.SELECT))));
+
+    assertThat(error.getErrorCode()).isEqualTo(ErrorCode.FAILED_PRECONDITION);
+    assertThat(error.getMessage())
+        .doesNotContain("bad source token")
+        .doesNotContain(TARGET_SA_EMAIL);
+  }
+
+  @ParameterizedTest
+  @CsvSource({
+    "404, FAILED_PRECONDITION",
+    "403, FAILED_PRECONDITION",
+    "503, UNAVAILABLE",
+  })
+  public void testRealComputeEngineSourceMetadataFailures(int statusCode, ErrorCode expected) {
+    MockHttpTransport fakeMetadata =
+        new MockHttpTransport() {
+          @Override
+          public LowLevelHttpRequest buildRequest(String method, String url) {
+            return new MockLowLevelHttpRequest(url) {
+              @Override
+              public LowLevelHttpResponse execute() {
+                return new MockLowLevelHttpResponse()
+                    .setStatusCode(statusCode)
+                    .setContent("metadata error " + statusCode);
+              }
+            };
+          }
+        };
+    GcpCredentialVendor vendor =
+        new GcpCredentialVendor(
+            new ServerProperties(new Properties()),
+            new EncryptedCredentialSecretStore(Optional.empty()),
+            null,
+            () ->
+                ComputeEngineCredentials.newBuilder()
+                    .setHttpTransportFactory(() -> fakeMetadata)
+                    .build(),
+            () -> fakeMetadata);
+
+    BaseException error =
+        catchThrowableOfType(
+            BaseException.class,
+            () ->
+                vendor.vendGcpCredential(
+                    contextWithGcpServiceAccount(
+                        "gs://test-bucket/t", Set.of(CredentialContext.Privilege.SELECT))));
+
+    assertThat(error.getErrorCode()).isEqualTo(expected);
+  }
+
+  @Test
+  public void testAdcMetadataFallbackReturnsUnavailableThenRecoversOnceMetadataIsUp() {
+    AtomicBoolean metadataUp = new AtomicBoolean(false);
+    MockHttpTransport fakeGoogle =
+        new MockHttpTransport() {
+          @Override
+          public LowLevelHttpRequest buildRequest(String method, String url) {
+            return new MockLowLevelHttpRequest(url) {
+              @Override
+              public LowLevelHttpResponse execute() {
+                if (url.contains("sts.googleapis.com")) {
+                  return new MockLowLevelHttpResponse()
+                      .setStatusCode(200)
+                      .setContentType("application/json")
+                      .setContent(
+                          "{\"access_token\": \"downscoped-recovered-token\", \"expires_in\": 3600,"
+                              + " \"token_type\": \"Bearer\","
+                              + " \"issued_token_type\":"
+                              + " \"urn:ietf:params:oauth:token-type:access_token\"}");
+                }
+                if (url.contains("iamcredentials.googleapis.com")) {
+                  return new MockLowLevelHttpResponse()
+                      .setStatusCode(200)
+                      .setContentType("application/json")
+                      .setContent(
+                          "{\"accessToken\": \"impersonated-recovered-token\", \"expireTime\":"
+                              + " \"2099-01-01T00:00:00Z\"}");
+                }
+                if (!metadataUp.get()) {
+                  return new MockLowLevelHttpResponse()
+                      .setStatusCode(503)
+                      .setContent("metadata proxy starting");
+                }
+                if (url.contains("universe-domain")) {
+                  return new MockLowLevelHttpResponse()
+                      .setStatusCode(200)
+                      .addHeader("Metadata-Flavor", "Google")
+                      .setContent("googleapis.com");
+                }
+                if (url.contains("/token")) {
+                  return new MockLowLevelHttpResponse()
+                      .setStatusCode(200)
+                      .setContentType("application/json")
+                      .addHeader("Metadata-Flavor", "Google")
+                      .setContent(
+                          "{\"access_token\": \"gce-source-token\", \"expires_in\": 3600,"
+                              + " \"token_type\": \"Bearer\"}");
+                }
+                return new MockLowLevelHttpResponse()
+                    .setStatusCode(200)
+                    .addHeader("Metadata-Flavor", "Google")
+                    .setContent("ok");
+              }
+            };
+          }
+        };
+    GcpApplicationDefaultCredentials adc =
+        GcpApplicationDefaultCredentials.withMetadataFallback(
+            () -> {
+              // Simulates DefaultCredentialsProvider.DEFAULT caching checkedComputeEngine = true.
+              throw new IOException("Your default credentials were not found.");
+            },
+            () -> fakeGoogle,
+            "http://metadata.google.internal",
+            /* metadataHostConfigured= */ false,
+            /* noGceCheck= */ false);
+    GcpCredentialVendor vendor =
+        new GcpCredentialVendor(
+            new ServerProperties(new Properties()),
+            new EncryptedCredentialSecretStore(Optional.empty()),
+            null,
+            adc,
+            () -> fakeGoogle);
+
+    BaseException firstError =
+        catchThrowableOfType(
+            BaseException.class,
+            () ->
+                vendor.vendGcpCredential(
+                    contextWithGcpServiceAccount(
+                        "gs://test-bucket/t", Set.of(CredentialContext.Privilege.SELECT))));
+    assertThat(firstError.getErrorCode()).isEqualTo(ErrorCode.UNAVAILABLE);
+
+    // Once the metadata server becomes reachable, vending recovers without restarting the server.
+    metadataUp.set(true);
+    AccessToken token =
+        vendor.vendGcpCredential(
+            contextWithGcpServiceAccount(
+                "gs://test-bucket/t", Set.of(CredentialContext.Privilege.SELECT)));
+    assertThat(token.getTokenValue()).isEqualTo("downscoped-recovered-token");
   }
 
   @Test

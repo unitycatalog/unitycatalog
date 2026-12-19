@@ -145,6 +145,11 @@ server's own service account) under `GCP_SERVICE_ACCOUNT`, then grant that servi
 (`iamcredentials.googleapis.com`) is enabled in the project. External locations using this
 credential must be `gs://` paths, and take precedence over the `gcs.*` server settings.
 
+Because Unity Catalog does not verify creator-level GCP entitlement to `<service-account-email>`,
+grant `CREATE_STORAGE_CREDENTIAL` and `MANAGE` only to trusted administrators, and on GCP grant
+`roles/iam.serviceAccountTokenCreator` to the server's service account only on target service
+accounts intended for Unity Catalog storage access.
+
 ### List Credentials
 
 Here's how to list Credentials contained in a Unity Catalog instance.

@@ -5,6 +5,11 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.junit.jupiter.api.Assertions.assertTimeoutPreemptively;
 
+import com.google.api.client.http.LowLevelHttpRequest;
+import com.google.api.client.http.LowLevelHttpResponse;
+import com.google.api.client.testing.http.MockHttpTransport;
+import com.google.api.client.testing.http.MockLowLevelHttpRequest;
+import com.google.api.client.testing.http.MockLowLevelHttpResponse;
 import com.google.auth.oauth2.ComputeEngineCredentials;
 import com.linecorp.armeria.common.HttpMethod;
 import com.linecorp.armeria.common.HttpRequest;
@@ -42,6 +47,7 @@ import io.unitycatalog.server.utils.ServerProperties;
 import io.unitycatalog.server.utils.TestUtils;
 import jakarta.persistence.LockModeType;
 import java.io.IOException;
+import java.net.SocketTimeoutException;
 import java.sql.Connection;
 import java.sql.Statement;
 import java.time.Duration;
@@ -1045,10 +1051,25 @@ class CredentialRepositoryTest {
     assertThat(created.getGcpServiceAccount().getUnityCatalogServiceAccountEmail())
         .isEqualTo(masterSa);
 
-    // getCredentialId does not trigger ADC metadata calls.
-    int callsBeforeId = adcCalls.get();
+    // getCredentialId, getCredential, listCredentials, and updateCredential are cloud-free:
+    // they reuse the cached master SA email without calling ADC again.
+    int callsBeforeReads = adcCalls.get();
     assertThat(repo.getCredentialId("gcp_sa_1")).isEqualTo(created.getId());
-    assertThat(adcCalls.get()).isEqualTo(callsBeforeId);
+    assertThat(
+            repo.getCredential("gcp_sa_1")
+                .getGcpServiceAccount()
+                .getUnityCatalogServiceAccountEmail())
+        .isEqualTo(masterSa);
+    assertThat(
+            repo.listCredentials(Optional.empty(), Optional.empty(), Optional.empty())
+                .getCredentials())
+        .filteredOn(c -> c.getName().equals("gcp_sa_1"))
+        .singleElement()
+        .satisfies(
+            c ->
+                assertThat(c.getGcpServiceAccount().getUnityCatalogServiceAccountEmail())
+                    .isEqualTo(masterSa));
+    assertThat(adcCalls.get()).isEqualTo(callsBeforeReads);
 
     // Duplicate service_account_email (even different case) is rejected without leaking other name.
     assertThatThrownBy(
@@ -1125,7 +1146,8 @@ class CredentialRepositoryTest {
               assertThat(base.getMessage()).doesNotContain("gcp_sa_2");
             });
 
-    // Updating service_account_email to a new unique email succeeds even while used by a location.
+    // Updating service_account_email to a new unique email succeeds without calling ADC again.
+    int callsBeforeUpdate = adcCalls.get();
     String dataSa3 = "data-sa-3@customer.iam.gserviceaccount.com";
     CredentialInfo updated =
         repo.updateCredential(
@@ -1137,6 +1159,7 @@ class CredentialRepositoryTest {
     assertThat(updated.getGcpServiceAccount().getServiceAccountEmail()).isEqualTo(dataSa3);
     assertThat(updated.getGcpServiceAccount().getUnityCatalogServiceAccountEmail())
         .isEqualTo(masterSa);
+    assertThat(adcCalls.get()).isEqualTo(callsBeforeUpdate);
 
     // Updating to same email (idempotent) succeeds.
     CredentialInfo sameEmail =
@@ -1185,17 +1208,20 @@ class CredentialRepositoryTest {
         .extracting(e -> ((BaseException) e).getErrorCode())
         .isEqualTo(ErrorCode.INVALID_ARGUMENT);
 
-    // If ADC becomes unavailable later, get/list/update still succeed without master SA email.
-    CredentialRepository brokenAdcRepo =
+    // On a fresh repository that has not resolved ADC yet, get/list/update never call ADC and
+    // omit the optional unity_catalog_service_account_email field.
+    AtomicInteger uninitializedAdcCalls = new AtomicInteger();
+    CredentialRepository uninitializedAdcRepo =
         gcpCredentialRepository(
             () -> {
+              uninitializedAdcCalls.incrementAndGet();
               throw new IOException("metadata unreachable");
             });
-    CredentialInfo readWithoutAdc = brokenAdcRepo.getCredential("gcp_sa_1");
+    CredentialInfo readWithoutAdc = uninitializedAdcRepo.getCredential("gcp_sa_1");
     assertThat(readWithoutAdc.getGcpServiceAccount().getServiceAccountEmail()).isEqualTo(dataSa3);
     assertThat(readWithoutAdc.getGcpServiceAccount().getUnityCatalogServiceAccountEmail()).isNull();
     assertThat(
-            brokenAdcRepo
+            uninitializedAdcRepo
                 .listCredentials(Optional.empty(), Optional.empty(), Optional.empty())
                 .getCredentials())
         .filteredOn(c -> c.getName().equals("gcp_sa_1"))
@@ -1204,13 +1230,14 @@ class CredentialRepositoryTest {
             c ->
                 assertThat(c.getGcpServiceAccount().getUnityCatalogServiceAccountEmail()).isNull());
     CredentialInfo updatedWithoutAdc =
-        brokenAdcRepo.updateCredential(
+        uninitializedAdcRepo.updateCredential(
             "gcp_sa_1", new UpdateCredentialRequest().comment("updated without adc"));
     assertThat(updatedWithoutAdc.getComment()).isEqualTo("updated without adc");
     assertThat(updatedWithoutAdc.getGcpServiceAccount().getServiceAccountEmail())
         .isEqualTo(dataSa3);
     assertThat(updatedWithoutAdc.getGcpServiceAccount().getUnityCatalogServiceAccountEmail())
         .isNull();
+    assertThat(uninitializedAdcCalls).hasValue(0);
   }
 
   @Test
@@ -1218,7 +1245,7 @@ class CredentialRepositoryTest {
     CredentialRepository missingAdcRepo =
         gcpCredentialRepository(
             () -> {
-              throw new IOException("default credentials not found");
+              throw new IOException("Your default credentials were not found.");
             });
     assertThatThrownBy(
             () ->
@@ -1232,6 +1259,25 @@ class CredentialRepositoryTest {
         .isInstanceOf(BaseException.class)
         .extracting(e -> ((BaseException) e).getErrorCode())
         .isEqualTo(ErrorCode.FAILED_PRECONDITION);
+
+    // Transient network errors during ADC load map to UNAVAILABLE, not FAILED_PRECONDITION.
+    CredentialRepository transientLoadRepo =
+        gcpCredentialRepository(
+            () -> {
+              throw new SocketTimeoutException("metadata server timed out");
+            });
+    assertThatThrownBy(
+            () ->
+                transientLoadRepo.addCredential(
+                    new CreateCredentialRequest()
+                        .name("adc_timeout")
+                        .purpose(CredentialPurpose.STORAGE)
+                        .gcpServiceAccount(
+                            new GcpServiceAccountRequest()
+                                .serviceAccountEmail("data@customer.iam.gserviceaccount.com"))))
+        .isInstanceOf(BaseException.class)
+        .extracting(e -> ((BaseException) e).getErrorCode())
+        .isEqualTo(ErrorCode.UNAVAILABLE);
 
     ComputeEngineCredentials permanentMetaError =
         org.mockito.Mockito.mock(ComputeEngineCredentials.class);
@@ -1269,5 +1315,173 @@ class CredentialRepositoryTest {
         .isInstanceOf(BaseException.class)
         .extracting(e -> ((BaseException) e).getErrorCode())
         .isEqualTo(ErrorCode.UNAVAILABLE);
+
+    // Metadata fallback recovers once GCE metadata becomes reachable after an initial 503.
+    String recoveredMasterSa = "uc-recovered@uc-proj.iam.gserviceaccount.com";
+    java.util.concurrent.atomic.AtomicBoolean metadataReady =
+        new java.util.concurrent.atomic.AtomicBoolean(false);
+    MockHttpTransport fakeMetadata =
+        new MockHttpTransport() {
+          @Override
+          public LowLevelHttpRequest buildRequest(String method, String url) {
+            return new MockLowLevelHttpRequest(url) {
+              @Override
+              public LowLevelHttpResponse execute() {
+                if (!metadataReady.get()) {
+                  return new MockLowLevelHttpResponse().setStatusCode(503).setContent("starting");
+                }
+                if (url.contains("service-accounts/default/email")) {
+                  return new MockLowLevelHttpResponse()
+                      .setStatusCode(200)
+                      .addHeader("Metadata-Flavor", "Google")
+                      .setContent(recoveredMasterSa);
+                }
+                if (url.contains("service-accounts")) {
+                  return new MockLowLevelHttpResponse()
+                      .setStatusCode(200)
+                      .addHeader("Metadata-Flavor", "Google")
+                      .setContent(
+                          "{\"default\":{\"email\":\"" + recoveredMasterSa + "\",\"scopes\":[]}}");
+                }
+                return new MockLowLevelHttpResponse()
+                    .setStatusCode(200)
+                    .addHeader("Metadata-Flavor", "Google")
+                    .setContent("ok");
+              }
+            };
+          }
+        };
+    CredentialRepository recoveringRepo =
+        gcpCredentialRepository(
+            GcpApplicationDefaultCredentials.withMetadataFallback(
+                () -> {
+                  throw new IOException("Your default credentials were not found.");
+                },
+                () -> fakeMetadata,
+                "http://metadata.google.internal",
+                /* metadataHostConfigured= */ false,
+                /* noGceCheck= */ false));
+    assertThatThrownBy(
+            () ->
+                recoveringRepo.addCredential(
+                    new CreateCredentialRequest()
+                        .name("recovered_sa")
+                        .purpose(CredentialPurpose.STORAGE)
+                        .gcpServiceAccount(
+                            new GcpServiceAccountRequest()
+                                .serviceAccountEmail("data@customer.iam.gserviceaccount.com"))))
+        .isInstanceOf(BaseException.class)
+        .extracting(e -> ((BaseException) e).getErrorCode())
+        .isEqualTo(ErrorCode.UNAVAILABLE);
+
+    metadataReady.set(true);
+    CredentialInfo createdAfterRecovery =
+        recoveringRepo.addCredential(
+            new CreateCredentialRequest()
+                .name("recovered_sa")
+                .purpose(CredentialPurpose.STORAGE)
+                .gcpServiceAccount(
+                    new GcpServiceAccountRequest()
+                        .serviceAccountEmail("data@customer.iam.gserviceaccount.com")));
+    assertThat(createdAfterRecovery.getGcpServiceAccount().getUnityCatalogServiceAccountEmail())
+        .isEqualTo(recoveredMasterSa);
+  }
+
+  @Test
+  void testConcurrentGcpServiceAccountCreatesSerializeOnUniqueEmail() {
+    String masterSa = "uc-master@uc-proj.iam.gserviceaccount.com";
+    String contestedEmail = "race-create@customer.iam.gserviceaccount.com";
+    CredentialRepository repo = gcpCredentialRepository(mockAdcWithEmail(masterSa));
+    CredentialDAO first =
+        CredentialDAO.from(
+            new CreateCredentialRequest()
+                .name("gcp_race_first")
+                .purpose(CredentialPurpose.STORAGE)
+                .gcpServiceAccount(
+                    new GcpServiceAccountRequest().serviceAccountEmail(contestedEmail)),
+            "admin",
+            new EncryptedCredentialSecretStore(Optional.empty()));
+
+    assertThatThrownBy(
+            () ->
+                testDatabase.runBlockedByHeldWrite(
+                    session -> {
+                      repositories.getMetastoreRepository().getMetastoreDAOForUpdate(session);
+                      session.persist(first);
+                    },
+                    () -> {
+                      try (SafeCloseable ignored =
+                          ServiceRequestContext.of(HttpRequest.of(HttpMethod.POST, "/")).push()) {
+                        return repo.addCredential(
+                            new CreateCredentialRequest()
+                                .name("gcp_race_second")
+                                .purpose(CredentialPurpose.STORAGE)
+                                .gcpServiceAccount(
+                                    new GcpServiceAccountRequest()
+                                        .serviceAccountEmail(
+                                            contestedEmail.toUpperCase(java.util.Locale.ROOT))));
+                      }
+                    }))
+        .isInstanceOf(BaseException.class)
+        .extracting(e -> ((BaseException) e).getErrorCode())
+        .isEqualTo(ErrorCode.ALREADY_EXISTS);
+
+    assertThat(repo.getCredential("gcp_race_first").getGcpServiceAccount().getServiceAccountEmail())
+        .isEqualTo(contestedEmail);
+    assertThatThrownBy(() -> repo.getCredential("gcp_race_second"))
+        .isInstanceOf(BaseException.class)
+        .extracting(e -> ((BaseException) e).getErrorCode())
+        .isEqualTo(ErrorCode.NOT_FOUND);
+  }
+
+  @Test
+  void testConcurrentGcpServiceAccountUpdateWaitsAndRejectsClaimedEmail() {
+    String masterSa = "uc-master@uc-proj.iam.gserviceaccount.com";
+    String initialEmail = "initial-sa@customer.iam.gserviceaccount.com";
+    String contestedEmail = "race-update@customer.iam.gserviceaccount.com";
+    CredentialRepository repo = gcpCredentialRepository(mockAdcWithEmail(masterSa));
+    repo.addCredential(
+        new CreateCredentialRequest()
+            .name("gcp_update_target")
+            .purpose(CredentialPurpose.STORAGE)
+            .gcpServiceAccount(new GcpServiceAccountRequest().serviceAccountEmail(initialEmail)));
+
+    CredentialDAO competing =
+        CredentialDAO.from(
+            new CreateCredentialRequest()
+                .name("gcp_update_claimer")
+                .purpose(CredentialPurpose.STORAGE)
+                .gcpServiceAccount(
+                    new GcpServiceAccountRequest().serviceAccountEmail(contestedEmail)),
+            "admin",
+            new EncryptedCredentialSecretStore(Optional.empty()));
+
+    assertThatThrownBy(
+            () ->
+                testDatabase.runBlockedByHeldWrite(
+                    session -> {
+                      repositories.getMetastoreRepository().getMetastoreDAOForUpdate(session);
+                      session.persist(competing);
+                    },
+                    () -> {
+                      try (SafeCloseable ignored =
+                          ServiceRequestContext.of(HttpRequest.of(HttpMethod.POST, "/")).push()) {
+                        return repo.updateCredential(
+                            "gcp_update_target",
+                            new UpdateCredentialRequest()
+                                .gcpServiceAccount(
+                                    new GcpServiceAccountRequest()
+                                        .serviceAccountEmail(
+                                            contestedEmail.toUpperCase(java.util.Locale.ROOT))));
+                      }
+                    }))
+        .isInstanceOf(BaseException.class)
+        .extracting(e -> ((BaseException) e).getErrorCode())
+        .isEqualTo(ErrorCode.ALREADY_EXISTS);
+
+    // The rejected update left the stored email unchanged.
+    assertThat(
+            repo.getCredential("gcp_update_target").getGcpServiceAccount().getServiceAccountEmail())
+        .isEqualTo(initialEmail);
   }
 }
