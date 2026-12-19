@@ -133,12 +133,12 @@ public abstract class BaseCredentialCRUDTest extends BaseCRUDTest {
         List.of(
             new InvalidCreate(
                 request(keyPair()).awsIamRole(new AwsIamRoleRequest().roleArn(DUMMY_ROLE_ARN)),
-                "Specify exactly one of aws_iam_role, s3_compatible_access_key and"
-                    + " gcp_service_account_key."),
+                "Specify exactly one of aws_iam_role, s3_compatible_access_key,"
+                    + " gcp_service_account_key and gcp_service_account."),
             new InvalidCreate(
                 request(null),
-                "Specify exactly one of aws_iam_role, s3_compatible_access_key and"
-                    + " gcp_service_account_key."),
+                "Specify exactly one of aws_iam_role, s3_compatible_access_key,"
+                    + " gcp_service_account_key and gcp_service_account."),
             new InvalidCreate(
                 request(keyPair().roleArn("uc-tables")),
                 "s3_compatible_access_key.role_arn must be the ARN of the role to assume, such as"
@@ -196,7 +196,7 @@ public abstract class BaseCredentialCRUDTest extends BaseCRUDTest {
                     .s3CompatibleAccessKey(keyPair())
                     .awsIamRole(new AwsIamRoleRequest().roleArn(DUMMY_ROLE_ARN))),
         ErrorCode.INVALID_ARGUMENT,
-        "Specify only one of aws_iam_role and s3_compatible_access_key.");
+        "Specify at most one of aws_iam_role, s3_compatible_access_key and gcp_service_account.");
     assertApiException(
         () ->
             credentialOperations.updateCredential(
@@ -269,8 +269,8 @@ public abstract class BaseCredentialCRUDTest extends BaseCRUDTest {
         List.of(
             new InvalidCreate(
                 gcpRequest(privateKey).awsIamRole(new AwsIamRoleRequest().roleArn(DUMMY_ROLE_ARN)),
-                "Specify exactly one of aws_iam_role, s3_compatible_access_key and"
-                    + " gcp_service_account_key."),
+                "Specify exactly one of aws_iam_role, s3_compatible_access_key,"
+                    + " gcp_service_account_key and gcp_service_account."),
             new InvalidCreate(gcpRequest(privateKey, " "), String.format(missing, "email")),
             new InvalidCreate(
                 gcpRequest(privateKey).gcpServiceAccountKey(gcpKey(privateKey).privateKeyId(null)),
@@ -337,8 +337,8 @@ public abstract class BaseCredentialCRUDTest extends BaseCRUDTest {
                 new UpdateCredentialRequest()
                     .awsIamRole(new AwsIamRoleRequest().roleArn(DUMMY_ROLE_ARN))),
         ErrorCode.INVALID_ARGUMENT,
-        "is a gcp_service_account_key credential, so aws_iam_role and s3_compatible_access_key"
-            + " cannot be set on it.");
+        "is a gcp_service_account_key credential, so aws_iam_role, s3_compatible_access_key and"
+            + " gcp_service_account cannot be set on it.");
     assertThat(
             credentialOperations
                 .updateCredential(CREDENTIAL_NAME, new UpdateCredentialRequest().comment(COMMENT))

@@ -654,14 +654,38 @@ export interface paths {
     /**
      * Create a credential
      * @description Creates a new credential. The credential type is determined by which credential field is set.
-     *     Set exactly one of `aws_iam_role`, `s3_compatible_access_key` and `gcp_service_account_key`;
-     *     otherwise the request fails with `INVALID_ARGUMENT`.
+     *     Set exactly one of `aws_iam_role`, `s3_compatible_access_key`, `gcp_service_account_key`
+     *     and `gcp_service_account`; otherwise the request fails with `INVALID_ARGUMENT`.
      *
      *     A `gcp_service_account_key` credential holds a Google Cloud service account key: the server
      *     encrypts its `private_key` with `server.credential-encryption-key` and never returns it, and
      *     its external locations must be `gs://` paths. A request for access under such a location is
      *     vended from the stored key. It fails with `FAILED_PRECONDITION` if Google rejects or refuses
      *     the key, `INVALID_ARGUMENT` if Google rejects the location, `UNAVAILABLE` if Google cannot be
+     *     reached, and `INTERNAL` if Google rejects the server's clock.
+     *
+     *     A `gcp_service_account` credential identifies a Google Cloud service account that the server
+     *     impersonates using its own Google Cloud Application Default Credentials (for example, GKE
+     *     Workload Identity or a Compute Engine service account). No private key is stored and
+     *     `server.credential-encryption-key` is not required. Creating one checks that the server has
+     *     usable Application Default Credentials (failing with `FAILED_PRECONDITION` if not, or
+     *     `UNAVAILABLE` if Google's metadata server cannot be reached) and enforces that
+     *     `service_account_email` is unique among `gcp_service_account` credentials in the metastore
+     *     (failing with `ALREADY_EXISTS` if already in use). It does not call IAM impersonation at
+     *     creation time so administrators can first create the credential to obtain
+     *     `unity_catalog_service_account_email` (when the server's credentials identify a service
+     *     account) and then grant `roles/iam.serviceAccountTokenCreator`
+     *     on `service_account_email`, and grant `service_account_email` `roles/storage.objectViewer`
+     *     (read) or `roles/storage.objectAdmin` (read/write) on the target GCS buckets. Unity Catalog
+     *     does not verify creator-level entitlement to
+     *     `service_account_email`: treat `CREATE_STORAGE_CREDENTIAL` and `MANAGE` on
+     *     `gcp_service_account` credentials as administrative privileges, and on GCP grant
+     *     `roles/iam.serviceAccountTokenCreator` to the server's service account only on target
+     *     service accounts intended for Unity Catalog storage access. Its external locations must be
+     *     `gs://` paths. A request for access under such a location impersonates
+     *     `service_account_email` and downscopes the token to the requested path, failing with
+     *     `FAILED_PRECONDITION` if the server lacks credentials or Google refuses impersonation,
+     *     `INVALID_ARGUMENT` if Google rejects the location, `UNAVAILABLE` if Google cannot be
      *     reached, and `INTERNAL` if Google rejects the server's clock.
      *
      *     An `s3_compatible_access_key` credential holds an access key pair of S3-compatible storage.
@@ -734,15 +758,23 @@ export interface paths {
      * @description Updates a credential.
      *     The caller must be a metastore admin, the credential owner,
      *     or have MANAGE on the credential.
-     *     Set at most one of `aws_iam_role` and `s3_compatible_access_key`; setting both fails with
-     *     `INVALID_ARGUMENT`. Either one replaces the stored credential as a whole, with no field-level
+     *     Set at most one of `aws_iam_role`, `s3_compatible_access_key` and `gcp_service_account`;
+     *     setting more than one fails with `INVALID_ARGUMENT`. Either `aws_iam_role` or
+     *     `s3_compatible_access_key` replaces the stored credential as a whole, with no field-level
      *     merge: an `s3_compatible_access_key` update carries `secret_access_key` again, and leaving
-     *     out `role_arn` removes it. Either one can change the credential's type only while no
-     *     external location uses it; otherwise the request fails with `INVALID_ARGUMENT`. Updates
-     *     without either, such as of the name or comment, keep the stored credential.
+     *     out `role_arn` removes it. Either one can change the credential's type between
+     *     `aws_iam_role` and `s3_compatible_access_key` only while no external location uses it;
+     *     otherwise the request fails with `INVALID_ARGUMENT`. Updates without a credential payload,
+     *     such as of the name or comment, keep the stored credential.
      *
      *     A `gcp_service_account_key` credential cannot change its type or private key through this
-     *     endpoint. Its name and comment can still be updated.
+     *     endpoint. Its name, owner, and comment can still be updated.
+     *
+     *     A `gcp_service_account` credential cannot change to another credential type, and another
+     *     credential type cannot change to `gcp_service_account`. Setting `gcp_service_account` on a
+     *     `gcp_service_account` credential updates its `service_account_email` (even while external
+     *     locations use it), failing with `ALREADY_EXISTS` if another `gcp_service_account` credential
+     *     already uses that email.
      *
      *     Whoever may update a credential is trusted with how the data under it is
      *     reached. Changing `sts_endpoint` of an `s3_compatible_access_key` credential
@@ -772,9 +804,10 @@ export interface paths {
      * Create an external location
      * @description Creates a new external location entry in the metastore. The caller must be a metastore admin to be able to create external locations.
      *     A location whose credential is `s3_compatible_access_key` must have an `s3://`
-     *     URL and an `endpoint`; one whose credential is `gcp_service_account_key` must have a `gs://`
-     *     URL; a location with a credential other than `s3_compatible_access_key` must not have an
-     *     `endpoint`. Otherwise the request fails with `INVALID_ARGUMENT`.
+     *     URL and an `endpoint`; one whose credential is `gcp_service_account_key` or
+     *     `gcp_service_account` must have a `gs://` URL; a location with a credential other than
+     *     `s3_compatible_access_key` must not have an `endpoint`. Otherwise the request fails with
+     *     `INVALID_ARGUMENT`.
      */
     post: operations['createExternalLocation'];
     delete?: never;
@@ -826,9 +859,9 @@ export interface paths {
      *     scheme or host is no change. Such a refusal fails with `INVALID_ARGUMENT`, or with
      *     `FAILED_PRECONDITION` when a storage cleanup is pending at, above or under the url.
      *     A location whose credential is `s3_compatible_access_key` must have an `s3://`
-     *     URL and an `endpoint`; one whose credential is `gcp_service_account_key` must have a `gs://`
-     *     URL; a location with a credential other than `s3_compatible_access_key` must not have an
-     *     `endpoint`. An update without `endpoint` keeps the stored one. A location keeps its storage
+     *     URL and an `endpoint`; one whose credential is `gcp_service_account_key` or
+     *     `gcp_service_account` must have a `gs://` URL; a location with a credential other than
+     *     `s3_compatible_access_key` must not have an `endpoint`. An update without `endpoint` keeps the stored one. A location keeps its storage
      *     kind, even after its credential was force-deleted: one with an `endpoint` can only get an
      *     `s3_compatible_access_key` credential, and one without can get neither an `endpoint` nor
      *     such a credential. To move a location to other storage, delete it and create a new one. An
@@ -899,7 +932,11 @@ export interface components {
       volume_type: components['schemas']['VolumeType'];
       /** @description The comment attached to the volume */
       comment?: string;
-      /** @description The storage location of the volume */
+      /**
+       * @description The storage location of the volume. It can be at most 2048 characters, or the request fails with
+       *     INVALID_ARGUMENT. See Storage location limits in the server configuration docs for the cloud
+       *     storage limits that also apply.
+       */
       storage_location?: string;
     };
     ListVolumesResponseContent: {
@@ -1054,7 +1091,11 @@ export interface components {
       data_source_format?: components['schemas']['DataSourceFormat'];
       /** @description The array of __ColumnInfo__ definitions of the table's columns. */
       columns: components['schemas']['ColumnInfo'][];
-      /** @description Storage root URL for external table */
+      /**
+       * @description Storage root URL for external table. It can be at most 2048 characters, or the request fails with
+       *     INVALID_ARGUMENT. See Storage location limits in the server configuration docs for the cloud
+       *     storage limits that also apply.
+       */
       storage_location?: string;
       /** @description User-provided free-form text description. */
       comment?: string;
@@ -1151,6 +1192,11 @@ export interface components {
        * @description Storage root URL for managed storage location of schema. If not set, managed securables
        *     under this schema will try to use the storage_location of the parent catalog instead.
        *     Example: s3://bucket/ucroot
+       *     The server stores managed tables and volumes under
+       *     {storage_root}/__unitystorage/schemas/{schema_id}, and those locations must fit in 2048 bytes
+       *     in UTF-8. So the normalized root can be at most 1943 bytes in UTF-8 (1943 ASCII characters),
+       *     or the request fails with INVALID_ARGUMENT. See Storage location limits in the server
+       *     configuration docs for the cloud storage limits that also apply.
        */
       storage_root?: string;
     };
@@ -1216,7 +1262,14 @@ export interface components {
       /** @description User-provided free-form text description. */
       comment?: string;
       properties?: components['schemas']['SecurablePropertiesMap'];
-      /** @description Storage root URL for managed storage location of catalog. Example: s3://bucket/ucroot */
+      /**
+       * @description Storage root URL for managed storage location of catalog. Example: s3://bucket/ucroot
+       *     The server stores managed tables and volumes under
+       *     {storage_root}/__unitystorage/catalogs/{catalog_id}, and those locations must fit in 2048 bytes
+       *     in UTF-8. So the normalized root can be at most 1942 bytes in UTF-8 (1942 ASCII characters),
+       *     or the request fails with INVALID_ARGUMENT. See Storage location limits in the server
+       *     configuration docs for the cloud storage limits that also apply.
+       */
       storage_root?: string;
     };
     UpdateCatalog: {
@@ -1645,7 +1698,10 @@ export interface components {
       catalog_name: string;
       /** @description Name of parent schema relative to its parent catalog. */
       schema_name: string;
-      /** @description URI indicating the location of the source model artifacts. */
+      /**
+       * @description URI indicating the location of the source model artifacts. It can be at most 2048 characters,
+       *     or the request fails with INVALID_ARGUMENT.
+       */
       source: string;
       /** @description The run id used by the ML package that generated the model. */
       run_id?: string;
@@ -1751,6 +1807,7 @@ export interface components {
       aws_iam_role?: components['schemas']['AwsIamRoleResponse'];
       s3_compatible_access_key?: components['schemas']['S3CompatibleAccessKeyResponse'];
       gcp_service_account_key?: components['schemas']['GcpServiceAccountKeyResponse'];
+      gcp_service_account?: components['schemas']['GcpServiceAccountResponse'];
       /** @description Comment associated with the credential. */
       comment?: string;
       /** @description Username of current owner of credential. */
@@ -1783,6 +1840,7 @@ export interface components {
       aws_iam_role?: components['schemas']['AwsIamRoleRequest'];
       s3_compatible_access_key?: components['schemas']['S3CompatibleAccessKeyRequest'];
       gcp_service_account_key?: components['schemas']['GcpServiceAccountKeyRequest'];
+      gcp_service_account?: components['schemas']['GcpServiceAccountRequest'];
       purpose: components['schemas']['CredentialPurpose'];
     };
     UpdateCredentialRequest: {
@@ -1792,6 +1850,7 @@ export interface components {
       owner?: string;
       aws_iam_role?: components['schemas']['AwsIamRoleRequest'];
       s3_compatible_access_key?: components['schemas']['S3CompatibleAccessKeyRequest'];
+      gcp_service_account?: components['schemas']['GcpServiceAccountRequest'];
       /** @description New name for the credential. */
       new_name?: string;
     };
@@ -1947,6 +2006,37 @@ export interface components {
       email: components['schemas']['GcpServiceAccountEmail'];
       private_key_id: components['schemas']['GcpPrivateKeyId'];
     };
+    /**
+     * @description A Google Cloud service account impersonated by the Unity Catalog server using its own
+     *     Google Cloud Application Default Credentials to vend short-lived, path-scoped access
+     *     tokens for Google Cloud Storage. Grant the server's Google Cloud principal
+     *     (`unity_catalog_service_account_email` when the server's credentials identify a service
+     *     account) `roles/iam.serviceAccountTokenCreator` on this
+     *     service account, and grant this service account `roles/storage.objectViewer` (read) or
+     *     `roles/storage.objectAdmin` (read/write) on the target GCS buckets. Each
+     *     `service_account_email` may be used by at most one `gcp_service_account` credential in the
+     *     metastore. Its external locations must be `gs://` paths. No private key is stored and
+     *     `server.credential-encryption-key` is not required.
+     */
+    GcpServiceAccountRequest: {
+      service_account_email: components['schemas']['GcpServiceAccountEmail'];
+    };
+    /**
+     * @description A Google Cloud service account impersonated by the Unity Catalog server using its own
+     *     Google Cloud Application Default Credentials to vend short-lived, path-scoped access
+     *     tokens for Google Cloud Storage.
+     */
+    GcpServiceAccountResponse: {
+      service_account_email: components['schemas']['GcpServiceAccountEmail'];
+      /**
+       * @description The service account email of the Unity Catalog server's Google Cloud Application
+       *     Default Credentials, when resolved during credential creation. Grant this service
+       *     account `roles/iam.serviceAccountTokenCreator` on `service_account_email`. Ordinary
+       *     reads and updates reuse the previously resolved value without calling cloud metadata
+       *     and return `null` when none has been resolved yet.
+       */
+      unity_catalog_service_account_email?: string;
+    };
     ListCredentialsResponse: {
       /** @description An array of credential information objects. */
       credentials?: components['schemas']['CredentialInfo'][];
@@ -1995,7 +2085,11 @@ export interface components {
     CreateExternalLocation: {
       /** @description Name of the external location. */
       name: string;
-      /** @description Path URL of the external location. */
+      /**
+       * @description Path URL of the external location. It can be at most 255 characters, or the request fails with
+       *     INVALID_ARGUMENT. See Storage location limits in the server configuration docs for the cloud
+       *     storage limits that also apply.
+       */
       url: string;
       /** @description Name of the storage credential used with this location. */
       credential_name: string;
@@ -2005,7 +2099,11 @@ export interface components {
       comment?: string;
     };
     UpdateExternalLocation: {
-      /** @description Path URL of the external location. */
+      /**
+       * @description Path URL of the external location. It can be at most 255 characters, or the request fails with
+       *     INVALID_ARGUMENT. See Storage location limits in the server configuration docs for the cloud
+       *     storage limits that also apply.
+       */
       url?: string;
       /** @description Name of the storage credential used with this location. Setting it on an external location whose credential was force-deleted repairs the location. */
       credential_name?: string;
@@ -2138,7 +2236,7 @@ export interface components {
       converted_delta_version: number;
       /**
        * @description The timestamp that Delta finished conversion to produce the Iceberg metadata location.
-       *     The string must represent a valid instant in UTC with ISO 8601 format.
+       *     The string must represent a valid instant in UTC with ISO 8601 format from year 1000 to 9999.
        *     Example: 2025-01-04T03:13:11.423Z
        */
       converted_delta_timestamp: string;

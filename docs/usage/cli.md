@@ -121,6 +121,39 @@ key and returns a short-lived access token limited to that path. The service acc
 `roles/storage.objectViewer` on the bucket to read, and `roles/storage.objectAdmin` to read and
 write.
 
+If the Unity Catalog server runs with Google Cloud Application Default Credentials (for example, on
+GKE with Workload Identity or on Compute Engine with an attached service account), you can create a
+keyless Credential that impersonates a Google Cloud service account instead of storing a private
+key:
+
+```sh
+bin/uc credential create \
+  --name <name> # (1) \
+  --gcp_service_account_email <service-account-email> # (2)
+```
+
+1. `name`: The name of the Credential.
+2. `gcp_service_account_email`: The email of the Google Cloud service account that holds access to
+   the target GCS buckets. Each email may be used by at most one `gcp_service_account` credential
+   in the metastore. No key is stored and `UC_SERVER_CREDENTIAL_ENCRYPTION_KEY` is not required.
+
+Create the Credential first. When the server's Application Default Credentials identify a service
+account (for example, GKE Workload Identity, a Compute Engine service account, or a service account
+key), the response returns `unity_catalog_service_account_email` under `GCP_SERVICE_ACCOUNT`. Grant
+that service account (or the server's Google Cloud principal when
+`unity_catalog_service_account_email` is `null`, such as user credentials or direct Workload
+Identity Federation) `roles/iam.serviceAccountTokenCreator` on `<service-account-email>`, and grant
+`<service-account-email>` `roles/storage.objectViewer` (read) or `roles/storage.objectAdmin`
+(read and write) on the GCS bucket. Ensure the IAM Service Account Credentials API
+(`iamcredentials.googleapis.com`) is enabled in the project, and on Compute Engine ensure the
+instance has the `cloud-platform` access scope. External locations using this
+credential must be `gs://` paths, and take precedence over the `gcs.*` server settings.
+
+Because Unity Catalog does not verify creator-level GCP entitlement to `<service-account-email>`,
+grant `CREATE_STORAGE_CREDENTIAL` and `MANAGE` only to trusted administrators, and on GCP grant
+`roles/iam.serviceAccountTokenCreator` to the server's service account only on target service
+accounts intended for Unity Catalog storage access.
+
 ### List Credentials
 
 Here's how to list Credentials contained in a Unity Catalog instance.
@@ -143,7 +176,10 @@ bin/uc credential get \
 
 1. `name`: The name of the credential.
 
-This should output the same content as [Create a credential](#create-a-credential)
+This should output the same content as [Create a credential](#create-a-credential). For a
+`gcp_service_account` credential, `unity_catalog_service_account_email` is `null` after a server
+restart or on another replica until a `gcp_service_account` credential is created in that server
+process.
 
 ## External Location Management CLI Usage
 
