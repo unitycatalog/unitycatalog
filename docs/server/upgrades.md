@@ -133,9 +133,16 @@ the address. See [Upgrading](auth.md#upgrading) for how to change the key; every
 stops working. With Helm, point `server.jwtKeypairSecret.name` at a new Secret with `create: false` (see
 [Token signing key](helm.md#token-signing-key)).
 
-The same holds for what the renamed account created and has not finished: a model version still
-pending and a staging table not yet committed record their creator by email, so after the rename
-only the account that kept the address can finalize or commit them. Finish them before the upgrade.
+The objects of the renamed account stay its own: in the same transaction as the rename, the command
+moves its old address to the new one in every `owner`, `created_by` and `updated_by` value that has
+it exactly, case included, so the account that keeps the address in another case gains none of them.
+That includes a staging table not yet committed, which only its creator can commit, and a model
+version still pending, which with authorization enabled only its creator can finalize. Before such a
+rename it shows the rows that move, a table for each table, and asks `Rename and move these rows?
+[y/N]`; any answer but `y` or `Y` changes nothing and goes back to picking a row (or `s` to skip
+the group). When two accounts have the
+very same address, the server never told them apart, so the values stay with the address while one
+of them still has it, and the command says so.
 
 ```
 $ bin/start-uc-server --fix-duplicates
