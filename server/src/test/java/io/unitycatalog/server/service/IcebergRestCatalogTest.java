@@ -214,7 +214,7 @@ public class IcebergRestCatalogTest extends BaseServerTest {
     resp = client.get("/v1/config?warehouse=noSuchCatalog").aggregate().join();
     assertThat(resp.status().code()).isEqualTo(404);
     assertThat(ErrorResponseParser.fromJson(resp.contentUtf8()).message())
-        .contains("noSuchCatalog");
+        .contains("nosuchcatalog");
   }
 
   @Test
@@ -1135,6 +1135,43 @@ public class IcebergRestCatalogTest extends BaseServerTest {
       location.append('/').append("d".repeat(segment));
     }
     return location.toString();
+  }
+
+  @Test
+  public void testMixedCaseNamesAreLowercased() throws Exception {
+    catalogOperations.createCatalog(new CreateCatalog().name("IceCat"));
+    assertThat(icebergClient.createNamespace("ICECAT", "NsMixed").namespace().level(0))
+        .isEqualTo("nsmixed");
+    Schema schema = new Schema(Types.NestedField.required(1, "MixedCol", Types.LongType.get()));
+    LoadTableResponse created =
+        icebergClient.createTable(
+            "ICECAT",
+            "NSMIXED",
+            CreateTableRequest.builder().withName("TblMixed").withSchema(schema).build());
+    assertThat(created.tableMetadata().schema().findField(1).name()).isEqualTo("MixedCol");
+    assertThat(
+            icebergClient
+                .loadTable("ICECAT", "NsMixed", "TBLMIXED")
+                .tableMetadata()
+                .schema()
+                .findField(1)
+                .name())
+        .isEqualTo("MixedCol");
+    assertThat(tableOperations.getTable("icecat.nsmixed.tblmixed").getName()).isEqualTo("tblmixed");
+
+    // Rename, commit and drop name the table in the URL, and rename in its body as well.
+    icebergClient.renameTable("ICECAT", "NsMixed", "TblMixed", "NSMIXED", "TblRenamed");
+    assertThat(tableOperations.getTable("icecat.nsmixed.tblrenamed").getName())
+        .isEqualTo("tblrenamed");
+    icebergClient.updateTable(
+        "ICECAT",
+        "NsMixed",
+        "TBLRENAMED",
+        new UpdateTableRequest(
+            List.of(), List.of(new MetadataUpdate.SetProperties(Map.of("key", "value")))));
+    assertThat(icebergClient.tableExists("ICECAT", "NSMIXED", "TblRenamed")).isTrue();
+    icebergClient.dropTable("ICECAT", "NsMixed", "TBLRENAMED");
+    assertThat(icebergClient.tableExists("icecat", "nsmixed", "tblrenamed")).isFalse();
   }
 
   @Test

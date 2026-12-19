@@ -161,6 +161,7 @@ final class DuplicateFixer {
         continue;
       }
       Row row = rows.get(picked - 1);
+      warnDependentViews(connection, key, row);
       NewValue value = newValue(connection, group.target(), row, pending);
       rows.set(picked - 1, new Row(row.id(), value.stored()));
       open.remove(Integer.valueOf(picked));
@@ -350,6 +351,99 @@ final class DuplicateFixer {
         failure.addSuppressed(restoreFailure);
       }
     }
+  }
+
+  /** How many dependent views a warning lists before it counts the rest. */
+  private static final int DEPENDENT_VIEWS = 20;
+
+  /**
+   * Before a row of a table, view, function, schema or catalog is renamed, lists the views whose
+   * recorded dependencies name it by its current name. A view is stored as its SQL text, which
+   * names objects, so after the upgrade those names mean the object that keeps the name; the fixer
+   * can't rewrite SQL, so it tells the operator to recreate the views. A schema or catalog match
+   * also covers views that named objects in it without qualifying them, since dependencies are
+   * recorded with their full names (the Spark connector qualifies a view's names with the catalog
+   * and schema it was created in). It only prints: the operator answers the same questions.
+   */
+  private void warnDependentViews(Connection connection, Key key, Row row) throws SQLException {
+    String names;
+    String match;
+    switch (key.table()) {
+      case "uc_tables", "uc_functions" -> {
+        names =
+            "SELECT c.name, s.name, t.name FROM %s t JOIN uc_schemas s ON s.id = t.schema_id"
+                    .formatted(key.table())
+                + " JOIN uc_catalogs c ON c.id = s.catalog_id WHERE t.id = ?";
+        match =
+            "d.dependency_catalog = ? AND d.dependency_schema = ? AND d.dependency_name = ?"
+                + " AND d.dependency_type = '"
+                + (key.table().equals("uc_tables") ? "TABLE" : "FUNCTION")
+                + "'";
+      }
+      case "uc_schemas" -> {
+        names =
+            "SELECT c.name, s.name FROM uc_schemas s JOIN uc_catalogs c ON c.id = s.catalog_id"
+                + " WHERE s.id = ?";
+        match = "d.dependency_catalog = ? AND d.dependency_schema = ?";
+      }
+      case "uc_catalogs" -> {
+        names = "SELECT c.name FROM uc_catalogs c WHERE c.id = ?";
+        match = "d.dependency_catalog = ?";
+      }
+      default -> {
+        return;
+      }
+    }
+    List<String> current = new ArrayList<>();
+    try (PreparedStatement read = connection.prepareStatement(names)) {
+      UniqueKeys.bindId(read, 1, row.id());
+      try (ResultSet rs = read.executeQuery()) {
+        if (!rs.next()) {
+          return;
+        }
+        for (int c = 1; c <= rs.getMetaData().getColumnCount(); c++) {
+          current.add(rs.getString(c));
+        }
+      }
+    }
+    List<String> views = new ArrayList<>();
+    try (PreparedStatement select =
+        connection.prepareStatement(
+            "SELECT DISTINCT c.name, s.name, v.name FROM uc_dependencies d"
+                + " JOIN uc_tables v ON v.id = d.dependent_id"
+                + " JOIN uc_schemas s ON s.id = v.schema_id"
+                + " JOIN uc_catalogs c ON c.id = s.catalog_id WHERE "
+                + match
+                + " ORDER BY c.name, s.name, v.name")) {
+      for (int i = 0; i < current.size(); i++) {
+        select.setString(i + 1, current.get(i));
+      }
+      try (ResultSet rs = select.executeQuery()) {
+        while (rs.next()) {
+          views.add(rs.getString(1) + "." + rs.getString(2) + "." + rs.getString(3));
+        }
+      }
+    }
+    if (views.isEmpty()) {
+      return;
+    }
+    List<List<String>> cells = new ArrayList<>();
+    for (String view : views.subList(0, Math.min(views.size(), DEPENDENT_VIEWS))) {
+      cells.add(List.of(view));
+    }
+    if (views.size() > DEPENDENT_VIEWS) {
+      cells.add(List.of("... and " + (views.size() - DEPENDENT_VIEWS) + " more"));
+    }
+    out.println();
+    out.println(
+        "  "
+            + style.bullet()
+            + " These views name "
+            + String.join(".", current)
+            + ". After the upgrade that name means the row that keeps it, so recreate them with the"
+            + " new name:");
+    out.print(style.table(List.of("view"), cells, List.of()));
+    out.println();
   }
 
   /** Puts back the session's SQL mode, where {@code update} changed it, and its auto-commit. */

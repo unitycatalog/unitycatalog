@@ -427,6 +427,17 @@ public abstract class BaseViewCRUDTest extends BaseTableCRUDTestEnv {
     tableOperations.deleteTable(VIEW_FULL_NAME);
   }
 
+  @Test
+  public void testViewDependenciesAreLowercased() throws Exception {
+    createSourceTable();
+    TableInfo created =
+        tableOperations.createTable(
+            validViewRequest()
+                .viewDependencies(makeDependencyList(SOURCE_TABLE_FULL_NAME.toUpperCase())));
+    assertThat(created.getViewDependencies().getDependencies().get(0).getTable().getTableFullName())
+        .isEqualTo(SOURCE_TABLE_FULL_NAME);
+  }
+
   /**
    * Hibernate maps an unannotated String as varchar(255). View properties (user TBLPROPERTIES,
    * Spark view.sqlConfig.*) can exceed that; create/get must round-trip a longer value.

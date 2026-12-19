@@ -304,6 +304,45 @@ public class OpenSharingEmbeddedTest extends BaseAuthCRUDTest {
     assertThat(grantedTo(admin, adminPermissions)).containsExactly("acme");
   }
 
+  /**
+   * A table is in a share once, whatever the case of the name that added or removes it: the names
+   * of Unity Catalog's objects are lower-case, so the share stores the name lower-cased.
+   */
+  @Test
+  public void sharedTableIsStoredAndFoundByItsLowerCaseName() {
+    expect(201, admin, HttpMethod.POST, PROVIDER + "/shares", share("case_share"));
+    String path = PROVIDER + "/shares/case_share";
+    // Admin adds the table by a mixed-case name.
+    expect(200, admin, HttpMethod.PATCH, path, addOrders("Main.Sales.Orders", "sales.orders"));
+    // The share stores the lower-case name.
+    JsonNode objects =
+        expect(200, admin, HttpMethod.GET, path + "?include_shared_data=true", null)
+            .path("objects");
+    assertThat(objects).hasSize(1);
+    assertThat(objects.get(0).path("name").asText()).isEqualTo("main.sales.orders");
+    // Adding it again by the lower-case name is refused: it is already in the share.
+    JsonNode again =
+        expect(409, admin, HttpMethod.PATCH, path, addOrders("main.sales.orders", "sales.again"));
+    assertThat(again.path("errorCode").asText()).isEqualTo("RESOURCE_ALREADY_EXISTS");
+    // It is removed by any case of its name.
+    expect(
+        200,
+        admin,
+        HttpMethod.PATCH,
+        path,
+        "{\"updates\": [{\"action\": \"REMOVE\", \"dataObject\": {\"name\": \"MAIN.sales.ORDERS\","
+            + " \"type\": \"TABLE\"}}]}");
+    assertThat(
+            expect(200, admin, HttpMethod.GET, path + "?include_shared_data=true", null)
+                .path("objects"))
+        .isEmpty();
+  }
+
+  private static String addOrders(String name, String sharedAs) {
+    return "{\"updates\": [{\"action\": \"ADD\", \"dataObject\": {\"name\": \"%s\",".formatted(name)
+        + " \"type\": \"TABLE\", \"sharedAs\": \"%s\"}}]}".formatted(sharedAs);
+  }
+
   /** A body the provider API can't read gets OpenSharing's own 400, without the body's text. */
   @Test
   public void unreadableBodiesGetOpenSharingsMalformedRequest() {

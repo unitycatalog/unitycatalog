@@ -1034,7 +1034,7 @@ public class ExternalLocationUtilsTest {
       session.persist(
           ExternalLocationDAO.builder()
               .id(UUID.randomUUID())
-              .name("location")
+              .name("location_" + url.length())
               .url(url)
               .credentialId(createCredential())
               .build());

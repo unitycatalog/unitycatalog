@@ -8,6 +8,7 @@ import jakarta.persistence.Entity;
 import jakarta.persistence.OneToMany;
 import jakarta.persistence.OrderBy;
 import jakarta.persistence.Table;
+import jakarta.persistence.UniqueConstraint;
 import java.util.List;
 import java.util.UUID;
 import lombok.AllArgsConstructor;
@@ -22,7 +23,13 @@ import org.hibernate.annotations.SQLRestriction;
 // Hibernate annotations
 @Entity
 @DynamicUpdate
-@Table(name = "uc_functions")
+@Table(
+    name = "uc_functions",
+    uniqueConstraints = {
+      @UniqueConstraint(
+          name = "uc_functions_schema_id_name_key",
+          columnNames = {"schema_id", "name"})
+    })
 // Lombok annotations
 @Getter
 @Setter

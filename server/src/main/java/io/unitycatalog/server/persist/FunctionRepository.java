@@ -22,6 +22,7 @@ import io.unitycatalog.server.persist.dao.PropertyDAO;
 import io.unitycatalog.server.persist.dao.SchemaInfoDAO;
 import io.unitycatalog.server.persist.utils.PagedListingHelper;
 import io.unitycatalog.server.persist.utils.TransactionManager;
+import io.unitycatalog.server.persist.utils.UniqueViolations;
 import io.unitycatalog.server.utils.Constants;
 import io.unitycatalog.server.utils.IdentityUtils;
 import io.unitycatalog.server.utils.JsonUtils;
@@ -148,8 +149,15 @@ public class FunctionRepository {
               .getOwnershipRepository()
               .initializeOwner(session, dao.getId(), callerId, schemaInfo.getId());
           // Write the function and its parameters first, so only property rows reach
-          // flushProperties and its mapping of database errors to property errors.
-          session.flush();
+          // flushProperties and its mapping of database errors to property errors. A lost race
+          // to the function's unique name is a conflict.
+          UniqueViolations.flushOrAlreadyExists(
+              session,
+              Map.of(
+                  "uc_functions_schema_id_name_key",
+                  new UniqueViolations.Conflict(
+                      ErrorCode.RESOURCE_ALREADY_EXISTS,
+                      "Function already exists: " + createFunction.getName())));
           PropertyDAO.from(properties, dao.getId(), Constants.FUNCTION).forEach(session::persist);
           flushProperties(session);
           return functionInfo;

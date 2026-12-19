@@ -410,6 +410,15 @@ lazy val server = (project in file("server"))
     javaOnlyReleaseSettings,
     javafmtCheckSettings(),
     javaCheckstyleSettings("dev/checkstyle-config.xml"),
+    // The server reads the name markers of the API specs at startup.
+    Compile / resourceGenerators += Def.task {
+      val target = (Compile / resourceManaged).value / "api"
+      Seq("all.yaml", "delta.yaml").map { spec =>
+        val copy = target / spec
+        IO.copyFile(baseDirectory.value.getParentFile / "api" / spec, copy)
+        copy
+      }
+    }.taskValue,
     Compile / compile / javacOptions ++= Seq(
       "-processor",
       "lombok.launch.AnnotationProcessorHider$AnnotationProcessor"

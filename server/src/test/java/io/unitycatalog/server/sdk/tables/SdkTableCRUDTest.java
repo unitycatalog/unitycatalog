@@ -39,6 +39,7 @@ import io.unitycatalog.server.persist.dao.VolumeInfoDAO;
 import io.unitycatalog.server.sdk.catalog.SdkCatalogOperations;
 import io.unitycatalog.server.sdk.schema.SdkSchemaOperations;
 import io.unitycatalog.server.service.delta.DeltaConsts.TableProperties;
+import io.unitycatalog.server.testdatabase.TestDatabase;
 import io.unitycatalog.server.utils.TestUtils;
 import java.nio.file.Files;
 import java.util.List;
@@ -837,5 +838,50 @@ public class SdkTableCRUDTest extends BaseTableCRUDTest {
         ErrorCode.TABLE_NOT_FOUND,
         "Table not found");
     assertThat(tableOperations.getTable(deltaName)).isEqualTo(before);
+  }
+
+  @Test
+  public void testLosingARaceToTheSameNameIsAlreadyExists() throws Exception {
+    assertLosesNameRace(
+        TableInfoDAO.class,
+        session ->
+            session.persist(
+                TableInfoDAO.builder()
+                    .id(UUID.randomUUID())
+                    .name("raced")
+                    .schemaId(UUID.fromString(schemaId))
+                    .build()),
+        () ->
+            createTestingTable(
+                "raced",
+                TableType.EXTERNAL,
+                Optional.of(Files.createTempDirectory(testDirectoryRoot, "raced").toString()),
+                tableOperations),
+        ErrorCode.TABLE_ALREADY_EXISTS);
+    String prefix = TestUtils.CATALOG_NAME + "." + TestUtils.SCHEMA_NAME + ".";
+    TableInfo first =
+        createTestingTable(
+            "race_first",
+            TableType.EXTERNAL,
+            Optional.of(Files.createTempDirectory(testDirectoryRoot, "race_first").toString()),
+            tableOperations);
+    createTestingTable(
+        "race_second",
+        TableType.EXTERNAL,
+        Optional.of(Files.createTempDirectory(testDirectoryRoot, "race_second").toString()),
+        tableOperations);
+    assertLosesNameRace(
+        TableInfoDAO.class,
+        session ->
+            TestDatabase.setColumn(
+                session,
+                TableInfoDAO.class,
+                UUID.fromString(first.getTableId()),
+                "name",
+                "race_renamed"),
+        () ->
+            localTablesApi.updateTable(
+                prefix + "race_second", new UpdateTable().newName("race_renamed")),
+        ErrorCode.TABLE_ALREADY_EXISTS);
   }
 }
