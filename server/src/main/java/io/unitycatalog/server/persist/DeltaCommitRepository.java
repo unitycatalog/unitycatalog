@@ -18,13 +18,10 @@ import io.unitycatalog.server.model.TableType;
 import io.unitycatalog.server.persist.dao.ColumnInfoDAO;
 import io.unitycatalog.server.persist.dao.DeltaCommitDAO;
 import io.unitycatalog.server.persist.dao.PropertyDAO;
-import io.unitycatalog.server.persist.dao.StagingTableDAO;
 import io.unitycatalog.server.persist.dao.TableInfoDAO;
 import io.unitycatalog.server.persist.utils.FileOperations;
 import io.unitycatalog.server.persist.utils.RepositoryUtils;
 import io.unitycatalog.server.persist.utils.TransactionManager;
-import io.unitycatalog.server.service.delta.DeltaConsts.TableFeature;
-import io.unitycatalog.server.service.delta.DeltaPropertyMapper;
 import io.unitycatalog.server.service.delta.DeltaUniformUtils;
 import io.unitycatalog.server.service.delta.UcManagedDeltaContract;
 import io.unitycatalog.server.utils.ColumnUtils;
@@ -551,15 +548,10 @@ public class DeltaCommitRepository {
    * Handles an onboarding commit, which is the very first commit sent to Unity Catalog for a table.
    *
    * <p>An onboarding commit must include commit information (version, timestamp, file details) but
-   * does not perform backfilling since there are no prior Unity Catalog-managed versions. This may
-   * be the first commit since table creation, or the table may have had previous filesystem-only
-   * commits. After this commit, Unity Catalog becomes the commit coordinator for the table.
-   *
-   * <p>A table created catalog-managed through {@code createTable} keeps the staging-table row it
-   * was created from (same id) and was registered at version 0, so its first commit must be version
-   * 1. Any other table may have filesystem-only commits before this one: one registered over
-   * existing storage, which has no such row, or one created without {@code catalogManaged}, whose
-   * writers commit to storage until it is onboarded.
+   * does not perform backfilling since there are no prior Unity Catalog-managed versions. A managed
+   * Delta table carries the {@code catalogManaged} feature, so engines commit through the catalog
+   * from version 0 on, and its first catalog commit must be version 1. After this commit, Unity
+   * Catalog is the commit coordinator for the table.
    *
    * <p>The method saves the commit and optionally updates table metadata if provided.
    *
@@ -567,8 +559,7 @@ public class DeltaCommitRepository {
    * @param tableId the unique identifier of the table being committed to
    * @param tableInfoDAO the table information data access object
    * @param commit the commit request containing version info and optional metadata
-   * @throws BaseException if the commit info is null, or the table was created catalog-managed and
-   *     the commit is not version 1
+   * @throws BaseException if the commit info is null, or the commit is not version 1
    */
   private static void handleOnboardingCommit(
       Session session,
@@ -581,27 +572,11 @@ public class DeltaCommitRepository {
         commitInfo != null,
         "Field can not be null: %s in onboarding commit",
         DeltaCommit.JSON_PROPERTY_COMMIT_INFO);
-    if (commitInfo.getVersion() != 1L && wasCreatedCatalogManaged(session, tableId)) {
+    if (commitInfo.getVersion() != 1L) {
       throw notNextVersionException(/* lastCommitVersion= */ 0L, commitInfo.getVersion());
     }
     saveCommit(session, tableId, commitInfo);
     updateTableFromCommit(session, tableId, tableInfoDAO, commit, uniformFields);
-  }
-
-  /**
-   * Whether the table was created catalog-managed through {@code createTable}: it keeps its staging
-   * table row and its stored properties, which the onboarding commit has not changed yet, carry the
-   * {@code catalogManaged} feature.
-   */
-  private static boolean wasCreatedCatalogManaged(Session session, UUID tableId) {
-    if (session.get(StagingTableDAO.class, tableId) == null) {
-      return false;
-    }
-    Map<String, String> properties =
-        PropertyRepository.findProperties(session, tableId, Constants.TABLE).stream()
-            .collect(Collectors.toMap(PropertyDAO::getKey, PropertyDAO::getValue));
-    return DeltaPropertyMapper.extractFeaturesFromProperties(properties)
-        .contains(TableFeature.CATALOG_MANAGED.specName());
   }
 
   /**
