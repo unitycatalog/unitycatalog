@@ -47,7 +47,7 @@ public class UserAgentTest {
     ArgumentCaptor<String> headerNameCaptor = ArgumentCaptor.forClass(String.class);
     ArgumentCaptor<String> headerValueCaptor = ArgumentCaptor.forClass(String.class);
     verify(mockRequestBuilder, atLeastOnce())
-        .header(headerNameCaptor.capture(), headerValueCaptor.capture());
+        .setHeader(headerNameCaptor.capture(), headerValueCaptor.capture());
 
     assertThat(headerNameCaptor.getAllValues()).contains("User-Agent");
     int userAgentIndex = headerNameCaptor.getAllValues().indexOf("User-Agent");
