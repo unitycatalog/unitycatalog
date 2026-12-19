@@ -1140,7 +1140,7 @@ public class SdkDeltaCommitsCRUDTest extends BaseTableCRUDTestEnv {
 
   @Test
   public void testCommitWithMetadata() throws ApiException {
-    // Synthetic properties the server derived at create, which older clients do not send.
+    // Stored properties, synthetic ones included, that the first commit does not send.
     Map<String, String> synthetic =
         Map.of(
             "delta.feature.catalogManaged",
@@ -1160,7 +1160,8 @@ public class SdkDeltaCommitsCRUDTest extends BaseTableCRUDTestEnv {
       tx.commit();
     }
 
-    // Commit with metadata properties. Synthetic keys it sends are stored, except the stamps.
+    // Commit with metadata properties. They replace every stored property; the server sets the
+    // stamps.
     Map<String, String> properties1 = new HashMap<>();
     properties1.put(TableProperties.UC_TABLE_ID, tableInfo.getTableId());
     properties1.put("customProperty", "customValue");
@@ -1182,9 +1183,7 @@ public class SdkDeltaCommitsCRUDTest extends BaseTableCRUDTestEnv {
     assertNotNull(updatedTable1.getProperties());
     assertEquals(
         tableInfo.getTableId(), updatedTable1.getProperties().get(TableProperties.UC_TABLE_ID));
-    Map<String, String> expected1 = new HashMap<>(synthetic);
-    expected1.putAll(properties1);
-    assertEquals(stampedAt(expected1, 1L), updatedTable1.getProperties());
+    assertEquals(stampedAt(properties1, 1L), updatedTable1.getProperties());
 
     // Commit again with only a description change
     commit =
@@ -1260,11 +1259,7 @@ public class SdkDeltaCommitsCRUDTest extends BaseTableCRUDTestEnv {
     TableInfo updatedTable4 = tableOperations.getTable(TestUtils.TABLE_FULL_NAME);
     assertEquals("Complete metadata test table", updatedTable4.getComment());
     assertNotNull(updatedTable4.getProperties());
-    // The synthetic keys it did not send are kept; the other keys are replaced.
-    Map<String, String> expected4 = new HashMap<>(updatedTable3.getProperties());
-    expected4.remove("customProperty");
-    expected4.putAll(properties2);
-    assertEquals(stampedAt(expected4, 4L), updatedTable4.getProperties());
+    assertEquals(stampedAt(properties2, 4L), updatedTable4.getProperties());
     assertNotNull(updatedTable4.getColumns());
     assertEquals(1, updatedTable4.getColumns().size());
     assertEquals("test_column_new", updatedTable4.getColumns().get(0).getName());

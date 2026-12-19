@@ -1325,10 +1325,7 @@ public class DeltaCommitRepository {
    *
    * <ul>
    *   <li>Properties: Replaces all existing properties with new ones, and clears the UniForm
-   *       metadata when the new properties no longer enable UniForm-Iceberg. A stored synthetic key
-   *       (see {@link UcManagedDeltaContract#isSyntheticPropertyKey}) that the client does not send
-   *       is kept, since older clients send only the Delta configuration. A key the client sends is
-   *       stored, except the two stamps below, which the server sets
+   *       metadata when the new properties no longer enable UniForm-Iceberg
    *   <li>Schema: Replaces all existing columns with new ones
    *   <li>Description: Updates the table comment
    * </ul>
@@ -1351,20 +1348,8 @@ public class DeltaCommitRepository {
       DeltaCommitInfo commitInfo) {
     MutablePropertyMap properties = MutablePropertyMap.load(session, tableId);
     if (metadata.getProperties() != null) {
-      properties.removeAll(
-          properties.asMap().keySet().stream()
-              .filter(key -> !UcManagedDeltaContract.isSyntheticPropertyKey(key))
-              .toList());
-      metadata
-          .getProperties()
-          .getProperties()
-          .forEach(
-              (key, value) -> {
-                if (!key.equals(TableProperties.LAST_UPDATE_VERSION)
-                    && !key.equals(TableProperties.LAST_COMMIT_TIMESTAMP)) {
-                  properties.put(key, value);
-                }
-              });
+      properties.removeAll(List.copyOf(properties.asMap().keySet()));
+      properties.putAll(metadata.getProperties().getProperties());
       DeltaUniformUtils.clearUnlessIcebergEnabled(tableInfoDAO, properties.asMap());
     }
     properties.put(TableProperties.LAST_UPDATE_VERSION, String.valueOf(commitInfo.getVersion()));
