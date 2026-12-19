@@ -273,6 +273,7 @@ public class DeltaKernelUtilsTest {
     StructType schema =
         new StructType()
             .add("id", IntegerType.INTEGER)
+            .add("num", IntegerType.INTEGER)
             .add("arr", arrayType)
             .add("m", mapType)
             .add("s", structType)
@@ -281,6 +282,7 @@ public class DeltaKernelUtilsTest {
     Optional<boolean[]> secondIsNull = Optional.of(new boolean[] {false, true});
     ColumnVector[] vectors = {
       intVector(1, 2),
+      new DefaultIntVector(IntegerType.INTEGER, 2, secondIsNull, new int[] {10, 0}),
       new DefaultArrayVector(2, arrayType, secondIsNull, new int[] {0, 1, 1}, stringVector("a")),
       new DefaultMapVector(
           2, mapType, secondIsNull, new int[] {0, 1, 1}, stringVector("k"), intVector(3)),
@@ -294,9 +296,9 @@ public class DeltaKernelUtilsTest {
             new TableInfo().storageLocation(tablePath), null, 100, null, null);
     assertThat(rendered)
         .containsPattern(
-            "1\\s*\\W\\s*\\[\"a\"]\\s*\\W\\s*\\{\"k\" -> 3}\\s*\\W\\s*\\{\"x\":"
+            "1\\s*\\W\\s*10\\s*\\W\\s*\\[\"a\"]\\s*\\W\\s*\\{\"k\" -> 3}\\s*\\W\\s*\\{\"x\":"
                 + " 4}\\s*\\W\\s*5\\s*\\W");
-    assertThat(rendered).containsPattern("2\\s*\\W(\\s*null\\s*\\W){4}");
+    assertThat(rendered).containsPattern("2\\s*\\W(\\s*null\\s*\\W){5}");
   }
 
   private static ColumnVector intVector(int... values) {
