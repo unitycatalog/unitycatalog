@@ -1127,6 +1127,37 @@ public class SdkDeltaCommitsCRUDTest extends BaseTableCRUDTestEnv {
     }
   }
 
+  /**
+   * A commit whose metadata carries a property the database cannot store is a 400. The commit is
+   * not recorded and the table keeps the properties it had. The null-value case is covered on the
+   * UC REST paths.
+   */
+  @Test
+  public void testCommitRejectsUnstorableProperties() throws ApiException {
+    String tableId = tableInfo.getTableId();
+    DeltaCommit commit1 = createCommitObject(tableId, 1L, tableInfo.getStorageLocation());
+    commit1.getMetadata().setProperties(constructProperties(tableId, false, Map.of("kept", "v")));
+    deltaCommitsApi.commit(commit1);
+    Map<String, String> before =
+        tableOperations.getTable(TestUtils.TABLE_FULL_NAME).getProperties();
+    assertThat(before.get("kept")).isEqualTo("v");
+
+    for (TestUtils.UnstorableProperties unstorable : TestUtils.UNSTORABLE_PROPERTIES) {
+      Map<String, String> properties = unstorable.properties();
+      if (properties.containsValue(null)) {
+        continue;
+      }
+      properties.put("kept", "changed");
+      DeltaCommit commit2 = createCommitObject(tableId, 2L, tableInfo.getStorageLocation());
+      commit2.getMetadata().setProperties(constructProperties(tableId, false, properties));
+      assertApiException(
+          () -> deltaCommitsApi.commit(commit2), ErrorCode.INVALID_ARGUMENT, unstorable.message());
+      assertThat(tableOperations.getTable(TestUtils.TABLE_FULL_NAME).getProperties())
+          .isEqualTo(before);
+      assertThat(commitVersions(UUID.fromString(tableId))).isEqualTo(List.of(1L));
+    }
+  }
+
   @Test
   public void testPagination() throws ApiException {
     // Create 10 commits

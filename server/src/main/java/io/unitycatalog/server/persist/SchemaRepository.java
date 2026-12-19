@@ -292,9 +292,10 @@ public class SchemaRepository {
         sessionFactory,
         session -> {
           SchemaInfoDAO schemaInfoDAO = getSchemaDaoOrThrow(session, fullName);
+          List<PropertyDAO> stored =
+              PropertyRepository.findProperties(session, schemaInfoDAO.getId(), Constants.SCHEMA);
           Map<String, String> properties = new HashMap<>();
-          PropertyRepository.findProperties(session, schemaInfoDAO.getId(), Constants.SCHEMA)
-              .forEach(property -> properties.put(property.getKey(), property.getValue()));
+          stored.forEach(property -> properties.put(property.getKey(), property.getValue()));
 
           Set<String> removed = new LinkedHashSet<>();
           Set<String> missing = new LinkedHashSet<>();
@@ -308,11 +309,12 @@ public class SchemaRepository {
               });
           properties.putAll(updates);
 
-          PropertyRepository.findProperties(session, schemaInfoDAO.getId(), Constants.SCHEMA)
-              .forEach(session::remove);
+          // Only the properties this request sets are checked; the others are kept as stored.
+          List<PropertyDAO> replacement =
+              PropertyDAO.from(properties, stored, schemaInfoDAO.getId(), Constants.SCHEMA);
+          stored.forEach(session::remove);
           session.flush();
-          PropertyDAO.from(properties, schemaInfoDAO.getId(), Constants.SCHEMA)
-              .forEach(session::persist);
+          replacement.forEach(session::persist);
           schemaInfoDAO.setUpdatedAt(new Date());
           schemaInfoDAO.setUpdatedBy(callerId);
           session.merge(schemaInfoDAO);
@@ -363,11 +365,14 @@ public class SchemaRepository {
             schemaInfoDAO.setName(newName);
           }
           if (updateSchema.getProperties() != null && !updateSchema.getProperties().isEmpty()) {
-            PropertyRepository.findProperties(session, schemaInfoDAO.getId(), Constants.SCHEMA)
-                .forEach(session::remove);
+            List<PropertyDAO> stored =
+                PropertyRepository.findProperties(session, schemaInfoDAO.getId(), Constants.SCHEMA);
+            List<PropertyDAO> replacement =
+                PropertyDAO.from(
+                    updateSchema.getProperties(), stored, schemaInfoDAO.getId(), Constants.SCHEMA);
+            stored.forEach(session::remove);
             session.flush();
-            PropertyDAO.from(updateSchema.getProperties(), schemaInfoDAO.getId(), Constants.SCHEMA)
-                .forEach(session::persist);
+            replacement.forEach(session::persist);
           }
           schemaInfoDAO.setUpdatedAt(new Date());
           schemaInfoDAO.setUpdatedBy(callerId);

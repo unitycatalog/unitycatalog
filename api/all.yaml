@@ -1698,7 +1698,10 @@ components:
         default: false
   schemas:
     SecurablePropertiesMap:
-      description: A map of key-value properties attached to the securable.
+      description: >-
+        A map of key-value properties attached to the securable. A key has at most 255
+        characters, counting an emoji or another character outside the Basic Multilingual
+        Plane as two, and no key or value can contain the NUL character (U+0000).
       type: object
       additionalProperties:
         type: string
@@ -2353,10 +2356,7 @@ components:
           description: User-provided free-form text description.
           type: string
         properties:
-          description: A map of key-value properties attached to the securable.
-          type: object
-          additionalProperties:
-            type: string
+          $ref: '#/components/schemas/SecurablePropertiesMap'
         columns:
           description: The array of __ColumnInfo__ definitions of the table's columns.
           type: array
