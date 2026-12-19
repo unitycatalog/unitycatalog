@@ -58,9 +58,9 @@ jobs:
       - name: Check how numbers, strings and booleans render
         run: |
           # Helm reads a number in a values file as a float: a whole number renders as an integer, not as 1.8e+06.
-          # Other numbers, a string and a boolean render as they are.
+          # Other numbers, a string and a boolean render as they are, as does a number above 2^53, which has lost digits.
           values="$(mktemp)"
-          printf 'server:\n  config:\n    extraProperties:\n      x.int: 1800000\n      x.neg: -1800000\n      x.float: 2.5\n      x.frac: 1000000.5\n      x.string: abc\n      x.bool: true\n' >"$values"
+          printf 'server:\n  config:\n    extraProperties:\n      x.int: 1800000\n      x.neg: -1800000\n      x.float: 2.5\n      x.frac: 1000000.5\n      x.string: abc\n      x.bool: true\n      x.huge: 1000000000000000100\n' >"$values"
           out="$(helm template uc helm -f "$values" --show-only templates/server/configmap.yaml)"
           grep -qE '^ *x\.int=1800000$' <<<"$out"
           grep -qE '^ *x\.neg=-1800000$' <<<"$out"
@@ -68,6 +68,7 @@ jobs:
           grep -qE '^ *x\.frac=1\.0000005e\+06$' <<<"$out"
           grep -qE '^ *x\.string=abc$' <<<"$out"
           grep -qE '^ *x\.bool=true$' <<<"$out"
+          grep -qE '^ *x\.huge=1\.0000000000000001e\+18$' <<<"$out"
 
   helm-chart:
     name: Lint and install the Helm chart (${{ matrix.db }})
