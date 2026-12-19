@@ -334,4 +334,28 @@ public class SdkTemporaryModelVersionCredentialTest extends BaseCRUDTestWithMock
             generateTemporaryModelVersionCredential);
     EchoAwsStsClient.assertAwsCredential(temporaryCredentials);
   }
+
+  @Test
+  public void testInvalidRequestIsRejectedRaw() throws Exception {
+    // Version 5 is a ready cloud model version, so only the missing field fails the request.
+    // One method so the server starts once; a parameterized row would start its own.
+    createCommonResources(AWS_EXTERNAL_LOCATION_PATH + "/model");
+    String[][] invalidRequests = {
+      {"\"operation\":\"READ_MODEL_VERSION\"", "version is required."},
+      {"\"version\":null,\"operation\":\"READ_MODEL_VERSION\"", "version is required."},
+      {"\"version\":5", "operation is required."},
+      {"\"version\":5,\"operation\":null", "operation is required."},
+      {"\"version\":null,\"operation\":null", "version is required."}
+    };
+    for (String[] invalidRequest : invalidRequests) {
+      var response =
+          TestUtils.sendRawJsonPost(
+              serverConfig,
+              "/api/2.1/unity-catalog/temporary-model-version-credentials",
+              "{\"catalog_name\":\"%s\",\"schema_name\":\"%s\",\"model_name\":\"%s\",%s}"
+                  .formatted(CATALOG_NAME, SCHEMA_NAME, MODEL_NAME, invalidRequest[0]),
+              "application/json");
+      TestUtils.assertHttpApiException(response, ErrorCode.INVALID_ARGUMENT, invalidRequest[1]);
+    }
+  }
 }
