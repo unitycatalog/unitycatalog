@@ -1294,14 +1294,17 @@ public class IcebergRestCatalogTest extends BaseServerTest {
                 new MetadataUpdate.SetLocation(staged.location())));
 
     // A commit under another schema or name is rejected and leaves no table.
-    assertStagedCommitRejected(TestUtils.SCHEMA_NAME2, TestUtils.TABLE_NAME, commit, staged);
-    assertStagedCommitRejected(TestUtils.SCHEMA_NAME, "other_table", commit, staged);
+    assertStagedCommitRejected(
+        TestUtils.SCHEMA_NAME2, TestUtils.TABLE_NAME, commit, staged.location());
+    assertStagedCommitRejected(TestUtils.SCHEMA_NAME, "other_table", commit, staged.location());
 
     // A legacy staging row without a schema id is rejected the same way, not with a 500.
     StagingTableDAO stagingTable = getStagingTableByLocation(staged.location());
+    assertThat(stagingTable.getSchemaId()).isNotNull();
     setStagingTableSchemaId(stagingTable.getId(), null);
     try {
-      assertStagedCommitRejected(TestUtils.SCHEMA_NAME, TestUtils.TABLE_NAME, commit, staged);
+      assertStagedCommitRejected(
+          TestUtils.SCHEMA_NAME, TestUtils.TABLE_NAME, commit, staged.location());
     } finally {
       setStagingTableSchemaId(stagingTable.getId(), stagingTable.getSchemaId());
     }
@@ -2602,10 +2605,10 @@ public class IcebergRestCatalogTest extends BaseServerTest {
 
   /**
    * Asserts that committing the staged create as {@code schemaName.tableName} is rejected, and that
-   * it leaves no table and no committed staging row.
+   * it leaves no table and no committed staging row at {@code stagingLocation}.
    */
   private void assertStagedCommitRejected(
-      String schemaName, String tableName, UpdateTableRequest commit, TableMetadata staged) {
+      String schemaName, String tableName, UpdateTableRequest commit, String stagingLocation) {
     TestUtils.assertIcebergApiException(
         () -> icebergClient.updateTable(TestUtils.CATALOG_NAME, schemaName, tableName, commit),
         400,
@@ -2613,7 +2616,7 @@ public class IcebergRestCatalogTest extends BaseServerTest {
         "was created for a different catalog, schema or table name");
     TestUtils.assertIcebergApiException(
         () -> icebergClient.loadTable(TestUtils.CATALOG_NAME, schemaName, tableName), 404);
-    assertThat(getStagingTableByLocation(staged.location()).isStageCommitted()).isFalse();
+    assertThat(getStagingTableByLocation(stagingLocation).isStageCommitted()).isFalse();
   }
 
   private void setStagingTableSchemaId(UUID stagingTableId, UUID schemaId) {
