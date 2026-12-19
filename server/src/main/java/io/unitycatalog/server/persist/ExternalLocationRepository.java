@@ -340,6 +340,9 @@ public class ExternalLocationRepository {
 
   public ExternalLocationInfo updateExternalLocation(
       String name, UpdateExternalLocation updateExternalLocation, Runnable beforeCommit) {
+    if (updateExternalLocation.getNewName() != null) {
+      ValidationUtils.validateSqlObjectName(updateExternalLocation.getNewName());
+    }
     String callerId = IdentityUtils.findPrincipalEmailAddress();
 
     return TransactionManager.executeWithTransaction(
@@ -378,7 +381,6 @@ public class ExternalLocationRepository {
 
           // Update fields if provided
           if (ValidationUtils.isRename(name, updateExternalLocation.getNewName())) {
-            ValidationUtils.validateSqlObjectName(updateExternalLocation.getNewName());
             if (getExternalLocationDAO(session, updateExternalLocation.getNewName()) != null) {
               throw new BaseException(
                   ErrorCode.EXTERNAL_LOCATION_ALREADY_EXISTS,

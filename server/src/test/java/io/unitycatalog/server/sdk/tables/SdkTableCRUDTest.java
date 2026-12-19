@@ -831,7 +831,7 @@ public class SdkTableCRUDTest extends BaseTableCRUDTest {
     TestUtils.assertApiException(
         () -> localTablesApi.updateTable(deltaName, new UpdateTable().newName("bad.name")),
         ErrorCode.INVALID_ARGUMENT,
-        "Name cannot contain a period");
+        "Invalid name 'bad.name': a name can contain only");
     TestUtils.assertApiException(
         () -> localTablesApi.updateTable(prefix + "missing", new UpdateTable().newName("x")),
         ErrorCode.TABLE_NOT_FOUND,
