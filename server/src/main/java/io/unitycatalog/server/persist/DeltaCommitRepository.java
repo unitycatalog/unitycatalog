@@ -1,5 +1,6 @@
 package io.unitycatalog.server.persist;
 
+import static java.sql.Connection.TRANSACTION_READ_COMMITTED;
 import static java.sql.Connection.TRANSACTION_REPEATABLE_READ;
 
 import io.unitycatalog.server.exception.BaseException;
@@ -489,7 +490,11 @@ public class DeltaCommitRepository {
           return null;
         },
         "Error committing to table: " + commit.getTableId(),
-        /* readOnly= */ false);
+        /* readOnly= */ false,
+        // The commit log reads after the lock must see a commit that held it. On MySQL's default
+        // REPEATABLE READ they would read the snapshot taken before the lock, so a retry of an
+        // accepted commit would miss it.
+        Optional.of(TRANSACTION_READ_COMMITTED));
   }
 
   /**
@@ -1298,7 +1303,13 @@ public class DeltaCommitRepository {
   }
 
   /**
-   * Updates table with metadata and uniform information from a commit, then persists changes.
+   * Updates table with metadata and uniform information from a commit, then persists changes. Runs
+   * after a replay of an accepted commit has been settled, so the UniForm base converted version is
+   * only checked for a new commit.
+   *
+   * <p>Only a metadata change advances updated_at and updated_by. The Delta API derives the table's
+   * etag from updated_at, and a data-only commit must keep it, also on a UniForm table, where every
+   * commit carries new Iceberg metadata.
    *
    * @param session the Hibernate session for database operations
    * @param tableId the unique identifier of the table
@@ -1311,22 +1322,14 @@ public class DeltaCommitRepository {
       TableInfoDAO tableInfoDAO,
       DeltaCommit commit,
       Optional<DeltaUniformUtils.UniformIcebergFields> uniformFields) {
-    boolean hasUpdates = false;
-
+    DeltaUniformUtils.requireBaseConvertedDeltaVersionMatches(tableInfoDAO, uniformFields);
     if (commit.getMetadata() != null) {
       updateTableMetadata(session, tableId, tableInfoDAO, commit.getMetadata());
-      hasUpdates = true;
-    }
-
-    if (uniformFields.isPresent()) {
-      DeltaUniformUtils.applyToDao(tableInfoDAO, uniformFields);
-      hasUpdates = true;
-    }
-
-    if (hasUpdates) {
-      String callerId = IdentityUtils.findPrincipalEmailAddress();
-      tableInfoDAO.setUpdatedBy(callerId);
+      tableInfoDAO.setUpdatedBy(IdentityUtils.findPrincipalEmailAddress());
       tableInfoDAO.setUpdatedAt(new Date());
+    }
+    DeltaUniformUtils.applyToDao(tableInfoDAO, uniformFields);
+    if (commit.getMetadata() != null || uniformFields.isPresent()) {
       session.merge(tableInfoDAO);
     }
   }
@@ -1342,7 +1345,7 @@ public class DeltaCommitRepository {
    *   <li>Description: Updates the table comment
    * </ul>
    *
-   * <p>The table's updated_at and updated_by fields are also refreshed.
+   * <p>The caller, {@link #updateTableFromCommit}, refreshes the table's updated_at and updated_by.
    *
    * @param session the Hibernate session for database operations
    * @param tableId the unique identifier of the table
