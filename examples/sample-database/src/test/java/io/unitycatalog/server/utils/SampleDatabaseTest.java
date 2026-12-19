@@ -5,6 +5,7 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import io.unitycatalog.server.migrate.SchemaMigrator;
 import java.io.IOException;
+import java.io.InputStream;
 import java.io.OutputStream;
 import java.io.PrintStream;
 import java.io.UncheckedIOException;
@@ -52,7 +53,10 @@ public class SampleDatabaseTest {
             + "hibernate.hbm2ddl.auto=none\n");
     assertThat(
             SchemaMigrator.runCommand(
-                false, conf, new PrintStream(OutputStream.nullOutputStream())))
+                SchemaMigrator.Command.CHECK,
+                conf,
+                InputStream.nullInputStream(),
+                new PrintStream(OutputStream.nullOutputStream())))
         .isZero();
     String url = "jdbc:h2:file:" + file.resolveSibling("h2db").toAbsolutePath();
     try (Connection connection = DriverManager.getConnection(url, "", "")) {
@@ -181,7 +185,10 @@ public class SampleDatabaseTest {
     } finally {
       System.setOut(out);
     }
-    return exitCode[0] == -128 && !parser.isCheckSchema() && !parser.isUpgradeSchema();
+    return exitCode[0] == -128
+        && !parser.isCheckSchema()
+        && !parser.isUpgradeSchema()
+        && !parser.isFixDuplicates();
   }
 
   // Every spelling the option parser takes for a command line, started in a source checkout with
@@ -206,6 +213,8 @@ public class SampleDatabaseTest {
         "--che",
         "-c",
         "--upgrade-schema",
+        "--fix-duplicates",
+        "--fix",
         "-v",
         "--help",
         "-he",
@@ -313,6 +322,7 @@ public class SampleDatabaseTest {
             "null/obs-port",
             "null/check-schema",
             "null/upgrade-schema",
+            "null/fix-duplicates",
             "v/version",
             "h/help");
   }

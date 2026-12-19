@@ -31,6 +31,7 @@ import java.nio.charset.StandardCharsets;
 import java.security.KeyPairGenerator;
 import java.security.NoSuchAlgorithmException;
 import java.time.Clock;
+import java.time.Duration;
 import java.time.Instant;
 import java.time.InstantSource;
 import java.time.ZoneOffset;
@@ -612,9 +613,18 @@ public class TestUtils {
             + service
             + "\"} "
             + count;
-    String scrape = sendRawGet(observabilityConfig, "/metrics").body();
-    List<String> httpRequestMetrics =
-        scrape.lines().filter(line -> line.startsWith("http_server_requests_total")).toList();
+    // Armeria records a request's metric after the response is sent, so the scrape can run first.
+    long deadline = System.nanoTime() + Duration.ofSeconds(10).toNanos();
+    List<String> httpRequestMetrics;
+    do {
+      String scrape = sendRawGet(observabilityConfig, "/metrics").body();
+      httpRequestMetrics =
+          scrape.lines().filter(line -> line.startsWith("http_server_requests_total")).toList();
+      if (httpRequestMetrics.contains(expected)) {
+        return;
+      }
+      Thread.sleep(20);
+    } while (System.nanoTime() < deadline);
     assertThat(httpRequestMetrics).contains(expected);
   }
 
