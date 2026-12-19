@@ -1123,6 +1123,29 @@ public class IcebergRestCatalogTest extends BaseServerTest {
         BadRequestException.class,
         "Storage location is too long");
     assertThat(Paths.get(URI.create(tooLong))).doesNotExist();
+
+    UpdateTableRequest commit = stagedCreateCommit(schema, longest);
+    icebergClient.updateTable(
+        TestUtils.CATALOG_NAME, TestUtils.SCHEMA_NAME, TestUtils.TABLE_NAME, commit);
+    // A replayed commit reports the name conflict before the location check, which the table's
+    // own location would otherwise fail.
+    assertErrorType(
+        () ->
+            icebergClient.updateTable(
+                TestUtils.CATALOG_NAME, TestUtils.SCHEMA_NAME, TestUtils.TABLE_NAME, commit),
+        409,
+        CommitFailedException.class);
+    // Another table at the same location is still rejected.
+    TestUtils.assertIcebergApiException(
+        () ->
+            icebergClient.updateTable(
+                TestUtils.CATALOG_NAME,
+                TestUtils.SCHEMA_NAME,
+                "other",
+                stagedCreateCommit(schema, longest)),
+        400,
+        BadRequestException.class,
+        "overlaps");
   }
 
   /** A location under {@code base} that has {@code length} characters, in short path segments. */
@@ -1369,34 +1392,6 @@ public class IcebergRestCatalogTest extends BaseServerTest {
             new MetadataUpdate.AddSortOrder(SortOrder.unsorted()),
             new MetadataUpdate.SetDefaultSortOrder(-1),
             new MetadataUpdate.SetLocation(location)));
-  }
-
-  @Test
-  public void testReplayedExternalStagedCreateCommitIsAConflict() throws Exception {
-    createCatalogAndNamespace();
-    Schema schema = new Schema(Types.NestedField.required(1, "id", Types.LongType.get()));
-    String location = NormalizedURL.from(testDirectoryRoot.resolve("t").toUri()).toString();
-    UpdateTableRequest commit = stagedCreateCommit(schema, location);
-    icebergClient.updateTable(
-        TestUtils.CATALOG_NAME, TestUtils.SCHEMA_NAME, TestUtils.TABLE_NAME, commit);
-
-    // The name conflict is reported before the location check, which the table's own location
-    // would otherwise fail.
-    assertErrorType(
-        () ->
-            icebergClient.updateTable(
-                TestUtils.CATALOG_NAME, TestUtils.SCHEMA_NAME, TestUtils.TABLE_NAME, commit),
-        409,
-        CommitFailedException.class);
-    // Another table at the same location is still rejected.
-    Executable other =
-        () ->
-            icebergClient.updateTable(
-                TestUtils.CATALOG_NAME,
-                TestUtils.SCHEMA_NAME,
-                "other",
-                stagedCreateCommit(schema, location));
-    TestUtils.assertIcebergApiException(other, 400, BadRequestException.class, "overlaps");
   }
 
   @Test
