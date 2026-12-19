@@ -1,6 +1,7 @@
 package io.unitycatalog.server.sdk.delta;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.junit.jupiter.api.Assertions.assertAll;
 
 import com.linecorp.armeria.client.WebClient;
 import com.linecorp.armeria.common.AggregatedHttpResponse;
@@ -66,6 +67,7 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Date;
 import java.util.HashMap;
 import java.util.List;
@@ -108,6 +110,40 @@ public class SdkUpdateTableTest extends DeltaBaseTableCRUDTestEnv {
   protected TableOperations createTableOperations(ServerConfig serverConfig) {
     // Needed by the non-Delta guard test to plant a parquet EXTERNAL row.
     return new SdkTableOperations(TestUtils.createApiClient(serverConfig));
+  }
+
+  @Test
+  public void testRejectNullProtocolFeatures() throws Exception {
+    for (Handle h :
+        List.of(
+            createDeltaManaged("bad_features", Map.of()),
+            createDeltaExternal("bad_features_ext"))) {
+      var before =
+          deltaTablesApi
+              .loadTable(TestUtils.CATALOG_NAME, TestUtils.SCHEMA_NAME, h.name())
+              .getMetadata();
+      List<String> features = Arrays.asList(TableFeature.DELETION_VECTORS.specName(), null);
+      assertAll(
+          () ->
+              assertInvalidFeature(
+                  h, managedProtocol().readerFeatures(features), "reader-features"),
+          () ->
+              assertInvalidFeature(
+                  h, managedProtocol().writerFeatures(features), "writer-features"));
+      var after =
+          deltaTablesApi
+              .loadTable(TestUtils.CATALOG_NAME, TestUtils.SCHEMA_NAME, h.name())
+              .getMetadata();
+      assertThat(after.getProperties()).isEqualTo(before.getProperties());
+      assertThat(after.getEtag()).isEqualTo(h.etag());
+    }
+  }
+
+  private void assertInvalidFeature(Handle h, DeltaProtocol protocol, String field) {
+    TestUtils.assertDeltaApiException(
+        () -> updateTable(h, new DeltaSetProtocolUpdate().protocol(protocol)),
+        DeltaErrorType.INVALID_PARAMETER_VALUE_EXCEPTION,
+        "protocol." + field + " must not contain null.");
   }
 
   @Test
