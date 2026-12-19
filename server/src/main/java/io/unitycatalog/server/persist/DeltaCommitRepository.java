@@ -23,6 +23,7 @@ import io.unitycatalog.server.persist.dao.TableInfoDAO;
 import io.unitycatalog.server.persist.utils.FileOperations;
 import io.unitycatalog.server.persist.utils.RepositoryUtils;
 import io.unitycatalog.server.persist.utils.TransactionManager;
+import io.unitycatalog.server.service.delta.DeltaConsts.TableProperties;
 import io.unitycatalog.server.service.delta.DeltaUniformUtils;
 import io.unitycatalog.server.service.delta.UcManagedDeltaContract;
 import io.unitycatalog.server.utils.ColumnUtils;
@@ -1314,7 +1315,8 @@ public class DeltaCommitRepository {
     boolean hasUpdates = false;
 
     if (commit.getMetadata() != null) {
-      updateTableMetadata(session, tableId, tableInfoDAO, commit.getMetadata());
+      updateTableMetadata(
+          session, tableId, tableInfoDAO, commit.getMetadata(), commit.getCommitInfo());
       hasUpdates = true;
     }
 
@@ -1342,24 +1344,32 @@ public class DeltaCommitRepository {
    *   <li>Description: Updates the table comment
    * </ul>
    *
-   * <p>The table's updated_at and updated_by fields are also refreshed.
+   * <p>The commit's version and timestamp are stamped as {@code delta.lastUpdateVersion} and {@code
+   * delta.lastCommitTimestamp}, as the Delta update-table endpoint does for a commit that changes
+   * metadata. The table's updated_at and updated_by fields are also refreshed.
    *
    * @param session the Hibernate session for database operations
    * @param tableId the unique identifier of the table
    * @param tableInfoDAO the table information data access object to update
    * @param metadata the metadata containing properties, schema, and/or description updates
+   * @param commitInfo the commit that changes the metadata
    */
   private static void updateTableMetadata(
-      Session session, UUID tableId, TableInfoDAO tableInfoDAO, DeltaMetadata metadata) {
+      Session session,
+      UUID tableId,
+      TableInfoDAO tableInfoDAO,
+      DeltaMetadata metadata,
+      DeltaCommitInfo commitInfo) {
+    MutablePropertyMap properties = MutablePropertyMap.load(session, tableId);
     if (metadata.getProperties() != null) {
-      // Update properties. They aren't part of TableInfoDAO so they'll do a separate update.
-      PropertyRepository.findProperties(session, tableId, Constants.TABLE).forEach(session::remove);
-      session.flush();
-      PropertyDAO.from(metadata.getProperties().getProperties(), tableId, Constants.TABLE)
-          .forEach(session::persist);
-      DeltaUniformUtils.clearUnlessIcebergEnabled(
-          tableInfoDAO, metadata.getProperties().getProperties());
+      properties.removeAll(List.copyOf(properties.asMap().keySet()));
+      properties.putAll(metadata.getProperties().getProperties());
+      DeltaUniformUtils.clearUnlessIcebergEnabled(tableInfoDAO, properties.asMap());
     }
+    properties.put(TableProperties.LAST_UPDATE_VERSION, String.valueOf(commitInfo.getVersion()));
+    properties.put(
+        TableProperties.LAST_COMMIT_TIMESTAMP, String.valueOf(commitInfo.getTimestamp()));
+    properties.flush(session, tableId);
 
     if (metadata.getSchema() != null) {
       // Update columns - clear existing and add new to trigger orphan removal

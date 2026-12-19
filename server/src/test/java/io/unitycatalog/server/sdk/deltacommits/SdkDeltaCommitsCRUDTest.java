@@ -3,7 +3,6 @@ package io.unitycatalog.server.sdk.deltacommits;
 import static io.unitycatalog.server.utils.TestUtils.assertApiException;
 import static org.assertj.core.api.AssertionsForClassTypes.assertThat;
 import static org.junit.jupiter.api.Assertions.assertEquals;
-import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 
 import io.unitycatalog.client.ApiException;
@@ -30,6 +29,7 @@ import io.unitycatalog.server.base.table.BaseTableCRUDTestEnv;
 import io.unitycatalog.server.base.table.TableOperations;
 import io.unitycatalog.server.exception.ErrorCode;
 import io.unitycatalog.server.persist.dao.DeltaCommitDAO;
+import io.unitycatalog.server.persist.dao.PropertyDAO;
 import io.unitycatalog.server.persist.dao.TableInfoDAO;
 import io.unitycatalog.server.persist.utils.RepositoryUtils;
 import io.unitycatalog.server.sdk.catalog.SdkCatalogOperations;
@@ -39,6 +39,7 @@ import io.unitycatalog.server.service.delta.DeltaConsts;
 import io.unitycatalog.server.service.delta.DeltaConsts.TableProperties;
 import io.unitycatalog.server.service.delta.DeltaUniformUtils;
 import io.unitycatalog.server.testdatabase.SupportedDatabase;
+import io.unitycatalog.server.utils.Constants;
 import io.unitycatalog.server.utils.IcebergRestClient;
 import io.unitycatalog.server.utils.TestUtils;
 import java.io.IOException;
@@ -102,9 +103,12 @@ public class SdkDeltaCommitsCRUDTest extends BaseTableCRUDTestEnv {
         .properties(new DeltaCommitMetadataProperties().properties(propertiesWithTableId));
   }
 
+  /** The timestamp of a commit made by {@link #createCommitObject} is this plus its version. */
+  private static final long COMMIT_TIMESTAMP_BASE = 1700000000L;
+
   private DeltaCommit createCommitObject(String tableId, Long version, String tableUri) {
     String fileName = version == null ? "file_null" : "file" + version;
-    long timestamp = version == null ? 1700000000L : 1700000000L + version;
+    long timestamp = version == null ? COMMIT_TIMESTAMP_BASE : COMMIT_TIMESTAMP_BASE + version;
     return new DeltaCommit()
         .tableId(tableId)
         .tableUri(tableUri)
@@ -1168,11 +1172,34 @@ public class SdkDeltaCommitsCRUDTest extends BaseTableCRUDTestEnv {
 
   @Test
   public void testCommitWithMetadata() throws ApiException {
-    // Commit with metadata properties
+    // Stored properties, synthetic ones included, that the first commit does not send.
+    Map<String, String> synthetic =
+        Map.of(
+            "delta.feature.catalogManaged",
+            "supported",
+            TableProperties.MIN_READER_VERSION,
+            "3",
+            TableProperties.MIN_WRITER_VERSION,
+            "7",
+            TableProperties.CLUSTERING_COLUMNS,
+            "[[\"id\"]]",
+            TableProperties.LAST_UPDATE_VERSION,
+            "0");
+    try (Session session = hibernateConfigurator.getSessionFactory().openSession()) {
+      Transaction tx = session.beginTransaction();
+      PropertyDAO.from(synthetic, UUID.fromString(tableInfo.getTableId()), Constants.TABLE)
+          .forEach(session::persist);
+      tx.commit();
+    }
+
+    // Commit with metadata properties. They replace every stored property; the server sets the
+    // stamps.
     Map<String, String> properties1 = new HashMap<>();
     properties1.put(TableProperties.UC_TABLE_ID, tableInfo.getTableId());
     properties1.put("customProperty", "customValue");
     properties1.put("delta.feature.test", "enabled");
+    properties1.put(TableProperties.MIN_READER_VERSION, "1");
+    properties1.put(TableProperties.LAST_UPDATE_VERSION, "99");
 
     DeltaCommitMetadataProperties metadataProperties =
         new DeltaCommitMetadataProperties().properties(properties1);
@@ -1188,8 +1215,7 @@ public class SdkDeltaCommitsCRUDTest extends BaseTableCRUDTestEnv {
     assertNotNull(updatedTable1.getProperties());
     assertEquals(
         tableInfo.getTableId(), updatedTable1.getProperties().get(TableProperties.UC_TABLE_ID));
-    assertEquals("customValue", updatedTable1.getProperties().get("customProperty"));
-    assertEquals("enabled", updatedTable1.getProperties().get("delta.feature.test"));
+    assertEquals(stampedAt(properties1, 1L), updatedTable1.getProperties());
 
     // Commit again with only a description change
     commit =
@@ -1200,7 +1226,7 @@ public class SdkDeltaCommitsCRUDTest extends BaseTableCRUDTestEnv {
     // Retrieve the table and verify that only description was updated.
     TableInfo updatedTable2 = tableOperations.getTable(TestUtils.TABLE_FULL_NAME);
     assertEquals("Updated table description via commit", updatedTable2.getComment());
-    assertEquals(updatedTable1.getProperties(), updatedTable2.getProperties());
+    assertEquals(stampedAt(updatedTable1.getProperties(), 2L), updatedTable2.getProperties());
     assertEquals(updatedTable1.getColumns(), updatedTable2.getColumns());
 
     ColumnInfo newColumn1 =
@@ -1232,7 +1258,7 @@ public class SdkDeltaCommitsCRUDTest extends BaseTableCRUDTestEnv {
     assertEquals(2, updatedTable3.getColumns().size());
     assertEquals("new_column_1", updatedTable3.getColumns().get(0).getName());
     assertEquals("new_column_2", updatedTable3.getColumns().get(1).getName());
-    assertEquals(updatedTable2.getProperties(), updatedTable3.getProperties());
+    assertEquals(stampedAt(updatedTable2.getProperties(), 3L), updatedTable3.getProperties());
     assertEquals(updatedTable2.getComment(), updatedTable3.getComment());
 
     // Commit with all metadata fields
@@ -1265,18 +1291,34 @@ public class SdkDeltaCommitsCRUDTest extends BaseTableCRUDTestEnv {
     TableInfo updatedTable4 = tableOperations.getTable(TestUtils.TABLE_FULL_NAME);
     assertEquals("Complete metadata test table", updatedTable4.getComment());
     assertNotNull(updatedTable4.getProperties());
-    assertFalse(updatedTable4.getProperties().containsKey("delta.feature.test")); // removed
-    assertEquals("customValueNew", updatedTable4.getProperties().get("customProperty"));
+    assertEquals(stampedAt(properties2, 4L), updatedTable4.getProperties());
     assertNotNull(updatedTable4.getColumns());
     assertEquals(1, updatedTable4.getColumns().size());
     assertEquals("test_column_new", updatedTable4.getColumns().get(0).getName());
     assertEquals("Test column comment new", updatedTable4.getColumns().get(0).getComment());
 
+    // A commit without metadata changes no property.
+    deltaCommitsApi.commit(
+        createCommitObject(tableInfo.getTableId(), 5L, tableInfo.getStorageLocation())
+            .metadata(null));
+    assertEquals(
+        updatedTable4.getProperties(),
+        tableOperations.getTable(TestUtils.TABLE_FULL_NAME).getProperties());
+
     // Commit with empty metadata (no properties, description, or schema)
     checkCommitInvalidParameter(
-        5L,
+        6L,
         c -> c.setMetadata(new DeltaMetadata()),
         "At least one of description, properties, or schema must be set in commit.metadata");
+  }
+
+  /** {@code properties} with the bookkeeping a metadata commit at {@code version} stamps. */
+  private static Map<String, String> stampedAt(Map<String, String> properties, long version) {
+    Map<String, String> stamped = new HashMap<>(properties);
+    stamped.put(TableProperties.LAST_UPDATE_VERSION, String.valueOf(version));
+    stamped.put(
+        TableProperties.LAST_COMMIT_TIMESTAMP, String.valueOf(COMMIT_TIMESTAMP_BASE + version));
+    return stamped;
   }
 
   @Test

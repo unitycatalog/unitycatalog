@@ -3572,7 +3572,7 @@ components:
         properties:
           $ref: '#/components/schemas/DeltaCommitMetadataProperties'
     DeltaCommitMetadataProperties:
-      description: The properties of the Delta table. Updated by UC if set.
+      description: The properties of the Delta table. If set, they replace all stored properties. Every commit with metadata then sets delta.lastUpdateVersion and delta.lastCommitTimestamp to its version and timestamp.
       type: object
       properties:
         properties:
