@@ -734,21 +734,23 @@ export interface paths {
      * @description Updates a credential.
      *     The caller must be a metastore admin, the credential owner,
      *     or have MANAGE on the credential.
-     *     Set at most one of `aws_iam_role` and `s3_compatible_access_key`; setting both fails with
-     *     `INVALID_ARGUMENT`. Either one replaces the stored credential as a whole, with no field-level
-     *     merge: an `s3_compatible_access_key` update carries `secret_access_key` again, and leaving
-     *     out `role_arn` removes it. Either one can change the credential's type only while no
-     *     external location uses it; otherwise the request fails with `INVALID_ARGUMENT`. Updates
-     *     without either, such as of the name or comment, keep the stored credential.
+     *     Set at most one of `aws_iam_role`, `s3_compatible_access_key` and `gcp_service_account_key`.
+     *     Setting more than one fails with `INVALID_ARGUMENT`. The supplied value replaces the
+     *     credential-specific fields in full, preserving the ID, owner, grants and external locations.
+     *     For `s3_compatible_access_key`, supply `secret_access_key` again;
+     *     omitting `role_arn` removes it. For `gcp_service_account_key`, supply `email`,
+     *     `private_key_id` and `private_key` together. Setting none of the three keeps the stored credential.
      *
-     *     A `gcp_service_account_key` credential cannot change its type or private key through this
-     *     endpoint. Its name and comment can still be updated.
+     *     A credential cannot change to or from `gcp_service_account_key`. Other type changes are
+     *     allowed only while no external location uses the credential. A disallowed type change
+     *     fails with `INVALID_ARGUMENT`.
      *
      *     Whoever may update a credential is trusted with how the data under it is
      *     reached. Changing `sts_endpoint` of an `s3_compatible_access_key` credential
      *     moves where the credentials for every path under its external locations are issued,
      *     including for tables and volumes other principals own. The server itself connects to that
-     *     endpoint.
+     *     endpoint. Replacing the GCP key changes the identity used for every path under the
+     *     credential's external locations.
      */
     patch: operations['updateCredential'];
     trace?: never;
@@ -899,7 +901,11 @@ export interface components {
       volume_type: components['schemas']['VolumeType'];
       /** @description The comment attached to the volume */
       comment?: string;
-      /** @description The storage location of the volume */
+      /**
+       * @description The storage location of the volume. It can be at most 2048 characters, or the request fails with
+       *     INVALID_ARGUMENT. See Storage location limits in the server configuration docs for the cloud
+       *     storage limits that also apply.
+       */
       storage_location?: string;
     };
     ListVolumesResponseContent: {
@@ -1054,7 +1060,11 @@ export interface components {
       data_source_format?: components['schemas']['DataSourceFormat'];
       /** @description The array of __ColumnInfo__ definitions of the table's columns. */
       columns: components['schemas']['ColumnInfo'][];
-      /** @description Storage root URL for external table */
+      /**
+       * @description Storage root URL for external table. It can be at most 2048 characters, or the request fails with
+       *     INVALID_ARGUMENT. See Storage location limits in the server configuration docs for the cloud
+       *     storage limits that also apply.
+       */
       storage_location?: string;
       /** @description User-provided free-form text description. */
       comment?: string;
@@ -1151,6 +1161,11 @@ export interface components {
        * @description Storage root URL for managed storage location of schema. If not set, managed securables
        *     under this schema will try to use the storage_location of the parent catalog instead.
        *     Example: s3://bucket/ucroot
+       *     The server stores managed tables and volumes under
+       *     {storage_root}/__unitystorage/schemas/{schema_id}, and those locations must fit in 2048 bytes
+       *     in UTF-8. So the normalized root can be at most 1943 bytes in UTF-8 (1943 ASCII characters),
+       *     or the request fails with INVALID_ARGUMENT. See Storage location limits in the server
+       *     configuration docs for the cloud storage limits that also apply.
        */
       storage_root?: string;
     };
@@ -1216,7 +1231,14 @@ export interface components {
       /** @description User-provided free-form text description. */
       comment?: string;
       properties?: components['schemas']['SecurablePropertiesMap'];
-      /** @description Storage root URL for managed storage location of catalog. Example: s3://bucket/ucroot */
+      /**
+       * @description Storage root URL for managed storage location of catalog. Example: s3://bucket/ucroot
+       *     The server stores managed tables and volumes under
+       *     {storage_root}/__unitystorage/catalogs/{catalog_id}, and those locations must fit in 2048 bytes
+       *     in UTF-8. So the normalized root can be at most 1942 bytes in UTF-8 (1942 ASCII characters),
+       *     or the request fails with INVALID_ARGUMENT. See Storage location limits in the server
+       *     configuration docs for the cloud storage limits that also apply.
+       */
       storage_root?: string;
     };
     UpdateCatalog: {
@@ -1645,7 +1667,10 @@ export interface components {
       catalog_name: string;
       /** @description Name of parent schema relative to its parent catalog. */
       schema_name: string;
-      /** @description URI indicating the location of the source model artifacts. */
+      /**
+       * @description URI indicating the location of the source model artifacts. It can be at most 2048 characters,
+       *     or the request fails with INVALID_ARGUMENT.
+       */
       source: string;
       /** @description The run id used by the ML package that generated the model. */
       run_id?: string;
@@ -1792,6 +1817,7 @@ export interface components {
       owner?: string;
       aws_iam_role?: components['schemas']['AwsIamRoleRequest'];
       s3_compatible_access_key?: components['schemas']['S3CompatibleAccessKeyRequest'];
+      gcp_service_account_key?: components['schemas']['GcpServiceAccountKeyRequest'];
       /** @description New name for the credential. */
       new_name?: string;
     };
@@ -1933,8 +1959,8 @@ export interface components {
      * @description A key of a Google Cloud service account with access to Google Cloud Storage. Set `email`
      *     from the key file's `client_email`, and copy `private_key_id` and `private_key`. Its
      *     locations must be `gs://` paths. The server stores `private_key` encrypted with
-     *     `server.credential-encryption-key`, so it cannot create one without that key. It checks the
-     *     fields and that the private key parses, not that Google accepts the key.
+     *     `server.credential-encryption-key`, so it cannot create or replace one without that key. It
+     *     checks the fields and that the private key parses, not that Google accepts the key.
      */
     GcpServiceAccountKeyRequest: {
       email: components['schemas']['GcpServiceAccountEmail'];
@@ -1995,7 +2021,11 @@ export interface components {
     CreateExternalLocation: {
       /** @description Name of the external location. */
       name: string;
-      /** @description Path URL of the external location. */
+      /**
+       * @description Path URL of the external location. It can be at most 255 characters, or the request fails with
+       *     INVALID_ARGUMENT. See Storage location limits in the server configuration docs for the cloud
+       *     storage limits that also apply.
+       */
       url: string;
       /** @description Name of the storage credential used with this location. */
       credential_name: string;
@@ -2005,7 +2035,11 @@ export interface components {
       comment?: string;
     };
     UpdateExternalLocation: {
-      /** @description Path URL of the external location. */
+      /**
+       * @description Path URL of the external location. It can be at most 255 characters, or the request fails with
+       *     INVALID_ARGUMENT. See Storage location limits in the server configuration docs for the cloud
+       *     storage limits that also apply.
+       */
       url?: string;
       /** @description Name of the storage credential used with this location. Setting it on an external location whose credential was force-deleted repairs the location. */
       credential_name?: string;
@@ -2138,7 +2172,7 @@ export interface components {
       converted_delta_version: number;
       /**
        * @description The timestamp that Delta finished conversion to produce the Iceberg metadata location.
-       *     The string must represent a valid instant in UTC with ISO 8601 format.
+       *     The string must represent a valid instant in UTC with ISO 8601 format from year 1000 to 9999.
        *     Example: 2025-01-04T03:13:11.423Z
        */
       converted_delta_timestamp: string;
