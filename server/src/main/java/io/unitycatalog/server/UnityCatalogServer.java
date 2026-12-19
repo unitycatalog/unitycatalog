@@ -612,6 +612,9 @@ public class UnityCatalogServer implements AutoCloseable {
     OpenSharingLifecycle openSharing =
         OpenSharingLifecycle.start(serverProperties, repositories, authorizer);
     armeriaServerBuilder.annotate("opensharing/provider", openSharing.providerService());
+    armeriaServerBuilder
+        .selfAuthenticated(openSharing::mountRecipientApi)
+        .credentialPath(openSharing.recipientApiPath(), openSharing.activationPath());
   }
 
   private void addSecurityDecorators(
@@ -644,9 +647,15 @@ public class UnityCatalogServer implements AutoCloseable {
   public static void main(String[] args) {
     OptionParser options = new OptionParser();
     options.parse(args);
-    if (options.isCheckSchema() || options.isUpgradeSchema()) {
+    if (options.isCheckSchema() || options.isUpgradeSchema() || options.isFixDuplicates()) {
+      SchemaMigrator.Command command =
+          options.isUpgradeSchema()
+              ? SchemaMigrator.Command.UPGRADE
+              : options.isFixDuplicates()
+                  ? SchemaMigrator.Command.FIX_DUPLICATES
+                  : SchemaMigrator.Command.CHECK;
       int exitCode =
-          SchemaMigrator.runCommand(options.isUpgradeSchema(), Path.of("etc", "conf"), System.out);
+          SchemaMigrator.runCommand(command, Path.of("etc", "conf"), System.in, System.out);
       LogManager.shutdown();
       System.exit(exitCode);
     }

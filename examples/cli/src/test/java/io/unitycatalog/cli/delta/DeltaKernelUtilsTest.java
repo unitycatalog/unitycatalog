@@ -27,6 +27,7 @@ import io.delta.kernel.types.StructType;
 import io.delta.kernel.utils.CloseableIterable;
 import io.delta.kernel.utils.CloseableIterator;
 import io.delta.kernel.utils.DataFileStatus;
+import io.unitycatalog.cli.utils.CliException;
 import io.unitycatalog.client.model.AwsCredentials;
 import io.unitycatalog.client.model.ColumnInfo;
 import io.unitycatalog.client.model.ColumnTypeName;
@@ -37,6 +38,7 @@ import io.unitycatalog.client.model.TemporaryCredentials;
 import java.io.IOException;
 import java.net.URI;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.Arrays;
 import java.util.List;
@@ -48,6 +50,57 @@ import org.junit.jupiter.api.io.TempDir;
 
 public class DeltaKernelUtilsTest {
   private static final String COMPAT_TABLE = "s3://bucket/t";
+
+  @Test
+  public void testMalformedLocalUri() {
+    String location = "file:/sales%";
+    assertThatThrownBy(() -> DeltaKernelUtils.decodeLocalFileUri(location))
+        .isInstanceOf(CliException.class)
+        .hasMessageContaining(location);
+  }
+
+  @Test
+  public void testEncodedDirectoryWithoutALogDirectory(@TempDir Path root) throws IOException {
+    Path decoded = root.resolve("sales data");
+    String location = decoded.toUri().toString();
+    // A file, not a directory, named _delta_log in the encoded directory is not a log.
+    Files.createFile(Files.createDirectories(root.resolve("sales%20data")).resolve("_delta_log"));
+    DeltaKernelUtils.checkNoLogAtEncodedLocation(location);
+
+    // A table with its own log is not checked against the encoded directory.
+    Files.write(
+        Files.createDirectories(decoded.resolve("_delta_log")).resolve("00000000000000000000.json"),
+        new byte[] {1});
+    DeltaKernelUtils.checkNoLogAtEncodedLocation(location);
+  }
+
+  @Test
+  public void testCheckpointAtEncodedLocation(@TempDir Path root) throws IOException {
+    Path decoded = root.resolve("sales data");
+    String location = decoded.toUri().toString();
+    Path encodedLog = Files.createDirectories(root.resolve("sales%20data/_delta_log"));
+    Files.createFile(encodedLog.resolve("_last_checkpoint"));
+    DeltaKernelUtils.checkNoLogAtEncodedLocation(location);
+
+    Files.write(
+        encodedLog.resolve("00000000000000000010.checkpoint.0000000001.0000000002.parquet"),
+        new byte[] {1});
+    assertThatThrownBy(() -> DeltaKernelUtils.checkNoLogAtEncodedLocation(location))
+        .isInstanceOf(CliException.class)
+        .hasMessageContaining("has no Delta log");
+
+    // Delta Kernel ignores an empty checkpoint, so it is not a log at the decoded location.
+    Path decodedLog = Files.createDirectories(decoded.resolve("_delta_log"));
+    Files.createFile(
+        decodedLog.resolve(
+            "00000000000000000010.checkpoint.80a083e8-7026-4e79-81be-64bd76c43a11.json"));
+    assertThatThrownBy(() -> DeltaKernelUtils.checkNoLogAtEncodedLocation(location))
+        .isInstanceOf(CliException.class)
+        .hasMessageContaining("has no Delta log");
+
+    Files.write(decodedLog.resolve("00000000000000000010.checkpoint.parquet"), new byte[] {1});
+    DeltaKernelUtils.checkNoLogAtEncodedLocation(location);
+  }
 
   @Test
   public void testS3CompatibleConfigurationUsesTheVendedEndpoint() {

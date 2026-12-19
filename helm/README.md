@@ -453,7 +453,7 @@ not set
 "3.24.2@sha256:294b683cb724975bec92580e1e685676bd4b50bda910ddb8c51d4cabeaec77e6"
 </pre>
 </td>
-			<td>Tag for the create users job image, pinned by digest</td>
+			<td>Tag for the create users job image, pinned by digest. The job converts the key with OpenSSL, which must be 3.0 or later (Alpine 3.17 or later)</td>
 		</tr>
 		<tr>
 			<td>server.createUsersJob.resources</td>
