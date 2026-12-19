@@ -206,6 +206,28 @@ send their requests to the storage instead of AWS S3. The server's own access to
 managed storage cleanup, always gets usable credentials: it assumes the role like a client when the credential
 has one, and otherwise uses the key pair, even in `endpoint-only` mode, where clients get no keys.
 
+# Per-bucket configuration
+
+A bucket configured in `server.properties` with the legacy per-bucket settings (see
+[Migration of existing per-bucket credential configuration](aws.md#migration-of-existing-per-bucket-credential-configuration))
+can be on S3-compatible storage too, when no external location covers it. Set `s3.endpoint.<n>` to the storage's
+S3 API endpoint, in the form `http[s]://host[:port]` without a path:
+
+```ini
+s3.bucketPath.0=s3://my-bucket
+s3.region.0=us-east-1
+s3.awsRoleArn.0=<arn>
+s3.accessKey.0=<access_key_id>
+s3.endpoint.0=https://minio.example.com:9000
+```
+
+with the secret key in `UC_S3_SECRETKEY_0`. The server assumes the role at the storage's STS, served at the same
+endpoint and signed with the bucket's key pair, which `s3.endpoint.<n>` therefore requires unless
+`s3.sessionToken.<n>` is set. Vended credentials carry the endpoint, the configured region and path-style
+requests, as for an external location. A malformed endpoint stops the server at startup. Prefer an external
+location with an `s3_compatible_access_key` credential: it keeps the secret encrypted, can use an STS endpoint of
+its own, and is managed through the API.
+
 # Kubernetes
 
 With the [Helm chart](helm.md), the encryption key is passed to the server from a Kubernetes Secret: see the

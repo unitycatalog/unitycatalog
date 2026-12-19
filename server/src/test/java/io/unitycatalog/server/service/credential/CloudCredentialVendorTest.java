@@ -710,6 +710,79 @@ public class CloudCredentialVendorTest {
     verify(mockStsClient, times(2)).close();
   }
 
+  // A per-bucket config with s3.endpoint.N assumes its role at that endpoint, signed with its own
+  // key pair, and vends the endpoint, its configured region and path-style requests; without one,
+  // AWS STS and no settings.
+  @ParameterizedTest
+  @NullSource
+  @ValueSource(strings = S3_ENDPOINT)
+  public void testPerBucketEndpointAssumesRoleAndIsVended(String endpoint) {
+    final String ROLE_ARN = "arn:aws:iam::000000000000:role/bucket-role";
+    when(serverProperties.getS3Configurations())
+        .thenReturn(
+            Map.of(
+                NormalizedURL.from("s3://compat-bucket"),
+                S3StorageConfig.builder()
+                    .bucketPath("s3://compat-bucket")
+                    .region("us-east-1")
+                    .awsRoleArn(ROLE_ARN)
+                    .accessKey("bucket-key-id")
+                    .secretKey("bucket-key-value")
+                    .endpoint(endpoint)
+                    .stsEndpoint(endpoint)
+                    .build()));
+    StsClient mockStsClient = Mockito.mock(StsClient.class);
+    ArgumentCaptor<AssumeRoleRequest> requestCaptor =
+        ArgumentCaptor.forClass(AssumeRoleRequest.class);
+    when(mockStsClient.assumeRole(requestCaptor.capture()))
+        .thenReturn(
+            AssumeRoleResponse.builder()
+                .credentials(
+                    Credentials.builder()
+                        .accessKeyId("vended-id")
+                        .secretAccessKey("vended-value")
+                        .sessionToken("vended-session")
+                        .expiration(SESSION_EXPIRATION)
+                        .build())
+                .build());
+    StsClientBuilder mockBuilder = Mockito.mock(StsClientBuilder.class);
+    when(mockBuilder.region(any())).thenReturn(mockBuilder);
+    when(mockBuilder.credentialsProvider(any())).thenReturn(mockBuilder);
+    lenient().when(mockBuilder.endpointOverride(any())).thenReturn(mockBuilder);
+    when(mockBuilder.build()).thenReturn(mockStsClient);
+    credentialsOperations =
+        new CloudCredentialVendor(
+            new AwsCredentialVendor(serverProperties, () -> mockBuilder), null, null);
+
+    TemporaryCredentials credentials =
+        vendCredential(COMPAT_PATH, Set.of(CredentialContext.Privilege.SELECT));
+
+    assertThat(credentials.getAwsTempCredentials().getSessionToken()).isEqualTo("vended-session");
+    assertThat(requestCaptor.getValue().roleArn()).isEqualTo(ROLE_ARN);
+    verify(mockBuilder).region(Region.US_EAST_1);
+    ArgumentCaptor<AwsCredentialsProvider> providerCaptor =
+        ArgumentCaptor.forClass(AwsCredentialsProvider.class);
+    verify(mockBuilder).credentialsProvider(providerCaptor.capture());
+    assertThat(providerCaptor.getValue().resolveCredentials().accessKeyId())
+        .isEqualTo("bucket-key-id");
+    // The configured region is used rather than looked up.
+    verifyNoInteractions(s3BucketRegions);
+    if (endpoint == null) {
+      verify(mockBuilder, never()).endpointOverride(any());
+      assertThat(credentials.getExternalLocationSettings()).isNull();
+    } else {
+      verify(mockBuilder).endpointOverride(URI.create(endpoint));
+      assertThat(credentials.getExternalLocationSettings())
+          .isEqualTo(
+              new ExternalLocationSettings()
+                  .s3Compatible(
+                      new S3CompatibleSettings()
+                          .endpoint(endpoint)
+                          .region("us-east-1")
+                          .pathStyleAccess(true)));
+    }
+  }
+
   private static AwsCredentialsProvider signer(AssumeRoleRequest request) {
     return request
         .overrideConfiguration()

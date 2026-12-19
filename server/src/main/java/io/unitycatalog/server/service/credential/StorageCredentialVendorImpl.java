@@ -10,12 +10,15 @@ import io.unitycatalog.server.persist.utils.ExternalLocationUtils;
 import io.unitycatalog.server.persist.utils.ExternalLocationUtils.LocationCredential;
 import io.unitycatalog.server.service.credential.aws.AwsCredentialGenerator;
 import io.unitycatalog.server.service.credential.aws.S3BucketRegions;
+import io.unitycatalog.server.service.credential.aws.S3StorageConfig;
 import io.unitycatalog.server.utils.NormalizedURL;
 import io.unitycatalog.server.utils.ServerProperties;
 import io.unitycatalog.server.utils.ServerProperties.S3CompatibleStaticKeyVending;
 import io.unitycatalog.server.utils.UriScheme;
 import io.unitycatalog.server.utils.ValidationUtils;
 import java.time.Instant;
+import java.util.HashMap;
+import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.function.Supplier;
@@ -38,6 +41,8 @@ public class StorageCredentialVendorImpl implements StorageCredentialVendor {
   private final S3BucketRegions s3BucketRegions;
   // Read once at startup, so one server never mixes the two modes.
   private final S3CompatibleStaticKeyVending staticKeyVending;
+  // The s3.endpoint.N of per-bucket configs on S3-compatible storage.
+  private final Map<NormalizedURL, S3StorageConfig> perBucketS3CompatibleConfigs = new HashMap<>();
 
   public StorageCredentialVendorImpl(
       CloudCredentialVendor cloudCredentialVendor,
@@ -59,6 +64,14 @@ public class StorageCredentialVendorImpl implements StorageCredentialVendor {
     this.externalLocationUtils = externalLocationUtils;
     this.s3BucketRegions = s3BucketRegions;
     this.staticKeyVending = serverProperties.getS3CompatibleStaticKeyVending();
+    serverProperties
+        .getS3Configurations()
+        .forEach(
+            (bucket, config) -> {
+              if (config.getEndpoint() != null) {
+                perBucketS3CompatibleConfigs.put(bucket, config);
+              }
+            });
   }
 
   /**
@@ -117,9 +130,19 @@ public class StorageCredentialVendorImpl implements StorageCredentialVendor {
         locationCredential
             .filter(found -> found.credential().getCredentialType() == CredentialType.S3_COMPATIBLE)
             .map(LocationCredential::location);
-    Optional<String> s3Endpoint = s3CompatibleLocation.map(StorageCredentialVendorImpl::s3Endpoint);
+    // Without a location, a per-bucket config with s3.endpoint.N, which is always path-style.
+    Optional<S3StorageConfig> perBucketConfig =
+        locationCredential.isPresent()
+            ? Optional.empty()
+            : Optional.ofNullable(perBucketS3CompatibleConfigs.get(path.getStorageBase()));
+    Optional<String> s3Endpoint =
+        s3CompatibleLocation
+            .map(StorageCredentialVendorImpl::s3Endpoint)
+            .or(() -> perBucketConfig.map(S3StorageConfig::getEndpoint));
     Optional<Boolean> s3PathStyleAccess =
-        s3CompatibleLocation.map(ExternalLocationDAO::getS3PathStyleAccess);
+        s3CompatibleLocation
+            .map(ExternalLocationDAO::getS3PathStyleAccess)
+            .or(() -> perBucketConfig.map(config -> true));
     CredentialContext credentialContext =
         CredentialContext.create(
             path,
@@ -128,10 +151,17 @@ public class StorageCredentialVendorImpl implements StorageCredentialVendor {
             s3Endpoint,
             // Requests to S3-compatible storage are signed with the region it reports, which is
             // part of the vend cache key, so a region reported later selects its own entry.
-            s3Endpoint.map(
-                endpoint ->
-                    s3BucketRegions.getS3CompatibleRegion(
-                        endpoint, path.getS3Bucket(), s3PathStyleAccess.orElseThrow())),
+            perBucketConfig
+                .map(S3StorageConfig::getRegion)
+                .filter(region -> !region.isEmpty())
+                .or(
+                    () ->
+                        s3Endpoint.map(
+                            endpoint ->
+                                s3BucketRegions.getS3CompatibleRegion(
+                                    endpoint,
+                                    path.getS3Bucket(),
+                                    s3PathStyleAccess.orElseThrow()))),
             s3PathStyleAccess);
     if (isEndpointOnlyForClient(credentialDAO, use)) {
       // The key pair is not vended to clients, so its secret is not loaded: only the location's

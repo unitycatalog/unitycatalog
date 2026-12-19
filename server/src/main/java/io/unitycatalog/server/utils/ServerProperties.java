@@ -577,9 +577,28 @@ public class ServerProperties {
       String secretKey = getProperty("s3.secretKey." + i);
       String sessionToken = getProperty("s3.sessionToken." + i);
       String credentialGenerator = getProperty("s3.credentialGenerator." + i);
+      String endpoint = getProperty("s3.endpoint." + i);
       if ((bucketPath == null || region == null || awsRoleArn == null)
           && (accessKey == null || secretKey == null || sessionToken == null)) {
         break;
+      }
+      if (endpoint != null && !endpoint.isBlank()) {
+        endpoint = ValidationUtils.normalizeHttpUrl(endpoint.strip(), "s3.endpoint." + i);
+        // AssumeRole at the storage's STS is signed with this key pair: unlike AWS, there is no
+        // default identity to fall back to.
+        ValidationUtils.checkArgument(
+            (sessionToken != null && !sessionToken.isEmpty())
+                || credentialGenerator != null
+                || (accessKey != null
+                    && !accessKey.isEmpty()
+                    && secretKey != null
+                    && !secretKey.isEmpty()),
+            "s3.accessKey.%s and s3.secretKey.%s are required with s3.endpoint.%s.",
+            i,
+            i,
+            i);
+      } else {
+        endpoint = null;
       }
       S3StorageConfig s3StorageConfig =
           S3StorageConfig.builder()
@@ -590,6 +609,10 @@ public class ServerProperties {
               .secretKey(secretKey)
               .sessionToken(sessionToken)
               .credentialGenerator(credentialGenerator)
+              .endpoint(endpoint)
+              // STS is served at the storage's S3 endpoint, as for an external location whose
+              // credential sets no sts_endpoint.
+              .stsEndpoint(endpoint)
               .build();
       s3BucketConfigMap.put(NormalizedURL.from(bucketPath), s3StorageConfig);
       i++;
