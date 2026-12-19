@@ -245,6 +245,26 @@ class SecurityConfigurationTest {
   }
 
   @Test
+  void adminTokenCommandReadsTheConfigurationFolderFromTheEnvironment(
+      @TempDir Path workingDirectory) throws Exception {
+    new SecurityConfiguration(configurationFolder);
+    ProcessBuilder pb =
+        new ProcessBuilder(
+                Path.of(System.getProperty("java.home"), "bin", "java").toString(),
+                "-cp",
+                System.getProperty("java.class.path"),
+                AdminTokenCommand.class.getName())
+            .directory(workingDirectory.toFile())
+            .redirectErrorStream(true);
+    pb.environment().keySet().removeIf(key -> key.startsWith("UC_"));
+    pb.environment().put("UC_SERVER_CONFIGURATION_FOLDER", configurationFolder.toString());
+    Process process = pb.start();
+    String output = new String(process.getInputStream().readAllBytes(), StandardCharsets.UTF_8);
+    assertThat(process.waitFor(60, TimeUnit.SECONDS)).isTrue();
+    assertThat(process.exitValue()).as(output).isZero();
+  }
+
+  @Test
   void createsAGeneratedPrivateKeyReadableByItsOwnerOnly() throws Exception {
     // A blank setting counts as unset, so the server uses the key in the configuration folder.
     SecurityConfiguration generated =
