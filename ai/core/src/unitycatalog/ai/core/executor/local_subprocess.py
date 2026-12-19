@@ -10,7 +10,7 @@ import pickletools
 import subprocess
 import sys
 import tempfile
-from typing import Any, BinaryIO
+from typing import Any, BinaryIO, Iterator
 
 import cloudpickle
 
@@ -137,24 +137,38 @@ def _raise_value_without_json_form(result: Any) -> None:
     This walk decides what `convert_to_json_value` and `json.dumps` will accept: a change to what
     either sends needs the same change here.
     """
-    # A stack instead of recursion, so a deeply nested result can't raise RecursionError here.
-    pending = [(result, 0)]
+    # A stack of iterators instead of recursion, so a deeply nested result can't raise
+    # RecursionError here, and the stack grows with the nesting, not with a container's width.
+    pending: list[tuple[Iterator[Any], int]] = []
+    _visit_result_value(result, 0, pending)
     while pending:
-        value, depth = pending.pop()
-        value_type = type(value)
-        if value_type is list or value_type is tuple or value_type is dict:
-            if depth == _MAX_RESULT_DEPTH:
-                raise ValueError(
-                    f"the result is nested more than {_MAX_RESULT_DEPTH} lists, tuples or dicts deep"
-                )
-            if value_type is dict:
-                for key in value:
-                    _raise_scalar_without_json_form(key, "dict key")
-                raise_json_key_collision(value)
-                value = value.values()
-            pending.extend((item, depth + 1) for item in value)
+        items, depth = pending[-1]
+        item = next(items, _NO_MORE_ITEMS)
+        if item is _NO_MORE_ITEMS:
+            pending.pop()
         else:
-            _raise_scalar_without_json_form(value, "value")
+            _visit_result_value(item, depth, pending)
+
+
+_NO_MORE_ITEMS = object()
+
+
+def _visit_result_value(value: Any, depth: int, pending: list[tuple[Iterator[Any], int]]) -> None:
+    """Checks a value at `depth` and pushes the items of a list, tuple or dict onto `pending`."""
+    value_type = type(value)
+    if value_type is list or value_type is tuple or value_type is dict:
+        if depth == _MAX_RESULT_DEPTH:
+            raise ValueError(
+                f"the result is nested more than {_MAX_RESULT_DEPTH} lists, tuples or dicts deep"
+            )
+        if value_type is dict:
+            for key in value:
+                _raise_scalar_without_json_form(key, "dict key")
+            raise_json_key_collision(value)
+            value = value.values()
+        pending.append((iter(value), depth + 1))
+    else:
+        _raise_scalar_without_json_form(value, "value")
 
 
 def _raise_scalar_without_json_form(value: Any, kind: str) -> None:
@@ -278,13 +292,20 @@ def _read_result(result_path: str, memory_limit: int) -> tuple[dict[str, Any] | 
 
     The file is read once, up to `memory_limit` MB: the calling process scans and loads that copy,
     so the function can't make it do more work than the limit allows, or change the bytes between
-    the scan and the load.
+    the scan and the load. Loading a deeply nested value is safe: the unpickler and the freeing of
+    lists, tuples and dicts don't recurse, so `_raise_value_without_json_form` checks the depth
+    after the load.
     """
     max_bytes = memory_limit * MB_CONVERSION
     try:
         with open(result_path, "rb") as result_file:
-            contents = result_file.read(max_bytes + 1)
-        if len(contents) > max_bytes:
+            size = os.fstat(result_file.fileno()).st_size
+            # Read no more than the file held, so a small result doesn't allocate `max_bytes`. A
+            # file that grew since is read past `size` and checked against the limit below.
+            contents = b"" if size > max_bytes else result_file.read(size + 1)
+            if size < len(contents) <= max_bytes:
+                contents += result_file.read(max_bytes + 1 - len(contents))
+        if size > max_bytes or len(contents) > max_bytes:
             return {
                 "success": False,
                 "error": (

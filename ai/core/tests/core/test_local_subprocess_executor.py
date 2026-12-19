@@ -555,6 +555,31 @@ def test_result_larger_than_the_memory_limit_is_not_read(tmp_path):
     )
 
 
+@pytest.mark.parametrize(
+    "pickled_value",
+    [
+        b"]" * 100_000 + b"a" * 99_999,  # lists, each appended to the one before
+        b")" + b"\x85" * 99_999,  # tuples, each the single item of the next
+        b"(X\x01\x00\x00\x00k" * 99_999 + b"}" + b"d" * 99_999,  # dicts, each under key "k"
+    ],
+    ids=["lists", "tuples", "dicts"],
+)
+def test_result_file_nested_far_past_the_limit_is_an_error(tmp_path, pickled_value):
+    # The function can write the result file itself, nested far deeper than pickling the value
+    # would allow. Loading and freeing it don't recurse, so the depth check after the load reports
+    # it instead of the calling process crashing.
+    result_path = tmp_path / "result"
+    result_path.write_bytes(b'{"success": true}\n\x80\x05' + pickled_value + b".")
+    assert _read_result(str(result_path), 100) == (
+        {
+            "success": False,
+            "error": "The function's result can't be sent as JSON: the result is nested more "
+            "than 100 lists, tuples or dicts deep",
+        },
+        None,
+    )
+
+
 def test_unpicklable_result_is_reported_as_an_error():
     src = inspect.getsource(lock_returning_function)
     succeeded, result = run_in_sandbox_subprocess(src, {})
