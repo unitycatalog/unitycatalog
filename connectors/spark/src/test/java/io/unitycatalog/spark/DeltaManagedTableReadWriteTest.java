@@ -21,6 +21,7 @@ import java.util.Map;
 import java.util.stream.Collectors;
 import org.apache.commons.lang3.tuple.Pair;
 import org.apache.spark.sql.Row;
+import org.apache.spark.sql.RowFactory;
 import org.apache.spark.sql.connector.catalog.TableCatalog;
 import org.apache.spark.sql.types.DataTypes;
 import org.apache.spark.sql.types.Metadata;
@@ -362,6 +363,30 @@ public abstract class DeltaManagedTableReadWriteTest extends BaseTableReadWriteT
         .isEqualTo("note");
     assertThatThrownBy(() -> sql("INSERT INTO %s VALUES (2, 'abcd')", fullTableName))
         .hasStackTraceContaining("char/varchar type length limitation");
+
+    sql("ALTER TABLE %s ADD COLUMNS (d DOUBLE COMMENT 'added')", fullTableName);
+    List<ColumnInfo> columns = loadTableInfo(fullTableName).getColumns();
+    assertThat(columns)
+        .extracting(
+            ColumnInfo::getName,
+            ColumnInfo::getPosition,
+            ColumnInfo::getTypeName,
+            ColumnInfo::getTypeText,
+            ColumnInfo::getComment,
+            ColumnInfo::getNullable)
+        .containsExactly(
+            tuple("i", 0, ColumnTypeName.INT, "int", null, true),
+            tuple("s", 1, ColumnTypeName.STRING, "string", "note", true),
+            tuple("d", 2, ColumnTypeName.DOUBLE, "double", "added", true));
+    // UCProxy.toStructField builds the Spark field from type_json.
+    JsonNode addedTypeJson = new ObjectMapper().readTree(columns.get(2).getTypeJson());
+    assertThat(addedTypeJson.get("type").asText()).isEqualTo("double");
+    assertThat(addedTypeJson.get("nullable").asBoolean()).isTrue();
+    assertThat(session.table(fullTableName).schema().fieldNames()).containsExactly("i", "s", "d");
+
+    sql("INSERT INTO %s VALUES (3, 'xy', 2.5)", fullTableName);
+    assertThat(sql("SELECT i, s, d FROM %s ORDER BY i", fullTableName))
+        .containsExactly(RowFactory.create(1, "abc", null), RowFactory.create(3, "xy", 2.5));
   }
 
   /**
