@@ -209,12 +209,14 @@ class EventLoopStallTest {
         new DefaultEventLoop() {
           @Override
           public void execute(Runnable task) {
-            // Fails the binding when the first task is queued after recovery is set up. If
-            // UnityAccessDecorator.split() subscribed off the event loop, that task would queue
-            // onSubscribe, so onError would arrive first and RecoverableStreamMessage would hang
-            // (#2192). With offEventLoop hopping onto the event loop before calling the delegate,
-            // split() has already attached to the outer DeferredHttpResponse and the handler sets
-            // up recovery on the event loop so onSubscribe runs synchronously.
+            // Fails the binding when the first task is queued after recovery is set up.
+            // UnityAccessDecorator.runAfterRequest still calls split() on the blocking thread,
+            // subscribing to the outer DeferredHttpResponse there. Without offEventLoop's hop,
+            // split() subscribes directly to the handler's recoverable response from the blocking
+            // thread, so that task queues onSubscribe and onError arrives first, hanging
+            // RecoverableStreamMessage (#2192). With the hop, the outer DeferredHttpResponse runs
+            // the delegate and subscribes to the handler's recoverable response on the event loop,
+            // where onSubscribe runs synchronously.
             if (armed.compareAndSet(true, false)) {
               binding.completeExceptionally(new IllegalArgumentException("invalid parameter"));
             }
