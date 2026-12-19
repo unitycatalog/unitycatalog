@@ -1,7 +1,6 @@
 import inspect
 import json
 import logging
-import os
 import sys
 import tempfile
 from pathlib import Path
@@ -390,55 +389,48 @@ def test_temporary_files_are_removed_after_a_run(monkeypatch, tmp_path_factory):
     assert result == 3
 
 
+_real_named_temporary_file = tempfile.NamedTemporaryFile
+
+
 def _fail_to_create_the_file(*args, **kwargs):
     raise OSError(28, "No space left on device")
 
 
-def _fail_to_open_the_file(fd, *args, **kwargs):
-    os.close(fd)
-    raise OSError(28, "No space left on device")
-
-
-_real_fdopen = os.fdopen
-
-
 def _fail_to_write_the_file(*args, **kwargs):
-    # A real file object whose descriptor is closed underneath it, so writing the buffered
-    # arguments out when the file is flushed and closed fails.
-    f = _real_fdopen(*args, **kwargs)
-    os.close(f.fileno())
+    # A disk that fills up after the file is created: the file exists, but writing to it fails.
+    f = _real_named_temporary_file(*args, **kwargs)
+
+    def write(data):
+        raise OSError(28, "No space left on device")
+
+    f.write = write
     return f
 
 
 @pytest.mark.parametrize(
-    ("target", "failing", "error"),
+    "failing",
     [
-        pytest.param(tempfile, ("mkstemp", _fail_to_create_the_file), "[Errno 28]", id="mkstemp"),
-        pytest.param(os, ("fdopen", _fail_to_open_the_file), "[Errno 28]", id="fdopen"),
-        pytest.param(os, ("fdopen", _fail_to_write_the_file), "[Errno 9]", id="write"),
+        pytest.param(_fail_to_create_the_file, id="create"),
+        pytest.param(_fail_to_write_the_file, id="write"),
     ],
 )
-def test_arguments_that_cannot_be_written_are_reported_as_an_error(
-    monkeypatch, tmp_path, target, failing, error
-):
+def test_arguments_that_cannot_be_written_are_reported_as_an_error(monkeypatch, tmp_path, failing):
     monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
-    real_mkstemp = tempfile.mkstemp
-    name, replacement = failing
-    if target is tempfile:
-        # Only the arguments file fails; the result file is created before it.
-        def mkstemp(*args, **kwargs):
-            if kwargs.get("suffix") == ".pkl":
-                return replacement(*args, **kwargs)
-            return real_mkstemp(*args, **kwargs)
 
-        monkeypatch.setattr(tempfile, "mkstemp", mkstemp)
-    else:
-        monkeypatch.setattr(os, name, replacement)
+    # Only the arguments file fails; the runner scripts are written the same way.
+    def named_temporary_file(*args, **kwargs):
+        if kwargs.get("suffix") == ".pkl":
+            return failing(*args, **kwargs)
+        return _real_named_temporary_file(*args, **kwargs)
+
+    monkeypatch.setattr(tempfile, "NamedTemporaryFile", named_temporary_file)
     succeeded, result = run_in_sandbox_subprocess(
         inspect.getsource(simple_function), {"x": 1, "y": 2}
     )
     assert not succeeded
-    assert result.startswith(f"Failed to write the function arguments to a temporary file: {error}")
+    assert result.startswith(
+        "Failed to write the function arguments to a temporary file: [Errno 28]"
+    )
     assert list(tmp_path.iterdir()) == []
 
 
