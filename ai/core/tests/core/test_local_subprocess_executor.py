@@ -1,12 +1,16 @@
+import datetime
 import inspect
 import json
 import logging
+import pickle
 import sys
 import tempfile
+from decimal import Decimal
 from pathlib import Path
 
 import pytest
 
+from unitycatalog.ai.core.base import FunctionExecutionResult
 from unitycatalog.ai.core.executor.common import (
     EXITED_WITHOUT_RESULT_MESSAGE_TEMPLATE,
     LOCAL_MEMORY_LIMIT_SCOPE,
@@ -18,6 +22,7 @@ from unitycatalog.ai.core.executor.common import (
 from unitycatalog.ai.core.executor.local_subprocess import (
     _function_file_source,
     _generate_runner_script,
+    _read_result,
     run_in_sandbox_subprocess,
 )
 
@@ -150,6 +155,27 @@ def non_object_result_function():
     os._exit(0)
 
 
+def _result_record_writing_source(record: str) -> str:
+    return (
+        "def f():\n"
+        "    import os, sys\n"
+        "    with open(sys.argv[2], 'w') as f:\n"
+        f"        f.write({record!r})\n"
+        "    os._exit(0)\n"
+    )
+
+
+def _pickled_result_writing_source(pickled: bytes) -> str:
+    record = b'{"success": true}\n' + pickled
+    return (
+        "def f():\n"
+        "    import os, sys\n"
+        "    with open(sys.argv[2], 'wb') as f:\n"
+        f"        f.write({record!r})\n"
+        "    os._exit(0)\n"
+    )
+
+
 def deleted_result_function():
     import os
     import sys
@@ -177,8 +203,10 @@ def self_killing_function():
     os.kill(os.getpid(), signal.SIGKILL)
 
 
-def set_returning_function():
-    return {1}
+def lock_returning_function():
+    import threading
+
+    return threading.Lock()
 
 
 @pytest.mark.parametrize(
@@ -322,15 +350,61 @@ def test_function_killed_by_a_signal_reports_the_signal():
 
 
 @pytest.mark.parametrize(
-    ("function", "error"),
+    ("src", "error"),
     [
-        (corrupt_result_function, "JSONDecodeError: "),
-        (non_object_result_function, "expected a JSON object, got int"),
-        (deleted_result_function, "FileNotFoundError: "),
+        (inspect.getsource(corrupt_result_function), "JSONDecodeError: "),
+        (inspect.getsource(non_object_result_function), "expected a JSON object, got int"),
+        (inspect.getsource(deleted_result_function), "FileNotFoundError: "),
+        (_pickled_result_writing_source(b"junk"), "UnpicklingError: "),
+        (_pickled_result_writing_source(b""), "UnpicklingError: "),
+        # PROTO 5, EXT1, EXT2 or EXT4 with code 1, STOP.
+        (
+            _pickled_result_writing_source(b"\x80\x05\x82\x01."),
+            "UnpicklingError: the result uses the EXT1 opcode",
+        ),
+        (
+            _pickled_result_writing_source(b"\x80\x05\x83\x01\x00."),
+            "UnpicklingError: the result uses the EXT2 opcode",
+        ),
+        (
+            _pickled_result_writing_source(b"\x80\x05\x84\x01\x00\x00\x00."),
+            "UnpicklingError: the result uses the EXT4 opcode",
+        ),
+        # PROTO 5, NONE, DUP, TUPLE2, STOP: a tuple that holds one value twice.
+        (
+            _pickled_result_writing_source(b"\x80\x05N2\x86."),
+            "UnpicklingError: the result uses the DUP opcode",
+        ),
+        # A list that holds one list twice, in protocol 5 and in protocol 2.
+        (
+            _pickled_result_writing_source(
+                b"\x80\x05\x95\x0c\x00\x00\x00\x00\x00\x00\x00]\x94(]\x94K\x01ah\x01e."
+            ),
+            "UnpicklingError: the result uses the MEMOIZE opcode",
+        ),
+        (
+            _pickled_result_writing_source(b"\x80\x02]q\x00(]q\x01K\x01ah\x01e."),
+            "UnpicklingError: the result uses the BINPUT opcode",
+        ),
+        # A list that contains itself.
+        (
+            _pickled_result_writing_source(
+                b"\x80\x05\x95\t\x00\x00\x00\x00\x00\x00\x00]\x94(K\x01h\x00e."
+            ),
+            "UnpicklingError: the result uses the MEMOIZE opcode",
+        ),
+        # The scan passes these, and loading them fails in find_class.
+        (
+            _pickled_result_writing_source(b"\x80\x02cos\nsystem\n."),
+            "UnpicklingError: the result references os.system; a result may hold only str, ",
+        ),
+        (
+            _pickled_result_writing_source(b"\x80\x02c" + b"m" * 300 + b"\nx\n."),
+            "UnpicklingError: the result references " + "m" * 97 + "....x; a result",
+        ),
     ],
 )
-def test_unreadable_result_is_reported_as_an_error(function, error):
-    src = inspect.getsource(function)
+def test_unreadable_result_is_reported_as_an_error(src, error):
     succeeded, result = run_in_sandbox_subprocess(src, {})
     assert not succeeded
     assert result.startswith(
@@ -359,11 +433,227 @@ def test_deeply_nested_result_is_reported_as_an_error(monkeypatch, tmp_path):
     assert list(tmp_path.iterdir()) == []
 
 
-def test_unserializable_result_is_reported_as_an_error():
-    src = inspect.getsource(set_returning_function)
+@pytest.mark.parametrize(
+    ("expression", "expected"),
+    [
+        ("datetime.date(2024, 1, 15)", datetime.date(2024, 1, 15)),
+        (
+            "datetime.datetime(2024, 1, 15, 8, 30, 5, 123)",
+            datetime.datetime(2024, 1, 15, 8, 30, 5, 123),
+        ),
+        (
+            "datetime.datetime(2024, 1, 15, 8, 30, tzinfo=datetime.timezone.utc)",
+            datetime.datetime(2024, 1, 15, 8, 30, tzinfo=datetime.timezone.utc),
+        ),
+        (
+            "decimal.Decimal('12345678901234567890.123456789012345678')",
+            Decimal("12345678901234567890.123456789012345678"),
+        ),
+        ("bytes([0, 255, 97])", bytes([0, 255, 97])),
+        ("datetime.timedelta(days=1, seconds=5)", datetime.timedelta(days=1, seconds=5)),
+        ("[datetime.date(2024, 1, 15), None]", [datetime.date(2024, 1, 15), None]),
+        ("{'a': decimal.Decimal('1.50')}", {"a": Decimal("1.50")}),
+        ("{1: 'a'}", {1: "a"}),
+        ("{'s': (1, b'x')}", {"s": (1, b"x")}),
+        ("bytearray(b'x')", bytearray(b"x")),
+        (
+            "{datetime.date(2024, 1, 15): None, None: 1.5}",
+            {datetime.date(2024, 1, 15): None, None: 1.5},
+        ),
+        (
+            "datetime.datetime(2024, 1, 15, tzinfo=datetime.timezone(datetime.timedelta(hours=5)))",
+            datetime.datetime(2024, 1, 15, tzinfo=datetime.timezone(datetime.timedelta(hours=5))),
+        ),
+        ("'text'", "text"),
+        pytest.param(
+            "[" * 100 + "1" + "]" * 100, eval("[" * 100 + "1" + "]" * 100), id="100_deep_lists"
+        ),
+    ],
+)
+def test_result_keeps_its_python_type(expression, expected):
+    src = f"def f():\n    import datetime, decimal\n    return {expression}\n"
+    succeeded, result = run_in_sandbox_subprocess(src, {})
+    assert (succeeded, repr(result)) == (True, repr(expected))
+    assert FunctionExecutionResult(format="SCALAR", value=result).to_json()
+
+
+@pytest.mark.parametrize(
+    ("expression", "error"),
+    [
+        ("{1}", "the result holds a value of type set;"),
+        ("[frozenset({1})]", "the result holds a value of type frozenset;"),
+        ("datetime.time(8, 30)", "the result holds a value of type time;"),
+        ("{'a': datetime.timezone.utc}", "the result holds a value of type timezone;"),
+        ("datetime.date", "the result holds a value of type type;"),
+        ("{(1, 2): 'a'}", "the result holds a dict key of type tuple;"),
+        (
+            "{1: 'a', '1': 'b'}",
+            "The dict keys 1 and '1' both convert to the key '1', so the dict can't be converted "
+            "to JSON",
+        ),
+        pytest.param(
+            "10 ** 5000",
+            "the result holds an int that JSON can't hold: Exceeds the limit",
+            id="long_int",
+        ),
+        pytest.param(
+            "{10 ** 5000: 1}",
+            "the result holds an int that JSON can't hold: Exceeds the limit",
+            id="long_int_key",
+        ),
+        pytest.param(
+            "[" * 101 + "1" + "]" * 101,
+            "the result is nested more than 100 lists, tuples or dicts deep",
+            id="deep_lists",
+        ),
+        pytest.param(
+            "{'k': " * 101 + "1" + "}" * 101,
+            "the result is nested more than 100 lists, tuples or dicts deep",
+            id="deep_dicts",
+        ),
+    ],
+)
+def test_result_without_a_json_form_is_reported_as_an_error(expression, error):
+    src = f"def f():\n    import datetime, decimal\n    return {expression}\n"
     succeeded, result = run_in_sandbox_subprocess(src, {})
     assert not succeeded
-    assert "TypeError: Object of type set is not JSON serializable" in result
+    assert result.startswith("The function's result can't be sent as JSON: " + error)
+
+
+@pytest.mark.parametrize(
+    "expression",
+    ["'x' * (10 * 1024 * 1024)", "'\u00e9' * (5 * 1024 * 1024)", "b'x' * (10 * 1024 * 1024)"],
+)
+def test_large_result_fits_in_the_default_memory_limit(expression):
+    # The runner writes the pickled value to the file as it goes, so under the 100 MiB default
+    # limit it does not also hold the value as pickled and encoded copies.
+    src = f"def f():\n    return {expression}\n"
+    succeeded, result = run_in_sandbox_subprocess(src, {})
+    assert succeeded, result
+    assert result == eval(expression)
+
+
+def test_result_larger_than_the_memory_limit_is_not_read(tmp_path):
+    # Fast mode writes a value each time it occurs, so the file can be far larger than the value
+    # was in the function's memory. The calling process reads at most the limit.
+    result_path = tmp_path / "result"
+    value = b"x" * (2 * 1024 * 1024)
+    with open(result_path, "wb") as f:
+        f.write(b'{"success": true}\n')
+        pickler = pickle.Pickler(f, pickle.HIGHEST_PROTOCOL)
+        pickler.fast = True
+        pickler.dump(value)
+    assert _read_result(str(result_path), 3) == ({"success": True, "result": value}, None)
+    assert _read_result(str(result_path), 2) == (
+        {
+            "success": False,
+            "error": "The function's result is larger than EXECUTOR_MAX_MEMORY_LIMIT (2 MB) "
+            "when written to the result file; return a smaller value or raise "
+            "EXECUTOR_MAX_MEMORY_LIMIT",
+        },
+        None,
+    )
+
+
+@pytest.mark.parametrize(
+    "pickled_value",
+    [
+        b"]" * 100_000 + b"a" * 99_999,  # lists, each appended to the one before
+        b")" + b"\x85" * 99_999,  # tuples, each the single item of the next
+        b"(X\x01\x00\x00\x00k" * 99_999 + b"}" + b"d" * 99_999,  # dicts, each under key "k"
+    ],
+    ids=["lists", "tuples", "dicts"],
+)
+def test_result_file_nested_far_past_the_limit_is_an_error(tmp_path, pickled_value):
+    # The function can write the result file itself, nested far deeper than pickling the value
+    # would allow. Loading and freeing it don't recurse, so the depth check after the load reports
+    # it instead of the calling process crashing.
+    result_path = tmp_path / "result"
+    result_path.write_bytes(b'{"success": true}\n\x80\x05' + pickled_value + b".")
+    assert _read_result(str(result_path), 100) == (
+        {
+            "success": False,
+            "error": "The function's result can't be sent as JSON: the result is nested more "
+            "than 100 lists, tuples or dicts deep",
+        },
+        None,
+    )
+
+
+def test_unpicklable_result_is_reported_as_an_error():
+    src = inspect.getsource(lock_returning_function)
+    succeeded, result = run_in_sandbox_subprocess(src, {})
+    assert not succeeded
+    assert "\nTypeError: " in result
+
+
+@pytest.mark.parametrize(
+    ("src", "class_name"),
+    [
+        ("class Point:\n    pass\n\ndef f(path):\n    return Point()\n", "__main__.Point"),
+        (
+            "def f(path):\n"
+            "    with open(os.path.join(path, 'runtime_module.py'), 'w') as f:\n"
+            "        f.write('class Thing:\\n    pass\\n')\n"
+            "    sys.path.insert(0, path)\n"
+            "    import runtime_module\n"
+            "    return runtime_module.Thing()\n",
+            "runtime_module.Thing",
+        ),
+        (
+            "def f(path):\n    import collections\n    return collections.OrderedDict(a=1)\n",
+            "collections.OrderedDict",
+        ),
+        # Unpickling this would raise SystemExit in the calling process.
+        (
+            "class Exiting:\n"
+            "    def __reduce__(self):\n"
+            "        return (sys.exit, ('exited',))\n"
+            "\n"
+            "def f(path):\n"
+            "    return Exiting()\n",
+            "sys.exit",
+        ),
+    ],
+)
+def test_result_of_another_class_is_reported_as_unreadable(src, class_name, tmp_path):
+    succeeded, result = run_in_sandbox_subprocess(src, {"path": str(tmp_path)})
+    assert not succeeded
+    assert result.startswith(
+        "The function execution process exited with code 0, but its result could not be read: "
+        f"UnpicklingError: the result references {class_name};"
+    )
+
+
+def test_result_nested_deeper_than_pickle_allows_is_reported_as_an_error():
+    src = "def f():\n    x = []\n    for _ in range(20000):\n        x = [x]\n    return x\n"
+    succeeded, result = run_in_sandbox_subprocess(src, {})
+    assert not succeeded
+    assert "\nRecursionError: " in result
+
+
+def test_cyclic_result_is_reported_as_an_error():
+    src = "def f():\n    x = [1]\n    x.append(x)\n    return x\n"
+    succeeded, result = run_in_sandbox_subprocess(src, {})
+    assert not succeeded
+    assert "ValueError: fast mode: can't pickle cyclic objects" in result
+
+
+@pytest.mark.parametrize("empty", ["()", "[]"])
+def test_shared_result_is_expanded_by_the_subprocess(empty):
+    src = (
+        f"def f():\n    t = {empty}\n    for _ in range(4):\n        t = (t, [t])\n"
+        "    return {'k': t}\n"
+    )
+    t = eval(empty)
+    for _ in range(4):
+        t = (t, [t])
+    succeeded, result = run_in_sandbox_subprocess(src, {})
+    assert (succeeded, result) == (True, {"k": t})
+    # Equal values compare equal whether shared or not: check that each occurrence is a copy.
+    shared = result["k"]
+    assert shared[0] is not shared[1][0]
+    assert shared[0][0] is not shared[1][0][0]
 
 
 def _run_and_report_temporary_files(monkeypatch, tmp_path_factory, seconds, timeout):
