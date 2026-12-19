@@ -1409,6 +1409,32 @@ def test_execute_function_with_serverless_returns_json_text(
     assert (result.format, result.value, result.error) == ("SCALAR", expected, None)
 
 
+@pytest.mark.parametrize(
+    "spark_value",
+    [
+        Row("x", "x")(1, 0),
+        [Row("x", "x")(1, 0)],
+        {"k": Row("x", "x")(1, 0)},
+        {Row("x", "x")(1, 0): "a", Row("x", "x")(2, 0): "b"},
+    ],
+)
+def test_execute_function_with_serverless_rejects_duplicate_struct_field_names(
+    mock_workspace_client, mock_spark_session, spark_value
+):
+    mock_spark_session.sql.return_value.collect.return_value = [[spark_value]]
+    client = DatabricksFunctionClient(client=mock_workspace_client)
+    client.set_spark_session = MagicMock()
+    client.spark = mock_spark_session
+    client.get_function = MagicMock(
+        return_value=generate_function_info_with_params({"x": ("string", "string")})
+    )
+
+    result = client.execute_function("catalog.schema.test", {"x": "a"})
+
+    assert result.value is None
+    assert "STRUCT result has duplicate field names: ['x', 'x']" in result.error
+
+
 @pytest.mark.parametrize(("type_text", "value"), EXACT_DECIMALS)
 def test_execute_function_with_local_uses_exact_decimal_default(type_text, value):
     client = DatabricksFunctionClient(client=MagicMock(), execution_mode="local")

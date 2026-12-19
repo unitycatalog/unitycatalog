@@ -979,7 +979,11 @@ def _spark_value_to_python(value: Any) -> Any:
         Row = ()
 
     if isinstance(value, Row):
-        return {name: _spark_value_to_python(v) for name, v in value.asDict().items()}
+        # asDict() keeps only the last value of a duplicate field name, so reject one instead.
+        fields = value.__fields__
+        if len(fields) != len(set(fields)):
+            raise ValueError(f"STRUCT result has duplicate field names: {list(fields)}")
+        return {name: _spark_value_to_python(v) for name, v in zip(fields, value, strict=True)}
     if isinstance(value, list):
         return [_spark_value_to_python(v) for v in value]
     if isinstance(value, dict):
