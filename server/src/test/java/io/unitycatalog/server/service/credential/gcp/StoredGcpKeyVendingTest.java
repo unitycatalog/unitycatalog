@@ -20,10 +20,13 @@ import io.unitycatalog.server.base.BaseCRUDTest;
 import io.unitycatalog.server.base.ServerConfig;
 import io.unitycatalog.server.base.catalog.CatalogOperations;
 import io.unitycatalog.server.model.GcpServiceAccountKeyRequest;
+import io.unitycatalog.server.observability.UnityCatalogMetrics;
 import io.unitycatalog.server.persist.secret.CredentialSecretStore;
 import io.unitycatalog.server.sdk.catalog.SdkCatalogOperations;
-import io.unitycatalog.server.service.credential.CachingCloudCredentialVendorTest;
+import io.unitycatalog.server.service.credential.CachingCloudCredentialVendor;
 import io.unitycatalog.server.service.credential.CredentialContext;
+import io.unitycatalog.server.service.credential.aws.AwsCredentialVendor;
+import io.unitycatalog.server.service.credential.azure.AzureCredentialVendor;
 import io.unitycatalog.server.utils.ServerProperties;
 import io.unitycatalog.server.utils.TestUtils;
 import java.util.Date;
@@ -71,7 +74,13 @@ public class StoredGcpKeyVendingTest extends BaseCRUDTest {
             serverProperties,
             CredentialSecretStore.from(serverProperties),
             key -> context -> echo(key, context));
-    cloudCredentialVendor = CachingCloudCredentialVendorTest.cacheWithGcp(serverProperties, gcp);
+    cloudCredentialVendor =
+        new CachingCloudCredentialVendor(
+            new AwsCredentialVendor(serverProperties),
+            new AzureCredentialVendor(serverProperties),
+            gcp,
+            serverProperties,
+            UnityCatalogMetrics.noop());
   }
 
   /** A token that says which key it was made for, with what permissions, for which paths. */
