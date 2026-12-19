@@ -164,6 +164,25 @@ public class PermissionServiceTest extends SdkAccessControlBaseCRUDTest {
 
   @Test
   @SneakyThrows
+  public void grantsMatchThePrincipalEmailWhateverItsCase() {
+    grantsApi.update(
+        SecurableType.CATALOG,
+        CATALOG_NAME,
+        addPrivileges(REGULAR_1.toUpperCase(), Privilege.USE_CATALOG));
+
+    // The grant went to the user, and is listed under the stored (lower-case) email, also when the
+    // listing names the principal in another case.
+    assertThat(privilegesFor(grantsApi.get(SecurableType.CATALOG, CATALOG_NAME, null), REGULAR_1))
+        .containsExactly(Privilege.USE_CATALOG);
+    assertThat(
+            privilegesFor(
+                grantsApi.get(SecurableType.CATALOG, CATALOG_NAME, REGULAR_1.toUpperCase()),
+                REGULAR_1))
+        .containsExactly(Privilege.USE_CATALOG);
+  }
+
+  @Test
+  @SneakyThrows
   public void nonOwnerCannotGrantPermissionsToOthers() {
     // regular-1 cannot grant permissions to regular-2
     assertPermissionDenied(
