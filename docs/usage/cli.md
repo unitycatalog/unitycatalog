@@ -137,9 +137,12 @@ bin/uc credential create \
    the target GCS buckets. Each email may be used by at most one `gcp_service_account` credential
    in the metastore. No key is stored and `UC_SERVER_CREDENTIAL_ENCRYPTION_KEY` is not required.
 
-Create the Credential first so the response returns `unity_catalog_service_account_email` (the
-server's own service account) under `GCP_SERVICE_ACCOUNT`, then grant that service account
-`roles/iam.serviceAccountTokenCreator` on `<service-account-email>`, and grant
+Create the Credential first. When the server's Application Default Credentials identify a service
+account (for example, GKE Workload Identity, a Compute Engine service account, or a service account
+key), the response returns `unity_catalog_service_account_email` under `GCP_SERVICE_ACCOUNT`. Grant
+that service account (or the server's Google Cloud principal when
+`unity_catalog_service_account_email` is omitted, such as user credentials or direct Workload
+Identity Federation) `roles/iam.serviceAccountTokenCreator` on `<service-account-email>`, and grant
 `<service-account-email>` `roles/storage.objectViewer` (read) or `roles/storage.objectAdmin`
 (read and write) on the GCS bucket. Ensure the IAM Service Account Credentials API
 (`iamcredentials.googleapis.com`) is enabled in the project. External locations using this

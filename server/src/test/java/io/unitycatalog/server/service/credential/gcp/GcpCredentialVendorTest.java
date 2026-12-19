@@ -38,7 +38,11 @@ import io.unitycatalog.server.utils.NormalizedURL;
 import io.unitycatalog.server.utils.ServerProperties;
 import io.unitycatalog.server.utils.TestUtils;
 import java.io.IOException;
+import java.net.ConnectException;
+import java.net.SocketException;
+import java.net.SocketTimeoutException;
 import java.net.URLDecoder;
+import java.net.UnknownHostException;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Collection;
@@ -939,6 +943,111 @@ public class GcpCredentialVendorTest {
                     new IOException("Invalid JWT: Token must be a short-lived token"))
                 .getErrorCode())
         .isEqualTo(ErrorCode.INTERNAL);
+    assertThat(
+            GcpCredentialVendor.impersonationError(
+                    new IOException(
+                        "Unable to refresh sourceCredentials",
+                        new IOException(
+                            "Error code 404 trying to get security access token from Compute"
+                                + " Engine")))
+                .getErrorCode())
+        .isEqualTo(ErrorCode.FAILED_PRECONDITION);
+    assertThat(
+            GcpCredentialVendor.impersonationError(
+                    new IOException(
+                        "Unable to refresh sourceCredentials",
+                        new IOException(
+                            "Unexpected Error code 403 trying to get security access token from"
+                                + " Compute Engine")))
+                .getErrorCode())
+        .isEqualTo(ErrorCode.FAILED_PRECONDITION);
+    assertThat(
+            GcpCredentialVendor.impersonationError(
+                    new IOException(
+                        "Unable to refresh sourceCredentials",
+                        new IllegalStateException(
+                            "OAuth2Credentials instance does not support refreshing the access"
+                                + " token.")))
+                .getErrorCode())
+        .isEqualTo(ErrorCode.FAILED_PRECONDITION);
+  }
+
+  @Test
+  public void testExpiredNonRefreshableSourceCredentialMapsToFailedPrecondition() {
+    GcpCredentialVendor vendor =
+        new GcpCredentialVendor(
+            new ServerProperties(new Properties()),
+            new EncryptedCredentialSecretStore(Optional.empty()),
+            null,
+            () -> GoogleCredentials.create(new AccessToken("expired-token", new Date(0))),
+            null);
+
+    BaseException error =
+        catchThrowableOfType(
+            BaseException.class,
+            () ->
+                vendor.vendGcpCredential(
+                    contextWithGcpServiceAccount(
+                        "gs://test-bucket/t", Set.of(CredentialContext.Privilege.SELECT))));
+
+    assertThat(error.getErrorCode()).isEqualTo(ErrorCode.FAILED_PRECONDITION);
+  }
+
+  static Stream<Arguments> metadataProbeNetworkFailures() {
+    return Stream.of(
+        Arguments.of(new SocketTimeoutException("timed out"), true, ErrorCode.UNAVAILABLE),
+        Arguments.of(new ConnectException("refused"), true, ErrorCode.UNAVAILABLE),
+        Arguments.of(
+            new UnknownHostException("metadata.google.internal"), true, ErrorCode.UNAVAILABLE),
+        Arguments.of(new SocketException("Connection reset"), true, ErrorCode.UNAVAILABLE),
+        Arguments.of(
+            new UnknownHostException("metadata.google.internal"),
+            false,
+            ErrorCode.FAILED_PRECONDITION));
+  }
+
+  @ParameterizedTest
+  @MethodSource("metadataProbeNetworkFailures")
+  public void testAdcMetadataProbeNetworkErrorClassification(
+      IOException networkFailure, boolean metadataHostConfigured, ErrorCode expected) {
+    MockHttpTransport failingMetadata =
+        new MockHttpTransport() {
+          @Override
+          public LowLevelHttpRequest buildRequest(String method, String url) {
+            return new MockLowLevelHttpRequest(url) {
+              @Override
+              public LowLevelHttpResponse execute() throws IOException {
+                throw networkFailure;
+              }
+            };
+          }
+        };
+    GcpApplicationDefaultCredentials adc =
+        GcpApplicationDefaultCredentials.withMetadataFallback(
+            () -> {
+              throw new IOException("Your default credentials were not found.");
+            },
+            () -> failingMetadata,
+            "http://metadata.google.internal",
+            metadataHostConfigured,
+            /* noGceCheck= */ false);
+    GcpCredentialVendor vendor =
+        new GcpCredentialVendor(
+            new ServerProperties(new Properties()),
+            new EncryptedCredentialSecretStore(Optional.empty()),
+            null,
+            adc,
+            () -> failingMetadata);
+
+    BaseException error =
+        catchThrowableOfType(
+            BaseException.class,
+            () ->
+                vendor.vendGcpCredential(
+                    contextWithGcpServiceAccount(
+                        "gs://test-bucket/t", Set.of(CredentialContext.Privilege.SELECT))));
+
+    assertThat(error.getErrorCode()).isEqualTo(expected);
   }
 
   @Test

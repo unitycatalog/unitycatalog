@@ -674,12 +674,18 @@ export interface paths {
      *     (failing with `ALREADY_EXISTS` if already in use). It does not call IAM impersonation at
      *     creation time so administrators can first create the credential to obtain
      *     `unity_catalog_service_account_email` and then grant `roles/iam.serviceAccountTokenCreator`
-     *     on `service_account_email`. Its external locations must be `gs://` paths. A request for
-     *     access under such a location impersonates `service_account_email` and downscopes the token
-     *     to the requested path, failing with `FAILED_PRECONDITION` if the server lacks credentials or
-     *     Google refuses impersonation, `INVALID_ARGUMENT` if Google rejects the location,
-     *     `UNAVAILABLE` if Google cannot be reached, and `INTERNAL` if Google rejects the server's
-     *     clock.
+     *     on `service_account_email`, and grant `service_account_email` `roles/storage.objectViewer`
+     *     (read) or `roles/storage.objectAdmin` (read/write) on the target GCS buckets. Unity Catalog
+     *     does not verify creator-level entitlement to
+     *     `service_account_email`: treat `CREATE_STORAGE_CREDENTIAL` and `MANAGE` on
+     *     `gcp_service_account` credentials as administrative privileges, and on GCP grant
+     *     `roles/iam.serviceAccountTokenCreator` to the server's service account only on target
+     *     service accounts intended for Unity Catalog storage access. Its external locations must be
+     *     `gs://` paths. A request for access under such a location impersonates
+     *     `service_account_email` and downscopes the token to the requested path, failing with
+     *     `FAILED_PRECONDITION` if the server lacks credentials or Google refuses impersonation,
+     *     `INVALID_ARGUMENT` if Google rejects the location, `UNAVAILABLE` if Google cannot be
+     *     reached, and `INTERNAL` if Google rejects the server's clock.
      *
      *     An `s3_compatible_access_key` credential holds an access key pair of S3-compatible storage.
      *     The server stores its secret access key encrypted with the server property
@@ -2022,9 +2028,10 @@ export interface components {
       service_account_email: components['schemas']['GcpServiceAccountEmail'];
       /**
        * @description The service account email of the Unity Catalog server's Google Cloud Application
-       *     Default Credentials, when the server's credentials identify a service account. Grant
-       *     this service account `roles/iam.serviceAccountTokenCreator` on
-       *     `service_account_email`.
+       *     Default Credentials, when resolved during credential creation. Grant this service
+       *     account `roles/iam.serviceAccountTokenCreator` on `service_account_email`. Ordinary
+       *     reads and updates reuse the previously resolved value without calling cloud metadata
+       *     and omit this field when none has been resolved yet.
        */
       unity_catalog_service_account_email?: string;
     };

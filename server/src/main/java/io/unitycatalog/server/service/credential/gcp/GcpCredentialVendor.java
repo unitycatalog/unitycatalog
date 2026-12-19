@@ -592,7 +592,7 @@ public class GcpCredentialVendor {
         "Google rejected the server's Google Cloud credentials for this location. Contact the"
             + " server administrator.",
         /* allowDownscopeInvalidRequest= */ false,
-        /* checkMetadataErrors= */ false,
+        /* checkMetadataErrors= */ true,
         /* checkImpersonationErrors= */ true);
   }
 
@@ -632,6 +632,7 @@ public class GcpCredentialVendor {
     if (reasons.contains("invalid_grant")
         || reasons.contains("invalid_client")
         || reasons.contains("unauthorized_client")
+        || reasons.contains("does not support refreshing")
         || (!allowDownscopeInvalidRequest && reasons.contains("Error code invalid_request"))) {
       return new BaseException(ErrorCode.FAILED_PRECONDITION, rejectedCredentialsMessage, e);
     }
@@ -639,8 +640,8 @@ public class GcpCredentialVendor {
       if (reasons.contains("Error code 404")) {
         return new BaseException(
             ErrorCode.FAILED_PRECONDITION,
-            "The server's Compute Engine instance has no service account or permission scopes for"
-                + " Google Cloud Storage. Contact the server administrator.",
+            "The server's Compute Engine instance has no attached service account or"
+                + " cloud-platform access scope. Contact the server administrator.",
             e);
       }
       if (reasons.contains("Error code 400")

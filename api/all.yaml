@@ -1298,7 +1298,9 @@ paths:
         (failing with `ALREADY_EXISTS` if already in use). It does not call IAM impersonation at
         creation time so administrators can first create the credential to obtain
         `unity_catalog_service_account_email` and then grant `roles/iam.serviceAccountTokenCreator`
-        on `service_account_email`. Unity Catalog does not verify creator-level entitlement to
+        on `service_account_email`, and grant `service_account_email` `roles/storage.objectViewer`
+        (read) or `roles/storage.objectAdmin` (read/write) on the target GCS buckets. Unity Catalog
+        does not verify creator-level entitlement to
         `service_account_email`: treat `CREATE_STORAGE_CREDENTIAL` and `MANAGE` on
         `gcp_service_account` credentials as administrative privileges, and on GCP grant
         `roles/iam.serviceAccountTokenCreator` to the server's service account only on target

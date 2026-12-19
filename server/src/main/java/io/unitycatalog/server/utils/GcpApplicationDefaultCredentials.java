@@ -13,8 +13,6 @@ import com.google.auth.oauth2.ExternalAccountCredentials;
 import com.google.auth.oauth2.GoogleCredentials;
 import java.io.FileNotFoundException;
 import java.io.IOException;
-import java.net.ConnectException;
-import java.net.SocketTimeoutException;
 import java.nio.file.NoSuchFileException;
 import java.util.Collection;
 import java.util.Optional;
@@ -112,12 +110,10 @@ public interface GcpApplicationDefaultCredentials {
     HttpResponse response;
     try {
       response = request.execute();
-    } catch (SocketTimeoutException | ConnectException e) {
+    } catch (IOException e) {
       if (metadataHostConfigured) {
         throw new IOException("Could not reach Compute Engine metadata server.", e);
       }
-      throw primaryFailure;
-    } catch (IOException e) {
       throw primaryFailure;
     }
     try {
