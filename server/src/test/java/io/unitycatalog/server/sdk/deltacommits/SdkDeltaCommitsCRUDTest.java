@@ -792,9 +792,8 @@ public class SdkDeltaCommitsCRUDTest extends BaseTableCRUDTestEnv {
   }
 
   /**
-   * createTable registers a table at version 0, so its first commit must be version 1. A managed
-   * table without a staging table, such as the sample database's, may have filesystem-only commits
-   * and can still start at a later version.
+   * The first catalog commit of a managed table must be version 1, also for a table without a
+   * staging table row, such as the sample database's.
    */
   @Test
   public void testFirstCommitVersion() throws ApiException {
@@ -818,9 +817,13 @@ public class SdkDeltaCommitsCRUDTest extends BaseTableCRUDTestEnv {
           .executeUpdate();
       session.getTransaction().commit();
     }
-    DeltaCommit commit5 = createCommitObject(tableInfo.getTableId(), 5L, loc);
-    deltaCommitsApi.commit(commit5);
-    verifyDeltaCommits(/* expectedLatestTableVersion= */ 5, /* expectedCommits= */ commit5);
+    checkCommitInvalidParameter(
+        5L,
+        c -> {},
+        "Commit version must be the next version after the latest commit 0, but got 5");
+    verifyDeltaCommits(/* expectedLatestTableVersion= */ 0);
+    deltaCommitsApi.commit(commit1);
+    verifyDeltaCommits(/* expectedLatestTableVersion= */ 1, /* expectedCommits= */ commit1);
   }
 
   @Test
