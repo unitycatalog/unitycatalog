@@ -1,3 +1,4 @@
+import base64
 import json
 import os
 import typing
@@ -10,10 +11,11 @@ from databricks.sdk.service.catalog import (
     FunctionParameterInfo,
     FunctionParameterInfos,
 )
-from pydantic import ValidationError
+from pydantic import TypeAdapter, ValidationError
 
 from unitycatalog.ai.core.base import BaseFunctionClient
 from unitycatalog.ai.core.client import FunctionExecutionResult
+from unitycatalog.ai.core.paged_list import PagedList
 from unitycatalog.ai.core.utils.execution_utils import ExecutionModeDatabricks
 from unitycatalog.ai.core.utils.validation_utils import has_retriever_signature
 from unitycatalog.ai.dspy.toolkit import UCFunctionToolkit, UnityCatalogDSPyToolWrapper
@@ -25,10 +27,18 @@ from unitycatalog.ai.test_utils.client_utils import (
     set_default_client,
 )
 from unitycatalog.ai.test_utils.function_utils import (
+    BINARY_ARGUMENTS,
     CATALOG,
+    JSON_ARGUMENT_PARAMS,
+    JSON_ARGUMENTS,
+    NATIVE_ARGUMENTS,
     create_function_and_cleanup,
     create_table_function_and_cleanup,
+    generate_function_info_with_params,
+    mock_schema_with_inaccessible_function,
 )
+from unitycatalog.ai.test_utils.function_utils_oss import generate_function_info_with_params_oss
+from unitycatalog.client import FunctionInfo as OSSFunctionInfo
 from unitycatalog.client.models.function_parameter_type import FunctionParameterType
 
 SCHEMA = os.environ.get("SCHEMA", "ucai_dspy_test")
@@ -300,6 +310,16 @@ def test_uc_function_to_dspy_tool_permission_denied(filter_accessible_functions)
             )
 
 
+def test_toolkit_with_wildcard_skips_inaccessible_functions():
+    client = get_client()
+    with mock_schema_with_inaccessible_function(client):
+        toolkit = UCFunctionToolkit(
+            function_names=["catalog.schema.*"], client=client, filter_accessible_functions=True
+        )
+
+    assert [tool.name for tool in toolkit.tools] == ["catalog__schema__accessible"]
+
+
 @requires_databricks
 def test_dspy_tool_calling_with_trace_as_retriever():
     client = get_client()
@@ -465,6 +485,93 @@ def test_toolkit_convert_to_dspy_schema_strict_mode():
     assert schema["args_type"]["x"] == typing.Optional[str]
 
 
+@pytest.mark.parametrize(
+    "generate", [generate_function_info_with_params, generate_function_info_with_params_oss]
+)
+def test_toolkit_convert_to_dspy_schema_lets_null_default_param_be_null(generate):
+    function_info = generate({"name": ("string", "string"), "nick": ("string", "string")})
+    function_info.input_params.parameters[1].parameter_default = "NULL"
+
+    schema = UCFunctionToolkit.convert_to_dspy_schema(function_info)
+
+    assert {"type": "null"} in schema["args_dict"]["nick"]["anyOf"]
+    assert "anyOf" not in schema["args_dict"]["name"]
+    assert TypeAdapter(schema["args_type"]["nick"]).validate_python(None) is None
+
+
+def test_toolkit_convert_to_dspy_schema_with_falsy_defaults():
+    mock_function_info = generate_function_info()
+    mock_function_info.input_params.parameters = [
+        FunctionParameterInfo(
+            name="flag",
+            type_name="BOOLEAN",
+            type_text="boolean",
+            type_json='{"name":"flag","type":"boolean","nullable":true,"metadata":{}}',
+            type_precision=0,
+            type_scale=0,
+            position=0,
+            parameter_type=FunctionParameterType.PARAM,
+            parameter_default="FALSE",
+        ),
+        FunctionParameterInfo(
+            name="text",
+            type_name="STRING",
+            type_text="string",
+            type_json='{"name":"text","type":"string","nullable":true,"metadata":{}}',
+            type_precision=0,
+            type_scale=0,
+            position=1,
+            parameter_type=FunctionParameterType.PARAM,
+            parameter_default="''",
+        ),
+        FunctionParameterInfo(
+            name="data",
+            type_name="BINARY",
+            type_text="binary",
+            type_json='{"name":"data","type":"binary","nullable":true,"metadata":{}}',
+            type_precision=0,
+            type_scale=0,
+            position=2,
+            parameter_type=FunctionParameterType.PARAM,
+            parameter_default="X'fbff'",
+        ),
+        FunctionParameterInfo(
+            name="amount",
+            type_name="DECIMAL",
+            type_text="decimal(10,2)",
+            type_json='{"name":"amount","type":"decimal(10,2)","nullable":true,"metadata":{}}',
+            type_precision=10,
+            type_scale=2,
+            position=3,
+            parameter_type=FunctionParameterType.PARAM,
+            parameter_default="1.10",
+        ),
+        FunctionParameterInfo(
+            name="required_param",
+            type_name="STRING",
+            type_text="string",
+            type_json='{"name":"required_param","type":"string","nullable":false,"metadata":{}}',
+            type_precision=0,
+            type_scale=0,
+            position=4,
+            parameter_type=FunctionParameterType.PARAM,
+        ),
+    ]
+
+    schema = UCFunctionToolkit.convert_to_dspy_schema(mock_function_info)
+
+    # Falsy defaults are real defaults: False and "" must survive, bytes
+    # are advertised as standard-alphabet base64 and DECIMAL defaults in
+    # their exact text form, as in the core schema; a parameter without
+    # a default gets no default entry at all
+    assert schema["args_dict"]["flag"]["default"] is False
+    assert schema["args_dict"]["text"]["default"] == ""
+    assert schema["args_dict"]["data"]["default"] == "+/8="
+    assert schema["args_dict"]["amount"]["default"] == "1.10"
+    assert "default" not in schema["args_dict"]["required_param"]
+    json.dumps(schema["args_dict"])
+
+
 def test_toolkit_convert_to_dspy_schema_non_strict_mode():
     mock_function_info = generate_function_info()
 
@@ -477,31 +584,6 @@ def test_toolkit_convert_to_dspy_schema_non_strict_mode():
     # Should still work but with potentially different type handling
     assert "x" in schema["args_dict"]
     assert "x" in schema["args_type"]
-
-
-def test_toolkit_convert_to_dspy_schema_with_binary_default():
-    mock_function_info = generate_function_info()
-    mock_function_info.input_params.parameters = [
-        FunctionParameterInfo(
-            name="b",
-            type_name="BINARY",
-            type_text="binary",
-            type_json='{"name":"b","type":"binary","nullable":true,"metadata":{}}',
-            type_precision=0,
-            type_scale=0,
-            position=0,
-            parameter_type=FunctionParameterType.PARAM,
-            parameter_default="X'0102'",
-        )
-    ]
-
-    schema = UCFunctionToolkit.convert_to_dspy_schema(mock_function_info)
-
-    # A bytes default is represented as base64 in the args, matching the
-    # JSON schema, so the args stay JSON-serializable for to_dict()
-    assert schema["args_dict"]["b"]["default"] == "AQI="
-    assert schema["args_type"]["b"] == bytes
-    json.dumps(schema["args_dict"])
 
 
 @requires_databricks
@@ -610,3 +692,111 @@ def test_toolkit_creation_without_properties_argument_mocked():
         assert tool.name == "catalog__schema__test_function"
         assert tool.desc == "A test function without properties argument"
         assert result == "some_string"
+
+
+@pytest.mark.parametrize("use_async", [False, True])
+@pytest.mark.parametrize(
+    "function_names",
+    [["catalog.schema.get_weather", "catalog.schema.test"], ["catalog.schema.*"]],
+    ids=["by_name", "wildcard"],
+)
+@pytest.mark.parametrize(
+    "no_params_function_info",
+    [
+        FunctionInfo(
+            catalog_name="catalog",
+            schema_name="schema",
+            name="get_weather",
+            full_name="catalog.schema.get_weather",
+            comment="Get the weather.",
+            input_params=None,
+        ),
+        OSSFunctionInfo(
+            catalog_name="catalog",
+            schema_name="schema",
+            name="get_weather",
+            full_name="catalog.schema.get_weather",
+            comment="Get the weather.",
+            data_type="STRING",
+            full_data_type="STRING",
+            input_params=None,
+        ),
+    ],
+    ids=["databricks", "oss"],
+)
+@pytest.mark.asyncio
+async def test_toolkit_with_function_without_params(
+    no_params_function_info, function_names, use_async
+):
+    function_infos = {
+        info.full_name: info for info in [no_params_function_info, generate_function_info()]
+    }
+    client = mock.create_autospec(BaseFunctionClient, instance=True)
+    client.get_function.side_effect = function_infos.get
+    client.list_functions.return_value = PagedList(list(function_infos.values()), None)
+    client.to_dict.return_value = {}
+    client.execute_function.return_value = FunctionExecutionResult(format="SCALAR", value="sunny")
+
+    toolkit = UCFunctionToolkit(function_names=function_names, client=client)
+    tools = {tool.name: tool for tool in toolkit.tools}
+    tool = tools["catalog__schema__get_weather"]
+
+    assert (tool.args, tool.arg_types, tool.arg_desc) == ({}, {}, {})
+    assert list(tools["catalog__schema__test"].args) == ["x"]
+    result = await tool.acall() if use_async else tool()
+    client.execute_function.assert_called_once_with(
+        function_name="catalog.schema.get_weather", parameters={}, enable_retriever_tracing=False
+    )
+    assert json.loads(result) == {"format": "SCALAR", "value": "sunny"}
+
+
+@pytest.mark.parametrize("native", [False, True], ids=["json", "native"])
+@pytest.mark.parametrize("use_async", [False, True])
+@pytest.mark.parametrize("encoded", BINARY_ARGUMENTS)
+@pytest.mark.parametrize(
+    "function_info",
+    [
+        generate_function_info_with_params(JSON_ARGUMENT_PARAMS),
+        generate_function_info_with_params_oss(JSON_ARGUMENT_PARAMS),
+    ],
+    ids=["databricks", "oss"],
+)
+@pytest.mark.asyncio
+async def test_tool_sends_arguments_as_json_values(function_info, encoded, use_async, native):
+    client = mock.create_autospec(BaseFunctionClient, instance=True)
+    client.get_function.return_value = function_info
+    client.to_dict.return_value = {}
+    client.execute_function.return_value = FunctionExecutionResult(format="SCALAR", value="ok")
+    tool = UCFunctionToolkit(function_names=[function_info.full_name], client=client).tools[0]
+    arguments = {**JSON_ARGUMENTS, "data": encoded}
+    tool_call_arguments = {
+        **json.loads(json.dumps(arguments)),
+        **(NATIVE_ARGUMENTS if native else {}),
+    }
+
+    if use_async:
+        await tool.acall(**tool_call_arguments)
+    else:
+        tool(**tool_call_arguments)
+
+    # A native Decimal is sent as its text, as before this change.
+    expected = {**arguments, "amount": "12.5"} if native else arguments
+    assert client.execute_function.call_args.kwargs["parameters"] == expected
+
+
+@pytest.mark.parametrize("encoded", BINARY_ARGUMENTS)
+def test_tool_function_sends_native_bytes_as_base64_text(encoded):
+    # DSPy rejects bytes passed to the tool against the JSON schema, so this calls the function.
+    function_info = generate_function_info_with_params_oss(JSON_ARGUMENT_PARAMS)
+    client = mock.create_autospec(BaseFunctionClient, instance=True)
+    client.get_function.return_value = function_info
+    client.to_dict.return_value = {}
+    client.execute_function.return_value = FunctionExecutionResult(format="SCALAR", value="ok")
+    tool = UCFunctionToolkit(function_names=[function_info.full_name], client=client).tools[0]
+
+    tool.func(**JSON_ARGUMENTS, data=base64.b64decode(encoded))
+
+    assert client.execute_function.call_args.kwargs["parameters"] == {
+        **JSON_ARGUMENTS,
+        "data": encoded,
+    }
