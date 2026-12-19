@@ -89,7 +89,7 @@ public class ApiClientBuilderTest {
     ArgumentCaptor<String> headerNameCaptor = ArgumentCaptor.forClass(String.class);
     ArgumentCaptor<String> headerValueCaptor = ArgumentCaptor.forClass(String.class);
     verify(mockRequestBuilder, org.mockito.Mockito.atLeastOnce())
-        .header(headerNameCaptor.capture(), headerValueCaptor.capture());
+        .setHeader(headerNameCaptor.capture(), headerValueCaptor.capture());
 
     assertThat(headerNameCaptor.getAllValues()).contains("Authorization");
     int authIndex = headerNameCaptor.getAllValues().indexOf("Authorization");
@@ -284,6 +284,27 @@ public class ApiClientBuilderTest {
         .singleElement()
         .asString()
         .contains("LaterApp/2.0");
+  }
+
+  @Test
+  public void testInterceptorSettingBuiltInHeadersDoesNotDuplicateThem() {
+    ApiClient client =
+        ApiClientBuilder.create()
+            .uri(TEST_URI)
+            .tokenProvider(TokenProviderUtils.create(TEST_TOKEN))
+            .addRequestInterceptor(
+                request -> {
+                  request.header("Authorization", "Bearer custom-token");
+                  request.header("User-Agent", "custom-agent/1.0");
+                })
+            .build();
+
+    HttpHeaders headers = sentHeaders(client);
+    assertThat(headers.allValues("Authorization")).containsExactly("Bearer " + TEST_TOKEN);
+    assertThat(headers.allValues("User-Agent"))
+        .singleElement()
+        .asString()
+        .startsWith("UnityCatalog-Java-Client/");
   }
 
   @Test
