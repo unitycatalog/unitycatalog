@@ -495,6 +495,7 @@ public abstract class BaseCredentialCRUDTest extends BaseCRUDTest {
             credentialOperations.updateCredential(
                 "bad name", new UpdateCredentialRequest().newName("bad name")),
         ErrorCode.INVALID_ARGUMENT,
-        "Name cannot contain a period, space, forward-slash, or control characters");
+        "Invalid name 'bad name': a name can contain only ASCII letters, digits, underscores (_),"
+            + " hyphens (-) and at signs (@)");
   }
 }
