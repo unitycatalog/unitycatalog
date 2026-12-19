@@ -204,7 +204,10 @@ export interface paths {
      * @description Partially updates a table or view. Omitted fields remain unchanged. Renames stay within
      *     the same schema. Comment, properties, and columns apply to views and non-Delta tables;
      *     Delta tables change them through the UC Delta API. View definition and dependencies apply
-     *     only to views. The server supports owner and `new_name` updates and rejects other fields.
+     *     only to views.
+     *     An empty properties map or columns list counts as omitted.
+     *     Setting view_definition also replaces view_dependencies; omitted ones are then cleared.
+     *     Setting view_definition or view_dependencies on a non-view fails with FAILED_PRECONDITION.
      */
     patch: operations['updateTable'];
     trace?: never;
@@ -588,7 +591,7 @@ export interface paths {
       query?: never;
       header?: never;
       path: {
-        /** @description Type of securable. */
+        /** @description Type of securable. This endpoint does not support shares or recipients. */
         securable_type: components['schemas']['SecurableType'];
         /** @description Full name of securable. */
         full_name: string;
@@ -1707,7 +1710,7 @@ export interface components {
      */
     PrincipalType: PrincipalType;
     /**
-     * @description The type of the resource.
+     * @description The type of the resource. Nothing can be granted on a share or a recipient; the share and recipient privileges are granted on the metastore.
      * @enum {string}
      */
     SecurableType: SecurableType;
@@ -1801,7 +1804,7 @@ export interface components {
       role_arn: components['schemas']['AwsIamRoleArn'];
       /** @description The Amazon Resource Name (ARN) of the AWS IAM used by the Unity Catalog Server. This is the identity that is going to assume the AWS IAM role. */
       unity_catalog_iam_arn?: string;
-      /** @description The external ID used in role assumption to prevent confused deputy problem. */
+      /** @description The external ID used in role assumption to prevent confused deputy problem. The server generates it when the credential is created and when an update sets a different role_arn. An update that repeats the stored role_arn keeps it. */
       external_id?: string;
     };
     /**
@@ -3379,7 +3382,7 @@ export interface operations {
       };
       header?: never;
       path: {
-        /** @description Type of securable. */
+        /** @description Type of securable. This endpoint does not support shares or recipients. */
         securable_type: components['schemas']['SecurableType'];
         /** @description Full name of securable. */
         full_name: string;
@@ -3404,7 +3407,7 @@ export interface operations {
       query?: never;
       header?: never;
       path: {
-        /** @description Type of securable. */
+        /** @description Type of securable. This endpoint does not support shares or recipients. */
         securable_type: components['schemas']['SecurableType'];
         /** @description Full name of securable. */
         full_name: string;
@@ -3992,6 +3995,8 @@ export enum SecurableType {
   registered_model = 'registered_model',
   external_location = 'external_location',
   credential = 'credential',
+  share = 'share',
+  recipient = 'recipient',
 }
 export enum Privilege {
   // CREATE CATALOG: Enables users to create new catalogs in a metastore.
@@ -4042,6 +4047,14 @@ export enum Privilege {
   CREATE_MODEL_VERSION = 'CREATE MODEL VERSION',
   // READ METADATA: Permits reading full metadata and grants without data access or permission changes.
   READ_METADATA = 'READ METADATA',
+  // CREATE SHARE: Required privilege on the metastore to create an OpenSharing share.
+  CREATE_SHARE = 'CREATE SHARE',
+  // USE SHARE: Required privilege on the metastore to list and read every share, not only the shares the user owns.
+  USE_SHARE = 'USE SHARE',
+  // CREATE RECIPIENT: Required privilege on the metastore to create an OpenSharing recipient.
+  CREATE_RECIPIENT = 'CREATE RECIPIENT',
+  // USE RECIPIENT: Required privilege on the metastore to list and read every recipient, not only the recipients the user owns.
+  USE_RECIPIENT = 'USE RECIPIENT',
 }
 export enum CredentialPurpose {
   STORAGE = 'STORAGE',

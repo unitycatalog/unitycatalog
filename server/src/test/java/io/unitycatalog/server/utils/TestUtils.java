@@ -14,6 +14,7 @@ import io.unitycatalog.client.ApiException;
 import io.unitycatalog.client.auth.TokenProvider;
 import io.unitycatalog.client.delta.DeltaApiException;
 import io.unitycatalog.client.delta.model.DeltaErrorType;
+import io.unitycatalog.client.model.TableInfo;
 import io.unitycatalog.client.retry.JitterDelayRetryPolicy;
 import io.unitycatalog.server.base.ServerConfig;
 import io.unitycatalog.server.exception.ErrorCode;
@@ -27,6 +28,7 @@ import java.nio.charset.StandardCharsets;
 import java.security.KeyPairGenerator;
 import java.security.NoSuchAlgorithmException;
 import java.time.Clock;
+import java.time.Duration;
 import java.time.Instant;
 import java.time.InstantSource;
 import java.time.ZoneOffset;
@@ -131,6 +133,17 @@ public class TestUtils {
         .tokenProvider(TokenProvider.create(Map.of("type", "static", "token", token)))
         .retryPolicy(JitterDelayRetryPolicy.builder().maxAttempts(1).build())
         .build();
+  }
+
+  /**
+   * Asserts that a replaced table or view kept the identity of the original: ID, owner, and
+   * creation metadata.
+   */
+  public static void assertSameIdentity(TableInfo before, TableInfo after) {
+    assertThat(after)
+        .usingRecursiveComparison()
+        .comparingOnlyFields("tableId", "owner", "createdAt", "createdBy")
+        .isEqualTo(before);
   }
 
   /**
@@ -564,9 +577,18 @@ public class TestUtils {
             + service
             + "\"} "
             + count;
-    String scrape = sendRawGet(observabilityConfig, "/metrics").body();
-    List<String> httpRequestMetrics =
-        scrape.lines().filter(line -> line.startsWith("http_server_requests_total")).toList();
+    // Armeria records a request's metric after the response is sent, so the scrape can run first.
+    long deadline = System.nanoTime() + Duration.ofSeconds(10).toNanos();
+    List<String> httpRequestMetrics;
+    do {
+      String scrape = sendRawGet(observabilityConfig, "/metrics").body();
+      httpRequestMetrics =
+          scrape.lines().filter(line -> line.startsWith("http_server_requests_total")).toList();
+      if (httpRequestMetrics.contains(expected)) {
+        return;
+      }
+      Thread.sleep(20);
+    } while (System.nanoTime() < deadline);
     assertThat(httpRequestMetrics).contains(expected);
   }
 

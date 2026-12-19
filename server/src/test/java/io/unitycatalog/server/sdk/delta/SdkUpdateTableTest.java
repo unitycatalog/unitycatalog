@@ -521,7 +521,7 @@ public class SdkUpdateTableTest extends DeltaBaseTableCRUDTestEnv {
       TestUtils.assertDeltaApiException(
           () -> updateTable(h, new DeltaSetTableCommentUpdate().comment(null)),
           DeltaErrorType.INVALID_PARAMETER_VALUE_EXCEPTION,
-          "set-table-comment requires a comment");
+          "set-table-comment requires a comment; send an empty string to clear it");
 
       TestUtils.assertDeltaApiException(
           () ->
@@ -597,7 +597,7 @@ public class SdkUpdateTableTest extends DeltaBaseTableCRUDTestEnv {
           createTestingTable(
               "tbl_external_parquet",
               TableType.EXTERNAL,
-              Optional.of(testDirectoryRoot.toString()),
+              Optional.of(testDirectoryRoot.resolve("external").toString()),
               DataSourceFormat.PARQUET,
               tableOperations);
       TestUtils.assertDeltaApiException(
@@ -1642,6 +1642,19 @@ public class SdkUpdateTableTest extends DeltaBaseTableCRUDTestEnv {
   }
 
   @Test
+  public void testFirstCommitMustBeVersionOne() throws Exception {
+    Handle h = createDeltaManaged("tbl_first_commit_version", Map.of());
+    TestUtils.assertDeltaApiException(
+        () -> updateTable(h, new DeltaAddCommitUpdate().commit(commit(2L, "00000002.json"))),
+        DeltaErrorType.INVALID_PARAMETER_VALUE_EXCEPTION,
+        "Commit version must be the next version after the latest commit 0, but got 2");
+    DeltaLoadTableResponse r =
+        updateTable(h, new DeltaAddCommitUpdate().commit(commit(1L, "00000001.json")));
+    assertThat(r.getLatestTableVersion()).isEqualTo(1L);
+    assertThat(r.getCommits()).extracting(DeltaCommit::getVersion).containsExactly(1L);
+  }
+
+  @Test
   public void testReplayOfPropertyChangingCommitAfterLaterChangeReturnsNewestState()
       throws Exception {
     Handle h = createDeltaManaged("tbl_replay_property_commit", Map.of());
@@ -2385,6 +2398,42 @@ public class SdkUpdateTableTest extends DeltaBaseTableCRUDTestEnv {
                 setColumns(fld("a", prim("long"), false, null, null))),
         DeltaErrorType.INVALID_PARAMETER_VALUE_EXCEPTION,
         "set-columns dropped column mapping metadata for column(s): a");
+  }
+
+  @Test
+  public void testSetTableCommentWithEmptyStringClearsTheComment() throws Exception {
+    Handle h = createDeltaManaged("tbl_clear_comment", Map.of());
+    String fullName = TestUtils.CATALOG_NAME + "." + TestUtils.SCHEMA_NAME + "." + h.name();
+
+    DeltaLoadTableResponse r1 =
+        updateTable(h, new DeltaSetTableCommentUpdate().comment("initial comment"));
+    assertThat(tableOperations.getTable(fullName).getComment()).isEqualTo("initial comment");
+
+    // An empty comment is the supported way to clear a comment: it replaces the stored comment,
+    // reads back as "" (not null), and rolls the etag.
+    DeltaLoadTableResponse r2 =
+        updateTable(
+            h.withEtag(r1.getMetadata().getEtag()), new DeltaSetTableCommentUpdate().comment(""));
+    assertThat(tableOperations.getTable(fullName).getComment()).isEmpty();
+    assertThat(r2.getMetadata().getEtag()).isNotEqualTo(r1.getMetadata().getEtag());
+
+    // The same holds inside a CREATE OR REPLACE TABLE-style commit (add-commit + set-columns +
+    // set-table-comment) when the replacing table has no comment.
+    DeltaLoadTableResponse r3 =
+        updateTable(
+            h.withEtag(r2.getMetadata().getEtag()),
+            new DeltaSetTableCommentUpdate().comment("before replace"));
+    assertThat(tableOperations.getTable(fullName).getComment()).isEqualTo("before replace");
+
+    DeltaLoadTableResponse r4 =
+        updateTable(
+            h.withEtag(r3.getMetadata().getEtag()),
+            setColumns(fld("n", prim("integer"), true, null, null)),
+            new DeltaSetTableCommentUpdate().comment(""),
+            new DeltaAddCommitUpdate().commit(commit(1L, "00000001.json")));
+    assertThat(r4.getLatestTableVersion()).isEqualTo(1L);
+    assertThat(columnNames(r4)).containsExactly("n");
+    assertThat(tableOperations.getTable(fullName).getComment()).isEmpty();
   }
 
   // ---------------------------------------------------------------- helpers

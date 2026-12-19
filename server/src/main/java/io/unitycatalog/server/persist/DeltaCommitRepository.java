@@ -5,6 +5,7 @@ import static java.sql.Connection.TRANSACTION_REPEATABLE_READ;
 import io.unitycatalog.server.exception.BaseException;
 import io.unitycatalog.server.exception.ErrorCode;
 import io.unitycatalog.server.exception.TransactionRollbackException;
+import io.unitycatalog.server.model.ColumnInfo;
 import io.unitycatalog.server.model.ColumnInfos;
 import io.unitycatalog.server.model.DataSourceFormat;
 import io.unitycatalog.server.model.DeltaCommit;
@@ -17,6 +18,7 @@ import io.unitycatalog.server.model.TableType;
 import io.unitycatalog.server.persist.dao.ColumnInfoDAO;
 import io.unitycatalog.server.persist.dao.DeltaCommitDAO;
 import io.unitycatalog.server.persist.dao.PropertyDAO;
+import io.unitycatalog.server.persist.dao.StagingTableDAO;
 import io.unitycatalog.server.persist.dao.TableInfoDAO;
 import io.unitycatalog.server.persist.utils.FileOperations;
 import io.unitycatalog.server.persist.utils.RepositoryUtils;
@@ -551,13 +553,18 @@ public class DeltaCommitRepository {
    * be the first commit since table creation, or the table may have had previous filesystem-only
    * commits. After this commit, Unity Catalog becomes the commit coordinator for the table.
    *
+   * <p>A table created through {@code createTable} has a committed staging table with its id and
+   * was registered at version 0, so its first commit must be version 1. Only a table without one
+   * may have filesystem-only commits before this one.
+   *
    * <p>The method saves the commit and optionally updates table metadata if provided.
    *
    * @param session the Hibernate session for database operations
    * @param tableId the unique identifier of the table being committed to
    * @param tableInfoDAO the table information data access object
    * @param commit the commit request containing version info and optional metadata
-   * @throws BaseException if the commit info is null
+   * @throws BaseException if the commit info is null, or the table was created at version 0 and the
+   *     commit is not version 1
    */
   private static void handleOnboardingCommit(
       Session session,
@@ -570,6 +577,9 @@ public class DeltaCommitRepository {
         commitInfo != null,
         "Field can not be null: %s in onboarding commit",
         DeltaCommit.JSON_PROPERTY_COMMIT_INFO);
+    if (commitInfo.getVersion() != 1L && session.get(StagingTableDAO.class, tableId) != null) {
+      throw notNextVersionException(/* lastCommitVersion= */ 0L, commitInfo.getVersion());
+    }
     saveCommit(session, tableId, commitInfo);
     updateTableFromCommit(session, tableId, tableInfoDAO, commit, uniformFields);
   }
@@ -747,11 +757,7 @@ public class DeltaCommitRepository {
           lastCommitDAO);
     }
     if (newCommitVersion > lastCommitVersion + 1) {
-      throw new BaseException(
-          ErrorCode.INVALID_ARGUMENT,
-          String.format(
-              "Commit version must be the next version after the latest commit %d, but got %d",
-              lastCommitVersion, newCommitVersion));
+      throw notNextVersionException(lastCommitVersion, newCommitVersion);
     }
     // getLatestBackfilledVersion may or may not be null because normal commit may or may
     // not notify a backfill in the same request
@@ -775,6 +781,15 @@ public class DeltaCommitRepository {
     updateTableFromCommit(session, tableId, tableInfoDAO, commit, uniformFields);
     latestBackfilledVersion.ifPresent(
         latestBackfilled -> backfillCommits(session, tableId, latestBackfilled, backfilledThrough));
+  }
+
+  private static BaseException notNextVersionException(
+      long lastCommitVersion, long newCommitVersion) {
+    return new BaseException(
+        ErrorCode.INVALID_ARGUMENT,
+        String.format(
+            "Commit version must be the next version after the latest commit %d, but got %d",
+            lastCommitVersion, newCommitVersion));
   }
 
   /**
@@ -1422,7 +1437,15 @@ public class DeltaCommitRepository {
               metadata.getProperties().getProperties(), commit.getTableId());
         }
         if (hasSchema) {
-          metadata.getSchema().getColumns().forEach(ColumnUtils::validateRequiredFields);
+          List<ColumnInfo> columns = metadata.getSchema().getColumns();
+          for (int i = 0; i < columns.size(); i++) {
+            try {
+              ColumnUtils.validateRequiredFields(columns.get(i));
+            } catch (BaseException e) {
+              throw new BaseException(
+                  e.getErrorCode(), "metadata.schema.columns[" + i + "]: " + e.getMessage(), e);
+            }
+          }
         }
       }
     } else {

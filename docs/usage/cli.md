@@ -67,9 +67,11 @@ configure both roles to make it working.
 
 Here's how to create a Credential for S3-compatible storage, such as MinIO, Ceph or Garage. The server
 stores the secret encrypted, so it needs `server.credential-encryption-key` set (see
-[Secrets](../server/configuration.md#secrets)). The endpoint of the storage is set on the external
-location that uses the credential (see [Create an External Location](#create-an-external-location)). For the
-full setup, see [S3-compatible storage](../server/s3-compatible.md).
+[Secrets](../server/configuration.md#secrets); to change the key, see
+[Rotate the credential encryption key](../server/s3-compatible.md#rotate-the-credential-encryption-key)).
+The endpoint of the storage is set on the external location that uses the credential (see
+[Create an External Location](#create-an-external-location)). For the full setup, see
+[S3-compatible storage](../server/s3-compatible.md).
 
 ```sh
 bin/uc credential create \
@@ -105,7 +107,9 @@ bin/uc credential create \
 The server stores the `private_key` encrypted, so it needs the key set in the
 `UC_SERVER_CREDENTIAL_ENCRYPTION_KEY` environment variable (32 random bytes in base64, such as the
 output of `openssl rand -base64 32`); without it the request fails. Use the same key on every server
-instance and keep it as long as the credentials exist. The `private_key` is never returned: `get`
+instance. To change it, see
+[Rotate the credential encryption key](../server/s3-compatible.md#rotate-the-credential-encryption-key).
+The `private_key` is never returned: `get`
 and `list` show only the `email` and `private_key_id`.
 
 An external location that uses a Google Cloud Storage credential must be a `gs://` path. For these
@@ -265,11 +269,11 @@ bin/uc catalog list \
 This will output:
 
 ```console
-┌─────┬────────────┬──────────┬─────┬─────────────┬──────────┬──────────┬──────────┬────────────────────────────────────┐
-│NAME │  COMMENT   │PROPERTIES│OWNER│ CREATED_AT  │CREATED_BY│UPDATED_AT│UPDATED_BY│                 ID                 │
-├─────┼────────────┼──────────┼─────┼─────────────┼──────────┼──────────┼──────────┼────────────────────────────────────┤
-│unity│Main catalog│{}        │null │1721238005334│null      │null      │null      │f029b870-9468-4f10-badc-630b41e5690d│
-└─────┴────────────┴──────────┴─────┴─────────────┴──────────┴──────────┴──────────┴────────────────────────────────────┘
+┌───────┬──────────────┬─────┬────────────────────────────────────┐
+│  NAME │   COMMENT    │ ... │                 ID                 │
+├───────┼──────────────┼─────┼────────────────────────────────────┤
+│unity  │Main catalog  │ ... │f029b870-9468-4f10-badc-630b41e5690d│
+└───────┴──────────────┴─────┴────────────────────────────────────┘
 ```
 
 ### Get details of a Catalog
@@ -286,27 +290,19 @@ bin/uc catalog get \
 This should output:
 
 ```console
-┌─────────────────────┬──────────────────────────────────────────┐
-│         KEY         │                  VALUE                   │
-├─────────────────────┼──────────────────────────────────────────┤
-│NAME                 │unity                                     │
-├─────────────────────┼──────────────────────────────────────────┤
-│COMMENT              │Main catalog                              │
-├─────────────────────┼──────────────────────────────────────────┤
-│PROPERTIES           │{}                                        │
-├─────────────────────┼──────────────────────────────────────────┤
-│OWNER                │null                                      │
-├─────────────────────┼──────────────────────────────────────────┤
-│CREATED_AT           │1721238005334                             │
-├─────────────────────┼──────────────────────────────────────────┤
-│CREATED_BY           │null                                      │
-├─────────────────────┼──────────────────────────────────────────┤
-│UPDATED_AT           │null                                      │
-├─────────────────────┼──────────────────────────────────────────┤
-│UPDATED_BY           │null                                      │
-├─────────────────────┼──────────────────────────────────────────┤
-│ID                   │f029b870-9468-4f10-badc-630b41e5690d      │
-└─────────────────────┴──────────────────────────────────────────┘
+┌──────────────┬────────────────────────────────────────┐
+│     KEY      │                 VALUE                  │
+├──────────────┼────────────────────────────────────────┤
+│NAME          │unity                                   │
+├──────────────┼────────────────────────────────────────┤
+│COMMENT       │Main catalog                            │
+├──────────────┼────────────────────────────────────────┤
+│PROPERTIES    │{}                                      │
+├──────────────┼────────────────────────────────────────┤
+│...           │...                                     │
+├──────────────┼────────────────────────────────────────┤
+│ID            │f029b870-9468-4f10-badc-630b41e5690d    │
+└──────────────┴────────────────────────────────────────┘
 ```
 
 ### Create a Catalog
@@ -617,6 +613,7 @@ bin/uc table write \
 
 This is an experimental feature and only `BYTE`, `SHORT`, `INT`, `LONG`, `FLOAT`, `DOUBLE` and `STRING` columns are
 supported for writing sample data. Writing to a table with any other column type fails.
+On a partitioned table, the sample rows are spread over a few generated partition values.
 
 ### Delete a Table
 

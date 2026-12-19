@@ -5,6 +5,7 @@ on:
     branches:
       - main
     paths:
+      - ai/core/**
       - ai/integrations/**
       - .github/workflows/ucai-integration-tests.yml
       - .github/actions/generate-python-client/**
@@ -15,6 +16,7 @@ on:
       - version.sbt
   pull_request:
     paths:
+      - ai/core/**
       - ai/integrations/**
       - .github/workflows/ucai-integration-tests.yml
       - .github/actions/generate-python-client/**
