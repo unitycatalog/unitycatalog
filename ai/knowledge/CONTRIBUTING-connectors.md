@@ -122,6 +122,64 @@ The fake follows the server's API. It rejects malformed items the way the server
 - `outcome_overrides` forces the outcome of an item.
 - `sources`, `runs`, `merges`, `requests` and `source_snippets()` let a test check what was stored and sent.
 
+### Test a decision that changes across sessions
+
+Suppose one session records a churn rule and a later session revises it. Use the
+rule's stable key for `external_id` and put the revision reference in the body.
+Use the time of the decision as `source_update_time`. Using the export time
+instead would let a late replay of the first session overwrite the revision.
+
+This example syncs one rule into its own source. A stale check only protects
+keys present in the input. If the source holds several rules, send the complete
+snapshot on every run, including unchanged rules. Finishing a sync of just the
+last session can remove the others.
+
+```python
+from unitycatalog.knowledge.connectors.framework import Connector, SnippetItem, sync
+from unitycatalog.knowledge.testing import FakeKnowledgeServer
+
+
+class DecisionSnapshot(Connector):
+    name = "decision_snapshot"
+    description = "Reviewed decisions from a complete project snapshot"
+
+    def __init__(self, rows):
+        self.rows = rows
+
+    def items(self):
+        for key, rule, reference, decided_at in self.rows:
+            yield SnippetItem(
+                external_id=key,
+                display_name=key,
+                body=f"{rule}\n\nEvidence: {reference}",
+                source_update_time=decided_at,
+            )
+
+
+def test_decision_replay():
+    fake = FakeKnowledgeServer()
+    client = fake.client()
+    source = client.create_source("Retention decisions")["name"]
+    first = ("churn", "Include trials.", "review-7", "2026-03-01T12:00:00Z")
+    revised = ("churn", "Exclude trials.", "review-9", "2026-03-02T12:00:00Z")
+    other = ("renewal", "Count extensions.", "review-8", "2026-03-01T12:00:00Z")
+
+    def publish(*rows):
+        return sync(client, source, DecisionSnapshot(rows)).counts
+
+    assert publish(first, other)["CREATED"] == 2
+    assert publish(revised, other)["REPLACED"] == 1
+    assert publish(revised, other)["UNCHANGED"] == 2
+    assert publish(first, other)["STALE"] == 1
+    stored = fake.source_snippets(source)
+    assert set(stored) == {"churn", "renewal"}
+    assert stored["churn"]["snippet"]["body"] == "Exclude trials.\n\nEvidence: review-9"
+
+    # Even a stale replay can remove an omitted key when the run finishes.
+    assert publish(first)["STALE"] == 1
+    assert set(fake.source_snippets(source)) == {"churn"}
+```
+
 ## Registering
 
 Add the connector to the `unitycatalog.knowledge.connectors` entry-point group in `pyproject.toml`:
