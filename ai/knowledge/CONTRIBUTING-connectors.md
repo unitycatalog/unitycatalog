@@ -129,10 +129,11 @@ rule's stable key for `external_id` and put the revision reference in the body.
 Use the time of the decision as `source_update_time`. Using the export time
 instead would let a late replay of the first session overwrite the revision.
 
-This example syncs one rule into its own source. A stale check only protects
-keys present in the input. If the source holds several rules, send the complete
-snapshot on every run, including unchanged rules. Finishing a sync of just the
-last session can remove the others.
+This example syncs a source that holds two rules, `churn` and `renewal`.
+A stale check only protects keys present in the input. If you replay only
+`churn`, finishing the sync can remove `renewal` even when the server rejects
+the stale `churn` update. Send the complete snapshot on every run, including
+unchanged rules.
 
 ```python
 from unitycatalog.knowledge.connectors.framework import Connector, SnippetItem, sync
