@@ -285,7 +285,7 @@ public class CredentialDAOTest {
   }
 
   @Test
-  public void testExternalIdIsKeptWhileTheRoleStaysTheSame() {
+  public void testExternalIdIsKeptForTheSameRoleAndGeneratedOtherwise() {
     CredentialDAO dao =
         CredentialDAO.from(
             new CreateCredentialRequest()
@@ -306,14 +306,18 @@ public class CredentialDAOTest {
     assertThat(dao.getAwsIamRoleResponse().getRoleArn()).isEqualTo(otherRoleArn);
     assertThat(dao.getAwsIamRoleResponse().getExternalId()).isNotBlank().isNotEqualTo(externalId);
 
-    // A credential of another type that becomes an aws_iam_role gets its own external ID.
-    CredentialDAO converted =
-        s3CompatibleDao(
-            new S3CompatibleAccessKeyRequest().accessKeyId("key-id-1").secretAccessKey("secret"));
-    converted.setAwsIamRole(new AwsIamRoleRequest().roleArn(ROLE_ARN));
-    assertThat(converted.getAwsIamRoleResponse().getExternalId())
+    // A role that becomes another type of credential and then the same role again gets a new
+    // external ID: the stored credential no longer holds the old one.
+    dao.setAwsIamRole(new AwsIamRoleRequest().roleArn(ROLE_ARN));
+    String beforeConversion = dao.getAwsIamRoleResponse().getExternalId();
+    dao.setS3CompatibleAccessKey(
+        new S3CompatibleAccessKeyRequest().accessKeyId("key-id-1").secretAccessKey("secret"),
+        SECRET_STORE);
+    dao.setAwsIamRole(new AwsIamRoleRequest().roleArn(ROLE_ARN));
+    assertThat(dao.getAwsIamRoleResponse().getRoleArn()).isEqualTo(ROLE_ARN);
+    assertThat(dao.getAwsIamRoleResponse().getExternalId())
         .isNotBlank()
-        .isNotEqualTo(externalId);
+        .isNotEqualTo(beforeConversion);
 
     // A role stored without an external ID gets one when the same role is set again.
     CredentialDAO withoutExternalId =
@@ -328,5 +332,28 @@ public class CredentialDAOTest {
     withoutExternalId.setAwsIamRole(new AwsIamRoleRequest().roleArn(ROLE_ARN));
     assertThat(withoutExternalId.getAwsIamRoleResponse().getRoleArn()).isEqualTo(ROLE_ARN);
     assertThat(withoutExternalId.getAwsIamRoleResponse().getExternalId()).isNotBlank();
+  }
+
+  @Test
+  public void testUpdateOfAnUnreadableStoredRoleFails() throws Exception {
+    // Replacing it would drop the external ID that the role's trust policy may name.
+    CredentialDAO dao =
+        CredentialDAO.builder()
+            .id(UUID.randomUUID())
+            .name("aws")
+            .purpose(CredentialPurpose.STORAGE)
+            .credentialType(CredentialDAO.CredentialType.AWS_IAM_ROLE)
+            .credential("not json")
+            .createdAt(new Date())
+            .build();
+
+    assertThatThrownBy(() -> dao.setAwsIamRole(new AwsIamRoleRequest().roleArn(ROLE_ARN)))
+        .isInstanceOf(BaseException.class)
+        .hasMessage("Stored credential 'aws' of type AWS_IAM_ROLE cannot be read.")
+        .extracting(e -> ((BaseException) e).getErrorCode())
+        .isEqualTo(ErrorCode.INTERNAL);
+    // The stored value is left as it was.
+    assertThat(storedJson(dao)).isEqualTo("not json");
+    assertThat(dao.getCredentialType()).isEqualTo(CredentialDAO.CredentialType.AWS_IAM_ROLE);
   }
 }

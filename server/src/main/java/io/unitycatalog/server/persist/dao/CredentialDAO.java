@@ -229,10 +229,11 @@ public class CredentialDAO extends IdentifiableDAO {
   }
 
   /**
-   * Validates an {@code aws_iam_role} credential and stores it, replacing the stored credential.
-   * The role's trust policy names the external ID, so it stays the same while the role does and is
-   * new for a new role. A stored role without an external ID, as earlier releases could store, gets
-   * a new one.
+   * Stores an {@code aws_iam_role} credential, replacing the stored credential. The role's trust
+   * policy names the external ID, so it stays the same while the role does and is new for a new
+   * role. A stored role without an external ID, as earlier releases could store, gets a new one. A
+   * stored role that cannot be read fails the update instead of being replaced, since its external
+   * ID, which a trust policy may name, would be lost.
    *
    * @param awsIamRole the credential to store
    */
