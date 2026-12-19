@@ -1113,12 +1113,46 @@ class UniqueStepsTest {
         .hasMessageNotContaining("uc_dependencies")
         .hasMessageNotContaining("uc_staging_tables");
 
+    // A view whose recorded dependencies name the catalog, schema, table and function that the
+    // answers rename (each group's second row): the fixer lists it before each of those renames.
+    UpgradeTestUtils.execute(
+        db,
+        "INSERT INTO uc_tables (id, name, schema_id, type) VALUES (%s, 'Report', %s, 'VIEW')"
+            .formatted(fixtureId(kind, 0x44), fixtureId(kind, 0x31)));
+    String dependency =
+        "INSERT INTO uc_dependencies (id, dependent_id, dependency_catalog, dependency_schema,"
+            + " dependency_name, dependency_type, dependent_type)"
+            + " VALUES (%s, %s, '%s', '%s', '%s', '%s', 'TABLE')";
+    String[][] named = {
+      {"main", "x", "y", "TABLE"},
+      {"Main", "sales", "y", "TABLE"},
+      {"Main", "Sales", "orders", "TABLE"},
+      {"Main", "Sales", "calc", "FUNCTION"}
+    };
+    for (int i = 0; i < named.length; i++) {
+      UpgradeTestUtils.execute(
+          db,
+          dependency.formatted(
+              fixtureId(kind, 0x82 + i),
+              fixtureId(kind, 0x44),
+              named[i][0],
+              named[i][1],
+              named[i][2],
+              named[i][3]));
+    }
+
     String answers = "2\nrenamed\n".repeat(keys.size());
+    ByteArrayOutputStream out = new ByteArrayOutputStream();
     assertThat(
             migrator.fixDuplicates(
                 new ByteArrayInputStream(answers.getBytes(StandardCharsets.UTF_8)),
-                new PrintStream(new ByteArrayOutputStream(), true, StandardCharsets.UTF_8)))
+                new PrintStream(out, true, StandardCharsets.UTF_8)))
         .isZero();
+    String output = out.toString(StandardCharsets.UTF_8);
+    for (String name : List.of("main", "Main.sales", "Main.Sales.orders", "Main.Sales.calc")) {
+      assertThat(output).as(name).contains("These views name " + name + ". After the upgrade");
+    }
+    assertThat(output.split("Main\\.Sales\\.Report", -1)).hasSize(5);
     migrator.upgradeSchema();
     assertThat(migrator.state()).isEqualTo(SchemaMigrator.SchemaState.CURRENT);
 
@@ -1146,7 +1180,7 @@ class UniqueStepsTest {
     assertThat(values("uc_catalogs", "name")).containsExactlyInAnyOrder("renamed", "main", "other");
     assertThat(values("uc_schemas", "name")).containsExactlyInAnyOrder("renamed", "sales", "sales");
     assertThat(values("uc_tables", "name"))
-        .containsExactlyInAnyOrder("renamed", "orders", "orders");
+        .containsExactlyInAnyOrder("renamed", "orders", "orders", "report");
     assertThat(values("uc_functions", "name"))
         .containsExactlyInAnyOrder("renamed", "calc", "shared");
     assertThat(values("uc_registered_models", "name"))
