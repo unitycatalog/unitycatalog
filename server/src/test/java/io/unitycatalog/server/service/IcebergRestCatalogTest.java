@@ -103,6 +103,7 @@ import org.apache.iceberg.metrics.ImmutableScanReport;
 import org.apache.iceberg.metrics.ScanMetrics;
 import org.apache.iceberg.metrics.ScanMetricsResult;
 import org.apache.iceberg.rest.RESTCatalog;
+import org.apache.iceberg.rest.RESTUtil;
 import org.apache.iceberg.rest.auth.OAuth2Properties;
 import org.apache.iceberg.rest.requests.CreateNamespaceRequest;
 import org.apache.iceberg.rest.requests.CreateTableRequest;
@@ -1260,6 +1261,51 @@ public class IcebergRestCatalogTest extends BaseServerTest {
 
   private static String stagingTableCredentialsEndpoint(UUID stagingTableId) {
     return "v1/staging-tables/%s/credentials".formatted(stagingTableId);
+  }
+
+  @Test
+  public void testExternalStagedCreateRenewsCredentialsUntilTheCommit() throws Exception {
+    createCatalogAndNamespace();
+    Schema schema = new Schema(Types.NestedField.required(1, "id", Types.LongType.get()));
+    String location =
+        NormalizedURL.from(testDirectoryRoot.resolve("ext_staged_refresh").toUri()).toString();
+    TableMetadata staged =
+        icebergClient
+            .createTable(
+                TestUtils.CATALOG_NAME,
+                TestUtils.SCHEMA_NAME,
+                CreateTableRequest.builder()
+                    .withName(TestUtils.TABLE_NAME)
+                    .withSchema(schema)
+                    .withLocation(location)
+                    .stageCreate()
+                    .build())
+            .tableMetadata();
+    String endpoint =
+        externalStagedCredentialsEndpoint(
+            TestUtils.CATALOG_NAME, TestUtils.SCHEMA_NAME, TestUtils.TABLE_NAME, staged.location());
+
+    // Until the commit the table is not registered, so renewal uses the staged location.
+    assertThat(icebergClient.refreshCredentials(endpoint).credentials()).isEmpty();
+
+    icebergClient.updateTable(
+        TestUtils.CATALOG_NAME,
+        TestUtils.SCHEMA_NAME,
+        TestUtils.TABLE_NAME,
+        stagedCreateCommit(schema, staged.location()));
+    // The commit registers the name, so the staged refresh endpoint stops renewing.
+    assertErrorType(
+        () -> icebergClient.refreshCredentials(endpoint), 409, AlreadyExistsException.class);
+  }
+
+  private static String externalStagedCredentialsEndpoint(
+      String catalog, String namespace, String table, String location) {
+    return "v1/catalogs/%s/namespaces/%s/tables/%s/staged-credentials?location=%s"
+        .formatted(
+            catalog,
+            RESTUtil.encodeString(namespace),
+            RESTUtil.encodeString(table),
+            RESTUtil.encodeString(location));
   }
 
   @Test

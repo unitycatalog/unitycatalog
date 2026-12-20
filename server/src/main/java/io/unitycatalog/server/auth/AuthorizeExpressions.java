@@ -162,6 +162,30 @@ public final class AuthorizeExpressions {
       """;
 
   /**
+   * Catalog and schema checks shared by {@link #CREATE_TABLE} and {@link #CREATE_EXTERNAL_TABLE}:
+   * catalog {@code USE_CATALOG}/{@code OWNER} plus either schema {@code OWNER} or schema {@code
+   * USE_SCHEMA}+{@code CREATE_TABLE}.
+   */
+  private static final String CREATE_TABLE_NAMESPACE =
+      """
+      #authorizeAny(#principal, #catalog, OWNER, USE_CATALOG) &&
+      (#authorize(#principal, #schema, OWNER) ||
+        #authorizeAll(#principal, #schema, USE_SCHEMA, CREATE_TABLE))
+      """;
+
+  /**
+   * External-table storage checks shared by {@link #CREATE_TABLE} and {@link
+   * #CREATE_EXTERNAL_TABLE}: the path must not overlap a data securable, and a covering external
+   * location (when one resolves) requires {@code OWNER} or {@code CREATE_EXTERNAL_TABLE}.
+   */
+  private static final String EXTERNAL_TABLE_STORAGE =
+      """
+      #no_overlap_with_data_securable &&
+      (#external_location == null ||
+        #authorizeAny(#principal, #external_location, OWNER, CREATE_EXTERNAL_TABLE))
+      """;
+
+  /**
    * Authorization policy for creating a table (UC REST {@code POST /tables} and UC Delta API {@code
    * createTable}). Catalog {@code USE_CATALOG}/{@code OWNER} plus either schema {@code OWNER} or
    * schema {@code USE_SCHEMA}+{@code CREATE_TABLE}. For EXTERNAL tables, the caller additionally
@@ -174,15 +198,19 @@ public final class AuthorizeExpressions {
    * staged-commit paths.
    */
   public static final String CREATE_TABLE =
-      """
-      #authorizeAny(#principal, #catalog, OWNER, USE_CATALOG) &&
-      (#authorize(#principal, #schema, OWNER) ||
-        #authorizeAll(#principal, #schema, USE_SCHEMA, CREATE_TABLE)) &&
-      (#table_type != 'EXTERNAL' ||
-        (#no_overlap_with_data_securable &&
-          (#external_location == null ||
-           #authorizeAny(#principal, #external_location, OWNER, CREATE_EXTERNAL_TABLE))))
-      """;
+      CREATE_TABLE_NAMESPACE
+          + " && (#table_type != 'EXTERNAL' || ("
+          + EXTERNAL_TABLE_STORAGE
+          + "))";
+
+  /**
+   * Authorization policy for the external-table branch of {@link #CREATE_TABLE}: the same catalog
+   * and schema checks, plus the external storage checks. Used by Iceberg {@code
+   * loadExternalStagedTableCredentials}, which renews credentials for a staged external create
+   * whose table is not registered yet, so the call is authorized as creating that table.
+   */
+  public static final String CREATE_EXTERNAL_TABLE =
+      CREATE_TABLE_NAMESPACE + " && (" + EXTERNAL_TABLE_STORAGE + ")";
 
   /**
    * Authorization policy for updating / committing to a table (UC REST {@code
