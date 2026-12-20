@@ -225,6 +225,10 @@ Refer to [sbt docs](https://www.scala-sbt.org/1.x/docs/) for more commands.
   ```sh
   dev/run-tests.py
   ```
+  To run them on H2, PostgreSQL and MySQL at once (PostgreSQL and MySQL need Docker), one sbt and one compile for all three:
+  ```sh
+  dev/run-tests.py testAllDatabases
+  ```
   On a weak machine, where the script picks only 1-2 JVMs, run the tests serially instead:
   ```sh
   build/sbt -J-Xmx2G clean test
