@@ -51,7 +51,8 @@ public class ServerProperties {
   // Secrets, which log a deprecation warning when they are read from server.properties.
   private static final Pattern SECRET_KEY =
       Pattern.compile(
-          "server\\.client-secret|aws\\.secretKey"
+          "server\\.client-secret|server\\.credential-encryption-(key|previous-keys)"
+              + "|aws\\.secretKey"
               + "|(s3\\.secretKey|s3\\.sessionToken|adls\\.clientSecret)\\.\\d+");
 
   private final Properties properties = new Properties(generateDefaults());
@@ -329,6 +330,8 @@ public class ServerProperties {
     AUDIENCES("server.audiences"),
     COOKIE_TIMEOUT("server.cookie-timeout", "P5D", DURATION_VALIDATOR),
     ACCESS_TOKEN_TIMEOUT("server.access-token-timeout", "PT24H", DURATION_VALIDATOR),
+    // The operator's token signing private key; see SecurityConfiguration.
+    TOKEN_SIGNING_PRIVATE_KEY_FILE("server.token-signing-private-key-file"),
     READINESS_PROBE_INTERVAL(
         "server.readiness.probe-interval", "PT5S", POSITIVE_DURATION_VALIDATOR),
     READINESS_DB_TIMEOUT("server.readiness.db-timeout", "PT2S", POSITIVE_DURATION_VALIDATOR),
@@ -352,7 +355,24 @@ public class ServerProperties {
     AWS_SECRET_KEY("aws.secretKey"),
     AWS_SESSION_TOKEN("aws.sessionToken"),
     AWS_REGION("aws.region"),
-    INCLUDE_STACK_TRACE_IN_ERROR("server.include-stacktrace-in-error", "false", BOOLEAN_VALIDATOR);
+    // Base64-encoded 256-bit key that storage credential values are encrypted with in the database.
+    CREDENTIAL_ENCRYPTION_KEY("server.credential-encryption-key"),
+    // Comma-separated earlier keys: values stored with them still read, and are re-encrypted with
+    // the current key at startup.
+    CREDENTIAL_ENCRYPTION_PREVIOUS_KEYS("server.credential-encryption-previous-keys"),
+    // What clients receive for an s3_compatible_access_key storage credential without role_arn; see
+    // S3CompatibleStaticKeyVending. The server's own storage access always uses the key pair.
+    S3_COMPATIBLE_STATIC_KEY_VENDING(
+        "server.s3-compatible-storage.static-key-vending",
+        S3CompatibleStaticKeyVending.ENDPOINT_ONLY.value(),
+        new EnumValidator(
+            false,
+            S3CompatibleStaticKeyVending.ENDPOINT_ONLY.value(),
+            S3CompatibleStaticKeyVending.STATIC_KEY.value())),
+    INCLUDE_STACK_TRACE_IN_ERROR("server.include-stacktrace-in-error", "false", BOOLEAN_VALIDATOR),
+    OPENSHARING_ENABLED("server.opensharing.enabled", "false", BOOLEAN_VALIDATOR),
+    // The address recipients reach this server at; their activation links and profiles name it.
+    OPENSHARING_PUBLIC_URL("server.opensharing.public-url", URL_VALIDATOR);
     // The is not an exhaustive list. Some property keys like s3.bucketPath.0 with a numbering
     // suffix is not included. They are only accessed internally from functions like
     // getS3Configurations.
@@ -635,6 +655,38 @@ public class ServerProperties {
   }
 
   /**
+   * What clients receive for an {@code s3_compatible_access_key} storage credential without
+   * role_arn.
+   */
+  public enum S3CompatibleStaticKeyVending {
+    /**
+     * The location's settings (endpoint, region, path style), but no keys; engines bring their own.
+     */
+    ENDPOINT_ONLY("endpoint-only"),
+    /** The key pair itself, with a one-hour lifetime; it is not narrowed to the requested path. */
+    STATIC_KEY("static-key");
+
+    private final String value;
+
+    S3CompatibleStaticKeyVending(String value) {
+      this.value = value;
+    }
+
+    /** The property value that selects this mode. */
+    public String value() {
+      return value;
+    }
+  }
+
+  /** The mode set by {@code server.s3-compatible-storage.static-key-vending}. */
+  public S3CompatibleStaticKeyVending getS3CompatibleStaticKeyVending() {
+    String value = get(Property.S3_COMPATIBLE_STATIC_KEY_VENDING);
+    return value.equals(S3CompatibleStaticKeyVending.STATIC_KEY.value())
+        ? S3CompatibleStaticKeyVending.STATIC_KEY
+        : S3CompatibleStaticKeyVending.ENDPOINT_ONLY;
+  }
+
+  /**
    * Get a property value by key.
    *
    * <p>The key can be one of the following (in that order) before looking it up in the server
@@ -833,7 +885,7 @@ public class ServerProperties {
    * ErrorCode.INVALID_ARGUMENT if it's disabled.
    */
   public void checkManagedTableEnabled() {
-    if (!isTrueOrEnable(get(Property.MANAGED_TABLE_ENABLED))) {
+    if (!isManagedTableEnabled()) {
       throw new BaseException(
           ErrorCode.INVALID_ARGUMENT,
           "MANAGED table is an is currently disabled. To enable it, set "
@@ -856,6 +908,11 @@ public class ServerProperties {
 
   public boolean isIcebergTableEnabled() {
     return isTrueOrEnable(get(Property.ICEBERG_TABLE_ENABLED));
+  }
+
+  /** Whether managed table operations are enabled. */
+  public boolean isManagedTableEnabled() {
+    return isTrueOrEnable(get(Property.MANAGED_TABLE_ENABLED));
   }
 
   /**
@@ -986,6 +1043,11 @@ public class ServerProperties {
     return Paths.get(uri.getPath());
   }
 
+  /** The earlier credential encryption keys, which stored values may still be encrypted with. */
+  public List<String> getCredentialEncryptionPreviousKeys() {
+    return getCommaSeparatedList(Property.CREDENTIAL_ENCRYPTION_PREVIOUS_KEYS.key);
+  }
+
   /**
    * Get the list of expected JWT audience values.
    *
@@ -1026,5 +1088,9 @@ public class ServerProperties {
       return List.of();
     }
     return Arrays.stream(value.split(",")).map(String::trim).filter(s -> !s.isEmpty()).toList();
+  }
+
+  public boolean isOpenSharingEnabled() {
+    return isTrueOrEnable(get(Property.OPENSHARING_ENABLED));
   }
 }

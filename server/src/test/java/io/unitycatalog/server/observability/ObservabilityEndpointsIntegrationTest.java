@@ -22,6 +22,7 @@ import io.unitycatalog.server.utils.ServerProperties.Property;
 import io.unitycatalog.server.utils.TestUtils;
 import java.net.http.HttpResponse;
 import java.nio.file.Files;
+import java.time.Duration;
 import java.util.List;
 import java.util.Locale;
 import java.util.Optional;
@@ -84,8 +85,16 @@ public class ObservabilityEndpointsIntegrationTest extends DeltaBaseTableCRUDTes
     HttpResponse<String> apiRoot = sendRawGet(serverConfig, "/");
     assertThat(apiRoot.statusCode()).isEqualTo(200);
     assertThat(apiRoot.body()).contains("Hello, Unity Catalog!");
+    // A request is counted after its response is sent, and its counter can be scraped at 0.0
+    // before it increments: wait until the root request and setUp's creates are each counted once.
+    List<String> methods = List.of("GET", "createCatalog", "createSchema");
     List<String> before = httpRequestMetrics();
-    assertThat(before).isNotEmpty();
+    long deadline = System.nanoTime() + Duration.ofSeconds(10).toNanos();
+    while (!hasMetricsFor(before, methods) && System.nanoTime() < deadline) {
+      Thread.sleep(20);
+      before = httpRequestMetrics();
+    }
+    assertThat(hasMetricsFor(before, methods)).as("metrics for %s in %s", methods, before).isTrue();
 
     // The synchronous startup probe has already checked the H2 database.
     for (String path : List.of("/livez", "/readyz")) {
@@ -102,6 +111,14 @@ public class ObservabilityEndpointsIntegrationTest extends DeltaBaseTableCRUDTes
     for (String path : List.of("/livez", "/readyz", "/metrics")) {
       assertThat(sendRawGet(serverConfig, path).statusCode()).as(path).isEqualTo(404);
     }
+  }
+
+  private static boolean hasMetricsFor(List<String> lines, List<String> methods) {
+    return methods.stream()
+        .allMatch(
+            m ->
+                lines.stream()
+                    .anyMatch(l -> l.contains("method=\"" + m + "\"") && l.endsWith(" 1.0")));
   }
 
   private List<String> httpRequestMetrics() throws Exception {
@@ -217,14 +234,51 @@ public class ObservabilityEndpointsIntegrationTest extends DeltaBaseTableCRUDTes
             "uc_storage_cleanup_attempts_total{resource_type=\"staging_table\",result=\"failure\"}"
                 + " 0.0",
             "http_server_requests_total");
-    assertThat(response.body().lines().filter(line -> line.startsWith("http_server_")).toList())
+    // Each pool gauge needs a sample line with a real value. A name check alone would also match
+    // the # HELP and # TYPE lines.
+    List<String> poolSamples =
+        response.body().lines().filter(line -> line.startsWith("hikaricp_connections")).toList();
+    for (String name :
+        List.of(
+            "hikaricp_connections_active",
+            "hikaricp_connections_idle",
+            "hikaricp_connections_pending",
+            "hikaricp_connections",
+            "hikaricp_connections_max")) {
+      assertThat(poolSamples)
+          .as(name)
+          .anyMatch(line -> line.startsWith(name + "{pool=") && !line.endsWith(" NaN"));
+    }
+    assertThat(poolSamples)
+        .anyMatch(line -> line.startsWith("hikaricp_connections_max{") && !line.endsWith(" 0.0"));
+    List<String> httpServerLines =
+        response.body().lines().filter(line -> line.startsWith("http_server_")).toList();
+    assertThat(httpServerLines)
         .isNotEmpty()
         .allSatisfy(
-            line ->
-                assertThat(line)
-                    .startsWith("http_server_requests_total{")
-                    .contains("service=", "method=", "http_status=")
-                    .doesNotContain("result="));
+            line -> {
+              assertThat(line)
+                  .matches(
+                      "http_server_(requests_total|total_duration_seconds_(count|sum|max)"
+                          + "|active_requests)\\{.*")
+                  .contains("service=", "method=")
+                  .doesNotContain("result=");
+              // The in-flight gauge is the only family without a response status.
+              if (!line.startsWith("http_server_active_requests{")) {
+                assertThat(line).contains("http_status=");
+              }
+            });
+    // The base test setup creates a catalog before each test.
+    assertThat(httpServerLines)
+        .anySatisfy(
+            line -> {
+              assertThat(line)
+                  .startsWith("http_server_total_duration_seconds_count{")
+                  .contains("method=\"createCatalog\"");
+              assertThat(Double.parseDouble(line.substring(line.lastIndexOf(' ') + 1)))
+                  .isGreaterThanOrEqualTo(1);
+            })
+        .anySatisfy(line -> assertThat(line).startsWith("http_server_active_requests{"));
 
     return response
         .body()

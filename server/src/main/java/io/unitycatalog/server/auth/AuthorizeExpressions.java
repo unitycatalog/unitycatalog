@@ -20,6 +20,14 @@ public final class AuthorizeExpressions {
 
   private AuthorizeExpressions() {}
 
+  /** Metastore admins can transfer ownership without permission to change other metadata. */
+  public static final String UPDATE_OWNER =
+      """
+      #owner != null && #new_name == null && #comment == null &&
+      (#properties == null || #properties.isEmpty()) &&
+      #authorize(#principal, #metastore, OWNER)
+      """;
+
   /** Catalog BROWSE permits discovery of the catalog and its descendants without usage grants. */
   public static final String BROWSE_CATALOG = "#authorize(#principal, #catalog, BROWSE)";
 
@@ -44,6 +52,9 @@ public final class AuthorizeExpressions {
           (#authorizeAny(#principal, #table, OWNER, MANAGE, SELECT, READ_METADATA) ||
               (!#strict_privilege_checks && #authorize(#principal, #table, MODIFY))))
       """;
+
+  /** Checking a table name also permits discovery through BROWSE on its catalog. */
+  public static final String CHECK_TABLE_EXISTS = "(" + GET_TABLE + ") || " + BROWSE_CATALOG;
 
   /**
    * Catalog-level read access: metastore admin, or {@code OWNER}/{@code MANAGE}/{@code USE_CATALOG}
@@ -129,9 +140,9 @@ public final class AuthorizeExpressions {
 
   /**
    * Authorization policy for creating a staging table (UC REST {@code POST /staging-tables} and UC
-   * Delta API {@code createStagingTable}). Catalog {@code USE_CATALOG}/{@code OWNER} plus either
-   * schema {@code OWNER} or schema {@code USE_SCHEMA}+{@code CREATE_TABLE}. Catalog OWNER alone is
-   * not sufficient.
+   * Delta API {@code createStagingTable}), and the namespace checks for Iceberg {@code
+   * registerTable}. Catalog {@code USE_CATALOG}/{@code OWNER} plus either schema {@code OWNER} or
+   * schema {@code USE_SCHEMA}+{@code CREATE_TABLE}. Catalog OWNER alone is not sufficient.
    */
   public static final String CREATE_STAGING_TABLE =
       """
@@ -139,6 +150,15 @@ public final class AuthorizeExpressions {
         && #authorize(#principal, #schema, OWNER)) ||
       (#authorizeAny(#principal, #catalog, OWNER, USE_CATALOG)
         && #authorizeAll(#principal, #schema, USE_SCHEMA, CREATE_TABLE))
+      """;
+
+  /**
+   * Adoption requires location ownership or CREATE_MANAGED_STORAGE, READ_FILES, and WRITE_FILES.
+   */
+  public static final String REGISTER_ICEBERG_STORAGE =
+      """
+      #authorize(#principal, #external_location, OWNER) ||
+      #authorizeAll(#principal, #external_location, CREATE_MANAGED_STORAGE, READ_FILES, WRITE_FILES)
       """;
 
   /**
@@ -196,7 +216,8 @@ public final class AuthorizeExpressions {
    * Authorization policy for deleting a table, shared by the UC REST, UC Delta API, and Iceberg
    * REST delete endpoints. Metastore admin alone is intentionally not sufficient -- the caller must
    * hold OWNER/MANAGE in the catalog / schema / table hierarchy, with usage above that scope. Table
-   * grant updates also reuse this policy.
+   * ownership and grant updates also reuse this policy; the ownership PATCH adds a separate
+   * metastore-admin alternative.
    */
   public static final String DELETE_TABLE =
       """

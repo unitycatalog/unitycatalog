@@ -1,7 +1,9 @@
 package io.unitycatalog.server.persist;
 
+import static java.sql.Connection.TRANSACTION_READ_COMMITTED;
 import static java.sql.Connection.TRANSACTION_REPEATABLE_READ;
 
+import io.unitycatalog.server.auth.TableHierarchy;
 import io.unitycatalog.server.delta.model.DeltaCommit;
 import io.unitycatalog.server.delta.model.DeltaLoadTableResponse;
 import io.unitycatalog.server.delta.model.DeltaMaintenanceOperation;
@@ -20,29 +22,40 @@ import io.unitycatalog.server.model.DependencyList;
 import io.unitycatalog.server.model.ListTablesResponse;
 import io.unitycatalog.server.model.TableInfo;
 import io.unitycatalog.server.model.TableType;
+import io.unitycatalog.server.model.UpdateTable;
 import io.unitycatalog.server.observability.TableMetrics;
 import io.unitycatalog.server.observability.UnityCatalogMetrics;
+import io.unitycatalog.server.persist.dao.CatalogInfoDAO;
 import io.unitycatalog.server.persist.dao.ColumnInfoDAO;
+import io.unitycatalog.server.persist.dao.CredentialDAO;
+import io.unitycatalog.server.persist.dao.DeltaCommitDAO;
 import io.unitycatalog.server.persist.dao.DependencyDAO;
+import io.unitycatalog.server.persist.dao.ExternalLocationDAO;
 import io.unitycatalog.server.persist.dao.PropertyDAO;
 import io.unitycatalog.server.persist.dao.SchemaInfoDAO;
 import io.unitycatalog.server.persist.dao.StagingTableDAO;
 import io.unitycatalog.server.persist.dao.TableInfoDAO;
 import io.unitycatalog.server.persist.utils.ExternalLocationUtils;
+import io.unitycatalog.server.persist.utils.ExternalLocationUtils.LocationCredential;
+import io.unitycatalog.server.persist.utils.ExternalLocationUtils.RegistrationStorage;
 import io.unitycatalog.server.persist.utils.PagedListingHelper;
 import io.unitycatalog.server.persist.utils.RepositoryUtils;
 import io.unitycatalog.server.persist.utils.TransactionManager;
+import io.unitycatalog.server.service.credential.StorageLimits;
 import io.unitycatalog.server.service.delta.DeltaConsts.TableProperties;
 import io.unitycatalog.server.service.delta.DeltaUniformUtils;
 import io.unitycatalog.server.service.delta.DeltaUpdateTableMapper;
 import io.unitycatalog.server.service.delta.UcManagedDeltaContract;
 import io.unitycatalog.server.utils.ColumnUtils;
 import io.unitycatalog.server.utils.Constants;
+import io.unitycatalog.server.utils.CooperativeDeadline;
 import io.unitycatalog.server.utils.IdentityUtils;
 import io.unitycatalog.server.utils.NormalizedURL;
 import io.unitycatalog.server.utils.ServerProperties;
 import io.unitycatalog.server.utils.ValidationUtils;
+import java.sql.Connection;
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.Comparator;
 import java.util.Date;
 import java.util.List;
@@ -51,7 +64,9 @@ import java.util.Objects;
 import java.util.Optional;
 import java.util.UUID;
 import java.util.function.Consumer;
+import java.util.function.Supplier;
 import java.util.stream.Collectors;
+import java.util.stream.Stream;
 import org.apache.commons.lang3.tuple.Pair;
 import org.hibernate.Session;
 import org.hibernate.SessionFactory;
@@ -121,11 +136,11 @@ public class TableRepository {
           }
 
           LOGGER.debug("Getting storage location of staging table by id: {}", tableId);
-          StagingTableDAO stagingTableDAO = session.get(StagingTableDAO.class, tableId);
-          if (stagingTableDAO != null) {
+          Optional<StagingTableDAO> stagingTableDAO = findLiveStagingTable(session, tableId);
+          if (stagingTableDAO.isPresent()) {
             // Staging rows always become MANAGED Delta on finalize, so project them as MANAGED.
             return new TableStorageLocationInfo(
-                NormalizedURL.from(stagingTableDAO.getStagingLocation()), TableType.MANAGED);
+                NormalizedURL.from(stagingTableDAO.get().getStagingLocation()), TableType.MANAGED);
           }
           throw new BaseException(
               ErrorCode.TABLE_NOT_FOUND,
@@ -170,6 +185,36 @@ public class TableRepository {
   }
 
   /**
+   * Captures the table and parent IDs and stored names in a single database query.
+   *
+   * @param catalog the catalog name
+   * @param schema the schema name
+   * @param table the table name
+   * @return the stored table and parent IDs and names, or empty if any component is absent
+   */
+  public Optional<TableHierarchy> findTableHierarchy(String catalog, String schema, String table) {
+    return TransactionManager.executeWithTransaction(
+        sessionFactory,
+        session ->
+            session
+                .createQuery(
+                    """
+                    SELECT c.id, c.name, s.id, s.name, t.id, t.name
+                    FROM TableInfoDAO t
+                    JOIN SchemaInfoDAO s ON t.schemaId = s.id
+                    JOIN CatalogInfoDAO c ON s.catalogId = c.id
+                    WHERE c.name = :catalog AND s.name = :schema AND t.name = :table
+                    """,
+                    TableHierarchy.class)
+                .setParameter("catalog", catalog)
+                .setParameter("schema", schema)
+                .setParameter("table", table)
+                .uniqueResultOptional(),
+        "Failed to find table hierarchy",
+        /* readOnly= */ true);
+  }
+
+  /**
    * Looks up the storage location for a staging table by ID. Unlike {@link
    * #getStorageLocationForTableOrStagingTable}, this rejects regular table UUIDs so endpoints
    * scoped to staging tables don't silently accept regular-table inputs.
@@ -181,12 +226,13 @@ public class TableRepository {
         sessionFactory,
         session -> {
           LOGGER.debug("Getting storage location of staging table by id: {}", stagingTableId);
-          StagingTableDAO stagingTableDAO = session.get(StagingTableDAO.class, stagingTableId);
-          if (stagingTableDAO == null) {
-            throw new BaseException(
-                ErrorCode.TABLE_NOT_FOUND, "Staging table not found with id: " + stagingTableId);
-          }
-          return NormalizedURL.from(stagingTableDAO.getStagingLocation());
+          return findLiveStagingTable(session, stagingTableId)
+              .map(stagingTableDAO -> NormalizedURL.from(stagingTableDAO.getStagingLocation()))
+              .orElseThrow(
+                  () ->
+                      new BaseException(
+                          ErrorCode.TABLE_NOT_FOUND,
+                          "Staging table not found with id: " + stagingTableId));
         },
         "Failed to get storage location of staging table",
         /* readOnly= */ true);
@@ -218,13 +264,14 @@ public class TableRepository {
             schemaId = tableInfoDAO.getSchemaId();
           } else {
             // Table not found, try to find a staging table instead
-            StagingTableDAO stagingTableDAO = session.get(StagingTableDAO.class, tableId);
-            if (stagingTableDAO == null) {
-              throw new BaseException(
-                  ErrorCode.TABLE_NOT_FOUND,
-                  "Neither table nor staging table found with id: " + tableId);
-            }
-            schemaId = stagingTableDAO.getSchemaId();
+            schemaId =
+                findLiveStagingTable(session, tableId)
+                    .orElseThrow(
+                        () ->
+                            new BaseException(
+                                ErrorCode.TABLE_NOT_FOUND,
+                                "Neither table nor staging table found with id: " + tableId))
+                    .getSchemaId();
           }
 
           SchemaInfoDAO schemaInfoDAO = session.get(SchemaInfoDAO.class, schemaId);
@@ -237,6 +284,18 @@ public class TableRepository {
         },
         "Failed to get table or staging table by ID",
         /* readOnly= */ true);
+  }
+
+  /**
+   * Finds a staging table by ID. Once committed, a staging row shares its ID and location with the
+   * table it became, so it is skipped after that table is dropped.
+   */
+  private static Optional<StagingTableDAO> findLiveStagingTable(Session session, UUID tableId) {
+    return Optional.ofNullable(session.get(StagingTableDAO.class, tableId))
+        .filter(
+            stagingTableDAO ->
+                !stagingTableDAO.isStageCommitted()
+                    || session.get(TableInfoDAO.class, tableId) != null);
   }
 
   public TableInfo getTable(String fullName) {
@@ -252,13 +311,20 @@ public class TableRepository {
           TableInfoDAO tableInfoDAO = findTableOrThrow(session, catalogName, schemaName, tableName);
           TableInfo tableInfo = tableInfoDAO.toTableInfo(true, catalogName, schemaName);
           RepositoryUtils.attachProperties(
-              tableInfo, tableInfo.getTableId(), Constants.TABLE, session);
+              tableInfo,
+              TableInfo::setProperties,
+              tableInfo.getTableId(),
+              Constants.TABLE,
+              session);
           RepositoryUtils.attachDependencies(
               tableInfo, tableInfoDAO, session, repositories.getDependencyRepository());
           return tableInfo;
         },
         "Failed to get table",
-        /* readOnly= */ true);
+        /* readOnly= */ true,
+        // One snapshot for the row, properties, and dependencies, which updateTable changes
+        // together.
+        Optional.of(TransactionManager.snapshotIsolation(sessionFactory)));
   }
 
   /**
@@ -364,19 +430,22 @@ public class TableRepository {
           DeltaUpdateTableMapper.checkTableUuidRequirement(dao, collected);
           String preApplyEtag = DeltaUpdateTableMapper.computeEtag(dao);
           MutablePropertyMap properties = MutablePropertyMap.load(session, dao.getId());
-          // A set-columns request is checked against the table's current state, which would
-          // wrongly reject a replay. Settle a taken add-commit version first, so the replay or
-          // conflict is reported as the commit path would. Other requests need no extra read.
-          if (collected.updates().hasSetSchema()) {
-            collected
-                .updates()
-                .addCommitInfo()
-                .ifPresent(
-                    ci ->
-                        repositories
-                            .getDeltaCommitRepository()
-                            .throwIfCommitVersionTaken(session, dao, ci));
-          }
+          boolean hadUniformMetadata = dao.getIcebergMetadataLocation() != null;
+          // The request is validated against the table's current state, which would wrongly
+          // reject a replay of an add-commit whose changes a later commit superseded. Settle a
+          // taken add-commit version first, so the replay or conflict is reported as the commit
+          // path would. The commit log head read here is reused by the commit below. Only
+          // MANAGED tables take commits; others reach the mapper's MANAGED check unchanged.
+          Optional<List<DeltaCommitDAO>> newestCommits =
+              collected
+                  .updates()
+                  .addCommitInfo()
+                  .filter(ci -> TableType.MANAGED.toString().equals(dao.getType()))
+                  .map(
+                      ci ->
+                          repositories
+                              .getDeltaCommitRepository()
+                              .readNewestCommitsOrThrowIfTaken(session, dao, ci));
           // The commit path throws CommitAlreadyAcceptedException on an idempotent replay (caught
           // in updateTableForDelta); everything applied above is rolled back with it.
           DeltaUpdateTableMapper.applyUpdates(session, dao, properties, collected, serverProperties)
@@ -390,6 +459,7 @@ public class TableRepository {
                               d.commit(),
                               d.uniformFields(),
                               d.latestBackfilledVersion(),
+                              newestCommits,
                               filesChecked));
           // Non-replay only (a replay already threw out): enforce assert-etag against pre-apply
           // state, rolling back the applied changes on mismatch.
@@ -397,8 +467,10 @@ public class TableRepository {
           properties.flush(session, dao.getId());
           // updatedAt/updatedBy track the last change to the table's catalog-visible metadata.
           // Data-only add-commit and backfill-only requests change no metadata, so they must
-          // not advance these fields.
-          if (collected.updates().changesTableMetadata()) {
+          // not advance these fields unless they cleared stale UniForm metadata.
+          boolean clearedUniformMetadata =
+              hadUniformMetadata && dao.getIcebergMetadataLocation() == null;
+          if (collected.updates().changesTableMetadata() || clearedUniformMetadata) {
             dao.setUpdatedAt(new Date());
             dao.setUpdatedBy(callerId);
           }
@@ -408,7 +480,10 @@ public class TableRepository {
               session, dao, Optional.of(properties.asMap()), catalog, schema, table);
         },
         "Failed to update table " + tableFullName,
-        /* readOnly= */ false);
+        /* readOnly= */ false,
+        // As in DeltaCommitRepository.postCommit: reads after the table lock must see the commit
+        // that held it, which MySQL's REPEATABLE READ snapshot would hide.
+        Optional.of(TRANSACTION_READ_COMMITTED));
   }
 
   /**
@@ -611,32 +686,58 @@ public class TableRepository {
 
   public IcebergTableState getIcebergTableState(
       String catalogName, String schemaName, String tableName) {
-    return getIcebergTableState(catalogName, schemaName, tableName, false);
+    return getIcebergTableState(catalogName, schemaName, tableName, dao -> {});
   }
 
   public IcebergTableState getNativeIcebergTableState(
       String catalogName, String schemaName, String tableName) {
-    return getIcebergTableState(catalogName, schemaName, tableName, true);
+    return getIcebergTableState(
+        catalogName,
+        schemaName,
+        tableName,
+        dao -> {
+          if (!DataSourceFormat.ICEBERG.getValue().equals(dao.getDataSourceFormat())) {
+            throw new BaseException(
+                ErrorCode.INVALID_ARGUMENT,
+                "Table is not a native Iceberg table and cannot be committed to via the Iceberg"
+                    + " REST catalog: "
+                    + catalogName
+                    + "."
+                    + schemaName
+                    + "."
+                    + tableName);
+          }
+        });
+  }
+
+  /**
+   * Returns the managed Iceberg table state to read before attempting unregister.
+   *
+   * @return state with ICEBERG format and a non-null metadata location
+   * @throws BaseException with INVALID_ARGUMENT for other table types, or TABLE_NOT_FOUND if the
+   *     table or its metadata location is absent
+   */
+  public IcebergTableState getManagedIcebergTableState(
+      String catalogName, String schemaName, String tableName) {
+    return getIcebergTableState(
+        catalogName,
+        schemaName,
+        tableName,
+        dao -> requireManagedIcebergTable(dao, catalogName, schemaName, tableName));
   }
 
   private IcebergTableState getIcebergTableState(
-      String catalogName, String schemaName, String tableName, boolean requireNativeIceberg) {
+      String catalogName, String schemaName, String tableName, Consumer<TableInfoDAO> check) {
     String fullName = catalogName + "." + schemaName + "." + tableName;
     return TransactionManager.executeWithTransaction(
         sessionFactory,
         session -> {
           TableInfoDAO dao = findTableOrThrow(session, catalogName, schemaName, tableName);
+          check.accept(dao);
           DataSourceFormat dataSourceFormat =
               dao.getDataSourceFormat() == null
                   ? null
                   : DataSourceFormat.fromValue(dao.getDataSourceFormat());
-          if (requireNativeIceberg && dataSourceFormat != DataSourceFormat.ICEBERG) {
-            throw new BaseException(
-                ErrorCode.INVALID_ARGUMENT,
-                "Table is not a native Iceberg table and cannot be committed to via the Iceberg"
-                    + " REST catalog: "
-                    + fullName);
-          }
           return new IcebergTableState(
               dao.getId(), dataSourceFormat, dao.getIcebergMetadataLocation(), dao.getUrl());
         },
@@ -738,6 +839,66 @@ public class TableRepository {
     return dao;
   }
 
+  /**
+   * Checks an external table's name and location as creating the table checks them, without writing
+   * anything. An Iceberg create calls this before it prepares the location, and a staged commit
+   * before it writes the first metadata file, so neither leaves files at a location the create
+   * rejects. The name is checked first and under the storage lock, so a repeated or concurrent
+   * create of the same table reports the name conflict, not an overlap with itself.
+   *
+   * @throws BaseException with {@link ErrorCode#TABLE_ALREADY_EXISTS} if the name is taken, or
+   *     {@link ErrorCode#INVALID_ARGUMENT} if a table can't be created at the location
+   */
+  public void validateExternalTableLocation(
+      String catalogName,
+      String schemaName,
+      String tableName,
+      NormalizedURL storageLocation,
+      DataSourceFormat dataSourceFormat) {
+    TransactionManager.executeWithTransaction(
+        sessionFactory,
+        session -> {
+          ExternalLocationUtils.lockStorageAllocation(session);
+          UUID schemaId =
+              repositories
+                  .getSchemaRepository()
+                  .getSchemaIdOrThrow(session, catalogName, schemaName);
+          if (findBySchemaIdAndName(session, schemaId, tableName) != null) {
+            throw new BaseException(
+                ErrorCode.TABLE_ALREADY_EXISTS,
+                "Table already exists: " + schemaName + "." + tableName);
+          }
+          validateExternalTableLocation(
+              session, storageLocation, storageLocation.toString(), dataSourceFormat);
+          return null;
+        },
+        "Failed to validate external table location",
+        /* readOnly= */ false,
+        Optional.of(TRANSACTION_READ_COMMITTED));
+  }
+
+  /**
+   * @param requestedLocation the location as the request spelled it, for the error message
+   */
+  private void validateExternalTableLocation(
+      Session session,
+      NormalizedURL storageLocation,
+      String requestedLocation,
+      DataSourceFormat dataSourceFormat) {
+    ValidationUtils.checkArgument(
+        !storageLocation.isCloudStorageRoot(),
+        "External table storage location must include a non-empty path prefix: %s",
+        requestedLocation);
+    ExternalLocationUtils.validateExternalStorageAvailable(session, storageLocation);
+    repositories
+        .getStorageLocationValidator()
+        .validateLocation(
+            session,
+            storageLocation,
+            Constants.MAX_STORAGE_LOCATION_LENGTH,
+            StorageLimits.Extent.ofTable(dataSourceFormat));
+  }
+
   public TableInfo createTable(CreateTable createTable) {
     requireNonIcebergFormat(createTable, "createTable");
     return createTableImpl(
@@ -753,6 +914,165 @@ public class TableRepository {
         Optional.empty(),
         Optional.of(metadataLocation),
         (session, dao, tableInfo) -> tableInfo);
+  }
+
+  /** Resolves an unused registration path to configured storage before any file is read. */
+  public RegistrationStorage getIcebergRegistrationStorage(
+      String catalog, String schema, NormalizedURL path) {
+    return TransactionManager.executeWithTransaction(
+        sessionFactory,
+        session -> resolveRegistrationStorage(session, catalog, schema, path),
+        "Failed to resolve Iceberg registration storage",
+        /* readOnly= */ true);
+  }
+
+  /** Rechecks a captured boundary; a removed namespace or location requires a new attempt. */
+  public void validateIcebergRegistrationStorage(
+      String catalog, String schema, NormalizedURL path, RegistrationStorage expected) {
+    TransactionManager.executeWithTransaction(
+        sessionFactory,
+        session -> {
+          validateRegistrationStorage(session, catalog, schema, path, expected);
+          return null;
+        },
+        "Failed to recheck Iceberg registration storage",
+        /* readOnly= */ true);
+  }
+
+  private void validateRegistrationStorage(
+      Session session,
+      String catalog,
+      String schema,
+      NormalizedURL path,
+      RegistrationStorage expected) {
+    String message = "The registration storage boundary changed; retry the request.";
+    try {
+      requireRegistrationBinding(
+          expected.equals(resolveRegistrationStorage(session, catalog, schema, path)), message);
+    } catch (BaseException e) {
+      if (e.getErrorCode() == ErrorCode.CATALOG_NOT_FOUND
+          || e.getErrorCode() == ErrorCode.SCHEMA_NOT_FOUND
+          || e.getErrorCode() == ErrorCode.PERMISSION_DENIED
+          || e.getErrorCode() == ErrorCode.NOT_FOUND) {
+        throw new BaseException(ErrorCode.UNAVAILABLE, message, e);
+      }
+      throw e;
+    }
+  }
+
+  private RegistrationStorage resolveRegistrationStorage(
+      Session session, String catalog, String schema, NormalizedURL path) {
+    return ExternalLocationUtils.resolveRegistrationStorage(
+        session,
+        RepositoryUtils.getCatalogAndSchemaDaoOrThrow(session, catalog, schema),
+        path,
+        Optional.ofNullable(serverProperties.get(ServerProperties.Property.TABLE_STORAGE_ROOT))
+            .map(NormalizedURL::from),
+        Optional.ofNullable(serverProperties.get(ServerProperties.Property.MODEL_STORAGE_ROOT))
+            .map(NormalizedURL::from));
+  }
+
+  /**
+   * Loads the checked credential snapshot in a short transaction. Storage operations use the
+   * detached snapshot after the connection is released; insertion checks the binding again.
+   *
+   * @param storage the boundary and identities captured before registration reads storage
+   * @return the detached location and credential, or empty for local storage or per-bucket
+   *     configuration
+   * @throws BaseException if the captured external location or credential binding changed
+   */
+  public Optional<LocationCredential> getRegistrationLocationCredential(
+      RegistrationStorage storage) {
+    if (storage.credential().isEmpty()) {
+      return Optional.empty();
+    }
+    return TransactionManager.executeWithTransaction(
+        sessionFactory,
+        session -> {
+          Optional<LocationCredential> credential = lockRegistrationCredential(session, storage);
+          CooperativeDeadline.checkRequestCancelled();
+          return credential;
+        },
+        "Failed to bind registration storage",
+        /* readOnly= */ false,
+        Optional.of(TRANSACTION_READ_COMMITTED));
+  }
+
+  private static void requireRegistrationBinding(boolean condition, String message) {
+    if (!condition) {
+      throw new BaseException(ErrorCode.UNAVAILABLE, message);
+    }
+  }
+
+  private static Optional<LocationCredential> lockRegistrationCredential(
+      Session session, RegistrationStorage storage) {
+    return storage
+        .credential()
+        .map(
+            expected -> {
+              ExternalLocationDAO location =
+                  RepositoryUtils.getForUpdate(
+                      session, ExternalLocationDAO.class, expected.locationId());
+              requireRegistrationBinding(
+                  location != null
+                      && expected.location().equals(NormalizedURL.from(location.getUrl()))
+                      && expected.credentialId().equals(location.getCredentialId())
+                      && Objects.equals(expected.endpoint(), location.getEndpoint())
+                      && Objects.equals(
+                          expected.pathStyleAccess(), location.getS3PathStyleAccess()),
+                  "The registration storage credential changed; retry the request.");
+              CredentialDAO credential =
+                  RepositoryUtils.getForUpdate(
+                      session, CredentialDAO.class, expected.credentialId());
+              requireRegistrationBinding(
+                  credential != null
+                      && expected.fingerprint().equals(credential.getCredentialFingerprint()),
+                  "The registration storage credential changed; retry the request.");
+              return new LocationCredential(location, credential);
+            });
+  }
+
+  private static UUID lockRegistrationNamespace(
+      Session session, String catalogName, String schemaName, RegistrationStorage storage) {
+    CatalogInfoDAO catalog =
+        RepositoryUtils.getForUpdate(session, CatalogInfoDAO.class, storage.catalogId());
+    SchemaInfoDAO schema =
+        RepositoryUtils.getForUpdate(session, SchemaInfoDAO.class, storage.schemaId());
+    requireRegistrationBinding(
+        catalog != null
+            && schema != null
+            && catalogName.equals(catalog.getName())
+            && schemaName.equals(schema.getName())
+            && storage.catalogId().equals(schema.getCatalogId()),
+        "The registration namespace changed; retry the request.");
+    return schema.getId();
+  }
+
+  /**
+   * Adopts existing Iceberg storage as a managed table. The transaction rechecks the authorized
+   * boundary and path overlaps while holding the lock shared with table creation.
+   */
+  public TableInfo registerTableForIceberg(
+      CreateTable createTable, NormalizedURL metadataLocation, RegistrationStorage storage) {
+    ValidationUtils.checkArgument(
+        createTable.getTableType() == TableType.MANAGED
+            && createTable.getDataSourceFormat() == DataSourceFormat.ICEBERG,
+        "Registration requires a managed Iceberg table.");
+    for (String key : createTable.getProperties().keySet()) {
+      ValidationUtils.checkArgument(
+          key.codePointCount(0, key.length()) <= PropertyDAO.MAX_KEY_LENGTH,
+          "Iceberg property keys cannot be longer than %s characters.",
+          PropertyDAO.MAX_KEY_LENGTH);
+    }
+    TableInfo result =
+        persistTable(
+            createTable,
+            Optional.empty(),
+            Optional.of(metadataLocation),
+            Optional.of(storage),
+            (session, dao, tableInfo) -> tableInfo);
+    tableMetrics.recordTableCreated();
+    return result;
   }
 
   /**
@@ -806,7 +1126,9 @@ public class TableRepository {
       Optional<DeltaUniformUtils.UniformIcebergFields> uniformFields,
       Optional<NormalizedURL> nativeIcebergMetadataLocation,
       CreateResultMapper<T> mapper) {
-    T result = persistTable(createTable, uniformFields, nativeIcebergMetadataLocation, mapper);
+    T result =
+        persistTable(
+            createTable, uniformFields, nativeIcebergMetadataLocation, Optional.empty(), mapper);
     tableMetrics.recordTableCreated();
     return result;
   }
@@ -815,6 +1137,7 @@ public class TableRepository {
       CreateTable createTable,
       Optional<DeltaUniformUtils.UniformIcebergFields> uniformFields,
       Optional<NormalizedURL> nativeIcebergMetadataLocation,
+      Optional<RegistrationStorage> registrationStorage,
       CreateResultMapper<T> mapper) {
     ValidationUtils.validateSqlObjectName(createTable.getName());
     String callerId = IdentityUtils.findPrincipalEmailAddress();
@@ -824,7 +1147,11 @@ public class TableRepository {
     // rule decided in the create branches below, and those checks must be the ones that reject the
     // request so the caller gets INVALID_ARGUMENT instead of an NPE here.
     List<ColumnInfo> columnInfos = Optional.ofNullable(createTable.getColumns()).orElse(List.of());
-    columnInfos.forEach(c -> ColumnUtils.validateTypeJson(c, format));
+    columnInfos.forEach(
+        c -> {
+          ColumnUtils.validateTypeJson(c, format);
+          ColumnUtils.validateRequiredFields(c);
+        });
     Long createTime = System.currentTimeMillis();
     String fullName = getTableFullName(createTable);
     LOGGER.debug("Creating table: {}", fullName);
@@ -832,12 +1159,21 @@ public class TableRepository {
     return TransactionManager.executeWithTransaction(
         sessionFactory,
         session -> {
+          if (createTable.getStorageLocation() != null) {
+            ExternalLocationUtils.lockStorageAllocation(session);
+          }
+          if (registrationStorage.isPresent()) {
+            CooperativeDeadline.checkRequestCancelled();
+          }
           String catalogName = createTable.getCatalogName();
           String schemaName = createTable.getSchemaName();
           UUID schemaId =
-              repositories
-                  .getSchemaRepository()
-                  .getSchemaIdOrThrow(session, catalogName, schemaName);
+              registrationStorage.isPresent()
+                  ? lockRegistrationNamespace(
+                      session, catalogName, schemaName, registrationStorage.get())
+                  : repositories
+                      .getSchemaRepository()
+                      .lockSchemaIdOrThrow(session, catalogName, schemaName);
 
           // Check if table already exists
           TableInfoDAO existingTable =
@@ -849,17 +1185,17 @@ public class TableRepository {
           TableType tableType = Objects.requireNonNull(createTable.getTableType());
           // `tableUUID` is the table's primary key. The shape is uniform across the three
           // creatable branches (external, managed, metric view); the only divergence is the
-          // source of the UUID (random for external/metric-view, staging-table id for managed).
+          // source of the UUID (the staging id for staged creates, otherwise a new UUID).
           // The string form is generated exactly once below at `tableInfo.tableId(...)`.
           UUID tableUUID;
           NormalizedURL storageLocation;
           if (tableType == TableType.EXTERNAL) {
             storageLocation = NormalizedURL.from(createTable.getStorageLocation());
-            ValidationUtils.checkArgument(
-                !storageLocation.isCloudStorageRoot(),
-                "External table storage location must include a non-empty path prefix: %s",
-                createTable.getStorageLocation());
-            ExternalLocationUtils.validateNotOverlapWithManagedStorage(session, storageLocation);
+            validateExternalTableLocation(
+                session,
+                storageLocation,
+                createTable.getStorageLocation(),
+                createTable.getDataSourceFormat());
             tableUUID = UUID.randomUUID();
           } else if (tableType == TableType.MANAGED) {
             storageLocation = NormalizedURL.from(createTable.getStorageLocation());
@@ -870,13 +1206,29 @@ public class TableRepository {
                   ErrorCode.INVALID_ARGUMENT,
                   "Managed table creation is only supported for Delta and Iceberg formats.");
             }
-            // Find and commit the staging table with the same staging location. This single
-            // transaction validates ownership and prevents a staging location from being reused.
-            StagingTableDAO stagingTableDAO =
-                repositories
-                    .getStagingTableRepository()
-                    .commitStagingTable(session, callerId, storageLocation);
-            tableUUID = stagingTableDAO.getId();
+            if (registrationStorage.isPresent()) {
+              lockRegistrationCredential(session, registrationStorage.get());
+              registrationStorage
+                  .get()
+                  .externalLocationId()
+                  .ifPresent(
+                      id ->
+                          requireRegistrationBinding(
+                              RepositoryUtils.getForUpdate(session, ExternalLocationDAO.class, id)
+                                  != null,
+                              "The registration storage boundary changed; retry the request."));
+              validateRegistrationStorage(
+                  session, catalogName, schemaName, storageLocation, registrationStorage.get());
+              tableUUID = UUID.randomUUID();
+            } else {
+              // Commit the caller's staging table in the same transaction to prevent reuse.
+              StagingTableDAO stagingTableDAO =
+                  repositories
+                      .getStagingTableRepository()
+                      .commitStagingTable(
+                          session, callerId, storageLocation, schemaId, createTable.getName());
+              tableUUID = stagingTableDAO.getId();
+            }
             if (createTable.getDataSourceFormat() == DataSourceFormat.DELTA) {
               // MANAGED tables (created via either UC REST or Delta REST) must carry UC_TABLE_ID
               // in their properties, matching the staging UUID. UC has the staging UUID as the
@@ -941,7 +1293,18 @@ public class TableRepository {
           DeltaUniformUtils.applyToDao(tableInfoDAO, uniformFields);
           nativeIcebergMetadataLocation.ifPresent(
               location -> tableInfoDAO.setIcebergMetadataLocation(location.toString()));
+          registrationStorage.ifPresent(
+              storage -> tableInfoDAO.setRegistrationStorageRoot(storage.location().toString()));
+          if (registrationStorage.isPresent()) {
+            CooperativeDeadline.checkRequestCancelled();
+          }
           session.persist(tableInfoDAO);
+          if (tableType != TableType.MANAGED || registrationStorage.isPresent()) {
+            // Only staged managed creates already have a persisted owner grant.
+            repositories
+                .getOwnershipRepository()
+                .initializeOwner(session, tableUUID, callerId, schemaId);
+          }
           if (RepositoryUtils.isViewLike(tableType.getValue())) {
             DependencyDAO.DependentType dependentType = DependencyDAO.DependentType.TABLE;
             // view_dependencies is optional (see validateViewLike); treat an absent list as empty.
@@ -961,7 +1324,8 @@ public class TableRepository {
           return mapper.apply(session, tableInfoDAO, tableInfo);
         },
         "Error creating table: " + fullName,
-        /* readOnly= */ false);
+        /* readOnly= */ false,
+        Optional.of(Connection.TRANSACTION_READ_COMMITTED));
   }
 
   @FunctionalInterface
@@ -1009,6 +1373,10 @@ public class TableRepository {
     DependencyList viewDeps = createTable.getViewDependencies();
     if (viewDeps == null || viewDeps.getDependencies() == null) {
       return;
+    }
+    if (viewDeps.getDependencies().stream().anyMatch(Objects::isNull)) {
+      throw new BaseException(
+          ErrorCode.INVALID_ARGUMENT, "view_dependencies must not contain null entries");
     }
     List<DependencyDAO> depDAOs =
         viewDeps.getDependencies().stream()
@@ -1208,6 +1576,239 @@ public class TableRepository {
   }
 
   /**
+   * Partially updates a table in one transaction: transfers ownership, validating view recipients
+   * against the locked table; renames it within its schema; and, for a view, changes its
+   * definition, dependencies, columns, comment, or properties. A rename to the current name is a
+   * no-op, as in {@link #renameTable(String, String, String, String)}. Omitted fields, and an empty
+   * properties map or columns list, stay unchanged; a non-empty one replaces the stored set.
+   * Setting view_definition also replaces the dependencies, since lineage belongs to the
+   * definition: an omitted view_dependencies then stores none, as on create.
+   *
+   * @throws BaseException TABLE_NOT_FOUND if no table has the name; FAILED_PRECONDITION if
+   *     view_definition or view_dependencies is set on a table that is not a view; UNIMPLEMENTED if
+   *     comment, properties, or columns is set on one; INVALID_ARGUMENT if the updated view is
+   *     invalid
+   */
+  public TableInfo updateTable(
+      String fullName,
+      UpdateTable updateTable,
+      boolean canTransferViewToRecipient,
+      Runnable beforeCommit) {
+    String[] parts = ValidationUtils.splitFullName(fullName, 3, "Invalid table name: " + fullName);
+    String newName = updateTable.getNewName();
+    if (newName != null) {
+      ValidationUtils.validateSqlObjectName(newName);
+    }
+    boolean isRename = newName != null && !newName.equals(parts[2]);
+    String[] targetParts = isRename ? new String[] {parts[0], parts[1], newName} : parts;
+    boolean updatesView = isViewUpdate(updateTable);
+    if (isSet(updateTable.getColumns())) {
+      updateTable
+          .getColumns()
+          .forEach(
+              c -> {
+                ColumnUtils.validateTypeJson(c, /* format= */ null);
+                ColumnUtils.validateRequiredFields(c);
+              });
+    }
+    return TransactionManager.executeWithTransaction(
+        sessionFactory,
+        session -> {
+          SchemaRepository schemas = repositories.getSchemaRepository();
+          UUID schemaId =
+              isRename
+                  ? schemas.lockSchemaIdOrThrow(session, parts[0], parts[1])
+                  : schemas.getSchemaIdOrThrow(session, parts[0], parts[1]);
+          Supplier<BaseException> notFound =
+              () -> new BaseException(ErrorCode.TABLE_NOT_FOUND, "Table not found: " + fullName);
+          // A rename locks the row, so a drop that commits first makes it TABLE_NOT_FOUND rather
+          // than an update of a row that is gone.
+          TableInfoDAO dao =
+              isRename
+                  ? lockTable(session, schemaId, parts[2], notFound)
+                  : findBySchemaIdAndName(session, schemaId, parts[2]);
+          if (dao == null) {
+            throw notFound.get();
+          }
+          if (updatesView) {
+            // Lock by name too, so a concurrent rename or delete makes this miss the row.
+            dao =
+                RepositoryUtils.lockByKey(
+                    session,
+                    TableInfoDAO.class,
+                    dao.getId(),
+                    Map.of("name", parts[2]),
+                    "table " + fullName,
+                    () ->
+                        new BaseException(
+                            ErrorCode.TABLE_NOT_FOUND, "Table not found: " + fullName));
+            requireViewForUpdate(dao, fullName, updateTable);
+          }
+          if (updateTable.getOwner() != null) {
+            String owner =
+                repositories
+                    .getOwnershipRepository()
+                    .updateOwner(session, dao, updateTable.getOwner(), beforeCommit);
+            if (RepositoryUtils.isViewLike(dao.getType()) && !canTransferViewToRecipient) {
+              throw new BaseException(
+                  ErrorCode.PERMISSION_DENIED,
+                  "Only a metastore admin can transfer a view, function, or model to another"
+                      + " user.");
+            }
+            dao.setOwner(owner);
+          }
+          if (isRename) {
+            requireTableNameAvailable(session, schemaId, newName);
+            dao.setName(newName);
+            // Validate the view fields against the renamed row, so a dependency on the old name
+            // finds no table.
+            session.flush();
+          }
+          if (updatesView) {
+            updateView(session, dao, targetParts, updateTable);
+          }
+          if (updateTable.getOwner() != null || isRename || updatesView) {
+            dao.setUpdatedAt(new Date());
+            dao.setUpdatedBy(IdentityUtils.findPrincipalEmailAddress());
+            session.flush();
+          }
+          TableInfo result = dao.toTableInfo(true, parts[0], parts[1]);
+          RepositoryUtils.attachDependencies(
+              result, dao, session, repositories.getDependencyRepository());
+          return RepositoryUtils.attachProperties(
+              result, TableInfo::setProperties, result.getTableId(), Constants.TABLE, session);
+        },
+        "Failed to update table " + fullName,
+        /* readOnly= */ false,
+        Optional.of(TRANSACTION_READ_COMMITTED));
+  }
+
+  /** An empty map or list counts as not set, as in the other update RPCs. */
+  private static boolean isSet(Object value) {
+    return value != null
+        && !(value instanceof Map<?, ?> map && map.isEmpty())
+        && !(value instanceof Collection<?> collection && collection.isEmpty());
+  }
+
+  /**
+   * Whether {@code update} sets a view field: definition, dependencies, columns, comment,
+   * properties.
+   */
+  public static boolean isViewUpdate(UpdateTable update) {
+    return Stream.of(
+            update.getViewDefinition(),
+            update.getViewDependencies(),
+            update.getColumns(),
+            update.getComment(),
+            update.getProperties())
+        .anyMatch(TableRepository::isSet);
+  }
+
+  private static void requireViewForUpdate(TableInfoDAO dao, String fullName, UpdateTable update) {
+    if (RepositoryUtils.isViewLike(dao.getType())) {
+      return;
+    }
+    // FAILED_PRECONDITION rather than INVALID_ARGUMENT: the request is valid, but the target is not
+    // a view. Clients (e.g. the Spark connector) rely on the distinct code.
+    if (update.getViewDefinition() != null || update.getViewDependencies() != null) {
+      throw new BaseException(
+          ErrorCode.FAILED_PRECONDITION,
+          "Cannot update the view definition of "
+              + fullName
+              + ": it is a "
+              + dao.getType()
+              + ", not a view");
+    }
+    throw new BaseException(
+        ErrorCode.UNIMPLEMENTED,
+        "Updating the comment, properties, or columns of a "
+            + dao.getType()
+            + " table is not supported yet");
+  }
+
+  /** Rejects a dependency that names the view being updated. Names compare case-insensitively. */
+  private static void rejectSelfReference(DependencyList dependencies, String[] viewParts) {
+    if (dependencies == null || dependencies.getDependencies() == null) {
+      return;
+    }
+    String viewName = String.join(".", viewParts);
+    boolean namesView =
+        dependencies.getDependencies().stream()
+            .anyMatch(
+                dep ->
+                    dep != null
+                        && dep.getTable() != null
+                        && viewName.equalsIgnoreCase(dep.getTable().getTableFullName()));
+    if (namesView) {
+      throw new BaseException(
+          ErrorCode.INVALID_ARGUMENT, "view_dependencies must not reference the view itself");
+    }
+  }
+
+  /** Applies the view fields of {@code update} to the locked view {@code dao}. */
+  private void updateView(Session session, TableInfoDAO dao, String[] parts, UpdateTable update) {
+    boolean isMetricView = TableType.METRIC_VIEW.getValue().equals(dao.getType());
+    boolean replacesDependencies =
+        update.getViewDefinition() != null || update.getViewDependencies() != null;
+    TableInfo current = dao.toTableInfo(true, parts[0], parts[1]);
+    // Validate the view as it will be stored. Unchanged dependencies are not re-checked, so a
+    // dropped dependency does not block a comment or property change.
+    CreateTable updated =
+        new CreateTable()
+            .columns(isSet(update.getColumns()) ? update.getColumns() : current.getColumns())
+            .viewDefinition(
+                Optional.ofNullable(update.getViewDefinition()).orElse(current.getViewDefinition()))
+            .viewDependencies(replacesDependencies ? update.getViewDependencies() : null);
+    // Create cannot hit this, since the name is free until the view exists, but on update the
+    // dependency check below would find the view itself.
+    rejectSelfReference(update.getViewDependencies(), parts);
+    if (isMetricView && replacesDependencies) {
+      validateMetricView(session, updated);
+    } else {
+      validateViewLike(session, updated, isMetricView ? "metric view" : "view");
+    }
+
+    if (isSet(update.getColumns())) {
+      List<ColumnInfoDAO> columns = ColumnInfoDAO.fromList(update.getColumns());
+      columns.forEach(
+          column -> {
+            column.setId(UUID.randomUUID());
+            column.setTable(dao);
+          });
+      // Delete the old columns before inserting the new ones, which reuse their positions.
+      dao.getColumns().clear();
+      session.flush();
+      dao.getColumns().addAll(columns);
+      dao.setColumnCount(columns.size());
+    }
+    if (isSet(update.getProperties())) {
+      MutablePropertyMap properties = MutablePropertyMap.load(session, dao.getId());
+      properties.removeAll(List.copyOf(properties.asMap().keySet()));
+      properties.putAll(update.getProperties());
+      properties.flush(session, dao.getId());
+    }
+    if (update.getComment() != null) {
+      dao.setComment(update.getComment());
+    }
+    if (update.getViewDefinition() != null) {
+      dao.setViewDefinition(update.getViewDefinition());
+    }
+    if (replacesDependencies) {
+      DependencyDAO.DependentType dependentType = DependencyDAO.DependentType.TABLE;
+      DependencyRepository dependencyRepository = repositories.getDependencyRepository();
+      dependencyRepository.deleteDependencies(session, dao.getId(), dependentType);
+      List<DependencyDAO> dependencies =
+          Optional.ofNullable(update.getViewDependencies())
+              .map(DependencyList::getDependencies)
+              .orElse(List.of())
+              .stream()
+              .map(dep -> DependencyDAO.from(dep, dao.getId(), dependentType))
+              .toList();
+      dependencyRepository.createDependencies(session, dao.getId(), dependentType, dependencies);
+    }
+  }
+
+  /**
    * Variant of {@link #deleteTable(String, String, String)} taking the table's three-part name as a
    * single dotted string.
    */
@@ -1221,7 +1822,8 @@ public class TableRepository {
    * lazy fields.
    */
   public TableInfoDAO deleteTable(String catalog, String schema, String table) {
-    return deleteTable(catalog, schema, table, dao -> {});
+    return deleteTable(
+        catalog, schema, table, dao -> {}, /* shouldCleanUpStorageAndCommits= */ true);
   }
 
   /**
@@ -1230,46 +1832,121 @@ public class TableRepository {
    */
   public TableInfoDAO deleteTableForDelta(String catalog, String schema, String table) {
     return deleteTable(
-        catalog, schema, table, dao -> requireDeltaTable(dao, catalog, schema, table));
+        catalog,
+        schema,
+        table,
+        dao -> requireDeltaTable(dao, catalog, schema, table),
+        /* shouldCleanUpStorageAndCommits= */ true);
+  }
+
+  /**
+   * Removes a managed Iceberg table's registration without scheduling storage cleanup. Checks the
+   * previously read table identity and metadata pointer under the commit lock, so the caller's
+   * metadata is still final when the registration is removed.
+   *
+   * @param catalog the catalog name
+   * @param schema the schema name
+   * @param table the table name
+   * @param expectedTableId the table UUID used to read the metadata
+   * @param expectedMetadataLocation the stored metadata pointer used for that read
+   * @return the deleted table's detached DAO; do not access its lazy fields
+   * @throws BaseException with INVALID_ARGUMENT for other table types, or TABLE_NOT_FOUND if absent
+   * @throws BaseException with UNAVAILABLE if the table changed; retry after reading its metadata
+   */
+  public TableInfoDAO unregisterManagedIcebergTable(
+      String catalog,
+      String schema,
+      String table,
+      UUID expectedTableId,
+      String expectedMetadataLocation) {
+    return deleteTable(
+        catalog,
+        schema,
+        table,
+        dao -> {
+          requireManagedIcebergTable(dao, catalog, schema, table);
+          if (!dao.getId().equals(expectedTableId)
+              || !dao.getIcebergMetadataLocation().equals(expectedMetadataLocation)) {
+            throw new BaseException(
+                ErrorCode.UNAVAILABLE,
+                "Table changed while reading metadata: "
+                    + catalog
+                    + "."
+                    + schema
+                    + "."
+                    + table
+                    + "; retry unregister.");
+          }
+        },
+        /* shouldCleanUpStorageAndCommits= */ false);
+  }
+
+  private static void requireManagedIcebergTable(
+      TableInfoDAO dao, String catalog, String schema, String table) {
+    if (!TableType.MANAGED.getValue().equals(dao.getType())
+        || !DataSourceFormat.ICEBERG.getValue().equals(dao.getDataSourceFormat())) {
+      throw new BaseException(
+          ErrorCode.INVALID_ARGUMENT,
+          "Only managed Iceberg tables can be unregistered: "
+              + catalog
+              + "."
+              + schema
+              + "."
+              + table);
+    }
+    if (dao.getIcebergMetadataLocation() == null) {
+      throw tableNotFound(table);
+    }
   }
 
   private TableInfoDAO deleteTable(
-      String catalog, String schema, String table, Consumer<TableInfoDAO> check) {
+      String catalog,
+      String schema,
+      String table,
+      Consumer<TableInfoDAO> check,
+      boolean shouldCleanUpStorageAndCommits) {
     return TransactionManager.executeWithTransaction(
         sessionFactory,
         session -> {
           UUID schemaId =
               repositories.getSchemaRepository().getSchemaIdOrThrow(session, catalog, schema);
-          return deleteTable(session, schemaId, table, check);
+          return deleteTable(session, schemaId, table, check, shouldCleanUpStorageAndCommits);
         },
         "Failed to delete table",
-        /* readOnly= */ false);
+        /* readOnly= */ false,
+        // The property read after the table lock must see the rows a commit that held the lock
+        // wrote; at REPEATABLE READ (the MySQL default) it returns the snapshot from before the
+        // wait.
+        Optional.of(TRANSACTION_READ_COMMITTED));
   }
 
   TableInfoDAO deleteTable(Session session, UUID schemaId, String tableName) {
-    return deleteTable(session, schemaId, tableName, dao -> {});
+    return deleteTable(
+        session, schemaId, tableName, dao -> {}, /* shouldCleanUpStorageAndCommits= */ true);
   }
 
   private TableInfoDAO deleteTable(
-      Session session, UUID schemaId, String tableName, Consumer<TableInfoDAO> check) {
-    TableInfoDAO tableInfoDAO = findBySchemaIdAndName(session, schemaId, tableName);
-    if (tableInfoDAO == null) {
-      throw new BaseException(ErrorCode.TABLE_NOT_FOUND, "Table not found: " + tableName);
-    }
+      Session session,
+      UUID schemaId,
+      String tableName,
+      Consumer<TableInfoDAO> check,
+      boolean shouldCleanUpStorageAndCommits) {
+    // A commit rewrites the table's columns under this lock; waiting for it lets the column delete
+    // below see the rows the commit wrote.
+    TableInfoDAO tableInfoDAO =
+        lockTable(session, schemaId, tableName, () -> tableNotFound(tableName));
     check.accept(tableInfoDAO);
-    // A commit rewrites the table's columns under this lock; waiting for it keeps the cascade below
-    // from deleting column rows the commit is replacing.
-    RepositoryUtils.lockTableForCommit(
-        session, tableInfoDAO, tableInfoDAO.getId(), Optional.of(tableName), ErrorCode.UNAVAILABLE);
-    if (TableType.MANAGED.getValue().equals(tableInfoDAO.getType())) {
+    if (shouldCleanUpStorageAndCommits
+        && TableType.MANAGED.getValue().equals(tableInfoDAO.getType())) {
       repositories
           .getStorageCleanupTaskRepository()
           .create(
               session,
-              ManagedResourceType.TABLE,
+              ManagedResourceType.forTable(tableInfoDAO),
               tableInfoDAO.getId(),
               tableInfoDAO.getName(),
-              tableInfoDAO.getUrl());
+              tableInfoDAO.getUrl())
+          .setStorageRoot(tableInfoDAO.getRegistrationStorageRoot());
       repositories
           .getDeltaCommitRepository()
           .permanentlyDeleteTableCommits(session, tableInfoDAO.getId());
@@ -1281,8 +1958,41 @@ public class TableRepository {
     }
     PropertyRepository.findProperties(session, tableInfoDAO.getId(), Constants.TABLE)
         .forEach(session::remove);
-    session.remove(tableInfoDAO);
+    // Delete the columns with one statement, not through the session's cascade. A commit can
+    // replace the column rows while this drop waits for the lock; a DELETE reads the latest rows,
+    // while the cascade first loads the columns with a plain read, which on MySQL REPEATABLE READ
+    // returns the snapshot from before the wait and fails the drop on rows already gone.
+    session
+        .createMutationQuery("delete from ColumnInfoDAO where table.id = :id")
+        .setParameter("id", tableInfoDAO.getId())
+        .executeUpdate();
+    RepositoryUtils.deleteByKey(
+        session, tableInfoDAO, Map.of("name", tableName), () -> tableNotFound(tableName));
     return tableInfoDAO;
+  }
+
+  /**
+   * Reads the table {@code tableName} in the schema with a write lock on its row until the
+   * transaction ends, or throws {@code notFound} if it is absent or was dropped or renamed while
+   * the lock was waited for. Lock order: the schema row, if needed, before this lock.
+   */
+  private TableInfoDAO lockTable(
+      Session session, UUID schemaId, String tableName, Supplier<BaseException> notFound) {
+    TableInfoDAO found = findBySchemaIdAndName(session, schemaId, tableName);
+    if (found == null) {
+      throw notFound.get();
+    }
+    return RepositoryUtils.lockByKey(
+        session,
+        TableInfoDAO.class,
+        found.getId(),
+        Map.of("name", tableName),
+        "table " + tableName,
+        notFound);
+  }
+
+  private static BaseException tableNotFound(String tableName) {
+    return new BaseException(ErrorCode.TABLE_NOT_FOUND, "Table not found: " + tableName);
   }
 
   /**
@@ -1313,21 +2023,16 @@ public class TableRepository {
         sessionFactory,
         session -> {
           UUID schemaId =
-              repositories.getSchemaRepository().getSchemaIdOrThrow(session, catalog, schema);
-          TableInfoDAO tableInfoDAO = findBySchemaIdAndName(session, schemaId, table);
-          if (tableInfoDAO == null) {
-            throw new BaseException(ErrorCode.TABLE_NOT_FOUND, "Table not found: " + table);
-          }
+              repositories.getSchemaRepository().lockSchemaIdOrThrow(session, catalog, schema);
+          TableInfoDAO tableInfoDAO =
+              lockTable(session, schemaId, table, () -> tableNotFound(table));
           check.accept(tableInfoDAO);
           // Do the no-op check after the table lookup. A missing table must still return
           // TABLE_NOT_FOUND rather than succeed as a no-op.
           if (table.equals(newName)) {
             return null;
           }
-          if (findBySchemaIdAndName(session, schemaId, newName) != null) {
-            throw new BaseException(
-                ErrorCode.TABLE_ALREADY_EXISTS, "Table already exists: " + newName);
-          }
+          requireTableNameAvailable(session, schemaId, newName);
           tableInfoDAO.setName(newName);
           tableInfoDAO.setUpdatedAt(new Date());
           tableInfoDAO.setUpdatedBy(callerId);
@@ -1335,6 +2040,13 @@ public class TableRepository {
           return null;
         },
         "Failed to rename table " + catalog + "." + schema + "." + table,
-        /* readOnly= */ false);
+        /* readOnly= */ false,
+        Optional.of(TRANSACTION_READ_COMMITTED));
+  }
+
+  private void requireTableNameAvailable(Session session, UUID schemaId, String name) {
+    if (findBySchemaIdAndName(session, schemaId, name) != null) {
+      throw new BaseException(ErrorCode.TABLE_ALREADY_EXISTS, "Table already exists: " + name);
+    }
   }
 }

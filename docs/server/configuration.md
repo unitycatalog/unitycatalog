@@ -10,8 +10,9 @@ To run against the latest main branch, start by cloning the open source Unity Ca
 git clone git@github.com:unitycatalog/unitycatalog.git
 ```
 
-To run Unity Catalog, you need **Java 17** installed on your machine. You can always run the `java --version` command
-to verify that you have the right version of Java installed such as the following example output.
+To run Unity Catalog, you need **Java 17 or later** installed on your machine; Java 17, 21 and 25 are tested. You can
+always run the `java --version` command to verify that you have the right version of Java installed such as the
+following example output.
 
 ```sh
 % java --version
@@ -38,8 +39,8 @@ should see:
 
 !!! note "Server version string"
     `<version>` is the version you are running. Released builds display the release version (for
-    example `v0.7.0`), while builds from the `main` branch append `-SNAPSHOT` (for example
-    `v0.8.0-SNAPSHOT`).
+    example `v0.8.0`), while builds from the `main` branch append `-SNAPSHOT` (for example
+    `v0.9.0-SNAPSHOT`).
 
 The server can be started by issuing the below command from the project root directory:
 
@@ -61,10 +62,13 @@ bin/start-uc-server
 
 The server config file is at the location `etc/conf/server.properties` (relative to the project root).
 
-- `server.env`: The environment in which the server is running. This can be set to `dev` or `test`. When set to `test`
-    the server will instantiate an empty in-memory h2 database for storing metadata. If set to `dev`, the server will
-    use the file `etc/db/h2db.mv.db` as the metadata store. Any changes made to the metadata will be persisted in this
-    file.
+- `server.env`: The environment in which the server is running. Accepted values are `dev`, `prod`, or `test` (default `dev`).
+    - `dev` and `prod` load database properties from `etc/conf/hibernate.properties` (which defaults to the local H2
+      file `etc/db/h2db.mv.db`, or connects to PostgreSQL or MySQL as configured in
+      [Deployment](deployment.md#configuring-the-database)), falling back to an in-memory H2 database with a warning
+      only if `etc/conf/hibernate.properties` is missing.
+    - `test` ignores the database URL in `etc/conf/hibernate.properties` and starts an isolated in-memory H2 database
+      for the lifetime of the server instance.
 - `server.external-local-roots`: A comma-separated list of local directories (plain paths or `file:` URLs) under
     which external Iceberg tables may be created through the Iceberg REST catalog without an external location. The
     server creates these tables' directories and writes their metadata itself
@@ -74,6 +78,39 @@ The server config file is at the location `etc/conf/server.properties` (relative
     any principal who can create a table can use it. Each entry must be a local path; an entry such as an `s3://` URL
     fails server startup. As with `storage-root.*`, a relative path containing `/` (for example `./uc-external`) is
     resolved against the server's working directory, and a directory that does not exist yet is accepted.
+- `server.token-signing-private-key-file`: The RSA private key the server signs and checks its own tokens with: an
+    unencrypted RSA private key with CRT fields in PKCS #8 PEM or DER, or PKCS #1 PEM. The server derives the public
+    key from it once, at startup. A file that is set must exist. Use the same key on every server instance. The
+    server only reads the file, so it can be a read-only mount of a Kubernetes Secret. Create a key with:
+
+    ```sh
+    openssl genrsa -out private_key.pem 2048
+    ```
+
+    !!! warning "Deprecated: the generated signing key"
+        When the key file is not set, the server signs with a key it keeps in `etc/conf`
+        (`private_key.der`, `public_key.der`), generating the private key on first start. For CRT keys it derives
+        the public key and creates `public_key.der` only if missing; an existing non-CRT private key requires its
+        matching public key. With authorization enabled it logs a warning at each start. This still works, but is
+        deprecated; set the key file setting instead. A newly generated private key is readable by its owner only.
+        A dangling `private_key.der` symlink fails startup; the message names the path and the missing target. No key is generated in its place.
+        Generating the folder key uses a hard link. A failed hard link fails startup with the underlying error; set
+        `server.token-signing-private-key-file` to an operator-provided key instead.
+        Before rolling back to an earlier version, verify that `public_key.der` contains the public key for
+        `private_key.der`; see
+        [Upgrading](auth.md#upgrading) in the authentication docs.
+        The compatibility public_key.der is published without a hard link. If it cannot be written, startup continues with a warning and the file stays absent, so create it before rolling back to an earlier version.
+- `server.iceberg-table.enabled`: Turns on the write endpoints of the [Iceberg REST catalog](../usage/api/iceberg.md),
+    such as creating, committing to, renaming and dropping tables. Defaults to `true`. Set it to `false` to reject
+    namespace and table changes through the Iceberg REST catalog. Tables that were already created stay readable.
+- `server.managed-table.enabled`: Enables managed table operations. Defaults to `true`. Iceberg table
+    registration requires this setting and `server.iceberg-table.enabled` to be `true`.
+
+    Storage allocations share a lock on the metastore row across namespaces and server instances,
+    including when registration is disabled on an instance. Local filesystem identity checks run
+    while this lock is held. A slow check can delay unrelated allocations; an unreadable stored
+    path can block local allocations until its access is restored. See the
+    [storage allocation guidance](../usage/api/iceberg.md#register-an-existing-table).
 - `server.shutdown-timeout`: How long the server waits for in-flight requests when it stops, for example on SIGTERM.
     Defaults to `PT5S`. Stopping takes longer than this: up to 5 seconds more if a storage cleanup attempt is
     running, plus about 2 seconds to stop the HTTP server. With the default, give `docker stop` 15 seconds or more
@@ -86,10 +123,24 @@ The server config file is at the location `etc/conf/server.properties` (relative
     (`file:///../etc`), since the file system would read it as a different path, and a location with a query or
     fragment, which a local path does not have.
     A host is read as the first directory (`file://tmp/x` is `/tmp/x`) and is checked the same way. Other escapes
-    are kept as sent. For an external Iceberg table, a local location must also use only the escapes a path needs
+    are kept as sent. External Iceberg creates and registration must also use only the escapes a path needs
     (`my%20table`, `a%25b`, `caf%C3%A9`); a location with an escape it does not need (`table%41` for `tableA`,
     lowercase hex, raw non-ASCII) is rejected with `400`, and an external location whose URL has such an escape
     cannot hold one.
+
+!!! note "Registration storage and Azure upgrade checks"
+    Iceberg registration requires canonical local URLs and cloud paths without queries or fragments.
+    It rejects cloud percent escapes and noncanonical Azure paths, including raw non-ASCII characters.
+    These restrictions apply to registration, including embedded metadata paths. Existing create APIs,
+    path-credential syntax, credential policy decoding, and `storage-root.*` startup validation keep
+    their previous behavior. See the [registration contract](../usage/api/iceberg.md#register-an-existing-table).
+
+    Before upgrading, check all stored Azure external locations for equal or nested paths. This includes
+    same-scheme pairs and pairs that overlap through the `abfs`/`abfss` scheme alias. The server refuses
+    to start with `FAILED_PRECONDITION` if it finds a pair, and names both locations. Stop affected
+    clients and use the earlier server to retain one covering location with the intended credential
+    and grants. Remove the other location. Do not merge grants without checking their scope.
+    Changing a storage setting or external location does not move files or rewrite stored resource locations.
 
 ### Secrets
 
@@ -104,6 +155,8 @@ environment):
 | `aws.secretKey` | `UC_AWS_SECRETKEY` |
 | `s3.secretKey.<n>`, `s3.sessionToken.<n>` | `UC_S3_SECRETKEY_<n>`, `UC_S3_SESSIONTOKEN_<n>` |
 | `adls.clientSecret.<n>` | `UC_ADLS_CLIENTSECRET_<n>` |
+| `server.credential-encryption-key` | `UC_SERVER_CREDENTIAL_ENCRYPTION_KEY` |
+| `server.credential-encryption-previous-keys` | `UC_SERVER_CREDENTIAL_ENCRYPTION_PREVIOUS_KEYS` |
 | `hibernate.connection.password` (in `hibernate.properties`) | `UC_HIBERNATE_CONNECTION_PASSWORD` |
 
 ```sh
@@ -119,7 +172,17 @@ server logs the name of each environment variable it uses for a setting, never i
 read by `bin/uc auth login`, not by the server. The Helm chart passes each S3 and ADLS credential to the server
 container from its Kubernetes Secret, in `UC_S3_ACCESSKEY_<n>` and `UC_S3_SECRETKEY_<n>`, or `UC_ADLS_TENANTID_<n>`,
 `UC_ADLS_CLIENTID_<n>` and `UC_ADLS_CLIENTSECRET_<n>`. With `server.db.type: postgresql` or `mysql`, it also passes
-`UC_HIBERNATE_CONNECTION_PASSWORD` if that database's `passwordSecretName` is set.
+`UC_HIBERNATE_CONNECTION_PASSWORD` if that database's `passwordSecretName` is set. With any database, if
+`server.credentialEncryptionKeySecret.name` is set, it passes `UC_SERVER_CREDENTIAL_ENCRYPTION_KEY` from that Secret's
+`server.credentialEncryptionKeySecret.key` (by default `encryptionKey`). `gcp_service_account_key` and
+`s3_compatible_access_key` credentials need it: without a key the server cannot create them or read their secret, so it
+cannot use them for its own storage access or vend their keys; an `endpoint-only` client vend of an
+`s3_compatible_access_key` credential, which reads no secret, still works. Whenever a key is set, the server refuses to
+start with a malformed one. To rotate the key, see
+[Rotate the credential encryption key](s3-compatible.md#rotate-the-credential-encryption-key). For the S3-compatible
+setup, see [S3-compatible storage](s3-compatible.md). See the chart's
+[README](https://github.com/unitycatalog/unitycatalog/blob/main/helm/README.md#storage-credentials-that-need-an-encryption-key) for a
+complete example.
 
 !!! warning "Deprecated: secrets in properties files"
     Secrets in `server.properties` and the password in `hibernate.properties` still work, but this is deprecated. The
@@ -149,6 +212,48 @@ container from its Kubernetes Secret, in `UC_S3_ACCESSKEY_<n>` and `UC_S3_SECRET
   read it from the Secret named by the database's `passwordSecretName`. In a `server.db.overrideConfig`
   template, remove the line `hibernate.connection.password=${DB_PASSWORD}`.
 
+## Storage location limits
+
+The server rejects a location with `INVALID_ARGUMENT` when its database column or its cloud storage can't hold it:
+
+- Column widths: catalog and schema storage roots, table and volume locations, and model version sources are stored in
+  columns of 2,048 characters, registered model and model version locations in 4,096, and external location URLs in
+  255. A location given in a request is checked against its column in characters, counted the way the database counts
+  them.
+- Storage roots: a location the server builds, such as a managed table location, is checked against its column in
+  UTF-8 bytes. Managed table and volume locations are built under a catalog or schema storage root, so a catalog storage
+  root can be at most 1,942 bytes in UTF-8 and a schema storage root at most 1,943.
+- Object names: a location that holds files has to leave room for one under it: a storage root, an external location, a
+  volume, and a Delta or Iceberg table. An external Delta table has to leave room for its first commit
+  (`_delta_log/00000000000000000000.json`, 37 characters and 2 path segments more), which every Delta table has. A
+  managed Delta table uses V2 checkpoints, so it has to leave room for the temporary file of a checkpoint sidecar
+  (`_delta_log/_sidecars/.<version>.checkpoint.<part>.<parts>.<uuid>.parquet.<uuid>.tmp`, 162 characters and 3 path
+  segments more). An Iceberg table has to leave room for the manifest list each commit writes
+  (`metadata/snap-<snapshot id>-<attempt>-<uuid>.avro`, 78 characters and 2 path segments more with a 19 digit
+  snapshot id on the first attempt). A table in another format, such as CSV, may be a single file. On Azure an object
+  name is at most 1,024 characters and 254 path segments, and on GCS at most 1,024 bytes, whatever the server is
+  configured with. On S3 it is at most 1,024 bytes for a location whose storage credential is an `aws_iam_role`, or on a
+  bucket the server is configured for without a custom credential generator. S3-compatible storage is not checked. A
+  client may write a path as given or decode its percent escapes, so an escape counts as the three characters it is
+  written with, and an escaped slash (`%2F`) starts a new path segment.
+- Vended credentials: for those same S3 locations, the AWS STS session policy the server sends has to fit 2,048
+  characters when it assumes a role. Every location can be vended credentials to write to it, so managed locations,
+  external locations, external tables and external volumes are all checked with the read and write policy. On a GCS
+  bucket the server is configured for without a custom credential generator,
+  the access boundary it builds has to fit its limit.
+- When an S3 or GCS location is covered by an external location whose storage credential was force-deleted, the checks
+  that depend on the credential are skipped, since a vend then fails on the missing credential: the S3 object key and
+  session policy limits, and the GCS access boundary. The column width and the GCS object name limit are still
+  checked. A location that no external location covers still gets the applicable cloud checks.
+- Changing only the storage credential of an external location checks only the limits that depend on the credential,
+  the AWS STS session policy of an S3 location on AWS. The column width and object name limits depend on the URL
+  alone, so they aren't checked again.
+
+On an Azure storage account with a hierarchical namespace, a path has at most 63 segments, counting the account and
+container. Nothing the server is given says whether an account has one, so it doesn't check that limit. Under a
+catalog or schema storage root, a managed table location adds 5 segments and a managed model version location adds 7,
+before the names of the files in it.
+
 ## Local file system storage
 
 Unity Catalog can store data on the server's local file system, which is convenient for development and single-machine
@@ -164,10 +269,13 @@ volumes, and models. Clients that share the file system read and write data file
 server acts on behalf of every principal that can write those directories:
 
 - Make local storage directories writable only by principals you trust with the server's file access.
-- The server does not follow a symbolic link at or below a table's location, but it does not check the directories
-    above the location. A principal that can replace one of those with a link can redirect the server's reads,
-    writes, and deletes elsewhere.
-- The check runs when an operation starts, so a link created while an operation runs is not detected.
+- For table reads, writes, and individual file deletion, the server checks for symbolic links at or below
+    the table's location. It does not check directories above that location. Those checks are separate from
+    file access; a link created after a check can redirect access.
+- Recursive cleanup of an adopted table starts at the original storage boundary saved during registration.
+    Below that boundary, cleanup uses secure directory handles where the filesystem supports them. Other
+    filesystems check ancestors before each deletion; those checks are separate from file access. A missing
+    saved boundary leaves cleanup pending. Keep the boundary and its parents trusted.
 
 For a deployment shared by users who should not have each other's file access, use cloud storage, where the server
 vends credentials scoped to each location.
@@ -181,11 +289,12 @@ re-read, so changing its role or external ID changes the cache lookup on the nex
 per-bucket configuration (any cloud), the cache lookup uses the location and privileges.
 
 For AWS storage credentials, UC includes the stored external ID in both the cache key and the
-`AssumeRole` request. Updating the IAM role on a UC storage credential generates a new external ID,
-even when the role ARN is unchanged. The next request uses the new binding and cannot reuse
-credentials cached under the previous external ID. Ensure the AWS role's trust policy allows the
-newly returned external ID before requesting new credentials. Temporary credentials already vended
-under the previous external ID stay valid until they expire. See [AWS credential setup](aws.md) for
+`AssumeRole` request. Updating a UC storage credential to a different IAM role ARN generates a new
+external ID, while an update that repeats the stored role ARN keeps the stored one. After a new
+external ID, the next request uses the new binding and cannot reuse credentials cached under the
+previous external ID. Ensure the AWS role's trust policy allows the newly returned external ID
+before requesting new credentials. Temporary credentials already vended under the previous external
+ID stay valid until they expire. See [AWS credential setup](aws.md) for
 configuring the external ID in the role's trust policy.
 
 The cache is controlled by these keys:
@@ -232,8 +341,8 @@ Each record is one JSON line. Fields that don't apply to a record are left out:
   local `file:` storage vends no credential, so it has no `CLEANUP` record.
 - `principal_id`: on `GRANT`, `REVOKE` and `CLEAR_PRINCIPAL_GRANTS`, the ID of the user whose grants
   changed.
-- `privilege`: on `GRANT` and `REVOKE`, the privilege name, for example `USE CATALOG`, or `OWNER` for the
-  ownership grant made when an object is created.
+- `privilege`: on `GRANT` and `REVOKE`, the privilege name, for example `USE CATALOG` or `OWNER`.
+  Creation records an `OWNER` grant. Ownership transfer records `OWNER` revokes and the new grant.
 - `request_id`: the ID of the request being served, the same as `request_id` in the `server.log` lines of
   that request. It is absent on records not made while serving a request: `CLEANUP` records and
   `system:server` records.
@@ -243,7 +352,11 @@ Each record is one JSON line. Fields that don't apply to a record are left out:
   replaced by `[REDACTED]` otherwise.
 - `access` is `READ` or `READ_WRITE`: the access the request asked for. A static credential, such as
   configured S3 keys, is returned as configured and can allow more. `expires_at` is when the
-  credential expires. Records never contain credential values.
+  credential expires. An `s3_compatible_access_key` key pair does not expire: its `expires_at`, an
+  hour after the vend, tells clients that renew when to fetch it again. Like any expiry, it also caps
+  reuse from the credential cache, which `server.storage-credential-cache.max-age` and the one-minute
+  expiry margin usually end sooner. An `endpoint-only` response carries the same time and is built without
+  the cache. Records never contain credential values.
 
 A record is written for every credential issued, including ones served from the credential cache.
 For local `file:` storage there is no credential to issue. A request for credentials, through the
@@ -293,6 +406,22 @@ the oldest archives once all archives together exceed 1GB.
 With the default log4j2 config, each log line names the host that wrote it. A line written while serving a request
 also carries an ID the server generates for that request, as `request_id=<id>`, so all the lines one request writes
 can be found together. To add them to a log format of your own, use `${hostName}` and `%X{request_id}`.
+
+At `INFO` level, the server logs the HTTP method and path (for example, `GET /api/2.1/unity-catalog/catalogs`) when
+each request on the API port starts, including requests that are rejected or match no endpoint, with that
+`request_id`. The query string, headers, and body are not logged; paths can include catalog, schema, table, and volume
+names. In the default distribution, these lines share the rotation limits of `server.log`. With the Helm chart they
+go to the console with the other server logs and follow `server.logLevel`. Requests to the observability port are not
+logged.
+
+These lines are written by the logger `io.unitycatalog.server.request`. In the default distribution, to reduce or
+silence them without changing the level of other server logs, set its level in `etc/conf/server.log4j2.properties`
+(`warn` drops them; `off` turns the logger off):
+
+```properties
+logger.request.name = io.unitycatalog.server.request
+logger.request.level = warn
+```
 
 ## Authentication and Authorization
 

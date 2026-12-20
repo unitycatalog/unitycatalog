@@ -1,0 +1,1 @@
+-- MySQL stores uc_tables.view_definition as mediumtext, which this step leaves as it is.

@@ -1,5 +1,6 @@
 import base64
 import datetime
+import re
 import warnings
 from typing import TYPE_CHECKING, Any, NamedTuple
 
@@ -49,6 +50,44 @@ def is_base64_encoded(s: str) -> bool:
         return False
 
 
+def parse_iso_datetime(value: str) -> datetime.datetime:
+    """
+    Parse an ISO 8601 datetime string. A trailing "Z" means UTC, which
+    `datetime.fromisoformat` accepts only from Python 3.11.
+    """
+    return datetime.datetime.fromisoformat(value[:-1] + "+00:00" if value.endswith("Z") else value)
+
+
+_DAY_TIME_UNITS = ("DAY", "HOUR", "MINUTE", "SECOND")
+_YEAR_MONTH_UNITS = ("YEAR", "MONTH")
+
+# INTERVAL, an optional sign, a quoted value with at least one digit, then the units. The
+# character classes next to each other don't overlap, so a failed match takes linear time.
+_INTERVAL_LITERAL_RE = re.compile(
+    r"INTERVAL\s*(?:[-+]\s*)?(['\"])[-+\s:.]*\d[-+0-9\s:.]*\1\s*([A-Z]+(?:\s+[A-Z]+)*)",
+    re.IGNORECASE | re.ASCII,
+)
+
+
+def _interval_family(units: list[str]) -> tuple[str, ...] | None:
+    """
+    Return the day-time or year-month units that an interval qualifier such as `DAY` or
+    `HOUR TO SECOND` belongs to, or None when it is not a valid qualifier.
+    """
+    if len(units) == 1:
+        start = end = units[0]
+    elif len(units) == 3 and units[1] == "TO":
+        start, end = units[0], units[2]
+    else:
+        return None
+    for family in (_DAY_TIME_UNITS, _YEAR_MONTH_UNITS):
+        if start in family and end in family and family.index(start) <= family.index(end):
+            # Spark rejects a range from a unit to itself, such as DAY TO DAY
+            if len(units) == 1 or start != end:
+                return family
+    return None
+
+
 def validate_param(param: Any, column_type: str, param_type_text: str) -> None:
     """
     Validate the parameter against the parameter info.
@@ -60,7 +99,7 @@ def validate_param(param: Any, column_type: str, param_type_text: str) -> None:
     """
     if is_time_type(column_type) and isinstance(param, str):
         try:
-            datetime.datetime.fromisoformat(param)
+            parse_iso_datetime(param)
         except ValueError as e:
             raise ValueError(f"Invalid datetime string: {param}, expecting ISO format.") from e
     elif column_type == "INTERVAL":
@@ -70,14 +109,20 @@ def validate_param(param: Any, column_type: str, param_type_text: str) -> None:
                 f"Invalid interval type text: {param_type_text}, expecting 'interval day to second', "
                 "python timedelta can only be used for day-time interval."
             )
-        # Only DAY TO SECOND is supported in python udf
-        # rely on the SQL function for checking the interval format
-        elif isinstance(param, str) and not (
-            param.startswith("INTERVAL") and param.endswith("DAY TO SECOND")
-        ):
-            raise ValueError(
-                f"Invalid interval string: {param}, expecting format `INTERVAL '[+|-] d[...] [h]h:[m]m:[s]s.ms[ms][ms][us][us][us]' DAY TO SECOND`."
+        # the string must be one interval literal of the parameter's interval family, Spark
+        # converts between the units of a family, such as DAY TO SECOND and HOUR TO SECOND
+        elif isinstance(param, str):
+            units = (
+                param_type_text.upper().removeprefix("INTERVAL").split() or "DAY TO SECOND".split()
             )
+            match = _INTERVAL_LITERAL_RE.fullmatch(param.strip())
+            if match is None or _interval_family(match.group(2).upper().split()) != (
+                _interval_family(units) or _DAY_TIME_UNITS
+            ):
+                raise ValueError(
+                    f"Invalid interval string: {param}, expecting an interval literal like "
+                    f"`INTERVAL '<value>' {' '.join(units)}`."
+                )
     elif column_type == "BINARY" and isinstance(param, str) and not is_base64_encoded(param):
         # the string value for BINARY column must be base64 encoded
         raise ValueError(

@@ -1,3 +1,6 @@
+import base64
+import datetime
+import decimal
 import json
 import os
 from importlib import metadata
@@ -11,11 +14,14 @@ from databricks.sdk.service.catalog import (
     FunctionParameterInfo,
     FunctionParameterInfos,
 )
+from databricks.sdk.service.sql import StatementState
 from packaging import version
-from pydantic import ValidationError
+from pydantic import BaseModel, ValidationError
 
-from unitycatalog.ai.autogen.toolkit import UCFunctionToolkit
+from unitycatalog.ai.autogen.toolkit import UCFunctionTool, UCFunctionToolkit
+from unitycatalog.ai.core.base import BaseFunctionClient
 from unitycatalog.ai.core.client import FunctionExecutionResult
+from unitycatalog.ai.core.databricks import DatabricksFunctionClient
 from unitycatalog.ai.core.utils.execution_utils import ExecutionModeDatabricks
 from unitycatalog.ai.test_utils.client_utils import (
     TEST_IN_DATABRICKS,
@@ -24,13 +30,19 @@ from unitycatalog.ai.test_utils.client_utils import (
     set_default_client,
 )
 from unitycatalog.ai.test_utils.function_utils import (
+    BINARY_ARGUMENTS,
     CATALOG,
+    JSON_ARGUMENT_PARAMS,
+    JSON_ARGUMENTS,
     RETRIEVER_OUTPUT_CSV,
     RETRIEVER_OUTPUT_SCALAR,
     RETRIEVER_TABLE_FULL_DATA_TYPE,
     RETRIEVER_TABLE_RETURN_PARAMS,
     create_function_and_cleanup,
+    generate_function_info_with_params,
+    mock_schema_with_inaccessible_function,
 )
+from unitycatalog.ai.test_utils.function_utils_oss import generate_function_info_with_params_oss
 
 SCHEMA = os.environ.get("SCHEMA", "ucai_autogen_test")
 
@@ -258,6 +270,16 @@ def test_uc_function_to_autogen_tool_permission_denied(filter_accessible_functio
             )
 
 
+def test_toolkit_with_wildcard_skips_inaccessible_functions():
+    client = get_client()
+    with mock_schema_with_inaccessible_function(client):
+        toolkit = UCFunctionToolkit(
+            function_names=["catalog.schema.*"], client=client, filter_accessible_functions=True
+        )
+
+    assert [tool.name for tool in toolkit.tools] == ["catalog__schema__accessible"]
+
+
 @pytest.mark.skipif(
     skip_mlflow_test, reason="MLflow autologging is not supported for autogen_core 0.4.0 and above."
 )
@@ -347,3 +369,263 @@ async def test_toolkit_with_invalid_function_input(dbx_client):
 
         with pytest.raises(ValueError, match="Extra inputs are not permitted"):
             await tool.run_json(invalid_inputs, CancellationToken())
+
+
+@pytest.mark.parametrize("encoded", BINARY_ARGUMENTS)
+@pytest.mark.parametrize(
+    "function_info",
+    [
+        generate_function_info_with_params(JSON_ARGUMENT_PARAMS),
+        generate_function_info_with_params_oss(JSON_ARGUMENT_PARAMS),
+    ],
+    ids=["databricks", "oss"],
+)
+@pytest.mark.asyncio
+async def test_tool_sends_arguments_as_json_values(function_info, encoded):
+    client = mock.create_autospec(BaseFunctionClient, instance=True)
+    client.get_function.return_value = function_info
+    client.to_dict.return_value = {}
+    client.execute_function.return_value = FunctionExecutionResult(format="SCALAR", value="ok")
+    tool = UCFunctionToolkit(function_names=[function_info.full_name], client=client).tools[0]
+    arguments = {**JSON_ARGUMENTS, "data": encoded}
+
+    await tool.run_json(json.loads(json.dumps(arguments)), CancellationToken())
+
+    assert client.execute_function.call_args.kwargs["parameters"] == {
+        **JSON_ARGUMENTS,
+        "data": base64.b64decode(encoded),
+    }
+
+
+@pytest.mark.parametrize(
+    "function_info",
+    [
+        generate_function_info_with_params({"a": ("int", "integer"), "b": ("int", "integer")}),
+        generate_function_info_with_params_oss({"a": ("int", "integer"), "b": ("int", "integer")}),
+    ],
+    ids=["databricks", "oss"],
+)
+@pytest.mark.asyncio
+async def test_tool_rejects_missing_argument_without_default(function_info):
+    client = mock.create_autospec(BaseFunctionClient, instance=True)
+    client.get_function.return_value = function_info
+    client.to_dict.return_value = {}
+    tool = UCFunctionToolkit(function_names=[function_info.full_name], client=client).tools[0]
+
+    with pytest.raises(ValidationError) as exc_info:
+        await tool.run_json({"b": 1}, CancellationToken())
+
+    assert [(e["type"], e["loc"]) for e in exc_info.value.errors()] == [("missing", ("a",))]
+    client.execute_function.assert_not_called()
+
+
+def _json_argument_tool():
+    function_info = generate_function_info_with_params_oss(JSON_ARGUMENT_PARAMS)
+    client = mock.create_autospec(BaseFunctionClient, instance=True)
+    client.get_function.return_value = function_info
+    client.to_dict.return_value = {}
+    client.execute_function.return_value = FunctionExecutionResult(format="SCALAR", value="ok")
+    tool = UCFunctionToolkit(function_names=[function_info.full_name], client=client).tools[0]
+    return tool, client
+
+
+@pytest.mark.parametrize("data", [b"aGk=", b"\xff\x00"])
+@pytest.mark.asyncio
+async def test_tool_keeps_native_binary_arguments(data):
+    tool, client = _json_argument_tool()
+    args = tool.args_type()(**JSON_ARGUMENTS, data=data)
+
+    await tool.run(args, CancellationToken())
+
+    assert client.execute_function.call_args.kwargs["parameters"]["data"] == data
+
+
+@pytest.mark.asyncio
+async def test_tool_decodes_nested_binary_text():
+    function_info = generate_function_info_with_params_oss(
+        {
+            "blobs": (
+                "array<binary>",
+                {"type": "array", "elementType": "binary", "containsNull": False},
+            )
+        }
+    )
+    client = mock.create_autospec(BaseFunctionClient, instance=True)
+    client.get_function.return_value = function_info
+    client.to_dict.return_value = {}
+    client.execute_function.return_value = FunctionExecutionResult(format="SCALAR", value="ok")
+    tool = UCFunctionToolkit(function_names=[function_info.full_name], client=client).tools[0]
+
+    await tool.run_json({"blobs": ["aGk="]}, CancellationToken())
+
+    assert client.execute_function.call_args.kwargs["parameters"] == {"blobs": [b"hi"]}
+
+
+@pytest.mark.asyncio
+async def test_tool_rejects_binary_text_that_is_not_base64():
+    tool, client = _json_argument_tool()
+
+    with pytest.raises(ValidationError, match="data"):
+        await tool.run_json({**JSON_ARGUMENTS, "data": "not base64!"}, CancellationToken())
+    client.execute_function.assert_not_called()
+
+
+class NativeArgs(BaseModel):
+    span: datetime.timedelta
+    at: datetime.datetime
+    amount: decimal.Decimal
+    data: bytes
+    raw_data: bytes
+
+
+@pytest.mark.asyncio
+async def test_tool_keeps_native_argument_values():
+    client = mock.create_autospec(BaseFunctionClient, instance=True)
+    client.execute_function.return_value = FunctionExecutionResult(format="SCALAR", value="ok")
+    tool = UCFunctionTool(
+        name="test",
+        description="A test function.",
+        function_full_name="catalog.schema.test",
+        client=client,
+        args_type=NativeArgs,
+    )
+    args = NativeArgs(
+        span=datetime.timedelta(days=1, hours=2),
+        at=datetime.datetime(2024, 1, 2, 3, 4, 5, tzinfo=datetime.timezone.utc),
+        amount=decimal.Decimal("12.50"),
+        data=b"aGk=",
+        raw_data=b"\xff\x00",
+    )
+
+    await tool.run(args, CancellationToken())
+
+    parameters = client.execute_function.call_args.kwargs["parameters"]
+    assert parameters == {
+        "span": datetime.timedelta(days=1, hours=2),
+        "at": datetime.datetime(2024, 1, 2, 3, 4, 5, tzinfo=datetime.timezone.utc),
+        "amount": decimal.Decimal("12.50"),
+        "data": b"aGk=",
+        "raw_data": b"\xff\x00",
+    }
+    assert str(parameters["amount"]) == "12.50"
+
+
+@pytest.mark.parametrize("default", ["current_date()", "concat('a', 'b')", "'lit'", "42"])
+@pytest.mark.asyncio
+async def test_tool_leaves_omitted_defaulted_arguments_to_the_function(default):
+    function_info = generate_function_info_with_params(
+        {"q": ("string", "string"), "x": ("string", "string")}
+    )
+    function_info.input_params.parameters[1].parameter_default = default
+    client = mock.create_autospec(BaseFunctionClient, instance=True)
+    client.get_function.return_value = function_info
+    client.to_dict.return_value = {}
+    client.execute_function.return_value = FunctionExecutionResult(format="SCALAR", value="ok")
+    tool = UCFunctionToolkit(function_names=[function_info.full_name], client=client).tools[0]
+
+    await tool.run_json({"q": "hello"}, CancellationToken())
+
+    assert client.execute_function.call_args.kwargs["parameters"] == {"q": "hello"}
+
+
+@pytest.mark.asyncio
+async def test_tool_keeps_omitted_nullable_struct_fields_as_none():
+    struct_type = {
+        "type": "struct",
+        "fields": [
+            {"name": "a", "type": "integer", "nullable": False},
+            {"name": "b", "type": "integer", "nullable": True},
+        ],
+    }
+    function_info = generate_function_info_with_params_oss(
+        {
+            "s": ("struct<a:int,b:int>", struct_type),
+            "l": (
+                "array<struct<a:int,b:int>>",
+                {"type": "array", "elementType": struct_type, "containsNull": False},
+            ),
+        }
+    )
+    client = mock.create_autospec(BaseFunctionClient, instance=True)
+    client.get_function.return_value = function_info
+    client.to_dict.return_value = {}
+    client.execute_function.return_value = FunctionExecutionResult(format="SCALAR", value="ok")
+    tool = UCFunctionToolkit(function_names=[function_info.full_name], client=client).tools[0]
+
+    await tool.run_json({"s": {"a": 1}, "l": [{"a": 2}]}, CancellationToken())
+
+    assert client.execute_function.call_args.kwargs["parameters"] == {
+        "s": {"a": 1, "b": None},
+        "l": [{"a": 2, "b": None}],
+    }
+
+
+ID_STRUCT = (
+    "struct<_id:string>",
+    {
+        "type": "struct",
+        "fields": [{"name": "_id", "type": "string", "nullable": False, "metadata": {}}],
+    },
+)
+
+
+@pytest.mark.asyncio
+async def test_tool_forwards_parameters_named_like_pydantic_reserved_names():
+    function_info = generate_function_info_with_params(
+        {"_id": ("string", "string"), "model_config": ("string", "string"), "doc": ID_STRUCT}
+    )
+    client = mock.create_autospec(BaseFunctionClient, instance=True)
+    client.get_function.return_value = function_info
+    client.to_dict.return_value = {}
+    client.execute_function.return_value = FunctionExecutionResult(format="SCALAR", value="ok")
+    tool = UCFunctionToolkit(function_names=[function_info.full_name], client=client).tools[0]
+    arguments = {"_id": "id value", "model_config": "config value", "doc": {"_id": "doc id"}}
+
+    await tool.run_json(arguments, CancellationToken())
+
+    properties = tool.schema["parameters"]["properties"]
+    assert list(properties) == list(arguments)
+    assert client.execute_function.call_args.kwargs["parameters"] == arguments
+
+
+@pytest.mark.asyncio
+async def test_tool_sends_decoded_nested_binary_as_base64_to_databricks_warehouse():
+    map_type = {
+        "type": "map",
+        "keyType": "string",
+        "valueType": "binary",
+        "valueContainsNull": True,
+    }
+    array_of_struct = (
+        "array<struct<b:binary,tags:map<string,binary>>>",
+        {
+            "type": "array",
+            "elementType": {
+                "type": "struct",
+                "fields": [
+                    {"name": "b", "type": "binary", "nullable": True, "metadata": {}},
+                    {"name": "tags", "type": map_type, "nullable": True, "metadata": {}},
+                ],
+            },
+            "containsNull": True,
+        },
+    )
+    workspace_client = mock.MagicMock()
+    response = workspace_client.statement_execution.execute_statement.return_value
+    response.status.state = StatementState.SUCCEEDED
+    response.manifest.truncated = False
+    response.result.data_array = [["ok"]]
+    client = DatabricksFunctionClient(client=workspace_client, warehouse_id="wh-1")
+    client.get_function = mock.MagicMock(
+        return_value=generate_function_info_with_params({"blobs": array_of_struct})
+    )
+    tool = UCFunctionToolkit(function_names=["catalog.schema.test"], client=client).tools[0]
+
+    await tool.run_json({"blobs": [{"b": "/wA=", "tags": {"t": "aGk="}}]}, CancellationToken())
+
+    parameters = workspace_client.statement_execution.execute_statement.call_args.kwargs[
+        "parameters"
+    ]
+    assert next(p.value for p in parameters if p.name == "blobs") == (
+        '[{"b": "/wA=", "tags": {"t": "aGk="}}]'
+    )

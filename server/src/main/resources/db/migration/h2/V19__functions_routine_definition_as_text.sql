@@ -1,0 +1,1 @@
+-- H2 stores uc_functions.routine_definition as clob, which this step leaves as it is.

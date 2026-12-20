@@ -9,7 +9,10 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.catchThrowableOfType;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.clearInvocations;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.verifyNoMoreInteractions;
@@ -29,6 +32,7 @@ import com.linecorp.armeria.server.RequestCancellationException;
 import com.linecorp.armeria.server.RequestTimeoutException;
 import com.linecorp.armeria.server.ServiceRequestContext;
 import com.sun.net.httpserver.HttpServer;
+import io.unitycatalog.server.auth.annotation.ResponseAuthorizeFilter.Mode;
 import io.unitycatalog.server.auth.decorator.KeyMapper;
 import io.unitycatalog.server.auth.decorator.ResultFilter;
 import io.unitycatalog.server.auth.decorator.UnityAccessEvaluator;
@@ -73,6 +77,7 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
 class OpaAuthorizerTest {
@@ -178,6 +183,41 @@ class OpaAuthorizerTest {
   }
 
   @Test
+  void tableExistenceSendsCapturedCanonicalNamesForEveryHierarchyLevel() throws Exception {
+    TableHierarchy hierarchy =
+        new TableHierarchy(catalog, "Analytics", schema, "Reports", table, "Orders");
+    ResultFilter filter =
+        new ResultFilter(
+            new UnityAccessEvaluator(authorizer, true),
+            principal,
+            "#authorize(#principal, #catalog, USE_CATALOG) && #authorizeAny(#principal, #schema,"
+                + " USE_SCHEMA) && #authorizeAll(#principal, #table, SELECT)",
+            "",
+            Map.of(),
+            Map.of(),
+            mock(KeyMapper.class),
+            Mode.DEFERRED_SINGLE);
+
+    filter.authorizeResolved(hierarchy);
+
+    assertThat(requests)
+        .extracting(r -> r.body().at("/input/resource/name").textValue())
+        .containsExactly("Analytics", "Reports", "Orders");
+    assertThat(requests.get(0).body().at("/input/resource/parents").size()).isZero();
+    assertThat(requests.get(1).body().at("/input/resource/parents/0/name").textValue())
+        .isEqualTo("Analytics");
+    JsonNode tableResource = requests.get(2).body().at("/input/resource");
+    assertThat(tableResource.path("id").textValue()).isEqualTo(table.toString());
+    assertThat(tableResource.at("/parents/0/name").textValue()).isEqualTo("Reports");
+    assertThat(tableResource.at("/parents/0/id").textValue()).isEqualTo(schema.toString());
+    assertThat(tableResource.at("/parents/1/name").textValue()).isEqualTo("Analytics");
+    assertThat(tableResource.at("/parents/1/id").textValue()).isEqualTo(catalog.toString());
+    verify(session, never()).get(CatalogInfoDAO.class, catalog);
+    verify(session, never()).get(SchemaInfoDAO.class, schema);
+    verify(session, never()).get(TableInfoDAO.class, table);
+  }
+
+  @Test
   void anyAndAllPreserveOrderingAndShortCircuit() {
     allowOnly(USE_SCHEMA, CREATE_TABLE);
     assertThat(authorizer.authorizeAny(principal, TABLE, table, OWNER, USE_SCHEMA, SELECT))
@@ -191,13 +231,54 @@ class OpaAuthorizerTest {
         .isFalse();
     assertPrivileges("USE_SCHEMA", "OWNER");
 
+    clearInvocations(sessionFactory, session);
     assertThat(authorizer.authorizeAny(principal, TABLE, table, OWNER, SELECT)).isFalse();
     assertPrivileges("OWNER", "SELECT");
+    assertMetadataReadOnce();
+    clearInvocations(sessionFactory, session);
+    assertThat(authorizer.authorizeAny(principal, TABLE, table, SELECT, SELECT)).isFalse();
+    assertPrivileges("SELECT", "SELECT");
+    assertMetadataReadOnce();
+    clearInvocations(sessionFactory, session);
 
     assertThat(authorizer.authorizeAny(principal, TABLE, table)).isFalse();
     assertThat(authorizer.authorizeAll(principal, TABLE, table)).isTrue();
     assertThat(requests).isEmpty();
-    verifyNoInteractions(nativeAuthorizer);
+    verifyNoInteractions(sessionFactory, session, nativeAuthorizer);
+  }
+
+  @Test
+  void reloadsMetadataOnTheNextCall() {
+    allowOnly();
+    assertThat(authorizer.authorizeAny(principal, TABLE, table, OWNER, SELECT)).isFalse();
+    assertThat(authorizer.authorizeAny(principal, TABLE, table, OWNER, SELECT)).isFalse();
+    verify(sessionFactory, times(2)).openSession();
+    assertThat(requests).hasSize(4);
+  }
+
+  @ParameterizedTest
+  @CsvSource({
+    "false,{},OPA response must contain a boolean result.allow",
+    "true,{},OPA response must contain a boolean result.allow",
+    "false,not json,Could not get an authorization decision from OPA",
+    "true,not json,Could not get an authorization decision from OPA"
+  })
+  void opaFailureStopsMultiPrivilegeChecks(
+      boolean requireAll, String invalidReply, String expectedMessage) {
+    reply =
+        request ->
+            request.at("/input/privilege").asText().equals("OWNER")
+                ? "{\"result\":{\"allow\":" + requireAll + "}}"
+                : invalidReply;
+    BaseException error =
+        catchThrowableOfType(
+            () -> authorizePrivileges(requireAll, OWNER, SELECT, CREATE_TABLE),
+            BaseException.class);
+    assertThat(error).isNotNull();
+    assertThat(error.getErrorCode()).isEqualTo(ErrorCode.UNAVAILABLE);
+    assertThat(error).hasMessage(expectedMessage);
+    assertPrivileges("OWNER", "SELECT");
+    assertMetadataReadOnce();
   }
 
   @ParameterizedTest
@@ -340,14 +421,21 @@ class OpaAuthorizerTest {
     for (Runnable check :
         List.<Runnable>of(
             () -> authorizer.authorize(principal, TABLE, table, SELECT),
-            () -> evaluator.evaluate(principal, expression, Map.of(TABLE, table), Map.of()),
-            () -> filter.filter(TABLE, items))) {
+            () -> evaluator.evaluate(principal, expression, Map.of(TABLE, table), Map.of()))) {
       BaseException failure = catchThrowableOfType(check::run, BaseException.class);
       assertThat(failure)
           .hasMessage("Could not build OPA authorization input")
           .hasRootCauseMessage("private-db-detail");
       assertThat(failure.getErrorCode()).isEqualTo(ErrorCode.INTERNAL);
     }
+    BaseException listFailure =
+        catchThrowableOfType(() -> filter.filter(TABLE, items), BaseException.class);
+    assertThat(listFailure)
+        .hasMessage("Failed to authorize list items")
+        .hasCauseInstanceOf(BaseException.class)
+        .hasRootCauseMessage("private-db-detail");
+    assertThat(listFailure.getCause()).hasMessage("Could not build OPA authorization input");
+    assertThat(listFailure.getErrorCode()).isEqualTo(ErrorCode.INTERNAL);
     assertThat(requests).isEmpty();
     assertThat(items).hasSize(1);
     verifyNoInteractions(nativeAuthorizer);
@@ -363,6 +451,8 @@ class OpaAuthorizerTest {
     assertThat(authorizer.authorizeAny(principal, TABLE, table, OWNER, SELECT)).isFalse();
     assertThat(authorizer.authorizeAll(principal, TABLE, table, SELECT, OWNER)).isFalse();
     assertThat(requests).isEmpty();
+    verify(sessionFactory, times(3)).openSession();
+    verify(session, times(3)).get(UserDAO.class, principal);
     verifyNoInteractions(nativeAuthorizer);
   }
 
@@ -382,13 +472,14 @@ class OpaAuthorizerTest {
     try {
       Configurator.setLevel(logger.getName(), Level.WARN);
       logger.addAppender(appender);
-      assertThat(authorizer.authorize(principal, TABLE, table, SELECT)).isFalse();
+      assertThat(authorizer.authorizeAny(principal, TABLE, table, OWNER, SELECT)).isFalse();
       assertThat(requests).isEmpty();
+      assertThat(warnings.toString().lines().toList()).hasSize(1);
       assertThat(warnings.toString())
           .contains(
               "WARN Authorization check denied",
               "principal=" + principal,
-              "privilege=SELECT",
+              "privileges=[OWNER, SELECT]",
               "resource=table " + table,
               "CatalogInfoDAO " + catalog);
     } finally {
@@ -399,12 +490,33 @@ class OpaAuthorizerTest {
   }
 
   @Test
-  void doesNotRefreshNativeDecisionsAndClosesNativeAuthorizer() {
+  void reloadsNativeGrantsWithoutRefreshingOpaDecisions() {
     assertThat(authorizer.refreshAuthorizations(System.nanoTime())).isFalse();
     verifyNoInteractions(nativeAuthorizer);
+    authorizer.loadOwner(table);
+    verify(nativeAuthorizer).loadOwner(table);
+    authorizer.reloadAuthorizations();
+    verify(nativeAuthorizer).reloadAuthorizations();
     authorizer.close();
     verify(nativeAuthorizer).close();
     verifyNoMoreInteractions(nativeAuthorizer);
+  }
+
+  private boolean authorizePrivileges(boolean requireAll, Privileges... privileges) {
+    return requireAll
+        ? authorizer.authorizeAll(principal, TABLE, table, privileges)
+        : authorizer.authorizeAny(principal, TABLE, table, privileges);
+  }
+
+  private void assertMetadataReadOnce() {
+    verify(sessionFactory).openSession();
+    verify(session).setDefaultReadOnly(true);
+    verify(session).beginTransaction();
+    verify(session).get(UserDAO.class, principal);
+    verify(session).get(TableInfoDAO.class, table);
+    verify(session).get(SchemaInfoDAO.class, schema);
+    verify(session).get(CatalogInfoDAO.class, catalog);
+    verify(session).close();
   }
 
   private BaseException unavailableDecision() {

@@ -6,10 +6,12 @@ import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.DeserializationFeature;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.SerializationFeature;
+import com.fasterxml.jackson.databind.exc.InvalidDefinitionException;
 import com.fasterxml.jackson.databind.exc.MismatchedInputException;
 import com.fasterxml.jackson.databind.json.JsonMapper;
 import com.linecorp.armeria.common.AggregatedHttpRequest;
 import com.linecorp.armeria.common.Http1HeaderNaming;
+import com.linecorp.armeria.common.HttpRequest;
 import com.linecorp.armeria.common.HttpResponse;
 import com.linecorp.armeria.common.SessionProtocol;
 import com.linecorp.armeria.common.metric.MeterIdPrefixFunction;
@@ -29,7 +31,9 @@ import com.linecorp.armeria.server.annotation.RequestConverterFunction;
 import com.linecorp.armeria.server.docs.DocService;
 import com.linecorp.armeria.server.metric.MetricCollectingService;
 import io.micrometer.core.instrument.MeterRegistry;
+import io.opensharing.http.ApiJson;
 import io.unitycatalog.server.auth.decorator.AuthorizationGateConverter;
+import io.unitycatalog.server.auth.decorator.UnityAccessDecorator;
 import io.unitycatalog.server.exception.BaseException;
 import io.unitycatalog.server.exception.ErrorCode;
 import io.unitycatalog.server.exception.GlobalExceptionHandlingDecorator;
@@ -43,10 +47,18 @@ import io.unitycatalog.server.service.UnityCatalogRestService;
 import io.unitycatalog.server.service.delta.DeltaApiMappers;
 import io.unitycatalog.server.service.delta.DeltaApiService;
 import io.unitycatalog.server.service.iceberg.IcebergObjectMapper;
+import io.unitycatalog.server.service.sharing.OpenSharingProviderService;
 import io.unitycatalog.server.utils.ServerProperties;
 import java.lang.reflect.ParameterizedType;
+import java.net.URLDecoder;
+import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
 import java.util.Objects;
+import java.util.function.Consumer;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 /**
  * Wraps Armeria's {@link ServerBuilder} with Unity-Catalog-aware registration. Callers register
@@ -54,10 +66,14 @@ import java.util.Objects;
  * the {@link ServiceProtocol} and with it the base path, body mapper, and response converter. The
  * error dialect is not chosen here: the service supplies its own via {@link
  * RegisteredService#exceptionHandler()}. Those overloads funnel through the single private {@link
- * #register}, the only place this class registers an annotated service, so every route is wired the
- * same way, including the PAYLOAD-source gate in front of body binding. {@link
- * #withSecurityDecorators} attaches caller-supplied access/auth decorators to the API path
+ * #register}, the only place this class registers an annotated service, so every route of these
+ * services is wired the same way, including the PAYLOAD-source gate in front of body binding.
+ * {@link #withSecurityDecorators} attaches caller-supplied access/auth decorators to the API path
  * prefixes, and {@link #build()} builds the server.
+ *
+ * <p>{@link #selfAuthenticated} is the one other way routes get here. Those routes authenticate
+ * their own callers and lie outside the API path prefixes, so they get neither the decorators nor
+ * the gate.
  *
  * <p>{@link UnityCatalogServer} bootstraps the collaborators (Hibernate, authorizer, repositories),
  * constructs the service handlers, and decides whether authorization is enabled; this class turns
@@ -65,6 +81,11 @@ import java.util.Objects;
  * properties or security context.
  */
 public class ArmeriaServerBuilder {
+
+  /** Logger for request-start lines. Operators set its level by this name, so keep it stable. */
+  static final String REQUEST_LOGGER_NAME = "io.unitycatalog.server.request";
+
+  private static final Logger REQUEST_LOGGER = LoggerFactory.getLogger(REQUEST_LOGGER_NAME);
 
   /**
    * Relative path the Iceberg REST API is mounted at. Shared with the error handler that renders
@@ -112,6 +133,11 @@ public class ArmeriaServerBuilder {
   private final JacksonResponseConverterFunction icebergResponseConverter;
   private final ObjectMapper deltaMapper;
   private final JacksonResponseConverterFunction deltaResponseConverter;
+  private final JacksonResponseConverterFunction openSharingResponseConverter;
+  // The segments of the path prefixes followed by a credential, which the request log leaves out.
+  private final List<List<String>> credentialPaths = new ArrayList<>();
+  // The segments of the base paths of the APIs those prefixes are part of.
+  private final List<List<String>> credentialBasePaths = new ArrayList<>();
 
   ArmeriaServerBuilder(
       int port,
@@ -164,6 +190,7 @@ public class ArmeriaServerBuilder {
     this.icebergResponseConverter = new JacksonResponseConverterFunction(icebergMapper);
     this.deltaMapper = DeltaApiMappers.MAPPER;
     this.deltaResponseConverter = new JacksonResponseConverterFunction(deltaMapper);
+    this.openSharingResponseConverter = new JacksonResponseConverterFunction(ApiJson.MAPPER);
   }
 
   /** Registers a control-plane auth service at {@code controlPath + relativePath}. */
@@ -197,15 +224,54 @@ public class ArmeriaServerBuilder {
   }
 
   /**
+   * Registers embedded OpenSharing's provider API under the base path, with OpenSharing's own
+   * mapper and error dialect.
+   */
+  ArmeriaServerBuilder annotate(String relativePath, OpenSharingProviderService service) {
+    register(ServiceProtocol.OPENSHARING, relativePath, service);
+    return this;
+  }
+
+  /**
+   * Registers routes that authenticate their own callers, such as embedded OpenSharing's
+   * recipient-facing API, on the API port. They must lie outside the base and control paths, where
+   * the security decorators would reject their callers' credentials, and bring their own body
+   * converters and error rendering.
+   */
+  ArmeriaServerBuilder selfAuthenticated(Consumer<VirtualHostBuilder> registration) {
+    registration.accept(apiVirtualHost);
+    return this;
+  }
+
+  /**
+   * Keeps a credential that is part of a path, such as the code of an OpenSharing activation link,
+   * out of the request log. The log leaves out what follows {@code pathPrefix}. For a request that
+   * finds no route, it leaves out what follows {@code basePath}: such a request may be {@code
+   * pathPrefix} misspelled, and its credential is then still valid.
+   *
+   * @param basePath the path of the API that {@code pathPrefix} is part of
+   * @param pathPrefix the path that a credential follows
+   */
+  ArmeriaServerBuilder credentialPath(String basePath, String pathPrefix) {
+    credentialBasePaths.add(segments(basePath));
+    credentialPaths.add(segments(pathPrefix));
+    return this;
+  }
+
+  private static List<String> segments(String path) {
+    return Arrays.stream(path.split("/")).filter(segment -> !segment.isEmpty()).toList();
+  }
+
+  /**
    * Wires the access and authentication decorators onto the API path prefixes. The caller owns the
    * decision of whether to enable authorization (and simply skips calling this when it is
    * disabled); this method only knows how to attach the decorators it is given -- path prefixes,
    * the {@code auth/tokens} exclusion, and that the exception handler must sit at the bottom of the
    * chain.
    *
-   * <p>Both decorators are attached to the same path prefixes. Armeria runs decorators in the
-   * reverse of their registration order, so {@code authDecorator} (authentication) runs before
-   * {@code accessDecorator} (authorization) at request time -- the opposite of the parameter order.
+   * <p>Both decorators guard the same path prefixes, combined into one decorator in which {@code
+   * authDecorator} (authentication) runs first and calls {@code accessDecorator} (authorization) as
+   * its next step.
    *
    * @param accessDecorator authorization decorator; runs second at request time
    * @param authDecorator authentication decorator; runs first at request time
@@ -218,15 +284,17 @@ public class ArmeriaServerBuilder {
     // routeDecorator is outside annotatedService(), so useBlockingTaskExecutor does not cover it.
     // Auth and access do the user lookup and Casbin check; leaving them on the event loop stalls
     // every other stream on the same connection.
-    for (DecoratingHttpServiceFunction decorator : List.of(accessDecorator, authDecorator)) {
-      DecoratingHttpServiceFunction offLoop = offEventLoop(decorator);
-      apiVirtualHost.routeDecorator().pathPrefix(basePath).build(offLoop);
-      apiVirtualHost
-          .routeDecorator()
-          .pathPrefix(controlPath)
-          .exclude(controlPath + "auth/tokens")
-          .build(offLoop);
-    }
+    // One pool task runs both checks; the handler then takes its own pool task, as before.
+    DecoratingHttpServiceFunction checks =
+        offEventLoop(
+            (delegate, ctx, req) ->
+                authDecorator.serve((c, r) -> accessDecorator.serve(delegate, c, r), ctx, req));
+    apiVirtualHost.routeDecorator().pathPrefix(basePath).build(checks);
+    apiVirtualHost
+        .routeDecorator()
+        .pathPrefix(controlPath)
+        .exclude(controlPath + "auth/tokens")
+        .build(checks);
 
     // On the API virtual host so it wraps the route decorators above and renders what they throw
     // (an auth failure as 401/403, not 500). It must be here rather than server-level: with a
@@ -235,6 +303,84 @@ public class ArmeriaServerBuilder {
     // instance carries no dialect: it finds the per-service one for the matched route.
     apiVirtualHost.decorator(GlobalExceptionHandlingDecorator::new);
     return this;
+  }
+
+  /**
+   * Attaches a request-start decorator on the API virtual host that logs the HTTP method and path
+   * without query string, headers, or body. Not attached to the observability virtual host so
+   * health probes and metrics scrapes add no noise. Register after the security decorators so
+   * rejected requests are logged too.
+   */
+  ArmeriaServerBuilder withRequestLogging() {
+    apiVirtualHost.decorator(
+        (delegate, ctx, req) -> {
+          REQUEST_LOGGER.info("{} {}", ctx.method(), loggedPath(ctx));
+          return delegate.serve(ctx, req);
+        });
+    return this;
+  }
+
+  /**
+   * The request's path, without the credential that follows a {@link #credentialPath} prefix. The
+   * prefix also counts when it is written another way: in another case, percent-encoded, or with
+   * empty or {@code .} segments. A request that finds no route may carry a credential however its
+   * path is written, so under the base path of such a prefix only the base path is logged for it.
+   */
+  private String loggedPath(ServiceRequestContext ctx) {
+    String path = ctx.path();
+    if (credentialPaths.isEmpty()) {
+      return path;
+    }
+    String decoded;
+    try {
+      decoded = URLDecoder.decode(path, StandardCharsets.UTF_8);
+    } catch (IllegalArgumentException e) {
+      decoded = path;
+    }
+    String logged = withoutWhatFollows(credentialPaths, decoded);
+    if (logged == null && ctx.config().route().isFallback()) {
+      logged = withoutWhatFollows(credentialBasePaths, decoded);
+    }
+    return logged == null ? path : logged;
+  }
+
+  /** {@code path} without what follows the first of {@code prefixes} it begins with, or null. */
+  private static String withoutWhatFollows(List<List<String>> prefixes, String path) {
+    for (List<String> prefix : prefixes) {
+      int rest = segmentAfter(path, prefix);
+      if (rest >= 0) {
+        return path.substring(0, rest) + "<redacted>";
+      }
+    }
+    return null;
+  }
+
+  /**
+   * Where the segment that follows {@code prefix} starts in {@code path}, or -1 when the path
+   * doesn't begin with the prefix's segments or ends with them. Case, and empty and {@code .}
+   * segments, make no difference.
+   */
+  private static int segmentAfter(String path, List<String> prefix) {
+    int matched = 0;
+    int start = 0;
+    while (start < path.length()) {
+      int end = path.indexOf('/', start);
+      if (end < 0) {
+        end = path.length();
+      }
+      String segment = path.substring(start, end);
+      if (!segment.isEmpty() && !segment.equals(".")) {
+        if (matched == prefix.size()) {
+          return start;
+        }
+        if (!segment.equalsIgnoreCase(prefix.get(matched))) {
+          return -1;
+        }
+        matched++;
+      }
+      start = end + 1;
+    }
+    return -1;
   }
 
   /** Adds the dedicated observability listener, isolated from the API virtual host. */
@@ -275,9 +421,10 @@ public class ArmeriaServerBuilder {
   /**
    * Sets the Micrometer registry Armeria records into and installs a decorator on the API virtual
    * host that records per-endpoint HTTP metrics under the {@code http.server} prefix. The registry
-   * filters this family to request counts. On the API virtual host so it meters API traffic
-   * (wrapping outside the auth decorators, as it did when the whole surface was on the default
-   * virtual host); the observability port's own scrapes are not counted as http.server traffic.
+   * exposes only this family's request count, total duration, and in-flight meters. On the API
+   * virtual host so it meters API traffic (wrapping outside the auth decorators, as it did when the
+   * whole surface was on the default virtual host); the observability port's own scrapes are not
+   * counted as http.server traffic.
    */
   ArmeriaServerBuilder meterRegistry(MeterRegistry meterRegistry) {
     armeriaServerBuilder.meterRegistry(meterRegistry);
@@ -293,32 +440,35 @@ public class ArmeriaServerBuilder {
   }
 
   /**
-   * Runs {@code blocking} on the blocking task executor when invoked from an event loop. Already
-   * off the event loop, it runs inline so the access decorator does not take a second pool thread
-   * while the auth decorator still holds one. A failure aborts the response, which {@link
-   * io.unitycatalog.server.exception.ExceptionHandlingDecorator} renders.
+   * Runs {@code blocking} on the blocking task executor, then calls the next step on the request's
+   * event loop, as Armeria's own {@code AuthService} does. Armeria subscribes to a response on the
+   * thread that calls it, and a handler failure racing a pool-thread subscription can be lost: the
+   * request then hangs until its timeout and gets a 500. A failure aborts the response, which
+   * {@link io.unitycatalog.server.exception.ExceptionHandlingDecorator} renders.
    */
   private static DecoratingHttpServiceFunction offEventLoop(
       DecoratingHttpServiceFunction blocking) {
     return (delegate, ctx, req) -> {
-      if (!ctx.eventLoop().inEventLoop()) {
-        return blocking.serve(delegate, ctx, req);
-      }
+      HttpService next =
+          (c, r) -> HttpResponse.of(() -> serveUnlessCancelled(delegate, c, r), c.eventLoop());
       return HttpResponse.of(
-          () -> {
-            // A request that timed out while queued has already been answered; running auth and
-            // the handler now could commit work the client was told failed.
-            if (ctx.isCancelled()) {
-              return Exceptions.throwUnsafely(ctx.cancellationCause());
-            }
-            try {
-              return blocking.serve(delegate, ctx, req);
-            } catch (Exception failure) {
-              return Exceptions.throwUnsafely(failure);
-            }
-          },
+          () -> serveUnlessCancelled((c, r) -> blocking.serve(next, c, r), ctx, req),
           ctx.blockingTaskExecutor());
     };
+  }
+
+  private static HttpResponse serveUnlessCancelled(
+      HttpService service, ServiceRequestContext ctx, HttpRequest req) {
+    // A request that timed out while queued has already been answered; running auth or the handler
+    // now could commit work the client was told failed.
+    if (ctx.isCancelled()) {
+      return Exceptions.throwUnsafely(ctx.cancellationCause());
+    }
+    try {
+      return service.serve(ctx, req);
+    } catch (Exception failure) {
+      return Exceptions.throwUnsafely(failure);
+    }
   }
 
   /** Builds the Armeria {@link Server}. */
@@ -335,7 +485,8 @@ public class ArmeriaServerBuilder {
     SCIM(true),
     UC(false),
     ICEBERG(false),
-    DELTA(false);
+    DELTA(false),
+    OPENSHARING(false);
 
     private final boolean underControlPath;
 
@@ -353,9 +504,10 @@ public class ArmeriaServerBuilder {
    * The single registration point behind every {@code annotate} overload, and the only place this
    * class calls {@code annotatedService}. It selects the protocol-specific body and response
    * converters and registers the service at {@code basePath + relativePath} ({@code ""} mounts at
-   * the base path root). Because this is the sole registration path and every arm gets its body
-   * converter from {@link #bodyConverter}, no annotated service can reach the server ungated while
-   * authorization is enabled.
+   * the base path root). Because this is the sole registration path of the services UC authorizes,
+   * and every arm gets its body converter from {@link #bodyConverter}, none of them can reach the
+   * server ungated while authorization is enabled. Routes added with {@link #selfAuthenticated}
+   * don't come through here, and check their callers themselves.
    *
    * <p>The per-protocol converter selection is a switch expression with no default, so it is
    * checked for exhaustiveness: adding a {@link ServiceProtocol} constant without a corresponding
@@ -366,12 +518,13 @@ public class ArmeriaServerBuilder {
     RequestConverterFunction requestConverter =
         switch (protocol) {
           case AUTH, UC, SCIM -> bodyConverter(ucMapper);
-          // The Jackson converter leaks its own error text (exception class, mapped types, source
-          // position) on any surface. Only on the Iceberg surface is an unreadable body rewritten
-          // into a clean message, since its REST spec fixes the error contract clients parse; the
-          // other dialects still surface the raw converter message.
-          case ICEBERG -> new MalformedBodyRejectingConverter(bodyConverter(icebergMapper));
+          case ICEBERG -> bodyConverter(icebergMapper);
           case DELTA -> bodyConverter(deltaMapper);
+          // OpenSharing's exception handler answers a body it can't read with OpenSharing's own
+          // error codes, without the body's text. UC's wrapper would hand it a UC error instead,
+          // which it answers as an internal error.
+          case OPENSHARING ->
+              bodyConverter(ApiJson.MAPPER, new JacksonRequestConverterFunction(ApiJson.MAPPER));
         };
     // Auth and UC services have no response converter; they return HttpResponse.ofJson directly.
     List<JacksonResponseConverterFunction> responseConverters =
@@ -380,6 +533,7 @@ public class ArmeriaServerBuilder {
           case SCIM -> List.of(scimResponseConverter);
           case ICEBERG -> List.of(icebergResponseConverter);
           case DELTA -> List.of(deltaResponseConverter);
+          case OPENSHARING -> List.of(openSharingResponseConverter);
         };
     // The service names its own dialect, so both paths use the same value: exceptionHandlers()
     // covers exceptions thrown inside the handler, the per-service decorator covers those thrown by
@@ -394,35 +548,50 @@ public class ArmeriaServerBuilder {
         .requestConverters(requestConverter)
         .responseConverters(responseConverters)
         .exceptionHandlers(handler)
-        .decorator(delegate -> new ServiceExceptionHandlingDecorator(delegate, handler))
+        .decorator(
+            delegate -> {
+              UnityAccessDecorator.validateResponseFilter(delegate);
+              return new ServiceExceptionHandlingDecorator(delegate, handler);
+            })
         .build(service);
   }
 
   /**
-   * The request converter for a service's body parameters: the authorization gate wrapping Jackson
-   * when authorization is enabled, plain Jackson when it is not. With authorization disabled
-   * nothing produces a {@code PayloadAuthorizer}, so a gate would wait on a value never produced.
+   * The request converter for a service's body parameters: Jackson wrapped in {@link
+   * MalformedBodyRejectingConverter} so unreadable bodies never leak parser text or request tokens,
+   * plus the authorization gate when authorization is enabled.
    */
   private RequestConverterFunction bodyConverter(ObjectMapper mapper) {
-    JacksonRequestConverterFunction jackson = new JacksonRequestConverterFunction(mapper);
-    return authorizationEnabled ? new AuthorizationGateConverter(jackson, mapper) : jackson;
+    return bodyConverter(
+        mapper, new MalformedBodyRejectingConverter(new JacksonRequestConverterFunction(mapper)));
   }
 
   /**
-   * Reports a body the Jackson converter cannot read as an Iceberg bad request. Jackson's own
-   * failure names the exception, the Java types the body was being mapped onto, and the reader's
-   * location in it, none of which belongs in an error a client is shown; and the converter rethrows
-   * it as an {@link IllegalArgumentException}, a name an Iceberg client does not know.
+   * {@code body} behind the authorization gate when authorization is enabled. With authorization
+   * disabled nothing produces a {@code PayloadAuthorizer}, so a gate would wait on a value never
+   * produced.
+   */
+  private RequestConverterFunction bodyConverter(
+      ObjectMapper mapper, RequestConverterFunction body) {
+    return authorizationEnabled ? new AuthorizationGateConverter(body, mapper) : body;
+  }
+
+  /**
+   * Reports a body the Jackson converter cannot read as {@link ErrorCode#INVALID_ARGUMENT}, except
+   * for {@link InvalidDefinitionException} (a server-side mapping bug), which is reported as {@link
+   * ErrorCode#INTERNAL}. Jackson's own failure can echo offending tokens from the body (including
+   * secrets) as well as the exception class, the Java types being mapped onto, and the reader's
+   * location in it.
    *
    * <p>Recognizing the failure here rather than in the exception handler keeps it to request
    * bodies: the same Jackson failures are raised when the server reads JSON of its own, such as a
    * table's metadata file, and those have nothing to do with the body the caller sent.
    */
-  private static final class MalformedBodyRejectingConverter implements RequestConverterFunction {
+  static final class MalformedBodyRejectingConverter implements RequestConverterFunction {
 
     private final RequestConverterFunction delegate;
 
-    private MalformedBodyRejectingConverter(RequestConverterFunction delegate) {
+    MalformedBodyRejectingConverter(RequestConverterFunction delegate) {
       this.delegate = Objects.requireNonNull(delegate);
     }
 
@@ -444,7 +613,9 @@ public class ArmeriaServerBuilder {
         // propagates untouched.
         Throwable reason =
             failure instanceof JsonProcessingException ? failure : failure.getCause();
-        if (reason instanceof JsonParseException) {
+        // Jackson's BeanDeserializer wraps a JsonParseException thrown inside a mapped bean
+        // property in a JsonMappingException (via wrapWithPath), so check the cause chain too.
+        if (hasCause(reason, JsonParseException.class)) {
           throw new BaseException(
               ErrorCode.INVALID_ARGUMENT, "Malformed request body: not valid JSON");
         }
@@ -458,8 +629,27 @@ public class ArmeriaServerBuilder {
                   ? "Malformed request body: no content"
                   : "Malformed request body: not the structure this endpoint accepts");
         }
+        if (reason instanceof InvalidDefinitionException) {
+          // A mapping definition failure is a server bug, not bad client input: surface 500 so
+          // BaseExceptionHandler logs the cause while keeping internal types off the wire.
+          throw new BaseException(ErrorCode.INTERNAL, "Internal server error", reason);
+        }
+        if (reason instanceof JsonProcessingException) {
+          throw new BaseException(
+              ErrorCode.INVALID_ARGUMENT,
+              "Malformed request body: not the structure this endpoint accepts");
+        }
         throw failure;
       }
+    }
+
+    private static boolean hasCause(Throwable failure, Class<? extends Throwable> type) {
+      for (Throwable t = failure; t != null; t = t.getCause()) {
+        if (type.isInstance(t)) {
+          return true;
+        }
+      }
+      return false;
     }
   }
 }

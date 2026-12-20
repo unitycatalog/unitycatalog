@@ -11,6 +11,7 @@ import org.apache.iceberg.catalog.Namespace;
 import org.apache.iceberg.catalog.TableIdentifier;
 import org.apache.iceberg.rest.requests.CreateNamespaceRequest;
 import org.apache.iceberg.rest.requests.CreateTableRequest;
+import org.apache.iceberg.rest.requests.RegisterTableRequest;
 import org.apache.iceberg.rest.requests.RenameTableRequest;
 import org.apache.iceberg.rest.requests.ReportMetricsRequest;
 import org.apache.iceberg.rest.requests.ReportMetricsRequestParser;
@@ -110,6 +111,11 @@ public class IcebergRestClient {
         get(tablePath(catalog, namespace, table) + "/credentials"), LoadCredentialsResponse.class);
   }
 
+  /** Calls a refresh endpoint from a table's config, which is relative to the catalog URI. */
+  public LoadCredentialsResponse refreshCredentials(String endpoint) throws ApiException {
+    return parse(get("/" + endpoint), LoadCredentialsResponse.class);
+  }
+
   public ListTablesResponse listTables(String catalog, String namespace) throws ApiException {
     return parse(get(tablesPath(catalog, namespace)), ListTablesResponse.class);
   }
@@ -157,6 +163,19 @@ public class IcebergRestClient {
       throws ApiException {
     return parse(
         post(tablePath(catalog, namespace, table), toJson(request)), LoadTableResponse.class);
+  }
+
+  public LoadTableResponse registerTable(
+      String catalog, String namespace, RegisterTableRequest request) throws ApiException {
+    return parse(
+        post(namespacePath(catalog, namespace) + "/register", toJson(request)),
+        LoadTableResponse.class);
+  }
+
+  public LoadTableResponse unregisterTable(String catalog, String namespace, String table)
+      throws ApiException {
+    return parse(
+        post(tablePath(catalog, namespace, table) + "/unregister", ""), LoadTableResponse.class);
   }
 
   public void dropTable(String catalog, String namespace, String table) throws ApiException {

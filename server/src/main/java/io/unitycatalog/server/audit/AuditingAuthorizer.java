@@ -1,10 +1,12 @@
 package io.unitycatalog.server.audit;
 
+import io.unitycatalog.server.auth.TableHierarchy;
 import io.unitycatalog.server.auth.UnityCatalogAuthorizer;
 import io.unitycatalog.server.model.SecurableType;
 import io.unitycatalog.server.persist.model.Privileges;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.UUID;
 
 /** Records each permission change, as described on {@link Auditor#wrap(UnityCatalogAuthorizer)}. */
@@ -89,6 +91,18 @@ final class AuditingAuthorizer implements UnityCatalogAuthorizer, AutoCloseable 
   }
 
   @Override
+  public Optional<Boolean> authorizeResolvedTable(
+      UUID principal,
+      SecurableType type,
+      UUID resource,
+      TableHierarchy table,
+      boolean requireAll,
+      Privileges... privileges) {
+    return delegate.authorizeResolvedTable(
+        principal, type, resource, table, requireAll, privileges);
+  }
+
+  @Override
   public List<Privileges> listAuthorizations(UUID principal, UUID resource) {
     return delegate.listAuthorizations(principal, resource);
   }
@@ -101,6 +115,16 @@ final class AuditingAuthorizer implements UnityCatalogAuthorizer, AutoCloseable 
   @Override
   public boolean refreshAuthorizations(long operationStartNanos) {
     return delegate.refreshAuthorizations(operationStartNanos);
+  }
+
+  @Override
+  public void loadOwner(UUID resource) {
+    delegate.loadOwner(resource);
+  }
+
+  @Override
+  public void reloadAuthorizations() {
+    delegate.reloadAuthorizations();
   }
 
   @Override

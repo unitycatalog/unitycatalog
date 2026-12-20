@@ -1,8 +1,9 @@
 package io.unitycatalog.server.base.volume;
 
 import static io.unitycatalog.server.utils.TestUtils.CATALOG_NAME;
-import static io.unitycatalog.server.utils.TestUtils.COMMENT;
 import static io.unitycatalog.server.utils.TestUtils.COMMON_ENTITY_NAME;
+import static io.unitycatalog.server.utils.TestUtils.LONG_COMMENT;
+import static io.unitycatalog.server.utils.TestUtils.MULTI_BYTE_LONG_COMMENT;
 import static io.unitycatalog.server.utils.TestUtils.SCHEMA_FULL_NAME;
 import static io.unitycatalog.server.utils.TestUtils.SCHEMA_NAME;
 import static io.unitycatalog.server.utils.TestUtils.SCHEMA_NEW_COMMENT;
@@ -140,11 +141,23 @@ public abstract class BaseVolumeCRUDTest extends BaseVolumeCRUDTestEnv {
     // Update volume comment without updating name
     System.out.println("Testing update volume: changing comment..");
     UpdateVolumeRequestContent updateVolumeRequest2 =
-        new UpdateVolumeRequestContent().comment(COMMENT);
+        new UpdateVolumeRequestContent().comment(LONG_COMMENT);
     VolumeInfo updatedVolumeInfo2 =
         volumeOperations.updateVolume(VOLUME_NEW_FULL_NAME, updateVolumeRequest2);
     assertThat(updatedVolumeInfo2.getName()).isEqualTo(VOLUME_NEW_NAME);
-    assertThat(updatedVolumeInfo2.getComment()).isEqualTo(updateVolumeRequest2.getComment());
+    assertThat(updatedVolumeInfo2.getComment()).isEqualTo(LONG_COMMENT);
+    assertThat(volumeOperations.getVolume(VOLUME_NEW_FULL_NAME).getComment())
+        .isEqualTo(LONG_COMMENT);
+    // The API allows 65536 characters.
+    String longestComment = MULTI_BYTE_LONG_COMMENT;
+    assertThat(
+            volumeOperations
+                .updateVolume(
+                    VOLUME_NEW_FULL_NAME, new UpdateVolumeRequestContent().comment(longestComment))
+                .getComment())
+        .isEqualTo(longestComment);
+    assertThat(volumeOperations.getVolume(VOLUME_NEW_FULL_NAME).getComment())
+        .isEqualTo(longestComment);
     assertThat(updatedVolumeInfo2.getFullName()).isEqualTo(VOLUME_NEW_FULL_NAME);
     assertThat(updatedVolumeInfo2.getUpdatedAt()).isNotNull();
 
@@ -227,5 +240,29 @@ public abstract class BaseVolumeCRUDTest extends BaseVolumeCRUDTestEnv {
         .isInstanceOf(Exception.class);
     assertThatThrownBy(() -> schemaOperations.getSchema(CATALOG_NAME + "." + SCHEMA_NEW_NAME))
         .isInstanceOf(Exception.class);
+  }
+
+  /** Renaming a volume to its current name changes nothing, as for tables. */
+  @Test
+  public void testRenameVolumeToItsCurrentName() throws ApiException {
+    volumeOperations.createVolume(
+        new CreateVolumeRequestContent()
+            .name(VOLUME_NAME)
+            .catalogName(CATALOG_NAME)
+            .schemaName(SCHEMA_NAME)
+            .volumeType(VolumeType.EXTERNAL)
+            .storageLocation("/tmp/volume1"));
+    VolumeInfo before = volumeOperations.getVolume(VOLUME_FULL_NAME);
+
+    assertThat(
+            volumeOperations.updateVolume(
+                VOLUME_FULL_NAME, new UpdateVolumeRequestContent().newName(VOLUME_NAME)))
+        .isEqualTo(before);
+    volumeOperations.updateVolume(
+        VOLUME_FULL_NAME,
+        new UpdateVolumeRequestContent().newName(VOLUME_NAME).comment("new volume comment"));
+    VolumeInfo updated = volumeOperations.getVolume(VOLUME_FULL_NAME);
+    assertThat(updated.getVolumeId()).isEqualTo(before.getVolumeId());
+    assertThat(updated.getComment()).isEqualTo("new volume comment");
   }
 }

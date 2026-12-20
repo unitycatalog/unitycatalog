@@ -14,17 +14,18 @@ The `UnitycatalogFunctionClient` is a specialized client within the Unity Catalo
 
 When using the `UnitycatalogFunctionClient` be aware of the following points:
 
-1. **Asynchronous API usage**: The `unitycatalog-client` SDK is based on aiohttp, making it an async client. The `UnitycatalogFuncitonClient` exposes async methods for nearly all of its interfaces (except for `execute_function`) to provide seamless experience for asynchronous calls to a Unity Catalog server. If you are using asynchronous methods within an environment that has a running event loop (such as a Jupyter Notebook), ensure that you are not attempting to create additional event loops for async method calls. Additionally, all methods within `unitycatalog-ai` offer **synchronous** versions, in case you prefer a simpler interface.
-2. **Security Considerations**: Function execution occurs within the environment where a Unity Catalog function is called for execution. Be aware of the contents of any function prior to execution by checking the `routine_definition` entry by calling the `get_function` API if you did not author the function. Additionally, be aware that GenAI-generated Python code (for the use case of building a Unity Catalog function whose sole purpose is to execute arbitrary code) execution is **inherently unsafe and should be performed in an isolated VM** that is not connected to user data or is in an environment that is not ephemeral (a VM is ideal for this use case).
-3. **External Dependencies**: The environment that is executing the function that you're calling needs to have the appropriate packages pre-installed in order for functions that use external non-core-Python import statements. Ensure that dependent libraries are installed via `pip`. Additionally, import statements should be contained within the function body (using local imports) to ensure that the dependency is available for use by your function's internal logic.
-4. **Function overwriting**: The `create_function` and `create_function_async` APIs expose the ability to overwrite a function definition for convenience. Ensure that you are fully aware of the implications of replacing a function as this operation is permanent and could be disruptive to other Agent workflows that are dependent on existing functionality.
+1. **Asynchronous API usage**: The `unitycatalog-client` SDK is based on aiohttp, making it an async client. The `UnitycatalogFunctionClient` exposes async methods for its interfaces to provide seamless experience for asynchronous calls to a Unity Catalog server. The rest of each call still runs on the caller's thread: a synchronous method runs on that thread's event loop, or on a new one when the thread has none. So in an environment that already has a running event loop (such as a Jupyter Notebook), `await` the asynchronous methods there instead of starting another event loop for them, such as with `asyncio.run`. Additionally, all methods within `unitycatalog-ai` offer **synchronous** versions, in case you prefer a simpler interface.
+2. **Background thread**: The client sends every request from its own event loop on a background thread, so its synchronous and asynchronous methods, and direct calls through the `ApiClient` you pass in, work from any thread or event loop. The thread starts with the first request and is shared by the clients built on the same `ApiClient`. Requests use a new REST client of the same class as the `ApiClient`'s `rest_client`, built from its configuration, so attributes set on the original `rest_client` object are not used. Response bodies are read in full on the client's loop before a call returns. Call `close()` or `close_async()` when you are done. `close()` blocks until the thread has stopped, later calls raise `RuntimeError("Session is closed")`, and a failed close is logged and not retried. If you used the `ApiClient` on an event loop before passing it in, create the client on that same loop. Then its original session is closed on that loop if the loop is still running, and the close is waited for. If that loop is busy, the session is left open and the error is logged. If the loop has stopped, the session is closed from the client's own loop. If closing that session fails, the error is logged. A process forked from the one that created the client can't use it, so create a new `ApiClient` there, and end such a child with `os._exit()`, since a normal exit can break the parent's next request on a connection the child inherited.
+3. **Security Considerations**: Function execution occurs within the environment where a Unity Catalog function is called for execution. Be aware of the contents of any function prior to execution by checking the `routine_definition` entry by calling the `get_function` API if you did not author the function. Additionally, be aware that GenAI-generated Python code (for the use case of building a Unity Catalog function whose sole purpose is to execute arbitrary code) execution is **inherently unsafe and should be performed in an isolated VM** that is not connected to user data or is in an environment that is not ephemeral (a VM is ideal for this use case).
+4. **External Dependencies**: The environment that is executing the function that you're calling needs to have the appropriate packages pre-installed in order for functions that use external non-core-Python import statements. Ensure that dependent libraries are installed via `pip`. Additionally, import statements should be contained within the function body (using local imports) to ensure that the dependency is available for use by your function's internal logic.
+5. **Function overwriting**: The `create_function` and `create_function_async` APIs expose the ability to overwrite a function definition for convenience. Ensure that you are fully aware of the implications of replacing a function as this operation is permanent and could be disruptive to other Agent workflows that are dependent on existing functionality.
 
 #### Key Features
 
 - **Asynchronous and Synchronous Operations**: Offers both async and sync methods, allowing flexibility based on the application's concurrency requirements.
 - **Function Management**: Simplifies the process of creating, retrieving, listing, executing, and deleting UC functions.
 - **Integration with GenAI**: Supports the registration of UC functions as tools for Generative AI agents, enabling intelligent tool calling within AI-driven workflows.
-- **Type Validation and Caching**: Ensures that function parameters and return types adhere to defined schemas and caches function executions for optimized performance.
+- **Type Validation and Caching**: Ensures that function parameters and return types adhere to defined schemas and caches the callable built for each function, rebuilding it when the function definition changes.
 - **Wrapped Function Creation**: Registers wrapped functions by in-lining helper functions into a primary function’s definition. The primary function serves as the interface for function execution while helper functions are bundled into the definition, promoting modular design and ease of deployment.
 
 ### Using the UnityCatalog Functions Client
@@ -137,7 +138,7 @@ and the existing schema's metadata will be returned.
 In order to make a Python callable recognizable to the Unity Catalog functions data model, there are a few requirements that need to be met in the authoring of your functions:
 
 1. The function must use type hints in both the signature and the return of the function.
-2. A Google-style docstring must be used. A description of the function is required and descriptions of the parameters are strongly recommended for proper use by GenAI agents.
+2. A Google-style or reStructuredText (reST) field-list docstring must be used. A description of the function is required and descriptions of the parameters are strongly recommended for proper use by GenAI agents.
 3. Dependent libraries must be imported within the body of the function. Imports outside of the function will not be resolvable when executing otherwise.
 4. The function you register must be a regular `def`. An `async def` function, or a `functools.wraps` wrapper around an `async def`, is rejected when you create it. This rule is about the function you register, not the client. The async client methods such as `create_python_function_async` still take a regular `def`.
 
@@ -220,6 +221,8 @@ wrapped_function = uc_client.create_wrapped_function(
 This API in-lines the helper functions (`a` and `b`) into the primary function (`wrapper`) so that they are part of the same function definition stored in Unity Catalog.
 
 The primary function must be a regular `def`. A helper can be an `async def` as long as the primary function runs it, for example with `asyncio.run`.
+
+The helpers are defined in the stored function body after the `import` and `from ... import` statements that start the primary function's body, each on a line of its own, and before the rest of the body. A helper's decorators, default values, base classes, class-level assignments and annotations run when the helper is defined, so they can use built-in names that the primary function does not bind, delete or declare `global`, such as with an assignment, an annotation or `except ... as`, the names those imports bind, the primary function's parameters and the helpers listed before it. An annotation that runs when the helper is defined and uses any other name, such as a name the primary function imports later in its body, is stored as a string, as with `from __future__ import annotations`, so that the helper can still be defined. A decorator that reads such an annotation when the helper is defined gets the string, and `typing.get_type_hints` needs that name passed in `localns`, on every Python version including 3.14. Import the types a helper uses at the start of the primary function to keep them as real types.
 
 #### Testing a function
 
@@ -342,7 +345,7 @@ You can configure the behavior of function execution using the following environ
 
 | Environment Variable                                                | Description                                                                                                                                                                     | Default Value |
 |---------------------------------------------------------------------|---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|---------------|
-| `UCAI_DATABRICKS_SESSION_RETRY_MAX_ATTEMPTS`                        | Maximum number of attempts to retry refreshing the session client in case of token expiry.                                                               | 5           |
+| `UCAI_DATABRICKS_SESSION_RETRY_MAX_ATTEMPTS`                        | Total number of attempts when the session token expires, including the first. Values below 1 are treated as 1.                                           | 5           |
 | `UCAI_DATABRICKS_SERVERLESS_EXECUTION_RESULT_ROW_LIMIT`             | Maximum number of rows when executing functions using serverless compute with `databricks-connect`.                                                                              | 100           |
 
 ### Initialization
@@ -363,7 +366,7 @@ client = DatabricksFunctionClient()
 
 - **Type Annotations**: When creating functions from Python code, all parameters and return types must have type annotations.
 - **Supported Types**: Not all Python types are supported in SQL. Refer to the [Python to SQL Compatibility Matrix](usage.md#python-to-sql-compatibility-matrix) for supported types.
-- **Docstrings**: Use Google-style docstrings to provide metadata for functions. This enhances function discoverability and usability in GenAI applications.
+- **Docstrings**: Use Google-style or reST field-list docstrings to provide metadata for functions. This enhances function discoverability and usability in GenAI applications.
 
 ---
 
@@ -381,7 +384,7 @@ parsing the contents of your function definition and extracting the relevant inf
 - **type hints in collections**: If you are using a collection (`tuple`, `list`, or `dict`), all internal types **must be defined**. Generic collections are not permitted.
 - **generics**: the `Any` type is not supported. All types must be concrete.
 - **defaults**: Default values that are defined in your function signature will be extracted as UC function `DEFAULT` entries in your function. Ensure that the default values are valid for your function and that your type hints are correct (using `Optional[<type>]`).
-- **docstring formatting**: In order for relevant information to be extracted from the docstring, the syntax of your docstring must match the [Google Docstring](https://sphinxcontrib-napoleon.readthedocs.io/en/latest/example_google.html) conventions. `reST`, `Epytext` and `Numpydoc` style docstrings are **not supported**.
+- **docstring formatting**: In order for relevant information to be extracted from the docstring, the syntax of your docstring must match the [Google Docstring](https://sphinxcontrib-napoleon.readthedocs.io/en/latest/example_google.html) conventions or use reST field lists. From reST fields, `:param`, `:parameter`, `:arg`, `:argument`, `:key` and `:keyword` are read as parameter descriptions and `:returns:` or `:return:` as the return description; `:type`, `:rtype:` and `:raises` are ignored, and so is any other field that follows a field; an unknown field before the first field stays in the description. `Epytext` and `Numpydoc` style docstrings are **not supported**.
 - **external dependencies**: There is limited library support within the function execution environment. The list of supported available libraries [can be seen here](https://docs.databricks.com/en/sql/language-manual/sql-ref-syntax-ddl-create-sql-function.html#supported-libraries-in-python-udfs) and is subject to change over time.
 - **overwriting functions**: To replace an existing function, specify the argument `replace=True` when calling `create_python_function`.
 
@@ -559,8 +562,8 @@ The returned value from the `get_function_source` API will be the same as the or
 
 - `tuple` types will be cast to `list` due to the inability to express a Python `tuple` within Unity Catalog
 - The docstring of the original function will be stripped out. Unity Catalog persists the docstring information in the logged function and it is available in the return of the `get_function` API call if needed.
-- Collection types for open source Unity Catalog will only capture the outer type (i.e., `list` or `dict`) as inner collection type metadata is not preserved
-within the `FunctionInfo` object. In Databricks, full typing is supported for collecitons.
+- `DATE` parameters are annotated as `datetime.date`, `TIMESTAMP`, `TIMESTAMP_NTZ` and `TIMESTAMP_LTZ` as `datetime.datetime`, day-time `INTERVAL` as `datetime.timedelta`, year-month `INTERVAL` as `str`, `DECIMAL` as `Decimal` and `VARIANT` as `Variant`, also inside `ARRAY` and `MAP` types and in the return type. The definition then starts with the `import datetime`, `from decimal import Decimal` or `from unitycatalog.ai.core.types import Variant` statement that these annotations need. The imports cover the annotations only, so a function body that uses `datetime`, `Decimal` or `Variant` still needs its own import, as it does for `execute_function`. The annotations describe the parameter types, not what `execute_function` passes. `UnitycatalogFunctionClient` converts `DATE`, `TIMESTAMP`, `TIMESTAMP_NTZ`, `DECIMAL` and `BINARY` arguments from their JSON values, also inside `ARRAY`, `MAP` and `STRUCT` arguments, and it accepts an `INTERVAL` argument only as a `datetime.timedelta`. The `local` execution mode of `DatabricksFunctionClient` converts no arguments, so a `DATE` string reaches the function as a string.
+- Parameter defaults are kept, so an argument that the original function could leave out can be left out of the returned callable too. A `DEFAULT NULL` parameter gets `= None`, while its annotation is the plain type, such as `str` for an `Optional[str]` parameter. A default that has no Python value, such as the SQL expression `current_date()`, a typed literal such as `DATE'2024-01-15'`, a `DATE` or `TIMESTAMP` string that is not in the extended ISO 8601 form, such as `20240115`, `Infinity` and `NaN` for a `DOUBLE` parameter, a complex value with an infinite part such as `1e309j`, also inside an `ARRAY` or `MAP`, a non-empty `ARRAY` or `MAP` of `DECIMAL`, `DATE` or `TIMESTAMP` values, or a container default whose elements execution would convert, such as a `DATE` string in a `STRUCT`, leaves that parameter without a default in the definition. It also leaves every parameter before it without one, because Python does not allow a parameter without a default after one with a default. A `DATE` default has to be `YYYY-MM-DD`, and a `TIMESTAMP` default the extended ISO 8601 form, such as `2024-01-15T10:30:00Z`, with a fraction of 3 or 6 digits if it has one. A default that the client cannot read at all, such as a `MAP` key that cannot be a dict key, leaves every parameter without a default. A `DECIMAL`, `BINARY`, `DATE` or `TIMESTAMP` default is converted the way `UnitycatalogFunctionClient` converts it for execution. In the `local` execution mode of `DatabricksFunctionClient`, an omitted `DATE` default reaches the function as a string and a `BINARY` default as its base64 text, while the returned callable gives a `datetime.date` and `bytes`.
 
 The result of calling the `get_function_source` API on the `sample_python_func` registered function will be (when printed):
 
@@ -611,6 +614,8 @@ result = client.execute_function(
 
 print(result.value)  # Outputs: HELLO WORLD
 ```
+
+With the `UnitycatalogFunctionClient`, `result.value` is the Python object that the function returned, such as a `datetime.date` or a `decimal.Decimal`, so it can be passed on to another function. `result.to_json()` sends `DATE`, `TIMESTAMP`, `DECIMAL`, `BINARY` and `INTERVAL` values in a JSON form instead. A `DATE` or `TIMESTAMP` value is sent as an ISO 8601 string such as `"2024-01-02T03:04:05"`, a `DECIMAL` value as a string, a `BINARY` value as base64 text, and a day-time `INTERVAL` value as an `INTERVAL '...' DAY TO SECOND` string. This includes values inside an `ARRAY`, a `MAP` or a `STRUCT`, and `MAP` keys of these types. `to_json()` raises a `ValueError` when two keys of a `MAP` would be sent as the same string. `result.to_json_value()` returns the converted value, for building your own tool result message, and the OpenAI integration sends it as JSON. `result.to_text()` returns the text of the converted value, such as `['2024-01-02', 'aGk=']` for a list, or `str(result.value)` when the value has no JSON form. The Anthropic and LiteLLM integrations send that text, and the other integrations send `to_json()`.
 
 ### Client Execution Modes
 
@@ -674,13 +679,17 @@ The following imports are not permitted:
 - `socket`
 - `importlib`
 - `pickle`
-- `marshall`
+- `marshal`
 - `shutil`
 
 If you want to customize the allowed package imports, you can override the entire list by submitting a list of standard package names to the
 environment variable `EXECUTOR_DISALLOWED_MODULES` (must be a list[str]).
 
 In addition, callables executed within the sandbox environment do not have access to the built-in file `open` command.
+
+These restrictions block direct imports and direct calls to the built-in `open` in your callable's own code only. Libraries that
+your callable imports, such as `statistics`, `gzip`, `numpy` or `pandas`, can still import these modules and open files, also on
+your callable's behalf. These Python-level checks are not a security boundary for untrusted code.
 
 If your function requires access to these modules or needs to have access to the local operating system's file store, use the `"local"` mode of
 execution instead.
@@ -696,7 +705,7 @@ process in which you are calling the `execute_function` API.
 
 Local execution mode has no restrictions regarding allowable imports or the ability to access local file system directories and files, unlike the
 `"sandbox"` option. However, the sandbox mode is recommended in order to gain the stability benefits of isolated process execution, CPU and memory
-limits for callable execution, and the inability to use potentially dangerous libraries within function calls (i.e., `sys`, `shutil`, `marshall`, `subprocess`)
+limits for callable execution, and a best-effort check on direct imports of the restricted modules (i.e., `sys`, `shutil`, `marshal`, `subprocess`). The check looks through decorators that set `__wrapped__`, such as those using `functools.wraps`, and through `functools.partial`, but not through other wrappers, so the body of a function wrapped that way is not checked.
 
 Read the notes above about security considerations for unknown code execution before calling this API.
 
@@ -761,12 +770,14 @@ These configurations can be controlled by setting the following environment vari
 | Environment Variable          | Default Value | Description                                             |
 |-------------------------------|---------------|---------------------------------------------------------|
 | `EXECUTOR_MAX_CPU_TIME_LIMIT` | 10 (seconds)  | Maximum allowable CPU execution time                    |
-| `EXECUTOR_MAX_MEMORY_LIMIT`   | 100 (MB)      | Maximum allowable Virtual Memory allocation for process |
+| `EXECUTOR_MAX_MEMORY_LIMIT`   | 100 (MB)      | Maximum Virtual Memory of process, incl. interpreter    |
 | `EXECUTOR_TIMEOUT`            | 20 (seconds)  | Maximum Total wall clock time                           |
 
 Note that the maximum CPU time limit is not based on wall clock time; rather, it is the time that the CPU has spent at 100% allocation working on executing
 the callable. Based on system scheduling and concurrent process activity, this is almost never equal to wall clock time and is in reality longer in duration
 than the wall clock execution time.
+
+Output that the callable writes to stdout, for example with `print()`, is not part of its result. It is logged at debug level by the `unitycatalog.ai.core.executor.local_subprocess` logger when the run finishes. A run that times out logs nothing.
 
 ## Execute a UC Python function locally
 
@@ -844,6 +855,8 @@ scoped_ns.multiply_numbers_with_constant(a=2, b=3)  # returns 252, utilizing the
 ## Function Parameter Defaults
 
 Defining and executing functions with parameter defaults behave similarly to standard Python function argument defaults. If a parameter is not provided that is marked as having a default value when called via the `execute_function` API, the existing default parameter value will be mapped to the function invocation call.
+
+With `DatabricksFunctionClient`, a default can also be a SQL expression such as `current_date()` or `concat('v', '2')`. In the `serverless` and SQL warehouse execution modes, Databricks evaluates the expression when the argument is left out. The `local` execution mode runs only the Python body and cannot evaluate it, so it raises a `ValueError` that names the parameter. Pass a value for that parameter or use the `serverless` mode.
 
 If using defaults in your function signatures, ensure that the descriptions are accurate and declare what the default value is to ensure that Agentic use of your function is accurate.
 

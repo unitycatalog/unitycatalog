@@ -1,5 +1,6 @@
 package io.unitycatalog.server.service;
 
+import static io.unitycatalog.server.auth.annotation.ResponseAuthorizeFilter.Mode.SINGLE;
 import static io.unitycatalog.server.model.SecurableType.CREDENTIAL;
 import static io.unitycatalog.server.model.SecurableType.EXTERNAL_LOCATION;
 import static io.unitycatalog.server.model.SecurableType.METASTORE;
@@ -89,7 +90,7 @@ public class ExternalLocationService extends AuthorizedService implements UnityC
 
   @Get("/{name}")
   @AuthorizeExpression(LIST_AND_GET_AUTH_EXPRESSION)
-  @ResponseAuthorizeFilter(isList = false, browse = BROWSE_AUTH_EXPRESSION)
+  @ResponseAuthorizeFilter(mode = SINGLE, browse = BROWSE_AUTH_EXPRESSION)
   @AuthorizeResourceKey(METASTORE)
   public HttpResponse getExternalLocation(
       @Param("name") @AuthorizeResourceKey(EXTERNAL_LOCATION) String name,
@@ -114,8 +115,13 @@ public class ExternalLocationService extends AuthorizedService implements UnityC
       @Param("name") @AuthorizeResourceKey(EXTERNAL_LOCATION) String name,
       @AuthorizeResourceKey(value = CREDENTIAL, key = "credential_name")
           UpdateExternalLocation updateRequest) {
-    return HttpResponse.ofJson(
-        externalLocationRepository.updateExternalLocation(name, updateRequest));
+    ExternalLocationInfo result =
+        updateWithOwnerReload(
+            updateRequest.getOwner(),
+            beforeCommit ->
+                externalLocationRepository.updateExternalLocation(
+                    name, updateRequest, beforeCommit));
+    return HttpResponse.ofJson(result);
   }
 
   @Delete("/{name}")

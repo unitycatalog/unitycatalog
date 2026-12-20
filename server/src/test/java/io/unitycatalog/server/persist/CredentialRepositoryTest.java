@@ -1,0 +1,1002 @@
+package io.unitycatalog.server.persist;
+
+import static java.nio.charset.StandardCharsets.UTF_8;
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.junit.jupiter.api.Assertions.assertTimeoutPreemptively;
+
+import com.linecorp.armeria.common.HttpMethod;
+import com.linecorp.armeria.common.HttpRequest;
+import com.linecorp.armeria.common.util.SafeCloseable;
+import com.linecorp.armeria.server.ServiceRequestContext;
+import io.unitycatalog.server.exception.BaseException;
+import io.unitycatalog.server.exception.ErrorCode;
+import io.unitycatalog.server.model.AwsIamRoleRequest;
+import io.unitycatalog.server.model.CreateCatalog;
+import io.unitycatalog.server.model.CreateCredentialRequest;
+import io.unitycatalog.server.model.CreateExternalLocation;
+import io.unitycatalog.server.model.CreateSchema;
+import io.unitycatalog.server.model.CreateTable;
+import io.unitycatalog.server.model.CredentialInfo;
+import io.unitycatalog.server.model.CredentialPurpose;
+import io.unitycatalog.server.model.DataSourceFormat;
+import io.unitycatalog.server.model.ExternalLocationInfo;
+import io.unitycatalog.server.model.GcpServiceAccountKeyRequest;
+import io.unitycatalog.server.model.S3CompatibleAccessKeyRequest;
+import io.unitycatalog.server.model.TableType;
+import io.unitycatalog.server.model.UpdateCredentialRequest;
+import io.unitycatalog.server.model.UpdateExternalLocation;
+import io.unitycatalog.server.persist.dao.CredentialDAO;
+import io.unitycatalog.server.persist.dao.ExternalLocationDAO;
+import io.unitycatalog.server.persist.secret.CredentialSecretStore;
+import io.unitycatalog.server.persist.secret.CredentialSecretStore.SecretContext;
+import io.unitycatalog.server.persist.secret.EncryptedCredentialSecretStore;
+import io.unitycatalog.server.service.credential.CloudCredentialVendor;
+import io.unitycatalog.server.testdatabase.TempDatabase;
+import io.unitycatalog.server.testdatabase.TestDatabase;
+import io.unitycatalog.server.utils.NormalizedURL;
+import io.unitycatalog.server.utils.ServerProperties;
+import io.unitycatalog.server.utils.TestUtils;
+import jakarta.persistence.LockModeType;
+import java.sql.Connection;
+import java.sql.Statement;
+import java.time.Duration;
+import java.util.ArrayList;
+import java.util.Base64;
+import java.util.List;
+import java.util.Map;
+import java.util.Optional;
+import java.util.Properties;
+import java.util.UUID;
+import java.util.concurrent.CancellationException;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Consumer;
+import java.util.stream.Collectors;
+import org.assertj.core.api.ThrowableAssert.ThrowingCallable;
+import org.hibernate.Session;
+import org.hibernate.Transaction;
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.EnumSource;
+import org.junit.jupiter.params.provider.ValueSource;
+
+/** Checks when credential changes store secret values in their store. */
+class CredentialRepositoryTest {
+  @TempDatabase private TestDatabase testDatabase;
+
+  private final RecordingSecretStore secretStore = new RecordingSecretStore();
+  private Repositories repositories;
+  private CredentialRepository credentialRepository;
+  private SafeCloseable requestContext;
+
+  /** Keeps values in memory. */
+  private static class RecordingSecretStore implements CredentialSecretStore {
+    private final List<String> stored = new ArrayList<>();
+
+    @Override
+    public String store(String secret, SecretContext context) {
+      stored.add(secret);
+      return "test:" + (stored.size() - 1);
+    }
+
+    @Override
+    public String load(String storedValue, SecretContext context) {
+      return stored.get(Integer.parseInt(storedValue.substring("test:".length())));
+    }
+  }
+
+  @BeforeEach
+  void setUp() {
+    requestContext = ServiceRequestContext.of(HttpRequest.of(HttpMethod.POST, "/")).push();
+    repositories =
+        new Repositories(testDatabase.sessionFactory(), new ServerProperties(new Properties()));
+    repositories.getMetastoreRepository().initMetastoreIfNeeded();
+    credentialRepository =
+        new CredentialRepository(
+            repositories,
+            testDatabase.sessionFactory(),
+            new ServerProperties(new Properties()),
+            secretStore);
+  }
+
+  @AfterEach
+  void tearDown() {
+    repositories.getOwnedCloudCredentialVendor().ifPresent(CloudCredentialVendor::close);
+    requestContext.close();
+  }
+
+  @Test
+  void testS3CompatibleCredentialStaysManageableWithoutTheKey() {
+    // Created with a key; the server then restarts without one, as the server builds its store
+    // from the properties.
+    credentialRepository.addCredential(
+        new CreateCredentialRequest()
+            .name("compat")
+            .purpose(CredentialPurpose.STORAGE)
+            .s3CompatibleAccessKey(s3Compatible("value")));
+    ServerProperties noKey = new ServerProperties(new Properties());
+    CredentialRepository withoutKey =
+        new CredentialRepository(
+            repositories,
+            testDatabase.sessionFactory(),
+            noKey,
+            EncryptedCredentialSecretStore.from(noKey));
+
+    assertThat(withoutKey.getCredential("compat").getS3CompatibleAccessKey().getAccessKeyId())
+        .isEqualTo("key-id");
+    assertThat(
+            withoutKey
+                .listCredentials(
+                    Optional.of(CredentialPurpose.STORAGE), Optional.empty(), Optional.empty())
+                .getCredentials())
+        .extracting(CredentialInfo::getName)
+        .contains("compat");
+    CredentialInfo renamed =
+        withoutKey.updateCredential(
+            "compat", new UpdateCredentialRequest().newName("renamed").comment("comment"));
+    assertThat(renamed.getComment()).isEqualTo("comment");
+    assertThat(renamed.getS3CompatibleAccessKey().getAccessKeyId()).isEqualTo("key-id");
+    // A new secret needs the key to be stored, whether in a new credential or an updated one.
+    for (ThrowingCallable change :
+        List.<ThrowingCallable>of(
+            () ->
+                withoutKey.addCredential(
+                    new CreateCredentialRequest()
+                        .name("other")
+                        .purpose(CredentialPurpose.STORAGE)
+                        .s3CompatibleAccessKey(s3Compatible("other"))),
+            () ->
+                withoutKey.updateCredential(
+                    "renamed",
+                    new UpdateCredentialRequest().s3CompatibleAccessKey(s3Compatible("other"))))) {
+      assertThatThrownBy(change)
+          .isInstanceOf(BaseException.class)
+          .hasMessageContaining("server.credential-encryption-key")
+          .extracting(e -> ((BaseException) e).getErrorCode())
+          .isEqualTo(ErrorCode.FAILED_PRECONDITION);
+    }
+    withoutKey.deleteCredential("renamed", /* force= */ false);
+    assertThatThrownBy(() -> withoutKey.getCredential("renamed"))
+        .isInstanceOf(BaseException.class)
+        .extracting(e -> ((BaseException) e).getErrorCode())
+        .isEqualTo(ErrorCode.NOT_FOUND);
+  }
+
+  @Test
+  void testCreateWithoutPurposeIsRejected() {
+    AwsIamRoleRequest role = new AwsIamRoleRequest().roleArn("arn:aws:iam::123456789012:role/r");
+    List<CreateCredentialRequest> requests =
+        List.of(
+            new CreateCredentialRequest().name("role_unset").awsIamRole(role),
+            new CreateCredentialRequest()
+                .name("compat_unset")
+                .s3CompatibleAccessKey(s3Compatible("value")));
+    for (CreateCredentialRequest request : requests) {
+      assertThatThrownBy(() -> credentialRepository.addCredential(request), request.getName())
+          .isInstanceOfSatisfying(
+              BaseException.class,
+              e -> assertThat(e.getErrorCode()).isEqualTo(ErrorCode.INVALID_ARGUMENT))
+          .hasMessage("purpose is required.");
+    }
+    assertThat(
+            credentialRepository
+                .listCredentials(Optional.empty(), Optional.empty(), Optional.empty())
+                .getCredentials())
+        .isEmpty();
+  }
+
+  private static S3CompatibleAccessKeyRequest s3Compatible(String secret) {
+    return new S3CompatibleAccessKeyRequest().accessKeyId("key-id").secretAccessKey(secret);
+  }
+
+  private void createS3Compatible(String name, String secret) {
+    credentialRepository.addCredential(
+        new CreateCredentialRequest()
+            .name(name)
+            .purpose(CredentialPurpose.STORAGE)
+            .s3CompatibleAccessKey(s3Compatible(secret)));
+  }
+
+  private String loadSecret(String name) {
+    try (Session session = testDatabase.sessionFactory().openSession()) {
+      return credentialRepository.getCredentialDAO(session, name).getS3SecretAccessKey(secretStore);
+    }
+  }
+
+  @ParameterizedTest
+  @ValueSource(strings = {"credential", "endpoint", "pathStyle", "cancel"})
+  void registrationValidatesCapturedCredentialAndCancellation(String changedField) {
+    repositories.getMetastoreRepository().initMetastoreIfNeeded();
+    repositories.getCatalogRepository().addCatalog(new CreateCatalog().name("cat"));
+    repositories
+        .getSchemaRepository()
+        .createSchema(new CreateSchema().catalogName("cat").name("sch"));
+    createS3Compatible("compat", "value");
+    repositories
+        .getExternalLocationRepository()
+        .addExternalLocation(
+            new CreateExternalLocation()
+                .name("location")
+                .url("s3://bucket/path")
+                .endpoint("http://storage.example.com:9000")
+                .credentialName("compat"));
+    var metadata = NormalizedURL.from("s3://bucket/path/t/metadata/v1.metadata.json");
+    var tables = repositories.getTableRepository();
+    var storage = tables.getIcebergRegistrationStorage("cat", "sch", metadata);
+    var snapshot = tables.getRegistrationLocationCredential(storage).orElseThrow();
+    assertThat(snapshot.credential().getCredentialFingerprint())
+        .isEqualTo(storage.credential().orElseThrow().fingerprint());
+    if (changedField.equals("cancel")) {
+      ServiceRequestContext context = ServiceRequestContext.current();
+      context.cancel();
+      context.whenRequestCancelled().join();
+      assertThatThrownBy(() -> tables.getRegistrationLocationCredential(storage))
+          .isInstanceOf(BaseException.class)
+          .hasCauseInstanceOf(CancellationException.class);
+      return;
+    }
+    switch (changedField) {
+      case "credential" ->
+          credentialRepository.updateCredential(
+              "compat",
+              new UpdateCredentialRequest().s3CompatibleAccessKey(s3Compatible("changed")));
+      case "endpoint" ->
+          repositories
+              .getExternalLocationRepository()
+              .updateExternalLocation(
+                  "location",
+                  new UpdateExternalLocation().endpoint("http://other.example.com:9000"));
+      case "pathStyle" ->
+          repositories
+              .getExternalLocationRepository()
+              .updateExternalLocation(
+                  "location", new UpdateExternalLocation().pathStyleAccess(true));
+      default -> throw new IllegalArgumentException(changedField);
+    }
+
+    assertThat(snapshot.credential().getCredentialFingerprint())
+        .isEqualTo(storage.credential().orElseThrow().fingerprint());
+    assertThat(snapshot.location().getEndpoint()).isEqualTo("http://storage.example.com:9000");
+    assertThat(snapshot.location().getS3PathStyleAccess()).isFalse();
+    assertThatThrownBy(() -> tables.getRegistrationLocationCredential(storage))
+        .isInstanceOfSatisfying(
+            BaseException.class, e -> assertThat(e.getErrorCode()).isEqualTo(ErrorCode.UNAVAILABLE))
+        .hasMessageContaining("storage credential changed");
+    assertThatThrownBy(
+            () ->
+                tables.registerTableForIceberg(
+                    new CreateTable()
+                        .catalogName("cat")
+                        .schemaName("sch")
+                        .name("t")
+                        .tableType(TableType.MANAGED)
+                        .dataSourceFormat(DataSourceFormat.ICEBERG)
+                        .columns(List.of())
+                        .storageLocation("s3://bucket/path/t")
+                        .properties(Map.of()),
+                    metadata,
+                    storage))
+        .isInstanceOfSatisfying(
+            BaseException.class, e -> assertThat(e.getErrorCode()).isEqualTo(ErrorCode.UNAVAILABLE))
+        .hasMessageContaining("storage credential changed");
+    try (Session session = testDatabase.sessionFactory().openSession()) {
+      assertThat(
+              session
+                  .createSelectionQuery("SELECT count(*) FROM TableInfoDAO", Long.class)
+                  .getSingleResult())
+          .isZero();
+    }
+  }
+
+  @Test
+  void testUpdateStoresANewKeyPairAndKeepsItOtherwise() {
+    createS3Compatible("credential", "value-0");
+    assertThat(loadSecret("credential")).isEqualTo("value-0");
+
+    // A new key pair replaces the stored value.
+    credentialRepository.updateCredential(
+        "credential", new UpdateCredentialRequest().s3CompatibleAccessKey(s3Compatible("value-1")));
+    assertThat(loadSecret("credential")).isEqualTo("value-1");
+
+    // A change that keeps the key pair keeps its value.
+    credentialRepository.updateCredential(
+        "credential", new UpdateCredentialRequest().newName("renamed").comment("comment"));
+    assertThat(loadSecret("renamed")).isEqualTo("value-1");
+    assertThat(secretStore.stored).hasSize(2);
+  }
+
+  private CredentialRepository repositoryWithKey(Optional<String> key) {
+    return new CredentialRepository(
+        repositories,
+        testDatabase.sessionFactory(),
+        new ServerProperties(new Properties()),
+        new EncryptedCredentialSecretStore(key));
+  }
+
+  @Test
+  void testUnreadableSecretsAreFoundForAMissingOrChangedKey() {
+    Optional<String> key = Optional.of(TestUtils.CREDENTIAL_ENCRYPTION_KEY);
+    for (String name : List.of("b_credential", "a_credential")) {
+      repositoryWithKey(key)
+          .addCredential(
+              new CreateCredentialRequest()
+                  .name(name)
+                  .purpose(CredentialPurpose.STORAGE)
+                  .s3CompatibleAccessKey(s3Compatible("value")));
+    }
+    repositoryWithKey(key)
+        .addCredential(
+            new CreateCredentialRequest()
+                .name("c_gcp_credential")
+                .purpose(CredentialPurpose.STORAGE)
+                .gcpServiceAccountKey(
+                    new GcpServiceAccountKeyRequest()
+                        .email("sa@project.iam.gserviceaccount.com")
+                        .privateKeyId("key-id")
+                        .privateKey(TestUtils.generatePkcs8PrivateKeyPem())));
+    // An IAM role holds no secret, so it is never reported.
+    repositoryWithKey(key)
+        .addCredential(
+            new CreateCredentialRequest()
+                .name("role")
+                .purpose(CredentialPurpose.STORAGE)
+                .awsIamRole(new AwsIamRoleRequest().roleArn("arn:aws:iam::123456789012:role/r")));
+
+    assertThat(repositoryWithKey(key).findUnreadableSecrets()).isEmpty();
+    assertThat(repositoryWithKey(Optional.empty()).findUnreadableSecrets())
+        .containsOnlyKeys("a_credential", "b_credential", "c_gcp_credential")
+        .allSatisfy(
+            (name, failure) ->
+                assertThat(failure.getMessage()).contains("no server.credential-encryption-key"));
+    assertThat(
+            repositoryWithKey(Optional.of(Base64.getEncoder().encodeToString(new byte[32])))
+                .findUnreadableSecrets())
+        .containsOnlyKeys("a_credential", "b_credential", "c_gcp_credential")
+        .allSatisfy(
+            (name, failure) -> assertThat(failure.getMessage()).contains("encrypted with key"));
+  }
+
+  private CredentialRepository repositoryWithKeys(String key, List<String> previousKeys) {
+    return new CredentialRepository(
+        repositories,
+        testDatabase.sessionFactory(),
+        new ServerProperties(new Properties()),
+        new EncryptedCredentialSecretStore(Optional.of(key), previousKeys));
+  }
+
+  /** The stored credential column of each credential, by name. */
+  private Map<String, String> storedCredentials() {
+    try (Session session = testDatabase.sessionFactory().openSession()) {
+      return session
+          .createQuery("SELECT name, credential FROM CredentialDAO", Object[].class)
+          .list()
+          .stream()
+          .collect(Collectors.toMap(row -> (String) row[0], row -> (String) row[1]));
+    }
+  }
+
+  @Test
+  void testStartupReencryptsSecretsStoredWithAPreviousKey() {
+    String oldKey = TestUtils.CREDENTIAL_ENCRYPTION_KEY;
+    String newKey = Base64.getEncoder().encodeToString(new byte[32]);
+    String lostKey = Base64.getEncoder().encodeToString("k".repeat(32).getBytes(UTF_8));
+    String privateKey = TestUtils.generatePkcs8PrivateKeyPem();
+    repositoryWithKey(Optional.of(oldKey))
+        .addCredential(
+            new CreateCredentialRequest()
+                .name("s3")
+                .purpose(CredentialPurpose.STORAGE)
+                .s3CompatibleAccessKey(s3Compatible("value")));
+    repositoryWithKey(Optional.of(oldKey))
+        .addCredential(
+            new CreateCredentialRequest()
+                .name("gcp")
+                .purpose(CredentialPurpose.STORAGE)
+                .gcpServiceAccountKey(
+                    new GcpServiceAccountKeyRequest()
+                        .email("sa@project.iam.gserviceaccount.com")
+                        .privateKeyId("key-id")
+                        .privateKey(privateKey)));
+    // Stored with a key the rotated server does not have: left as it is, and reported.
+    repositoryWithKey(Optional.of(lostKey))
+        .addCredential(
+            new CreateCredentialRequest()
+                .name("lost")
+                .purpose(CredentialPurpose.STORAGE)
+                .s3CompatibleAccessKey(s3Compatible("value")));
+    // Not even JSON: also left as it is, and reported.
+    createS3Compatible("broken", "value");
+    try (Session session = testDatabase.sessionFactory().openSession()) {
+      session.beginTransaction();
+      session
+          .createMutationQuery("UPDATE CredentialDAO SET credential = 'not json' WHERE name = :n")
+          .setParameter("n", "broken")
+          .executeUpdate();
+      session.getTransaction().commit();
+    }
+    Map<String, String> before = storedCredentials();
+
+    CredentialRepository rotated = repositoryWithKeys(newKey, List.of(oldKey));
+    assertThat(rotated.reencryptOutdatedSecrets()).isEqualTo(2);
+    Map<String, String> after = storedCredentials();
+    String newKeyId = after.get("s3").split("\"secret_access_key\":\"v1:")[1].substring(0, 8);
+    assertThat(after.get("s3")).isNotEqualTo(before.get("s3")).contains("key-id");
+    assertThat(after.get("gcp")).contains("\"private_key\":\"v1:" + newKeyId + ":");
+    assertThat(after.get("lost")).isEqualTo(before.get("lost"));
+    assertThat(after.get("broken")).isEqualTo("not json");
+    // A second start changes nothing.
+    assertThat(rotated.reencryptOutdatedSecrets()).isZero();
+    assertThat(storedCredentials()).isEqualTo(after);
+
+    // The old key can now be dropped.
+    CredentialRepository newKeyOnly = repositoryWithKeys(newKey, List.of());
+    assertThat(newKeyOnly.findUnreadableSecrets())
+        .containsOnlyKeys("broken", "lost")
+        .hasEntrySatisfying(
+            "lost",
+            failure ->
+                assertThat(failure.getMessage())
+                    .contains("server.credential-encryption-previous-keys"));
+    try (Session session = testDatabase.sessionFactory().openSession()) {
+      EncryptedCredentialSecretStore store =
+          new EncryptedCredentialSecretStore(Optional.of(newKey));
+      assertThat(newKeyOnly.getCredentialDAO(session, "s3").getS3SecretAccessKey(store))
+          .isEqualTo("value");
+      assertThat(newKeyOnly.getCredentialDAO(session, "gcp").getGcpPrivateKey(store))
+          .isEqualTo(privateKey);
+    }
+  }
+
+  @Test
+  void testStartupFailsWhenASecretCannotBeStoredAgain() {
+    String oldKey = TestUtils.CREDENTIAL_ENCRYPTION_KEY;
+    String newKey = Base64.getEncoder().encodeToString(new byte[32]);
+    for (String name : List.of("s3", "s3-other")) {
+      repositoryWithKey(Optional.of(oldKey))
+          .addCredential(
+              new CreateCredentialRequest()
+                  .name(name)
+                  .purpose(CredentialPurpose.STORAGE)
+                  .s3CompatibleAccessKey(s3Compatible("value")));
+    }
+    Map<String, String> before = storedCredentials();
+    // Reads with the previous key and stores the first value again, but not the second: the first
+    // is rolled back too.
+    AtomicInteger stores = new AtomicInteger();
+    EncryptedCredentialSecretStore failingStore =
+        new EncryptedCredentialSecretStore(Optional.of(newKey), List.of(oldKey)) {
+          @Override
+          public String store(String secret, SecretContext context) {
+            if (stores.incrementAndGet() == 2) {
+              throw new IllegalStateException("store failed");
+            }
+            return super.store(secret, context);
+          }
+        };
+    CredentialRepository rotated =
+        new CredentialRepository(
+            repositories,
+            testDatabase.sessionFactory(),
+            new ServerProperties(new Properties()),
+            failingStore);
+
+    assertThatThrownBy(rotated::reencryptOutdatedSecrets).hasStackTraceContaining("store failed");
+    assertThat(storedCredentials()).isEqualTo(before);
+  }
+
+  /** Creates credential "s3" with its secret stored with {@code key}, and returns its id. */
+  private UUID createS3CompatibleWithKey(String key) {
+    return UUID.fromString(
+        repositoryWithKey(Optional.of(key))
+            .addCredential(
+                new CreateCredentialRequest()
+                    .name("s3")
+                    .purpose(CredentialPurpose.STORAGE)
+                    .s3CompatibleAccessKey(s3Compatible("value")))
+            .getId());
+  }
+
+  /**
+   * A repository on the database's own lock timeout, which can be to wait forever: the
+   * re-encryption must bound its lock waits itself.
+   */
+  private CredentialRepository repositoryWithStore(CredentialSecretStore store) {
+    return new CredentialRepository(
+        repositories, testDatabase.sessionFactory(), new ServerProperties(new Properties()), store);
+  }
+
+  private enum ConcurrentChange {
+    CURRENT_KEY,
+    OLD_KEY,
+    DELETE
+  }
+
+  @ParameterizedTest
+  @EnumSource(ConcurrentChange.class)
+  void testStartupReencryptionRechecksTheLockedRow(ConcurrentChange change) throws Exception {
+    String oldKey = TestUtils.CREDENTIAL_ENCRYPTION_KEY;
+    String newKey = Base64.getEncoder().encodeToString(new byte[32]);
+    UUID id = createS3CompatibleWithKey(oldKey);
+    CredentialRepository rotated = repositoryWithKeys(newKey, List.of(oldKey));
+
+    AtomicReference<String> replacementFingerprint = new AtomicReference<>();
+    int reencrypted =
+        testDatabase.runBlockedByHeldWrite(
+            session -> {
+              CredentialDAO dao =
+                  session.find(CredentialDAO.class, id, LockModeType.PESSIMISTIC_WRITE);
+              if (change == ConcurrentChange.DELETE) {
+                session.remove(dao);
+              } else {
+                String key = change == ConcurrentChange.CURRENT_KEY ? newKey : oldKey;
+                dao.setS3CompatibleAccessKey(
+                    s3Compatible("replacement"),
+                    new EncryptedCredentialSecretStore(Optional.of(key)));
+                replacementFingerprint.set(dao.getCredentialFingerprint());
+              }
+            },
+            rotated::reencryptOutdatedSecrets);
+
+    assertThat(reencrypted).isEqualTo(change == ConcurrentChange.OLD_KEY ? 1 : 0);
+    try (Session session = testDatabase.sessionFactory().openSession()) {
+      CredentialDAO dao = session.find(CredentialDAO.class, id);
+      if (change == ConcurrentChange.DELETE) {
+        assertThat(dao).isNull();
+      } else {
+        assertThat(
+                dao.getS3SecretAccessKey(new EncryptedCredentialSecretStore(Optional.of(newKey))))
+            .isEqualTo("replacement");
+        if (change == ConcurrentChange.CURRENT_KEY) {
+          assertThat(dao.getCredentialFingerprint()).isEqualTo(replacementFingerprint.get());
+        }
+      }
+    }
+  }
+
+  @Test
+  void testStartupReencryptionRetriesWhileAnotherServerHoldsTheLock() throws Exception {
+    String oldKey = TestUtils.CREDENTIAL_ENCRYPTION_KEY;
+    String newKey = Base64.getEncoder().encodeToString(new byte[32]);
+    UUID id = createS3CompatibleWithKey(oldKey);
+    // The listed row is checked once per attempt before its lock is taken, so a second check means
+    // the first attempt gave up waiting for the lock.
+    AtomicInteger checks = new AtomicInteger();
+    CompletableFuture<Void> retried = new CompletableFuture<>();
+    EncryptedCredentialSecretStore store =
+        new EncryptedCredentialSecretStore(Optional.of(newKey), List.of(oldKey)) {
+          @Override
+          public boolean isOutdated(String storedValue) {
+            if (checks.incrementAndGet() == 2) {
+              retried.complete(null);
+            }
+            return super.isOutdated(storedValue);
+          }
+        };
+    CredentialRepository rotated = repositoryWithStore(store);
+
+    // Another server holds the row's lock past the first attempt's lock timeout.
+    int reencrypted =
+        testDatabase.runBlockedByHeldWrite(
+            session -> session.find(CredentialDAO.class, id, LockModeType.PESSIMISTIC_WRITE),
+            () -> assertThat(retried).succeedsWithin(Duration.ofSeconds(30)),
+            rotated::reencryptOutdatedSecrets);
+
+    assertThat(reencrypted).isEqualTo(1);
+    try (Session session = testDatabase.sessionFactory().openSession()) {
+      assertThat(
+              session
+                  .find(CredentialDAO.class, id)
+                  .getS3SecretAccessKey(new EncryptedCredentialSecretStore(Optional.of(newKey))))
+          .isEqualTo("value");
+    }
+  }
+
+  @Test
+  void testStartupContinuesWhenTheLockIsHeldThroughEveryAttempt() {
+    String oldKey = TestUtils.CREDENTIAL_ENCRYPTION_KEY;
+    UUID id = createS3CompatibleWithKey(oldKey);
+    Map<String, String> before = storedCredentials();
+    CredentialRepository rotated =
+        repositoryWithStore(
+            new EncryptedCredentialSecretStore(
+                Optional.of(Base64.getEncoder().encodeToString(new byte[32])), List.of(oldKey)));
+
+    // The value stays readable with the previous key, for a later start to re-encrypt.
+    try (Session held = testDatabase.sessionFactory().openSession()) {
+      Transaction transaction = held.beginTransaction();
+      held.find(CredentialDAO.class, id, LockModeType.PESSIMISTIC_WRITE);
+      // In another thread, so a lock wait that does not time out fails the test, not hangs it.
+      assertThat(
+              assertTimeoutPreemptively(Duration.ofSeconds(30), rotated::reencryptOutdatedSecrets))
+          .isZero();
+      transaction.rollback();
+    }
+    assertThat(storedCredentials()).isEqualTo(before);
+  }
+
+  @Test
+  void testTypeChangeWaitsForALocationChangeOnTheCredential() throws Exception {
+    // A location change holds the credential's lock while it adds a gs:// location. A concurrent
+    // change to s3_compatible_access_key waits for it, then sees the location and is refused.
+    credentialRepository.addCredential(
+        new CreateCredentialRequest()
+            .name("role")
+            .purpose(CredentialPurpose.STORAGE)
+            .awsIamRole(new AwsIamRoleRequest().roleArn("arn:aws:iam::123456789012:role/r")));
+    assertThatThrownBy(
+            () ->
+                testDatabase.runBlockedByHeldWrite(
+                    session -> {
+                      CredentialDAO role =
+                          credentialRepository.getCredentialDAOForUpdate(session, "role");
+                      session.persist(
+                          ExternalLocationDAO.builder()
+                              .id(UUID.randomUUID())
+                              .name("location")
+                              .url("gs://bucket/path")
+                              .credentialId(role.getId())
+                              .build());
+                    },
+                    () -> {
+                      try (SafeCloseable ignored =
+                          ServiceRequestContext.of(HttpRequest.of(HttpMethod.POST, "/")).push()) {
+                        return credentialRepository.updateCredential(
+                            "role",
+                            new UpdateCredentialRequest()
+                                .s3CompatibleAccessKey(s3Compatible("value")));
+                      }
+                    }))
+        .isInstanceOf(BaseException.class)
+        .hasMessageContaining(
+            "Cannot change the type of credential 'role' while an external location uses it.")
+        .hasMessageNotContaining("gs://bucket/path");
+  }
+
+  @Test
+  void testLocationUpdateWaitsForATypeChangeOnItsCredential() throws Exception {
+    // A type change to s3_compatible_access_key holds the credential's lock. A concurrent URL
+    // change
+    // of a location on that credential waits for it, then sees the new type and is refused.
+    Repositories repositories =
+        new Repositories(testDatabase.sessionFactory(), new ServerProperties(new Properties()));
+    repositories
+        .getCredentialRepository()
+        .addCredential(
+            new CreateCredentialRequest()
+                .name("role")
+                .purpose(CredentialPurpose.STORAGE)
+                .awsIamRole(new AwsIamRoleRequest().roleArn("arn:aws:iam::123456789012:role/r")));
+    repositories
+        .getExternalLocationRepository()
+        .addExternalLocation(
+            new CreateExternalLocation()
+                .name("location")
+                .url("s3://bucket/path")
+                .credentialName("role"));
+    assertThatThrownBy(
+            () ->
+                testDatabase.runBlockedByHeldWrite(
+                    session -> makeS3Compatible(session, repositories, "role"),
+                    () -> {
+                      try (SafeCloseable ignored =
+                          ServiceRequestContext.of(HttpRequest.of(HttpMethod.POST, "/")).push()) {
+                        return repositories
+                            .getExternalLocationRepository()
+                            .updateExternalLocation(
+                                "location", new UpdateExternalLocation().url("gs://bucket/path"));
+                      }
+                    }))
+        .isInstanceOf(BaseException.class)
+        .hasMessageContaining("is an s3_compatible_access_key credential");
+  }
+
+  /** Changes a credential to s3_compatible_access_key in {@code session}, holding its lock. */
+  private static void makeS3Compatible(Session session, Repositories repositories, String name) {
+    CredentialDAO credential =
+        repositories.getCredentialRepository().getCredentialDAOForUpdate(session, name);
+    credential.setS3CompatibleAccessKey(
+        s3Compatible("value"),
+        new EncryptedCredentialSecretStore(Optional.of(TestUtils.CREDENTIAL_ENCRYPTION_KEY)));
+    session.merge(credential);
+  }
+
+  @Test
+  void testFailedChangesKeepTheCommittedValue() {
+    createS3Compatible("credential", "value-0");
+
+    // The name is taken, so the new credential is not persisted.
+    assertThatThrownBy(() -> createS3Compatible("credential", "value-1"))
+        .isInstanceOf(BaseException.class);
+
+    // An IAM role credential used by a location cannot become an s3_compatible_access_key.
+    credentialRepository.addCredential(
+        new CreateCredentialRequest()
+            .name("role")
+            .purpose(CredentialPurpose.STORAGE)
+            .awsIamRole(new AwsIamRoleRequest().roleArn("arn:aws:iam::123456789012:role/r")));
+    try (Session session = testDatabase.sessionFactory().openSession()) {
+      CredentialDAO role = credentialRepository.getCredentialDAO(session, "role");
+      session.beginTransaction();
+      session.persist(
+          ExternalLocationDAO.builder()
+              .id(UUID.randomUUID())
+              .name("location")
+              .url("gs://bucket/path")
+              .credentialId(role.getId())
+              .build());
+      session.getTransaction().commit();
+    }
+    assertThatThrownBy(
+            () ->
+                credentialRepository.updateCredential(
+                    "role",
+                    new UpdateCredentialRequest().s3CompatibleAccessKey(s3Compatible("value-2"))))
+        .isInstanceOf(BaseException.class);
+    // The refused change left the role as it was.
+    try (Session session = testDatabase.sessionFactory().openSession()) {
+      CredentialDAO role = credentialRepository.getCredentialDAO(session, "role");
+      assertThat(role.getCredentialType()).isEqualTo(CredentialDAO.CredentialType.AWS_IAM_ROLE);
+      assertThat(role.getAwsIamRoleResponse().getRoleArn())
+          .isEqualTo("arn:aws:iam::123456789012:role/r");
+    }
+
+    // The committed credential keeps its value.
+    assertThat(loadSecret("credential")).isEqualTo("value-0");
+  }
+
+  @Test
+  void testLocationUpdateDoesNotWriteBackAStaleUrl() throws Exception {
+    // A URL change holds the location's lock. A concurrent comment change waits for it, then reads
+    // the new URL, so it does not write the old one back.
+    Repositories repositories =
+        new Repositories(testDatabase.sessionFactory(), new ServerProperties(new Properties()));
+    repositories
+        .getCredentialRepository()
+        .addCredential(
+            new CreateCredentialRequest()
+                .name("role")
+                .purpose(CredentialPurpose.STORAGE)
+                .awsIamRole(new AwsIamRoleRequest().roleArn("arn:aws:iam::123456789012:role/r")));
+    repositories
+        .getExternalLocationRepository()
+        .addExternalLocation(
+            new CreateExternalLocation()
+                .name("location")
+                .url("gs://bucket/path")
+                .credentialName("role"));
+    testDatabase.runBlockedByHeldWrite(
+        session ->
+            session
+                .createQuery(
+                    "FROM ExternalLocationDAO WHERE name = :name", ExternalLocationDAO.class)
+                .setParameter("name", "location")
+                .setLockMode(LockModeType.PESSIMISTIC_WRITE)
+                .getSingleResult()
+                .setUrl("s3://bucket/path"),
+        () -> {
+          try (SafeCloseable ignored =
+              ServiceRequestContext.of(HttpRequest.of(HttpMethod.POST, "/")).push()) {
+            return repositories
+                .getExternalLocationRepository()
+                .updateExternalLocation(
+                    "location", new UpdateExternalLocation().comment("comment"));
+          }
+        });
+    assertThat(repositories.getExternalLocationRepository().getExternalLocation("location"))
+        .returns("s3://bucket/path", ExternalLocationInfo::getUrl)
+        .returns("comment", ExternalLocationInfo::getComment);
+  }
+
+  @Test
+  void testDeleteByAnOldNameAfterARenameFindsNothing() throws Exception {
+    // A delete that read the credential's id waits for its lock while another change commits: a
+    // rename, a delete, or a delete and a new credential of the same name. The row it read no
+    // longer has the name, or is gone, so the delete finds nothing rather than delete another row.
+    CreateCredentialRequest before =
+        new CreateCredentialRequest()
+            .name("before")
+            .purpose(CredentialPurpose.STORAGE)
+            .awsIamRole(new AwsIamRoleRequest().roleArn("arn:aws:iam::123456789012:role/r"));
+    Map<String, Consumer<Session>> changes =
+        Map.of(
+            "rename",
+            session ->
+                credentialRepository.getCredentialDAOForUpdate(session, "before").setName("after"),
+            "delete",
+            session ->
+                session.remove(credentialRepository.getCredentialDAOForUpdate(session, "before")),
+            "delete and recreate",
+            session -> {
+              session.remove(credentialRepository.getCredentialDAOForUpdate(session, "before"));
+              // Deleted first, as the new row takes the name.
+              session.flush();
+              session.persist(CredentialDAO.from(before, "test-user", secretStore));
+            });
+    for (Map.Entry<String, Consumer<Session>> change : changes.entrySet()) {
+      String deletedId = credentialRepository.addCredential(before).getId();
+      assertThatThrownBy(
+              () ->
+                  testDatabase.runBlockedByHeldWrite(
+                      change.getValue(),
+                      () -> credentialRepository.deleteCredential("before", /* force= */ true)))
+          .as(change.getKey())
+          .isInstanceOf(BaseException.class)
+          .hasMessageContaining("Credential not found: before");
+      // Whatever holds a name now is left as it is.
+      try (Session session = testDatabase.sessionFactory().openSession()) {
+        CredentialDAO renamed = credentialRepository.getCredentialDAO(session, "after");
+        CredentialDAO recreated = credentialRepository.getCredentialDAO(session, "before");
+        switch (change.getKey()) {
+          case "rename" -> assertThat(renamed).isNotNull();
+          case "delete" -> assertThat(recreated).isNull();
+          default -> assertThat(recreated.getId().toString()).isNotEqualTo(deletedId);
+        }
+      }
+      for (String name : List.of("after", "before")) {
+        try (Session session = testDatabase.sessionFactory().openSession()) {
+          if (credentialRepository.getCredentialDAO(session, name) != null) {
+            credentialRepository.deleteCredential(name, /* force= */ true);
+          }
+        }
+      }
+    }
+  }
+
+  @Test
+  void testLockedLookupMatchesNamesAsTheDatabaseDoes() throws Exception {
+    // MySQL's default collation finds "MyCred" for "mycred"; the locked read must find the same
+    // credential a plain lookup does, on every database, or updates would get NOT_FOUND. The test
+    // databases compare names exactly, so on MySQL the column takes the default collation here.
+    try (Connection connection = testDatabase.dataSource().getConnection();
+        Statement statement = connection.createStatement()) {
+      if (connection.getMetaData().getDatabaseProductName().equals("MySQL")) {
+        statement.execute(
+            "ALTER TABLE uc_credentials MODIFY name varchar(255) NOT NULL"
+                + " COLLATE utf8mb4_0900_ai_ci");
+      }
+    }
+    credentialRepository.addCredential(
+        new CreateCredentialRequest()
+            .name("MyCred")
+            .purpose(CredentialPurpose.STORAGE)
+            .awsIamRole(new AwsIamRoleRequest().roleArn("arn:aws:iam::123456789012:role/r")));
+    try (Session session = testDatabase.sessionFactory().openSession()) {
+      session.beginTransaction();
+      CredentialDAO plain = credentialRepository.getCredentialDAO(session, "mycred");
+      CredentialDAO locked = credentialRepository.getCredentialDAOForUpdate(session, "mycred");
+      assertThat(locked == null).isEqualTo(plain == null);
+      session.getTransaction().rollback();
+    }
+  }
+
+  @Test
+  void testDeleteWaitsForALocationChangeOnTheCredential() throws Exception {
+    // A location change holds the credential's lock while it adds a location. A concurrent delete
+    // waits for it, then sees the location and is refused.
+    credentialRepository.addCredential(
+        new CreateCredentialRequest()
+            .name("role")
+            .purpose(CredentialPurpose.STORAGE)
+            .awsIamRole(new AwsIamRoleRequest().roleArn("arn:aws:iam::123456789012:role/r")));
+    assertThatThrownBy(
+            () ->
+                testDatabase.runBlockedByHeldWrite(
+                    session -> {
+                      CredentialDAO role =
+                          credentialRepository.getCredentialDAOForUpdate(session, "role");
+                      session.persist(
+                          ExternalLocationDAO.builder()
+                              .id(UUID.randomUUID())
+                              .name("location")
+                              .url("s3://bucket/path")
+                              .credentialId(role.getId())
+                              .build());
+                    },
+                    () -> credentialRepository.deleteCredential("role", /* force= */ false)))
+        .isInstanceOf(BaseException.class)
+        .hasMessageContaining("Credential still used by external location 'location'");
+  }
+
+  @Test
+  void testLocationLockDoesNotBlockACreateOnItsCredential() throws Exception {
+    // A location update locks only that location's row, then its credential. A concurrent create
+    // on the credential locks the credential, then inserts a location, which the update's lock must
+    // not block, or the two would deadlock. On MySQL a locking read by the unindexed name locked
+    // every row and gap up to the match, so the location locked here is the one with the highest
+    // id, and an insert below it would wait.
+    Repositories repositories =
+        new Repositories(testDatabase.sessionFactory(), new ServerProperties(new Properties()));
+    repositories
+        .getCredentialRepository()
+        .addCredential(
+            new CreateCredentialRequest()
+                .name("role")
+                .purpose(CredentialPurpose.STORAGE)
+                .awsIamRole(new AwsIamRoleRequest().roleArn("arn:aws:iam::123456789012:role/r")));
+    for (int i = 0; i < 10; i++) {
+      repositories
+          .getExternalLocationRepository()
+          .addExternalLocation(
+              new CreateExternalLocation()
+                  .name("location" + i)
+                  .url("s3://bucket/path" + i)
+                  .credentialName("role"));
+    }
+    ExecutorService pool = Executors.newSingleThreadExecutor();
+    try (Session session = testDatabase.sessionFactory().openSession()) {
+      String lastName =
+          session
+              .createSelectionQuery(
+                  "SELECT name FROM ExternalLocationDAO ORDER BY id DESC", String.class)
+              .setMaxResults(1)
+              .getSingleResult();
+      session.beginTransaction();
+      assertThat(
+              repositories
+                  .getExternalLocationRepository()
+                  .getExternalLocationDAOForUpdate(session, lastName))
+          .isNotNull();
+      Future<?> locationCreate =
+          pool.submit(
+              () -> {
+                try (SafeCloseable ignored =
+                    ServiceRequestContext.of(HttpRequest.of(HttpMethod.POST, "/")).push()) {
+                  repositories
+                      .getExternalLocationRepository()
+                      .addExternalLocation(
+                          new CreateExternalLocation()
+                              .name("new_location")
+                              .url("s3://bucket/new")
+                              .credentialName("role"));
+                }
+              });
+      locationCreate.get(30, TimeUnit.SECONDS);
+      assertThat(repositories.getCredentialRepository().getCredentialDAOForUpdate(session, "role"))
+          .isNotNull();
+      session.getTransaction().commit();
+    } finally {
+      pool.shutdownNow();
+    }
+  }
+
+  @Test
+  void testLocationCreateWaitsForATypeChangeOnItsCredential() throws Exception {
+    // A type change to s3_compatible_access_key holds the credential's lock. A concurrent create of
+    // a gs:// location on that credential waits for it, then sees the new type and is refused.
+    Repositories repositories =
+        new Repositories(testDatabase.sessionFactory(), new ServerProperties(new Properties()));
+    repositories
+        .getCredentialRepository()
+        .addCredential(
+            new CreateCredentialRequest()
+                .name("role")
+                .purpose(CredentialPurpose.STORAGE)
+                .awsIamRole(new AwsIamRoleRequest().roleArn("arn:aws:iam::123456789012:role/r")));
+    assertThatThrownBy(
+            () ->
+                testDatabase.runBlockedByHeldWrite(
+                    session -> makeS3Compatible(session, repositories, "role"),
+                    () -> {
+                      try (SafeCloseable ignored =
+                          ServiceRequestContext.of(HttpRequest.of(HttpMethod.POST, "/")).push()) {
+                        return repositories
+                            .getExternalLocationRepository()
+                            .addExternalLocation(
+                                new CreateExternalLocation()
+                                    .name("location")
+                                    .url("gs://bucket/path")
+                                    .credentialName("role"));
+                      }
+                    }))
+        .isInstanceOf(BaseException.class)
+        .hasMessageContaining("is an s3_compatible_access_key credential");
+  }
+}

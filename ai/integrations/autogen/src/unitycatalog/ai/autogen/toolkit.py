@@ -50,13 +50,21 @@ class UCFunctionTool(BaseTool):
 
     async def run(self, args: BaseModel, cancellation_token: CancellationToken) -> str:
         """
-        Actually call the UC function with the provided parameters.
+        Actually call the UC function with the provided parameters, keeping their python values.
         """
-        param_dict = args.model_dump()
-
+        # Fields are dumped by alias, the parameter name, which differs from the field name for
+        # names that pydantic reserves, such as `_id`.
+        passed = {
+            field.alias or name
+            for name, field in type(args).model_fields.items()
+            if name in args.model_fields_set
+        }
+        parameters = {
+            name: value for name, value in args.model_dump(by_alias=True).items() if name in passed
+        }
         result = self._client.execute_function(
             function_name=self._function_full_name,
-            parameters=param_dict,
+            parameters=parameters,
         )
         return result.to_json()
 

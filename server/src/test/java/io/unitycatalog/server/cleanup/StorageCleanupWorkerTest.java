@@ -105,7 +105,13 @@ class StorageCleanupWorkerTest {
         .hasSize(2 * ManagedResourceType.values().length)
         .allSatisfy(counter -> assertThat(counter.count()).isZero())
         .extracting(counter -> counter.getId().getTag(UcMetricConstants.RESOURCE_TYPE))
-        .containsOnly("table", "volume", "registered_model", "model_version", "staging_table");
+        .containsOnly(
+            "table",
+            "registered_table",
+            "volume",
+            "registered_model",
+            "model_version",
+            "staging_table");
   }
 
   @Test
@@ -120,6 +126,68 @@ class StorageCleanupWorkerTest {
 
     assertThat(attempts(UcMetricConstants.SUCCESS, "volume")).isEqualTo(1.0);
     assertThat(attempts(UcMetricConstants.SUCCESS, "table")).isZero();
+  }
+
+  @ParameterizedTest
+  @ValueSource(
+      strings = {
+        "s3://bucket",
+        "gs://bucket",
+        "abfs://c@a.dfs.core.windows.net",
+        "abfss://c@a.dfs.core.windows.net"
+      })
+  void deletesRegisteredTableAtItsOriginalLocation(String base) {
+    NormalizedURL location = NormalizedURL.from(base + "/warehouse/orders");
+    setClaim(ManagedResourceType.REGISTERED_TABLE, location.toString());
+    when(fileOperations.getCleanupFileIO(eq(location), eq(RESOURCE_ID), any())).thenReturn(fileIO);
+    when(fileIO.listPrefix(location + "/")).thenReturn(List.of());
+    assertThat(worker.runOnce()).isTrue();
+    verify(fileIO).deletePrefix(location + "/");
+    verify(taskRepository).finish(RESOURCE_ID, LEASE_TOKEN);
+  }
+
+  @ParameterizedTest
+  @ValueSource(
+      strings = {
+        "s3://bucket",
+        "file:///",
+        "s3://bucket/table?query=1",
+        "s3://bucket/table#fragment"
+      })
+  void rejectsRegisteredTableCleanupAtInvalidRoots(String location) {
+    setClaim(ManagedResourceType.REGISTERED_TABLE, location);
+    assertThat(worker.runOnce()).isTrue();
+    verifyNoInteractions(fileOperations);
+    verify(taskRepository).reportFailure(eq(RESOURCE_ID), eq(LEASE_TOKEN), any());
+  }
+
+  @ParameterizedTest
+  @ValueSource(
+      strings = {
+        "s3://bucket",
+        "gs://bucket",
+        "abfs://c@a.dfs.core.windows.net",
+        "abfss://c@a.dfs.core.windows.net",
+        "file:///warehouse"
+      })
+  void rejectsRegisteredCleanupWithoutContainingBoundary(String base) {
+    String location = base + "/table";
+    for (String boundary : new String[] {null, location, location + "/child", base + "/sibling"}) {
+      when(taskRepository.claim(LEASE_DURATION, INITIAL_DELAY))
+          .thenReturn(
+              Optional.of(
+                  new Claim(
+                      ManagedResourceType.REGISTERED_TABLE,
+                      RESOURCE_ID,
+                      location,
+                      LEASE_TOKEN,
+                      boundary)));
+      assertThat(worker.runOnce()).isTrue();
+    }
+    verifyNoInteractions(fileOperations);
+    verify(taskRepository, org.mockito.Mockito.times(4))
+        .reportFailure(eq(RESOURCE_ID), eq(LEASE_TOKEN), any());
+    verify(taskRepository, never()).finish(any(), any());
   }
 
   @Test
@@ -562,7 +630,16 @@ class StorageCleanupWorkerTest {
 
   private void setClaim(ManagedResourceType type, String location) {
     when(taskRepository.claim(LEASE_DURATION, INITIAL_DELAY))
-        .thenReturn(Optional.of(new Claim(type, RESOURCE_ID, location, LEASE_TOKEN)));
+        .thenReturn(
+            Optional.of(
+                new Claim(
+                    type,
+                    RESOURCE_ID,
+                    location,
+                    LEASE_TOKEN,
+                    type == ManagedResourceType.REGISTERED_TABLE
+                        ? location.substring(0, location.lastIndexOf('/'))
+                        : null)));
   }
 
   private void verifyFailure(String error) {

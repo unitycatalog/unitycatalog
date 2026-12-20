@@ -32,6 +32,7 @@ class ToolCallData:
         self.function_name = function_name
         self.arguments = arguments
         self.tool_use_id = tool_use_id
+        self._is_error: bool = False
 
     def to_dict(self) -> Dict[str, Any]:
         """
@@ -50,18 +51,26 @@ class ToolCallData:
         """
         Executes the Unity Catalog function using the provided client.
 
+        Records whether the execution failed so that a subsequent
+        :meth:`to_tool_result_message` call marks failed results with ``"is_error": True``.
+
         Args:
             client (BaseFunctionClient): The client to use for executing the function.
 
         Returns:
-            str: The result of the function execution.
+            str: The result of the function execution, or the JSON of the execution result,
+            including the error, if the function failed.
         """
+        self._is_error = False
         result = client.execute_function(
             self.function_name,
             self.arguments,
             enable_retriever_tracing=mlflow_tracing_enabled("anthropic"),
         )
-        return str(result.value)
+        if result.error is not None:
+            self._is_error = True
+            return result.to_json()
+        return result.to_text()
 
     def to_tool_result_message(self, result: str) -> Dict[str, Any]:
         """
@@ -71,9 +80,17 @@ class ToolCallData:
             result (str): The result of the tool execution.
 
         Returns:
-            Dict[str, Any]: A dictionary representing the tool result message.
+            Dict[str, Any]: A dictionary representing the tool result message, marked with
+            ``"is_error": True`` when the last ``execute`` call on this instance failed.
         """
-        return {"type": "tool_result", "tool_use_id": self.tool_use_id, "content": result}
+        message: Dict[str, Any] = {
+            "type": "tool_result",
+            "tool_use_id": self.tool_use_id,
+            "content": result,
+        }
+        if self._is_error:
+            message["is_error"] = True
+        return message
 
 
 def extract_tool_call_data(response: Message) -> List[ToolCallData]:
@@ -127,6 +144,8 @@ def generate_tool_call_messages(
 
     Returns:
         List[Dict[str, Any]]: A list of messages including tool execution results and conversation history.
+        The tool_result of a function that failed holds the JSON of its execution result, with the
+        error, and is marked with is_error.
     """
     client = validate_or_set_default_client(client)
 
@@ -146,9 +165,8 @@ def generate_tool_call_messages(
     tool_results = []
     if tool_calls_data:
         for tool_call_data in tool_calls_data:
-            result = tool_call_data.execute(client)
-
-            tool_results.append(tool_call_data.to_tool_result_message(result))
+            content = tool_call_data.execute(client)
+            tool_results.append(tool_call_data.to_tool_result_message(content))
 
     assistant_message_content = [block.to_dict() for block in response.content]
 

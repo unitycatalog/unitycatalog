@@ -1,7 +1,7 @@
 import json
 from typing import Any, Optional, Union
 
-from pydantic import BaseModel, ConfigDict, Field, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 
 from litellm.types.utils import ChatCompletionMessageToolCall, Choices, Message
 from unitycatalog.ai.core.client import BaseFunctionClient
@@ -9,6 +9,24 @@ from unitycatalog.ai.core.utils.client_utils import validate_or_set_default_clie
 from unitycatalog.ai.core.utils.function_processing_utils import (
     construct_original_function_name,
 )
+
+# The text fields of each OpenAI tool call type: a function call, or a custom tool call.
+_TOOL_CALL_FIELDS = {"function": ("name", "arguments"), "custom": ("name", "input")}
+
+
+def _is_tool_call(tool_call: Any) -> bool:
+    """Whether tool_call has the shape of an OpenAI function or custom tool call."""
+    if isinstance(tool_call, ChatCompletionMessageToolCall):
+        tool_call = tool_call.model_dump()
+    if not isinstance(tool_call, dict) or not isinstance(tool_call.get("id"), str):
+        return False
+    call_type = tool_call.get("type")
+    if not isinstance(call_type, str) or call_type not in _TOOL_CALL_FIELDS:
+        return False
+    body = tool_call.get(call_type)
+    return isinstance(body, dict) and all(
+        isinstance(body.get(field), str) for field in _TOOL_CALL_FIELDS[call_type]
+    )
 
 
 class ConversationMessage(BaseModel):
@@ -23,6 +41,20 @@ class ConversationMessage(BaseModel):
         description="The content of the message, e.g. original user question or an assistant response. "
         "It is None for an assistant message that only requests tool calls.",
     )
+
+    @model_validator(mode="before")
+    @classmethod
+    def _default_omitted_assistant_tool_call_content(cls, data: Any) -> Any:
+        if (
+            isinstance(data, dict)
+            and "content" not in data
+            and data.get("role") == "assistant"
+            and isinstance(data.get("tool_calls"), list)
+            and len(data["tool_calls"]) > 0
+            and all(_is_tool_call(tool_call) for tool_call in data["tool_calls"])
+        ):
+            return {**data, "content": None}
+        return data
 
     def to_dict(self) -> dict[str, Any]:
         return self.model_dump()
@@ -59,10 +91,11 @@ class ToolCallData:
             client (BaseFunctionClient): The client to use for executing the function.
 
         Returns:
-            str: The result of the function execution.
+            str: The result of the function execution, or the JSON of the execution result,
+            including the error, if the function failed.
         """
         result = client.execute_function(self.function_name, self.arguments)
-        return str(result.value)
+        return result.to_json() if result.error is not None else result.to_text()
 
     def to_tool_result_message(self, result: str) -> dict[str, Any]:
         """
@@ -146,6 +179,7 @@ def generate_tool_call_messages(
 
     Returns:
         A list of messages containing the assistant message and the function call results.
+        The result of a function that failed is the JSON of its execution result, with the error.
     """
     client = validate_or_set_default_client(client)
     if isinstance(conversation_history, dict):

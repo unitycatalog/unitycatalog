@@ -1,6 +1,21 @@
+import ast
 import asyncio
+import importlib
+import inspect
+import json
+import pkgutil
 
+import pytest
+
+import unitycatalog.client.delta.api as delta_api
+import unitycatalog.client.delta.models as delta_models
 from unitycatalog.client import ApiClient, CatalogsApi, Configuration
+from unitycatalog.client.delta.api import DeltaTablesApi
+from unitycatalog.client.delta.models.delta_commit import DeltaCommit
+from unitycatalog.client.delta.models.delta_create_table_request import DeltaCreateTableRequest
+from unitycatalog.client.delta.models.delta_load_table_response import DeltaLoadTableResponse
+from unitycatalog.client.delta.models.delta_update_table_request import DeltaUpdateTableRequest
+from unitycatalog.client.models.delta_commit import DeltaCommit as UcDeltaCommit
 
 
 def test_api_client_created_outside_event_loop_can_send_requests():
@@ -44,3 +59,281 @@ def test_api_client_with_retries_creates_and_closes_retry_client_lazily():
 
     asyncio.run(list_catalogs_then_close())
     assert rest_client.pool_manager.closed
+
+
+def test_api_client_created_outside_event_loop_can_send_delta_requests():
+    api_client = ApiClient(
+        Configuration(host="http://localhost:8080/api/2.1/unity-catalog")
+    )
+
+    async def load_numbers_column_names():
+        try:
+            response = await DeltaTablesApi(api_client).load_table("unity", "default", "numbers")
+            return {field.name for field in response.metadata.columns.fields}
+        finally:
+            await api_client.close()
+
+    assert asyncio.run(load_numbers_column_names()) == {"as_int", "as_double"}
+
+
+def test_api_client_deserializes_delta_responses_with_delta_models():
+    assert DeltaCommit is not UcDeltaCommit
+    commit = {
+        "version": 3,
+        "timestamp": 1700000000000,
+        "file-name": "00000000000000000003.uuid.json",
+        "file-size": 512,
+        "file-modification-timestamp": 1700000000001,
+    }
+    response = {
+        "metadata": {
+            "etag": "1",
+            "table-type": "MANAGED",
+            "table-uuid": "6a1e7ed8-0d43-4ae3-8a27-3e5e0a3fb6c1",
+            "location": "file:///tmp/numbers",
+            "created-time": 1700000000000,
+            "updated-time": 1700000000000,
+            "columns": {
+                "type": "struct",
+                "fields": [
+                    {
+                        "name": "id",
+                        "type": "long",
+                        "nullable": False,
+                        "metadata": {"comment": "c", "delta.columnMapping.id": 1},
+                    }
+                ],
+            },
+            "properties": {},
+        },
+        "commits": [commit],
+    }
+    api_client = ApiClient(
+        Configuration(host="http://localhost:8080/api/2.1/unity-catalog")
+    )
+
+    table = api_client.deserialize(json.dumps(response), "DeltaLoadTableResponse", "application/json")
+
+    assert isinstance(table, DeltaLoadTableResponse)
+    assert [type(c) for c in table.commits] == [DeltaCommit]
+    assert table.commits[0].to_dict() == commit
+    assert table.metadata.columns.fields[0].type.to_dict() == "long"
+    assert table.metadata.columns.fields[0].metadata.to_dict() == {
+        "comment": "c",
+        "delta.columnMapping.id": 1,
+    }
+    assert table.metadata.columns.to_dict() == response["metadata"]["columns"]
+
+
+def _delta_api_response_types():
+    for module_info in pkgutil.iter_modules(delta_api.__path__):
+        module = importlib.import_module(f"{delta_api.__name__}.{module_info.name}")
+        for node in ast.walk(ast.parse(inspect.getsource(module))):
+            if isinstance(node, ast.AnnAssign) and getattr(node.target, "id", None) == "_response_types_map":
+                yield from (value.value for value in node.value.values if value.value is not None)
+
+
+def test_every_delta_api_response_type_resolves_to_its_delta_model():
+    response_types = set(_delta_api_response_types())
+    assert "DeltaLoadTableResponse" in response_types
+    api_client = ApiClient(
+        Configuration(host="http://localhost:8080/api/2.1/unity-catalog")
+    )
+
+    resolved = {name: api_client._lookup_model(name) for name in response_types}
+
+    assert resolved == {name: getattr(delta_models, name) for name in response_types}
+
+
+def test_lookup_model_raises_for_an_unknown_name():
+    api_client = ApiClient(
+        Configuration(host="http://localhost:8080/api/2.1/unity-catalog")
+    )
+
+    with pytest.raises(AttributeError, match="no model named 'NoSuchModel'"):
+        api_client._lookup_model("NoSuchModel")
+
+
+STRUCT_COLUMNS = {
+    "type": "struct",
+    "fields": [
+        {
+            "name": "id",
+            "type": "long",
+            "nullable": False,
+            "metadata": {"comment": "c", "delta.columnMapping.id": 1},
+        },
+        {
+            "name": "price",
+            "type": "decimal(10,2)",
+            "nullable": True,
+            "metadata": {},
+        },
+        {
+            "name": "points",
+            "type": {
+                "type": "array",
+                "element-type": {
+                    "type": "struct",
+                    "fields": [
+                        {"name": "x", "type": "double", "nullable": True, "metadata": {"comment": "x"}},
+                    ],
+                },
+                "contains-null": True,
+            },
+            "nullable": True,
+            "metadata": {},
+        },
+        {
+            "name": "tags",
+            "type": {
+                "type": "map",
+                "key-type": "string",
+                "value-type": "string",
+                "value-contains-null": True,
+            },
+            "nullable": True,
+            "metadata": {},
+        },
+    ],
+}
+
+
+def test_api_client_serializes_delta_requests_with_struct_columns():
+    request = {
+        "name": "t",
+        "location": "s3://bucket/t",
+        "table-type": "MANAGED",
+        "columns": STRUCT_COLUMNS,
+        "protocol": {"min-reader-version": 3, "min-writer-version": 7},
+        "properties": {"delta.enableDeletionVectors": "true"},
+        "last-commit-timestamp-ms": 1,
+    }
+    api_client = ApiClient(
+        Configuration(host="http://localhost:8080/api/2.1/unity-catalog")
+    )
+
+    body = api_client.sanitize_for_serialization(DeltaCreateTableRequest.from_dict(request))
+
+    assert body == request
+
+
+ASSERT_TABLE_UUID = {"type": "assert-table-uuid", "uuid": "6a1e7ed8-0d43-4ae3-8a27-3e5e0a3fb6c1"}
+
+
+@pytest.mark.parametrize(
+    "requirement",
+    [ASSERT_TABLE_UUID, {"type": "assert-etag", "etag": "7"}],
+    ids=lambda requirement: requirement["type"],
+)
+def test_api_client_serializes_each_delta_update_requirement(requirement):
+    request = {
+        "requirements": [requirement],
+        "updates": [{"action": "set-table-comment", "comment": "c"}],
+    }
+    api_client = ApiClient(
+        Configuration(host="http://localhost:8080/api/2.1/unity-catalog")
+    )
+
+    body = api_client.sanitize_for_serialization(DeltaUpdateTableRequest.from_dict(request))
+
+    assert body == request
+
+
+@pytest.mark.parametrize(
+    "update",
+    [
+        {"action": "set-columns", "columns": STRUCT_COLUMNS},
+        {"action": "set-properties", "updates": {"delta.appendOnly": "true"}},
+        {"action": "remove-properties", "removals": ["delta.appendOnly"]},
+        {"action": "set-table-comment", "comment": "c"},
+        {
+            "action": "add-commit",
+            "commit": {
+                "version": 3,
+                "timestamp": 1700000000000,
+                "file-name": "00000000000000000003.uuid.json",
+                "file-size": 512,
+                "file-modification-timestamp": 1700000000001,
+            },
+            "uniform": {
+                "iceberg": {
+                    "metadata-location": "s3://bucket/t/metadata/v1.metadata.json",
+                    "converted-delta-version": 3,
+                    "converted-delta-timestamp": 1700000000000,
+                }
+            },
+        },
+        {"action": "set-latest-backfilled-version", "latest-published-version": 2},
+        {
+            "action": "set-protocol",
+            "protocol": {
+                "min-reader-version": 3,
+                "min-writer-version": 7,
+                "reader-features": ["columnMapping"],
+                "writer-features": ["columnMapping"],
+            },
+        },
+        {
+            "action": "set-domain-metadata",
+            "updates": {
+                "delta.clustering": {"clusteringColumns": [["id"]]},
+                "delta.rowTracking": {"rowIdHighWaterMark": 10},
+            },
+        },
+        {"action": "remove-domain-metadata", "domains": ["delta.clustering"]},
+        {"action": "set-partition-columns", "partition-columns": ["id"]},
+        {"action": "update-metadata-snapshot-version", "last-commit-version": 3, "last-commit-timestamp-ms": 1},
+        # Falsy values must be sent, not dropped.
+        pytest.param({"action": "set-properties", "updates": {}}, id="set-properties-empty"),
+        pytest.param({"action": "remove-properties", "removals": []}, id="remove-properties-empty"),
+        pytest.param({"action": "set-table-comment", "comment": ""}, id="set-table-comment-empty"),
+        pytest.param(
+            {"action": "set-latest-backfilled-version", "latest-published-version": 0},
+            id="set-latest-backfilled-version-zero",
+        ),
+        pytest.param(
+            {"action": "update-metadata-snapshot-version", "last-commit-version": 0, "last-commit-timestamp-ms": 0},
+            id="update-metadata-snapshot-version-zero",
+        ),
+        # An unset Optional field is left out, not sent as null.
+        pytest.param(
+            {
+                "action": "add-commit",
+                "commit": {
+                    "version": 0,
+                    "timestamp": 1700000000000,
+                    "file-name": "00000000000000000000.uuid.json",
+                    "file-size": 512,
+                    "file-modification-timestamp": 1700000000001,
+                },
+            },
+            id="add-commit-without-uniform",
+        ),
+    ],
+    ids=lambda update: update["action"],
+)
+def test_api_client_serializes_each_delta_update_action(update):
+    request = {"requirements": [ASSERT_TABLE_UUID], "updates": [update]}
+    api_client = ApiClient(
+        Configuration(host="http://localhost:8080/api/2.1/unity-catalog")
+    )
+
+    body = api_client.sanitize_for_serialization(DeltaUpdateTableRequest.from_dict(request))
+
+    assert body == request
+
+
+@pytest.mark.parametrize(
+    "columns",
+    [
+        pytest.param("long", id="primitive"),
+        pytest.param({"type": "array", "element-type": "long", "contains-null": True}, id="array"),
+        pytest.param({"type": "struct"}, id="struct-without-fields"),
+    ],
+)
+def test_delta_update_table_request_rejects_a_malformed_set_columns_update(columns):
+    request = {"requirements": [ASSERT_TABLE_UUID], "updates": [{"action": "set-columns", "columns": columns}]}
+
+    with pytest.raises(ValueError, match="Expected a struct type with 'fields'"):
+        DeltaUpdateTableRequest.from_dict(request)

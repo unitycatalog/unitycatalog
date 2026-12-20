@@ -5,7 +5,7 @@ import time
 from dataclasses import dataclass
 from decimal import Decimal
 from io import StringIO
-from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Union
+from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Set, Union
 
 from typing_extensions import override
 
@@ -35,12 +35,15 @@ from unitycatalog.ai.core.utils.function_processing_utils import (
     extract_function_name,
     get_function_credentials,
     get_function_secrets,
+    is_literal_default,
+    is_null_default,
     process_function_parameter_defaults,
 )
 from unitycatalog.ai.core.utils.retry_utils import retry_on_session_expiration
 from unitycatalog.ai.core.utils.type_utils import (
     column_type_to_python_type,
     convert_timedelta_to_interval_str,
+    encode_nested_bytes,
     is_time_type,
     is_value_of_column_type,
 )
@@ -628,7 +631,7 @@ class DatabricksFunctionClient(BaseFunctionClient):
     @override
     def _validate_param_type(self, value: Any, param_info: "FunctionParameterInfo") -> None:
         value_python_type = column_type_to_python_type(param_info.type_name.value)
-        if value is None and param_info.parameter_default == "NULL":
+        if value is None and is_null_default(param_info.parameter_default):
             return
         if value_python_type is Variant:
             Variant.validate(value)
@@ -794,8 +797,6 @@ class DatabricksFunctionClient(BaseFunctionClient):
         _logger.info("Using databricks connect to execute functions with serverless compute.")
         self.set_spark_session()
 
-        parameters = process_function_parameter_defaults(function_info, parameters)
-
         sql_command = get_execute_function_sql_command(function_info, parameters)
         try:
             result = self.spark.sql(sqlQuery=sql_command.sql_query, args=sql_command.args or None)
@@ -836,7 +837,7 @@ class DatabricksFunctionClient(BaseFunctionClient):
             )
         _logger.info("Using local sandbox to execute functions.")
 
-        parameters = process_function_parameter_defaults(function_info, parameters)
+        parameters = _fill_literal_parameter_defaults(function_info, parameters)
         python_def = get_callable_definition(function_info)
         succeeded, result = run_in_sandbox_subprocess(python_def, parameters)
         if not succeeded:
@@ -919,6 +920,27 @@ class DatabricksFunctionClient(BaseFunctionClient):
         )
 
 
+def _fill_literal_parameter_defaults(
+    function_info: "FunctionInfo", parameters: Dict[str, Any]
+) -> Dict[str, Any]:
+    """
+    Fills omitted parameters with their literal defaults for local execution, which runs only
+    the Python body and cannot evaluate a SQL expression default such as current_date().
+    """
+    arguments = process_function_parameter_defaults(function_info, parameters)
+    for param in (function_info.input_params and function_info.input_params.parameters) or []:
+        if param.name in parameters or param.parameter_default is None:
+            continue
+        default = param.parameter_default.strip()
+        if not is_literal_default(default, arguments[param.name]):
+            raise ValueError(
+                f"Parameter '{param.name}' of function {function_info.full_name} was omitted and "
+                f"its default `{default}` is not a literal value, so local execution cannot "
+                f"evaluate it. Pass a value for '{param.name}' or use 'serverless' execution mode."
+            )
+    return arguments
+
+
 def is_scalar(function: "FunctionInfo") -> bool:
     from databricks.sdk.service.catalog import ColumnTypeName
 
@@ -968,7 +990,7 @@ def get_execute_function_sql_command(
                     ColumnTypeName.MAP,
                     ColumnTypeName.STRUCT,
                 ):
-                    json_value_str = json.dumps(param_value)
+                    json_value_str = json.dumps(encode_nested_bytes(param_value))
                     arg_clause += f"from_json('{json_value_str}', '{param_info.type_text}')"
                 elif param_info.type_name == ColumnTypeName.VARIANT:
                     json_value_str = json.dumps(param_value)
@@ -990,11 +1012,15 @@ def get_execute_function_sql_command(
                         else param_value
                     )
                     arg_clause += interval_str
+                elif param_info.type_name == ColumnTypeName.DECIMAL and isinstance(
+                    param_value, Decimal
+                ):
+                    # Bind the exact digits as text. A bound Decimal gets a literal type inferred
+                    # from its digits, which can exceed precision 38 before the cast to the
+                    # parameter's type.
+                    arg_clause += f"CAST(:{param_info.name} AS {param_info.type_text})"
+                    params_dict[param_info.name] = format(param_value, "f")
                 else:
-                    if param_info.type_name == ColumnTypeName.DECIMAL and isinstance(
-                        param_value, Decimal
-                    ):
-                        param_value = float(param_value)
                     arg_clause += f":{param_info.name}"
                     params_dict[param_info.name] = param_value
                 args.append(arg_clause)
@@ -1009,6 +1035,19 @@ class ParameterizedStatement:
     parameters: List["StatementParameterListItem"]
 
 
+def _unused_param_name(name: str, taken: Set[str]) -> str:
+    """
+    Returns `name` if it is not in `taken`, otherwise the first of `name_1`, `name_2`, ...
+    that is not. Adds the returned name to `taken`.
+    """
+    candidate, n = name, 0
+    while candidate in taken:
+        n += 1
+        candidate = f"{name}_{n}"
+    taken.add(candidate)
+    return candidate
+
+
 def get_execute_function_sql_stmt(
     function: "FunctionInfo", parameters: Dict[str, Any]
 ) -> ParameterizedStatement:
@@ -1017,18 +1056,23 @@ def get_execute_function_sql_stmt(
 
     parts: List[str] = []
     output_params: List[StatementParameterListItem] = []
+    param_infos = (function.input_params and function.input_params.parameters) or []
+    # Reserve every declared name, even one the caller omits, so generated names do not
+    # depend on which arguments a call passes.
+    taken_names = {p.name for p in param_infos}
     if is_scalar(function):
-        parts.append("SELECT IDENTIFIER(:function_name)(")
+        function_name_marker = _unused_param_name("function_name", taken_names)
+        parts.append(f"SELECT IDENTIFIER(:{function_name_marker})(")
         output_params.append(
-            StatementParameterListItem(name="function_name", value=function.full_name)
+            StatementParameterListItem(name=function_name_marker, value=function.full_name)
         )
     else:
         parts.append(f"SELECT * FROM {function.full_name}(")
 
-    if parameters and function.input_params and function.input_params.parameters:
+    if parameters and param_infos:
         args: List[str] = []
         use_named_args = False
-        for param_info in function.input_params.parameters:
+        for param_info in param_infos:
             if param_info.name not in parameters:
                 use_named_args = True
             else:
@@ -1041,15 +1085,14 @@ def get_execute_function_sql_stmt(
                     ColumnTypeName.MAP,
                     ColumnTypeName.STRUCT,
                 ):
-                    json_value_str = json.dumps(param_value)
-                    arg_clause += f"from_json(:{param_info.name}, :{param_info.name}_type)"
+                    json_value_str = json.dumps(encode_nested_bytes(param_value))
+                    type_marker = _unused_param_name(f"{param_info.name}_type", taken_names)
+                    arg_clause += f"from_json(:{param_info.name}, :{type_marker})"
                     output_params.append(
                         StatementParameterListItem(name=param_info.name, value=json_value_str)
                     )
                     output_params.append(
-                        StatementParameterListItem(
-                            name=f"{param_info.name}_type", value=param_info.type_text
-                        )
+                        StatementParameterListItem(name=type_marker, value=param_info.type_text)
                     )
                 elif param_info.type_name == ColumnTypeName.BINARY:
                     if isinstance(param_value, bytes):
@@ -1083,7 +1126,7 @@ def get_execute_function_sql_stmt(
                     if param_info.type_name == ColumnTypeName.DECIMAL and isinstance(
                         param_value, Decimal
                     ):
-                        param_value = float(param_value)
+                        param_value = format(param_value, "f")
                     arg_clause += f":{param_info.name}"
                     output_params.append(
                         StatementParameterListItem(

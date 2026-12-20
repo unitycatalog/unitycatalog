@@ -1,0 +1,1 @@
+-- H2 stores uc_columns.type_text as clob, which this step leaves as it is.

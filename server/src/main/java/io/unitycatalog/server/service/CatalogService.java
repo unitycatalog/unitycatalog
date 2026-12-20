@@ -1,5 +1,6 @@
 package io.unitycatalog.server.service;
 
+import static io.unitycatalog.server.auth.annotation.ResponseAuthorizeFilter.Mode.SINGLE;
 import static io.unitycatalog.server.model.SecurableType.CATALOG;
 import static io.unitycatalog.server.model.SecurableType.EXTERNAL_LOCATION;
 import static io.unitycatalog.server.model.SecurableType.METASTORE;
@@ -99,7 +100,7 @@ public class CatalogService extends AuthorizedService implements UnityCatalogRes
 
   @Get("/{name}")
   @AuthorizeExpression(AuthorizeExpressions.GET_CATALOG)
-  @ResponseAuthorizeFilter(isList = false, browse = AuthorizeExpressions.BROWSE_CATALOG)
+  @ResponseAuthorizeFilter(mode = SINGLE, browse = AuthorizeExpressions.BROWSE_CATALOG)
   @AuthorizeResourceKey(METASTORE)
   public HttpResponse getCatalog(
       @Param("name") @AuthorizeResourceKey(CATALOG) String name,
@@ -114,15 +115,27 @@ public class CatalogService extends AuthorizedService implements UnityCatalogRes
   @Patch("/{name}")
   @AuthorizeExpression(
       """
-      #authorizeAny(#principal, #catalog, OWNER, MANAGE) &&
-      (#new_name == null || #authorize(#principal, #catalog, OWNER) ||
-        #authorizeAny(#principal, #metastore, OWNER, CREATE_CATALOG))
-      """)
+      (#authorizeAny(#principal, #catalog, OWNER, MANAGE) || (
+      """
+          + AuthorizeExpressions.UPDATE_OWNER
+          + """
+          )) &&
+          (#new_name == null || #authorize(#principal, #catalog, OWNER) ||
+            #authorizeAny(#principal, #metastore, OWNER, CREATE_CATALOG))
+          """)
   @AuthorizeResourceKey(METASTORE)
   public HttpResponse updateCatalog(
       @Param("name") @AuthorizeResourceKey(CATALOG) String name,
-      @AuthorizeKey(key = "new_name") UpdateCatalog updateCatalog) {
-    return HttpResponse.ofJson(catalogRepository.updateCatalog(name, updateCatalog));
+      @AuthorizeKey(key = "owner")
+          @AuthorizeKey(key = "new_name")
+          @AuthorizeKey(key = "comment")
+          @AuthorizeKey(key = "properties")
+          UpdateCatalog updateCatalog) {
+    CatalogInfo result =
+        updateWithOwnerReload(
+            updateCatalog.getOwner(),
+            beforeCommit -> catalogRepository.updateCatalog(name, updateCatalog, beforeCommit));
+    return HttpResponse.ofJson(result);
   }
 
   @Delete("/{name}")

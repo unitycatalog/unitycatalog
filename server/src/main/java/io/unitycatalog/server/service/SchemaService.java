@@ -1,5 +1,6 @@
 package io.unitycatalog.server.service;
 
+import static io.unitycatalog.server.auth.annotation.ResponseAuthorizeFilter.Mode.SINGLE;
 import static io.unitycatalog.server.model.SecurableType.CATALOG;
 import static io.unitycatalog.server.model.SecurableType.EXTERNAL_LOCATION;
 import static io.unitycatalog.server.model.SecurableType.METASTORE;
@@ -103,7 +104,7 @@ public class SchemaService extends AuthorizedService implements UnityCatalogRest
 
   @Get("/{full_name}")
   @AuthorizeExpression(AuthorizeExpressions.GET_SCHEMA)
-  @ResponseAuthorizeFilter(isList = false, browse = AuthorizeExpressions.BROWSE_CATALOG)
+  @ResponseAuthorizeFilter(mode = SINGLE, browse = AuthorizeExpressions.BROWSE_CATALOG)
   @AuthorizeResourceKey(METASTORE)
   public HttpResponse getSchema(
       @Param("full_name") @AuthorizeResourceKey(SCHEMA) String fullName,
@@ -119,8 +120,10 @@ public class SchemaService extends AuthorizedService implements UnityCatalogRest
   @AuthorizeExpression(
       "("
           + AuthorizeExpressions.UPDATE_SCHEMA
+          + " || ("
+          + AuthorizeExpressions.UPDATE_OWNER
           + """
-          ) &&
+          )) &&
           (#new_name == null ||
             (#authorize(#principal, #catalog, USE_CATALOG) &&
               #authorize(#principal, #schema, OWNER)) || (
@@ -130,8 +133,16 @@ public class SchemaService extends AuthorizedService implements UnityCatalogRest
   @AuthorizeResourceKey(METASTORE)
   public HttpResponse updateSchema(
       @Param("full_name") @AuthorizeResourceKey(SCHEMA) String fullName,
-      @AuthorizeKey(key = "new_name") UpdateSchema updateSchema) {
-    return HttpResponse.ofJson(schemaRepository.updateSchema(fullName, updateSchema));
+      @AuthorizeKey(key = "owner")
+          @AuthorizeKey(key = "new_name")
+          @AuthorizeKey(key = "comment")
+          @AuthorizeKey(key = "properties")
+          UpdateSchema updateSchema) {
+    SchemaInfo result =
+        updateWithOwnerReload(
+            updateSchema.getOwner(),
+            beforeCommit -> schemaRepository.updateSchema(fullName, updateSchema, beforeCommit));
+    return HttpResponse.ofJson(result);
   }
 
   @Delete("/{full_name}")

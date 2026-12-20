@@ -11,11 +11,14 @@ import java.io.IOException;
 import java.lang.reflect.Method;
 import java.net.URI;
 import java.nio.file.Files;
+import java.security.PrivilegedExceptionAction;
 import java.time.Duration;
 import java.util.List;
 import java.util.Map;
 import java.util.Queue;
 import java.util.concurrent.ConcurrentLinkedQueue;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.CyclicBarrier;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
@@ -24,6 +27,7 @@ import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.BooleanSupplier;
 import java.util.stream.Collectors;
 import java.util.stream.IntStream;
 import org.apache.hadoop.conf.Configuration;
@@ -31,6 +35,7 @@ import org.apache.hadoop.fs.FileStatus;
 import org.apache.hadoop.fs.FileSystem;
 import org.apache.hadoop.fs.Path;
 import org.apache.hadoop.fs.RawLocalFileSystem;
+import org.apache.hadoop.security.UserGroupInformation;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
@@ -45,7 +50,10 @@ import org.junit.jupiter.api.io.TempDir;
 class CredScopedFileSystemCacheTest {
 
   private static final Path PATH = new Path("file:///tmp/any");
+  private static final URI ROOT = URI.create("file:///tmp");
   private static final Duration GC_TIMEOUT = Duration.ofSeconds(10);
+  private static final Duration CLOSE_TIMEOUT = Duration.ofSeconds(20);
+  private static final int CLOSE_RACE_ITERATIONS = 200;
   private static final Duration STRESS_TIMEOUT = Duration.ofSeconds(20);
   private static final int STRESS_WORKERS = 4;
   private static final int STRESS_ITERATIONS = 200;
@@ -98,6 +106,38 @@ class CredScopedFileSystemCacheTest {
     CredScopedFileSystem fs2 = init(uri, conf);
 
     assertThat(fs1.getRawFileSystem()).isSameAs(fs2.getRawFileSystem());
+  }
+
+  private static FileSystem delegateAs(UserGroupInformation user, URI uri, Configuration conf)
+      throws Exception {
+    return user.doAs((PrivilegedExceptionAction<CredScopedFileSystem>) () -> init(uri, conf))
+        .getRawFileSystem();
+  }
+
+  @Test
+  void keylessVendIsSharedPerHadoopUser() throws Exception {
+    // Unity Catalog vended only the bucket's endpoint, so the engine signs with its own S3 keys,
+    // which may differ per Hadoop user: each user shares a delegate only with itself, and two
+    // users of one name, which may hold different credentials, do not share.
+    URI uri = new URI("s3a://bucket/table");
+    Configuration conf = tableConf("tid-per-user", "READ");
+    conf.set("fs.s3a.impl.original", CloseTrackingFileSystem.class.getName());
+    conf.set("fs.s3a.bucket.bucket.endpoint", "http://storage:9000");
+    conf.set(UCHadoopConfConstants.UC_VENDED_S3_ENDPOINT_PREFIX + "bucket", "http://storage:9000");
+    conf.set(UCHadoopConfConstants.UC_VENDED_S3_KEYS_PREFIX + "bucket", "false");
+
+    UserGroupInformation alice = UserGroupInformation.createRemoteUser("alice");
+    FileSystem aliceDelegate = delegateAs(alice, uri, conf);
+    assertThat(delegateAs(alice, uri, conf)).isSameAs(aliceDelegate);
+    assertThat(delegateAs(UserGroupInformation.createRemoteUser("alice"), uri, conf))
+        .isNotSameAs(aliceDelegate);
+    assertThat(delegateAs(UserGroupInformation.createRemoteUser("bob"), uri, conf))
+        .isNotSameAs(aliceDelegate);
+
+    // Vended keys sign every user's requests alike, so the delegate is shared.
+    conf.set(UCHadoopConfConstants.UC_VENDED_S3_KEYS_PREFIX + "bucket", "true");
+    assertThat(delegateAs(alice, uri, conf))
+        .isSameAs(delegateAs(UserGroupInformation.createRemoteUser("bob"), uri, conf));
   }
 
   @Test
@@ -448,10 +488,172 @@ class CredScopedFileSystemCacheTest {
     assertThat(delegate.closed).isTrue();
   }
 
+  @Test
+  void closingTheLastWrapperOfAnEvictedDelegateClosesItOutsideTheMonitor() throws Exception {
+    CredScopedFileSystem wrapper = init(ROOT, hookedConf("tid-release"));
+    HookedFileSystem delegate = recordMonitorOnClose(wrapper);
+
+    CredScopedFileSystem.clearCacheForTesting();
+    wrapper.close();
+
+    assertClosedOnceOutsideTheMonitor(delegate);
+  }
+
+  @Test
+  void evictingAnUnusedDelegateClosesItOutsideTheMonitor() throws Exception {
+    CredScopedFileSystem wrapper = init(ROOT, hookedConf("tid-evict"));
+    HookedFileSystem delegate = recordMonitorOnClose(wrapper);
+
+    wrapper.close();
+    CredScopedFileSystem.clearCacheForTesting();
+
+    assertClosedOnceOutsideTheMonitor(delegate);
+  }
+
+  @Test
+  void concurrentReleaseAndEvictionCloseTheDelegateOnceOutsideTheMonitor() throws Exception {
+    CyclicBarrier start = new CyclicBarrier(2);
+    ExecutorService evictor = Executors.newSingleThreadExecutor();
+    try {
+      for (int i = 0; i < CLOSE_RACE_ITERATIONS; i++) {
+        CredScopedFileSystem wrapper = init(ROOT, hookedConf("tid-race"));
+        HookedFileSystem delegate = recordMonitorOnClose(wrapper);
+        Future<?> eviction =
+            evictor.submit(
+                () -> {
+                  start.await(CLOSE_TIMEOUT.toSeconds(), TimeUnit.SECONDS);
+                  CredScopedFileSystem.clearCacheForTesting();
+                  return null;
+                });
+
+        start.await(CLOSE_TIMEOUT.toSeconds(), TimeUnit.SECONDS);
+        wrapper.close();
+        eviction.get(CLOSE_TIMEOUT.toSeconds(), TimeUnit.SECONDS);
+
+        assertClosedOnceOutsideTheMonitor(delegate);
+      }
+    } finally {
+      evictor.shutdownNow();
+    }
+  }
+
+  @Test
+  void slowCloseOfOneCollectedWrapperDoesNotStallTheCleanupOfAnother() throws Exception {
+    AtomicReference<CredScopedFileSystem> slowWrapper =
+        new AtomicReference<>(init(ROOT, hookedConf("tid-slow")));
+    AtomicReference<CredScopedFileSystem> otherWrapper =
+        new AtomicReference<>(init(ROOT, hookedConf("tid-other")));
+    HookedFileSystem slow = (HookedFileSystem) slowWrapper.get().getRawFileSystem();
+    HookedFileSystem other = (HookedFileSystem) otherWrapper.get().getRawFileSystem();
+    CountDownLatch slowCloseStarted = new CountDownLatch(1);
+    CountDownLatch finishSlowClose = new CountDownLatch(1);
+    slow.onClose =
+        () -> {
+          slowCloseStarted.countDown();
+          awaitLatch(finishSlowClose);
+        };
+    CredScopedFileSystem.clearCacheForTesting();
+    try {
+      slowWrapper.set(null);
+      collectGarbageUntil(() -> slowCloseStarted.getCount() == 0);
+      assertThat(slowCloseStarted.getCount()).as("slow close not yet started").isZero();
+
+      otherWrapper.set(null);
+      collectGarbageUntil(() -> other.closed);
+
+      assertThat(other.closed).as("other delegate closed during the slow close").isTrue();
+      assertThat(slow.closed).as("slow close finished early").isFalse();
+    } finally {
+      finishSlowClose.countDown();
+    }
+    collectGarbageUntil(() -> slow.closed);
+    assertThat(slow.closeCount.get()).isEqualTo(1);
+    assertThat(other.closeCount.get()).isEqualTo(1);
+  }
+
+  @Test
+  void failingCloseOfOneCollectedWrapperDoesNotEscapeOrStallAnother() throws Exception {
+    AtomicReference<Throwable> uncaught = new AtomicReference<>();
+    Thread.UncaughtExceptionHandler previousHandler = Thread.getDefaultUncaughtExceptionHandler();
+    Thread.setDefaultUncaughtExceptionHandler(
+        (thread, throwable) -> {
+          if (thread.getName().startsWith("uc-cred-scoped-fs-closer-")) {
+            uncaught.compareAndSet(null, throwable);
+          } else if (previousHandler != null) {
+            previousHandler.uncaughtException(thread, throwable);
+          }
+        });
+    try {
+      AtomicReference<CredScopedFileSystem> failingWrapper =
+          new AtomicReference<>(init(ROOT, hookedConf("tid-gc-throw")));
+      AtomicReference<CredScopedFileSystem> otherWrapper =
+          new AtomicReference<>(init(ROOT, hookedConf("tid-gc-after-throw")));
+      HookedFileSystem failing = (HookedFileSystem) failingWrapper.get().getRawFileSystem();
+      HookedFileSystem other = (HookedFileSystem) otherWrapper.get().getRawFileSystem();
+      CountDownLatch failingCloseStarted = new CountDownLatch(1);
+      LinkageError simulatedError = new LinkageError("simulated close linkage error");
+      failing.onClose =
+          () -> {
+            failingCloseStarted.countDown();
+            throw simulatedError;
+          };
+      CredScopedFileSystem.clearCacheForTesting();
+
+      failingWrapper.set(null);
+      collectGarbageUntil(() -> failingCloseStarted.getCount() == 0);
+      assertThat(failingCloseStarted.getCount()).as("failing close did not start").isZero();
+
+      otherWrapper.set(null);
+      collectGarbageUntil(() -> other.closed);
+
+      assertThat(other.closed).as("second delegate closed after closer task threw").isTrue();
+      assertThat(other.closeCount.get()).isEqualTo(1);
+      assertThat(uncaught.get()).isNull();
+    } finally {
+      Thread.setDefaultUncaughtExceptionHandler(previousHandler);
+    }
+  }
+
   private static int hadoopCacheSize() throws Exception {
     Method cacheSize = FileSystem.class.getDeclaredMethod("cacheSize");
     cacheSize.setAccessible(true);
     return (int) cacheSize.invoke(null);
+  }
+
+  private static Configuration hookedConf(String tableId) {
+    Configuration conf = trackedConf(tableId);
+    conf.set("fs.file.impl", HookedFileSystem.class.getName());
+    return conf;
+  }
+
+  /** Records whether the only cached entry's monitor is held while its delegate closes. */
+  private static HookedFileSystem recordMonitorOnClose(CredScopedFileSystem wrapper) {
+    assertThat(CredScopedFileSystem.CACHE.values()).hasSize(1);
+    Object shared = CredScopedFileSystem.CACHE.values().get(0);
+    HookedFileSystem delegate = (HookedFileSystem) wrapper.getRawFileSystem();
+    delegate.onClose = () -> delegate.closedUnderMonitor = Thread.holdsLock(shared);
+    return delegate;
+  }
+
+  private static void assertClosedOnceOutsideTheMonitor(HookedFileSystem delegate) {
+    assertThat(delegate.closeCount.get()).isEqualTo(1);
+    assertThat(delegate.closedUnderMonitor).as("monitor held during the close").isFalse();
+  }
+
+  private static void collectGarbageUntil(BooleanSupplier condition) throws Exception {
+    long deadline = System.nanoTime() + CLOSE_TIMEOUT.toNanos();
+    while (!condition.getAsBoolean() && System.nanoTime() < deadline) {
+      System.gc();
+      Thread.sleep(50);
+    }
+  }
+
+  private static void awaitLatch(CountDownLatch latch) {
+    try {
+      latch.await();
+    } catch (InterruptedException e) {
+      Thread.currentThread().interrupt();
+    }
   }
 
   private static Configuration trackedConf(String tableId) {
@@ -485,6 +687,18 @@ class CredScopedFileSystemCacheTest {
     public void close() throws IOException {
       closeCount.incrementAndGet();
       closed = true;
+      super.close();
+    }
+  }
+
+  /** A delegate that runs a test's hook at the start of its close. */
+  public static class HookedFileSystem extends CloseTrackingFileSystem {
+    volatile Runnable onClose = () -> {};
+    volatile boolean closedUnderMonitor;
+
+    @Override
+    public void close() throws IOException {
+      onClose.run();
       super.close();
     }
   }

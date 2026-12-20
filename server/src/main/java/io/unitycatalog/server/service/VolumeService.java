@@ -1,5 +1,6 @@
 package io.unitycatalog.server.service;
 
+import static io.unitycatalog.server.auth.annotation.ResponseAuthorizeFilter.Mode.SINGLE;
 import static io.unitycatalog.server.model.SecurableType.CATALOG;
 import static io.unitycatalog.server.model.SecurableType.EXTERNAL_LOCATION;
 import static io.unitycatalog.server.model.SecurableType.METASTORE;
@@ -140,7 +141,7 @@ public class VolumeService extends AuthorizedService implements UnityCatalogRest
 
   @Get("/{full_name}")
   @AuthorizeExpression(LIST_AND_GET_AUTH_EXPRESSION)
-  @ResponseAuthorizeFilter(isList = false, browse = AuthorizeExpressions.BROWSE_CATALOG)
+  @ResponseAuthorizeFilter(mode = SINGLE, browse = AuthorizeExpressions.BROWSE_CATALOG)
   @AuthorizeResourceKey(METASTORE)
   public HttpResponse getVolume(
       @Param("full_name") @AuthorizeResourceKey(VOLUME) String fullName,
@@ -156,8 +157,10 @@ public class VolumeService extends AuthorizedService implements UnityCatalogRest
   @AuthorizeExpression(
       "("
           + AuthorizeExpressions.UPDATE_VOLUME
+          + " || ("
+          + AuthorizeExpressions.UPDATE_OWNER
           + """
-          ) &&
+          )) &&
           (#new_name == null ||
             (#authorizeAny(#principal, #catalog, OWNER, USE_CATALOG) &&
               #authorizeAny(#principal, #schema, OWNER, USE_SCHEMA) &&
@@ -173,8 +176,14 @@ public class VolumeService extends AuthorizedService implements UnityCatalogRest
   @AuthorizeResourceKey(METASTORE)
   public HttpResponse updateVolume(
       @Param("full_name") @AuthorizeResourceKey(VOLUME) String fullName,
-      @AuthorizeKey(key = "new_name") UpdateVolumeRequestContent updateVolumeRequest) {
-    return HttpResponse.ofJson(volumeRepository.updateVolume(fullName, updateVolumeRequest));
+      @AuthorizeKey(key = "new_name") @AuthorizeKey(key = "owner") @AuthorizeKey(key = "comment")
+          UpdateVolumeRequestContent updateVolumeRequest) {
+    VolumeInfo result =
+        updateWithOwnerReload(
+            updateVolumeRequest.getOwner(),
+            beforeCommit ->
+                volumeRepository.updateVolume(fullName, updateVolumeRequest, beforeCommit));
+    return HttpResponse.ofJson(result);
   }
 
   @Delete("/{full_name}")

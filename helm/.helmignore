@@ -22,8 +22,9 @@
 .idea/
 *.tmproj
 .vscode/
-# Maintainer scripts
-*.sh
+# Maintainer scripts. List each new script at the chart root here, or the packaged chart includes it.
+/generate-docs.sh
+/package-chart.sh
 
 # Maintainer docs
 RELEASING.md

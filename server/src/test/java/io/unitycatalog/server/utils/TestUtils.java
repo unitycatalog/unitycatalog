@@ -14,6 +14,7 @@ import io.unitycatalog.client.ApiException;
 import io.unitycatalog.client.auth.TokenProvider;
 import io.unitycatalog.client.delta.DeltaApiException;
 import io.unitycatalog.client.delta.model.DeltaErrorType;
+import io.unitycatalog.client.model.TableInfo;
 import io.unitycatalog.client.retry.JitterDelayRetryPolicy;
 import io.unitycatalog.server.base.ServerConfig;
 import io.unitycatalog.server.exception.ErrorCode;
@@ -24,11 +25,15 @@ import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
+import java.security.KeyPairGenerator;
+import java.security.NoSuchAlgorithmException;
 import java.time.Clock;
+import java.time.Duration;
 import java.time.Instant;
 import java.time.InstantSource;
 import java.time.ZoneOffset;
 import java.util.Arrays;
+import java.util.Base64;
 import java.util.Collection;
 import java.util.HashMap;
 import java.util.List;
@@ -36,12 +41,35 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.concurrent.Flow;
 import java.util.function.Supplier;
+import org.apache.iceberg.Snapshot;
+import org.apache.iceberg.SnapshotParser;
 import org.apache.iceberg.rest.responses.ErrorResponse;
 import org.apache.iceberg.rest.responses.ErrorResponseParser;
 import org.junit.jupiter.api.function.Executable;
 
 public class TestUtils {
+  /**
+   * A new PEM-encoded PKCS#8 RSA private key, generated at runtime: a committed key, even a test
+   * one, trips secret scanners.
+   */
+  public static String generatePkcs8PrivateKeyPem() {
+    try {
+      KeyPairGenerator generator = KeyPairGenerator.getInstance("RSA");
+      generator.initialize(2048);
+      String body =
+          Base64.getMimeEncoder(64, "\n".getBytes(StandardCharsets.US_ASCII))
+              .encodeToString(generator.generateKeyPair().getPrivate().getEncoded());
+      String label = "PRIVATE" + " KEY";
+      return "-----BEGIN " + label + "-----\n" + body + "\n-----END " + label + "-----\n";
+    } catch (NoSuchAlgorithmException e) {
+      throw new IllegalStateException(e);
+    }
+  }
+
   public static final String CATALOG_NAME = "uc_testcatalog";
+  // A fixed 256-bit key, base64-encoded, for server.credential-encryption-key.
+  public static final String CREDENTIAL_ENCRYPTION_KEY =
+      "MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY=";
   public static final String SCHEMA_NAME = "uc_testschema";
   public static final String CATALOG_NAME2 = "uc_testcatalog2";
   public static final String SCHEMA_NAME2 = "uc_testschema2";
@@ -64,6 +92,10 @@ public class TestUtils {
       CATALOG_NAME + "." + SCHEMA_NAME + "." + MODEL_NEW_NAME;
   public static final String COMMENT = "test comment";
   public static final String COMMENT2 = "test comment 2";
+  // Longer than the 255 characters of a default string column
+  public static final String LONG_COMMENT = "c".repeat(300);
+  // 65536 characters of two UTF-8 bytes each, more than the 65535 bytes of a MySQL text column
+  public static final String MULTI_BYTE_LONG_COMMENT = String.valueOf((char) 0xE9).repeat(65536);
   public static final String CATALOG_NEW_NAME = "uc_newtestcatalog";
   public static final String CATALOG_NEW_COMMENT = "new test comment";
   public static final String MODEL_NEW_COMMENT = "new test model comment";
@@ -101,6 +133,17 @@ public class TestUtils {
         .tokenProvider(TokenProvider.create(Map.of("type", "static", "token", token)))
         .retryPolicy(JitterDelayRetryPolicy.builder().maxAttempts(1).build())
         .build();
+  }
+
+  /**
+   * Asserts that a replaced table or view kept the identity of the original: ID, owner, and
+   * creation metadata.
+   */
+  public static void assertSameIdentity(TableInfo before, TableInfo after) {
+    assertThat(after)
+        .usingRecursiveComparison()
+        .comparingOnlyFields("tableId", "owner", "createdAt", "createdBy")
+        .isEqualTo(before);
   }
 
   /**
@@ -534,9 +577,18 @@ public class TestUtils {
             + service
             + "\"} "
             + count;
-    String scrape = sendRawGet(observabilityConfig, "/metrics").body();
-    List<String> httpRequestMetrics =
-        scrape.lines().filter(line -> line.startsWith("http_server_requests_total")).toList();
+    // Armeria records a request's metric after the response is sent, so the scrape can run first.
+    long deadline = System.nanoTime() + Duration.ofSeconds(10).toNanos();
+    List<String> httpRequestMetrics;
+    do {
+      String scrape = sendRawGet(observabilityConfig, "/metrics").body();
+      httpRequestMetrics =
+          scrape.lines().filter(line -> line.startsWith("http_server_requests_total")).toList();
+      if (httpRequestMetrics.contains(expected)) {
+        return;
+      }
+      Thread.sleep(20);
+    } while (System.nanoTime() < deadline);
     assertThat(httpRequestMetrics).contains(expected);
   }
 
@@ -555,5 +607,26 @@ public class TestUtils {
   public static HttpResponse<String> sendRawGet(
       ServerConfig config, String path, Optional<String> jsonBody) throws Exception {
     return sendRaw(config, "GET", path, jsonBody);
+  }
+
+  /**
+   * An Iceberg append snapshot of schema 0, as a writer commits it to a table at {@code
+   * tableLocation}. Its manifest list is never read, so it need not exist.
+   *
+   * @param tableLocation the location of the table the snapshot belongs to
+   * @param id the snapshot id
+   * @param parentId the id of the parent snapshot, or null for a table's first snapshot
+   * @param sequenceNumber the sequence number the writer assigned
+   * @return the snapshot
+   */
+  public static Snapshot icebergAppendSnapshot(
+      String tableLocation, long id, Long parentId, long sequenceNumber) {
+    String parent = parentId == null ? "" : "\"parent-snapshot-id\": " + parentId + ", ";
+    return SnapshotParser.fromJson(
+        """
+        {"snapshot-id": %d, %s"sequence-number": %d, "timestamp-ms": %d, "schema-id": 0,
+         "summary": {"operation": "append"}, "manifest-list": "%s/metadata/snap-%d.avro"}\
+        """
+            .formatted(id, parent, sequenceNumber, id * 1000, tableLocation, id));
   }
 }

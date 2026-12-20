@@ -1,19 +1,20 @@
 <img src="./docs/assets/images/uc-logo.png" width="600px" />
 
-# Unity Catalog: Open, Multimodal Catalog for Data & AI
+# Unity Catalog: Open, Multimodal Catalog for Data, AI & Context
 
-Unity Catalog is the industry’s only universal catalog for data and AI.
+Unity Catalog is the industry’s only universal governance and ontology platform for data, AI, and agents.
 
+- **Unified catalog** for data and AI - Govern, audit and secure tabular data, unstructured assets, agents, MCPs and AI assets with a single interface.
+- **Unity Ontology ([prototype](https://github.com/unitycatalog/unitycatalog/blob/ontology/docs/usage/ontology.md), coming in 1.0)** - An open, governed context layer for AI agents and people—combining curated business definitions (Pages), synced external knowledge (Snippets), Domains, RDF/OWL interchange, and a built-in MCP endpoint.
+- **Open source API and implementation** - OpenAPI spec and OSS implementation (Apache 2.0 license). It is also compatible with Apache Hive's metastore API and Apache Iceberg's REST catalog API. Unity Catalog is currently a sandbox project with LF AI and Data Foundation (part of the Linux Foundation).
 - **Multimodal interface supports any format, engine, and asset**
   - Multi-format support: It is extensible and supports Delta Lake, Apache Iceberg and Apache Hudi via UniForm, Apache Parquet, JSON, CSV, and many others.
   - Multi-engine support: With its open APIs, data cataloged in Unity can be read by many leading compute engines.
   - Multimodal: It supports all your data and AI assets, including tables, files, functions, AI models.
-- **Open source API and implementation** - OpenAPI spec and OSS implementation (Apache 2.0 license). It is also compatible with Apache Hive's metastore API and Apache Iceberg's REST catalog API. Unity Catalog is currently a sandbox project with LF AI and Data Foundation (part of the Linux Foundation).
-- **Unified governance** for data and AI - Govern and secure tabular data, unstructured assets, and AI assets with a single interface.
 
 The current roadmap is available at [Unity Catalog Roadmap](roadmap.md).
 
-![UC Hero Image](./docs/assets/images/uc.png)
+![UC Hero Image](./docs/assets/images/uc-hero-with-ontology.png)
 
 ### Vibrant ecosystem
 
@@ -51,6 +52,19 @@ Unity Catalog is proud to be hosted by the LF AI & Data Foundation.
   <img src="./docs/assets/images/lfaidata-project-badge-sandbox-color.png" width="200px" />
 </a>
 
+## Unity Ontology
+
+Unity Ontology is an open, governed context layer for every AI agent and data consumer—whether or not the underlying data lives in Unity Catalog. A prototype is available on the [`ontology` branch](https://github.com/unitycatalog/unitycatalog/tree/ontology), and Unity Ontology is coming in Unity Catalog 1.0.
+
+- **Modeled knowledge (Pages & Typed Pages):** Curated, governed definitions of business concepts with a draft/publish review workflow. Typed pages model *Classes*, *Properties*, and *Relationships* mapped to tables and columns, with *RDF/OWL* import (Turtle, N-Triples, RDF/XML, JSON-LD) and Turtle/OWL export (Apache Ossie and OKF planned).
+- **Learned knowledge (Snippets & Connectors):** Bite-sized knowledge synced from wikis, glossaries, and Markdown folders via extensible Python connectors (`ai/knowledge`), replaceable on each sync and promotable into curated Pages.
+- **Domains & Access Control:** Tag-backed business domains with an interactive graph UI. Every page link and snippet returned to an agent is filtered to the Unity Catalog tables the caller is permitted to read.
+- **Agent-ready via MCP:** Built-in Streamable HTTP MCP endpoint (`/api/2.1/unity-catalog/mcp/ontology`) exposing `ontology_search`, `ontology_get_asset_info`, `ontology_list_domains`, `ontology_create_page`, and `ontology_submit_feedback`.
+
+<img src="https://raw.githubusercontent.com/unitycatalog/unitycatalog/ontology/docs/assets/images/ontology/ontology-tour.gif" width="600" alt="Browsing the demo's ontology-demo domain graph and a class page, opening the domain's pages, and viewing a snippet" />
+
+See the [Unity Ontology guide](https://github.com/unitycatalog/unitycatalog/blob/ontology/docs/usage/ontology.md) for concepts, MCP setup, and API details, or run the [interactive demo](https://github.com/unitycatalog/unitycatalog/tree/ontology/examples/knowledge-demo) from the `ontology` branch.
+
 ## Quickstart - Hello UC!
 
 Let's take Unity Catalog for spin. In this guide, we are going to do the following:
@@ -67,7 +81,7 @@ Let's take Unity Catalog for spin. In this guide, we are going to do the followi
 You have to ensure that your local environment has the following:
 
 - Clone this repository.
-- Ensure the `JAVA_HOME` environment variable your terminal is configured to point to JDK17.
+- Ensure the `JAVA_HOME` environment variable your terminal is configured to point to JDK 17 or later (17, 21 and 25 are tested).
 - Compile the project using `build/sbt package`
 
 ### Run the UC Server
@@ -175,7 +189,7 @@ See the [cli usage](docs/usage/cli.md) for more details.
 
 ## APIs and Compatibility
 
-- Open API specification: See the [Unity Catalog Rest API](https://docs.unitycatalog.io/swagger-docs/).
+- Open API specification: See the [Unity Catalog Rest API](https://unitycatalog.io/docs/api/).
 - Compatibility and stability: The APIs are currently evolving and should not be assumed to be stable.
 
 ## Building Unity Catalog
@@ -200,7 +214,7 @@ Refer to [sbt docs](https://www.scala-sbt.org/1.x/docs/) for more commands.
 
 ## Compiling and testing
 
-- Install JDK 17 by whatever mechanism is appropriate for your system, and
+- Install JDK 17 or later (17, 21 and 25 are tested) by whatever mechanism is appropriate for your system, and
   set that version to be the default Java version (e.g. via the env variable `JAVA_HOME`)
 - To compile all the code without running tests, run the following:
   ```sh
@@ -238,8 +252,7 @@ IntelliJ is the recommended IDE to use when developing Unity Catalog. The below 
 3. Under `Import project from external model` select `sbt`. Click `Next`.
 4. Click `Finish`.
 
-Java code adheres to the [Google style](https://google.github.io/styleguide/javaguide.html), which is verified via `build/sbt javafmtCheckAll` during builds.
-In order to automatically fix Java code style issues, please use `build/sbt javafmtAll`.
+Java code adheres to the [Google style](https://google.github.io/styleguide/javaguide.html), which `build/sbt javafmtAll` applies and CI checks with `build/sbt javafmtCheck` (main sources only; `javafmtCheckAll` also checks test sources).
 
 The build uses [sbt-java-formatter](https://github.com/sbt/sbt-java-formatter) 0.13.1 with
 `javafmtFormatterCompatibleJavaVersion := 17` (google-java-format **1.28.0**). Point IDE plugins
@@ -252,8 +265,10 @@ Follow the instructions for [Eclipse](https://github.com/google/google-java-form
 
 ### Using more recent JDKs
 
-The build script [checks for a lower bound on the JDK](./build.sbt#L14) but the [current SBT version](./project/build.properties)
-imposes an upper bound. Please check the [JDK compatibility](https://docs.scala-lang.org/overviews/jdk-compatibility/overview.html) documentation for more information
+The build script [requires JDK 17 or later](./build.sbt). CI runs the tests on JDK 17, 21 and 25. The main Java
+sources keep targeting Java 11 (the Java client and the connectors) and Java 17 (the server and the CLI), whichever JDK
+builds them. For JDKs newer than 25, the [current sbt version](./project/build.properties) may impose an upper bound;
+see the [JDK compatibility](https://docs.scala-lang.org/overviews/jdk-compatibility/overview.html) documentation.
 
 ### Serving the documentation with mkdocs
 

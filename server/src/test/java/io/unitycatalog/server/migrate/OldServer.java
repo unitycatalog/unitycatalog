@@ -1,9 +1,12 @@
 package io.unitycatalog.server.migrate;
 
+import static io.unitycatalog.server.security.SecurityContext.Issuers.INTERNAL;
 import static io.unitycatalog.server.utils.TestUtils.createApiClient;
 
 import io.unitycatalog.client.ApiClient;
 import io.unitycatalog.server.base.ServerConfig;
+import io.unitycatalog.server.security.SecurityConfiguration;
+import io.unitycatalog.server.security.SecurityContext;
 import io.unitycatalog.server.testdatabase.TestDatabase;
 import io.unitycatalog.server.utils.VersionUtils;
 import java.io.File;
@@ -34,8 +37,8 @@ import org.slf4j.LoggerFactory;
 /**
  * Runs a server built from a git ref (a release tag, or this commit) on a {@link TestDatabase} the
  * way an operator runs it: its shaded jar as a child process with its own {@code etc/conf} pointed
- * at the database, the hibernate.properties that every published release shipped (with {@code
- * hbm2ddl.auto=update}), and authorization on.
+ * at the database, the hibernate.properties that every published release shipped (this build
+ * ignores its {@code hbm2ddl.auto=update}), and authorization on.
  */
 final class OldServer {
 
@@ -44,7 +47,7 @@ final class OldServer {
   private static final Path JAR_CACHE =
       Path.of(System.getProperty("user.home"), ".cache", "uc-upgrade-jars");
 
-  /** The first release whose server has {@code --upgrade-schema}. */
+  /** The first release whose server has {@code --upgrade-schema} and serves only after it. */
   private static final String FIRST_UPGRADE_COMMAND_RELEASE = "0.8.0";
 
   private OldServer() {}
@@ -98,10 +101,15 @@ final class OldServer {
     git("-C", repo.toString(), "archive", "-o", archive.toString(), sha);
     run(new ProcessBuilder("tar", "-xf", archive.toString(), "-C", source.toString()));
     System.err.println("Building the server jar of " + sha + " in " + source);
-    run(
+    ProcessBuilder sbt =
         new ProcessBuilder("build/sbt", "-J-Xmx2G", "serverShaded/assembly")
             .directory(source.toFile())
-            .redirectOutput(ProcessBuilder.Redirect.INHERIT));
+            .redirectOutput(ProcessBuilder.Redirect.INHERIT);
+    String launcherRepository = oldLauncherRepository(source);
+    if (launcherRepository != null) {
+      sbt.environment().put("DEFAULT_ARTIFACT_REPOSITORY", launcherRepository);
+    }
+    run(sbt);
     try (DirectoryStream<Path> jars =
         Files.newDirectoryStream(
             source.resolve("server-shaded/target"), "unitycatalog-server-shaded-assembly-*.jar")) {
@@ -113,13 +121,46 @@ final class OldServer {
     }
   }
 
+  /** Writes the sample H2 database that release {@code tag} shipped to the file {@code target}. */
+  static void exportSampleDatabase(String tag, Path target) {
+    run(
+        new ProcessBuilder("git", "show", tag + ":etc/db/h2db.mv.db")
+            .redirectOutput(target.toFile()));
+  }
+
+  /**
+   * The repository an older release's {@code build/sbt} should fetch its sbt launcher from, or
+   * {@code null} to leave it alone. Releases from before the launcher moved to the Maven Central
+   * mirror on GCS fetch it from repo1.maven.org, which rate-limits CI runners (HTTP 429), so they
+   * get the repository today's {@code build/sbt} uses: a non-empty {@code
+   * DEFAULT_ARTIFACT_REPOSITORY} (their script treats an empty one as unset), else {@code
+   * MAVEN_PROXY_URL} when set, else the GCS mirror. Their script appends the path directly, so the
+   * URL ends with a slash. A release without {@code build/sbt-launch-lib.bash} is left alone.
+   */
+  private static String oldLauncherRepository(Path source) throws IOException {
+    Path launcher = source.resolve("build/sbt-launch-lib.bash");
+    if (!Files.exists(launcher)
+        || Files.readString(launcher).contains("storage-download.googleapis.com")) {
+      return null;
+    }
+    String explicit = System.getenv("DEFAULT_ARTIFACT_REPOSITORY");
+    String proxy = System.getenv("MAVEN_PROXY_URL");
+    String repository =
+        explicit != null && !explicit.isEmpty()
+            ? explicit
+            : proxy != null && !proxy.isBlank()
+                ? proxy
+                : "https://maven-central.storage-download.googleapis.com/maven2";
+    return repository.endsWith("/") ? repository : repository + "/";
+  }
+
   // Running one.
 
   /**
    * Starts release {@code tag} on {@code db} in a directory under {@code workDir}, waits until it
    * serves requests, passes {@code callback} a client authenticated as the server's admin, then
-   * stops the server. For a server from {@link #FIRST_UPGRADE_COMMAND_RELEASE} on, its {@code
-   * --upgrade-schema} runs first, as an operator runs it.
+   * stops the server. A server from {@link #FIRST_UPGRADE_COMMAND_RELEASE} on serves only a
+   * database at its schema, so its {@code --upgrade-schema} runs first, as an operator runs it.
    */
   static void run(
       String tag, TestDatabase db, Path workDir, Path storageRoot, Consumer<ApiClient> callback) {
@@ -140,7 +181,14 @@ final class OldServer {
       try {
         URI uri = URI.create("http://localhost:" + port);
         awaitServing(process, uri);
-        String token = Files.readString(conf.resolve("token.txt")).trim();
+        // Earlier releases write an admin token, which carries the key ID they check; a release
+        // that does not write one gets a token signed with its key.
+        Path tokenFile = conf.resolve("token.txt");
+        String token =
+            Files.exists(tokenFile)
+                ? Files.readString(tokenFile).trim()
+                : new SecurityContext(conf, new SecurityConfiguration(conf), "server", INTERNAL)
+                    .createServiceToken();
         callback.accept(createApiClient(new ServerConfig(uri.toString(), token)));
       } finally {
         stop(tag, process);

@@ -2,6 +2,7 @@ package io.unitycatalog.client.internal;
 
 import io.unitycatalog.client.retry.RetryPolicy;
 import java.io.IOException;
+import java.io.InputStream;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
@@ -18,6 +19,8 @@ class HttpRetryHandler {
   private static final Set<Class<? extends Throwable>> RECOVERABLE_EXCEPTIONS =
       Set.of(
           java.net.SocketTimeoutException.class,
+          // Only connect timeouts: a request that timed out may already have been applied.
+          java.net.http.HttpConnectTimeoutException.class,
           java.net.SocketException.class,
           java.net.UnknownHostException.class);
 
@@ -52,7 +55,9 @@ class HttpRetryHandler {
         shouldRetry = isCausedByRecoverableEx(e);
       }
 
-      if (shouldRetry && retryPolicy.allowRetry(attempt)) {
+      // No backoff after the final attempt, even if a custom policy's allowRetry allows one.
+      if (shouldRetry && attempt < retryPolicy.maxAttempts() && retryPolicy.allowRetry(attempt)) {
+        closeQuietly(lastResponse);
         try {
           clock.sleep(retryPolicy.sleepTime(attempt));
         } catch (InterruptedException interrupted) {
@@ -77,6 +82,16 @@ class HttpRetryHandler {
     throw new IllegalStateException(
         "HttpRetryHandler reached unreachable state; maxAttempts must be >= 1, got "
             + retryPolicy.maxAttempts());
+  }
+
+  private static void closeQuietly(HttpResponse<?> response) {
+    if (response != null && response.body() instanceof InputStream) {
+      try {
+        ((InputStream) response.body()).close();
+      } catch (IOException ignored) {
+        // A close failure on a discarded response should not prevent the retry.
+      }
+    }
   }
 
   private static boolean isRetryable(int statusCode) {

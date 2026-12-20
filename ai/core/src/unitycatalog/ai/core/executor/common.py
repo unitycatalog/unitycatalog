@@ -47,17 +47,31 @@ TERMINATED_MESSAGE_TEMPLATE = (
     "you are certain that your function is behaving as expected:\n"
     "\t1. EXECUTOR_MAX_CPU_TIME_LIMIT: Maximum CPU execution time limit for the executor "
     "measured in CPU seconds (total CPU execution time, not wall-clock time).\n"
-    "\t2. EXECUTOR_MAX_MEMORY_LIMIT: Maximum memory limit for the executor measured in MB. "
+    "\t2. EXECUTOR_MAX_MEMORY_LIMIT: Maximum virtual memory, measured in MB, "
+    "{memory_limit_scope}. "
     "The default value is 100 MB. Note that this restriction is only applicable to Linux environments "
     "and has no functional use in Mac OSX or Windows.\n"
+)
+
+SANDBOX_MEMORY_LIMIT_SCOPE = (
+    "that the function can allocate on top of the address space the sandbox process inherits"
+)
+LOCAL_MEMORY_LIMIT_SCOPE = (
+    "of the whole function execution process, the Python interpreter and its imports included"
 )
 
 EXITED_WITHOUT_RESULT_MESSAGE_TEMPLATE = (
     "The function execution process exited with code {exit_code} before it could report a result. "
     "This can happen when the function exits the process itself, or when the process runs out of "
     "memory while reporting its result or error. If the function needs more memory, increase the "
-    "EXECUTOR_MAX_MEMORY_LIMIT environment variable. Any error raised in the process was written to "
-    "its standard error output.\n"
+    "EXECUTOR_MAX_MEMORY_LIMIT environment variable. Errors raised by the function are normally "
+    "reported as its result, so a traceback may appear on the standard error output of the "
+    "process only when it could not send its result.\n"
+)
+
+UNREADABLE_RESULT_MESSAGE_TEMPLATE = (
+    "The function execution process exited with code {exit_code}, but its result could not be "
+    "read: {error}\n"
 )
 
 IMPORT_DISALLOWED_MESSAGE_TEMPLATE = (
@@ -70,3 +84,30 @@ SANDBOX_UNSUPPORTED_MESSAGE = (
     "Set execution_mode='local' in your function client to execute functions in the current "
     "process, without sandbox restrictions."
 )
+
+
+def no_result_error_message(
+    exit_code: int | None, read_error: str | None, memory_limit_scope: str, detail: str = ""
+) -> str:
+    """
+    Returns the error message for a function execution process that ended without a usable result.
+
+    Args:
+        exit_code: The exit code of the process. A negative value is the signal that terminated it.
+        read_error: Why the result could not be read, or None when the process reported nothing.
+        memory_limit_scope: What EXECUTOR_MAX_MEMORY_LIMIT covers in the executor
+            that ran the process.
+        detail: Text to append to the message, unless a signal terminated the process.
+
+    Returns:
+        The error message.
+    """
+    if exit_code is not None and exit_code < 0:
+        return TERMINATED_MESSAGE_TEMPLATE.format(
+            signal_num=-exit_code, memory_limit_scope=memory_limit_scope
+        )
+    if read_error is not None:
+        message = UNREADABLE_RESULT_MESSAGE_TEMPLATE.format(exit_code=exit_code, error=read_error)
+    else:
+        message = EXITED_WITHOUT_RESULT_MESSAGE_TEMPLATE.format(exit_code=exit_code)
+    return message + detail

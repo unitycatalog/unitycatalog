@@ -120,6 +120,8 @@ enum ColumnTypeName {
   COLUMN_TYPE_NAME_NULL = 20;
   COLUMN_TYPE_NAME_USER_DEFINED_TYPE = 21;
   COLUMN_TYPE_NAME_TABLE_TYPE = 22;
+  COLUMN_TYPE_NAME_GEOMETRY = 23;
+  COLUMN_TYPE_NAME_GEOGRAPHY = 24;
 }
 
 // ColumnInfo is the UI-facing shape of a UC table column.
@@ -129,18 +131,13 @@ message ColumnInfo {
     max_len: 255
   }];
   optional string type_text = 2 [(buf.validate.field).string.max_len = 65536];
-  optional string type_json = 3 [(buf.validate.field).string.max_len = 1048576];
   ColumnTypeName type_name = 4 [(buf.validate.field).enum = {
     defined_only: true
     not_in: 0
   }];
-  optional int32 type_precision = 5 [(buf.validate.field).int32.gte = 0];
-  optional int32 type_scale = 6 [(buf.validate.field).int32.gte = 0];
-  optional string type_interval_type = 7 [(buf.validate.field).string.max_len = 255];
   optional int32 position = 8 [(buf.validate.field).int32.gte = 0];
   optional string comment = 9 [(buf.validate.field).string.max_len = 65536];
   optional bool nullable = 10;
-  optional int32 partition_index = 11 [(buf.validate.field).int32.gte = 0];
 }
 
 // ColumnInput contains the scalar column fields supplied by the UI.

@@ -1,8 +1,10 @@
 package io.unitycatalog.server.sdk.delta;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.tuple;
 
 import io.unitycatalog.client.ApiException;
+import io.unitycatalog.client.api.TablesApi;
 import io.unitycatalog.client.delta.api.DeltaTablesApi;
 import io.unitycatalog.client.delta.model.DeltaClusteringDomainMetadata;
 import io.unitycatalog.client.delta.model.DeltaCreateStagingTableRequest;
@@ -20,8 +22,10 @@ import io.unitycatalog.client.delta.model.DeltaStructType;
 import io.unitycatalog.client.delta.model.DeltaTableType;
 import io.unitycatalog.client.delta.model.DeltaUniformMetadata;
 import io.unitycatalog.client.delta.model.DeltaUniformMetadataIceberg;
+import io.unitycatalog.client.model.ColumnTypeName;
 import io.unitycatalog.client.model.CreateCatalog;
 import io.unitycatalog.client.model.CreateSchema;
+import io.unitycatalog.client.model.TableInfo;
 import io.unitycatalog.server.base.BaseCRUDTestWithMockCredentials;
 import io.unitycatalog.server.base.ServerConfig;
 import io.unitycatalog.server.base.catalog.CatalogOperations;
@@ -33,6 +37,7 @@ import io.unitycatalog.server.service.delta.DeltaConsts.TableFeature;
 import io.unitycatalog.server.service.delta.DeltaConsts.TableProperties;
 import io.unitycatalog.server.service.delta.UcManagedDeltaContract;
 import io.unitycatalog.server.utils.TestUtils;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.function.Function;
@@ -92,11 +97,11 @@ public class SdkCreateTableTest extends BaseCRUDTestWithMockCredentials {
     // stored table properties (both reader- and writer-side features collapse to one key per
     // feature name). Client-supplied properties from the request are preserved alongside.
     //
-    // The catalogManaged and clusteringColumns entries also pin the server-derived-wins
-    // precedence end-to-end. The request's client properties include
-    // "delta.feature.catalogManaged" = "client-override" and "delta.clusteringColumns" =
-    // "[[\"wrong\"]]"; the assertions below verify the protocol-derived "supported" and the
-    // domainMetadata-derived JSON encoding of clusteringColumns=[["id"]] override them.
+    // The catalogManaged, clusteringColumns, and unlistedFeature entries also pin synthetic-key
+    // handling end-to-end. fullManagedProperties sends "delta.feature.catalogManaged" =
+    // "client-override", "clusteringColumns" = "[[\"wrong\"]]", and
+    // "delta.feature.unlistedFeature" = "supported". The assertions below verify that derived
+    // protocol and domainMetadata values win over overrides and the unlisted key is dropped.
     assertThat(resp.getMetadata().getProperties())
         .containsEntry(featureKey(TableFeature.CATALOG_MANAGED.specName()), "supported")
         .containsEntry(featureKey(TableFeature.CLUSTERING.specName()), "supported")
@@ -105,7 +110,8 @@ public class SdkCreateTableTest extends BaseCRUDTestWithMockCredentials {
         .containsEntry(featureKey(TableFeature.V2_CHECKPOINT.specName()), "supported")
         .containsEntry(featureKey(TableFeature.VACUUM_PROTOCOL_CHECK.specName()), "supported")
         .containsEntry(TableProperties.CLUSTERING_COLUMNS, "[[\"id\"]]")
-        .containsEntry("delta.enableDeletionVectors", "true");
+        .containsEntry("delta.enableDeletionVectors", "true")
+        .doesNotContainKey(featureKey("unlistedFeature"));
 
     // -------- EXTERNAL happy path at a fresh (unregistered) storage path --------
     String externalName = "tbl_external";
@@ -117,6 +123,43 @@ public class SdkCreateTableTest extends BaseCRUDTestWithMockCredentials {
             externalTableRequest(externalName, externalLocation));
     assertThat(extResp.getMetadata().getTableType()).isEqualTo(DeltaTableType.EXTERNAL);
     assertThat(extResp.getMetadata().getLocation()).isEqualTo(externalLocation);
+
+    // -------- geo columns keep their CRS and algorithm, and a bad algorithm is rejected --------
+    String geoName = "tbl_geo";
+    String geoLocation = "s3://test-bucket0/external-path/tbl_geo";
+    List<String> geoTypes = List.of("geometry(OGC:CRS84)", "geography( OGC:CRS84 , SPHERICAL )");
+    DeltaLoadTableResponse geoResp =
+        deltaTablesApi.createTable(
+            TestUtils.CATALOG_NAME2,
+            TestUtils.SCHEMA_NAME2,
+            externalTableRequest(geoName, geoLocation).columns(geoSchema(geoTypes)));
+    assertThat(geoResp.getMetadata().getColumns().getFields())
+        .extracting(f -> ((DeltaPrimitiveType) f.getType()).getType())
+        .containsExactlyElementsOf(geoTypes);
+    TableInfo geoTable =
+        new TablesApi(TestUtils.createApiClient(serverConfig))
+            .getTable(
+                TestUtils.CATALOG_NAME2 + "." + TestUtils.SCHEMA_NAME2 + "." + geoName,
+                null,
+                null,
+                /* includeBrowse= */ false);
+    assertThat(geoTable.getColumns())
+        .extracting(c -> c.getTypeName(), c -> c.getTypeText())
+        .containsExactly(
+            tuple(ColumnTypeName.GEOMETRY, "geometry(OGC:CRS84)"),
+            tuple(ColumnTypeName.GEOGRAPHY, "geography(OGC:CRS84, spherical)"));
+    assertThat(geoTable.getColumns().get(0).getTypeJson())
+        .contains("\"type\":\"geometry(OGC:CRS84)\"");
+    assertThat(geoTable.getColumns().get(1).getTypeJson())
+        .contains("\"type\":\"geography( OGC:CRS84 , SPHERICAL )\"");
+    assertDeltaInvalidParam(
+        () ->
+            deltaTablesApi.createTable(
+                TestUtils.CATALOG_NAME2,
+                TestUtils.SCHEMA_NAME2,
+                externalTableRequest("tbl_geo_bad", "s3://test-bucket0/external-path/tbl_geo_bad")
+                    .columns(geoSchema(List.of("geography(OGC:CRS84, planar)")))),
+        "Unsupported geography algorithm: planar");
 
     // -------- name missing --------
     assertDeltaInvalidParam(
@@ -135,6 +178,17 @@ public class SdkCreateTableTest extends BaseCRUDTestWithMockCredentials {
                 TestUtils.SCHEMA_NAME2,
                 managedTableRequest("tbl_no_protocol", "s3://test-bucket0/unused").protocol(null)),
         "protocol is required");
+
+    // -------- EXTERNAL protocol without min-reader-version --------
+    assertDeltaInvalidParam(
+        () ->
+            deltaTablesApi.createTable(
+                TestUtils.CATALOG_NAME2,
+                TestUtils.SCHEMA_NAME2,
+                externalTableRequest(
+                        "tbl_ext_no_reader_version", "s3://test-bucket0/external-path/no_reader")
+                    .protocol(new DeltaProtocol().minWriterVersion(2))),
+        "protocol.min-reader-version is required.");
 
     // -------- MANAGED without catalogManaged writer feature rejected --------
     DeltaStagingTableResponse stagingNoCm = createStaging("tbl_no_cm");
@@ -372,6 +426,30 @@ public class SdkCreateTableTest extends BaseCRUDTestWithMockCredentials {
                         .convertedDeltaTimestamp(1700000000000L)
                         .baseConvertedDeltaVersion(0L)),
         "base-converted-delta-version must not be set at create time");
+
+    // -------- converted-delta-timestamp outside years 1000..9999 rejected --------
+    assertDeltaInvalidParam(
+        () ->
+            createTableWithUniform(
+                "tbl_uniform_ts_too_low",
+                s ->
+                    new DeltaUniformMetadataIceberg()
+                        .metadataLocation(s.getLocation() + "/_uniform/v1.json")
+                        .convertedDeltaVersion(0L)
+                        .convertedDeltaTimestamp(-30610224000001L)),
+        "uniform.iceberg.converted-delta-timestamp must be epoch milliseconds from year 1000 to"
+            + " 9999 (-30610224000000 to 253402300799999), but was -30610224000001.");
+    assertDeltaInvalidParam(
+        () ->
+            createTableWithUniform(
+                "tbl_uniform_ts_oob",
+                s ->
+                    new DeltaUniformMetadataIceberg()
+                        .metadataLocation(s.getLocation() + "/_uniform/v1.json")
+                        .convertedDeltaVersion(0L)
+                        .convertedDeltaTimestamp(253402300800000L)),
+        "uniform.iceberg.converted-delta-timestamp must be epoch milliseconds from year 1000 to"
+            + " 9999 (-30610224000000 to 253402300799999), but was 253402300800000.");
   }
 
   /**
@@ -414,6 +492,20 @@ public class SdkCreateTableTest extends BaseCRUDTestWithMockCredentials {
                     .metadata(new DeltaStructFieldMetadata())));
   }
 
+  /** A schema with one nullable column per geo type string, named g0, g1, .... */
+  private static DeltaStructType geoSchema(List<String> types) {
+    List<DeltaStructField> fields = new ArrayList<>();
+    for (int i = 0; i < types.size(); i++) {
+      fields.add(
+          new DeltaStructField()
+              .name("g" + i)
+              .type(new DeltaPrimitiveType().type(types.get(i)))
+              .nullable(true)
+              .metadata(new DeltaStructFieldMetadata()));
+    }
+    return new DeltaStructType().type("struct").fields(fields);
+  }
+
   /**
    * Full UC catalog-managed protocol: every required feature in the right list, plus CLUSTERING in
    * writerFeatures so the canonical request can carry a {@code deltaClustering} domain-metadata
@@ -447,18 +539,17 @@ public class SdkCreateTableTest extends BaseCRUDTestWithMockCredentials {
     Map<String, String> props =
         new java.util.HashMap<>(UcManagedDeltaContract.REQUIRED_FIXED_PROPERTIES);
     props.put(TableProperties.UC_TABLE_ID, tableId);
-    // User-specified properties under server-derived keys are overridden by the structured
-    // protocol/domain-metadata blocks. End-to-end override is pinned by the assertions on
-    // featureKey(CATALOG_MANAGED) and CLUSTERING_COLUMNS in testCreateTableEndpoint.
-    //   - delta.feature.catalogManaged: protocol-derived (CATALOG_MANAGED is in writerFeatures);
-    //     "client-override" loses to the derived "supported".
-    //   - delta.clusteringColumns: domain-metadata-derived (managedTableRequest carries a
-    //     deltaClustering block with clusteringColumns=[["id"]]); "[[\"wrong\"]]" loses to the
-    //     derived JSON encoding of the structured block.
+    // Client-sent synthetic keys are never stored verbatim: server-derived keys are overridden by
+    // protocol/domain-metadata blocks, and synthetic keys with no source are dropped. Pinned in
+    // testCreateTableEndpoint:
+    //   - delta.feature.catalogManaged: overridden to "supported" (in writerFeatures)
+    //   - clusteringColumns: overridden to "[[\"id\"]]" (from deltaClustering domain metadata)
+    //   - delta.feature.unlistedFeature: dropped because no protocol feature lists it
     props.put(
         TableProperties.FEATURE_PREFIX + TableFeature.CATALOG_MANAGED.specName(),
         "client-override");
     props.put(TableProperties.CLUSTERING_COLUMNS, "[[\"wrong\"]]");
+    props.put(TableProperties.FEATURE_PREFIX + "unlistedFeature", "supported");
     return props;
   }
 

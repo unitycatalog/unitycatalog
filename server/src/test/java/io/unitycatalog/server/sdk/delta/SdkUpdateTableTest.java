@@ -2,11 +2,15 @@ package io.unitycatalog.server.sdk.delta;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
+import com.linecorp.armeria.client.WebClient;
+import com.linecorp.armeria.common.AggregatedHttpResponse;
+import com.linecorp.armeria.common.HttpHeaderNames;
+import com.linecorp.armeria.common.HttpMethod;
+import com.linecorp.armeria.common.RequestHeaders;
+import com.linecorp.armeria.common.auth.AuthToken;
 import io.unitycatalog.client.ApiException;
 import io.unitycatalog.client.delta.model.DeltaAddCommitUpdate;
 import io.unitycatalog.client.delta.model.DeltaArrayType;
-import io.unitycatalog.client.delta.model.DeltaAssertEtag;
-import io.unitycatalog.client.delta.model.DeltaAssertTableUUID;
 import io.unitycatalog.client.delta.model.DeltaClusteringDomainMetadata;
 import io.unitycatalog.client.delta.model.DeltaCommit;
 import io.unitycatalog.client.delta.model.DeltaCreateTableRequest;
@@ -31,7 +35,6 @@ import io.unitycatalog.client.delta.model.DeltaStagingTableResponse;
 import io.unitycatalog.client.delta.model.DeltaStructField;
 import io.unitycatalog.client.delta.model.DeltaStructFieldMetadata;
 import io.unitycatalog.client.delta.model.DeltaStructType;
-import io.unitycatalog.client.delta.model.DeltaTableRequirement;
 import io.unitycatalog.client.delta.model.DeltaTableType;
 import io.unitycatalog.client.delta.model.DeltaTableUpdate;
 import io.unitycatalog.client.delta.model.DeltaUniformMetadata;
@@ -46,12 +49,16 @@ import io.unitycatalog.server.base.catalog.CatalogOperations;
 import io.unitycatalog.server.base.delta.DeltaBaseTableCRUDTestEnv;
 import io.unitycatalog.server.base.schema.SchemaOperations;
 import io.unitycatalog.server.base.table.TableOperations;
+import io.unitycatalog.server.persist.dao.TableInfoDAO;
 import io.unitycatalog.server.sdk.catalog.SdkCatalogOperations;
 import io.unitycatalog.server.sdk.schema.SdkSchemaOperations;
 import io.unitycatalog.server.sdk.tables.SdkTableOperations;
 import io.unitycatalog.server.service.delta.DeltaConsts.TableFeature;
 import io.unitycatalog.server.service.delta.DeltaConsts.TableProperties;
 import io.unitycatalog.server.service.delta.UcManagedDeltaContract;
+import io.unitycatalog.server.service.iceberg.IcebergObjectMapper;
+import io.unitycatalog.server.utils.IcebergRestClient;
+import io.unitycatalog.server.utils.NormalizedURL;
 import io.unitycatalog.server.utils.TestUtils;
 import java.io.IOException;
 import java.net.URI;
@@ -59,19 +66,25 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
+import java.util.Date;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Optional;
 import java.util.UUID;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
+import org.apache.iceberg.catalog.TableIdentifier;
+import org.apache.iceberg.rest.responses.LoadTableResponse;
 import org.hibernate.Session;
 import org.hibernate.Transaction;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.MethodSource;
+import org.junit.jupiter.params.provider.ValueSource;
 
 /**
  * Integration tests for the Delta {@code POST /v1/.../tables/{table}} update endpoint. Consolidated
@@ -495,6 +508,12 @@ public class SdkUpdateTableTest extends DeltaBaseTableCRUDTestEnv {
           DeltaErrorType.INVALID_PARAMETER_VALUE_EXCEPTION,
           "set-protocol requires a protocol");
 
+      DeltaProtocol noWriterVersion = new DeltaProtocol().minReaderVersion(3);
+      TestUtils.assertDeltaApiException(
+          () -> updateTable(h, new DeltaSetProtocolUpdate().protocol(noWriterVersion)),
+          DeltaErrorType.INVALID_PARAMETER_VALUE_EXCEPTION,
+          "protocol.min-writer-version is required.");
+
       // set-domain-metadata with null updates block -- rejected in applyUpdates.
       TestUtils.assertDeltaApiException(
           () -> updateTable(h, new DeltaSetDomainMetadataUpdate().updates(null)),
@@ -512,7 +531,7 @@ public class SdkUpdateTableTest extends DeltaBaseTableCRUDTestEnv {
       TestUtils.assertDeltaApiException(
           () -> updateTable(h, new DeltaSetTableCommentUpdate().comment(null)),
           DeltaErrorType.INVALID_PARAMETER_VALUE_EXCEPTION,
-          "set-table-comment requires a comment");
+          "set-table-comment requires a comment; send an empty string to clear it");
 
       TestUtils.assertDeltaApiException(
           () ->
@@ -555,11 +574,17 @@ public class SdkUpdateTableTest extends DeltaBaseTableCRUDTestEnv {
           "rowTracking");
     }
 
-    // -------- set-protocol on EXTERNAL with a non-contract protocol is allowed --------
+    // -------- set-protocol on EXTERNAL: missing version rejected, non-contract allowed --------
     // EXTERNAL tables are not subject to the catalog-managed contract; pins that the MANAGED
     // re-validation guard doesn't over-block.
     {
       Handle external = createDeltaExternal("tbl_setproto_external");
+      DeltaProtocol noReaderVersion = new DeltaProtocol().minWriterVersion(7);
+      TestUtils.assertDeltaApiException(
+          () -> updateTable(external, new DeltaSetProtocolUpdate().protocol(noReaderVersion)),
+          DeltaErrorType.INVALID_PARAMETER_VALUE_EXCEPTION,
+          "protocol.min-reader-version is required.");
+
       DeltaLoadTableResponse r =
           updateTable(
               external,
@@ -582,7 +607,7 @@ public class SdkUpdateTableTest extends DeltaBaseTableCRUDTestEnv {
           createTestingTable(
               "tbl_external_parquet",
               TableType.EXTERNAL,
-              Optional.of(testDirectoryRoot.toString()),
+              Optional.of(testDirectoryRoot.resolve("external").toString()),
               DataSourceFormat.PARQUET,
               tableOperations);
       TestUtils.assertDeltaApiException(
@@ -1103,7 +1128,7 @@ public class SdkUpdateTableTest extends DeltaBaseTableCRUDTestEnv {
                                       .convertedDeltaVersion(2L)
                                       .convertedDeltaTimestamp(1700000001L)))),
           DeltaErrorType.INVALID_PARAMETER_VALUE_EXCEPTION,
-          "converted-delta-version");
+          "uniform.iceberg.converted-delta-version (2) must equal commit version (1)");
     }
 
     // -------- set-latest-backfilled-version alone on a table with prior commits --------
@@ -1200,7 +1225,41 @@ public class SdkUpdateTableTest extends DeltaBaseTableCRUDTestEnv {
                                       .convertedDeltaVersion(1L)
                                       .convertedDeltaTimestamp(1700000001L)))),
           DeltaErrorType.INVALID_PARAMETER_VALUE_EXCEPTION,
-          "must be a subpath");
+          "uniform.iceberg.metadata-location ('s3://test-bucket0/elsewhere/v1.json') must be a"
+              + " subpath");
+    }
+
+    // -------- add-commit + uniform with converted-delta-timestamp outside years 1000..9999 ------
+    {
+      Handle h = createDeltaManaged("tbl_uniform_ts_oob", Map.of());
+      for (long outOfRangeTimestamp : new long[] {-30610224000001L, 253402300800000L}) {
+        TestUtils.assertDeltaApiException(
+            () ->
+                updateTable(
+                    h,
+                    new DeltaSetPropertiesUpdate()
+                        .updates(Map.of("delta.universalFormat.enabledFormats", "iceberg")),
+                    new DeltaAddCommitUpdate()
+                        .commit(
+                            new DeltaCommit()
+                                .version(1L)
+                                .timestamp(1700000001L)
+                                .fileName("00000001.json")
+                                .fileSize(1024L)
+                                .fileModificationTimestamp(1700000001L))
+                        .uniform(
+                            new DeltaUniformMetadata()
+                                .iceberg(
+                                    new DeltaUniformMetadataIceberg()
+                                        .metadataLocation("s3://test-bucket0/path/v1.json")
+                                        .convertedDeltaVersion(1L)
+                                        .convertedDeltaTimestamp(outOfRangeTimestamp)))),
+            DeltaErrorType.INVALID_PARAMETER_VALUE_EXCEPTION,
+            "uniform.iceberg.converted-delta-timestamp must be epoch milliseconds from year 1000 to"
+                + " 9999 (-30610224000000 to 253402300799999), but was "
+                + outOfRangeTimestamp
+                + ".");
+      }
     }
 
     // -------- add-commit + uniform block on a table without iceberg enabled is rejected --------
@@ -1504,6 +1563,552 @@ public class SdkUpdateTableTest extends DeltaBaseTableCRUDTestEnv {
   /** Create {@code relativePath} as a directory under the table's (file://) storage location. */
   private void createTableDir(String storageLocation, String relativePath) throws IOException {
     Files.createDirectories(Path.of(URI.create(storageLocation + "/" + relativePath)));
+  }
+
+  @ParameterizedTest(name = "{0}")
+  @ValueSource(
+      strings = {
+        "delta.feature.catalogManaged",
+        "io.unitycatalog.tableId",
+        "delta.enableInCommitTimestamps"
+      })
+  public void testRemovingProtectedPropertyOfManagedTableIsRejected(String key) throws Exception {
+    Handle h = createDeltaManaged("tbl_protected_" + key.replace('.', '_'), Map.of());
+    Map<String, String> before = loadProperties(h.name());
+    TestUtils.assertDeltaApiException(
+        () -> updateTable(h, new DeltaRemovePropertiesUpdate().removals(List.of(key))),
+        DeltaErrorType.INVALID_PARAMETER_VALUE_EXCEPTION,
+        key);
+    assertThat(loadProperties(h.name())).isEqualTo(before);
+  }
+
+  @Test
+  public void testChangingTableIdOfManagedTableIsRejected() throws Exception {
+    Handle h = createDeltaManaged("tbl_change_table_id", Map.of());
+    Map<String, String> before = loadProperties(h.name());
+    String otherId = UUID.randomUUID().toString();
+    TestUtils.assertDeltaApiException(
+        () ->
+            updateTable(
+                h,
+                new DeltaSetPropertiesUpdate().updates(Map.of("io.unitycatalog.tableId", otherId))),
+        DeltaErrorType.INVALID_PARAMETER_VALUE_EXCEPTION,
+        "does not match");
+    assertThat(loadProperties(h.name())).isEqualTo(before);
+  }
+
+  @Test
+  public void testOrdinaryPropertiesOfManagedTableCanBeChanged() throws Exception {
+    Handle h = createDeltaManaged("tbl_ordinary_props", Map.of("drop_me", "v"));
+    Map<String, String> after =
+        updateTable(
+                h,
+                new DeltaSetPropertiesUpdate()
+                    .updates(Map.of("k", "v", "io.unitycatalog.tableId", h.tableId().toString())),
+                new DeltaRemovePropertiesUpdate().removals(List.of("drop_me")))
+            .getMetadata()
+            .getProperties();
+    assertThat(after).containsEntry("k", "v").doesNotContainKey("drop_me");
+  }
+
+  @Test
+  public void testProtectedPropertiesOfExternalTableCanBeChanged() throws Exception {
+    Handle external = createDeltaExternal("tbl_protected_props_external");
+    Map<String, String> protectedValues =
+        Map.of(
+            "delta.feature.catalogManaged",
+            "supported",
+            "io.unitycatalog.tableId",
+            UUID.randomUUID().toString(),
+            "delta.enableInCommitTimestamps",
+            "true");
+    Handle set =
+        external.withEtag(
+            updateTable(external, new DeltaSetPropertiesUpdate().updates(protectedValues))
+                .getMetadata()
+                .getEtag());
+    assertThat(
+            updateTable(
+                    set,
+                    new DeltaRemovePropertiesUpdate()
+                        .removals(List.copyOf(protectedValues.keySet())))
+                .getMetadata()
+                .getProperties())
+        .doesNotContainKeys(protectedValues.keySet().toArray(String[]::new));
+  }
+
+  @Test
+  public void testTakenCommitVersionIsReportedBeforeOtherValidation() throws Exception {
+    Handle h = createDeltaManaged("tbl_taken_version_first", Map.of());
+    updateTable(h, new DeltaAddCommitUpdate().commit(commit(1L, "00000001.json")));
+    TestUtils.assertDeltaApiException(
+        () ->
+            updateTable(
+                h,
+                new DeltaAddCommitUpdate().commit(commit(1L, "00000001b.json")),
+                new DeltaSetPropertiesUpdate().updates(Map.of("delta.minReaderVersion", "3"))),
+        DeltaErrorType.COMMIT_VERSION_CONFLICT_EXCEPTION,
+        "already accepted");
+  }
+
+  @Test
+  public void testFirstCommitMustBeVersionOne() throws Exception {
+    Handle h = createDeltaManaged("tbl_first_commit_version", Map.of());
+    TestUtils.assertDeltaApiException(
+        () -> updateTable(h, new DeltaAddCommitUpdate().commit(commit(2L, "00000002.json"))),
+        DeltaErrorType.INVALID_PARAMETER_VALUE_EXCEPTION,
+        "Commit version must be the next version after the latest commit 0, but got 2");
+    DeltaLoadTableResponse r =
+        updateTable(h, new DeltaAddCommitUpdate().commit(commit(1L, "00000001.json")));
+    assertThat(r.getLatestTableVersion()).isEqualTo(1L);
+    assertThat(r.getCommits()).extracting(DeltaCommit::getVersion).containsExactly(1L);
+  }
+
+  @Test
+  public void testReplayOfPropertyChangingCommitAfterLaterChangeReturnsNewestState()
+      throws Exception {
+    Handle h = createDeltaManaged("tbl_replay_property_commit", Map.of());
+    List<String> base = new ArrayList<>(UcManagedDeltaContract.REQUIRED_WRITER_FEATURES);
+    base.add(TableFeature.ROW_TRACKING.specName());
+    List<String> withClustering = new ArrayList<>(base);
+    withClustering.add(TableFeature.CLUSTERING.specName());
+    DeltaLoadTableResponse r0 =
+        updateTable(
+            h,
+            new DeltaSetProtocolUpdate()
+                .protocol(
+                    new DeltaProtocol()
+                        .minReaderVersion(UcManagedDeltaContract.REQUIRED_MIN_READER_VERSION)
+                        .minWriterVersion(UcManagedDeltaContract.REQUIRED_MIN_WRITER_VERSION)
+                        .readerFeatures(UcManagedDeltaContract.REQUIRED_READER_FEATURES)
+                        .writerFeatures(withClustering)));
+    DeltaTableUpdate[] v1 = {
+      new DeltaAddCommitUpdate().commit(commit(1L, "00000001.json")),
+      new DeltaSetDomainMetadataUpdate()
+          .updates(
+              new DeltaDomainMetadataUpdates()
+                  .deltaClustering(
+                      new DeltaClusteringDomainMetadata()
+                          .clusteringColumns(List.of(List.of("id"))))),
+      new DeltaSetPropertiesUpdate().updates(Map.of("k", "v1"))
+    };
+    DeltaLoadTableResponse r1 = updateTable(h.withEtag(r0.getMetadata().getEtag()), v1);
+    DeltaLoadTableResponse r2 =
+        updateTable(
+            h.withEtag(r1.getMetadata().getEtag()),
+            new DeltaAddCommitUpdate().commit(commit(2L, "00000002.json")),
+            new DeltaSetProtocolUpdate()
+                .protocol(
+                    new DeltaProtocol()
+                        .minReaderVersion(UcManagedDeltaContract.REQUIRED_MIN_READER_VERSION)
+                        .minWriterVersion(UcManagedDeltaContract.REQUIRED_MIN_WRITER_VERSION)
+                        .readerFeatures(UcManagedDeltaContract.REQUIRED_READER_FEATURES)
+                        .writerFeatures(base)),
+            new DeltaRemoveDomainMetadataUpdate().domains(List.of("delta.clustering")),
+            new DeltaSetPropertiesUpdate().updates(Map.of("k", "v2")));
+
+    DeltaLoadTableResponse replay = updateTable(h.withEtag(r0.getMetadata().getEtag()), v1);
+
+    assertThat(replay.getLatestTableVersion()).isEqualTo(2L);
+    assertThat(replay.getMetadata().getProperties())
+        .isEqualTo(r2.getMetadata().getProperties())
+        .containsEntry("k", "v2")
+        .doesNotContainKey("clusteringColumns");
+  }
+
+  static Stream<Arguments> uniformTurnedOffCases() {
+    DeltaAddCommitUpdate commit2 = new DeltaAddCommitUpdate().commit(commit(2L, "00000002.json"));
+    DeltaRemovePropertiesUpdate removeFormats =
+        new DeltaRemovePropertiesUpdate()
+            .removals(List.of(TableProperties.UNIVERSAL_FORMAT_ENABLED_FORMATS));
+    return Stream.of(
+        Arguments.of("remove-properties with add-commit", List.of(removeFormats, commit2)),
+        Arguments.of(
+            "set-properties to hudi with add-commit",
+            List.of(
+                new DeltaSetPropertiesUpdate()
+                    .updates(Map.of(TableProperties.UNIVERSAL_FORMAT_ENABLED_FORMATS, "hudi")),
+                commit2)),
+        Arguments.of("remove-properties without a commit", List.of(removeFormats)));
+  }
+
+  @ParameterizedTest(name = "{0}")
+  @MethodSource("uniformTurnedOffCases")
+  public void testTurningOffUniformClearsItsIcebergMetadata(
+      String name, List<DeltaTableUpdate> updates) throws Exception {
+    Handle h = createUniformTable("tbl_uniform_turned_off");
+    updateTable(h.name(), requestWith(h.tableId(), updates.toArray(DeltaTableUpdate[]::new)));
+    assertUniformIcebergMetadata(h, Optional.empty());
+    IcebergRestClient icebergClient = new IcebergRestClient(serverConfig);
+    TestUtils.assertIcebergApiException(
+        () -> icebergClient.loadTable(TestUtils.CATALOG_NAME, TestUtils.SCHEMA_NAME, h.name()),
+        404);
+    TestUtils.assertIcebergApiException(
+        () ->
+            icebergClient.loadCredentials(TestUtils.CATALOG_NAME, TestUtils.SCHEMA_NAME, h.name()),
+        404);
+  }
+
+  @Test
+  public void testUniformIcebergMetadataIsKeptWhileIcebergStaysEnabled() throws Exception {
+    Handle h = createUniformTable("tbl_uniform_iceberg_hudi");
+    updateTable(
+        h.name(),
+        requestWith(
+            h.tableId(),
+            new DeltaSetPropertiesUpdate()
+                .updates(
+                    Map.of(TableProperties.UNIVERSAL_FORMAT_ENABLED_FORMATS, "iceberg,hudi"))));
+    assertUniformIcebergMetadata(h, Optional.of(1L));
+  }
+
+  @Test
+  public void testReenablingUniformStoresNewIcebergMetadataThatAReplayKeeps() throws Exception {
+    Handle h = createUniformTable("tbl_uniform_reenabled");
+    DeltaUpdateTableRequest turnOff =
+        requestWith(
+            h.tableId(),
+            new DeltaRemovePropertiesUpdate()
+                .removals(List.of(TableProperties.UNIVERSAL_FORMAT_ENABLED_FORMATS)),
+            new DeltaAddCommitUpdate().commit(commit(2L, "00000002.json")));
+    updateTable(h.name(), turnOff);
+    assertUniformIcebergMetadata(h, Optional.empty());
+
+    updateTable(h.name(), requestWith(h.tableId(), turnOnUniformAt(h, 3L)));
+    assertUniformIcebergMetadata(h, Optional.of(3L));
+
+    updateTable(h.name(), turnOff);
+    assertUniformIcebergMetadata(h, Optional.of(3L));
+  }
+
+  /**
+   * An incremental conversion names the converted version it started from. When that is not the
+   * table's stored converted version, the converter worked from stale Iceberg metadata, and the
+   * commit is a 409 that changes nothing.
+   */
+  @Test
+  public void testUniformCommitMustConvertFromTheStoredVersion() throws Exception {
+    Handle h = createUniformTable("tbl_uniform_base_version");
+    // A seeded updated time no request writes, so the etag a converter read before commit 2 stays
+    // current only if commit 2 keeps it.
+    seedUpdated(h);
+    DeltaLoadTableResponse before =
+        deltaTablesApi.loadTable(TestUtils.CATALOG_NAME, TestUtils.SCHEMA_NAME, h.name());
+    String location = before.getMetadata().getLocation();
+    String etag = before.getMetadata().getEtag();
+    TestUtils.assertDeltaApiException(
+        () -> updateTable(h.name(), requestWith(h.tableId(), uniformCommit(location, 2L, 0L))),
+        DeltaErrorType.UPDATE_REQUIREMENT_CONFLICT_EXCEPTION,
+        "UniForm base converted Delta version 0 does not match the table's converted Delta"
+            + " version 1");
+    assertUniformIcebergMetadata(h, Optional.of(1L));
+
+    DeltaUpdateTableRequest fromBase1 = requestWith(h.tableId(), uniformCommit(location, 2L, 1L));
+    updateTable(h.name(), fromBase1);
+    assertUniformIcebergMetadata(h, Optional.of(2L));
+    // A replay is still a no-op success, although its base is no longer the stored version.
+    assertThat(updateTable(h.name(), fromBase1).getLatestTableVersion()).isEqualTo(2L);
+    assertUniformIcebergMetadata(h, Optional.of(2L));
+
+    // The data-only commit kept the etag read before it, so only the base catches a converter
+    // that started before it.
+    TestUtils.assertDeltaApiException(
+        () -> updateTable(h.withEtag(etag), uniformCommit(location, 3L, 1L)),
+        DeltaErrorType.UPDATE_REQUIREMENT_CONFLICT_EXCEPTION,
+        "UniForm base converted Delta version 1 does not match the table's converted Delta"
+            + " version 2");
+    assertUniformIcebergMetadata(h, Optional.of(2L));
+
+    // A full conversion names no base, so it does not depend on the stored version.
+    updateTable(
+        h.withEtag(etag),
+        new DeltaAddCommitUpdate()
+            .commit(commit(3L, "00000003.json"))
+            .uniform(new DeltaUniformMetadata().iceberg(uniformIceberg(location, 3L))));
+    assertUniformIcebergMetadata(h, Optional.of(3L));
+  }
+
+  private static DeltaAddCommitUpdate uniformCommit(
+      String tableLocation, long version, long baseVersion) {
+    return new DeltaAddCommitUpdate()
+        .commit(commit(version, String.format("%08d.json", version)))
+        .uniform(
+            new DeltaUniformMetadata()
+                .iceberg(
+                    uniformIceberg(tableLocation, version).baseConvertedDeltaVersion(baseVersion)));
+  }
+
+  @Test
+  public void testNativeIcebergTableKeepsItsMetadataPointer() throws Exception {
+    Handle h = createDeltaExternal("tbl_native_iceberg");
+    String metadataLocation = "s3://test-bucket0/native/metadata/v1.metadata.json";
+    try (Session session = hibernateConfigurator.getSessionFactory().openSession()) {
+      Transaction tx = session.beginTransaction();
+      TableInfoDAO dao = session.get(TableInfoDAO.class, h.tableId());
+      dao.setDataSourceFormat(DataSourceFormat.ICEBERG.toString());
+      dao.setIcebergMetadataLocation(metadataLocation);
+      tx.commit();
+    }
+    TestUtils.assertDeltaApiException(
+        () ->
+            updateTable(
+                h.name(),
+                requestWith(
+                    h.tableId(),
+                    new DeltaRemovePropertiesUpdate()
+                        .removals(List.of(TableProperties.UNIVERSAL_FORMAT_ENABLED_FORMATS)))),
+        DeltaErrorType.UNSUPPORTED_TABLE_FORMAT_EXCEPTION,
+        "Table is not a Delta table");
+    try (Session session = hibernateConfigurator.getSessionFactory().openSession()) {
+      assertThat(session.get(TableInfoDAO.class, h.tableId()).getIcebergMetadataLocation())
+          .isEqualTo(metadataLocation);
+    }
+  }
+
+  @Test
+  public void testRemovingUniformFromAnExternalTableClearsItsIcebergMetadata() throws Exception {
+    String name = "tbl_uniform_external";
+    String location =
+        Files.createTempDirectory(testDirectoryRoot, "external_")
+            .toUri()
+            .toString()
+            .replaceAll("/$", "");
+    DeltaLoadTableResponse created =
+        deltaTablesApi.createTable(
+            TestUtils.CATALOG_NAME,
+            TestUtils.SCHEMA_NAME,
+            new DeltaCreateTableRequest()
+                .name(name)
+                .location(location)
+                .tableType(DeltaTableType.EXTERNAL)
+                .columns(simpleSchema())
+                .protocol(new DeltaProtocol().minReaderVersion(1).minWriterVersion(2))
+                .lastCommitTimestampMs(PLACEHOLDER_LAST_COMMIT_TIMESTAMP_MS)
+                .properties(Map.of(TableProperties.UNIVERSAL_FORMAT_ENABLED_FORMATS, "iceberg"))
+                .uniform(new DeltaUniformMetadata().iceberg(uniformIceberg(location, 1L))));
+    Handle h =
+        new Handle(name, created.getMetadata().getTableUuid(), created.getMetadata().getEtag());
+    assertUniformIcebergMetadata(h, Optional.of(1L));
+
+    updateTable(
+        name,
+        requestWith(
+            h.tableId(),
+            new DeltaRemovePropertiesUpdate()
+                .removals(List.of(TableProperties.UNIVERSAL_FORMAT_ENABLED_FORMATS))));
+    assertUniformIcebergMetadata(h, Optional.empty());
+  }
+
+  /**
+   * A data-only commit keeps the etag on a UniForm table too, while its Iceberg metadata moves. The
+   * Iceberg tag follows the metadata location, so an Iceberg client holding the old tag gets the
+   * new metadata rather than a 304.
+   */
+  @Test
+  public void testDataOnlyUniformCommitKeepsTheEtag() throws Exception {
+    Handle h = createUniformTable("tbl_uniform_data_commit");
+    seedUpdated(h);
+    DeltaLoadTableResponse before =
+        deltaTablesApi.loadTable(TestUtils.CATALOG_NAME, TestUtils.SCHEMA_NAME, h.name());
+    String location = before.getMetadata().getLocation();
+    writeUniformIcebergMetadata(location, 1L);
+    writeUniformIcebergMetadata(location, 2L);
+    WebClient iceberg =
+        WebClient.builder(serverConfig.getServerUrl() + "/api/2.1/unity-catalog/iceberg")
+            .auth(AuthToken.ofOAuth2(serverConfig.getAuthToken()))
+            .build();
+    String icebergPath =
+        String.format(
+            "/v1/catalogs/%s/namespaces/%s/tables/%s",
+            TestUtils.CATALOG_NAME, TestUtils.SCHEMA_NAME, h.name());
+    AggregatedHttpResponse loaded = iceberg.get(icebergPath).aggregate().join();
+    assertThat(loaded.status().code()).isEqualTo(200);
+    String icebergEtag = loaded.headers().get(HttpHeaderNames.ETAG);
+
+    DeltaLoadTableResponse after =
+        updateTable(
+            h.withEtag(before.getMetadata().getEtag()),
+            new DeltaAddCommitUpdate()
+                .commit(commit(2L, "00000002.json"))
+                .uniform(new DeltaUniformMetadata().iceberg(uniformIceberg(location, 2L))));
+    assertThat(after.getMetadata().getEtag()).isEqualTo(before.getMetadata().getEtag());
+    assertThat(after.getMetadata().getUpdatedTime())
+        .isEqualTo(before.getMetadata().getUpdatedTime())
+        .isEqualTo(SEEDED_UPDATED_AT.getTime());
+    assertUniformIcebergMetadata(h, Optional.of(2L));
+
+    AggregatedHttpResponse reloaded =
+        iceberg
+            .execute(
+                RequestHeaders.of(
+                    HttpMethod.GET, icebergPath, HttpHeaderNames.IF_NONE_MATCH, icebergEtag))
+            .aggregate()
+            .join();
+    assertThat(reloaded.status().code()).isEqualTo(200);
+    assertThat(reloaded.headers().get(HttpHeaderNames.ETAG)).isNotEqualTo(icebergEtag);
+    assertThat(
+            IcebergObjectMapper.mapper()
+                .readValue(reloaded.contentUtf8(), LoadTableResponse.class)
+                .metadataLocation())
+        .endsWith("/_uniform/v2.metadata.json");
+  }
+
+  private static final Date SEEDED_UPDATED_AT = new Date(1_000_000_000_000L);
+
+  /**
+   * Sets updated_at and updated_by to values no request writes, so a test can tell whether a later
+   * request overwrote them, even within the same millisecond and by the same principal.
+   */
+  private void seedUpdated(Handle h) {
+    try (Session session = hibernateConfigurator.getSessionFactory().openSession()) {
+      Transaction tx = session.beginTransaction();
+      TableInfoDAO dao = session.get(TableInfoDAO.class, h.tableId());
+      dao.setUpdatedAt(SEEDED_UPDATED_AT);
+      dao.setUpdatedBy("seeded@example.com");
+      tx.commit();
+    }
+  }
+
+  /** Writes Iceberg metadata for the table at the location {@link #uniformIceberg} names. */
+  private void writeUniformIcebergMetadata(String tableLocation, long version) throws Exception {
+    String metadata =
+        Files.readString(
+                Path.of(
+                    Objects.requireNonNull(getClass().getResource("/iceberg.metadata.json"))
+                        .toURI()))
+            .replace(
+                "file:/tmp/uniform_iceberg_table", NormalizedURL.from(tableLocation).toString());
+    writeTableFile(
+        tableLocation,
+        "_uniform/v" + version + ".metadata.json",
+        metadata.getBytes(StandardCharsets.UTF_8));
+  }
+
+  @Test
+  public void testClearingStaleUniformMetadataAdvancesTheEtag() throws Exception {
+    Handle h = createDeltaManaged("tbl_uniform_stale", Map.of());
+    try (Session session = hibernateConfigurator.getSessionFactory().openSession()) {
+      Transaction tx = session.beginTransaction();
+      TableInfoDAO dao = session.get(TableInfoDAO.class, h.tableId());
+      dao.setIcebergMetadataLocation("s3://test-bucket0/stale/_uniform/v1.json");
+      dao.setUniformIcebergConvertedDeltaVersion(1L);
+      dao.setUniformIcebergConvertedDeltaTimestamp(new Date(1700000000001L));
+      tx.commit();
+    }
+    String etagBefore =
+        deltaTablesApi
+            .loadTable(TestUtils.CATALOG_NAME, TestUtils.SCHEMA_NAME, h.name())
+            .getMetadata()
+            .getEtag();
+
+    DeltaLoadTableResponse updated =
+        updateTable(
+            h.name(),
+            requestWith(
+                h.tableId(), new DeltaAddCommitUpdate().commit(commit(1L, "00000001.json"))));
+
+    assertUniformIcebergMetadata(h, Optional.empty());
+    assertThat(updated.getMetadata().getEtag()).isNotEqualTo(etagBefore);
+  }
+
+  /** Creates a MANAGED table and turns UniForm on with its first commit. */
+  private Handle createUniformTable(String name) throws Exception {
+    Handle h = createDeltaManaged(name, Map.of());
+    updateTable(name, requestWith(h.tableId(), turnOnUniformAt(h, 1L)));
+    assertUniformIcebergMetadata(h, Optional.of(1L));
+    return h;
+  }
+
+  private DeltaTableUpdate[] turnOnUniformAt(Handle h, long version) throws ApiException {
+    String tableLocation =
+        deltaTablesApi
+            .loadTable(TestUtils.CATALOG_NAME, TestUtils.SCHEMA_NAME, h.name())
+            .getMetadata()
+            .getLocation();
+    return new DeltaTableUpdate[] {
+      new DeltaSetPropertiesUpdate()
+          .updates(Map.of(TableProperties.UNIVERSAL_FORMAT_ENABLED_FORMATS, "iceberg")),
+      new DeltaAddCommitUpdate()
+          .commit(commit(version, String.format("%08d.json", version)))
+          .uniform(new DeltaUniformMetadata().iceberg(uniformIceberg(tableLocation, version)))
+    };
+  }
+
+  private static DeltaUniformMetadataIceberg uniformIceberg(String tableLocation, long version) {
+    return new DeltaUniformMetadataIceberg()
+        .metadataLocation(tableLocation + "/_uniform/v" + version + ".metadata.json")
+        .convertedDeltaVersion(version)
+        .convertedDeltaTimestamp(1700000000000L + version);
+  }
+
+  /**
+   * Asserts the UniForm Iceberg metadata both APIs serve: the {@code uniform} block of the Delta
+   * loadTable, and whether the Iceberg REST catalog has the table. Empty means UniForm is off.
+   */
+  private void assertUniformIcebergMetadata(Handle h, Optional<Long> convertedVersion)
+      throws Exception {
+    DeltaLoadTableResponse loaded =
+        deltaTablesApi.loadTable(TestUtils.CATALOG_NAME, TestUtils.SCHEMA_NAME, h.name());
+    Optional<DeltaUniformMetadataIceberg> expected =
+        convertedVersion.map(v -> uniformIceberg(loaded.getMetadata().getLocation(), v));
+    assertThat(Optional.ofNullable(loaded.getUniform()).map(DeltaUniformMetadata::getIceberg))
+        .isEqualTo(expected);
+    IcebergRestClient icebergClient = new IcebergRestClient(serverConfig);
+    assertThat(icebergClient.tableExists(TestUtils.CATALOG_NAME, TestUtils.SCHEMA_NAME, h.name()))
+        .isEqualTo(expected.isPresent());
+    assertThat(
+            icebergClient
+                .listTables(TestUtils.CATALOG_NAME, TestUtils.SCHEMA_NAME)
+                .identifiers()
+                .contains(TableIdentifier.of(TestUtils.SCHEMA_NAME, h.name())))
+        .isEqualTo(expected.isPresent());
+  }
+
+  @Test
+  public void testSetProtocolCannotCarryChangesToProtocolProperties() throws Exception {
+    Handle h = createDeltaManaged("tbl_set_protocol_props", Map.of());
+    Map<String, String> before = loadProperties(h.name());
+    DeltaSetProtocolUpdate setProtocol =
+        new DeltaSetProtocolUpdate()
+            .protocol(
+                new DeltaProtocol()
+                    .minReaderVersion(UcManagedDeltaContract.REQUIRED_MIN_READER_VERSION)
+                    .minWriterVersion(UcManagedDeltaContract.REQUIRED_MIN_WRITER_VERSION)
+                    .readerFeatures(UcManagedDeltaContract.REQUIRED_READER_FEATURES)
+                    .writerFeatures(UcManagedDeltaContract.REQUIRED_WRITER_FEATURES));
+    String catalogManaged =
+        TableProperties.FEATURE_PREFIX + TableFeature.CATALOG_MANAGED.specName();
+    TestUtils.assertDeltaApiException(
+        () ->
+            updateTable(
+                h,
+                setProtocol,
+                new DeltaRemovePropertiesUpdate().removals(List.of(catalogManaged))),
+        DeltaErrorType.INVALID_PARAMETER_VALUE_EXCEPTION,
+        catalogManaged);
+    TestUtils.assertDeltaApiException(
+        () ->
+            updateTable(
+                h,
+                setProtocol,
+                new DeltaSetPropertiesUpdate()
+                    .updates(Map.of(TableProperties.MIN_READER_VERSION, "1"))),
+        DeltaErrorType.INVALID_PARAMETER_VALUE_EXCEPTION,
+        TableProperties.MIN_READER_VERSION);
+    TestUtils.assertDeltaApiException(
+        () ->
+            updateTable(
+                h, new DeltaSetPropertiesUpdate().updates(Map.of(catalogManaged, "disabled"))),
+        DeltaErrorType.INVALID_PARAMETER_VALUE_EXCEPTION,
+        catalogManaged);
+    assertThat(loadProperties(h.name())).isEqualTo(before);
+  }
+
+  private Map<String, String> loadProperties(String tableName) throws ApiException {
+    return deltaTablesApi
+        .loadTable(TestUtils.CATALOG_NAME, TestUtils.SCHEMA_NAME, tableName)
+        .getMetadata()
+        .getProperties();
   }
 
   // ---------------------------------------------------------------- column-mapping identity tests
@@ -1850,15 +2455,6 @@ public class SdkUpdateTableTest extends DeltaBaseTableCRUDTestEnv {
         "set-columns dropped column mapping metadata for column(s): a, amount, id");
   }
 
-  private static DeltaCommit commit(long version, String fileName) {
-    return new DeltaCommit()
-        .version(version)
-        .timestamp(1700000000L + version)
-        .fileName(fileName)
-        .fileSize(1024L)
-        .fileModificationTimestamp(1700000000L + version);
-  }
-
   /**
    * Top-level rename on an id-mode table (CM identity keyed on {@code delta.columnMapping.id}).
    * After "a" → "b" the new logical name is present, old is gone, and the CM id remains 1 in the
@@ -1956,38 +2552,43 @@ public class SdkUpdateTableTest extends DeltaBaseTableCRUDTestEnv {
         "set-columns dropped column mapping metadata for column(s): a");
   }
 
+  @Test
+  public void testSetTableCommentWithEmptyStringClearsTheComment() throws Exception {
+    Handle h = createDeltaManaged("tbl_clear_comment", Map.of());
+    String fullName = TestUtils.CATALOG_NAME + "." + TestUtils.SCHEMA_NAME + "." + h.name();
+
+    DeltaLoadTableResponse r1 =
+        updateTable(h, new DeltaSetTableCommentUpdate().comment("initial comment"));
+    assertThat(tableOperations.getTable(fullName).getComment()).isEqualTo("initial comment");
+
+    // An empty comment is the supported way to clear a comment: it replaces the stored comment,
+    // reads back as "" (not null), and rolls the etag.
+    DeltaLoadTableResponse r2 =
+        updateTable(
+            h.withEtag(r1.getMetadata().getEtag()), new DeltaSetTableCommentUpdate().comment(""));
+    assertThat(tableOperations.getTable(fullName).getComment()).isEmpty();
+    assertThat(r2.getMetadata().getEtag()).isNotEqualTo(r1.getMetadata().getEtag());
+
+    // The same holds inside a CREATE OR REPLACE TABLE-style commit (add-commit + set-columns +
+    // set-table-comment) when the replacing table has no comment.
+    DeltaLoadTableResponse r3 =
+        updateTable(
+            h.withEtag(r2.getMetadata().getEtag()),
+            new DeltaSetTableCommentUpdate().comment("before replace"));
+    assertThat(tableOperations.getTable(fullName).getComment()).isEqualTo("before replace");
+
+    DeltaLoadTableResponse r4 =
+        updateTable(
+            h.withEtag(r3.getMetadata().getEtag()),
+            setColumns(fld("n", prim("integer"), true, null, null)),
+            new DeltaSetTableCommentUpdate().comment(""),
+            new DeltaAddCommitUpdate().commit(commit(1L, "00000001.json")));
+    assertThat(r4.getLatestTableVersion()).isEqualTo(1L);
+    assertThat(columnNames(r4)).containsExactly("n");
+    assertThat(tableOperations.getTable(fullName).getComment()).isEmpty();
+  }
+
   // ---------------------------------------------------------------- helpers
-
-  /** Pins the update to the table's UUID and the Handle's etag. */
-  private DeltaLoadTableResponse updateTable(Handle h, DeltaTableUpdate... updates)
-      throws ApiException {
-    return updateTable(h.name(), requestWith(h.tableId(), Optional.of(h.etag()), updates));
-  }
-
-  /** Escape hatch for tests that hand-build the request (custom requirements / empty updates). */
-  private DeltaLoadTableResponse updateTable(String tableName, DeltaUpdateTableRequest request)
-      throws ApiException {
-    return deltaTablesApi.updateTable(
-        TestUtils.CATALOG_NAME, TestUtils.SCHEMA_NAME, tableName, request);
-  }
-
-  /**
-   * Build an {@link DeltaUpdateTableRequest} with the canonical {@code assert-table-uuid}
-   * requirement and an optional {@code assert-etag} requirement. Empty {@code updates} is allowed
-   * for the empty-list rejection case.
-   */
-  private static DeltaUpdateTableRequest requestWith(
-      UUID assertUuid, Optional<String> assertEtag, DeltaTableUpdate... updates) {
-    List<DeltaTableRequirement> requirements = new ArrayList<>();
-    requirements.add(new DeltaAssertTableUUID().uuid(assertUuid));
-    assertEtag.ifPresent(etag -> requirements.add(new DeltaAssertEtag().etag(etag)));
-    return new DeltaUpdateTableRequest().requirements(requirements).updates(List.of(updates));
-  }
-
-  /** Convenience: assert-table-uuid only, no assert-etag. */
-  private static DeltaUpdateTableRequest requestWith(UUID assertUuid, DeltaTableUpdate... updates) {
-    return requestWith(assertUuid, Optional.empty(), updates);
-  }
 
   // -------------------------------------------------------- CM table creation helpers
 

@@ -1,5 +1,6 @@
 package io.unitycatalog.server.service;
 
+import static io.unitycatalog.server.auth.annotation.ResponseAuthorizeFilter.Mode.SINGLE;
 import static io.unitycatalog.server.model.SecurableType.CATALOG;
 import static io.unitycatalog.server.model.SecurableType.METASTORE;
 import static io.unitycatalog.server.model.SecurableType.REGISTERED_MODEL;
@@ -121,7 +122,7 @@ public class ModelService extends AuthorizedService implements UnityCatalogRestS
 
   @Get("/{full_name}")
   @AuthorizeExpression(LIST_AND_GET_AUTH_EXPRESSION)
-  @ResponseAuthorizeFilter(isList = false, browse = AuthorizeExpressions.BROWSE_CATALOG)
+  @ResponseAuthorizeFilter(mode = SINGLE, browse = AuthorizeExpressions.BROWSE_CATALOG)
   @AuthorizeResourceKey(METASTORE)
   public HttpResponse getRegisteredModel(
       @Param("full_name") @AuthorizeResourceKey(REGISTERED_MODEL) String fullNameArg,
@@ -139,8 +140,10 @@ public class ModelService extends AuthorizedService implements UnityCatalogRestS
   @AuthorizeExpression(
       "("
           + AuthorizeExpressions.UPDATE_REGISTERED_MODEL
+          + " || ("
+          + AuthorizeExpressions.UPDATE_OWNER
           + """
-          ) &&
+          )) &&
           (#new_name == null ||
             (#authorizeAny(#principal, #catalog, OWNER, USE_CATALOG) &&
               #authorizeAny(#principal, #schema, OWNER, USE_SCHEMA) &&
@@ -156,10 +159,16 @@ public class ModelService extends AuthorizedService implements UnityCatalogRestS
   @AuthorizeResourceKey(METASTORE)
   public HttpResponse updateRegisteredModel(
       @Param("full_name") @AuthorizeResourceKey(REGISTERED_MODEL) String fullName,
-      @AuthorizeKey(key = "new_name") UpdateRegisteredModel updateRegisteredModel) {
+      @AuthorizeKey(key = "owner") @AuthorizeKey(key = "new_name") @AuthorizeKey(key = "comment")
+          UpdateRegisteredModel updateRegisteredModel) {
     assert updateRegisteredModel != null;
+    validateOwnerTransfer(updateRegisteredModel.getOwner());
     RegisteredModelInfo updateRegisteredModelResponse =
-        modelRepository.updateRegisteredModel(fullName, updateRegisteredModel);
+        updateWithOwnerReload(
+            updateRegisteredModel.getOwner(),
+            beforeCommit ->
+                modelRepository.updateRegisteredModel(
+                    fullName, updateRegisteredModel, beforeCommit));
     return HttpResponse.ofJson(updateRegisteredModelResponse);
   }
 

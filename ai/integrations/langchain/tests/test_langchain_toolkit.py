@@ -1,5 +1,9 @@
+import asyncio
+import base64
+import contextvars
 import json
 import os
+import threading
 from unittest import mock
 
 import pytest
@@ -10,19 +14,22 @@ from databricks.sdk.service.catalog import (
     FunctionParameterInfos,
 )
 from databricks_langchain.chat_models import ChatDatabricks, ChatGeneration
+from langchain_core.callbacks import BaseCallbackHandler
 from langchain_core.messages import BaseMessage
 from langchain_core.outputs import ChatGeneration, ChatResult
 from langchain_core.runnables import RunnableGenerator
+from langchain_core.utils.function_calling import convert_to_openai_tool
 from langgraph.prebuilt import create_react_agent
-from pydantic import ValidationError
+from pydantic import BaseModel, ValidationError
 
 from tests.helper_functions import wrap_output
 from unitycatalog.ai.core.base import (
+    BaseFunctionClient,
     FunctionExecutionResult,
 )
 from unitycatalog.ai.core.utils.execution_utils import ExecutionModeDatabricks
 from unitycatalog.ai.core.utils.function_processing_utils import get_tool_name
-from unitycatalog.ai.langchain.toolkit import UCFunctionToolkit
+from unitycatalog.ai.langchain.toolkit import UCFunctionToolkit, UnityCatalogTool
 from unitycatalog.ai.test_utils.client_utils import (
     TEST_IN_DATABRICKS,
     client,  # noqa: F401
@@ -31,14 +38,21 @@ from unitycatalog.ai.test_utils.client_utils import (
     set_default_client,
 )
 from unitycatalog.ai.test_utils.function_utils import (
+    BINARY_ARGUMENTS,
     CATALOG,
+    JSON_ARGUMENT_PARAMS,
+    JSON_ARGUMENTS,
+    NATIVE_ARGUMENTS,
     RETRIEVER_OUTPUT_CSV,
     RETRIEVER_OUTPUT_SCALAR,
     RETRIEVER_TABLE_FULL_DATA_TYPE,
     RETRIEVER_TABLE_RETURN_PARAMS,
     create_function_and_cleanup,
     create_python_function_and_cleanup,
+    generate_function_info_with_params,
+    mock_schema_with_inaccessible_function,
 )
+from unitycatalog.ai.test_utils.function_utils_oss import generate_function_info_with_params_oss
 
 SCHEMA = os.environ.get("SCHEMA", "ucai_langchain_test")
 
@@ -234,6 +248,16 @@ def test_uc_function_to_langchain_tool_permission_denied(filter_accessible_funct
             )
 
 
+def test_toolkit_with_wildcard_skips_inaccessible_functions():
+    client = get_client()
+    with mock_schema_with_inaccessible_function(client):
+        toolkit = UCFunctionToolkit(
+            function_names=["catalog.schema.*"], client=client, filter_accessible_functions=True
+        )
+
+    assert [tool.name for tool in toolkit.tools] == ["catalog__schema__accessible"]
+
+
 @pytest.mark.parametrize(
     "format,function_output",
     [
@@ -344,3 +368,380 @@ def test_toolkit_fields_validation(client):
 
     with pytest.raises(ValidationError, match=r"Input should be an instance of BaseFunctionClient"):
         UCFunctionToolkit(client=test_tool, function_names=[])
+
+
+def _mock_client_and_tool(function_info):
+    client = mock.create_autospec(BaseFunctionClient, instance=True)
+    client.get_function.return_value = function_info
+    client.to_dict.return_value = {}
+    client.execute_function.return_value = FunctionExecutionResult(format="SCALAR", value="ok")
+    toolkit = UCFunctionToolkit(function_names=[function_info.full_name], client=client)
+    return client, toolkit.tools[0]
+
+
+@pytest.mark.parametrize("native", [False, True], ids=["json", "native"])
+@pytest.mark.parametrize("use_async", [False, True])
+@pytest.mark.parametrize("encoded", BINARY_ARGUMENTS)
+@pytest.mark.parametrize(
+    "function_info",
+    [
+        generate_function_info_with_params(JSON_ARGUMENT_PARAMS),
+        generate_function_info_with_params_oss(JSON_ARGUMENT_PARAMS),
+    ],
+    ids=["databricks", "oss"],
+)
+@pytest.mark.asyncio
+async def test_tool_sends_arguments_as_json_values(function_info, encoded, use_async, native):
+    client, tool = _mock_client_and_tool(function_info)
+    arguments = {**JSON_ARGUMENTS, "data": encoded}
+    tool_call_arguments = {
+        **json.loads(json.dumps(arguments)),
+        **({**NATIVE_ARGUMENTS, "data": base64.b64decode(encoded)} if native else {}),
+    }
+
+    if use_async:
+        await tool.ainvoke(tool_call_arguments)
+    else:
+        tool.invoke(tool_call_arguments)
+
+    # A native Decimal is sent as its text, as before this change.
+    expected = {**arguments, "amount": "12.5"} if native else arguments
+    assert client.execute_function.call_args.kwargs["parameters"] == expected
+
+
+@pytest.mark.parametrize("use_async", [False, True])
+@pytest.mark.parametrize("value", [{"a": [1, None]}, [1, "x"], "text", 7, 2.5, True])
+@pytest.mark.asyncio
+async def test_tool_sends_variant_argument_unchanged(value, use_async):
+    client, tool = _mock_client_and_tool(
+        generate_function_info_with_params({"payload": ("variant", "variant")})
+    )
+
+    if use_async:
+        await tool.ainvoke({"payload": value})
+    else:
+        tool.invoke({"payload": value})
+
+    sent = client.execute_function.call_args.kwargs["parameters"]
+    assert json.dumps(sent) == json.dumps({"payload": value})
+
+
+@pytest.mark.parametrize(
+    "function_info",
+    [
+        generate_function_info_with_params({"a": ("int", "integer"), "b": ("int", "integer")}),
+        generate_function_info_with_params_oss({"a": ("int", "integer"), "b": ("int", "integer")}),
+    ],
+    ids=["databricks", "oss"],
+)
+def test_tool_rejects_missing_argument_without_default(function_info):
+    client = mock.create_autospec(BaseFunctionClient, instance=True)
+    client.get_function.return_value = function_info
+    client.to_dict.return_value = {}
+    tool = UCFunctionToolkit(function_names=[function_info.full_name], client=client).tools[0]
+
+    with pytest.raises(ValidationError) as exc_info:
+        tool.invoke({"b": 1})
+
+    assert [(e["type"], e["loc"]) for e in exc_info.value.errors()] == [("missing", ("a",))]
+    client.execute_function.assert_not_called()
+
+
+@pytest.mark.parametrize("use_async", [False, True])
+@pytest.mark.parametrize(
+    "generate_info",
+    [generate_function_info_with_params, generate_function_info_with_params_oss],
+    ids=["databricks", "oss"],
+)
+@pytest.mark.asyncio
+async def test_tool_passes_null_to_null_default_param(generate_info, use_async):
+    function_info = generate_info({"name": ("string", "string"), "nick": ("string", "string")})
+    function_info.input_params.parameters[1].parameter_default = "NULL"
+    client, tool = _mock_client_and_tool(function_info)
+    arguments = {"name": "Ann", "nick": None}
+
+    if use_async:
+        await tool.ainvoke(arguments)
+    else:
+        tool.invoke(arguments)
+
+    assert client.execute_function.call_args.kwargs["parameters"] == arguments
+
+
+async def _call_tool(tool, method, arguments, *, tool_call_id=None, callbacks=None):
+    tool_input = (
+        {"type": "tool_call", "name": tool.name, "args": arguments, "id": tool_call_id}
+        if tool_call_id
+        else arguments
+    )
+    if method == "invoke":
+        return tool.invoke(tool_input, config={"callbacks": callbacks})
+    if method == "ainvoke":
+        return await asyncio.wait_for(
+            tool.ainvoke(tool_input, config={"callbacks": callbacks}), timeout=30
+        )
+    return await asyncio.wait_for(
+        tool.arun(arguments, tool_call_id=tool_call_id, callbacks=callbacks), timeout=30
+    )
+
+
+@pytest.mark.parametrize("param_name", ["config", "run_manager", "callbacks"])
+@pytest.mark.parametrize("tool_call_id", [None, "call-1"], ids=["no_call_id", "call_id"])
+@pytest.mark.parametrize("method", ["invoke", "ainvoke", "arun"])
+@pytest.mark.parametrize(
+    "generate_info",
+    [generate_function_info_with_params, generate_function_info_with_params_oss],
+    ids=["databricks", "oss"],
+)
+@pytest.mark.asyncio
+async def test_tool_forwards_parameters_named_like_langchain_run_arguments(
+    generate_info, method, tool_call_id, param_name
+):
+    function_info = generate_info({param_name: ("string", "string"), "other": ("string", "string")})
+    client, tool = _mock_client_and_tool(function_info)
+
+    await _call_tool(
+        tool, method, {param_name: "model value", "other": "other value"}, tool_call_id=tool_call_id
+    )
+
+    client.execute_function.assert_called_once()
+    assert client.execute_function.call_args.kwargs["parameters"] == {
+        param_name: "model value",
+        "other": "other value",
+    }
+
+
+ID_STRUCT = (
+    "struct<_id:string>",
+    {
+        "type": "struct",
+        "fields": [{"name": "_id", "type": "string", "nullable": False, "metadata": {}}],
+    },
+)
+
+
+@pytest.mark.parametrize("tool_call_id", [None, "call-1"], ids=["no_call_id", "call_id"])
+@pytest.mark.parametrize("method", ["invoke", "ainvoke", "arun"])
+@pytest.mark.parametrize(
+    "generate_info",
+    [generate_function_info_with_params, generate_function_info_with_params_oss],
+    ids=["databricks", "oss"],
+)
+@pytest.mark.asyncio
+async def test_tool_forwards_parameters_named_like_pydantic_reserved_names(
+    generate_info, method, tool_call_id
+):
+    function_info = generate_info(
+        {"_id": ("string", "string"), "model_config": ("string", "string"), "doc": ID_STRUCT}
+    )
+    client, tool = _mock_client_and_tool(function_info)
+    arguments = {"_id": "id value", "model_config": "config value", "doc": {"_id": "doc id"}}
+
+    await _call_tool(tool, method, arguments, tool_call_id=tool_call_id)
+
+    properties = convert_to_openai_tool(tool)["function"]["parameters"]["properties"]
+    assert list(properties) == list(arguments)
+    assert list(properties["doc"]["properties"]) == ["_id"]
+    assert client.execute_function.call_args.kwargs["parameters"] == arguments
+
+
+@pytest.mark.parametrize("method", ["invoke", "run"])
+def test_tool_binds_string_input_to_parameter_named_like_pydantic_reserved_name(method):
+    client, tool = _mock_client_and_tool(
+        generate_function_info_with_params({"_id": ("long", "long")})
+    )
+
+    getattr(tool, method)("5")
+
+    assert client.execute_function.call_args.kwargs["parameters"] == {"_id": 5}
+
+
+@pytest.mark.parametrize("method", ["invoke", "ainvoke", "run", "arun"])
+@pytest.mark.parametrize(
+    "generate_info",
+    [generate_function_info_with_params, generate_function_info_with_params_oss],
+    ids=["databricks", "oss"],
+)
+@pytest.mark.parametrize(
+    ("param_type", "tool_input", "expected"),
+    [
+        (("string", "string"), "Oslo", "Oslo"),
+        (("long", "long"), "5", 5),
+        (("boolean", "boolean"), "false", False),
+        (("double", "double"), "1.5", 1.5),
+    ],
+    ids=["string", "long", "boolean", "double"],
+)
+@pytest.mark.asyncio
+async def test_tool_binds_string_input_to_its_parameter(
+    generate_info, method, param_type, tool_input, expected
+):
+    client, tool = _mock_client_and_tool(generate_info({"x": param_type}))
+
+    output = getattr(tool, method)(tool_input)
+    if asyncio.iscoroutine(output):
+        await asyncio.wait_for(output, timeout=30)
+
+    parameters = client.execute_function.call_args.kwargs["parameters"]
+    assert parameters == {"x": expected}
+    assert type(parameters["x"]) is type(expected)
+
+
+@pytest.mark.parametrize(
+    ("default", "arguments"),
+    [
+        (default, arguments)
+        for default in ["current_date()", "NULL"]
+        for arguments in [{"q": "hello"}, {"q": "hello", "n": 3}, {"q": "hello", "n": 7}]
+    ]
+    # An explicit null is sent as given, unlike an omitted argument. The schema only
+    # accepts it for the NULL default, since current_date() makes x a non-null str.
+    + [("NULL", {"q": "hello", "x": None})],
+    ids=[
+        f"{default}-{case}"
+        for default in ["current_date", "NULL"]
+        for case in ["all_omitted", "later_given", "given_equal_to_default"]
+    ]
+    + ["NULL-explicit_null"],
+)
+@pytest.mark.parametrize("method", ["invoke", "ainvoke", "arun"])
+@pytest.mark.parametrize(
+    "generate_info",
+    [generate_function_info_with_params, generate_function_info_with_params_oss],
+    ids=["databricks", "oss"],
+)
+@pytest.mark.asyncio
+async def test_tool_leaves_omitted_defaulted_arguments_to_the_function(
+    generate_info, method, default, arguments
+):
+    function_info = generate_info(
+        {"q": ("string", "string"), "x": ("string", "string"), "n": ("int", "integer")}
+    )
+    function_info.input_params.parameters[1].parameter_default = default
+    function_info.input_params.parameters[2].parameter_default = "7"
+    client, tool = _mock_client_and_tool(function_info)
+
+    await _call_tool(tool, method, arguments, tool_call_id="call-1")
+
+    assert client.execute_function.call_args.kwargs["parameters"] == arguments
+
+
+@pytest.mark.parametrize("method", ["invoke", "ainvoke", "arun"])
+@pytest.mark.asyncio
+async def test_tool_keeps_omitted_nullable_struct_fields_as_none(method):
+    struct_type = {
+        "type": "struct",
+        "fields": [
+            {"name": "a", "type": "integer", "nullable": False},
+            {"name": "b", "type": "integer", "nullable": True},
+        ],
+    }
+    function_info = generate_function_info_with_params_oss(
+        {
+            "s": ("struct<a:int,b:int>", struct_type),
+            "l": (
+                "array<struct<a:int,b:int>>",
+                {"type": "array", "elementType": struct_type, "containsNull": False},
+            ),
+        }
+    )
+    client, tool = _mock_client_and_tool(function_info)
+
+    await _call_tool(tool, method, {"s": {"a": 1}, "l": [{"a": 2}]})
+
+    assert client.execute_function.call_args.kwargs["parameters"] == {
+        "s": {"a": 1, "b": None},
+        "l": [{"a": 2, "b": None}],
+    }
+
+
+class _ToolEventRecorder(BaseCallbackHandler):
+    def __init__(self):
+        self.events = []
+
+    def on_tool_start(self, serialized, input_str, **kwargs):
+        self.events.append(("start", serialized["name"]))
+
+    def on_tool_end(self, output, **kwargs):
+        self.events.append(("end", output))
+
+
+@pytest.mark.parametrize("method", ["invoke", "ainvoke", "arun"])
+@pytest.mark.asyncio
+async def test_tool_with_reserved_parameter_names_still_runs_callbacks(method):
+    function_info = generate_function_info_with_params(
+        {"config": ("string", "string"), "run_manager": ("string", "string")}
+    )
+    client, tool = _mock_client_and_tool(function_info)
+    arguments = {"config": "config value", "run_manager": "run_manager value"}
+    recorder = _ToolEventRecorder()
+
+    output = await _call_tool(tool, method, arguments, callbacks=[recorder])
+
+    assert client.execute_function.call_args.kwargs["parameters"] == arguments
+    assert json.loads(output)["value"] == "ok"
+    assert recorder.events == [("start", tool.name), ("end", output)]
+
+
+@pytest.mark.asyncio
+async def test_tool_arun_runs_function_off_the_event_loop_in_caller_context():
+    request_id = contextvars.ContextVar("request_id")
+    request_id.set("request-1")
+    client, tool = _mock_client_and_tool(
+        generate_function_info_with_params({"config": ("string", "string")})
+    )
+    seen = {}
+
+    def execute_function(**kwargs):
+        seen["thread"] = threading.get_ident()
+        return FunctionExecutionResult(format="SCALAR", value=request_id.get("not set"))
+
+    client.execute_function.side_effect = execute_function
+
+    output = await _call_tool(tool, "arun", {"config": "config value"})
+
+    assert json.loads(output)["value"] == "request-1"
+    assert seen["thread"] != threading.get_ident()
+
+
+class _ToolArgs(BaseModel):
+    x: str
+
+
+def _unity_catalog_tool(func=None, coroutine=None):
+    return UnityCatalogTool(
+        name="tool",
+        description="",
+        func=func,
+        coroutine=coroutine,
+        args_schema=_ToolArgs,
+        uc_function_name="catalog.schema.tool",
+        client_config={},
+    )
+
+
+@pytest.mark.parametrize("with_func", [False, True], ids=["coroutine_only", "func_and_coroutine"])
+@pytest.mark.parametrize("method", ["ainvoke", "arun"])
+@pytest.mark.asyncio
+async def test_unity_catalog_tool_awaits_its_coroutine(method, with_func):
+    def func(x):
+        return f"sync {x}"
+
+    async def coroutine(x):
+        return f"async {x}"
+
+    tool = _unity_catalog_tool(func=func if with_func else None, coroutine=coroutine)
+
+    output = await getattr(tool, method)({"x": "value"})
+
+    assert output == "async value"
+
+
+def test_unity_catalog_tool_without_func_does_not_support_sync_invocation():
+    async def coroutine(x):
+        return x
+
+    tool = _unity_catalog_tool(coroutine=coroutine)
+
+    with pytest.raises(NotImplementedError, match="does not support sync invocation"):
+        tool.invoke({"x": "value"})

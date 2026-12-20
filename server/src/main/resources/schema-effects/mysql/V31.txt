@@ -1,0 +1,1 @@
++ column uc_tables.registration_storage_root type=varchar size=2048 nullable=YES default=null

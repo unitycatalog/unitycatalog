@@ -80,20 +80,20 @@ class ManagedVolumeCleanupTaskTest {
             "local_volume",
             VolumeType.MANAGED,
             id -> tempDir.resolve("__unitystorage/volumes").resolve(id.toString()).toString());
-    Date beforeDrop = new Date();
+    Date beforeDrop = databaseNow();
     repositories.getVolumeRepository().deleteVolume(CATALOG + "." + SCHEMA + ".local_volume");
     assertDroppedWithTask(local, beforeDrop);
 
     VolumeInfoDAO s3 =
         createVolume(
             "s3_volume", VolumeType.MANAGED, id -> "s3://bucket/root/volumes/" + id + "///");
-    beforeDrop = new Date();
+    beforeDrop = databaseNow();
     repositories.getVolumeRepository().deleteVolume(CATALOG + "." + SCHEMA + ".s3_volume");
     assertDroppedWithTask(s3, beforeDrop);
 
     VolumeInfoDAO gcs =
         createVolume("gcs_volume", VolumeType.MANAGED, id -> "gs://bucket/root/volumes/" + id);
-    beforeDrop = new Date();
+    beforeDrop = databaseNow();
     repositories.getVolumeRepository().deleteVolume(CATALOG + "." + SCHEMA + ".gcs_volume");
     assertDroppedWithTask(gcs, beforeDrop);
 
@@ -103,7 +103,7 @@ class ManagedVolumeCleanupTaskTest {
               scheme + "_volume",
               VolumeType.MANAGED,
               id -> scheme + "://container@account.dfs.core.windows.net/root/volumes/" + id);
-      beforeDrop = new Date();
+      beforeDrop = databaseNow();
       repositories
           .getVolumeRepository()
           .deleteVolume(CATALOG + "." + SCHEMA + "." + adls.getName());
@@ -139,7 +139,7 @@ class ManagedVolumeCleanupTaskTest {
             "external_cascade",
             VolumeType.EXTERNAL,
             id -> tempDir.resolve("external").resolve(id.toString()).toString());
-    Date beforeDrop = new Date();
+    Date beforeDrop = databaseNow();
 
     // A force schema drop cascades each child through VolumeRepository.deleteVolume(session, ...),
     // the same entry point a direct drop uses, so managed children still queue a cleanup task and
@@ -224,13 +224,17 @@ class ManagedVolumeCleanupTaskTest {
     assertThat(task.getStorageLocation())
         .isEqualTo(NormalizedURL.normalize(volume.getStorageLocation()));
     assertThat(task.getDeletedAt().getTime())
-        .isBetween(beforeDrop.getTime(), System.currentTimeMillis());
+        .isBetween(beforeDrop.getTime(), databaseNow().getTime());
   }
 
   private VolumeInfoDAO findVolume(UUID id) {
     try (var session = sessionFactory.openSession()) {
       return session.get(VolumeInfoDAO.class, id);
     }
+  }
+
+  private Date databaseNow() {
+    return StorageCleanupTestSupport.databaseNow(sessionFactory);
   }
 
   private StorageCleanupTaskDAO findTask(UUID id) {

@@ -1,18 +1,29 @@
 import asyncio
+import collections.abc
+import dataclasses
+import datetime
+import decimal
 import functools
+import json
 import logging
 import uuid
+from collections import Counter
 from contextlib import contextmanager
-from typing import Any, AsyncIterator, Callable, Generator, NamedTuple, Optional
+from typing import Any, AsyncIterator, Callable, Dict, Generator, List, NamedTuple, Optional
+from unittest import mock
 
 from databricks.sdk.service.catalog import (
     ColumnTypeName,
+    FunctionInfo,
+    FunctionInfoRoutineBody,
     FunctionParameterInfo,
     FunctionParameterInfos,
 )
 
 from unitycatalog.ai.core.databricks import DatabricksFunctionClient
+from unitycatalog.ai.core.paged_list import PagedList
 from unitycatalog.ai.core.utils.function_processing_utils import get_tool_name
+from unitycatalog.ai.test_utils.function_utils_oss import param_type_name
 
 CATALOG = "integration_testing"
 
@@ -38,6 +49,136 @@ RETRIEVER_TABLE_RETURN_PARAMS = FunctionParameterInfos(
         ),
     ]
 )
+
+ADDRESS_TYPE_JSON = {
+    "type": "struct",
+    "fields": [
+        {"name": "city", "type": "string", "nullable": False, "metadata": {}},
+        {"name": "zip", "type": "integer", "nullable": True, "metadata": {}},
+    ],
+}
+
+JSON_ARGUMENT_PARAMS = {
+    "address": ("struct<city:string,zip:int>", ADDRESS_TYPE_JSON),
+    "stops": (
+        "array<struct<city:string,zip:int>>",
+        {"type": "array", "elementType": ADDRESS_TYPE_JSON, "containsNull": False},
+    ),
+    "by_name": (
+        "map<string,struct<city:string,zip:int>>",
+        {
+            "type": "map",
+            "keyType": "string",
+            "valueType": ADDRESS_TYPE_JSON,
+            "valueContainsNull": False,
+        },
+    ),
+    "data": ("binary", "binary"),
+    "day": ("date", "date"),
+    "at": ("timestamp", "timestamp"),
+    "amount": ("decimal(10,2)", "decimal(10,2)"),
+}
+
+JSON_ARGUMENTS = {
+    "address": {"city": "Oslo", "zip": 150},
+    "stops": [{"city": "Bergen", "zip": None}, {"city": "Tromso", "zip": 9008}],
+    "by_name": {"home": {"city": "Oslo", "zip": 150}},
+    "day": "2024-01-02",
+    "at": "2024-01-02T03:04:05Z",
+    "amount": 12.5,
+}
+
+# Python values that a caller can pass in place of the JSON values in JSON_ARGUMENTS.
+NATIVE_ARGUMENTS = {
+    "day": datetime.date(2024, 1, 2),
+    "at": datetime.datetime(2024, 1, 2, 3, 4, 5, tzinfo=datetime.timezone.utc),
+    "amount": decimal.Decimal("12.5"),
+}
+
+# Base64 text with padding, with "+" and "/", of bytes that are not UTF-8, and empty.
+BINARY_ARGUMENTS = ["aGk=", "YWJjZA==", "+/8=", "/wA=", "AAH/", ""]
+
+
+def generate_function_info_with_params(
+    params: dict[str, tuple[str, Any]],
+    routine_definition: Optional[str] = None,
+    full_data_type: str = "string",
+) -> FunctionInfo:
+    """
+    Returns the FunctionInfo of the function `catalog.schema.test` with the given parameters.
+
+    Args:
+        params: The parameters by name, as (type_text, type) where type is the "type" entry
+            of the parameter's type json.
+        routine_definition: The body of an EXTERNAL Python function, or None for no body.
+        full_data_type: The return type text of a function that has a body.
+    """
+    body = (
+        {}
+        if routine_definition is None
+        else {
+            "routine_body": FunctionInfoRoutineBody.EXTERNAL,
+            "routine_definition": routine_definition,
+            "data_type": ColumnTypeName(param_type_name(full_data_type)),
+            "full_data_type": full_data_type,
+        }
+    )
+    return FunctionInfo(
+        catalog_name="catalog",
+        schema_name="schema",
+        name="test",
+        full_name="catalog.schema.test",
+        comment="A test function.",
+        input_params=FunctionParameterInfos(
+            parameters=[
+                FunctionParameterInfo(
+                    name=name,
+                    type_text=type_text,
+                    type_name=ColumnTypeName(param_type_name(type_text)),
+                    type_json=json.dumps(
+                        {"name": name, "type": type_json, "nullable": False, "metadata": {}}
+                    ),
+                    position=position,
+                )
+                for position, (name, (type_text, type_json)) in enumerate(params.items())
+            ]
+        ),
+        **body,
+    )
+
+
+@contextmanager
+def mock_schema_with_inaccessible_function(client: DatabricksFunctionClient):
+    """
+    Mocks `client` so that listing the functions of `catalog.schema` returns
+    `catalog.schema.inaccessible` and then `catalog.schema.accessible`, and getting
+    `catalog.schema.inaccessible` raises PermissionError like a permission denied response.
+
+    Args:
+        client: The client to mock.
+    """
+    function_info = generate_function_info_with_params({"x": ("STRING", "string")})
+    function_infos = {
+        f"catalog.schema.{name}": dataclasses.replace(
+            function_info, name=name, full_name=f"catalog.schema.{name}"
+        )
+        for name in ["inaccessible", "accessible"]
+    }
+
+    def get_function(function_name, **kwargs):
+        if function_name == "catalog.schema.inaccessible":
+            raise PermissionError(f"Permission denied: {function_name}")
+        return function_infos[function_name]
+
+    with (
+        mock.patch.object(
+            client,
+            "list_functions",
+            return_value=PagedList(list(function_infos.values()), None),
+        ),
+        mock.patch.object(client, "get_function", side_effect=get_function),
+    ):
+        yield
 
 
 _logger = logging.getLogger(__name__)
@@ -263,6 +404,86 @@ def wrap_func_with_doc(a: int, b: str) -> str:
     func2 = str_func_with_doc(b)
 
     return f"{func1} {func2}"
+
+
+def as_return_type(func):
+    convert = func.__annotations__["return"]
+
+    def run(*args, **kwargs):
+        return convert(func(*args, **kwargs))
+
+    run.__wrapped__ = func
+    return run
+
+
+@as_return_type
+def typed_sum(
+    values: List[int],  # values: List[int]
+    /,
+    start: int = len("ab"),
+    *dates: datetime.date,
+    scale: decimal.Decimal = decimal.Decimal(2),
+    **weights: Dict[
+        str,
+        int,
+    ],
+) -> decimal.Decimal:
+    def total(xs: List[int]) -> int:
+        return sum(xs)
+
+    return (total(values) + start) * scale
+
+
+async def async_typed_sum(values: List[int], label: "str" = "é", tally: Counter = None) -> int:
+    return sum(values)
+
+
+class TypedCounter:
+    seen: List[int]
+    start: int = 0
+
+    class Settings:
+        scale: Optional[int] = 2
+
+        def factor(self) -> Optional[int]:
+            return self.scale
+
+    if Settings.scale:
+        tally: Counter
+
+        def count(self, xs: List[int]) -> Counter:
+            def is_positive(x: int) -> bool:
+                return x > 0
+
+            return Counter(filter(is_positive, xs))
+
+    def total(self, xs: collections.abc.Iterable[int]) -> int:
+        return self.start + sum(self.count(xs).elements()) * self.Settings().factor()
+
+
+def wrap_typed_helpers(values: List[int]) -> int:
+    """
+    Calls helpers annotated with types that this function imports, at its start and later.
+
+    Args:
+        values: The values to add.
+
+    Returns:
+        The combined sums.
+    """
+    import asyncio
+    import collections.abc  # noqa: F401
+    import datetime  # noqa: F401
+    import decimal  # noqa: F401
+    from typing import Dict, List, Optional  # noqa: F401
+
+    sums = int(typed_sum(values)) + asyncio.run(async_typed_sum(values))
+    from collections import Counter  # noqa: F401
+
+    return sums + TypedCounter().total(values)
+
+
+TYPED_HELPERS = [as_return_type, typed_sum, async_typed_sum, TypedCounter]
 
 
 async def async_int_func(a: int) -> int:
