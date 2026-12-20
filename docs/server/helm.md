@@ -124,8 +124,10 @@ server:
 set `server.authorization.policy-refresh: "true"` as for PostgreSQL.
 
 For any database type, `server.db.extraProperties` adds entries to `hibernate.properties`, for example
-connection pool settings such as `hibernate.hikari.maximumPoolSize`. The connection itself comes from
-`server.db.type` and the database's config, so the chart rejects connection settings there.
+connection pool settings such as `hibernate.hikari.maximumPoolSize`. The chart sets the connection from
+`server.db.type` and the database's config, so it rejects settings there that would pick another host,
+database, schema or user. Other driver properties under `hibernate.hikari.dataSource.` reach the JDBC
+driver as given.
 
 ## Health checks
 

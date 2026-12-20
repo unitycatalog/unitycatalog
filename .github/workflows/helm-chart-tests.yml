@@ -359,10 +359,11 @@ jobs:
           done
           # server.db.extraProperties follow the chart's hibernate properties, with whole numbers as integers.
           extra_file="$(mktemp)"
-          printf 'server:\n  db:\n    extraProperties:\n      hibernate.hikari.maxLifetime: 1800000\n      hibernate.show_sql: true\n' > "$extra_file"
+          printf 'server:\n  db:\n    extraProperties:\n      hibernate.hikari.maxLifetime: 1800000\n      hibernate.show_sql: true\n      hibernate.hikari.dataSource.cachePrepStmts: true\n' > "$extra_file"
           for values in "" "-f helm/ci/postgresql-values.yaml" "-f helm/ci/mysql-values.yaml"; do
             out="$(helm template uc helm $values -f "$extra_file" --show-only templates/server/configmap.yaml)"
             grep -qE '^ *hibernate\.hikari\.maxLifetime=1800000$' <<<"$out"
+            grep -qE '^ *hibernate\.hikari\.dataSource\.cachePrepStmts=true$' <<<"$out"
             [ "$(sed -n 's/^ *hibernate\.show_sql=//p' <<<"$out" | tail -n 1)" = true ]
           done
           # The connection properties come from the database's values, and the file is read with Properties.load.
@@ -389,6 +390,14 @@ jobs:
           "hibernate.hikari.password": x|"hibernate.hikari.password" would change the database connection
           "hibernate.hikari.driverClassName": x|"hibernate.hikari.driverClassName" would change the database connection
           "hibernate.hikari.dataSourceClassName": x|"hibernate.hikari.dataSourceClassName" would change the database connection
+          "hibernate.hikari.schema": x|"hibernate.hikari.schema" would change the database connection
+          "hibernate.hikari.catalog": x|"hibernate.hikari.catalog" would change the database connection
+          "hibernate.default_schema": x|"hibernate.default_schema" would change the database connection
+          "hibernate.default_catalog": x|"hibernate.default_catalog" would change the database connection
+          "hibernate.hikari.dataSource.dbname": x|"hibernate.hikari.dataSource.dbname" would change the database connection
+          "hibernate.hikari.dataSource.DatabaseName": x|"hibernate.hikari.dataSource.DatabaseName" would change the database connection
+          "hibernate.hikari.dataSource.PGHOST": x|"hibernate.hikari.dataSource.PGHOST" would change the database connection
+          "hibernate.hikari.dataSource.url": x|"hibernate.hikari.dataSource.url" would change the database connection
           "key": null|the value of "key" must be a string, number or boolean
           "key": {a: b}|the value of "key" must be a string, number or boolean
           "key": [a]|the value of "key" must be a string, number or boolean

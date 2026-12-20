@@ -119,8 +119,12 @@ org.hibernate.type.descriptor.sql.BasicBinder=TRACE
   HibernateConfigurator (hikariConfig, createSessionFactory) builds the pool's connection from
   hibernate.connection.*, replaces the hibernate.hikari connection names below, and passes other
   keys to Hibernate, where a connection or JPA setting would bypass the pool. Keep these in step.
+  Hikari passes hibernate.hikari.dataSource.* to the driver, where (in any case) these names can
+  pick another host, database or user than the URL: Connector/J reads dbname over the URL's.
 */}}
-{{- if or (hasPrefix "hibernate.connection." $key) (hasPrefix "jakarta.persistence." $key) (hasPrefix "javax.persistence." $key) (has $key (list "hibernate.hikari.jdbcUrl" "hibernate.hikari.username" "hibernate.hikari.password" "hibernate.hikari.driverClassName" "hibernate.hikari.dataSourceClassName")) }}
+{{- $dataSourceProp := lower (trimPrefix "hibernate.hikari.dataSource." $key) }}
+{{- $isDataSourceTarget := and (hasPrefix "hibernate.hikari.dataSource." $key) (has $dataSourceProp (list "url" "host" "port" "dbname" "user" "password" "servername" "portnumber" "databasename" "pghost" "pgport" "pgdbname")) }}
+{{- if or (hasPrefix "hibernate.connection." $key) (hasPrefix "jakarta.persistence." $key) (hasPrefix "javax.persistence." $key) $isDataSourceTarget (has $key (list "hibernate.hikari.jdbcUrl" "hibernate.hikari.username" "hibernate.hikari.password" "hibernate.hikari.driverClassName" "hibernate.hikari.dataSourceClassName" "hibernate.hikari.catalog" "hibernate.hikari.schema" "hibernate.default_catalog" "hibernate.default_schema")) }}
 {{- fail (printf "server.db.extraProperties: %q would change the database connection the chart sets: use server.db.type and the database's config, and passwordSecretName for the password" $key) }}
 {{- end }}
 {{- if not (has (kindOf $value) (list "string" "bool" "float64" "int64" "int")) }}
