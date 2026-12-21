@@ -960,6 +960,8 @@ def _spark_scalar_result_to_text(value: Any) -> Optional[str]:
     `convert_to_json_value`. Inside a composite value those become JSON strings, VARIANT values
     keep Spark's JSON text so that decimals such as 1.10 keep their digits, and NaN and infinite
     floats become the strings "NaN", "Infinity" and "-Infinity", so the text is strict JSON.
+    A value of a type that has no JSON form, such as a TIME value, is returned as its str() text,
+    and inside a composite value as a JSON string of that text.
     """
     if _is_variant(value):
         return value.toJson()
@@ -968,7 +970,9 @@ def _spark_scalar_result_to_text(value: Any) -> Optional[str]:
         return value
     if isinstance(value, (dict, list)):
         return _to_json_text(value)
-    return json.dumps(value)
+    if isinstance(value, (bool, int, float)):
+        return json.dumps(value)
+    return str(value)
 
 
 def _spark_value_to_python(value: Any) -> Any:
@@ -1015,12 +1019,20 @@ def _to_json_text(value: Any) -> str:
     if isinstance(value, float) and not math.isfinite(value):
         # Strict JSON has no NaN or Infinity, so they are written as strings.
         return json.dumps(json.dumps(value))
+    if not _is_json_primitive(value):
+        return json.dumps(str(value))
     return json.dumps(value, allow_nan=False)
 
 
 def _json_key(key: Any) -> str:
     # The text json.dumps writes for a dict key, such as "1" for 1 and "true" for True.
+    if not _is_json_primitive(key):
+        return str(key)
     return next(iter(json.loads(json.dumps({key: None}))))
+
+
+def _is_json_primitive(value: Any) -> bool:
+    return value is None or isinstance(value, (str, bool, int, float))
 
 
 def _is_variant(value: Any) -> bool:

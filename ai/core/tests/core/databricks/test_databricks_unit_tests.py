@@ -1364,6 +1364,13 @@ class VariantVal:
         return '{"a":[1.10]}'
 
 
+class UnknownValue:
+    """Stands in for a result value of a type that has no JSON form, such as a newer pyspark's."""
+
+    def __str__(self):
+        return "unknown"
+
+
 @pytest.mark.parametrize(
     ("spark_value", "expected"),
     [
@@ -1391,6 +1398,11 @@ class VariantVal:
         (Row(x=float("nan")), '{"x": "NaN"}'),
         ({1.5: float("inf")}, '{"1.5": "Infinity"}'),
         (float("nan"), "NaN"),
+        (datetime.time(3, 4, 5), "03:04:05"),
+        (UnknownValue(), "unknown"),
+        ([datetime.time(3, 4, 5)], '["03:04:05"]'),
+        (Row(u=UnknownValue()), '{"u": "unknown"}'),
+        ({datetime.time(3, 4, 5): UnknownValue()}, '{"03:04:05": "unknown"}'),
     ],
 )
 def test_execute_function_with_serverless_returns_json_text(
