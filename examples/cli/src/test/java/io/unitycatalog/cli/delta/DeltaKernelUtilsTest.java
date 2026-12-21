@@ -19,6 +19,8 @@ import io.delta.kernel.defaults.internal.data.vector.DefaultIntVector;
 import io.delta.kernel.defaults.internal.data.vector.DefaultMapVector;
 import io.delta.kernel.defaults.internal.data.vector.DefaultStructVector;
 import io.delta.kernel.engine.Engine;
+import io.delta.kernel.exceptions.TableAlreadyExistsException;
+import io.delta.kernel.exceptions.UnknownConfigurationException;
 import io.delta.kernel.types.ArrayType;
 import io.delta.kernel.types.IntegerType;
 import io.delta.kernel.types.MapType;
@@ -261,6 +263,43 @@ public class DeltaKernelUtilsTest {
         .containsEntry("io.unitycatalog.tableId", customTableId)
         .containsEntry("custom.prop", "custom-value")
         .containsEntry("delta.enableRowTracking", "true");
+  }
+
+  @Test
+  public void testCreateExternalDeltaTableWritesUserProperties(@TempDir Path tempDir) {
+    String tablePath = tempDir.resolve("external").toUri().toString();
+    Map<String, String> properties = Map.of("delta.appendOnly", "true", "custom.prop", "value");
+    createExternalTable(tablePath, properties);
+
+    Engine engine = DeltaKernelUtils.getEngine(URI.create(tablePath), null);
+    assertThat(Table.forPath(engine, tablePath).getLatestSnapshot(engine).getTableProperties())
+        .containsAllEntriesOf(properties);
+  }
+
+  @Test
+  public void testCreateExternalDeltaTableChecksForATableBeforeItsProperties(
+      @TempDir Path tempDir) {
+    String tablePath = tempDir.resolve("external").toUri().toString();
+    // Kernel does not know this property, so it cannot create a table with it.
+    Map<String, String> properties = Map.of("delta.unknownToKernel", "true");
+    assertThatThrownBy(() -> createExternalTable(tablePath, properties))
+        .hasCauseInstanceOf(UnknownConfigurationException.class);
+
+    // A table that is already there can have it, and table create registers that table.
+    createExternalTable(tablePath, null);
+    assertThatThrownBy(() -> createExternalTable(tablePath, properties))
+        .hasCauseInstanceOf(TableAlreadyExistsException.class);
+  }
+
+  private static void createExternalTable(String tablePath, Map<String, String> properties) {
+    DeltaKernelUtils.createDeltaTable(
+        tablePath,
+        List.of(new ColumnInfo().name("id").typeName(ColumnTypeName.INT)),
+        null,
+        /* tableId= */ null,
+        null,
+        null,
+        properties);
   }
 
   @Test

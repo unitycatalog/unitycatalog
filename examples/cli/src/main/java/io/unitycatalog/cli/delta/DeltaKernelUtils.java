@@ -124,9 +124,18 @@ public class DeltaKernelUtils {
       } else {
         // External table: write Delta log directly to storage, no UC commit coordination needed.
         // commit() throws on failure, so no explicit version check is needed.
-        commitResult =
+        CreateTableTransactionBuilder txBuilder =
             TableManager.buildCreateTableTransaction(
-                    toKernelPath(tablePath), tableSchema, ENGINE_INFO)
+                toKernelPath(tablePath), tableSchema, ENGINE_INFO);
+        if (userProperties != null) {
+          // Reports a table already at the path, which table create only registers, before Kernel
+          // checks the properties: that table can have delta.* properties Kernel does not know.
+          txBuilder.build(engine);
+          // Engines read properties such as delta.appendOnly from the Delta log, not Unity Catalog.
+          txBuilder.withTableProperties(userProperties);
+        }
+        commitResult =
+            txBuilder
                 .build(engine)
                 .commit(engine, CloseableIterable.emptyIterable() /* dataActions */);
         LOGGER.info(
