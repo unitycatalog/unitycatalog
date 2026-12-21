@@ -85,6 +85,10 @@ public class UnityCatalogServer implements AutoCloseable {
   private final SecurityContext securityContext;
   private final HibernateConfigurator hibernateConfigurator;
   private final BlockingTaskExecutor blockingTaskExecutor;
+  private final int port;
+
+  /** Null when observability is disabled. */
+  private final Integer observabilityPort;
 
   /** How long tasks interrupted at the end of the shutdown drain get to stop. */
   private static final Duration INTERRUPTED_TASK_GRACE = Duration.ofMillis(500);
@@ -133,6 +137,8 @@ public class UnityCatalogServer implements AutoCloseable {
   private UnityCatalogServer(UnityCatalogServer.Builder unityCatalogServerBuilder) {
     setDefaults(unityCatalogServerBuilder);
     unityCatalogServerBuilder.serverProperties.validateProperties();
+    this.port = unityCatalogServerBuilder.port;
+    this.observabilityPort = unityCatalogServerBuilder.observabilityPort;
     this.shutdownTimeout = unityCatalogServerBuilder.serverProperties.getShutdownTimeout();
     Path configurationFolder = unityCatalogServerBuilder.configurationFolder;
     SecurityConfiguration securityConfiguration =
@@ -703,7 +709,14 @@ public class UnityCatalogServer implements AutoCloseable {
     LOGGER.info("Starting Unity Catalog server...");
     server.start().join();
     cleanupWorker.start();
-    LOGGER.info("Unity Catalog server started.");
+    if (observabilityPort == null) {
+      LOGGER.info("Unity Catalog server started, listening on port {}.", port);
+    } else {
+      LOGGER.info(
+          "Unity Catalog server started, listening on port {} (observability on port {}).",
+          port,
+          observabilityPort);
+    }
   }
 
   /** Stops background cleanup and the HTTP server. The server can then be restarted. */
