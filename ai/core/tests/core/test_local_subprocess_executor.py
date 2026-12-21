@@ -18,8 +18,8 @@ from unitycatalog.ai.core.executor.common import (
     no_result_error_message,
 )
 from unitycatalog.ai.core.executor.local_subprocess import (
-    _function_file_source,
     _decode_result_object,
+    _function_file_source,
     _generate_runner_script,
     run_in_sandbox_subprocess,
 )
