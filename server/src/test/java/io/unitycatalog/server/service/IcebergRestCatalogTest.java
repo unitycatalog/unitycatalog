@@ -1056,8 +1056,7 @@ public class IcebergRestCatalogTest extends BaseServerTest {
   }
 
   @Test
-  public void testExternalStagedCreateChecksTheLocationBeforeWritingThere()
-      throws ApiException, IOException {
+  public void testExternalStagedCreateLocationAndReplayedCommit() throws ApiException, IOException {
     catalogOperations.createCatalog(
         new CreateCatalog().name(TestUtils.CATALOG_NAME).comment(TestUtils.COMMENT));
     schemaOperations.createSchema(
