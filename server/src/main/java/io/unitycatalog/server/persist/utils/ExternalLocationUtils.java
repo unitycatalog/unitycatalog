@@ -172,11 +172,16 @@ public class ExternalLocationUtils {
   private static final List<SecurableType> MANAGED_SECURABLE_TYPE_CONTAINERS =
       List.of(SecurableType.CATALOG, SecurableType.SCHEMA);
 
-  /** Stored locations that no external location privilege reaches. */
+  /**
+   * Stored locations that no external location privilege reaches. Models are listed because one
+   * whose catalog and schema have no storage location sits under the server's default models root,
+   * which no catalog or schema row records.
+   */
   private static final List<DaoClassInfo> MANAGED_STORAGE_DAO_INFOS =
       List.of(
           SECURABLE_TYPE_TO_DAO_MAP.get(SecurableType.CATALOG),
           SECURABLE_TYPE_TO_DAO_MAP.get(SecurableType.SCHEMA),
+          SECURABLE_TYPE_TO_DAO_MAP.get(SecurableType.REGISTERED_MODEL),
           STAGING_TABLE_DAO_INFO);
 
   private static final String FORCE_HINT = "Set force to true to skip this check.";
@@ -250,8 +255,9 @@ public class ExternalLocationUtils {
    *   <li>A path under a data securable is accepted only if its decoded form stays inside that
    *       securable's decoded location.
    *   <li>Any other path is denied when either form has a {@code __unitystorage} segment, is above
-   *       a catalog or schema managed location, or is at, under, or above a staging location. Older
-   *       staging locations were stored outside {@code __unitystorage}.
+   *       a catalog or schema managed location, is at, under, or above a staging location, or
+   *       decodes to a path above a registered model. Older staging locations were stored outside
+   *       {@code __unitystorage}.
    * </ul>
    *
    * <p>The message names only the requested path, so it does not reveal what lies beneath it.

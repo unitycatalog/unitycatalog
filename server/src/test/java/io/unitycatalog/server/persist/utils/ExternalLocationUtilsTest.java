@@ -831,6 +831,65 @@ public class ExternalLocationUtilsTest {
   }
 
   @ParameterizedTest
+  @ValueSource(
+      strings = {
+        "s3://bucket",
+        "gs://bucket",
+        "abfs://container@account.dfs.core.windows.net",
+        "abfss://container@account.dfs.core.windows.net"
+      })
+  public void testPathAccessRejectsModelUnderDefaultModelsRoot(String bucket) {
+    // With no catalog or schema storage, a model lives under the server's default models root,
+    // which no catalog, schema or staging row records.
+    String external = bucket + "/external";
+    String modelsRoot = external + "/models-root";
+    UUID schemaId = UUID.randomUUID();
+    String model = modelsRoot + "/__unitystorage/models/" + UUID.randomUUID();
+    String version = model + "/versions/" + UUID.randomUUID();
+    session.beginTransaction();
+    session.persist(
+        ExternalLocationDAO.builder()
+            .id(UUID.randomUUID())
+            .name("external")
+            .url(external)
+            .credentialId(createCredential())
+            .build());
+    session.persist(
+        RegisteredModelInfoDAO.builder()
+            .id(UUID.randomUUID())
+            .schemaId(schemaId)
+            .name("model")
+            .url(model)
+            .createdAt(new Date())
+            .build());
+    session.getTransaction().commit();
+
+    // Escaped spellings of the models root that the credential scope decodes to a parent of the
+    // model.
+    for (String path : List.of(external + "/%6Dodels-root", external + "/models%2Droot")) {
+      assertThatThrownBy(() -> externalLocationUtils.validatePathAccess(NormalizedURL.from(path)))
+          .as(path)
+          .isInstanceOfSatisfying(
+              BaseException.class,
+              e -> assertThat(e.getErrorCode()).isEqualTo(ErrorCode.PERMISSION_DENIED))
+          .hasMessage(
+              "Input path '"
+                  + NormalizedURL.from(path)
+                  + "' is not accessible through an external location.");
+    }
+    // The model owns its own paths, including its versions, and the rest of the root stays open.
+    for (String path :
+        List.of(
+            model,
+            version,
+            version + "/model.pkl",
+            modelsRoot + "/other",
+            external + "/%6Dodels-root/other")) {
+      externalLocationUtils.validatePathAccess(NormalizedURL.from(path));
+    }
+  }
+
+  @ParameterizedTest
   @ValueSource(strings = {"TABLE", "VOLUME", "MODEL_VERSION"})
   public void pendingCleanupAllowsDisjointRawStorageRoot(String resourceType) {
     NormalizedURL root = NormalizedURL.from("s3://bucket/warehouse");
