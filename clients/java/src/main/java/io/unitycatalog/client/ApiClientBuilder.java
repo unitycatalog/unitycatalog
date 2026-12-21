@@ -8,6 +8,7 @@ import io.unitycatalog.client.internal.RetryingApiClient;
 import io.unitycatalog.client.retry.JitterDelayRetryPolicy;
 import io.unitycatalog.client.retry.RetryPolicy;
 import java.net.URI;
+import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.util.LinkedHashMap;
 import java.util.Map;
@@ -179,6 +180,11 @@ public class ApiClientBuilder {
     // Set the scheme, host, port and base path, for the Api client.
     Preconditions.checkNotNull(uri, "The unitycatalog uri cannot be null");
     ApiClient apiClient = new RetryingApiClient(retryPolicy);
+    // On plain http the JDK client would try the h2c upgrade, which can corrupt a large response.
+    // Over https it keeps negotiating HTTP/2.
+    if (!"https".equalsIgnoreCase(uri.getScheme())) {
+      apiClient.setHttpClientBuilder(HttpClient.newBuilder().version(HttpClient.Version.HTTP_1_1));
+    }
     // getObjectMapper() returns a copy, so we must get it, mutate,
     // and set it back for the module to take effect.
     ObjectMapper mapper = apiClient.getObjectMapper();
