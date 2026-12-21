@@ -3,17 +3,20 @@ import inspect
 import json
 import logging
 import pickle
+import subprocess
 import sys
 import tempfile
 from decimal import Decimal
 from pathlib import Path
 
+import cloudpickle
 import pytest
 
 from unitycatalog.ai.core.base import FunctionExecutionResult
 from unitycatalog.ai.core.executor.common import (
     EXITED_WITHOUT_RESULT_MESSAGE_TEMPLATE,
     LOCAL_MEMORY_LIMIT_SCOPE,
+    MB_CONVERSION,
     SANDBOX_MEMORY_LIMIT_SCOPE,
     TERMINATED_MESSAGE_TEMPLATE,
     UNREADABLE_RESULT_MESSAGE_TEMPLATE,
@@ -553,6 +556,92 @@ def test_result_larger_than_the_memory_limit_is_not_read(tmp_path):
         },
         None,
     )
+
+
+def test_result_file_stops_growing_at_the_memory_limit(tmp_path):
+    # Fast mode writes a shared value each time it occurs, so a value that is small in the
+    # function's memory can pickle to far more than the limit. The runner stops writing at the
+    # limit instead of writing until the timeout.
+    source = "def f():\n    return [b'x' * (1024 * 1024)] * 300\n"
+    function_path = tmp_path / "function.py"
+    function_path.write_text(_function_file_source(source), encoding="utf-8")
+    script_path = tmp_path / "runner.py"
+    script_path.write_text(
+        _generate_runner_script(
+            source, cpu_time_limit=10, memory_limit=100, function_path=str(function_path)
+        ),
+        encoding="utf-8",
+    )
+    params_path = tmp_path / "params.pkl"
+    params_path.write_bytes(cloudpickle.dumps({}))
+    result_path = tmp_path / "result"
+    subprocess.run(
+        [sys.executable, str(script_path), str(params_path), str(result_path)],
+        check=True,
+        timeout=60,
+    )
+    assert result_path.stat().st_size <= 100 * MB_CONVERSION
+    assert _read_result(str(result_path), 100) == (
+        {
+            "success": False,
+            "error": "The function's result is larger than EXECUTOR_MAX_MEMORY_LIMIT (100 MB) "
+            "when written to the result file; return a smaller value or raise "
+            "EXECUTOR_MAX_MEMORY_LIMIT",
+        },
+        None,
+    )
+
+
+def test_result_larger_than_the_memory_limit_is_reported_as_an_error(monkeypatch):
+    monkeypatch.setenv("EXECUTOR_MAX_MEMORY_LIMIT", "100")
+    src = "def f():\n    return [b'x' * (1024 * 1024)] * 300\n"
+    assert run_in_sandbox_subprocess(src, {}) == (
+        False,
+        "The function's result is larger than EXECUTOR_MAX_MEMORY_LIMIT (100 MB) when written "
+        "to the result file; return a smaller value or raise EXECUTOR_MAX_MEMORY_LIMIT",
+    )
+
+
+def _list_of_empty_lists(count: int) -> bytes:
+    return b'{"success": true}\n\x80\x05](' + b"]" * count + b"e."
+
+
+def test_result_with_more_containers_than_the_memory_limit_allows_is_not_loaded(tmp_path):
+    # Each `]` in the file is one byte, but each list it builds takes at least 64 bytes in the
+    # calling process. With a 1 MB limit, a result may hold 16384 lists, tuples and dicts.
+    result_path = tmp_path / "result"
+    result_path.write_bytes(_list_of_empty_lists(16383))
+    assert _read_result(str(result_path), 1) == (
+        {"success": True, "result": [[] for _ in range(16383)]},
+        None,
+    )
+    result_path.write_bytes(_list_of_empty_lists(16384))
+    assert _read_result(str(result_path), 1) == (
+        {
+            "success": False,
+            "error": "The function's result holds more than 16384 lists, tuples and dicts, "
+            "which is as many as EXECUTOR_MAX_MEMORY_LIMIT (1 MB) allows; return a smaller "
+            "value or raise EXECUTOR_MAX_MEMORY_LIMIT",
+        },
+        None,
+    )
+
+
+@pytest.mark.parametrize("memory_limit", [100, 200])
+def test_shared_containers_are_limited_by_the_memory_limit(monkeypatch, memory_limit):
+    # A list shared many times is pickled as many lists, which the calling process builds.
+    monkeypatch.setenv("EXECUTOR_MAX_MEMORY_LIMIT", str(memory_limit))
+    src = "def f():\n    return [[]] * 2_000_000\n"
+    succeeded, result = run_in_sandbox_subprocess(src, {})
+    if memory_limit == 200:
+        assert (succeeded, result) == (True, [[] for _ in range(2_000_000)])
+    else:
+        assert (succeeded, result) == (
+            False,
+            "The function's result holds more than 1638400 lists, tuples and dicts, which is as "
+            "many as EXECUTOR_MAX_MEMORY_LIMIT (100 MB) allows; return a smaller value or raise "
+            "EXECUTOR_MAX_MEMORY_LIMIT",
+        )
 
 
 @pytest.mark.parametrize(

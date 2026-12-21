@@ -83,6 +83,38 @@ _MAX_RESULT_DEPTH = 100
 # The longest module or class name an error message repeats from the result.
 _MAX_NAME_CHARS_IN_MESSAGE = 100
 
+# Opcodes that build a list, tuple, dict, set or frozenset. The empty tuple is shared, so building
+# it takes no memory.
+_CONTAINER_OPCODES = {
+    "EMPTY_LIST",
+    "EMPTY_DICT",
+    "EMPTY_SET",
+    "LIST",
+    "DICT",
+    "TUPLE",
+    "TUPLE1",
+    "TUPLE2",
+    "TUPLE3",
+    "FROZENSET",
+}
+
+# The fewest bytes a list, tuple or dict takes in CPython, with its garbage collector header. The
+# result file holds one in a single byte, so the number of them, not the size of the file, bounds
+# the memory that loading them takes.
+_MIN_CONTAINER_BYTES = 64
+
+
+class _ResultLimitError(Exception):
+    """Raised for a result that the calling process does not load, with the error to report."""
+
+
+def _result_too_large_message(memory_limit: int) -> str:
+    return (
+        f"The function's result is larger than EXECUTOR_MAX_MEMORY_LIMIT ({memory_limit} MB) "
+        "when written to the result file; return a smaller value or raise "
+        "EXECUTOR_MAX_MEMORY_LIMIT"
+    )
+
 
 class _ResultUnpickler(pickle.Unpickler):
     """
@@ -106,13 +138,28 @@ def _shortened(name: str) -> str:
     return name[: _MAX_NAME_CHARS_IN_MESSAGE - 3] + "..."
 
 
-def _reject_unchecked_opcodes(pickled_result: BinaryIO) -> None:
+def _reject_unchecked_opcodes(pickled_result: BinaryIO, memory_limit: int) -> None:
     """
     Raises for an opcode that the runner never writes and `_ResultUnpickler` can't check: one that
     loads a copyreg extension without `find_class`, or one that reuses a loaded value.
+
+    Raises `_ResultLimitError` for a result with more lists, tuples, dicts and sets than a function
+    could hold under `memory_limit` MB, since fast mode writes a value shared many times as many
+    values, each of which the calling process would build.
     """
+    max_containers = memory_limit * MB_CONVERSION // _MIN_CONTAINER_BYTES
+    containers = 0
     try:
         for opcode, _, _ in pickletools.genops(pickled_result):
+            if opcode.name in _CONTAINER_OPCODES:
+                containers += 1
+                if containers > max_containers:
+                    raise _ResultLimitError(
+                        f"The function's result holds more than {max_containers} lists, tuples "
+                        f"and dicts, which is as many as EXECUTOR_MAX_MEMORY_LIMIT "
+                        f"({memory_limit} MB) allows; return a smaller value or raise "
+                        "EXECUTOR_MAX_MEMORY_LIMIT"
+                    )
             if opcode.name in _EXTENSION_OPCODES:
                 raise pickle.UnpicklingError(
                     f"the result uses the {opcode.name} opcode, which loads a copyreg extension"
@@ -240,11 +287,28 @@ def limit_resources():
     except Exception as e:
         sys.stderr.write("Warning: unable to set RLIMIT_AS: " + str(e) + "\\n")
 
-def write_error(result_path):
-    # Called in an except block: the record holds the traceback of the exception being handled.
-    output = json.dumps({{"success": False, "error": traceback.format_exc()}})
+def write_error(result_path, error=None):
+    # Called in an except block: unless given an error, the record holds the traceback of the
+    # exception being handled.
+    output = json.dumps({{"success": False, "error": error or traceback.format_exc()}})
     with open(result_path, "w", encoding="utf-8") as f:
         f.write(output)
+
+class ResultTooLarge(Exception):
+    pass
+
+class LimitedFile:
+    # Stops the result file at the size the calling process reads: fast mode writes a shared
+    # value each time it occurs, so a value that is small in memory can pickle to far more.
+    def __init__(self, f, max_bytes):
+        self.f = f
+        self.remaining = max_bytes
+
+    def write(self, data):
+        self.remaining -= memoryview(data).nbytes
+        if self.remaining < 0:
+            raise ResultTooLarge()
+        return self.f.write(data)
 
 def main():
     limit_resources()
@@ -265,11 +329,15 @@ def main():
         # goes, so under the memory limit the value is not held a second time as pickled bytes.
         # Fast mode writes a value each time it occurs, so a value shared many times is expanded
         # here, under the resource limits, rather than by the caller. It rejects a cyclic value.
+        # The file stops at the size that the caller reads.
         with open(result_path, "wb") as f:
-            f.write(b'{{"success": true}}\\n')
-            pickler = pickle.Pickler(f, pickle.HIGHEST_PROTOCOL)
+            limited_file = LimitedFile(f, {memory_limit} * {MB_CONVERSION})
+            limited_file.write(b'{{"success": true}}\\n')
+            pickler = pickle.Pickler(limited_file, pickle.HIGHEST_PROTOCOL)
             pickler.fast = True
             pickler.dump(result)
+    except ResultTooLarge:
+        write_error(result_path, {_result_too_large_message(memory_limit)!r})
     except Exception:
         write_error(result_path)
 
@@ -291,8 +359,10 @@ def _read_result(result_path: str, memory_limit: int) -> tuple[dict[str, Any] | 
     `FunctionExecutionResult.to_json()` can't send is returned as an error record.
 
     The file is read once, up to `memory_limit` MB: the calling process scans and loads that copy,
-    so the function can't make it do more work than the limit allows, or change the bytes between
-    the scan and the load. Loading a deeply nested value is safe: the unpickler and the freeing of
+    so the function can't change the bytes between the scan and the load. The limit bounds the
+    size of the file, and the scan bounds the number of lists, tuples and dicts it builds. Other
+    values can take about ten times the bytes that write them: a 2-character string is written in
+    4 bytes and takes 43. Loading a deeply nested value is safe: the unpickler and the freeing of
     lists, tuples and dicts don't recurse, so `_raise_value_without_json_form` checks the depth
     after the load.
     """
@@ -306,14 +376,7 @@ def _read_result(result_path: str, memory_limit: int) -> tuple[dict[str, Any] | 
             if size < len(contents) <= max_bytes:
                 contents += result_file.read(max_bytes + 1 - len(contents))
         if size > max_bytes or len(contents) > max_bytes:
-            return {
-                "success": False,
-                "error": (
-                    f"The function's result is larger than EXECUTOR_MAX_MEMORY_LIMIT "
-                    f"({memory_limit} MB) when written to the result file; return a smaller "
-                    "value or raise EXECUTOR_MAX_MEMORY_LIMIT"
-                ),
-            }, None
+            return {"success": False, "error": _result_too_large_message(memory_limit)}, None
         with io.BytesIO(contents) as f:
             header = f.readline()
             if not header:
@@ -324,9 +387,11 @@ def _read_result(result_path: str, memory_limit: int) -> tuple[dict[str, Any] | 
             if not result_data.get("success"):
                 return result_data, None
             pickled_start = f.tell()
-            _reject_unchecked_opcodes(f)
+            _reject_unchecked_opcodes(f, memory_limit)
             f.seek(pickled_start)
             result = _ResultUnpickler(f).load()
+    except _ResultLimitError as e:
+        return {"success": False, "error": str(e)}, None
     except Exception as e:
         return None, f"{type(e).__name__}: {e}"
     try:
