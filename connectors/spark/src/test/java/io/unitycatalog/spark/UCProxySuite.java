@@ -958,6 +958,42 @@ public class UCProxySuite {
     }
   }
 
+  /**
+   * CHAR and VARCHAR columns of a file-source table can be written, read and filtered, with CHAR
+   * padded to its length, and DESCRIBE shows the declared types.
+   */
+  @ParameterizedTest
+  @ValueSource(strings = {"CSV", "JSON", "ORC", "PARQUET"})
+  public void testReadCharAndVarcharColumns(String format, @TempDir Path dir) throws Exception {
+    fakeTableStore(mockTablesApi, new HashMap<>());
+    String table = String.join(".", CATALOG_NAME, SCHEMA_NAME, "chars");
+    SparkSession spark = sessionWithCatalog(CATALOG_NAME);
+    try {
+      routeToProxy(spark, CATALOG_NAME, (UCProxy) proxy);
+      spark.sql(
+          String.format(
+              "CREATE TABLE %s (id INT, c CHAR(5), v VARCHAR(3)) USING %s LOCATION '%s'",
+              table, format, dir.resolve("chars").toUri()));
+      spark.sql("INSERT INTO " + table + " VALUES (1, 'ab', 'xyz')");
+
+      assertThat(spark.sql("SELECT * FROM " + table).collectAsList())
+          .containsExactly(RowFactory.create(1, "ab   ", "xyz"));
+      assertThat(spark.sql("SELECT id FROM " + table + " WHERE c = 'ab'").collectAsList())
+          .containsExactly(RowFactory.create(1));
+      assertThatThrownBy(() -> spark.sql("INSERT INTO " + table + " VALUES (2, 'ab', 'long')"))
+          .hasStackTraceContaining("char/varchar type length limitation");
+      assertThat(
+              spark
+                  .sql("DESCRIBE TABLE " + table)
+                  .select("data_type")
+                  .as(Encoders.STRING())
+                  .collectAsList())
+          .containsExactly("int", "char(5)", "varchar(3)");
+    } finally {
+      spark.stop();
+    }
+  }
+
   // -- unqualified names --
 
   /**
