@@ -362,9 +362,11 @@ def _read_result(result_path: str, memory_limit: int) -> tuple[dict[str, Any] | 
     so the function can't change the bytes between the scan and the load. The limit bounds the
     size of the file, and the scan bounds the number of lists, tuples and dicts it builds. Other
     values can take about ten times the bytes that write them: a 2-character string is written in
-    4 bytes and takes 43. Loading a deeply nested value is safe: the unpickler and the freeing of
-    lists, tuples and dicts don't recurse, so `_raise_value_without_json_form` checks the depth
-    after the load.
+    4 bytes and takes 43. The unpickler and the freeing of lists, tuples and dicts don't recurse,
+    so `_raise_value_without_json_form` checks the depth after the load. Hashing a tuple does
+    recurse, so a result file that the function writes itself, with a dict key or set item of
+    tuples nested about 100000 deep, can crash the calling process. That is not checked: the
+    function runs as the same user, so it could also end the calling process directly.
     """
     max_bytes = memory_limit * MB_CONVERSION
     try:
