@@ -51,7 +51,8 @@ public class ServerProperties {
   // Secrets, which log a deprecation warning when they are read from server.properties.
   private static final Pattern SECRET_KEY =
       Pattern.compile(
-          "server\\.client-secret|server\\.credential-encryption-key|aws\\.secretKey"
+          "server\\.client-secret|server\\.credential-encryption-(key|previous-keys)"
+              + "|aws\\.secretKey"
               + "|(s3\\.secretKey|s3\\.sessionToken|adls\\.clientSecret)\\.\\d+");
 
   private final Properties properties = new Properties(generateDefaults());
@@ -356,6 +357,9 @@ public class ServerProperties {
     AWS_REGION("aws.region"),
     // Base64-encoded 256-bit key that storage credential values are encrypted with in the database.
     CREDENTIAL_ENCRYPTION_KEY("server.credential-encryption-key"),
+    // Comma-separated earlier keys: values stored with them still read, and are re-encrypted with
+    // the current key at startup.
+    CREDENTIAL_ENCRYPTION_PREVIOUS_KEYS("server.credential-encryption-previous-keys"),
     // What clients receive for an s3_compatible_access_key storage credential without role_arn; see
     // S3CompatibleStaticKeyVending. The server's own storage access always uses the key pair.
     S3_COMPATIBLE_STATIC_KEY_VENDING(
@@ -365,7 +369,10 @@ public class ServerProperties {
             false,
             S3CompatibleStaticKeyVending.ENDPOINT_ONLY.value(),
             S3CompatibleStaticKeyVending.STATIC_KEY.value())),
-    INCLUDE_STACK_TRACE_IN_ERROR("server.include-stacktrace-in-error", "false", BOOLEAN_VALIDATOR);
+    INCLUDE_STACK_TRACE_IN_ERROR("server.include-stacktrace-in-error", "false", BOOLEAN_VALIDATOR),
+    OPENSHARING_ENABLED("server.opensharing.enabled", "false", BOOLEAN_VALIDATOR),
+    // The address recipients reach this server at; their activation links and profiles name it.
+    OPENSHARING_PUBLIC_URL("server.opensharing.public-url", URL_VALIDATOR);
     // The is not an exhaustive list. Some property keys like s3.bucketPath.0 with a numbering
     // suffix is not included. They are only accessed internally from functions like
     // getS3Configurations.
@@ -1036,6 +1043,11 @@ public class ServerProperties {
     return Paths.get(uri.getPath());
   }
 
+  /** The earlier credential encryption keys, which stored values may still be encrypted with. */
+  public List<String> getCredentialEncryptionPreviousKeys() {
+    return getCommaSeparatedList(Property.CREDENTIAL_ENCRYPTION_PREVIOUS_KEYS.key);
+  }
+
   /**
    * Get the list of expected JWT audience values.
    *
@@ -1076,5 +1088,9 @@ public class ServerProperties {
       return List.of();
     }
     return Arrays.stream(value.split(",")).map(String::trim).filter(s -> !s.isEmpty()).toList();
+  }
+
+  public boolean isOpenSharingEnabled() {
+    return isTrueOrEnable(get(Property.OPENSHARING_ENABLED));
   }
 }

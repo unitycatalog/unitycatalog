@@ -1,5 +1,5 @@
 import ast
-import base64
+import decimal
 import json
 import logging
 import os
@@ -16,19 +16,20 @@ from unitycatalog.ai.core.envs.executor_env_vars import (
     EXECUTOR_TIMEOUT,
 )
 from unitycatalog.ai.core.executor.common import (
-    EXITED_WITHOUT_RESULT_MESSAGE_TEMPLATE,
     LOCAL_MEMORY_LIMIT_SCOPE,
     MB_CONVERSION,
     NO_OUTPUT_MESSAGE,
-    TERMINATED_MESSAGE_TEMPLATE,
     TIMEOUT_ERROR_MESSAGE,
-    UNREADABLE_RESULT_MESSAGE_TEMPLATE,
+    no_result_error_message,
 )
 from unitycatalog.ai.core.utils.code_layout import dedent_code
 
 _logger = logging.getLogger(__name__)
 
 _MAX_STDERR_CHARS_IN_MESSAGE = 4096
+
+# Marks a Decimal in the result file, which the runner writes as JSON.
+_DECIMAL_KEY = "__unitycatalog_decimal__"
 
 
 def _extract_function_name(function_source: str) -> str:
@@ -57,7 +58,7 @@ def _generate_runner_script(
     function_source = dedent_code(function_source)
     function_name = _extract_function_name(function_source)
     script = f"""
-import sys, base64, cloudpickle, json, traceback, asyncio, os, types
+import sys, cloudpickle, decimal, json, traceback, asyncio, os, types
 
 try:
     import resource
@@ -72,6 +73,12 @@ function_module.__file__ = FUNCTION_FILE
 sys.modules["__main__"] = function_module
 with open(FUNCTION_FILE, encoding="utf-8") as f:
     exec(compile(f.read(), FUNCTION_FILE, "exec"), function_module.__dict__)
+
+def encode_decimal(value):
+    # JSON has no exact decimal type; the parent restores the text as a Decimal.
+    if isinstance(value, decimal.Decimal):
+        return {{{_DECIMAL_KEY!r}: str(value)}}
+    raise TypeError(f"Object of type {{type(value).__name__}} is not JSON serializable")
 
 def limit_resources():
     if resource is None:
@@ -90,13 +97,14 @@ def main():
     limit_resources()
     result_path = sys.argv[2]
     try:
-        params = cloudpickle.loads(base64.b64decode(sys.argv[1]))
+        with open(sys.argv[1], "rb") as f:
+            params = cloudpickle.loads(f.read())
         result = getattr(function_module, {function_name!r})(**params)
         if asyncio.iscoroutine(result):
             result = asyncio.run(result)
         if result is None:
             result = "{NO_OUTPUT_MESSAGE}"
-        output = json.dumps({{"success": True, "result": result}})
+        output = json.dumps({{"success": True, "result": result}}, default=encode_decimal)
     except Exception:
         output = json.dumps({{"success": False, "error": traceback.format_exc()}})
     with open(result_path, "w", encoding="utf-8") as f:
@@ -120,12 +128,26 @@ def _read_result(result_path: str) -> tuple[dict[str, Any] | None, str | None]:
             output = f.read()
         if not output:
             return None, None
-        result_data = json.loads(output)
+        result_data = json.loads(output, object_hook=_decode_decimal)
     except (OSError, ValueError, RecursionError) as e:
         return None, f"{type(e).__name__}: {e}"
     if not isinstance(result_data, dict):
         return None, f"expected a JSON object, got {type(result_data).__name__}"
     return result_data, None
+
+
+def _decode_decimal(obj: dict[str, Any]) -> Any:
+    # A function can return a dict that only looks like an encoded Decimal; leave it as is.
+    value = obj.get(_DECIMAL_KEY)
+    if obj.keys() != {_DECIMAL_KEY} or not isinstance(value, str):
+        return obj
+    with decimal.localcontext() as context:
+        # Without this trap, Decimal() returns NaN for text it cannot parse.
+        context.traps[decimal.InvalidOperation] = True
+        try:
+            return decimal.Decimal(value)
+        except decimal.InvalidOperation:
+            return obj
 
 
 def _stderr_tail(stderr: str) -> str:
@@ -171,8 +193,8 @@ def run_in_sandbox_subprocess(function_source: str, params: dict[str, Any]) -> t
     """
     Executes a Python source in a sandboxed subprocess.
 
-    The parameters are serialized via cloudpickle and passed to a temporary runner
-    script that applies resource limits and executes the function.
+    The parameters are serialized via cloudpickle to a temporary file that a temporary runner
+    script reads; the runner applies resource limits and executes the function.
     The runner writes a JSON message indicating success or error to a temporary result file,
     so output that the function writes to stdout does not change the result.
 
@@ -186,9 +208,6 @@ def run_in_sandbox_subprocess(function_source: str, params: dict[str, Any]) -> t
     """
     timeout = EXECUTOR_TIMEOUT.get()
 
-    pickled_params = cloudpickle.dumps(params)
-    b64_params = base64.b64encode(pickled_params).decode("utf-8")
-
     cpu_time_limit = EXECUTOR_MAX_CPU_TIME_LIMIT.get()
     memory_limit = EXECUTOR_MAX_MEMORY_LIMIT.get()
 
@@ -199,6 +218,20 @@ def run_in_sandbox_subprocess(function_source: str, params: dict[str, Any]) -> t
     os.close(result_fd)
     temp_paths = [result_path]
     try:
+        # The parameters go through a file, not the command line: Windows limits the whole
+        # command line to 32767 characters and Linux limits one argument to 128 KiB, and other
+        # local processes can read the command line in the process list. They are pickled before
+        # the file is created, so a pickling error is not reported as a write failure.
+        payload = cloudpickle.dumps(params)
+        try:
+            with tempfile.NamedTemporaryFile("wb", delete=False, suffix=".pkl") as f:
+                params_path = f.name
+                temp_paths.append(params_path)
+                f.write(payload)
+        except OSError as e:
+            return False, f"Failed to write the function arguments to a temporary file: {e}"
+        # The runner reads the arguments from the file, so don't keep a copy alive while it runs.
+        del payload
         function_path = _write_temp_script(_function_file_source(function_source), temp_paths)
         script_path = _write_temp_script(
             _generate_runner_script(
@@ -210,7 +243,7 @@ def run_in_sandbox_subprocess(function_source: str, params: dict[str, Any]) -> t
             temp_paths,
         )
         proc = subprocess.run(
-            [sys.executable, script_path, b64_params, result_path],
+            [sys.executable, script_path, params_path, result_path],
             capture_output=True,
             text=True,
             errors="replace",
@@ -233,19 +266,10 @@ def run_in_sandbox_subprocess(function_source: str, params: dict[str, Any]) -> t
     if proc.stderr:
         _logger.error("Subprocess stderr: %s", proc.stderr)
 
-    # TODO(#2359): share this no-result decision order with the sandbox executor.
     if result_data is not None:
         if result_data.get("success"):
             return True, result_data.get("result")
         return False, result_data.get("error")
-    if proc.returncode < 0:
-        return False, TERMINATED_MESSAGE_TEMPLATE.format(
-            signal_num=-proc.returncode, memory_limit_scope=LOCAL_MEMORY_LIMIT_SCOPE
-        )
-    if read_error is not None:
-        message = UNREADABLE_RESULT_MESSAGE_TEMPLATE.format(
-            exit_code=proc.returncode, error=read_error
-        )
-    else:
-        message = EXITED_WITHOUT_RESULT_MESSAGE_TEMPLATE.format(exit_code=proc.returncode)
-    return False, message + _stderr_tail(proc.stderr)
+    return False, no_result_error_message(
+        proc.returncode, read_error, LOCAL_MEMORY_LIMIT_SCOPE, _stderr_tail(proc.stderr)
+    )

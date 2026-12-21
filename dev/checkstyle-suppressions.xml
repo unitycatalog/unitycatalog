@@ -27,6 +27,17 @@
 
 <suppressions>
     <suppress checks=".*" files="[\\/]org[\\/]opencatalog[\\/]model[\\/]" />
-    <suppress checks=".*" files="^clients[\\/]java" />
+    <suppress id="ConnectorAwsImports"
+              files="^(?!.*connectors[\\/](?:spark|hadoop)[\\/]src[\\/]main[\\/]).*" />
+    <suppress id="ConnectorAzureImports"
+              files="^(?!.*connectors[\\/](?:spark|hadoop)[\\/]src[\\/]main[\\/]).*" />
+    <suppress id="ConnectorGcpImports"
+              files="^(?!.*connectors[\\/](?:spark|hadoop)[\\/]src[\\/]main[\\/]).*" />
+    <suppress id="ConnectorAwsImports"
+              files="connectors[\\/]hadoop[\\/]src[\\/]main[\\/]java[\\/]io[\\/]unitycatalog[\\/]hadoop[\\/]internal[\\/]auth[\\/]AwsVendedTokenProvider\.java$" />
+    <suppress id="ConnectorAzureImports"
+              files="connectors[\\/]hadoop[\\/]src[\\/]main[\\/]java[\\/]io[\\/]unitycatalog[\\/]hadoop[\\/]internal[\\/]auth[\\/]AbfsVendedTokenProvider\.java$" />
+    <suppress id="ConnectorGcpImports"
+              files="connectors[\\/]hadoop[\\/]src[\\/]main[\\/]java[\\/]io[\\/]unitycatalog[\\/]hadoop[\\/]internal[\\/]auth[\\/]Gcs(Fixed|Vended)TokenProvider\.java$" />
 
 </suppressions>

@@ -70,6 +70,7 @@ public class SdkDeltaCommitsCRUDTest extends BaseTableCRUDTestEnv {
   private DeltaCommitsApi deltaCommitsApi;
   private TableInfo tableInfo;
   private static final String ZERO_UUID = "00000000-0000-0000-0000-000000000000";
+  private static final Date SEEDED_UPDATED_AT = new Date(1_000_000_000_000L);
 
   @Override
   protected CatalogOperations createCatalogOperations(ServerConfig config) {
@@ -791,6 +792,38 @@ public class SdkDeltaCommitsCRUDTest extends BaseTableCRUDTestEnv {
         containsErrorMessage);
   }
 
+  /**
+   * createTable registers a table at version 0, so its first commit must be version 1. A managed
+   * table without a staging table, such as the sample database's, may have filesystem-only commits
+   * and can still start at a later version.
+   */
+  @Test
+  public void testFirstCommitVersion() throws ApiException {
+    UUID tableId = UUID.fromString(tableInfo.getTableId());
+    String loc = tableInfo.getStorageLocation();
+    checkCommitInvalidParameter(
+        2L,
+        c -> {},
+        "Commit version must be the next version after the latest commit 0, but got 2");
+    verifyDeltaCommits(/* expectedLatestTableVersion= */ 0);
+    DeltaCommit commit1 = createCommitObject(tableInfo.getTableId(), 1L, loc);
+    deltaCommitsApi.commit(commit1);
+    verifyDeltaCommits(/* expectedLatestTableVersion= */ 1, /* expectedCommits= */ commit1);
+
+    deleteAllCommitRows(tableId);
+    try (Session session = hibernateConfigurator.getSessionFactory().openSession()) {
+      session.beginTransaction();
+      session
+          .createMutationQuery("DELETE FROM StagingTableDAO WHERE id = :tableId")
+          .setParameter("tableId", tableId)
+          .executeUpdate();
+      session.getTransaction().commit();
+    }
+    DeltaCommit commit5 = createCommitObject(tableInfo.getTableId(), 5L, loc);
+    deltaCommitsApi.commit(commit5);
+    verifyDeltaCommits(/* expectedLatestTableVersion= */ 5, /* expectedCommits= */ commit5);
+  }
+
   @Test
   public void testInvalidParameters() throws ApiException {
     checkCommitInvalidParameter(1L, c -> c.setTableId(null), "table_id");
@@ -1406,6 +1439,101 @@ public class SdkDeltaCommitsCRUDTest extends BaseTableCRUDTestEnv {
     verifyIcebergMetadata(Optional.empty());
   }
 
+  /** A data-only commit to a UniForm table stores its Iceberg metadata but changes no metadata. */
+  @Test
+  public void testDataOnlyUniformCommitKeepsUpdatedTime() throws ApiException {
+    deltaCommitsApi.commit(
+        commitWithProperties(
+                1L, Map.of(TableProperties.UNIVERSAL_FORMAT_ENABLED_FORMATS, "iceberg"))
+            .uniform(uniformAt(1L)));
+    seedUpdated();
+    deltaCommitsApi.commit(commitKeepingProperties(2L).uniform(uniformAt(2L)));
+    verifyIcebergMetadata(Optional.of(2L));
+    assertUpdatedIsSeeded();
+  }
+
+  /**
+   * Values no request writes, so an overwrite of the table's updated time and principal shows even
+   * within the same millisecond and by the same principal.
+   */
+  private void seedUpdated() {
+    hibernateConfigurator
+        .getSessionFactory()
+        .inTransaction(
+            session -> {
+              TableInfoDAO dao =
+                  session.get(TableInfoDAO.class, UUID.fromString(tableInfo.getTableId()));
+              dao.setUpdatedAt(SEEDED_UPDATED_AT);
+              dao.setUpdatedBy("seeded@example.com");
+            });
+  }
+
+  private void assertUpdatedIsSeeded() throws ApiException {
+    TableInfo table = tableOperations.getTable(TestUtils.TABLE_FULL_NAME);
+    assertEquals(SEEDED_UPDATED_AT.getTime(), table.getUpdatedAt());
+    assertEquals("seeded@example.com", table.getUpdatedBy());
+  }
+
+  /**
+   * An incremental conversion names the converted version it started from. When that is not the
+   * table's stored converted version, the converter worked from stale Iceberg metadata, and the
+   * commit is a 409 that changes nothing.
+   */
+  @Test
+  public void testCommitWithBaseConvertedDeltaVersion() throws ApiException {
+    String enabledFormats = TableProperties.UNIVERSAL_FORMAT_ENABLED_FORMATS;
+    assertApiException(
+        () ->
+            deltaCommitsApi.commit(
+                commitWithProperties(1L, Map.of(enabledFormats, "iceberg"))
+                    .uniform(uniformAt(1L, 0L))),
+        ErrorCode.UPDATE_REQUIREMENT_CONFLICT,
+        "UniForm base converted Delta version 0 does not match the table's converted Delta"
+            + " version (none)");
+    deltaCommitsApi.commit(
+        commitWithProperties(1L, Map.of(enabledFormats, "iceberg")).uniform(uniformAt(1L)));
+    DeltaCommit commit2 = commitKeepingProperties(2L).uniform(uniformAt(2L, 1L));
+    deltaCommitsApi.commit(commit2);
+    verifyIcebergMetadata(Optional.of(2L));
+
+    // A replay is still a no-op success, although its base is no longer the stored version.
+    deltaCommitsApi.commit(commit2);
+    assertApiException(
+        () -> deltaCommitsApi.commit(commitKeepingProperties(3L).uniform(uniformAt(3L, 1L))),
+        ErrorCode.UPDATE_REQUIREMENT_CONFLICT,
+        "UniForm base converted Delta version 1 does not match the table's converted Delta"
+            + " version 2");
+    verifyDeltaCommits(/* expectedLatestTableVersion= */ 2, 2, 1);
+    verifyIcebergMetadata(Optional.of(2L));
+
+    // A full conversion names no base, so it does not depend on the stored version.
+    deltaCommitsApi.commit(commitKeepingProperties(3L).uniform(uniformAt(3L)));
+    verifyIcebergMetadata(Optional.of(3L));
+  }
+
+  /** A stale base also rejects the metadata change the commit carries. */
+  @Test
+  public void testStaleBaseRejectsTheCommitsMetadataChange() throws ApiException {
+    String enabledFormats = TableProperties.UNIVERSAL_FORMAT_ENABLED_FORMATS;
+    deltaCommitsApi.commit(
+        commitWithProperties(1L, Map.of(enabledFormats, "iceberg")).uniform(uniformAt(1L)));
+    seedUpdated();
+    Map<String, String> properties =
+        tableOperations.getTable(TestUtils.TABLE_FULL_NAME).getProperties();
+    assertApiException(
+        () ->
+            deltaCommitsApi.commit(
+                commitWithProperties(2L, Map.of(enabledFormats, "iceberg", "custom.property", "v"))
+                    .uniform(uniformAt(2L, 0L))),
+        ErrorCode.UPDATE_REQUIREMENT_CONFLICT,
+        "UniForm base converted Delta version 0 does not match the table's converted Delta"
+            + " version 1");
+    assertEquals(properties, tableOperations.getTable(TestUtils.TABLE_FULL_NAME).getProperties());
+    assertUpdatedIsSeeded();
+    verifyDeltaCommits(/* expectedLatestTableVersion= */ 1, 1);
+    verifyIcebergMetadata(Optional.of(1L));
+  }
+
   /**
    * A backfill-only request carries no commit, so it has no Iceberg conversion to report. It must
    * work on a UniForm table without a uniform block, or a table at the commit limit can never be
@@ -1488,6 +1616,13 @@ public class SdkDeltaCommitsCRUDTest extends BaseTableCRUDTestEnv {
                 .convertedDeltaTimestamp(uniformTimestamp(version).toString()));
   }
 
+  /** {@link #uniformAt(long)} converted incrementally from {@code baseVersion}. */
+  private DeltaUniform uniformAt(long version, long baseVersion) {
+    DeltaUniform uniform = uniformAt(version);
+    uniform.getIceberg().baseConvertedDeltaVersion(baseVersion);
+    return uniform;
+  }
+
   private String uniformMetadataLocation(long version) {
     return tableInfo.getStorageLocation() + "/_u/v" + version + ".json";
   }
@@ -1534,7 +1669,7 @@ public class SdkDeltaCommitsCRUDTest extends BaseTableCRUDTestEnv {
     assertApiException(
         () -> deltaCommitsApi.commit(commit0), ErrorCode.INVALID_ARGUMENT, "iceberg");
 
-    // Test 1: Missing metadata-location
+    // Test 1: Missing metadata_location
     DeltaUniformIceberg invalidIceberg1 =
         new DeltaUniformIceberg()
             .convertedDeltaVersion(100L)
@@ -1544,7 +1679,9 @@ public class SdkDeltaCommitsCRUDTest extends BaseTableCRUDTestEnv {
         createCommitObject(tableInfo.getTableId(), 1L, tableInfo.getStorageLocation())
             .uniform(invalidUniform1);
     assertApiException(
-        () -> deltaCommitsApi.commit(commit1), ErrorCode.INVALID_ARGUMENT, "metadata-location");
+        () -> deltaCommitsApi.commit(commit1),
+        ErrorCode.INVALID_ARGUMENT,
+        "uniform.iceberg.metadata_location is required when uniform is set.");
 
     // Test 2: Missing converted_delta_version
     DeltaUniformIceberg invalidIceberg2 =
@@ -1558,7 +1695,7 @@ public class SdkDeltaCommitsCRUDTest extends BaseTableCRUDTestEnv {
     assertApiException(
         () -> deltaCommitsApi.commit(commit2),
         ErrorCode.INVALID_ARGUMENT,
-        "converted-delta-version");
+        "uniform.iceberg.converted_delta_version is required when uniform is set.");
 
     // Test 3: Missing converted_delta_timestamp
     DeltaUniformIceberg invalidIceberg3 =
@@ -1572,7 +1709,7 @@ public class SdkDeltaCommitsCRUDTest extends BaseTableCRUDTestEnv {
     assertApiException(
         () -> deltaCommitsApi.commit(commit3),
         ErrorCode.INVALID_ARGUMENT,
-        "converted-delta-timestamp");
+        "uniform.iceberg.converted_delta_timestamp is required when uniform is set.");
 
     // Test 4: Size exceeds limit
     // Create a very long metadata location that exceeds the maximum allowed size
@@ -1592,7 +1729,7 @@ public class SdkDeltaCommitsCRUDTest extends BaseTableCRUDTestEnv {
     assertApiException(
         () -> deltaCommitsApi.commit(commit4),
         ErrorCode.INVALID_ARGUMENT,
-        "exceeds the maximum allowed");
+        "uniform.iceberg.metadata_location length");
 
     // Test 5: converted_delta_version doesn't match commit version
     DeltaUniformIceberg invalidIceberg5 =
@@ -1607,9 +1744,9 @@ public class SdkDeltaCommitsCRUDTest extends BaseTableCRUDTestEnv {
     assertApiException(
         () -> deltaCommitsApi.commit(commit5),
         ErrorCode.INVALID_ARGUMENT,
-        "must equal commit version");
+        "uniform.iceberg.converted_delta_version (999) must equal commit version (1)");
 
-    // Test 6: metadata-location not a subpath of the table's storage root
+    // Test 6: metadata_location not a subpath of the table's storage root
     // Mirrors the create-time check (DeltaUniformUtils.requireMetadataLocationSubpath) so a
     // commit's Iceberg sidecar can't escape the table's storage tree -- otherwise table-level
     // credential vending and lifecycle (delete/rename) wouldn't cover it. The commit enables
@@ -1630,7 +1767,9 @@ public class SdkDeltaCommitsCRUDTest extends BaseTableCRUDTestEnv {
             .metadata(uniformEnablingMetadata)
             .uniform(invalidUniform6);
     assertApiException(
-        () -> deltaCommitsApi.commit(commit6), ErrorCode.INVALID_ARGUMENT, "must be a subpath");
+        () -> deltaCommitsApi.commit(commit6),
+        ErrorCode.INVALID_ARGUMENT,
+        "uniform.iceberg.metadata_location ('s3://elsewhere/iceberg/v1.json') must be a subpath");
 
     // Test 7: converted_delta_timestamp without the trailing Z
     DeltaUniformIceberg invalidIceberg7 =

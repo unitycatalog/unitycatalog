@@ -12,19 +12,26 @@ import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
+import com.linecorp.armeria.client.WebClient;
+import com.linecorp.armeria.common.AggregatedHttpResponse;
 import com.linecorp.armeria.common.HttpMethod;
 import com.linecorp.armeria.common.HttpRequest;
+import com.linecorp.armeria.common.HttpStatus;
+import com.linecorp.armeria.server.Server;
 import com.linecorp.armeria.server.ServiceRequestContext;
+import com.linecorp.armeria.server.annotation.JacksonResponseConverterFunction;
 import io.unitycatalog.server.auth.UnityCatalogAuthorizer;
 import io.unitycatalog.server.auth.decorator.KeyMapper;
 import io.unitycatalog.server.exception.BaseException;
 import io.unitycatalog.server.exception.ErrorCode;
 import io.unitycatalog.server.exception.IcebergRestExceptionHandler;
 import io.unitycatalog.server.model.DataSourceFormat;
+import io.unitycatalog.server.model.SchemaInfo;
 import io.unitycatalog.server.model.SecurableType;
 import io.unitycatalog.server.model.StagingTableInfo;
 import io.unitycatalog.server.model.TableInfo;
@@ -38,6 +45,8 @@ import io.unitycatalog.server.persist.dao.TableInfoDAO;
 import io.unitycatalog.server.persist.model.Privileges;
 import io.unitycatalog.server.persist.utils.ExternalLocationUtils.RegistrationStorage;
 import io.unitycatalog.server.persist.utils.FileOperations;
+import io.unitycatalog.server.service.credential.StorageLimits;
+import io.unitycatalog.server.service.iceberg.IcebergObjectMapper;
 import io.unitycatalog.server.service.iceberg.MetadataService;
 import io.unitycatalog.server.service.iceberg.TableConfigService;
 import io.unitycatalog.server.utils.NormalizedURL;
@@ -80,7 +89,10 @@ import org.apache.iceberg.rest.responses.ConfigResponse;
 import org.apache.iceberg.rest.responses.ErrorResponse;
 import org.apache.iceberg.rest.responses.ErrorResponseParser;
 import org.apache.iceberg.rest.responses.LoadCredentialsResponse;
+import org.apache.iceberg.rest.responses.LoadCredentialsResponseParser;
+import org.apache.iceberg.rest.responses.LoadTableResponse;
 import org.apache.iceberg.types.Types;
+import org.assertj.core.api.ThrowableAssert.ThrowingCallable;
 import org.hibernate.SessionFactory;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
@@ -701,6 +713,87 @@ public class IcebergRestCatalogServiceTest {
     verify(metadataService, never()).deleteTableMetadata(any(), any());
   }
 
+  /**
+   * Failures credential vending can raise: a 400 for a storage misconfiguration, a 403, a retryable
+   * 503, and an unmapped cloud SDK exception.
+   */
+  static Stream<Arguments> credentialVendingFailures() {
+    return Stream.of(
+        Arguments.of(new BaseException(ErrorCode.FAILED_PRECONDITION, "bad storage config")),
+        Arguments.of(new BaseException(ErrorCode.PERMISSION_DENIED, "access denied")),
+        Arguments.of(new BaseException(ErrorCode.UNAVAILABLE, "cloud provider unavailable")),
+        Arguments.of(new IllegalStateException("cloud SDK failure")));
+  }
+
+  @ParameterizedTest
+  @MethodSource("credentialVendingFailures")
+  public void updateTableAnswersAStoredCommitWhenCredentialVendingFails(RuntimeException failure) {
+    String currentLocation =
+        TABLE_LOCATION + "/metadata/00001-" + UUID.randomUUID() + ".metadata.json";
+    TableMetadata base =
+        TableMetadata.newTableMetadata(
+            SCHEMA, PartitionSpec.unpartitioned(), TABLE_LOCATION, Map.of());
+    when(tableRepository.getNativeIcebergTableState("cat", "ns", "tbl"))
+        .thenReturn(
+            new TableRepository.IcebergTableState(
+                UUID.randomUUID(), DataSourceFormat.ICEBERG, currentLocation, TABLE_LOCATION));
+    when(metadataService.readTableMetadata(any(), any())).thenReturn(base);
+    when(tableConfigService.getTableConfig(any(), any(), any())).thenThrow(failure);
+    UpdateTableRequest request =
+        new UpdateTableRequest(
+            List.of(new UpdateRequirement.AssertTableUUID(base.uuid())),
+            List.of(new MetadataUpdate.SetProperties(Map.of("k", "v"))));
+
+    LoadTableResponse response = service.updateTable("cat", "ns", "tbl", request);
+
+    NormalizedURL written = writtenMetadataLocation();
+    verify(tableRepository)
+        .commitIcebergTable(
+            eq("cat"), eq("ns"), eq("tbl"), eq(currentLocation), eq(written), any(), any());
+    assertThat(response.metadataLocation()).isEqualTo(written.toString());
+    assertThat(response.tableMetadata().properties()).containsEntry("k", "v");
+    assertThat(response.config()).isEmpty();
+    verify(tableConfigService)
+        .getTableConfig(eq(NormalizedURL.from(TABLE_LOCATION)), eq(READ_WRITE), any());
+    verify(metadataService, never()).deleteTableMetadata(any(), any());
+  }
+
+  @ParameterizedTest
+  @MethodSource("credentialVendingFailures")
+  public void stagedCreateCommitAnswersAStoredCreateWhenCredentialVendingFails(
+      RuntimeException failure) {
+    stubCreatedTable();
+    when(tableConfigService.getTableConfig(any(), any(), any())).thenThrow(failure);
+
+    LoadTableResponse response = service.updateTable("cat", "ns", "tbl", stagedCreateCommit());
+
+    NormalizedURL written = writtenMetadataLocation();
+    verify(tableRepository).createTableForIceberg(any(), eq(written));
+    assertThat(response.metadataLocation()).isEqualTo(written.toString());
+    assertThat(response.tableMetadata().location()).isEqualTo(TABLE_LOCATION);
+    assertThat(response.config()).isEmpty();
+    verify(tableConfigService)
+        .getTableConfig(eq(NormalizedURL.from(TABLE_LOCATION)), eq(READ_WRITE), any());
+    verify(metadataService, never()).deleteTableMetadata(any(), any());
+  }
+
+  @Test
+  public void createTableStillFailsWhenCredentialVendingFails() {
+    // A direct create is not a commit: it hands the client the credentials to write the table's
+    // first data files, so a vending failure is still reported to the caller.
+    stubCreatedTable();
+    BaseException failure = new BaseException(ErrorCode.UNAVAILABLE, "cloud provider unavailable");
+    when(tableConfigService.getTableConfig(any(), any(), any())).thenThrow(failure);
+    CreateTableRequest request =
+        CreateTableRequest.builder()
+            .withName("tbl")
+            .withSchema(SCHEMA)
+            .withLocation(TABLE_LOCATION)
+            .build();
+
+    assertThatThrownBy(() -> service.createTable("cat", "ns", request)).isSameAs(failure);
+  }
+
   @Test
   public void updateTableWithAnUnsupportedColumnTypeWritesNoMetadataFile() {
     TableMetadata base =
@@ -881,7 +974,7 @@ public class IcebergRestCatalogServiceTest {
     assertThat(error.code()).isEqualTo(400);
     assertThat(error.type()).isEqualTo("BadRequestException");
     assertThat(error.message()).startsWith("Invalid table metadata: ");
-    verify(stagingTableRepository, never()).createStagingTable(any());
+    verify(stagingTableRepository, never()).createStagingTable(any(), any());
     verify(metadataService, never()).writeTableMetadata(any(), any(), any());
     verify(tableRepository, never()).createTableForIceberg(any(), any());
   }
@@ -890,7 +983,7 @@ public class IcebergRestCatalogServiceTest {
   public void stagedCreateOfAManagedTableIsAtTheStagingLocation() {
     UUID stagingId = UUID.randomUUID();
     String stagingLocation = "s3://bucket/__unitystorage/tables/" + stagingId;
-    when(stagingTableRepository.createStagingTable(any()))
+    when(stagingTableRepository.createStagingTable(any(), any()))
         .thenReturn(
             new StagingTableInfo().id(stagingId.toString()).stagingLocation(stagingLocation));
     when(schemaRepository.getSchemaIdOrThrow("cat", "ns")).thenReturn(UUID.randomUUID());
@@ -908,6 +1001,95 @@ public class IcebergRestCatalogServiceTest {
     assertThat(staged.properties()).containsEntry("k", "v");
     assertThat(staged.schema().asStruct()).isEqualTo(SCHEMA.asStruct());
     verify(metadataService).prepareTableLocation(staged, NormalizedURL.from(stagingLocation));
+  }
+
+  @Test
+  public void stagedCreateOfAManagedTableHandsOutARefreshEndpointThatRenews() {
+    UUID stagingId = UUID.randomUUID();
+    String stagingLocation = "s3://bucket/__unitystorage/tables/" + stagingId;
+    when(stagingTableRepository.createStagingTable(any(), any()))
+        .thenReturn(
+            new StagingTableInfo().id(stagingId.toString()).stagingLocation(stagingLocation));
+    when(schemaRepository.getSchemaIdOrThrow("cat", "ns")).thenReturn(UUID.randomUUID());
+    // What the real repositories answer until the staged create commits: only the staging row
+    // exists.
+    when(tableRepository.getIcebergTableState("cat", "ns", "tbl"))
+        .thenThrow(new BaseException(ErrorCode.TABLE_NOT_FOUND, "Table not found: cat.ns.tbl"));
+    when(stagingTableRepository.getUncommittedStagingLocation(stagingId))
+        .thenReturn(NormalizedURL.from(stagingLocation));
+    when(tableConfigService.getTableConfig(any(), any(), any()))
+        .thenAnswer(
+            invocation ->
+                Map.of(
+                    S3FileIOProperties.ACCESS_KEY_ID,
+                    "AKIA",
+                    "client.refresh-credentials-endpoint",
+                    invocation.getArgument(2)));
+    String endpoint =
+        service
+            .createTable(
+                "cat",
+                "ns",
+                CreateTableRequest.builder()
+                    .withName("tbl")
+                    .withSchema(SCHEMA)
+                    .stageCreate()
+                    .build())
+            .config()
+            .get("client.refresh-credentials-endpoint");
+
+    Server server =
+        Server.builder()
+            .http(0)
+            .annotatedService()
+            .pathPrefix("/iceberg")
+            .responseConverters(new JacksonResponseConverterFunction(IcebergObjectMapper.mapper()))
+            .exceptionHandlers(service.exceptionHandler())
+            .build(service)
+            .build();
+    server.start().join();
+    try {
+      AggregatedHttpResponse refresh =
+          WebClient.of("http://127.0.0.1:" + server.activeLocalPort())
+              .get("/iceberg/" + endpoint)
+              .aggregate()
+              .join();
+
+      assertThat(refresh.status()).isEqualTo(HttpStatus.OK);
+      assertThat(LoadCredentialsResponseParser.fromJson(refresh.contentUtf8()).credentials())
+          .singleElement()
+          .satisfies(
+              credential -> {
+                assertThat(credential.prefix()).isEqualTo(stagingLocation);
+                assertThat(credential.config())
+                    .containsEntry("client.refresh-credentials-endpoint", endpoint);
+              });
+      verify(tableConfigService, times(2))
+          .getTableConfig(NormalizedURL.from(stagingLocation), READ_WRITE, endpoint);
+    } finally {
+      server.stop().join();
+    }
+  }
+
+  @Test
+  public void stagedCreateCommitOfAManagedTableChecksItsStagingTableBeforeWritingMetadata() {
+    String stagingLocation = "s3://bucket/__unitystorage/tables/" + UUID.randomUUID();
+    BaseException stagedElsewhere =
+        new BaseException(ErrorCode.INVALID_ARGUMENT, "staged elsewhere");
+    when(stagingTableRepository.requireOwnedStagingTable(
+            "cat", "ns", "tbl", NormalizedURL.from(stagingLocation)))
+        .thenThrow(stagedElsewhere);
+    TableMetadata staged =
+        TableMetadata.newTableMetadata(
+            SCHEMA, PartitionSpec.unpartitioned(), stagingLocation, Map.of());
+    UpdateTableRequest commit =
+        new UpdateTableRequest(
+            List.of(new UpdateRequirement.AssertTableDoesNotExist()), staged.changes());
+
+    assertThatThrownBy(() -> service.updateTable("cat", "ns", "tbl", commit))
+        .isSameAs(stagedElsewhere);
+    verify(metadataService, never()).writeTableMetadata(any(), any(), any());
+    verify(tableRepository, never()).createTableForIceberg(any(), any());
   }
 
   @Test
@@ -1480,6 +1662,58 @@ public class IcebergRestCatalogServiceTest {
 
     assertThatThrownBy(() -> service.updateTable("cat", "ns", "tbl", request)).isSameAs(failure);
     return writtenMetadataLocation();
+  }
+
+  @ParameterizedTest
+  @ValueSource(strings = {"staged create", "create", "staged create commit"})
+  public void externalCreateChecksTheLocationBeforeWritingThere(String create) {
+    BaseException rejection = new BaseException(ErrorCode.INVALID_ARGUMENT, "too long");
+    doThrow(rejection)
+        .when(tableRepository)
+        .validateExternalTableLocation(
+            "cat", "ns", "tbl", NormalizedURL.from(TABLE_LOCATION), DataSourceFormat.ICEBERG);
+    CreateTableRequest.Builder request =
+        CreateTableRequest.builder()
+            .withName("tbl")
+            .withSchema(SCHEMA)
+            .withLocation(TABLE_LOCATION);
+    ThrowingCallable call =
+        switch (create) {
+          case "staged create" ->
+              () -> service.createTable("cat", "ns", request.stageCreate().build());
+          case "create" -> () -> service.createTable("cat", "ns", request.build());
+          default -> () -> service.updateTable("cat", "ns", "tbl", stagedCreateCommit());
+        };
+
+    assertThatThrownBy(call).isSameAs(rejection);
+    verify(metadataService, never()).prepareTableLocation(any(), any());
+    verify(metadataService, never()).writeTableMetadata(any(), any(), any());
+  }
+
+  @Test
+  public void managedCreateChecksTheStagingLocationForIcebergFiles() {
+    BaseException rejection = new BaseException(ErrorCode.INVALID_ARGUMENT, "too long");
+    when(stagingTableRepository.createStagingTable(any(), any())).thenThrow(rejection);
+    CreateTableRequest request =
+        CreateTableRequest.builder().withName("tbl").withSchema(SCHEMA).build();
+
+    assertThatThrownBy(() -> service.createTable("cat", "ns", request)).isSameAs(rejection);
+    verify(stagingTableRepository)
+        .createStagingTable(any(), eq(StorageLimits.Extent.ICEBERG_TABLE));
+  }
+
+  /** Makes the repository register the external table {@code cat.ns.tbl} at TABLE_LOCATION. */
+  private void stubCreatedTable() {
+    String schemaId = UUID.randomUUID().toString();
+    when(tableRepository.createTableForIceberg(any(), any()))
+        .thenReturn(
+            new TableInfo()
+                .tableId(UUID.randomUUID().toString())
+                .catalogName("cat")
+                .schemaName("ns")
+                .name("tbl")
+                .storageLocation(TABLE_LOCATION));
+    when(schemaRepository.getSchema("cat.ns")).thenReturn(new SchemaInfo().schemaId(schemaId));
   }
 
   /**

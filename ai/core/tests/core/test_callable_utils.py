@@ -2,10 +2,12 @@ import datetime
 import decimal
 import functools
 import importlib.util
+import inspect
 import re
 import sys
 import textwrap
 import warnings
+from types import SimpleNamespace
 from typing import Any, Dict, List, Optional, Tuple, Union
 
 import pytest
@@ -26,6 +28,7 @@ from unitycatalog.ai.core.utils.callable_utils import (
     get_callable_definition,
 )
 from unitycatalog.ai.core.utils.callable_utils_oss import generate_function_info
+from unitycatalog.ai.core.utils.execution_utils import load_function_from_string
 from unitycatalog.ai.core.utils.function_processing_utils import (
     process_function_parameter_defaults,
 )
@@ -1494,7 +1497,7 @@ def test_function_with_plain_list_return_type():
     with pytest.raises(
         ValueError,
         match=re.escape(
-            "Error in return type for function 'func_with_plain_list_return': typing.List. Please define the inner types, e.g., List[int], Tuple[str, int], Dict[str, int]."
+            "Error in return type for function 'func_with_plain_list_return': typing.List. Please define the inner types, e.g., List[int], Tuple[str, ...], Dict[str, int]."
         ),
     ):
         generate_sql_function_body(func_with_plain_list_return, "test_catalog", "test_schema")
@@ -1513,7 +1516,7 @@ def test_function_with_plain_dict_return_type():
     with pytest.raises(
         ValueError,
         match=re.escape(
-            "Error in return type for function 'func_with_plain_dict_return': typing.Dict. Please define the inner types, e.g., List[int], Tuple[str, int], Dict[str, int]."
+            "Error in return type for function 'func_with_plain_dict_return': typing.Dict. Please define the inner types, e.g., List[int], Tuple[str, ...], Dict[str, int]."
         ),
     ):
         generate_sql_function_body(func_with_plain_dict_return, "test_catalog", "test_schema")
@@ -1675,12 +1678,25 @@ $$;
         ("a'b'c", "'a\\'b\\'c'"),
         ("'", "'\\''"),
         ("C:\\path", "'C:\\\\path'"),
+        ("a\r\nb\t\x00", "'a\\r\\nb\\t\\u0000'"),
         (None, "NULL"),
         (42, "42"),
         (datetime.date(2024, 1, 15), "'2024-01-15'"),
         (datetime.datetime(2024, 1, 15, 10, 30), "'2024-01-15T10:30:00'"),
         (datetime.datetime(2024, 1, 15, 10, 30, 5, 123456), "'2024-01-15T10:30:05.123456'"),
         (datetime.time(10, 30), "'10:30:00'"),
+        (datetime.timedelta(0), "INTERVAL '0 0:0:0.000000' DAY TO SECOND"),
+        (datetime.timedelta(hours=1), "INTERVAL '0 1:0:0.000000' DAY TO SECOND"),
+        (datetime.timedelta(hours=-1), "INTERVAL '-0 1:0:0.000000' DAY TO SECOND"),
+        (
+            datetime.timedelta(days=2, hours=3, minutes=4, seconds=5, microseconds=678),
+            "INTERVAL '2 3:4:5.000678' DAY TO SECOND",
+        ),
+        (
+            datetime.timedelta(days=-2, hours=-3, microseconds=-1),
+            "INTERVAL '-2 3:0:0.000001' DAY TO SECOND",
+        ),
+        (datetime.timedelta(microseconds=-1), "INTERVAL '-0 0:0:0.000001' DAY TO SECOND"),
         (b"", "X''"),
         (b"\x01", "X'01'"),
         (b"\x01\x02", "X'0102'"),
@@ -1718,6 +1734,66 @@ $$;
     assert sql_body.strip() == expected_sql.strip()
 
 
+CONTROL_CHARACTER_STRING_DEFAULTS = [
+    "\n",
+    "\r\n",
+    "a\tb",
+    "\\n",
+    "it's\n",
+    "\x00",
+    "\x001",
+    "\x1b[0m",
+    "café ✓\n",
+]
+
+
+def _unescape_spark_sql_string(literal: str) -> str:
+    # Mirrors Spark's ParserUtils.unescapeSQLString for a single-quoted literal.
+    body = literal[1:-1]
+    simple = {"0": "\x00", "b": "\b", "n": "\n", "r": "\r", "t": "\t", "Z": "\x1a"}
+    out = []
+    i = 0
+    while i < len(body):
+        char = body[i]
+        if char != "\\":
+            out.append(char)
+            i += 1
+        elif body[i + 1] == "u" and re.fullmatch(r"[0-9a-fA-F]{4}", body[i + 2 : i + 6]):
+            out.append(chr(int(body[i + 2 : i + 6], 16)))
+            i += 6
+        elif re.fullmatch(r"[0-3][0-7][0-7]", body[i + 1 : i + 4]):
+            out.append(chr(int(body[i + 1 : i + 4], 8)))
+            i += 4
+        else:
+            out.append(simple.get(body[i + 1], body[i + 1]))
+            i += 2
+    return "".join(out)
+
+
+@pytest.mark.parametrize("default", CONTROL_CHARACTER_STRING_DEFAULTS)
+def test_string_default_in_sql_body_is_read_back_by_spark(default):
+    def make_func(value: str):
+        def func_with_default(a: str = value) -> str:
+            """
+            A function with an optional string parameter.
+
+            Args:
+                a: Optional string parameter.
+
+            Returns:
+                str: The input value.
+            """
+            return a
+
+        return func_with_default
+
+    sql_body = generate_sql_function_body(make_func(default), "test_catalog", "test_schema")
+    header = sql_body.strip().split(" COMMENT ", 1)[0]
+    literal = re.search(r"DEFAULT ('(?:[^'\\]|\\.)*')$", header).group(1)
+
+    assert _unescape_spark_sql_string(literal) == default
+
+
 def test_function_with_default_date_and_datetime_values():
     def func_with_default_dates(
         d: datetime.date = datetime.date(2024, 1, 15),
@@ -1747,6 +1823,90 @@ AS $$
 $$;
     """
     assert sql_body.strip() == expected_sql.strip()
+
+
+def test_function_with_default_timedelta_values():
+    def func_with_default_timedeltas(
+        pos: datetime.timedelta = datetime.timedelta(hours=1),
+        neg: datetime.timedelta = datetime.timedelta(hours=-1),
+    ) -> datetime.timedelta:
+        """
+        A function with optional timedelta parameters.
+
+        Args:
+            pos: Optional positive duration parameter.
+            neg: Optional negative duration parameter.
+
+        Returns:
+            datetime.timedelta: Sum of the two durations.
+        """
+        return pos + neg
+
+    sql_body = generate_sql_function_body(
+        func_with_default_timedeltas, "test_catalog", "test_schema"
+    )
+
+    expected_sql = """
+CREATE FUNCTION `test_catalog`.`test_schema`.`func_with_default_timedeltas`(pos INTERVAL DAY TO SECOND DEFAULT INTERVAL '0 1:0:0.000000' DAY TO SECOND COMMENT 'Optional positive duration parameter.', neg INTERVAL DAY TO SECOND DEFAULT INTERVAL '-0 1:0:0.000000' DAY TO SECOND COMMENT 'Optional negative duration parameter.')
+RETURNS INTERVAL DAY TO SECOND
+LANGUAGE PYTHON
+COMMENT 'A function with optional timedelta parameters.'
+AS $$
+    return pos + neg
+$$;
+    """
+    assert sql_body.strip() == expected_sql.strip()
+
+
+@pytest.mark.parametrize(
+    ("default", "stored"),
+    [
+        (datetime.timedelta(0), "INTERVAL '0 0:0:0.000000' DAY TO SECOND"),
+        (datetime.timedelta(hours=1), "INTERVAL '0 1:0:0.000000' DAY TO SECOND"),
+        (datetime.timedelta(hours=-1), "INTERVAL '-0 1:0:0.000000' DAY TO SECOND"),
+        (
+            datetime.timedelta(days=2, hours=3, minutes=4, seconds=5, microseconds=678),
+            "INTERVAL '2 3:4:5.000678' DAY TO SECOND",
+        ),
+        (
+            datetime.timedelta(days=-1, seconds=-1, microseconds=-1),
+            "INTERVAL '-1 0:0:1.000001' DAY TO SECOND",
+        ),
+    ],
+)
+def test_timedelta_default_round_trip(default, stored):
+    # The formatted default is stored as parameter metadata and parsed back
+    # when the function is executed with defaults; the INTERVAL '...' DAY TO SECOND
+    # form must parse back to the original timedelta, not stay a raw string.
+    def make_func(value: datetime.timedelta):
+        def func_with_default(delta: datetime.timedelta = value) -> datetime.timedelta:
+            """
+            A function with an optional timedelta parameter.
+
+            Args:
+                delta: Optional timedelta parameter.
+
+            Returns:
+                datetime.timedelta: The input value.
+            """
+            return delta
+
+        return func_with_default
+
+    definition = generate_function_info(make_func(default))
+    assert definition.parameters[0].parameter_default == stored
+
+    function_info = FunctionInfo(
+        catalog_name="test_catalog",
+        schema_name="test_schema",
+        name="func_with_default",
+        input_params=FunctionParameterInfos(parameters=definition.parameters),
+    )
+
+    result = process_function_parameter_defaults(function_info, {})
+
+    assert result["delta"] == default
+    assert isinstance(result["delta"], datetime.timedelta)
 
 
 def test_function_with_default_bytes_value():
@@ -1819,7 +1979,7 @@ def test_bytes_default_round_trip(default, stored):
     assert isinstance(result["a"], bytes)
 
 
-@pytest.mark.parametrize("default", ["don't", "'", "C:\\path"])
+@pytest.mark.parametrize("default", ["don't", "'", "C:\\path", *CONTROL_CHARACTER_STRING_DEFAULTS])
 def test_string_default_round_trip(default):
     # The formatted default stored as parameter metadata must parse back to
     # the original value when the function is executed with defaults.
@@ -2119,6 +2279,122 @@ def test_parameter_with_disallowed_scalar_default():
         ValueError, match="Default value for parameter 'a' does not match the type hint"
     ):
         generate_sql_function_body(func_with_wrong_default, "test_catalog", "test_schema")
+
+
+def func_with_widened_types(
+    values: Tuple[float, ...],
+    maybe_values: List[Optional[float]],
+    counts: Dict[str, Optional[int]],
+    rate: float = 0,
+    factor: Optional[float] = 2,
+) -> List[Optional[float]]:
+    """
+    A function with type hints that Python type checkers accept.
+
+    Args:
+        values: The values.
+        maybe_values: The values, some missing.
+        counts: The counts, some missing.
+        rate: The rate.
+        factor: The factor.
+    """
+    return [rate * factor * v for v in values]
+
+
+def test_function_with_int_float_defaults_variadic_tuple_and_optional_elements():
+    sql_body = generate_sql_function_body(func_with_widened_types, "test_catalog", "test_schema")
+
+    assert sql_body.strip().splitlines()[:2] == [
+        "CREATE FUNCTION `test_catalog`.`test_schema`.`func_with_widened_types`("
+        "values ARRAY<DOUBLE> COMMENT 'The values.', "
+        "maybe_values ARRAY<DOUBLE> COMMENT 'The values, some missing.', "
+        "counts MAP<STRING, LONG> COMMENT 'The counts, some missing.', "
+        "rate DOUBLE DEFAULT 0 COMMENT 'The rate.', "
+        "factor DOUBLE DEFAULT 2 COMMENT 'The factor.')",
+        "RETURNS ARRAY<DOUBLE>",
+    ]
+
+
+def test_parameter_with_bool_default_for_float_is_rejected():
+    def func_with_bool_default(a: float = True) -> float:
+        """
+        Function with a bool default for a float parameter.
+
+        Args:
+            a: The float parameter
+        """
+        return a
+
+    with pytest.raises(
+        ValueError, match="Default value for parameter 'a' does not match the type hint"
+    ):
+        generate_sql_function_body(func_with_bool_default, "test_catalog", "test_schema")
+
+
+def test_parameter_with_mixed_tuple_type_names_the_supported_form():
+    def func_with_mixed_tuple(a: Tuple[int, str]) -> int:
+        """
+        Function with a tuple of mixed types.
+
+        Args:
+            a: The tuple parameter
+        """
+        return a[0]
+
+    with pytest.raises(
+        ValueError,
+        match=re.escape(
+            "Tuple type requires a single element type. Please define the element "
+            "type for the tuple, e.g., Tuple[int, ...]."
+        ),
+    ):
+        generate_sql_function_body(func_with_mixed_tuple, "test_catalog", "test_schema")
+
+
+def test_map_key_that_can_be_none_is_rejected():
+    def func_with_optional_key(a: Dict[Optional[str], int]) -> int:
+        """
+        Function with a nullable map key.
+
+        Args:
+            a: The map.
+        """
+        return len(a)
+
+    def func_with_union_key(a: Dict[str | None, int]) -> int:
+        """
+        Function with a map key written as a union.
+
+        Args:
+            a: The map.
+        """
+        return len(a)
+
+    for func in (func_with_optional_key, func_with_union_key):
+        with pytest.raises(ValueError, match="MAP keys cannot be NULL"):
+            generate_sql_function_body(func, "test_catalog", "test_schema")
+
+
+def test_map_with_nullable_value_and_nested_optional_elements():
+    def func_with_nested_optionals(
+        a: Dict[str, Optional[int]], b: Dict[str, List[Optional[int]]]
+    ) -> Optional[List[Optional[int]]]:
+        """
+        Function with nullable map values and nested optional elements.
+
+        Args:
+            a: The counts, some missing.
+            b: The lists, some missing.
+        """
+        return None
+
+    sql_body = generate_sql_function_body(func_with_nested_optionals, "test_catalog", "test_schema")
+    assert sql_body.strip().splitlines()[0] == (
+        "CREATE FUNCTION `test_catalog`.`test_schema`.`func_with_nested_optionals`("
+        "a MAP<STRING, LONG> COMMENT 'The counts, some missing.', "
+        "b MAP<STRING, ARRAY<LONG>> COMMENT 'The lists, some missing.')"
+    )
+    assert sql_body.strip().splitlines()[1] == "RETURNS ARRAY<LONG>"
 
 
 # ---------------------------
@@ -2463,18 +2739,35 @@ class FakeParam:
         ("DATE", "datetime.date"),
         ("timestamp", "datetime.datetime"),
         ("TIMESTAMP_NTZ", "datetime.datetime"),
+        ("TIMESTAMP_LTZ", "datetime.datetime"),
+        ("timestamp_ltz", "datetime.datetime"),
         ("DECIMAL(38, 18)", "Decimal"),
         ("decimal(10,2)", "Decimal"),
         ("INTERVAL DAY TO SECOND", "datetime.timedelta"),
         ("interval hour to second", "datetime.timedelta"),
         ("INTERVAL	DAY TO SECOND", "datetime.timedelta"),
         ("STRING	COLLATE UTF8_BINARY", "str"),
-        ("INTERVAL YEAR TO MONTH", "interval year to month"),
-        ("interval month", "interval month"),
-        ("INTERVAL YEAR", "interval year"),
+        ("INTERVAL YEAR TO MONTH", "str"),
+        ("INTERVAL	YEAR TO MONTH", "str"),
+        ("interval month", "str"),
+        ("INTERVAL YEAR", "str"),
+        ("ARRAY<INTERVAL YEAR TO MONTH>", "list[str]"),
         ("INTERVAL", "datetime.timedelta"),
         ("CHAR(5)", "str"),
         ("char(10)", "str"),
+        ("VARCHAR(10)", "str"),
+        ("varchar(10) collate utf8_binary", "str"),
+        ("SMALLINT", "int"),
+        ("smallint", "int"),
+        ("TINYINT", "int"),
+        ("tinyint", "int"),
+        ("INTEGER", "int"),
+        ("VARIANT", "Variant"),
+        ("variant", "Variant"),
+        ("ARRAY<VARIANT>", "list[Variant]"),
+        ("MAP<VARCHAR(10), SMALLINT>", "dict[str, int]"),
+        ("ARRAY<TINYINT>", "list[int]"),
+        ("ARRAY<TIMESTAMP_LTZ>", "list[datetime.datetime]"),
         ("STRING COLLATE UTF8_BINARY", "str"),
         ("ARRAY<STRING COLLATE UTF8_LCASE>", "list[str]"),
         ("MAP<STRING, CHAR(3)>", "dict[str, str]"),
@@ -2691,6 +2984,12 @@ def test_dynamically_construct_python_function_indentation(input_body, expected_
             ["def test(name: str) -> str:"],
             "str",
         ),
+        (
+            {"span": ("INTERVAL YEAR TO MONTH", "interval year to month")},
+            "INTERVAL YEAR",
+            ["def test(span: str) -> str:"],
+            "str",
+        ),
     ],
 )
 def test_reconstructed_source_starts_with_the_imports_its_annotations_need(
@@ -2701,25 +3000,151 @@ def test_reconstructed_source_starts_with_the_imports_its_annotations_need(
     )
 
     source = dynamically_construct_python_function(function_info)
+    loaded = load_function_from_string(source, register_function=False)
     namespace = {}
     exec(compile(source, "<source>", "exec"), namespace)
 
     assert source.splitlines()[: len(expected_head)] == expected_head
+    assert loaded(*(None for _ in params)) is None
     assert namespace["test"](*(None for _ in params)) is None
     assert namespace["test"].__doc__.split("Returns:", 1)[1].strip() == expected_returns
 
 
-def test_year_month_interval_is_not_annotated_as_timedelta():
-    # Loading still fails for this type, tracked in #2335.
-    function_info = generate_function_info_with_params_oss(
-        {"span": ("INTERVAL YEAR TO MONTH", "interval year to month")},
+@pytest.mark.parametrize(
+    ("params", "return_type", "expected_head", "expected_annotations"),
+    [
+        (
+            [("x", "SMALLINT")],
+            "SMALLINT",
+            ["def test(x: int) -> int:"],
+            {"x": int, "return": int},
+        ),
+        (
+            [("x", "TINYINT")],
+            "TINYINT",
+            ["def test(x: int) -> int:"],
+            {"x": int, "return": int},
+        ),
+        (
+            [("x", "INTEGER")],
+            "INTEGER",
+            ["def test(x: int) -> int:"],
+            {"x": int, "return": int},
+        ),
+        (
+            [("x", "VARCHAR(10)")],
+            "VARCHAR(10)",
+            ["def test(x: str) -> str:"],
+            {"x": str, "return": str},
+        ),
+        (
+            [("x", "TIMESTAMP_LTZ")],
+            "TIMESTAMP_LTZ",
+            ["import datetime", "", "", "def test(x: datetime.datetime) -> datetime.datetime:"],
+            {"x": datetime.datetime, "return": datetime.datetime},
+        ),
+        (
+            [("x", "INTERVAL YEAR TO MONTH")],
+            "INTERVAL YEAR TO MONTH",
+            ["def test(x: str) -> str:"],
+            {"x": str, "return": str},
+        ),
+        (
+            [("x", "VARIANT")],
+            "VARIANT",
+            [
+                "from unitycatalog.ai.core.types import Variant",
+                "",
+                "",
+                "def test(x: Variant) -> Variant:",
+            ],
+            {"x": Variant, "return": Variant},
+        ),
+        (
+            [("day", "DATE"), ("items", "ARRAY<VARIANT>")],
+            "STRING",
+            [
+                "import datetime",
+                "",
+                "from unitycatalog.ai.core.types import Variant",
+                "",
+                "",
+                "def test(day: datetime.date, items: list[Variant]) -> str:",
+            ],
+            {"day": datetime.date, "items": list[Variant], "return": str},
+        ),
+    ],
+)
+def test_reconstructed_source_loads_variant_sql_aliases_and_year_month_interval(
+    params, return_type, expected_head, expected_annotations
+):
+    function_info = SimpleNamespace(
+        name="test",
+        comment="A test function.",
+        full_data_type=return_type,
+        routine_body="EXTERNAL",
         routine_definition="return None",
+        input_params=SimpleNamespace(
+            parameters=[
+                SimpleNamespace(
+                    name=name, type_text=type_text, comment=None, parameter_default=None
+                )
+                for name, type_text in params
+            ]
+        ),
     )
 
     source = dynamically_construct_python_function(function_info)
+    loaded = load_function_from_string(source, register_function=False)
+    namespace = {}
+    exec(compile(source, "<source>", "exec"), namespace)
 
-    assert "span: interval year to month" in source
+    assert source.splitlines()[: len(expected_head)] == expected_head
+    assert loaded.__annotations__ == expected_annotations
+    assert namespace["test"].__annotations__ == expected_annotations
+    assert loaded(*(None for _ in params)) is None
     assert "timedelta" not in source
+
+
+@pytest.mark.parametrize(
+    ("description", "param_comment"),
+    [
+        (r"Reads a file under C:\Users\me.", r"A path such as D:\data\new.csv"),
+        (r"Splits text on the two characters \n.", r"A pattern such as \d+\s\N"),
+        ("Ends with a backslash \\", "Also ends with one \\"),
+        ('Wraps text in """ quotes.', 'Four quotes """" and six """"""'),
+        ('Says "hi" and \\""" here.', 'Ends with a quote "'),
+        ("Plain text with ünïcödé.", "Plain value."),
+        # Unescaped, the quotes would end the docstring early and the call would raise.
+        ('x"""; raise RuntimeError("description executed"); """', "Plain value."),
+        ("Plain description.", 'x"""; raise RuntimeError("parameter description executed"); """'),
+    ],
+)
+def test_reconstructed_source_keeps_backslashes_and_quotes_in_descriptions(
+    description, param_comment
+):
+    function_info = SimpleNamespace(
+        name="test",
+        comment=description,
+        full_data_type="STRING",
+        routine_body="EXTERNAL",
+        routine_definition="return value + '!'",
+        input_params=SimpleNamespace(
+            parameters=[
+                SimpleNamespace(
+                    name="value", type_text="STRING", comment=param_comment, parameter_default=None
+                )
+            ]
+        ),
+    )
+
+    source = dynamically_construct_python_function(function_info)
+    loaded = load_function_from_string(source, register_function=False)
+
+    assert loaded("a") == "a!"
+    assert inspect.getdoc(loaded) == (
+        f"{description}\n\nArgs:\n    value: {param_comment}\n\nReturns:\n    str"
+    )
 
 
 # ---------------------------

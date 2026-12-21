@@ -481,6 +481,14 @@ server:
       #
       securityContext:
 
+      # -- (object) Resources for the render config init container
+      # @default -- not set
+      # @raw
+      #
+      # [Kubernetes docs](https://kubernetes.io/docs/concepts/configuration/manage-resources-containers/)
+      #
+      resources:
+
     image:
       # -- (string) Repository for the server image
       repository: unitycatalog/unitycatalog
@@ -574,7 +582,7 @@ server:
     #
     securityContext:
 
-    # -- (object) Resources for the deployment
+    # -- (object) Resources for the server container and the upgrade-schema init container
     # @default -- not set
     # @raw
     #
@@ -726,7 +734,7 @@ server:
       repository: alpine
       # -- (string) Pull policy for the create users job image
       pullPolicy: IfNotPresent
-      # -- (string) Tag for the create users job image, pinned by digest
+      # -- (string) Tag for the create users job image, pinned by digest. The job converts the key with OpenSSL, which must be 3.0 or later (Alpine 3.17 or later)
       tag: "3.24.2@sha256:294b683cb724975bec92580e1e685676bd4b50bda910ddb8c51d4cabeaec77e6"
 
     # -- (object) Additional annotations for the create users job
@@ -752,6 +760,14 @@ server:
     # [Kubernetes docs](https://kubernetes.io/docs/concepts/workloads/controllers/jobs-run-to-completion/)
     #
     backoffLimit: 5
+
+    # -- (object) Resources for the create users job container
+    # @default -- not set
+    # @raw
+    #
+    # [Kubernetes docs](https://kubernetes.io/docs/concepts/configuration/manage-resources-containers/)
+    #
+    resources:
 
   jwtKeypairSecret:
     # -- (string) Name of the keypair secret for JWT signing
@@ -808,7 +824,7 @@ server:
 
 ui:
   # -- (bool) Enable the UI
-  enabled: true
+  enabled: false
 
   service:
     # -- (string) Service type for the UI

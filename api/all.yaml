@@ -437,8 +437,10 @@ paths:
         Partially updates a table or view. Omitted fields remain unchanged. Renames stay within
         the same schema. Comment, properties, and columns apply to views and non-Delta tables;
         Delta tables change them through the UC Delta API. View definition and dependencies apply
-        only to views. The server currently supports only owner updates and rejects requests that
-        set other fields.
+        only to views.
+        An empty properties map or columns list counts as omitted.
+        Setting view_definition also replaces view_dependencies; omitted ones are then cleared.
+        Setting view_definition or view_dependencies on a non-view fails with FAILED_PRECONDITION.
       requestBody:
         required: true
         content:
@@ -465,6 +467,30 @@ paths:
           content:
             application/json:
               schema: {}
+  /tables/{full_name}/exists:
+    get:
+      tags:
+        - Tables
+      operationId: tableExists
+      summary: Check whether a table exists
+      description: >-
+        Checks whether a table exists in the specified catalog and schema.
+        See the [table REST API usage guide](https://docs.unitycatalog.io/usage/api/tables/#how-to-check-whether-a-table-exists)
+        for authorization and response behavior.
+      parameters:
+        - name: full_name
+          in: path
+          description: Full name of the table, in the form catalog.schema.table.
+          required: true
+          schema:
+            type: string
+      responses:
+        '200':
+          description: The table existence check completed.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TableExistsResponse'
   /volumes:
     post:
       tags:
@@ -1178,7 +1204,7 @@ paths:
     parameters:
       - name: securable_type
         in: path
-        description: Type of securable.
+        description: Type of securable. This endpoint does not support shares or recipients.
         required: true
         schema:
           $ref: '#/components/schemas/SecurableType'
@@ -1651,7 +1677,10 @@ paths:
         '404':
           description: Not Found. The specified table does not exist.
         '409':
-          description: Conflict. Indicates that a different commit with the same version already exists.
+          description: |
+            Conflict. Either a different commit with the same version already exists, or the uniform
+            base_converted_delta_version does not match the table's current converted Delta version.
+            For a base mismatch, reload the table and convert again from its current Iceberg metadata.
         '429':
           description: The maximum number of unbackfilled commits per table has been reached. Please backfill some commits before retrying.
         '500':
@@ -1703,7 +1732,10 @@ components:
           description: The comment attached to the volume
         storage_location:
           type: string
-          description: The storage location of the volume
+          description: |
+            The storage location of the volume. It can be at most 2048 characters, or the request fails with
+            INVALID_ARGUMENT. See Storage location limits in the server configuration docs for the cloud
+            storage limits that also apply.
       required:
         - catalog_name
         - schema_name
@@ -1954,7 +1986,10 @@ components:
           items:
             $ref: '#/components/schemas/ColumnInfo'
         storage_location:
-          description: Storage root URL for external table
+          description: |
+            Storage root URL for external table. It can be at most 2048 characters, or the request fails with
+            INVALID_ARGUMENT. See Storage location limits in the server configuration docs for the cloud
+            storage limits that also apply.
           type: string
         comment:
           description: User-provided free-form text description.
@@ -2009,6 +2044,14 @@ components:
         - name
         - catalog_name
         - schema_name
+    TableExistsResponse:
+      type: object
+      required:
+        - table_exists
+      properties:
+        table_exists:
+          type: boolean
+          description: Whether the table exists.
     ListTablesResponse:
       type: object
       properties:
@@ -2093,6 +2136,11 @@ components:
             Storage root URL for managed storage location of schema. If not set, managed securables
             under this schema will try to use the storage_location of the parent catalog instead.
             Example: s3://bucket/ucroot
+            The server stores managed tables and volumes under
+            {storage_root}/__unitystorage/schemas/{schema_id}, and those locations must fit in 2048 bytes
+            in UTF-8. So the normalized root can be at most 1943 bytes in UTF-8 (1943 ASCII characters),
+            or the request fails with INVALID_ARGUMENT. See Storage location limits in the server
+            configuration docs for the cloud storage limits that also apply.
           type: string
       required:
         - name
@@ -2183,6 +2231,11 @@ components:
         storage_root:
           description: |
             Storage root URL for managed storage location of catalog. Example: s3://bucket/ucroot
+            The server stores managed tables and volumes under
+            {storage_root}/__unitystorage/catalogs/{catalog_id}, and those locations must fit in 2048 bytes
+            in UTF-8. So the normalized root can be at most 1942 bytes in UTF-8 (1942 ASCII characters),
+            or the request fails with INVALID_ARGUMENT. See Storage location limits in the server
+            configuration docs for the cloud storage limits that also apply.
           type: string
       required:
         - name
@@ -2826,7 +2879,9 @@ components:
           description: Name of parent schema relative to its parent catalog.
           type: string
         source:
-          description: URI indicating the location of the source model artifacts.
+          description: |
+            URI indicating the location of the source model artifacts. It can be at most 2048 characters,
+            or the request fails with INVALID_ARGUMENT.
           type: string
         run_id:
           description: The run id used by the ML package that generated the model.
@@ -2935,7 +2990,9 @@ components:
         - registered_model
         - external_location
         - credential
-      description: The type of the resource.
+        - share
+        - recipient
+      description: The type of the resource. Nothing can be granted on a share or a recipient; the share and recipient privileges are granted on the metastore.
     Privilege:
       description: The privilege to grant.
       type: string
@@ -2964,6 +3021,10 @@ components:
         - WRITE VOLUME
         - CREATE MODEL VERSION
         - READ METADATA
+        - CREATE SHARE
+        - USE SHARE
+        - CREATE RECIPIENT
+        - USE RECIPIENT
       # NOTE: When adding a new enum, always add a new enum to the end of enum list, and
       #  corresponding description at the end of the description list. Both list must have the same
       #  order.
@@ -2992,6 +3053,10 @@ components:
         - 'WRITE VOLUME: Permits creating, changing, and deleting files in volumes; also requires READ VOLUME and parent usage privileges.'
         - 'CREATE MODEL VERSION: Allows publishing versions of registered models with USE CATALOG and USE SCHEMA.'
         - 'READ METADATA: Permits reading full metadata and grants without data access or permission changes.'
+        - 'CREATE SHARE: Required privilege on the metastore to create an OpenSharing share.'
+        - 'USE SHARE: Required privilege on the metastore to list and read every share, not only the shares the user owns.'
+        - 'CREATE RECIPIENT: Required privilege on the metastore to create an OpenSharing recipient.'
+        - 'USE RECIPIENT: Required privilege on the metastore to list and read every recipient, not only the recipients the user owns.'
     UpdatePermissions:
       type: object
       properties:
@@ -3149,7 +3214,7 @@ components:
           description: The Amazon Resource Name (ARN) of the AWS IAM used by the Unity Catalog Server. This is the identity that is going to assume the AWS IAM role.
           type: string
         external_id:
-          description: The external ID used in role assumption to prevent confused deputy problem.
+          description: The external ID used in role assumption to prevent confused deputy problem. The server generates it when the credential is created and when an update sets a different role_arn. An update that repeats the stored role_arn keeps it.
           type: string
     S3CompatibleAccessKeyRequest:
       description: |
@@ -3401,7 +3466,10 @@ components:
           description: Name of the external location.
           type: string
         url:
-          description: Path URL of the external location.
+          description: |
+            Path URL of the external location. It can be at most 255 characters, or the request fails with
+            INVALID_ARGUMENT. See Storage location limits in the server configuration docs for the cloud
+            storage limits that also apply.
           type: string
         credential_name:
           description: Name of the storage credential used with this location.
@@ -3417,7 +3485,10 @@ components:
       type: object
       properties:
         url:
-          description: Path URL of the external location.
+          description: |
+            Path URL of the external location. It can be at most 255 characters, or the request fails with
+            INVALID_ARGUMENT. See Storage location limits in the server configuration docs for the cloud
+            storage limits that also apply.
           type: string
         credential_name:
           description: Name of the storage credential used with this location. Setting it on an external location whose credential was force-deleted repairs the location.
@@ -3588,14 +3659,15 @@ components:
           type: string
           description: |
             The timestamp that Delta finished conversion to produce the Iceberg metadata location.
-            The string must represent a valid instant in UTC with ISO 8601 format.
+            The string must represent a valid instant in UTC with ISO 8601 format from year 1000 to 9999.
             Example: 2025-01-04T03:13:11.423Z
         base_converted_delta_version:
           type: integer
           format: int64
           description: |
             Optional Delta version used to incrementally convert Delta changes to Iceberg changes to
-            produce the latest Iceberg metadata at the metadata_location.
+            produce the latest Iceberg metadata at the metadata_location. When set, it must equal the
+            table's current converted Delta version, or the commit is rejected with 409 Conflict.
             Example: 1042
       required:
         - metadata_location

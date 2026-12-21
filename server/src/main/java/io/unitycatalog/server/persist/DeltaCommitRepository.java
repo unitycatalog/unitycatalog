@@ -1,10 +1,12 @@
 package io.unitycatalog.server.persist;
 
+import static java.sql.Connection.TRANSACTION_READ_COMMITTED;
 import static java.sql.Connection.TRANSACTION_REPEATABLE_READ;
 
 import io.unitycatalog.server.exception.BaseException;
 import io.unitycatalog.server.exception.ErrorCode;
 import io.unitycatalog.server.exception.TransactionRollbackException;
+import io.unitycatalog.server.model.ColumnInfo;
 import io.unitycatalog.server.model.ColumnInfos;
 import io.unitycatalog.server.model.DataSourceFormat;
 import io.unitycatalog.server.model.DeltaCommit;
@@ -17,12 +19,14 @@ import io.unitycatalog.server.model.TableType;
 import io.unitycatalog.server.persist.dao.ColumnInfoDAO;
 import io.unitycatalog.server.persist.dao.DeltaCommitDAO;
 import io.unitycatalog.server.persist.dao.PropertyDAO;
+import io.unitycatalog.server.persist.dao.StagingTableDAO;
 import io.unitycatalog.server.persist.dao.TableInfoDAO;
 import io.unitycatalog.server.persist.utils.FileOperations;
 import io.unitycatalog.server.persist.utils.RepositoryUtils;
 import io.unitycatalog.server.persist.utils.TransactionManager;
 import io.unitycatalog.server.service.delta.DeltaUniformUtils;
 import io.unitycatalog.server.service.delta.UcManagedDeltaContract;
+import io.unitycatalog.server.utils.ColumnUtils;
 import io.unitycatalog.server.utils.Constants;
 import io.unitycatalog.server.utils.IdentityUtils;
 import io.unitycatalog.server.utils.NormalizedURL;
@@ -486,7 +490,11 @@ public class DeltaCommitRepository {
           return null;
         },
         "Error committing to table: " + commit.getTableId(),
-        /* readOnly= */ false);
+        /* readOnly= */ false,
+        // The commit log reads after the lock must see a commit that held it. On MySQL's default
+        // REPEATABLE READ they would read the snapshot taken before the lock, so a retry of an
+        // accepted commit would miss it.
+        Optional.of(TRANSACTION_READ_COMMITTED));
   }
 
   /**
@@ -550,13 +558,18 @@ public class DeltaCommitRepository {
    * be the first commit since table creation, or the table may have had previous filesystem-only
    * commits. After this commit, Unity Catalog becomes the commit coordinator for the table.
    *
+   * <p>A table created through {@code createTable} has a committed staging table with its id and
+   * was registered at version 0, so its first commit must be version 1. Only a table without one
+   * may have filesystem-only commits before this one.
+   *
    * <p>The method saves the commit and optionally updates table metadata if provided.
    *
    * @param session the Hibernate session for database operations
    * @param tableId the unique identifier of the table being committed to
    * @param tableInfoDAO the table information data access object
    * @param commit the commit request containing version info and optional metadata
-   * @throws BaseException if the commit info is null
+   * @throws BaseException if the commit info is null, or the table was created at version 0 and the
+   *     commit is not version 1
    */
   private static void handleOnboardingCommit(
       Session session,
@@ -569,6 +582,9 @@ public class DeltaCommitRepository {
         commitInfo != null,
         "Field can not be null: %s in onboarding commit",
         DeltaCommit.JSON_PROPERTY_COMMIT_INFO);
+    if (commitInfo.getVersion() != 1L && session.get(StagingTableDAO.class, tableId) != null) {
+      throw notNextVersionException(/* lastCommitVersion= */ 0L, commitInfo.getVersion());
+    }
     saveCommit(session, tableId, commitInfo);
     updateTableFromCommit(session, tableId, tableInfoDAO, commit, uniformFields);
   }
@@ -666,7 +682,9 @@ public class DeltaCommitRepository {
     uniformFields.ifPresent(
         uf ->
             DeltaUniformUtils.requireMetadataLocationSubpath(
-                uf.metadataLocation(), NormalizedURL.from(dao.getUrl())));
+                uf.metadataLocation(),
+                NormalizedURL.from(dao.getUrl()),
+                DeltaUniformUtils.FieldNames.DELTA_REST));
     if (newestCommits.isEmpty()) {
       // Same per-field commit-info check as the UC REST validateCommit path.
       commitInfoOpt.ifPresent(DeltaCommitRepository::validateCommitInfo);
@@ -744,11 +762,7 @@ public class DeltaCommitRepository {
           lastCommitDAO);
     }
     if (newCommitVersion > lastCommitVersion + 1) {
-      throw new BaseException(
-          ErrorCode.INVALID_ARGUMENT,
-          String.format(
-              "Commit version must be the next version after the latest commit %d, but got %d",
-              lastCommitVersion, newCommitVersion));
+      throw notNextVersionException(lastCommitVersion, newCommitVersion);
     }
     // getLatestBackfilledVersion may or may not be null because normal commit may or may
     // not notify a backfill in the same request
@@ -772,6 +786,15 @@ public class DeltaCommitRepository {
     updateTableFromCommit(session, tableId, tableInfoDAO, commit, uniformFields);
     latestBackfilledVersion.ifPresent(
         latestBackfilled -> backfillCommits(session, tableId, latestBackfilled, backfilledThrough));
+  }
+
+  private static BaseException notNextVersionException(
+      long lastCommitVersion, long newCommitVersion) {
+    return new BaseException(
+        ErrorCode.INVALID_ARGUMENT,
+        String.format(
+            "Commit version must be the next version after the latest commit %d, but got %d",
+            lastCommitVersion, newCommitVersion));
   }
 
   /**
@@ -1280,7 +1303,13 @@ public class DeltaCommitRepository {
   }
 
   /**
-   * Updates table with metadata and uniform information from a commit, then persists changes.
+   * Updates table with metadata and uniform information from a commit, then persists changes. Runs
+   * after a replay of an accepted commit has been settled, so the UniForm base converted version is
+   * only checked for a new commit.
+   *
+   * <p>Only a metadata change advances updated_at and updated_by. The Delta API derives the table's
+   * etag from updated_at, and a data-only commit must keep it, also on a UniForm table, where every
+   * commit carries new Iceberg metadata.
    *
    * @param session the Hibernate session for database operations
    * @param tableId the unique identifier of the table
@@ -1293,22 +1322,14 @@ public class DeltaCommitRepository {
       TableInfoDAO tableInfoDAO,
       DeltaCommit commit,
       Optional<DeltaUniformUtils.UniformIcebergFields> uniformFields) {
-    boolean hasUpdates = false;
-
+    DeltaUniformUtils.requireBaseConvertedDeltaVersionMatches(tableInfoDAO, uniformFields);
     if (commit.getMetadata() != null) {
       updateTableMetadata(session, tableId, tableInfoDAO, commit.getMetadata());
-      hasUpdates = true;
-    }
-
-    if (uniformFields.isPresent()) {
-      DeltaUniformUtils.applyToDao(tableInfoDAO, uniformFields);
-      hasUpdates = true;
-    }
-
-    if (hasUpdates) {
-      String callerId = IdentityUtils.findPrincipalEmailAddress();
-      tableInfoDAO.setUpdatedBy(callerId);
+      tableInfoDAO.setUpdatedBy(IdentityUtils.findPrincipalEmailAddress());
       tableInfoDAO.setUpdatedAt(new Date());
+    }
+    DeltaUniformUtils.applyToDao(tableInfoDAO, uniformFields);
+    if (commit.getMetadata() != null || uniformFields.isPresent()) {
       session.merge(tableInfoDAO);
     }
   }
@@ -1324,7 +1345,7 @@ public class DeltaCommitRepository {
    *   <li>Description: Updates the table comment
    * </ul>
    *
-   * <p>The table's updated_at and updated_by fields are also refreshed.
+   * <p>The caller, {@link #updateTableFromCommit}, refreshes the table's updated_at and updated_by.
    *
    * @param session the Hibernate session for database operations
    * @param tableId the unique identifier of the table
@@ -1374,6 +1395,7 @@ public class DeltaCommitRepository {
    *   <li>If metadata is present: ensures at least one of description, properties, or schema is set
    *   <li>If metadata properties are present: validates that table ID property matches the commit's
    *       table ID
+   *   <li>If a schema is present: every column passes {@link ColumnUtils#validateRequiredFields}
    *   <li>If commit info is absent: ensures this is a valid backfill-only commit with backfilled
    *       version set and no metadata or uniform
    * </ul>
@@ -1413,8 +1435,20 @@ public class DeltaCommitRepository {
               ErrorCode.INVALID_ARGUMENT,
               "At least one of description, properties, or schema must be set in commit.metadata");
         }
-        if (propertiesOpt.isPresent()) {
-          UcManagedDeltaContract.validateTableIdProperty(propertiesOpt.get(), commit.getTableId());
+        if (metadata.getProperties() != null) {
+          UcManagedDeltaContract.validateTableIdProperty(
+              metadata.getProperties().getProperties(), commit.getTableId());
+        }
+        if (hasSchema) {
+          List<ColumnInfo> columns = metadata.getSchema().getColumns();
+          for (int i = 0; i < columns.size(); i++) {
+            try {
+              ColumnUtils.validateRequiredFields(columns.get(i));
+            } catch (BaseException e) {
+              throw new BaseException(
+                  e.getErrorCode(), "metadata.schema.columns[" + i + "]: " + e.getMessage(), e);
+            }
+          }
         }
       }
     } else {
@@ -1534,7 +1568,9 @@ public class DeltaCommitRepository {
         commit.getTableUri(),
         tableInfoDAO.getUrl());
     uniformFields.ifPresent(
-        uf -> DeltaUniformUtils.requireMetadataLocationSubpath(uf.metadataLocation(), tableUri));
+        uf ->
+            DeltaUniformUtils.requireMetadataLocationSubpath(
+                uf.metadataLocation(), tableUri, DeltaUniformUtils.FieldNames.UC_REST));
     // validateCommit has already rejected a uniform block on a request without a commit.
     if (commit.getCommitInfo() != null) {
       validateUniformMetadataPresence(session, commit, tableInfoDAO);
