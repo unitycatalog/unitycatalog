@@ -582,6 +582,26 @@ public class ServerPropertiesTest {
   }
 
   @Test
+  public void testFileThatCannotBeReadIsRefused(@TempDir Path dir) throws IOException {
+    // Opening or reading a directory as a file fails with an IOException on every platform, as
+    // reading a file without permission does.
+    Path file = Files.createDirectory(dir.resolve("server.properties"));
+
+    assertThatThrownBy(() -> new ServerProperties(file.toString(), Map.of()))
+        .isInstanceOf(IllegalStateException.class)
+        .hasMessageContaining(file.toString())
+        .hasCauseInstanceOf(IOException.class);
+  }
+
+  @Test
+  public void testMissingFileUsesDefaults(@TempDir Path dir) {
+    ServerProperties serverProperties =
+        new ServerProperties(dir.resolve("server.properties").toString(), Map.of());
+
+    assertThat(serverProperties.get(Property.SERVER_ENV)).isEqualTo("dev");
+  }
+
+  @Test
   public void testLogsNamesOfSecretsInTheFile(@TempDir Path dir) throws IOException {
     String file = dir.resolve("server.properties").toString();
     Files.writeString(

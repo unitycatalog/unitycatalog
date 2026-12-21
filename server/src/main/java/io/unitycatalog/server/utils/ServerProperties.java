@@ -515,7 +515,9 @@ public class ServerProperties {
                 entry -> entry.getValue() == null || entry.getValue().toString().trim().isEmpty());
         LOGGER.debug("Server properties loaded successfully: {}", path);
       } catch (IOException ex) {
-        LOGGER.error("Exception during loading properties", ex);
+        // The defaults would start the server with authorization disabled.
+        throw new IllegalStateException(
+            "Cannot read the server properties file " + path.toAbsolutePath() + ": " + ex, ex);
       }
     }
   }
