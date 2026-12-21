@@ -8,6 +8,7 @@ import org.apache.spark.internal.Logging
 import org.apache.spark.sql.SparkSession
 import org.apache.spark.sql.catalyst.analysis.UnresolvedRelation
 import org.apache.spark.sql.catalyst.plans.logical.{LogicalPlan, UnresolvedWith}
+import org.apache.spark.sql.connector.catalog.Identifier
 
 /**
  * Derives the base-table dependency list of a view from its query text, for plain views.
@@ -32,9 +33,14 @@ private[spark] object UCViewDependencies extends Logging {
     try {
       val spark = SparkSession.active
       val parsed = spark.sessionState.sqlParser.parsePlan(queryText)
+      val catalogManager = spark.sessionState.catalogManager
       Some(
         collectTableDependencies(
-          parsed, currentCatalog, currentNamespace, spark.sessionState.conf.caseSensitiveAnalysis))
+          parsed,
+          currentCatalog,
+          currentNamespace,
+          spark.sessionState.conf.caseSensitiveAnalysis,
+          name => catalogManager.catalog(name).isInstanceOf[UCSingleCatalog]))
     } catch {
       case NonFatal(e) =>
         logWarning(
@@ -45,18 +51,29 @@ private[spark] object UCViewDependencies extends Logging {
     }
   }
 
+  /**
+   * Returns the UC tables `parsed` reads. The server rejects a view with a dependency it cannot
+   * find, so relations that are not UC tables are left out: files read by path, and tables of a
+   * catalog that `isUCCatalog` says is not a UC one, such as Spark's session catalog.
+   */
   def collectTableDependencies(
       parsed: LogicalPlan,
       currentCatalog: String,
       currentNamespace: Seq[String],
-      caseSensitive: Boolean): Seq[String] = {
+      caseSensitive: Boolean,
+      isUCCatalog: String => Boolean): Seq[String] = {
     baseRelations(parsed, Set.empty, caseSensitive)
       .flatMap { parts =>
         val qualified = qualify(parts, currentCatalog, currentNamespace)
         // A UC full name is exactly catalog.schema.table; drop anything that can't form one
         // (e.g. a 4-part reference) rather than persisting a name the server would reject.
         if (qualified.size == 3) {
-          Some(qualified.mkString("."))
+          val ident = Identifier.of(Array(qualified(1)), qualified(2))
+          if (UCSingleCatalog.isAddressableTableName(ident) && isUCCatalog(qualified.head)) {
+            Some(qualified.mkString("."))
+          } else {
+            None
+          }
         } else {
           logWarning(
             s"Skipping view dependency with unexpected name shape: ${qualified.mkString(".")}")

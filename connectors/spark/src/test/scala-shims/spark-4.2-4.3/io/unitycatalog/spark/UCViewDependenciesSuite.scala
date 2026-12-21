@@ -8,7 +8,11 @@ class UCViewDependenciesSuite {
 
   private def deps(sql: String): Seq[String] =
     UCViewDependencies.collectTableDependencies(
-      CatalystSqlParser.parsePlan(sql), "main", Seq("default"), caseSensitive = false)
+      CatalystSqlParser.parsePlan(sql),
+      "main",
+      Seq("default"),
+      caseSensitive = false,
+      isUCCatalog = Set("main", "other"))
 
   @Test
   def qualifiesUnqualifiedNameWithCatalogAndNamespace(): Unit =
@@ -47,6 +51,18 @@ class UCViewDependenciesSuite {
   @Test
   def dropsReferencesWithMoreThanThreeParts(): Unit =
     assertTrue(deps("SELECT * FROM a.b.c.d").isEmpty)
+
+  @Test
+  def dropsFilesReadByPath(): Unit =
+    assertEquals(
+      Seq("main.default.a"),
+      deps("SELECT * FROM a JOIN parquet.`s3://bucket/dir` JOIN delta.`/tmp/table`"))
+
+  @Test
+  def dropsTablesOfNonUCCatalogs(): Unit =
+    assertEquals(
+      Seq("main.default.a"),
+      deps("SELECT * FROM a JOIN spark_catalog.default.b"))
 
   @Test
   def doesNotLeakCteAliasAsDependency(): Unit =
