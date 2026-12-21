@@ -121,6 +121,22 @@ class StorageCleanupWorkerE2ETest {
     assertThat(findTask(volumeId)).isNull();
   }
 
+  // Users name the files in a volume, so their keys can have characters that are special in a URI.
+  @Test
+  void workerDeletesVolumeFilesWithUriCharactersInTheirNamesFromS3() {
+    s3.createBucket(b -> b.bucket(bucket));
+    UUID volumeId = UUID.randomUUID();
+    seedManagedVolume("vol", volumeId, "s3://" + bucket + "/root/volumes/" + volumeId);
+    putObjects(
+        "root/volumes/" + volumeId, "report #1.csv", "why?.csv", "100%25.csv", "a b+c.csv", "d");
+
+    repositories.getVolumeRepository().deleteVolume(CATALOG + "." + SCHEMA + ".vol");
+
+    assertThat(s3BackedWorker().runOnce()).isTrue();
+    assertThat(remainingKeys()).isEmpty();
+    assertThat(findTask(volumeId)).isNull();
+  }
+
   @Test
   void workerCompletesWhenManagedVolumeStorageIsAlreadyEmpty() {
     s3.createBucket(b -> b.bucket(bucket));

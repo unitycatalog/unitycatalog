@@ -4,7 +4,9 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyIterable;
+import static org.mockito.Mockito.CALLS_REAL_METHODS;
 import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
@@ -23,13 +25,18 @@ import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CancellationException;
 import java.util.stream.IntStream;
+import org.apache.iceberg.aws.s3.S3FileIO;
 import org.apache.iceberg.gcp.gcs.GCSFileIO;
+import org.apache.iceberg.io.BulkDeletionFailureException;
 import org.apache.iceberg.io.DelegateFileIO;
 import org.apache.iceberg.io.FileInfo;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
+import software.amazon.awssdk.services.s3.S3Client;
+import software.amazon.awssdk.services.s3.model.DeleteObjectsRequest;
+import software.amazon.awssdk.services.s3.model.DeleteObjectsResponse;
 
 class InterruptiblePrefixOperationsTest {
   private static final String PREFIX = "s3://bucket/tables/id/";
@@ -126,6 +133,36 @@ class InterruptiblePrefixOperationsTest {
             IntStream.range(0, expireDeadline ? 1000 : 1001)
                 .mapToObj(index -> BlobId.of("bucket", "tables/id/" + index))
                 .toList());
+  }
+
+  @Test
+  void s3DeletionUsesObjectKeysAndFailsWhenAnObjectIsNotDeleted() {
+    S3Client s3 = mock(S3Client.class, CALLS_REAL_METHODS);
+    S3FileIO s3FileIO = mock(S3FileIO.class);
+    when(s3FileIO.client(PREFIX)).thenReturn(s3);
+    when(s3FileIO.listPrefix(PREFIX))
+        .thenReturn(
+            List.of(new FileInfo(PREFIX + "report #1", 1, 1), new FileInfo(PREFIX + "why?", 1, 1)));
+    DeleteObjectsRequest expected =
+        DeleteObjectsRequest.builder()
+            .bucket("bucket")
+            .delete(d -> d.objects(o -> o.key("tables/id/report #1"), o -> o.key("tables/id/why?")))
+            .build();
+    doReturn(
+            DeleteObjectsResponse.builder().build(),
+            DeleteObjectsResponse.builder()
+                .errors(e -> e.key("tables/id/why?").code("AccessDenied"))
+                .build())
+        .when(s3)
+        .deleteObjects(expected);
+
+    try (InterruptiblePrefixOperations s3Operations =
+        new InterruptiblePrefixOperations(s3FileIO, PREFIX, deadline)) {
+      s3Operations.deletePrefix(PREFIX);
+      assertThatThrownBy(() -> s3Operations.deletePrefix(PREFIX))
+          .isInstanceOf(BulkDeletionFailureException.class);
+    }
+    verify(s3FileIO, never()).deleteFiles(any());
   }
 
   @Test

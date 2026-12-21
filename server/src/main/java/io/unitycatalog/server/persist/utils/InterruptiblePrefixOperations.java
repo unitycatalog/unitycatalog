@@ -7,11 +7,15 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.concurrent.CancellationException;
+import org.apache.iceberg.aws.s3.S3FileIO;
+import org.apache.iceberg.io.BulkDeletionFailureException;
 import org.apache.iceberg.io.DelegateFileIO;
 import org.apache.iceberg.io.FileInfo;
 import org.apache.iceberg.io.InputFile;
 import org.apache.iceberg.io.OutputFile;
 import org.apache.iceberg.io.SupportsPrefixOperations;
+import software.amazon.awssdk.services.s3.model.DeleteObjectsResponse;
+import software.amazon.awssdk.services.s3.model.ObjectIdentifier;
 
 /** Deletes one bound location in batches with cooperative cancellation checks. */
 public final class InterruptiblePrefixOperations implements SupportsPrefixOperations {
@@ -86,7 +90,35 @@ public final class InterruptiblePrefixOperations implements SupportsPrefixOperat
       if (batch.isEmpty()) {
         return;
       }
-      delegate.deleteFiles(batch);
+      if (delegate instanceof S3FileIO s3FileIO) {
+        deleteS3Objects(s3FileIO, batch);
+      } else {
+        delegate.deleteFiles(batch);
+      }
+    }
+  }
+
+  /**
+   * Deletes listed S3 objects by their exact keys. {@link S3FileIO#deleteFiles} parses each
+   * location as a URI and cuts the key at the first {@code ?} or {@code #}, but both are valid in
+   * the name of a file that a user put in a volume.
+   */
+  private void deleteS3Objects(S3FileIO s3FileIO, List<String> locations) {
+    int bucketStart = boundPrefix.indexOf("://") + "://".length();
+    int bucketEnd = boundPrefix.indexOf('/', bucketStart);
+    String bucket = boundPrefix.substring(bucketStart, bucketEnd);
+    // Every listed location has the scheme and bucket of the bound prefix.
+    List<ObjectIdentifier> objects =
+        locations.stream()
+            .map(location -> location.substring(bucketEnd + 1))
+            .map(key -> ObjectIdentifier.builder().key(key).build())
+            .toList();
+    DeleteObjectsResponse response =
+        s3FileIO
+            .client(boundPrefix)
+            .deleteObjects(request -> request.bucket(bucket).delete(d -> d.objects(objects)));
+    if (response.hasErrors()) {
+      throw new BulkDeletionFailureException(response.errors().size());
     }
   }
 
