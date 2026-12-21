@@ -176,6 +176,36 @@ curl http://localhost:8090/metrics
 # ...
 ```
 
+## Request tracing
+
+The server opens one [OpenTelemetry](https://opentelemetry.io/) server span for each request on
+the API port, including requests that authentication or authorization rejects. Requests to the
+observability port are not traced. Tracing does not depend on `--obs-port`.
+
+The server records spans through `GlobalOpenTelemetry`, so it records **nothing** unless an
+OpenTelemetry agent or SDK registers itself there. For example, start the server with the
+[OpenTelemetry Java agent](https://opentelemetry.io/docs/zero-code/java/agent/), or with
+dd-java-agent and `DD_TRACE_OTEL_ENABLED=true`.
+
+Each span carries the standard HTTP server attributes (`http.request.method`,
+`http.response.status_code`, and so on). `http.route` and the span name use the path as the API
+specification writes it, with path parameters in braces, so all requests to one endpoint share a
+name:
+
+```text
+GET /api/2.1/unity-catalog/catalogs/{name}
+```
+
+!!! note "OpenTelemetry Java agent"
+    The OpenTelemetry Java agent traces Netty and Armeria itself, and its span takes the server's
+    place: each request still gets one span, but named with Armeria's route syntax
+    (`/catalogs/:name`), and requests to the observability port are traced too. To get the
+    server's spans instead, turn off the agent's own instrumentation:
+
+    ```sh
+    -Dotel.instrumentation.netty.enabled=false -Dotel.instrumentation.armeria.enabled=false
+    ```
+
 ## Integration examples
 
 ### Prometheus scrape configuration
