@@ -115,6 +115,12 @@ public abstract class BaseCredentialCRUDTest extends BaseCRUDTest {
     assertThat(updatedCredentialInfo.getAwsIamRole().getUnityCatalogIamArn())
         .isEqualTo(TEST_AWS_MASTER_ROLE_ARN);
 
+    // Repeating the role keeps the external ID that the role's trust policy names.
+    UpdateCredentialRequest sameRole =
+        new UpdateCredentialRequest().awsIamRole(new AwsIamRoleRequest().roleArn(NEW_ROLE_ARN));
+    assertThat(credentialOperations.updateCredential(NEW_CREDENTIAL_NAME, sameRole).getAwsIamRole())
+        .isEqualTo(updatedCredentialInfo.getAwsIamRole());
+
     // Delete storage credential
     credentialOperations.deleteCredential(NEW_CREDENTIAL_NAME, Optional.empty());
     assertThatThrownBy(() -> credentialOperations.getCredential(NEW_CREDENTIAL_NAME))
@@ -458,5 +464,25 @@ public abstract class BaseCredentialCRUDTest extends BaseCRUDTest {
 
     // Delete without force should succeed
     credentialOperations.deleteCredential(credentialWithoutExternalLocationName, Optional.empty());
+  }
+
+  /** Renaming a credential to its current name is not a conflict, as for tables. */
+  @Test
+  public void testRenameCredentialToItsCurrentName() throws ApiException {
+    CredentialInfo created =
+        credentialOperations.createCredential(
+            new CreateCredentialRequest()
+                .name(CREDENTIAL_NAME)
+                .comment(COMMENT)
+                .purpose(CredentialPurpose.STORAGE)
+                .awsIamRole(new AwsIamRoleRequest().roleArn(DUMMY_ROLE_ARN)));
+
+    CredentialInfo updated =
+        credentialOperations.updateCredential(
+            CREDENTIAL_NAME,
+            new UpdateCredentialRequest().newName(CREDENTIAL_NAME).comment(COMMENT2));
+    assertThat(updated.getId()).isEqualTo(created.getId());
+    assertThat(updated.getName()).isEqualTo(CREDENTIAL_NAME);
+    assertThat(updated.getComment()).isEqualTo(COMMENT2);
   }
 }

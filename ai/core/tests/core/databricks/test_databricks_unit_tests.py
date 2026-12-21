@@ -1,4 +1,5 @@
 import datetime
+import inspect
 import json
 import logging
 import os
@@ -35,7 +36,9 @@ from unitycatalog.ai.core.utils.function_processing_utils import (
     get_function_credentials,
     get_function_environment,
     get_function_secrets,
+    process_function_parameter_defaults,
 )
+from unitycatalog.ai.core.utils.json_argument_utils import _parameter_type, convert_json_argument
 from unitycatalog.ai.core.utils.retry_utils import (
     SESSION_CHANGED_MESSAGE,
     SESSION_EXPIRED_MESSAGE,
@@ -563,7 +566,7 @@ def test_function_with_invalid_list_return_type(client: DatabricksFunctionClient
     with pytest.raises(
         ValueError,
         match=re.escape(
-            "Error in return type for function 'func_with_invalid_list_return': typing.List. Please define the inner types, e.g., List[int], Tuple[str, int], Dict[str, int]."
+            "Error in return type for function 'func_with_invalid_list_return': typing.List. Please define the inner types, e.g., List[int], Tuple[str, ...], Dict[str, int]."
         ),
     ):
         client.create_python_function(
@@ -579,7 +582,7 @@ def test_function_with_invalid_dict_return_type(client: DatabricksFunctionClient
     with pytest.raises(
         ValueError,
         match=re.escape(
-            "Error in return type for function 'func_with_invalid_dict_return': typing.Dict. Please define the inner types, e.g., List[int], Tuple[str, int], Dict[str, int]."
+            "Error in return type for function 'func_with_invalid_dict_return': typing.Dict. Please define the inner types, e.g., List[int], Tuple[str, ...], Dict[str, int]."
         ),
     ):
         client.create_python_function(
@@ -1875,6 +1878,7 @@ class DummyParameter:
         self.name = name
         self.type_text = type_text
         self.comment = comment
+        self.parameter_default = None
 
 
 class DummyInputParams:
@@ -1906,6 +1910,7 @@ def test_get_python_callable_valid(client: DatabricksFunctionClient):
         '{"name": "x", "type": "int", "nullable": true, "metadata": {"comment": "an int"}}'
     )
     fake_param.comment = "an int"
+    fake_param.parameter_default = None
     fake_function_info.input_params = DummyInputParams([fake_param])
     fake_function_info.full_data_type = "STRING"
 
@@ -2168,6 +2173,275 @@ def test_get_function_as_callable_sql_alias_and_year_month_interval(
 
     assert fetched(x=value) == standalone["test"](x=value) == expected
     assert fetched.__annotations__ == {"x": annotation, "return": str}
+
+
+EMPTY = inspect.Parameter.empty
+_DECIMAL_AMT_FIELD = {"name": "amt", "type": "decimal(10,2)", "nullable": False, "metadata": {}}
+
+
+@pytest.mark.parametrize(
+    ("params", "expected_defaults"),
+    [
+        (
+            [
+                ("x", "int", ColumnTypeName.INT, None),
+                ("amount", "decimal(10,2)", ColumnTypeName.DECIMAL, "1.10"),
+                ("day", "date", ColumnTypeName.DATE, "'2024-01-15'"),
+                ("at", "timestamp", ColumnTypeName.TIMESTAMP, "'2024-02-03T04:05:00+00:00'"),
+                ("flag", "boolean", ColumnTypeName.BOOLEAN, "TRUE"),
+                ("label", "string", ColumnTypeName.STRING, "'a\\'b'"),
+            ],
+            {
+                "x": EMPTY,
+                "amount": Decimal("1.10"),
+                "day": datetime.date(2024, 1, 15),
+                "at": datetime.datetime(2024, 2, 3, 4, 5, tzinfo=datetime.timezone.utc),
+                "flag": True,
+                "label": "a'b",
+            },
+        ),
+        (
+            [
+                ("x", "int", ColumnTypeName.INT, None),
+                ("n", "int", ColumnTypeName.INT, "2"),
+                ("at", "timestamp", ColumnTypeName.TIMESTAMP, "current_timestamp()"),
+            ],
+            {"x": EMPTY, "n": EMPTY, "at": EMPTY},
+        ),
+        (
+            [
+                ("who", "string", ColumnTypeName.STRING, "current_user()"),
+                ("n", "int", ColumnTypeName.INT, "2"),
+            ],
+            {"who": EMPTY, "n": 2},
+        ),
+        (
+            [
+                ("day", "date", ColumnTypeName.DATE, "'2024/01/15'"),
+                ("s", "string", ColumnTypeName.STRING, "'x'"),
+            ],
+            {"day": EMPTY, "s": "x"},
+        ),
+        (
+            [
+                ("day", "date", ColumnTypeName.DATE, "DATE'2024-01-15'"),
+                ("s", "string", ColumnTypeName.STRING, "'x'"),
+            ],
+            {"day": EMPTY, "s": "x"},
+        ),
+        (
+            [
+                ("x", "double", ColumnTypeName.DOUBLE, "Infinity"),
+                ("y", "double", ColumnTypeName.DOUBLE, "NaN"),
+            ],
+            {"x": EMPTY, "y": EMPTY},
+        ),
+        ([("s", "string", ColumnTypeName.STRING, " null ")], {"s": None}),
+        (
+            [
+                ("n", "int", ColumnTypeName.INT, "2"),
+                ("xs", "array<double>", ColumnTypeName.ARRAY, "[NaN]"),
+                ("ys", "array<double>", ColumnTypeName.ARRAY, "[1e309]"),
+            ],
+            {"n": EMPTY, "xs": EMPTY, "ys": EMPTY},
+        ),
+        (
+            [
+                ("r", "double", ColumnTypeName.DOUBLE, "1e309+1j"),
+                ("k", "double", ColumnTypeName.DOUBLE, "1j"),
+            ],
+            {"r": EMPTY, "k": 1j},
+        ),
+        (
+            [
+                ("c", "double", ColumnTypeName.DOUBLE, "1e309j"),
+                ("cs", "array<double>", ColumnTypeName.ARRAY, "[1e309j]"),
+                ("k", "double", ColumnTypeName.DOUBLE, "1j"),
+            ],
+            {"c": EMPTY, "cs": EMPTY, "k": 1j},
+        ),
+        (
+            [
+                ("m", "map<string,int>", ColumnTypeName.MAP, "{[1]: 2}"),
+                ("n", "int", ColumnTypeName.INT, "2"),
+            ],
+            {"m": EMPTY, "n": EMPTY},
+        ),
+        (
+            [
+                ("a", "array<decimal(22,2)>", ColumnTypeName.ARRAY, "[12345678901234567.89]"),
+                ("m", "map<string,decimal(22,2)>", ColumnTypeName.MAP, "{'a': 1.10}"),
+                ("d", "array<date>", ColumnTypeName.ARRAY, "['2024-01-15']"),
+                ("e", "array<date>", ColumnTypeName.ARRAY, "[]"),
+                ("n", "int", ColumnTypeName.INT, "2"),
+            ],
+            {"a": EMPTY, "m": EMPTY, "d": EMPTY, "e": [], "n": 2},
+        ),
+        (
+            [
+                ("day", "date", ColumnTypeName.DATE, "'20240115'"),
+                ("at", "timestamp", ColumnTypeName.TIMESTAMP, "'20240115T103000'"),
+                ("s", "string", ColumnTypeName.STRING, "'x'"),
+            ],
+            {"day": EMPTY, "at": EMPTY, "s": "x"},
+        ),
+        ([("s", "string", ColumnTypeName.STRING, "'it''s'")], {"s": "it's"}),
+        # Known limitation: inside an ARRAY, MAP or STRUCT the doubled quote is still read as two strings.
+        ([("ss", "array<string>", ColumnTypeName.ARRAY, "['it''s']")], {"ss": ["its"]}),
+        (
+            [("sm", "map<string,string>", ColumnTypeName.MAP, "{'k': 'it''s'}")],
+            {"sm": {"k": "its"}},
+        ),
+        (
+            [
+                ("path", "string", ColumnTypeName.STRING, "'C:\\Users\\it''s'"),
+                ("hex", "string", ColumnTypeName.STRING, "'\\x4''z'"),
+                ("lines", "string", ColumnTypeName.STRING, "'a\nb''c'"),
+                ("s", "string", ColumnTypeName.STRING, "'x'"),
+            ],
+            {"path": EMPTY, "hex": EMPTY, "lines": EMPTY, "s": "x"},
+        ),
+        ([("s", "string", ColumnTypeName.STRING, "'a\\'''b'")], {"s": "a''b"}),
+        (
+            [
+                ("amount", "decimal(10,2)", ColumnTypeName.DECIMAL, "'1.10'"),
+                ("blob", "binary", ColumnTypeName.BINARY, "'AQI='"),
+            ],
+            {"amount": Decimal("1.10"), "blob": b"\x01\x02"},
+        ),
+        (
+            [
+                (
+                    "st",
+                    "struct<day:date>",
+                    ColumnTypeName.STRUCT,
+                    "{'day': '2024-01-15'}",
+                    {
+                        "type": "struct",
+                        "fields": [
+                            {"name": "day", "type": "date", "nullable": False, "metadata": {}}
+                        ],
+                    },
+                ),
+                ("n", "int", ColumnTypeName.INT, "2"),
+            ],
+            {"st": EMPTY, "n": 2},
+        ),
+        (
+            [
+                ("at", "timestamp", ColumnTypeName.TIMESTAMP, "'2024-01-15T103000'"),
+                ("s", "string", ColumnTypeName.STRING, "'x'"),
+            ],
+            {"at": EMPTY, "s": "x"},
+        ),
+        (
+            [
+                ("at", "timestamp", ColumnTypeName.TIMESTAMP, "'2024-01-15T10:30:00.5'"),
+                ("s", "string", ColumnTypeName.STRING, "'x'"),
+            ],
+            {"at": EMPTY, "s": "x"},
+        ),
+        (
+            [
+                ("day", "timestamp", ColumnTypeName.TIMESTAMP, "'2024-01-15Z'"),
+                ("at", "timestamp", ColumnTypeName.TIMESTAMP, "'2024-01-15T10:30:00.123'"),
+            ],
+            {"day": EMPTY, "at": datetime.datetime(2024, 1, 15, 10, 30, 0, 123000)},
+        ),
+        (
+            [
+                (
+                    "st",
+                    "struct<amt:decimal(10,2)>",
+                    ColumnTypeName.STRUCT,
+                    "{'amt': 1}",
+                    {"type": "struct", "fields": [_DECIMAL_AMT_FIELD]},
+                ),
+                (
+                    "sts",
+                    "array<struct<amt:decimal(10,2)>>",
+                    ColumnTypeName.ARRAY,
+                    "[{'amt': 1.5}]",
+                    {
+                        "type": "array",
+                        "elementType": {"type": "struct", "fields": [_DECIMAL_AMT_FIELD]},
+                        "containsNull": True,
+                    },
+                ),
+            ],
+            {"st": {"amt": Decimal("1")}, "sts": [{"amt": Decimal("1.5")}]},
+        ),
+        ([("s", "string", ColumnTypeName.STRING, "'Variant'")], {"s": "Variant"}),
+        (
+            [
+                ("xs", "array<int>", ColumnTypeName.ARRAY, "[" * 2000 + "]" * 2000),
+                ("n", "int", ColumnTypeName.INT, "2"),
+            ],
+            {"xs": EMPTY, "n": EMPTY},
+        ),
+    ],
+)
+def test_get_function_as_callable_keeps_literal_parameter_defaults(params, expected_defaults):
+    client = DatabricksFunctionClient(client=MagicMock(), execution_mode="local")
+    client.get_function = MagicMock(
+        return_value=FunctionInfo(
+            catalog_name="catalog",
+            schema_name="schema",
+            name="test",
+            full_name="catalog.schema.test",
+            routine_body=FunctionInfoRoutineBody.EXTERNAL,
+            routine_definition="return repr(locals())",
+            data_type=ColumnTypeName.STRING,
+            full_data_type="string",
+            input_params=FunctionParameterInfos(
+                parameters=[
+                    FunctionParameterInfo(
+                        name=name,
+                        type_text=type_text,
+                        type_name=type_name,
+                        type_json=json.dumps({"name": name, "type": type_json[0]})
+                        if type_json
+                        else None,
+                        parameter_default=parameter_default,
+                        position=position,
+                    )
+                    for position, (name, type_text, type_name, parameter_default, *type_json) in (
+                        enumerate(params)
+                    )
+                ]
+            ),
+        )
+    )
+
+    fetched = client.get_function_as_callable("catalog.schema.test", register_function=False)
+    source = client.get_function_source("catalog.schema.test")
+    # No parameter is a VARIANT, so the source loads where unitycatalog-ai is not installed.
+    assert "unitycatalog" not in source
+    standalone = {}
+    exec(compile(source, "<source>", "exec"), standalone)
+    required = {name: name for name, default in expected_defaults.items() if default is EMPTY}
+    expected_locals = {
+        name: required.get(name, default) for name, default in expected_defaults.items()
+    }
+
+    for func in (fetched, standalone["test"]):
+        parameters = inspect.signature(func).parameters
+        assert {name: p.default for name, p in parameters.items()} == expected_defaults
+        assert func(**required) == repr(expected_locals)
+
+    # Each default in the signature is the value that execution passes for an omitted argument.
+    kept = {name: d for name, d in expected_defaults.items() if d is not EMPTY}
+    if kept:
+        function_info = client.get_function.return_value
+        parsed = process_function_parameter_defaults(function_info)
+        executed = {
+            param.name: convert_json_argument(
+                param.name, parsed[param.name], _parameter_type(param)
+            )
+            for param in function_info.input_params.parameters
+            if param.name in kept
+        }
+        assert executed == kept
 
 
 def test_local_execution_mode_warning(caplog):

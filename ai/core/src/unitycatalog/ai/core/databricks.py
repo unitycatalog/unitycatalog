@@ -5,7 +5,7 @@ import time
 from dataclasses import dataclass
 from decimal import Decimal
 from io import StringIO
-from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Union
+from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Set, Union
 
 from typing_extensions import override
 
@@ -35,6 +35,7 @@ from unitycatalog.ai.core.utils.function_processing_utils import (
     extract_function_name,
     get_function_credentials,
     get_function_secrets,
+    is_literal_default,
     is_null_default,
     process_function_parameter_defaults,
 )
@@ -931,8 +932,7 @@ def _fill_literal_parameter_defaults(
         if param.name in parameters or param.parameter_default is None:
             continue
         default = param.parameter_default.strip()
-        # An unparsable default comes back as its own source text.
-        if arguments[param.name] == default:
+        if not is_literal_default(default, arguments[param.name]):
             raise ValueError(
                 f"Parameter '{param.name}' of function {function_info.full_name} was omitted and "
                 f"its default `{default}` is not a literal value, so local execution cannot "
@@ -1035,6 +1035,19 @@ class ParameterizedStatement:
     parameters: List["StatementParameterListItem"]
 
 
+def _unused_param_name(name: str, taken: Set[str]) -> str:
+    """
+    Returns `name` if it is not in `taken`, otherwise the first of `name_1`, `name_2`, ...
+    that is not. Adds the returned name to `taken`.
+    """
+    candidate, n = name, 0
+    while candidate in taken:
+        n += 1
+        candidate = f"{name}_{n}"
+    taken.add(candidate)
+    return candidate
+
+
 def get_execute_function_sql_stmt(
     function: "FunctionInfo", parameters: Dict[str, Any]
 ) -> ParameterizedStatement:
@@ -1043,18 +1056,23 @@ def get_execute_function_sql_stmt(
 
     parts: List[str] = []
     output_params: List[StatementParameterListItem] = []
+    param_infos = (function.input_params and function.input_params.parameters) or []
+    # Reserve every declared name, even one the caller omits, so generated names do not
+    # depend on which arguments a call passes.
+    taken_names = {p.name for p in param_infos}
     if is_scalar(function):
-        parts.append("SELECT IDENTIFIER(:function_name)(")
+        function_name_marker = _unused_param_name("function_name", taken_names)
+        parts.append(f"SELECT IDENTIFIER(:{function_name_marker})(")
         output_params.append(
-            StatementParameterListItem(name="function_name", value=function.full_name)
+            StatementParameterListItem(name=function_name_marker, value=function.full_name)
         )
     else:
         parts.append(f"SELECT * FROM {function.full_name}(")
 
-    if parameters and function.input_params and function.input_params.parameters:
+    if parameters and param_infos:
         args: List[str] = []
         use_named_args = False
-        for param_info in function.input_params.parameters:
+        for param_info in param_infos:
             if param_info.name not in parameters:
                 use_named_args = True
             else:
@@ -1068,14 +1086,13 @@ def get_execute_function_sql_stmt(
                     ColumnTypeName.STRUCT,
                 ):
                     json_value_str = json.dumps(encode_nested_bytes(param_value))
-                    arg_clause += f"from_json(:{param_info.name}, :{param_info.name}_type)"
+                    type_marker = _unused_param_name(f"{param_info.name}_type", taken_names)
+                    arg_clause += f"from_json(:{param_info.name}, :{type_marker})"
                     output_params.append(
                         StatementParameterListItem(name=param_info.name, value=json_value_str)
                     )
                     output_params.append(
-                        StatementParameterListItem(
-                            name=f"{param_info.name}_type", value=param_info.type_text
-                        )
+                        StatementParameterListItem(name=type_marker, value=param_info.type_text)
                     )
                 elif param_info.type_name == ColumnTypeName.BINARY:
                     if isinstance(param_value, bytes):
