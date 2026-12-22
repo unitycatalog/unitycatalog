@@ -95,6 +95,7 @@ public abstract class BaseCredentialCRUDTest extends BaseCRUDTest {
             .awsIamRole(new AwsIamRoleRequest().roleArn(DUMMY_ROLE_ARN));
 
     CredentialInfo credentialInfo = credentialOperations.createCredential(createCredentialRequest);
+    assertCannotBecomeGcpCredential();
     assertThat(credentialInfo.getName()).isEqualTo(CREDENTIAL_NAME);
     assertThat(credentialInfo.getComment()).isEqualTo(COMMENT);
     assertThat(credentialInfo.getPurpose()).isEqualTo(CredentialPurpose.STORAGE);
@@ -208,6 +209,7 @@ public abstract class BaseCredentialCRUDTest extends BaseCRUDTest {
         .isEqualTo(new S3CompatibleAccessKeyResponse().accessKeyId("key-id-1"));
     assertThat(created.getAwsIamRole()).isNull();
     assertThat(credentialOperations.getCredential(CREDENTIAL_NAME)).isEqualTo(created);
+    assertCannotBecomeGcpCredential();
     CredentialInfo other =
         credentialOperations.createCredential(request(keyPair()).name(NEW_CREDENTIAL_NAME));
     // A rejected update keeps the stored credential. Both types are refused before the new name is
@@ -221,7 +223,8 @@ public abstract class BaseCredentialCRUDTest extends BaseCRUDTest {
                     .s3CompatibleAccessKey(keyPair())
                     .awsIamRole(new AwsIamRoleRequest().roleArn(DUMMY_ROLE_ARN))),
         ErrorCode.INVALID_ARGUMENT,
-        "Specify only one of aws_iam_role and s3_compatible_access_key.");
+        "Specify at most one of aws_iam_role, s3_compatible_access_key and"
+            + " gcp_service_account_key.");
     assertApiException(
         () ->
             credentialOperations.updateCredential(
@@ -370,8 +373,38 @@ public abstract class BaseCredentialCRUDTest extends BaseCRUDTest {
     assertThat(credentialOperations.listCredentials(Optional.empty(), CredentialPurpose.STORAGE))
         .contains(created);
 
-    // Its key cannot be changed through update, nor can it become another type, since its
-    // locations are gs:// paths.
+    assertThatThrownBy(
+            () ->
+                credentialOperations.updateCredential(
+                    CREDENTIAL_NAME,
+                    new UpdateCredentialRequest().gcpServiceAccountKey(gcpKey("not-a-key"))))
+        .isInstanceOfSatisfying(
+            ApiException.class,
+            e -> {
+              assertThat(e.getCode()).isEqualTo(400);
+              assertThat(e.getResponseBody())
+                  .contains(
+                      "INVALID_ARGUMENT",
+                      "gcp_service_account_key.private_key is not a PEM-encoded PKCS#8 private"
+                          + " key.")
+                  .doesNotContain("not-a-key");
+            });
+    assertApiException(
+        () ->
+            credentialOperations.updateCredential(
+                CREDENTIAL_NAME, new UpdateCredentialRequest().gcpServiceAccountKey(gcpKey(null))),
+        ErrorCode.INVALID_ARGUMENT,
+        "gcp_service_account_key.private_key is required.");
+    assertApiException(
+        () ->
+            credentialOperations.updateCredential(
+                CREDENTIAL_NAME,
+                new UpdateCredentialRequest()
+                    .gcpServiceAccountKey(gcpKey(privateKey))
+                    .s3CompatibleAccessKey(keyPair())),
+        ErrorCode.INVALID_ARGUMENT,
+        "Specify at most one of");
+    // A GCP credential cannot become another type, even without external locations.
     assertApiException(
         () ->
             credentialOperations.updateCredential(
@@ -414,6 +447,20 @@ public abstract class BaseCredentialCRUDTest extends BaseCRUDTest {
         notGs + URL);
     assertThat(externalLocationOperations.getExternalLocation(EXTERNAL_LOCATION_NAME).getUrl())
         .isEqualTo(gsUrl);
+    CredentialInfo updated =
+        credentialOperations.updateCredential(
+            CREDENTIAL_NAME,
+            new UpdateCredentialRequest()
+                .gcpServiceAccountKey(
+                    gcpKey(TestUtils.generatePkcs8PrivateKeyPem()).privateKeyId("replacement")));
+    assertThat(updated.getId()).isEqualTo(created.getId());
+    assertThat(updated.getGcpServiceAccountKey()).isEqualTo(expected.privateKeyId("replacement"));
+    assertThat(credentialOperations.getCredential(CREDENTIAL_NAME)).isEqualTo(updated);
+    assertThat(
+            externalLocationOperations
+                .getExternalLocation(EXTERNAL_LOCATION_NAME)
+                .getCredentialName())
+        .isEqualTo(CREDENTIAL_NAME);
     // An S3-compatible credential would strand the gs:// location, as it would an AWS one.
     assertApiException(
         () ->
@@ -427,6 +474,20 @@ public abstract class BaseCredentialCRUDTest extends BaseCRUDTest {
 
   private static final String GCP_EMAIL = "uc-test@my-project.iam.gserviceaccount.com";
   private static final String GCP_PRIVATE_KEY_ID = "0123456789abcdef";
+
+  private void assertCannotBecomeGcpCredential() {
+    assertApiException(
+        () ->
+            credentialOperations.updateCredential(
+                CREDENTIAL_NAME,
+                new UpdateCredentialRequest()
+                    .gcpServiceAccountKey(gcpKey(TestUtils.generatePkcs8PrivateKeyPem()))),
+        ErrorCode.INVALID_ARGUMENT,
+        "Storage credential '"
+            + CREDENTIAL_NAME
+            + "' is not a gcp_service_account_key credential, so"
+            + " gcp_service_account_key cannot be set on it.");
+  }
 
   private static GcpServiceAccountKeyRequest gcpKey(String privateKey) {
     return new GcpServiceAccountKeyRequest()

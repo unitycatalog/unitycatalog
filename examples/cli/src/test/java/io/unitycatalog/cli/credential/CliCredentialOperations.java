@@ -42,14 +42,28 @@ public class CliCredentialOperations extends BaseCliOperations implements Creden
       argsList.add(createCredentialRequest.getAwsIamRole().getRoleArn());
     }
     addS3CompatibleArgs(argsList, createCredentialRequest.getS3CompatibleAccessKey());
+    return executeWithKeyFile(
+        argsList,
+        createCredentialRequest.getGcpServiceAccountKey(),
+        () -> execute(CredentialInfo.class, "create", argsList));
+  }
+
+  @FunctionalInterface
+  private interface CredentialCommand {
+    CredentialInfo run() throws ApiException;
+  }
+
+  private static CredentialInfo executeWithKeyFile(
+      List<String> argsList, GcpServiceAccountKeyRequest key, CredentialCommand command)
+      throws ApiException {
     Path keyFile = null;
     try {
-      if (createCredentialRequest.getGcpServiceAccountKey() != null) {
-        keyFile = writeKeyFile(createCredentialRequest.getGcpServiceAccountKey());
+      if (key != null) {
+        keyFile = writeKeyFile(key);
         argsList.add("--gcp_service_account_key_file");
         argsList.add(keyFile.toString());
       }
-      return execute(CredentialInfo.class, "create", argsList);
+      return command.run();
     } finally {
       if (keyFile != null) {
         try {
@@ -110,11 +124,15 @@ public class CliCredentialOperations extends BaseCliOperations implements Creden
       argsList.add(updateCredentialRequest.getAwsIamRole().getRoleArn());
     }
     addS3CompatibleArgs(argsList, updateCredentialRequest.getS3CompatibleAccessKey());
-    return executeUpdate(
-        CredentialInfo.class,
-        /* catchEmptyUpdateCliException= */ true,
-        List.of("--name", name),
-        argsList);
+    return executeWithKeyFile(
+        argsList,
+        updateCredentialRequest.getGcpServiceAccountKey(),
+        () ->
+            executeUpdate(
+                CredentialInfo.class,
+                /* catchEmptyUpdateCliException= */ true,
+                List.of("--name", name),
+                argsList));
   }
 
   @Override
