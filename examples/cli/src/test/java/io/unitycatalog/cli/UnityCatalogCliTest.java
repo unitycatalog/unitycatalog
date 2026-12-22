@@ -8,6 +8,7 @@ import com.sun.net.httpserver.HttpServer;
 import io.delta.storage.commit.uccommitcoordinator.UCTokenBasedRestClient;
 import io.unitycatalog.cli.delta.DeltaKernelUtils;
 import io.unitycatalog.client.auth.TokenProvider;
+import io.unitycatalog.server.base.ServerConfig;
 import java.io.IOException;
 import java.io.OutputStream;
 import java.net.InetSocketAddress;
@@ -23,6 +24,7 @@ import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.MethodSource;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.MockedStatic;
 import org.mockito.Mockito;
 
@@ -204,6 +206,21 @@ public class UnityCatalogCliTest {
     assertThat(requestPaths.contains("/api/2.1/unity-catalog/temporary-path-credentials"))
         .isEqualTo(isPathCredentialRequested);
     assertThat(requestPaths).contains("/api/2.1/unity-catalog/tables");
+  }
+
+  @ParameterizedTest
+  @ValueSource(strings = {"get", "update", "delete", "finalize"})
+  public void testModelVersionCommandsRequireVersion(String operation) {
+    responseBody = "{}";
+    ServerConfig serverConfig =
+        new ServerConfig("http://127.0.0.1:" + server.getAddress().getPort(), "test-token");
+    String output =
+        TestUtils.executeCliCommandForOutput(
+            serverConfig, List.of("model_version", operation, "--full_name", "c.s.m"));
+    assertThat(output)
+        .contains("All required parameters are not provided.")
+        .contains("Usage: bin/uc model_version " + operation);
+    assertThat(requestPaths).isEmpty();
   }
 
   private JsonNode runCli(String serverPath, String... args) {

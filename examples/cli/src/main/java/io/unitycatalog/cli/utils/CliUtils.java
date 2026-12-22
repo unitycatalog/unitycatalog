@@ -299,10 +299,10 @@ public class CliUtils {
                           List.of(CliParams.COMMENT)));
                   put(
                       DELETE,
-                      new CliOptions(List.of(CliParams.FULL_NAME), List.of(CliParams.VERSION)));
+                      new CliOptions(List.of(CliParams.FULL_NAME, CliParams.VERSION), List.of()));
                   put(
                       FINALIZE,
-                      new CliOptions(List.of(CliParams.FULL_NAME), List.of(CliParams.VERSION)));
+                      new CliOptions(List.of(CliParams.FULL_NAME, CliParams.VERSION), List.of()));
                 }
               });
           put(
