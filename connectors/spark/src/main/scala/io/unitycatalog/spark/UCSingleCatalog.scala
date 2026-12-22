@@ -1508,7 +1508,8 @@ private[spark] class UCProxy(
    * read uses the table's current location. Spark caches that relation under the table's name and,
    * unlike for its built-in session catalog, never drops it when a catalog plugin drops, creates,
    * renames or refreshes the table. Only the active session's entry is dropped: another session
-   * that read the table keeps reading its old location until it refreshes the table.
+   * that read the table keeps reading its old location until it refreshes the table. Clears the
+   * name as given and, when different, its lowercased form.
    */
   override def invalidateTable(ident: Identifier): Unit = {
     if (UCSingleCatalog.isAddressableTableName(ident)) {
@@ -1532,7 +1533,7 @@ private[spark] class UCProxy(
   /**
    * Renames a table of any type or format within its schema through UC REST `updateTable` with
    * `new_name`. The rename only changes the name in UC: the table ID and storage location stay the
-   * same.
+   * same. Drops the active session's cached relations of both names, as [[invalidateTable]] does.
    */
   override def renameTable(oldIdent: Identifier, newIdent: Identifier): Unit = {
     renameInSchema(
@@ -1542,6 +1543,8 @@ private[spark] class UCProxy(
       new TableAlreadyExistsException(_))
     invalidateTable(oldIdent)
     // The session may have read another table under the new name before it was dropped elsewhere.
+    // The target may be written as `table`, `schema.table` or `catalog.schema.table`, so take the
+    // schema from the source.
     invalidateTable(Identifier.of(oldIdent.namespace(), newIdent.name()))
   }
 

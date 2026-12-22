@@ -945,7 +945,8 @@ public class UCProxySuite {
 
       spark.sql("DROP TABLE " + prefix + "Dropped");
       tables.remove(prefix + "Created");
-      // Another client creates or moves every table but the one this session creates.
+      // Another client recreates `dropped` and moves both `refreshed` tables. `created` stays
+      // absent, so this session creates it.
       for (String name : List.of("dropped", "refreshed", "refreshed_other_case")) {
         tables.put(
             prefix + name,
@@ -982,21 +983,42 @@ public class UCProxySuite {
       routeToProxy(spark, catalogName, (UCProxy) fixture.proxy);
       String location0 = writeId(spark, dir, 0);
       String location1 = writeId(spark, dir, 1);
-      for (String name : List.of("live", "source")) {
+      String rename = "ALTER TABLE " + prefix + "staging RENAME TO ";
+      Map<String, Runnable> renames =
+          Map.of(
+              // Spark fills in the schema of a bare SQL target, so call the proxy directly.
+              "live_1",
+              () ->
+                  ((UCProxy) fixture.proxy)
+                      .renameTable(
+                          Identifier.of(NAMESPACE, "staging"),
+                          Identifier.of(new String[0], "live_1")),
+              "live_2",
+              () -> spark.sql(rename + SCHEMA_NAME + ".live_2"),
+              "live_3",
+              () -> spark.sql(rename + prefix + "live_3"));
+      List<String> readNames =
+          Stream.concat(renames.keySet().stream(), Stream.of("source"))
+              .collect(Collectors.toList());
+      for (String name : readNames) {
         tables.put(prefix + name, parquetTable(catalogName, SCHEMA_NAME, name, location0));
         assertThat(readId(spark, prefix + name)).isEqualTo(0);
       }
-      tables.put(prefix + "staging", parquetTable(catalogName, SCHEMA_NAME, "staging", location1));
 
-      tables.remove(prefix + "live");
-      spark.sql("ALTER TABLE " + prefix + "staging RENAME TO " + SCHEMA_NAME + ".live");
+      for (Map.Entry<String, Runnable> target : renames.entrySet()) {
+        tables.put(
+            prefix + "staging", parquetTable(catalogName, SCHEMA_NAME, "staging", location1));
+        tables.remove(prefix + target.getKey());
+        target.getValue().run();
+      }
       fixture.proxy.renameTable(
           Identifier.of(NAMESPACE, "source"), Identifier.of(NAMESPACE, "target"));
       tables.put(prefix + "source", parquetTable(catalogName, SCHEMA_NAME, "source", location1));
 
       SoftAssertions softly = new SoftAssertions();
-      softly.assertThat(readId(spark, prefix + "live")).as("rename target").isEqualTo(1);
-      softly.assertThat(readId(spark, prefix + "source")).as("rename source").isEqualTo(1);
+      for (String name : readNames) {
+        softly.assertThat(readId(spark, prefix + name)).as(name).isEqualTo(1);
+      }
       softly.assertAll();
     } finally {
       spark.stop();
@@ -1238,6 +1260,9 @@ public class UCProxySuite {
         .thenAnswer(
             invocation -> {
               TableInfo table = tables.remove(invocation.<String>getArgument(0));
+              if (table == null) {
+                throw new ApiException(404, "Table not found");
+              }
               UpdateTable update = invocation.getArgument(1);
               table.setName(storedName.apply(update.getNewName()));
               tables.put(
