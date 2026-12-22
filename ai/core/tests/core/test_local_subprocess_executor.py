@@ -1264,3 +1264,116 @@ def test_function_can_use_the_modules_the_runner_imported_without_importing_them
 )
 def test_no_result_error_message(exit_code, read_error, memory_limit_scope, detail, expected):
     assert no_result_error_message(exit_code, read_error, memory_limit_scope, detail) == expected
+
+
+def _pickled_long(value: int) -> bytes:
+    data = value.to_bytes((value.bit_length() + 8) // 8, "little", signed=True)
+    return b"\x8a" + bytes([len(data)]) + data
+
+
+def _pickled_decimal(text: str) -> bytes:
+    data = text.encode()
+    return b"\x8c\x07decimal\x8c\x07Decimal\x93\x8c" + bytes([len(data)]) + data + b"\x85R"
+
+
+# 100000 distinct ints, and 100000 distinct Decimals, that all have the hash 1: the multiples of
+# `sys.hash_info.modulus` plus one. Inserting them into one dict or set compares each with all the
+# keys before it, about 5 billion comparisons.
+_EQUAL_HASH_INTS = [k * sys.hash_info.modulus + 1 for k in range(1, 100_001)]
+_EQUAL_HASH_KEYS = {
+    "int": b"".join(_pickled_long(n) for n in _EQUAL_HASH_INTS),
+    "Decimal": b"".join(_pickled_decimal(str(n)) for n in _EQUAL_HASH_INTS),
+}
+
+
+@pytest.mark.parametrize(
+    ("pickled_value", "error"),
+    [
+        (
+            b"}(" + b"".join(_pickled_long(n) + b"N" for n in _EQUAL_HASH_INTS) + b"u",
+            "the result holds more than 16 keys of one dict with the same hash",
+        ),
+        (
+            b"}(" + _EQUAL_HASH_KEYS["Decimal"].replace(b"\x85R", b"\x85RN") + b"u",
+            "the result holds more than 16 keys of one dict with the same hash",
+        ),
+        (
+            b"\x8f(" + _EQUAL_HASH_KEYS["int"] + b"\x90",
+            "the result holds a value of type set; a result may hold only "
+            "str, bytes, bytearray, int, float, bool, None, datetime.date, datetime.datetime, "
+            "datetime.timedelta and decimal.Decimal values, and lists, tuples and dicts of them, "
+            "with dict keys of these types",
+        ),
+        (
+            b"(" + _EQUAL_HASH_KEYS["int"] + b"\x91",
+            "the result holds a value of type frozenset; a result may hold only "
+            "str, bytes, bytearray, int, float, bool, None, datetime.date, datetime.datetime, "
+            "datetime.timedelta and decimal.Decimal values, and lists, tuples and dicts of them, "
+            "with dict keys of these types",
+        ),
+        (
+            # Tuples (0, n) hash differently for each n, but a tuple is never a valid key.
+            b"}("
+            + b"".join(b"K\x00" + _pickled_long(n) + b"\x86N" for n in _EQUAL_HASH_INTS)
+            + b"u",
+            "the result holds a dict key of type tuple; a result may hold only "
+            "str, bytes, bytearray, int, float, bool, None, datetime.date, datetime.datetime, "
+            "datetime.timedelta and decimal.Decimal values, and lists, tuples and dicts of them, "
+            "with dict keys of these types",
+        ),
+    ],
+    ids=["dict of ints", "dict of Decimals", "set", "frozenset", "dict of tuples"],
+)
+def test_result_with_many_equal_hash_keys_is_an_error_without_being_loaded(
+    tmp_path, pickled_value, error
+):
+    # The function can write the result file itself. Loading these values would take the calling
+    # process hours, outside the execution timeout, so the scan refuses them first. The read runs
+    # in a child process with a timeout, so a hang fails this test instead of the run.
+    result_path = tmp_path / "result"
+    result_path.write_bytes(b'{"success": true}\n\x80\x05' + pickled_value + b".")
+    reader = (
+        "import sys\n"
+        "from unitycatalog.ai.core.executor.local_subprocess import _read_result\n"
+        "print(repr(_read_result(sys.argv[1], 100)))\n"
+    )
+    proc = subprocess.run(
+        [sys.executable, "-c", reader, str(result_path)],
+        capture_output=True,
+        text=True,
+        timeout=60,
+        env={**os.environ, "PYTHONPATH": os.pathsep.join(sys.path)},
+    )
+    assert proc.returncode == 0, proc.stderr[-2000:]
+    expected = (
+        {"success": False, "error": f"The function's result can't be sent as JSON: {error}"},
+        None,
+    )
+    assert proc.stdout.strip() == repr(expected)
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        # Distinct keys that share a hash, a few of each, as a real result might hold.
+        {-1: "a", -2: "b", 0.5: "c", 2**60: "d"},
+        {n: n for n in _EQUAL_HASH_INTS[:16]},
+        {Decimal(n): n for n in _EQUAL_HASH_INTS[:16]},
+        {1.5: 1, Decimal("2.5"): 2, datetime.timedelta(days=1): 3, 2**100: 4},
+        {
+            datetime.datetime(2000, 1, 1, tzinfo=datetime.timezone.utc): 1,
+            datetime.date(2000, 1, 1): 2,
+            "k": [{n: None} for n in _EQUAL_HASH_INTS[:100]],
+        },
+    ],
+    ids=["small collisions", "16 ints", "16 Decimals", "numeric keys", "nested dicts"],
+)
+def test_result_with_a_few_equal_hash_keys_is_loaded(tmp_path, value):
+    result_path = tmp_path / "result"
+    with open(result_path, "wb") as f:
+        f.write(b'{"success": true}\n')
+        # As the runner writes it.
+        pickler = pickle.Pickler(f, pickle.HIGHEST_PROTOCOL)
+        pickler.fast = True
+        pickler.dump(value)
+    assert _read_result(str(result_path), 100) == ({"success": True, "result": value}, None)
