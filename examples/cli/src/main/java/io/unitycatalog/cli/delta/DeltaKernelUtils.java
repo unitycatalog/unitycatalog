@@ -13,14 +13,12 @@ import io.delta.kernel.internal.SnapshotImpl;
 // Kernel has no public JSON type deserializer for GeometryType/GeographyType yet.
 import io.delta.kernel.internal.types.DataTypeJsonSerDe;
 import io.delta.kernel.transaction.CreateTableTransactionBuilder;
-import io.delta.kernel.types.ArrayType;
 import io.delta.kernel.types.BasePrimitiveType;
 import io.delta.kernel.types.DataType;
 import io.delta.kernel.types.DecimalType;
 import io.delta.kernel.types.GeographyType;
 import io.delta.kernel.types.GeometryType;
 import io.delta.kernel.types.IntegerType;
-import io.delta.kernel.types.MapType;
 import io.delta.kernel.types.StructType;
 import io.delta.kernel.types.VariantType;
 import io.delta.kernel.unitycatalog.UCCatalogManagedClient;
@@ -28,6 +26,7 @@ import io.delta.kernel.unitycatalog.UCTableIdentifier;
 import io.delta.kernel.unitycatalog.UnityCatalogUtils;
 import io.delta.kernel.utils.CloseableIterable;
 import io.delta.storage.commit.uccommitcoordinator.UCDeltaTokenBasedRestClient;
+import io.unitycatalog.cli.utils.CliException;
 import io.unitycatalog.cli.utils.Constants;
 import io.unitycatalog.client.model.AwsCredentials;
 import io.unitycatalog.client.model.ColumnInfo;
@@ -36,14 +35,22 @@ import io.unitycatalog.client.model.S3CompatibleSettings;
 import io.unitycatalog.client.model.TableInfo;
 import io.unitycatalog.client.model.TableType;
 import io.unitycatalog.client.model.TemporaryCredentials;
+import java.io.File;
+import java.io.IOException;
+import java.io.UncheckedIOException;
 import java.net.URI;
+import java.nio.file.Files;
+import java.nio.file.NoSuchFileException;
+import java.nio.file.NotDirectoryException;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
+import java.util.regex.Pattern;
 import java.util.stream.IntStream;
 import org.apache.hadoop.conf.Configuration;
 import org.apache.hadoop.fs.FileSystem;
+import org.apache.hadoop.fs.Path;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -57,6 +64,11 @@ import org.slf4j.LoggerFactory;
  */
 public class DeltaKernelUtils {
   private static final Logger LOGGER = LoggerFactory.getLogger(DeltaKernelUtils.class);
+  // A commit, or a classic, multi-part or V2 checkpoint, as Delta Kernel recognizes them.
+  private static final Pattern DELTA_LOG_FILE =
+      Pattern.compile(
+          "\\d{20}\\.(json|checkpoint(\\.\\d+\\.\\d+)?\\.parquet"
+              + "|checkpoint\\.[^.]+\\.(parquet|json))");
   private static final String ENGINE_INFO = "UnityCatalogCli";
 
   public static Map<String, String> createDeltaTable(
@@ -112,7 +124,7 @@ public class DeltaKernelUtils {
         // commit() throws on failure, so no explicit version check is needed.
         commitResult =
             TableManager.buildCreateTableTransaction(
-                    substituteSchemeForS3(tablePath), tableSchema, ENGINE_INFO)
+                    toKernelPath(tablePath), tableSchema, ENGINE_INFO)
                 .build(engine)
                 .commit(engine, CloseableIterable.emptyIterable() /* dataActions */);
         LOGGER.info(
@@ -151,6 +163,138 @@ public class DeltaKernelUtils {
 
   public static String substituteSchemeForS3(String tablePath) {
     return tablePath.replace("s3://", "s3a://");
+  }
+
+  /**
+   * Converts a storage location URI to the path Delta Kernel takes. Local {@code file:} URIs are
+   * percent-decoded, because Kernel reads a path as a Hadoop path and does not decode it. Other
+   * URIs keep their escapes, and {@code s3} maps to {@code s3a}.
+   *
+   * @param storageLocation the stored location URI
+   * @return the Hadoop path used by Kernel
+   */
+  public static String toKernelPath(String storageLocation) {
+    return substituteSchemeForS3(decodeLocalFileUri(storageLocation));
+  }
+
+  /**
+   * Decodes a local file URI for Hadoop, leaving other URIs unchanged. Hadoop otherwise treats URI
+   * escapes as literal path characters.
+   *
+   * @param location the location URI
+   * @return the Hadoop path for the local table, or the unchanged URI
+   */
+  static String decodeLocalFileUri(String location) {
+    URI uri;
+    try {
+      uri = URI.create(location);
+    } catch (IllegalArgumentException e) {
+      throw new CliException("Invalid storage location: " + location, e);
+    }
+    return "file".equalsIgnoreCase(uri.getScheme()) ? new Path(uri).toString() : location;
+  }
+
+  /**
+   * Fails when a local table that is not catalog-managed has no Delta log in its directory, but the
+   * directory named after its percent-encoded location (such as {@code sales%20data}) has one. A
+   * read or write there would otherwise use or start a second table. The encoded directory may also
+   * hold an unrelated table, so it is never moved here.
+   *
+   * @param table the table, as Unity Catalog returns it
+   * @throws CliException if the log is only at the encoded directory
+   */
+  public static void checkNoLogAtEncodedLocation(TableInfo table) {
+    if (!isCatalogManaged(table)) {
+      checkNoLogAtEncodedLocation(table.getStorageLocation());
+    }
+  }
+
+  /**
+   * Fails when the local location has no Delta log, but the directory named after its
+   * percent-encoded form has one. See {@link #checkNoLogAtEncodedLocation(TableInfo)}.
+   *
+   * @param location the storage location URI
+   * @throws CliException if the log is only at the encoded directory
+   */
+  public static void checkNoLogAtEncodedLocation(String location) {
+    File[] dirs = logOnlyAtEncodedLocation(location);
+    if (dirs != null) {
+      throw new CliException(
+          String.format(
+              "The table at %s has no Delta log, but its percent-encoded path %s has one."
+                  + " If %s holds this table's data, move it to %s.",
+              dirs[0], dirs[1], dirs[1], dirs[0]));
+    }
+  }
+
+  /**
+   * Fails a create at a local location whose percent-encoded directory already has a Delta log,
+   * before anything is written. That directory may hold an earlier version of this table, which a
+   * new log at the location would hide, or an unrelated table; it is never moved here.
+   *
+   * @param location the storage location URI
+   * @throws CliException if the encoded directory has a Delta log and the location does not
+   */
+  public static void checkCreateBesideLogAtEncodedLocation(String location) {
+    File[] dirs = logOnlyAtEncodedLocation(location);
+    if (dirs != null) {
+      throw new CliException(
+          String.format(
+              "Cannot create a Delta table at %s because its percent-encoded path %s already"
+                  + " contains a Delta log. If that directory holds an earlier version of this"
+                  + " table, verify its contents before moving it. If it belongs to another table,"
+                  + " choose a different location.",
+              dirs[0], dirs[1]));
+    }
+  }
+
+  /**
+   * Returns {@code {decoded, encoded}} when only the percent-encoded directory has a Delta log, or
+   * null otherwise.
+   */
+  private static File[] logOnlyAtEncodedLocation(String location) {
+    URI uri;
+    try {
+      // Normalized as Hadoop does before writing, so "missing/../x" checks x.
+      uri = URI.create(location).normalize();
+    } catch (IllegalArgumentException e) {
+      // The operation reports a location that does not parse.
+      return null;
+    }
+    // With no escape in the path there is no second directory to look for.
+    if (!"file".equalsIgnoreCase(uri.getScheme()) || uri.getRawPath().equals(uri.getPath())) {
+      return null;
+    }
+    File dir = new File(uri.getPath());
+    // A table with its own log does not depend on the encoded directory.
+    if (hasDeltaLog(dir)) {
+      return null;
+    }
+    File encodedDir = new File(uri.getRawPath());
+    return hasDeltaLog(encodedDir) ? new File[] {dir, encodedDir} : null;
+  }
+
+  private static boolean hasDeltaLog(File dir) {
+    File log = new File(dir, "_delta_log");
+    try (var files = Files.list(log.toPath())) {
+      return files.anyMatch(
+          file ->
+              DELTA_LOG_FILE.matcher(file.getFileName().toString()).matches()
+                  && isNonEmptyFile(file));
+    } catch (NoSuchFileException | NotDirectoryException e) {
+      return false;
+    } catch (IOException | UncheckedIOException e) {
+      throw new CliException("Cannot list Delta log at " + log, e);
+    }
+  }
+
+  /** Delta Kernel ignores an empty checkpoint, and a table's first commit is never empty. */
+  private static boolean isNonEmptyFile(java.nio.file.Path file) {
+    try {
+      return Files.isRegularFile(file) && Files.size(file) > 0;
+    } catch (IOException e) {
+      throw new UncheckedIOException(e);
+    }
   }
 
   public static Engine getEngine(URI tablePathUri, TemporaryCredentials temporaryCredentials) {
@@ -279,7 +423,7 @@ public class DeltaKernelUtils {
   public static Snapshot loadLatestSnapshot(
       Engine engine, TableInfo table, String serverUrl, String authToken) {
     if (!isCatalogManaged(table)) {
-      return Table.forPath(engine, substituteSchemeForS3(table.getStorageLocation()))
+      return Table.forPath(engine, toKernelPath(table.getStorageLocation()))
           .getLatestSnapshot(engine);
     }
     // Unity Catalog takes the table's own s3:// URI; fs.s3.impl serves it.
@@ -328,7 +472,7 @@ public class DeltaKernelUtils {
       for (Row row : rowData) {
         Object[] rowValues =
             IntStream.range(0, schema.length)
-                .mapToObj(colOrdinal -> getCellValue(row, readSchema, colOrdinal))
+                .mapToObj(colOrdinal -> getCellValue(row, colOrdinal))
                 .toArray();
         at.addRow(rowValues);
         at.addRule();
@@ -341,16 +485,11 @@ public class DeltaKernelUtils {
 
   /**
    * The value of a column as an {@link AsciiTable} cell. AsciiTable takes a null cell as a column
-   * span, so a null array, map or struct is shown as {@code null}.
+   * span, so a null value of any type is shown as {@code null}.
    */
-  private static String getCellValue(Row row, StructType readSchema, int colOrdinal) {
+  private static String getCellValue(Row row, int colOrdinal) {
     String value = DeltaKernelReadUtils.getValue(row, colOrdinal);
-    DataType type = readSchema.at(colOrdinal).getDataType();
-    if (value == null
-        && (type instanceof ArrayType || type instanceof MapType || type instanceof StructType)) {
-      return "null";
-    }
-    return value;
+    return value == null ? "null" : value;
   }
 
   // TODO : INTERVAL, CHAR and NULL, ARRAY, MAP, STRUCT
