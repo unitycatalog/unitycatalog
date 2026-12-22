@@ -36,17 +36,19 @@ export function useListTables({
   return useQuery<SuccessResponseBody<CatalogApi, '/tables', 'get'>>({
     queryKey: ['listTables', catalog_name, schema_name],
     queryFn: async () => {
+      // The server supports these list options even though the generated types omit them.
+      const query = {
+        catalog_name,
+        schema_name,
+        omit_columns: true,
+        omit_properties: true,
+      };
       const response = await (route as Route<CatalogApi>)({
         client: CLIENT,
         request: {
           path: '/tables',
           method: 'get',
-          params: {
-            query: {
-              catalog_name,
-              schema_name,
-            },
-          },
+          params: { query },
         },
         errorMessage: 'Failed to list tables',
       }).call();
