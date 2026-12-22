@@ -62,9 +62,15 @@ public class TemporaryModelVersionCredentialsService implements UnityCatalogRest
     ModelVersionOperation requestedOperation =
         ValidationUtils.checkNotNull(
             generateTemporaryModelVersionCredentials.getOperation(), "operation is required.");
-    String catalogName = generateTemporaryModelVersionCredentials.getCatalogName();
-    String schemaName = generateTemporaryModelVersionCredentials.getSchemaName();
-    String modelName = generateTemporaryModelVersionCredentials.getModelName();
+    String catalogName =
+        ValidationUtils.checkNotEmpty(
+            generateTemporaryModelVersionCredentials.getCatalogName(), "catalog_name is required.");
+    String schemaName =
+        ValidationUtils.checkNotEmpty(
+            generateTemporaryModelVersionCredentials.getSchemaName(), "schema_name is required.");
+    String modelName =
+        ValidationUtils.checkNotEmpty(
+            generateTemporaryModelVersionCredentials.getModelName(), "model_name is required.");
     String fullName = RepositoryUtils.getAssetFullName(catalogName, schemaName, modelName);
 
     ModelVersionInfo modelVersionInfo = modelRepository.getModelVersion(fullName, modelVersion);
