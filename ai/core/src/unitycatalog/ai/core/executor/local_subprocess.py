@@ -351,10 +351,29 @@ def limit_resources():
     except Exception as e:
         sys.stderr.write("Warning: unable to set RLIMIT_AS: " + str(e) + "\\n")
 
+def exception_line(error):
+    # The line that names an exception, without the notes that `traceback` writes after it.
+    name = type(error).__qualname__
+    if type(error).__module__ not in ("builtins", "__main__"):
+        name = type(error).__module__ + "." + name
+    try:
+        message = str(error)
+    except Exception:
+        message = "<exception str() failed>"
+    return name + ": " + message if message else name
+
 def write_error(result_path, error=None):
     # Called in an except block: unless given an error, the record holds the traceback of the
-    # exception being handled. A long one keeps its end, which names the exception.
-    error = error or traceback.format_exc()
+    # exception being handled. A long one keeps its end, which names the exception. Notes, such
+    # as the ones pickle adds for each level of a deep result, follow that line and can fill the
+    # end, so then the line is added after the end that is kept.
+    if error is None:
+        error = traceback.format_exc()
+        handled = sys.exc_info()[1]
+        if len(error) > {_MAX_ERROR_CHARS} and getattr(handled, "__notes__", None):
+            line = exception_line(handled)[:{_MAX_ERROR_CHARS // 2}]
+            tail = error.rstrip("\\n")[-({_MAX_ERROR_CHARS - 4} - len(line)):]
+            error = "..." + tail + "\\n" + line
     if len(error) > {_MAX_ERROR_CHARS}:
         error = "..." + error[-{_MAX_ERROR_CHARS - 3}:]
     output = json.dumps({{"success": False, "error": error}})

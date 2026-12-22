@@ -807,6 +807,23 @@ def test_result_nested_deeper_than_pickle_allows_is_reported_as_an_error():
     assert "\nRecursionError: " in result
 
 
+@pytest.mark.skipif(sys.version_info < (3, 11), reason="exception notes are new in Python 3.11")
+def test_long_traceback_keeps_the_exception_line_when_notes_follow_it():
+    src = (
+        "def f():\n"
+        "    error = ValueError('the real cause')\n"
+        "    for i in range(2000):\n"
+        "        error.add_note(f'note {i}: ' + 'x' * 100)\n"
+        "    raise error\n"
+    )
+    succeeded, result = run_in_sandbox_subprocess(src, {})
+    assert not succeeded
+    assert len(result) <= 80_000
+    assert result.startswith("...")
+    assert "note 1999: " in result
+    assert result.endswith("\nValueError: the real cause")
+
+
 def test_cyclic_result_is_reported_as_an_error():
     src = "def f():\n    x = [1]\n    x.append(x)\n    return x\n"
     succeeded, result = run_in_sandbox_subprocess(src, {})
