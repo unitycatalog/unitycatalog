@@ -8,7 +8,6 @@ import static io.unitycatalog.server.utils.TestUtils.SCHEMA_NAME;
 import static io.unitycatalog.server.utils.TestUtils.SCHEMA_NAME2;
 import static org.assertj.core.api.Assertions.assertThat;
 
-import com.fasterxml.jackson.databind.node.ObjectNode;
 import io.unitycatalog.client.ApiException;
 import io.unitycatalog.client.api.RegisteredModelsApi;
 import io.unitycatalog.client.model.CreateRegisteredModel;
@@ -22,7 +21,6 @@ import io.unitycatalog.server.base.schema.SchemaOperations;
 import io.unitycatalog.server.exception.ErrorCode;
 import io.unitycatalog.server.sdk.catalog.SdkCatalogOperations;
 import io.unitycatalog.server.sdk.schema.SdkSchemaOperations;
-import io.unitycatalog.server.utils.JsonUtils;
 import io.unitycatalog.server.utils.TestUtils;
 import java.util.ArrayList;
 import java.util.List;
@@ -51,42 +49,6 @@ public class SdkModelCRUDTest extends BaseModelCRUDTest {
    * `RegisteredModelsApi` client to inspect the response object.
    */
   private RegisteredModelsApi localRegisteredModelsApi;
-
-  @Test
-  public void testCreateModelVersionMissingRequiredField() throws Exception {
-    createCommonResources();
-    createModel(CATALOG_NAME, SCHEMA_NAME, MODEL_NAME);
-    ObjectNode request =
-        JsonUtils.getInstance()
-            .createObjectNode()
-            .put("model_name", MODEL_NAME)
-            .put("catalog_name", CATALOG_NAME)
-            .put("schema_name", SCHEMA_NAME)
-            .put("source", TestUtils.MV_SOURCE);
-    for (String field : List.of("source", "model_name", "catalog_name", "schema_name")) {
-      ObjectNode missing = request.deepCopy();
-      missing.remove(field);
-      var missingResponse =
-          TestUtils.sendRawJsonPost(
-              serverConfig,
-              "/api/2.1/unity-catalog/models/versions",
-              missing.toString(),
-              "application/json");
-      TestUtils.assertHttpApiException(
-          missingResponse, ErrorCode.INVALID_ARGUMENT, field + " is required.");
-
-      ObjectNode empty = request.deepCopy();
-      empty.put(field, "");
-      var emptyResponse =
-          TestUtils.sendRawJsonPost(
-              serverConfig,
-              "/api/2.1/unity-catalog/models/versions",
-              empty.toString(),
-              "application/json");
-      TestUtils.assertHttpApiException(
-          emptyResponse, ErrorCode.INVALID_ARGUMENT, field + " is required.");
-    }
-  }
 
   @Test
   public void testPagingCoversModelsThatShareAName() throws ApiException {

@@ -464,6 +464,32 @@ public class SdkModelVersionPublishingTest extends SdkAccessControlBaseCRUDTest 
         PRINCIPAL_2, SecurableType.CATALOG, CATALOG_NAME, Privilege.CREATE_MODEL_VERSION);
     publisherCredentials.generateTemporaryModelVersionCredentials(
         credentialRequest(version, ModelVersionOperation.READ_WRITE_MODEL_VERSION));
+
+    ServerConfig publisherConfig = createTestUserServerConfig(PRINCIPAL_2);
+    ObjectNode credentialJson =
+        JsonUtils.getInstance()
+            .createObjectNode()
+            .put("catalog_name", CATALOG_NAME)
+            .put("schema_name", "other_schema")
+            .put("model_name", MODEL_NAME)
+            .put("version", version.getVersion())
+            .put("operation", ModelVersionOperation.READ_WRITE_MODEL_VERSION.getValue());
+    for (String field : List.of("catalog_name", "schema_name", "model_name")) {
+      ObjectNode missing = credentialJson.deepCopy();
+      missing.remove(field);
+      ObjectNode empty = credentialJson.deepCopy().put(field, "");
+      for (ObjectNode invalid : List.of(missing, empty)) {
+        TestUtils.assertHttpApiException(
+            TestUtils.sendRawJsonPost(
+                publisherConfig,
+                "/api/2.1/unity-catalog/temporary-model-version-credentials",
+                invalid.toString(),
+                "application/json"),
+            ErrorCode.INVALID_ARGUMENT,
+            field + " is required.");
+      }
+    }
+
     assertThat(
             publisherVersions
                 .finalizeModelVersion(
@@ -472,43 +498,6 @@ public class SdkModelVersionPublishingTest extends SdkAccessControlBaseCRUDTest 
                     new FinalizeModelVersion().fullName(fullName).version(version.getVersion()))
                 .getStatus())
         .isEqualTo(ModelVersionStatus.READY);
-  }
-
-  @Test
-  public void missingModelIdentityFieldIsRejectedBeforeLookup() throws Exception {
-    ModelVersionInfo version = ownerVersions.createModelVersion(createVersionRequest());
-    ServerConfig ownerConfig = createTestUserServerConfig(PRINCIPAL_1);
-    ObjectNode request =
-        JsonUtils.getInstance()
-            .createObjectNode()
-            .put("catalog_name", CATALOG_NAME)
-            .put("schema_name", SCHEMA_NAME)
-            .put("model_name", MODEL_NAME)
-            .put("version", version.getVersion())
-            .put("operation", ModelVersionOperation.READ_WRITE_MODEL_VERSION.getValue());
-    for (String field : List.of("catalog_name", "schema_name", "model_name")) {
-      ObjectNode missing = request.deepCopy();
-      missing.remove(field);
-      var missingResponse =
-          TestUtils.sendRawJsonPost(
-              ownerConfig,
-              "/api/2.1/unity-catalog/temporary-model-version-credentials",
-              missing.toString(),
-              "application/json");
-      TestUtils.assertHttpApiException(
-          missingResponse, ErrorCode.INVALID_ARGUMENT, field + " is required.");
-
-      ObjectNode empty = request.deepCopy();
-      empty.put(field, "");
-      var emptyResponse =
-          TestUtils.sendRawJsonPost(
-              ownerConfig,
-              "/api/2.1/unity-catalog/temporary-model-version-credentials",
-              empty.toString(),
-              "application/json");
-      TestUtils.assertHttpApiException(
-          emptyResponse, ErrorCode.INVALID_ARGUMENT, field + " is required.");
-    }
   }
 
   private CreateModelVersion createVersionRequest() {
