@@ -1700,6 +1700,28 @@ public class SdkUpdateTableTest extends DeltaBaseTableCRUDTestEnv {
     assertThat(r.getCommits()).extracting(DeltaCommit::getVersion).containsExactly(1L);
   }
 
+  /** Without its staging table row, the first commit must still be version 1. */
+  @Test
+  public void testFirstCommitWithoutStagingTableMustBeVersionOne() throws Exception {
+    Handle h = createDeltaManaged("tbl_first_commit_no_staging", Map.of());
+    try (Session session = hibernateConfigurator.getSessionFactory().openSession()) {
+      session.beginTransaction();
+      session
+          .createMutationQuery("DELETE FROM StagingTableDAO WHERE id = :tableId")
+          .setParameter("tableId", h.tableId())
+          .executeUpdate();
+      session.getTransaction().commit();
+    }
+    TestUtils.assertDeltaApiException(
+        () -> updateTable(h, new DeltaAddCommitUpdate().commit(commit(5L, "00000005.json"))),
+        DeltaErrorType.INVALID_PARAMETER_VALUE_EXCEPTION,
+        "Commit version must be the next version after the latest commit 0, but got 5");
+    DeltaLoadTableResponse r =
+        updateTable(h, new DeltaAddCommitUpdate().commit(commit(1L, "00000001.json")));
+    assertThat(r.getLatestTableVersion()).isEqualTo(1L);
+    assertThat(r.getCommits()).extracting(DeltaCommit::getVersion).containsExactly(1L);
+  }
+
   @Test
   public void testReplayOfPropertyChangingCommitAfterLaterChangeReturnsNewestState()
       throws Exception {
