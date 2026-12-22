@@ -196,6 +196,8 @@ class CredentialRepositoryTest {
                         .comment(TestUtils.LONG_COMMENT))
                 .getComment())
         .isEqualTo(TestUtils.LONG_COMMENT);
+    assertThat(credentialRepository.getCredential("commented").getComment())
+        .isEqualTo(TestUtils.LONG_COMMENT);
     credentialRepository.updateCredential(
         "commented", new UpdateCredentialRequest().comment(TestUtils.MULTI_BYTE_LONG_COMMENT));
     assertThat(credentialRepository.getCredential("commented").getComment())
