@@ -2349,6 +2349,59 @@ public class IcebergRestCatalogTest extends BaseServerTest {
     assertThat(resp.status().code()).isEqualTo(404);
   }
 
+  /**
+   * Properties the database cannot store are a 400 on the Iceberg namespace and table updates too.
+   * A storable update sent with the bad property is not applied either, and the stored properties
+   * stay exactly as they were. The null-value case is covered on the UC REST paths.
+   */
+  @Test
+  public void testIcebergUpdatesRejectUnstorableProperties() throws Exception {
+    createCatalogAndNamespace();
+    createManagedIcebergTable("unstorable");
+    String tableFullName = TestUtils.CATALOG_NAME + "." + TestUtils.SCHEMA_NAME + ".unstorable";
+    String propertiesPath =
+        TEST_BASE_PREFIX + "/namespaces/" + TestUtils.SCHEMA_NAME + "/properties";
+    assertThat(postJson(propertiesPath, "{\"updates\": {\"kept\": \"v\"}}").status().code())
+        .isEqualTo(200);
+    icebergClient.updateTable(
+        TestUtils.CATALOG_NAME,
+        TestUtils.SCHEMA_NAME,
+        "unstorable",
+        new UpdateTableRequest(
+            List.of(), List.of(new MetadataUpdate.SetProperties(Map.of("kept", "v")))));
+    Map<String, String> namespaceBefore = namespaceProperties(TestUtils.SCHEMA_NAME);
+    Map<String, String> tableBefore = tableOperations.getTable(tableFullName).getProperties();
+    assertThat(namespaceBefore).containsEntry("kept", "v");
+    assertThat(tableBefore).containsEntry("kept", "v");
+
+    for (TestUtils.UnstorableProperties unstorableCase : TestUtils.UNSTORABLE_PROPERTIES) {
+      Map<String, String> updates = unstorableCase.properties();
+      if (updates.containsValue(null)) {
+        continue;
+      }
+      updates.put("kept", "changed");
+      String message = unstorableCase.message();
+
+      AggregatedHttpResponse resp =
+          postJson(
+              propertiesPath,
+              IcebergObjectMapper.mapper().writeValueAsString(Map.of("updates", updates)));
+      assertThat(resp.status().code()).isEqualTo(400);
+      assertThat(ErrorResponseParser.fromJson(resp.contentUtf8()).message()).startsWith(message);
+      assertThat(namespaceProperties(TestUtils.SCHEMA_NAME)).isEqualTo(namespaceBefore);
+
+      UpdateTableRequest commit =
+          new UpdateTableRequest(List.of(), List.of(new MetadataUpdate.SetProperties(updates)));
+      TestUtils.assertIcebergApiException(
+          () ->
+              icebergClient.updateTable(
+                  TestUtils.CATALOG_NAME, TestUtils.SCHEMA_NAME, "unstorable", commit),
+          400,
+          message);
+      assertThat(tableOperations.getTable(tableFullName).getProperties()).isEqualTo(tableBefore);
+    }
+  }
+
   /** The properties the namespace reports, as a client reading it back would see them. */
   private Map<String, String> namespaceProperties(String namespace) throws IOException {
     AggregatedHttpResponse resp =

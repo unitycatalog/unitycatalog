@@ -1351,10 +1351,16 @@ public class DeltaCommitRepository {
       Session session, UUID tableId, TableInfoDAO tableInfoDAO, DeltaMetadata metadata) {
     if (metadata.getProperties() != null) {
       // Update properties. They aren't part of TableInfoDAO so they'll do a separate update.
-      PropertyRepository.findProperties(session, tableId, Constants.TABLE).forEach(session::remove);
+      // A property carried forward unchanged is not checked again, so a table whose properties
+      // were stored before the checks existed can still be committed to.
+      List<PropertyDAO> stored =
+          PropertyRepository.findProperties(session, tableId, Constants.TABLE);
+      List<PropertyDAO> replacement =
+          PropertyDAO.from(
+              metadata.getProperties().getProperties(), stored, tableId, Constants.TABLE);
+      stored.forEach(session::remove);
       session.flush();
-      PropertyDAO.from(metadata.getProperties().getProperties(), tableId, Constants.TABLE)
-          .forEach(session::persist);
+      replacement.forEach(session::persist);
       DeltaUniformUtils.clearUnlessIcebergEnabled(
           tableInfoDAO, metadata.getProperties().getProperties());
     }

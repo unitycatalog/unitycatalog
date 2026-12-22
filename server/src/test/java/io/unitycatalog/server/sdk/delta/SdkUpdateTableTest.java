@@ -1647,6 +1647,39 @@ public class SdkUpdateTableTest extends DeltaBaseTableCRUDTestEnv {
     assertThat(after).containsEntry("k", "v").doesNotContainKey("drop_me");
   }
 
+  /**
+   * A set-properties update the database cannot store is a 400, and a storable update or removal
+   * sent with it is not applied either. The null-value case is covered on the UC REST paths.
+   */
+  @Test
+  public void testSetPropertiesRejectsUnstorableProperties() throws Exception {
+    Handle created = createDeltaExternal("tbl_unstorable_props");
+    Handle h =
+        created.withEtag(
+            updateTable(
+                    created,
+                    new DeltaSetPropertiesUpdate().updates(Map.of("kept", "v", "removed", "v")))
+                .getMetadata()
+                .getEtag());
+    Map<String, String> before = loadProperties(h.name());
+    for (TestUtils.UnstorableProperties unstorable : TestUtils.UNSTORABLE_PROPERTIES) {
+      Map<String, String> updates = unstorable.properties();
+      if (updates.containsValue(null)) {
+        continue;
+      }
+      updates.put("kept", "changed");
+      TestUtils.assertDeltaApiException(
+          () ->
+              updateTable(
+                  h,
+                  new DeltaSetPropertiesUpdate().updates(updates),
+                  new DeltaRemovePropertiesUpdate().removals(List.of("removed"))),
+          DeltaErrorType.INVALID_PARAMETER_VALUE_EXCEPTION,
+          unstorable.message());
+      assertThat(loadProperties(h.name())).isEqualTo(before);
+    }
+  }
+
   @Test
   public void testProtectedPropertiesOfExternalTableCanBeChanged() throws Exception {
     Handle external = createDeltaExternal("tbl_protected_props_external");
