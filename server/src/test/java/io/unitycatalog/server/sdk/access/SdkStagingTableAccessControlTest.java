@@ -3,12 +3,14 @@ package io.unitycatalog.server.sdk.access;
 import static org.assertj.core.api.Assertions.assertThat;
 
 import io.unitycatalog.client.api.SchemasApi;
+import io.unitycatalog.client.api.TablesApi;
 import io.unitycatalog.client.model.CreateSchema;
 import io.unitycatalog.client.model.PermissionsChange;
 import io.unitycatalog.client.model.Privilege;
 import io.unitycatalog.client.model.SecurableType;
 import io.unitycatalog.client.model.UpdatePermissions;
 import io.unitycatalog.server.base.ServerConfig;
+import io.unitycatalog.server.exception.ErrorCode;
 import io.unitycatalog.server.persist.model.Privileges;
 import io.unitycatalog.server.utils.TestUtils;
 import java.util.List;
@@ -73,6 +75,10 @@ public abstract class SdkStagingTableAccessControlTest extends SdkAccessControlB
   /** Asserts {@code executable} fails with INVALID_ARGUMENT in this surface's error dialect. */
   protected abstract void assertInvalidArgumentInSurfaceFormat(
       Executable executable, String containsMessage);
+
+  /** Asserts {@code executable} fails with {@code errorCode} in this surface's error dialect. */
+  protected abstract void assertErrorInSurfaceFormat(
+      Executable executable, ErrorCode errorCode, String containsMessage);
 
   /**
    * Test that attempting to create a managed table from another user's staging table fails with
@@ -257,5 +263,66 @@ public abstract class SdkStagingTableAccessControlTest extends SdkAccessControlB
     // The rejected commits left the staging table uncommitted.
     assertThat(finalizeManagedTable(config, staging, TestUtils.TABLE_NAME).tableId())
         .isEqualTo(staging.id());
+  }
+
+  /**
+   * A resent managed create, as when the first response was lost, gets the table that the first
+   * attempt created. Only the staging table's creator, with the name it was staged for, gets it
+   * back; any other create of that name still conflicts, and a dropped table is not created again.
+   */
+  @Test
+  public void testRetriedManagedTableCreationReturnsCreatedTable() throws Exception {
+    String userAEmail = "user_a@example.com";
+    String userBEmail = "user_b@example.com";
+    for (String email : List.of(userAEmail, userBEmail)) {
+      createTestUser(email, email);
+      grantPermissions(
+          email, SecurableType.CATALOG, TestUtils.CATALOG_NAME, Privileges.USE_CATALOG);
+      grantPermissions(
+          email,
+          SecurableType.SCHEMA,
+          TestUtils.SCHEMA_FULL_NAME,
+          Privileges.USE_SCHEMA,
+          Privileges.CREATE_TABLE);
+    }
+    ServerConfig userAConfig = createTestUserServerConfig(userAEmail);
+    ServerConfig userBConfig = createTestUserServerConfig(userBEmail);
+    StagingHandle staging =
+        createStaging(
+            userAConfig, TestUtils.CATALOG_NAME, TestUtils.SCHEMA_NAME, TestUtils.TABLE_NAME);
+    // Staged before the table exists, and so for the same name.
+    StagingHandle unrelated =
+        createStaging(
+            userAConfig, TestUtils.CATALOG_NAME, TestUtils.SCHEMA_NAME, TestUtils.TABLE_NAME);
+    FinalizedTable created = finalizeManagedTable(userAConfig, staging, TestUtils.TABLE_NAME);
+
+    assertThat(finalizeManagedTable(userAConfig, staging, TestUtils.TABLE_NAME)).isEqualTo(created);
+    assertThat(created.tableId()).isEqualTo(staging.id());
+    String exists = "Table already exists";
+    assertErrorInSurfaceFormat(
+        () -> finalizeManagedTable(userBConfig, staging, TestUtils.TABLE_NAME),
+        ErrorCode.TABLE_ALREADY_EXISTS,
+        exists);
+    assertErrorInSurfaceFormat(
+        () -> finalizeManagedTable(userAConfig, unrelated, TestUtils.TABLE_NAME),
+        ErrorCode.TABLE_ALREADY_EXISTS,
+        exists);
+    String committed = "Staging table already committed";
+    assertErrorInSurfaceFormat(
+        () -> finalizeManagedTable(userAConfig, staging, "other_name"),
+        ErrorCode.FAILED_PRECONDITION,
+        committed);
+
+    // A dropped table's location waits for storage cleanup, which the create is checked against.
+    new TablesApi(TestUtils.createApiClient(userAConfig)).deleteTable(TestUtils.TABLE_FULL_NAME);
+    assertDeniedInSurfaceFormat(
+        () -> finalizeManagedTable(userAConfig, staging, TestUtils.TABLE_NAME),
+        "overlaps pending storage cleanup");
+    TestUtils.assertApiException(
+        () ->
+            new TablesApi(adminApiClient)
+                .getTable(TestUtils.TABLE_FULL_NAME, null, null, /* includeBrowse= */ false),
+        ErrorCode.TABLE_NOT_FOUND,
+        TestUtils.TABLE_FULL_NAME);
   }
 }

@@ -14,6 +14,7 @@ import io.unitycatalog.client.delta.model.DeltaStructFieldMetadata;
 import io.unitycatalog.client.delta.model.DeltaStructType;
 import io.unitycatalog.client.delta.model.DeltaTableType;
 import io.unitycatalog.server.base.ServerConfig;
+import io.unitycatalog.server.exception.ErrorCode;
 import io.unitycatalog.server.service.delta.DeltaConsts.TableProperties;
 import io.unitycatalog.server.service.delta.UcManagedDeltaContract;
 import io.unitycatalog.server.utils.TestUtils;
@@ -83,6 +84,15 @@ public class SdkDeltaStagingTableAccessControlTest extends SdkStagingTableAccess
       Executable executable, String containsMessage) {
     TestUtils.assertDeltaApiException(
         executable, DeltaErrorType.INVALID_PARAMETER_VALUE_EXCEPTION, containsMessage);
+  }
+
+  @Override
+  protected void assertErrorInSurfaceFormat(
+      Executable executable, ErrorCode errorCode, String containsMessage) {
+    TestUtils.assertDeltaApiException(
+        executable,
+        DeltaErrorType.fromValue(errorCode.getDeltaErrorType().getValue()),
+        containsMessage);
   }
 
   @Override

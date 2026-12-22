@@ -445,7 +445,9 @@ fields | array of DeltaStructField | The table's columns (or nested fields, for 
 
 ##### Create recovery
 
-A staging table can be finalized at most once, so a `createTable` retried after an unknown outcome (timeout, network failure) can be rejected even though the original attempt succeeded. The client disambiguates as follows:
+A staging table can be finalized at most once, and only by the principal that created it. A `createTable` retried after an unknown outcome (timeout, network failure) therefore names a staging table that the original attempt may already have finalized. The server recognizes such a retry: when a table of the requested name exists, the request's `location` is the staging table that became it, the caller created that staging table for this catalog, schema and name, and `properties["io.unitycatalog.tableId"]` is the table's ID, the server returns 200 with the existing table, as [Load a Table](#load-a-table) would, and changes nothing. The response shows the table as it is now, which can differ from the request if the table changed after it was created.
+
+Every other request for a name that is taken still gets `AlreadyExistsException`, and a retry whose table was dropped in the meantime still fails. A server that predates this behavior rejects the retry instead; a client that must support such servers disambiguates the rejection as follows:
 
 1. Call [`loadTable`](#load-a-table) with the target name.
 2. If the table exists and its `metadata.table-uuid` equals the staging `table-id`, the original `createTable` succeeded: only the staging table's creator can finalize it, so no other principal could have produced this table. Treat the create as complete.
@@ -522,11 +524,11 @@ Possible Errors on this API are listed below:
 Error Type | HTTP Status | Description
 -|-|-
 BadRequestException | 400 | Malformed request, missing required fields, or invalid field values.
-InvalidParameterValueException | 400 | Server side check failed for the Unity Catalog Managed Delta Table, which could include but is not limited to (1) missing required table features or properties, (2) `io.unitycatalog.tableId` missing or not matching the staging table's ID, (3) invalid or inconsistent UniForm metadata, (4) the staging table was already finalized (see [Create recovery](#create-recovery) before treating this as a failure).
+InvalidParameterValueException | 400 | Server side check failed for the Unity Catalog Managed Delta Table, which could include but is not limited to (1) missing required table features or properties, (2) `io.unitycatalog.tableId` missing or not matching the staging table's ID, (3) invalid or inconsistent UniForm metadata, (4) the staging table was already finalized, under another name or as a table that was since dropped (see [Create recovery](#create-recovery) before treating this as a failure).
 PermissionDeniedException | 403 | User lacks necessary permissions (`USE CATALOG` on the catalog; `USE SCHEMA` and `CREATE TABLE` on the schema, or schema ownership).<br>The client should check with their Unity Catalog Admin to grant them the necessary rights to create a table.
 NoSuchSchemaException | 404 | The specified catalog or schema doesn't exist.<br>The client should check the spelling of the catalog and schema, or create them first.
 NoSuchTableException | 404 | No staging table exists at the provided `location`.<br>The client should call [`createStagingTable`](#create-a-staging-table) first and pass back the location it returned.
-AlreadyExistsException | 409 | A table with the same name already exists.<br>The client should provide a different table name.
+AlreadyExistsException | 409 | A table with the same name already exists, and the request is not a retry of the create that made it (see [Create recovery](#create-recovery)).<br>The client should provide a different table name.
 
 ### Load a Table
 
