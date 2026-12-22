@@ -446,7 +446,7 @@ lazy val server = (project in file("server"))
 
       "com.google.code.findbugs" % "jsr305" % "3.0.2",
       "com.github.ben-manes.caffeine" % "caffeine" % caffeineVersion,
-      "com.h2database" %  "h2" % "2.2.224",
+      "com.h2database" %  "h2" % "2.4.240",
 
       "org.hibernate.orm" % "hibernate-core" % "7.4.17.Final",
       "com.zaxxer" % "HikariCP" % "7.1.0",

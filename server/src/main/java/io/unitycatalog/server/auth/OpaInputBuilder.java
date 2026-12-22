@@ -2,6 +2,8 @@ package io.unitycatalog.server.auth;
 
 import com.fasterxml.jackson.databind.node.ArrayNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
+import io.opensharing.recipient.RecipientEntity;
+import io.opensharing.share.ShareEntity;
 import io.unitycatalog.server.exception.BaseException;
 import io.unitycatalog.server.exception.ErrorCode;
 import io.unitycatalog.server.model.SecurableType;
@@ -97,6 +99,12 @@ class OpaInputBuilder {
           yield dataResource(session, type, table, table.getSchemaId());
         }
         StagingTableDAO staging = required(session, StagingTableDAO.class, id);
+        if (staging.isStageCommitted()) {
+          // A create can commit after the table lookup above, so read the table again. If it is
+          // still missing, the staging row belongs to a dropped table.
+          TableInfoDAO committed = required(session, TableInfoDAO.class, id);
+          yield dataResource(session, type, committed, committed.getSchemaId());
+        }
         yield dataResource(session, type, staging, staging.getSchemaId());
       }
       case VOLUME -> {
@@ -113,6 +121,17 @@ class OpaInputBuilder {
       }
       case EXTERNAL_LOCATION -> withParents(type, required(session, ExternalLocationDAO.class, id));
       case CREDENTIAL -> withParents(type, required(session, CredentialDAO.class, id));
+      // TODO: Read shares and recipients through OpenSharing's ShareStore and RecipientStore, so
+      // OpenSharing owns every query on its tables, once the stores can look one up by id. The
+      // stores in 0.1.1 look up only by name.
+      case SHARE -> {
+        ShareEntity share = required(session, ShareEntity.class, id);
+        yield withParents(describe(type, share.getId(), share.getName()));
+      }
+      case RECIPIENT -> {
+        RecipientEntity recipient = required(session, RecipientEntity.class, id);
+        yield withParents(describe(type, recipient.getId(), recipient.getName()));
+      }
     };
   }
 
