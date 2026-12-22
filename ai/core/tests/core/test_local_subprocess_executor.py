@@ -2,6 +2,7 @@ import datetime
 import inspect
 import json
 import logging
+import os
 import pickle
 import subprocess
 import sys
@@ -156,16 +157,6 @@ def non_object_result_function():
     with open(sys.argv[2], "w") as f:
         f.write("3")
     os._exit(0)
-
-
-def _result_record_writing_source(record: str) -> str:
-    return (
-        "def f():\n"
-        "    import os, sys\n"
-        "    with open(sys.argv[2], 'w') as f:\n"
-        f"        f.write({record!r})\n"
-        "    os._exit(0)\n"
-    )
 
 
 def _pickled_result_writing_source(pickled: bytes) -> str:
@@ -606,23 +597,42 @@ def _list_of_empty_lists(count: int) -> bytes:
     return b'{"success": true}\n\x80\x05](' + b"]" * count + b"e."
 
 
+_TOO_MANY_CONTAINERS_ERROR = (
+    "The function's result holds more lists, tuples, dicts and items in them than "
+    "EXECUTOR_MAX_MEMORY_LIMIT ({} MB) allows, counting 64 bytes for each list, tuple, dict or "
+    "set and 8 for each item; return a smaller value or raise EXECUTOR_MAX_MEMORY_LIMIT"
+)
+
+
 def test_result_with_more_containers_than_the_memory_limit_allows_is_not_loaded(tmp_path):
     # Each `]` in the file is one byte, but each list it builds takes at least 64 bytes in the
-    # calling process. With a 1 MB limit, a result may hold 16384 lists, tuples and dicts.
+    # calling process, and its place in the outer list 8 more. With a 1 MB limit, the outer list
+    # may hold 14562 empty lists: 14563 * 64 + 14562 * 8 = 1048528 bytes.
     result_path = tmp_path / "result"
-    result_path.write_bytes(_list_of_empty_lists(16383))
+    result_path.write_bytes(_list_of_empty_lists(14562))
     assert _read_result(str(result_path), 1) == (
-        {"success": True, "result": [[] for _ in range(16383)]},
+        {"success": True, "result": [[] for _ in range(14562)]},
         None,
     )
-    result_path.write_bytes(_list_of_empty_lists(16384))
+    result_path.write_bytes(_list_of_empty_lists(14563))
     assert _read_result(str(result_path), 1) == (
-        {
-            "success": False,
-            "error": "The function's result holds more than 16384 lists, tuples and dicts, "
-            "which is as many as EXECUTOR_MAX_MEMORY_LIMIT (1 MB) allows; return a smaller "
-            "value or raise EXECUTOR_MAX_MEMORY_LIMIT",
-        },
+        {"success": False, "error": _TOO_MANY_CONTAINERS_ERROR.format(1)},
+        None,
+    )
+
+
+def test_result_with_more_items_than_the_memory_limit_allows_is_not_loaded(tmp_path):
+    # Each None in the file is one byte, but its place in the list takes 8 bytes in the calling
+    # process, so a file well under the limit can still load far more than it.
+    result_path = tmp_path / "result"
+    result_path.write_bytes(b'{"success": true}\n\x80\x05](' + b"N" * 200_000 + b"e.")
+    assert result_path.stat().st_size < MB_CONVERSION
+    assert _read_result(str(result_path), 1) == (
+        {"success": False, "error": _TOO_MANY_CONTAINERS_ERROR.format(1)},
+        None,
+    )
+    assert _read_result(str(result_path), 2) == (
+        {"success": True, "result": [None] * 200_000},
         None,
     )
 
@@ -636,12 +646,7 @@ def test_shared_containers_are_limited_by_the_memory_limit(monkeypatch, memory_l
     if memory_limit == 200:
         assert (succeeded, result) == (True, [[] for _ in range(2_000_000)])
     else:
-        assert (succeeded, result) == (
-            False,
-            "The function's result holds more than 1638400 lists, tuples and dicts, which is as "
-            "many as EXECUTOR_MAX_MEMORY_LIMIT (100 MB) allows; return a smaller value or raise "
-            "EXECUTOR_MAX_MEMORY_LIMIT",
-        )
+        assert (succeeded, result) == (False, _TOO_MANY_CONTAINERS_ERROR.format(100))
 
 
 @pytest.mark.parametrize(
@@ -655,8 +660,7 @@ def test_shared_containers_are_limited_by_the_memory_limit(monkeypatch, memory_l
 )
 def test_result_file_nested_far_past_the_limit_is_an_error(tmp_path, pickled_value):
     # The function can write the result file itself, nested far deeper than pickling the value
-    # would allow. Loading and freeing it don't recurse, so the depth check after the load reports
-    # it instead of the calling process crashing.
+    # would allow. The scan reports it before the load.
     result_path = tmp_path / "result"
     result_path.write_bytes(b'{"success": true}\n\x80\x05' + pickled_value + b".")
     assert _read_result(str(result_path), 100) == (
@@ -667,6 +671,88 @@ def test_result_file_nested_far_past_the_limit_is_an_error(tmp_path, pickled_val
         },
         None,
     )
+
+
+@pytest.mark.parametrize(
+    "pickled_value",
+    [
+        # A dict whose key is a tuple nested 100000 deep.
+        b"})" + b"\x85" * 100_000 + b"Ns",
+        # A set and a frozenset holding such a tuple.
+        b"\x8f()" + b"\x85" * 100_000 + b"\x90",
+        b"()" + b"\x85" * 100_000 + b"\x91",
+    ],
+    ids=["dict key", "set item", "frozenset item"],
+)
+def test_deeply_nested_hashed_tuple_is_an_error_without_being_loaded(tmp_path, pickled_value):
+    # Hashing a tuple recurses without a limit, so loading this file would crash the process that
+    # reads it. The read runs in a child process, so a crash fails this test instead of the run.
+    result_path = tmp_path / "result"
+    result_path.write_bytes(b'{"success": true}\n\x80\x05' + pickled_value + b".")
+    reader = (
+        "import sys\n"
+        "from unitycatalog.ai.core.executor.local_subprocess import _read_result\n"
+        "print(repr(_read_result(sys.argv[1], 100)))\n"
+    )
+    proc = subprocess.run(
+        [sys.executable, "-c", reader, str(result_path)],
+        capture_output=True,
+        text=True,
+        timeout=60,
+        env={**os.environ, "PYTHONPATH": os.pathsep.join(sys.path)},
+    )
+    assert proc.returncode == 0, proc.stderr[-2000:]
+    expected = (
+        {
+            "success": False,
+            "error": "The function's result can't be sent as JSON: the result is nested more "
+            "than 100 lists, tuples or dicts deep",
+        },
+        None,
+    )
+    assert proc.stdout.strip() == repr(expected)
+
+
+@pytest.mark.parametrize(
+    ("contents", "error"),
+    [
+        # Only the exact line the runner writes is followed by a pickled value.
+        (
+            b'{"success": true, "x": 1}\n' + pickle.dumps(1, pickle.HIGHEST_PROTOCOL),
+            "UnicodeDecodeError: ",
+        ),
+        (b'{"success": true}', 'expected {"success": false, "error": "<text>"}'),
+        (b'{"success": false, "error": [1]}', 'expected {"success": false, "error": "<text>"}'),
+        (b'{"success": false}', 'expected {"success": false, "error": "<text>"}'),
+        (
+            b'{"success": false, "error": "' + b"x" * (1024 * 1024) + b'"}',
+            'the result file is 1048607 bytes and does not start with {"success": true}; an '
+            "error record is at most 1048576 bytes",
+        ),
+    ],
+    ids=["other header", "success without value", "list error", "no error", "large record"],
+)
+def test_error_record_must_be_small_with_a_text_error(tmp_path, contents, error):
+    result_path = tmp_path / "result"
+    result_path.write_bytes(contents)
+    result_data, read_error = _read_result(str(result_path), 100)
+    assert result_data is None
+    assert read_error.startswith(error)
+
+
+def test_error_record_with_a_text_error_is_returned(tmp_path):
+    result_path = tmp_path / "result"
+    result_path.write_bytes(b'{"success": false, "error": "boom"}')
+    assert _read_result(str(result_path), 100) == ({"success": False, "error": "boom"}, None)
+
+
+def test_long_error_keeps_its_end():
+    src = "def f():\n    raise ValueError('x' * 200_000 + 'end')\n"
+    succeeded, result = run_in_sandbox_subprocess(src, {})
+    assert not succeeded
+    assert len(result) == 80_000
+    assert result.startswith("...")
+    assert result.endswith("xxxend\n")
 
 
 def test_unpicklable_result_is_reported_as_an_error():
