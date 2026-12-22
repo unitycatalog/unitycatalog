@@ -75,6 +75,52 @@ _EXTENSION_OPCODES = {"EXT1", "EXT2", "EXT4"}
 # than to load.
 _MEMO_OPCODES = {"DUP", "MEMOIZE", "GET", "BINGET", "LONG_BINGET", "PUT", "BINPUT", "LONG_BINPUT"}
 
+# Opcodes that push a str.
+_STRING_OPCODES = {"SHORT_BINUNICODE", "BINUNICODE", "BINUNICODE8"}
+
+# The only opcodes `_scan_result` allows: those that the runner's protocol 5 fast-mode pickler
+# writes for the values a result may hold. The scan follows what each of them does to the
+# unpickler's stack. Others, such as BUILD and OBJ, change the stack in ways that the opcode
+# descriptions in `pickletools` do not match, so a result that uses them is refused.
+_ALLOWED_OPCODES = {
+    "PROTO",
+    "FRAME",
+    "STOP",
+    "MARK",
+    "NONE",
+    "NEWTRUE",
+    "NEWFALSE",
+    "BININT",
+    "BININT1",
+    "BININT2",
+    "LONG1",
+    "LONG4",
+    "BINFLOAT",
+    "SHORT_BINUNICODE",
+    "BINUNICODE",
+    "BINUNICODE8",
+    "SHORT_BINBYTES",
+    "BINBYTES",
+    "BINBYTES8",
+    "BYTEARRAY8",
+    "STACK_GLOBAL",
+    "REDUCE",
+    "EMPTY_TUPLE",
+    "TUPLE1",
+    "TUPLE2",
+    "TUPLE3",
+    "TUPLE",
+    "EMPTY_LIST",
+    "APPEND",
+    "APPENDS",
+    "EMPTY_DICT",
+    "SETITEM",
+    "SETITEMS",
+    "EMPTY_SET",
+    "ADDITEMS",
+    "FROZENSET",
+}
+
 # The deepest nesting of lists, tuples and dicts a result may have. `convert_to_json_value` and
 # `json.dumps` recurse once or more per level, so `to_json()` must still have stack to spare when
 # it is called from deep inside an agent framework. This stays far below the recursion limit.
@@ -119,7 +165,8 @@ _IN_PLACE_OPCODES = {"APPEND", "APPENDS", "SETITEM", "SETITEMS", "ADDITEMS"}
 # The fewest bytes a list, tuple or dict takes in CPython, with its garbage collector header, and
 # the bytes that each item in one takes, a pointer. The result file holds a list in a single byte
 # and an item such as None in another, so the number of them, not the size of the file, bounds
-# the memory that loading them takes.
+# the memory that loading them takes. A value or mark on the unpickler's stack also takes a
+# pointer until it is added to a list, tuple, dict or set.
 _MIN_CONTAINER_BYTES = 64
 _MIN_ITEM_BYTES = 8
 
@@ -146,10 +193,14 @@ class _ResultUnpickler(pickle.Unpickler):
         try:
             return _RESULT_CLASSES[(module, name)]
         except KeyError:
-            raise pickle.UnpicklingError(
-                f"the result references {_shortened(module)}.{_shortened(name)}; a result may "
-                f"hold only {_RESULT_TYPES_TEXT}"
-            ) from None
+            raise _class_not_allowed_error(module, name) from None
+
+
+def _class_not_allowed_error(module: str, name: str) -> pickle.UnpicklingError:
+    return pickle.UnpicklingError(
+        f"the result references {_shortened(module)}.{_shortened(name)}; a result may hold only "
+        f"{_RESULT_TYPES_TEXT}"
+    )
 
 
 def _shortened(name: str) -> str:
@@ -160,21 +211,29 @@ def _shortened(name: str) -> str:
 
 def _scan_result(pickled_result: BinaryIO, memory_limit: int) -> None:
     """
-    Raises for an opcode that the runner never writes and `_ResultUnpickler` can't check: one that
-    loads a copyreg extension without `find_class`, or one that reuses a loaded value.
+    Raises `pickle.UnpicklingError` for a class that `_ResultUnpickler` doesn't load, and for an
+    opcode that the runner never writes: one that loads a copyreg extension without
+    `find_class`, one that reuses a loaded value, or any other opcode not in `_ALLOWED_OPCODES`.
+    The runner writes the module and the name of a class just before STACK_GLOBAL, so a class it
+    can't load is named before the opcodes that build the value from it are refused.
 
-    Raises `_ResultLimitError` for a result whose lists, tuples, dicts and sets, and the items in
-    them, take more than `memory_limit` MB to build, since fast mode writes a value shared many
-    times as many values, each of which the calling process would build. Also raises it for a
+    Raises `_ResultLimitError` for a result whose lists, tuples, dicts and sets, the items in
+    them and the values and marks on the unpickler's stack take more than `memory_limit` MB to
+    build, since fast mode writes a value shared many times as many values, each of which the
+    calling process would build. Also raises it for a result of more than one opcode for each
+    `_MIN_ITEM_BYTES` of the limit, so the scan takes a bounded number of steps, and for a
     result nested more than `_MAX_RESULT_DEPTH` deep, before the load hashes a deeply nested
     tuple as a dict key or set item, which recurses without a limit.
 
     It follows the unpickler's stack, holding the nesting depth of each value: 0 for a scalar.
     """
     max_bytes = memory_limit * MB_CONVERSION
+    max_opcodes = max_bytes // _MIN_ITEM_BYTES
     used_bytes = 0
     stack: list[int] = []
     marks: list[int] = []
+    # The strings written by the opcodes just before this one, for STACK_GLOBAL.
+    strings: list[str] = []
 
     def pop() -> int:
         if len(stack) <= (marks[-1] if marks else 0):
@@ -182,7 +241,14 @@ def _scan_result(pickled_result: BinaryIO, memory_limit: int) -> None:
         return stack.pop()
 
     try:
-        for opcode, _, _ in pickletools.genops(pickled_result):
+        for count, (opcode, arg, _) in enumerate(pickletools.genops(pickled_result), 1):
+            if count > max_opcodes:
+                raise _ResultLimitError(
+                    "The function's result file holds more pickle opcodes than "
+                    f"EXECUTOR_MAX_MEMORY_LIMIT ({memory_limit} MB) allows, counting "
+                    f"{_MIN_ITEM_BYTES} bytes for each; return a smaller value or raise "
+                    "EXECUTOR_MAX_MEMORY_LIMIT"
+                )
             name = opcode.name
             if name in _EXTENSION_OPCODES:
                 raise pickle.UnpicklingError(
@@ -191,6 +257,21 @@ def _scan_result(pickled_result: BinaryIO, memory_limit: int) -> None:
             if name in _MEMO_OPCODES:
                 raise pickle.UnpicklingError(
                     f"the result uses the {name} opcode, which reuses a loaded value"
+                )
+            if name == "STACK_GLOBAL":
+                if len(strings) != 2:
+                    raise pickle.UnpicklingError(
+                        "the result uses STACK_GLOBAL without a module and a name just before it"
+                    )
+                if tuple(strings) not in _RESULT_CLASSES:
+                    raise _class_not_allowed_error(*strings)
+            if name in _STRING_OPCODES:
+                strings = [*strings[-1:], arg]
+            elif name != "FRAME":
+                strings = []
+            if name not in _ALLOWED_OPCODES:
+                raise pickle.UnpicklingError(
+                    f"the result uses the {name} opcode, which the runner never writes"
                 )
             before = opcode.stack_before
             marked: list[int] = []
@@ -201,9 +282,6 @@ def _scan_result(pickled_result: BinaryIO, memory_limit: int) -> None:
                 marked = stack[mark:]
                 del stack[mark:]
                 before = before[:-2]
-            if name == "POP" and marks and marks[-1] == len(stack):
-                marks.pop()
-                continue
             popped = [pop() for _ in before][::-1]
             if name in _CONTAINER_OPCODES:
                 items = popped + marked
@@ -226,7 +304,7 @@ def _scan_result(pickled_result: BinaryIO, memory_limit: int) -> None:
                 raise _ResultLimitError(
                     f"The function's result can't be sent as JSON: {_RESULT_TOO_DEEP_MESSAGE}"
                 )
-            if used_bytes > max_bytes:
+            if used_bytes + _MIN_ITEM_BYTES * (len(stack) + len(marks)) > max_bytes:
                 raise _ResultLimitError(
                     "The function's result holds more lists, tuples, dicts and items in them "
                     f"than EXECUTOR_MAX_MEMORY_LIMIT ({memory_limit} MB) allows, counting "

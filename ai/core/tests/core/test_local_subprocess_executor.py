@@ -387,13 +387,33 @@ def test_function_killed_by_a_signal_reports_the_signal():
             ),
             "UnpicklingError: the result uses the MEMOIZE opcode",
         ),
-        # The scan passes these, and loading them fails in find_class.
+        # Opcodes that the runner's pickler never writes.
         (
             _pickled_result_writing_source(b"\x80\x02cos\nsystem\n."),
+            "UnpicklingError: the result uses the GLOBAL opcode, which the runner never writes",
+        ),
+        (
+            _pickled_result_writing_source(b"\x80\x05N0N."),
+            "UnpicklingError: the result uses the POP opcode, which the runner never writes",
+        ),
+        (
+            _pickled_result_writing_source(b"\x80\x05\x8c\x01xQ."),
+            "UnpicklingError: the result uses the BINPERSID opcode, which the runner never writes",
+        ),
+        (
+            _pickled_result_writing_source(b"\x80\x05\x97."),
+            "UnpicklingError: the result uses the NEXT_BUFFER opcode, which the runner never "
+            "writes",
+        ),
+        # The scan passes these, and loading them fails in find_class.
+        (
+            _pickled_result_writing_source(b"\x80\x05\x8c\x02os\x8c\x06system\x93."),
             "UnpicklingError: the result references os.system; a result may hold only str, ",
         ),
         (
-            _pickled_result_writing_source(b"\x80\x02c" + b"m" * 300 + b"\nx\n."),
+            _pickled_result_writing_source(
+                b"\x80\x05X\x2c\x01\x00\x00" + b"m" * 300 + b"\x8c\x01x\x93."
+            ),
             "UnpicklingError: the result references " + "m" * 97 + "....x; a result",
         ),
     ],
@@ -654,7 +674,7 @@ def test_shared_containers_are_limited_by_the_memory_limit(monkeypatch, memory_l
     [
         b"]" * 100_000 + b"a" * 99_999,  # lists, each appended to the one before
         b")" + b"\x85" * 99_999,  # tuples, each the single item of the next
-        b"(X\x01\x00\x00\x00k" * 99_999 + b"}" + b"d" * 99_999,  # dicts, each under key "k"
+        b"}X\x01\x00\x00\x00k" * 99_999 + b"}" + b"s" * 99_999,  # dicts, each under key "k"
     ],
     ids=["lists", "tuples", "dicts"],
 )
@@ -711,6 +731,93 @@ def test_deeply_nested_hashed_tuple_is_an_error_without_being_loaded(tmp_path, p
         None,
     )
     assert proc.stdout.strip() == repr(expected)
+
+
+# The date 2000-01-01, built with OBJ from a MARK, the class and its arguments.
+_OBJ_DATE = b"(\x8c\x08datetime\x8c\x04date\x93M\xd0\x07K\x01K\x01o"
+
+
+@pytest.mark.parametrize(
+    ("pickled_value", "opcode"),
+    [
+        # A dict whose key is a tuple nested 200000 deep. Every 99 levels, BUILD with a None
+        # state leaves the tuple on the stack unchanged.
+        (b"})" + (b"\x85" * 99 + b"Nb") * 2000 + b"Ns", "BUILD"),
+        # A dict whose key is a tuple nested 199 deep. OBJ takes its class from above the MARK.
+        (
+            b"N})" + b"\x85" * 99 + _OBJ_DATE + b"\x86" + b"\x85" * 98 + b"Ns",
+            "OBJ",
+        ),
+    ],
+    ids=["BUILD", "OBJ"],
+)
+def test_result_with_an_opcode_the_runner_never_writes_is_not_loaded(
+    tmp_path, pickled_value, opcode
+):
+    # The runner's pickler never writes these opcodes, so the scan refuses them instead of
+    # following what they do to the stack. Loading this file could crash the process that reads
+    # it, so the read runs in a child process.
+    result_path = tmp_path / "result"
+    result_path.write_bytes(b'{"success": true}\n\x80\x05' + pickled_value + b".")
+    reader = (
+        "import sys\n"
+        "from unitycatalog.ai.core.executor.local_subprocess import _read_result\n"
+        "print(repr(_read_result(sys.argv[1], 100)))\n"
+    )
+    proc = subprocess.run(
+        [sys.executable, "-c", reader, str(result_path)],
+        capture_output=True,
+        text=True,
+        timeout=60,
+        env={**os.environ, "PYTHONPATH": os.pathsep.join(sys.path)},
+    )
+    assert proc.returncode == 0, proc.stderr[-2000:]
+    expected = (
+        None,
+        f"UnpicklingError: the result uses the {opcode} opcode, which the runner never writes",
+    )
+    assert proc.stdout.strip() == repr(expected)
+
+
+@pytest.mark.parametrize(
+    "pickled_value",
+    [
+        b"]" * 10_000 + b"N" * 60_000 + b"N",  # values left on the stack
+        b"]" * 10_000 + b"(" * 60_000 + b"N",  # marks
+    ],
+    ids=["values", "marks"],
+)
+def test_result_with_more_stack_entries_than_the_memory_limit_allows_is_not_loaded(
+    tmp_path, pickled_value
+):
+    # Each value or mark on the unpickler's stack takes 8 bytes in the calling process, also
+    # before it is added to a list, tuple, dict or set. With a 1 MB limit, 10000 empty lists
+    # take 640000 bytes, and 60000 more entries on the stack take 480000.
+    result_path = tmp_path / "result"
+    result_path.write_bytes(b'{"success": true}\n\x80\x05' + pickled_value + b".")
+    assert result_path.stat().st_size < MB_CONVERSION
+    assert _read_result(str(result_path), 1) == (
+        {"success": False, "error": _TOO_MANY_CONTAINERS_ERROR.format(1)},
+        None,
+    )
+
+
+def test_result_with_more_opcodes_than_the_memory_limit_allows_is_not_loaded(tmp_path):
+    # PROTO changes nothing on the stack, but each one is a step of the scan. The scan allows
+    # one opcode for each 8 bytes of the limit, 131072 for 1 MB, counting NONE and STOP.
+    result_path = tmp_path / "result"
+    result_path.write_bytes(b'{"success": true}\n' + b"\x80\x05" * 131_070 + b"N.")
+    assert _read_result(str(result_path), 1) == ({"success": True, "result": None}, None)
+    result_path.write_bytes(b'{"success": true}\n' + b"\x80\x05" * 131_071 + b"N.")
+    assert _read_result(str(result_path), 1) == (
+        {
+            "success": False,
+            "error": "The function's result file holds more pickle opcodes than "
+            "EXECUTOR_MAX_MEMORY_LIMIT (1 MB) allows, counting 8 bytes for each; return a "
+            "smaller value or raise EXECUTOR_MAX_MEMORY_LIMIT",
+        },
+        None,
+    )
 
 
 @pytest.mark.parametrize(
