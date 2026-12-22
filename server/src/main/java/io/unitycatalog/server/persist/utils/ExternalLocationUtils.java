@@ -735,10 +735,7 @@ public class ExternalLocationUtils {
     String likePattern = "";
     boolean hasLikeCondition = false;
     if (includeSubdir) {
-      // Construct a LIKE pattern to match all child URLs. Escape special LIKE characters.
-      String escapedUrl = escapeLikePattern(url.toString());
-      // A filesystem root already ends in '/', but a child must add at least one character.
-      likePattern = escapedUrl + (escapedUrl.endsWith("/") ? "_%" : "/%");
+      likePattern = childrenLikePattern(url.toString());
       hasLikeCondition = true;
     }
 
@@ -833,6 +830,15 @@ public class ExternalLocationUtils {
   static String escapeLikePattern(String value) {
     // Escape backslash first, then % and _
     return value.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_");
+  }
+
+  /**
+   * A LIKE pattern, for {@code ESCAPE '\'}, that matches the locations strictly under a URL. A
+   * filesystem root already ends in '/', but a child must add at least one character.
+   */
+  private static String childrenLikePattern(String url) {
+    String escaped = escapeLikePattern(url);
+    return escaped + (escaped.endsWith("/") ? "_%" : "/%");
   }
 
   /**
@@ -1257,6 +1263,7 @@ public class ExternalLocationUtils {
     if (prefixes.isEmpty()) {
       return false;
     }
+    Optional<BucketAliasFilter> bucketFilter = BucketAliasFilter.of(path, includeSubdir);
     for (DaoClassInfo type : types) {
       String filter = type.filterCondition.isEmpty() ? "" : type.filterCondition + " AND ";
       String field = type.urlFieldName;
@@ -1270,15 +1277,15 @@ public class ExternalLocationUtils {
                   + filter
                   + "("
                   + IntStream.range(0, prefixes.size())
-                      .mapToObj(i -> field + " LIKE :prefix" + i + " ESCAPE '!'")
+                      .mapToObj(i -> field + " LIKE :prefix" + i + " ESCAPE '\\'")
                       .collect(Collectors.joining(" OR "))
-                  + ")",
+                  + ")"
+                  + bucketFilter.map(f -> " AND " + f.condition(field)).orElse(""),
               String.class);
       for (int i = 0; i < prefixes.size(); i++) {
-        String prefix = prefixes.get(i);
-        query.setParameter(
-            "prefix" + i, prefix.replace("!", "!!").replace("%", "!%").replace("_", "!_") + "%");
+        query.setParameter("prefix" + i, escapeLikePattern(prefixes.get(i)) + "%");
       }
+      bucketFilter.ifPresent(f -> f.bind(query));
       try (Stream<String> locations = query.getResultStream()) {
         if (locations.anyMatch(stored -> hasStorageAlias(path, stored, includeSubdir))) {
           return true;
@@ -1288,7 +1295,78 @@ public class ExternalLocationUtils {
     return false;
   }
 
-  private static boolean hasStorageAlias(NormalizedURL path, String stored, boolean includeSubdir) {
+  /**
+   * Narrows the S3 and GCS alias scan to the stored locations that can be an alias of the path.
+   * Without it every location in the bucket is read and parsed, on every path check.
+   *
+   * <p>Stored locations are written normalized, which the SQL overlap checks rely on too. One with
+   * none of the {@link #STORAGE_IDENTITY_MARKERS} is therefore its own storage identity, so it can
+   * only be an alias if it is the path's identity or one of its parents, or, with {@code
+   * includeSubdir}, a location under that identity. When the path is its own identity, those are
+   * the overlaps the SQL checks already match, which never count as aliases. Any other stored
+   * location may decode to something else, so it is always read.
+   *
+   * @param identityPaths the path's identity and its parents, or empty when the path is its own
+   *     identity
+   * @param identityChildren LIKE pattern for locations under the identity, or null when not needed
+   */
+  private record BucketAliasFilter(List<String> identityPaths, String identityChildren) {
+
+    static Optional<BucketAliasFilter> of(NormalizedURL path, boolean includeSubdir) {
+      UriScheme scheme = UriScheme.fromURI(path.toUri());
+      if (scheme != UriScheme.S3 && scheme != UriScheme.GS) {
+        return Optional.empty();
+      }
+      NormalizedURL identity;
+      try {
+        identity = storageIdentity(path);
+      } catch (BaseException e) {
+        // Leave the scan unnarrowed, so the per-location check decides as before.
+        return Optional.empty();
+      }
+      if (identity.equals(path)) {
+        return Optional.of(new BucketAliasFilter(List.of(), null));
+      }
+      List<String> identityPaths =
+          Stream.concat(Stream.of(identity), getParentPathsList(identity).stream())
+              .map(NormalizedURL::toString)
+              .toList();
+      String identityChildren = includeSubdir ? childrenLikePattern(identity.toString()) : null;
+      return Optional.of(new BucketAliasFilter(identityPaths, identityChildren));
+    }
+
+    String condition(String field) {
+      StringBuilder condition =
+          new StringBuilder("(")
+              .append(
+                  IntStream.range(0, STORAGE_IDENTITY_MARKERS.size())
+                      .mapToObj(i -> field + " LIKE :identityMarker" + i + " ESCAPE '\\'")
+                      .collect(Collectors.joining(" OR ")));
+      if (!identityPaths.isEmpty()) {
+        condition.append(" OR ").append(field).append(" IN (:identityPaths)");
+      }
+      if (identityChildren != null) {
+        condition.append(" OR ").append(field).append(" LIKE :identityChildren ESCAPE '\\'");
+      }
+      return condition.append(")").toString();
+    }
+
+    void bind(SelectionQuery<String> query) {
+      for (int i = 0; i < STORAGE_IDENTITY_MARKERS.size(); i++) {
+        query.setParameter(
+            "identityMarker" + i, "%" + escapeLikePattern(STORAGE_IDENTITY_MARKERS.get(i)) + "%");
+      }
+      if (!identityPaths.isEmpty()) {
+        query.setParameterList("identityPaths", identityPaths);
+      }
+      if (identityChildren != null) {
+        query.setParameter("identityChildren", identityChildren);
+      }
+    }
+  }
+
+  @VisibleForTesting
+  static boolean hasStorageAlias(NormalizedURL path, String stored, boolean includeSubdir) {
     NormalizedURL storedUrl = NormalizedURL.from(stored);
     // The SQL overlap checks already handle these spellings, including authorized containers.
     if (stillCovers(path, storedUrl) || stillCovers(storedUrl, path)) {
@@ -1312,8 +1390,20 @@ public class ExternalLocationUtils {
     return false;
   }
 
-  /** Credential policies, Azure prefix cleanup and local file access use the decoded path. */
-  private static NormalizedURL storageIdentity(NormalizedURL location) {
+  /**
+   * The characters through which {@link #storageIdentity} can change a normalized S3 or GCS
+   * location: an escape is decoded, and a query or fragment is dropped. The alias scan reads every
+   * stored location that contains one, so a new fold in {@link #storageIdentity} must add its
+   * marker here.
+   */
+  @VisibleForTesting static final List<String> STORAGE_IDENTITY_MARKERS = List.of("%", "?", "#");
+
+  /**
+   * Credential policies, Azure prefix cleanup and local file access use the decoded path. Keep
+   * {@link #STORAGE_IDENTITY_MARKERS} in sync.
+   */
+  @VisibleForTesting
+  static NormalizedURL storageIdentity(NormalizedURL location) {
     URI uri = location.toUri();
     String scheme = uri.getScheme().startsWith("abfs") ? "abfs" : uri.getScheme();
     try {
