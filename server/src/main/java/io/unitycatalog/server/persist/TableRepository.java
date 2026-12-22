@@ -480,7 +480,10 @@ public class TableRepository {
               session, dao, Optional.of(properties.asMap()), catalog, schema, table);
         },
         "Failed to update table " + tableFullName,
-        /* readOnly= */ false);
+        /* readOnly= */ false,
+        // As in DeltaCommitRepository.postCommit: reads after the table lock must see the commit
+        // that held it, which MySQL's REPEATABLE READ snapshot would hide.
+        Optional.of(TRANSACTION_READ_COMMITTED));
   }
 
   /**
@@ -1055,12 +1058,6 @@ public class TableRepository {
         createTable.getTableType() == TableType.MANAGED
             && createTable.getDataSourceFormat() == DataSourceFormat.ICEBERG,
         "Registration requires a managed Iceberg table.");
-    for (String key : createTable.getProperties().keySet()) {
-      ValidationUtils.checkArgument(
-          key.codePointCount(0, key.length()) <= PropertyDAO.MAX_KEY_LENGTH,
-          "Iceberg property keys cannot be longer than %s characters.",
-          PropertyDAO.MAX_KEY_LENGTH);
-    }
     TableInfo result =
         persistTable(
             createTable,
