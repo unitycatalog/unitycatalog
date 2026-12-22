@@ -1097,8 +1097,7 @@ public class IcebergRestCatalogTest extends BaseServerTest {
   }
 
   @Test
-  public void testExternalStagedCreateChecksTheLocationBeforeWritingThere()
-      throws ApiException, IOException {
+  public void testExternalStagedCreateLocationAndReplayedCommit() throws ApiException, IOException {
     catalogOperations.createCatalog(
         new CreateCatalog().name(TestUtils.CATALOG_NAME).comment(TestUtils.COMMENT));
     schemaOperations.createSchema(
@@ -1164,6 +1163,29 @@ public class IcebergRestCatalogTest extends BaseServerTest {
         BadRequestException.class,
         "Storage location is too long");
     assertThat(Paths.get(URI.create(tooLong))).doesNotExist();
+
+    UpdateTableRequest commit = stagedCreateCommit(schema, longest);
+    icebergClient.updateTable(
+        TestUtils.CATALOG_NAME, TestUtils.SCHEMA_NAME, TestUtils.TABLE_NAME, commit);
+    // A replayed commit reports the name conflict before the location check, which the table's
+    // own location would otherwise fail.
+    assertErrorType(
+        () ->
+            icebergClient.updateTable(
+                TestUtils.CATALOG_NAME, TestUtils.SCHEMA_NAME, TestUtils.TABLE_NAME, commit),
+        409,
+        CommitFailedException.class);
+    // Another table at the same location is still rejected.
+    TestUtils.assertIcebergApiException(
+        () ->
+            icebergClient.updateTable(
+                TestUtils.CATALOG_NAME,
+                TestUtils.SCHEMA_NAME,
+                "other",
+                stagedCreateCommit(schema, longest)),
+        400,
+        BadRequestException.class,
+        "overlaps");
   }
 
   /** A location under {@code base} that has {@code length} characters, in short path segments. */
@@ -1212,6 +1234,8 @@ public class IcebergRestCatalogTest extends BaseServerTest {
       assertThat(stagingTable).isNotNull();
       assertThat(stagingTable.isStageCommitted()).isFalse();
       stagingTableId = stagingTable.getId();
+      // Until the commit, the staged create renews its access by the staging row.
+      icebergClient.refreshCredentials(stagingTableCredentialsEndpoint(stagingTableId));
 
       // the staged table is not yet a permanent UC table, so it is not loadable or listable
       TestUtils.assertIcebergApiException(
@@ -1267,6 +1291,12 @@ public class IcebergRestCatalogTest extends BaseServerTest {
                   TestUtils.CATALOG_NAME, TestUtils.SCHEMA_NAME, TestUtils.TABLE_NAME, request),
           409,
           CommitFailedException.class);
+
+      // The commit ends renewal by the staging row; the table's own endpoint takes over.
+      assertErrorType(
+          () -> icebergClient.refreshCredentials(stagingTableCredentialsEndpoint(stagingTableId)),
+          404,
+          NoSuchTableException.class);
     }
 
     // staging a create for an existing table is a conflict
@@ -1282,6 +1312,17 @@ public class IcebergRestCatalogTest extends BaseServerTest {
           409,
           AlreadyExistsException.class);
     }
+
+    // Dropping the table leaves the committed staging row behind; it still renews nothing.
+    icebergClient.dropTable(TestUtils.CATALOG_NAME, TestUtils.SCHEMA_NAME, TestUtils.TABLE_NAME);
+    assertErrorType(
+        () -> icebergClient.refreshCredentials(stagingTableCredentialsEndpoint(stagingTableId)),
+        404,
+        NoSuchTableException.class);
+  }
+
+  private static String stagingTableCredentialsEndpoint(UUID stagingTableId) {
+    return "v1/staging-tables/%s/credentials".formatted(stagingTableId);
   }
 
   @Test
@@ -1315,46 +1356,21 @@ public class IcebergRestCatalogTest extends BaseServerTest {
                 new MetadataUpdate.SetDefaultSortOrder(-1),
                 new MetadataUpdate.SetLocation(staged.location())));
 
-    // The pre-check rejects a commit under another schema or name before metadata is written.
-    for (List<String> schemaAndName :
-        List.of(
-            List.of(TestUtils.SCHEMA_NAME2, TestUtils.TABLE_NAME),
-            List.of(TestUtils.SCHEMA_NAME, "other_table"))) {
-      TestUtils.assertIcebergApiException(
-          () ->
-              icebergClient.updateTable(
-                  TestUtils.CATALOG_NAME, schemaAndName.get(0), schemaAndName.get(1), commit),
-          400,
-          BadRequestException.class,
-          "was created for a different catalog, schema or table name");
-      TestUtils.assertIcebergApiException(
-          () ->
-              icebergClient.loadTable(
-                  TestUtils.CATALOG_NAME, schemaAndName.get(0), schemaAndName.get(1)),
-          404);
-    }
-    StagingTableDAO stagingTable = getStagingTableByLocation(staged.location());
-    assertThat(stagingTable.isStageCommitted()).isFalse();
+    // A commit under another schema or name is rejected and leaves no table.
+    assertStagedCommitRejected(
+        TestUtils.SCHEMA_NAME2, TestUtils.TABLE_NAME, commit, staged.location());
+    assertStagedCommitRejected(TestUtils.SCHEMA_NAME, "other_table", commit, staged.location());
 
     // A legacy staging row without a schema id is rejected the same way, not with a 500.
-    hibernateConfigurator
-        .getSessionFactory()
-        .inTransaction(
-            session -> session.get(StagingTableDAO.class, stagingTable.getId()).setSchemaId(null));
-    TestUtils.assertIcebergApiException(
-        () ->
-            icebergClient.updateTable(
-                TestUtils.CATALOG_NAME, TestUtils.SCHEMA_NAME, TestUtils.TABLE_NAME, commit),
-        400,
-        BadRequestException.class,
-        "was created for a different catalog, schema or table name");
-    hibernateConfigurator
-        .getSessionFactory()
-        .inTransaction(
-            session ->
-                session
-                    .get(StagingTableDAO.class, stagingTable.getId())
-                    .setSchemaId(stagingTable.getSchemaId()));
+    StagingTableDAO stagingTable = getStagingTableByLocation(staged.location());
+    assertThat(stagingTable.getSchemaId()).isNotNull();
+    setStagingTableSchemaId(stagingTable.getId(), null);
+    try {
+      assertStagedCommitRejected(
+          TestUtils.SCHEMA_NAME, TestUtils.TABLE_NAME, commit, staged.location());
+    } finally {
+      setStagingTableSchemaId(stagingTable.getId(), stagingTable.getSchemaId());
+    }
 
     // The staging table can still be committed as the table it was staged for.
     assertThat(
@@ -2371,6 +2387,59 @@ public class IcebergRestCatalogTest extends BaseServerTest {
     assertThat(resp.status().code()).isEqualTo(404);
   }
 
+  /**
+   * Properties the database cannot store are a 400 on the Iceberg namespace and table updates too.
+   * A storable update sent with the bad property is not applied either, and the stored properties
+   * stay exactly as they were. The null-value case is covered on the UC REST paths.
+   */
+  @Test
+  public void testIcebergUpdatesRejectUnstorableProperties() throws Exception {
+    createCatalogAndNamespace();
+    createManagedIcebergTable("unstorable");
+    String tableFullName = TestUtils.CATALOG_NAME + "." + TestUtils.SCHEMA_NAME + ".unstorable";
+    String propertiesPath =
+        TEST_BASE_PREFIX + "/namespaces/" + TestUtils.SCHEMA_NAME + "/properties";
+    assertThat(postJson(propertiesPath, "{\"updates\": {\"kept\": \"v\"}}").status().code())
+        .isEqualTo(200);
+    icebergClient.updateTable(
+        TestUtils.CATALOG_NAME,
+        TestUtils.SCHEMA_NAME,
+        "unstorable",
+        new UpdateTableRequest(
+            List.of(), List.of(new MetadataUpdate.SetProperties(Map.of("kept", "v")))));
+    Map<String, String> namespaceBefore = namespaceProperties(TestUtils.SCHEMA_NAME);
+    Map<String, String> tableBefore = tableOperations.getTable(tableFullName).getProperties();
+    assertThat(namespaceBefore).containsEntry("kept", "v");
+    assertThat(tableBefore).containsEntry("kept", "v");
+
+    for (TestUtils.UnstorableProperties unstorableCase : TestUtils.UNSTORABLE_PROPERTIES) {
+      Map<String, String> updates = unstorableCase.properties();
+      if (updates.containsValue(null)) {
+        continue;
+      }
+      updates.put("kept", "changed");
+      String message = unstorableCase.message();
+
+      AggregatedHttpResponse resp =
+          postJson(
+              propertiesPath,
+              IcebergObjectMapper.mapper().writeValueAsString(Map.of("updates", updates)));
+      assertThat(resp.status().code()).isEqualTo(400);
+      assertThat(ErrorResponseParser.fromJson(resp.contentUtf8()).message()).startsWith(message);
+      assertThat(namespaceProperties(TestUtils.SCHEMA_NAME)).isEqualTo(namespaceBefore);
+
+      UpdateTableRequest commit =
+          new UpdateTableRequest(List.of(), List.of(new MetadataUpdate.SetProperties(updates)));
+      TestUtils.assertIcebergApiException(
+          () ->
+              icebergClient.updateTable(
+                  TestUtils.CATALOG_NAME, TestUtils.SCHEMA_NAME, "unstorable", commit),
+          400,
+          message);
+      assertThat(tableOperations.getTable(tableFullName).getProperties()).isEqualTo(tableBefore);
+    }
+  }
+
   /** The properties the namespace reports, as a client reading it back would see them. */
   private Map<String, String> namespaceProperties(String namespace) throws IOException {
     AggregatedHttpResponse resp =
@@ -2622,6 +2691,29 @@ public class IcebergRestCatalogTest extends BaseServerTest {
         .join();
   }
 
+  /**
+   * Asserts that committing the staged create as {@code schemaName.tableName} is rejected, and that
+   * it leaves no table and no committed staging row at {@code stagingLocation}.
+   */
+  private void assertStagedCommitRejected(
+      String schemaName, String tableName, UpdateTableRequest commit, String stagingLocation) {
+    TestUtils.assertIcebergApiException(
+        () -> icebergClient.updateTable(TestUtils.CATALOG_NAME, schemaName, tableName, commit),
+        400,
+        BadRequestException.class,
+        "was created for a different catalog, schema or table name");
+    TestUtils.assertIcebergApiException(
+        () -> icebergClient.loadTable(TestUtils.CATALOG_NAME, schemaName, tableName), 404);
+    assertThat(getStagingTableByLocation(stagingLocation).isStageCommitted()).isFalse();
+  }
+
+  private void setStagingTableSchemaId(UUID stagingTableId, UUID schemaId) {
+    hibernateConfigurator
+        .getSessionFactory()
+        .inTransaction(
+            session -> session.get(StagingTableDAO.class, stagingTableId).setSchemaId(schemaId));
+  }
+
   private StagingTableDAO getStagingTableByLocation(String location) {
     try (Session session = hibernateConfigurator.getSessionFactory().openSession()) {
       return session
@@ -2679,7 +2771,7 @@ public class IcebergRestCatalogTest extends BaseServerTest {
         new CreateCatalog().name(TestUtils.CATALOG_NAME).comment(TestUtils.COMMENT));
     schemaOperations.createSchema(
         new CreateSchema().catalogName(TestUtils.CATALOG_NAME).name(TestUtils.SCHEMA_NAME));
-    setUniformMetadata(createTable(TestUtils.TABLE_NAME), metadataFile);
+    setUniformMetadata(createTable(TestUtils.TABLE_NAME, icebergTableLocation), metadataFile);
   }
 
   /** Makes a table visible to the Iceberg endpoints by giving it uniform Iceberg metadata. */
@@ -2695,8 +2787,15 @@ public class IcebergRestCatalogTest extends BaseServerTest {
     }
   }
 
-  /** Creates a plain UC table, i.e. one without uniform Iceberg metadata. */
+  /**
+   * Creates a plain UC table, i.e. one without uniform Iceberg metadata, in its own directory,
+   * since tables may not share storage.
+   */
   private TableInfo createTable(String tableName) throws ApiException, IOException {
+    return createTable(tableName, testDirectoryRoot.resolve("tables").resolve(tableName));
+  }
+
+  private TableInfo createTable(String tableName, Path location) throws ApiException, IOException {
     return tableOperations.createTable(
         new CreateTable()
             .name(tableName)
@@ -2715,7 +2814,7 @@ public class IcebergRestCatalogTest extends BaseServerTest {
                         .typeScale(0)
                         .position(0)
                         .nullable(true)))
-            .storageLocation(icebergTableLocation.toString())
+            .storageLocation(location.toString())
             .tableType(TableType.EXTERNAL)
             .dataSourceFormat(DataSourceFormat.DELTA));
   }

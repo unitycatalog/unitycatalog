@@ -1,0 +1,6 @@
++ column uc_unique_test_new.id type=uuid size=16 nullable=NO default=null
++ column uc_unique_test_new.name type=character varying size=255 nullable=YES default=null
++ index uc_unique_test_new.primary_key_* unique=true column=id#1
++ index uc_unique_test_new.uc_unique_test_new_name_key_index_* unique=true column=name#1
++ pk uc_unique_test_new.id#1
++ table uc_unique_test_new

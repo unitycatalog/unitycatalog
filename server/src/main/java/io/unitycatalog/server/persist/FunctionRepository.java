@@ -67,14 +67,16 @@ public class FunctionRepository {
     ValidationUtils.validateSqlObjectName(createFunctionRequest.getFunctionInfo().getName());
     CreateFunction createFunction = createFunctionRequest.getFunctionInfo();
     // Nothing stores function dependencies yet, so refuse them rather than drop them.
+    // TODO(#2664): store function dependencies, then remove this guard.
     List<Dependency> dependencies =
         Optional.ofNullable(createFunction.getRoutineDependencies())
             .map(DependencyList::getDependencies)
             .orElse(List.of());
     ValidationUtils.checkArgument(
         dependencies.isEmpty(),
-        "Function routine_dependencies are not supported yet, but the request has %s.",
-        dependencies.size());
+        "Function routine_dependencies are not supported yet, but the request lists %s %s.",
+        dependencies.size(),
+        dependencies.size() == 1 ? "dependency" : "dependencies");
     Map<String, String> properties = parseProperties(createFunction.getProperties());
     String callerId = IdentityUtils.findPrincipalEmailAddress();
     Long createTime = System.currentTimeMillis();
@@ -359,10 +361,10 @@ public class FunctionRepository {
    * number at its exact decimal value. An absent field, a blank string or a JSON {@code null} means
    * no properties.
    *
-   * @throws BaseException with {@link ErrorCode#INVALID_ARGUMENT} for any other value, for a key
-   *     longer than {@link PropertyDAO#MAX_KEY_LENGTH} characters, for a NUL character in a key or
-   *     value, which PostgreSQL text cannot store, for a number whose exponent is out of range, or
-   *     for JSON over the parser's {@link StreamReadConstraints}
+   * <p>Keys and values the database cannot store are rejected by {@link PropertyDAO#from}.
+   *
+   * @throws BaseException with {@link ErrorCode#INVALID_ARGUMENT} for any other value, for a number
+   *     whose exponent is out of range, or for JSON over the parser's {@link StreamReadConstraints}
    */
   private static Map<String, String> parseProperties(String properties) {
     if (properties == null || properties.isBlank()) {
@@ -396,22 +398,8 @@ public class FunctionRepository {
     }
     Map<String, String> parsed = new HashMap<>();
     for (Map.Entry<String, JsonNode> field : node.properties()) {
-      String key = field.getKey();
-      if (key.codePointCount(0, key.length()) > PropertyDAO.MAX_KEY_LENGTH) {
-        throw new BaseException(
-            ErrorCode.INVALID_ARGUMENT,
-            "Function property keys cannot be longer than "
-                + PropertyDAO.MAX_KEY_LENGTH
-                + " characters.");
-      }
       JsonNode value = field.getValue();
-      String text = value.isTextual() ? value.textValue() : value.toString();
-      if (key.indexOf('\0') >= 0 || text.indexOf('\0') >= 0) {
-        throw new BaseException(
-            ErrorCode.INVALID_ARGUMENT,
-            "Function property keys and values cannot contain the NUL character (\\u0000).");
-      }
-      parsed.put(key, text);
+      parsed.put(field.getKey(), value.isTextual() ? value.textValue() : value.toString());
     }
     return parsed;
   }
@@ -419,8 +407,7 @@ public class FunctionRepository {
   /**
    * Writes the pending property rows, and turns a row the database rejects into {@link
    * ErrorCode#INVALID_ARGUMENT}: keys its collation treats as equal (such as MySQL's default
-   * case-insensitive one), or a key over the column size where the database counts UTF-16 units
-   * (H2).
+   * case-insensitive one).
    *
    * <p>This mapping stays here rather than in {@code DatabaseErrors}, which maps a SQLSTATE for
    * every repository and keeps the database's own message. A unique or data violation is only known

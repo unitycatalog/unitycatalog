@@ -860,4 +860,25 @@ public abstract class BaseModelCRUDTest extends BaseCRUDTest {
       }
     }
   }
+
+  /** Renaming a registered model to its current name is not a conflict, as for tables. */
+  @Test
+  public void testRenameRegisteredModelToItsCurrentName() throws ApiException {
+    createCommonResources();
+    RegisteredModelInfo created =
+        modelOperations.createRegisteredModel(
+            new CreateRegisteredModel()
+                .name(MODEL_NAME)
+                .catalogName(CATALOG_NAME)
+                .schemaName(SCHEMA_NAME)
+                .comment(COMMENT));
+
+    RegisteredModelInfo updated =
+        modelOperations.updateRegisteredModel(
+            MODEL_FULL_NAME,
+            new UpdateRegisteredModel().newName(MODEL_NAME).comment(MODEL_NEW_COMMENT));
+    assertThat(updated.getId()).isEqualTo(created.getId());
+    assertThat(updated.getFullName()).isEqualTo(MODEL_FULL_NAME);
+    assertThat(updated.getComment()).isEqualTo(MODEL_NEW_COMMENT);
+  }
 }

@@ -1,0 +1,8 @@
++ column uc_unique_test.id type=uuid size=16 nullable=NO default=null
++ column uc_unique_test.label type=character varying size=255 nullable=YES default=null
++ column uc_unique_test.name type=character varying size=255 nullable=YES default=null
++ column uc_unique_test.parent_id type=uuid size=16 nullable=YES default=null
++ column uc_unique_test.tag type=character varying size=255 nullable=YES default=null
++ index uc_unique_test.primary_key_* unique=true column=id#1
++ pk uc_unique_test.id#1
++ table uc_unique_test

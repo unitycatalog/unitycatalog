@@ -1,5 +1,6 @@
 package io.unitycatalog.server.persist.utils;
 
+import com.zaxxer.hikari.HikariDataSource;
 import io.unitycatalog.server.exception.BaseException;
 import io.unitycatalog.server.exception.ErrorCode;
 import io.unitycatalog.server.model.DependencyList;
@@ -15,21 +16,35 @@ import io.unitycatalog.server.persist.dao.SchemaInfoDAO;
 import io.unitycatalog.server.persist.dao.TableInfoDAO;
 import io.unitycatalog.server.persist.dao.UuidEntity;
 import io.unitycatalog.server.utils.ValidationUtils;
+import java.sql.ResultSet;
+import java.sql.SQLException;
+import java.sql.Statement;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.UUID;
 import java.util.function.BiConsumer;
+import java.util.function.IntFunction;
 import java.util.function.Supplier;
 import java.util.stream.Collectors;
+import javax.sql.DataSource;
 import org.hibernate.LockMode;
 import org.hibernate.Session;
+import org.hibernate.dialect.Dialect;
+import org.hibernate.dialect.H2Dialect;
+import org.hibernate.dialect.MySQLDialect;
+import org.hibernate.dialect.PostgreSQLDialect;
+import org.hibernate.engine.jdbc.connections.spi.ConnectionProvider;
+import org.hibernate.engine.spi.SessionFactoryImplementor;
 import org.hibernate.query.CommonQueryContract;
 import org.hibernate.query.MutationQuery;
 import org.hibernate.query.Query;
 import org.hibernate.query.SelectionQuery;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 public class RepositoryUtils {
+  private static final Logger LOGGER = LoggerFactory.getLogger(RepositoryUtils.class);
 
   /**
    * Acquires the table row lock shared by the Delta and Iceberg commit paths, so concurrent commits
@@ -286,6 +301,112 @@ public class RepositoryUtils {
         ErrorCode.UNAVAILABLE,
         "Concurrent modification in progress on " + description + "; retry the request.",
         cause);
+  }
+
+  /**
+   * Runs {@code work} in the transaction open on {@code session} with each row lock wait bounded by
+   * {@code seconds}, instead of the database's own lock timeout, which by default is to wait
+   * forever on PostgreSQL and 50 seconds on MySQL. PostgreSQL's bound is {@code SET LOCAL}, so it
+   * ends with the transaction and is not set back. MySQL's and H2's belong to the pooled connection
+   * and are set back when {@code work} ends, even when it fails. If that fails, the pool closes the
+   * connection instead of lending it out with the bound, and that failure is thrown, unless {@code
+   * work} failed: its failure, such as a lock timeout, is thrown instead. Other databases keep
+   * their own timeout. Only row lock waits are bounded, not the total time spent in {@code work}.
+   */
+  public static <R> R withLockTimeout(Session session, int seconds, Supplier<R> work) {
+    Dialect dialect =
+        session
+            .getSessionFactory()
+            .unwrap(SessionFactoryImplementor.class)
+            .getJdbcServices()
+            .getDialect();
+    if (dialect instanceof PostgreSQLDialect) {
+      // Not set back: after a lock timeout the transaction runs no other statement.
+      execute(session, "SET LOCAL lock_timeout = '" + seconds + "s'");
+      return work.get();
+    }
+    String read;
+    IntFunction<String> set;
+    int bound;
+    if (dialect instanceof MySQLDialect) {
+      read = "SELECT @@SESSION.innodb_lock_wait_timeout";
+      set = value -> "SET SESSION innodb_lock_wait_timeout = " + value;
+      bound = seconds;
+    } else if (dialect instanceof H2Dialect) {
+      read = "CALL LOCK_TIMEOUT()";
+      set = value -> "SET LOCK_TIMEOUT " + value;
+      bound = seconds * 1000;
+    } else {
+      return work.get();
+    }
+    int previous =
+        session.doReturningWork(
+            connection -> {
+              try (Statement statement = connection.createStatement();
+                  ResultSet result = statement.executeQuery(read)) {
+                result.next();
+                return result.getInt(1);
+              }
+            });
+    if (previous == bound) {
+      return work.get();
+    }
+    executeOrEvict(session, set.apply(bound));
+    R result;
+    try {
+      result = work.get();
+    } catch (Throwable e) {
+      try {
+        executeOrEvict(session, set.apply(previous));
+      } catch (RuntimeException setBackFailure) {
+        // The connection is evicted; the work's failure, such as a lock timeout to retry, is the
+        // one to report.
+        e.addSuppressed(setBackFailure);
+      }
+      throw e;
+    }
+    executeOrEvict(session, set.apply(previous));
+    return result;
+  }
+
+  /**
+   * Runs {@code sql}, which changes a session setting; if it fails, the setting may or may not have
+   * changed, so the pool closes the connection instead of lending it again.
+   */
+  private static void executeOrEvict(Session session, String sql) {
+    session.doWork(
+        connection -> {
+          try (Statement statement = connection.createStatement()) {
+            statement.execute(sql);
+          } catch (SQLException | RuntimeException e) {
+            try {
+              session
+                  .getSessionFactory()
+                  .unwrap(SessionFactoryImplementor.class)
+                  .getServiceRegistry()
+                  .requireService(ConnectionProvider.class)
+                  .unwrap(DataSource.class)
+                  .unwrap(HikariDataSource.class)
+                  .evictConnection(connection);
+            } catch (SQLException | RuntimeException evictFailure) {
+              // The setting's failure is the one to report.
+              e.addSuppressed(evictFailure);
+              LOGGER.warn(
+                  "Failed to evict the connection after a lock timeout setting failed",
+                  evictFailure);
+            }
+            throw e;
+          }
+        });
+  }
+
+  private static void execute(Session session, String sql) {
+    session.doWork(
+        connection -> {
+          try (Statement statement = connection.createStatement()) {
+            statement.execute(sql);
+          }
+        });
   }
 
   /**
