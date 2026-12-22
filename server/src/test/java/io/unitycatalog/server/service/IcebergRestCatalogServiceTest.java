@@ -218,6 +218,72 @@ public class IcebergRestCatalogServiceTest {
   }
 
   /**
+   * The comment is stored in the schema's comment column, not as a property, so a comment that
+   * column cannot store is a 400 before the schema is created or changed.
+   */
+  @ParameterizedTest
+  @MethodSource("unstorableNamespaceComments")
+  public void namespaceCommentsTheSchemaCannotStoreAreRejected(String comment, String message) {
+    assertThatThrownBy(
+            () ->
+                service.createNamespace(
+                    "cat",
+                    CreateNamespaceRequest.builder()
+                        .withNamespace(Namespace.of("ns"))
+                        .setProperties(new HashMap<>(Map.of("comment", comment, "purpose", "demo")))
+                        .build()))
+        .isInstanceOf(BadRequestException.class)
+        .hasMessage(message);
+    assertThatThrownBy(
+            () ->
+                service.updateNamespaceProperties(
+                    "cat",
+                    "ns",
+                    UpdateNamespacePropertiesRequest.builder()
+                        .update("comment", comment)
+                        .update("purpose", "demo")
+                        .remove("owner_team")
+                        .build()))
+        .isInstanceOf(BadRequestException.class)
+        .hasMessage(message);
+    // Nothing in either request reached the schema, so its other properties are unchanged.
+    verifyNoInteractions(schemaRepository);
+  }
+
+  private static Stream<Arguments> unstorableNamespaceComments() {
+    String tooLong =
+        "Namespace comment cannot be longer than 65536 characters, counting an emoji or another"
+            + " character outside the Basic Multilingual Plane as two";
+    return Stream.of(
+        Arguments.of("a\0b", "Namespace comment cannot contain the NUL character (\\u0000)"),
+        Arguments.of("x".repeat(65537), tooLong),
+        // 32,768 emoji are 65,536 UTF-16 code units, one more character is over the limit.
+        Arguments.of(Character.toString(0x1F600).repeat(32768) + "x", tooLong));
+  }
+
+  @Test
+  public void createNamespaceAcceptsACommentOfTheColumnLength() {
+    String comment = "x".repeat(65536);
+    when(repositories.getCatalogRepository().getCatalog("cat"))
+        .thenReturn(new CatalogInfo().id(UUID.randomUUID().toString()));
+    when(schemaRepository.createSchema(any()))
+        .thenReturn(new SchemaInfo().schemaId(UUID.randomUUID().toString()).comment(comment));
+
+    var response =
+        service.createNamespace(
+            "cat",
+            CreateNamespaceRequest.builder()
+                .withNamespace(Namespace.of("ns"))
+                .setProperties(new HashMap<>(Map.of("comment", comment)))
+                .build());
+
+    ArgumentCaptor<CreateSchema> request = ArgumentCaptor.forClass(CreateSchema.class);
+    verify(schemaRepository).createSchema(request.capture());
+    assertThat(request.getValue().getComment()).isEqualTo(comment);
+    assertThat(response.properties()).containsEntry("comment", comment);
+  }
+
+  /**
    * Iceberg's request keeps a JSON null as a null update value or removal key: one is refused
    * before the schema is touched, rather than clearing the key or failing as a server error.
    */
