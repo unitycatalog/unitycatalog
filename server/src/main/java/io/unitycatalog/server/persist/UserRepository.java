@@ -3,6 +3,10 @@ package io.unitycatalog.server.persist;
 import io.unitycatalog.control.model.User;
 import io.unitycatalog.server.exception.BaseException;
 import io.unitycatalog.server.exception.ErrorCode;
+import io.unitycatalog.server.migrate.UniqueKeys;
+import io.unitycatalog.server.model.ModelVersionStatus;
+import io.unitycatalog.server.persist.dao.ModelVersionInfoDAO;
+import io.unitycatalog.server.persist.dao.StagingTableDAO;
 import io.unitycatalog.server.persist.dao.UserDAO;
 import io.unitycatalog.server.persist.model.CreateUser;
 import io.unitycatalog.server.persist.model.UpdateUser;
@@ -152,6 +156,20 @@ public class UserRepository {
     return createdById.equals(findUserId(session, callerEmail));
   }
 
+  /**
+   * The earliest issue time, in epoch seconds, of a token that may act as the user with {@code
+   * email} (see {@link UserDAO#tokenNotBeforeEpochSecond}), or empty when no user has it.
+   */
+  public Optional<Long> tokenNotBeforeEpochSecond(String email) {
+    return TransactionManager.executeWithTransaction(
+        sessionFactory,
+        session ->
+            Optional.ofNullable(getUserByEmail(session, email))
+                .map(UserDAO::tokenNotBeforeEpochSecond),
+        "Failed to get user",
+        /* readOnly= */ true);
+  }
+
   public User getUserByEmail(String email) {
     return TransactionManager.executeWithTransaction(
         sessionFactory,
@@ -204,13 +222,11 @@ public class UserRepository {
           if (userDAO == null) {
             throw new BaseException(ErrorCode.NOT_FOUND, "User not found: " + id);
           }
-          String email = updateUser.getEmail() == null ? null : Names.lower(updateUser.getEmail());
-          if (email != null) {
-            ValidationUtils.validateEmailLength(email);
-          }
+          String email = Names.lower(updateUser.getEmail());
           // Check before changing anything: a query after a change flushes it outside
           // flushOrAlreadyExists, which would report a lost race as a server error.
           if (email != null) {
+            ValidationUtils.validateEmailLength(email);
             UserDAO existingEmailUser = getUserByEmail(session, email);
             if (existingEmailUser != null && !existingEmailUser.getId().equals(userDAO.getId())) {
               throw new BaseException(ErrorCode.ALREADY_EXISTS, "User already exists: " + email);
@@ -225,6 +241,10 @@ public class UserRepository {
                   ErrorCode.ALREADY_EXISTS,
                   "User already exists with external id: " + updateUser.getExternalId());
             }
+          }
+          if (email != null && !email.equals(userDAO.getEmail())) {
+            pinCreatorIds(session, userDAO);
+            carryOverEmail(session, userDAO.getEmail(), email);
           }
           if (updateUser.getName() != null) {
             userDAO.setName(updateUser.getName());
@@ -256,6 +276,7 @@ public class UserRepository {
         session -> {
           UserDAO userDAO = getUserById(session, id);
           if (userDAO != null) {
+            pinCreatorIds(session, userDAO);
             session.remove(userDAO);
             LOGGER.info("Deleted user: {}", id);
             return null;
@@ -265,6 +286,57 @@ public class UserRepository {
         },
         "Failed to delete user",
         /* readOnly= */ false);
+  }
+
+  /**
+   * Gives the user's rows from before creator ids were stored (steps V35 and V36) the user's id,
+   * before the user's email changes or the user is deleted. Such a row matches its creator by
+   * email, which another user may take next. Only rows whose creator still matters are read:
+   * staging tables, and model versions still pending, which only their creator may commit or
+   * finalize. The emails are compared lower-case in Java, as {@link #isCreator} compares them.
+   */
+  private static void pinCreatorIds(Session session, UserDAO user) {
+    String email = user.getEmail();
+    session
+        .createQuery(
+            "FROM StagingTableDAO WHERE createdById IS NULL AND createdBy IS NOT NULL",
+            StagingTableDAO.class)
+        .list()
+        .stream()
+        .filter(row -> email.equals(Names.lower(row.getCreatedBy())))
+        .forEach(row -> row.setCreatedById(user.getId()));
+    session
+        .createQuery(
+            "FROM ModelVersionInfoDAO WHERE createdById IS NULL AND createdBy IS NOT NULL"
+                + " AND status = :pending",
+            ModelVersionInfoDAO.class)
+        .setParameter("pending", ModelVersionStatus.PENDING_REGISTRATION.toString())
+        .list()
+        .stream()
+        .filter(row -> email.equals(Names.lower(row.getCreatedBy())))
+        .forEach(row -> row.setCreatedById(user.getId()));
+  }
+
+  /**
+   * Moves the user's old email to the new one in every column that names a user by email ({@code
+   * owner}, {@code created_by}, {@code updated_by}), as {@code --fix-duplicates} does on a rename,
+   * so the user's objects still show them and whoever takes the old email later is not shown on
+   * them. Only exact matches move: emails are stored lower-case, as the server records callers. The
+   * pinned creator ids are written first, because a later flush of those rows would write back
+   * their old {@code created_by}.
+   */
+  private static void carryOverEmail(Session session, String oldEmail, String newEmail) {
+    session.flush();
+    for (UniqueKeys.Reference reference : UniqueKeys.EMAIL_REFERENCES) {
+      // Table and column names come from the constant list, never from the request.
+      session
+          .createNativeMutationQuery(
+              "UPDATE %s SET %s = :newEmail WHERE %s = :oldEmail"
+                  .formatted(reference.table(), reference.column(), reference.column()))
+          .setParameter("newEmail", newEmail)
+          .setParameter("oldEmail", oldEmail)
+          .executeUpdate();
+    }
   }
 
   /**

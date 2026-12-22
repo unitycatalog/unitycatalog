@@ -496,9 +496,12 @@ public class SdkModelVersionPublishingTest extends SdkAccessControlBaseCRUDTest 
         .isEqualTo(ModelVersionStatus.READY);
   }
 
-  @Test
-  public void recreatedEmailCannotFinalizeTheDeletedUsersVersion() throws Exception {
+  @ParameterizedTest
+  @EnumSource(CreatorRecord.class)
+  public void recreatedEmailCannotFinalizeTheDeletedUsersVersion(CreatorRecord record)
+      throws Exception {
     ModelVersionInfo pending = createPendingVersionAsPublisher();
+    record.apply(hibernateConfigurator.getSessionFactory(), "uc_model_versions");
     FinalizeModelVersion finalize =
         new FinalizeModelVersion().fullName(MODEL_FULL_NAME).version(pending.getVersion());
     usersApi.deleteUser(userId(PRINCIPAL_2));
@@ -512,9 +515,11 @@ public class SdkModelVersionPublishingTest extends SdkAccessControlBaseCRUDTest 
         "Only model version creator can finalize model version");
   }
 
-  @Test
-  public void renamedCreatorCanStillFinalizeTheirVersion() throws Exception {
+  @ParameterizedTest
+  @EnumSource(CreatorRecord.class)
+  public void renamedCreatorCanStillFinalizeTheirVersion(CreatorRecord record) throws Exception {
     ModelVersionInfo pending = createPendingVersionAsPublisher();
+    record.apply(hibernateConfigurator.getSessionFactory(), "uc_model_versions");
     String id = userId(PRINCIPAL_2);
     String newEmail = "renamed-publisher@localhost";
     usersApi.updateUser(

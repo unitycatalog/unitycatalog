@@ -4,6 +4,7 @@ import com.auth0.jwt.interfaces.Claim;
 import com.auth0.jwt.interfaces.DecodedJWT;
 import io.unitycatalog.control.model.TokenType;
 import io.unitycatalog.control.model.User;
+import io.unitycatalog.server.auth.decorator.UnityAccessUtil;
 import io.unitycatalog.server.exception.BaseException;
 import io.unitycatalog.server.exception.ErrorCode;
 import io.unitycatalog.server.exception.OAuthInvalidRequestException;
@@ -126,7 +127,7 @@ public class TokenExchangeSubjectTokenHandler {
    * database collation resolves back to the same stored "admin" user, is rejected as well.
    */
   private static boolean isAssumablePrincipal(User user) {
-    return !"admin".equals(user.getEmail());
+    return !UnityAccessUtil.BOOTSTRAP_ADMIN_EMAIL.equals(user.getEmail());
   }
 
   private Optional<String> tryResolvePrincipalEmailForClient(String clientId) {

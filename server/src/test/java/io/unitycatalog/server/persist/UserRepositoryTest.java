@@ -18,6 +18,7 @@ import io.unitycatalog.server.auth.UnityCatalogAuthorizer;
 import io.unitycatalog.server.auth.decorator.UnityAccessUtil;
 import io.unitycatalog.server.exception.BaseException;
 import io.unitycatalog.server.exception.ErrorCode;
+import io.unitycatalog.server.persist.dao.CatalogInfoDAO;
 import io.unitycatalog.server.persist.model.CreateUser;
 import io.unitycatalog.server.persist.model.Privileges;
 import io.unitycatalog.server.persist.model.UpdateUser;
@@ -26,6 +27,8 @@ import io.unitycatalog.server.persist.utils.UniqueViolations;
 import io.unitycatalog.server.testdatabase.TempDatabase;
 import io.unitycatalog.server.testdatabase.TestDatabase;
 import java.util.Arrays;
+import java.util.Date;
+import java.util.List;
 import java.util.Map;
 import java.util.UUID;
 import org.hibernate.Session;
@@ -85,6 +88,66 @@ class UserRepositoryTest {
     assertThatThrownBy(() -> userRepository.getUserByEmail(email))
         .satisfies(
             e -> assertThat(((BaseException) e).getErrorCode()).isEqualTo(ErrorCode.NOT_FOUND));
+  }
+
+  @Test
+  void updateUserRejectsAnEmailThatOutgrowsTheColumnWhenLowerCased() {
+    var user =
+        userRepository.createUser(
+            CreateUser.builder().name("Short").email("short@example.com").build());
+    // 255 characters; the dotted capital I lower-cases to two, so the stored value would be 256.
+    String email = "İ" + "b".repeat(242) + "@example.com";
+    assertThatThrownBy(
+            () ->
+                userRepository.updateUser(user.getId(), UpdateUser.builder().email(email).build()))
+        .isInstanceOf(BaseException.class)
+        .satisfies(
+            e ->
+                assertThat(((BaseException) e).getErrorCode())
+                    .isEqualTo(ErrorCode.INVALID_ARGUMENT));
+    assertThat(userRepository.getUser(user.getId()).getEmail()).isEqualTo("short@example.com");
+  }
+
+  @Test
+  void updateUserCarriesTheEmailOverToWhatTheUserOwnsCreatedOrUpdated() {
+    var user =
+        userRepository.createUser(
+            CreateUser.builder().name("Carried").email("carried@example.com").build());
+    sessionFactory.inTransaction(
+        session -> {
+          session.persist(catalog("theirs", "carried@example.com"));
+          session.persist(catalog("other", "other@example.com"));
+        });
+
+    userRepository.updateUser(
+        user.getId(), UpdateUser.builder().email("moved@example.com").build());
+
+    assertThat(catalogEmails("theirs")).containsOnly("moved@example.com");
+    assertThat(catalogEmails("other")).containsOnly("other@example.com");
+  }
+
+  private static CatalogInfoDAO catalog(String name, String email) {
+    return CatalogInfoDAO.builder()
+        .id(UUID.randomUUID())
+        .name(name)
+        .owner(email)
+        .createdBy(email)
+        .updatedBy(email)
+        .createdAt(new Date())
+        .build();
+  }
+
+  /** The owner, created_by and updated_by of the catalog. */
+  private static List<String> catalogEmails(String name) {
+    return sessionFactory.fromTransaction(
+        session -> {
+          CatalogInfoDAO catalog =
+              session
+                  .createQuery("FROM CatalogInfoDAO WHERE name = :name", CatalogInfoDAO.class)
+                  .setParameter("name", name)
+                  .uniqueResult();
+          return List.of(catalog.getOwner(), catalog.getCreatedBy(), catalog.getUpdatedBy());
+        });
   }
 
   @Test

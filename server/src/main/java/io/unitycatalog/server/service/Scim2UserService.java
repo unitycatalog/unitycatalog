@@ -205,19 +205,27 @@ public class Scim2UserService implements ScimService {
     } catch (BaseException e) {
       if (e.getErrorCode() == ErrorCode.ALREADY_EXISTS) {
         throw new Scim2RuntimeException(new ResourceConflictException(e.getMessage()));
+      } else if (e.getErrorCode() == ErrorCode.INVALID_ARGUMENT) {
+        // Such as an email too long once lower-cased; a SCIM error, as on create.
+        throw new Scim2RuntimeException(new BadRequestException(e.getMessage()));
       }
       throw e;
     }
   }
 
   private static Email primaryEmail(UserResource userResource) {
-    return userResource.getEmails().stream()
-        .filter(email -> Boolean.TRUE.equals(email.getPrimary()))
-        .findFirst()
-        .orElseThrow(
-            () ->
-                new Scim2RuntimeException(
-                    new PreconditionFailedException("User does not have a primary email.")));
+    Email primary =
+        userResource.getEmails().stream()
+            .filter(email -> Boolean.TRUE.equals(email.getPrimary()))
+            .findFirst()
+            .orElseThrow(
+                () ->
+                    new Scim2RuntimeException(
+                        new PreconditionFailedException("User does not have a primary email.")));
+    if (primary.getValue() == null || primary.getValue().isBlank()) {
+      throw new Scim2RuntimeException(new BadRequestException("The primary email has no value."));
+    }
+    return primary;
   }
 
   @Delete("/{id}")

@@ -23,6 +23,7 @@ import io.unitycatalog.server.utils.TestUtils;
 import java.net.http.HttpResponse;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 import java.util.Optional;
 import java.util.Properties;
 import lombok.SneakyThrows;
@@ -289,19 +290,38 @@ public class SdkScim2UserAccessControlTest extends SdkAccessControlBaseCRUDTest 
 
   @Test
   @SneakyThrows
-  public void testEmailWithoutPrimaryIsRefusedOnPutAndPost() {
-    String noPrimary = "\"emails\":[{\"value\":\"no-primary@localhost\"}]";
+  public void testBadEmailsAreRefusedOnPutAndPost() {
     String userPath = SCIM_USERS_PATH + "/" + otherUser.getId();
-    String put = "{\"id\":\"" + otherUser.getId() + "\"," + noPrimary + "}";
-    String post = "{\"displayName\":\"No Primary\"," + noPrimary + "}";
+    // 255 characters; the dotted capital I lower-cases to two, so the stored value would be 256.
+    String tooLong = "İ" + "c".repeat(244) + "@localhost";
+    Map<String, Map.Entry<Integer, String>> cases =
+        Map.of(
+            "[{\"value\":\"no-primary@localhost\"}]",
+            Map.entry(412, "User does not have a primary email."),
+            "[{\"primary\":true}]",
+            Map.entry(400, "The primary email has no value."),
+            "[{\"primary\":true,\"value\":\" \"}]",
+            Map.entry(400, "The primary email has no value."),
+            "[{\"primary\":true,\"value\":\"" + tooLong + "\"}]",
+            Map.entry(400, "Email cannot be longer than 255 characters"));
 
-    for (HttpResponse<String> response :
-        List.of(
-            TestUtils.sendRaw(adminConfig, "PUT", userPath, Optional.of(put)),
-            TestUtils.sendRaw(adminConfig, "POST", SCIM_USERS_PATH, Optional.of(post)))) {
-      assertThat(response.statusCode()).isEqualTo(412);
-      assertThat(response.body()).contains("User does not have a primary email.");
+    for (Map.Entry<String, Map.Entry<Integer, String>> c : cases.entrySet()) {
+      String emails = c.getKey();
+      String put = "{\"id\":\"" + otherUser.getId() + "\",\"emails\":" + emails + "}";
+      String post = "{\"displayName\":\"Bad Email\",\"emails\":" + emails + "}";
+      for (HttpResponse<String> response :
+          List.of(
+              TestUtils.sendRaw(adminConfig, "PUT", userPath, Optional.of(put)),
+              TestUtils.sendRaw(adminConfig, "POST", SCIM_USERS_PATH, Optional.of(post)))) {
+        assertThat(response.statusCode()).as(emails).isEqualTo(c.getValue().getKey());
+        assertThat(response.body())
+            .as(emails)
+            .contains(c.getValue().getValue())
+            .contains("urn:ietf:params:scim:api:messages:2.0:Error");
+      }
     }
+    assertThat(usersApi.getUser(otherUser.getId()).getEmails().get(0).getValue())
+        .isEqualTo(OTHER_USER);
   }
 
   private static Email primaryEmail(String value) {

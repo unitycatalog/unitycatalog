@@ -37,7 +37,7 @@ import java.util.stream.Stream;
  * checks and repairs rows that break them. Nothing here names a table or a column: a key's columns
  * come from the effect file (or the declared step), and what to repair from its declaration.
  */
-final class UniqueKeys {
+public final class UniqueKeys {
 
   private UniqueKeys() {}
 
@@ -57,7 +57,7 @@ final class UniqueKeys {
   record Row(Object id, String fixValue) {}
 
   /** A column that names a user by email, and the column that labels its rows in a preview. */
-  record Reference(String table, String column) {
+  public record Reference(String table, String column) {
     String label() {
       return table.equals("uc_model_versions") ? "version" : "name";
     }
@@ -71,9 +71,10 @@ final class UniqueKeys {
   /**
    * The columns that name a user by email, which a rename of {@code uc_users.email} carries over,
    * so the renamed user's objects stay theirs and the user who keeps the address gains none. All of
-   * them exist from the baseline on, and the fixer runs only on a known schema.
+   * them exist from the baseline on, and the fixer runs only on a known schema. A user's email
+   * change through SCIM carries over to the same columns.
    */
-  static final List<Reference> EMAIL_REFERENCES =
+  public static final List<Reference> EMAIL_REFERENCES =
       Stream.concat(
               Stream.of(
                       "uc_catalogs",
