@@ -1580,7 +1580,7 @@ public class SdkDeltaCommitsCRUDTest extends BaseTableCRUDTestEnv {
     deltaCommitsApi.commit(commitWithProperties(1L, uniformOn).uniform(uniformAt(1L)));
     DeltaCommit withUniform = commitKeepingProperties(2L).uniform(uniformAt(2L));
     deltaCommitsApi.commit(withUniform);
-    // A taken version is matched by its file name, so a resend is a no-op whatever else it carries.
+    // A resend is matched by its file name, so it is a no-op even without the uniform block.
     deltaCommitsApi.commit(commitKeepingProperties(2L));
     verifyIcebergMetadata(Optional.of(2L));
     deltaCommitsApi.commit(commitWithProperties(3L, Map.of()));
