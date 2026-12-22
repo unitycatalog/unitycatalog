@@ -627,6 +627,191 @@ public class ExternalLocationUtilsTest {
   }
 
   @ParameterizedTest
+  @ValueSource(
+      strings = {
+        "s3://bucket",
+        "gs://bucket",
+        "abfs://container@account.dfs.core.windows.net",
+        "abfss://container@account.dfs.core.windows.net"
+      })
+  public void testPathAccessRejectsManagedStorageNotOwnedByDataSecurable(String bucket) {
+    String external = bucket + "/external";
+    String root = external + "/root";
+    UUID catalogId = UUID.randomUUID();
+    UUID schemaId = UUID.randomUUID();
+    String catalogLocation = root + "/__unitystorage/catalogs/" + catalogId;
+    String schemaLocation = root + "/__unitystorage/schemas/" + schemaId;
+    String staging = schemaLocation + "/tables/" + UUID.randomUUID();
+    String table = catalogLocation + "/tables/" + UUID.randomUUID();
+    // Roots that hold only a catalog or only a schema, so only that row's check denies them.
+    String catalogOnlyRoot = external + "/catalogroot";
+    String catalogOnlyLocation = catalogOnlyRoot + "/__unitystorage/catalogs/" + UUID.randomUUID();
+    String schemaOnlyRoot = external + "/schemaroot";
+    String schemaOnlyLocation = schemaOnlyRoot + "/__unitystorage/schemas/" + UUID.randomUUID();
+    String orphanRoot = external + "/orphan";
+    String orphanStaging = orphanRoot + "/tables/" + UUID.randomUUID();
+    // Committed rows outlive their table; older staging locations sit outside __unitystorage.
+    UUID droppedId = UUID.randomUUID();
+    String droppedStaging = external + "/dropped/" + droppedId;
+    UUID liveId = UUID.randomUUID();
+    String liveStaging = external + "/live/" + liveId;
+    // A staging location stored with an escape is a different folder than its decoded spelling.
+    String escapedRoot = external + "/escaped";
+    String escapedStaging = external + "/%65scaped/tables/" + UUID.randomUUID();
+    // A managed table under a storage root stored with an escape that decoding removes. Azure
+    // refuses such a stored spelling before this check, so the table is on S3 for every scheme.
+    String escapedTable =
+        "s3://bucket/external/a%2Ab/__unitystorage/catalogs/" + catalogId + "/tables/t";
+    UUID localCatalogId = UUID.randomUUID();
+    String localRoot = NormalizedURL.from(tempDir.toUri().toString()).toString();
+    session.beginTransaction();
+    session.persist(
+        ExternalLocationDAO.builder()
+            .id(UUID.randomUUID())
+            .name("external")
+            .url(external)
+            .credentialId(createCredential())
+            .build());
+    Map<String, UUID> catalogs =
+        Map.of(
+            catalogLocation,
+            catalogId,
+            catalogOnlyLocation,
+            UUID.randomUUID(),
+            localRoot + "/__unitystorage/catalogs/" + localCatalogId,
+            localCatalogId);
+    catalogs.forEach(
+        (location, id) ->
+            session.persist(
+                CatalogInfoDAO.builder()
+                    .id(id)
+                    .name("cat_" + id)
+                    .storageLocation(location)
+                    .createdAt(new Date())
+                    .build()));
+    for (String location : List.of(schemaLocation, schemaOnlyLocation)) {
+      session.persist(
+          SchemaInfoDAO.builder()
+              .id(location.equals(schemaLocation) ? schemaId : UUID.randomUUID())
+              .catalogId(catalogId)
+              .name("sch_" + UUID.randomUUID())
+              .storageLocation(location)
+              .createdAt(new Date())
+              .build());
+    }
+    session.persist(
+        TableInfoDAO.builder()
+            .id(UUID.randomUUID())
+            .schemaId(schemaId)
+            .name("managed")
+            .type("MANAGED")
+            .dataSourceFormat("DELTA")
+            .url(table)
+            .createdAt(new Date())
+            .build());
+    session.persist(
+        TableInfoDAO.builder()
+            .id(liveId)
+            .schemaId(schemaId)
+            .name("live")
+            .type("MANAGED")
+            .dataSourceFormat("DELTA")
+            .url(liveStaging)
+            .createdAt(new Date())
+            .build());
+    session.persist(
+        TableInfoDAO.builder()
+            .id(UUID.randomUUID())
+            .schemaId(schemaId)
+            .name("escaped")
+            .type("MANAGED")
+            .dataSourceFormat("DELTA")
+            .url(escapedTable)
+            .createdAt(new Date())
+            .build());
+    Map<String, UUID> stagingRows =
+        Map.of(
+            staging, UUID.randomUUID(),
+            orphanStaging, UUID.randomUUID(),
+            escapedStaging, UUID.randomUUID(),
+            droppedStaging, droppedId,
+            liveStaging, liveId);
+    stagingRows.forEach(
+        (location, id) -> {
+          StagingTableDAO stagingTable =
+              StagingTableDAO.builder()
+                  .id(id)
+                  .schemaId(schemaId)
+                  .name("staging")
+                  .stagingLocation(location)
+                  .build();
+          stagingTable.setDefaultFields();
+          stagingTable.setStageCommitted(id.equals(droppedId) || id.equals(liveId));
+          session.persist(stagingTable);
+        });
+    session.getTransaction().commit();
+
+    for (String path :
+        List.of(
+            root,
+            catalogLocation,
+            catalogLocation + "/tables",
+            schemaLocation,
+            staging,
+            staging + "/_delta_log",
+            root + "/__unitystorage",
+            // Above a catalog or a schema only, outside __unitystorage.
+            catalogOnlyRoot,
+            schemaOnlyRoot,
+            // Above, at, and under staging locations whose table is not live.
+            orphanRoot,
+            orphanStaging,
+            orphanStaging + "/_delta_log",
+            external + "/dropped",
+            droppedStaging,
+            droppedStaging + "/_delta_log",
+            // Above a live table's staging location.
+            external + "/live",
+            // Local file paths are checked by their decoded path too.
+            localRoot,
+            localRoot + "/%5F%5Funitystorage",
+            localRoot + "/%5F%5Funitystorage/catalogs/" + localCatalogId)) {
+      assertThatThrownBy(() -> externalLocationUtils.validatePathAccess(NormalizedURL.from(path)))
+          .as(path)
+          .isInstanceOfSatisfying(
+              BaseException.class,
+              e -> assertThat(e.getErrorCode()).isEqualTo(ErrorCode.PERMISSION_DENIED))
+          .hasMessage(
+              "Input path '"
+                  + NormalizedURL.from(path)
+                  + "' is not accessible through an external location.");
+    }
+    // Paths owned by a table resolve to it, including a live table at its committed staging
+    // location and a table stored with an escape, and the rest of the location stays open: a
+    // storage root outside its managed directory, and names that only contain __unitystorage.
+    for (String path :
+        List.of(
+            table,
+            table + "/_delta_log",
+            liveStaging,
+            liveStaging + "/_delta_log",
+            escapedTable,
+            escapedTable + "/_delta_log",
+            external + "/other",
+            root + "/other",
+            root + "/not__unitystorage",
+            root + "/__unitystorage_backup/x",
+            // A cloud path is literal, so an escape names a different folder than its decoded
+            // spelling and does not reach the managed storage, the root or the table beside it.
+            root + "/%5F%5Funitystorage",
+            external + "/catalogr%6Fot",
+            escapedRoot,
+            localRoot + "/other")) {
+      externalLocationUtils.validatePathAccess(NormalizedURL.from(path));
+    }
+  }
+
+  @ParameterizedTest
   @ValueSource(strings = {"TABLE", "VOLUME", "MODEL_VERSION"})
   public void pendingCleanupAllowsDisjointRawStorageRoot(String resourceType) {
     NormalizedURL root = NormalizedURL.from("s3://bucket/warehouse");

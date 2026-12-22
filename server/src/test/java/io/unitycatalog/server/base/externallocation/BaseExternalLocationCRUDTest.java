@@ -1262,8 +1262,8 @@ public abstract class BaseExternalLocationCRUDTest extends BaseCRUDTest {
   }
 
   /**
-   * An uncommitted staging table left behind by a dropped schema doesn't keep the location in use,
-   * since orphaned staging rows are never removed.
+   * An uncommitted staging row whose schema no longer exists doesn't keep the location in use,
+   * since such orphaned rows are never removed.
    */
   @Test
   public void testOrphanedStagingTableDoesNotKeepLocationInUse() throws ApiException {
@@ -1283,6 +1283,7 @@ public abstract class BaseExternalLocationCRUDTest extends BaseCRUDTest {
                     .schemaName(ROOTED_SCHEMA_NAME)
                     .name("orphaned"));
     assertThat(staging.getStagingLocation()).startsWith(schemaRoot + "/");
+    orphanStagingTable(staging.getId());
     schemaOperations.deleteSchema(CATALOG_NAME + "." + ROOTED_SCHEMA_NAME, Optional.of(true));
 
     delete(locationName, Optional.of(false));
@@ -1509,5 +1510,30 @@ public abstract class BaseExternalLocationCRUDTest extends BaseCRUDTest {
                 .getId(),
         "Failed to create test cleanup task",
         /* readOnly= */ false);
+  }
+
+  /** Renaming an external location to its current name is not a conflict, as for tables. */
+  @Test
+  public void testRenameExternalLocationToItsCurrentName() throws ApiException {
+    ExternalLocationInfo created = create(EXTERNAL_LOCATION_NAME, testUrl());
+
+    ExternalLocationInfo updated =
+        externalLocationOperations.updateExternalLocation(
+            EXTERNAL_LOCATION_NAME,
+            new UpdateExternalLocation()
+                .newName(EXTERNAL_LOCATION_NAME)
+                .comment(TestUtils.COMMENT));
+    assertThat(updated.getId()).isEqualTo(created.getId());
+    assertThat(updated.getName()).isEqualTo(EXTERNAL_LOCATION_NAME);
+    assertThat(updated.getComment()).isEqualTo(TestUtils.COMMENT);
+
+    // The new name is validated even when it equals the name in the request path.
+    assertApiException(
+        () ->
+            externalLocationOperations.updateExternalLocation(
+                "bad name", new UpdateExternalLocation().newName("bad name")),
+        ErrorCode.INVALID_ARGUMENT,
+        "Invalid name 'bad name': a name can contain only ASCII letters, digits, underscores (_),"
+            + " hyphens (-) and at signs (@)");
   }
 }
