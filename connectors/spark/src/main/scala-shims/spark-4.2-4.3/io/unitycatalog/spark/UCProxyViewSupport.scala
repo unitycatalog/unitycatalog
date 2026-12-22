@@ -181,11 +181,14 @@ trait UCProxyViewSupport extends RelationCatalog { self: UCProxy =>
     // none to derive, and a plain view's may name a dropped source table.
     // The same query text under another schema names other tables, so compare the lineage sent
     // (Spark's, or derived from the query text) with the stored one. Null means it could not be
-    // derived, and then the stored lineage stays. So does none: a view created without lineage
-    // has nothing to compare with.
+    // derived, and then the stored lineage stays. So does none while the view's catalog and
+    // schema stay the same: a view created without lineage has nothing to compare with. Under
+    // another catalog or schema, though, the same text can read UC tables where it read none (for
+    // example tables of Spark's session catalog before), so the derived lineage is sent then.
     val definitionChanged = ct.getViewDefinition != existing.getViewDefinition
     val storedDependencies = dependencyNames(existing.getViewDependencies)
-    val dependenciesChanged = ct.getViewDependencies != null && storedDependencies.nonEmpty &&
+    val dependenciesChanged = ct.getViewDependencies != null &&
+      (storedDependencies.nonEmpty || creationContextChanged(existing, ct)) &&
       dependencyNames(ct.getViewDependencies) != storedDependencies
     if (definitionChanged || dependenciesChanged) {
       update.viewDefinition(ct.getViewDefinition).viewDependencies(ct.getViewDependencies)
@@ -247,7 +250,11 @@ trait UCProxyViewSupport extends RelationCatalog { self: UCProxy =>
       case Some(deps) => Some(toUcDependencyList(deps))
       case None =>
         UCViewDependencies
-          .derive(view.queryText(), view.currentCatalog(), view.currentNamespace().toSeq)
+          .derive(
+            view.queryText(),
+            view.currentCatalog(),
+            view.currentNamespace().toSeq,
+            self.serverUri)
           .map(ucDependencyListFromNames)
     }
     ucDeps.foreach(ct.setViewDependencies)
@@ -382,6 +389,21 @@ trait UCProxyViewSupport extends RelationCatalog { self: UCProxy =>
       // Function dependencies are not emitted yet; drop.
     }
     new UCDependencyList().dependencies(ucDeps)
+  }
+
+  /**
+   * Whether the view's catalog and schema (Spark's current ones when it was created) differ from
+   * the stored ones. A view stored without them, by an older connector, counts as unchanged.
+   */
+  private def creationContextChanged(existing: UCTableInfo, ct: CreateTable): Boolean = {
+    def context(properties: util.Map[String, String]): Option[Seq[String]] =
+      Option(properties)
+        .flatMap(UCViewProperties.extractCreationContext)
+        .map { case (catalog, namespace) => catalog +: namespace.toSeq }
+    (context(existing.getProperties), context(ct.getProperties)) match {
+      case (Some(stored), Some(sent)) => stored != sent
+      case _ => false
+    }
   }
 
   /** The table names a UC dependency list names, ignoring order. */

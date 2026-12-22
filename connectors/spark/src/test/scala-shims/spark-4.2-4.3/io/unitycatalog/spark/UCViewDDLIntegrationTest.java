@@ -237,6 +237,45 @@ public class UCViewDDLIntegrationTest extends AbstractViewReadIntegrationTest {
   }
 
   /**
+   * A view over a table of Spark's session catalog has no UC lineage. Replaced with the same text
+   * under a UC schema, it reads the UC table of that name, and its lineage follows.
+   */
+  @Test
+  public void testReplaceViewOverSessionTableUnderUCSchemaRecordsDependencies() {
+    final String table = "ctx_src";
+    final String ucTable = CATALOG_NAME + "." + SCHEMA_NAME + "." + table;
+    final String sessionTable = SPARK_CATALOG + ".default." + table;
+    // spark_catalog is not passed, so it is Spark's session catalog (with Delta) and not UC.
+    session = createSparkSessionWithCatalogs(CATALOG_NAME);
+    sql("CREATE TABLE %s (id INT) USING delta", ucTable);
+    sql("INSERT INTO %s VALUES (7)", ucTable);
+    sql(
+        "CREATE TABLE %s (id INT) USING parquet LOCATION '%s'",
+        sessionTable, testDirectoryRoot.resolve("ctx_session_src").toUri());
+    try {
+      sql("INSERT INTO %s VALUES (1)", sessionTable);
+      String query = "SELECT id FROM " + table;
+      sql("USE %s.default", SPARK_CATALOG);
+      sql("CREATE VIEW %s AS %s", VIEW_FULL_NAME, query);
+      assertThat(sql("SELECT id FROM %s", VIEW_FULL_NAME))
+          .extracting(row -> row.getInt(0))
+          .containsExactly(1);
+
+      sql("USE %s.%s", CATALOG_NAME, SCHEMA_NAME);
+      sql("CREATE OR REPLACE VIEW %s AS %s", VIEW_FULL_NAME, query);
+
+      assertThat(getServerTable(VIEW_FULL_NAME).getViewDependencies().getDependencies())
+          .extracting(dependency -> dependency.getTable().getTableFullName())
+          .containsExactly(ucTable);
+      assertThat(sql("SELECT id FROM %s", VIEW_FULL_NAME))
+          .extracting(row -> row.getInt(0))
+          .containsExactly(7);
+    } finally {
+      sql("DROP TABLE IF EXISTS %s", sessionTable);
+    }
+  }
+
+  /**
    * A REST client may set a column comment only in {@code ColumnInfo.comment}, not in {@code
    * type_json}; a property-only change keeps it.
    */

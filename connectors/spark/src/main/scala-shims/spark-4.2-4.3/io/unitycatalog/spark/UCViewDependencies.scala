@@ -1,5 +1,6 @@
 package io.unitycatalog.spark
 
+import java.net.URI
 import java.util.Locale
 
 import scala.util.control.NonFatal
@@ -8,7 +9,7 @@ import org.apache.spark.internal.Logging
 import org.apache.spark.sql.SparkSession
 import org.apache.spark.sql.catalyst.analysis.UnresolvedRelation
 import org.apache.spark.sql.catalyst.plans.logical.{LogicalPlan, UnresolvedWith}
-import org.apache.spark.sql.connector.catalog.Identifier
+import org.apache.spark.sql.connector.catalog.{CatalogPlugin, Identifier}
 
 /**
  * Derives the base-table dependency list of a view from its query text, for plain views.
@@ -18,6 +19,9 @@ import org.apache.spark.sql.connector.catalog.Identifier
  * Best-effort -- derivation failure yields `None` (not an empty list), so the caller can leave the
  * server's `view_dependencies` unset (null) rather than persisting a wrong "no dependencies" list;
  * a successful derivation with no base tables (e.g. `SELECT 1`) yields `Some(Seq.empty)`.
+ *
+ * Only tables of UC catalogs on the view's own server are listed, since the server rejects a view
+ * with a dependency it cannot find; see [[collectTableDependencies]].
  */
 private[spark] object UCViewDependencies extends Logging {
 
@@ -29,7 +33,8 @@ private[spark] object UCViewDependencies extends Logging {
   def derive(
       queryText: String,
       currentCatalog: String,
-      currentNamespace: Seq[String]): Option[Seq[String]] = {
+      currentNamespace: Seq[String],
+      serverUri: URI): Option[Seq[String]] = {
     try {
       val spark = SparkSession.active
       val parsed = spark.sessionState.sqlParser.parsePlan(queryText)
@@ -40,7 +45,7 @@ private[spark] object UCViewDependencies extends Logging {
           currentCatalog,
           currentNamespace,
           spark.sessionState.conf.caseSensitiveAnalysis,
-          name => catalogManager.catalog(name).isInstanceOf[UCSingleCatalog]))
+          name => isUCCatalogOnServer(catalogManager.catalog, name, serverUri)))
     } catch {
       case NonFatal(e) =>
         logWarning(
@@ -52,9 +57,36 @@ private[spark] object UCViewDependencies extends Logging {
   }
 
   /**
+   * Whether `name` is a UC catalog that talks to `serverUri`. Spark's session catalog, a UC catalog
+   * of another server, and a name Spark cannot load as a catalog are not, so only that name is left
+   * out of the dependencies, not the whole list.
+   */
+  private[spark] def isUCCatalogOnServer(
+      loadCatalog: String => CatalogPlugin,
+      name: String,
+      serverUri: URI): Boolean = {
+    try {
+      loadCatalog(name) match {
+        case uc: UCSingleCatalog => sameServer(uc.serverUri, serverUri)
+        case _ => false
+      }
+    } catch {
+      case NonFatal(e) =>
+        logDebug(s"Catalog $name of a view dependency cannot be loaded; leaving it out", e)
+        false
+    }
+  }
+
+  private def sameServer(a: URI, b: URI): Boolean = {
+    def key(uri: URI): String = uri.normalize().toString.stripSuffix("/")
+    a != null && b != null && key(a) == key(b)
+  }
+
+  /**
    * Returns the UC tables `parsed` reads. The server rejects a view with a dependency it cannot
-   * find, so relations that are not UC tables are left out: files read by path, and tables of a
-   * catalog that `isUCCatalog` says is not a UC one, such as Spark's session catalog.
+   * find, so relations that are not UC tables are left out: files read by a path (a name with a
+   * `/`), and tables of a catalog that `isUCCatalog` says is not a UC catalog of the view's server,
+   * such as Spark's session catalog.
    */
   def collectTableDependencies(
       parsed: LogicalPlan,
@@ -72,6 +104,7 @@ private[spark] object UCViewDependencies extends Logging {
           if (UCSingleCatalog.isAddressableTableName(ident) && isUCCatalog(qualified.head)) {
             Some(qualified.mkString("."))
           } else {
+            logDebug(s"Leaving non-UC relation ${qualified.mkString(".")} out of view dependencies")
             None
           }
         } else {

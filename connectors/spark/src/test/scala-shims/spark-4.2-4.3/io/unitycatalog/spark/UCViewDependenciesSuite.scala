@@ -65,6 +65,27 @@ class UCViewDependenciesSuite {
       deps("SELECT * FROM a JOIN spark_catalog.default.b"))
 
   @Test
+  def keepsTablesOfAnotherUCCatalog(): Unit =
+    assertEquals(Seq("main.default.a", "other.s.b"), deps("SELECT * FROM a JOIN other.s.b"))
+
+  @Test
+  def viewOverOnlyNonUCSourcesHasNoDependencies(): Unit =
+    assertEquals(
+      Seq.empty,
+      deps("SELECT * FROM spark_catalog.default.b JOIN parquet.`/tmp/dir` USING (id)"))
+
+  @Test
+  def dropsUnqualifiedNamesUnderANonUCCurrentCatalog(): Unit =
+    assertEquals(
+      Seq.empty,
+      UCViewDependencies.collectTableDependencies(
+        CatalystSqlParser.parsePlan("SELECT * FROM b"),
+        "spark_catalog",
+        Seq("default"),
+        caseSensitive = false,
+        isUCCatalog = Set("main")))
+
+  @Test
   def doesNotLeakCteAliasAsDependency(): Unit =
     assertEquals(Seq("main.default.t"), deps("WITH c AS (SELECT * FROM t) SELECT * FROM c"))
 
