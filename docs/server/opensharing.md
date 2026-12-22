@@ -103,8 +103,11 @@ protocol, served under:
 A shared Iceberg table is also served by an Iceberg REST catalog at `/api/1.0/opensharing/iceberg`,
 the `icebergEndpoint` of the profile file, where each share is a warehouse and its schemas are
 namespaces. It takes the same bearer token, and returns the table's current metadata as Unity
-Catalog's own Iceberg REST catalog has it. A Delta table with UniForm metadata is shared as a Delta
-table.
+Catalog's own Iceberg REST catalog has it. A client that loads the table with
+`X-Iceberg-Access-Delegation: vended-credentials` also gets read-only credentials for the table's
+location, and `loadCredentials` gives it new ones before they expire, wherever Unity Catalog vends
+temporary credentials (see [Storage credentials](#storage-credentials)). A Delta table with UniForm
+metadata is shared as a Delta table.
 
 These routes sit outside Unity Catalog's authentication and authorization, on the same port:
 OpenSharing authenticates recipients by their own tokens, and Unity Catalog's tokens are not

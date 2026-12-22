@@ -273,7 +273,30 @@ public class UnityCatalogCatalogConnectorTest {
     assertThat(properties.metadataLocation()).isEqualTo(ORDERS_METADATA);
     assertThat(TableMetadataParser.fromJson(properties.metadata()).uuid())
         .isEqualTo(written.uuid());
+    // Credentials come only when asked for.
     assertThat(properties.readCredentials()).isEmpty();
+    verify(vendor, never()).vendCredential(any(), any(), any());
+  }
+
+  @Test
+  public void icebergTableComesWithReadCredentialsWhenAskedFor() {
+    icebergOrders(TABLE_ID);
+    vend(awsCredentialsValidFor(EXPIRATION));
+    TableProperties properties =
+        (TableProperties)
+            connector
+                .resolveAsset(ORDERS, ResolveOptions.WITH_READ_CREDENTIALS, auth())
+                .additionalProperties();
+    assertThat(properties.readCredentials())
+        .singleElement()
+        .satisfies(
+            credentials -> {
+              assertThat(credentials.provider()).isEqualTo(CloudProvider.AWS);
+              assertThat(credentials.prefix()).isEqualTo(ORDERS_LOCATION);
+            });
+    verify(vendor)
+        .vendCredential(
+            NormalizedURL.from(ORDERS_LOCATION), CredentialContext.READ_ONLY, CredentialUse.CLIENT);
   }
 
   @Test
@@ -342,6 +365,27 @@ public class UnityCatalogCatalogConnectorTest {
           .isEqualTo(io.opensharing.catalog.DataSourceFormat.ICEBERG);
       assertThat(properties.metadata()).as(metadataLocation).isNull();
     }
+  }
+
+  /** Without the metadata, missing or unreadable, loading the table fails, so nothing is vended. */
+  @Test
+  public void icebergTableWithoutMetadataGetsNoCredentials() {
+    icebergOrders(TABLE_ID);
+    for (String metadataLocation :
+        Arrays.asList(ORDERS_LOCATION + "/metadata/missing.metadata.json", null)) {
+      when(tables.getIcebergTableState("main", "sales", "orders"))
+          .thenReturn(
+              new IcebergTableState(
+                  TABLE_ID, DataSourceFormat.ICEBERG, metadataLocation, ORDERS_LOCATION));
+      TableProperties properties =
+          (TableProperties)
+              connector
+                  .resolveAsset(ORDERS, ResolveOptions.WITH_READ_CREDENTIALS, auth())
+                  .additionalProperties();
+      assertThat(properties.metadata()).as(metadataLocation).isNull();
+      assertThat(properties.readCredentials()).as(metadataLocation).isEmpty();
+    }
+    verify(vendor, never()).vendCredential(any(), any(), any());
   }
 
   /** A Delta table with UniForm metadata is shared as Delta: its Iceberg metadata isn't read. */
