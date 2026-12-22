@@ -65,14 +65,16 @@ public class FunctionRepository {
     ValidationUtils.validateSqlObjectName(createFunctionRequest.getFunctionInfo().getName());
     CreateFunction createFunction = createFunctionRequest.getFunctionInfo();
     // Nothing stores function dependencies yet, so refuse them rather than drop them.
+    // TODO(#2664): store function dependencies, then remove this guard.
     List<Dependency> dependencies =
         Optional.ofNullable(createFunction.getRoutineDependencies())
             .map(DependencyList::getDependencies)
             .orElse(List.of());
     ValidationUtils.checkArgument(
         dependencies.isEmpty(),
-        "Function routine_dependencies are not supported yet, but the request has %s.",
-        dependencies.size());
+        "Function routine_dependencies are not supported yet, but the request lists %s %s.",
+        dependencies.size(),
+        dependencies.size() == 1 ? "dependency" : "dependencies");
     Map<String, String> properties = parseProperties(createFunction.getProperties());
     String callerId = IdentityUtils.findPrincipalEmailAddress();
     Long createTime = System.currentTimeMillis();
