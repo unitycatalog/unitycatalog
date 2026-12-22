@@ -880,7 +880,7 @@ export interface paths {
 export type webhooks = Record<string, never>;
 export interface components {
   schemas: {
-    /** @description A map of key-value properties attached to the securable. */
+    /** @description A map of key-value properties attached to the securable. A key has at most 255 characters, counting an emoji or another character outside the Basic Multilingual Plane as two, and no key or value can contain the NUL character (U+0000). */
     SecurablePropertiesMap: {
       [key: string]: string;
     };
@@ -1295,10 +1295,7 @@ export interface components {
       new_name?: string;
       /** @description User-provided free-form text description. */
       comment?: string;
-      /** @description A map of key-value properties attached to the securable. */
-      properties?: {
-        [key: string]: string;
-      };
+      properties?: components['schemas']['SecurablePropertiesMap'];
       /** @description The array of __ColumnInfo__ definitions of the table's columns. */
       columns?: components['schemas']['ColumnInfo'][];
       /** @description Definition text for the view. */
@@ -1804,7 +1801,7 @@ export interface components {
       role_arn: components['schemas']['AwsIamRoleArn'];
       /** @description The Amazon Resource Name (ARN) of the AWS IAM used by the Unity Catalog Server. This is the identity that is going to assume the AWS IAM role. */
       unity_catalog_iam_arn?: string;
-      /** @description The external ID used in role assumption to prevent confused deputy problem. */
+      /** @description The external ID used in role assumption to prevent confused deputy problem. The server generates it when the credential is created and when an update sets a different role_arn. An update that repeats the stored role_arn keeps it. */
       external_id?: string;
     };
     /**
@@ -1860,13 +1857,17 @@ export interface components {
      */
     S3CompatibleStsEndpoint: string;
     /**
-     * @description The ARN of the role to assume, for example `arn:aws:iam:::role/uc-tables`;
-     *     storage that ignores the role, such as MinIO, still needs an ARN-shaped value. Unity
-     *     Catalog sends it unchanged as AssumeRole's `RoleArn`; a value that does not start with
-     *     `arn:` fails with `INVALID_ARGUMENT`. When set, the key pair signs AssumeRole on the
-     *     storage's STS, and Unity Catalog vends the resulting short-lived credentials scoped to the
-     *     requested path and privilege. AssumeRole is signed with the region the server detects for
-     *     the requested path's bucket.
+     * @description The ARN of the role to assume, for example `arn:aws:iam:::role/uc-tables`, or a Pure
+     *     Resource Name (`prn:`) for storage such as Everpure FlashBlade, for example
+     *     `prn::iam:array-id/local:obj-account-id/1:role/uc-tables`; storage that ignores the role,
+     *     such as MinIO, still needs an `arn:` value. Unity Catalog sends it unchanged as
+     *     AssumeRole's `RoleArn`; a value that is neither an `arn:` nor a `prn:` of the form
+     *     `prn:<partition>:<service>:<array>:<account>:<resource>` (with non-empty service and
+     *     resource, and without `*`, `?`, or `$` in partition, array, or account) fails with
+     *     `INVALID_ARGUMENT`. When set, the key pair signs AssumeRole on the storage's STS, and Unity
+     *     Catalog vends the resulting short-lived credentials scoped to the requested path and
+     *     privilege, using matching `prn:` S3 resources in the session policy for a `prn:` role.
+     *     AssumeRole is signed with the region the server detects for the requested path's bucket.
      */
     S3CompatibleRoleArn: string;
     /**

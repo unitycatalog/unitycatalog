@@ -15,10 +15,13 @@ import io.unitycatalog.server.exception.BaseException;
 import io.unitycatalog.server.exception.ErrorCode;
 import io.unitycatalog.server.service.delta.DeltaConsts.TableFeature;
 import io.unitycatalog.server.service.delta.DeltaConsts.TableProperties;
+import java.util.Arrays;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 /**
  * Unit tests for {@link DeltaPropertyMapper}. This class is shared by create, update, and commit
@@ -59,6 +62,24 @@ public class DeltaPropertyMapperTest {
         .containsEntry(featureKey(TableFeature.DELETION_VECTORS.specName()), "supported")
         .containsEntry(featureKey(TableFeature.V2_CHECKPOINT.specName()), "supported")
         .containsEntry(featureKey(TableFeature.IN_COMMIT_TIMESTAMP.specName()), "supported");
+  }
+
+  @ParameterizedTest
+  @ValueSource(strings = {"reader-features", "writer-features"})
+  public void deriveFromProtocolRejectsNullFeatureNames(String field) {
+    DeltaProtocol protocol = new DeltaProtocol().minReaderVersion(3).minWriterVersion(7);
+    List<String> features = Arrays.asList("deletionVectors", null);
+    if (field.equals("reader-features")) {
+      protocol.readerFeatures(features);
+    } else {
+      protocol.writerFeatures(features);
+    }
+
+    assertThatThrownBy(() -> DeltaPropertyMapper.deriveFromProtocol(new HashMap<>(), protocol))
+        .isInstanceOf(BaseException.class)
+        .hasMessage("protocol.%s must not contain null.", field)
+        .extracting("errorCode")
+        .isEqualTo(ErrorCode.INVALID_ARGUMENT);
   }
 
   @Test

@@ -27,6 +27,7 @@ import io.delta.kernel.types.StructType;
 import io.delta.kernel.utils.CloseableIterable;
 import io.delta.kernel.utils.CloseableIterator;
 import io.delta.kernel.utils.DataFileStatus;
+import io.unitycatalog.cli.utils.CliException;
 import io.unitycatalog.client.model.AwsCredentials;
 import io.unitycatalog.client.model.ColumnInfo;
 import io.unitycatalog.client.model.ColumnTypeName;
@@ -37,6 +38,7 @@ import io.unitycatalog.client.model.TemporaryCredentials;
 import java.io.IOException;
 import java.net.URI;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.Arrays;
 import java.util.List;
@@ -48,6 +50,57 @@ import org.junit.jupiter.api.io.TempDir;
 
 public class DeltaKernelUtilsTest {
   private static final String COMPAT_TABLE = "s3://bucket/t";
+
+  @Test
+  public void testMalformedLocalUri() {
+    String location = "file:/sales%";
+    assertThatThrownBy(() -> DeltaKernelUtils.decodeLocalFileUri(location))
+        .isInstanceOf(CliException.class)
+        .hasMessageContaining(location);
+  }
+
+  @Test
+  public void testEncodedDirectoryWithoutALogDirectory(@TempDir Path root) throws IOException {
+    Path decoded = root.resolve("sales data");
+    String location = decoded.toUri().toString();
+    // A file, not a directory, named _delta_log in the encoded directory is not a log.
+    Files.createFile(Files.createDirectories(root.resolve("sales%20data")).resolve("_delta_log"));
+    DeltaKernelUtils.checkNoLogAtEncodedLocation(location);
+
+    // A table with its own log is not checked against the encoded directory.
+    Files.write(
+        Files.createDirectories(decoded.resolve("_delta_log")).resolve("00000000000000000000.json"),
+        new byte[] {1});
+    DeltaKernelUtils.checkNoLogAtEncodedLocation(location);
+  }
+
+  @Test
+  public void testCheckpointAtEncodedLocation(@TempDir Path root) throws IOException {
+    Path decoded = root.resolve("sales data");
+    String location = decoded.toUri().toString();
+    Path encodedLog = Files.createDirectories(root.resolve("sales%20data/_delta_log"));
+    Files.createFile(encodedLog.resolve("_last_checkpoint"));
+    DeltaKernelUtils.checkNoLogAtEncodedLocation(location);
+
+    Files.write(
+        encodedLog.resolve("00000000000000000010.checkpoint.0000000001.0000000002.parquet"),
+        new byte[] {1});
+    assertThatThrownBy(() -> DeltaKernelUtils.checkNoLogAtEncodedLocation(location))
+        .isInstanceOf(CliException.class)
+        .hasMessageContaining("has no Delta log");
+
+    // Delta Kernel ignores an empty checkpoint, so it is not a log at the decoded location.
+    Path decodedLog = Files.createDirectories(decoded.resolve("_delta_log"));
+    Files.createFile(
+        decodedLog.resolve(
+            "00000000000000000010.checkpoint.80a083e8-7026-4e79-81be-64bd76c43a11.json"));
+    assertThatThrownBy(() -> DeltaKernelUtils.checkNoLogAtEncodedLocation(location))
+        .isInstanceOf(CliException.class)
+        .hasMessageContaining("has no Delta log");
+
+    Files.write(decodedLog.resolve("00000000000000000010.checkpoint.parquet"), new byte[] {1});
+    DeltaKernelUtils.checkNoLogAtEncodedLocation(location);
+  }
 
   @Test
   public void testS3CompatibleConfigurationUsesTheVendedEndpoint() {
@@ -211,8 +264,8 @@ public class DeltaKernelUtilsTest {
   }
 
   @Test
-  public void testReadDeltaTableShowsNullNestedValues(@TempDir Path tempDir) throws IOException {
-    String tablePath = tempDir.resolve("nested").toUri().toString();
+  public void testReadDeltaTableShowsNullValues(@TempDir Path tempDir) throws IOException {
+    String tablePath = tempDir.resolve("nulls").toUri().toString();
     Engine engine = DeltaKernelUtils.getEngine(URI.create(tablePath), null);
     ArrayType arrayType = new ArrayType(StringType.STRING, true);
     MapType mapType = new MapType(StringType.STRING, IntegerType.INTEGER, true);
@@ -220,17 +273,21 @@ public class DeltaKernelUtilsTest {
     StructType schema =
         new StructType()
             .add("id", IntegerType.INTEGER)
+            .add("num", IntegerType.INTEGER)
             .add("arr", arrayType)
             .add("m", mapType)
-            .add("s", structType);
-    // Row 1 holds a value in each nested column, row 2 a null.
+            .add("s", structType)
+            .add("val", IntegerType.INTEGER);
+    // Row 1 holds a value in each nullable column, row 2 a null.
     Optional<boolean[]> secondIsNull = Optional.of(new boolean[] {false, true});
     ColumnVector[] vectors = {
       intVector(1, 2),
+      new DefaultIntVector(IntegerType.INTEGER, 2, secondIsNull, new int[] {10, 0}),
       new DefaultArrayVector(2, arrayType, secondIsNull, new int[] {0, 1, 1}, stringVector("a")),
       new DefaultMapVector(
           2, mapType, secondIsNull, new int[] {0, 1, 1}, stringVector("k"), intVector(3)),
-      new DefaultStructVector(2, structType, secondIsNull, new ColumnVector[] {intVector(4, 0)})
+      new DefaultStructVector(2, structType, secondIsNull, new ColumnVector[] {intVector(4, 0)}),
+      new DefaultIntVector(IntegerType.INTEGER, 2, secondIsNull, new int[] {5, 0})
     };
     writeTable(engine, tablePath, new DefaultColumnarBatch(2, schema, vectors));
 
@@ -238,8 +295,10 @@ public class DeltaKernelUtilsTest {
         DeltaKernelUtils.readDeltaTable(
             new TableInfo().storageLocation(tablePath), null, 100, null, null);
     assertThat(rendered)
-        .containsPattern("1\\s*\\W\\s*\\[\"a\"]\\s*\\W\\s*\\{\"k\" -> 3}\\s*\\W\\s*\\{\"x\": 4}");
-    assertThat(rendered).containsPattern("2\\s*\\W\\s*null\\s*\\W\\s*null\\s*\\W\\s*null\\s*\\W");
+        .containsPattern(
+            "1\\s*\\W\\s*10\\s*\\W\\s*\\[\"a\"]\\s*\\W\\s*\\{\"k\" -> 3}\\s*\\W\\s*\\{\"x\":"
+                + " 4}\\s*\\W\\s*5\\s*\\W");
+    assertThat(rendered).containsPattern("2\\s*\\W(\\s*null\\s*\\W){5}");
   }
 
   private static ColumnVector intVector(int... values) {
