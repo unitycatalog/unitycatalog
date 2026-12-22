@@ -2069,6 +2069,10 @@ export interface components {
     DeltaMetadata: {
       /** @description The table comment. */
       description?: string;
+      /**
+       * @description The new schema of the table. When set, its columns replace all columns of the table.
+       *     Omit it to leave the columns unchanged.
+       */
       schema?: components['schemas']['ColumnInfos'];
       properties?: components['schemas']['DeltaCommitMetadataProperties'];
     };
@@ -2078,8 +2082,8 @@ export interface components {
     };
     /** @description The schema of the table. */
     ColumnInfos: {
-      /** @description The array of column descriptions. */
-      columns?: components['schemas']['ColumnInfo'][];
+      /** @description The array of column descriptions. Must contain at least one column. */
+      columns: components['schemas']['ColumnInfo'][];
     };
     /** @description Represents a Delta commit version. */
     DeltaCommitInfo: {
