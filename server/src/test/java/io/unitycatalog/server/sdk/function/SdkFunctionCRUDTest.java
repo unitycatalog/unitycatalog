@@ -419,6 +419,50 @@ public class SdkFunctionCRUDTest extends BaseFunctionCRUDTest {
   }
 
   @Test
+  public void listFetchesParametersByPage() throws ApiException {
+    createCommonResources();
+    for (String name : List.of("fn_a", "fn_b", "fn_c")) {
+      createFunction(
+          function(name)
+              .inputParams(parameters("in_" + name))
+              .returnParams(parameters("out_" + name)));
+    }
+    FunctionsApi api = new FunctionsApi(TestUtils.createApiClient(serverConfig));
+    var stats = hibernateConfigurator.getSessionFactory().getStatistics();
+    boolean enabled = stats.isStatisticsEnabled();
+    stats.setStatisticsEnabled(true);
+    try {
+      long before = stats.getCollectionFetchCount();
+      List<FunctionInfo> functions =
+          api.listFunctions(CATALOG_NAME, SCHEMA_NAME, 3, null, false).getFunctions();
+      // One fetch each for input and return parameters, regardless of the number of functions.
+      assertThat(stats.getCollectionFetchCount() - before).isEqualTo(2);
+      assertThat(functions).hasSize(3);
+      for (FunctionInfo f : functions) {
+        assertThat(f.getInputParams().getParameters())
+            .extracting(FunctionParameterInfo::getName)
+            .containsExactly("in_" + f.getName());
+        assertThat(f.getReturnParams().getParameters())
+            .extracting(FunctionParameterInfo::getName)
+            .containsExactly("out_" + f.getName());
+      }
+    } finally {
+      stats.setStatisticsEnabled(enabled);
+    }
+  }
+
+  private static FunctionParameterInfos parameters(String name) {
+    return new FunctionParameterInfos()
+        .parameters(
+            List.of(
+                new FunctionParameterInfo()
+                    .name(name)
+                    .typeName(ColumnTypeName.INT)
+                    .typeText("int")
+                    .position(0)));
+  }
+
+  @Test
   public void testListPagesKeepEachFunctionsProperties() throws ApiException {
     createCommonResources();
     Map<String, String> expected = new HashMap<>();

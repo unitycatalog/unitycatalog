@@ -16,6 +16,7 @@ import lombok.Getter;
 import lombok.NoArgsConstructor;
 import lombok.Setter;
 import lombok.experimental.SuperBuilder;
+import org.hibernate.annotations.BatchSize;
 import org.hibernate.annotations.DynamicUpdate;
 import org.hibernate.annotations.SQLRestriction;
 
@@ -86,12 +87,15 @@ public class FunctionInfoDAO extends IdentifiableDAO {
   @Column(name = "specific_name")
   private String specificName;
 
+  // listFunctions reads both parameter collections for every function on a page.
   @OneToMany(mappedBy = "function", cascade = CascadeType.ALL, orphanRemoval = true)
+  @BatchSize(size = 100)
   @SQLRestriction("input_or_return = 0")
   @OrderBy("position")
   private List<FunctionParameterInfoDAO> inputParams;
 
   @OneToMany(mappedBy = "function", cascade = CascadeType.ALL, orphanRemoval = true)
+  @BatchSize(size = 100)
   @SQLRestriction("input_or_return = 1")
   @OrderBy("position")
   private List<FunctionParameterInfoDAO> returnParams;
