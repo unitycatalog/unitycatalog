@@ -749,6 +749,13 @@ When your agent requests a tool to be executed, a request will be made with the 
 to successfully execute the function. This remote code execution helps to ensure that callables with excessive computational complexity will not
 impact the functionality of your agent or impact the VM that it is running within.
 
+For a scalar function, `FunctionExecutionResult.value` holds the result as text, or `None` for `NULL`, as in the SQL warehouse execution:
+
+- `ARRAY`, `MAP`, `STRUCT` and `VARIANT` values, and `BOOLEAN` and number values, are JSON text, for example `{"name": "Ann", "age": 3}` for a `STRUCT`, `[1, 2]` for an `ARRAY` and `true` for a `BOOLEAN`.
+- Other values are plain text, not JSON: a `STRING` as it is, ISO 8601 text for `DATE` and `TIMESTAMP`, base64 text for `BINARY`, the text of a `DECIMAL` value, such as `12.50`, and `INTERVAL '...' DAY TO SECOND` text for a day-time `INTERVAL`. Inside an `ARRAY`, `MAP` or `STRUCT`, these values are JSON strings.
+- A `VARIANT` value keeps Spark's JSON text, also inside another value, so decimals such as `1.10` keep their digits. NaN and infinite floats inside an `ARRAY`, `MAP` or `STRUCT` are the strings `"NaN"`, `"Infinity"` and `"-Infinity"`, so the text is strict JSON, and a `STRUCT` map key becomes its JSON text, since a JSON object key must be a string.
+- A value of a type that has no JSON form, such as a `TIME` value, is returned as its text, and inside another value as a JSON string of that text.
+
 #### Local Mode
 
 ```python
