@@ -1225,7 +1225,7 @@ public class SdkDeltaCommitsCRUDTest extends BaseTableCRUDTestEnv {
       })
   public void testCommitWithSchemaWithoutColumnsIsRejected(String metadata) throws Exception {
     TableInfo before = tableOperations.getTable(TestUtils.TABLE_FULL_NAME);
-    assertFalse(before.getColumns().isEmpty());
+    assertThat(before.getColumns().isEmpty()).isFalse();
     ObjectMapper mapper = JsonUtils.getInstance();
     ObjectNode commit =
         mapper.valueToTree(
