@@ -411,4 +411,21 @@ public abstract class BaseCatalogCRUDTest extends BaseCRUDTest {
     }
     return id;
   }
+
+  /** Renaming a catalog to its current name changes nothing, as for tables. */
+  @Test
+  public void testRenameCatalogToItsCurrentName() throws ApiException {
+    catalogOperations.createCatalog(new CreateCatalog().name(CATALOG_NAME).comment(COMMENT));
+    CatalogInfo before = catalogOperations.getCatalog(CATALOG_NAME);
+
+    assertThat(
+            catalogOperations.updateCatalog(
+                CATALOG_NAME, new UpdateCatalog().newName(CATALOG_NAME)))
+        .isEqualTo(before);
+    CatalogInfo updated =
+        catalogOperations.updateCatalog(
+            CATALOG_NAME, new UpdateCatalog().newName(CATALOG_NAME).comment(CATALOG_NEW_COMMENT));
+    assertThat(updated.getName()).isEqualTo(CATALOG_NAME);
+    assertThat(updated.getComment()).isEqualTo(CATALOG_NEW_COMMENT);
+  }
 }

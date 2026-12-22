@@ -3,6 +3,8 @@ package io.unitycatalog.server.sdk.tables;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatExceptionOfType;
 
+import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.databind.node.ObjectNode;
 import io.unitycatalog.client.ApiException;
 import io.unitycatalog.client.api.RegisteredModelsApi;
 import io.unitycatalog.client.api.TablesApi;
@@ -196,6 +198,35 @@ public class SdkTableCRUDTest extends BaseTableCRUDTest {
                     .isEqualTo(ErrorCode.INVALID_ARGUMENT.getHttpStatus().code()))
         .withMessageContaining("must include a non-empty path prefix")
         .withMessageContaining("s3://bucket/");
+  }
+
+  /** Properties the database cannot store are a 400, and create no table. */
+  @Test
+  public void testCreateTableRejectsUnstorableProperties() throws Exception {
+    ObjectMapper mapper = TestUtils.createApiClient(serverConfig).getObjectMapper();
+    ObjectNode create =
+        mapper.valueToTree(
+            new CreateTable()
+                .name(TestUtils.TABLE_NAME)
+                .catalogName(TestUtils.CATALOG_NAME)
+                .schemaName(TestUtils.SCHEMA_NAME)
+                .columns(columns)
+                .tableType(TableType.EXTERNAL)
+                .dataSourceFormat(DataSourceFormat.DELTA)
+                .storageLocation("s3://bucket/unstorable_properties"));
+    for (TestUtils.UnstorableProperties unstorable : TestUtils.UNSTORABLE_PROPERTIES) {
+      create.set("properties", mapper.readTree(unstorable.json()));
+      TestUtils.assertHttpApiException(
+          TestUtils.sendRaw(
+              serverConfig,
+              "POST",
+              "/api/2.1/unity-catalog/tables",
+              Optional.of(mapper.writeValueAsString(create))),
+          ErrorCode.INVALID_ARGUMENT,
+          unstorable.message());
+      assertThatExceptionOfType(ApiException.class)
+          .isThrownBy(() -> tableOperations.getTable(TestUtils.TABLE_FULL_NAME));
+    }
   }
 
   @Test
@@ -852,7 +883,7 @@ public class SdkTableCRUDTest extends BaseTableCRUDTest {
     TestUtils.assertApiException(
         () -> localTablesApi.updateTable(deltaName, new UpdateTable().newName("bad.name")),
         ErrorCode.INVALID_ARGUMENT,
-        "Name cannot contain a period");
+        "Invalid name 'bad.name': a name can contain only");
     TestUtils.assertApiException(
         () -> localTablesApi.updateTable(prefix + "missing", new UpdateTable().newName("x")),
         ErrorCode.TABLE_NOT_FOUND,

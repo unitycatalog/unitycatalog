@@ -171,8 +171,8 @@ public final class TestDatabase implements AutoCloseable {
   /**
    * Whether some connection to this database is blocked waiting for a row lock that another
    * connection holds. Tests poll this to know a racing operation has reached its lock, instead of
-   * sleeping. On MySQL, {@code innodb_trx} covers the whole server, not only this database, so this
-   * holds only while server tests run one at a time.
+   * sleeping. On MySQL, {@code performance_schema.data_lock_waits} covers the whole server, not
+   * only this database, so this holds only while server tests run one at a time.
    */
   public boolean hasLockWaiter() {
     String query =
@@ -182,8 +182,9 @@ public final class TestDatabase implements AutoCloseable {
           case POSTGRES_18 ->
               "SELECT COUNT(*) FROM pg_stat_activity"
                   + " WHERE datname = current_database() AND wait_event_type = 'Lock'";
-          case MYSQL_8 ->
-              "SELECT COUNT(*) FROM information_schema.innodb_trx WHERE trx_state = 'LOCK WAIT'";
+          // Not information_schema.innodb_trx: it is cached for up to 100 ms, so a poll right
+          // after a release can still report the previous wait.
+          case MYSQL_8 -> "SELECT COUNT(*) FROM performance_schema.data_lock_waits";
         };
     try (Connection connection = DriverManager.getConnection(url, user, password);
         Statement statement = connection.createStatement();
@@ -246,7 +247,7 @@ public final class TestDatabase implements AutoCloseable {
           }
           fail("The operation did not wait for the held write's lock");
         }
-        // Poll gently: on MySQL, reading innodb_trx every few milliseconds stalls the very
+        // Poll gently: on MySQL, reading the lock tables every few milliseconds stalls the very
         // statement being waited for.
         Thread.sleep(100);
       }
