@@ -37,15 +37,13 @@ private[spark] object UCViewDependencies extends Logging {
       serverUri: URI): Option[Seq[String]] = {
     try {
       val spark = SparkSession.active
-      val parsed = spark.sessionState.sqlParser.parsePlan(queryText)
-      val catalogManager = spark.sessionState.catalogManager
-      Some(
-        collectTableDependencies(
-          parsed,
-          currentCatalog,
-          currentNamespace,
-          spark.sessionState.conf.caseSensitiveAnalysis,
-          name => isUCCatalogOnServer(catalogManager.catalog, name, serverUri)))
+      deriveFromPlan(
+        spark.sessionState.sqlParser.parsePlan(queryText),
+        currentCatalog,
+        currentNamespace,
+        spark.sessionState.conf.caseSensitiveAnalysis,
+        spark.sessionState.catalogManager.catalog,
+        serverUri)
     } catch {
       case NonFatal(e) =>
         logWarning(
@@ -57,28 +55,67 @@ private[spark] object UCViewDependencies extends Logging {
   }
 
   /**
-   * Whether `name` is a UC catalog that talks to `serverUri`. Spark's session catalog, a UC catalog
-   * of another server, and a name Spark cannot load as a catalog are not, so only that name is left
-   * out of the dependencies, not the whole list.
+   * [[derive]] for a parsed query, loading catalogs with `loadCatalog`. `None` when a catalog the
+   * query names cannot be loaded, since its tables may be dependencies on this server.
+   */
+  private[spark] def deriveFromPlan(
+      parsed: LogicalPlan,
+      currentCatalog: String,
+      currentNamespace: Seq[String],
+      caseSensitive: Boolean,
+      loadCatalog: String => CatalogPlugin,
+      serverUri: URI): Option[Seq[String]] =
+    try {
+      Some(
+        collectTableDependencies(
+          parsed,
+          currentCatalog,
+          currentNamespace,
+          caseSensitive,
+          name => isUCCatalogOnServer(loadCatalog, name, serverUri)))
+    } catch {
+      case NonFatal(e) =>
+        logWarning(
+          "A catalog named in the view's query cannot be loaded, so its dependencies are unknown; " +
+            "leaving them unset (null) so the stored lineage stays",
+          e)
+        None
+    }
+
+  /**
+   * Whether `name` is a UC catalog that talks to `serverUri`. Spark's session catalog and a UC
+   * catalog of another server are not, so only that name is left out of the dependencies, not the
+   * whole list. A name Spark cannot load as a catalog throws: it may be a UC catalog of this server
+   * that the session does not configure, so its tables cannot be ruled out, and [[derive]] then
+   * reports the lineage as unknown (`None`) so the stored lineage stays.
    */
   private[spark] def isUCCatalogOnServer(
       loadCatalog: String => CatalogPlugin,
       name: String,
-      serverUri: URI): Boolean = {
-    try {
-      loadCatalog(name) match {
-        case uc: UCSingleCatalog => sameServer(uc.serverUri, serverUri)
-        case _ => false
-      }
-    } catch {
-      case NonFatal(e) =>
-        logDebug(s"Catalog $name of a view dependency cannot be loaded; leaving it out", e)
-        false
+      serverUri: URI): Boolean =
+    loadCatalog(name) match {
+      case uc: UCSingleCatalog => sameServer(uc.serverUri, serverUri)
+      case _ => false
     }
-  }
 
-  private def sameServer(a: URI, b: URI): Boolean = {
-    def key(uri: URI): String = uri.normalize().toString.stripSuffix("/")
+  /**
+   * Whether two URIs address the same server: scheme and host compare without case, an omitted
+   * port equals the scheme's default one (80 for http, 443 for https), and paths compare after
+   * normalizing, ignoring a trailing `/`.
+   */
+  private[spark] def sameServer(a: URI, b: URI): Boolean = {
+    def key(uri: URI): (String, String, Int, String) = {
+      val n = uri.normalize()
+      val scheme = Option(n.getScheme).map(_.toLowerCase(Locale.ROOT)).getOrElse("")
+      val port = n.getPort match {
+        case -1 if scheme == "http" => 80
+        case -1 if scheme == "https" => 443
+        case p => p
+      }
+      val host = Option(n.getHost).map(_.toLowerCase(Locale.ROOT)).getOrElse("")
+      val path = Option(n.getRawPath).getOrElse("").stripSuffix("/")
+      (scheme, host, port, path)
+    }
     a != null && b != null && key(a) == key(b)
   }
 
