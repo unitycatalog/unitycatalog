@@ -113,43 +113,6 @@ class TableRepositoryTest {
   }
 
   /**
-   * A create without a table_type, or an external or managed table without a storage_location, is
-   * an INVALID_ARGUMENT rather than an INTERNAL error, and creates no table.
-   */
-  @Test
-  void createTableRequiresTypeAndLocation() {
-    String location = tempDir.resolve("t").toUri().toString();
-    assertCreateTableRejected(null, location, "table_type is required.");
-    assertCreateTableRejected(
-        TableType.EXTERNAL, null, "storage_location is required for table_type EXTERNAL.");
-    assertCreateTableRejected(
-        TableType.MANAGED, null, "storage_location is required for table_type MANAGED.");
-  }
-
-  private void assertCreateTableRejected(
-      TableType tableType, String storageLocation, String message) {
-    TableRepository tables = repositories.getTableRepository();
-    CreateTable request =
-        new CreateTable()
-            .catalogName("c")
-            .schemaName("s")
-            .name("t")
-            .tableType(tableType)
-            .dataSourceFormat(DataSourceFormat.DELTA)
-            .storageLocation(storageLocation)
-            .columns(COLUMNS);
-    assertThatThrownBy(() -> tables.createTable(request))
-        .isInstanceOf(BaseException.class)
-        .hasMessage(message)
-        .extracting(e -> ((BaseException) e).getErrorCode())
-        .isEqualTo(ErrorCode.INVALID_ARGUMENT);
-    assertThatThrownBy(() -> tables.getTable("c.s.t"))
-        .isInstanceOf(BaseException.class)
-        .extracting(e -> ((BaseException) e).getErrorCode())
-        .isEqualTo(ErrorCode.TABLE_NOT_FOUND);
-  }
-
-  /**
    * A staging table ID resolves to its catalog and schema while it is uncommitted and while the
    * table created from it exists, but not once that table is dropped.
    */

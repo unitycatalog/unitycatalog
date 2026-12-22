@@ -1136,11 +1136,10 @@ public class TableRepository {
     ValidationUtils.validateSqlObjectName(createTable.getName());
     TableType tableType =
         ValidationUtils.checkNotNull(createTable.getTableType(), "table_type is required.");
-    // An external table is read at its location, and a managed one is created at its staging
-    // table's location, so neither can be created without one.
+    // The external and managed branches below both read the location.
+    boolean needsLocation = tableType == TableType.EXTERNAL || tableType == TableType.MANAGED;
     ValidationUtils.checkArgument(
-        createTable.getStorageLocation() != null
-            || (tableType != TableType.EXTERNAL && tableType != TableType.MANAGED),
+        !needsLocation || createTable.getStorageLocation() != null,
         "storage_location is required for table_type %s.",
         tableType);
     String callerId = IdentityUtils.findPrincipalEmailAddress();

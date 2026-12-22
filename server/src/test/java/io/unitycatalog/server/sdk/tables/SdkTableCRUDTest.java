@@ -337,7 +337,19 @@ public class SdkTableCRUDTest extends BaseTableCRUDTest {
   }
 
   @Test
-  public void testCreateTableRejectsColumnMissingRequiredField() throws Exception {
+  public void testCreateTableRejectsMissingRequiredField() throws Exception {
+    List<ColumnInfo> columns = List.of(validColumn("id", 0));
+    assertCreateTableRejected(
+        createTableRequest("missing_table_type", columns).tableType(null),
+        "table_type is required.");
+    assertCreateTableRejected(
+        createTableRequest("external_missing_location", columns).storageLocation(null),
+        "storage_location is required for table_type EXTERNAL.");
+    assertCreateTableRejected(
+        createTableRequest("managed_missing_location", columns)
+            .tableType(TableType.MANAGED)
+            .storageLocation(null),
+        "storage_location is required for table_type MANAGED.");
     assertCreateTableRejectsColumns(
         "missing_type_text",
         List.of(validColumn("id", 0).typeText(null)),
@@ -393,16 +405,18 @@ public class SdkTableCRUDTest extends BaseTableCRUDTest {
 
   private void assertCreateTableRejectsColumns(
       String tableName, List<ColumnInfo> columns, String expectedMessage) throws Exception {
-    CreateTable createTableRequest = createTableRequest(tableName, columns);
+    assertCreateTableRejected(createTableRequest(tableName, columns), expectedMessage);
+  }
+
+  private void assertCreateTableRejected(CreateTable request, String expectedMessage)
+      throws Exception {
     TestUtils.assertApiException(
-        () -> localTablesApi.createTable(createTableRequest),
-        ErrorCode.INVALID_ARGUMENT,
-        expectedMessage);
+        () -> localTablesApi.createTable(request), ErrorCode.INVALID_ARGUMENT, expectedMessage);
     assertThat(
             tableOperations.listTables(
                 TestUtils.CATALOG_NAME, TestUtils.SCHEMA_NAME, Optional.empty()))
         .extracting(TableInfo::getName)
-        .doesNotContain(tableName);
+        .doesNotContain(request.getName());
   }
 
   @Test
