@@ -90,7 +90,7 @@ class TableRepositoryTest {
             .name("source")
             .tableType(TableType.EXTERNAL)
             .dataSourceFormat(DataSourceFormat.DELTA)
-            .storageLocation(tempDir.toUri().toString())
+            .storageLocation(tempDir.resolve("source").toUri().toString())
             .columns(COLUMNS));
     tables.createTable(
         new CreateTable()

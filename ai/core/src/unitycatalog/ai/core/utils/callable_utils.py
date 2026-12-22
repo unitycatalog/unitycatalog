@@ -676,34 +676,16 @@ def validate_type_hint(hint: Any) -> str:
 
 def generate_type_hint_error_message(param_name: str, param_hint: Any, exception: Exception) -> str:
     """
-    Generate an informative error message for unsupported parameter types, especially for Lists, Tuples, and Dicts.
+    Generate the error message for a parameter whose type hint cannot be converted to a SQL type.
 
     Args:
         param_name: The name of the parameter with the type hint issue.
         param_hint: The unsupported type hint.
-        exception: The original exception raised.
+        exception: The original exception raised, which names the cause.
 
     Returns:
-        str: A detailed error message guiding the user on how to resolve the issue.
+        str: The error message.
     """
-
-    if hasattr(param_hint, "__origin__"):
-        origin = param_hint.__origin__
-        if origin == list:
-            return (
-                f"Error in parameter '{param_name}': List type requires a specific element type. "
-                f"Please define the internal type for the list, e.g., List[int]. Original error: {exception}"
-            )
-        elif origin == tuple:
-            return (
-                f"Error in parameter '{param_name}': Tuple type requires a single element type. "
-                f"Please define the element type for the tuple, e.g., Tuple[int, ...]. Original error: {exception}"
-            )
-        elif origin == dict:
-            return (
-                f"Error in parameter '{param_name}': Dict type requires both key and value types. "
-                f"Please define the internal types for the dict, e.g., Dict[str, int]. Original error: {exception}"
-            )
     return (
         f"Error in parameter '{param_name}': type {param_hint} is not supported. "
         f"Original error: {exception}"
