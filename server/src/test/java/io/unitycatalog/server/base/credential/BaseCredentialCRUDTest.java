@@ -185,14 +185,16 @@ public abstract class BaseCredentialCRUDTest extends BaseCRUDTest {
         .isEqualTo(new S3CompatibleAccessKeyResponse().accessKeyId("key-id-1"));
     assertThat(created.getAwsIamRole()).isNull();
     assertThat(credentialOperations.getCredential(CREDENTIAL_NAME)).isEqualTo(created);
+    CredentialInfo other =
+        credentialOperations.createCredential(request(keyPair()).name(NEW_CREDENTIAL_NAME));
     // A rejected update keeps the stored credential. Both types are refused before the new name is
-    // looked up, so the name clash does not decide the error.
+    // looked up, so the clash with the other credential's name does not decide the error.
     assertApiException(
         () ->
             credentialOperations.updateCredential(
                 CREDENTIAL_NAME,
                 new UpdateCredentialRequest()
-                    .newName(CREDENTIAL_NAME)
+                    .newName(NEW_CREDENTIAL_NAME)
                     .s3CompatibleAccessKey(keyPair())
                     .awsIamRole(new AwsIamRoleRequest().roleArn(DUMMY_ROLE_ARN))),
         ErrorCode.INVALID_ARGUMENT,
@@ -206,6 +208,8 @@ public abstract class BaseCredentialCRUDTest extends BaseCRUDTest {
         ErrorCode.INVALID_ARGUMENT,
         "s3_compatible_access_key.secret_access_key is required.");
     assertThat(credentialOperations.getCredential(CREDENTIAL_NAME)).isEqualTo(created);
+    assertThat(credentialOperations.getCredential(NEW_CREDENTIAL_NAME)).isEqualTo(other);
+    credentialOperations.deleteCredential(NEW_CREDENTIAL_NAME, Optional.empty());
 
     // An update replaces the whole s3_compatible_access_key, or switches a credential that no
     // external location uses to another type. sts_endpoint is returned as set, with its scheme
@@ -484,5 +488,14 @@ public abstract class BaseCredentialCRUDTest extends BaseCRUDTest {
     assertThat(updated.getId()).isEqualTo(created.getId());
     assertThat(updated.getName()).isEqualTo(CREDENTIAL_NAME);
     assertThat(updated.getComment()).isEqualTo(COMMENT2);
+
+    // The new name is validated even when it equals the name in the request path.
+    assertApiException(
+        () ->
+            credentialOperations.updateCredential(
+                "bad name", new UpdateCredentialRequest().newName("bad name")),
+        ErrorCode.INVALID_ARGUMENT,
+        "Invalid name 'bad name': a name can contain only ASCII letters, digits, underscores (_),"
+            + " hyphens (-) and at signs (@)");
   }
 }
