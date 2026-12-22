@@ -712,6 +712,10 @@ class UCSingleCatalog
         properties,
         "CREATE OR REPLACE TABLE")
     }.getOrElse {
+      if (!hasDeltaProvider(properties)) {
+        // Reject before the legacy path can create a staging table.
+        throw new ApiException("Unity Catalog does not support non-Delta managed table.")
+      }
       // Creating a new table -- route through the same gate as `createTable` so a fresh
       // CREATE OR REPLACE picks up the UC Delta API path when it's available.
       managedDeltaCreatePropsForDelegate(ident, properties)

@@ -41,6 +41,7 @@ import org.apache.spark.sql.connector.catalog.TableCatalog;
 import org.apache.spark.sql.connector.catalog.TableChange;
 import org.apache.spark.sql.connector.catalog.TableWritePrivilege;
 import org.apache.spark.sql.connector.expressions.Transform;
+import org.apache.spark.sql.internal.SQLConf;
 import org.apache.spark.sql.types.DataTypes;
 import org.apache.spark.sql.types.StructType;
 import org.apache.spark.sql.util.CaseInsensitiveStringMap;
@@ -460,6 +461,29 @@ public class UCSingleCatalogStagingTableTest {
     verify(mockDelegate, never()).stageCreateOrReplace(eq(IDENT), eq(SCHEMA), any(), any());
   }
 
+  @ParameterizedTest(name = "deltaApiReady={0}, explicitProvider={1}")
+  @CsvSource({"true, true", "true, false", "false, true", "false, false"})
+  public void testStageCreateOrReplaceMissingNonDeltaTableIsRejected(
+      boolean deltaApiReady, boolean explicitProvider) throws Exception {
+    setDeltaApiReady(deltaApiReady);
+    TablesApi mockTablesApi = mock(TablesApi.class);
+    mockMissingTableLookup(mockTablesApi);
+    Map<String, String> props =
+        explicitProvider ? Map.of(TableCatalog.PROP_PROVIDER, "parquet") : Map.of();
+    String originalDefault = SQLConf.get().getConf(SQLConf.DEFAULT_DATA_SOURCE_NAME());
+    SQLConf.get().setConf(SQLConf.DEFAULT_DATA_SOURCE_NAME(), "parquet");
+    try {
+      assertThatThrownBy(() -> catalog.stageCreateOrReplace(IDENT, SCHEMA, PARTITIONS, props))
+          .isInstanceOf(ApiException.class)
+          .hasMessage("Unity Catalog does not support non-Delta managed table.");
+    } finally {
+      SQLConf.get().setConf(SQLConf.DEFAULT_DATA_SOURCE_NAME(), originalDefault);
+    }
+
+    verify(mockTablesApi, never()).createStagingTable(any(CreateStagingTable.class));
+    verify(mockDelegate, never()).stageCreateOrReplace(eq(IDENT), eq(SCHEMA), any(), any());
+  }
+
   /**
    * The {@code stageCreate} path (used by SQL {@code CREATE TABLE ... USING delta} and CTAS) must
    * apply the same auto-default behavior as {@code createTable} / {@code stageCreateOrReplace}.
@@ -843,8 +867,11 @@ public class UCSingleCatalogStagingTableTest {
             UCTableProperties.DELTA_CATALOG_MANAGED_VALUE);
   }
 
-  @Test
-  public void testStageCreateOrReplaceExistingManagedTableRejectsProviderChange() throws Exception {
+  @ParameterizedTest(name = "deltaApiReady={0}")
+  @ValueSource(booleans = {false, true})
+  public void testStageCreateOrReplaceExistingManagedTableRejectsProviderChange(
+      boolean deltaApiReady) throws Exception {
+    setDeltaApiReady(deltaApiReady);
     mockExistingManagedReplace(true);
 
     assertThatThrownBy(
@@ -968,6 +995,29 @@ public class UCSingleCatalogStagingTableTest {
         .isInstanceOf(UnsupportedOperationException.class)
         .hasMessageContaining("only supported for catalog-managed UC Delta tables");
 
+    verify(mockDelegate, never()).stageCreateOrReplace(eq(IDENT), eq(SCHEMA), any(), any());
+  }
+
+  @ParameterizedTest(name = "deltaApiReady={0}")
+  @ValueSource(booleans = {false, true})
+  public void testStageCreateOrReplaceExistingExternalParquetTableIsRejected(boolean deltaApiReady)
+      throws Exception {
+    setDeltaApiReady(deltaApiReady);
+    TableInfo externalParquet =
+        new TableInfo()
+            .tableType(TableType.EXTERNAL)
+            .dataSourceFormat(DataSourceFormat.PARQUET)
+            .storageLocation(EXTERNAL_LOCATION);
+    TablesApi mockTablesApi = mockExistingTableLookup(externalParquet);
+
+    assertThatThrownBy(
+            () ->
+                catalog.stageCreateOrReplace(
+                    IDENT, SCHEMA, PARTITIONS, Map.of(TableCatalog.PROP_PROVIDER, "parquet")))
+        .isInstanceOf(UnsupportedOperationException.class)
+        .hasMessageContaining("only supported for catalog-managed UC Delta tables");
+
+    verify(mockTablesApi, never()).createStagingTable(any(CreateStagingTable.class));
     verify(mockDelegate, never()).stageCreateOrReplace(eq(IDENT), eq(SCHEMA), any(), any());
   }
 

@@ -16,6 +16,7 @@ import io.unitycatalog.client.model.ColumnTypeName;
 import io.unitycatalog.client.model.DataSourceFormat;
 import io.unitycatalog.client.model.TableInfo;
 import io.unitycatalog.client.model.TableType;
+import io.unitycatalog.spark.utils.OptionsUtil;
 import java.util.List;
 import java.util.Map;
 import java.util.stream.Collectors;
@@ -29,6 +30,7 @@ import org.junit.jupiter.api.Assumptions;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.condition.EnabledIf;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.MethodSource;
 
 /**
@@ -205,6 +207,42 @@ public abstract class DeltaManagedTableReadWriteTest extends BaseTableReadWriteT
     try {
       assertThatThrownBy(() -> sql("CREATE TABLE %s(name STRING)", fullTableName))
           .hasMessageContaining("not support non-Delta managed table");
+    } finally {
+      session.conf().set("spark.sql.sources.default", originalDefault);
+    }
+  }
+
+  @ParameterizedTest(name = "deltaRestApiEnabled={0}, explicitUsingParquet={1}")
+  @CsvSource({"true, true", "true, false", "false, true", "false, false"})
+  public void testCreateOrReplaceMissingNonDeltaTableRejected(
+      boolean deltaRestApiEnabled, boolean explicitUsingParquet) {
+    session = createSparkSessionWithCatalogs(SPARK_CATALOG, CATALOG_NAME);
+    session
+        .conf()
+        .set(
+            "spark.sql.catalog." + CATALOG_NAME + "." + OptionsUtil.DELTA_API_ENABLED,
+            String.valueOf(deltaRestApiEnabled));
+    ensureSparkCatalogSchemaExists();
+    String fullTableName =
+        CATALOG_NAME
+            + "."
+            + SCHEMA_NAME
+            + "."
+            + DELTA_TABLE
+            + "_cor_missing_pq_"
+            + deltaRestApiEnabled
+            + "_"
+            + explicitUsingParquet;
+    String originalDefault = session.conf().get("spark.sql.sources.default", "parquet");
+    session.conf().set("spark.sql.sources.default", "parquet");
+    try {
+      String usingClause = explicitUsingParquet ? " USING PARQUET" : "";
+      assertThatThrownBy(
+              () -> sql("CREATE OR REPLACE TABLE %s (id INT)%s", fullTableName, usingClause))
+          .isInstanceOf(ApiException.class)
+          .hasMessage("Unity Catalog does not support non-Delta managed table.");
+      assertThatThrownBy(() -> tableOperations.getTable(fullTableName))
+          .isInstanceOf(ApiException.class);
     } finally {
       session.conf().set("spark.sql.sources.default", originalDefault);
     }
@@ -418,6 +456,13 @@ public abstract class DeltaManagedTableReadWriteTest extends BaseTableReadWriteT
 
     assertThatThrownBy(
             () -> sql("REPLACE TABLE %s USING PARQUET AS SELECT 2 AS i, 'new' AS s", fullTableName))
+        .hasMessageContaining("requires USING DELTA")
+        .hasMessageContaining("Cannot change table format from DELTA to PARQUET");
+    assertThatThrownBy(
+            () ->
+                sql(
+                    "CREATE OR REPLACE TABLE %s USING PARQUET AS SELECT 2 AS i, 'new' AS s",
+                    fullTableName))
         .hasMessageContaining("requires USING DELTA")
         .hasMessageContaining("Cannot change table format from DELTA to PARQUET");
 

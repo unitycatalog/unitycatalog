@@ -255,4 +255,22 @@ public class ParquetExternalTableReadWriteTest extends ExternalTableReadWriteTes
         .containsExactly(
             RowFactory.create(1, 42), RowFactory.create(2, null), RowFactory.create(3, 42));
   }
+
+  @Test
+  public void testCreateOrReplaceExistingExternalParquetTableIsRejected() throws ApiException {
+    session = createSparkSessionWithCatalogs(CATALOG_NAME);
+    TableSetupOptions options =
+        new TableSetupOptions().setCatalogName(CATALOG_NAME).setTableName(TEST_TABLE);
+    String fullTableName = options.fullTableName();
+    sql(options.createExternalTableSql(getLocation(options)));
+    sql("INSERT INTO %s VALUES (1, 'a')", fullTableName);
+
+    assertThatThrownBy(
+            () -> sql("CREATE OR REPLACE TABLE %s (i INT, s STRING) USING PARQUET", fullTableName))
+        .isInstanceOf(UnsupportedOperationException.class)
+        .hasMessageContaining("only supported for catalog-managed UC Delta tables");
+
+    assertThat(sql("SELECT i, s FROM %s", fullTableName))
+        .containsExactly(RowFactory.create(1, "a"));
+  }
 }
