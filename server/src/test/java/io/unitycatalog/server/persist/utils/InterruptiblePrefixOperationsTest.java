@@ -24,12 +24,20 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CancellationException;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.stream.IntStream;
 import org.apache.iceberg.aws.s3.S3FileIO;
 import org.apache.iceberg.gcp.gcs.GCSFileIO;
 import org.apache.iceberg.io.BulkDeletionFailureException;
 import org.apache.iceberg.io.DelegateFileIO;
 import org.apache.iceberg.io.FileInfo;
+import org.apache.logging.log4j.Level;
+import org.apache.logging.log4j.LogManager;
+import org.apache.logging.log4j.core.LogEvent;
+import org.apache.logging.log4j.core.Logger;
+import org.apache.logging.log4j.core.appender.AbstractAppender;
+import org.apache.logging.log4j.core.config.Configurator;
+import org.apache.logging.log4j.core.config.Property;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -37,6 +45,7 @@ import org.junit.jupiter.params.provider.ValueSource;
 import software.amazon.awssdk.services.s3.S3Client;
 import software.amazon.awssdk.services.s3.model.DeleteObjectsRequest;
 import software.amazon.awssdk.services.s3.model.DeleteObjectsResponse;
+import software.amazon.awssdk.services.s3.model.S3Error;
 
 class InterruptiblePrefixOperationsTest {
   private static final String PREFIX = "s3://bucket/tables/id/";
@@ -163,6 +172,61 @@ class InterruptiblePrefixOperationsTest {
           .isInstanceOf(BulkDeletionFailureException.class);
     }
     verify(s3FileIO, never()).deleteFiles(any());
+  }
+
+  @Test
+  void s3DeletionLogsTheFirstTenErrorsBeforeFailing() {
+    S3Client s3 = mock(S3Client.class, CALLS_REAL_METHODS);
+    S3FileIO s3FileIO = mock(S3FileIO.class);
+    when(s3FileIO.client(PREFIX)).thenReturn(s3);
+    when(s3FileIO.listPrefix(PREFIX))
+        .thenReturn(
+            IntStream.range(0, 11).mapToObj(index -> new FileInfo(PREFIX + index, 1, 1)).toList());
+    List<S3Error> errors =
+        IntStream.range(0, 11)
+            .mapToObj(
+                index ->
+                    S3Error.builder()
+                        .key("tables/id/" + index)
+                        .code(index == 0 ? "SlowDown" : "AccessDenied")
+                        .message("message " + index)
+                        .build())
+            .toList();
+    doReturn(DeleteObjectsResponse.builder().errors(errors).build())
+        .when(s3)
+        .deleteObjects(any(DeleteObjectsRequest.class));
+    List<LogEvent> events = new CopyOnWriteArrayList<>();
+    AbstractAppender appender =
+        new AbstractAppender("capture", null, null, true, Property.EMPTY_ARRAY) {
+          @Override
+          public void append(LogEvent event) {
+            events.add(event.toImmutable());
+          }
+        };
+    appender.start();
+    Logger logger = (Logger) LogManager.getLogger(InterruptiblePrefixOperations.class);
+    Level previousLevel = logger.getLevel();
+    Configurator.setLevel(logger.getName(), Level.WARN);
+    logger.addAppender(appender);
+
+    try (InterruptiblePrefixOperations s3Operations =
+        new InterruptiblePrefixOperations(s3FileIO, PREFIX, deadline)) {
+      assertThatThrownBy(() -> s3Operations.deletePrefix(PREFIX))
+          .isInstanceOf(BulkDeletionFailureException.class);
+    } finally {
+      logger.removeAppender(appender);
+      Configurator.setLevel(logger.getName(), previousLevel);
+      appender.stop();
+    }
+
+    assertThat(events).hasSize(1);
+    assertThat(events.get(0).getLevel()).isEqualTo(Level.WARN);
+    String logged = events.get(0).getMessage().getFormattedMessage();
+    assertThat(logged)
+        .contains("11 of 11")
+        .contains("tables/id/0 (SlowDown: message 0)")
+        .contains("tables/id/9 (AccessDenied: message 9)")
+        .doesNotContain("tables/id/10");
   }
 
   @Test

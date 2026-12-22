@@ -7,6 +7,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.concurrent.CancellationException;
+import java.util.stream.Collectors;
 import org.apache.iceberg.aws.s3.S3FileIO;
 import org.apache.iceberg.io.BulkDeletionFailureException;
 import org.apache.iceberg.io.DelegateFileIO;
@@ -14,12 +15,16 @@ import org.apache.iceberg.io.FileInfo;
 import org.apache.iceberg.io.InputFile;
 import org.apache.iceberg.io.OutputFile;
 import org.apache.iceberg.io.SupportsPrefixOperations;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import software.amazon.awssdk.services.s3.model.DeleteObjectsResponse;
 import software.amazon.awssdk.services.s3.model.ObjectIdentifier;
 
 /** Deletes one bound location in batches with cooperative cancellation checks. */
 public final class InterruptiblePrefixOperations implements SupportsPrefixOperations {
+  private static final Logger LOGGER = LoggerFactory.getLogger(InterruptiblePrefixOperations.class);
   private static final int MAX_BATCH_SIZE = 1000;
+  private static final int MAX_LOGGED_DELETE_ERRORS = 10;
 
   private final DelegateFileIO delegate;
   private final String boundPrefix;
@@ -118,6 +123,17 @@ public final class InterruptiblePrefixOperations implements SupportsPrefixOperat
             .client(boundPrefix)
             .deleteObjects(request -> request.bucket(bucket).delete(d -> d.objects(objects)));
     if (response.hasErrors()) {
+      // The exception carries only the count, so log why S3 refused (for example AccessDenied or
+      // SlowDown) to make a stuck cleanup possible to diagnose.
+      LOGGER.warn(
+          "S3 did not delete {} of {} objects under {}; first errors: {}",
+          response.errors().size(),
+          objects.size(),
+          boundPrefix,
+          response.errors().stream()
+              .limit(MAX_LOGGED_DELETE_ERRORS)
+              .map(error -> error.key() + " (" + error.code() + ": " + error.message() + ")")
+              .collect(Collectors.joining(", ")));
       throw new BulkDeletionFailureException(response.errors().size());
     }
   }
