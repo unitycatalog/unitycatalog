@@ -138,6 +138,10 @@ public class ApiClientBuilder {
    * perform logging. Multiple interceptors can be added and will be executed in the order they were
    * registered.
    *
+   * <p>The built-in {@code User-Agent} (set through {@link #addAppVersion}) and {@code
+   * Authorization} headers are applied after all interceptors and replace any value an interceptor
+   * set for them. Use {@link #addAppVersion} to change the {@code User-Agent}.
+   *
    * <p>Example usage:
    *
    * <pre>{@code
@@ -199,8 +203,9 @@ public class ApiClientBuilder {
     apiClient.setRequestInterceptor(
         builder -> {
           customInterceptor.accept(builder);
-          builder.header("User-Agent", userAgent);
-          builder.header("Authorization", "Bearer " + clientTokenProvider.accessToken());
+          // setHeader replaces any value a custom interceptor added, so each header is sent once.
+          builder.setHeader("User-Agent", userAgent);
+          builder.setHeader("Authorization", "Bearer " + clientTokenProvider.accessToken());
         });
 
     return apiClient;
