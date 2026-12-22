@@ -1,6 +1,7 @@
 import datetime
 import decimal
 import json
+from typing import Dict, List, Optional, Tuple
 
 import pytest
 from pydantic import ValidationError, create_model
@@ -97,3 +98,36 @@ def test_generate_function_info_non_string_map_key_is_rejected(parameters, name)
 )
 def test_generate_function_info_strictness(parameters, name, strict):
     assert param_info_to_pydantic_type(parameters[name], strict=True).strict is strict
+
+
+def func_with_widened_types(
+    values: Tuple[float, ...],
+    maybe_values: List[Optional[float]],
+    counts: Dict[str, Optional[int]],
+    rate: float = 0,
+    factor: Optional[float] = 2,
+) -> List[Optional[float]]:
+    """
+    A function with type hints that Python type checkers accept.
+
+    Args:
+        values: The values.
+        maybe_values: The values, some missing.
+        counts: The counts, some missing.
+        rate: The rate.
+        factor: The factor.
+    """
+    return [rate * factor * v for v in values]
+
+
+def test_generate_function_info_accepts_int_float_defaults_variadic_tuple_and_optional_elements():
+    function_info = generate_function_info(func_with_widened_types)
+
+    assert [(p.name, p.type_text, p.parameter_default) for p in function_info.parameters] == [
+        ("values", "ARRAY<DOUBLE>", None),
+        ("maybe_values", "ARRAY<DOUBLE>", None),
+        ("counts", "MAP<STRING, LONG>", None),
+        ("rate", "DOUBLE", "0"),
+        ("factor", "DOUBLE", "2"),
+    ]
+    assert function_info.full_data_type == "ARRAY<DOUBLE>"
