@@ -40,7 +40,7 @@ import org.apache.spark.sql.connector.catalog.{
   TableSummary,
   View
 }
-import org.apache.spark.sql.types.{DataType, StructType}
+import org.apache.spark.sql.types.{DataType, Metadata, StructField, StructType}
 
 /**
  * Spark-4.2-only mixin providing the relation and view overrides that
@@ -363,26 +363,12 @@ trait UCProxyViewSupport extends RelationCatalog { self: UCProxy =>
     Option(t.getViewDependencies).foreach { ucDeps =>
       builder.withViewDependencies(fromUcDependencyList(ucDeps))
     }
-    val view = builder.build()
-    // Spark 4.2/4.3 view execution converts `view.columns()` via `V1Table.toCatalogTable` straight
-    // into `SessionCatalog.fromCatalogTable` without stripping `CharType`/`VarcharType`, causing
-    // `RowEncoder` to fail on `SELECT`. Replace CHAR/VARCHAR with STRING + metadata on `columns()`
-    // while keeping the raw `View.Builder` schema so `DESCRIBE` and `ALTER VIEW` preserve the
-    // declared CHAR(n)/VARCHAR(n) types.
     if (columns.exists(c => CharVarcharUtils.hasCharVarchar(c.dataType()))) {
-      val safeColumns =
-        toColumns(CharVarcharUtils.replaceCharVarcharWithStringInSchema(view.schema()))
-      new View(builder) {
-        override def columns(): Array[Column] = safeColumns
-      }
+      new CharVarcharView(builder)
     } else {
-      view
+      builder.build()
     }
   }
-
-  /** Converts a schema to V2 columns through `View.Builder`, Spark's public way to do so. */
-  private def toColumns(schema: StructType): Array[Column] =
-    new View.Builder().withSchema(schema).withQueryText("").build().columns()
 
   /**
    * Converts Spark's typed `DependencyList` into the wire-format UC `DependencyList`.
@@ -459,9 +445,12 @@ trait UCProxyViewSupport extends RelationCatalog { self: UCProxy =>
   private def buildColumnInfos(
       view: View,
       convertDataTypeToTypeName: DataType => ColumnTypeName): Seq[ColumnInfo] = {
-    // Read `schema()`, not `columns()`: `toView` turns CHAR/VARCHAR into STRING on `columns()`, and
-    // storing that would lose the declared type when a loaded view is written back.
-    toColumns(view.schema()).toSeq.zipWithIndex.map { case (col, i) =>
+    // Storing the STRING columns of a loaded view would lose its CHAR/VARCHAR types.
+    val columns = view match {
+      case loaded: CharVarcharView => loaded.declaredColumns
+      case _ => view.columns()
+    }
+    columns.toSeq.zipWithIndex.map { case (col, i) =>
       val column = new ColumnInfo()
       column.setName(col.name)
       column.setNullable(col.nullable)
@@ -472,5 +461,35 @@ trait UCProxyViewSupport extends RelationCatalog { self: UCProxy =>
       Option(col.comment).foreach(column.setComment(_))
       column
     }
+  }
+}
+
+/**
+ * A loaded view with CHAR/VARCHAR columns. Spark 4.2/4.3 view execution converts `columns()` via
+ * `V1Table.toCatalogTable` straight into `SessionCatalog.fromCatalogTable` without stripping
+ * `CharType`/`VarcharType`, so `RowEncoder` fails on `SELECT`. `columns()` therefore returns STRING
+ * with the declared type in the metadata, as Spark's session catalog does for its own views.
+ * `schema()` keeps the declared types, which `DESCRIBE` and `ALTER VIEW` read.
+ */
+private[spark] final class CharVarcharView(builder: View.Builder) extends View(builder) {
+
+  private val stringColumns: Array[Column] = declaredColumns.map(toStringColumn)
+
+  /** The columns as Unity Catalog stores them. */
+  def declaredColumns: Array[Column] = super.columns()
+
+  override def columns(): Array[Column] = stringColumns
+
+  private def toStringColumn(column: Column): Column = {
+    val metadata = Option(column.metadataInJSON()).map(Metadata.fromJson).getOrElse(Metadata.empty)
+    val declared = StructField(column.name(), column.dataType(), column.nullable(), metadata)
+    val field =
+      CharVarcharUtils.replaceCharVarcharWithStringInSchema(StructType(Seq(declared))).head
+    Column.create(
+      field.name,
+      field.dataType,
+      field.nullable,
+      column.comment(),
+      field.metadata.json)
   }
 }

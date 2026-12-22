@@ -355,6 +355,8 @@ public class UCViewDDLIntegrationTest extends AbstractViewReadIntegrationTest {
     assertThat(tblRows).hasSize(1);
     assertThat(tblRows.get(0).getString(0)).isEqualTo("hi   ");
     assertThat(tblRows.get(0).getString(1)).isEqualTo("world");
+    // Spark pads the literal to CHAR(5), as it does for the table.
+    assertThat(sql("SELECT v FROM %s WHERE c = 'hi'", tblView)).hasSize(1);
     assertThat(sql("DESCRIBE %s", tblView))
         .anySatisfy(
             r -> {
