@@ -3,6 +3,7 @@ package io.unitycatalog.server.service.sharing;
 import static io.unitycatalog.server.model.SecurableType.CATALOG;
 import static io.unitycatalog.server.model.SecurableType.SCHEMA;
 import static io.unitycatalog.server.model.SecurableType.TABLE;
+import static io.unitycatalog.server.model.SecurableType.VOLUME;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
@@ -19,9 +20,11 @@ import io.opensharing.catalog.Asset;
 import io.opensharing.catalog.AssetType;
 import io.opensharing.catalog.CloudProvider;
 import io.opensharing.catalog.CredentialRequest;
+import io.opensharing.catalog.ResolveOptions;
 import io.opensharing.catalog.ResolvedAsset;
 import io.opensharing.catalog.StorageCredentials;
 import io.opensharing.catalog.StorageOperation;
+import io.opensharing.catalog.TableProperties;
 import io.opensharing.exception.AssetAccessDeniedException;
 import io.opensharing.exception.AssetNotFoundException;
 import io.opensharing.exception.CatalogAuthorizationException;
@@ -40,21 +43,37 @@ import io.unitycatalog.server.model.GcpOauthToken;
 import io.unitycatalog.server.model.S3CompatibleSettings;
 import io.unitycatalog.server.model.TableInfo;
 import io.unitycatalog.server.model.TemporaryCredentials;
+import io.unitycatalog.server.model.VolumeInfo;
 import io.unitycatalog.server.persist.MetastoreRepository;
 import io.unitycatalog.server.persist.Repositories;
 import io.unitycatalog.server.persist.TableRepository;
+import io.unitycatalog.server.persist.TableRepository.IcebergTableState;
 import io.unitycatalog.server.persist.UserRepository;
+import io.unitycatalog.server.persist.VolumeRepository;
 import io.unitycatalog.server.persist.model.Privileges;
+import io.unitycatalog.server.persist.utils.FileOperations;
 import io.unitycatalog.server.service.credential.CredentialContext;
 import io.unitycatalog.server.service.credential.CredentialUse;
 import io.unitycatalog.server.service.credential.StorageCredentialVendor;
 import io.unitycatalog.server.service.credential.aws.S3BucketRegions;
 import io.unitycatalog.server.utils.NormalizedURL;
 import io.unitycatalog.server.utils.ServerProperties;
+import java.io.IOException;
+import java.io.InputStream;
+import java.nio.charset.StandardCharsets;
 import java.time.Instant;
+import java.util.Arrays;
 import java.util.EnumSet;
+import java.util.List;
 import java.util.Map;
 import java.util.UUID;
+import org.apache.iceberg.PartitionSpec;
+import org.apache.iceberg.Schema;
+import org.apache.iceberg.Snapshot;
+import org.apache.iceberg.TableMetadata;
+import org.apache.iceberg.TableMetadataParser;
+import org.apache.iceberg.inmemory.InMemoryFileIO;
+import org.apache.iceberg.types.Types;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.EnumSource;
@@ -72,10 +91,15 @@ public class UnityCatalogCatalogConnectorTest {
   private static final UUID CATALOG_ID = UUID.randomUUID();
   private static final UUID SCHEMA_ID = UUID.randomUUID();
   private static final UUID TABLE_ID = UUID.randomUUID();
+  private static final Asset FILES = new Asset(AssetType.VOLUME, "main.sales.files");
+  private static final String FILES_LOCATION = "s3://bucket/files";
+  private static final UUID VOLUME_ID = UUID.randomUUID();
+  private static final String ORDERS_METADATA = ORDERS_LOCATION + "/metadata/v1.metadata.json";
   private static final Instant EXPIRATION = Instant.ofEpochMilli(1_800_000_000_000L);
 
   private final UserRepository users = mock(UserRepository.class);
   private final TableRepository tables = mock(TableRepository.class);
+  private final VolumeRepository volumes = mock(VolumeRepository.class);
   private final MetastoreRepository metastore = mock(MetastoreRepository.class);
   private final KeyMapper keyMapper = mock(KeyMapper.class);
   private final UnityCatalogAuthorizer authorizer = mock(UnityCatalogAuthorizer.class);
@@ -83,16 +107,21 @@ public class UnityCatalogCatalogConnectorTest {
   private final StorageCredentialVendor vendor = mock(StorageCredentialVendor.class);
   // Mocked because discovery calls S3 HeadBucket, which a unit test must not reach.
   private final S3BucketRegions regions = mock(S3BucketRegions.class);
+  // Mocked to read Iceberg metadata from memory rather than from cloud storage.
+  private final FileOperations fileOperations = mock(FileOperations.class);
   private final UnityCatalogCatalogConnector connector;
 
   public UnityCatalogCatalogConnectorTest() {
     Repositories repositories = mock(Repositories.class);
     when(repositories.getUserRepository()).thenReturn(users);
     when(repositories.getTableRepository()).thenReturn(tables);
+    when(repositories.getVolumeRepository()).thenReturn(volumes);
     when(repositories.getMetastoreRepository()).thenReturn(metastore);
     when(repositories.getKeyMapper()).thenReturn(keyMapper);
     when(repositories.getStorageCredentialVendor()).thenReturn(vendor);
     when(repositories.getS3BucketRegions()).thenReturn(regions);
+    when(repositories.getFileOperations()).thenReturn(fileOperations);
+    when(fileOperations.getFileIO(any())).thenAnswer(invocation -> new InMemoryFileIO());
     ServerProperties properties = mock(ServerProperties.class);
     connector = new UnityCatalogCatalogConnector(repositories, authorizer, properties);
   }
@@ -137,7 +166,7 @@ public class UnityCatalogCatalogConnectorTest {
   @Test
   public void tableTheUserMayReadResolves() {
     ordersTable(/* maySelect= */ true);
-    ResolvedAsset resolved = connector.resolveAsset(ORDERS, auth());
+    ResolvedAsset resolved = connector.resolveAsset(ORDERS, ResolveOptions.DEFAULT, auth());
     assertThat(resolved.fullName()).isEqualTo(ORDERS.fullName());
     assertThat(resolved.catalogAssetId()).isEqualTo(TABLE_ID.toString());
     assertThat(resolved.location().storageLocation()).isEqualTo(ORDERS_LOCATION);
@@ -146,7 +175,7 @@ public class UnityCatalogCatalogConnectorTest {
   @Test
   public void tableTheUserMayNotReadIsDenied() {
     ordersTable(/* maySelect= */ false);
-    assertThatThrownBy(() -> connector.resolveAsset(ORDERS, auth()))
+    assertThatThrownBy(() -> connector.resolveAsset(ORDERS, ResolveOptions.DEFAULT, auth()))
         .isInstanceOf(AssetAccessDeniedException.class);
   }
 
@@ -161,7 +190,7 @@ public class UnityCatalogCatalogConnectorTest {
     when(authorizer.authorizeAny(PRINCIPAL, TABLE, swapped, Privileges.OWNER, Privileges.SELECT))
         .thenReturn(true);
 
-    assertThatThrownBy(() -> connector.resolveAsset(ORDERS, auth()))
+    assertThatThrownBy(() -> connector.resolveAsset(ORDERS, ResolveOptions.DEFAULT, auth()))
         .isInstanceOf(AssetAccessDeniedException.class);
     assertRefused(read(TABLE_ID.toString(), ORDERS_LOCATION), AssetAccessDeniedException.class);
     verify(keyMapper, never()).mapResourceKeys(Map.of(TABLE, ORDERS.fullName()));
@@ -170,7 +199,9 @@ public class UnityCatalogCatalogConnectorTest {
   @Test
   public void malformedTableNameIsBadRequest() {
     assertThatThrownBy(
-            () -> connector.resolveAsset(new Asset(AssetType.TABLE, "sales.orders"), auth()))
+            () ->
+                connector.resolveAsset(
+                    new Asset(AssetType.TABLE, "sales.orders"), ResolveOptions.DEFAULT, auth()))
         .isInstanceOf(IllegalArgumentException.class);
     CredentialRequest malformed =
         new CredentialRequest(
@@ -179,15 +210,20 @@ public class UnityCatalogCatalogConnectorTest {
         .isInstanceOf(IllegalArgumentException.class);
   }
 
-  @Test
-  public void schemaIsNotShareable() {
+  @ParameterizedTest
+  @EnumSource(
+      value = AssetType.class,
+      mode = EnumSource.Mode.EXCLUDE,
+      names = {"TABLE", "VOLUME"})
+  public void onlyTablesAndVolumesAreShareable(AssetType type) {
     assertThatThrownBy(
-            () -> connector.resolveAsset(new Asset(AssetType.SCHEMA, "main.sales"), auth()))
+            () ->
+                connector.resolveAsset(
+                    new Asset(type, "main.sales.x"), ResolveOptions.DEFAULT, auth()))
         .isInstanceOf(UnsupportedAssetTypeException.class);
-    CredentialRequest schema =
-        new CredentialRequest(
-            AssetType.SCHEMA, "main.sales", null, null, StorageOperation.READ, null);
-    assertRefused(schema, UnsupportedAssetTypeException.class);
+    CredentialRequest request =
+        new CredentialRequest(type, "main.sales.x", null, null, StorageOperation.READ, null);
+    assertRefused(request, UnsupportedAssetTypeException.class);
   }
 
   /**
@@ -197,14 +233,14 @@ public class UnityCatalogCatalogConnectorTest {
   public void tablesTheConnectorCannotServeAreRefused() {
     ordersTable(/* maySelect= */ true);
     when(tables.getTable(ORDERS.fullName())).thenReturn(orders(null, Map.of()));
-    assertThatThrownBy(() -> connector.resolveAsset(ORDERS, auth()))
+    assertThatThrownBy(() -> connector.resolveAsset(ORDERS, ResolveOptions.DEFAULT, auth()))
         .isInstanceOf(UnsupportedAssetTypeException.class)
         .hasMessageContaining("no storage location");
     assertRefused(read(TABLE_ID.toString(), null), UnsupportedAssetTypeException.class);
 
     when(tables.getTable(ORDERS.fullName()))
         .thenReturn(orders(ORDERS_LOCATION, Map.of()).dataSourceFormat(DataSourceFormat.PARQUET));
-    assertThatThrownBy(() -> connector.resolveAsset(ORDERS, auth()))
+    assertThatThrownBy(() -> connector.resolveAsset(ORDERS, ResolveOptions.DEFAULT, auth()))
         .isInstanceOf(UnsupportedAssetTypeException.class)
         .hasMessageContaining("unsupported format");
     assertRefused(read(TABLE_ID.toString(), ORDERS_LOCATION), UnsupportedAssetTypeException.class);
@@ -217,7 +253,7 @@ public class UnityCatalogCatalogConnectorTest {
   public void missingTableOrParentIsAssetNotFound(ErrorCode errorCode) {
     when(tables.getTable(ORDERS.fullName())).thenThrow(new BaseException(errorCode, "not found"));
 
-    assertThatThrownBy(() -> connector.resolveAsset(ORDERS, auth()))
+    assertThatThrownBy(() -> connector.resolveAsset(ORDERS, ResolveOptions.DEFAULT, auth()))
         .isExactlyInstanceOf(AssetNotFoundException.class);
     assertThatThrownBy(
             () ->
@@ -227,10 +263,167 @@ public class UnityCatalogCatalogConnectorTest {
   }
 
   @Test
+  public void icebergTableResolvesWithItsCurrentMetadata() {
+    TableMetadata written = icebergOrders(TABLE_ID);
+    TableProperties properties =
+        (TableProperties)
+            connector.resolveAsset(ORDERS, ResolveOptions.DEFAULT, auth()).additionalProperties();
+    assertThat(properties.dataSourceFormat())
+        .isEqualTo(io.opensharing.catalog.DataSourceFormat.ICEBERG);
+    assertThat(properties.metadataLocation()).isEqualTo(ORDERS_METADATA);
+    assertThat(TableMetadataParser.fromJson(properties.metadata()).uuid())
+        .isEqualTo(written.uuid());
+    assertThat(properties.readCredentials()).isEmpty();
+  }
+
+  @Test
+  public void icebergMetadataListsOnlyReferencedSnapshotsWhenAllowed() throws IOException {
+    icebergOrders(TABLE_ID);
+    // Two snapshots, of which only the second is the current one of a branch.
+    String twoSnapshots;
+    try (InputStream resource =
+        getClass().getResourceAsStream("/iceberg.metadata.two-snapshots.json")) {
+      twoSnapshots = new String(resource.readAllBytes(), StandardCharsets.UTF_8);
+    }
+    TableMetadata written =
+        TableMetadata.buildFrom(TableMetadataParser.fromJson(twoSnapshots))
+            .setLocation(ORDERS_LOCATION)
+            .build();
+    TableMetadataParser.overwrite(written, new InMemoryFileIO().newOutputFile(ORDERS_METADATA));
+
+    assertThat(resolvedSnapshotIds(ResolveOptions.DEFAULT)).hasSize(2);
+    assertThat(resolvedSnapshotIds(new ResolveOptions(false, true)))
+        .containsExactly(written.currentSnapshot().snapshotId());
+  }
+
+  private List<Long> resolvedSnapshotIds(ResolveOptions options) {
+    TableProperties properties =
+        (TableProperties) connector.resolveAsset(ORDERS, options, auth()).additionalProperties();
+    return TableMetadataParser.fromJson(properties.metadata()).snapshots().stream()
+        .map(Snapshot::snapshotId)
+        .toList();
+  }
+
+  /** What loadCredentials asks for: the same read-only credentials as for a Delta table. */
+  @Test
+  public void icebergTableCredentialsAreReadOnlyForItsLocation() {
+    icebergOrders(TABLE_ID);
+    vend(awsCredentialsValidFor(EXPIRATION));
+    assertThat(readCredentials(ORDERS_LOCATION).prefix()).isEqualTo(ORDERS_LOCATION);
+    verify(vendor)
+        .vendCredential(
+            NormalizedURL.from(ORDERS_LOCATION), CredentialContext.READ_ONLY, CredentialUse.CLIENT);
+  }
+
+  @Test
+  public void icebergTableReplacedSinceItWasReadIsAssetNotFound() {
+    icebergOrders(UUID.randomUUID());
+    assertThatThrownBy(() -> connector.resolveAsset(ORDERS, ResolveOptions.DEFAULT, auth()))
+        .isExactlyInstanceOf(AssetNotFoundException.class);
+  }
+
+  /**
+   * Unreadable metadata is left out, so that only reading the table fails: OpenSharing refuses
+   * loadTable without it.
+   */
+  @Test
+  public void unreadableIcebergMetadataIsLeftOut() {
+    icebergOrders(TABLE_ID);
+    for (String metadataLocation :
+        Arrays.asList(ORDERS_LOCATION + "/metadata/missing.metadata.json", null)) {
+      when(tables.getIcebergTableState("main", "sales", "orders"))
+          .thenReturn(
+              new IcebergTableState(
+                  TABLE_ID, DataSourceFormat.ICEBERG, metadataLocation, ORDERS_LOCATION));
+      TableProperties properties =
+          (TableProperties)
+              connector.resolveAsset(ORDERS, ResolveOptions.DEFAULT, auth()).additionalProperties();
+      assertThat(properties.dataSourceFormat())
+          .isEqualTo(io.opensharing.catalog.DataSourceFormat.ICEBERG);
+      assertThat(properties.metadata()).as(metadataLocation).isNull();
+    }
+  }
+
+  /** A Delta table with UniForm metadata is shared as Delta: its Iceberg metadata isn't read. */
+  @Test
+  public void uniformTableIsSharedAsDelta() {
+    ordersTable(
+        /* maySelect= */ true,
+        ORDERS_LOCATION,
+        Map.of("delta.universalFormat.enabledFormats", "iceberg"));
+    TableProperties properties =
+        (TableProperties)
+            connector.resolveAsset(ORDERS, ResolveOptions.DEFAULT, auth()).additionalProperties();
+    assertThat(properties.dataSourceFormat())
+        .isEqualTo(io.opensharing.catalog.DataSourceFormat.DELTA);
+    assertThat(properties.metadata()).isNull();
+    verify(tables, never()).getIcebergTableState(any(), any(), any());
+  }
+
+  @Test
+  public void volumeTheUserMayReadResolves() {
+    filesVolume(/* mayRead= */ true);
+    ResolvedAsset resolved = connector.resolveAsset(FILES, ResolveOptions.DEFAULT, auth());
+    assertThat(resolved.type()).isEqualTo(AssetType.VOLUME);
+    assertThat(resolved.fullName()).isEqualTo(FILES.fullName());
+    assertThat(resolved.catalogAssetId()).isEqualTo(VOLUME_ID.toString());
+    assertThat(resolved.location().storageLocation()).isEqualTo(FILES_LOCATION);
+    assertThat(resolved.additionalProperties()).isNull();
+  }
+
+  @Test
+  public void volumeTheUserMayNotReadIsDenied() {
+    filesVolume(/* mayRead= */ false);
+    assertThatThrownBy(() -> connector.resolveAsset(FILES, ResolveOptions.DEFAULT, auth()))
+        .isInstanceOf(AssetAccessDeniedException.class);
+    assertRefused(
+        readVolume(VOLUME_ID.toString(), FILES_LOCATION), AssetAccessDeniedException.class);
+  }
+
+  @ParameterizedTest
+  @EnumSource(
+      value = ErrorCode.class,
+      names = {"NOT_FOUND", "CATALOG_NOT_FOUND", "SCHEMA_NOT_FOUND"})
+  public void missingVolumeOrParentIsAssetNotFound(ErrorCode errorCode) {
+    when(volumes.getVolume(FILES.fullName())).thenThrow(new BaseException(errorCode, "not found"));
+    assertThatThrownBy(() -> connector.resolveAsset(FILES, ResolveOptions.DEFAULT, auth()))
+        .isExactlyInstanceOf(AssetNotFoundException.class);
+    assertRefused(readVolume(VOLUME_ID.toString(), FILES_LOCATION), AssetNotFoundException.class);
+  }
+
+  @Test
+  public void volumeCredentialsAreReadOnlyForItsOwnLocation() {
+    filesVolume(/* mayRead= */ true);
+    vend(awsCredentialsValidFor(EXPIRATION));
+    StorageCredentials vended =
+        connector
+            .getStorageCredentials(readVolume(VOLUME_ID.toString(), FILES_LOCATION), auth())
+            .get(0);
+    assertThat(vended.provider()).isEqualTo(CloudProvider.AWS);
+    assertThat(vended.prefix()).isEqualTo(FILES_LOCATION);
+    verify(vendor)
+        .vendCredential(
+            NormalizedURL.from(FILES_LOCATION), CredentialContext.READ_ONLY, CredentialUse.CLIENT);
+  }
+
+  @Test
+  public void volumeCredentialsForAStaleIdOrAnotherLocationAreRefused() {
+    filesVolume(/* mayRead= */ true);
+    assertRefused(
+        readVolume(UUID.randomUUID().toString(), FILES_LOCATION), AssetNotFoundException.class);
+    assertRefused(
+        readVolume(VOLUME_ID.toString(), "s3://bucket/elsewhere"), CatalogException.class);
+    // A stale id is missing also when the volume that took the name can't be read.
+    filesVolume(/* mayRead= */ false);
+    assertRefused(
+        readVolume(UUID.randomUUID().toString(), FILES_LOCATION), AssetNotFoundException.class);
+  }
+
+  @Test
   public void invalidDataInUnityCatalogIsCatalogFailure() {
     when(tables.getTable(ORDERS.fullName()))
         .thenThrow(new IllegalArgumentException("malformed storage location"));
-    assertThatThrownBy(() -> connector.resolveAsset(ORDERS, auth()))
+    assertThatThrownBy(() -> connector.resolveAsset(ORDERS, ResolveOptions.DEFAULT, auth()))
         .isExactlyInstanceOf(CatalogException.class)
         .hasCauseInstanceOf(IllegalArgumentException.class);
   }
@@ -241,7 +434,7 @@ public class UnityCatalogCatalogConnectorTest {
         /* maySelect= */ true,
         ORDERS_LOCATION,
         Map.of("delta.feature.catalogManaged", "supported"));
-    assertThatThrownBy(() -> connector.resolveAsset(ORDERS, auth()))
+    assertThatThrownBy(() -> connector.resolveAsset(ORDERS, ResolveOptions.DEFAULT, auth()))
         .isInstanceOf(UnsupportedAssetTypeException.class)
         .hasMessageContaining("catalog-managed");
     assertRefused(read(TABLE_ID.toString(), ORDERS_LOCATION), UnsupportedAssetTypeException.class);
@@ -253,7 +446,8 @@ public class UnityCatalogCatalogConnectorTest {
         /* maySelect= */ true,
         ORDERS_LOCATION,
         Map.of("delta.feature.deletionVectors", "supported"));
-    assertThat(connector.resolveAsset(ORDERS, auth()).fullName()).isEqualTo(ORDERS.fullName());
+    assertThat(connector.resolveAsset(ORDERS, ResolveOptions.DEFAULT, auth()).fullName())
+        .isEqualTo(ORDERS.fullName());
   }
 
   @Test
@@ -512,7 +706,13 @@ public class UnityCatalogCatalogConnectorTest {
   @Test
   public void credentialsForAStaleTableIdAreRefused() {
     ordersTable(/* maySelect= */ true);
-    assertRefused(read(UUID.randomUUID().toString(), ORDERS_LOCATION), CatalogException.class);
+    assertRefused(
+        read(UUID.randomUUID().toString(), ORDERS_LOCATION), AssetNotFoundException.class);
+    // Also when the table that took the name is one the connector can't serve.
+    when(tables.getTable(ORDERS.fullName()))
+        .thenReturn(orders(ORDERS_LOCATION, Map.of()).dataSourceFormat(DataSourceFormat.PARQUET));
+    assertRefused(
+        read(UUID.randomUUID().toString(), ORDERS_LOCATION), AssetNotFoundException.class);
   }
 
   @Test
@@ -541,6 +741,63 @@ public class UnityCatalogCatalogConnectorTest {
     assertThatThrownBy(() -> connector.getStorageCredentials(request, auth()))
         .isInstanceOf(failure);
     verify(vendor, never()).vendCredential(any(), any(), any());
+  }
+
+  private static CredentialRequest readVolume(String catalogAssetId, String location) {
+    return new CredentialRequest(
+        AssetType.VOLUME, FILES.fullName(), catalogAssetId, location, StorageOperation.READ, null);
+  }
+
+  /**
+   * Orders as an Iceberg table the user may read, whose current metadata UC records as {@code
+   * ORDERS_METADATA} for the table with id {@code stateId}.
+   */
+  private TableMetadata icebergOrders(UUID stateId) {
+    ordersTable(/* maySelect= */ true);
+    when(tables.getTable(ORDERS.fullName()))
+        .thenReturn(orders(ORDERS_LOCATION, Map.of()).dataSourceFormat(DataSourceFormat.ICEBERG));
+    when(tables.getIcebergTableState("main", "sales", "orders"))
+        .thenReturn(
+            new IcebergTableState(
+                stateId, DataSourceFormat.ICEBERG, ORDERS_METADATA, ORDERS_LOCATION));
+    TableMetadata metadata =
+        TableMetadata.newTableMetadata(
+            new Schema(Types.NestedField.required(1, "id", Types.LongType.get())),
+            PartitionSpec.unpartitioned(),
+            ORDERS_LOCATION,
+            Map.of());
+    TableMetadataParser.overwrite(metadata, new InMemoryFileIO().newOutputFile(ORDERS_METADATA));
+    return metadata;
+  }
+
+  /** Files is a volume in a catalog and schema the user may use. */
+  private void filesVolume(boolean mayRead) {
+    when(users.getUser(USER_ID))
+        .thenReturn(
+            new User().id(USER_ID).email("alice@example.com").state(User.StateEnum.ENABLED));
+    when(volumes.getVolume(FILES.fullName()))
+        .thenReturn(
+            new VolumeInfo()
+                .volumeId(VOLUME_ID.toString())
+                .catalogName("main")
+                .schemaName("sales")
+                .name("files")
+                .storageLocation(FILES_LOCATION));
+    when(keyMapper.mapResourceKeys(Map.of(VOLUME, VOLUME_ID.toString())))
+        .thenReturn(Map.of(CATALOG, CATALOG_ID, SCHEMA, SCHEMA_ID, VOLUME, VOLUME_ID));
+    when(metastore.getMetastoreId()).thenReturn(UUID.randomUUID());
+    when(regions.getAwsRegion("bucket")).thenReturn("us-east-1");
+    // The exact privileges of VEND_VOLUME_CREDENTIAL for a READ_VOLUME, so a weakened check fails
+    // here.
+    when(authorizer.authorizeAny(
+            PRINCIPAL, CATALOG, CATALOG_ID, Privileges.OWNER, Privileges.USE_CATALOG))
+        .thenReturn(true);
+    when(authorizer.authorizeAny(
+            PRINCIPAL, SCHEMA, SCHEMA_ID, Privileges.OWNER, Privileges.USE_SCHEMA))
+        .thenReturn(true);
+    when(authorizer.authorizeAny(
+            PRINCIPAL, VOLUME, VOLUME_ID, Privileges.OWNER, Privileges.READ_VOLUME))
+        .thenReturn(mayRead);
   }
 
   /** Orders is a Delta table in a catalog and schema the user may use. */
