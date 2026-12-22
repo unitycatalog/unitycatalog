@@ -992,7 +992,7 @@ def _spark_value_to_python(value: Any) -> Any:
         return [_spark_value_to_python(v) for v in value]
     if isinstance(value, dict):
         return {
-            # A STRUCT map key can't be a dict key, so it becomes its JSON text.
+            # A JSON object key must be a string, so a STRUCT map key becomes its JSON text.
             (
                 _to_json_text(convert_to_json_value(_spark_value_to_python(k)))
                 if isinstance(k, Row)
