@@ -15,6 +15,7 @@ import io.unitycatalog.server.utils.ValidationUtils;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Optional;
 import java.util.UUID;
 import java.util.function.Predicate;
@@ -62,17 +63,7 @@ public class UserRepository {
                 "User already exists with external id: " + user.getExternalId());
           }
           session.persist(UserDAO.from(user));
-          // Check-then-insert lets two requests pass the checks together; the keys decide the race.
-          UniqueViolations.flushOrAlreadyExists(
-              session,
-              Map.of(
-                  "uc_users_email_key",
-                  new UniqueViolations.Conflict(
-                      ErrorCode.ALREADY_EXISTS, "User already exists: " + user.getEmail()),
-                  "uc_users_external_id_key",
-                  new UniqueViolations.Conflict(
-                      ErrorCode.ALREADY_EXISTS,
-                      "User already exists with external id: " + user.getExternalId())));
+          flushOrAlreadyExists(session, user.getEmail(), user.getExternalId());
           return user;
         },
         "Failed to create user",
@@ -144,6 +135,23 @@ public class UserRepository {
     return query.uniqueResult();
   }
 
+  UUID findUserId(Session session, String email) {
+    UserDAO userDAO = email == null ? null : getUserByEmail(session, email);
+    return userDAO == null ? null : userDAO.getId();
+  }
+
+  /**
+   * Whether the caller created a row. A row with a creator id belongs to that user, so a user
+   * created again with the same email is not its creator. A row from before the id was stored has
+   * only the creator's email, and is matched by it in the lower case that emails are stored in.
+   */
+  boolean isCreator(Session session, UUID createdById, String createdBy, String callerEmail) {
+    if (createdById == null) {
+      return Objects.equals(Names.lower(createdBy), Names.lower(callerEmail));
+    }
+    return createdById.equals(findUserId(session, callerEmail));
+  }
+
   public User getUserByEmail(String email) {
     return TransactionManager.executeWithTransaction(
         sessionFactory,
@@ -196,14 +204,17 @@ public class UserRepository {
           if (userDAO == null) {
             throw new BaseException(ErrorCode.NOT_FOUND, "User not found: " + id);
           }
-          if (updateUser.getName() != null) {
-            userDAO.setName(updateUser.getName());
+          String email = updateUser.getEmail() == null ? null : Names.lower(updateUser.getEmail());
+          if (email != null) {
+            ValidationUtils.validateEmailLength(email);
           }
-          if (updateUser.getActive() != null) {
-            userDAO.setState(
-                updateUser.getActive()
-                    ? User.StateEnum.ENABLED.toString()
-                    : User.StateEnum.DISABLED.toString());
+          // Check before changing anything: a query after a change flushes it outside
+          // flushOrAlreadyExists, which would report a lost race as a server error.
+          if (email != null) {
+            UserDAO existingEmailUser = getUserByEmail(session, email);
+            if (existingEmailUser != null && !existingEmailUser.getId().equals(userDAO.getId())) {
+              throw new BaseException(ErrorCode.ALREADY_EXISTS, "User already exists: " + email);
+            }
           }
           if (updateUser.getExternalId() != null) {
             UserDAO existingExternalIdUser =
@@ -214,9 +225,25 @@ public class UserRepository {
                   ErrorCode.ALREADY_EXISTS,
                   "User already exists with external id: " + updateUser.getExternalId());
             }
+          }
+          if (updateUser.getName() != null) {
+            userDAO.setName(updateUser.getName());
+          }
+          if (updateUser.getActive() != null) {
+            userDAO.setState(
+                updateUser.getActive()
+                    ? User.StateEnum.ENABLED.toString()
+                    : User.StateEnum.DISABLED.toString());
+          }
+          if (email != null && !email.equals(userDAO.getEmail())) {
+            userDAO.setEmail(email);
+            userDAO.setEmailChangedEpochSecond(System.currentTimeMillis() / 1000);
+          }
+          if (updateUser.getExternalId() != null) {
             userDAO.setExternalId(updateUser.getExternalId());
           }
           session.merge(userDAO);
+          flushOrAlreadyExists(session, userDAO.getEmail(), userDAO.getExternalId());
           return userDAO.toUser();
         },
         "Failed to update user",
@@ -229,8 +256,7 @@ public class UserRepository {
         session -> {
           UserDAO userDAO = getUserById(session, id);
           if (userDAO != null) {
-            userDAO.setState(User.StateEnum.DISABLED.toString());
-            session.merge(userDAO);
+            session.remove(userDAO);
             LOGGER.info("Deleted user: {}", id);
             return null;
           } else {
@@ -239,6 +265,22 @@ public class UserRepository {
         },
         "Failed to delete user",
         /* readOnly= */ false);
+  }
+
+  /**
+   * Check-then-write lets two requests pass the checks together, so the unique keys decide the
+   * race; this reports the loser with the message of the sequential duplicate.
+   */
+  private static void flushOrAlreadyExists(Session session, String email, String externalId) {
+    UniqueViolations.flushOrAlreadyExists(
+        session,
+        Map.of(
+            "uc_users_email_key",
+            new UniqueViolations.Conflict(
+                ErrorCode.ALREADY_EXISTS, "User already exists: " + email),
+            "uc_users_external_id_key",
+            new UniqueViolations.Conflict(
+                ErrorCode.ALREADY_EXISTS, "User already exists with external id: " + externalId)));
   }
 
   public UUID findPrincipalId() {

@@ -14,7 +14,6 @@ import io.unitycatalog.server.persist.utils.TransactionManager;
 import io.unitycatalog.server.service.credential.StorageLimits;
 import io.unitycatalog.server.utils.Constants;
 import io.unitycatalog.server.utils.IdentityUtils;
-import io.unitycatalog.server.utils.Names;
 import io.unitycatalog.server.utils.NormalizedURL;
 import io.unitycatalog.server.utils.ServerProperties;
 import io.unitycatalog.server.utils.ValidationUtils;
@@ -127,6 +126,8 @@ public class StagingTableRepository {
           stagingTableDAO.setName(createStagingTable.getName());
           stagingTableDAO.setStagingLocation(stagingLocation.toString());
           stagingTableDAO.setCreatedBy(callerId);
+          stagingTableDAO.setCreatedById(
+              repositories.getUserRepository().findUserId(session, callerId));
           session.persist(stagingTableDAO);
           repositories
               .getOwnershipRepository()
@@ -274,7 +275,10 @@ public class StagingTableRepository {
       throw new BaseException(
           ErrorCode.TABLE_NOT_FOUND, "Staging table not found: " + storageLocation);
     }
-    if (!Objects.equals(Names.lower(stagingTableDAO.getCreatedBy()), callerId)) {
+    if (!repositories
+        .getUserRepository()
+        .isCreator(
+            session, stagingTableDAO.getCreatedById(), stagingTableDAO.getCreatedBy(), callerId)) {
       throw new BaseException(
           ErrorCode.PERMISSION_DENIED,
           "User attempts to create table on a staging location without ownership: "

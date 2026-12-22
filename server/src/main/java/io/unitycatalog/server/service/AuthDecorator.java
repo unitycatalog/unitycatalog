@@ -24,6 +24,8 @@ import io.unitycatalog.server.persist.TokenRevocationRepository;
 import io.unitycatalog.server.persist.UserRepository;
 import io.unitycatalog.server.persist.dao.UserDAO;
 import io.unitycatalog.server.persist.utils.TransactionManager;
+import io.unitycatalog.server.security.JwtClaim;
+import io.unitycatalog.server.security.JwtTokenType;
 import io.unitycatalog.server.security.SecurityContext;
 import io.unitycatalog.server.utils.JwksOperations;
 import java.util.Set;
@@ -110,6 +112,16 @@ public class AuthDecorator implements DecoratingHttpServiceFunction {
     jwtVerifier.verify(verifiedJWT);
     if (userDAO == null || userDAO.toUser().getState() != User.StateEnum.ENABLED) {
       throw new AuthorizationException(ErrorCode.PERMISSION_DENIED, "User not allowed: " + subject);
+    }
+
+    // An access token's subject is an email, which another user may have taken since it was issued.
+    // A service token is the bootstrap admin's, minted before the admin row exists.
+    if (JwtTokenType.ACCESS.name().equals(decodedJWT.getClaim(JwtClaim.TOKEN_TYPE.key()).asString())
+        && decodedJWT.getIssuedAt().toInstant().getEpochSecond()
+            < userDAO.tokenNotBeforeEpochSecond()) {
+      throw new AuthorizationException(
+          ErrorCode.UNAUTHENTICATED,
+          "Access token was issued before user was created or changed email: " + subject);
     }
 
     LOGGER.debug("Access allowed for subject: {}", subject);

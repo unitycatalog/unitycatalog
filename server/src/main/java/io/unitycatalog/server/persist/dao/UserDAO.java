@@ -47,6 +47,21 @@ public class UserDAO extends IdentifiableDAO {
   @Column(name = "picture_url")
   private String pictureUrl;
 
+  /** When the email last changed, in epoch seconds; null if it never has. */
+  @Column(name = "email_changed_epoch_second")
+  private Long emailChangedEpochSecond;
+
+  /**
+   * The earliest issue time, in epoch seconds, of a token that may act as this user: a token issued
+   * before the row was created or its email was last changed was issued for someone else.
+   */
+  public long tokenNotBeforeEpochSecond() {
+    long createdAtEpochSecond = createdAt.getTime() / 1000;
+    return emailChangedEpochSecond == null
+        ? createdAtEpochSecond
+        : Math.max(createdAtEpochSecond, emailChangedEpochSecond);
+  }
+
   public static UserDAO from(User user) {
     return UserDAO.builder()
         .id(UUID.fromString(user.getId()))
