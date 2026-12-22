@@ -48,6 +48,7 @@ import java.util.stream.Collectors;
 import java.util.stream.Stream;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.MethodSource;
 import org.junit.jupiter.params.provider.ValueSource;
@@ -125,6 +126,32 @@ public class DeltaUpdateTableMapperTest {
                                     .action("set-properties")))))
         .isInstanceOf(BaseException.class)
         .hasMessageContaining("assert-table-uuid requirement is required");
+  }
+
+  @ParameterizedTest(name = "{0}")
+  @MethodSource("requirementsWithoutValue")
+  public void collectRequestRejectsRequirementWithoutValue(
+      String label, DeltaTableRequirement[] requirements, String expectedMessage) {
+    assertThatThrownBy(() -> collectRequestFor(requirements))
+        .isInstanceOf(BaseException.class)
+        .hasMessage(expectedMessage)
+        .extracting("errorCode")
+        .isEqualTo(ErrorCode.INVALID_ARGUMENT);
+  }
+
+  private static Stream<Arguments> requirementsWithoutValue() {
+    return Stream.of(
+        Arguments.of(
+            "assert-table-uuid with null uuid",
+            new DeltaTableRequirement[] {new DeltaAssertTableUUID().type("assert-table-uuid")},
+            "assert-table-uuid requirement requires uuid."),
+        Arguments.of(
+            "assert-etag with null etag",
+            new DeltaTableRequirement[] {
+              new DeltaAssertTableUUID().uuid(UUID.randomUUID()).type("assert-table-uuid"),
+              new DeltaAssertEtag().type("assert-etag")
+            },
+            "assert-etag requirement requires etag."));
   }
 
   @Test

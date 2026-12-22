@@ -12,6 +12,8 @@ import com.linecorp.armeria.common.auth.AuthToken;
 import io.unitycatalog.client.ApiException;
 import io.unitycatalog.client.delta.model.DeltaAddCommitUpdate;
 import io.unitycatalog.client.delta.model.DeltaArrayType;
+import io.unitycatalog.client.delta.model.DeltaAssertEtag;
+import io.unitycatalog.client.delta.model.DeltaAssertTableUUID;
 import io.unitycatalog.client.delta.model.DeltaClusteringDomainMetadata;
 import io.unitycatalog.client.delta.model.DeltaCommit;
 import io.unitycatalog.client.delta.model.DeltaCreateTableRequest;
@@ -495,6 +497,28 @@ public class SdkUpdateTableTest extends DeltaBaseTableCRUDTestEnv {
           () -> updateTable(h.name(), requestWith(UUID.randomUUID(), setKv)),
           DeltaErrorType.UPDATE_REQUIREMENT_CONFLICT_EXCEPTION,
           "assert-table-uuid failed");
+
+      // A requirement without its value: rejected during collectRequest. It used to count as
+      // present and skip the comparison.
+      DeltaAssertTableUUID uuidOk = new DeltaAssertTableUUID().uuid(h.tableId());
+      TestUtils.assertDeltaApiException(
+          () ->
+              updateTable(
+                  h.name(),
+                  new DeltaUpdateTableRequest()
+                      .requirements(List.of(new DeltaAssertTableUUID()))
+                      .updates(List.of(setKv))),
+          DeltaErrorType.INVALID_PARAMETER_VALUE_EXCEPTION,
+          "assert-table-uuid requirement requires uuid.");
+      TestUtils.assertDeltaApiException(
+          () ->
+              updateTable(
+                  h.name(),
+                  new DeltaUpdateTableRequest()
+                      .requirements(List.of(uuidOk, new DeltaAssertEtag()))
+                      .updates(List.of(setKv))),
+          DeltaErrorType.INVALID_PARAMETER_VALUE_EXCEPTION,
+          "assert-etag requirement requires etag.");
 
       // Two same-typed actions in one request.
       TestUtils.assertDeltaApiException(
