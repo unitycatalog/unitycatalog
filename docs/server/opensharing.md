@@ -1,9 +1,9 @@
 # Sharing data with OpenSharing
 
 Unity Catalog can embed the [OpenSharing](https://github.com/OpenSharing-IO/OpenSharing) server
-library, so one Unity Catalog server can share the Delta tables and the volumes it governs. Unity
-Catalog owns authentication, authorization, table and volume metadata, and storage credentials.
-OpenSharing owns shares and what is in them.
+library, so one Unity Catalog server can share the Delta and Iceberg tables and the volumes it
+governs. Unity Catalog owns authentication, authorization, table and volume metadata, and storage
+credentials. OpenSharing owns shares and what is in them.
 
 Embedded OpenSharing is **off by default**. To turn it on, set the following in
 `etc/conf/server.properties`:
@@ -68,10 +68,12 @@ owner of a share can always cut a recipient off. Share and recipient names are n
 The metastore owner holds all of them. Grant them like any other privilege, with the permissions API or
 `bin/uc permission create`.
 
-Putting a table in a share takes the access Unity Catalog asks for before it vends the table's read
-credentials: `USE CATALOG` on its catalog, `USE SCHEMA` on its schema and `SELECT` on the table, or
-owning them. Only Delta tables with a storage location can be shared. A volume, added with
-`"type": "VOLUME"`, takes the same with `READ VOLUME` on the volume in place of `SELECT`.
+Putting a table in a share takes the access Unity Catalog asks for before it vends a Delta table's
+read credentials: `USE CATALOG` on its catalog, `USE SCHEMA` on its schema and `SELECT` on the table,
+or owning them. Only Delta and Iceberg tables with a storage location can be shared. An Iceberg table
+takes the same, also where Unity Catalog's own Iceberg REST catalog asks for less, as it does with
+`server.authorization.strict-privilege-checks` off. A volume, added with `"type": "VOLUME"`, takes
+the same with `READ VOLUME` on the volume in place of `SELECT`.
 
 Reading a recipient returns its activation link until the link has been used, and whoever opens a
 link first receives the recipient's token. So `USE RECIPIENT` lets a user act as any recipient that
@@ -97,6 +99,12 @@ protocol, served under:
 ```text
 /api/1.0/opensharing
 ```
+
+A shared Iceberg table is also served by an Iceberg REST catalog at `/api/1.0/opensharing/iceberg`,
+the `icebergEndpoint` of the profile file, where each share is a warehouse and its schemas are
+namespaces. It takes the same bearer token, and returns the table's current metadata as Unity
+Catalog's own Iceberg REST catalog has it. A Delta table with UniForm metadata is shared as a Delta
+table.
 
 These routes sit outside Unity Catalog's authentication and authorization, on the same port:
 OpenSharing authenticates recipients by their own tokens, and Unity Catalog's tokens are not
