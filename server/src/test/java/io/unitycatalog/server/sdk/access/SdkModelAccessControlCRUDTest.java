@@ -136,6 +136,12 @@ public class SdkModelAccessControlCRUDTest extends SdkAccessControlBaseCRUDTest 
                 .name("model")
                 .catalogName(catalogName)
                 .schemaName("sch_rename"));
+    // A second model, for the rename conflict.
+    modelOwnerApi.createRegisteredModel(
+        new CreateRegisteredModel()
+            .name("other")
+            .catalogName(catalogName)
+            .schemaName("sch_rename"));
     grantsApi.update(
         SecurableType.CATALOG,
         catalogName,
@@ -202,8 +208,16 @@ public class SdkModelAccessControlCRUDTest extends SdkAccessControlBaseCRUDTest 
 
     UpdateRegisteredModel sameName = new UpdateRegisteredModel().newName("model");
     if (canRename) {
+      // Renaming to the current name is a no-op; renaming to another model's name conflicts.
+      callerApi.updateRegisteredModel(fullName, sameName);
+      RegisteredModelInfo unchanged =
+          observerApi.getRegisteredModel(fullName, /* includeBrowse= */ false);
+      assertThat(unchanged.getId()).isEqualTo(original.getId());
+      assertThat(unchanged.getName()).isEqualTo("model");
       assertApiException(
-          () -> callerApi.updateRegisteredModel(fullName, sameName),
+          () ->
+              callerApi.updateRegisteredModel(
+                  fullName, new UpdateRegisteredModel().newName("other")),
           ErrorCode.ALREADY_EXISTS,
           "Registered model already exists");
     } else {

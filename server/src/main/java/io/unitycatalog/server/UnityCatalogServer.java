@@ -362,6 +362,7 @@ public class UnityCatalogServer implements AutoCloseable {
     // Init metastore
     repositories.getMetastoreRepository().initMetastoreIfNeeded();
     repositories.getExternalLocationUtils().validateStoredAzureLocations();
+    reencryptOutdatedSecrets(repositories);
     warnAboutUnreadableSecrets(repositories);
     if (unityCatalogServerBuilder.serverProperties.getS3CompatibleStaticKeyVending()
         == ServerProperties.S3CompatibleStaticKeyVending.STATIC_KEY) {
@@ -444,6 +445,17 @@ public class UnityCatalogServer implements AutoCloseable {
             domainMetrics);
   }
 
+  /** Re-encrypts with the current key the stored secrets that use a previous key. */
+  private static void reencryptOutdatedSecrets(Repositories repositories) {
+    int reencrypted = repositories.getCredentialRepository().reencryptOutdatedSecrets();
+    if (reencrypted > 0) {
+      LOGGER.info(
+          "Re-encrypted the stored secrets of {} storage credentials with the current {}",
+          reencrypted,
+          ServerProperties.Property.CREDENTIAL_ENCRYPTION_KEY.getKey());
+    }
+  }
+
   /** Warns about each credential whose stored secret the server cannot read, with the reason. */
   private static void warnAboutUnreadableSecrets(Repositories repositories) {
     repositories
@@ -451,7 +463,8 @@ public class UnityCatalogServer implements AutoCloseable {
         .findUnreadableSecrets()
         .forEach(
             (name, failure) ->
-                // Not only a missing or changed key: the stored value can also be malformed.
+                // Not only a missing key, or one dropped from the previous keys: the stored value
+                // can also be malformed.
                 LOGGER.warn(
                     "Cannot read the stored secret of storage credential '{}': {}",
                     name,
@@ -599,6 +612,9 @@ public class UnityCatalogServer implements AutoCloseable {
     OpenSharingLifecycle openSharing =
         OpenSharingLifecycle.start(serverProperties, repositories, authorizer);
     armeriaServerBuilder.annotate("opensharing/provider", openSharing.providerService());
+    armeriaServerBuilder
+        .selfAuthenticated(openSharing::mountRecipientApi)
+        .credentialPath(openSharing.recipientApiPath(), openSharing.activationPath());
   }
 
   private void addSecurityDecorators(
@@ -631,9 +647,15 @@ public class UnityCatalogServer implements AutoCloseable {
   public static void main(String[] args) {
     OptionParser options = new OptionParser();
     options.parse(args);
-    if (options.isCheckSchema() || options.isUpgradeSchema()) {
+    if (options.isCheckSchema() || options.isUpgradeSchema() || options.isFixDuplicates()) {
+      SchemaMigrator.Command command =
+          options.isUpgradeSchema()
+              ? SchemaMigrator.Command.UPGRADE
+              : options.isFixDuplicates()
+                  ? SchemaMigrator.Command.FIX_DUPLICATES
+                  : SchemaMigrator.Command.CHECK;
       int exitCode =
-          SchemaMigrator.runCommand(options.isUpgradeSchema(), Path.of("etc", "conf"), System.out);
+          SchemaMigrator.runCommand(command, Path.of("etc", "conf"), System.in, System.out);
       LogManager.shutdown();
       System.exit(exitCode);
     }
