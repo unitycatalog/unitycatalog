@@ -1301,7 +1301,9 @@ private[spark] class UCProxy(
     )
     // Spark separates table lookup and data source resolution. To support Spark native data
     // sources, here we return the `V1Table` which only contains the table metadata. Spark will
-    // resolve the data source and create scan node later.
+    // resolve the data source and create scan node later. File sources read CHAR and VARCHAR as
+    // STRING and need the catalog table to hold them that way, as Spark's session catalog does.
+    // Other formats keep the declared types.
     if (isFileSource) V1TableWithCharVarchar(sparkTable) else asV1Table(sparkTable)
   }
 
