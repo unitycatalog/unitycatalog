@@ -185,9 +185,49 @@ public class SdkScim2UserAccessControlTest extends SdkAccessControlBaseCRUDTest 
     assertThat(service.deleteUser(ownerId).aggregate().join().status()).isEqualTo(HttpStatus.OK);
   }
 
+  // The cases below share one server: each @Test starts its own, so related cases are walked by
+  // one test, in the order given (a later one may rely on the users an earlier one made).
   @Test
   @SneakyThrows
-  public void testListTotalResultsIsTheMatchCountNotThePageSize() {
+  public void testListMatchesCountsAndPagesUsers() {
+    assertTotalResultsIsTheMatchCountNotThePageSize();
+    assertInnerOrFilterKeepsTheValueCheckOnEveryBranch();
+    assertListPagesPastTheRepositoryPageSize();
+  }
+
+  @Test
+  @SneakyThrows
+  public void testPatchAppliesAValidRequestWholeOrRefusesItWhole() {
+    assertPatchHonoursThePathAndAttribute();
+    assertPatchActiveWithNonBooleanValueIsBadRequest();
+    assertPatchReplacesProfileFieldsInEveryFormEntraSends();
+  }
+
+  @Test
+  @SneakyThrows
+  public void testPostAndPutStoreTheEmailAndNameTheUserIsKnownBy() {
+    assertPostPicksTheEmailTheUserIsStoredUnder();
+    assertPostDerivesTheNameFromTheRequestOrTheEmail();
+    assertPutStoresTheNameInOrderOfPrecedence();
+  }
+
+  @SneakyThrows
+  private void assertInnerOrFilterKeepsTheValueCheckOnEveryBranch() {
+    // The value check must apply to both branches of the inner "or": only scim-third matches.
+    String filter =
+        URLEncoder.encode(
+            "emails[type eq \"work\" or type eq \"home\"].value eq \"scim-third@localhost\"",
+            StandardCharsets.UTF_8);
+    JsonNode found =
+        MAPPER.readTree(
+            TestUtils.sendRaw(
+                    adminConfig, "GET", SCIM_USERS_PATH + "?filter=" + filter, Optional.empty())
+                .body());
+    assertThat(found.get("totalResults").asInt()).isEqualTo(1);
+  }
+
+  @SneakyThrows
+  private void assertTotalResultsIsTheMatchCountNotThePageSize() {
     createTestUser("scim-third@localhost", "Third User");
     String filter = URLEncoder.encode("userName sw \"scim-\"", StandardCharsets.UTF_8);
 
@@ -218,9 +258,8 @@ public class SdkScim2UserAccessControlTest extends SdkAccessControlBaseCRUDTest 
     }
   }
 
-  @Test
   @SneakyThrows
-  public void testListPagesPastTheRepositoryPageSize() {
+  private void assertListPagesPastTheRepositoryPageSize() {
     // More users than one page (100) that all share a display name, so none may be skipped.
     for (int i = 0; i < 105; i++) {
       createTestUser(String.format("scim-page-%03d@localhost", i), "Page User");
@@ -263,9 +302,8 @@ public class SdkScim2UserAccessControlTest extends SdkAccessControlBaseCRUDTest 
     assertThat(cappedPage.get("itemsPerPage").asInt()).isEqualTo(100);
   }
 
-  @Test
   @SneakyThrows
-  public void testPatchHonoursThePathAndAttribute() {
+  private void assertPatchHonoursThePathAndAttribute() {
     String activate = "{\"op\":\"replace\",\"path\":\"active\",\"value\":true}";
     String deactivate = "{\"op\":\"replace\",\"path\":\"active\",\"value\":false}";
     // {Operations, expected active afterwards}, each answered 200.
@@ -309,6 +347,7 @@ public class SdkScim2UserAccessControlTest extends SdkAccessControlBaseCRUDTest 
       "{\"op\":\"replace\",\"value\":{\"title\":\"false\"}}",
       "{\"op\":\"replace\",\"path\":\"title\",\"value\":\"false\"}",
       "{\"op\":\"replace\",\"value\":{\"active\":false,\"title\":\"x\"}}",
+      "{\"op\":\"replace\",\"value\":{\"active\":false,\"name\":{}}}",
       "{\"op\":\"replace\",\"path\":\"userName\",\"value\":\"x@y\"}",
       "{\"op\":\"replace\",\"path\":\"emails[type eq \\\"work\\\"].value\",\"value\":\"x@y\"}",
       "{\"op\":\"replace\",\"path\":\"name.middleName\",\"value\":\"x\"}",
@@ -330,9 +369,8 @@ public class SdkScim2UserAccessControlTest extends SdkAccessControlBaseCRUDTest 
     }
   }
 
-  @Test
   @SneakyThrows
-  public void testPatchReplacesProfileFieldsInEveryFormEntraSends() {
+  private void assertPatchReplacesProfileFieldsInEveryFormEntraSends() {
     String path = SCIM_USERS_PATH + "/" + otherUser.getId();
     String op = "{\"op\":\"%s\",\"path\":\"%s\",\"value\":\"%s\"}";
     // {Operations, expected name, expected externalId, expected active}; null keeps the value.
@@ -356,9 +394,6 @@ public class SdkScim2UserAccessControlTest extends SdkAccessControlBaseCRUDTest 
         "ext-2",
         "false"
       },
-      // One name part alone keeps the stored name, however it is sent.
-      {"{\"op\":\"replace\",\"value\":{\"name\":{\"givenName\":\"C\"}}}", null, null, null},
-      {String.format(op, "replace", "name.familyName", "OnlyFamily"), null, null, null},
       // displayName wins over the name parts, and the last operation wins.
       {
         String.format(op, "replace", "name.givenName", "Ignored")
@@ -387,7 +422,7 @@ public class SdkScim2UserAccessControlTest extends SdkAccessControlBaseCRUDTest 
     }
 
     // Every operation is validated before any is applied: a bad value, a name over 255
-    // characters or an unsupported attribute leaves the user untouched.
+    // characters, one name part alone or a blank name leaves the user untouched.
     String[] refused = {
       String.format(op, "replace", "displayName", "Half")
           + ",{\"op\":\"replace\","
@@ -395,6 +430,16 @@ public class SdkScim2UserAccessControlTest extends SdkAccessControlBaseCRUDTest 
       "{\"op\":\"replace\",\"path\":\"displayName\",\"value\":5}",
       "{\"op\":\"replace\",\"path\":\"externalId\",\"value\":null}",
       String.format(op, "replace", "displayName", "a".repeat(256)),
+      // One name part alone cannot rebuild the stored name, however it is sent.
+      String.format(op, "replace", "name.givenName", "Solo")
+          + ",{\"op\":\"replace\",\"path\":\"active\",\"value\":false}",
+      String.format(op, "replace", "name.familyName", "Solo")
+          + ",{\"op\":\"replace\",\"path\":\"active\",\"value\":false}",
+      "{\"op\":\"replace\",\"value\":{\"name\":{\"givenName\":\"C\"}}}",
+      // A blank name cannot replace the stored one.
+      "{\"op\":\"replace\",\"value\":{\"displayName\":\"\",\"active\":false}}",
+      "{\"op\":\"replace\",\"value\":{\"name.givenName\":\" \",\"name.familyName\":\"\","
+          + "\"active\":false}}",
     };
     for (String operations : refused) {
       HttpResponse<String> response = patchOtherUser(operations);
@@ -402,6 +447,7 @@ public class SdkScim2UserAccessControlTest extends SdkAccessControlBaseCRUDTest 
       UserResource user = usersApi.getUser(otherUser.getId());
       assertThat(user.getDisplayName()).as(operations).isEqualTo(name);
       assertThat(user.getExternalId()).as(operations).isEqualTo(externalId);
+      assertThat(user.getActive()).as(operations).isEqualTo(active);
     }
 
     // An external id another user holds is refused as a PUT of it is, and nothing is applied.
@@ -445,9 +491,8 @@ public class SdkScim2UserAccessControlTest extends SdkAccessControlBaseCRUDTest 
     assertThat(user.getExternalId()).isEqualTo(externalId);
   }
 
-  @Test
   @SneakyThrows
-  public void testPostPicksTheEmailTheUserIsStoredUnder() {
+  private void assertPostPicksTheEmailTheUserIsStoredUnder() {
     // {"emails" member of the body, expected userName}; a null expectation is refused with a 400.
     String[][] cases = {
       {"", null},
@@ -497,9 +542,8 @@ public class SdkScim2UserAccessControlTest extends SdkAccessControlBaseCRUDTest 
     return TestUtils.sendRaw(adminConfig, "PATCH", path, Optional.of(body));
   }
 
-  @Test
   @SneakyThrows
-  public void testPatchActiveWithNonBooleanValueIsBadRequest() {
+  private void assertPatchActiveWithNonBooleanValueIsBadRequest() {
     String maybe = "{\"op\":\"replace\",\"path\":\"active\",\"value\":\"maybe\"}";
     String deactivate = "{\"op\":\"replace\",\"path\":\"active\",\"value\":false}";
     // An array of several values is no boolean either.
@@ -521,9 +565,8 @@ public class SdkScim2UserAccessControlTest extends SdkAccessControlBaseCRUDTest 
     }
   }
 
-  @Test
   @SneakyThrows
-  public void testPutStoresTheNameInOrderOfPrecedence() {
+  private void assertPutStoresTheNameInOrderOfPrecedence() {
     // UC stores one name. It is displayName, else name.formatted, else givenName and familyName
     // joined by a space, and the current name is kept when the request carries none. A null
     // expected name means "kept". Okta's rename carries only the name object.
@@ -576,9 +619,8 @@ public class SdkScim2UserAccessControlTest extends SdkAccessControlBaseCRUDTest 
     assertThat(kept.get("displayName").asText()).isEqualTo(current);
   }
 
-  @Test
   @SneakyThrows
-  public void testPostDerivesTheNameOrRefusesAUserWithoutOne() {
+  private void assertPostDerivesTheNameFromTheRequestOrTheEmail() {
     String[][] created = {
       {
         "scim-post-1@localhost",
@@ -586,6 +628,15 @@ public class SdkScim2UserAccessControlTest extends SdkAccessControlBaseCRUDTest 
         "Tess Post"
       },
       {"scim-post-4@localhost", "\"displayName\":\"" + "a".repeat(255) + "\"", "a".repeat(255)},
+      // Without a name, the email is the name. The Helm create-users job sends displayName ""
+      // for a users entry with `name: ""`.
+      {"scim-post-5@localhost", "\"active\":true", "scim-post-5@localhost"},
+      {"scim-post-6@localhost", "\"displayName\":\"\"", "scim-post-6@localhost"},
+      {
+        "scim-post-7@localhost",
+        "\"displayName\":\" \",\"name\":{\"formatted\":\"\",\"givenName\":\" \"}",
+        "scim-post-7@localhost"
+      },
     };
     for (String[] c : created) {
       HttpResponse<String> post = postUser(c[0], c[1]);
@@ -595,14 +646,9 @@ public class SdkScim2UserAccessControlTest extends SdkAccessControlBaseCRUDTest 
       assertThat(user.get("name").get("formatted").asText()).as(c[1]).isEqualTo(c[2]);
     }
 
-    // A name that is missing or over the 255 characters the column holds is the caller's error,
-    // and no user is created.
+    // A name over the 255 characters the column holds is the caller's error, and no user is
+    // created.
     String[][] refused = {
-      {"\"active\":true", "A user needs displayName or name."},
-      {
-        "\"displayName\":\" \",\"name\":{\"formatted\":\"\",\"givenName\":\" \"}",
-        "A user needs displayName or name."
-      },
       {
         "\"displayName\":\"" + "a".repeat(256) + "\"",
         "A user name can have at most 255 characters."

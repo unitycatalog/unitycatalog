@@ -25,7 +25,10 @@ public class ValidationUtils {
     if (!VALID_FORMAT.matcher(name).matches()) {
       throw new BaseException(
           ErrorCode.INVALID_ARGUMENT,
-          "Name cannot contain a period, space, forward-slash, or control characters");
+          String.format(
+              "Invalid name '%s': a name can contain only ASCII letters, digits, underscores (_),"
+                  + " hyphens (-) and at signs (@)",
+              name));
     }
   }
 
@@ -129,6 +132,17 @@ public class ValidationUtils {
   }
 
   /**
+   * Checks that {@code value} is neither null nor empty. Otherwise, throws a BaseException with
+   * INVALID_ARGUMENT error code and the specified message.
+   *
+   * @return {@code value}, guaranteed non-null and non-empty
+   */
+  public static String checkNotEmpty(String value, String message) {
+    checkArgument(value != null && !value.isEmpty(), message);
+    return value;
+  }
+
+  /**
    * Splits a dotted full name into exactly {@code expectedParts} non-empty parts. Throws {@code
    * INVALID_ARGUMENT} with {@code errorMessage} otherwise, including when any part is empty (such
    * as {@code a..b} or a trailing dot).
@@ -139,5 +153,14 @@ public class ValidationUtils {
       throw new BaseException(ErrorCode.INVALID_ARGUMENT, errorMessage);
     }
     return parts;
+  }
+
+  /**
+   * Returns whether an update renames the object: {@code requested} is set and differs from {@code
+   * current}. A rename to the current name changes nothing, as for tables, so it is not checked for
+   * a conflict with an existing object.
+   */
+  public static boolean isRename(String current, String requested) {
+    return requested != null && !requested.equals(current);
   }
 }

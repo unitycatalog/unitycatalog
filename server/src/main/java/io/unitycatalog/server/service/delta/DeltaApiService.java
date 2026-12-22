@@ -48,6 +48,7 @@ import io.unitycatalog.server.service.RegisteredService;
 import io.unitycatalog.server.service.credential.CredentialContext;
 import io.unitycatalog.server.service.credential.CredentialUse;
 import io.unitycatalog.server.service.credential.StorageCredentialVendor;
+import io.unitycatalog.server.service.credential.StorageLimits;
 import io.unitycatalog.server.utils.NormalizedURL;
 import io.unitycatalog.server.utils.ServerProperties;
 import java.util.List;
@@ -69,7 +70,6 @@ public class DeltaApiService extends AuthorizedService implements RegisteredServ
       List.of(
           "POST /v1/catalogs/{catalog}/schemas/{schema}/staging-tables",
           "POST /v1/catalogs/{catalog}/schemas/{schema}/tables",
-          "GET /v1/catalogs/{catalog}/schemas/{schema}/tables",
           "GET /v1/catalogs/{catalog}/schemas/{schema}/tables/{table}",
           "POST /v1/catalogs/{catalog}/schemas/{schema}/tables/{table}",
           "DELETE /v1/catalogs/{catalog}/schemas/{schema}/tables/{table}",
@@ -77,8 +77,7 @@ public class DeltaApiService extends AuthorizedService implements RegisteredServ
           "POST /v1/catalogs/{catalog}/schemas/{schema}/tables/{table}/rename",
           "GET /v1/catalogs/{catalog}/schemas/{schema}/tables/{table}/credentials",
           "POST /v1/catalogs/{catalog}/schemas/{schema}/tables/{table}/metrics",
-          "GET /v1/staging-tables/{table_id}/credentials",
-          "GET /v1/temporary-path-credentials");
+          "GET /v1/staging-tables/{table_id}/credentials");
 
   private final CatalogRepository catalogRepository;
   private final SchemaRepository schemaRepository;
@@ -201,7 +200,8 @@ public class DeltaApiService extends AuthorizedService implements RegisteredServ
             new CreateStagingTable()
                 .catalogName(catalog)
                 .schemaName(schema)
-                .name(request.getName()));
+                .name(request.getName()),
+            StorageLimits.Extent.MANAGED_DELTA_TABLE);
     initializeHierarchicalAuthorization(
         staging.getId(), schemaRepository.getSchemaIdOrThrow(catalog, schema).toString());
 
@@ -355,12 +355,18 @@ public class DeltaApiService extends AuthorizedService implements RegisteredServ
 
   /**
    * Vend temporary cloud storage credentials for a staging table identified by UUID. Only the
-   * staging table owner may vend credentials; the returned credentials are always READ_WRITE so the
-   * client can write the initial commit.
+   * staging table owner may vend credentials, with the same catalog and schema usage checks as
+   * table credentials; the returned credentials are always READ_WRITE so the client can write the
+   * initial commit.
    */
   @Get("/delta/v1/staging-tables/{table_id}/credentials")
   @ProducesJson
-  @AuthorizeExpression("#authorize(#principal, #table, OWNER)")
+  @AuthorizeExpression(
+      """
+      #authorizeAny(#principal, #catalog, OWNER, USE_CATALOG) &&
+      #authorizeAny(#principal, #schema, OWNER, USE_SCHEMA) &&
+      #authorize(#principal, #table, OWNER)
+      """)
   public DeltaCredentialsResponse getStagingTableCredentials(
       @Param("table_id") @AuthorizeResourceKey(TABLE) String tableId) {
     NormalizedURL storageLocation =

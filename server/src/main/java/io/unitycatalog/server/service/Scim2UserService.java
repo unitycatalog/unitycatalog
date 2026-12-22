@@ -67,8 +67,9 @@ import java.util.stream.Stream;
  *
  * <ul>
  *   <li>id - internal unique identifier for user
- *   <li>name - maps to SCIM displayName
- *   <li>email - maps to SCIM primary email
+ *   <li>name - maps to SCIM displayName, else name.formatted, else name.givenName and
+ *       name.familyName, else the email
+ *   <li>email - maps to SCIM primary email, else the work email, else the first one
  *   <li>externalId - maps to SCIM external id
  *   <li>userName - maps to SCIM primary email
  * </ul>
@@ -81,8 +82,6 @@ public class Scim2UserService implements ScimService {
   private static final String FAMILY_NAME = "name.familyName";
   private static final int DEFAULT_COUNT = 50;
   private static final int MAX_COUNT = 100;
-  // TODO(#2207): also replace emails[type eq "work"].value, once a user's email can change under
-  // #2207's unique-email rule. Until then, and for userName, a PATCH of it is a 501.
   // A single literal (quoted string, number, true, false or null), then the end or and/or.
   private static final Pattern SUB_ATTRIBUTE_FILTER =
       Pattern.compile(
@@ -90,6 +89,8 @@ public class Scim2UserService implements ScimService {
               + "(\"(?:[^\"\\\\]|\\\\.)*\"|-?\\d+(?:\\.\\d+)?|true|false|null)"
               + "((?:\\s+(?:and|or)\\s.*)?)\\s*$",
           Pattern.CASE_INSENSITIVE);
+  // TODO(#2727): also replace emails[type eq "work"].value, once a user's email can change. Until
+  // then, and for userName, a PATCH of it is a 501.
   // The attributes a PATCH replaces, by lower-case name (SCIM attribute names ignore case).
   private static final Map<String, String> SUPPORTED_ATTRIBUTES =
       Stream.of(ACTIVE, DISPLAY_NAME, EXTERNAL_ID, GIVEN_NAME, FAMILY_NAME)
@@ -156,12 +157,9 @@ public class Scim2UserService implements ScimService {
   public UserResource createScimUser(UserResource userResource) {
     Email primaryEmail = chooseEmail(userResource.getEmails());
 
-    String name =
-        userName(userResource)
-            .orElseThrow(
-                () ->
-                    new Scim2RuntimeException(
-                        BadRequestException.invalidValue("A user needs displayName or name.")));
+    // displayName and name are optional in SCIM (RFC 7643 section 4.1.1), so a user without one is
+    // known by its email.
+    String name = userName(userResource).orElseGet(() -> checkNameLength(primaryEmail.getValue()));
 
     String pictureUrl = "";
     if (userResource.getPhotos() != null && !userResource.getPhotos().isEmpty()) {
@@ -259,12 +257,20 @@ public class Scim2UserService implements ScimService {
         new Name()
             .setGivenName((String) latest.get(GIVEN_NAME))
             .setFamilyName((String) latest.get(FAMILY_NAME)));
-    // One name part alone cannot rebuild the stored name, so the name is kept.
+    // A name change needs displayName, or both name parts: one part alone cannot rebuild the stored
+    // name, and a blank name cannot replace it.
+    boolean isNameChange =
+        Stream.of(DISPLAY_NAME, GIVEN_NAME, FAMILY_NAME).anyMatch(latest::containsKey);
     boolean isPartialName =
         !isNotBlank(nameParts.getDisplayName())
             && (nameParts.getName().getGivenName() == null)
                 != (nameParts.getName().getFamilyName() == null);
     String name = isPartialName ? null : userName(nameParts).orElse(null);
+    if (isNameChange && name == null) {
+      throw new Scim2RuntimeException(
+          BadRequestException.invalidValue(
+              "A name change needs displayName, or both name.givenName and name.familyName."));
+    }
     if (Boolean.FALSE.equals(active)) {
       checkNotMetastoreOwner(userRepository.getUser(id));
     }
@@ -347,13 +353,15 @@ public class Scim2UserService implements ScimService {
       }
       return attribute != null;
     }
-    return value.properties().stream()
-        .allMatch(
-            field ->
-                collect(
-                    changes,
-                    prefix.isEmpty() ? field.getKey() : prefix + "." + field.getKey(),
-                    field.getValue()));
+    // An empty object names no attribute, so it would otherwise count as supported and be dropped.
+    return !value.isEmpty()
+        && value.properties().stream()
+            .allMatch(
+                field ->
+                    collect(
+                        changes,
+                        prefix.isEmpty() ? field.getKey() : prefix + "." + field.getKey(),
+                        field.getValue()));
   }
 
   /** A path without a filter, optionally under the core User schema URN. */
@@ -431,11 +439,11 @@ public class Scim2UserService implements ScimService {
 
   /**
    * Rewrites {@code attr[inner].sub op value}, the form Entra sends for {@code emails[type eq
-   * "work"].value eq "x"}, to {@code attr[inner and sub op value]}, which the scim2-sdk parser
+   * "work"].value eq "x"}, to {@code attr[(inner) and sub op value]}, which the scim2-sdk parser
    * accepts. Any other filter is returned unchanged.
    */
   private static String inlineSubAttribute(String filter) {
-    return SUB_ATTRIBUTE_FILTER.matcher(filter).replaceFirst("$1[$2 and $3 $4 $5]$6");
+    return SUB_ATTRIBUTE_FILTER.matcher(filter).replaceFirst("$1[($2) and $3 $4 $5]$6");
   }
 
   private boolean match(FilterEvaluator filterEvaluator, Filter userFilter, UserResource user) {

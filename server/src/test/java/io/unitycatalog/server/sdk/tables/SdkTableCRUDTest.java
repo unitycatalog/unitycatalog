@@ -3,13 +3,17 @@ package io.unitycatalog.server.sdk.tables;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatExceptionOfType;
 
+import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.databind.node.ObjectNode;
 import io.unitycatalog.client.ApiException;
 import io.unitycatalog.client.api.RegisteredModelsApi;
 import io.unitycatalog.client.api.TablesApi;
 import io.unitycatalog.client.api.VolumesApi;
 import io.unitycatalog.client.model.ColumnInfo;
 import io.unitycatalog.client.model.ColumnTypeName;
+import io.unitycatalog.client.model.CreateCatalog;
 import io.unitycatalog.client.model.CreateRegisteredModel;
+import io.unitycatalog.client.model.CreateSchema;
 import io.unitycatalog.client.model.CreateStagingTable;
 import io.unitycatalog.client.model.CreateTable;
 import io.unitycatalog.client.model.CreateVolumeRequestContent;
@@ -18,6 +22,7 @@ import io.unitycatalog.client.model.ListTablesResponse;
 import io.unitycatalog.client.model.StagingTableInfo;
 import io.unitycatalog.client.model.TableInfo;
 import io.unitycatalog.client.model.TableType;
+import io.unitycatalog.client.model.UpdateTable;
 import io.unitycatalog.client.model.VolumeType;
 import io.unitycatalog.server.base.ServerConfig;
 import io.unitycatalog.server.base.catalog.CatalogOperations;
@@ -25,10 +30,12 @@ import io.unitycatalog.server.base.schema.SchemaOperations;
 import io.unitycatalog.server.base.table.BaseTableCRUDTest;
 import io.unitycatalog.server.base.table.TableOperations;
 import io.unitycatalog.server.exception.ErrorCode;
+import io.unitycatalog.server.persist.ManagedResourceType;
 import io.unitycatalog.server.persist.dao.CatalogInfoDAO;
 import io.unitycatalog.server.persist.dao.RegisteredModelInfoDAO;
 import io.unitycatalog.server.persist.dao.SchemaInfoDAO;
 import io.unitycatalog.server.persist.dao.StagingTableDAO;
+import io.unitycatalog.server.persist.dao.StorageCleanupTaskDAO;
 import io.unitycatalog.server.persist.dao.TableInfoDAO;
 import io.unitycatalog.server.persist.dao.VolumeInfoDAO;
 import io.unitycatalog.server.sdk.catalog.SdkCatalogOperations;
@@ -191,6 +198,35 @@ public class SdkTableCRUDTest extends BaseTableCRUDTest {
                     .isEqualTo(ErrorCode.INVALID_ARGUMENT.getHttpStatus().code()))
         .withMessageContaining("must include a non-empty path prefix")
         .withMessageContaining("s3://bucket/");
+  }
+
+  /** Properties the database cannot store are a 400, and create no table. */
+  @Test
+  public void testCreateTableRejectsUnstorableProperties() throws Exception {
+    ObjectMapper mapper = TestUtils.createApiClient(serverConfig).getObjectMapper();
+    ObjectNode create =
+        mapper.valueToTree(
+            new CreateTable()
+                .name(TestUtils.TABLE_NAME)
+                .catalogName(TestUtils.CATALOG_NAME)
+                .schemaName(TestUtils.SCHEMA_NAME)
+                .columns(columns)
+                .tableType(TableType.EXTERNAL)
+                .dataSourceFormat(DataSourceFormat.DELTA)
+                .storageLocation("s3://bucket/unstorable_properties"));
+    for (TestUtils.UnstorableProperties unstorable : TestUtils.UNSTORABLE_PROPERTIES) {
+      create.set("properties", mapper.readTree(unstorable.json()));
+      TestUtils.assertHttpApiException(
+          TestUtils.sendRaw(
+              serverConfig,
+              "POST",
+              "/api/2.1/unity-catalog/tables",
+              Optional.of(mapper.writeValueAsString(create))),
+          ErrorCode.INVALID_ARGUMENT,
+          unstorable.message());
+      assertThatExceptionOfType(ApiException.class)
+          .isThrownBy(() -> tableOperations.getTable(TestUtils.TABLE_FULL_NAME));
+    }
   }
 
   @Test
@@ -414,6 +450,82 @@ public class SdkTableCRUDTest extends BaseTableCRUDTest {
         .singleElement()
         .extracting(TableInfo::getColumns)
         .isEqualTo(columns);
+  }
+
+  /**
+   * Deleting a schema, or its catalog, removes the schema's staging tables. An uncommitted staging
+   * table's location is queued for storage cleanup; a committed one is cleaned up as its table.
+   */
+  @ParameterizedTest
+  @CsvSource({"false, false", "true, false", "true, true"})
+  public void testDeleteSchemaRemovesItsStagingTables(boolean force, boolean deleteCatalog)
+      throws Exception {
+    StagingTableInfo uncommitted =
+        localTablesApi.createStagingTable(
+            new CreateStagingTable()
+                .catalogName(TestUtils.CATALOG_NAME)
+                .schemaName(TestUtils.SCHEMA_NAME)
+                .name("uncommitted"));
+    // A committed table blocks a delete without force, so only the force cases commit one.
+    Optional<StagingTableInfo> committed = Optional.empty();
+    if (force) {
+      StagingTableInfo staging =
+          localTablesApi.createStagingTable(
+              new CreateStagingTable()
+                  .catalogName(TestUtils.CATALOG_NAME)
+                  .schemaName(TestUtils.SCHEMA_NAME)
+                  .name("committed"));
+      localTablesApi.createTable(
+          new CreateTable()
+              .name("committed")
+              .catalogName(TestUtils.CATALOG_NAME)
+              .schemaName(TestUtils.SCHEMA_NAME)
+              .columns(columns)
+              .tableType(TableType.MANAGED)
+              .dataSourceFormat(DataSourceFormat.DELTA)
+              .storageLocation(staging.getStagingLocation())
+              .properties(Map.of(TableProperties.UC_TABLE_ID, staging.getId())));
+      committed = Optional.of(staging);
+    }
+    // A staging table in another schema, in another catalog when the catalog is deleted.
+    String survivorCatalog = deleteCatalog ? TestUtils.CATALOG_NAME2 : TestUtils.CATALOG_NAME;
+    if (deleteCatalog) {
+      catalogOperations.createCatalog(new CreateCatalog().name(survivorCatalog));
+    }
+    schemaOperations.createSchema(
+        new CreateSchema().name(TestUtils.SCHEMA_NAME2).catalogName(survivorCatalog));
+    StagingTableInfo survivor =
+        localTablesApi.createStagingTable(
+            new CreateStagingTable()
+                .catalogName(survivorCatalog)
+                .schemaName(TestUtils.SCHEMA_NAME2)
+                .name("survivor"));
+
+    if (deleteCatalog) {
+      catalogOperations.deleteCatalog(TestUtils.CATALOG_NAME, Optional.of(force));
+    } else {
+      schemaOperations.deleteSchema(TestUtils.SCHEMA_FULL_NAME, Optional.of(force));
+    }
+
+    assertThat(getStagingTable(uncommitted.getId())).isNull();
+    StorageCleanupTaskDAO uncommittedTask = getCleanupTask(uncommitted.getId());
+    assertThat(uncommittedTask).isNotNull();
+    assertThat(uncommittedTask.getResourceType()).isEqualTo(ManagedResourceType.STAGING_TABLE);
+    assertThat(uncommittedTask.getStorageLocation()).isEqualTo(uncommitted.getStagingLocation());
+    if (committed.isPresent()) {
+      assertThat(getStagingTable(committed.get().getId())).isNull();
+      StorageCleanupTaskDAO task = getCleanupTask(committed.get().getId());
+      assertThat(task).isNotNull();
+      assertThat(task.getResourceType()).isEqualTo(ManagedResourceType.TABLE);
+    }
+    assertThat(getStagingTable(survivor.getId())).isNotNull();
+    assertThat(getCleanupTask(survivor.getId())).isNull();
+  }
+
+  private StorageCleanupTaskDAO getCleanupTask(String resourceId) {
+    try (Session session = hibernateConfigurator.getSessionFactory().openSession()) {
+      return session.get(StorageCleanupTaskDAO.class, UUID.fromString(resourceId));
+    }
   }
 
   /**
@@ -692,5 +804,69 @@ public class SdkTableCRUDTest extends BaseTableCRUDTest {
         .satisfies(
             ex -> assertThat(ex.getCode()).isEqualTo(ErrorCode.NOT_FOUND.getHttpStatus().code()))
         .withMessageContaining("not found");
+  }
+
+  @Test
+  public void testRenameTableThroughUpdateTable() throws Exception {
+    String prefix = TestUtils.CATALOG_NAME + "." + TestUtils.SCHEMA_NAME + ".";
+    TableInfo delta =
+        createTestingTable("rename_delta", TableType.MANAGED, Optional.empty(), tableOperations);
+    TableInfo parquet =
+        createTestingTable(
+            "rename_parquet",
+            TableType.EXTERNAL,
+            Optional.of(Files.createTempDirectory(testDirectoryRoot, "parquet").toString()),
+            DataSourceFormat.PARQUET,
+            tableOperations);
+    TableInfo view =
+        localTablesApi.createTable(
+            new CreateTable()
+                .name("rename_view")
+                .catalogName(TestUtils.CATALOG_NAME)
+                .schemaName(TestUtils.SCHEMA_NAME)
+                .columns(columns)
+                .tableType(TableType.VIEW)
+                .viewDefinition("SELECT 1 AS test_column"));
+
+    // Any table type or format is renamed in place: same id and location under the new name.
+    for (TableInfo source : List.of(delta, parquet, view)) {
+      String newName = source.getName() + "_renamed";
+      TableInfo renamed =
+          localTablesApi.updateTable(prefix + source.getName(), new UpdateTable().newName(newName));
+      assertThat(renamed.getName()).isEqualTo(newName);
+      assertThat(renamed.getUpdatedAt()).isNotNull();
+      TableInfo fetched = tableOperations.getTable(prefix + newName);
+      assertThat(fetched.getTableId()).isEqualTo(source.getTableId());
+      assertThat(fetched.getTableType()).isEqualTo(source.getTableType());
+      assertThat(fetched.getStorageLocation()).isEqualTo(source.getStorageLocation());
+      TestUtils.assertApiException(
+          () -> tableOperations.getTable(prefix + source.getName()),
+          ErrorCode.TABLE_NOT_FOUND,
+          "Table not found");
+    }
+
+    String deltaName = prefix + "rename_delta_renamed";
+    TableInfo before = tableOperations.getTable(deltaName);
+    // Renaming to the current name changes nothing.
+    assertThat(
+            localTablesApi
+                .updateTable(deltaName, new UpdateTable().newName("rename_delta_renamed"))
+                .getUpdatedAt())
+        .isEqualTo(before.getUpdatedAt());
+    TestUtils.assertApiException(
+        () ->
+            localTablesApi.updateTable(
+                deltaName, new UpdateTable().newName("rename_parquet_renamed")),
+        ErrorCode.TABLE_ALREADY_EXISTS,
+        "Table already exists: rename_parquet_renamed");
+    TestUtils.assertApiException(
+        () -> localTablesApi.updateTable(deltaName, new UpdateTable().newName("bad.name")),
+        ErrorCode.INVALID_ARGUMENT,
+        "Invalid name 'bad.name': a name can contain only");
+    TestUtils.assertApiException(
+        () -> localTablesApi.updateTable(prefix + "missing", new UpdateTable().newName("x")),
+        ErrorCode.TABLE_NOT_FOUND,
+        "Table not found");
+    assertThat(tableOperations.getTable(deltaName)).isEqualTo(before);
   }
 }

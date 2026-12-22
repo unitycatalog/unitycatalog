@@ -30,6 +30,7 @@ import io.unitycatalog.server.utils.NormalizedURL;
 import io.unitycatalog.server.utils.ValidationUtils;
 import java.sql.Connection;
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.Date;
 import java.util.HashMap;
 import java.util.LinkedHashSet;
@@ -86,8 +87,12 @@ public class SchemaRepository {
             // storageRoot, if set, is already authorized as a valid external location by
             // SchemaService.
             ExternalLocationUtils.validateNotSameOrUnderManagedStoragePrefix(storageRoot);
+            repositories
+                .getStorageLocationValidator()
+                .validateSchemaStorageRoot(session, storageRoot);
             NormalizedURL storageLocation =
                 ExternalLocationUtils.getManagedLocationForSchema(storageRoot, schemaId);
+            ExternalLocationUtils.validateStorageRootNotInDataSecurable(session, storageRoot);
             ExternalLocationUtils.validateNotOverlapWithRegisteredTables(session, storageLocation);
             schemaInfo.setStorageRoot(storageRoot.toString());
             schemaInfo.setStorageLocation(storageLocation.toString());
@@ -139,6 +144,42 @@ public class SchemaRepository {
   public UUID getSchemaIdOrThrow(Session session, String catalogName, String schemaName) {
     SchemaInfoDAO schemaInfo = getSchemaDaoOrThrow(session, catalogName, schemaName);
     return schemaInfo.getId();
+  }
+
+  /**
+   * Returns the named schema's id with a write lock on its row until the transaction ends. Taken
+   * before a table name check, it makes concurrent table creates and renames in the schema check
+   * and claim names one at a time; the table has no unique constraint on its name. Call it in a
+   * READ COMMITTED transaction, so the check sees tables committed while the lock was waited for.
+   * Lock order: the metastore row, if needed, before this lock.
+   */
+  public UUID lockSchemaIdOrThrow(Session session, String catalogName, String schemaName) {
+    RepositoryUtils.CatalogAndSchemaDao names =
+        RepositoryUtils.getCatalogAndSchemaDaoOrThrow(session, catalogName, schemaName);
+    return lockSchema(
+            session,
+            names.catalogInfoDAO().getId(),
+            names.schemaInfoDAO().getId(),
+            catalogName,
+            schemaName)
+        .getId();
+  }
+
+  /**
+   * Locks the schema row {@code schemaId} if it still has the given catalog and name, else throws
+   * {@code SCHEMA_NOT_FOUND}.
+   */
+  private static SchemaInfoDAO lockSchema(
+      Session session, UUID catalogId, UUID schemaId, String catalogName, String schemaName) {
+    return RepositoryUtils.lockByKey(
+        session,
+        SchemaInfoDAO.class,
+        schemaId,
+        Map.of("catalogId", catalogId, "name", schemaName),
+        "schema '" + catalogName + "." + schemaName + "'",
+        () ->
+            new BaseException(
+                ErrorCode.SCHEMA_NOT_FOUND, "Schema not found: " + catalogName + "." + schemaName));
   }
 
   /**
@@ -242,37 +283,77 @@ public class SchemaRepository {
    * <p>The read and the write happen in one transaction, so two callers patching different keys
    * cannot lose each other's change.
    *
+   * <p>{@code commentKey} names the key that stands for the schema's comment: setting it sets the
+   * comment, and removing it clears the comment. A plain property of that name, which a schema can
+   * hold from before, is dropped either way, so it cannot shadow the comment.
+   *
+   * <p>{@code locationKey} names the key that stands for the schema's storage root, which managed
+   * tables are stored under and which cannot be moved: setting it, or removing it from a schema
+   * that has a storage root, fails with {@link ErrorCode#UNIMPLEMENTED}. A schema without a storage
+   * root may still hold a plain property of that name from before, which can be removed like any
+   * other. The check runs on the schema read in this transaction, so a missing schema is reported
+   * first.
+   *
+   * <p>The property rows are deleted before the schema row is written, whether or not the comment
+   * changes, so two patches of one schema take their row locks in the same order.
+   *
+   * @param commentKey the key that is the schema's comment rather than a property
+   * @param locationKey the key that is the schema's storage root rather than a property
    * @return the keys that were set, the keys that were removed, and the keys asked to be removed
    *     that the schema did not have
    */
   public PropertyChanges applyPropertyChanges(
-      String fullName, Map<String, String> updates, Set<String> removals) {
+      String fullName,
+      Map<String, String> updates,
+      Collection<String> removals,
+      String commentKey,
+      String locationKey) {
     String callerId = IdentityUtils.findPrincipalEmailAddress();
     return TransactionManager.executeWithTransaction(
         sessionFactory,
         session -> {
           SchemaInfoDAO schemaInfoDAO = getSchemaDaoOrThrow(session, fullName);
+          if (updates.containsKey(locationKey)
+              || (removals.contains(locationKey) && schemaInfoDAO.getStorageRoot() != null)) {
+            throw new BaseException(
+                ErrorCode.UNIMPLEMENTED,
+                "The location of a namespace cannot be changed or removed: " + fullName);
+          }
+          List<PropertyDAO> stored =
+              PropertyRepository.findProperties(session, schemaInfoDAO.getId(), Constants.SCHEMA);
           Map<String, String> properties = new HashMap<>();
-          PropertyRepository.findProperties(session, schemaInfoDAO.getId(), Constants.SCHEMA)
-              .forEach(property -> properties.put(property.getKey(), property.getValue()));
+          stored.forEach(property -> properties.put(property.getKey(), property.getValue()));
+
+          // Split the comment key off the patch once; what is left are plain property changes.
+          Map<String, String> propertyUpdates = new HashMap<>(updates);
+          Set<String> propertyRemovals = new LinkedHashSet<>(removals);
+          boolean setsComment = propertyUpdates.containsKey(commentKey);
+          String comment = propertyUpdates.remove(commentKey);
+          boolean removesComment = propertyRemovals.remove(commentKey);
 
           Set<String> removed = new LinkedHashSet<>();
           Set<String> missing = new LinkedHashSet<>();
-          removals.forEach(
-              key -> {
-                if (properties.remove(key) != null) {
-                  removed.add(key);
-                } else {
-                  missing.add(key);
-                }
-              });
-          properties.putAll(updates);
+          if (setsComment || removesComment) {
+            boolean hadComment =
+                properties.remove(commentKey) != null || schemaInfoDAO.getComment() != null;
+            if (removesComment) {
+              (hadComment ? removed : missing).add(commentKey);
+            }
+          }
+          propertyRemovals.forEach(
+              key -> (properties.remove(key) != null ? removed : missing).add(key));
+          properties.putAll(propertyUpdates);
 
-          PropertyRepository.findProperties(session, schemaInfoDAO.getId(), Constants.SCHEMA)
-              .forEach(session::remove);
+          // Only the properties this request sets are checked; the others are kept as stored.
+          List<PropertyDAO> replacement =
+              PropertyDAO.from(properties, stored, schemaInfoDAO.getId(), Constants.SCHEMA);
+          stored.forEach(session::remove);
           session.flush();
-          PropertyDAO.from(properties, schemaInfoDAO.getId(), Constants.SCHEMA)
-              .forEach(session::persist);
+          replacement.forEach(session::persist);
+          // Changed only after the flush above, so the property rows are always locked first.
+          if (setsComment || removesComment) {
+            schemaInfoDAO.setComment(comment);
+          }
           schemaInfoDAO.setUpdatedAt(new Date());
           schemaInfoDAO.setUpdatedBy(callerId);
           session.merge(schemaInfoDAO);
@@ -288,9 +369,12 @@ public class SchemaRepository {
 
   public SchemaInfo updateSchema(
       String fullName, UpdateSchema updateSchema, Runnable beforeCommit) {
-    if (updateSchema.getNewName() != null) {
-      ValidationUtils.validateSqlObjectName(updateSchema.getNewName());
+    String newName = updateSchema.getNewName();
+    if (newName != null) {
+      ValidationUtils.validateSqlObjectName(newName);
     }
+    CatalogAndSchemaNames names = splitSchemaFullName(fullName);
+    boolean isRename = ValidationUtils.isRename(names.schemaName(), newName);
     String callerId = IdentityUtils.findPrincipalEmailAddress();
 
     return TransactionManager.executeWithTransaction(
@@ -303,13 +387,12 @@ public class SchemaRepository {
                     .getOwnershipRepository()
                     .updateOwner(session, schemaInfoDAO, updateSchema.getOwner(), beforeCommit));
           }
-          if (updateSchema.getNewName() != null) {
-            String catalogName = splitSchemaFullName(fullName).catalogName();
-            validateSchemaNotExistInCatalog(session, catalogName, updateSchema.getNewName());
+          if (isRename) {
+            validateSchemaNotExistInCatalog(session, names.catalogName(), newName);
           }
           if (updateSchema.getComment() == null
               && updateSchema.getOwner() == null
-              && updateSchema.getNewName() == null
+              && !isRename
               && (updateSchema.getProperties() == null || updateSchema.getProperties().isEmpty())) {
             return convertFromDAO(session, schemaInfoDAO, fullName);
           }
@@ -317,15 +400,18 @@ public class SchemaRepository {
           if (updateSchema.getComment() != null) {
             schemaInfoDAO.setComment(updateSchema.getComment());
           }
-          if (updateSchema.getNewName() != null) {
-            schemaInfoDAO.setName(updateSchema.getNewName());
+          if (isRename) {
+            schemaInfoDAO.setName(newName);
           }
           if (updateSchema.getProperties() != null && !updateSchema.getProperties().isEmpty()) {
-            PropertyRepository.findProperties(session, schemaInfoDAO.getId(), Constants.SCHEMA)
-                .forEach(session::remove);
+            List<PropertyDAO> stored =
+                PropertyRepository.findProperties(session, schemaInfoDAO.getId(), Constants.SCHEMA);
+            List<PropertyDAO> replacement =
+                PropertyDAO.from(
+                    updateSchema.getProperties(), stored, schemaInfoDAO.getId(), Constants.SCHEMA);
+            stored.forEach(session::remove);
             session.flush();
-            PropertyDAO.from(updateSchema.getProperties(), schemaInfoDAO.getId(), Constants.SCHEMA)
-                .forEach(session::persist);
+            replacement.forEach(session::persist);
           }
           schemaInfoDAO.setUpdatedAt(new Date());
           schemaInfoDAO.setUpdatedBy(callerId);
@@ -539,23 +625,14 @@ public class SchemaRepository {
         "catalog '" + catalogName + "'",
         () -> new BaseException(ErrorCode.CATALOG_NOT_FOUND, "Catalog not found: " + catalogName));
     SchemaInfoDAO schemaInfo = getSchemaDaoOrThrow(session, catalogId, catalogName, schemaName);
-    schemaInfo =
-        RepositoryUtils.lockByKey(
-            session,
-            SchemaInfoDAO.class,
-            schemaInfo.getId(),
-            Map.of("catalogId", catalogId, "name", schemaName),
-            "schema '" + catalogName + "." + schemaName + "'",
-            () ->
-                new BaseException(
-                    ErrorCode.SCHEMA_NOT_FOUND,
-                    "Schema not found: " + catalogName + "." + schemaName));
+    schemaInfo = lockSchema(session, catalogId, schemaInfo.getId(), catalogName, schemaName);
     UUID schemaId = schemaInfo.getId();
     List<DeletedResource> deleted = new ArrayList<>();
     deleted.addAll(deleteChildTables(session, schemaId, catalogName, schemaName, force));
     deleted.addAll(deleteChildVolumes(session, schemaId, catalogName, schemaName, force));
     deleted.addAll(deleteChildFunctions(session, schemaId, catalogName, schemaName, force));
     deleted.addAll(deleteChildModels(session, schemaId, catalogName, schemaName, force));
+    deleted.addAll(repositories.getStagingTableRepository().deleteStagingTables(session, schemaId));
     PropertyRepository.findProperties(session, schemaId, Constants.SCHEMA).forEach(session::remove);
     deleted.add(
         new DeletedResource(SecurableType.SCHEMA, schemaId.toString(), catalogId.toString()));

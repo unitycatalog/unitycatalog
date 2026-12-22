@@ -181,6 +181,7 @@ execRunner () {
 
 addJava () {
   dlog "[addJava] arg = '$1'"
+  [[ -z "$1" ]] && return 0
   java_args=( "${java_args[@]}" "$1" )
 }
 
@@ -279,7 +280,7 @@ run() {
     ${SBT_OPTS:-$default_sbt_opts} \
     $(get_mem_opts $sbt_mem) \
     ${java_opts} \
-    ${java_args[@]} \
+    "${java_args[@]}" \
     -jar "$sbt_jar" \
     "${sbt_commands[@]}" \
     "${residual_args[@]}"

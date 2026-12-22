@@ -15,6 +15,7 @@ import io.unitycatalog.server.persist.model.DeletedResource;
 import io.unitycatalog.server.persist.utils.ExternalLocationUtils;
 import io.unitycatalog.server.persist.utils.PagedListingHelper;
 import io.unitycatalog.server.persist.utils.RepositoryUtils;
+import io.unitycatalog.server.persist.utils.StorageLocationValidator;
 import io.unitycatalog.server.persist.utils.TransactionManager;
 import io.unitycatalog.server.utils.Constants;
 import io.unitycatalog.server.utils.IdentityUtils;
@@ -62,6 +63,7 @@ public class CatalogRepository {
     NormalizedURL storageRoot = NormalizedURL.from(createCatalog.getStorageRoot());
     if (storageRoot != null) {
       // storageRoot, if set, is already authorized as a valid external location by CatalogService.
+      StorageLocationValidator.validateNamesBucket(storageRoot);
       ExternalLocationUtils.validateNotSameOrUnderManagedStoragePrefix(storageRoot);
       NormalizedURL storageLocation =
           ExternalLocationUtils.getManagedLocationForCatalog(storageRoot, catalogId);
@@ -74,13 +76,19 @@ public class CatalogRepository {
         session -> {
           if (storageRoot != null) {
             ExternalLocationUtils.lockStorageAllocation(session);
-            ExternalLocationUtils.validateNotOverlapWithRegisteredTables(
-                session, NormalizedURL.from(catalogInfo.getStorageLocation()));
           }
           if (RepositoryUtils.getCatalogDaoOpt(session, createCatalog.getName()).isPresent()) {
             throw new BaseException(
                 ErrorCode.CATALOG_ALREADY_EXISTS,
                 "Catalog already exists: " + createCatalog.getName());
+          }
+          if (storageRoot != null) {
+            ExternalLocationUtils.validateStorageRootNotInDataSecurable(session, storageRoot);
+            ExternalLocationUtils.validateNotOverlapWithRegisteredTables(
+                session, NormalizedURL.from(catalogInfo.getStorageLocation()));
+            repositories
+                .getStorageLocationValidator()
+                .validateCatalogStorageRoot(session, storageRoot);
           }
           CatalogInfoDAO catalogInfoDAO = CatalogInfoDAO.from(catalogInfo);
           PropertyDAO.from(catalogInfo.getProperties(), catalogInfoDAO.getId(), Constants.CATALOG)
@@ -162,9 +170,11 @@ public class CatalogRepository {
 
   public CatalogInfo updateCatalog(
       String name, UpdateCatalog updateCatalog, Runnable beforeCommit) {
-    if (updateCatalog.getNewName() != null) {
-      ValidationUtils.validateSqlObjectName(updateCatalog.getNewName());
+    String newName = updateCatalog.getNewName();
+    if (newName != null) {
+      ValidationUtils.validateSqlObjectName(newName);
     }
+    boolean isRename = ValidationUtils.isRename(name, newName);
     String callerId = IdentityUtils.findPrincipalEmailAddress();
 
     return TransactionManager.executeWithTransaction(
@@ -177,7 +187,7 @@ public class CatalogRepository {
                     .getOwnershipRepository()
                     .updateOwner(session, catalogInfoDAO, updateCatalog.getOwner(), beforeCommit));
           }
-          if (updateCatalog.getNewName() == null
+          if (!isRename
               && updateCatalog.getOwner() == null
               && updateCatalog.getComment() == null
               && (updateCatalog.getProperties() == null
@@ -190,26 +200,29 @@ public class CatalogRepository {
                 Constants.CATALOG,
                 session);
           }
-          if (updateCatalog.getNewName() != null
-              && RepositoryUtils.getCatalogDaoOpt(session, updateCatalog.getNewName())
-                  .isPresent()) {
+          if (isRename && RepositoryUtils.getCatalogDaoOpt(session, newName).isPresent()) {
             throw new BaseException(
-                ErrorCode.CATALOG_ALREADY_EXISTS,
-                "Catalog already exists: " + updateCatalog.getNewName());
+                ErrorCode.CATALOG_ALREADY_EXISTS, "Catalog already exists: " + newName);
           }
-          if (updateCatalog.getNewName() != null) {
-            catalogInfoDAO.setName(updateCatalog.getNewName());
+          if (isRename) {
+            catalogInfoDAO.setName(newName);
           }
           if (updateCatalog.getComment() != null) {
             catalogInfoDAO.setComment(updateCatalog.getComment());
           }
           if (updateCatalog.getProperties() != null && !updateCatalog.getProperties().isEmpty()) {
-            PropertyRepository.findProperties(session, catalogInfoDAO.getId(), Constants.CATALOG)
-                .forEach(session::remove);
+            List<PropertyDAO> stored =
+                PropertyRepository.findProperties(
+                    session, catalogInfoDAO.getId(), Constants.CATALOG);
+            List<PropertyDAO> replacement =
+                PropertyDAO.from(
+                    updateCatalog.getProperties(),
+                    stored,
+                    catalogInfoDAO.getId(),
+                    Constants.CATALOG);
+            stored.forEach(session::remove);
             session.flush();
-            PropertyDAO.from(
-                    updateCatalog.getProperties(), catalogInfoDAO.getId(), Constants.CATALOG)
-                .forEach(session::persist);
+            replacement.forEach(session::persist);
           }
           catalogInfoDAO.setUpdatedAt(new Date());
           catalogInfoDAO.setUpdatedBy(callerId);

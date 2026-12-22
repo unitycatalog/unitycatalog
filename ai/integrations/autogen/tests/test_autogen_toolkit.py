@@ -14,12 +14,14 @@ from databricks.sdk.service.catalog import (
     FunctionParameterInfo,
     FunctionParameterInfos,
 )
+from databricks.sdk.service.sql import StatementState
 from packaging import version
 from pydantic import BaseModel, ValidationError
 
 from unitycatalog.ai.autogen.toolkit import UCFunctionTool, UCFunctionToolkit
 from unitycatalog.ai.core.base import BaseFunctionClient
 from unitycatalog.ai.core.client import FunctionExecutionResult
+from unitycatalog.ai.core.databricks import DatabricksFunctionClient
 from unitycatalog.ai.core.utils.execution_utils import ExecutionModeDatabricks
 from unitycatalog.ai.test_utils.client_utils import (
     TEST_IN_DATABRICKS,
@@ -556,3 +558,74 @@ async def test_tool_keeps_omitted_nullable_struct_fields_as_none():
         "s": {"a": 1, "b": None},
         "l": [{"a": 2, "b": None}],
     }
+
+
+ID_STRUCT = (
+    "struct<_id:string>",
+    {
+        "type": "struct",
+        "fields": [{"name": "_id", "type": "string", "nullable": False, "metadata": {}}],
+    },
+)
+
+
+@pytest.mark.asyncio
+async def test_tool_forwards_parameters_named_like_pydantic_reserved_names():
+    function_info = generate_function_info_with_params(
+        {"_id": ("string", "string"), "model_config": ("string", "string"), "doc": ID_STRUCT}
+    )
+    client = mock.create_autospec(BaseFunctionClient, instance=True)
+    client.get_function.return_value = function_info
+    client.to_dict.return_value = {}
+    client.execute_function.return_value = FunctionExecutionResult(format="SCALAR", value="ok")
+    tool = UCFunctionToolkit(function_names=[function_info.full_name], client=client).tools[0]
+    arguments = {"_id": "id value", "model_config": "config value", "doc": {"_id": "doc id"}}
+
+    await tool.run_json(arguments, CancellationToken())
+
+    properties = tool.schema["parameters"]["properties"]
+    assert list(properties) == list(arguments)
+    assert client.execute_function.call_args.kwargs["parameters"] == arguments
+
+
+@pytest.mark.asyncio
+async def test_tool_sends_decoded_nested_binary_as_base64_to_databricks_warehouse():
+    map_type = {
+        "type": "map",
+        "keyType": "string",
+        "valueType": "binary",
+        "valueContainsNull": True,
+    }
+    array_of_struct = (
+        "array<struct<b:binary,tags:map<string,binary>>>",
+        {
+            "type": "array",
+            "elementType": {
+                "type": "struct",
+                "fields": [
+                    {"name": "b", "type": "binary", "nullable": True, "metadata": {}},
+                    {"name": "tags", "type": map_type, "nullable": True, "metadata": {}},
+                ],
+            },
+            "containsNull": True,
+        },
+    )
+    workspace_client = mock.MagicMock()
+    response = workspace_client.statement_execution.execute_statement.return_value
+    response.status.state = StatementState.SUCCEEDED
+    response.manifest.truncated = False
+    response.result.data_array = [["ok"]]
+    client = DatabricksFunctionClient(client=workspace_client, warehouse_id="wh-1")
+    client.get_function = mock.MagicMock(
+        return_value=generate_function_info_with_params({"blobs": array_of_struct})
+    )
+    tool = UCFunctionToolkit(function_names=["catalog.schema.test"], client=client).tools[0]
+
+    await tool.run_json({"blobs": [{"b": "/wA=", "tags": {"t": "aGk="}}]}, CancellationToken())
+
+    parameters = workspace_client.statement_execution.execute_statement.call_args.kwargs[
+        "parameters"
+    ]
+    assert next(p.value for p in parameters if p.name == "blobs") == (
+        '[{"b": "/wA=", "tags": {"t": "aGk="}}]'
+    )

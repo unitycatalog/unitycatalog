@@ -18,6 +18,7 @@ import io.unitycatalog.server.persist.utils.HibernateConfigurator;
 import io.unitycatalog.server.testdatabase.TempDatabase;
 import io.unitycatalog.server.testdatabase.TestDatabase;
 import io.unitycatalog.server.testdatabase.TestDatabases;
+import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.PrintStream;
 import java.lang.reflect.InvocationTargetException;
@@ -297,7 +298,7 @@ public class SchemaMigratorTest {
     UpgradeTestUtils.createBaselineSchema(db);
     List<String> sent = new CopyOnWriteArrayList<>();
     SchemaMigrator migrator = new SchemaMigrator(sending(sent));
-    assertThat(migrator.state()).isEqualTo(SchemaState.UNVERSIONED_UC);
+    assertThat(migrator.state()).isEqualTo(SchemaState.UNVERSIONED);
 
     // Step 1 is recorded without running; the steps after it run.
     assertThat(migrator.upgradeSchema()).isEqualTo(releaseSteps(migrator));
@@ -316,7 +317,7 @@ public class SchemaMigratorTest {
     assertThatThrownBy(migrator::upgradeSchema)
         .hasMessageContaining("differs from version 1 in:\nunexpected column uc_catalogs.extra ")
         .hasMessageContaining("must be started once on a 0.7.0 server first");
-    assertThat(migrator.state()).isEqualTo(SchemaState.UNVERSIONED_UC);
+    assertThat(migrator.state()).isEqualTo(SchemaState.UNVERSIONED);
   }
 
   @Test
@@ -329,7 +330,7 @@ public class SchemaMigratorTest {
         db, "DROP TABLE %1$suc_schema_history%1$s".formatted(identifierQuote(db.dataSource())));
     List<String> sent = new CopyOnWriteArrayList<>();
     SchemaMigrator migrator = new SchemaMigrator(sending(sent));
-    assertThat(migrator.state()).isEqualTo(SchemaState.UNVERSIONED_UC);
+    assertThat(migrator.state()).isEqualTo(SchemaState.UNVERSIONED);
 
     // Every step is recorded without running.
     assertThat(migrator.upgradeSchema()).isEqualTo(releaseSteps(migrator));
@@ -710,17 +711,19 @@ public class SchemaMigratorTest {
   }
 
   /**
-   * Every step of this build runs again after a run that stopped at any of its statements, or
+   * Every step of each track runs again after a run that stopped at any of its statements, or
    * between its last statement and its history record: {@code --upgrade-schema} then ends with a
    * new install's schema. Runs with {@code UC_TEST_MIGRATION_CHECKS=true}.
    */
-  @Test
+  @ParameterizedTest
+  @EnumSource(SchemaTrack.class)
   @EnabledIfEnvironmentVariable(named = "UC_TEST_MIGRATION_CHECKS", matches = "true")
-  void everyStepRunsAgainAfterARunThatStoppedInIt() {
-    SchemaSnapshot newInstall = UpgradeTestUtils.freshInstallSnapshot();
+  void everyStepRunsAgainAfterARunThatStoppedInIt(SchemaTrack track) {
+    SchemaSnapshot newInstall = UpgradeTestUtils.freshInstallSnapshot(track);
     List<String> problems = new ArrayList<>();
     String previous = null;
-    for (Map.Entry<String, List<String>> step : UpgradeTestUtils.sentStatements(db).entrySet()) {
+    for (Map.Entry<String, List<String>> step :
+        UpgradeTestUtils.sentStatements(db, track).entrySet()) {
       List<String> statements = step.getValue();
       for (int k = 0; k < 2 * statements.size(); k++) {
         // Stop at statement k / 2, or after it, before the next one or the history record.
@@ -735,15 +738,15 @@ public class SchemaMigratorTest {
                 + (after ? " before its record" : " at statement " + (k / 2 + 1));
         try (TestDatabase stopped = TestDatabases.newEmptyDatabase()) {
           if (previous != null) {
-            UpgradeTestUtils.migrateTo(stopped, previous);
+            UpgradeTestUtils.migrateTo(stopped, track, previous);
           }
-          DataSource stopping = UpgradeTestUtils.failingAt(stopped, statement, after);
-          assertThatThrownBy(new SchemaMigrator(stopping)::upgradeSchema)
+          DataSource stopping = UpgradeTestUtils.failingAt(stopped, track, statement, after);
+          assertThatThrownBy(new SchemaMigrator(stopping, track)::upgradeSchema)
               .as(where)
               .hasStackTraceContaining("Test: the run stops here");
-          SchemaMigrator migrator = new SchemaMigrator(stopped.dataSource());
+          SchemaMigrator migrator = new SchemaMigrator(stopped.dataSource(), track);
           migrator.upgradeSchema();
-          if (!SchemaSnapshot.of(stopped.dataSource()).equals(newInstall)) {
+          if (!SchemaSnapshot.of(stopped.dataSource(), track).equals(newInstall)) {
             problems.add(where + ": the schema is not a new install's");
           }
         } catch (RuntimeException e) {
@@ -838,7 +841,7 @@ public class SchemaMigratorTest {
     SchemaMigrator migrator = new SchemaMigrator(sending(sent), NEXT_RELEASE);
     ByteArrayOutputStream out = new ByteArrayOutputStream();
     assertThat(migrator.checkSchema(new PrintStream(out, true, StandardCharsets.UTF_8))).isZero();
-    assertThat(out.toString(StandardCharsets.UTF_8)).doesNotContain(": runs");
+    assertThat(out.toString(StandardCharsets.UTF_8)).doesNotContain("will run");
     assertThat(migrator.upgradeSchema()).isEqualTo(steps - (stoppedRecord - 1));
     assertThat(sent)
         .noneMatch(sql -> isStep1(sql) || isStep2(sql) || sql.contains("uc_test_only_step"));
@@ -852,7 +855,7 @@ public class SchemaMigratorTest {
 
     assertThat(migrator.checkSchema(new PrintStream(out, true, StandardCharsets.UTF_8))).isZero();
     assertThat(out.toString(StandardCharsets.UTF_8))
-        .contains("  1 baseline 0 7: runs")
+        .containsPattern("\\| V1 +\\| baseline 0 7 +\\| will run +\\|")
         .endsWith("The schema allows the upgrade: --upgrade-schema would run the steps above.\n");
     assertThat(migrator.state()).isEqualTo(SchemaState.EMPTY);
   }
@@ -868,7 +871,8 @@ public class SchemaMigratorTest {
     ByteArrayOutputStream out = new ByteArrayOutputStream();
 
     assertThat(migrator.checkSchema(new PrintStream(out, true, StandardCharsets.UTF_8))).isZero();
-    assertThat(out.toString(StandardCharsets.UTF_8)).contains("  1000 test only step: runs");
+    assertThat(out.toString(StandardCharsets.UTF_8))
+        .containsPattern("\\| V1000 +\\| test only step +\\| will run +\\|");
     // The failed record is still there: the check changes nothing.
     assertThat(failedRecords()).isOne();
   }
@@ -881,7 +885,8 @@ public class SchemaMigratorTest {
     ByteArrayOutputStream out = new ByteArrayOutputStream();
 
     assertThat(migrator.checkSchema(new PrintStream(out, true, StandardCharsets.UTF_8))).isZero();
-    assertThat(out.toString(StandardCharsets.UTF_8)).contains("  1000 test only step: runs");
+    assertThat(out.toString(StandardCharsets.UTF_8))
+        .containsPattern("\\| V1000 +\\| test only step +\\| will run +\\|");
     assertThat(migrator.recordedVersion()).isEqualTo(recorded);
   }
 
@@ -1500,6 +1505,176 @@ public class SchemaMigratorTest {
   }
 
   @Test
+  void unityCatalogsStepsCreateNoOpenSharingTable() {
+    new SchemaMigrator(db.dataSource()).upgradeSchema();
+
+    SchemaMigrator openSharing = new SchemaMigrator(db.dataSource(), SchemaTrack.OPENSHARING);
+    assertThat(openSharing.state()).isEqualTo(SchemaState.EMPTY);
+    assertThat(SchemaSnapshot.of(db.dataSource(), SchemaTrack.OPENSHARING))
+        .isEqualTo(SchemaSnapshot.NONE);
+  }
+
+  @Test
+  void openSharingsStepsCreateItsTablesWithAHistoryOfTheirOwn() {
+    SchemaMigrator unityCatalog = new SchemaMigrator(db.dataSource());
+    unityCatalog.upgradeSchema();
+    String unityCatalogVersion = unityCatalog.recordedVersion();
+    SchemaMigrator openSharing = new SchemaMigrator(db.dataSource(), SchemaTrack.OPENSHARING);
+
+    assertThat(openSharing.upgradeSchema()).isEqualTo(openSharing.steps().size());
+    assertThat(openSharing.state()).isEqualTo(SchemaState.CURRENT);
+    assertThat(openSharing.steps()).first().isEqualTo("1");
+    // Unity Catalog's history and schema are as they were.
+    assertThat(unityCatalog.recordedVersion()).isEqualTo(unityCatalogVersion);
+    unityCatalog.requireCurrentSchema();
+    for (String table :
+        List.of(
+            "os_shares",
+            "os_share_properties",
+            "os_shared_data_objects",
+            "os_share_permissions",
+            "os_recipients",
+            "os_recipient_tokens")) {
+      // Each table exists and is empty.
+      UpgradeTestUtils.execute(db, "SELECT 1 FROM " + table + " WHERE 1 = 0");
+    }
+  }
+
+  /** The wording operators see on every upgrade, and may alert on. */
+  @ParameterizedTest
+  @EnumSource(SchemaTrack.class)
+  void startRefusalNamesTheTrackThatIsBehind(SchemaTrack track) {
+    SchemaMigrator migrator = new SchemaMigrator(db.dataSource(), track);
+    List<String> steps = migrator.steps();
+    String behind = steps.get(steps.size() - 2);
+    UpgradeTestUtils.migrateTo(db, track, behind);
+
+    assertThatThrownBy(migrator::requireCurrentSchema)
+        .hasMessage(
+            "The database's "
+                + track.displayName()
+                + " schema is at version "
+                + behind
+                + ", and this release needs version "
+                + migrator.latestVersion()
+                + ". Stop every server of the previous release, run bin/start-uc-server"
+                + " --upgrade-schema with this release, then start the server.");
+  }
+
+  /** Such as another application's table whose name starts with the track's prefix. */
+  @Test
+  void startRefusalOfTablesWithoutTheirHistoryPointsAtTheCheck() {
+    UpgradeTestUtils.execute(db, "CREATE TABLE os_other (x INT)");
+
+    assertThatThrownBy(
+            new SchemaMigrator(db.dataSource(), SchemaTrack.OPENSHARING)::requireCurrentSchema)
+        .hasMessageContaining("The database's OpenSharing schema is at version none")
+        .hasMessageContaining("The database has os_* tables but no os_schema_history")
+        .hasMessageContaining("bin/start-uc-server --check-schema");
+  }
+
+  /** Sharing can be turned on before or after any Unity Catalog upgrade. */
+  @Test
+  void openSharingsStepsRunAtAnyUnityCatalogVersion() {
+    UpgradeTestUtils.migrateTo(db, "10");
+    SchemaMigrator openSharing = new SchemaMigrator(db.dataSource(), SchemaTrack.OPENSHARING);
+    openSharing.upgradeSchema();
+    SchemaMigrator unityCatalog = new SchemaMigrator(db.dataSource());
+    assertThat(unityCatalog.recordedVersion()).isEqualTo("10");
+
+    unityCatalog.upgradeSchema();
+
+    assertThat(unityCatalog.state()).isEqualTo(SchemaState.CURRENT);
+    openSharing.requireCurrentSchema();
+  }
+
+  /** An OpenSharing step that can't run leaves Unity Catalog's history and schema alone. */
+  @Test
+  void refusalOfOpenSharingsStepsLeavesUnityCatalogsSchemaAlone() {
+    SchemaMigrator unityCatalog = new SchemaMigrator(db.dataSource());
+    unityCatalog.upgradeSchema();
+    String unityCatalogVersion = unityCatalog.recordedVersion();
+    UpgradeTestUtils.execute(db, "CREATE TABLE os_shares (x INT)");
+
+    assertThatThrownBy(
+            () -> new SchemaMigrator(db.dataSource(), SchemaTrack.OPENSHARING).upgradeSchema())
+        .hasMessageContaining("schema step 1 can't run");
+    assertThat(unityCatalog.recordedVersion()).isEqualTo(unityCatalogVersion);
+    unityCatalog.requireCurrentSchema();
+  }
+
+  /**
+   * A track's step index that is missing because another table's index has its name gets that clash
+   * noted. Another track's tables are not the track's own; an unknown table of its own is a schema
+   * difference instead.
+   */
+  @ParameterizedTest
+  @CsvSource({
+    "UNITY_CATALOG, uc_tables, idx_name, other_app, true",
+    "UNITY_CATALOG, uc_tables, idx_name, os_other, true",
+    "UNITY_CATALOG, uc_tables, idx_name, uc_other, false",
+    "OPENSHARING, os_shares, idx_shares_owner_id, other_app, true",
+    "OPENSHARING, os_shares, idx_shares_owner_id, uc_other, true",
+    "OPENSHARING, os_shares, idx_shares_owner_id, os_other, false",
+  })
+  void notesAnotherApplicationsIndexOfTheNameOfAMissingOne(
+      SchemaTrack track, String table, String index, String holder, boolean noted) {
+    assumeFalse(db.jdbcUrl().startsWith("jdbc:mysql:"), "MySQL names indexes per table");
+    new SchemaMigrator(db.dataSource(), track).upgradeSchema();
+    UpgradeTestUtils.execute(db, "DROP INDEX " + index);
+    UpgradeTestUtils.execute(db, "CREATE TABLE " + holder + " (x INT)");
+    UpgradeTestUtils.execute(db, "CREATE INDEX " + index + " ON " + holder + " (x)");
+
+    assertThatThrownBy(() -> new SchemaMigrator(db.dataSource(), track).upgradeSchema())
+        .hasMessageContaining("missing index " + table + "." + index)
+        .satisfies(
+            e -> {
+              String note =
+                  "is used by table " + holder + ", so it could not be created on " + table;
+              if (noted) {
+                assertThat(e.getMessage())
+                    .containsIgnoringCase(note)
+                    .contains("drop the " + track.tablePrefix() + "* tables");
+              } else {
+                assertThat(e.getMessage())
+                    .contains("unexpected table " + holder)
+                    .doesNotContainIgnoringCase("is used by table");
+              }
+            });
+  }
+
+  /**
+   * A step that creates its index only if no index has that name would skip it instead. Another
+   * track's table is not the track's own, and neither is a partitioned table of its own prefix,
+   * which the schema snapshot doesn't read.
+   */
+  @ParameterizedTest
+  @CsvSource({
+    "OPENSHARING, 7, idx_shares_owner_id, other_app, ''",
+    "OPENSHARING, 7, idx_shares_owner_id, uc_other, ''",
+    "OPENSHARING, 7, idx_shares_owner_id, os_other, PARTITION BY RANGE (x)",
+    "UNITY_CATALOG, 23, idx_token_revocations_expires_at, os_other, ''",
+    "UNITY_CATALOG, 23, idx_token_revocations_expires_at, uc_other, PARTITION BY RANGE (x)",
+  })
+  void refusesWhenAnotherApplicationsIndexTookAStepsIndexName(
+      SchemaTrack track, int step, String index, String holder, String partitioning) {
+    assumeFalse(db.jdbcUrl().startsWith("jdbc:mysql:"), "MySQL names indexes per table");
+    assumeTrue(
+        partitioning.isEmpty() || db.jdbcUrl().startsWith("jdbc:postgresql:"),
+        "PostgreSQL's partitioned tables");
+    String before = String.valueOf(step - 1);
+    UpgradeTestUtils.migrateTo(db, track, before);
+    UpgradeTestUtils.execute(db, "CREATE TABLE " + holder + " (x INT) " + partitioning);
+    UpgradeTestUtils.execute(db, "CREATE INDEX " + index + " ON " + holder + " (x)");
+    SchemaMigrator migrator = new SchemaMigrator(db.dataSource(), track);
+
+    assertThatThrownBy(migrator::upgradeSchema)
+        .hasMessageContaining("Schema step " + step + " creates a table, index or constraint named")
+        .hasMessageContaining(index + " on table " + holder);
+    assertThat(migrator.recordedVersion()).isEqualTo(before);
+  }
+
+  @Test
   void readsOnlyTheConfiguredSchema() {
     assumeFalse(db.jdbcUrl().startsWith("jdbc:mysql:"), "MySQL has no schemas within a database");
     // In a metadata search, "_" matches any character: uc_a would also list ucxa's tables.
@@ -1913,6 +2088,38 @@ public class SchemaMigratorTest {
       SchemaMigrator migrator = new SchemaMigrator(db.dataSource());
       assertThat(applied).isEqualTo(releaseSteps(migrator));
       assertThat(migrator.state()).isEqualTo(SchemaState.CURRENT);
+    } finally {
+      executor.shutdownNow();
+    }
+  }
+
+  @Test
+  void fixingDuplicatesWaitsForTheRunLock() throws Exception {
+    assumeFalse(isH2(), "H2 has no run lock");
+    CountDownLatch waitingInTheDatabase = new CountDownLatch(1);
+    DataSource watched =
+        withLockCall(
+            SchemaMigratorTest::isBlockingLock,
+            sql -> {
+              waitingInTheDatabase.countDown();
+              return sql;
+            });
+    ExecutorService executor = Executors.newSingleThreadExecutor();
+    try {
+      Future<Integer> run;
+      try (SchemaMigrator.RunLock held =
+          SchemaMigrator.RunLock.acquire(db.dataSource(), DatabaseKind.of(db.dataSource()))) {
+        run =
+            executor.submit(
+                () ->
+                    new SchemaMigrator(watched)
+                        .fixDuplicates(
+                            new ByteArrayInputStream(new byte[0]),
+                            new PrintStream(new ByteArrayOutputStream())));
+        assertThat(waitingInTheDatabase.await(30, TimeUnit.SECONDS)).isTrue();
+        assertThat(run.isDone()).isFalse();
+      }
+      assertThat(run.get(1, TimeUnit.MINUTES)).isZero();
     } finally {
       executor.shutdownNow();
     }
