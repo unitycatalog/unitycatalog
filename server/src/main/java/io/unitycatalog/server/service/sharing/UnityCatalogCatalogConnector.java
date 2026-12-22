@@ -14,6 +14,7 @@ import io.opensharing.catalog.AssetType;
 import io.opensharing.catalog.CatalogConnector;
 import io.opensharing.catalog.CloudProvider;
 import io.opensharing.catalog.CredentialRequest;
+import io.opensharing.catalog.ResolveOptions;
 import io.opensharing.catalog.ResolvedAsset;
 import io.opensharing.catalog.StorageCredentials;
 import io.opensharing.catalog.StorageOperation;
@@ -43,7 +44,7 @@ import io.unitycatalog.server.persist.UserRepository;
 import io.unitycatalog.server.service.credential.CredentialContext;
 import io.unitycatalog.server.service.credential.CredentialUse;
 import io.unitycatalog.server.service.credential.StorageCredentialVendor;
-import io.unitycatalog.server.service.credential.aws.S3StorageConfig;
+import io.unitycatalog.server.service.credential.aws.S3BucketRegions;
 import io.unitycatalog.server.service.delta.DeltaConsts.TableFeature;
 import io.unitycatalog.server.service.delta.DeltaPropertyMapper;
 import io.unitycatalog.server.utils.NormalizedURL;
@@ -82,7 +83,7 @@ public final class UnityCatalogCatalogConnector implements CatalogConnector {
   private final MetastoreRepository metastore;
   private final UserRepository users;
   private final StorageCredentialVendor credentialVendor;
-  private final Map<NormalizedURL, S3StorageConfig> s3Buckets;
+  private final S3BucketRegions regions;
   private final KeyMapper keyMapper;
   private final UnityAccessEvaluator evaluator;
 
@@ -94,7 +95,7 @@ public final class UnityCatalogCatalogConnector implements CatalogConnector {
     this.metastore = repositories.getMetastoreRepository();
     this.users = repositories.getUserRepository();
     this.credentialVendor = repositories.getStorageCredentialVendor();
-    this.s3Buckets = serverProperties.getS3Configurations();
+    this.regions = repositories.getS3BucketRegions();
     this.keyMapper = repositories.getKeyMapper();
     try {
       this.evaluator =
@@ -130,9 +131,12 @@ public final class UnityCatalogCatalogConnector implements CatalogConnector {
     return new UserContext(user.getId(), null, user.getEmail(), false);
   }
 
-  /** Resolves a table the caller may read the data of. Shares hold only tables. */
+  /**
+   * Resolves a table the caller may read the data of. Shares hold only Delta tables, so {@code
+   * options}, which are about Iceberg tables, change nothing.
+   */
   @Override
-  public ResolvedAsset resolveAsset(Asset asset, AuthContext auth) {
+  public ResolvedAsset resolveAsset(Asset asset, ResolveOptions options, AuthContext auth) {
     if (asset.type() != AssetType.TABLE) {
       throw new UnsupportedAssetTypeException(
           "the Unity Catalog connector resolves TABLE, not " + asset.type());
@@ -174,12 +178,14 @@ public final class UnityCatalogCatalogConnector implements CatalogConnector {
     qualifiedName(asset);
     try {
       TableInfo table = tables.getTable(asset.fullName());
-      requireReadable(asset, table.getTableId(), auth);
-      requireShareable(asset, table);
+      // The name now belongs to another table than the one the request is for, which is gone,
+      // whether or not that table could be read or served.
       if (request.catalogAssetId() != null
           && !request.catalogAssetId().equals(table.getTableId())) {
-        throw new CatalogException("the recorded table id for '" + asset.fullName() + "' is stale");
+        throw new AssetNotFoundException(asset);
       }
+      requireReadable(asset, table.getTableId(), auth);
+      requireShareable(asset, table);
       NormalizedURL tableLocation = NormalizedURL.from(table.getStorageLocation());
       String requested = request.storageLocation();
       if (requested != null && !tableLocation.equals(NormalizedURL.from(requested))) {
@@ -203,7 +209,9 @@ public final class UnityCatalogCatalogConnector implements CatalogConnector {
         throw new CatalogException("Unity Catalog vended no credentials for this table");
       }
       String location = requested != null ? requested : table.getStorageLocation();
-      return List.of(credentials(location, minted, region(tableLocation)));
+      AwsCredentials aws = minted.getAwsTempCredentials();
+      String region = aws == null ? null : awsRegion(tableLocation);
+      return List.of(credentials(location, minted, region));
     } catch (RuntimeException e) {
       throw mapFailure(asset, auth, e);
     }
@@ -251,10 +259,18 @@ public final class UnityCatalogCatalogConnector implements CatalogConnector {
     return user;
   }
 
-  // The region of a bucket configured in server.properties; UC does not know it otherwise.
-  private String region(NormalizedURL location) {
-    S3StorageConfig bucket = s3Buckets.get(location.getStorageBase());
-    return bucket == null ? null : bucket.getRegion();
+  /**
+   * The region to sign AWS credentials for: the one configured for the bucket, otherwise the one
+   * the bucket reports, as the file IO signs for. Failing to find one is a failure, since the
+   * credentials cannot be used without it.
+   */
+  private String awsRegion(NormalizedURL location) {
+    try {
+      return regions.getAwsRegion(location.getS3Bucket());
+    } catch (BaseException e) {
+      throw new CatalogException(
+          "Unity Catalog could not determine the AWS region of '" + location + "'", e);
+    }
   }
 
   private static Map<String, String> attributes(TableInfo table) {

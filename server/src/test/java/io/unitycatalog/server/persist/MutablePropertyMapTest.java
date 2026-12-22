@@ -1,6 +1,7 @@
 package io.unitycatalog.server.persist;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.atLeastOnce;
 import static org.mockito.Mockito.mock;
@@ -8,6 +9,8 @@ import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 
+import io.unitycatalog.server.exception.BaseException;
+import io.unitycatalog.server.exception.ErrorCode;
 import io.unitycatalog.server.persist.dao.PropertyDAO;
 import io.unitycatalog.server.utils.Constants;
 import java.util.List;
@@ -15,6 +18,8 @@ import java.util.Map;
 import java.util.UUID;
 import org.hibernate.Session;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.ArgumentCaptor;
 
 /**
@@ -135,6 +140,43 @@ public class MutablePropertyMapTest {
     Session session = mock(Session.class);
     map.flush(session, UUID.randomUUID());
     verify(session, never()).persist(any());
+    verify(session, never()).remove(any());
+  }
+
+  /** An added or changed property the table cannot store is rejected before it is written. */
+  @ParameterizedTest
+  @ValueSource(booleans = {false, true})
+  public void flushRejectsAPropertyTheTableCannotStore(boolean loaded) {
+    MutablePropertyMap map =
+        MutablePropertyMap.wrap(
+            loaded
+                ? List.of(prop("k", "v"), prop("old", "v"), prop("remove", "v"))
+                : List.of(prop("old", "v"), prop("remove", "v")));
+    // Storable changes alongside the bad one, removals included, are not written either.
+    map.put("added", "v");
+    map.put("old", "changed");
+    map.remove("remove");
+    map.put("k", "a\u0000b");
+    Session session = mock(Session.class);
+    assertThatThrownBy(() -> map.flush(session, UUID.randomUUID()))
+        .isInstanceOf(BaseException.class)
+        .hasMessageContaining("cannot contain the NUL character")
+        .extracting(e -> ((BaseException) e).getErrorCode())
+        .isEqualTo(ErrorCode.INVALID_ARGUMENT);
+    verify(session, never()).persist(any());
+    verify(session, never()).merge(any());
+    verify(session, never()).remove(any());
+  }
+
+  /** A stored property is not checked again when the update leaves it unchanged. */
+  @Test
+  public void flushKeepsAnUnchangedPropertyStoredBeforeTheChecks() {
+    MutablePropertyMap map = MutablePropertyMap.wrap(List.of(prop("legacy", "a\u0000b")));
+    map.put("added", "v");
+    Session session = mock(Session.class);
+    map.flush(session, UUID.randomUUID());
+    verify(session, times(1)).persist(any(PropertyDAO.class));
+    verify(session, never()).merge(any());
     verify(session, never()).remove(any());
   }
 

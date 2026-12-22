@@ -211,12 +211,18 @@ public class CatalogRepository {
             catalogInfoDAO.setComment(updateCatalog.getComment());
           }
           if (updateCatalog.getProperties() != null && !updateCatalog.getProperties().isEmpty()) {
-            PropertyRepository.findProperties(session, catalogInfoDAO.getId(), Constants.CATALOG)
-                .forEach(session::remove);
+            List<PropertyDAO> stored =
+                PropertyRepository.findProperties(
+                    session, catalogInfoDAO.getId(), Constants.CATALOG);
+            List<PropertyDAO> replacement =
+                PropertyDAO.from(
+                    updateCatalog.getProperties(),
+                    stored,
+                    catalogInfoDAO.getId(),
+                    Constants.CATALOG);
+            stored.forEach(session::remove);
             session.flush();
-            PropertyDAO.from(
-                    updateCatalog.getProperties(), catalogInfoDAO.getId(), Constants.CATALOG)
-                .forEach(session::persist);
+            replacement.forEach(session::persist);
           }
           catalogInfoDAO.setUpdatedAt(new Date());
           catalogInfoDAO.setUpdatedBy(callerId);

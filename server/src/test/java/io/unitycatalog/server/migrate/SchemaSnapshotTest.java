@@ -7,6 +7,7 @@ import io.unitycatalog.server.migrate.SchemaMigrator.DatabaseKind;
 import io.unitycatalog.server.testdatabase.TempDatabase;
 import io.unitycatalog.server.testdatabase.TestDatabase;
 import java.util.Arrays;
+import java.util.List;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
@@ -102,6 +103,25 @@ public class SchemaSnapshotTest {
     SchemaSnapshot schema = SchemaSnapshot.of(before.dataSource());
 
     assertThat(schema.with("\n".lines().toList())).isEqualTo(schema);
+  }
+
+  @Test
+  void readsAPrimaryKeyAndColumnsOfATable() {
+    SchemaSnapshot schema =
+        new SchemaSnapshot(
+            List.of(
+                "table uc_t",
+                "column uc_t.a type=int size=10 nullable=NO default=null",
+                "column uc_t.b type=int size=10 nullable=NO default=0",
+                "pk uc_t.b#2",
+                "pk uc_t.a#1",
+                "pk uc_t2.a#1"));
+
+    assertThat(schema.primaryKey("uc_t")).containsExactly("a", "b");
+    assertThat(schema.primaryKey("uc_t3")).isEmpty();
+    assertThat(schema.hasColumns("uc_t", List.of("a", "b"))).isTrue();
+    assertThat(schema.hasColumns("uc_t", List.of("a", "c"))).isFalse();
+    assertThat(schema.hasColumns("uc_t3", List.of())).isFalse();
   }
 
   @Test
