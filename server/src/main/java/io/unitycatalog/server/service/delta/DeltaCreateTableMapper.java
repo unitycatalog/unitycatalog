@@ -13,6 +13,7 @@ import io.unitycatalog.server.utils.ColumnUtils;
 import io.unitycatalog.server.utils.NormalizedURL;
 import io.unitycatalog.server.utils.ServerProperties;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 
 /**
@@ -23,8 +24,9 @@ import java.util.Optional;
  * <p>Required-field checks (name, location, columns, protocol, table-type) apply to all tables. The
  * full UC catalog-managed contract ({@link UcManagedDeltaContract}) applies only to MANAGED tables;
  * EXTERNAL tables skip contract validation but still go through the same {@link
- * DeltaPropertyMapper} projection, so derived {@code delta.feature.*} and {@code clusteringColumns}
- * entries override any client-supplied values under those keys.
+ * DeltaPropertyMapper} projection, so client-supplied synthetic keys (such as {@code
+ * delta.feature.*} and {@code clusteringColumns}) are dropped and only the derived values are
+ * stored.
  */
 public final class DeltaCreateTableMapper {
 
@@ -72,6 +74,10 @@ public final class DeltaCreateTableMapper {
       throw new BaseException(ErrorCode.INVALID_ARGUMENT, "last-commit-timestamp-ms is required.");
     }
 
+    // deriveFromProtocol validates protocol shape (versions present, no null feature names);
+    // run it before the MANAGED contract check, which assumes a well-formed protocol.
+    Map<String, String> storedProperties = DeltaPropertyMapper.buildStoredProperties(req);
+
     // MANAGED-only: full UC catalog-managed contract (protocol versions + features + reader-subset
     // + domain-metadata consistency + properties). EXTERNAL tables get a pass: UC mirrors what the
     // client wrote; the Delta log is the source of truth.
@@ -101,7 +107,7 @@ public final class DeltaCreateTableMapper {
             .columns(columns)
             .comment(req.getComment())
             .storageLocation(location.toString())
-            .properties(DeltaPropertyMapper.buildStoredProperties(req));
+            .properties(storedProperties);
     return new Result(createTable, uniformFields);
   }
 

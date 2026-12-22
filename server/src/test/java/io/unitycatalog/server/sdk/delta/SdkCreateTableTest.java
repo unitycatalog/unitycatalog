@@ -2,6 +2,7 @@ package io.unitycatalog.server.sdk.delta;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.tuple;
+import static org.junit.jupiter.api.Assertions.assertAll;
 
 import io.unitycatalog.client.ApiException;
 import io.unitycatalog.client.api.TablesApi;
@@ -38,6 +39,7 @@ import io.unitycatalog.server.service.delta.DeltaConsts.TableProperties;
 import io.unitycatalog.server.service.delta.UcManagedDeltaContract;
 import io.unitycatalog.server.utils.TestUtils;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
 import java.util.function.Function;
@@ -75,6 +77,43 @@ public class SdkCreateTableTest extends BaseCRUDTestWithMockCredentials {
   }
 
   @Test
+  public void testRejectNullFeatureNames() {
+    List<String> features = Arrays.asList(TableFeature.DELETION_VECTORS.specName(), null);
+    assertAll(
+        () ->
+            assertInvalidFeature(
+                "bad_reader", managedProtocol().readerFeatures(features), "reader-features"),
+        () ->
+            assertInvalidFeature(
+                "bad_writer", managedProtocol().writerFeatures(features), "writer-features"));
+  }
+
+  private void assertInvalidFeature(String name, DeltaProtocol protocol, String field) {
+    String external = name + "_ext";
+    assertAll(
+        () ->
+            assertInvalidFeature(
+                managedTableRequest(name, createStaging(name)).protocol(protocol), field),
+        () ->
+            assertInvalidFeature(
+                externalTableRequest(external, "s3://test-bucket0/external-path/" + external)
+                    .protocol(protocol),
+                field));
+  }
+
+  private void assertInvalidFeature(DeltaCreateTableRequest request, String field) {
+    assertDeltaInvalidParam(
+        () -> deltaTablesApi.createTable(TestUtils.CATALOG_NAME2, TestUtils.SCHEMA_NAME2, request),
+        "protocol." + field + " must not contain null.");
+    TestUtils.assertDeltaApiException(
+        () ->
+            deltaTablesApi.loadTable(
+                TestUtils.CATALOG_NAME2, TestUtils.SCHEMA_NAME2, request.getName()),
+        DeltaErrorType.NO_SUCH_TABLE_EXCEPTION,
+        request.getName());
+  }
+
+  @Test
   public void testCreateTableEndpoint() throws ApiException {
     // -------- MANAGED happy path: staging -> createTable -> DeltaLoadTableResponse --------
     String tableName = "tbl_happy";
@@ -98,11 +137,11 @@ public class SdkCreateTableTest extends BaseCRUDTestWithMockCredentials {
     // stored table properties (both reader- and writer-side features collapse to one key per
     // feature name). Client-supplied properties from the request are preserved alongside.
     //
-    // The catalogManaged and clusteringColumns entries also pin the server-derived-wins
-    // precedence end-to-end. The request's client properties include
-    // "delta.feature.catalogManaged" = "client-override" and "clusteringColumns" =
-    // "[[\"wrong\"]]"; the assertions below verify the protocol-derived "supported" and the
-    // domainMetadata-derived JSON encoding of clusteringColumns=[["id"]] override them.
+    // The catalogManaged, clusteringColumns, and unlistedFeature entries also pin synthetic-key
+    // handling end-to-end. fullManagedProperties sends "delta.feature.catalogManaged" =
+    // "client-override", "clusteringColumns" = "[[\"wrong\"]]", and
+    // "delta.feature.unlistedFeature" = "supported". The assertions below verify that derived
+    // protocol and domainMetadata values win over overrides and the unlisted key is dropped.
     assertThat(resp.getMetadata().getProperties())
         .containsEntry(featureKey(TableFeature.CATALOG_MANAGED.specName()), "supported")
         .containsEntry(featureKey(TableFeature.CLUSTERING.specName()), "supported")
@@ -111,7 +150,8 @@ public class SdkCreateTableTest extends BaseCRUDTestWithMockCredentials {
         .containsEntry(featureKey(TableFeature.V2_CHECKPOINT.specName()), "supported")
         .containsEntry(featureKey(TableFeature.VACUUM_PROTOCOL_CHECK.specName()), "supported")
         .containsEntry(TableProperties.CLUSTERING_COLUMNS, "[[\"id\"]]")
-        .containsEntry("delta.enableDeletionVectors", "true");
+        .containsEntry("delta.enableDeletionVectors", "true")
+        .doesNotContainKey(featureKey("unlistedFeature"));
 
     // -------- EXTERNAL happy path at a fresh (unregistered) storage path --------
     String externalName = "tbl_external";
@@ -603,18 +643,17 @@ public class SdkCreateTableTest extends BaseCRUDTestWithMockCredentials {
     Map<String, String> props =
         new java.util.HashMap<>(UcManagedDeltaContract.REQUIRED_FIXED_PROPERTIES);
     props.put(TableProperties.UC_TABLE_ID, tableId);
-    // User-specified properties under server-derived keys are overridden by the structured
-    // protocol/domain-metadata blocks. End-to-end override is pinned by the assertions on
-    // featureKey(CATALOG_MANAGED) and CLUSTERING_COLUMNS in testCreateTableEndpoint.
-    //   - delta.feature.catalogManaged: protocol-derived (CATALOG_MANAGED is in writerFeatures);
-    //     "client-override" loses to the derived "supported".
-    //   - clusteringColumns: domain-metadata-derived (managedTableRequest carries a
-    //     deltaClustering block with clusteringColumns=[["id"]]); "[[\"wrong\"]]" loses to the
-    //     derived JSON encoding of the structured block.
+    // Client-sent synthetic keys are never stored verbatim: server-derived keys are overridden by
+    // protocol/domain-metadata blocks, and synthetic keys with no source are dropped. Pinned in
+    // testCreateTableEndpoint:
+    //   - delta.feature.catalogManaged: overridden to "supported" (in writerFeatures)
+    //   - clusteringColumns: overridden to "[[\"id\"]]" (from deltaClustering domain metadata)
+    //   - delta.feature.unlistedFeature: dropped because no protocol feature lists it
     props.put(
         TableProperties.FEATURE_PREFIX + TableFeature.CATALOG_MANAGED.specName(),
         "client-override");
     props.put(TableProperties.CLUSTERING_COLUMNS, "[[\"wrong\"]]");
+    props.put(TableProperties.FEATURE_PREFIX + "unlistedFeature", "supported");
     return props;
   }
 

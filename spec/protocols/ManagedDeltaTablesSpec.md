@@ -424,7 +424,7 @@ location | string | For Unity Catalog managed tables, this must match the `locat
 comment | string | Table comment. | optional
 columns | DeltaStructType | The table's column definitions, expressed as a `DeltaStructType` (the same shape as `metaData.schemaString` in the Delta commit log). See [Column Schema](#column-schema) for the structure. | required
 partition-columns | array of string | List of partition column names. | optional
-properties | object (string to string) | Delta table properties as key-value pairs (from `metaData.configuration` in the Delta commit log). | required
+properties | object (string to string) | Delta table properties as key-value pairs (from `metaData.configuration` in the Delta commit log). Synthetic property keys (see [Load a Table](#load-a-table)) sent here, including `delta.feature.<name>` creation-time directives, are ignored; the server sets them from `protocol`, `domain-metadata`, `last-commit-timestamp-ms`, and its commit bookkeeping, so a table feature must be listed in `protocol`. | required
 protocol | DeltaProtocol | Delta protocol of the table. Same shape as `required-protocol` in the [`createStagingTable`](#create-a-staging-table) response. | required
 domain-metadata | object (string to object) | Domain metadata keyed by domain name. Each value's structure follows the corresponding [Delta protocol domain metadata](https://github.com/delta-io/delta/blob/master/PROTOCOL.md#domain-metadata) definition. | optional
 last-commit-timestamp-ms | int64 | Timestamp of version 0 (the commit the client wrote at `location` before calling this endpoint), in epoch milliseconds. | required
