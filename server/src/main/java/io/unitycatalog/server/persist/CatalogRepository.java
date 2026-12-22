@@ -76,8 +76,6 @@ public class CatalogRepository {
         session -> {
           if (storageRoot != null) {
             ExternalLocationUtils.lockStorageAllocation(session);
-            ExternalLocationUtils.validateNotOverlapWithRegisteredTables(
-                session, NormalizedURL.from(catalogInfo.getStorageLocation()));
           }
           if (RepositoryUtils.getCatalogDaoOpt(session, createCatalog.getName()).isPresent()) {
             throw new BaseException(
@@ -85,6 +83,9 @@ public class CatalogRepository {
                 "Catalog already exists: " + createCatalog.getName());
           }
           if (storageRoot != null) {
+            ExternalLocationUtils.validateStorageRootNotInDataSecurable(session, storageRoot);
+            ExternalLocationUtils.validateNotOverlapWithRegisteredTables(
+                session, NormalizedURL.from(catalogInfo.getStorageLocation()));
             repositories
                 .getStorageLocationValidator()
                 .validateCatalogStorageRoot(session, storageRoot);
@@ -210,12 +211,18 @@ public class CatalogRepository {
             catalogInfoDAO.setComment(updateCatalog.getComment());
           }
           if (updateCatalog.getProperties() != null && !updateCatalog.getProperties().isEmpty()) {
-            PropertyRepository.findProperties(session, catalogInfoDAO.getId(), Constants.CATALOG)
-                .forEach(session::remove);
+            List<PropertyDAO> stored =
+                PropertyRepository.findProperties(
+                    session, catalogInfoDAO.getId(), Constants.CATALOG);
+            List<PropertyDAO> replacement =
+                PropertyDAO.from(
+                    updateCatalog.getProperties(),
+                    stored,
+                    catalogInfoDAO.getId(),
+                    Constants.CATALOG);
+            stored.forEach(session::remove);
             session.flush();
-            PropertyDAO.from(
-                    updateCatalog.getProperties(), catalogInfoDAO.getId(), Constants.CATALOG)
-                .forEach(session::persist);
+            replacement.forEach(session::persist);
           }
           catalogInfoDAO.setUpdatedAt(new Date());
           catalogInfoDAO.setUpdatedBy(callerId);

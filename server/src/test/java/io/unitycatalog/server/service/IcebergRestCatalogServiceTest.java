@@ -12,18 +12,26 @@ import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
+import com.linecorp.armeria.client.WebClient;
+import com.linecorp.armeria.common.AggregatedHttpResponse;
 import com.linecorp.armeria.common.HttpMethod;
 import com.linecorp.armeria.common.HttpRequest;
+import com.linecorp.armeria.common.HttpStatus;
+import com.linecorp.armeria.server.Server;
 import com.linecorp.armeria.server.ServiceRequestContext;
+import com.linecorp.armeria.server.annotation.JacksonResponseConverterFunction;
 import io.unitycatalog.server.auth.UnityCatalogAuthorizer;
 import io.unitycatalog.server.auth.decorator.KeyMapper;
 import io.unitycatalog.server.exception.BaseException;
 import io.unitycatalog.server.exception.ErrorCode;
 import io.unitycatalog.server.exception.IcebergRestExceptionHandler;
+import io.unitycatalog.server.model.CatalogInfo;
+import io.unitycatalog.server.model.CreateSchema;
 import io.unitycatalog.server.model.DataSourceFormat;
 import io.unitycatalog.server.model.SchemaInfo;
 import io.unitycatalog.server.model.SecurableType;
@@ -40,12 +48,14 @@ import io.unitycatalog.server.persist.model.Privileges;
 import io.unitycatalog.server.persist.utils.ExternalLocationUtils.RegistrationStorage;
 import io.unitycatalog.server.persist.utils.FileOperations;
 import io.unitycatalog.server.service.credential.StorageLimits;
+import io.unitycatalog.server.service.iceberg.IcebergObjectMapper;
 import io.unitycatalog.server.service.iceberg.MetadataService;
 import io.unitycatalog.server.service.iceberg.TableConfigService;
 import io.unitycatalog.server.utils.NormalizedURL;
 import io.unitycatalog.server.utils.ServerProperties;
 import io.unitycatalog.server.utils.TestUtils;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -66,6 +76,7 @@ import org.apache.iceberg.TableMetadataParser;
 import org.apache.iceberg.TableProperties;
 import org.apache.iceberg.UpdateRequirement;
 import org.apache.iceberg.aws.s3.S3FileIOProperties;
+import org.apache.iceberg.catalog.Namespace;
 import org.apache.iceberg.exceptions.BadRequestException;
 import org.apache.iceberg.exceptions.CommitFailedException;
 import org.apache.iceberg.exceptions.NoSuchTableException;
@@ -75,13 +86,16 @@ import org.apache.iceberg.io.FileIO;
 import org.apache.iceberg.io.OutputFile;
 import org.apache.iceberg.io.SupportsBulkOperations;
 import org.apache.iceberg.rest.Endpoint;
+import org.apache.iceberg.rest.requests.CreateNamespaceRequest;
 import org.apache.iceberg.rest.requests.CreateTableRequest;
 import org.apache.iceberg.rest.requests.ImmutableRegisterTableRequest;
+import org.apache.iceberg.rest.requests.UpdateNamespacePropertiesRequest;
 import org.apache.iceberg.rest.requests.UpdateTableRequest;
 import org.apache.iceberg.rest.responses.ConfigResponse;
 import org.apache.iceberg.rest.responses.ErrorResponse;
 import org.apache.iceberg.rest.responses.ErrorResponseParser;
 import org.apache.iceberg.rest.responses.LoadCredentialsResponse;
+import org.apache.iceberg.rest.responses.LoadCredentialsResponseParser;
 import org.apache.iceberg.rest.responses.LoadTableResponse;
 import org.apache.iceberg.types.Types;
 import org.assertj.core.api.ThrowableAssert.ThrowingCallable;
@@ -152,6 +166,77 @@ public class IcebergRestCatalogServiceTest {
   @AfterEach
   public void removeInMemoryFiles() {
     inMemoryFiles.stream().filter(IN_MEMORY::fileExists).forEach(IN_MEMORY::deleteFile);
+  }
+
+  /** Like Spark's CREATE NAMESPACE, an Iceberg location and comment are schema fields. */
+  @ParameterizedTest
+  @CsvSource(
+      nullValues = "null",
+      value = {"s3://bucket/ns, s3://bucket/ns, notes", "'', null, null"})
+  public void createNamespaceKeepsTheLocationAndCommentAsSchemaFields(
+      String location, String storageRoot, String comment) {
+    Map<String, String> properties = new HashMap<>(Map.of("purpose", "demo", "location", location));
+    Optional.ofNullable(comment).ifPresent(value -> properties.put("comment", value));
+    when(repositories.getCatalogRepository().getCatalog("cat"))
+        .thenReturn(new CatalogInfo().id(UUID.randomUUID().toString()));
+    AtomicReference<SchemaInfo> created = new AtomicReference<>();
+    when(schemaRepository.createSchema(any()))
+        .thenAnswer(
+            invocation -> {
+              CreateSchema request = invocation.getArgument(0);
+              created.set(
+                  new SchemaInfo()
+                      .schemaId(UUID.randomUUID().toString())
+                      .name(request.getName())
+                      .comment(request.getComment())
+                      .storageRoot(request.getStorageRoot())
+                      .properties(request.getProperties()));
+              return created.get();
+            });
+
+    var response =
+        service.createNamespace(
+            "cat",
+            CreateNamespaceRequest.builder()
+                .withNamespace(Namespace.of("ns"))
+                .setProperties(properties)
+                .build());
+
+    ArgumentCaptor<CreateSchema> request = ArgumentCaptor.forClass(CreateSchema.class);
+    verify(schemaRepository).createSchema(request.capture());
+    assertThat(request.getValue().getStorageRoot()).isEqualTo(storageRoot);
+    assertThat(request.getValue().getComment()).isEqualTo(comment);
+    assertThat(request.getValue().getProperties()).isEqualTo(Map.of("purpose", "demo"));
+    // An empty location is no location, so it is not echoed back.
+    Map<String, String> expected = new HashMap<>(properties);
+    if (storageRoot == null) {
+      expected.remove("location");
+    }
+    assertThat(response.properties()).isEqualTo(expected);
+    when(schemaRepository.getSchema("cat.ns")).thenReturn(created.get());
+    assertThat(service.getNamespace("cat", "ns").properties()).isEqualTo(expected);
+  }
+
+  /**
+   * Iceberg's request keeps a JSON null as a null update value or removal key: one is refused
+   * before the schema is touched, rather than clearing the key or failing as a server error.
+   */
+  @ParameterizedTest
+  @ValueSource(
+      strings = {
+        "{\"updates\": {\"comment\": null}}",
+        "{\"updates\": {\"purpose\": null}}",
+        "{\"removals\": [null]}",
+        "{\"removals\": [\"purpose\", null]}"
+      })
+  public void updateNamespacePropertiesRejectsNulls(String body) throws Exception {
+    UpdateNamespacePropertiesRequest request =
+        IcebergObjectMapper.mapper().readValue(body, UpdateNamespacePropertiesRequest.class);
+
+    assertThatThrownBy(() -> service.updateNamespaceProperties("cat", "ns", request))
+        .isInstanceOf(BadRequestException.class)
+        .hasMessage("Namespace property update values and removal keys must not be null");
+    verifyNoInteractions(schemaRepository);
   }
 
   @Test
@@ -996,6 +1081,74 @@ public class IcebergRestCatalogServiceTest {
   }
 
   @Test
+  public void stagedCreateOfAManagedTableHandsOutARefreshEndpointThatRenews() {
+    UUID stagingId = UUID.randomUUID();
+    String stagingLocation = "s3://bucket/__unitystorage/tables/" + stagingId;
+    when(stagingTableRepository.createStagingTable(any(), any()))
+        .thenReturn(
+            new StagingTableInfo().id(stagingId.toString()).stagingLocation(stagingLocation));
+    when(schemaRepository.getSchemaIdOrThrow("cat", "ns")).thenReturn(UUID.randomUUID());
+    // What the real repositories answer until the staged create commits: only the staging row
+    // exists.
+    when(tableRepository.getIcebergTableState("cat", "ns", "tbl"))
+        .thenThrow(new BaseException(ErrorCode.TABLE_NOT_FOUND, "Table not found: cat.ns.tbl"));
+    when(stagingTableRepository.getUncommittedStagingLocation(stagingId))
+        .thenReturn(NormalizedURL.from(stagingLocation));
+    when(tableConfigService.getTableConfig(any(), any(), any()))
+        .thenAnswer(
+            invocation ->
+                Map.of(
+                    S3FileIOProperties.ACCESS_KEY_ID,
+                    "AKIA",
+                    "client.refresh-credentials-endpoint",
+                    invocation.getArgument(2)));
+    String endpoint =
+        service
+            .createTable(
+                "cat",
+                "ns",
+                CreateTableRequest.builder()
+                    .withName("tbl")
+                    .withSchema(SCHEMA)
+                    .stageCreate()
+                    .build())
+            .config()
+            .get("client.refresh-credentials-endpoint");
+
+    Server server =
+        Server.builder()
+            .http(0)
+            .annotatedService()
+            .pathPrefix("/iceberg")
+            .responseConverters(new JacksonResponseConverterFunction(IcebergObjectMapper.mapper()))
+            .exceptionHandlers(service.exceptionHandler())
+            .build(service)
+            .build();
+    server.start().join();
+    try {
+      AggregatedHttpResponse refresh =
+          WebClient.of("http://127.0.0.1:" + server.activeLocalPort())
+              .get("/iceberg/" + endpoint)
+              .aggregate()
+              .join();
+
+      assertThat(refresh.status()).isEqualTo(HttpStatus.OK);
+      assertThat(LoadCredentialsResponseParser.fromJson(refresh.contentUtf8()).credentials())
+          .singleElement()
+          .satisfies(
+              credential -> {
+                assertThat(credential.prefix()).isEqualTo(stagingLocation);
+                assertThat(credential.config())
+                    .containsEntry("client.refresh-credentials-endpoint", endpoint);
+              });
+      verify(tableConfigService, times(2))
+          .getTableConfig(NormalizedURL.from(stagingLocation), READ_WRITE, endpoint);
+    } finally {
+      server.stop().join();
+    }
+  }
+
+  @Test
   public void stagedCreateCommitOfAManagedTableChecksItsStagingTableBeforeWritingMetadata() {
     String stagingLocation = "s3://bucket/__unitystorage/tables/" + UUID.randomUUID();
     BaseException stagedElsewhere =
@@ -1595,7 +1748,7 @@ public class IcebergRestCatalogServiceTest {
     doThrow(rejection)
         .when(tableRepository)
         .validateExternalTableLocation(
-            NormalizedURL.from(TABLE_LOCATION), DataSourceFormat.ICEBERG);
+            "cat", "ns", "tbl", NormalizedURL.from(TABLE_LOCATION), DataSourceFormat.ICEBERG);
     CreateTableRequest.Builder request =
         CreateTableRequest.builder()
             .withName("tbl")

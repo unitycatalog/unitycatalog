@@ -15,6 +15,7 @@ from databricks.sdk.service.catalog import (
 )
 from pydantic_core import to_jsonable_python
 
+from unitycatalog.ai.core.utils.type_utils import convert_timedelta_to_interval_str
 from unitycatalog.ai.core.utils.validation_utils import (
     check_function_info,
     has_retriever_signature,
@@ -256,3 +257,56 @@ def test_parse_iso_datetime_keeps_other_forms(value):
 def test_validate_param_rejects_non_iso_timestamp():
     with pytest.raises(ValueError, match="expecting ISO format"):
         validate_param("2024-01-02 03:04:05 UTC", "TIMESTAMP", "timestamp")
+
+
+@pytest.mark.parametrize(
+    ("value", "type_text"),
+    [
+        ("INTERVAL '3' DAY", "interval day"),
+        ("INTERVAL '02:30' HOUR TO MINUTE", "interval hour to minute"),
+        ("INTERVAL '10-2' YEAR TO MONTH", "interval year to month"),
+        ("INTERVAL '5' MONTH", "interval month"),
+        ("INTERVAL '1 02:03:04.5' DAY TO SECOND", "interval day to second"),
+        ("INTERVAL '1 02:03:04.5' DAY TO SECOND", "interval"),
+        ("INTERVAL '-3' DAY", "interval day"),
+        ('INTERVAL "3" DAY', "interval day"),
+        (convert_timedelta_to_interval_str(datetime.timedelta(hours=-1)), "interval day to second"),
+        ("INTERVAL -'0 1:0:0.000000' DAY TO SECOND", "interval day to second"),
+        ("INTERVAL +'3' DAY", "interval day"),
+        # Spark converts between the units of one interval family
+        ("INTERVAL '1 02:03:04' DAY TO SECOND", "interval hour to second"),
+        ("INTERVAL '3' DAY", "interval day to second"),
+        ("INTERVAL '3' DAY", "interval"),
+        ("INTERVAL '10-2' YEAR TO MONTH", "interval month"),
+        # compact forms and other whitespace
+        ("INTERVAL'1 02:03:04' DAY TO SECOND", "interval day to second"),
+        ("INTERVAL '3'DAY", "interval day"),
+        ("INTERVAL\t'1\t02:03:04'\tDAY\tTO\tSECOND", "interval day to second"),
+        ("interval '3' day", "interval day"),
+    ],
+)
+def test_validate_param_accepts_interval_string_of_the_parameter_family(value, type_text):
+    validate_param(value, "INTERVAL", type_text)
+
+
+@pytest.mark.parametrize(
+    ("value", "type_text"),
+    [
+        ("INTERVAL '3' DAY", "interval year to month"),
+        ("INTERVAL '10-2' YEAR TO MONTH", "interval day"),
+        ("INTERVAL '10-2' YEAR TO MONTH", "interval"),
+        ("INTERVAL '3' DAY TO DAY", "interval day"),
+        ("INTERVAL '3' SECOND TO DAY", "interval day"),
+        ("INTERVAL '3' DAY TO MONTH", "interval day"),
+        ("INTERVAL '3' FOO", "interval day"),
+        ("3 DAY", "interval day"),
+        ("INTERVAL 'x' DAY", "interval day"),
+        ("INTERVAL '3' DAY; SELECT 1", "interval day"),
+        ("INTERVAL '3\" DAY", "interval day"),
+        ("INTERVAL '' DAY", "interval day"),
+        ("INTERVAL '::' DAY", "interval day"),
+    ],
+)
+def test_validate_param_rejects_invalid_interval_string_or_other_family(value, type_text):
+    with pytest.raises(ValueError, match="Invalid interval string"):
+        validate_param(value, "INTERVAL", type_text)

@@ -1,5 +1,6 @@
 package io.unitycatalog.server.persist;
 
+import static java.sql.Connection.TRANSACTION_READ_COMMITTED;
 import static java.sql.Connection.TRANSACTION_REPEATABLE_READ;
 
 import io.unitycatalog.server.exception.BaseException;
@@ -18,7 +19,6 @@ import io.unitycatalog.server.model.TableType;
 import io.unitycatalog.server.persist.dao.ColumnInfoDAO;
 import io.unitycatalog.server.persist.dao.DeltaCommitDAO;
 import io.unitycatalog.server.persist.dao.PropertyDAO;
-import io.unitycatalog.server.persist.dao.StagingTableDAO;
 import io.unitycatalog.server.persist.dao.TableInfoDAO;
 import io.unitycatalog.server.persist.utils.FileOperations;
 import io.unitycatalog.server.persist.utils.RepositoryUtils;
@@ -493,7 +493,11 @@ public class DeltaCommitRepository {
           return null;
         },
         "Error committing to table: " + commit.getTableId(),
-        /* readOnly= */ false);
+        /* readOnly= */ false,
+        // The commit log reads after the lock must see a commit that held it. On MySQL's default
+        // REPEATABLE READ they would read the snapshot taken before the lock, so a retry of an
+        // accepted commit would miss it.
+        Optional.of(TRANSACTION_READ_COMMITTED));
   }
 
   /**
@@ -553,13 +557,10 @@ public class DeltaCommitRepository {
    * Handles an onboarding commit, which is the very first commit sent to Unity Catalog for a table.
    *
    * <p>An onboarding commit must include commit information (version, timestamp, file details) but
-   * does not perform backfilling since there are no prior Unity Catalog-managed versions. This may
-   * be the first commit since table creation, or the table may have had previous filesystem-only
-   * commits. After this commit, Unity Catalog becomes the commit coordinator for the table.
-   *
-   * <p>A table created through {@code createTable} has a committed staging table with its id and
-   * was registered at version 0, so its first commit must be version 1. Only a table without one
-   * may have filesystem-only commits before this one.
+   * does not perform backfilling since there are no prior Unity Catalog-managed versions. A managed
+   * Delta table carries the {@code catalogManaged} feature, so engines commit through the catalog
+   * from version 0 on, and its first catalog commit must be version 1. After this commit, Unity
+   * Catalog is the commit coordinator for the table.
    *
    * <p>The method saves the commit and optionally updates table metadata if provided.
    *
@@ -567,8 +568,7 @@ public class DeltaCommitRepository {
    * @param tableId the unique identifier of the table being committed to
    * @param tableInfoDAO the table information data access object
    * @param commit the commit request containing version info and optional metadata
-   * @throws BaseException if the commit info is null, or the table was created at version 0 and the
-   *     commit is not version 1
+   * @throws BaseException if the commit info is null, or the commit is not version 1
    */
   private static void handleOnboardingCommit(
       Session session,
@@ -581,7 +581,7 @@ public class DeltaCommitRepository {
         commitInfo != null,
         "Field can not be null: %s in onboarding commit",
         DeltaCommit.JSON_PROPERTY_COMMIT_INFO);
-    if (commitInfo.getVersion() != 1L && session.get(StagingTableDAO.class, tableId) != null) {
+    if (commitInfo.getVersion() != 1L) {
       throw notNextVersionException(/* lastCommitVersion= */ 0L, commitInfo.getVersion());
     }
     saveCommit(session, tableId, commitInfo);
@@ -1302,7 +1302,13 @@ public class DeltaCommitRepository {
   }
 
   /**
-   * Updates table with metadata and uniform information from a commit, then persists changes.
+   * Updates table with metadata and uniform information from a commit, then persists changes. Runs
+   * after a replay of an accepted commit has been settled, so the UniForm base converted version is
+   * only checked for a new commit.
+   *
+   * <p>Only a metadata change advances updated_at and updated_by. The Delta API derives the table's
+   * etag from updated_at, and a data-only commit must keep it, also on a UniForm table, where every
+   * commit carries new Iceberg metadata.
    *
    * @param session the Hibernate session for database operations
    * @param tableId the unique identifier of the table
@@ -1315,22 +1321,14 @@ public class DeltaCommitRepository {
       TableInfoDAO tableInfoDAO,
       DeltaCommit commit,
       Optional<DeltaUniformUtils.UniformIcebergFields> uniformFields) {
-    boolean hasUpdates = false;
-
+    DeltaUniformUtils.requireBaseConvertedDeltaVersionMatches(tableInfoDAO, uniformFields);
     if (commit.getMetadata() != null) {
       updateTableMetadata(session, tableId, tableInfoDAO, commit.getMetadata());
-      hasUpdates = true;
-    }
-
-    if (uniformFields.isPresent()) {
-      DeltaUniformUtils.applyToDao(tableInfoDAO, uniformFields);
-      hasUpdates = true;
-    }
-
-    if (hasUpdates) {
-      String callerId = IdentityUtils.findPrincipalEmailAddress();
-      tableInfoDAO.setUpdatedBy(callerId);
+      tableInfoDAO.setUpdatedBy(IdentityUtils.findPrincipalEmailAddress());
       tableInfoDAO.setUpdatedAt(new Date());
+    }
+    DeltaUniformUtils.applyToDao(tableInfoDAO, uniformFields);
+    if (commit.getMetadata() != null || uniformFields.isPresent()) {
       session.merge(tableInfoDAO);
     }
   }
@@ -1346,7 +1344,7 @@ public class DeltaCommitRepository {
    *   <li>Description: Updates the table comment
    * </ul>
    *
-   * <p>The table's updated_at and updated_by fields are also refreshed.
+   * <p>The caller, {@link #updateTableFromCommit}, refreshes the table's updated_at and updated_by.
    *
    * @param session the Hibernate session for database operations
    * @param tableId the unique identifier of the table
@@ -1357,10 +1355,16 @@ public class DeltaCommitRepository {
       Session session, UUID tableId, TableInfoDAO tableInfoDAO, DeltaMetadata metadata) {
     if (metadata.getProperties() != null) {
       // Update properties. They aren't part of TableInfoDAO so they'll do a separate update.
-      PropertyRepository.findProperties(session, tableId, Constants.TABLE).forEach(session::remove);
+      // A property carried forward unchanged is not checked again, so a table whose properties
+      // were stored before the checks existed can still be committed to.
+      List<PropertyDAO> stored =
+          PropertyRepository.findProperties(session, tableId, Constants.TABLE);
+      List<PropertyDAO> replacement =
+          PropertyDAO.from(
+              metadata.getProperties().getProperties(), stored, tableId, Constants.TABLE);
+      stored.forEach(session::remove);
       session.flush();
-      PropertyDAO.from(metadata.getProperties().getProperties(), tableId, Constants.TABLE)
-          .forEach(session::persist);
+      replacement.forEach(session::persist);
       DeltaUniformUtils.clearUnlessIcebergEnabled(
           tableInfoDAO, metadata.getProperties().getProperties());
     }

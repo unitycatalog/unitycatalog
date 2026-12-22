@@ -4,6 +4,7 @@ import static io.delta.kernel.internal.util.Utils.toCloseableIterator;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
+import com.fasterxml.jackson.databind.ObjectMapper;
 import io.delta.kernel.Scan;
 import io.delta.kernel.Snapshot;
 import io.delta.kernel.Table;
@@ -40,8 +41,10 @@ import org.apache.hadoop.fs.RawLocalFileSystem;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 
-/** Tests sample data writes on {@code s3a} paths, which {@code table write} uses for S3 tables. */
+/** Tests sample data writes on {@code s3a://} and {@code s3://} paths. */
 public class DeltaKernelWriteUtilsTest {
   private static final URI BUCKET = URI.create("s3a://test-bucket");
   private static final StructType SCHEMA = new StructType().add("id", IntegerType.INTEGER);
@@ -64,6 +67,14 @@ public class DeltaKernelWriteUtilsTest {
     }
   }
 
+  /** Serves {@code s3://test-bucket/<local path>}, as a table location stores S3 paths. */
+  public static class LocalS3FileSystem extends LocalS3aFileSystem {
+    @Override
+    public URI getUri() {
+      return URI.create("s3://test-bucket");
+    }
+  }
+
   @TempDir Path tempDir;
   private Engine engine;
 
@@ -72,6 +83,8 @@ public class DeltaKernelWriteUtilsTest {
     Configuration conf = new Configuration();
     conf.set("fs.s3a.impl", LocalS3aFileSystem.class.getName());
     conf.set("fs.s3a.impl.disable.cache", "true");
+    conf.set("fs.s3.impl", LocalS3FileSystem.class.getName());
+    conf.set("fs.s3.impl.disable.cache", "true");
     engine = DefaultEngine.create(conf);
   }
 
@@ -96,6 +109,41 @@ public class DeltaKernelWriteUtilsTest {
     DeltaKernelWriteUtils.writeSampleDataToExistingDeltaTable(engine, tablePath, SCHEMA);
 
     assertSampleRowsAtVersion(tablePath, 0);
+  }
+
+  @Test
+  public void testS3RootWritesRelativeDataFiles() throws IOException {
+    String tablePath = "s3://test-bucket" + tempDir.resolve("original");
+    TableManager.buildCreateTableTransaction(tablePath, SCHEMA, "test")
+        .build(engine)
+        .commit(engine, CloseableIterable.emptyIterable());
+    DeltaKernelWriteUtils.writeSampleDataToExistingDeltaTable(engine, tablePath, SCHEMA);
+
+    List<String> actions =
+        Files.readAllLines(tempDir.resolve("original/_delta_log/00000000000000000001.json"));
+    String add =
+        actions.stream().filter(line -> line.contains("\"add\":")).findFirst().orElseThrow();
+    String addPath = new ObjectMapper().readTree(add).get("add").get("path").asText();
+    assertThat(URI.create(addPath).isAbsolute()).isFalse();
+    assertThat(addPath).doesNotStartWith("/");
+    Path relocated = tempDir.resolve("relocated");
+    Files.move(tempDir.resolve("original"), relocated);
+    assertSampleRowsAtVersion("s3://test-bucket" + relocated, 1);
+  }
+
+  /** S3 escapes name literal characters of the key; only file URIs are decoded. */
+  @ParameterizedTest
+  @CsvSource({"orders%2F2026, orders/2026", "sales%20data, sales data", "100%25, 100%"})
+  public void testS3PathEscapesStayLiteral(String name, String decoded) throws IOException {
+    Files.createDirectory(tempDir.resolve(name));
+    // As `table write` converts the stored location before writing.
+    String kernelPath = DeltaKernelUtils.toKernelPath("s3://test-bucket" + tempDir.resolve(name));
+
+    DeltaKernelWriteUtils.writeSampleDataToExistingDeltaTable(engine, kernelPath, SCHEMA);
+
+    assertThat(tempDir.resolve(name + "/_delta_log/00000000000000000000.json")).exists();
+    assertThat(tempDir.resolve(decoded)).doesNotExist();
+    assertSampleRowsAtVersion(kernelPath, 0);
   }
 
   @Test
