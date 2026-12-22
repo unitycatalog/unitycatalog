@@ -303,6 +303,107 @@ def test_parse_docstring_single_line_invalid_structured_comments():
     assert result == expected
 
 
+@pytest.mark.parametrize(
+    "heading",
+    [
+        "Example",
+        "Examples",
+        "Note",
+        "Notes",
+        "Raises",
+        "References",
+        "See Also",
+        "Todo",
+        "Warning",
+        "Warnings",
+        "Warns",
+        "Yield",
+        "Yields",
+    ],
+)
+def test_parse_docstring_google_section_after_args_adds_no_params(heading):
+    docstring = f"""
+    Divide two numbers.
+
+    Args:
+        a: The dividend.
+        b: The divisor.
+
+    {heading}:
+        ValueError: If b is zero.
+        b: 0
+    """
+    expected = DocstringInfo(
+        description="Divide two numbers.",
+        params={"a": "The dividend.", "b": "The divisor."},
+        returns=None,
+    )
+    assert parse_docstring(docstring) == expected
+
+
+def test_parse_docstring_google_sections_around_returns():
+    docstring = """
+    Divide two numbers.
+
+    Args:
+        a: The dividend.
+
+    Raises:
+        ValueError: If b is zero.
+
+    Returns:
+        float: The quotient.
+
+    Example:
+        >>> divide(1, 2)
+        0.5
+    """
+    expected = DocstringInfo(
+        description="Divide two numbers.",
+        params={"a": "The dividend."},
+        returns="float: The quotient.",
+    )
+    assert parse_docstring(docstring) == expected
+
+
+def test_parse_docstring_google_heading_inside_param_description():
+    docstring = """
+    Divide two numbers.
+
+    Args:
+        a: The dividend.
+            Raises: an error when it is negative.
+        b: The divisor.
+    """
+    expected = DocstringInfo(
+        description="Divide two numbers.",
+        params={
+            "a": "The dividend. Raises: an error when it is negative.",
+            "b": "The divisor.",
+        },
+        returns=None,
+    )
+    assert parse_docstring(docstring) == expected
+
+
+def test_parse_docstring_google_keyword_args_are_params():
+    docstring = """
+    Divide two numbers.
+
+    Args:
+        a: The dividend.
+
+    Keyword Args:
+        b: The divisor.
+    """
+    expected = DocstringInfo(
+        description="Divide two numbers.",
+        params={"a": "The dividend.", "b": "The divisor."},
+        returns=None,
+    )
+    assert parse_docstring(docstring) == expected
+
+
 def test_parse_docstring_rst_style():
     docstring = """
     Calculate the sum of two numbers.
