@@ -1,6 +1,7 @@
 package io.unitycatalog.server.persist.utils;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatCode;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.junit.jupiter.api.Assumptions.assumeTrue;
 import static org.mockito.Mockito.RETURNS_SELF;
@@ -913,8 +914,14 @@ public class ExternalLocationUtilsTest {
             .build());
     session.getTransaction().commit();
 
-    // An escaped spelling of external/a gets a credential scope that covers the catalog's keys.
-    for (String path : List.of(external + "/a", external + "/%61", external + "/%61/%2E%2E")) {
+    // An escaped spelling of external/a gets a credential scope that covers the catalog's keys. The
+    // credential vendors also strip leading slashes, so an encoded one (%2F) reaches the same key.
+    for (String path :
+        List.of(
+            external + "/a",
+            external + "/%61",
+            external + "/%61/%2E%2E",
+            bucket + "/%2Fexternal/%61")) {
       assertThatThrownBy(() -> externalLocationUtils.validatePathAccess(NormalizedURL.from(path)))
           .as(path)
           .isInstanceOfSatisfying(
@@ -925,9 +932,14 @@ public class ExternalLocationUtilsTest {
                   + NormalizedURL.from(path)
                   + "' is not accessible through an external location.");
     }
-    // Siblings that share only a name prefix, and other folders, stay reachable.
-    for (String path : List.of(external + "/%61b", external + "/ab", external + "/c")) {
-      externalLocationUtils.validatePathAccess(NormalizedURL.from(path));
+    // Siblings that share only a name prefix, other folders, and external/a/ with an encoded
+    // trailing slash (its credential covers only external/a/ and keys under external/a//) stay
+    // reachable.
+    for (String path :
+        List.of(external + "/%61b", external + "/ab", external + "/c", external + "/%61%2F")) {
+      assertThatCode(() -> externalLocationUtils.validatePathAccess(NormalizedURL.from(path)))
+          .as(path)
+          .doesNotThrowAnyException();
     }
   }
 

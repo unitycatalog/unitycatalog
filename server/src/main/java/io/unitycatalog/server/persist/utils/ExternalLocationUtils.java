@@ -4,6 +4,7 @@ import static io.unitycatalog.server.utils.Constants.MANAGED_STORAGE_CATALOG_PRE
 import static io.unitycatalog.server.utils.Constants.MANAGED_STORAGE_SCHEMA_PREFIX;
 
 import com.google.common.annotations.VisibleForTesting;
+import com.google.common.base.CharMatcher;
 import io.unitycatalog.server.exception.BaseException;
 import io.unitycatalog.server.exception.ErrorCode;
 import io.unitycatalog.server.model.SecurableType;
@@ -1317,9 +1318,11 @@ public class ExternalLocationUtils {
 
   /**
    * S3 and GCS object keys are plain strings with no {@code ..} semantics, and their credential
-   * policies use the decoded key as written. A stored location such as {@code
-   * s3://bucket/a/%2E%2E/b} keeps its keys under {@code a/}, while {@link #storageIdentity} reads
-   * it as {@code b}, so the decoded keys are also compared without collapsing dot segments.
+   * policies use the decoded key as written, without its leading slashes. A stored location such as
+   * {@code s3://bucket/a/%2E%2E/b} keeps its keys under {@code a/}, while {@link #storageIdentity}
+   * reads it as {@code b}, so the decoded keys are also compared without collapsing dot segments.
+   * Leading slashes are trimmed the way the AWS and GCS credential vendors trim them, so an encoded
+   * {@code %2F} at the start reaches the same key.
    */
   private static boolean literalKeysOverlap(
       NormalizedURL path, NormalizedURL stored, boolean includeSubdir) {
@@ -1328,14 +1331,18 @@ public class ExternalLocationUtils {
     if (!Objects.equals(uri.getRawAuthority(), storedUri.getRawAuthority())) {
       return false;
     }
-    String key = uri.getPath();
-    String storedKey = storedUri.getPath();
+    String key = CharMatcher.is('/').trimLeadingFrom(uri.getPath());
+    String storedKey = CharMatcher.is('/').trimLeadingFrom(storedUri.getPath());
     return isSameOrUnderKey(key, storedKey) || (includeSubdir && isSameOrUnderKey(storedKey, key));
   }
 
-  /** Whether {@code key} is {@code prefix} or a key under it, as a credential scope matches it. */
+  /**
+   * Whether {@code key} is {@code prefix} or a key under it, as a credential scope matches it. The
+   * vendors scope a non-empty key to itself and {@code key + "/"}, even when the key already ends
+   * with a slash, and an empty key (the bucket root) to the whole bucket.
+   */
   private static boolean isSameOrUnderKey(String key, String prefix) {
-    return key.equals(prefix) || key.startsWith(prefix.endsWith("/") ? prefix : prefix + "/");
+    return prefix.isEmpty() || key.equals(prefix) || key.startsWith(prefix + "/");
   }
 
   /** Credential policies, Azure prefix cleanup and local file access use the decoded path. */
