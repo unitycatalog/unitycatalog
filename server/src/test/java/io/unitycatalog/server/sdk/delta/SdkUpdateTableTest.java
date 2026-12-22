@@ -498,8 +498,8 @@ public class SdkUpdateTableTest extends DeltaBaseTableCRUDTestEnv {
           DeltaErrorType.UPDATE_REQUIREMENT_CONFLICT_EXCEPTION,
           "assert-table-uuid failed");
 
-      // A requirement without its value: rejected during collectRequest. It used to count as
-      // present and skip the comparison.
+      // A requirement without its value: rejected during collectRequest rather than treated as
+      // present.
       DeltaAssertTableUUID uuidOk = new DeltaAssertTableUUID().uuid(h.tableId());
       TestUtils.assertDeltaApiException(
           () ->
@@ -519,6 +519,12 @@ public class SdkUpdateTableTest extends DeltaBaseTableCRUDTestEnv {
                       .updates(List.of(setKv))),
           DeltaErrorType.INVALID_PARAMETER_VALUE_EXCEPTION,
           "assert-etag requirement requires etag.");
+      assertThat(
+              deltaTablesApi
+                  .loadTable(TestUtils.CATALOG_NAME, TestUtils.SCHEMA_NAME, h.name())
+                  .getMetadata()
+                  .getProperties())
+          .doesNotContainKey("k");
 
       // Two same-typed actions in one request.
       TestUtils.assertDeltaApiException(
