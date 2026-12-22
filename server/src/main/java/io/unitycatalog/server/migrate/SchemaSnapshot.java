@@ -14,6 +14,8 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.TreeSet;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 import java.util.stream.Collectors;
 import javax.sql.DataSource;
 
@@ -130,6 +132,39 @@ record SchemaSnapshot(List<String> entries) {
     return new SchemaSnapshot(new ArrayList<>(result));
   }
 
+  /** The primary key columns of {@code table}, in key order; empty when it has none. */
+  List<String> primaryKey(String table) {
+    Pattern pk = Pattern.compile("pk " + Pattern.quote(table) + "\\.(\\S+)#(\\d+)");
+    return entries.stream()
+        .map(pk::matcher)
+        .filter(Matcher::matches)
+        .sorted(Comparator.comparingInt(m -> Integer.parseInt(m.group(2))))
+        .map(m -> m.group(1))
+        .toList();
+  }
+
+  /**
+   * The primary key columns of {@code table} in the database {@code connection} is on, in key
+   * order, lower-cased; empty when it has none.
+   */
+  static List<String> primaryKeyOf(Connection connection, String table) throws SQLException {
+    DatabaseMetaData metaData = connection.getMetaData();
+    String name = metaData.storesUpperCaseIdentifiers() ? table.toUpperCase(Locale.ROOT) : table;
+    return new SchemaSnapshot(
+            primaryKeys(metaData, connection.getCatalog(), connection.getSchema(), name))
+        .primaryKey(table);
+  }
+
+  /** Whether {@code table} has every one of {@code columns}. */
+  boolean hasColumns(String table, List<String> columns) {
+    return entries.contains("table " + table)
+        && columns.stream().allMatch(c -> entries.stream().anyMatch(e -> isColumn(e, table, c)));
+  }
+
+  private static boolean isColumn(String entry, String table, String column) {
+    return entry.startsWith("column " + table + "." + column + " ");
+  }
+
   /**
    * The entries {@code expected} has and this lacks ({@code missing ...}) and those this has and it
    * lacks ({@code unexpected ...}), by object.
@@ -166,7 +201,7 @@ record SchemaSnapshot(List<String> entries) {
       entries.addAll(columns(metaData, catalog, schema, tableName, details));
       entries.addAll(primaryKeys(metaData, catalog, schema, tableName));
       entries.addAll(indexes(metaData, catalog, schema, tableName));
-      entries.addAll(foreignKeys(metaData, catalog, schema, tableName));
+      entries.addAll(foreignKeys(metaData, catalog, schema, tableName, kind));
     }
     entries.addAll(checks(connection, kind, track));
     return new SchemaSnapshot(entries);
@@ -310,7 +345,7 @@ record SchemaSnapshot(List<String> entries) {
   }
 
   private static List<String> foreignKeys(
-      DatabaseMetaData metaData, String catalog, String schema, String tableName)
+      DatabaseMetaData metaData, String catalog, String schema, String tableName, DatabaseKind kind)
       throws SQLException {
     String table = lower(tableName);
     List<String> entries = new ArrayList<>();
@@ -326,8 +361,8 @@ record SchemaSnapshot(List<String> entries) {
                     lower(rs.getString("PKTABLE_NAME")),
                     lower(rs.getString("PKCOLUMN_NAME")),
                     rs.getInt("KEY_SEQ"),
-                    rule(rs.getShort("UPDATE_RULE")),
-                    rule(rs.getShort("DELETE_RULE"))));
+                    rule(rs.getShort("UPDATE_RULE"), kind),
+                    rule(rs.getShort("DELETE_RULE"), kind)));
       }
     }
     return entries;
@@ -350,7 +385,15 @@ record SchemaSnapshot(List<String> entries) {
     return tables;
   }
 
-  private static String rule(short rule) {
+  /**
+   * The referential action {@code rule}. H2 enforces NO ACTION as RESTRICT, and reports which one a
+   * key declares only from 2.4 (h2database#4159): both read as restrict, so a key reads the same
+   * whichever H2 version created it.
+   */
+  private static String rule(short rule, DatabaseKind kind) {
+    if (kind == DatabaseKind.H2 && rule == DatabaseMetaData.importedKeyNoAction) {
+      return "restrict";
+    }
     return switch (rule) {
       case DatabaseMetaData.importedKeyCascade -> "cascade";
       case DatabaseMetaData.importedKeySetNull -> "set null";

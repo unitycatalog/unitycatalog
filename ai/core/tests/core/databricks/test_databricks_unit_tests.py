@@ -21,6 +21,7 @@ from databricks.sdk.service.catalog import (
     FunctionParameterInfo,
     FunctionParameterInfos,
 )
+from pyspark.sql import Row
 
 from unitycatalog.ai.core.databricks import (
     DatabricksFunctionClient,
@@ -566,7 +567,7 @@ def test_function_with_invalid_list_return_type(client: DatabricksFunctionClient
     with pytest.raises(
         ValueError,
         match=re.escape(
-            "Error in return type for function 'func_with_invalid_list_return': typing.List. Please define the inner types, e.g., List[int], Tuple[str, int], Dict[str, int]."
+            "Error in return type for function 'func_with_invalid_list_return': typing.List. Please define the inner types, e.g., List[int], Tuple[str, ...], Dict[str, int]."
         ),
     ):
         client.create_python_function(
@@ -582,7 +583,7 @@ def test_function_with_invalid_dict_return_type(client: DatabricksFunctionClient
     with pytest.raises(
         ValueError,
         match=re.escape(
-            "Error in return type for function 'func_with_invalid_dict_return': typing.Dict. Please define the inner types, e.g., List[int], Tuple[str, int], Dict[str, int]."
+            "Error in return type for function 'func_with_invalid_dict_return': typing.Dict. Please define the inner types, e.g., List[int], Tuple[str, ...], Dict[str, int]."
         ),
     ):
         client.create_python_function(
@@ -1354,6 +1355,96 @@ def test_execute_function_with_serverless_sends_exact_decimal(
     assert f"CAST(:amount AS {type_text})" in sql_query
     assert Decimal(sent) == Decimal(value)
     assert "E" not in sent.upper()
+
+
+class VariantVal:
+    """Stands in for pyspark's VariantVal, which pyspark versions before 4.0 don't have."""
+
+    def toJson(self):
+        return '{"a":[1.10]}'
+
+
+class UnknownValue:
+    """Stands in for a result value of a type that has no JSON form, such as a newer pyspark's."""
+
+    def __str__(self):
+        return "unknown"
+
+
+@pytest.mark.parametrize(
+    ("spark_value", "expected"),
+    [
+        ("Ann", "Ann"),
+        ("", ""),
+        (None, None),
+        (42, "42"),
+        (1.5, "1.5"),
+        (True, "true"),
+        (Row(name="Ann", age=3), '{"name": "Ann", "age": 3}'),
+        ([Row(a=1, b=None)], '[{"a": 1, "b": null}]'),
+        ({"k": Row(a=[1, 2])}, '{"k": {"a": [1, 2]}}'),
+        ({Row(a=1): "v"}, '{"{\\"a\\": 1}": "v"}'),
+        (bytearray(b"\xff\x00"), "/wA="),
+        (datetime.date(2024, 1, 2), "2024-01-02"),
+        (datetime.datetime(2024, 1, 2, 3, 4, 5), "2024-01-02T03:04:05"),
+        (Decimal("1.50"), "1.50"),
+        (datetime.timedelta(days=1, seconds=5), "INTERVAL '1 0:0:5.000000' DAY TO SECOND"),
+        (VariantVal(), '{"a":[1.10]}'),
+        ([VariantVal()], '[{"a":[1.10]}]'),
+        (Row(v=VariantVal()), '{"v": {"a":[1.10]}}'),
+        ({"k": VariantVal()}, '{"k": {"a":[1.10]}}'),
+        (Row(d=datetime.date(2024, 1, 2)), '{"d": "2024-01-02"}'),
+        ([float("nan"), float("inf"), float("-inf")], '["NaN", "Infinity", "-Infinity"]'),
+        (Row(x=float("nan")), '{"x": "NaN"}'),
+        ({1.5: float("inf")}, '{"1.5": "Infinity"}'),
+        (float("nan"), "NaN"),
+        (datetime.time(3, 4, 5), "03:04:05"),
+        (UnknownValue(), "unknown"),
+        ([datetime.time(3, 4, 5)], '["03:04:05"]'),
+        (Row(u=UnknownValue()), '{"u": "unknown"}'),
+        ({datetime.time(3, 4, 5): UnknownValue()}, '{"03:04:05": "unknown"}'),
+    ],
+)
+def test_execute_function_with_serverless_returns_json_text(
+    mock_workspace_client, mock_spark_session, spark_value, expected
+):
+    mock_spark_session.sql.return_value.collect.return_value = [[spark_value]]
+    client = DatabricksFunctionClient(client=mock_workspace_client)
+    client.set_spark_session = MagicMock()
+    client.spark = mock_spark_session
+    client.get_function = MagicMock(
+        return_value=generate_function_info_with_params({"x": ("string", "string")})
+    )
+
+    result = client.execute_function("catalog.schema.test", {"x": "a"})
+
+    assert (result.format, result.value, result.error) == ("SCALAR", expected, None)
+
+
+@pytest.mark.parametrize(
+    "spark_value",
+    [
+        Row("x", "x")(1, 0),
+        [Row("x", "x")(1, 0)],
+        {"k": Row("x", "x")(1, 0)},
+        {Row("x", "x")(1, 0): "a", Row("x", "x")(2, 0): "b"},
+    ],
+)
+def test_execute_function_with_serverless_rejects_duplicate_struct_field_names(
+    mock_workspace_client, mock_spark_session, spark_value
+):
+    mock_spark_session.sql.return_value.collect.return_value = [[spark_value]]
+    client = DatabricksFunctionClient(client=mock_workspace_client)
+    client.set_spark_session = MagicMock()
+    client.spark = mock_spark_session
+    client.get_function = MagicMock(
+        return_value=generate_function_info_with_params({"x": ("string", "string")})
+    )
+
+    result = client.execute_function("catalog.schema.test", {"x": "a"})
+
+    assert result.value is None
+    assert "STRUCT result has duplicate field names: ['x', 'x']" in result.error
 
 
 @pytest.mark.parametrize(("type_text", "value"), EXACT_DECIMALS)
