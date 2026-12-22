@@ -112,7 +112,13 @@ public final class InterruptiblePrefixOperations implements SupportsPrefixOperat
     int bucketStart = boundPrefix.indexOf("://") + "://".length();
     int bucketEnd = boundPrefix.indexOf('/', bucketStart);
     String bucket = boundPrefix.substring(bucketStart, bucketEnd);
-    // Every listed location has the scheme and bucket of the bound prefix.
+    // The listing only returns keys under the bound prefix; check it here as well, since the key
+    // is cut from the location below and must not reach outside the prefix being cleaned up.
+    for (String location : locations) {
+      if (!location.startsWith(boundPrefix)) {
+        throw new IllegalArgumentException("Listed location is outside the bound prefix");
+      }
+    }
     List<ObjectIdentifier> objects =
         locations.stream()
             .map(location -> location.substring(bucketEnd + 1))

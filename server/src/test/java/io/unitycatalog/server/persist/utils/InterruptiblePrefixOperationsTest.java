@@ -175,6 +175,27 @@ class InterruptiblePrefixOperationsTest {
   }
 
   @Test
+  void s3DeletionRejectsListedLocationsOutsideTheBoundPrefix() {
+    S3Client s3 = mock(S3Client.class, CALLS_REAL_METHODS);
+    S3FileIO s3FileIO = mock(S3FileIO.class);
+    when(s3FileIO.client(PREFIX)).thenReturn(s3);
+    when(s3FileIO.listPrefix(PREFIX))
+        .thenReturn(
+            List.of(
+                new FileInfo(PREFIX + "part-0", 1, 1),
+                new FileInfo("s3://bucket/tables/id2/part-0", 1, 1)));
+
+    try (InterruptiblePrefixOperations s3Operations =
+        new InterruptiblePrefixOperations(s3FileIO, PREFIX, deadline)) {
+      assertThatThrownBy(() -> s3Operations.deletePrefix(PREFIX))
+          .isInstanceOf(IllegalArgumentException.class)
+          .hasMessage("Listed location is outside the bound prefix");
+    }
+    verify(s3, never()).deleteObjects(any(DeleteObjectsRequest.class));
+    verify(s3FileIO, never()).deleteFiles(any());
+  }
+
+  @Test
   void s3DeletionLogsTheFirstTenErrorsBeforeFailing() {
     S3Client s3 = mock(S3Client.class, CALLS_REAL_METHODS);
     S3FileIO s3FileIO = mock(S3FileIO.class);

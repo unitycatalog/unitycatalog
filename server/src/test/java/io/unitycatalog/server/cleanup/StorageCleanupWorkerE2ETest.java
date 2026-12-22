@@ -103,7 +103,17 @@ class StorageCleanupWorkerE2ETest {
     UUID volumeId = UUID.randomUUID();
     String location = "s3://" + bucket + "/root/volumes/" + volumeId;
     seedManagedVolume("vol", volumeId, location);
-    putObjects("root/volumes/" + volumeId, "data/part-0", "data/part-1", "_meta/index");
+    // Users name the files in a volume, so their keys can have characters that are special in a
+    // URI.
+    putObjects(
+        "root/volumes/" + volumeId,
+        "data/part-0",
+        "data/part-1",
+        "_meta/index",
+        "report #1.csv",
+        "why?.csv",
+        "100%25.csv",
+        "a b+c.csv");
     s3.putObject(b -> b.bucket(bucket).key("root/volumes/other/keep"), RequestBody.fromString("x"));
     // Shares the volume id as a raw key prefix but is NOT under "<id>/": guards against a
     // regression that deletes on ".../volumes/<id>" without the trailing slash and so over-deletes
@@ -118,22 +128,6 @@ class StorageCleanupWorkerE2ETest {
     assertThat(remainingKeys())
         .containsExactlyInAnyOrder(
             "root/volumes/other/keep", "root/volumes/" + volumeId + "-sibling/keep");
-    assertThat(findTask(volumeId)).isNull();
-  }
-
-  // Users name the files in a volume, so their keys can have characters that are special in a URI.
-  @Test
-  void workerDeletesVolumeFilesWithUriCharactersInTheirNamesFromS3() {
-    s3.createBucket(b -> b.bucket(bucket));
-    UUID volumeId = UUID.randomUUID();
-    seedManagedVolume("vol", volumeId, "s3://" + bucket + "/root/volumes/" + volumeId);
-    putObjects(
-        "root/volumes/" + volumeId, "report #1.csv", "why?.csv", "100%25.csv", "a b+c.csv", "d");
-
-    repositories.getVolumeRepository().deleteVolume(CATALOG + "." + SCHEMA + ".vol");
-
-    assertThat(s3BackedWorker().runOnce()).isTrue();
-    assertThat(remainingKeys()).isEmpty();
     assertThat(findTask(volumeId)).isNull();
   }
 
