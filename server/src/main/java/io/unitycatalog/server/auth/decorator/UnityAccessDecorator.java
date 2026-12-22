@@ -35,6 +35,8 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.UUID;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ConcurrentMap;
 import java.util.concurrent.atomic.AtomicBoolean;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -89,6 +91,17 @@ public class UnityAccessDecorator implements DecoratingHttpServiceFunction {
   public static final AttributeKey<PayloadAuthorizer> PAYLOAD_AUTHORIZER =
       AttributeKey.valueOf(UnityAccessDecorator.class, "PAYLOAD_AUTHORIZER");
 
+  // Only annotation data is shared. Request values and authorization decisions stay per request.
+  private record AuthorizationMetadata(
+      String expression,
+      List<AuthorizeKeyLocator> systemLocators,
+      List<AuthorizeKeyLocator> paramLocators,
+      List<AuthorizeKeyLocator> payloadLocators,
+      List<AuthorizeKeyLocator> conditionalLocators,
+      Optional<ResponseAuthorizeFilter> filterAnnotation) {}
+
+  private final ConcurrentMap<Method, AuthorizationMetadata> authorizationMetadata =
+      new ConcurrentHashMap<>();
   private final KeyMapper keyMapper;
   private final UserRepository userRepository;
 
@@ -123,20 +136,14 @@ public class UnityAccessDecorator implements DecoratingHttpServiceFunction {
       throw new RuntimeException("Couldn't unwrap service.");
     }
 
-    // Find the authorization parameters to use for this service method.
-    String expression = findAuthorizeExpression(method);
-    List<AuthorizeKeyLocator> locators = findAuthorizeKeys(method);
-
-    // Check for response filtering annotation
-    Optional<ResponseAuthorizeFilter> filterAnnotation =
-        Optional.ofNullable(method.getAnnotation(ResponseAuthorizeFilter.class));
-
-    if (expression == null) {
+    AuthorizationMetadata metadata =
+        authorizationMetadata.computeIfAbsent(
+            method, UnityAccessDecorator::readAuthorizationMetadata);
+    if (metadata.expression() == null) {
       throw new RuntimeException("No authorization expression found.");
     }
     UUID principal = userRepository.findPrincipalId();
-    return authorizeByRequest(
-        delegate, ctx, method, req, principal, locators, expression, filterAnnotation);
+    return authorizeByRequest(delegate, ctx, method, req, principal, metadata);
   }
 
   private HttpResponse authorizeByRequest(
@@ -145,33 +152,18 @@ public class UnityAccessDecorator implements DecoratingHttpServiceFunction {
       Method method,
       HttpRequest req,
       UUID principal,
-      List<AuthorizeKeyLocator> locators,
-      String expression,
-      Optional<ResponseAuthorizeFilter> filterAnnotation)
+      AuthorizationMetadata metadata)
       throws Exception {
-    //
-    // Based on the query and payload parameters defined on the service method (that
-    // have been gathered as Locators), we'll attempt to find the entity/resource that
-    // we want to authorize against.
-
+    // Use the method's locators to identify the resources from this request's parameters and body.
     Map<SecurableType, Object> resourceKeys = new HashMap<>();
     Map<String, Object> nonResourceValues = new HashMap<>();
 
-    // Split up the locators by type, because we have to extract the value from the request
-    // different ways for different types
-
-    List<AuthorizeKeyLocator> systemLocators =
-        locators.stream().filter(l -> l.getSource().equals(SYSTEM)).toList();
-    List<AuthorizeKeyLocator> paramLocators =
-        locators.stream().filter(l -> l.getSource().equals(PARAM)).toList();
-    List<AuthorizeKeyLocator> payloadLocators =
-        locators.stream().filter(l -> l.getSource().equals(PAYLOAD)).toList();
-    // Resource keys that are conditionally skipped (their skipWhen variable decides at resolve
-    // time). Applied by mapResourceKeys, once that variable has been populated.
-    List<AuthorizeKeyLocator> conditionalResourceLocators =
-        locators.stream()
-            .filter(l -> l.getSkipWhen() != null && !l.getSkipWhen().isEmpty())
-            .toList();
+    String expression = metadata.expression();
+    Optional<ResponseAuthorizeFilter> filterAnnotation = metadata.filterAnnotation();
+    List<AuthorizeKeyLocator> systemLocators = metadata.systemLocators();
+    List<AuthorizeKeyLocator> paramLocators = metadata.paramLocators();
+    List<AuthorizeKeyLocator> payloadLocators = metadata.payloadLocators();
+    List<AuthorizeKeyLocator> conditionalLocators = metadata.conditionalLocators();
 
     // Add system-type keys, just metastore for now.
     systemLocators.forEach(l -> resourceKeys.put(l.getType().get(), "metastore"));
@@ -198,7 +190,7 @@ public class UnityAccessDecorator implements DecoratingHttpServiceFunction {
     if (payloadLocators.isEmpty()) {
       // All keys are already available, so authorize now.
       Map<SecurableType, UUID> resourceIds =
-          mapResourceKeys(conditionalResourceLocators, resourceKeys, nonResourceValues);
+          mapResourceKeys(conditionalLocators, resourceKeys, nonResourceValues);
       evaluateAction.runBeforeRequest(principal, expression, resourceIds, nonResourceValues);
       // The method may still bind a body (e.g. updateCatalog authorizes on the "name" path param),
       // so the gate converter still runs and needs to be told the check is done.
@@ -215,7 +207,7 @@ public class UnityAccessDecorator implements DecoratingHttpServiceFunction {
                   body,
                   mapper,
                   payloadLocators,
-                  conditionalResourceLocators,
+                  conditionalLocators,
                   resourceKeys,
                   nonResourceValues,
                   principal,
@@ -491,9 +483,22 @@ public class UnityAccessDecorator implements DecoratingHttpServiceFunction {
     return resourceIds;
   }
 
-  private static String findAuthorizeExpression(Method method) {
-    // TODO: Cache this by method
+  private static AuthorizationMetadata readAuthorizationMetadata(Method method) {
+    List<AuthorizeKeyLocator> locators = findAuthorizeKeys(method);
+    // Group locators by how they read the request. Conditional keys also stay in their source
+    // group so mapResourceKeys can apply skipWhen after the deciding value has been populated.
+    return new AuthorizationMetadata(
+        findAuthorizeExpression(method),
+        locators.stream().filter(l -> l.getSource() == SYSTEM).toList(),
+        locators.stream().filter(l -> l.getSource() == PARAM).toList(),
+        locators.stream().filter(l -> l.getSource() == PAYLOAD).toList(),
+        locators.stream()
+            .filter(l -> l.getSkipWhen() != null && !l.getSkipWhen().isEmpty())
+            .toList(),
+        Optional.ofNullable(method.getAnnotation(ResponseAuthorizeFilter.class)));
+  }
 
+  private static String findAuthorizeExpression(Method method) {
     AuthorizeExpression annotation = method.getAnnotation(AuthorizeExpression.class);
 
     if (annotation != null) {
@@ -506,8 +511,6 @@ public class UnityAccessDecorator implements DecoratingHttpServiceFunction {
   }
 
   private static List<AuthorizeKeyLocator> findAuthorizeKeys(Method method) {
-    // TODO: Cache this by method
-
     List<AuthorizeKeyLocator> locators = new ArrayList<>();
 
     AuthorizeResourceKey methodKey = method.getAnnotation(AuthorizeResourceKey.class);
