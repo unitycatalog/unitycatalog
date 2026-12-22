@@ -224,12 +224,14 @@ def run_in_sandbox_subprocess(function_source: str, params: dict[str, Any]) -> t
         # the file is created, so a pickling error is not reported as a write failure.
         payload = cloudpickle.dumps(params)
         try:
-            params_fd, params_path = tempfile.mkstemp(suffix=".pkl")
-            temp_paths.append(params_path)
-            with os.fdopen(params_fd, "wb") as f:
+            with tempfile.NamedTemporaryFile("wb", delete=False, suffix=".pkl") as f:
+                params_path = f.name
+                temp_paths.append(params_path)
                 f.write(payload)
         except OSError as e:
             return False, f"Failed to write the function arguments to a temporary file: {e}"
+        # The runner reads the arguments from the file, so don't keep a copy alive while it runs.
+        del payload
         function_path = _write_temp_script(_function_file_source(function_source), temp_paths)
         script_path = _write_temp_script(
             _generate_runner_script(

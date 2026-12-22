@@ -174,6 +174,9 @@ public class CredentialRepository {
         updateCredential.getAwsIamRole() == null
             || updateCredential.getS3CompatibleAccessKey() == null,
         "Specify only one of aws_iam_role and s3_compatible_access_key.");
+    if (updateCredential.getNewName() != null) {
+      ValidationUtils.validateSqlObjectName(updateCredential.getNewName());
+    }
     String callerId = IdentityUtils.findPrincipalEmailAddress();
     return TransactionManager.executeWithTransaction(
         sessionFactory,
@@ -193,7 +196,6 @@ public class CredentialRepository {
 
           // Update fields if provided
           if (ValidationUtils.isRename(name, updateCredential.getNewName())) {
-            ValidationUtils.validateSqlObjectName(updateCredential.getNewName());
             if (getCredentialDAO(session, updateCredential.getNewName()) != null) {
               throw new BaseException(
                   ErrorCode.STORAGE_CREDENTIAL_ALREADY_EXISTS,
