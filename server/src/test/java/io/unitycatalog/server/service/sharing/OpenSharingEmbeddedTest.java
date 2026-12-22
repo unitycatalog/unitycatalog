@@ -67,6 +67,9 @@ public class OpenSharingEmbeddedTest extends BaseAuthCRUDTest {
   private static final String ADD_ORDERS =
       "{\"updates\": [{\"action\": \"ADD\", \"dataObject\": {\"name\": \"main.sales.orders\","
           + " \"type\": \"TABLE\", \"sharedAs\": \"sales.orders\"}}]}";
+  private static final String ADD_FILES =
+      "{\"updates\": [{\"action\": \"ADD\", \"dataObject\": {\"name\": \"main.sales.files\","
+          + " \"type\": \"VOLUME\", \"sharedAs\": \"sales.files\"}}]}";
   private static final String COMMENT = "{\"comment\": \"x\"}";
   private static final String SCIM_USERS = "/api/1.0/unity-control/scim2/Users";
   private static final String DEACTIVATE =
@@ -124,6 +127,16 @@ public class OpenSharingEmbeddedTest extends BaseAuthCRUDTest {
             + "\", \"columns\": ["
             + column
             + "]}");
+    // Admin creates the external volume main.sales.files.
+    expect(
+        200,
+        admin,
+        HttpMethod.POST,
+        UC + "/volumes",
+        "{\"name\": \"files\", \"catalog_name\": \"main\", \"schema_name\": \"sales\","
+            + " \"volume_type\": \"EXTERNAL\", \"storage_location\": \""
+            + testDirectoryRoot.resolve("files").toUri()
+            + "\"}");
   }
 
   /**
@@ -175,6 +188,9 @@ public class OpenSharingEmbeddedTest extends BaseAuthCRUDTest {
         scenario(
             "recipientLosesSharedTableOnceShareOwnerIsDisabled",
             this::recipientLosesSharedTableOnceShareOwnerIsDisabled),
+        scenario(
+            "recipientSeesSharedVolumeWhileShareOwnerCanReadIt",
+            this::recipientSeesSharedVolumeWhileShareOwnerCanReadIt),
         scenario(
             "useRecipientReadsAndRedeemsAnotherOwnersActivationLink",
             this::useRecipientReadsAndRedeemsAnotherOwnersActivationLink),
@@ -855,6 +871,69 @@ public class OpenSharingEmbeddedTest extends BaseAuthCRUDTest {
     assertThat(privileges.findValuesAsText("principal")).contains(aliceEmail);
     // A disabled owner can't read the table, so the recipient gets a 404 for it.
     expect(404, token, HttpMethod.GET, orders, null);
+  }
+
+  private void recipientSeesSharedVolumeWhileShareOwnerCanReadIt() {
+    grant("metastore", "metastore", "CREATE SHARE");
+    grant("metastore", "metastore", "CREATE RECIPIENT");
+    grant("catalog", "main", "USE CATALOG");
+    grant("schema", "main.sales", "USE SCHEMA");
+    expect(201, alice, HttpMethod.POST, PROVIDER + "/shares", share("sales"));
+    // Sharing a volume takes the access UC asks for before vending its read credentials.
+    expect(403, alice, HttpMethod.PATCH, PROVIDER + "/shares/sales", ADD_FILES);
+    // READ VOLUME on the volume lets alice add it to her share.
+    grant("volume", "main.sales.files", "READ VOLUME");
+    expect(200, alice, HttpMethod.PATCH, PROVIDER + "/shares/sales", ADD_FILES);
+    // A table may take the same alias, since a share's aliases are unique per type.
+    grant("table", "main.sales.orders", "SELECT");
+    expect(
+        200,
+        alice,
+        HttpMethod.PATCH,
+        PROVIDER + "/shares/sales",
+        "{\"updates\": [{\"action\": \"ADD\", \"dataObject\": {\"name\": \"main.sales.orders\","
+            + " \"type\": \"TABLE\", \"sharedAs\": \"sales.files\"}}]}");
+    JsonNode acme =
+        expect(201, alice, HttpMethod.POST, PROVIDER + "/recipients", recipient("acme"));
+    expect(200, alice, HttpMethod.PATCH, PROVIDER + "/shares/sales/permissions", shareWith("acme"));
+    String activation = URI.create(acme.path("activationUrl").asText()).getPath();
+    String token = expect(200, null, HttpMethod.GET, activation, null).path("bearerToken").asText();
+
+    String volumes = PROTOCOL + "/shares/sales/schemas/sales/volumes";
+    // The recipient lists the table under the alias too, apart from the volume.
+    assertThat(
+            names(
+                expect(
+                    200,
+                    token,
+                    HttpMethod.GET,
+                    PROTOCOL + "/shares/sales/schemas/sales/tables",
+                    null)))
+        .containsExactly("files");
+    // The recipient lists the schema's volumes, and all of the share's.
+    assertThat(names(expect(200, token, HttpMethod.GET, volumes, null))).containsExactly("files");
+    assertThat(
+            names(expect(200, token, HttpMethod.GET, PROTOCOL + "/shares/sales/all-volumes", null)))
+        .containsExactly("files");
+    // It gets the volume, which names the volume's id in UC.
+    String volumeId =
+        expect(200, admin, HttpMethod.GET, UC + "/volumes/main.sales.files", null)
+            .path("volume_id")
+            .asText();
+    assertThat(expect(200, token, HttpMethod.GET, volumes + "/files", null).path("id").asText())
+        .isEqualTo(volumeId);
+    // Reading takes temporary credentials for the volume's storage. UC vends none for the local
+    // storage this volume is on, so the catalog fails the request.
+    String credentials = volumes + "/files/temporary-volume-credentials";
+    JsonNode unread = expect(502, token, HttpMethod.POST, credentials, null);
+    assertThat(unread.path("errorCode").asText()).isEqualTo("CATALOG_ERROR");
+
+    // The volume is resolved with the share owner's access, so a recipient loses it with them.
+    revoke("volume", "main.sales.files", "READ VOLUME");
+    expect(404, token, HttpMethod.GET, volumes + "/files", null);
+    expect(404, token, HttpMethod.POST, credentials, null);
+    // The listing shows what was shared, so it still names the volume.
+    assertThat(names(expect(200, token, HttpMethod.GET, volumes, null))).containsExactly("files");
   }
 
   private void useRecipientReadsAndRedeemsAnotherOwnersActivationLink() throws IOException {

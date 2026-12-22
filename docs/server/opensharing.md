@@ -1,9 +1,9 @@
 # Sharing data with OpenSharing
 
 Unity Catalog can embed the [OpenSharing](https://github.com/OpenSharing-IO/OpenSharing) server
-library, so one Unity Catalog server can share the Delta tables it governs. Unity Catalog owns
-authentication, authorization, table metadata and storage credentials. OpenSharing owns shares and
-what is in them.
+library, so one Unity Catalog server can share the Delta tables and the volumes it governs. Unity
+Catalog owns authentication, authorization, table and volume metadata, and storage credentials.
+OpenSharing owns shares and what is in them.
 
 Embedded OpenSharing is **off by default**. To turn it on, set the following in
 `etc/conf/server.properties`:
@@ -41,8 +41,8 @@ describes it. Like the Iceberg REST catalog, it is not part of the Unity Catalog
 | --- | --- | --- |
 | `POST /shares` | Creates a share, owned by the caller | `CREATE SHARE` on the metastore |
 | `GET /shares` | Lists the shares the caller may read | `USE SHARE` on the metastore, or owning the share |
-| `GET /shares/{share}` | Gets a share, and the tables in it with `include_shared_data=true` | `USE SHARE` on the metastore, or owning the share |
-| `PATCH /shares/{share}` | Adds tables to the share, removes them, and changes its other fields, or transfers its ownership with `ownerId` | Owning the share; a transfer takes the metastore owner |
+| `GET /shares/{share}` | Gets a share, and the tables and volumes in it with `include_shared_data=true` | `USE SHARE` on the metastore, or owning the share |
+| `PATCH /shares/{share}` | Adds tables and volumes to the share, removes them, and changes its other fields, or transfers its ownership with `ownerId` | Owning the share; a transfer takes the metastore owner |
 | `DELETE /shares/{share}` | Deletes the share | Owning the share |
 | `GET /shares/{share}/permissions` | Lists the recipients the share is granted to | `USE SHARE` on the metastore, or owning the share |
 | `PATCH /shares/{share}/permissions` | Grants the share to a recipient, and revokes it | Owning the share; to grant, also `USE RECIPIENT` on the metastore, or owning the recipient |
@@ -70,7 +70,8 @@ The metastore owner holds all of them. Grant them like any other privilege, with
 
 Putting a table in a share takes the access Unity Catalog asks for before it vends the table's read
 credentials: `USE CATALOG` on its catalog, `USE SCHEMA` on its schema and `SELECT` on the table, or
-owning them. Only Delta tables with a storage location can be shared.
+owning them. Only Delta tables with a storage location can be shared. A volume, added with
+`"type": "VOLUME"`, takes the same with `READ VOLUME` on the volume in place of `SELECT`.
 
 Reading a recipient returns its activation link until the link has been used, and whoever opens a
 link first receives the recipient's token. So `USE RECIPIENT` lets a user act as any recipient that
@@ -90,7 +91,8 @@ read it, and is refused with a 403 when changing or deleting it, or granting the
 Recipients don't use Unity Catalog tokens. Creating a recipient, or rotating its token, returns an
 `activationUrl` on `server.opensharing.public-url`. The recipient opens it once, at
 `/api/1.0/opensharing/activations/{code}`, and gets a profile file with the endpoint and a bearer
-token. Then it reads the shares granted to it over the Delta Sharing protocol, served under:
+token. Then it reads the tables and volumes of the shares granted to it over the Delta Sharing
+protocol, served under:
 
 ```text
 /api/1.0/opensharing
@@ -100,10 +102,11 @@ These routes sit outside Unity Catalog's authentication and authorization, on th
 OpenSharing authenticates recipients by their own tokens, and Unity Catalog's tokens are not
 accepted there.
 
-A shared table is read with the access of the user who owns its share. Each request for one table
-checks that access: when that user loses `SELECT` on the table, or is deleted or disabled, the
-request finds no table, and nothing of the table is read or vended. The listings of a share's
-tables show what was shared, so they still name such a table.
+A shared table or volume is read with the access of the user who owns its share. Each request for
+one table or volume checks that access: when that user loses `SELECT` on the table or `READ VOLUME`
+on the volume, or is deleted or disabled, the request finds no such table or volume, and nothing of
+it is read or vended. The listings of a share's tables and volumes show what was shared, so they
+still name it.
 
 The server keeps activation codes out of its request log, because whoever has a code gets the
 recipient's token. A request under `/api/1.0/opensharing` that finds no route may be a misspelled
@@ -111,15 +114,15 @@ activation link, so the log records only that base path for it.
 
 ## Storage credentials
 
-OpenSharing reads shared tables through Unity Catalog's credential vendor, so the cloud storage a
-table lives on is configured as it is for the rest of the server. The connector asks the vendor for
-read-only credentials for the table's own storage location, and refuses a request for any other
-operation. OpenSharing may suggest how long credentials should last, but Unity Catalog doesn't vary
-it: they last the vendor's default, and carry their expiration.
+OpenSharing reads shared tables and volumes through Unity Catalog's credential vendor, so the cloud
+storage a table or volume lives on is configured as it is for the rest of the server. The connector
+asks the vendor for read-only credentials for the table's or volume's own storage location, and
+refuses a request for any other operation. OpenSharing may suggest how long credentials should
+last, but Unity Catalog doesn't vary it: they last the vendor's default, and carry their expiration.
 
-Recipients can read a table only where Unity Catalog vends temporary credentials, which expire, for
-its storage. A table on a local `file:` path, or on storage that is served with static keys, can be
-put in a share and is listed, but the requests that read it fail. The same goes for a table on
+Recipients can read a table or volume only where Unity Catalog vends temporary credentials, which
+expire, for its storage. One on a local `file:` path, or on storage that is served with static keys,
+can be put in a share and is listed, but the requests that read it fail. The same goes for one on
 [S3-compatible storage](s3-compatible.md), even when its credentials are temporary. Those
 credentials come with settings of the external location, such as its endpoint, and OpenSharing
 can't pass such settings on to a recipient yet.
