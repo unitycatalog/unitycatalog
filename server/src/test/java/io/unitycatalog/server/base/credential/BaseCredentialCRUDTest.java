@@ -141,11 +141,18 @@ public abstract class BaseCredentialCRUDTest extends BaseCRUDTest {
                     + " gcp_service_account_key."),
             new InvalidCreate(
                 request(keyPair().roleArn("uc-tables")),
-                "s3_compatible_access_key.role_arn must be the ARN of the role to assume, such as"
-                    + " arn:aws:iam:::role/uc-tables."),
+                "s3_compatible_access_key.role_arn must be the ARN or PRN of the role to assume,"
+                    + " such as arn:aws:iam:::role/uc-tables or"
+                    + " prn::iam:array-id/local:obj-account-id/1:role/uc-tables."),
             new InvalidCreate(
                 request(keyPair().roleArn("")),
-                "s3_compatible_access_key.role_arn must be the ARN of the role to assume"),
+                "s3_compatible_access_key.role_arn must be the ARN or PRN of the role to assume"),
+            new InvalidCreate(
+                request(keyPair().roleArn("prn:not-a-prn")),
+                "s3_compatible_access_key.role_arn must be the ARN or PRN of the role to assume"),
+            new InvalidCreate(
+                request(keyPair().roleArn("prn::iam:array-id/local:role/vend")),
+                "s3_compatible_access_key.role_arn must be the ARN or PRN of the role to assume"),
             new InvalidCreate(
                 request(keyPair().accessKeyId(null)),
                 "s3_compatible_access_key.access_key_id is required."),
@@ -185,14 +192,16 @@ public abstract class BaseCredentialCRUDTest extends BaseCRUDTest {
         .isEqualTo(new S3CompatibleAccessKeyResponse().accessKeyId("key-id-1"));
     assertThat(created.getAwsIamRole()).isNull();
     assertThat(credentialOperations.getCredential(CREDENTIAL_NAME)).isEqualTo(created);
+    CredentialInfo other =
+        credentialOperations.createCredential(request(keyPair()).name(NEW_CREDENTIAL_NAME));
     // A rejected update keeps the stored credential. Both types are refused before the new name is
-    // looked up, so the name clash does not decide the error.
+    // looked up, so the clash with the other credential's name does not decide the error.
     assertApiException(
         () ->
             credentialOperations.updateCredential(
                 CREDENTIAL_NAME,
                 new UpdateCredentialRequest()
-                    .newName(CREDENTIAL_NAME)
+                    .newName(NEW_CREDENTIAL_NAME)
                     .s3CompatibleAccessKey(keyPair())
                     .awsIamRole(new AwsIamRoleRequest().roleArn(DUMMY_ROLE_ARN))),
         ErrorCode.INVALID_ARGUMENT,
@@ -206,6 +215,8 @@ public abstract class BaseCredentialCRUDTest extends BaseCRUDTest {
         ErrorCode.INVALID_ARGUMENT,
         "s3_compatible_access_key.secret_access_key is required.");
     assertThat(credentialOperations.getCredential(CREDENTIAL_NAME)).isEqualTo(created);
+    assertThat(credentialOperations.getCredential(NEW_CREDENTIAL_NAME)).isEqualTo(other);
+    credentialOperations.deleteCredential(NEW_CREDENTIAL_NAME, Optional.empty());
 
     // An update replaces the whole s3_compatible_access_key, or switches a credential that no
     // external location uses to another type. sts_endpoint is returned as set, with its scheme
@@ -226,6 +237,21 @@ public abstract class BaseCredentialCRUDTest extends BaseCRUDTest {
       assertThat(credentialOperations.getCredential(CREDENTIAL_NAME).getS3CompatibleAccessKey())
           .isEqualTo(expected);
     }
+    // A FlashBlade Pure Resource Name (prn:) role is accepted and round-tripped unchanged.
+    CredentialInfo withPrnRole =
+        credentialOperations.updateCredential(
+            CREDENTIAL_NAME,
+            new UpdateCredentialRequest()
+                .s3CompatibleAccessKey(
+                    keyPair().stsEndpoint("https://sts.example:9000").roleArn(S3_ROLE_PRN)));
+    S3CompatibleAccessKeyResponse expectedPrn =
+        new S3CompatibleAccessKeyResponse()
+            .accessKeyId("key-id-1")
+            .stsEndpoint("https://sts.example:9000")
+            .roleArn(S3_ROLE_PRN);
+    assertThat(withPrnRole.getS3CompatibleAccessKey()).isEqualTo(expectedPrn);
+    assertThat(credentialOperations.getCredential(CREDENTIAL_NAME).getS3CompatibleAccessKey())
+        .isEqualTo(expectedPrn);
     CredentialInfo onAws =
         credentialOperations.updateCredential(
             CREDENTIAL_NAME,
@@ -408,6 +434,7 @@ public abstract class BaseCredentialCRUDTest extends BaseCRUDTest {
 
   private static final String S3_ENDPOINT = "http://s3:9000";
   private static final String S3_ROLE_ARN = "arn:aws:iam::1:role/r";
+  private static final String S3_ROLE_PRN = "prn::iam:array-id/local:obj-account-id/42:role/vend";
 
   private static S3CompatibleAccessKeyRequest keyPair() {
     return new S3CompatibleAccessKeyRequest()
@@ -484,5 +511,14 @@ public abstract class BaseCredentialCRUDTest extends BaseCRUDTest {
     assertThat(updated.getId()).isEqualTo(created.getId());
     assertThat(updated.getName()).isEqualTo(CREDENTIAL_NAME);
     assertThat(updated.getComment()).isEqualTo(COMMENT2);
+
+    // The new name is validated even when it equals the name in the request path.
+    assertApiException(
+        () ->
+            credentialOperations.updateCredential(
+                "bad name", new UpdateCredentialRequest().newName("bad name")),
+        ErrorCode.INVALID_ARGUMENT,
+        "Invalid name 'bad name': a name can contain only ASCII letters, digits, underscores (_),"
+            + " hyphens (-) and at signs (@)");
   }
 }
