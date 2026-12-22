@@ -1280,34 +1280,55 @@ public class UCViewProxySuite {
 
   @Test
   public void testListRelationSummariesUnionsTablesAndViewsMetadataOnly() throws Exception {
-    // Full SHOW TABLES path: Spark's default listRelationSummaries unions listTableSummaries
-    // (tables) with listViews (views). Both are served from the list RPC, no getTable/loadTable.
-    ListTablesResponse response =
-        new ListTablesResponse()
-            .tables(
-                List.of(
-                    new TableInfo().name("managed1").tableType(TableType.MANAGED),
-                    new TableInfo().name("mv1").tableType(TableType.METRIC_VIEW)))
-            .nextPageToken(null);
+    // Full SHOW TABLES path: tables and views come from one pass over the list RPC's pages, with no
+    // getTable/loadTable.
     when(mockTablesApi.listTables(
             eq(CATALOG_NAME), eq(SCHEMA_NAME), eq(0), isNull(), /* includeBrowse= */ eq(false)))
-        .thenReturn(response);
+        .thenReturn(
+            new ListTablesResponse()
+                .tables(
+                    List.of(
+                        new TableInfo().name("mv1").tableType(TableType.METRIC_VIEW),
+                        new TableInfo().name("managed1").tableType(TableType.MANAGED)))
+                .nextPageToken("page2"));
+    when(mockTablesApi.listTables(
+            eq(CATALOG_NAME), eq(SCHEMA_NAME), eq(0), eq("page2"), /* includeBrowse= */ eq(false)))
+        .thenReturn(
+            new ListTablesResponse()
+                .tables(
+                    List.of(
+                        new TableInfo().name("external1").tableType(TableType.EXTERNAL),
+                        new TableInfo().name("v2").tableType(TableType.VIEW)))
+                .nextPageToken(null));
+    UCSingleCatalog catalog = new UCSingleCatalog();
+    setCatalogField(catalog, "ucProxy", proxyRelations);
 
-    TableSummary[] result = proxyRelations.listRelationSummaries(NAMESPACE);
+    for (RelationCatalog relations : List.of(proxyRelations, (RelationCatalog) catalog)) {
+      org.mockito.Mockito.clearInvocations(mockTablesApi);
 
-    // Tables first (from listTableSummaries), then views (from listViews) per the default's order.
-    assertThat(result).hasSize(2);
-    assertThat(result[0].identifier()).isEqualTo(Identifier.of(NAMESPACE, "managed1"));
-    assertThat(result[0].tableType()).isEqualTo(TableSummary.MANAGED_TABLE_TYPE);
-    assertThat(result[1].identifier()).isEqualTo(Identifier.of(NAMESPACE, "mv1"));
-    assertThat(result[1].tableType()).isEqualTo(TableSummary.VIEW_TABLE_TYPE);
+      TableSummary[] result = relations.listRelationSummaries(NAMESPACE);
 
-    verify(mockTablesApi, org.mockito.Mockito.never())
-        .getTable(
-            org.mockito.ArgumentMatchers.anyString(),
-            org.mockito.ArgumentMatchers.any(),
-            org.mockito.ArgumentMatchers.any(),
-            /* includeBrowse= */ org.mockito.ArgumentMatchers.any());
+      // Tables first, then views, as in Spark's default.
+      assertThat(result)
+          .extracting(TableSummary::identifier)
+          .containsExactly(
+              Identifier.of(NAMESPACE, "managed1"),
+              Identifier.of(NAMESPACE, "external1"),
+              Identifier.of(NAMESPACE, "mv1"),
+              Identifier.of(NAMESPACE, "v2"));
+      assertThat(result)
+          .extracting(TableSummary::tableType)
+          .containsExactly(
+              TableSummary.MANAGED_TABLE_TYPE,
+              TableSummary.EXTERNAL_TABLE_TYPE,
+              TableSummary.VIEW_TABLE_TYPE,
+              TableSummary.VIEW_TABLE_TYPE);
+      verify(mockTablesApi)
+          .listTables(CATALOG_NAME, SCHEMA_NAME, 0, null, /* includeBrowse= */ false);
+      verify(mockTablesApi)
+          .listTables(CATALOG_NAME, SCHEMA_NAME, 0, "page2", /* includeBrowse= */ false);
+      org.mockito.Mockito.verifyNoMoreInteractions(mockTablesApi);
+    }
   }
 
   @Test
@@ -1458,6 +1479,9 @@ public class UCViewProxySuite {
         .isInstanceOf(ApiException.class)
         .hasMessage("Empty namespaces are not supported: name a schema, as in catalog.schema");
     assertThatThrownBy(() -> proxyRelations.listTableSummaries(empty))
+        .isInstanceOf(ApiException.class)
+        .hasMessage("Empty namespaces are not supported: name a schema, as in catalog.schema");
+    assertThatThrownBy(() -> proxyRelations.listRelationSummaries(empty))
         .isInstanceOf(ApiException.class)
         .hasMessage("Empty namespaces are not supported: name a schema, as in catalog.schema");
     assertThatThrownBy(() -> proxyViews.createView(Identifier.of(empty, "v1"), view))
