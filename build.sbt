@@ -158,7 +158,7 @@ lazy val commonSettings = Seq(
   },
   
   assembly / test := {}
-) ++ TestParallelization.settings
+) ++ TestParallelization.settings ++ TestParallelization.shardSettings
 
 lazy val log4jProcessSettings = Seq(
   libraryDependencies ++= Seq(

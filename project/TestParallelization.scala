@@ -18,6 +18,11 @@ import scala.util.Try
  * from it counts as the average known duration. A project gets no more groups than needed to
  * finish in the time of its longest suite, which leaves JVM slots to other projects. Each group
  * gets its own java.io.tmpdir under the project's target directory.
+ *
+ * TEST_SHARD=i/n (1 <= i <= n) keeps only the i-th of n shards of each project's suites, split the
+ * same way, so that n CI jobs together run every suite once (`shardSettings`, on every project
+ * with commonSettings). Every job must see the same suites and TEST_DURATIONS_FILE: durations
+ * decide which shard runs a suite, not whether it runs.
  */
 object TestParallelization {
 
@@ -102,5 +107,30 @@ object TestParallelization {
       groups(i) :+= t
     }
     groups.toSeq.zip(loads)
+  }
+
+  /** The 0-based index and count of TEST_SHARD. */
+  private lazy val shard: Option[(Int, Int)] = sys.env.get("TEST_SHARD").map { value =>
+    value.trim.split('/').map(part => Try(part.toInt).toOption) match {
+      case Array(Some(i), Some(n)) if 1 <= i && i <= n => (i - 1, n)
+      case _ => sys.error(s"TEST_SHARD must be i/n with 1 <= i <= n, got '$value'")
+    }
+  }
+
+  /**
+   * With TEST_SHARD, a project defines only its shard's suites, so `test`, the grouping above and
+   * the configurations that take Test's suites run only those. Lists them for
+   * project/scripts/check_test_shards.py in target/test-shard/: `<project>.all` holds every suite,
+   * `<project>.mine` this shard's.
+   */
+  lazy val shardSettings: Seq[Setting[_]] = shard.toSeq.map { case (index, count) =>
+    Test / definedTests := {
+      val all = (Test / definedTests).value
+      val mine = balance(all, count).lift(index).map(_._1).getOrElse(Seq.empty)
+      val dir = (ThisBuild / baseDirectory).value / "target" / "test-shard"
+      IO.writeLines(dir / s"${name.value}.all", all.map(_.name).distinct.sorted)
+      IO.writeLines(dir / s"${name.value}.mine", mine.map(_.name).distinct.sorted)
+      mine
+    }
   }
 }

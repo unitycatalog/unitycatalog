@@ -94,6 +94,9 @@ jobs:
       - name: Verify project/scripts/check_etc_conf.sh
         run: python3 project/tests/test_check_etc_conf.py
 
+      - name: Verify project/scripts/check_test_shards.py
+        run: python3 project/tests/test_check_test_shards.py
+
       - name: Verify the workflow paths-ignore lists
         run: python3 project/tests/test_ci_paths_ignore.py
 

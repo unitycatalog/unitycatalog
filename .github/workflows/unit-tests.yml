@@ -75,53 +75,95 @@ jobs:
     runs-on: ubuntu-latest
 
     # Build a human-readable job name from the matrix entry, e.g.:
-    #   "All tests (Spark 4.0.0, Delta 4.4.1)"
+    #   "Server tests 1/2 (Spark 4.0.0, Delta 4.4.1, H2)"
+    #   "Spark tests (Spark 4.0.0, Delta 4.4.1, MYSQL_8, Java 21)"
     #   "[Non Blocking] Spark tests (Spark 4.2.0, Delta master-SNAPSHOT)"
-    #   "All tests (Spark 4.0.0, Delta 4.4.1, MYSQL_8, Java 21)"
-    #   "All tests (Spark 4.2.0, Delta 4.4.1, POSTGRES_18, Java 25)"
     # Keep this event list the same as the one in continue-on-error below.
     name: >-
       ${{ matrix.non-blocking && contains(fromJSON('["push", "pull_request"]'), github.event_name) && '[Non Blocking]' || '' }}
-      ${{ matrix.validation-mode == 'spark-tests' && 'Spark tests' || 'All tests' }}
+      ${{ matrix.validation-mode == 'spark-tests' && 'Spark tests' || format('Server tests {0}', matrix.test-shard) }}
       (Spark ${{ matrix.spark-version }}${{ matrix.delta-version != '' && format(', Delta {0}', matrix.delta-version) || '' }}${{ matrix.test-database && format(', {0}', matrix.test-database) || '' }}${{ matrix.java-version && format(', Java {0}', matrix.java-version) || '' }})
     # Delta master-SNAPSHOT rows stay informational on push/pull_request; schedule and
     # workflow_dispatch both block, so a maintainer dispatching the workflow by hand sees the
     # same failure a nightly run would surface.
     continue-on-error: ${{ contains(fromJSON('["push", "pull_request"]'), github.event_name) && (matrix.non-blocking || false) }}
-    # The all-tests rows (H2, PostgreSQL 18, MySQL 8) also run the schema step checks, which run only
-    # with this set.
+    # The server-tests rows also run the schema step checks, which run only with this set.
     env:
-      UC_TEST_MIGRATION_CHECKS: ${{ matrix.validation-mode == 'all-tests' && 'true' || 'false' }}
+      UC_TEST_MIGRATION_CHECKS: ${{ matrix.validation-mode == 'server-tests' && 'true' || 'false' }}
     strategy:
       fail-fast: false
       matrix:
+        # Each database runs every project's tests: the server-tests shards run all projects but the
+        # Spark connector, split by project/TestParallelization.scala (TEST_SHARD), and a spark-tests
+        # row runs the Spark connector. tests-complete checks that the shards ran every suite once.
+        # PostgreSQL 18 also covers JDK 25, and MySQL 8 JDK 21, since the database path does not
+        # depend on the JDK; rows without java-version run on JDK 17. PostgreSQL runs Spark 4.2
+        # because Spark 4.0 and 4.1 bundle Hadoop 3.4.1 and 3.4.2, which cannot run on JDK 25, and
+        # Spark 4.2.0 upgrades to Hadoop 3.5.0. Spark 4.2 has no Iceberg support, so the Spark
+        # connector's Iceberg suites are not compiled there; they run on the Spark 4.0 and 4.1 rows.
+        # Keep the shard counts the same as tests-complete expects.
         include:
+          - validation-mode: server-tests
+            test-shard: "1/2"
+            spark-version: "4.0.0"
+            delta-version: "4.4.1"
+            test-database: "H2"
+            non-blocking: false
+            spark-source-build: false
+          - validation-mode: server-tests
+            test-shard: "2/2"
+            spark-version: "4.0.0"
+            delta-version: "4.4.1"
+            test-database: "H2"
+            non-blocking: false
+            spark-source-build: false
+          - validation-mode: server-tests
+            test-shard: "1/2"
+            spark-version: "4.2.0"
+            delta-version: "4.4.1"
+            test-database: "POSTGRES_18"
+            java-version: "25"
+            non-blocking: false
+            spark-source-build: false
+          - validation-mode: server-tests
+            test-shard: "2/2"
+            spark-version: "4.2.0"
+            delta-version: "4.4.1"
+            test-database: "POSTGRES_18"
+            java-version: "25"
+            non-blocking: false
+            spark-source-build: false
+          - validation-mode: server-tests
+            test-shard: "1/2"
+            spark-version: "4.0.0"
+            delta-version: "4.4.1"
+            test-database: "MYSQL_8"
+            java-version: "21"
+            non-blocking: false
+            spark-source-build: false
+          - validation-mode: server-tests
+            test-shard: "2/2"
+            spark-version: "4.0.0"
+            delta-version: "4.4.1"
+            test-database: "MYSQL_8"
+            java-version: "21"
+            non-blocking: false
+            spark-source-build: false
           - spark-version: "4.0.0"
             delta-version: "4.4.1"
-            # Primary combo: runs ALL tests (unit, spark, license). The PostgreSQL and MySQL rows
-            # below also run all tests except the license check; the other combos run only spark
-            # connector tests since unit/license checks don't depend on Spark/Delta.
-            validation-mode: "all-tests"
+            validation-mode: "spark-tests"
             non-blocking: false
             spark-source-build: false
           - spark-version: "4.2.0"
             delta-version: "4.4.1"
-            # Combo on PostgreSQL 18: every test project runs on PostgreSQL. It also covers JDK 25,
-            # since the database path does not depend on the JDK. It runs Spark 4.2 because Spark 4.0
-            # and 4.1 bundle Hadoop 3.4.1 and 3.4.2, which cannot run on JDK 25, and Spark 4.2.0
-            # upgrades to Hadoop 3.5.0. Spark 4.2 has no Iceberg support, so the Spark connector's
-            # Iceberg suites are not compiled here; they run on the Spark 4.0 and 4.1 rows. The
-            # server's Iceberg REST tests still run on PostgreSQL.
-            validation-mode: "all-tests"
+            validation-mode: "spark-tests"
             test-database: "POSTGRES_18"
             java-version: "25"
             non-blocking: false
             spark-source-build: false
           - spark-version: "4.0.0"
             delta-version: "4.4.1"
-            # Combo on MySQL 8.4: every test project runs on MySQL. It also covers JDK 21, since
-            # the database path does not depend on the JDK. Rows without java-version run on JDK 17.
-            validation-mode: "all-tests"
+            validation-mode: "spark-tests"
             test-database: "MYSQL_8"
             java-version: "21"
             non-blocking: false
@@ -159,32 +201,56 @@ jobs:
           delta-version: ${{ matrix.delta-version }}
           validation-mode: ${{ matrix.validation-mode }}
           # Rows without test-database pass an empty string, not the action's default, so fall back
-          # to H2 here; an empty value would skip the license check and fail the database lookup.
+          # to H2 here; an empty value would fail the database lookup.
           test-database: ${{ matrix.test-database || 'H2' }}
           use-spark-source-cache: ${{ matrix.spark-source-build }}
           # Rows without java-version pass an empty string, not the action's default, so fall back
           # to JDK 17 here.
           java-version: ${{ matrix.java-version || '17' }}
-      - name: Check that the schema step checks ran
-        if: matrix.validation-mode == 'all-tests'
-        # Both classes skip their tests without UC_TEST_MIGRATION_CHECKS, so each class's report must
-        # show tests and none skipped.
-        run: |
-          for class in MigrationStepRulesTest BaselineMatchesEntitiesTest; do
-            report="$(find server/target -name "TEST-io.unitycatalog.server.migrate.$class.xml" | head -n 1)"
-            if [ -z "$report" ]; then
-              echo "::error::$class did not run: no test report"
-              exit 1
-            fi
-            if ! grep -qE '<testsuite[^>]* tests="[1-9]' "$report"; then
-              echo "::error::$class ran no tests"
-              exit 1
-            fi
-            if ! grep -qE '<testsuite[^>]* skipped="0"' "$report"; then
-              echo "::error::$class skipped tests; is UC_TEST_MIGRATION_CHECKS set?"
-              exit 1
-            fi
-          done
+          test-shard: ${{ matrix.test-shard }}
+
+  # The server-tests shards of each database together must run every suite once, and the schema
+  # step checks without skips: both classes skip their tests without UC_TEST_MIGRATION_CHECKS.
+  tests-complete:
+    needs: test
+    # Also after a shard fails; not when the run is cancelled, which leaves shards without output.
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-latest
+    name: Server test shards ran every suite
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: test-shard-*
+          path: shards
+      - name: Check the shards
+        # Keep the shard counts the same as the server-tests rows of the test matrix.
+        run: >-
+          python3 project/scripts/check_test_shards.py shards H2:2,POSTGRES_18:2,MYSQL_8:2
+          io.unitycatalog.server.migrate.MigrationStepRulesTest
+          io.unitycatalog.server.migrate.BaselineMatchesEntitiesTest
+
+  # sbt-license-report resolves the dependencies through Ivy, not the coursier cache the build
+  # uses, so it keeps an Ivy cache of its own: setup-java's sbt cache is saved only when its key
+  # changes, by whichever job finishes first, and that job need not run this check.
+  license-check:
+    runs-on: ubuntu-latest
+    name: License check
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+      - name: Prepare the environment
+        uses: ./.github/actions/prepare-spark-env
+        with:
+          spark-version: "4.0.0"
+      - name: Restore the Ivy cache of the license check
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: ~/.ivy2/cache
+          key: license-ivy-${{ hashFiles('build.sbt', 'project/**.scala', 'project/**.sbt', 'project/build.properties') }}
+          restore-keys: license-ivy-
+      # The versions of the first spark-tests row of the test matrix; keep them the same.
+      - name: Run license check
+        run: build/sbt -DsparkVersion=4.0.0 -DdeltaVersion=4.4.1 licenseCheck
 
   # Databases already ran the merged schema steps, so a pull request may only add steps, and none
   # on a release branch.
