@@ -92,6 +92,7 @@ public class SchemaRepository {
                 .validateSchemaStorageRoot(session, storageRoot);
             NormalizedURL storageLocation =
                 ExternalLocationUtils.getManagedLocationForSchema(storageRoot, schemaId);
+            ExternalLocationUtils.validateStorageRootNotInDataSecurable(session, storageRoot);
             ExternalLocationUtils.validateNotOverlapWithRegisteredTables(session, storageLocation);
             schemaInfo.setStorageRoot(storageRoot.toString());
             schemaInfo.setStorageLocation(storageLocation.toString());
@@ -302,9 +303,10 @@ public class SchemaRepository {
           SchemaInfoDAO schemaInfoDAO = getSchemaDaoOrThrow(session, fullName);
           Map<String, Object> nameKey = Map.of("name", splitSchemaFullName(fullName).schemaName());
           lockSchema(session, schemaInfoDAO, nameKey, fullName);
+          List<PropertyDAO> stored =
+              PropertyRepository.findProperties(session, schemaInfoDAO.getId(), Constants.SCHEMA);
           Map<String, String> properties = new HashMap<>();
-          PropertyRepository.findProperties(session, schemaInfoDAO.getId(), Constants.SCHEMA)
-              .forEach(property -> properties.put(property.getKey(), property.getValue()));
+          stored.forEach(property -> properties.put(property.getKey(), property.getValue()));
 
           Set<String> removed = new LinkedHashSet<>();
           Set<String> missing = new LinkedHashSet<>();
@@ -318,9 +320,11 @@ public class SchemaRepository {
               });
           properties.putAll(updates);
 
-          removePropertyRows(session, schemaInfoDAO.getId(), fullName);
-          PropertyDAO.from(properties, schemaInfoDAO.getId(), Constants.SCHEMA)
-              .forEach(session::persist);
+          // Only the properties this request sets are checked; the others are kept as stored.
+          List<PropertyDAO> replacement =
+              PropertyDAO.from(properties, stored, schemaInfoDAO.getId(), Constants.SCHEMA);
+          removePropertyRows(session, stored, fullName);
+          replacement.forEach(session::persist);
           Map<String, Object> changes = new HashMap<>();
           changes.put("updatedAt", new Date());
           changes.put("updatedBy", callerId);
@@ -337,12 +341,11 @@ public class SchemaRepository {
    * Removes the schema's property rows and flushes. The rows can be locked by a concurrent delete
    * of the schema, so a deadlock or lock timeout here is reported as a retryable 503.
    */
-  private void removePropertyRows(Session session, UUID schemaId, String fullName) {
+  private void removePropertyRows(Session session, List<PropertyDAO> stored, String fullName) {
     RepositoryUtils.unavailableOnLockFailure(
         "schema " + fullName,
         () -> {
-          PropertyRepository.findProperties(session, schemaId, Constants.SCHEMA)
-              .forEach(session::remove);
+          stored.forEach(session::remove);
           session.flush();
           return null;
         });
@@ -354,9 +357,12 @@ public class SchemaRepository {
 
   public SchemaInfo updateSchema(
       String fullName, UpdateSchema updateSchema, Runnable beforeCommit) {
-    if (updateSchema.getNewName() != null) {
-      ValidationUtils.validateSqlObjectName(updateSchema.getNewName());
+    String newName = updateSchema.getNewName();
+    if (newName != null) {
+      ValidationUtils.validateSqlObjectName(newName);
     }
+    CatalogAndSchemaNames names = splitSchemaFullName(fullName);
+    boolean isRename = ValidationUtils.isRename(names.schemaName(), newName);
     String callerId = IdentityUtils.findPrincipalEmailAddress();
 
     return TransactionManager.executeWithTransaction(
@@ -365,7 +371,7 @@ public class SchemaRepository {
           SchemaInfoDAO schemaInfoDAO = getSchemaDaoOrThrow(session, fullName);
           if (updateSchema.getComment() == null
               && updateSchema.getOwner() == null
-              && updateSchema.getNewName() == null
+              && !isRename
               && (updateSchema.getProperties() == null || updateSchema.getProperties().isEmpty())) {
             return convertFromDAO(session, schemaInfoDAO, fullName);
           }
@@ -379,23 +385,26 @@ public class SchemaRepository {
                     .getOwnershipRepository()
                     .updateOwner(session, schemaInfoDAO, updateSchema.getOwner(), beforeCommit));
           }
-          if (updateSchema.getNewName() != null) {
+          if (isRename) {
             // Check under the schema's own catalog id, after the source is locked: the catalog
             // name may have changed since the schema was read.
-            validateSchemaNotExistInCatalog(
-                session, schemaInfoDAO.getCatalogId(), updateSchema.getNewName());
+            validateSchemaNotExistInCatalog(session, schemaInfoDAO.getCatalogId(), newName);
           }
           // Update the schema with new values
           if (updateSchema.getComment() != null) {
             changes.put("comment", updateSchema.getComment());
           }
-          if (updateSchema.getNewName() != null) {
-            changes.put("name", updateSchema.getNewName());
+          if (isRename) {
+            changes.put("name", newName);
           }
           if (updateSchema.getProperties() != null && !updateSchema.getProperties().isEmpty()) {
-            removePropertyRows(session, schemaInfoDAO.getId(), fullName);
-            PropertyDAO.from(updateSchema.getProperties(), schemaInfoDAO.getId(), Constants.SCHEMA)
-                .forEach(session::persist);
+            List<PropertyDAO> stored =
+                PropertyRepository.findProperties(session, schemaInfoDAO.getId(), Constants.SCHEMA);
+            List<PropertyDAO> replacement =
+                PropertyDAO.from(
+                    updateSchema.getProperties(), stored, schemaInfoDAO.getId(), Constants.SCHEMA);
+            removePropertyRows(session, stored, fullName);
+            replacement.forEach(session::persist);
           }
           changes.put("updatedAt", new Date());
           changes.put("updatedBy", callerId);

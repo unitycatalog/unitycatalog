@@ -12,9 +12,13 @@ import static org.mockito.Mockito.when;
 
 import io.unitycatalog.server.exception.BaseException;
 import io.unitycatalog.server.exception.ErrorCode;
+import io.unitycatalog.server.utils.NormalizedURL;
+import io.unitycatalog.server.utils.ServerProperties;
 import java.net.URI;
 import java.time.Duration;
 import java.util.List;
+import java.util.Map;
+import java.util.Properties;
 import java.util.concurrent.Callable;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
@@ -71,6 +75,46 @@ public class S3BucketRegionsTest {
             .statusCode(statusCode)
             .awsErrorDetails(AwsErrorDetails.builder().sdkHttpResponse(http.build()).build())
             .build();
+  }
+
+  @Test
+  public void testConfiguredRegionWinsWithoutAskingTheBucket() {
+    S3BucketRegions configured =
+        new S3BucketRegions(
+            Map.of(
+                NormalizedURL.from("s3://bucket"),
+                S3StorageConfig.builder().region("us-west-2").build(),
+                NormalizedURL.from("s3://no-region"),
+                S3StorageConfig.builder().build()),
+            () -> builder);
+    when(s3.headBucket(any(HeadBucketRequest.class)))
+        .thenReturn(HeadBucketResponse.builder().bucketRegion("eu-west-1").build());
+
+    assertThat(configured.getAwsRegion("bucket")).isEqualTo("us-west-2");
+    verify(s3, never()).headBucket(any(HeadBucketRequest.class));
+    // A bucket configured without a region, or not configured at all, is still asked.
+    assertThat(configured.getAwsRegion("no-region")).isEqualTo("eu-west-1");
+    assertThat(configured.getAwsRegion("other")).isEqualTo("eu-west-1");
+    verify(s3, times(2)).headBucket(any(HeadBucketRequest.class));
+  }
+
+  @Test
+  public void testConfigurationWithoutABucketPathIsIgnored() {
+    // Static keys and a region with no s3.bucketPath, which ServerProperties keys by null.
+    Properties properties = new Properties();
+    properties.setProperty("s3.accessKey.0", "accessKey");
+    properties.setProperty("s3.secretKey.0", "secretKey");
+    properties.setProperty("s3.sessionToken.0", "sessionToken");
+    properties.setProperty("s3.region.0", "us-west-2");
+    Map<NormalizedURL, S3StorageConfig> s3Configurations =
+        new ServerProperties(properties).getS3Configurations();
+    assertThat(s3Configurations.keySet()).containsOnlyNulls();
+    when(s3.headBucket(any(HeadBucketRequest.class)))
+        .thenReturn(HeadBucketResponse.builder().bucketRegion("eu-west-1").build());
+
+    S3BucketRegions configured = new S3BucketRegions(s3Configurations, () -> builder);
+
+    assertThat(configured.getAwsRegion("bucket")).isEqualTo("eu-west-1");
   }
 
   @Test

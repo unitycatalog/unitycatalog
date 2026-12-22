@@ -24,6 +24,13 @@ public class SqlNameValidationTest {
     char ctrlC = 3; // ASCII value for Control-C
     assertThatThrownBy(() -> ValidationUtils.validateSqlObjectName("test" + ctrlC))
         .isInstanceOf(BaseException.class);
+    // The message names the rejected value and the allowed characters, also for a character that
+    // is not a period, space, slash or control character.
+    assertThatThrownBy(() -> ValidationUtils.validateSqlObjectName("test#1"))
+        .isInstanceOf(BaseException.class)
+        .hasMessage(
+            "Invalid name 'test#1': a name can contain only ASCII letters, digits,"
+                + " underscores (_), hyphens (-) and at signs (@)");
   }
 
   @Test
