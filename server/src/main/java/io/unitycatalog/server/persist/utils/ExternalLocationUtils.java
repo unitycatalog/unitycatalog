@@ -1249,6 +1249,22 @@ public class ExternalLocationUtils {
 
   private static boolean hasStorageAlias(
       Session session, NormalizedURL path, List<DaoClassInfo> types, boolean includeSubdir) {
+    boolean hasAlias =
+        hasStorageAlias(
+            session, path, types, includeSubdir, BucketAliasFilter.of(path, includeSubdir));
+    // Tests run with assertions on, so every alias check there also proves that the narrowing
+    // drops no alias the per-row check would find, even after that check learns a new spelling.
+    assert hasAlias == hasStorageAlias(session, path, types, includeSubdir, Optional.empty())
+        : "The narrowed storage alias scan missed an alias of " + path;
+    return hasAlias;
+  }
+
+  private static boolean hasStorageAlias(
+      Session session,
+      NormalizedURL path,
+      List<DaoClassInfo> types,
+      boolean includeSubdir,
+      Optional<BucketAliasFilter> bucketFilter) {
     URI uri = path.toUri();
     // S3 and GCS credentials are scoped by the bucket as written, so only stored locations that
     // start with the same one can share storage with the path. Azure credentials use the decoded
@@ -1263,7 +1279,6 @@ public class ExternalLocationUtils {
     if (prefixes.isEmpty()) {
       return false;
     }
-    Optional<BucketAliasFilter> bucketFilter = BucketAliasFilter.of(path, includeSubdir);
     for (DaoClassInfo type : types) {
       String filter = type.filterCondition.isEmpty() ? "" : type.filterCondition + " AND ";
       String field = type.urlFieldName;
