@@ -18,6 +18,7 @@ import io.unitycatalog.server.persist.utils.HibernateConfigurator;
 import io.unitycatalog.server.testdatabase.TempDatabase;
 import io.unitycatalog.server.testdatabase.TestDatabase;
 import io.unitycatalog.server.testdatabase.TestDatabases;
+import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.PrintStream;
 import java.lang.reflect.InvocationTargetException;
@@ -840,7 +841,7 @@ public class SchemaMigratorTest {
     SchemaMigrator migrator = new SchemaMigrator(sending(sent), NEXT_RELEASE);
     ByteArrayOutputStream out = new ByteArrayOutputStream();
     assertThat(migrator.checkSchema(new PrintStream(out, true, StandardCharsets.UTF_8))).isZero();
-    assertThat(out.toString(StandardCharsets.UTF_8)).doesNotContain(": runs");
+    assertThat(out.toString(StandardCharsets.UTF_8)).doesNotContain("will run");
     assertThat(migrator.upgradeSchema()).isEqualTo(steps - (stoppedRecord - 1));
     assertThat(sent)
         .noneMatch(sql -> isStep1(sql) || isStep2(sql) || sql.contains("uc_test_only_step"));
@@ -854,7 +855,7 @@ public class SchemaMigratorTest {
 
     assertThat(migrator.checkSchema(new PrintStream(out, true, StandardCharsets.UTF_8))).isZero();
     assertThat(out.toString(StandardCharsets.UTF_8))
-        .contains("  1 baseline 0 7: runs")
+        .containsPattern("\\| V1 +\\| baseline 0 7 +\\| will run +\\|")
         .endsWith("The schema allows the upgrade: --upgrade-schema would run the steps above.\n");
     assertThat(migrator.state()).isEqualTo(SchemaState.EMPTY);
   }
@@ -870,7 +871,8 @@ public class SchemaMigratorTest {
     ByteArrayOutputStream out = new ByteArrayOutputStream();
 
     assertThat(migrator.checkSchema(new PrintStream(out, true, StandardCharsets.UTF_8))).isZero();
-    assertThat(out.toString(StandardCharsets.UTF_8)).contains("  1000 test only step: runs");
+    assertThat(out.toString(StandardCharsets.UTF_8))
+        .containsPattern("\\| V1000 +\\| test only step +\\| will run +\\|");
     // The failed record is still there: the check changes nothing.
     assertThat(failedRecords()).isOne();
   }
@@ -883,7 +885,8 @@ public class SchemaMigratorTest {
     ByteArrayOutputStream out = new ByteArrayOutputStream();
 
     assertThat(migrator.checkSchema(new PrintStream(out, true, StandardCharsets.UTF_8))).isZero();
-    assertThat(out.toString(StandardCharsets.UTF_8)).contains("  1000 test only step: runs");
+    assertThat(out.toString(StandardCharsets.UTF_8))
+        .containsPattern("\\| V1000 +\\| test only step +\\| will run +\\|");
     assertThat(migrator.recordedVersion()).isEqualTo(recorded);
   }
 
@@ -2085,6 +2088,38 @@ public class SchemaMigratorTest {
       SchemaMigrator migrator = new SchemaMigrator(db.dataSource());
       assertThat(applied).isEqualTo(releaseSteps(migrator));
       assertThat(migrator.state()).isEqualTo(SchemaState.CURRENT);
+    } finally {
+      executor.shutdownNow();
+    }
+  }
+
+  @Test
+  void fixingDuplicatesWaitsForTheRunLock() throws Exception {
+    assumeFalse(isH2(), "H2 has no run lock");
+    CountDownLatch waitingInTheDatabase = new CountDownLatch(1);
+    DataSource watched =
+        withLockCall(
+            SchemaMigratorTest::isBlockingLock,
+            sql -> {
+              waitingInTheDatabase.countDown();
+              return sql;
+            });
+    ExecutorService executor = Executors.newSingleThreadExecutor();
+    try {
+      Future<Integer> run;
+      try (SchemaMigrator.RunLock held =
+          SchemaMigrator.RunLock.acquire(db.dataSource(), DatabaseKind.of(db.dataSource()))) {
+        run =
+            executor.submit(
+                () ->
+                    new SchemaMigrator(watched)
+                        .fixDuplicates(
+                            new ByteArrayInputStream(new byte[0]),
+                            new PrintStream(new ByteArrayOutputStream())));
+        assertThat(waitingInTheDatabase.await(30, TimeUnit.SECONDS)).isTrue();
+        assertThat(run.isDone()).isFalse();
+      }
+      assertThat(run.get(1, TimeUnit.MINUTES)).isZero();
     } finally {
       executor.shutdownNow();
     }

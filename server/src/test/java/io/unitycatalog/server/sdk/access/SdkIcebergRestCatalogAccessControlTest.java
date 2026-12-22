@@ -44,8 +44,10 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Date;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.UUID;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.stream.Collectors;
@@ -57,6 +59,7 @@ import org.apache.iceberg.Schema;
 import org.apache.iceberg.TableMetadata;
 import org.apache.iceberg.TableMetadataParser;
 import org.apache.iceberg.UpdateRequirement;
+import org.apache.iceberg.aws.AwsClientProperties;
 import org.apache.iceberg.aws.s3.S3FileIOProperties;
 import org.apache.iceberg.catalog.TableIdentifier;
 import org.apache.iceberg.exceptions.NoSuchTableException;
@@ -78,6 +81,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.function.Executable;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
+import org.mockito.invocation.InvocationOnMock;
 
 /**
  * Exhaustive access-control tests for the Iceberg REST catalog endpoints, driving each through
@@ -104,21 +108,31 @@ public class SdkIcebergRestCatalogAccessControlTest extends SdkAccessControlBase
     FileOperations operations = spy(fileOperations);
     registrationFileOperations = operations;
     // Keep metadata files local and make successful credential responses visible.
-    doAnswer(
-            invocation ->
-                READ_WRITE.equals(invocation.getArgument(1))
-                    ? READ_WRITE_CREDENTIAL_CONFIG
-                    : CREDENTIAL_CONFIG)
+    doAnswer(SdkIcebergRestCatalogAccessControlTest::stubbedFileIOConfig)
         .when(operations)
         .getFileIOConfig(any(), any(), any());
-    doAnswer(
-            invocation ->
-                READ_WRITE.equals(invocation.getArgument(1))
-                    ? READ_WRITE_CREDENTIAL_CONFIG
-                    : CREDENTIAL_CONFIG)
+    doAnswer(SdkIcebergRestCatalogAccessControlTest::stubbedFileIOConfig)
         .when(operations)
         .getFileIOConfig(any(), any(), any(), any());
     return operations;
+  }
+
+  /**
+   * The stubbed config for a privilege. A staged create's refresh endpoint is passed through, so
+   * the test can follow it as a client does.
+   */
+  private static Map<String, String> stubbedFileIOConfig(InvocationOnMock invocation) {
+    Map<String, String> config =
+        READ_WRITE.equals(invocation.getArgument(1))
+            ? READ_WRITE_CREDENTIAL_CONFIG
+            : CREDENTIAL_CONFIG;
+    Optional<String> endpoint = invocation.getArgument(2);
+    if (endpoint.isEmpty() || !endpoint.get().startsWith("v1/staging-tables/")) {
+      return config;
+    }
+    Map<String, String> withEndpoint = new HashMap<>(config);
+    withEndpoint.put(AwsClientProperties.REFRESH_CREDENTIALS_ENDPOINT, endpoint.get());
+    return withEndpoint;
   }
 
   @Test
@@ -779,10 +793,43 @@ public class SdkIcebergRestCatalogAccessControlTest extends SdkAccessControlBase
     // Confused-deputy guard: regular-1 passes the create policy (schema CREATE_TABLE) but may not
     // finalize a managed staged create owned by principal-1 -- the staging-ownership pre-check
     // rejects it before any metadata is written. principal-1 can still finalize its own afterwards.
-    TableMetadata stagedByP1 = stageCreate(p1, SCHEMA, "uc_p1_owned", null);
+    LoadTableResponse stagedByP1Response = stageCreateResponse(p1, SCHEMA, "uc_p1_owned", null);
+    TableMetadata stagedByP1 = stagedByP1Response.tableMetadata();
+    // Only the owner of a staged create may renew its access before the commit, through the
+    // refresh endpoint the stage-create response hands out.
+    String refreshOfP1 =
+        stagedByP1Response.config().get(AwsClientProperties.REFRESH_CREDENTIALS_ENDPOINT);
+    assertThat(p1.refreshCredentials(refreshOfP1).credentials())
+        .singleElement()
+        .satisfies(
+            credential ->
+                assertThat(credential.config())
+                    .containsAllEntriesOf(READ_WRITE_CREDENTIAL_CONFIG)
+                    .containsEntry(AwsClientProperties.REFRESH_CREDENTIALS_ENDPOINT, refreshOfP1));
+    assertDenied(() -> r1.refreshCredentials(refreshOfP1));
+    // The staging owner also needs USE_CATALOG and USE_SCHEMA, as for loadCredentials.
+    String refreshOfR1 =
+        stageCreateResponse(r1, SCHEMA, "uc_r1_staged", null)
+            .config()
+            .get(AwsClientProperties.REFRESH_CREDENTIALS_ENDPOINT);
+    r1.refreshCredentials(refreshOfR1);
+    revokePermissions(REGULAR_1, SecurableType.SCHEMA, CAT + "." + SCHEMA, Privilege.USE_SCHEMA);
+    assertDenied(() -> r1.refreshCredentials(refreshOfR1));
+    grantPermissions(REGULAR_1, SecurableType.SCHEMA, CAT + "." + SCHEMA, Privileges.USE_SCHEMA);
+    revokePermissions(REGULAR_1, SecurableType.CATALOG, CAT, Privilege.USE_CATALOG);
+    assertDenied(() -> r1.refreshCredentials(refreshOfR1));
+    grantPermissions(REGULAR_1, SecurableType.CATALOG, CAT, Privileges.USE_CATALOG);
+    r1.refreshCredentials(refreshOfR1);
+    // An unknown staging ID is answered with 404.
+    assertIcebergApiException(
+        () ->
+            p1.refreshCredentials("v1/staging-tables/%s/credentials".formatted(UUID.randomUUID())),
+        404);
     assertIcebergApiException(
         () -> r1.updateTable(CAT, SCHEMA, "uc_p1_owned", commitCreate(stagedByP1)), 403);
     p1.updateTable(CAT, SCHEMA, "uc_p1_owned", commitCreate(stagedByP1));
+    // Renewal ends with the commit, even for the owner: the table's own endpoint takes over.
+    assertIcebergApiException(() -> p1.refreshCredentials(refreshOfP1), 404);
 
     // A regular commit (no assert-create) is authorized as UPDATE_TABLE (TABLE is resolved since
     // #staged_create is false): catalog/schema tier plus a table tier of OWNER, or SELECT + MODIFY.
@@ -887,6 +934,21 @@ public class SdkIcebergRestCatalogAccessControlTest extends SdkAccessControlBase
     assertThat(response.config()).isEmpty();
   }
 
+  @SneakyThrows
+  private void revokePermissions(
+      String principal, SecurableType type, String name, Privilege privilege) {
+    grantsApi.update(
+        type,
+        name,
+        new UpdatePermissions()
+            .changes(
+                List.of(
+                    new PermissionsChange()
+                        .principal(principal)
+                        .add(List.of())
+                        .remove(List.of(privilege)))));
+  }
+
   /**
    * Asserts an authorization denial: 403 whose Iceberg error carries the "Access denied" reason.
    */
@@ -914,8 +976,14 @@ public class SdkIcebergRestCatalogAccessControlTest extends SdkAccessControlBase
   }
 
   /** Stages a create (managed when {@code location} is null) and returns the staged metadata. */
-  @SneakyThrows
   private TableMetadata stageCreate(
+      IcebergRestClient owner, String schema, String name, String location) {
+    return stageCreateResponse(owner, schema, name, location).tableMetadata();
+  }
+
+  /** Stages a create (managed when {@code location} is null) and returns the whole response. */
+  @SneakyThrows
+  private LoadTableResponse stageCreateResponse(
       IcebergRestClient owner, String schema, String name, String location) {
     CreateTableRequest.Builder builder =
         CreateTableRequest.builder()
@@ -925,7 +993,7 @@ public class SdkIcebergRestCatalogAccessControlTest extends SdkAccessControlBase
     if (location != null) {
       builder.withLocation(location);
     }
-    return owner.createTable(CAT, schema, builder.build()).tableMetadata();
+    return owner.createTable(CAT, schema, builder.build());
   }
 
   /**
