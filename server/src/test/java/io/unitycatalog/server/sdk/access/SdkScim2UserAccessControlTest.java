@@ -198,28 +198,6 @@ public class SdkScim2UserAccessControlTest extends SdkAccessControlBaseCRUDTest 
 
   @Test
   @SneakyThrows
-  public void testErrorsAreScimErrors() {
-    String notUuid = "not-a-uuid";
-    // method, body: each method on an id that is not a UUID is a SCIM 404
-    List<Object[]> cases =
-        List.of(
-            new Object[] {"PUT", USER_BODY},
-            new Object[] {"DELETE", null},
-            new Object[] {"PATCH", DEACTIVATE},
-            new Object[] {"PATCH", ACTIVATE});
-    for (Object[] c : cases) {
-      HttpResponse<String> response =
-          TestUtils.sendRaw(
-              adminConfig,
-              (String) c[0],
-              SCIM_USERS_PATH + "/" + notUuid,
-              Optional.ofNullable((String) c[1]));
-      assertScimError(response, 404, "User not found: " + notUuid);
-    }
-  }
-
-  @Test
-  @SneakyThrows
   public void testScimErrorJourney() {
     String email = "test.user@okta.local";
     String oktaUser =
@@ -259,15 +237,30 @@ public class SdkScim2UserAccessControlTest extends SdkAccessControlBaseCRUDTest 
     assertThat(MAPPER.readTree(externalIdTaken.body()).path("scimType").asText())
         .isEqualTo("uniqueness");
 
-    // Reading users that do not exist: an unknown id and an id that is not even a UUID.
+    // Users that do not exist: an unknown id, and every method on an id that is not even a UUID.
     assertScimError(
         TestUtils.sendRaw(adminConfig, "GET", SCIM_USERS_PATH + "/" + unknownId, Optional.empty()),
         404,
         "User not found: " + unknownId);
-    assertScimError(
-        TestUtils.sendRaw(adminConfig, "GET", SCIM_USERS_PATH + "/not-a-uuid", Optional.empty()),
-        404,
-        "User not found: not-a-uuid");
+    String notUuid = "not-a-uuid";
+    // method, body
+    List<Object[]> notUuidCases =
+        List.of(
+            new Object[] {"GET", null},
+            new Object[] {"PUT", USER_BODY},
+            new Object[] {"DELETE", null},
+            new Object[] {"PATCH", DEACTIVATE},
+            new Object[] {"PATCH", ACTIVATE});
+    for (Object[] c : notUuidCases) {
+      assertScimError(
+          TestUtils.sendRaw(
+              adminConfig,
+              (String) c[0],
+              SCIM_USERS_PATH + "/" + notUuid,
+              Optional.ofNullable((String) c[1])),
+          404,
+          "User not found: " + notUuid);
+    }
 
     // An operation the server does not support is a 501, not logged as a server failure.
     String createdId = MAPPER.readTree(created.body()).get("id").asText();
@@ -284,12 +277,10 @@ public class SdkScim2UserAccessControlTest extends SdkAccessControlBaseCRUDTest 
 
     // A request without a token is a 401.
     assertScimError(sendWithoutToken("GET", SCIM_USERS_PATH, Optional.empty()), 401, NO_TOKEN);
-  }
 
-  @Test
-  public void testScimServerErrorIsLogged() {
+    // A server failure answers 500 and is logged as an error.
     HttpRequest req = HttpRequest.of(HttpMethod.POST, SCIM_USERS_PATH);
-    AggregatedHttpResponse response =
+    AggregatedHttpResponse serverError =
         ScimExceptionHandler.INSTANCE
             .handleException(
                 ServiceRequestContext.of(req),
@@ -298,7 +289,7 @@ public class SdkScim2UserAccessControlTest extends SdkAccessControlBaseCRUDTest 
                     new ServerErrorException("db down", null, new RuntimeException("cause"))))
             .aggregate()
             .join();
-    assertThat(response.status()).isEqualTo(HttpStatus.INTERNAL_SERVER_ERROR);
+    assertThat(serverError.status()).isEqualTo(HttpStatus.INTERNAL_SERVER_ERROR);
     assertThat(errorLogs).as("a SCIM server failure is logged as an error").isNotEmpty();
   }
 

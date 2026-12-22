@@ -140,27 +140,16 @@ public class Scim2UserService implements ScimService {
     if (userResource.getPhotos() != null && !userResource.getPhotos().isEmpty()) {
       pictureUrl = userResource.getPhotos().get(0).getValue().toString();
     }
-    try {
-      User user =
-          userRepository.createUser(
-              CreateUser.builder()
-                  .name(userResource.getDisplayName())
-                  .email(primaryEmail.getValue())
-                  .active(userResource.getActive())
-                  .externalId(userResource.getExternalId())
-                  .pictureUrl(pictureUrl)
-                  .build());
-      return asUserResource(user);
-    } catch (BaseException e) {
-      if (e.getErrorCode() == ErrorCode.ALREADY_EXISTS) {
-        throw new Scim2RuntimeException(ResourceConflictException.uniqueness(e.getMessage()));
-      } else if (e.getErrorCode().getHttpStatus().isServerError()) {
-        // A server failure, such as a database error, is not the caller's fault.
-        throw new Scim2RuntimeException(new ServerErrorException(e.getMessage(), null, e));
-      } else {
-        throw new Scim2RuntimeException(new BadRequestException(e.getMessage()));
-      }
-    }
+    User user =
+        userRepository.createUser(
+            CreateUser.builder()
+                .name(userResource.getDisplayName())
+                .email(primaryEmail.getValue())
+                .active(userResource.getActive())
+                .externalId(userResource.getExternalId())
+                .pictureUrl(pictureUrl)
+                .build());
+    return asUserResource(user);
   }
 
   @Get("/{id}")

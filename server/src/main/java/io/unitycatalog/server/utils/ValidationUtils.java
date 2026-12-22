@@ -25,7 +25,10 @@ public class ValidationUtils {
     if (!VALID_FORMAT.matcher(name).matches()) {
       throw new BaseException(
           ErrorCode.INVALID_ARGUMENT,
-          "Name cannot contain a period, space, forward-slash, or control characters");
+          String.format(
+              "Invalid name '%s': a name can contain only ASCII letters, digits, underscores (_),"
+                  + " hyphens (-) and at signs (@)",
+              name));
     }
   }
 
