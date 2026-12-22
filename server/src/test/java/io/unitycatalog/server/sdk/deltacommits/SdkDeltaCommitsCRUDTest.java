@@ -2,6 +2,7 @@ package io.unitycatalog.server.sdk.deltacommits;
 
 import static io.unitycatalog.server.utils.TestUtils.assertApiException;
 import static org.assertj.core.api.AssertionsForClassTypes.assertThat;
+import static org.junit.jupiter.api.Assertions.assertAll;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
@@ -58,12 +59,15 @@ import java.util.Optional;
 import java.util.UUID;
 import java.util.function.Consumer;
 import java.util.stream.LongStream;
+import java.util.stream.Stream;
 import org.hibernate.Session;
 import org.hibernate.SessionFactory;
 import org.hibernate.Transaction;
 import org.hibernate.query.Query;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.MethodSource;
 
 public class SdkDeltaCommitsCRUDTest extends BaseTableCRUDTestEnv {
 
@@ -1199,6 +1203,26 @@ public class SdkDeltaCommitsCRUDTest extends BaseTableCRUDTestEnv {
         getAllCommits(tableInfo.getTableId(), tableInfo.getStorageLocation(), 3L, Optional.of(3L));
     verifyDeltaGetCommitsResponse(
         response, /* expectedLatestTableVersion= */ 10, /* expectedCommits= */ 3);
+  }
+
+  private static Stream<ColumnInfos> schemasWithoutColumns() {
+    return Stream.of(new ColumnInfos().columns(List.of()), new ColumnInfos().columns(null));
+  }
+
+  /** Setting another metadata field must not let a schema without columns delete the columns. */
+  @ParameterizedTest
+  @MethodSource("schemasWithoutColumns")
+  public void testCommitWithSchemaWithoutColumnsIsRejected(ColumnInfos schema) throws ApiException {
+    TableInfo before = tableOperations.getTable(TestUtils.TABLE_FULL_NAME);
+    assertFalse(before.getColumns().isEmpty());
+
+    assertAll(
+        () ->
+            checkCommitInvalidParameter(
+                1L,
+                c -> c.setMetadata(new DeltaMetadata().description("new comment").schema(schema)),
+                "metadata.schema must contain at least one column"),
+        () -> assertEquals(before, tableOperations.getTable(TestUtils.TABLE_FULL_NAME)));
   }
 
   @Test

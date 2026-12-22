@@ -1396,7 +1396,8 @@ public class DeltaCommitRepository {
    *   <li>If metadata is present: ensures at least one of description, properties, or schema is set
    *   <li>If metadata properties are present: validates that table ID property matches the commit's
    *       table ID
-   *   <li>If a schema is present: every column passes {@link ColumnUtils#validateRequiredFields}
+   *   <li>If a schema is present: it has at least one column, and every column passes {@link
+   *       ColumnUtils#validateRequiredFields}
    *   <li>If commit info is absent: ensures this is a valid backfill-only commit with backfilled
    *       version set and no metadata or uniform
    * </ul>
@@ -1440,6 +1441,10 @@ public class DeltaCommitRepository {
           UcManagedDeltaContract.validateTableIdProperty(
               metadata.getProperties().getProperties(), commit.getTableId());
         }
+        // Any schema replaces the stored columns, so one without columns would delete them all.
+        ValidationUtils.checkArgument(
+            metadata.getSchema() == null || hasSchema,
+            "metadata.schema must contain at least one column");
         if (hasSchema) {
           List<ColumnInfo> columns = metadata.getSchema().getColumns();
           for (int i = 0; i < columns.size(); i++) {
