@@ -1,12 +1,15 @@
 package io.unitycatalog.server.sdk.deltacommits;
 
 import static io.unitycatalog.server.utils.TestUtils.assertApiException;
+import static io.unitycatalog.server.utils.TestUtils.assertHttpApiException;
 import static org.assertj.core.api.AssertionsForClassTypes.assertThat;
 import static org.junit.jupiter.api.Assertions.assertAll;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 
+import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.databind.node.ObjectNode;
 import io.unitycatalog.client.ApiException;
 import io.unitycatalog.client.api.DeltaCommitsApi;
 import io.unitycatalog.client.delta.api.DeltaTablesApi;
@@ -41,9 +44,11 @@ import io.unitycatalog.server.service.delta.DeltaConsts.TableProperties;
 import io.unitycatalog.server.service.delta.DeltaUniformUtils;
 import io.unitycatalog.server.testdatabase.SupportedDatabase;
 import io.unitycatalog.server.utils.IcebergRestClient;
+import io.unitycatalog.server.utils.JsonUtils;
 import io.unitycatalog.server.utils.TestUtils;
 import java.io.IOException;
 import java.net.URI;
+import java.net.http.HttpResponse;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -59,7 +64,6 @@ import java.util.Optional;
 import java.util.UUID;
 import java.util.function.Consumer;
 import java.util.stream.LongStream;
-import java.util.stream.Stream;
 import org.hibernate.Session;
 import org.hibernate.SessionFactory;
 import org.hibernate.Transaction;
@@ -67,7 +71,7 @@ import org.hibernate.query.Query;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
-import org.junit.jupiter.params.provider.MethodSource;
+import org.junit.jupiter.params.provider.ValueSource;
 
 public class SdkDeltaCommitsCRUDTest extends BaseTableCRUDTestEnv {
 
@@ -1205,24 +1209,42 @@ public class SdkDeltaCommitsCRUDTest extends BaseTableCRUDTestEnv {
         response, /* expectedLatestTableVersion= */ 10, /* expectedCommits= */ 3);
   }
 
-  private static Stream<ColumnInfos> schemasWithoutColumns() {
-    return Stream.of(new ColumnInfos().columns(List.of()), new ColumnInfos().columns(null));
-  }
-
-  /** Setting another metadata field must not let a schema without columns delete the columns. */
+  /**
+   * Setting another metadata field must not let a schema without columns delete the columns. The
+   * requests are raw JSON because the generated client always sends {@code columns}.
+   */
   @ParameterizedTest
-  @MethodSource("schemasWithoutColumns")
-  public void testCommitWithSchemaWithoutColumnsIsRejected(ColumnInfos schema) throws ApiException {
+  @ValueSource(
+      strings = {
+        "{\"description\":\"new comment\",\"schema\":{}}",
+        "{\"description\":\"new comment\",\"schema\":{\"columns\":null}}",
+        "{\"properties\":{\"properties\":{\"io.unitycatalog.tableId\":\"TABLE_ID\"}},"
+            + "\"schema\":{\"columns\":[]}}"
+      })
+  public void testCommitWithSchemaWithoutColumnsIsRejected(String metadata) throws Exception {
     TableInfo before = tableOperations.getTable(TestUtils.TABLE_FULL_NAME);
     assertFalse(before.getColumns().isEmpty());
+    ObjectMapper mapper = JsonUtils.getInstance();
+    ObjectNode commit =
+        mapper.valueToTree(
+            createCommitObject(tableInfo.getTableId(), 1L, tableInfo.getStorageLocation()));
+    commit.set("metadata", mapper.readTree(metadata.replace("TABLE_ID", tableInfo.getTableId())));
+
+    HttpResponse<String> response =
+        TestUtils.sendRawJsonPost(
+            serverConfig,
+            "/api/2.1/unity-catalog/delta/preview/commits",
+            commit.toString(),
+            "application/json");
 
     assertAll(
         () ->
-            checkCommitInvalidParameter(
-                1L,
-                c -> c.setMetadata(new DeltaMetadata().description("new comment").schema(schema)),
+            assertHttpApiException(
+                response,
+                ErrorCode.INVALID_ARGUMENT,
                 "metadata.schema must contain at least one column"),
-        () -> assertEquals(before, tableOperations.getTable(TestUtils.TABLE_FULL_NAME)));
+        () -> assertEquals(before, tableOperations.getTable(TestUtils.TABLE_FULL_NAME)),
+        () -> verifyDeltaCommits(/* expectedLatestTableVersion= */ 0));
   }
 
   @Test

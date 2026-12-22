@@ -3576,9 +3576,6 @@ components:
           description: The table comment.
         schema:
           $ref: '#/components/schemas/ColumnInfos'
-          description: |
-            The new schema of the table. When set, its columns replace all columns of the table.
-            Omit it to leave the columns unchanged.
         properties:
           $ref: '#/components/schemas/DeltaCommitMetadataProperties'
     DeltaCommitMetadataProperties:
@@ -3597,7 +3594,9 @@ components:
             $ref: '#/components/schemas/ColumnInfo'
           minItems: 1
           maxItems: 32768
-          description: The array of column descriptions. Must contain at least one column.
+          description: |
+            The columns that replace all existing columns of the table. At least one column is required.
+            Omit `metadata.schema` to leave the columns unchanged.
       required:
         - columns
     DeltaCommitInfo:
