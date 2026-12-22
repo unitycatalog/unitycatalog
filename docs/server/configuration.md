@@ -156,6 +156,7 @@ environment):
 | `s3.secretKey.<n>`, `s3.sessionToken.<n>` | `UC_S3_SECRETKEY_<n>`, `UC_S3_SESSIONTOKEN_<n>` |
 | `adls.clientSecret.<n>` | `UC_ADLS_CLIENTSECRET_<n>` |
 | `server.credential-encryption-key` | `UC_SERVER_CREDENTIAL_ENCRYPTION_KEY` |
+| `server.credential-encryption-previous-keys` | `UC_SERVER_CREDENTIAL_ENCRYPTION_PREVIOUS_KEYS` |
 | `hibernate.connection.password` (in `hibernate.properties`) | `UC_HIBERNATE_CONNECTION_PASSWORD` |
 
 ```sh
@@ -177,8 +178,9 @@ container from its Kubernetes Secret, in `UC_S3_ACCESSKEY_<n>` and `UC_S3_SECRET
 `s3_compatible_access_key` credentials need it: without a key the server cannot create them or read their secret, so it
 cannot use them for its own storage access or vend their keys; an `endpoint-only` client vend of an
 `s3_compatible_access_key` credential, which reads no secret, still works. Whenever a key is set, the server refuses to
-start with a malformed one. For the S3-compatible setup, see
-[S3-compatible storage](s3-compatible.md). See the chart's
+start with a malformed one. To rotate the key, see
+[Rotate the credential encryption key](s3-compatible.md#rotate-the-credential-encryption-key). For the S3-compatible
+setup, see [S3-compatible storage](s3-compatible.md). See the chart's
 [README](https://github.com/unitycatalog/unitycatalog/blob/main/helm/README.md#storage-credentials-that-need-an-encryption-key) for a
 complete example.
 
@@ -287,11 +289,12 @@ re-read, so changing its role or external ID changes the cache lookup on the nex
 per-bucket configuration (any cloud), the cache lookup uses the location and privileges.
 
 For AWS storage credentials, UC includes the stored external ID in both the cache key and the
-`AssumeRole` request. Updating the IAM role on a UC storage credential generates a new external ID,
-even when the role ARN is unchanged. The next request uses the new binding and cannot reuse
-credentials cached under the previous external ID. Ensure the AWS role's trust policy allows the
-newly returned external ID before requesting new credentials. Temporary credentials already vended
-under the previous external ID stay valid until they expire. See [AWS credential setup](aws.md) for
+`AssumeRole` request. Updating a UC storage credential to a different IAM role ARN generates a new
+external ID, while an update that repeats the stored role ARN keeps the stored one. After a new
+external ID, the next request uses the new binding and cannot reuse credentials cached under the
+previous external ID. Ensure the AWS role's trust policy allows the newly returned external ID
+before requesting new credentials. Temporary credentials already vended under the previous external
+ID stay valid until they expire. See [AWS credential setup](aws.md) for
 configuring the external ID in the role's trust policy.
 
 The cache is controlled by these keys:

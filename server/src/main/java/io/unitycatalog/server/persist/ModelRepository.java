@@ -399,8 +399,10 @@ public class ModelRepository {
       String registeredModelName = parts[2];
       tx = session.beginTransaction();
       try {
+        boolean isRename =
+            ValidationUtils.isRename(registeredModelName, updateRegisteredModel.getNewName());
         // Verify that the new model name does not already exist in the database
-        if (updateRegisteredModel.getNewName() != null) {
+        if (isRename) {
           String newFullName =
               getRegisteredModelFullName(
                   catalogName, schemaName, updateRegisteredModel.getNewName());
@@ -428,7 +430,7 @@ public class ModelRepository {
                       updateRegisteredModel.getOwner(),
                       beforeCommit));
         }
-        if (updateRegisteredModel.getNewName() != null) {
+        if (isRename) {
           origRegisteredModelInfoDAO.setName(updateRegisteredModel.getNewName());
         }
         if (updateRegisteredModel.getComment() != null) {
