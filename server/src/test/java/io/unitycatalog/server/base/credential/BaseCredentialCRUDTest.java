@@ -10,6 +10,8 @@ import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 
 import io.unitycatalog.client.ApiException;
 import io.unitycatalog.client.model.AwsIamRoleRequest;
+import io.unitycatalog.client.model.AzureServicePrincipalRequest;
+import io.unitycatalog.client.model.AzureServicePrincipalResponse;
 import io.unitycatalog.client.model.CreateCredentialRequest;
 import io.unitycatalog.client.model.CreateExternalLocation;
 import io.unitycatalog.client.model.CredentialInfo;
@@ -133,12 +135,12 @@ public abstract class BaseCredentialCRUDTest extends BaseCRUDTest {
         List.of(
             new InvalidCreate(
                 request(keyPair()).awsIamRole(new AwsIamRoleRequest().roleArn(DUMMY_ROLE_ARN)),
-                "Specify exactly one of aws_iam_role, s3_compatible_access_key and"
-                    + " gcp_service_account_key."),
+                "Specify exactly one of aws_iam_role, s3_compatible_access_key,"
+                    + " gcp_service_account_key and azure_service_principal."),
             new InvalidCreate(
                 request(null),
-                "Specify exactly one of aws_iam_role, s3_compatible_access_key and"
-                    + " gcp_service_account_key."),
+                "Specify exactly one of aws_iam_role, s3_compatible_access_key,"
+                    + " gcp_service_account_key and azure_service_principal."),
             new InvalidCreate(
                 request(keyPair().roleArn("uc-tables")),
                 "s3_compatible_access_key.role_arn must be the ARN of the role to assume, such as"
@@ -273,8 +275,8 @@ public abstract class BaseCredentialCRUDTest extends BaseCRUDTest {
         List.of(
             new InvalidCreate(
                 gcpRequest(privateKey).awsIamRole(new AwsIamRoleRequest().roleArn(DUMMY_ROLE_ARN)),
-                "Specify exactly one of aws_iam_role, s3_compatible_access_key and"
-                    + " gcp_service_account_key."),
+                "Specify exactly one of aws_iam_role, s3_compatible_access_key,"
+                    + " gcp_service_account_key and azure_service_principal."),
             new InvalidCreate(gcpRequest(privateKey, " "), String.format(missing, "email")),
             new InvalidCreate(
                 gcpRequest(privateKey).gcpServiceAccountKey(gcpKey(privateKey).privateKeyId(null)),
@@ -406,6 +408,206 @@ public abstract class BaseCredentialCRUDTest extends BaseCRUDTest {
 
   private static CreateCredentialRequest gcpRequest(String privateKey, String email) {
     return gcpRequest(privateKey).gcpServiceAccountKey(gcpKey(privateKey).email(email));
+  }
+
+  @Test
+  public void testAzureServicePrincipalCredential() throws Exception {
+    String missing = "azure_service_principal.%s is required.";
+    List<InvalidCreate> invalidCreates =
+        List.of(
+            new InvalidCreate(
+                azureRequest().awsIamRole(new AwsIamRoleRequest().roleArn(DUMMY_ROLE_ARN)),
+                "Specify exactly one of aws_iam_role, s3_compatible_access_key,"
+                    + " gcp_service_account_key and azure_service_principal."),
+            new InvalidCreate(
+                azureRequest().azureServicePrincipal(azureSp().directoryId(" ")),
+                String.format(missing, "directory_id")),
+            new InvalidCreate(
+                azureRequest().azureServicePrincipal(azureSp().applicationId(null)),
+                String.format(missing, "application_id")),
+            new InvalidCreate(
+                azureRequest().azureServicePrincipal(azureSp().clientSecret(null)),
+                String.format(missing, "client_secret")),
+            new InvalidCreate(
+                azureRequest().azureServicePrincipal(azureSp().clientSecret(" ")),
+                String.format(missing, "client_secret")),
+            new InvalidCreate(
+                azureRequest().azureServicePrincipal(azureSp().directoryId("d".repeat(1025))),
+                "azure_service_principal.directory_id is longer than 1024 characters."),
+            new InvalidCreate(
+                azureRequest().azureServicePrincipal(azureSp().applicationId("a".repeat(1025))),
+                "azure_service_principal.application_id is longer than 1024 characters."),
+            new InvalidCreate(
+                azureRequest().azureServicePrincipal(azureSp().clientSecret("s".repeat(4097))),
+                "azure_service_principal.client_secret is longer than 4096 characters."));
+    for (InvalidCreate c : invalidCreates) {
+      assertApiException(
+          () -> credentialOperations.createCredential(c.request()),
+          ErrorCode.INVALID_ARGUMENT,
+          c.error());
+    }
+    // Boundary lengths are accepted.
+    credentialOperations.createCredential(
+        azureRequest()
+            .azureServicePrincipal(
+                azureSp()
+                    .directoryId("d".repeat(1024))
+                    .applicationId("a".repeat(1024))
+                    .clientSecret("s".repeat(4096))));
+    credentialOperations.deleteCredential(CREDENTIAL_NAME, Optional.empty());
+
+    // The client secret is write-only: redacted in toString(), still serialized in request JSON,
+    // and never returned in responses.
+    assertThat(azureSp().toString()).doesNotContain(AZURE_CLIENT_SECRET);
+    assertThat(azureRequest().toString()).doesNotContain(AZURE_CLIENT_SECRET);
+    assertThat(new com.fasterxml.jackson.databind.ObjectMapper().writeValueAsString(azureRequest()))
+        .contains(AZURE_CLIENT_SECRET);
+    CredentialInfo created = credentialOperations.createCredential(azureRequest());
+    AzureServicePrincipalResponse expected =
+        new AzureServicePrincipalResponse()
+            .directoryId(AZURE_DIRECTORY_ID)
+            .applicationId(AZURE_APPLICATION_ID);
+    assertThat(created.getAzureServicePrincipal()).isEqualTo(expected);
+    assertThat(created.getAwsIamRole()).isNull();
+    assertThat(created.getGcpServiceAccountKey()).isNull();
+    assertThat(credentialOperations.getCredential(CREDENTIAL_NAME)).isEqualTo(created);
+    assertThat(credentialOperations.listCredentials(Optional.empty(), CredentialPurpose.STORAGE))
+        .contains(created);
+
+    // Its secret cannot be changed through update, nor can it become another type.
+    assertApiException(
+        () ->
+            credentialOperations.updateCredential(
+                CREDENTIAL_NAME,
+                new UpdateCredentialRequest()
+                    .awsIamRole(new AwsIamRoleRequest().roleArn(DUMMY_ROLE_ARN))),
+        ErrorCode.INVALID_ARGUMENT,
+        "is an azure_service_principal credential, so aws_iam_role and s3_compatible_access_key"
+            + " cannot be set on it.");
+    assertThat(
+            credentialOperations
+                .updateCredential(CREDENTIAL_NAME, new UpdateCredentialRequest().comment(COMMENT))
+                .getAzureServicePrincipal())
+        .isEqualTo(expected);
+
+    // Its external locations must be abfss:// paths on an Azure Data Lake Storage Gen2 DFS host.
+    String abfssUrl = "abfss://container@myaccount.dfs.core.windows.net/data";
+    String notAbfss =
+        "Storage credential 'uc_testcredential' is an azure_service_principal credential, so its"
+            + " external locations must be"
+            + " abfss://<container>@<account>.dfs.core.windows.net/<path> or"
+            + " abfss://<container>@<account>.z<nn>.dfs.storage.azure.net/<path> with a lowercase"
+            + " host and no port, query, or fragment.";
+    for (String badUrl :
+        List.of(
+            URL,
+            "gs://unitycatalog-test",
+            "abfs://container@myaccount.dfs.core.windows.net/data",
+            "abfss://container@myaccount.blob.core.windows.net/data")) {
+      assertApiException(
+          () ->
+              externalLocationOperations.createExternalLocation(
+                  new CreateExternalLocation()
+                      .name(EXTERNAL_LOCATION_NAME)
+                      .url(badUrl)
+                      .credentialName(CREDENTIAL_NAME)),
+          ErrorCode.INVALID_ARGUMENT,
+          notAbfss);
+    }
+    // A URL with embedded credentials is rejected without echoing the password or raw URL.
+    String secretUrl = "abfss://container:super-secret-pw@myaccount.dfs.core.windows.net/data";
+    assertThatThrownBy(
+            () ->
+                externalLocationOperations.createExternalLocation(
+                    new CreateExternalLocation()
+                        .name(EXTERNAL_LOCATION_NAME)
+                        .url(secretUrl)
+                        .credentialName(CREDENTIAL_NAME)))
+        .isInstanceOf(ApiException.class)
+        .extracting(e -> ((ApiException) e).getResponseBody())
+        .asString()
+        .contains(notAbfss)
+        .doesNotContain("super-secret-pw")
+        .doesNotContain(secretUrl);
+    externalLocationOperations.createExternalLocation(
+        new CreateExternalLocation()
+            .name(EXTERNAL_LOCATION_NAME)
+            .url(abfssUrl)
+            .credentialName(CREDENTIAL_NAME));
+    assertApiException(
+        () ->
+            externalLocationOperations.updateExternalLocation(
+                EXTERNAL_LOCATION_NAME, new UpdateExternalLocation().url(URL)),
+        ErrorCode.INVALID_ARGUMENT,
+        notAbfss);
+    assertThat(externalLocationOperations.getExternalLocation(EXTERNAL_LOCATION_NAME).getUrl())
+        .isEqualTo(abfssUrl);
+
+    // Changing an external location's credentialName to or from azure_service_principal enforces
+    // the abfss:// DFS URL rule for compatible and incompatible URLs.
+    String awsCredName = "aws_switch_cred";
+    String s3LocationName = "s3_switch_loc";
+    credentialOperations.createCredential(
+        new CreateCredentialRequest()
+            .name(awsCredName)
+            .purpose(CredentialPurpose.STORAGE)
+            .awsIamRole(new AwsIamRoleRequest().roleArn(DUMMY_ROLE_ARN)));
+    externalLocationOperations.createExternalLocation(
+        new CreateExternalLocation().name(s3LocationName).url(URL).credentialName(awsCredName));
+    // Incompatible URL: switching an s3:// location to azure_service_principal fails.
+    assertApiException(
+        () ->
+            externalLocationOperations.updateExternalLocation(
+                s3LocationName, new UpdateExternalLocation().credentialName(CREDENTIAL_NAME)),
+        ErrorCode.INVALID_ARGUMENT,
+        notAbfss);
+    assertThat(externalLocationOperations.getExternalLocation(s3LocationName).getCredentialName())
+        .isEqualTo(awsCredName);
+    // Compatible URL: switching an abfss:// location from azure_service_principal to AWS role
+    // and back to azure_service_principal succeeds.
+    assertThat(
+            externalLocationOperations
+                .updateExternalLocation(
+                    EXTERNAL_LOCATION_NAME,
+                    new UpdateExternalLocation().credentialName(awsCredName))
+                .getCredentialName())
+        .isEqualTo(awsCredName);
+    assertThat(
+            externalLocationOperations
+                .updateExternalLocation(
+                    EXTERNAL_LOCATION_NAME,
+                    new UpdateExternalLocation().credentialName(CREDENTIAL_NAME))
+                .getCredentialName())
+        .isEqualTo(CREDENTIAL_NAME);
+    externalLocationOperations.deleteExternalLocation(s3LocationName, Optional.empty());
+    credentialOperations.deleteCredential(awsCredName, Optional.empty());
+
+    assertApiException(
+        () ->
+            credentialOperations.updateCredential(
+                CREDENTIAL_NAME, new UpdateCredentialRequest().s3CompatibleAccessKey(keyPair())),
+        ErrorCode.INVALID_ARGUMENT,
+        "is an azure_service_principal credential");
+    externalLocationOperations.deleteExternalLocation(EXTERNAL_LOCATION_NAME, Optional.empty());
+    credentialOperations.deleteCredential(CREDENTIAL_NAME, Optional.empty());
+  }
+
+  private static final String AZURE_DIRECTORY_ID = "00000000-0000-0000-0000-000000000001";
+  private static final String AZURE_APPLICATION_ID = "00000000-0000-0000-0000-000000000002";
+  private static final String AZURE_CLIENT_SECRET = "test-azure-client-secret";
+
+  private static AzureServicePrincipalRequest azureSp() {
+    return new AzureServicePrincipalRequest()
+        .directoryId(AZURE_DIRECTORY_ID)
+        .applicationId(AZURE_APPLICATION_ID)
+        .clientSecret(AZURE_CLIENT_SECRET);
+  }
+
+  private static CreateCredentialRequest azureRequest() {
+    return new CreateCredentialRequest()
+        .name(CREDENTIAL_NAME)
+        .purpose(CredentialPurpose.STORAGE)
+        .azureServicePrincipal(azureSp());
   }
 
   private record InvalidCreate(CreateCredentialRequest request, String error) {}

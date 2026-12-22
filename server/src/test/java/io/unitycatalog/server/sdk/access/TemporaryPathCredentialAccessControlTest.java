@@ -218,6 +218,16 @@ public class TemporaryPathCredentialAccessControlTest extends SdkAccessControlBa
     assertThat(context.getValue().getLocations()).containsExactly(NormalizedURL.from(path));
     assertThat(context.getValue().getCredentialDAO().orElseThrow().getName())
         .isEqualTo(TEST_CREDENTIAL_NAME);
+
+    // An equivalent decoded spelling of the stored percent-encoded root must fail closed with
+    // HTTP 403 and must never reach the credential vendor.
+    clearInvocations(mockCloudCredentialVendor);
+    String decodedAlias = scheme + "://container@account.dfs.core.windows.net/root-old/child";
+    assertPermissionDenied(
+        () ->
+            locationOwnerTempCredsApi.generateTemporaryPathCredentials(
+                new GenerateTemporaryPathCredential().url(decodedAlias).operation(PATH_READ)));
+    verify(mockCloudCredentialVendor, never()).vendCredential(any());
   }
 
   @SneakyThrows
