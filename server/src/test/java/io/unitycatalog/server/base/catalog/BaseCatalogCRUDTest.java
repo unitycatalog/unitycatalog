@@ -1,6 +1,7 @@
 package io.unitycatalog.server.base.catalog;
 
 import static io.unitycatalog.server.utils.TestUtils.CATALOG_NAME;
+import static io.unitycatalog.server.utils.TestUtils.CATALOG_NAME2;
 import static io.unitycatalog.server.utils.TestUtils.CATALOG_NEW_COMMENT;
 import static io.unitycatalog.server.utils.TestUtils.CATALOG_NEW_NAME;
 import static io.unitycatalog.server.utils.TestUtils.COMMENT;
@@ -54,24 +55,31 @@ public abstract class BaseCatalogCRUDTest extends BaseCRUDTest {
     assertCatalog(catalogInfo, CATALOG_NAME, COMMENT, PROPERTIES);
 
     // Create another catalog to test pagination
+    Map<String, String> singleProperty = Map.of("prop1", "other value");
     CreateCatalog createCatalog2 =
-        new CreateCatalog().name(COMMON_ENTITY_NAME).comment(COMMENT).properties(PROPERTIES);
+        new CreateCatalog().name(COMMON_ENTITY_NAME).comment(COMMENT).properties(singleProperty);
     CatalogInfo catalogInfo2 = catalogOperations.createCatalog(createCatalog2);
-    assertCatalog(catalogInfo2, COMMON_ENTITY_NAME, COMMENT, PROPERTIES);
+    assertCatalog(catalogInfo2, COMMON_ENTITY_NAME, COMMENT, singleProperty);
+    catalogOperations.createCatalog(new CreateCatalog().name(CATALOG_NAME2));
 
     // List catalogs
     System.out.println("Testing list catalogs..");
+    hibernateConfigurator.getSessionFactory().getStatistics().setStatisticsEnabled(true);
+    long beforeMultipleRows = getPropertyQueryCount();
     List<CatalogInfo> catalogList = catalogOperations.listCatalogs(Optional.empty());
+    long multipleRowQueries = getPropertyQueryCount() - beforeMultipleRows;
     assertThat(catalogList).isNotNull();
     assertCatalogExists(catalogList, CATALOG_NAME, COMMENT, PROPERTIES);
-    assertCatalogExists(catalogList, COMMON_ENTITY_NAME, COMMENT, PROPERTIES);
+    assertCatalogExists(catalogList, CATALOG_NAME2, null, Map.of());
+    assertCatalogExists(catalogList, COMMON_ENTITY_NAME, COMMENT, singleProperty);
 
     // List catalogs with page token
     System.out.println("Testing list catalogs with page token..");
-    catalogList = catalogOperations.listCatalogs(Optional.of(CATALOG_NAME));
-    assertThat(catalogList).isNotNull();
-    assertCatalogNotExists(catalogList, CATALOG_NAME);
-    assertCatalogExists(catalogList, COMMON_ENTITY_NAME, COMMENT, PROPERTIES);
+    long beforeSingleRow = getPropertyQueryCount();
+    catalogList = catalogOperations.listCatalogs(Optional.of(CATALOG_NAME2));
+    assertThat(catalogList).containsExactly(catalogInfo2);
+    assertThat(getPropertyQueryCount() - beforeSingleRow).as("single-row property queries").isOne();
+    assertThat(multipleRowQueries).as("multi-row property queries").isOne();
 
     // Get catalog
     System.out.println("Testing get catalog..");
@@ -109,6 +117,7 @@ public abstract class BaseCatalogCRUDTest extends BaseCRUDTest {
     System.out.println("Testing delete catalog..");
     catalogOperations.deleteCatalog(CATALOG_NEW_NAME, Optional.of(false));
     catalogOperations.deleteCatalog(COMMON_ENTITY_NAME, Optional.of(false));
+    catalogOperations.deleteCatalog(CATALOG_NAME2, Optional.of(false));
     catalogList = catalogOperations.listCatalogs(Optional.empty());
     assertThat(catalogList).isNotNull();
     assertCatalogNotExists(catalogList, CATALOG_NEW_NAME);

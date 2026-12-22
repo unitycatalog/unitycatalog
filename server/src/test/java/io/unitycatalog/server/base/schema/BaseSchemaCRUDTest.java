@@ -10,6 +10,7 @@ import io.unitycatalog.client.model.SchemaInfo;
 import io.unitycatalog.client.model.UpdateCatalog;
 import io.unitycatalog.client.model.UpdateSchema;
 import io.unitycatalog.server.utils.TestUtils;
+import java.util.Map;
 import java.util.Optional;
 import org.junit.jupiter.api.Test;
 
@@ -38,12 +39,13 @@ public abstract class BaseSchemaCRUDTest extends BaseSchemaCRUDTestEnv {
     assertThat(schemaInfo.getCreatedAt()).isNotNull();
 
     // Create another schema to test pagination
+    Map<String, String> singleProperty = Map.of("prop1", "other value");
     CreateSchema createSchema2 =
         new CreateSchema()
             .name(TestUtils.COMMON_ENTITY_NAME)
             .catalogName(TestUtils.CATALOG_NAME)
             .comment(TestUtils.COMMENT)
-            .properties(TestUtils.PROPERTIES);
+            .properties(singleProperty);
     SchemaInfo schemaInfo2 = schemaOperations.createSchema(createSchema2);
     assertThat(schemaInfo2.getName()).isEqualTo(createSchema2.getName());
     assertThat(schemaInfo2.getCatalogName()).isEqualTo(createSchema2.getCatalogName());
@@ -51,19 +53,30 @@ public abstract class BaseSchemaCRUDTest extends BaseSchemaCRUDTestEnv {
         .isEqualTo(TestUtils.CATALOG_NAME + '.' + TestUtils.COMMON_ENTITY_NAME);
     assertThat(schemaInfo2.getProperties()).isEqualTo(createSchema2.getProperties());
     assertThat(schemaInfo2.getCreatedAt()).isNotNull();
+    schemaOperations.createSchema(
+        new CreateSchema().name(TestUtils.SCHEMA_NAME2).catalogName(TestUtils.CATALOG_NAME));
 
     // List schemas
     System.out.println("Testing list schemas..");
+    hibernateConfigurator.getSessionFactory().getStatistics().setStatisticsEnabled(true);
+    long beforeMultipleRows = getPropertyQueryCount();
     Iterable<SchemaInfo> schemaList =
         schemaOperations.listSchemas(TestUtils.CATALOG_NAME, Optional.empty());
-    assertThat(schemaList).contains(schemaInfo);
+    long multipleRowQueries = getPropertyQueryCount() - beforeMultipleRows;
+    assertThat(schemaList)
+        .contains(schemaInfo, schemaInfo2)
+        .filteredOn(schema -> schema.getName().equals(TestUtils.SCHEMA_NAME2))
+        .singleElement()
+        .satisfies(schema -> assertThat(schema.getProperties()).isEmpty());
 
     // List schemas with page token
     System.out.println("Testing list schemas with page token..");
+    long beforeSingleRow = getPropertyQueryCount();
     schemaList =
-        schemaOperations.listSchemas(TestUtils.CATALOG_NAME, Optional.of(TestUtils.SCHEMA_NAME));
-    assertThat(schemaList).doesNotContain(schemaInfo);
-    assertThat(schemaList).contains(schemaInfo2);
+        schemaOperations.listSchemas(TestUtils.CATALOG_NAME, Optional.of(TestUtils.SCHEMA_NAME2));
+    assertThat(schemaList).containsExactly(schemaInfo2);
+    assertThat(getPropertyQueryCount() - beforeSingleRow).as("single-row property queries").isOne();
+    assertThat(multipleRowQueries).as("multi-row property queries").isOne();
 
     // Get schema
     System.out.println("Testing get schema..");
@@ -142,6 +155,8 @@ public abstract class BaseSchemaCRUDTest extends BaseSchemaCRUDTestEnv {
     assertThatThrownBy(
             () -> catalogOperations.deleteCatalog(TestUtils.CATALOG_NEW_NAME, Optional.of(false)))
         .isInstanceOf(Exception.class);
+    schemaOperations.deleteSchema(
+        TestUtils.CATALOG_NEW_NAME + "." + TestUtils.SCHEMA_NAME2, Optional.of(false));
     catalogOperations.deleteCatalog(TestUtils.CATALOG_NEW_NAME, Optional.of(true));
     assertThatThrownBy(
             () ->

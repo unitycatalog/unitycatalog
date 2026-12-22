@@ -25,6 +25,7 @@ import java.sql.Connection;
 import java.util.ArrayList;
 import java.util.Date;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 import java.util.UUID;
 import org.hibernate.Session;
@@ -126,11 +127,18 @@ public class CatalogRepository {
     List<CatalogInfoDAO> catalogInfoDAOList =
         LISTING_HELPER.listEntity(session, maxResults, pageToken, null);
     String nextPageToken = LISTING_HELPER.getNextPageToken(catalogInfoDAOList, maxResults);
+    Map<UUID, List<PropertyDAO>> propertiesByCatalogId =
+        PropertyRepository.findPropertiesByEntityIds(
+            session,
+            catalogInfoDAOList.stream().map(CatalogInfoDAO::getId).toList(),
+            Constants.CATALOG);
     List<CatalogInfo> result = new ArrayList<>();
     for (CatalogInfoDAO catalogInfoDAO : catalogInfoDAOList) {
       CatalogInfo catalogInfo = catalogInfoDAO.toCatalogInfo();
-      RepositoryUtils.attachProperties(
-          catalogInfo, CatalogInfo::setProperties, catalogInfo.getId(), Constants.CATALOG, session);
+      List<PropertyDAO> properties = propertiesByCatalogId.get(catalogInfoDAO.getId());
+      if (properties != null) {
+        catalogInfo.setProperties(PropertyDAO.toMap(properties));
+      }
       result.add(catalogInfo);
     }
     return new ListCatalogsResponse().catalogs(result).nextPageToken(nextPageToken);
