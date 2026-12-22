@@ -1210,14 +1210,16 @@ public class SdkDeltaCommitsCRUDTest extends BaseTableCRUDTestEnv {
   }
 
   /**
-   * Setting another metadata field must not let a schema without columns delete the columns. The
-   * requests are raw JSON because the generated client always sends {@code columns}.
+   * A schema without columns must not delete the columns, whether or not another metadata field is
+   * set. The requests are raw JSON because the generated client always sends {@code columns}.
    */
   @ParameterizedTest
   @ValueSource(
       strings = {
         "{\"description\":\"new comment\",\"schema\":{}}",
         "{\"description\":\"new comment\",\"schema\":{\"columns\":null}}",
+        "{\"description\":\"new comment\",\"schema\":{\"columns\":[]}}",
+        "{\"schema\":{\"columns\":[]}}",
         "{\"properties\":{\"properties\":{\"io.unitycatalog.tableId\":\"TABLE_ID\"}},"
             + "\"schema\":{\"columns\":[]}}"
       })

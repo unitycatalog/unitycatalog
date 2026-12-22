@@ -1393,11 +1393,11 @@ public class DeltaCommitRepository {
    *   <li>Table ID and URI must be non-null and non-empty
    *   <li>If commit info is present: validates version, timestamp, file name, file size, and file
    *       modification timestamp are positive/non-empty
+   *   <li>If a schema is present: it has at least one column, and every column passes {@link
+   *       ColumnUtils#validateRequiredFields}
    *   <li>If metadata is present: ensures at least one of description, properties, or schema is set
    *   <li>If metadata properties are present: validates that table ID property matches the commit's
    *       table ID
-   *   <li>If a schema is present: it has at least one column, and every column passes {@link
-   *       ColumnUtils#validateRequiredFields}
    *   <li>If commit info is absent: ensures this is a valid backfill-only commit with backfilled
    *       version set and no metadata or uniform
    * </ul>
@@ -1425,13 +1425,13 @@ public class DeltaCommitRepository {
             Optional.ofNullable(metadata.getProperties())
                 .map(DeltaCommitMetadataProperties::getProperties);
         boolean hasProperties = propertiesOpt.map(p -> !p.isEmpty()).orElse(false);
-        boolean hasSchema =
-            Optional.ofNullable(metadata.getSchema())
-                .map(ColumnInfos::getColumns)
-                .map(c -> !c.isEmpty())
-                .orElse(false);
+        ColumnInfos schema = metadata.getSchema();
+        // Any schema replaces the stored columns, so one without columns would delete them all.
+        ValidationUtils.checkArgument(
+            schema == null || (schema.getColumns() != null && !schema.getColumns().isEmpty()),
+            "metadata.schema must contain at least one column");
 
-        if (metadata.getDescription() == null && !hasProperties && !hasSchema) {
+        if (metadata.getDescription() == null && !hasProperties && schema == null) {
           // metadata should only be set when there is an actual change in metadata.
           throw new BaseException(
               ErrorCode.INVALID_ARGUMENT,
@@ -1441,12 +1441,8 @@ public class DeltaCommitRepository {
           UcManagedDeltaContract.validateTableIdProperty(
               metadata.getProperties().getProperties(), commit.getTableId());
         }
-        // Any schema replaces the stored columns, so one without columns would delete them all.
-        ValidationUtils.checkArgument(
-            metadata.getSchema() == null || hasSchema,
-            "metadata.schema must contain at least one column");
-        if (hasSchema) {
-          List<ColumnInfo> columns = metadata.getSchema().getColumns();
+        if (schema != null) {
+          List<ColumnInfo> columns = schema.getColumns();
           for (int i = 0; i < columns.size(); i++) {
             try {
               ColumnUtils.validateRequiredFields(columns.get(i));

@@ -128,6 +128,12 @@ public class DeltaCommitRepositoryTest {
         "metadata.schema.columns[1]: Column name is required.");
   }
 
+  @Test
+  public void metadataCommitWithoutSchemaColumnsIsRejected() {
+    assertInvalidSchemaCommitRejected(
+        new ColumnInfos(), "metadata.schema must contain at least one column");
+  }
+
   private void assertInvalidSchemaCommitRejected(ColumnInfos invalidSchema, String message) {
     DeltaCommitRepository commits = repositories.getDeltaCommitRepository();
     commits.postCommit(commit(1L, new DeltaMetadata().schema(schema(column()))));
