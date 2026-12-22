@@ -37,6 +37,14 @@ public interface CredentialSecretStore {
    */
   String load(String storedValue, SecretContext context);
 
+  /**
+   * @param storedValue a value returned by {@link #store}
+   * @return whether the value should be stored again, such as one encrypted with a previous key
+   */
+  default boolean isOutdated(String storedValue) {
+    return false;
+  }
+
   /** The store the server is configured with. */
   static CredentialSecretStore from(ServerProperties serverProperties) {
     return EncryptedCredentialSecretStore.from(serverProperties);

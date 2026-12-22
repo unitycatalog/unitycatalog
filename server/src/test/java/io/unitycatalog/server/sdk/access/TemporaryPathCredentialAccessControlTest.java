@@ -29,6 +29,7 @@ import io.unitycatalog.client.model.ColumnTypeName;
 import io.unitycatalog.client.model.CreateCredentialRequest;
 import io.unitycatalog.client.model.CreateExternalLocation;
 import io.unitycatalog.client.model.CreateSchema;
+import io.unitycatalog.client.model.CreateStagingTable;
 import io.unitycatalog.client.model.CreateTable;
 import io.unitycatalog.client.model.CreateVolumeRequestContent;
 import io.unitycatalog.client.model.CredentialInfo;
@@ -40,7 +41,9 @@ import io.unitycatalog.client.model.GenerateTemporaryVolumeCredential;
 import io.unitycatalog.client.model.PathOperation;
 import io.unitycatalog.client.model.PermissionsChange;
 import io.unitycatalog.client.model.Privilege;
+import io.unitycatalog.client.model.SchemaInfo;
 import io.unitycatalog.client.model.SecurableType;
+import io.unitycatalog.client.model.StagingTableInfo;
 import io.unitycatalog.client.model.TableInfo;
 import io.unitycatalog.client.model.TableType;
 import io.unitycatalog.client.model.TemporaryCredentials;
@@ -384,8 +387,51 @@ public class TemporaryPathCredentialAccessControlTest extends SdkAccessControlBa
             new TestCase(createTableTempCredsApi, Set.of()),
             new TestCase(unauthorizedTempCredsApi, Set.of())));
 
-    // TODO: Test permission when a managed storage, or a model version exists under the path,
-    //  once they are supported.
+    // 4. Managed storage under the location is reached only through its own tables, volumes and
+    // models, so external location privileges grant nothing on a schema's storage root, its
+    // managed location, an uncommitted staging table, or any other __unitystorage path.
+    grantPermissions(
+        "admin",
+        SecurableType.EXTERNAL_LOCATION,
+        TEST_EXTERNAL_LOCATION_NAME,
+        Privileges.CREATE_MANAGED_STORAGE);
+    String managedRoot = TEST_EXTERNAL_LOCATION_URL + "/managed";
+    SchemaInfo managedSchema =
+        new SchemasApi(adminApiClient)
+            .createSchema(
+                new CreateSchema()
+                    .catalogName(CATALOG_NAME)
+                    .name("managed_schema")
+                    .storageRoot(managedRoot));
+    StagingTableInfo staging =
+        new TablesApi(adminApiClient)
+            .createStagingTable(
+                new CreateStagingTable()
+                    .catalogName(CATALOG_NAME)
+                    .schemaName(managedSchema.getName())
+                    .name("staged_table"));
+    testPathCredentials(
+        List.of(
+            managedRoot,
+            managedSchema.getStorageLocation(),
+            staging.getStagingLocation(),
+            staging.getStagingLocation() + "/_delta_log",
+            managedRoot + "/__unitystorage/other",
+            managedRoot + "/%5F%5Funitystorage/other"),
+        List.of(
+            new TestCase(locationOwnerTempCredsApi, Set.of()),
+            new TestCase(readWriteTempCredsApi, Set.of()),
+            new TestCase(readOnlyTempCredsApi, Set.of()),
+            new TestCase(createTableTempCredsApi, Set.of())));
+    // The rest of the storage root follows external location privileges, including a name that
+    // only contains __unitystorage.
+    testPathCredentials(
+        List.of(managedRoot + "/other", managedRoot + "/not__unitystorage"),
+        List.of(
+            new TestCase(locationOwnerTempCredsApi, TestCase.ALL_OPERATIONS),
+            new TestCase(readWriteTempCredsApi, TestCase.READ_WRITE),
+            new TestCase(readOnlyTempCredsApi, TestCase.READONLY),
+            new TestCase(createTableTempCredsApi, TestCase.CREATE_EXTERNAL_TABLE)));
 
     // Finally, the parent path now has data securables (a table and a volume) beneath it, so it
     // resolves to more than one securable and is rejected outright -- even for the external

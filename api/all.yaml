@@ -1677,7 +1677,10 @@ paths:
         '404':
           description: Not Found. The specified table does not exist.
         '409':
-          description: Conflict. Indicates that a different commit with the same version already exists.
+          description: |
+            Conflict. Either a different commit with the same version already exists, or the uniform
+            base_converted_delta_version does not match the table's current converted Delta version.
+            For a base mismatch, reload the table and convert again from its current Iceberg metadata.
         '429':
           description: The maximum number of unbackfilled commits per table has been reached. Please backfill some commits before retrying.
         '500':
@@ -1698,7 +1701,10 @@ components:
         default: false
   schemas:
     SecurablePropertiesMap:
-      description: A map of key-value properties attached to the securable.
+      description: >-
+        A map of key-value properties attached to the securable. A key has at most 255
+        characters, counting an emoji or another character outside the Basic Multilingual
+        Plane as two, and no key or value can contain the NUL character (U+0000).
       type: object
       additionalProperties:
         type: string
@@ -2353,10 +2359,7 @@ components:
           description: User-provided free-form text description.
           type: string
         properties:
-          description: A map of key-value properties attached to the securable.
-          type: object
-          additionalProperties:
-            type: string
+          $ref: '#/components/schemas/SecurablePropertiesMap'
         columns:
           description: The array of __ColumnInfo__ definitions of the table's columns.
           type: array
@@ -3211,7 +3214,7 @@ components:
           description: The Amazon Resource Name (ARN) of the AWS IAM used by the Unity Catalog Server. This is the identity that is going to assume the AWS IAM role.
           type: string
         external_id:
-          description: The external ID used in role assumption to prevent confused deputy problem.
+          description: The external ID used in role assumption to prevent confused deputy problem. The server generates it when the credential is created and when an update sets a different role_arn. An update that repeats the stored role_arn keeps it.
           type: string
     S3CompatibleAccessKeyRequest:
       description: |
@@ -3281,15 +3284,19 @@ components:
       type: string
     S3CompatibleRoleArn:
       description: |
-        The ARN of the role to assume, for example `arn:aws:iam:::role/uc-tables`;
-        storage that ignores the role, such as MinIO, still needs an ARN-shaped value. Unity
-        Catalog sends it unchanged as AssumeRole's `RoleArn`; a value that does not start with
-        `arn:` fails with `INVALID_ARGUMENT`. When set, the key pair signs AssumeRole on the
-        storage's STS, and Unity Catalog vends the resulting short-lived credentials scoped to the
-        requested path and privilege. AssumeRole is signed with the region the server detects for
-        the requested path's bucket.
+        The ARN of the role to assume, for example `arn:aws:iam:::role/uc-tables`, or a Pure
+        Resource Name (`prn:`) for storage such as Everpure FlashBlade, for example
+        `prn::iam:array-id/local:obj-account-id/1:role/uc-tables`; storage that ignores the role,
+        such as MinIO, still needs an `arn:` value. Unity Catalog sends it unchanged as
+        AssumeRole's `RoleArn`; a value that is neither an `arn:` nor a `prn:` of the form
+        `prn:<partition>:<service>:<array>:<account>:<resource>` (with non-empty service and
+        resource, and without `*`, `?`, or `$` in partition, array, or account) fails with
+        `INVALID_ARGUMENT`. When set, the key pair signs AssumeRole on the storage's STS, and Unity
+        Catalog vends the resulting short-lived credentials scoped to the requested path and
+        privilege, using matching `prn:` S3 resources in the session policy for a `prn:` role.
+        AssumeRole is signed with the region the server detects for the requested path's bucket.
       type: string
-      pattern: '^arn:'
+      pattern: '^(arn:|prn:[^:*?$]*:[^:]+:[^:*?$]*:[^:*?$]*:.+)'
     S3CompatibleEndpoint:
       description: |
         S3 API endpoint of the S3-compatible storage an external location is on, in the form
@@ -3663,7 +3670,8 @@ components:
           format: int64
           description: |
             Optional Delta version used to incrementally convert Delta changes to Iceberg changes to
-            produce the latest Iceberg metadata at the metadata_location.
+            produce the latest Iceberg metadata at the metadata_location. When set, it must equal the
+            table's current converted Delta version, or the commit is rejected with 409 Conflict.
             Example: 1042
       required:
         - metadata_location

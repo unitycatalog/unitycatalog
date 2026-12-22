@@ -2,8 +2,12 @@ package io.unitycatalog.server;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.when;
 
+import com.linecorp.armeria.client.HttpPreference;
 import com.linecorp.armeria.client.RequestOptions;
+import com.linecorp.armeria.client.SessionProtocolNegotiationCache;
 import com.linecorp.armeria.client.WebClient;
 import com.linecorp.armeria.common.AggregatedHttpResponse;
 import com.linecorp.armeria.common.HttpMethod;
@@ -11,27 +15,38 @@ import com.linecorp.armeria.common.HttpRequest;
 import com.linecorp.armeria.common.HttpResponse;
 import com.linecorp.armeria.common.HttpStatus;
 import com.linecorp.armeria.common.util.BlockingTaskExecutor;
+import com.linecorp.armeria.common.util.SafeCloseable;
 import com.linecorp.armeria.common.util.TimeoutMode;
 import com.linecorp.armeria.server.DecoratingHttpServiceFunction;
 import com.linecorp.armeria.server.HttpService;
 import com.linecorp.armeria.server.Server;
+import com.linecorp.armeria.server.ServiceConfig;
 import com.linecorp.armeria.server.ServiceRequestContext;
 import com.linecorp.armeria.server.annotation.Decorator;
 import com.linecorp.armeria.server.annotation.Get;
+import com.linecorp.armeria.server.annotation.Post;
+import io.netty.channel.DefaultEventLoop;
 import io.netty.util.AttributeKey;
+import io.unitycatalog.server.auth.annotation.AuthorizeExpression;
+import io.unitycatalog.server.auth.annotation.AuthorizeKey;
+import io.unitycatalog.server.auth.decorator.UnityAccessDecorator;
 import io.unitycatalog.server.exception.BaseException;
 import io.unitycatalog.server.exception.ErrorCode;
+import io.unitycatalog.server.persist.Repositories;
 import io.unitycatalog.server.service.UnityCatalogRestService;
 import io.unitycatalog.server.utils.ServerProperties;
 import io.unitycatalog.server.utils.ServerProperties.Property;
+import java.net.InetSocketAddress;
 import java.net.ServerSocket;
 import java.time.Duration;
+import java.util.Map;
 import java.util.Properties;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import org.junit.jupiter.api.Test;
@@ -155,6 +170,116 @@ class EventLoopStallTest {
         server.stop().join();
       } finally {
         blockingTaskExecutor.shutdown();
+      }
+    }
+  }
+
+  @Test
+  void deferredPayloadAuthReturnsBadRequestWhenBindingFailsDuringSubscription() throws Exception {
+    CountDownLatch afterAccess = new CountDownLatch(1);
+    CountDownLatch entered = new CountDownLatch(1);
+    CompletableFuture<HttpResponse> binding = new CompletableFuture<>();
+    AtomicBoolean armed = new AtomicBoolean();
+
+    BlockingTaskExecutor blockingTaskExecutor =
+        BlockingTaskExecutor.builder().numThreads(1).build();
+    Repositories repositories = mock();
+    when(repositories.getKeyMapper()).thenReturn(mock());
+    when(repositories.getUserRepository()).thenReturn(mock());
+    Properties properties = new Properties();
+    properties.setProperty(Property.AUTHORIZATION_ENABLED.getKey(), "enable");
+    ServerProperties serverProperties = new ServerProperties(properties);
+    UnityAccessDecorator accessDecorator =
+        new UnityAccessDecorator(mock(), repositories, serverProperties);
+    DecoratingHttpServiceFunction passThrough = (delegate, ctx, req) -> delegate.serve(ctx, req);
+
+    ArmeriaServerBuilder builder =
+        new ArmeriaServerBuilder(
+            findAvailablePort(), "/api/", "/control/", serverProperties, blockingTaskExecutor);
+    builder.withSecurityDecorators(
+        (delegate, ctx, req) -> {
+          HttpResponse r = accessDecorator.serve(delegate, ctx, req);
+          afterAccess.countDown();
+          return r;
+        },
+        passThrough);
+    builder.annotate("probe", new DeferredAuthProbe());
+
+    DefaultEventLoop eventLoop =
+        new DefaultEventLoop() {
+          @Override
+          public void execute(Runnable task) {
+            // Fails the binding when the first task is queued after recovery is set up.
+            // UnityAccessDecorator.runAfterRequest still calls split() on the blocking thread,
+            // subscribing to the outer DeferredHttpResponse there. Without offEventLoop's hop,
+            // split() subscribes directly to the handler's recoverable response from the blocking
+            // thread, so that task queues onSubscribe and onError arrives first, hanging
+            // RecoverableStreamMessage (#2192). With the hop, the outer DeferredHttpResponse runs
+            // the delegate and subscribes to the handler's recoverable response on the event loop,
+            // where onSubscribe runs synchronously.
+            if (armed.compareAndSet(true, false)) {
+              binding.completeExceptionally(new IllegalArgumentException("invalid parameter"));
+            }
+            super.execute(task);
+          }
+        };
+
+    Server server = builder.build();
+    try {
+      ServiceConfig probeConfig =
+          server.config().virtualHosts().stream()
+              .flatMap(vh -> vh.serviceConfigs().stream())
+              .filter(sc -> sc.route().paths().contains("/api/probe/create"))
+              .findFirst()
+              .orElseThrow();
+
+      // Hold the event loop until UnityAccessDecorator.runAfterRequest has returned so split()
+      // runs before the event-loop delegate task (or, without offEventLoop, does not matter since
+      // the delegate runs synchronously on the pool thread before split()).
+      eventLoop.execute(
+          () -> {
+            try {
+              afterAccess.await(WAIT_SECONDS, TimeUnit.SECONDS);
+            } catch (InterruptedException e) {
+              Thread.currentThread().interrupt();
+            }
+          });
+
+      HttpRequest req = HttpRequest.of(HttpMethod.POST, "/api/probe/create");
+      ServiceRequestContext ctx =
+          ServiceRequestContext.builder(req)
+              .service(probeConfig.service())
+              .route(probeConfig.route())
+              .eventLoop(eventLoop)
+              .serverConfigurator(sb -> sb.blockingTaskExecutor(blockingTaskExecutor, false))
+              .build();
+      ctx.setAttr(DEFERRED_BINDING, binding);
+      ctx.setAttr(ARMED_FAILURE, armed);
+      ctx.setAttr(DEFERRED_ENTERED, entered);
+
+      HttpResponse response;
+      try (SafeCloseable ignored = ctx.push()) {
+        response = probeConfig.service().serve(ctx, req);
+      }
+      CompletableFuture<AggregatedHttpResponse> aggregated = response.aggregate(eventLoop);
+
+      assertThat(entered.await(WAIT_SECONDS, TimeUnit.SECONDS)).isTrue();
+      // Trigger the next eventLoop.execute() if subscribe ran synchronously on the event loop.
+      eventLoop.execute(() -> {});
+
+      assertThat(binding).isCompletedExceptionally();
+      assertThat(aggregated.get(WAIT_SECONDS, TimeUnit.SECONDS).status())
+          .isEqualTo(HttpStatus.BAD_REQUEST);
+    } finally {
+      afterAccess.countDown();
+      try {
+        server.close();
+      } finally {
+        try {
+          eventLoop.shutdownGracefully(0, 1, TimeUnit.SECONDS).sync();
+        } finally {
+          blockingTaskExecutor.shutdown();
+        }
       }
     }
   }
@@ -371,9 +496,18 @@ class EventLoopStallTest {
   }
 
   // The API surface is a port-based virtual host, which needs a concrete port rather than 0.
+  // Armeria remembers, for the whole JVM, each address that failed HTTP/2 negotiation and fails
+  // an h2c request to it without connecting. An HTTP/1-only server of an earlier test, such as
+  // JwksOperationsTest's issuer, may have had the port the OS hands out now, so skip those.
   private static int findAvailablePort() throws Exception {
-    try (ServerSocket socket = new ServerSocket(0)) {
-      return socket.getLocalPort();
+    while (true) {
+      try (ServerSocket socket = new ServerSocket(0)) {
+        int port = socket.getLocalPort();
+        if (!SessionProtocolNegotiationCache.isUnsupported(
+            new InetSocketAddress("127.0.0.1", port), HttpPreference.HTTP2_REQUIRED)) {
+          return port;
+        }
+      }
     }
   }
 
@@ -495,6 +629,42 @@ class EventLoopStallTest {
         throws Exception {
       ctx.setAttr(CALLED_ON, ctx.eventLoop().inEventLoop() ? "event loop" : "pool thread");
       return delegate.serve(ctx, req);
+    }
+  }
+
+  private static final AttributeKey<CompletableFuture<HttpResponse>> DEFERRED_BINDING =
+      AttributeKey.valueOf(EventLoopStallTest.class, "DEFERRED_BINDING");
+  private static final AttributeKey<AtomicBoolean> ARMED_FAILURE =
+      AttributeKey.valueOf(EventLoopStallTest.class, "ARMED_FAILURE");
+  private static final AttributeKey<CountDownLatch> DEFERRED_ENTERED =
+      AttributeKey.valueOf(EventLoopStallTest.class, "DEFERRED_ENTERED");
+
+  /** Route with PAYLOAD authorization so {@link UnityAccessDecorator} takes the split() path. */
+  private static final class DeferredAuthProbe implements UnityCatalogRestService {
+
+    @Post("/create")
+    @AuthorizeExpression("true")
+    @Decorator(DeferredBindingDecorator.class)
+    public HttpResponse create(@AuthorizeKey(key = "name") Map<String, String> body) {
+      return HttpResponse.of(HttpStatus.OK);
+    }
+  }
+
+  /** Simulates a recoverable binding response returned after the decorator's split() path. */
+  public static final class DeferredBindingDecorator implements DecoratingHttpServiceFunction {
+
+    @Override
+    public HttpResponse serve(HttpService delegate, ServiceRequestContext ctx, HttpRequest req) {
+      CompletableFuture<HttpResponse> binding = ctx.attr(DEFERRED_BINDING);
+      AtomicBoolean armed = ctx.attr(ARMED_FAILURE);
+      CountDownLatch entered = ctx.attr(DEFERRED_ENTERED);
+      HttpResponse recovered =
+          HttpResponse.of(binding).recover(cause -> HttpResponse.of(HttpStatus.BAD_REQUEST));
+      // Queue the entered signal onto the event loop before arming so armed stays false until this
+      // serve() invocation (and any synchronous delegate() / subscribe() on the event loop) ends.
+      ctx.eventLoop().execute(entered::countDown);
+      armed.set(true);
+      return recovered;
     }
   }
 }

@@ -18,6 +18,7 @@ from langchain_core.callbacks import BaseCallbackHandler
 from langchain_core.messages import BaseMessage
 from langchain_core.outputs import ChatGeneration, ChatResult
 from langchain_core.runnables import RunnableGenerator
+from langchain_core.utils.function_calling import convert_to_openai_tool
 from langgraph.prebuilt import create_react_agent
 from pydantic import BaseModel, ValidationError
 
@@ -508,6 +509,51 @@ async def test_tool_forwards_parameters_named_like_langchain_run_arguments(
         param_name: "model value",
         "other": "other value",
     }
+
+
+ID_STRUCT = (
+    "struct<_id:string>",
+    {
+        "type": "struct",
+        "fields": [{"name": "_id", "type": "string", "nullable": False, "metadata": {}}],
+    },
+)
+
+
+@pytest.mark.parametrize("tool_call_id", [None, "call-1"], ids=["no_call_id", "call_id"])
+@pytest.mark.parametrize("method", ["invoke", "ainvoke", "arun"])
+@pytest.mark.parametrize(
+    "generate_info",
+    [generate_function_info_with_params, generate_function_info_with_params_oss],
+    ids=["databricks", "oss"],
+)
+@pytest.mark.asyncio
+async def test_tool_forwards_parameters_named_like_pydantic_reserved_names(
+    generate_info, method, tool_call_id
+):
+    function_info = generate_info(
+        {"_id": ("string", "string"), "model_config": ("string", "string"), "doc": ID_STRUCT}
+    )
+    client, tool = _mock_client_and_tool(function_info)
+    arguments = {"_id": "id value", "model_config": "config value", "doc": {"_id": "doc id"}}
+
+    await _call_tool(tool, method, arguments, tool_call_id=tool_call_id)
+
+    properties = convert_to_openai_tool(tool)["function"]["parameters"]["properties"]
+    assert list(properties) == list(arguments)
+    assert list(properties["doc"]["properties"]) == ["_id"]
+    assert client.execute_function.call_args.kwargs["parameters"] == arguments
+
+
+@pytest.mark.parametrize("method", ["invoke", "run"])
+def test_tool_binds_string_input_to_parameter_named_like_pydantic_reserved_name(method):
+    client, tool = _mock_client_and_tool(
+        generate_function_info_with_params({"_id": ("long", "long")})
+    )
+
+    getattr(tool, method)("5")
+
+    assert client.execute_function.call_args.kwargs["parameters"] == {"_id": 5}
 
 
 @pytest.mark.parametrize("method", ["invoke", "ainvoke", "run", "arun"])
