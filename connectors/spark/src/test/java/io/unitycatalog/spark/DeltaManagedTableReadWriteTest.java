@@ -233,8 +233,8 @@ public abstract class DeltaManagedTableReadWriteTest extends BaseTableReadWriteT
             + deltaRestApiEnabled
             + "_"
             + explicitUsingParquet;
-    String originalDefault = session.conf().get("spark.sql.sources.default", "parquet");
-    session.conf().set("spark.sql.sources.default", "parquet");
+    // The opposite default shows that an explicit provider wins.
+    session.conf().set("spark.sql.sources.default", explicitUsingParquet ? "delta" : "parquet");
     try {
       String usingClause = explicitUsingParquet ? " USING PARQUET" : "";
       assertThatThrownBy(
@@ -242,9 +242,9 @@ public abstract class DeltaManagedTableReadWriteTest extends BaseTableReadWriteT
           .isInstanceOf(ApiException.class)
           .hasMessage("Unity Catalog does not support non-Delta managed table.");
       assertThatThrownBy(() -> tableOperations.getTable(fullTableName))
-          .isInstanceOf(ApiException.class);
+          .isInstanceOfSatisfying(ApiException.class, e -> assertThat(e.getCode()).isEqualTo(404));
     } finally {
-      session.conf().set("spark.sql.sources.default", originalDefault);
+      session.conf().unset("spark.sql.sources.default");
     }
   }
 
